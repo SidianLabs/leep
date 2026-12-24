@@ -13,7 +13,7 @@ use leep_core::{outln, ChangesetId};
 
 use super::{paragraphs, print_json, Remote};
 use crate::error::{exit, Result};
-use crate::fmt::{plural, short, utc_time};
+use crate::fmt::{one_line, plural, short, utc_time};
 
 #[derive(Subcommand, Debug)]
 pub enum ReviewCmd {
@@ -191,7 +191,7 @@ fn verdict(
             Verdict::Reject => "Rejected",
             Verdict::Withdrawn => "Withdrew review of",
         };
-        outln!("{word} {} as {}", short(id), resp.reviewer);
+        outln!("{word} {} as {}", short(id), one_line(&resp.reviewer));
         for line in verdict_notes(v, &resp) {
             outln!("{line}");
         }
@@ -212,7 +212,10 @@ fn verdict(
                     outln!("{line}");
                 }
             }
-            Err(e) => eprintln!("(could not read the review status on {target}: {e})"),
+            Err(e) => eprintln!(
+                "(could not read the review status on {}: {e})",
+                one_line(&target)
+            ),
         }
     }
     Ok(code)
@@ -282,6 +285,13 @@ fn approve_below(r: &Remote, tip: ChangesetId, target: &str, review: &AddReviewR
     out
 }
 
+/// Lines built from the server's names and reasons, each meant as one
+/// line, made safe to print whole ([`one_line`]): leep's own words in them
+/// hold no control character, so only the server's text changes.
+fn plain(lines: Vec<String>) -> Vec<String> {
+    lines.into_iter().map(|l| one_line(&l)).collect()
+}
+
 /// What `review approve` says about the changesets below the tip.
 pub fn below_lines(b: &Below, target: &str) -> Vec<String> {
     let mut out = Vec::new();
@@ -310,7 +320,7 @@ pub fn below_lines(b: &Below, target: &str) -> Vec<String> {
     if let Some(why) = &b.skipped {
         out.push(format!("({why})"));
     }
-    out
+    plain(out)
 }
 
 /// The ref a verdict's follow-up status is judged on: `--ref`, else the ref
@@ -385,7 +395,7 @@ pub fn verdict_notes(v: Verdict, resp: &AddReviewResponse) -> Vec<String> {
             short(*x)
         ));
     }
-    out
+    plain(out)
 }
 
 pub fn status(r: &Remote, args: &StatusArgs) -> Result<i32> {
@@ -549,15 +559,19 @@ pub fn status_lines_with(
             "not approved".into()
         }
     )];
+    // Measured as shown, escaped, so the columns line up.
     let width = resp
         .paths
         .iter()
-        .map(|p| p.path.as_str().chars().count())
+        .map(|p| one_line(p.path.as_str()).chars().count())
         .max()
         .unwrap_or(0);
     for p in &resp.paths {
         let (state, why) = path_state(p);
-        out.push(format!("  {state:<8} {:<width$}  {why}", p.path.as_str()));
+        out.push(format!(
+            "  {state:<8} {:<width$}  {why}",
+            one_line(p.path.as_str())
+        ));
     }
     if resp.paths.is_empty() {
         out.push("  (no changed paths)".into());
@@ -571,7 +585,7 @@ pub fn status_lines_with(
         out.push(format!("refused: {why}"));
     }
     out.push(format!("diff: leep diff {}", short(resp.changeset)));
-    out
+    plain(out)
 }
 
 /// What became of the verdicts on an origin the changeset names
@@ -795,10 +809,10 @@ pub fn verdict_follow_up(resp: &ReviewStatusResponse) -> Vec<String> {
     for p in &resp.paths {
         let (state, why) = path_state(p);
         if state != "ok" {
-            out.push(format!("  {state:<8} {}  {why}", p.path));
+            out.push(format!("  {state:<8} {}  {why}", one_line(p.path.as_str())));
         }
     }
-    out
+    plain(out)
 }
 
 /// Human-readable review list.
@@ -840,7 +854,7 @@ pub fn review_lines(id: leep_core::ChangesetId, resp: &ReviewsResponse) -> Vec<S
         }
         out.push(line);
     }
-    out
+    plain(out)
 }
 
 #[cfg(test)]

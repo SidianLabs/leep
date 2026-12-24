@@ -44,6 +44,10 @@ pub struct ResolveArgs {
 }
 
 pub fn run(ctx: &mut Ctx, args: &ResolveArgs) -> Result<i32> {
+    // A write cut off part way leaves a mix: putting files back or taking
+    // a side there could remove what is the user's (an ignored file at a
+    // path the operation created); its `--abort` or a checkout settles it.
+    ctx.refuse_overlaying()?;
     let specs: Vec<String> = args
         .paths
         .iter()
@@ -131,7 +135,9 @@ fn take_side(ctx: &mut Ctx, picked: &[String], ours: bool) -> Result<i32> {
     for ((path, side), bytes) in chosen.iter().zip(&data) {
         let abs = ctx.wc.abs_for_write(path)?;
         match (&side.file, bytes) {
-            (Some(f), Some(b)) => write_file(&abs, b, f.kind)?,
+            (Some(f), Some(b)) => {
+                write_file(&crate::materialize::tmp_dir(&ctx.wc.root), &abs, b, f.kind)?
+            }
             _ => match fs::remove_file(&abs) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}

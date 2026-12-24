@@ -21,7 +21,7 @@ use super::review_range::{landing_range, RANGE_CAP};
 use super::{print_json, Ctx};
 use crate::client::LogQuery;
 use crate::error::{CliError, ErrorKind, Result};
-use crate::fmt::{plural, short};
+use crate::fmt::{one_line, plural, short};
 use crate::materialize::materialize;
 use crate::overlay::contained_in;
 use crate::sign::AuthorKey;
@@ -39,6 +39,12 @@ pub struct SquashArgs {
     /// holds, so that what lands is exactly the tree you checked.
     #[arg(long, requires = "squash")]
     pub exact: bool,
+    /// With --squash: squash from the target as it was before a squash of
+    /// part of this branch landed on it, even though that brings back what
+    /// the branch undid of it since (see "A branch stacked on a squashed
+    /// branch" in docs/CLI.md).
+    #[arg(long, requires = "squash")]
+    pub against_old_base: bool,
     /// With --squash: the changeset's message; repeat for more paragraphs.
     #[arg(short, long, value_name = "MESSAGE", requires = "squash")]
     pub message: Vec<String>,
@@ -155,7 +161,11 @@ pub fn run(ctx: &mut Ctx, target: Option<&str>, args: &SquashArgs) -> Result<i32
                 short(id)
             ))
         })?;
-        eprintln!("signed as {} (key {})", s.name, s.key_id);
+        eprintln!(
+            "signed as {} (key {})",
+            crate::fmt::one_line(&s.name),
+            crate::fmt::one_line(&s.key_id)
+        );
     }
     if !ctx.json {
         eprintln!("landing {} on {target}", short(id));
@@ -199,7 +209,10 @@ pub fn run(ctx: &mut Ctx, target: Option<&str>, args: &SquashArgs) -> Result<i32
         } => {
             ctx.wc.state.pending_squash = None;
             ctx.wc.save_state()?;
-            let paths: Vec<&str> = conflicts.iter().map(|c| c.path.as_str()).collect();
+            let paths: Vec<String> = conflicts
+                .iter()
+                .map(|c| crate::fmt::one_line(c.path.as_str()))
+                .collect();
             Err(merge_first(
                 &format!(
                     "{branch} conflicts with what landed on {target} (now {}) in {}",
@@ -358,7 +371,8 @@ fn prepare(
         CliError::not_found(format!("ref {target} does not exist"))
             .with_hint("`leep refs` lists the refs there are")
     })?;
-    let base = ctx.client.merge_base(&tip, &head)?.base.ok_or_else(|| {
+    let found = ctx.client.merge_base_counting(&tip, &head)?;
+    let base = found.base.ok_or_else(|| {
         CliError::user(format!("{branch} shares no history with {target}"))
             .with_hint("`leep land` takes only work that started from the ref it lands on")
     })?;
@@ -375,6 +389,9 @@ fn prepare(
     if base != head && !changed.is_empty() && holds(ctx, head, tip, &changed)? {
         let why = Already::HasFiles(landed_as(ctx, head, base, tip, &changed)?);
         return Ok(Prepared::Already { head, why });
+    }
+    if base != head && !args.against_old_base {
+        squashed_below(ctx, &found, tip, head, base, branch, target)?;
     }
     let base = fork(ctx, branch, tip, target, head, base, args.exact)?;
     if diff.entries.is_empty() {
@@ -464,9 +481,11 @@ fn create_claiming(
     // On stderr under --json too: nothing in the answer says it otherwise.
     let unrecorded = |why: &str| {
         eprintln!(
-            "note: {why}, so a branch made on {branch} ({}) may conflict with this \
-             squash when it merges {}",
+            "note: {why}, so a branch made on {branch} ({}) that merges {} may lose, \
+             without a conflict, a commit of its own that undoes part of {branch}; copy \
+             such a branch's own commits onto a new ref from {} instead",
             short(tip),
+            target,
             target
         );
     };
@@ -514,6 +533,47 @@ fn check_at_branch_head(ctx: &Ctx, branch: &str, tip: ChangesetId) -> Result<()>
         short(tip)
     ))
     .with_hint("`leep sync` brings it in; check the result, then squash"))
+}
+
+/// Refuse to squash from the plain base when the target holds part of the
+/// branch as a squash: by the server's rows when it counts them, else by
+/// an equal tree (see [`crate::stacked`]). Either way the branch's commits
+/// that undid part of the squashed branch would lose to it.
+fn squashed_below(
+    ctx: &Ctx,
+    found: &leep_core::api::MergeBaseResponse,
+    tip: ChangesetId,
+    head: ChangesetId,
+    base: ChangesetId,
+    branch: &str,
+    target: &str,
+) -> Result<()> {
+    if let [held] = found.bases.as_slice() {
+        if *held != base {
+            let by = found
+                .squash
+                .map(|s| format!(" as {}", short(s)))
+                .unwrap_or_default();
+            let why = format!(
+                "{target} holds {branch} up to {}{by} (a squash), and a squash of {branch} \
+                 would start from before it; leep merge {target} first",
+                short(*held)
+            );
+            return Err(merge_first(&why, target, branch));
+        }
+    }
+    let what = format!("squashing {} onto {}", one_line(branch), one_line(target));
+    match crate::stacked::check(ctx, tip, head, base, true) {
+        crate::stacked::Outcome::Clear => Ok(()),
+        crate::stacked::Outcome::Unchecked(line) => {
+            eprintln!("warning: {line}");
+            Ok(())
+        }
+        o => {
+            let out = crate::stacked::WayOut::find(&ctx.client, branch, Some(target), head);
+            Err(crate::stacked::refusal(&o, &what, branch, target, &out))
+        }
+    }
 }
 
 fn merge_first(why: &str, target: &str, branch: &str) -> CliError {

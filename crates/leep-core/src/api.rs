@@ -13,6 +13,7 @@
 //! | GET  | `/v1/blobs/{hash}` | – | raw bytes, or 404 |
 //! | POST | `/v1/blobs/missing` | [`MissingBlobsRequest`] | [`MissingBlobsResponse`]; 400 if over [`MAX_MISSING_BLOBS`] hashes |
 //! | POST | `/v1/blobs/batch` | [`BlobBatchRequest`] | many blobs in one `application/octet-stream` answer, framed as docs/FORMATS.md, "Batched blob download", says: the asked blobs in order, each once, a missing one as a `missing` record, stopping before the blob that would take the answer past `max_bytes` (default and cap [`MAX_BLOB_BATCH_BYTES`]) unless it is the first; 400 if over [`MAX_BLOB_BATCH`] hashes; advertised as [`FEATURE_BLOB_BATCH`]; a query, so a read token may call it (ADR 0111) |
+//! | POST | `/v1/blobs/upload` | many blobs in one `application/octet-stream` body, framed as docs/FORMATS.md, "Batched blob upload", says: at most [`MAX_BLOB_UPLOAD_BATCH`] blob records, each hash once, the body at most [`MAX_BLOB_UPLOAD_BATCH_BYTES`] (and `--max-blob-bytes`) | [`BlobUploadResponse`]; 400 (nothing stored) if the framing is bad, a record is not a blob, a hash is repeated or a blob's bytes do not hash to its hash; 413 if the body is over the cap; 200 means every blob is stored and claimed as a `PUT` stores and claims it; advertised as [`FEATURE_BLOB_UPLOAD_BATCH`]; a write (ADR 0134) |
 //! | POST | `/v1/changesets?squash_of=T` | [`Changeset`] | [`CreateChangesetResponse`] (with `notices` for the creator's session, ADR 0096). `squash_of` (optional, [`CreateChangesetQuery`]) claims the changeset is a squash of `T`: one parent P, `T`'s tree, P in `T`'s history. A claim that fails, or whose list of held changesets would pass [`crate::squash_of::MAX_SQUASH_HOLDS`], is 400 and stores nothing; one that holds is kept in a `squash-of-v1` row written only if this write inserts the changeset, and named in `squash_of` (ADR 0129) |
 //! | GET  | `/v1/changesets/{id}` | – | [`ChangesetInfo`] (`id` may also be a revision as for `/v1/resolve/{rev}`, with `/` sent as `%2F`; the answer then carries [`RESOLVED_HEADER`]; ADR 0082) |
 //! | GET  | `/v1/resolve/{rev}` | – | [`ResolveResponse`] (`rev` = ref name, full 64-hex id or short tag name, optionally followed by `~N` / `^N` steps; 404 if a step walks past a root, 400 if the suffix is malformed or uses `@{...}`; ADR 0064) |
@@ -26,7 +27,7 @@
 //! | GET  | `/v1/blame/{id}?path=p` | – | [`BlameResponse`] (with per-changeset [`ChangesetSummary`]) |
 //! | GET  | `/v1/provenance/{id}?path=prefix&limit=n` | – | [`ProvenanceResponse`] (who and what made the changesets reachable from `id`; `limit` defaults to 10000, capped at 10000) |
 //! | GET  | `/v1/search/{rev}?q=text&regex=bool&i=bool&path=dir&glob=g&limit=n&after=cursor` | – | [`SearchResponse`] (`rev` = ref name or full id; `limit` defaults to 100, capped at 1000; booleans are `true` or `false`; a bad regex is 400, an unknown `rev` 404; `after` is a page cursor) |
-//! | GET  | `/v1/merge-base?a=x&b=y` | – | [`MergeBaseResponse`] |
+//! | GET  | `/v1/merge-base?a=x&b=y[&squashes=1]` | – | [`MergeBaseResponse`] (`base` counts no squash; with `squashes=1`, `bases`, `squash` and `squashes_counted` say what `leep merge` counts, ADR 0129) |
 //!
 //! ## Refs and lands
 //!
@@ -36,7 +37,7 @@
 //! |---|---|---|---|
 //! | GET  | `/v1/refs` | – | [`RefsResponse`] |
 //! | GET  | `/v1/refs/{name}` | – | [`RefResponse`] |
-//! | POST | `/v1/refs/{name}` | [`CasRefRequest`] | [`CasRefResponse`] (409 if it lost) |
+//! | POST | `/v1/refs/{name}` | [`CasRefRequest`] | [`CasRefResponse`] (409 if it lost; 404 `not_found`, naming the id, if `new` is a changeset the server does not hold, and nothing moves) |
 //! | GET  | `/v1/reflog?before=seq&limit=n&after=cursor` | – | [`RefLogResponse`] (every ref move, newest first; `limit` defaults to 50, capped at 1000; `before` returns entries with a smaller `seq`; `after` is a page cursor, and with `before` is 400) |
 //! | GET  | `/v1/reflog/{name}?before=seq&limit=n&after=cursor` | – | [`RefLogResponse`] (the moves of one ref; an unknown or never-moved ref is an empty list) |
 //! | POST | `/v1/changesets/{id}/checks` | [`PostCheckRequest`] | [`PostCheckResponse`] (records a check result; the poster is the token's name; 403 unless the token's `checks` names the check, or if the token created the changeset (or the original of a rebased copy); 400 without authentication or when no ref's first-parent chain holds the changeset; 404 if the changeset is unknown; a pass that completes a ref's required checks promotes `green/<ref>`; ADR 0091) |
@@ -860,6 +861,11 @@ pub const FEATURE_LAND_CLEAN_BLOBS: &str = "land-clean-blobs";
 pub const FEATURE_BLOB_BATCH: &str = "blob-batch";
 
 /// In [`ReadyResponse::features`]: the server answers `POST
+/// /v1/blobs/upload` (ADR 0134). A client sends batches only to a server
+/// that names it, and one `PUT` per blob to any other.
+pub const FEATURE_BLOB_UPLOAD_BATCH: &str = "blob-upload-batch";
+
+/// In [`ReadyResponse::features`]: the server answers `POST
 /// /v1/landed-copies` (ADR 0135). `sync` and `rebase` ask it before
 /// replaying local commits, and replay every one, as before, on a server
 /// that does not name it.
@@ -915,6 +921,22 @@ pub struct BlobBatchRequest {
     /// smaller of this and [`MAX_BLOB_BATCH_BYTES`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_bytes: Option<u64>,
+}
+
+/// Most blob records one `POST /v1/blobs/upload` body may hold (ADR 0134).
+pub const MAX_BLOB_UPLOAD_BATCH: usize = 1024;
+
+/// Largest `POST /v1/blobs/upload` body, framing included (ADR 0134); a
+/// server's `--max-blob-bytes` may lower it. A client sends a larger blob
+/// with `PUT /v1/blobs/{hash}`.
+pub const MAX_BLOB_UPLOAD_BATCH_BYTES: u64 = 8 << 20;
+
+/// Answer of `POST /v1/blobs/upload` (ADR 0134).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlobUploadResponse {
+    /// Blob records in the body, every one now stored and claimed; the same
+    /// whether or not the server already had them.
+    pub stored: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -2761,9 +2783,24 @@ pub struct GitStyleRequest {
     pub style: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MergeBaseResponse {
+    /// The newest common ancestor, counting no squash.
     pub base: Option<ChangesetId>,
+    /// Every best common ancestor as `leep merge` takes them, counting what
+    /// squashes hold once the store's marker is set (ADR 0129). Only with
+    /// `squashes=1`; empty without it and from older servers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bases: Vec<ChangesetId>,
+    /// With `squashes=1`, when `bases` is one changeset other than `base`: a
+    /// squash on one side that holds it, which is what made it common.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub squash: Option<ChangesetId>,
+    /// With `squashes=1`: whether merges here count what squashes hold (the
+    /// store's `squash-held-complete-v1` marker). Absent without it, from
+    /// older servers, and when counting failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub squashes_counted: Option<bool>,
 }
 
 /// Fields the server needs to author a changeset it creates (merge/rebase).
@@ -3180,6 +3217,17 @@ mod tests {
         );
         let back: RebaseOntoResponse = serde_json::from_value(v).unwrap();
         assert!(matches!(back, RebaseOntoResponse::Conflicts { .. }));
+    }
+
+    #[test]
+    fn blob_upload_response_shape_is_stable() {
+        let r = BlobUploadResponse { stored: 3 };
+        assert_eq!(
+            serde_json::to_value(&r).unwrap(),
+            serde_json::json!({"stored": 3})
+        );
+        let back: BlobUploadResponse = serde_json::from_str(r#"{"stored":3}"#).unwrap();
+        assert_eq!(back, r);
     }
 
     #[test]

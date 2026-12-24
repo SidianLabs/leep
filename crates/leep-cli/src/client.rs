@@ -865,8 +865,10 @@ impl Client {
         let idempotent = built.method() == reqwest::Method::GET
             || (built.method() == reqwest::Method::POST
                 && built.url().path().ends_with("/v1/context"));
-        let blob_upload =
-            built.method() == reqwest::Method::PUT && built.url().path().starts_with("/v1/blobs/");
+        let blob_upload = (built.method() == reqwest::Method::PUT
+            && built.url().path().starts_with("/v1/blobs/"))
+            || (built.method() == reqwest::Method::POST
+                && built.url().path().ends_with("/v1/blobs/upload"));
         // Content-addressed, so a repeat stores what the first one did.
         // Not with a query: a squash claim (ADR 0129) is sent once.
         let repeatable = idempotent
@@ -1066,6 +1068,20 @@ impl Client {
         }
     }
 
+    /// The server's features as the headers of an answer this process
+    /// already had named them (ADR 0120), so this usually costs no
+    /// request. [`Client::server_features`] when no answer named any: one
+    /// without the headers, or with the version alone (something in
+    /// between dropped the features header; every server that sends the
+    /// headers names at least one feature). For a choice that is safe
+    /// either way, as batching is.
+    pub fn known_features(&self) -> Result<Vec<String>> {
+        match crate::skew::seen() {
+            Some(info) if !info.features.is_empty() => Ok(info.features),
+            _ => self.server_features(),
+        }
+    }
+
     pub fn health(&self) -> Result<()> {
         self.send(self.http.get(self.url("/v1/health"))).map(|_| ())
     }
@@ -1078,6 +1094,42 @@ impl Client {
                 .body(data),
         )
         .map(|_| ())
+    }
+
+    /// One `POST /v1/blobs/upload` (ADR 0134): `body` is a batch framed by
+    /// [`leep_core::blob_batch::Encoder`]. Only for a server whose features
+    /// name [`FEATURE_BLOB_UPLOAD_BATCH`]. `timeout`, sized by the caller
+    /// from the body, bounds each attempt, not the call: [`Client::send`]
+    /// sends the batch again after a dropped connection or a 503 with a
+    /// stated pause, each time with a new `timeout`. A refusal of the path
+    /// itself (a 413, or a 404, 405 or 411 that is not Leep's own answer,
+    /// as a proxy gives) is [`BatchPut::Refused`], not an error: the caller
+    /// sends the blobs one at a time instead.
+    pub fn put_blob_batch(&self, body: Vec<u8>, timeout: Duration) -> Result<BatchPut> {
+        let req = self
+            .http
+            .post(self.url("/v1/blobs/upload"))
+            .header(CONTENT_TYPE, "application/octet-stream")
+            .timeout(timeout)
+            .body(body);
+        match self.send(req) {
+            Ok(resp) => {
+                let r: BlobUploadResponse = resp.json().map_err(|e| {
+                    CliError::server(format!(
+                        "the answer to a blob batch did not parse: {}",
+                        leep_core::redact::text(&e.to_string())
+                    ))
+                })?;
+                Ok(BatchPut::Stored(r.stored))
+            }
+            Err(e) => match e.http_status() {
+                Some(413) => Ok(BatchPut::Refused(413)),
+                Some(s @ (404 | 405 | 411)) if e.server_code().is_none() => {
+                    Ok(BatchPut::Refused(s))
+                }
+                _ => Err(e),
+            },
+        }
     }
 
     pub fn get_blob(&self, hash: &Hash) -> Result<Vec<u8>> {
@@ -1196,6 +1248,36 @@ impl Client {
         self.notices_about(cs.changes.keys().map(|p| p.as_str().to_string()));
         self.gather(std::mem::take(&mut r.notices));
         Ok(r)
+    }
+
+    /// `GET /v1/changesets/{id}` for `leep config server`'s probe of an
+    /// address not yet trusted: nothing it chooses is kept or shown. Its
+    /// version and features headers are not read (`skew::observe` is not
+    /// called), and a failure is told in this client's own words: the HTTP
+    /// status, no answer, the host of a redirect elsewhere, or an answer
+    /// that is not a Leep changeset; never the answer's text.
+    pub fn probe_changeset(&self, id: &ChangesetId) -> std::result::Result<ChangesetInfo, String> {
+        self.usable().map_err(|e| e.to_string())?;
+        let req = self.named(self.http.get(self.url(&format!("/v1/changesets/{id}"))));
+        let (http, built) = req.build_split();
+        let built = built.map_err(|_| "the request could not be built".to_string())?;
+        self.guard(&built).map_err(|e| e.to_string())?;
+        let resp = match http.execute(built) {
+            Ok(r) => r,
+            Err(e) => {
+                return Err(match crate::redirect::elsewhere_host(&e) {
+                    Some(host) => format!("it answered with a redirect to {host}"),
+                    None if e.is_timeout() => "it did not answer in time".into(),
+                    None => "no answer (the connection failed)".into(),
+                })
+            }
+        };
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(format!("it answered HTTP {}", status.as_u16()));
+        }
+        resp.json::<ChangesetInfo>()
+            .map_err(|_| "it did not answer as a Leep server with this base".to_string())
     }
 
     pub fn get_changeset(&self, id: &ChangesetId) -> Result<ChangesetInfo> {
@@ -1976,6 +2058,51 @@ impl Client {
         self.json(self.http.get(self.url("/v1/diff")).query(&query))
     }
 
+    /// One page of the diff from `from` to `to`, sent once within
+    /// `timeout`: no retry and no wait for an index, and any status but
+    /// 200 an error. For a caller with a fallback that costs less than
+    /// waiting (`materialize::target_files`).
+    pub fn diff_page_once(
+        &self,
+        from: &ChangesetId,
+        to: &ChangesetId,
+        limit: usize,
+        timeout: Duration,
+    ) -> Result<DiffResponse> {
+        let query = [
+            ("to", to.to_string()),
+            ("from", from.to_string()),
+            ("limit", limit.to_string()),
+        ];
+        let req = self.http.get(self.url("/v1/diff")).query(&query);
+        self.json_once(req, timeout)
+    }
+
+    /// The first entry of `id`'s log, summary or full as the server sends
+    /// it, sent once within `timeout` like [`Client::diff_page_once`].
+    pub fn log_head_once(
+        &self,
+        id: &ChangesetId,
+        timeout: Duration,
+    ) -> Result<Option<LogSummaryEntry>> {
+        let req = self
+            .http
+            .get(self.url(&format!("/v1/log/{id}")))
+            .query(&[("limit", "1"), ("fields", "summary")]);
+        let log: AnyLog = self.json_once(req, timeout)?;
+        Ok(LogSummaryResponse::from(log).entries.into_iter().next())
+    }
+
+    fn json_once<T: DeserializeOwned>(&self, req: RequestBuilder, timeout: Duration) -> Result<T> {
+        let resp = self.send_once(self.named(req.timeout(timeout)))?;
+        // As in `send`: the server's version and features (ADR 0120).
+        crate::skew::observe(resp.headers());
+        if !resp.status().is_success() {
+            return Err(self.error_from(resp));
+        }
+        resp.json::<T>().map_err(bad_response)
+    }
+
     pub fn blame(&self, id: &ChangesetId, path: &str) -> Result<BlameResponse> {
         self.indexed(|| {
             self.http
@@ -1990,6 +2117,22 @@ impl Client {
                 .get(self.url("/v1/merge-base"))
                 .query(&[("a", a.to_string()), ("b", b.to_string())]),
         )
+    }
+
+    /// [`Client::merge_base`] with what merges count of squashes (`bases`,
+    /// `squash`, `squashes_counted`; ADR 0129). An older server ignores the
+    /// parameter and leaves them out. Costs the server more, so only the
+    /// commands that use them ask.
+    pub fn merge_base_counting(
+        &self,
+        a: &ChangesetId,
+        b: &ChangesetId,
+    ) -> Result<MergeBaseResponse> {
+        self.json(self.http.get(self.url("/v1/merge-base")).query(&[
+            ("a", a.to_string()),
+            ("b", b.to_string()),
+            ("squashes", "1".to_string()),
+        ]))
     }
 
     /// `GET /v1/git/style` (ADR 0090).
@@ -2135,6 +2278,16 @@ impl Client {
 /// Whether a request was lost with its connection: the server was there, so
 /// the next connection may well work. A refused connection or a timeout is
 /// reported at once: neither passes in a second.
+/// What became of one [`Client::put_blob_batch`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BatchPut {
+    /// Every blob in it is stored; the server's count.
+    Stored(u32),
+    /// The server or something before it refused the path or the body's
+    /// size, with this status: send the blobs one at a time.
+    Refused(u16),
+}
+
 fn dropped(e: &reqwest::Error) -> bool {
     e.is_request() && !e.is_connect() && !e.is_timeout() && !e.is_redirect()
 }
@@ -2326,7 +2479,10 @@ fn error_from(resp: Response, has_token: bool, sent: &str) -> CliError {
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
     let id = Some(echoed.unwrap_or_else(|| sent.to_string()));
-    classify(resp, has_token).with_request_id(id)
+    let status = resp.status().as_u16();
+    classify(resp, has_token)
+        .with_request_id(id)
+        .with_http_status(status)
 }
 
 /// 401 and 403. The server explains a 401 only for a known token that has
@@ -2338,7 +2494,9 @@ fn classify_auth(status: StatusCode, resp: Response, has_token: bool) -> CliErro
         .ok()
         .and_then(|b| serde_json::from_str::<ErrorResponse>(&b).ok());
     let code = parsed.as_ref().and_then(|e| e.code.clone());
-    let said = parsed.map(|e| e.error).filter(|e| !e.is_empty());
+    let said = parsed
+        .map(|e| crate::fmt::server_text(&e.error))
+        .filter(|e| !e.is_empty());
     if status == StatusCode::FORBIDDEN {
         // The server's reason (no write access, or not a reviewer).
         return CliError::new(
@@ -2448,10 +2606,13 @@ fn classify(resp: Response, has_token: bool) -> CliError {
             if amb.truncated {
                 candidates.push("...".into());
             }
-            return CliError::new(ErrorKind::Ambiguous, format!("server: {}", amb.error))
-                .with_server_code(amb.code)
-                .with_candidates(candidates)
-                .with_hint("give more digits of the id; the candidates are listed above");
+            return CliError::new(
+                ErrorKind::Ambiguous,
+                format!("server: {}", crate::fmt::server_text(&amb.error)),
+            )
+            .with_server_code(amb.code)
+            .with_candidates(candidates)
+            .with_hint("give more digits of the id; the candidates are listed above");
         }
     }
     let mut parsed = serde_json::from_str::<ErrorResponse>(&body).ok();
@@ -2466,7 +2627,8 @@ fn classify(resp: Response, has_token: bool) -> CliError {
                 ErrorKind::Indexing,
                 format!(
                     "indexing: {} changesets behind ({})",
-                    info.behind, info.kind
+                    info.behind,
+                    crate::fmt::one_line(&info.kind)
                 ),
             )
             .with_retry_after_ms(info.retry_after_ms)
@@ -2474,9 +2636,12 @@ fn classify(resp: Response, has_token: bool) -> CliError {
             .with_hint("the server's index is catching up; run the command again later, or pass --stale-ok");
         }
     }
-    let msg = parsed
-        .map(|e| e.error)
-        .unwrap_or_else(|| body.trim().to_string());
+    // Made safe once here, for every command that shows it; a page that
+    // is not Leep's is also cut short.
+    let msg = match parsed {
+        Some(e) => crate::fmt::server_text(&e.error),
+        None => crate::fmt::foreign_page(body.trim()),
+    };
     let msg = if msg.is_empty() {
         format!("server returned {status}")
     } else {
@@ -3875,6 +4040,71 @@ mod tests {
         let asked = asked.lock().unwrap();
         assert!(asked[0].starts_with("get http://leep.test/"), "{asked:?}");
         assert!(asked[1].starts_with("connect leep.test:443"), "{asked:?}");
+    }
+
+    /// The server's text in an error cannot drive the terminal or start a
+    /// line that reads as leep's own: control characters are escaped, and
+    /// a page of several lines (a proxy's) is indented after its first.
+    /// Ordinary text in any language is unchanged.
+    #[test]
+    fn server_error_text_is_made_safe_where_it_arrives() {
+        let answer = |status: &str, kind: &str, body: &str| {
+            format!(
+                "HTTP/1.1 {status}\r\ncontent-type: {kind}\r\ncontent-length: {}\r\n\
+                 connection: close\r\n\r\n{body}",
+                body.len()
+            )
+        };
+        let json = serde_json::to_string(&ErrorResponse::new(
+            "bad ref \u{1b}[31mmain\u{1b}[0m\rleep: done \u{202e}é 名前 🙂",
+        ))
+        .unwrap();
+        let auth = serde_json::to_string(&ErrorResponse::new("no\nleep: logged in")).unwrap();
+        // A proxy's long page is cut; Leep's own text never is.
+        let page: String = (1..=40).map(|i| format!("<p>{i}</p>\n")).collect();
+        let lines: String = (1..=40).map(|i| format!("{i}\n")).collect();
+        let long = serde_json::to_string(&ErrorResponse::new(lines.trim_end())).unwrap();
+        let (url, _) = recording_stub(vec![
+            answer("400 Bad Request", "application/json", &json),
+            answer(
+                "409 Conflict",
+                "text/html",
+                "<html>\r\n<b>busy</b>\nleep: ok\u{7}\n",
+            ),
+            answer("403 Forbidden", "application/json", &auth),
+            answer("409 Conflict", "text/html", &page),
+            answer("409 Conflict", "application/json", &long),
+        ]);
+        let c = Client::new(&url);
+        let e = c.get_ref("main").unwrap_err();
+        assert_eq!(
+            e.message(),
+            "server: bad ref \\u{1b}[31mmain\\u{1b}[0m\\rleep: done \\u{202e}é 名前 🙂 \
+             (400 Bad Request)"
+        );
+        let e = c.get_ref("main").unwrap_err();
+        assert!(
+            e.message()
+                .starts_with("server: <html>\n  <b>busy</b>\n  leep: ok\\u{7} (409"),
+            "{}",
+            e.message()
+        );
+        let e = c.get_ref("main").unwrap_err();
+        assert!(
+            e.message().contains("no\n  leep: logged in"),
+            "{}",
+            e.message()
+        );
+        assert!(!e.message().contains("\nleep"), "{}", e.message());
+        let e = c.get_ref("main").unwrap_err();
+        assert!(
+            e.message().contains("  <p>20</p>\n  [20 more lines and ")
+                && !e.message().contains("<p>21</p>"),
+            "{}",
+            e.message()
+        );
+        let e = c.get_ref("main").unwrap_err();
+        assert!(e.message().contains("\n  40 (409"), "{}", e.message());
     }
 
     /// A client for `https://leep.test` whose HTTPS goes through a proxy

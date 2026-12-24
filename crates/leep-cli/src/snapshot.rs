@@ -83,6 +83,10 @@ pub fn upload_changes(ctx: &Ctx, st: &Status) -> Result<BTreeMap<RepoPath, FileC
     let work: Vec<(&Hash, &String)> = sources.iter().collect();
     let jobs = upload_jobs();
     let width = Width::new(jobs);
+    // Small missing blobs wait here for batches (ADR 0134); the rest, and
+    // all of them for a server without batches, go one PUT each below.
+    let batching = missing.len() >= 2 && batches_wanted(ctx);
+    let batched: Mutex<Vec<(Hash, usize)>> = Mutex::new(Vec::new());
     for_each_parallel(&work, jobs, |&(hash, path)| {
         let abs = ctx.wc.abs(path);
         let data = read_content(&abs, &fs::symlink_metadata(&abs)?)?;
@@ -92,7 +96,9 @@ pub fn upload_changes(ctx: &Ctx, st: &Status) -> Result<BTreeMap<RepoPath, FileC
             )));
         }
         ctx.cache.put(hash, &data)?;
-        if missing.contains(hash) {
+        if missing.contains(hash) && batching && data.len() <= BATCH_BLOB_MAX {
+            batched.lock().unwrap().push((*hash, data.len()));
+        } else if missing.contains(hash) {
             // Sent again after a 429 from the copy just cached.
             let mut first = Some(data);
             width.send(|| {
@@ -107,7 +113,239 @@ pub fn upload_changes(ctx: &Ctx, st: &Status) -> Result<BTreeMap<RepoPath, FileC
         }
         Ok(())
     })?;
+    let mut batched = batched.into_inner().unwrap();
+    if !batched.is_empty() {
+        // Sorted, so the batches do not depend on thread timing.
+        batched.sort_unstable();
+        upload_batched(ctx, &batched, &width)?;
+    }
     Ok(changes)
+}
+
+/// Blobs up to this size are sent in batches; a larger one goes alone.
+/// Small enough that a few always share a batch.
+const BATCH_BLOB_MAX: usize = 1 << 20;
+
+/// Batches in flight at once, as for batched downloads (ADR 0111).
+const BATCH_JOBS: usize = 4;
+
+/// The largest batch body.
+const BATCH_BYTES: usize = leep_core::api::MAX_BLOB_UPLOAD_BATCH_BYTES as usize;
+
+/// How batches go, one step further down this list after each batch that
+/// times out (an uplink too slow for them): batches in flight, and the
+/// largest body. Past the last step every blob goes with its own `PUT`, as
+/// to a server without batches, which finishes wherever single uploads of
+/// small files did.
+const BATCH_STEPS: [(usize, usize); 3] =
+    [(BATCH_JOBS, BATCH_BYTES), (1, BATCH_BYTES), (1, 1 << 20)];
+
+/// `LEEP_BLOB_UPLOAD_BATCH=0` sends every blob with its own PUT.
+fn batch_upload_enabled() -> bool {
+    std::env::var("LEEP_BLOB_UPLOAD_BATCH").map_or(true, |v| v.trim() != "0")
+}
+
+/// Whether this server takes `POST /v1/blobs/upload`. Its features came
+/// with the answer to `POST /v1/blobs/missing` (ADR 0120), so this usually
+/// costs no request; only when that answer did not carry them (something
+/// in between dropped the header) is `GET /v1/ready` asked.
+fn batches_wanted(ctx: &Ctx) -> bool {
+    use leep_core::api::FEATURE_BLOB_UPLOAD_BATCH;
+    if !batch_upload_enabled() {
+        return false;
+    }
+    ctx.client
+        .known_features()
+        .unwrap_or_default()
+        .iter()
+        .any(|f| f == FEATURE_BLOB_UPLOAD_BATCH)
+}
+
+/// The version byte and the end record of a batch body.
+const BATCH_FRAME: usize = 1 + 1 + 4;
+
+/// The framed body size of a batch of `blobs`.
+fn batch_bytes(blobs: &[(Hash, usize)]) -> usize {
+    use leep_core::blob_batch::BLOB_OVERHEAD;
+    BATCH_FRAME
+        + blobs
+            .iter()
+            .map(|(_, size)| BLOB_OVERHEAD + size)
+            .sum::<usize>()
+}
+
+/// The batches of `blobs` (hash and size): runs of at most
+/// [`leep_core::api::MAX_BLOB_UPLOAD_BATCH`] blobs whose framed body stays
+/// within `cap` bytes (a lone larger blob is a batch of its own).
+fn plan_batches(blobs: &[(Hash, usize)], cap: usize) -> Vec<&[(Hash, usize)]> {
+    use leep_core::api::MAX_BLOB_UPLOAD_BATCH;
+    use leep_core::blob_batch::BLOB_OVERHEAD;
+    let mut out = Vec::new();
+    let (mut start, mut bytes) = (0, BATCH_FRAME);
+    for (i, (_, size)) in blobs.iter().enumerate() {
+        let add = BLOB_OVERHEAD + size;
+        if i > start && (i - start == MAX_BLOB_UPLOAD_BATCH || bytes + add > cap) {
+            out.push(&blobs[start..i]);
+            (start, bytes) = (i, BATCH_FRAME);
+        }
+        bytes += add;
+    }
+    if start < blobs.len() {
+        out.push(&blobs[start..]);
+    }
+    out
+}
+
+/// The time one attempt at a batch of `bytes` may take: the per-blob
+/// download rule (`materialize::blob_timeout`), 30 s plus the body at
+/// 32 KiB/s, capped at the client's 300 s. A resend after a dropped
+/// connection or a 503 (`Client::put_blob_batch`) gets it again, so a
+/// batch as a whole can take longer. A full 8 MiB batch gets 286 s, so with
+/// [`BATCH_JOBS`] in flight an uplink under about 4 x 8 MiB / 286 s, about
+/// 115 KiB/s, times batches out; the upload then steps down
+/// ([`BATCH_STEPS`]) instead of failing. `LEEP_UPLOAD_BATCH_TIMEOUT_SCALE`
+/// divides it, for tests of slow links only.
+pub(crate) fn batch_timeout(bytes: usize) -> Duration {
+    let scale = std::env::var("LEEP_UPLOAD_BATCH_TIMEOUT_SCALE")
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(1);
+    Duration::from_secs(30)
+        .saturating_add(Duration::from_secs(bytes as u64 / (32 * 1024)))
+        .min(Duration::from_secs(300))
+        / scale
+}
+
+/// Where an upload is in [`BATCH_STEPS`]; `BATCH_STEPS.len()` is single
+/// `PUT`s.
+#[derive(Default)]
+struct Pace(Mutex<usize>);
+
+impl Pace {
+    fn now(&self) -> usize {
+        *self.0.lock().unwrap()
+    }
+
+    /// A batch of `bytes` sent at step `sent` timed out: go down from that
+    /// step, skipping steps that would send the same batch the same way,
+    /// and say so once per step. Only a batch sent at the current step
+    /// moves it: the others in flight then timed out on the same link.
+    fn timed_out(&self, sent: usize, bytes: usize, width: &Width) {
+        let mut now = self.0.lock().unwrap();
+        if *now != sent {
+            return;
+        }
+        *now = next_step(sent, bytes);
+        width.limit(BATCH_STEPS.get(*now).map_or(1, |s| s.0));
+        let what = match BATCH_STEPS.get(*now) {
+            None => "sending the rest one at a time",
+            Some((1, cap)) if *cap == BATCH_BYTES => "sending one batch at a time",
+            Some(_) => "sending smaller batches",
+        };
+        eprintln!("leep: a batch of blobs timed out (a slow link?); {what}");
+    }
+
+    fn single(&self) {
+        *self.0.lock().unwrap() = BATCH_STEPS.len();
+    }
+}
+
+/// The step after `sent` for a batch of `bytes` that timed out there.
+fn next_step(sent: usize, bytes: usize) -> usize {
+    let jobs = BATCH_STEPS[sent].0;
+    let mut next = sent + 1;
+    while BATCH_STEPS
+        .get(next)
+        .is_some_and(|&(j, cap)| j == jobs && cap >= bytes)
+    {
+        next += 1;
+    }
+    next
+}
+
+/// Send `blobs` (already in the cache) in batches, at first
+/// [`BATCH_JOBS`] at once, a `429` narrowing how many go as for single
+/// uploads. A batch that times out is sent again a step down
+/// ([`BATCH_STEPS`]): fewer in flight, then smaller, then one `PUT` per
+/// blob through `puts`; batches are idempotent, so sending one again is
+/// safe. When the server or a proxy refuses the path or the size
+/// ([`crate::client::BatchPut::Refused`]), say so once and send that
+/// batch's blobs, and every later batch's, one `PUT` at a time; the
+/// refused batch is not sent again.
+fn upload_batched(ctx: &Ctx, blobs: &[(Hash, usize)], puts: &Width) -> Result<()> {
+    use crate::client::BatchPut;
+    let batches = plan_batches(blobs, BATCH_STEPS[0].1);
+    let width = Width::new(BATCH_STEPS[0].0);
+    let pace = Pace::default();
+    let told = std::sync::Once::new();
+    let read = |h: &Hash| {
+        ctx.cache.get(h).ok_or_else(|| {
+            CliError::user(format!("blob {h} left the cache while committing; retry"))
+        })
+    };
+    // Once a batch has failed for good, the others stop at their next
+    // request: the commit fails anyway, and up to 1,024 single PUTs each
+    // would only hold the error back. A stopped worker returns Ok, so the
+    // error reported is the failed batch's.
+    let one_by_one = |batch: &[(Hash, usize)], stop: &AtomicBool| -> Result<()> {
+        for (h, _) in batch {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            puts.send(|| ctx.client.put_blob(h, read(h)?))?;
+        }
+        Ok(())
+    };
+    for_each_parallel_stoppable(&batches, BATCH_JOBS, |batch, stop| {
+        let mut todo: Vec<&[(Hash, usize)]> = vec![batch];
+        while let Some(part) = todo.pop() {
+            if stop.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            let step = pace.now();
+            let Some(&(_, cap)) = BATCH_STEPS.get(step) else {
+                one_by_one(part, stop)?;
+                continue;
+            };
+            let bytes = batch_bytes(part);
+            if part.len() > 1 && bytes > cap {
+                todo.extend(plan_batches(part, cap).into_iter().rev());
+                continue;
+            }
+            let mut body = leep_core::blob_batch::Encoder::new();
+            for (h, _) in part {
+                body.blob(h, &read(h)?);
+            }
+            let body = body.finish();
+            let timeout = batch_timeout(body.len());
+            match width.send(|| ctx.client.put_blob_batch(body.clone(), timeout)) {
+                Ok(BatchPut::Stored(n)) if n as usize == part.len() => {}
+                Ok(BatchPut::Stored(n)) => {
+                    return Err(CliError::server(format!(
+                        "the server stored {n} of the {} blobs of a batch; retry",
+                        part.len()
+                    )));
+                }
+                Ok(BatchPut::Refused(status)) => {
+                    pace.single();
+                    told.call_once(|| {
+                        eprintln!(
+                            "leep: the server or a proxy refused a batch of blobs (HTTP {status}); \
+                             sending the rest one at a time"
+                        );
+                    });
+                    one_by_one(part, stop)?;
+                }
+                Err(e) if e.kind() == ErrorKind::Timeout => {
+                    pace.timed_out(step, bytes, &width);
+                    todo.push(part);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    })
 }
 
 /// Blob uploads in flight at once, unless `LEEP_UPLOAD_JOBS` says otherwise.
@@ -186,6 +424,13 @@ impl Width {
             // Refused in one burst, so not back in one.
             std::thread::sleep(crate::client::jittered(pause));
         }
+    }
+
+    /// At most `jobs` in flight from now on.
+    fn limit(&self, jobs: usize) {
+        let mut now = self.now.lock().unwrap();
+        now.allowed = now.allowed.min(jobs.max(1));
+        now.round += 1;
     }
 
     #[cfg(test)]
@@ -314,6 +559,102 @@ pub fn create(ctx: &Ctx, st: &Status, message: String, kind: &str) -> Result<Cha
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    fn sized(sizes: &[usize]) -> Vec<(Hash, usize)> {
+        sizes
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (Hash::of_blob(&i.to_le_bytes()), *s))
+            .collect()
+    }
+
+    /// Batches stay within the record cap and the byte cap, framing
+    /// included, keep every blob once and in order.
+    #[test]
+    fn batches_stay_within_both_caps() {
+        use leep_core::api::{MAX_BLOB_UPLOAD_BATCH, MAX_BLOB_UPLOAD_BATCH_BYTES};
+        use leep_core::blob_batch::BLOB_OVERHEAD;
+        let framed =
+            |b: &[(Hash, usize)]| 6 + b.iter().map(|(_, s)| BLOB_OVERHEAD + s).sum::<usize>();
+        let cap = MAX_BLOB_UPLOAD_BATCH_BYTES as usize;
+        let cases = [
+            sized(&[]),
+            sized(&[10; 3000]),
+            sized(&[BATCH_BLOB_MAX; 20]),
+            // Exactly at the byte cap with its framing, then one byte over.
+            sized(&[cap - 6 - BLOB_OVERHEAD]),
+            sized(&[cap - 6 - 2 * BLOB_OVERHEAD - 1, 1, 0]),
+        ];
+        for blobs in &cases {
+            let batches = plan_batches(blobs, BATCH_BYTES);
+            let flat: Vec<_> = batches.iter().flat_map(|b| b.iter()).collect();
+            assert_eq!(flat, blobs.iter().collect::<Vec<_>>());
+            for b in &batches {
+                assert!(!b.is_empty());
+                assert!(b.len() <= MAX_BLOB_UPLOAD_BATCH);
+                assert!(framed(b) <= cap, "{} bytes", framed(b));
+            }
+        }
+        assert_eq!(plan_batches(&cases[1], BATCH_BYTES).len(), 3);
+        assert_eq!(plan_batches(&cases[3], BATCH_BYTES).len(), 1);
+        assert_eq!(
+            plan_batches(&cases[4], BATCH_BYTES)
+                .iter()
+                .map(|b| b.len())
+                .collect::<Vec<_>>(),
+            [2, 1]
+        );
+    }
+
+    /// A batch that times out goes down a step: from four in flight to
+    /// one, then to smaller bodies, then to single PUTs, skipping a step
+    /// that would send the same batch the same way.
+    #[test]
+    fn a_timed_out_batch_steps_down() {
+        let mib = 1 << 20;
+        assert_eq!(next_step(0, 8 * mib), 1);
+        assert_eq!(next_step(0, 100), 1, "fewer in flight helps any size");
+        assert_eq!(next_step(1, 8 * mib), 2);
+        assert_eq!(
+            next_step(1, mib),
+            3,
+            "a body under 1 MiB gains nothing at step 2"
+        );
+        assert_eq!(next_step(2, mib), 3);
+        assert_eq!(BATCH_STEPS.len(), 3);
+    }
+
+    /// Only a batch sent at the current step moves it, so a burst of
+    /// timeouts on one link is one step, and the width follows the step.
+    #[test]
+    fn a_burst_of_timeouts_is_one_step() {
+        let pace = Pace::default();
+        let width = Width::new(BATCH_JOBS);
+        for _ in 0..BATCH_JOBS {
+            pace.timed_out(0, 1 << 20, &width);
+        }
+        assert_eq!((pace.now(), width.allowed()), (1, 1));
+        pace.timed_out(1, 2 << 20, &width);
+        assert_eq!(pace.now(), 2);
+        pace.timed_out(1, 2 << 20, &width);
+        assert_eq!(pace.now(), 2, "sent before the last step");
+        pace.timed_out(2, 1 << 20, &width);
+        assert_eq!(pace.now(), BATCH_STEPS.len());
+    }
+
+    /// 30 s plus the body at 32 KiB/s, at most 300 s: a full batch has
+    /// 286 s, so four in flight finish on an uplink of about 115 KiB/s;
+    /// below that the upload steps down.
+    #[test]
+    fn a_batch_has_time_for_its_size() {
+        assert_eq!(batch_timeout(0), Duration::from_secs(30));
+        assert_eq!(batch_timeout(32 * 1024), Duration::from_secs(31));
+        let full = leep_core::api::MAX_BLOB_UPLOAD_BATCH_BYTES as usize;
+        assert_eq!(batch_timeout(full), Duration::from_secs(286));
+        assert_eq!(batch_timeout(usize::MAX), Duration::from_secs(300));
+        let slowest = (BATCH_JOBS * full) as f64 / 286.0 / 1024.0;
+        assert!((114.0..115.0).contains(&slowest), "{slowest}");
+    }
 
     #[test]
     fn job_counts_parse_with_a_default_and_a_cap() {

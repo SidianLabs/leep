@@ -12,7 +12,7 @@ fn check_ready(server: &Server) {
     assert_eq!(status, 200, "{body}\nlog:\n{}", server.log_text());
     assert_eq!(
         body.trim(),
-        r#"{"status":"ready","features":["land-id","indexing-retry","changeset-rescue","land-clean-blobs","blob-batch","landed-copies","version-headers"]}"#
+        r#"{"status":"ready","features":["land-id","indexing-retry","changeset-rescue","land-clean-blobs","blob-batch","blob-upload-batch","landed-copies","version-headers"]}"#
     );
     // Liveness is unchanged.
     let (status, _, body) = http_get(server.addr, "/v1/health", None);
@@ -38,7 +38,7 @@ fn ready_on_sqlite_without_a_token_even_when_tokens_are_required() {
         .unwrap();
     fs::write(&tokens, format!(r#"{{ "tokens": [{entry}] }}"#)).unwrap();
     let server = Server::start_with(
-        free_port(),
+        0,
         &stores,
         tmp.path(),
         &[
@@ -125,15 +125,25 @@ fn the_fingerprint_survives_a_restart_and_follows_the_content() {
     let tokens = root.join("tokens.json");
     fs::write(&tokens, serde_json::json!({ "tokens": [a, b] }).to_string()).unwrap();
     let stores = Stores::sqlite(&root.join("data"));
-    let metrics_addr: std::net::SocketAddr = format!("127.0.0.1:{}", free_port()).parse().unwrap();
-    let args = [
-        "--tokens-file",
-        tokens.to_str().unwrap(),
-        "--metrics-listen",
-        &metrics_addr.to_string(),
-    ];
-
-    let mut first = Server::start_with(free_port(), &stores, root, &args);
+    let args = |metrics: &str| {
+        [
+            "--tokens-file",
+            tokens.to_str().unwrap(),
+            "--metrics-listen",
+            metrics,
+        ]
+        .map(String::from)
+    };
+    let mut first = Server::start_with(
+        0,
+        &stores,
+        root,
+        &args("127.0.0.1:0").each_ref().map(String::as_str),
+    );
+    // The second process binds the same metrics address again.
+    let metrics_addr = first.metrics_addr.unwrap();
+    let args = args(&metrics_addr.to_string());
+    let args = args.each_ref().map(String::as_str);
     let before = the_one(metrics_addr);
     assert_eq!(before.len(), 16);
     first.kill();
@@ -148,7 +158,7 @@ fn the_fingerprint_survives_a_restart_and_follows_the_content() {
         ),
     )
     .unwrap();
-    let second = Server::start_with(free_port(), &stores, root, &args);
+    let second = Server::start_with(0, &stores, root, &args);
     assert_eq!(the_one(metrics_addr), before);
 
     // A reload that changes nothing keeps it.

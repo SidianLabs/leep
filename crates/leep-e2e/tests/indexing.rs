@@ -172,19 +172,23 @@ fn killed_index_holder_is_replaced_and_queries_keep_answering_postgres() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     let stores = Stores::with_meta(&root.join("data"), db.url.clone());
-    let ports: Vec<u16> = (0..2).map(|_| free_port()).collect();
-    let start = |port: u16| {
+    let args = |port: u16| -> Vec<String> {
         let url = format!("http://127.0.0.1:{port}");
-        Server::start_with(
-            port,
-            &stores,
-            root,
-            &["--indexing", "lease", "--advertise-url", &url],
-        )
+        ["--indexing", "lease", "--advertise-url", &url]
+            .map(String::from)
+            .to_vec()
     };
-    let mut indexers: Vec<Server> = ports.iter().map(|p| start(*p)).collect();
+    let start = |port: u16| {
+        let a = args(port);
+        let a: Vec<&str> = a.iter().map(String::as_str).collect();
+        Server::start_with(port, &stores, root, &a)
+    };
+    let mut indexers: Vec<Server> = (0..2)
+        .map(|_| Server::start_advertised(&stores, root, args))
+        .collect();
+    let ports: Vec<u16> = indexers.iter().map(|s| s.addr.port()).collect();
     let query = Server::start_with(
-        free_port(),
+        0,
         &stores,
         root,
         &[
@@ -284,16 +288,14 @@ fn the_cli_reports_an_indexing_503_and_takes_stale_answers_postgres() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     let stores = Stores::with_meta(&root.join("data"), db.url.clone());
-    let port = free_port();
-    let url = format!("http://127.0.0.1:{port}");
-    let mut indexer = Server::start_with(
-        port,
-        &stores,
-        root,
-        &["--indexing", "lease", "--advertise-url", &url],
-    );
+    let mut indexer = Server::start_advertised(&stores, root, |port| {
+        let url = format!("http://127.0.0.1:{port}");
+        ["--indexing", "lease", "--advertise-url", &url]
+            .map(String::from)
+            .to_vec()
+    });
     let query = Server::start_with(
-        free_port(),
+        0,
         &stores,
         root,
         &[
@@ -373,7 +375,7 @@ fn a_single_lease_mode_server_on_sqlite_indexes_and_answers() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     let stores = Stores::sqlite(&root.join("data"));
-    let server = Server::start_with(free_port(), &stores, root, &["--indexing", "lease"]);
+    let server = Server::start_with(0, &stores, root, &["--indexing", "lease"]);
     let landed = Mutex::new(Landed::default());
     let mut parent = None;
     for k in 0..30 {

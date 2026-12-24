@@ -18,10 +18,12 @@ async-trait.workspace = true
 blake3.workspace = true
 clap = { workspace = true, optional = true }
 bytes.workspace = true
+diffy.workspace = true
 futures-util.workspace = true
 hex.workspace = true
 postcard.workspace = true
 serde.workspace = true
+similar.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

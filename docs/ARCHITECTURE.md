@@ -834,7 +834,13 @@ OPERATIONS.md.
 
 **Commit** (`leep commit`):
 1. The client hashes changed files and calls `POST /v1/blobs/missing`.
-2. It uploads only the blobs the server lacks, with `PUT /v1/blobs/{hash}`.
+2. It uploads only the blobs the server lacks: to a server that lists the
+   `blob-upload-batch` feature, blobs up to 1 MiB go up to 1024 (8 MiB) to a
+   `POST /v1/blobs/upload` (ADR 0134), stored all or nothing and claimed as
+   single uploads are; larger blobs, and every blob for an older server or
+   through a proxy that refuses batches, go with `PUT /v1/blobs/{hash}`. A
+   batch that times out is sent again a step down (one in flight, smaller,
+   then single PUTs) rather than failing the commit.
 3. It sends `POST /v1/changesets`. The server validates the changeset, derives
    its tree and returns the id.
 Nothing mutable has changed yet; the changeset is just an addressable object.
@@ -1033,20 +1039,97 @@ A land onto a ref that does not exist creates it, unless the request says
 `main` of an empty repository); then the step that finds no head answers 404
 and the ref stays absent. The check uses the head the batch read for its CAS.
 Replaying the whole stack matters: rebasing only `cs` would silently drop the
-changes of unlanded changesets below it. The stack also stops at an entry
+changes of unlanded changesets below it. Where the stack joins the head's
+history is decided with one walk per attempt (`land_stack`). After the first
+parent's cheap checks (the head itself, generations, the head's first-parent
+chain), one walk of the head's history only (`ancestry::Ancestors`) is kept
+for the whole stack: members are asked newest first, at falling
+generations, so each continues it down to its parent's generation and no
+further, instead of an ancestry search per member that walked the head's
+history down to each. A member's parent's generation is its own less one,
+so it is not read. The land's deadline is checked inside the walk. The stack also stops at an entry
 whose rebased copy already landed: an agent that landed `a` (landed as `a'`)
 and built `b` on its own `a` lands only `b`, instead of a second, empty copy
 of `a`, or a false conflict when the ref changed `a`'s files since. The slow
 replay skips a member that is the server's own copy of a changeset already
 in the head's history (git's "already upstream"), so `leep rebase main` of a
 branch whose changes landed on it lands only what the branch lacked, each as
-its own copy; when every member is skipped the land answers the head. When a
+its own copy; when every member is skipped the land answers the head. A
+member that still changes files is skipped only when its own parent does
+not hold the change: its origin, what that was copied from (the origin's
+rows, followed to the first original, at most `MAX_REBASE_CHAIN` changesets
+in all; a longer or
+damaged chain replays), or a server copy of any of them
+(`land_parent_scan`). One walk from the parent answers for the whole
+chain. Every server copy keeps its original's author, timestamp and
+message, so the walk compares each changeset it reads with the origin's
+three rather than following rows, which a middle copy swept with its row,
+or a copy made before the rows, would cut short; one only alike replays
+the member, the safe side. Each is read once per land, the members not at
+all. A changeset of the chain it meets is the change, whatever else
+holds; past that check, it does not go below where the first-parent chains
+of the stack's base and the first original meet, nor into a merge's other
+parent that lies on the first original's first-parent chain: those are
+that original's proper ancestors, and no changeset of the chain nor a copy
+of one can be among them, since each copy's id hashes its origin's. When
+the chain's last link names a changeset not stored, or one claiming an
+origin without the server's row (the origin too), the chain may go on to
+changesets whose history is unknown, an original that is the origin's own
+ancestor even, and the walk has no stop. The meeting
+point is found by skiplist jumps, once per member, from the base, so a
+stack is not stepped down again for each member. Everything else the
+walk meets is read, whatever its generation, up to `LANDED_COPY_SCAN`
+changesets; a walk cut
+short replays the member, and where the head still has the change, the
+replay lands an empty changeset with the member's message. The head's
+side stops at the origin's generation instead, where a miss only
+replays. A squash (ADR 0129) holds its tip's changesets outside its
+history: once the walk has found nothing, it reads the `squash-of-v1` and
+`squash-looks-v1` rows of what it walked, one batched read of both kinds
+per 256 changesets not read before in the land, and of the changesets they
+name, to any depth, and compares those as above, a held changeset's look
+taken from the looks row, so one swept after its review ref was deleted is
+still compared ([ADR 0138](adr/0138-squashes-store-the-looks-of-what-they-hold.md)).
+A `squash-of-v1` row that does not decode, a named changeset neither
+stored nor in a looks row (a squash made before ADR 0138), or more than
+`HELD_SCAN` held changesets, replays the member. A squash stored without a row (an older server's) is an ordinary
+changeset to the walk. A copy made onto a parent that had the change is the change
+applied again on purpose, a cherry-pick after a revert (of the original or
+of the ref's own copy of it), and lands or conflicts. A copy onto a parent that lacked it is
+skipped even when the head has reverted the origin since, as git skips it;
+the server cannot tell it from `leep rebase main` bringing along someone
+else's change that the head reverted. A member that changes nothing and
+whose origin is in the head only as a server copy (an older client's sync
+replayed a commit that had already landed, and its next land sends the
+empty copy) is skipped too; one that changes files never is on the
+strength of its origin alone. A stack holding such an empty copy skips the
+fast path, which would copy it. An empty cherry-pick of a change the head
+already has is skipped the same way, which loses nothing. When a
 member clashes with the head on its own but the stack merges as a whole, the
 land lands an empty copy of `cs` if the head already has everything the stack
 ends with, and otherwise answers the stack's change as a conflict with no
 conflicting path: one copy of `cs` would carry every member's change (other
 authors' too, for a stack rebased locally onto another ref) under `cs`'s
-message. On conflict the client applies
+message. When the replay skips members, that whole-stack answer (and the
+strict pre-check, and the empty-copy case, which read it) leaves their
+changes out (`land_split`): the stack's side is rebuilt from the fork,
+merging in each member that lands with its own three-way merge and none
+that is skipped, and only then merged against the head. A path where a
+landing member's merge onto that side conflicts (it edits what a skipped
+member wrote), or one above, below or at such a path, cannot be split
+(taken again until none is new: a file above such a path relates every
+path under the file): it is never in `clean` and is a conflict once,
+between the head's file and the stack's own, which still holds the
+skipped change (marked, so taking the stack's side brings it back, only
+where the head reverted or changed those lines since), with every
+differing region marked (`merged_with_markers` is
+`None` where one side has no file, a link or no text; the client then
+blocks `leep commit` until `leep resolve`). The head already holding the
+stack's file there is no conflict. So a path that was clean before (the
+skipped member's change brought back under the answer) can now be a
+conflict. The rebuild is read only for an answer of conflicts, never for a
+stack that replays cleanly; it costs one tree merge per landing member,
+under the same merge limits and deadline as the replay. On conflict the client applies
 `clean` (every blob it names is stored before the answer, even when the batch
 moves nothing; `/v1/ready` lists `land-clean-blobs`), resolves `conflicts` on top of `onto`, commits once and lands again,
 which is then a fast-forward. Stacks containing merges are rejected, and so
@@ -1126,6 +1209,11 @@ taken before the cache lock, and `leep cache prune` never takes it.
 `.leep/workspace.json` (in the new one, naming the origin) and
 `.leep/workspaces.json` (in the origin, listing them); `remove` deletes only
 a folder linked both ways ([ADR 0133](adr/0133-workspaces.md)).
+`--server` and `LEEP_SERVER` are read apart: in a working copy whose
+recorded server `LEEP_SERVER` does not name (`server_match.rs`), a command
+that writes refuses before its first request and a read warns once; only
+`leep config server URL` moves a working copy to a new address
+([ADR 0136](adr/0136-leep-server-against-the-working-copy.md), Proposed).
 `leep sync` and `leep rebase` replay local commits with `POST /v1/rebase`
 (`overlay::move_stack`), and first ask `POST /v1/landed-copies` which of
 them the target already holds as server copies, found as a land finds them
@@ -1137,7 +1225,12 @@ not sent again ([ADR 0135](adr/0135-sync-skips-landed-commits.md)).
 revert a skipped line names comes from `landed::standing_revert`, which
 follows a chain of reverts so a revert reverted since is not named.
 `WorkCopy::save_state` is the only writer of `state.json`. Uncommitted
-work is whatever differs from that record. A plain checkout (`materialize.rs`)
+work is whatever differs from that record. A move to another changeset
+builds the target's files from that record and one `GET /v1/diff` from the
+base, and uses them only if their root tree, hashed by the client
+(`tree_hash.rs`), is the target's `root_tree`; anything else, and every
+sparse checkout, lists the target's files as before
+([ADR 0137](adr/0137-moves-list-by-a-proven-diff.md)). A plain checkout (`materialize.rs`)
 fetches every blob before its first write and names its target in
 `materializing` until the base is recorded, so a run cut off part-way blocks
 `status` and `commit` until it is run again. `sync` with local changes and
@@ -1212,7 +1305,15 @@ ref once while logging each land (ADR 0032):
 `land` records `land`, the git bridge `import`, a check promotion `promote`,
 and the server passes the token's name and the request's operation for
 `POST /v1/refs/{name}` (`land`, `import` and `promote` are reserved so
-clients cannot forge them). `GET /v1/reflog` and
+clients cannot forge them). A move to a changeset the store does not hold
+(never uploaded, or deleted by the changeset sweep) is a 404 that names it
+and moves nothing: `cas_ref_checked` reads the target after its sweep rescue
+(ADR 0059), so a move and a collect of the same changeset cannot both win
+while the sweep's `--fence` exceeds the servers' `--request-timeout` (on
+Postgres, plus `--meta-statement-timeout`) plus clock skew, as OPERATIONS.md
+requires ("Blob garbage collection"). With `--request-timeout 0` nothing
+bounds a move in flight, and both can win.
+`GET /v1/reflog` and
 `/v1/reflog/{name}` page the log newest first. `leep undo` is a client of
 existing endpoints: it reads a ref's latest log entry and compare-and-swaps the
 ref from its current value to that entry's old value, with operation `undo`,
@@ -1229,7 +1330,9 @@ files under the requested prefixes (`GET /v1/files`, in pages of 10,000). It the
 missing blobs through its local content-addressed cache and writes them. A
 server that lists the `blob-batch` feature is asked for many blobs per
 request (`POST /v1/blobs/batch`, up to 1024 blobs or 8 MiB an answer, a few
-requests in flight; ADR 0111), so a cold checkout is a handful of round trips
+requests in flight, one for at most 64 blobs under 1 MiB; ADR 0111; the
+features read from the `Leep-Features` header of an earlier answer, ADR
+0120), so a cold checkout is a handful of round trips
 rather than one per file; the client verifies each blob against its hash and
 leaves anything a batch did not bring to one `GET /v1/blobs/{hash}` per blob,
 which is also the only path against older servers. Only
@@ -1275,6 +1378,15 @@ side has nothing behind the merge base that the base lacks (`side_is_clear`,
 up to 10,000 changesets, shorter side first), its walk is all it alone
 holds, and the `squash-of-v1` and `squash-held-v1` rows of what it walked
 find every such pair; otherwise the paint-down walk lists both sides.
+`/v1/merge-base` answers the plain base and, asked with `squashes=1`, these
+bases and the squash that makes them differ; where they differ `leep land
+--squash`, which works from the plain base, refuses. Where no row counts,
+the CLI looks for a changeset on the target with the tree of a commit of the
+branch, merges the paths in between itself against both bases, and stops a
+merge or squash that would lose what the branch did since (ADR 0129,
+amendment of 2026-12-23). The line merge is `leep_core::text_merge`, shared
+by the server and that check; leep-derive's `text_merge` prices and
+schedules it.
 Identical changes on both sides merge trivially. Text files merge by line
 (`diffy`). Binary files and delete-vs-modify cases are returned as conflicts.
 A text merge that would cost too much CPU is refused with an error, by a price
@@ -1787,7 +1899,7 @@ except where noted.
 | Filesystem packs | A pack is published by renaming its fsynced index into place after its fsynced pack file, fsyncing `packs/` after each; a delete of a packed object is one fsynced tombstone line | Nothing partial is ever read: an unpublished pack has no index, and a torn tombstone line is ignored, then cut off under the lock by the next append so it cannot swallow that append's first line. Loose copies and replaced packs are deleted only after the fence, so a reader that listed the old layout still finds every object | A delete that errors after its tombstone was written has deleted; repeating it is a no-op |
 | Object store (S3) | One PUT | No partial objects | Same as above |
 | Object store packs | A pack is published by uploading its index after the complete pack (a multipart upload is invisible until completed); a delete of a packed object is one tombstone object per pack | Nothing partial is ever read. Loose copies and replaced packs are deleted only after the fence, and readers list `packs/` again on a miss or a missing pack | A delete that errors after its tombstones were written has deleted; repeating it is a no-op |
-| `CachedBlobStore` | None (memory) | Gone with the process | A failed put or read caches nothing; a deleted blob can be served from the cache until evicted, which is harmless because only unreferenced blobs are deleted |
+| `CachedBlobStore` | None (memory) | Gone with the process | It caches copies, so `--cache-bytes` bounds the memory it keeps even when a blob arrives as a slice of a larger buffer (a batch upload's body, ADR 0134). A failed put or read caches nothing; a deleted blob can be served from the cache until evicted, which is harmless because only unreferenced blobs are deleted |
 
 Derived data is only ever missing after a failure, never wrong: a row is
 written after the values it is computed from exist, and derivation retries

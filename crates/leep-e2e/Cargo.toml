@@ -8,6 +8,8 @@ license.workspace = true
 publish = false
 
 [dev-dependencies]
+bytes.workspace = true
+leep-cli.workspace = true
 leep-core.workspace = true
 leep-derive.workspace = true
 leep-meta.workspace = true

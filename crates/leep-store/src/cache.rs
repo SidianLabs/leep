@@ -15,10 +15,51 @@ pub struct CacheStats {
     pub bytes: usize,
 }
 
+/// Bytes that keep alive no more memory than they hold: the only thing an
+/// [`Lru`] takes, so that its byte count, which `--cache-bytes` bounds, is
+/// the memory it keeps. A `Bytes` from elsewhere may be a slice of a larger
+/// buffer (a blob of a batch upload is a slice of the request body), and
+/// cached as it is would keep the whole buffer alive while charged for the
+/// slice. `Bytes` cannot tell, so bytes from elsewhere are copied.
+#[derive(Clone)]
+pub(crate) struct Owned {
+    data: Bytes,
+    /// The allocation `data` keeps alive, which is what an [`Lru`] charges.
+    kept: usize,
+}
+
+impl Owned {
+    /// A copy of `data`, which may be part of a larger buffer.
+    pub(crate) fn copy(data: &[u8]) -> Owned {
+        Owned {
+            data: Bytes::copy_from_slice(data),
+            kept: data.len(),
+        }
+    }
+
+    /// `data` without a copy: a vector owns only its allocation, trimmed
+    /// here when it is much larger than the contents, and charged in full.
+    pub(crate) fn from_vec(mut data: Vec<u8>) -> Owned {
+        if data.capacity() - data.len() > data.len() / 8 + 64 {
+            data.shrink_to_fit();
+        }
+        let kept = data.capacity();
+        Owned {
+            data: Bytes::from(data),
+            kept,
+        }
+    }
+
+    pub(crate) fn bytes(&self) -> Bytes {
+        self.data.clone()
+    }
+}
+
 /// Shared with the pack reader's cache of decoded objects.
 #[derive(Default)]
 pub(crate) struct Lru {
-    map: HashMap<Hash, (Bytes, u64)>,
+    /// The bytes, their last use and what they are charged.
+    map: HashMap<Hash, (Bytes, u64, usize)>,
     order: BTreeMap<u64, Hash>,
     tick: u64,
     bytes: usize,
@@ -30,7 +71,7 @@ impl Lru {
     }
 
     pub(crate) fn get(&mut self, hash: &Hash) -> Option<Bytes> {
-        let (data, old) = self.map.get_mut(hash)?;
+        let (data, old, _) = self.map.get_mut(hash)?;
         self.order.remove(old);
         self.tick += 1;
         *old = self.tick;
@@ -38,8 +79,9 @@ impl Lru {
         Some(data.clone())
     }
 
-    pub(crate) fn insert(&mut self, hash: Hash, data: Bytes, capacity: usize) {
-        if data.len() > capacity {
+    pub(crate) fn insert(&mut self, hash: Hash, data: Owned, capacity: usize) {
+        let Owned { data, kept } = data;
+        if kept > capacity {
             return;
         }
         if self.map.contains_key(&hash) {
@@ -47,16 +89,16 @@ impl Lru {
             return;
         }
         self.tick += 1;
-        self.bytes += data.len();
+        self.bytes += kept;
         self.order.insert(self.tick, hash);
-        self.map.insert(hash, (data, self.tick));
+        self.map.insert(hash, (data, self.tick, kept));
         self.evict_over(capacity);
     }
 
     pub(crate) fn remove(&mut self, hash: &Hash) {
-        if let Some((d, tick)) = self.map.remove(hash) {
+        if let Some((_, tick, kept)) = self.map.remove(hash) {
             self.order.remove(&tick);
-            self.bytes -= d.len();
+            self.bytes -= kept;
         }
     }
 
@@ -65,8 +107,8 @@ impl Lru {
             let Some((_, victim)) = self.order.pop_first() else {
                 break;
             };
-            if let Some((d, _)) = self.map.remove(&victim) {
-                self.bytes -= d.len();
+            if let Some((_, _, kept)) = self.map.remove(&victim) {
+                self.bytes -= kept;
             }
         }
     }
@@ -98,6 +140,21 @@ impl<S: BlobStore> CachedBlobStore<S> {
         &self.inner
     }
 
+    /// A copy of `data` to cache, or `None` when it would not be cached
+    /// (too large): made before taking the lock, which a copy of up to the
+    /// capacity should not hold.
+    fn copy_for(&self, data: &[u8]) -> Option<Owned> {
+        (data.len() <= self.capacity).then(|| Owned::copy(data))
+    }
+
+    fn keep(&self, hash: Hash, data: &[u8]) {
+        if let Some(owned) = self.copy_for(data) {
+            let mut lru = self.lru.lock().unwrap();
+            lru.insert(hash, owned, self.capacity);
+            Self::publish(&lru);
+        }
+    }
+
     /// Mirror occupancy into the gauges. Called with the lock held so the
     /// two values are consistent. Hits and misses are counted at the source.
     fn publish(lru: &Lru) {
@@ -120,9 +177,7 @@ impl<S: BlobStore> CachedBlobStore<S> {
 impl<S: BlobStore> BlobStore for CachedBlobStore<S> {
     async fn put_with_hash(&self, hash: Hash, data: Bytes) -> Result<()> {
         self.inner.put_with_hash(hash, data.clone()).await?;
-        let mut lru = self.lru.lock().unwrap();
-        lru.insert(hash, data, self.capacity);
-        Self::publish(&lru);
+        self.keep(hash, &data);
         Ok(())
     }
 
@@ -130,8 +185,14 @@ impl<S: BlobStore> BlobStore for CachedBlobStore<S> {
     /// sees it whole; every item is then cached as a lone put caches it.
     async fn put_many(&self, items: Vec<(Hash, Bytes)>) -> Result<Vec<Hash>> {
         let durable = self.inner.put_many(items.clone()).await?;
+        // Copied: the items of a batch upload are slices of its body.
+        let owned: Vec<(Hash, Owned)> = items
+            .iter()
+            .filter_map(|(h, d)| Some((*h, self.copy_for(d)?)))
+            .collect();
+        drop(items);
         let mut lru = self.lru.lock().unwrap();
-        for (hash, data) in items {
+        for (hash, data) in owned {
             lru.insert(hash, data, self.capacity);
         }
         Self::publish(&lru);
@@ -148,9 +209,7 @@ impl<S: BlobStore> BlobStore for CachedBlobStore<S> {
         metrics::counter!("leep_blob_cache_misses_total").increment(1);
         let found = self.inner.get(hash).await?;
         if let Some(d) = &found {
-            let mut lru = self.lru.lock().unwrap();
-            lru.insert(*hash, d.clone(), self.capacity);
-            Self::publish(&lru);
+            self.keep(*hash, d);
         }
         Ok(found)
     }
@@ -187,12 +246,17 @@ impl<S: BlobStore> BlobStore for CachedBlobStore<S> {
                 asked.len()
             )));
         }
-        let mut lru = self.lru.lock().unwrap();
+        let owned: Vec<(Hash, Owned)> = misses
+            .iter()
+            .zip(&found)
+            .filter_map(|(&i, d)| Some((hashes[i], self.copy_for(d.as_ref()?)?)))
+            .collect();
         for (i, d) in misses.into_iter().zip(found) {
-            if let Some(d) = &d {
-                lru.insert(hashes[i], d.clone(), self.capacity);
-            }
             out[i] = d;
+        }
+        let mut lru = self.lru.lock().unwrap();
+        for (hash, data) in owned {
+            lru.insert(hash, data, self.capacity);
         }
         Self::publish(&lru);
         Ok(out)
@@ -235,9 +299,7 @@ impl<S: BlobStore> BlobStore for CachedBlobStore<S> {
         metrics::counter!("leep_blob_cache_misses_total").increment(1);
         let found = self.inner.get_stored(hash).await?;
         if let Some(d) = &found {
-            let mut lru = self.lru.lock().unwrap();
-            lru.insert(*hash, d.clone(), self.capacity);
-            Self::publish(&lru);
+            self.keep(*hash, d);
         }
         Ok(found)
     }
@@ -261,9 +323,7 @@ impl<S: BlobStore> BlobStore for CachedBlobStore<S> {
         }
         let found = self.inner.get_exact(hash).await?;
         if let Some(d) = &found {
-            let mut lru = self.lru.lock().unwrap();
-            lru.insert(*hash, d.clone(), self.capacity);
-            Self::publish(&lru);
+            self.keep(*hash, d);
         }
         Ok(found)
     }
@@ -291,6 +351,26 @@ mod tests {
     async fn passes_contract() {
         check_blob_store_contract(&CachedBlobStore::new(MemoryBlobStore::new(), 1024)).await;
         check_blob_store_contract(&CachedBlobStore::new(MemoryBlobStore::new(), 0)).await;
+    }
+
+    /// A vector's spare capacity, kept when too small to trim, is charged.
+    #[test]
+    fn a_vector_is_charged_its_allocation() {
+        let mut v = Vec::with_capacity(1000);
+        v.resize(900, 7u8);
+        let cap = v.capacity();
+        assert!(cap >= 1000);
+        let mut lru = Lru::default();
+        lru.insert(Hash::of_blob(&v), Owned::from_vec(v), 1 << 20);
+        assert_eq!(lru.bytes(), cap);
+        // One much larger than its contents is trimmed first.
+        let mut v = Vec::with_capacity(4096);
+        v.resize(100, 7u8);
+        let mut lru = Lru::default();
+        lru.insert(Hash::of_blob(&v), Owned::from_vec(v), 1 << 20);
+        assert!(lru.bytes() < 4096, "{}", lru.bytes());
+        lru.remove(&Hash::of_blob(&[7u8; 100]));
+        assert_eq!(lru.bytes(), 0);
     }
 
     #[tokio::test]
@@ -403,5 +483,164 @@ mod tests {
         assert_eq!(cache.get(&Hash::of_blob(&b)).await.unwrap().unwrap(), b);
         assert_eq!(cache.put(a.clone()).await.unwrap(), Hash::of_blob(&a));
         assert_eq!(cache.stats().entries, 2);
+    }
+
+    /// Buffers alive now, counted by [`Tracked`].
+    #[derive(Clone, Default)]
+    struct Live(std::sync::Arc<AtomicU64>);
+
+    impl Live {
+        fn now(&self) -> u64 {
+            self.0.load(Ordering::SeqCst)
+        }
+
+        /// A buffer of `size` bytes starting with `head`, counted while alive.
+        fn buffer(&self, head: &[u8], size: usize) -> Bytes {
+            // A pattern, so slices at different offsets differ.
+            let mut v: Vec<u8> = (0..size.max(head.len())).map(|k| (k % 251) as u8).collect();
+            v[..head.len()].copy_from_slice(head);
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Bytes::from_owner(Tracked(v, self.clone()))
+        }
+    }
+
+    struct Tracked(Vec<u8>, Live);
+
+    impl AsRef<[u8]> for Tracked {
+        fn as_ref(&self) -> &[u8] {
+            &self.0
+        }
+    }
+
+    impl Drop for Tracked {
+        fn drop(&mut self) {
+            self.1 .0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Keeps copies of what it is given, as a disk does, and answers each
+    /// read with a slice of a fresh 1 MiB buffer, as a read out of a larger
+    /// frame might: so only the cache can keep a buffer alive.
+    struct Disk {
+        inner: MemoryBlobStore,
+        live: Live,
+    }
+
+    #[async_trait]
+    impl BlobStore for Disk {
+        async fn put_with_hash(&self, hash: Hash, data: Bytes) -> Result<()> {
+            self.inner
+                .put_with_hash(hash, Bytes::copy_from_slice(&data))
+                .await
+        }
+
+        async fn get(&self, hash: &Hash) -> Result<Option<Bytes>> {
+            Ok(self.inner.get(hash).await?.map(|d| {
+                let buf = self.live.buffer(&d, 1 << 20);
+                buf.slice(..d.len())
+            }))
+        }
+
+        async fn list_page(&self, after: Option<Hash>, limit: usize) -> Result<Vec<BlobMeta>> {
+            self.inner.list_page(after, limit).await
+        }
+
+        async fn delete(&self, hash: &Hash) -> Result<()> {
+            self.inner.delete(hash).await
+        }
+    }
+
+    fn disk(live: &Live) -> CachedBlobStore<Disk> {
+        CachedBlobStore::new(
+            Disk {
+                inner: MemoryBlobStore::new(),
+                live: live.clone(),
+            },
+            256 << 20,
+        )
+    }
+
+    /// Blobs that are slices of one large buffer (as a batch upload's are
+    /// of its body) are cached without keeping the buffer alive.
+    #[tokio::test]
+    async fn cached_slices_do_not_keep_their_buffer() {
+        let live = Live::default();
+        let cache = disk(&live);
+        let body = live.buffer(b"", 8 << 20);
+        let items: Vec<(Hash, Bytes)> = (0..10)
+            .map(|i| {
+                let d = body.slice(i * 100..i * 100 + 50);
+                (Hash::of_blob(&d), d)
+            })
+            .collect();
+        let alone = body.slice(4096..4100);
+        cache
+            .put_with_hash(Hash::of_blob(&alone), alone.clone())
+            .await
+            .unwrap();
+        cache.put_many(items.clone()).await.unwrap();
+        let expect: Vec<(Hash, Vec<u8>)> = items.iter().map(|(h, d)| (*h, d.to_vec())).collect();
+        drop((body, items, alone));
+        assert_eq!(live.now(), 0, "a cached slice kept its 8 MiB buffer alive");
+        let stats = cache.stats();
+        assert_eq!(stats.bytes, 10 * 50 + 4, "charged for what it keeps");
+        for (h, d) in expect {
+            assert_eq!(cache.get(&h).await.unwrap().unwrap(), d);
+        }
+        assert_eq!(cache.stats().hits, 10);
+        assert_eq!(live.now(), 0, "hits do not read the store");
+    }
+
+    /// What every read path caches is a copy, not the buffer the store
+    /// answered with.
+    #[tokio::test]
+    async fn reads_cache_copies_not_the_store_buffers() {
+        let live = Live::default();
+        let cache = disk(&live);
+        let mut hashes = Vec::new();
+        for i in 0..6 {
+            let d = Bytes::from(format!("blob {i}"));
+            hashes.push(Hash::of_blob(&d));
+            cache.inner().put_with_hash(hashes[i], d).await.unwrap();
+        }
+        let got = (
+            cache.get(&hashes[0]).await.unwrap(),
+            cache.get_stored(&hashes[1]).await.unwrap(),
+            cache.get_exact(&hashes[2]).await.unwrap(),
+            cache.get_many(&hashes[3..]).await.unwrap(),
+        );
+        assert!(live.now() > 0, "the answers are slices of store buffers");
+        drop(got);
+        assert_eq!(
+            live.now(),
+            0,
+            "a read kept its store buffer alive in the cache"
+        );
+        assert_eq!(cache.stats().entries, 6);
+        for (i, h) in hashes.iter().enumerate() {
+            assert_eq!(cache.get(h).await.unwrap().unwrap(), format!("blob {i}"));
+        }
+        assert_eq!(live.now(), 0, "all six are hits");
+    }
+
+    /// The worst case for a cache charged by slice length: many batches,
+    /// each leaving one tiny blob cached. Each would keep its whole body
+    /// alive, 64 MiB for 1 KiB of cache, and far past the capacity with
+    /// real 8 MiB bodies; copied, only the blobs stay.
+    #[tokio::test]
+    async fn one_cached_blob_per_batch_keeps_no_body() {
+        let live = Live::default();
+        let cache = disk(&live);
+        for i in 0..64u32 {
+            let body = live.buffer(&i.to_le_bytes(), 1 << 20);
+            let tiny = body.slice(..16);
+            cache
+                .put_many(vec![(Hash::of_blob(&tiny), tiny)])
+                .await
+                .unwrap();
+        }
+        assert_eq!(live.now(), 0, "cached blobs kept their batch bodies alive");
+        let stats = cache.stats();
+        assert_eq!((stats.entries, stats.bytes), (64, 64 * 16));
     }
 }

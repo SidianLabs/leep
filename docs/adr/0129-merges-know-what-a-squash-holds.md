@@ -446,6 +446,59 @@ requests on T still close by the content rules of ADR 0087. They do not
 close because S landed, since S is not a carry of T. The CLI's squash
 stays one changeset with no `leep.rebased_from`.
 
+## Amendment (2026-12-23): stacked branches the rows do not reach
+
+The rule for a merge's bases does not change. What changes is how the CLI
+treats a branch stacked on a squashed review ref where the bases above are
+not used, since a merge against the plain base there drops, without a
+conflict, a commit of the branch that undoes part of the squashed ref.
+
+- `GET /v1/merge-base?...&squashes=1` adds three fields, all
+  `#[serde(default)]` and left out when empty: `bases` (what
+  `merge_bases` answers), `squash` (a squash whose `squash-held-v1` row
+  names the one counted base, when it differs from `base`, and which is in
+  either side's history above the plain base; at most 64 of the row's
+  squashes are tried, each one row read and up to two ancestry tests. The
+  row is in id order, so they are the first 64 by id, not the newest; only
+  the squash named in the answer, and in `leep land --squash`'s refusal,
+  depends on that, not the bases) and
+  `squashes_counted` (whether the marker is set). Without the parameter
+  the answer, and its cost, are what they were; `leep status` and `leep
+  review` do not send it. If counting fails, the plain base still answers
+  and the three are left out. `base` stays the plain answer, so older
+  clients read what they read before, and an older server ignores the
+  parameter.
+- `leep land --squash` keeps working from the plain base, and refuses
+  (exit 5) when `bases` is one changeset other than `base`: it names the
+  squash and says to merge the target first. A merge then counts the
+  squash and is right.
+- Where no row counts (no claim was recorded, or the marker is not set),
+  `leep merge` and `leep land --squash` look for the one sign the client
+  can see: a changeset M on the target since the plain base P with the
+  root tree of a commit C of the branch since P. Each path P to C changed
+  is merged twice, against P and against C, with the kind and content
+  rules of the server's merge and its own line merge, which moves to
+  `leep_core::text_merge` for this so the two cannot drift. A clean merge
+  against P that gives another file than the one against C (or a conflict
+  against C) stops the command before it changes anything;
+  `--against-old-base` goes on. The texts are priced with the server's
+  price (`merge_cost`, moved beside the merge), within one budget for the
+  whole check; a path past it is not compared, and that stops too. When
+  the target holds the whole branch (C is its tip), it depends on the
+  server. One that counts squashes gives C as the base: `leep merge` is
+  right, `leep land --squash` refuses as for any squash below, and after
+  the merge nothing is left to land; `--against-old-base` lands the branch
+  again on purpose. On one that does not count them, `leep land --squash`
+  passes, since landing the branch again is what it asks for, and `leep
+  merge` runs the rule: against P it would bring back what the target
+  reverted since. This is a check in the client only:
+  `MergeRequest` and the server's merge are as before.
+- What the client cannot see: a squashed ref that got more commits after
+  the branch started leaves no equal tree. A merge against P can then lose
+  a change without a conflict and without a warning. Copying the branch's
+  own commits onto a new ref is the safe way whenever the lower ref has
+  been squashed.
+
 ## Related
 A private review ref, readable by named identities only, has been suggested. A
 squash of one could use the same row. But the row would then name changesets

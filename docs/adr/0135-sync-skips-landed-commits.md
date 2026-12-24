@@ -71,3 +71,28 @@ copy of each stack member in the head's history before replaying it
   `rebase` that has local commits to move; none otherwise.
 - The landed copies of a long-forgotten commit may be past the scan
   window; it then replays as before, and the land's own checks decide.
+- Amended: a land's conflict answer (`clean` and `conflicts`, the strict
+  pre-check, the "one changeset at a time" answer) leaves out the changes
+  of the members the replay skips, as the replay does; before, its single
+  merge of the stack's top brought back a change the head had reverted.
+  A path a landing member edited on top of a skipped member's change
+  cannot be split from it and is answered as a conflict between the
+  head's file and the stack's, every difference marked, never as clean;
+  a path that was clean before can now be a conflict. The skip decisions
+  are made once for the whole stack, before anything replays, and both
+  the replay and the answer use them.
+- Amended: the land's check that a member's own parent holds the change
+  reads what squashes hold (ADR 0129). A squash has its tip's tree on a
+  parent of the trunk and its own message, so the changesets it squashed
+  are not in its history and none of them looks like it; a branch that
+  took a change in through a squash, reverted it and picked it again had
+  that pick skipped by the land, which lost the change without a conflict.
+  Once the walk finds nothing, it reads the `squash-of-v1` rows of what it
+  walked and of what they name, and treats those changesets as in the
+  parent's history. A damaged row, or a named changeset no longer stored,
+  replays the member, as an unreadable history does. A squash stored
+  without a row (by a server older than ADR 0129, or after a refused
+  claim) cannot be told from any other changeset and is still not seen:
+  such a pick is still skipped. Treating every changeset as a possible
+  squash would replay every copy of a change the head has, bringing back
+  changes the head reverted, which the skip exists to prevent.

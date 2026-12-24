@@ -31,12 +31,15 @@ docker build -t leep:dev \
 docker run --rm leep:dev --version   # leep-server 0.0.1 (source f47f7c6806b9, built 2026-12-12)
 ```
 
-Outside Docker, set the same variables for `cargo build`. A `leep` built in a
-Leep checkout without `LEEP_BUILD_SOURCE` names the
-checkout's base changeset instead: `leep 0.0.1 (checkout f47f7c6806b9)`. It
-does not say whether the checkout had uncommitted changes, so label what you
-distribute. `leep merge-base f47f7c6806b9 REV` tells whether the build holds
-changeset REV (it prints REV's id when it does).
+Outside Docker, set the same variables for `cargo build`. A `leep` or
+`leep-server` built in a Leep checkout without `LEEP_BUILD_SOURCE` names the
+checkout's base changeset instead in `--version`:
+`leep 0.0.1 (checkout f47f7c6806b9)`,
+`leep-server 0.0.1 (checkout f47f7c6806b9)`. Such a server's `leep_build_info`
+still shows `source="unknown"`: a checkout is no source label. Nor does it say
+whether the checkout had uncommitted changes, so label what you distribute.
+`leep merge-base f47f7c6806b9 REV` tells whether the build holds changeset REV
+(it prints REV's id when it does).
 
 ## Single container (SQLite + files)
 
@@ -1059,6 +1062,9 @@ or run `--undo`. The causes:
 
 Exit 2 means it could not run; the feature may be recorded and the guard set.
 Run it again, or run `--undo`.
+A run that is killed is left the same way: in a rehearsal, one killed
+halfway had added rows and set the guard, so older servers were locked out,
+but not the marker. Run it again.
 
 `upgrade-index` without `--yes` changes nothing and exits 1 when it has work to
 suggest. Read the release notes before `migrate`: they say when the old servers

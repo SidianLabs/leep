@@ -9,12 +9,12 @@ use std::fs;
 
 use clap::Args;
 use leep_core::api::FileInfo;
-use leep_core::outln;
+use leep_core::{outln, Hash};
 
 use super::{print_json, Ctx};
 use crate::error::{CliError, Result};
 use crate::fmt::plural;
-use crate::materialize::{remove_file, write_file};
+use crate::materialize::{clear_tmp, remove_file, tmp_dir, write_file};
 use crate::state::normalize_prefix;
 use crate::status::{self, mtime_ns, Change, StatusEntry};
 
@@ -118,6 +118,11 @@ pub fn check_scope(ctx: &Ctx, spec: &str) -> Result<()> {
 }
 
 pub fn run(ctx: &mut Ctx, args: &RestoreArgs) -> Result<i32> {
+    // A write cut off part way leaves a mix: putting files back or taking
+    // a side there could remove what is the user's (an ignored file at a
+    // path the operation created); its `--abort` or a checkout settles it.
+    ctx.refuse_overlaying()?;
+    clear_tmp(&ctx.wc.root);
     let specs: Vec<String> = args
         .paths
         .iter()
@@ -173,7 +178,7 @@ pub fn discard(ctx: &mut Ctx, entries: &[StatusEntry], remove_new: bool) -> Resu
                     let data = ctx.cache.get(&f.content).ok_or_else(|| {
                         CliError::server(format!("blob {} vanished from the cache", f.content))
                     })?;
-                    write_file(&abs, &data, f.kind)?;
+                    write_file(&tmp_dir(&ctx.wc.root), &abs, &data, f.kind)?;
                     let mtime = mtime_ns(&fs::symlink_metadata(&abs)?);
                     if let Some(s) = ctx.wc.state.files.get_mut(&e.path) {
                         s.mtime_ns = mtime;
@@ -197,6 +202,72 @@ pub fn discard(ctx: &mut Ctx, entries: &[StatusEntry], remove_new: bool) -> Resu
     result?;
     saved?;
     Ok(done)
+}
+
+/// The content at `path` on disk: `None` when nothing is there, and a hash
+/// no file has for a directory.
+pub(crate) fn on_disk(wc: &crate::state::WorkCopy, path: &str) -> Result<Option<Hash>> {
+    let abs = wc.abs(path);
+    let Ok(md) = fs::symlink_metadata(&abs) else {
+        return Ok(None);
+    };
+    if md.is_dir() {
+        return Ok(Some(DIR_ON_DISK));
+    }
+    Ok(Some(status::scan_file(&abs, &md, None)?.content))
+}
+
+/// What [`on_disk`] says for a directory.
+pub(crate) const DIR_ON_DISK: Hash = Hash([0xff; 32]);
+
+/// Put each path back as the base has it, or remove it where the base has
+/// none, but only while the disk still holds what was seen there (`seen`,
+/// as [`on_disk`] gives it): it is looked at again just before it is
+/// written, so an edit made since it was looked at is never written over.
+/// Every blob is fetched before the first write. `again` is the command
+/// that looks anew.
+pub(crate) fn put_back_checked(
+    ctx: &mut Ctx,
+    paths: &[(String, Option<Hash>)],
+    again: &str,
+) -> Result<()> {
+    for (p, _) in paths {
+        if let Some(f) = ctx.wc.state.files.get(p) {
+            ctx.cache.fetch(&ctx.client, &f.content)?;
+        }
+    }
+    let tmp = tmp_dir(&ctx.wc.root);
+    let result = (|| -> Result<()> {
+        for (p, seen) in paths {
+            let abs = ctx.wc.abs_for_write(p)?;
+            crate::materialize::test_hook::before_write(p);
+            if on_disk(&ctx.wc, p)? != *seen {
+                return Err(CliError::user(format!(
+                    "{p} changed since it was looked at; it was not written over"
+                ))
+                .with_hint(format!("`{again}` looks at it anew and keeps it")));
+            }
+            match ctx.wc.state.files.get(p).cloned() {
+                Some(f) => {
+                    let data = ctx.cache.get(&f.content).ok_or_else(|| {
+                        CliError::server(format!("blob {} vanished from the cache", f.content))
+                    })?;
+                    write_file(&tmp, &abs, &data, f.kind)?;
+                    let mtime = mtime_ns(&fs::symlink_metadata(&abs)?);
+                    if let Some(s) = ctx.wc.state.files.get_mut(p) {
+                        s.mtime_ns = mtime;
+                    }
+                }
+                None => {
+                    remove_file(&ctx.wc.root, &abs)?;
+                }
+            }
+        }
+        Ok(())
+    })();
+    let saved = ctx.wc.save_state();
+    result?;
+    saved
 }
 
 fn from_source(
@@ -291,7 +362,7 @@ fn from_source(
                     let data = ctx.cache.get(&w.content).ok_or_else(|| {
                         CliError::server(format!("blob {} vanished from the cache", w.content))
                     })?;
-                    write_file(&abs, &data, w.kind)?;
+                    write_file(&tmp_dir(&ctx.wc.root), &abs, &data, w.kind)?;
                     done.restored.push(p.clone());
                 }
                 None => {

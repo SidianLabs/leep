@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{print_json, Remote};
 use crate::error::{CliError, ErrorKind, Result};
-use crate::fmt::utc_time;
+use crate::fmt::{one_line, utc_time};
 
 /// What `GET /v1/whoami` says, with the delegated-identity fields.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -220,6 +220,12 @@ pub struct Local {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub token_file: Option<String>,
     pub working_copy: Option<String>,
+    /// The server this working copy recorded, without credentials.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recorded_server: Option<String>,
+    /// `LEEP_SERVER` is not the working copy's server and `--server` was
+    /// not given (ADR 0136): commands that write here refuse.
+    pub server_mismatch: bool,
     pub target_ref: Option<String>,
     pub base: Option<String>,
     pub session: Option<super::env::InForce>,
@@ -262,6 +268,10 @@ pub fn whoami(r: &Remote, local: &Local) -> Result<i32> {
 
 /// The local half of `leep whoami`, one fact per line.
 pub fn local_lines(l: &Local) -> Vec<String> {
+    local_lines_raw(l).iter().map(|l| one_line(l)).collect()
+}
+
+fn local_lines_raw(l: &Local) -> Vec<String> {
     let mut out = Vec::new();
     // Redacted even where no caller filled `server_shown`.
     let shown = l
@@ -279,6 +289,13 @@ pub fn local_lines(l: &Local) -> Vec<String> {
         (Some(src), None) => format!("    token: from {src}"),
         _ => "    token: none (run `leep auth login`)".into(),
     });
+    if let (true, Some(r)) = (l.server_mismatch, &l.recorded_server) {
+        out.push(format!(
+            "    mismatch: this working copy's server is {}; commands that write here \
+             refuse until LEEP_SERVER matches it or --server is given",
+            leep_core::redact::url(r)
+        ));
+    }
     if let Some(w) = &l.working_copy {
         let mut line = format!("    working copy: {w}");
         if let Some(r) = &l.target_ref {
@@ -301,6 +318,13 @@ pub fn local_lines(l: &Local) -> Vec<String> {
 /// What `leep whoami` prints: the name alone on the first line, so
 /// `leep whoami | head -1` is the principal, then one fact per line.
 pub fn whoami_lines(me: &Identity, local: &Local, now: i64) -> Vec<String> {
+    whoami_lines_raw(me, local, now)
+        .iter()
+        .map(|l| one_line(l))
+        .collect()
+}
+
+fn whoami_lines_raw(me: &Identity, local: &Local, now: i64) -> Vec<String> {
     let Some(name) = &me.name else {
         let mut out = vec![
             "anonymous".into(),
@@ -464,7 +488,7 @@ fn spawn(r: &Remote, a: &SpawnArgs) -> Result<i32> {
             // The token is shown nowhere else: say what to do, not the token.
             return Err(CliError::user(format!(
                 "made {} but could not write its token to {}: {e}",
-                got.agent.name,
+                one_line(&got.agent.name),
                 p.display()
             ))
             .with_hint(format!(
@@ -508,6 +532,13 @@ fn write_token(path: &Path, token: &str) -> std::io::Result<()> {
 /// What `leep agent spawn` prints. The token, when not written to a file,
 /// is on a line of its own, `token: ...`, shown this once.
 pub fn spawned_lines(got: &SpawnAgentResponse, token_file: Option<&Path>, now: i64) -> Vec<String> {
+    spawned_lines_raw(got, token_file, now)
+        .iter()
+        .map(|l| one_line(l))
+        .collect()
+}
+
+fn spawned_lines_raw(got: &SpawnAgentResponse, token_file: Option<&Path>, now: i64) -> Vec<String> {
     let mut out = vec![format!("spawned {}", got.agent.name)];
     out.extend(spawned_detail(&got.agent, now));
     match token_file {
@@ -602,6 +633,10 @@ fn gone(a: &AgentEntry, now: i64) -> bool {
 }
 
 pub fn list_lines(a: &AgentEntry, now: i64) -> Vec<String> {
+    list_lines_raw(a, now).iter().map(|l| one_line(l)).collect()
+}
+
+fn list_lines_raw(a: &AgentEntry, now: i64) -> Vec<String> {
     let state = if let Some(t) = a.revoked {
         format!("revoked {}", super::session::ago(now, t))
     } else if a.expires.is_some_and(|t| t <= now) {
@@ -647,9 +682,9 @@ fn revoke(r: &Remote, a: &RevokeArgs) -> Result<i32> {
         return Ok(0);
     }
     if resp.revoked.is_empty() {
-        outln!("revoked {full}");
+        outln!("revoked {}", one_line(&full));
     } else {
-        outln!("revoked {}", resp.revoked.join(", "));
+        outln!("revoked {}", one_line(&resp.revoked.join(", ")));
     }
     outln!("Their tokens stop working on their next request.");
     Ok(0)
@@ -735,6 +770,37 @@ mod tests {
         );
         let anon: Identity = serde_json::from_str(r#"{"name":null,"role":null}"#).unwrap();
         assert_eq!(whoami_lines(&anon, &Local::default(), 0)[0], "anonymous");
+    }
+
+    /// Every server field of an identity, a spawned agent and a listed one
+    /// is shown plainly.
+    #[test]
+    fn an_agents_server_text_is_shown_plainly() {
+        use crate::fmt::hostile::{assert_plain, json};
+        let h = json();
+        let me: Identity = serde_json::from_str(&format!(
+            r#"{{"name":{h},"role":{h},"kind":{h},"lineage":[{h},{h}],
+                "grants":{{"refs":[{h}],"paths":[{h}],"checks":[{h}],"review":false,
+                "spawn":true}},"expires":3660}}"#
+        ))
+        .unwrap();
+        assert_plain(&whoami_lines(&me, &Local::default(), 60), 5);
+        let agent = format!(
+            r#"{{"name":{h},"parent":{h},"state":{h},"created":0,"expires":120,
+                "grants":{{"role":{h},"refs":[{h}],"paths":[{h}],"checks":[{h}],
+                "review":true,"spawn":false}}}}"#
+        );
+        let got: SpawnAgentResponse = serde_json::from_str(&format!(
+            r#"{{"agent":{agent},"token":{h},"lineage":[{h}]}}"#
+        ))
+        .unwrap();
+        assert_plain(&spawned_lines(&got, None, 60), 4);
+        let listed: AgentEntry = serde_json::from_str(&format!(
+            r#"{{"name":{h},"parent":{h},"role":{h},"refs":[{h}],"paths":[{h}],
+                "checks":[{h}],"created":0,"expires":120}}"#
+        ))
+        .unwrap();
+        assert_plain(&list_lines(&listed, 60), 3);
     }
 
     #[test]

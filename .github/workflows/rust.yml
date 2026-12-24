@@ -164,9 +164,10 @@ jobs:
 
   # The ratio bench (ADR 0081; docs/PERFORMANCE.md, "Ratio bench in CI"):
   # the base's server and this change's, built on one runner and run
-  # in turn (A B A B) under a short land bench and a 200-agent swarm.
-  # Counts gate hard; wall-time ratios only on collapses, and a check whose
-  # two A runs disagree is reported inconclusive, not failed. The per-flow
+  # in turn (A B A B, after a warm-up of the base that is not judged) under
+  # a short land bench and a 200-agent swarm. Counts and work per land gate
+  # hard; wall time only on collapses (a p99 only when both B runs are
+  # slow); pool peaks are shown, not judged. The per-flow
   # operation budgets in `cargo test` are the primary guard; this catches
   # what only a real server and Postgres show. Its own runner, so it adds
   # no time to `test`. The base is a pull request's merge base, or for a

@@ -81,11 +81,34 @@ pub fn refusal(from: &str, e: &reqwest::Error) -> Option<CliError> {
     None
 }
 
+/// The host (and port) a refused redirect went to, without anything else
+/// the answer chose: for `leep config server`'s probe.
+pub fn elsewhere_host(e: &reqwest::Error) -> Option<String> {
+    let mut cur = std::error::Error::source(e);
+    while let Some(err) = cur {
+        if let Some(Elsewhere(to)) = err.downcast_ref() {
+            let host = reqwest::Url::parse(to).ok().and_then(|u| {
+                u.host_str().map(|h| {
+                    format!(
+                        "{h}{}",
+                        u.port().map(|p| format!(":{p}")).unwrap_or_default()
+                    )
+                })
+            });
+            return Some(leep_core::redact::url(
+                &host.unwrap_or_else(|| "another address".into()),
+            ));
+        }
+        cur = err.source();
+    }
+    None
+}
+
 /// What to do about it when the Leep server was asked.
 pub const ELSEWHERE_HINT: &str =
     "usually a gateway in front of the server asking for a login, because its service token \
      is missing or has expired: check LEEP_EXTRA_HEADERS. If the server has moved, point \
-     --server / LEEP_SERVER at its new address";
+     this working copy at its new address with `leep config server URL` (or pass --server)";
 
 #[cfg(test)]
 mod tests {

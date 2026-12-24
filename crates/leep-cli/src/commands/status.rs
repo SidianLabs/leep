@@ -258,6 +258,25 @@ enum Relation {
     Unrelated,
 }
 
+/// A clean working copy with no base and no files is one whose first
+/// checkout never ran, as an `init` or `clone` killed while downloading
+/// leaves it. Say how to finish when the target ref has a head to check out;
+/// offline, or with no such ref, say nothing.
+fn nothing_checked_out(ctx: &Ctx) {
+    let s = &ctx.wc.state;
+    if s.base.is_some() || !s.files.is_empty() || s.materializing.is_some() {
+        return;
+    }
+    let target = &ctx.wc.config.target_ref;
+    if let Some(head) = ctx.client.get_ref(target).ok().and_then(|r| r.target) {
+        outln!(
+            "nothing checked out yet: `leep sync` checks out {target} at {} \
+             (an init or clone stopped before writing any file leaves this)",
+            short(head)
+        );
+    }
+}
+
 /// Best effort: `status` must keep working offline, so any failure is `None`.
 fn relation(ctx: &Ctx, base: ChangesetId) -> Option<Relation> {
     let head = ctx.client.get_ref(&ctx.wc.config.target_ref).ok()?.target?;
@@ -462,6 +481,7 @@ pub fn run(ctx: &Ctx) -> Result<i32> {
     }
     if st.is_clean() {
         outln!("nothing to commit, working copy clean");
+        nothing_checked_out(ctx);
     }
     for line in change_lines(&st, &renames) {
         let note = match line.strip_prefix("C ") {
@@ -472,6 +492,7 @@ pub fn run(ctx: &Ctx) -> Result<i32> {
         };
         outln!("{}{note}", paint_letter(&line));
     }
+    warn_old_temp_files(ctx, &st, "`leep commit` would record");
     if let Some(line) = notes_line(&notes) {
         outln!("{line}");
     }
@@ -500,6 +521,61 @@ fn other_side(state: &crate::state::State) -> String {
         Some(p) => short(p.from),
         None => "@".to_string(),
     }
+}
+
+/// New files named as a leep from before `.leep/tmp` named the temp file it
+/// wrote beside a target, `.NAME.leep-tmp-PID`, next to a tracked `NAME`:
+/// most likely left when that leep was killed while writing `NAME`. They
+/// are only named, never skipped or deleted, because a user's own file
+/// can look the same; nothing tells the two apart for certain.
+pub fn old_temp_files(ctx: &Ctx, st: &Status) -> Vec<String> {
+    st.entries
+        .iter()
+        .filter(|e| e.change == Change::Added)
+        .filter(|e| {
+            let (dir, name) = match e.path.rsplit_once('/') {
+                Some((d, n)) => (Some(d), n),
+                None => (None, e.path.as_str()),
+            };
+            let Some((target, pid)) = name
+                .strip_prefix('.')
+                .and_then(|n| n.rsplit_once(".leep-tmp-"))
+            else {
+                return false;
+            };
+            let tracked = match dir {
+                Some(d) => format!("{d}/{target}"),
+                None => target.to_string(),
+            };
+            !pid.is_empty()
+                && pid.bytes().all(|b| b.is_ascii_digit())
+                && ctx.wc.state.files.contains_key(&tracked)
+        })
+        .map(|e| one_line(&e.path))
+        .collect()
+}
+
+/// Say on stderr which new files [`old_temp_files`] found, and that `what`.
+pub fn warn_old_temp_files(ctx: &Ctx, st: &Status, what: &str) {
+    let found = old_temp_files(ctx, st);
+    if found.is_empty() {
+        return;
+    }
+    let one = found.len() == 1;
+    eprintln!(
+        "warning: {} like {} an older leep left beside a tracked file when it was \
+         killed while writing it; {what} {}. Delete {} unless {} yours: {}",
+        if one {
+            "this file looks"
+        } else {
+            "these files look"
+        },
+        if one { "a temp file" } else { "temp files" },
+        if one { "it" } else { "them" },
+        if one { "it" } else { "them" },
+        if one { "it is" } else { "they are" },
+        found.join(", ")
+    );
 }
 
 /// One line per change; a detected rename takes the place of its delete and
@@ -547,6 +623,7 @@ mod tests {
                 other: id,
                 message: String::new(),
                 added: vec![],
+                wrote: None,
             }),
             ..State::default()
         };
@@ -557,6 +634,7 @@ mod tests {
                 message: String::new(),
                 revert,
                 added: vec![],
+                wrote: None,
             }),
             ..State::default()
         };

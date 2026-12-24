@@ -97,6 +97,7 @@ pub fn run(ctx: &mut Ctx, args: &AmendArgs) -> Result<i32> {
     if !args.allow_secrets {
         super::commit::warn_secrets(&st);
     }
+    super::status::warn_old_temp_files(ctx, &st, "amending with");
     let local = snapshot::upload_changes(ctx, &st)?;
     let changes = combine(ctx, &old, local)?;
 
@@ -155,7 +156,11 @@ pub fn run(ctx: &mut Ctx, args: &AmendArgs) -> Result<i32> {
         eprintln!("{line}");
     }
     if let Some(s) = signed_by {
-        eprintln!("signed as {} (key {})", s.name, s.key_id);
+        eprintln!(
+            "signed as {} (key {})",
+            crate::fmt::one_line(&s.name),
+            crate::fmt::one_line(&s.key_id)
+        );
     } else if had_signatures {
         eprintln!(
             "warning: {} was signed; the signature does not carry over. \

@@ -27,6 +27,33 @@ mod repair;
 mod sweep_cli;
 mod upgrade_cli;
 
+/// The base of the checkout this is built in (`build.rs`). Read in the
+/// binary and not the library, so a commit, which moves it, relinks only
+/// this binary.
+#[cfg(leep_checkout)]
+const CHECKOUT: Option<[u8; 12]> = leep_core::build::checkout_base(include_bytes!(
+    // Not found? The checkout is gone: `touch crates/leep-server/build.rs`.
+    concat!(env!("CARGO_MANIFEST_DIR"), "/../../.leep/state.json")
+));
+#[cfg(not(leep_checkout))]
+const CHECKOUT: Option<[u8; 12]> = None;
+
+/// `--version`, as `leep --version` says it: the build's source label, or
+/// else the base of the checkout it was built in, so an operator can tell
+/// which build runs. The metric, the version header and backups never show
+/// a checkout: it is a weaker claim than a source (`leep_core::build`).
+fn version() -> &'static str {
+    static VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    VERSION.get_or_init(|| {
+        leep_core::build::describe(
+            env!("CARGO_PKG_VERSION"),
+            option_env!("LEEP_BUILD_SOURCE"),
+            option_env!("LEEP_BUILD_DATE"),
+            CHECKOUT.as_ref().and_then(|c| std::str::from_utf8(c).ok()),
+        )
+    })
+}
+
 /// Which store settings came from neither a flag nor the environment.
 #[derive(Clone, Copy, Debug, Default)]
 struct DefaultStores {
@@ -2127,6 +2154,30 @@ fn ensure_local_dirs(meta: &str, blobs: &str) -> anyhow::Result<()> {
 }
 
 #[cfg(test)]
+mod version_tests {
+    use super::*;
+
+    /// `--version` names the build as `leep --version` does: its source
+    /// label, else the checkout it was built in, else the bare version.
+    #[test]
+    fn version_names_the_build() {
+        let expected = leep_core::build::describe(
+            env!("CARGO_PKG_VERSION"),
+            option_env!("LEEP_BUILD_SOURCE"),
+            option_env!("LEEP_BUILD_DATE"),
+            CHECKOUT.as_ref().and_then(|c| std::str::from_utf8(c).ok()),
+        );
+        let printed = cli().render_version();
+        assert_eq!(printed.trim_end(), format!("leep-server {expected}"));
+        if cfg!(leep_checkout)
+            && leep_core::build::label(option_env!("LEEP_BUILD_SOURCE")).is_none()
+        {
+            assert!(printed.contains("(checkout "), "{printed}");
+        }
+    }
+}
+
+#[cfg(test)]
 mod feature_name_tests {
     /// `leep-derive` names the feature without depending on `leep-meta`.
     #[test]
@@ -2261,7 +2312,8 @@ const STORELESS_SUBCOMMANDS: [&str; 3] = ["hash-token", "gen-token", "backup-ver
 /// then treats exactly like the copy it would have propagated. No
 /// option's environment value shows in help (`leep_core::help_env`).
 fn cli() -> clap::Command {
-    let cmd = leep_core::help_env::hide_env_values(<Args as clap::CommandFactory>::command());
+    let cmd = leep_core::help_env::hide_env_values(<Args as clap::CommandFactory>::command())
+        .version(version());
     let globals: Vec<clap::Arg> = cmd
         .get_arguments()
         .filter(|a| a.is_global_set())
@@ -3120,12 +3172,15 @@ async fn run() -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(args.listen)
         .await
         .with_context(|| format!("binding {}", args.listen))?;
-    tracing::info!(addr = %listener.local_addr()?, "leep-server listening");
+    // Its own target, so a test harness can show just this line, and read
+    // the address a server told to listen on port 0 got. Under
+    // `leep_server`, so a `leep_server=info` filter still shows it.
+    tracing::info!(target: "leep_server::listening", addr = %listener.local_addr()?, "leep-server listening");
     if let (Some(addr), Some(metrics_app)) = (args.metrics_listen, metrics_app) {
         let l = tokio::net::TcpListener::bind(addr)
             .await
             .with_context(|| format!("binding metrics {addr}"))?;
-        tracing::info!(addr = %l.local_addr()?, "metrics listening on /metrics");
+        tracing::info!(target: "leep_server::listening", addr = %l.local_addr()?, "metrics listening on /metrics");
         tokio::spawn(async move {
             if let Err(e) = leep_server::serve(l, metrics_app, std::future::pending()).await {
                 tracing::error!(error = %e, "metrics listener stopped");

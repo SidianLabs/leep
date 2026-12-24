@@ -115,7 +115,7 @@ fn migrate_adopts_an_unversioned_database() {
     );
 
     // Now a server that must not migrate starts, and serves the old data.
-    let srv = Server::start_with(free_port(), &stores, dir.path(), &["--no-migrate"]);
+    let srv = Server::start_with(0, &stores, dir.path(), &["--no-migrate"]);
     let (code, _, body) = http_get(srv.addr, "/v1/refs/main", None);
     assert_eq!(code, 200, "{body}");
     assert!(body.contains(&head.to_string()), "{body}");

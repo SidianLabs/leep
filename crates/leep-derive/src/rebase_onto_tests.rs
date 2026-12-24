@@ -508,3 +508,84 @@ async fn a_change_replayed_twice_is_not_landed_again() {
         assert_eq!(on_main(&r, landed, m).await, 1, "{m} on main once");
     }
 }
+
+/// The git mirror's replay leaves members out by the land's rule: the ref
+/// holds a pick of `a`, made on a base without it, and git gained `a`
+/// itself. Replayed onto git's side, the pick is left out and the member
+/// above it replays, so `a`'s change is there once.
+#[tokio::test]
+async fn a_pick_of_a_changeset_git_gained_is_left_out_of_the_replay() {
+    let r = repo();
+    let base = commit(&r, &[], &[("f", Some("1\n"))], "base").await;
+    r.land(base, "main").await.unwrap();
+    let t1 = commit(&r, &[base], &[("t1", Some("t1\n"))], "t1").await;
+    let a = commit(&r, &[t1], &[("f", Some("A\n"))], "a").await;
+    let leep_core::api::RebaseResponse::Rebased { id: c } = r.rebase(a, base).await.unwrap() else {
+        panic!("a copy")
+    };
+    assert_ne!(c, a);
+    let x = commit(&r, &[c], &[("x", Some("x\n"))], "x").await;
+    r.land(x, "main").await.unwrap();
+    let RebaseOntoResponse::Moved { head, rebased } = r
+        .rebase_onto("main", a, base, Some("mirror"), None)
+        .await
+        .unwrap()
+    else {
+        panic!("expected a move")
+    };
+    assert_eq!(
+        rebased.iter().map(|p| p.0).collect::<Vec<_>>(),
+        vec![x],
+        "only the member above the pick replays"
+    );
+    assert_eq!(
+        crate::tests::text(&r, head, "f").await.as_deref(),
+        Some("A\n")
+    );
+    assert_eq!(
+        crate::tests::text(&r, head, "x").await.as_deref(),
+        Some("x\n")
+    );
+    assert_eq!(r.get_changeset(head).await.unwrap().parents, vec![a]);
+}
+
+/// Git gained a change and its revert; the ref holds a pick of the change
+/// and a member that clashes with git's side. The conflict answer leaves
+/// the skipped pick's change out of `clean`.
+#[tokio::test]
+async fn a_conflict_answer_leaves_out_a_skipped_pick() {
+    let r = repo();
+    let base = commit(
+        &r,
+        &[],
+        &[("f", Some("1\n2\n3\n")), ("g", Some("1\n"))],
+        "base",
+    )
+    .await;
+    r.land(base, "main").await.unwrap();
+    let y = commit(&r, &[base], &[("y", Some("y\n"))], "y").await;
+    let a = commit(&r, &[y], &[("f", Some("A\n2\n3\n"))], "a").await;
+    let u = commit(&r, &[a], &[("f", Some("1\n2\n3\n"))], "revert a").await;
+    let t = commit(&r, &[u], &[("g", Some("H\n"))], "h").await;
+    let leep_core::api::RebaseResponse::Rebased { id: m1 } = r.rebase(a, base).await.unwrap()
+    else {
+        panic!("a copy")
+    };
+    let m2 = commit(&r, &[m1], &[("g", Some("M\n"))], "clash").await;
+    r.land(m2, "main").await.unwrap();
+    let RebaseOntoResponse::Conflicts {
+        conflicts, clean, ..
+    } = r
+        .rebase_onto("main", t, base, Some("mirror"), None)
+        .await
+        .unwrap()
+    else {
+        panic!("expected conflicts")
+    };
+    let paths: Vec<String> = conflicts.iter().map(|c| c.path.to_string()).collect();
+    assert_eq!(paths, ["g"]);
+    assert!(
+        !clean.contains_key(&leep_core::RepoPath::new("f").unwrap()),
+        "{clean:?}"
+    );
+}

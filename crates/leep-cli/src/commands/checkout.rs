@@ -130,17 +130,34 @@ pub fn sync(ctx: &mut Ctx, args: &SyncArgs) -> Result<i32> {
         return finish(ctx, new_base, &stats, moved, None, &[], &[]);
     }
 
-    let snapshot = snapshot::create(ctx, &st, "leep: sync snapshot".into(), "sync")?;
+    // Before the snapshot is stored, only the server holds anything new
+    // (the moved commits, which no ref names yet).
+    let snapshot =
+        snapshot::create(ctx, &st, "leep: sync snapshot".into(), "sync").map_err(|e| {
+            e.map_message(|m| {
+                format!(
+                    "{m}\nnothing changed locally: the sync stopped while saving your \
+                 uncommitted changes on the server, and they are as they were"
+                )
+            })
+        })?;
+    // The working copy is as it was: the snapshot is a second copy.
     let kept_msg = |e: CliError| {
         let note = format!(
             "{e}\nnothing changed locally; your uncommitted changes are also saved on the \
-             server as snapshot {snapshot} (`leep stash apply {snapshot}` re-applies them)"
+             server as snapshot {snapshot}"
         );
         e.map_message(|_| note)
     };
     let labels = crate::markers::Labels::landed(&ctx.wc.config.target_ref);
     let plan = overlay::plan(ctx, snapshot, new_base, &labels).map_err(kept_msg)?;
-    let stats = overlay::apply(ctx, &plan).map_err(kept_msg)?;
+    let stats = overlay::apply_with(ctx, &plan, Some(&st), Some(snapshot)).map_err(|e| {
+        if e.left_partly() {
+            overlay::left_part_way(e, &st, &plan, snapshot, "sync")
+        } else {
+            kept_msg(e)
+        }
+    })?;
     finish(
         ctx,
         new_base,

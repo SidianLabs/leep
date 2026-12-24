@@ -2091,3 +2091,97 @@ fn a_review_branch_deleted_on_the_remote_deletes_only_a_landed_ref() {
     git(&remote, &["fsck", "--strict", "--no-dangling"]);
     assert!(!m.log_text().contains("panicked"));
 }
+
+/// `leep-git mirror run --once`: its exit code and everything it printed.
+fn mirror_once(server: &Server, remote: &Path, work: &Path, extra: &[&str]) -> (i32, String) {
+    let out = Command::new(bin("leep-git"))
+        .args(["mirror", "run", "--once", "--server", &server.url])
+        .args(["--remote", remote.to_str().unwrap()])
+        .args(["--work-dir", work.to_str().unwrap()])
+        .args(["--ref", "main", "--import"])
+        .args(extra)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .stdin(Stdio::null())
+        .output()
+        .expect("spawn leep-git mirror");
+    (
+        out.status.code().unwrap_or(-1),
+        format!("{}{}", stdout(&out), stderr(&out)),
+    )
+}
+
+/// After the server is restored from a backup, a git-primary mirror that
+/// kept its work dir maps the remote's tip to a changeset made after the
+/// backup, which the restored store does not hold. Moving `main` there is
+/// refused: the mirror says which changeset and what to do, ends unhealthy,
+/// and `main` stays where the restore left it. A mirror with a new, empty
+/// work dir brings the lands back from git as new changesets.
+#[test]
+fn a_mirror_kept_across_a_restore_fails_loudly_and_moves_nothing() {
+    let _g = serial();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let stores = Stores::sqlite(&root.join("data"));
+    let mut server = Server::start(&stores, root);
+    let client = Client::new(&server.url, &root.join("cache"));
+    let remote = make_remote(root);
+    let agent = Agent::new(&client, root, "agent");
+    agent.land("a.txt", "one\n");
+    let work = root.join("work");
+    let mut m = Mirror::start(&server, &remote, &work, root, GIT_PRIMARY);
+    wait_converged(&server, &remote, &m);
+    let backup = root.join("backup");
+    assert_ok(
+        &server_cmd(&stores, &["backup", "--out", backup.to_str().unwrap()]),
+        "backup",
+    );
+    let at_backup = leep_main(&server).unwrap();
+    agent.land("b.txt", "two\n");
+    agent.land("c.txt", "three\n");
+    wait_converged(&server, &remote, &m);
+    let after = leep_main(&server).unwrap();
+    m.kill();
+    server.kill();
+
+    let restored = Stores::sqlite(&root.join("restored"));
+    assert_ok(
+        &server_cmd(&restored, &["restore", "--from", backup.to_str().unwrap()]),
+        "restore",
+    );
+    let logs = root.join("restored-logs");
+    fs::create_dir_all(&logs).unwrap();
+    let server = Server::start(&restored, &logs);
+    assert_eq!(leep_main(&server).as_deref(), Some(at_backup.as_str()));
+
+    let (code, out) = mirror_once(&server, &remote, &work, GIT_PRIMARY);
+    assert_ne!(code, 0, "{out}");
+    assert!(out.contains(&after), "names the missing changeset: {out}");
+    assert!(out.contains("does not hold"), "{out}");
+    assert!(out.contains("new, empty work dir"), "{out}");
+    assert_eq!(
+        leep_main(&server).as_deref(),
+        Some(at_backup.as_str()),
+        "main did not move: {out}"
+    );
+    // What the rehearsal met with an earlier server: main checks out.
+    let client = Client::new(&server.url, &root.join("cache-restored"));
+    let check = root.join("check-kept");
+    client.ok(root, &["init", check.to_str().unwrap()]);
+
+    let (code, out) = mirror_once(&server, &remote, &root.join("work-new"), GIT_PRIMARY);
+    assert_eq!(code, 0, "{out}");
+    let now = leep_main(&server).unwrap();
+    assert_ne!(now, at_backup);
+    assert_ne!(now, after, "imported again as a new changeset");
+    // The git commit keeps the trailer of its first export, naming the
+    // changeset the restore lost.
+    let message = changeset(&server, &now)["message"].clone();
+    let message = message.as_str().unwrap_or_default();
+    assert!(message.starts_with("add c.txt\n"), "{message}");
+    assert!(
+        message.contains(&format!("Leep-Changeset: {after}")),
+        "{message}"
+    );
+    assert_trees_match(&client, root, &remote, "restored");
+}

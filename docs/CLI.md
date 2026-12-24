@@ -23,7 +23,7 @@ Global options, accepted by every command and listed only in `leep --help`:
 
 | Option | Effect |
 |---|---|
-| `--server URL` | Server URL; overrides `LEEP_SERVER`, which overrides `.leep/config.json`. |
+| `--server URL` | Server URL; overrides `LEEP_SERVER` and `.leep/config.json`, and is never checked against either. |
 | `--token TOKEN` | Bearer token; overrides `LEEP_TOKEN`, the agent environment's token file, `.leep/config.json` and the stored login, in that order (see "Where the token comes from"). Prefer `LEEP_TOKEN`: a flag is visible in process listings. |
 | `--json` | Print results as JSON (usually the raw `/v1` response), and errors as one JSON document (below). |
 | `--color WHEN` | `auto` (default), `always` or `never`; see "Colour and paging". |
@@ -172,7 +172,8 @@ reflog syntax (`main@{1}`; use `leep reflog`) fail with exit 1.
 ### Where two revisions parted
 
 `leep merge-base A B` prints the full id of the newest changeset both have in
-their history (`--json`: `{"base": "ID"}`). When they share no history it
+their history (`--json`: `{"base": "ID"}`, and the fields on squashes in
+"A branch stacked on a squashed branch"). When they share no history it
 exits 4. `A` is in `B`'s history exactly when the answer is `A`'s own id, so
 a script can check that a branch holds all of `main`:
 
@@ -228,9 +229,11 @@ whose user is `user`, would all commit under it.
 Blank values count as unset. `amend` keeps the author unless given
 `--author`.
 
-`leep config` reads and writes Leep's own settings: `author`, and
-`land.require-ref` (see "Naming the ref of every land"). Any other key is a
-usage error (exit 2) that lists the supported ones. It needs no server.
+`leep config` reads and writes Leep's own settings: `author`,
+`land.require-ref` (see "Naming the ref of every land"), and `server`
+(see "LEEP_SERVER and a working copy's server"). Any other key is a
+usage error (exit 2) that lists the supported ones. Only setting `server`
+asks a server.
 
 | Command | Effect |
 |---|---|
@@ -245,6 +248,73 @@ one of `env`, `repo`, `user`, `git`, `login`, or `server` when nothing local
 names an author (then `author` is `null`); after a set or unset it is the
 level written (`repo` or `user`). A value with a line break or another
 control character is refused (exit 1); so is an empty one: use `--unset`.
+
+## LEEP_SERVER and a working copy's server
+
+A working copy records its server in `.leep/config.json`. `LEEP_SERVER`
+naming another one is usually an environment exported for a different
+checkout, so, without `--server`
+([ADR 0136](adr/0136-leep-server-against-the-working-copy.md)):
+
+- **Refused** before any request, exit 1, `--json` code
+  `server_mismatch`, naming both servers: every command that writes to
+  the server or writes the working files or folders from what it answers.
+  That is `commit`, `amend`, `land`, `sync`, `rebase`, `merge`,
+  `cherry-pick` and `revert` (with or without `--abort`), `switch` (and
+  `-c`), `checkout`, `restore`, `reset`, `apply`, `resolve --ours` and
+  `--theirs`, `bisect` except `bisect log`, `branch NAME`, `tag NAME`,
+  `undo`, `stash` except `stash list` and `stash show`, `review approve`,
+  `reject`, `withdraw`, `request` and `cancel`, `checks post`,
+  `session start`, `update` and `end`, `note add`, `retract`, `report`
+  and `endorse`, `work start`, `agent spawn` and `revoke`, `workspace add`
+  and `remove`, and `auth agent`.
+- **One warning**, `leep: warning: LEEP_SERVER (...) is not this working
+  copy's server (...)` on stderr, then the command reads from
+  `LEEP_SERVER` as before, its stdout and exit code unchanged: every other
+  command that runs in a working copy and asks a server (`status`, `log`,
+  `show`, `cat`, `diff`, `refs`, `whoami`, `review status`, `note list`,
+  ...), and `auth login`, `auth status`, `auth token` and `auth logout`.
+  `auth login` is let through: it sends only the token it is given or
+  gets, and keeps it for the server it names.
+- **Not checked**, and no warning: commands that need no server or no
+  working copy (`init`, `clone`, `keygen`, `completions`, `cache`,
+  `private`, `env`, and `config`, whose `server` key asks only the address
+  it is given), and `upgrade`, which downloads from the release site and,
+  for a release on `LEEP_SERVER`'s own origin, may send the working
+  copy's token there (open until the token change, ADR 0136).
+- A working copy that is there but cannot be read (a broken
+  `.leep/config.json`), or a current directory that cannot be read,
+  cannot be shown to match: the commands above refuse, saying so, and the
+  others warn. Outside any working copy nothing is checked.
+- `--server URL` is always meant and is not checked, except by
+  `workspace add`: a workspace records its origin's server, so
+  `--server` naming another server is refused before anything is made.
+
+The two match when they name the same address: scheme and host without
+case, `:443` or `:80` as no port, without a trailing slash, the same path.
+`https` for a recorded `http` of the same host matches; the reverse does
+not. Names are not resolved, so `localhost` and `127.0.0.1` are two
+servers. Credentials are never printed.
+
+When the server really moved, `leep config server URL` records the new
+address. It takes the working copy lock, and refuses without a base, or
+unless the new address answers for the base changeset with that changeset
+(its id and its hash). It asks with `--token` (used, never stored),
+`LEEP_TOKEN`, or a login stored for the new address; never with the token
+in `.leep/config.json` or the agent environment's token file, which were
+for the old one. `LEEP_EXTRA_HEADERS` go with that request, as with every
+request, so a mistyped address receives them. Afterwards it says when
+`.leep/config.json` or the agent environment keeps a token, which later
+commands then send to the new address, and when linked workspaces (`leep
+workspace list`) still name the old address (`workspaces_left` in
+`--json`): run it in each. Nothing the probed address chooses is shown
+or kept: a failure is told in Leep's own words (the HTTP status, no
+answer, the host of a redirect elsewhere, or "did not answer as a Leep
+server with this base"), never with the answer's text, and its version
+and features headers are not read, so they reach neither the version
+note nor `version-check.json`. `leep
+config server` prints the recorded address; `--global` and `--unset` are
+refused.
 
 ## Commit messages
 
@@ -442,7 +512,7 @@ of the operator's and no server stores it
 
 | Command | Effect |
 |---|---|
-| `leep whoami` | The principal on the first line alone, then `kind`, `role`, `lineage` (root `>` ... `>` you, for a delegated identity), the grants (`refs`, `paths`: `any` when unrestricted; `checks`; `may review`, `may spawn`), `expires` (UTC and how long from now, or `never`), then what is known here: `server: URL (from --server \| LEEP_SERVER \| this working copy's .leep/config.json)`, `token: from SOURCE` (see below; `none` when no token is sent), `working copy: DIR, ref REF, base ID`, and the session key and model in force with where each comes from. When the server cannot be asked or refuses the token, it prints the local lines on stderr before the error, so the server asked and the token sent are always named. `--json` prints `GET /v1/whoami` plus `local: {server, server_source, token_source, token_file?, working_copy, target_ref, base, session, model}`. Works outside a working copy. |
+| `leep whoami` | The principal on the first line alone, then `kind`, `role`, `lineage` (root `>` ... `>` you, for a delegated identity), the grants (`refs`, `paths`: `any` when unrestricted; `checks`; `may review`, `may spawn`), `expires` (UTC and how long from now, or `never`), then what is known here: `server: URL (from --server \| LEEP_SERVER \| this working copy's .leep/config.json)`, `token: from SOURCE` (see below; `none` when no token is sent), `working copy: DIR, ref REF, base ID`, and the session key and model in force with where each comes from. When the server cannot be asked or refuses the token, it prints the local lines on stderr before the error, so the server asked and the token sent are always named. `--json` prints `GET /v1/whoami` plus `local: {server, server_source, token_source, token_file?, working_copy, recorded_server?, server_mismatch, target_ref, base, session, model}`; in a working copy whose server `LEEP_SERVER` does not name, a `mismatch:` line names both. Works outside a working copy. |
 | `leep agent spawn NAME [--ttl D] [--role read\|write] [--ref P]... [--path P]... [--check C]... [--review] [--spawn] [--token-file F]` | Make `<you>/NAME` with at most your own grants (the server refuses wider ones). `--ttl` takes seconds or a number with `s`, `m`, `h` or `d`. Prints the name, grants, expiry and `token: ...` once; no server keeps it. The same identity works on every server that lists the operator's signing key. A server without the signing key spawns nothing (exit 1, `login_unavailable`). With `--token-file F` the token goes to a new file of mode 0600 instead (an existing file is refused before anything is made) and is printed nowhere. `--json` prints the server's answer: `agent` (`name`, `grants`, `expires`), `lineage` and `token` (or `token_file`). |
 | `leep agent list [--all]` | Since ADR 0119 no server stores identities, so the server refuses (exit 1) and says so; `leep whoami` with a child's token shows its grants. |
 | `leep agent revoke NAME` | Refused likewise (exit 1): the operator revokes a name, and everything under it, in the tokens file's `signed.revoked`. Tokens are short-lived (an hour by default). |
@@ -882,6 +952,8 @@ what lands. Before anything is made, it refuses:
 | The branch has commits this copy lacks | 1 | `leep sync`, look at them |
 | With `--exact`: the target has changesets the branch lacks | 5 | `leep merge main`, `leep land --ref BRANCH`, run the checks again |
 | The target has moved, and the two have merged each other, or the branch has more than 64 changesets | 5 | the same; the branch's own changes cannot be told from the target's |
+| The branch was started on a review ref that landed as a squash, and the server counts that squash | 5 | `leep merge main`, `leep land --ref BRANCH`, run the checks again |
+| The target holds the branch up to a commit as a squash, and a merge against the old base would lose what the branch did since | 5 | the commands printed: a new ref from the target with the branch's own commits ("A branch stacked on a squashed branch"); `--against-old-base` goes on all the same |
 | The branch changes no file, and its head is not in the target's history | 6 | nothing to land (a head in it, as with no commits of its own or a branch behind the target, exits 0: below) |
 
 Then it compares the new changeset with the branch's head, and lands it only
@@ -948,6 +1020,86 @@ if no file differs.
   squash when it merges the target.
 
 `--json` adds `squashed: {ref, head, changeset}` to the land's answer.
+
+**A branch stacked on a squashed branch.** Branch B was started on review
+ref A, and A has since landed as one squash. A merge of `main` into B, or a
+squash of B, that takes the trunk from before A as the base loses, without
+a word, any commit of B that undoes part of A: A's change comes back. That
+is the base whenever the server does not record what the squash holds, or
+does not count it. Whenever the lower ref has been squashed, the safe way
+on is a new ref from the target holding only B's own commits:
+
+```sh
+leep switch -c review/b-2 main
+leep cherry-pick ID               # each of B's own commits, oldest first
+```
+
+`leep merge REV` and `leep land --squash` look for this before they change
+anything, and stop with exit 5 when they see it:
+
+- When the server counts what squashes hold and that gives another base
+  than the plain one, `leep merge` uses it and is right. `leep land
+  --squash` works from the plain base, so it refuses: the squash would
+  start from before the squash on the target; `leep merge main` first.
+- Otherwise the client looks for a changeset on the target, since the
+  plain base P, whose tree equals that of a commit C of B since P (P's own
+  tree does not count). Such a pair means the target holds B up to C. Each
+  path P to C changed is then merged here, with the server's own line
+  merge, twice: against P, as the command would, and against C. Where the
+  merge against P is clean and gives another file, or another mode, than
+  the one against C, the command stops and names up to five such paths.
+  A merge against P that conflicts there loses nothing and goes on to the
+  conflict. When the equal trees pair up in more than one way it stops too,
+  rather than guess.
+- When C is B's tip, the target holds all of B. Where the target still
+  has all of B's files, `leep land --squash` says so and lands nothing.
+  Otherwise it depends on the server. One that counts squashes gives B's
+  tip as the base, so `leep land --squash` refuses as above, and after
+  `leep merge main` (which keeps what the target reverted) nothing is left
+  to land; `--against-old-base` lands B's files again on purpose. On a
+  server that does not count them, `leep land --squash` goes on without
+  this look: landing B's files again, over what the target reverted since,
+  is what it asks for. `leep merge` there runs the look as above: there is
+  nothing to merge, and against P it would bring back what the target
+  reverted since, so it stops, says the target holds all of B, and prints
+  a new ref from the target as the way on.
+- The stop prints the commands of the way out, quoted for the shell: a
+  free name for the new ref (`BRANCH-2`, or the next free one), started
+  from the target's ref, or from its id when REV is not a ref, and one
+  `leep cherry-pick` for each of B's commits that is neither in C's history
+  nor on the target. When B holds merges since C it names them and prints
+  no list, since a list would not hold what the merges resolved.
+- Texts are read up to 32 MiB in all, smallest paths first, and priced
+  as the server prices a merge (ADR 0122), within one budget for the whole
+  look; a path past either is named as not compared, and the command
+  stops for it too. The price covers a merge's two diffs, not the
+  refinement of its conflict regions, so the time is measured, not
+  bounded: about two seconds at worst in the cases measured.
+- `--against-old-base` goes on all the same, with the old base, and loses
+  what the message names.
+
+The look costs two log requests, three when the target has more than 64
+changesets since P. When it finds a pair it reads three diffs (P to C, C to
+B's tip, P to the target's head) and the texts it merges, in batches where
+the server can, and merges them within the budget above. When the history
+since P is longer than it reads (256 changesets on B, 10,000 on the target)
+or a request fails, it prints one warning line and goes on. `leep --json
+merge-base A B` shows what the server knows: `base` counts no squash,
+`bases` lists the bases counting squashes, `squash` is the squash that
+makes them differ, and `squashes_counted` says whether the server counts
+squashes at all (an older server leaves the three out).
+
+What the look cannot see: when A got more commits after B started on it,
+no tree of B equals the squash's. A merge against P then conflicts where B
+and A's later commits meet, but a commit of B that undoes part of A
+elsewhere can still be lost without a conflict, and nothing warns. Copy
+B's own commits as above.
+
+Whether a squash is recorded shows when it lands: `leep land --squash`
+prints `note: the server does not record what a squash holds` when it is
+not, and such a squash never will be. A recorded squash counts only once
+the operator has run `leep-server index-squash-holds` (OPERATIONS.md,
+"Upgrading", step 6). A land's replay of a stack counts no squash.
 
 ### After a switch that failed
 
@@ -1359,13 +1511,17 @@ cherry-pick, revert, stash apply, sync or land) that is killed while
 writing cannot undo them: the files it was about to write were recorded
 first, so until `leep checkout --force BASE` puts the base's files back,
 `leep status`, `leep commit`, `leep squash`, `leep checkout` without
-`--force` and the commands that write files refuse and name them. That
-checkout discards every uncommitted edit in the working copy, not only
-these files: copy any edit you want to keep elsewhere first. Files among
-them the base does not have stay, and are yours to delete. If the command
-was a `leep sync` that had taken a snapshot of your edits, the refusal does
-not name the snapshot. A merge or pick cut off this way is not recorded,
-so run it again. `leep restore PATH` puts a file back to its base version.
+`--force`, `leep restore`, `leep resolve` and the commands that write
+files refuse and name them. That checkout also drops every other
+uncommitted edit in the working copy, not only these files: copy the files
+you changed out of the folder first (`leep diff --stat` lists them). Files
+among them the base does not have stay, and are yours to delete. If the
+command was a `leep sync` that had taken a snapshot of your edits, the
+refusal does not name the snapshot. A merge, cherry-pick or revert is
+recorded with the files before its first write, so one cut off this way is
+refused with `leep merge --abort` (or `cherry-pick`, `revert`) instead,
+which puts back only what it wrote and keeps every other change
+("Giving up a merge, cherry-pick or revert" below).
 
 ## Resolving a conflicted file
 
@@ -1397,6 +1553,48 @@ sides changed identically does not make the lines next to it conflict
 ([ADR 0071](adr/0071-criss-cross-merges-check-every-base.md) covers the
 criss-cross case: a file one side never touched after both lines merged
 the same work).
+
+## Giving up a merge, cherry-pick or revert
+
+`leep merge --abort`, `leep cherry-pick --abort` and `leep revert --abort`
+throw away only what the operation wrote: each path it wrote or removed goes
+back as the base has it, with any edits made to it since, and each file it
+created is removed, an ignored one too. Every other change stays as it is,
+and the output names both lists: `Aborted the cherry-pick; ... (2 changes
+discarded: a.txt, b.txt)`, then `Kept as they are, as the cherry-pick did not
+write them: c.txt`. `--json` gives `discarded` (the count of the discarded
+paths only), `discarded_paths`, `kept_paths`, `not_reached_paths` and
+`sure`.
+
+The operation records every path it writes, with the content it writes
+there, before its first write. When it was cut off while writing, a path goes
+back only where the disk holds what the operation wrote there; one it had not
+reached yet, or one edited since, is kept and named (`Kept as they are, as the
+cherry-pick was cut off before it wrote them or they were edited since`).
+The abort records the paths it puts back before its first write, too: while
+it is cut off, other commands refuse and name `leep cherry-pick --abort`,
+which runs it again to the end. Each path is looked at again just before it is
+written, so a file edited after the abort looked at it is not written over:
+the abort stops and says so, and running it again keeps that file. The list
+of discarded paths is recorded before the first write as well, so the run
+that finishes a cut-off abort names what the earlier run threw away along
+with its own. While a write is cut off, `leep restore` and `leep resolve`
+refuse too.
+
+When the operation stops part way and cannot put back every file it wrote
+(a folder that became read-only, say), it stays recorded with them, so
+`leep cherry-pick --abort` (or `merge`, `revert`) puts them back later and
+keeps every other change; the hint names it.
+
+A stop recorded by an older leep, which did not record every path it wrote
+(`sure` is `false`), still throws away, and names as discarded, the edits
+of the paths it conflicted on and of the files it added: those it knows it
+wrote. An edit of any other path is kept, as the abort cannot tell whether
+the operation wrote it, and the output says so. An older leep cut off while
+writing left no record of the operation: commands then refuse and name
+`leep checkout --force`, which also drops every other uncommitted edit, so
+copy the files you changed (`leep diff --stat` lists them) out of the folder
+first.
 
 ## Resolving a conflicted land
 
@@ -1444,7 +1642,27 @@ changesets; a revert that was itself reverted later is not named), or
 `--json` lists them in `skipped` (`[{commit, original, landed_as,
 reverted_by}]`, empty when none). When every changeset was left out, the
 ref does not move and the land says `Nothing new landed: REF already had
-every commit of this land`; it still exits 0. `leep cherry-pick` of a
+every commit of this land`; it still exits 0. A cherry-pick made on a base that had
+the change (its original, what that was copied from, or a copy of either;
+bringing back a change reverted since) is not skipped: it lands or
+conflicts like any change. One made on a base that lacked it is skipped
+when the ref's history has the original, even if the ref reverted it
+since, as git does; to bring the change back then, revert the revert
+(`leep revert R`). When the base's history is too long for the server to
+check, the cherry-pick is not skipped: where the ref still has the
+change, an empty changeset with its message lands; where the ref reverted
+it, the change comes back; where the ref changed those lines since, it
+conflicts. When what the original was copied from has since been swept
+(its review ref deleted and the retention passed), or the original is a
+copy an older server made, the server reads the base's whole history
+instead, and skips the cherry-pick only when that history is short
+enough. A changeset of the base with the original's author, time and
+message, which every copy keeps, counts as having the change, even one
+only alike. A copy that changes nothing, of a
+changeset whose own copy is already on the ref (what an older `leep sync`
+made of a commit that had landed), is skipped too; so is a cherry-pick
+that comes out empty because the ref already has its change.
+`leep cherry-pick` of a
 changeset already in the base's history is refused as before, with the
 same `leep revert R` hint when R keeps its change out. When a changeset of the stack still
 clashes with the head on its own while the stack merges as a whole,
@@ -1454,6 +1672,17 @@ the stack's combined change applied, and asks for one `leep commit` and
 `leep land`, as after a conflict. The server no longer lands such a stack as
 one copy of its top, which carried every member's change, other authors'
 included, under the top's message.
+The clean files a land answers leave out the changes of the changesets it
+skipped. A file the stack edited on top of a skipped change, and every
+path above or below it, is a conflict between the ref's version and the
+stack's own file, every difference marked; without markers when one side
+has no file, and `leep commit` then refuses until `leep resolve FILE`.
+The stack's side of such a conflict still holds the skipped change. Where
+the ref has reverted or changed those lines since, they are marked as a
+difference like the rest, and taking the stack's version there brings the
+skipped change back, so keep only the lines your stack meant to change;
+where the ref still has the change, both sides agree on those lines and
+nothing is marked there.
 
 `leep search` asked while the server sheds searches (503 with
 `Leep-Refused`) asks again up to 4 times within 30 s, saying so on stderr
@@ -1640,9 +1869,13 @@ wins over the folder's key, so `add` warns when yours differs.
 working copy list the target's files once, skip every blob already in the
 object cache, and download the rest:
 
-- from a server whose `GET /v1/ready` lists the `blob-batch` feature, up to
-  1024 blobs (8 MiB) to a request, four requests in flight (ADR 0111): a
-  cold checkout of 1,500 files is a handful of requests;
+- from a server that lists the `blob-batch` feature, up to 1024 blobs
+  (8 MiB) to a request, four requests in flight (ADR 0111): a cold checkout
+  of 1,500 files is a handful of requests, and a move that needs at most 64
+  blobs under 1 MiB in all is one. The features come with every answer
+  (the `Leep-Features` header, ADR 0120), so this costs no extra request;
+  `GET /v1/ready` is asked only when no answer named a feature (something
+  in between dropped the header);
 - from an older server, one request per blob, `LEEP_DOWNLOAD_JOBS` (32) at a
   time.
 
@@ -1651,9 +1884,124 @@ a terminal a `downloading N/M files` line shows progress for checkouts of
 more than 200 files. To see which path a server takes, look for
 `blob-batch` in the `features` of
 `curl -s -H "Authorization: Bearer $LEEP_TOKEN" "$LEEP_SERVER/v1/ready"`.
+
 Measured over a link adding 100 ms to each request, a cold `leep init` of
 1,500 files (14 MB) takes 0.5 s and 7 requests batched, 5 s from an older
 server, and 152 s one blob at a time as CLIs before parallel downloads did.
+
+Commits are batched the same way: to a server that lists
+`blob-upload-batch`, new files up to 1 MiB go up to 1024 to a request,
+four requests in flight (ADR 0111's framing, ADR 0134).
+
+## How files are written
+
+Every command that writes a file into the working copy (checkout, switch,
+sync, merge, restore, resolve, land's conflicts and the rest) writes it in
+full to a temp file in `.leep/tmp` and renames it into place, so a crash
+leaves either the old file or the new one, never half of one. A command
+killed part way leaves its temp file in `.leep/tmp`, which `status` never
+reads; the next command that writes files there clears it. Where a folder
+inside the working copy is on another file system than `.leep` (a mount),
+the rename cannot cross: the temp file is written beside the target as
+`.NAME.leep-tmp-PID-N`, after a record naming it is written to `.leep/tmp`.
+A kill there can leave that file in the tree for `status` to list until the
+next writing command removes it, by its record, so a file of yours with
+the same shape is never removed. Versions of leep from before this wrote
+every temp file beside its target as `.NAME.leep-tmp-PID`, so a kill could
+leave one that a commit would record. `status`, `commit` and `amend` now
+warn about a new file of that shape next to a tracked `NAME`, but still
+list and commit it and never delete it: delete it yourself unless it is
+yours.
+
+A command that moves the working copy checks your files for local changes
+first, then downloads what it will write, which can take minutes. A file
+edited, created or deleted meanwhile would be overwritten, so every file it
+is about to write or remove is checked again after the downloads (and, for
+`sync`, `land` and `apply`, against the status they took before asking the
+server), and once more just before it is written:
+
+- Changed before the first write: the command stops with
+  `PATH changed while leep was downloading the files to write; nothing was
+  written, and your edits are kept` (exit 1). The working copy is as it
+  was, with your edit; commit or stash it, then run the command again.
+- Changed after `checkout`, `switch`, `sync` without local changes, `init`
+  or `clone` began writing: the edited file is left as it is and the
+  checkout stops, saying how many files it wrote. The working copy is part
+  way to the target and commands refuse until that checkout is finished,
+  `commit` and `stash` included. `leep checkout --force ID` finishes it, and
+  overwrites every file that differs from `ID`, so the error names every
+  file that holds neither what it held before nor what the checkout writes:
+  copy those elsewhere, run it, then put them back. A checkout run again
+  without `--force` refuses the same way, with the same list.
+- Changed after `merge`, `rebase`, `cherry-pick`, `revert`, `stash apply`,
+  `sync` carrying local changes, `land` (the local rebase of a stack that
+  conflicts) or `apply` began writing: what the command wrote is put back,
+  your edit is kept, and you can run it again. Two kinds of file are not
+  put back, and the error, written once the put back is done, names each:
+  - One it changed and you changed again afterwards, or changed while it
+    was writing, is left as you made it.
+  - One it cannot write back (say its folder became read-only) is left
+    holding what the command wrote, and commands refuse until
+    `leep checkout --force BASE`, with the base the error names (or the
+    target ref for a working copy with no base). That puts back the files
+    the base has, as committed; it overwrites every edited file and does
+    not bring back uncommitted changes, so copy those elsewhere first and
+    back afterwards. A file the base does not have stays holding what the
+    command wrote: delete it, or, if it held something before (an
+    untracked file of yours), replace it with that.
+
+  For each such file that existed before, the error says where what it
+  held before the command can be had again: a copy in
+  `.leep/saved/SECONDS-PID/`, kept with its kind (a link stays a link; a
+  second copy of a name, which a file system that ignores case would
+  merge, gets a number); the snapshot `sync` and `land` save your changes
+  in first (`leep cat SNAPSHOT PATH`); or the committed version, named
+  only when the file held no uncommitted changes. If no copy can be made,
+  the error says why. `leep apply`, which takes no snapshot, copies a file
+  holding uncommitted changes there before it writes over it, and refuses
+  to write over it if the copy fails; for a file it then cannot put back,
+  that copy is the only one of your changes. Its copies go once it
+  succeeds, or once everything it wrote is put back. Leep never clears
+  `.leep/saved` otherwise: delete it by hand when you no longer need it.
+
+  `sync` and `land` save your changes as a snapshot first. When they
+  cannot put everything back, the error names the snapshot and the steps
+  that move your changes onto the new base: `leep checkout --force NEW`
+  (which also overwrites edits made after the command began, which the
+  snapshot does not hold), delete the new files it names and any other
+  file `leep status` then lists (`stash apply` needs a clean working
+  copy), then `leep stash apply SNAPSHOT`.
+
+Where the file system ignores case (macOS and Windows by default), a
+command that writes `A.txt` also makes `a.txt` exist; that is its own
+write, not an edit, so it does not stop for it, while an edit made to that
+file afterwards still stops it. A commit that renames `Read.txt` to
+`read.txt` (or a directory, only in case) is written by removing the old
+name first; until then `read.txt` opens the old file, so the checks before
+the first write look at `Read.txt`, and an edit to it stops the command.
+That holds only when the folder lists `Read.txt` and no `read.txt`: a
+folder that keeps case can hold both as two files. A directory renamed
+only in case gets its new spelling only if removing the old files empties
+it; one that still holds an untracked or ignored file keeps that file and
+its old spelling, and the renamed files go into it. `--force` discards
+edits, so it does not check. What is left: an edit made
+in the instant between a file's last check and its rename is still
+overwritten, and an edit that keeps a file's size and modification time
+(possible on file systems with coarse timestamps, within the same tick) is
+not seen. `restore` writes the files you name without these checks.
+A writing command clears `.leep/tmp` when it starts, which is safe because
+the working copy lock keeps two from writing at once; where locks do not
+work (some network file systems), two writing commands run together can
+make one of them fail.
+
+An `init` or `clone` killed after it made `.leep` but before it wrote any
+file leaves a working copy with nothing checked out: `status` says "no base
+yet" and, when the target ref has a head, that `leep sync` checks it out;
+`init` there again is refused with the same hint. One killed while writing
+leaves a checkout part way, which `leep checkout ID` finishes, as the
+refusal of every other command says. (`clone` into a new folder builds it
+under another name and renames it at the end, so a killed clone leaves no
+working copy at that name.)
 
 ## Windows and macOS file systems
 
@@ -1726,6 +2074,7 @@ line, in addition to the usual text on stderr:
 | `not_found` | 4 | Something named does not exist. |
 | `conflict` | 5 | Conflicts to resolve, or (with `retryable: true`) a concurrent update that won. |
 | `nothing_to_do` | 6 | Nothing to record. |
+| `server_mismatch` | 1 | `LEEP_SERVER` names another server than the working copy's, or the working copy cannot be read to tell, and the command would write; or `workspace add --server` names another server. Nothing was sent (ADR 0136). |
 
 When the server named the error (servers since error codes; see
 [FORMATS.md](FORMATS.md), "Error codes"), the object also carries
@@ -1817,8 +2166,9 @@ changeset yet (exit 1: commit first, or name a ref).
 
   | Variable | Effect |
   |---|---|
-  | `LEEP_SERVER` | Server URL; `--server` overrides it, and it overrides `.leep/config.json`. |
+  | `LEEP_SERVER` | Server URL; `--server` overrides it. In a working copy whose recorded server it does not name, commands that write refuse and others warn (see "LEEP_SERVER and a working copy's server"). |
   | `LEEP_TOKEN` | Bearer token; `--token` overrides it, and it overrides the agent environment's token file, `.leep/config.json` and the stored login. |
+  | `LEEP_GITHUB_URL` | For tests only: the GitHub web origin (default `https://github.com`) that `leep auth login` asks for a device code and polls, when the server logs in with GitHub. Never set it in real use: the login would go to another site. |
   | `LEEP_AGENT_ENV` | The agent environment file to use instead of the working copy's `.leep/agent.json` (see "The agent environment"). |
   | `LEEP_EXTRA_HEADERS` | Extra headers sent on every request, one `Name: value` per line (for a server behind a gateway such as Cloudflare Access: `CF-Access-Client-Id` and `CF-Access-Client-Secret`). They and the token go only to the server's address and to what it redirects to on the same host and port, http to https included. A redirect to any other address is not followed; the command fails and names it, which usually means the gateway wants a login because its service token is missing or expired. `leep upgrade` follows a release site's redirects to another host, without them. A malformed line fails every command with a user error naming the line; values are never printed. The token's `Authorization` wins over one given here. |
   | `LEEP_AUTHOR` | Author of new changesets; `--author` overrides it, and it overrides `leep config author` (see "Author of new changesets"). |
@@ -1828,7 +2178,11 @@ changeset yet (exit 1: commit first, or name a ref).
   | `LEEP_CACHE_DIR` | Local blob cache, shared by every working copy (default `$XDG_CACHE_HOME/leep/objects`, else `~/.cache/leep/objects`). Point it at an empty directory to time a cold checkout. `leep cache` shows and prunes it (see "The object cache"). |
   | `LEEP_LOCK_WAIT` | Seconds a command waits for another one in the same working copy to finish (10; `0` fails at once with exit 5). See "One command at a time in a working copy". |
   | `LEEP_SESSION_WARN` | `0` silences (for this command; its session is still recorded) the warning a command that changes the working copy prints when a different agent session (`LEEP_AGENT_SESSION`) changed it in the last 15 minutes. See "One command at a time in a working copy". |
+  | `LEEP_LIST_BY_DIFF` | `0` makes every move to another changeset (switch, checkout, sync, the checkout after a land, reset, and the conflict paths of merge, cherry-pick, revert and land) list all of the target's files, as before ADR 0137, instead of building the list from the working copy's record and one diff, proven against the target's root tree. |
   | `LEEP_BLOB_BATCH` | `0` turns off batched blob downloads (`POST /v1/blobs/batch`, ADR 0111): a checkout then fetches each missing blob with its own request, as against a server without the `blob-batch` feature. |
+  | `LEEP_BLOB_UPLOAD_BATCH` | `0` turns off batched blob uploads (`POST /v1/blobs/upload`, ADR 0134): a commit then sends each new file with its own `PUT`, as to a server without the `blob-upload-batch` feature. |
+  | `LEEP_LIST_BY_DIFF_LIMIT_MS` | For tests only: the limit in milliseconds on the two requests that prove a move's file list (default 10 s), after which the move lists all files. |
+  | `LEEP_UPLOAD_BATCH_TIMEOUT_SCALE` | For tests only: a positive integer that divides each batch upload's timeout, so a test of a slow link times batches out in seconds. Never set it in real use: batches would time out and step down to single `PUT`s on a normal link. |
   | `LEEP_UPLOAD_JOBS` | Blob uploads in flight at once when `commit`, `amend`, `sync` or `stash` send new files (32). A server that caps a token's requests in flight lower answers some with `429`: each round of those halves the number, and the refused file is sent again after the stated pause (up to 8 tries; a pause over 10 s fails the command). |
   | `LEEP_DOWNLOAD_JOBS` | Blob downloads in flight at once when `init`, `checkout`, `sync` or another command that moves the working copy fetches files missing from the cache (32). A download that gets no answer, stalls (30 s per try, plus 1 s per 32 KiB of the file, at most 300 s) or gets a 5xx is tried up to four times with jittered backoff; a 429 or a busy 503 is retried by the client after its `Retry-After`; a 4xx fails at once, and once one download has failed for good the others stop retrying. |
   | `NO_COLOR`, `CLICOLOR_FORCE`, `CLICOLOR` | Colour, as above; output to a pipe is plain unless `CLICOLOR_FORCE` is set. |

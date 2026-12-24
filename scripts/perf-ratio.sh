@@ -2,8 +2,10 @@
 # The ratio bench (ADR 0081; docs/PERFORMANCE.md, "Ratio bench in CI"): run
 # a base server (A) and a changed one (B) in turn on this machine, A B A B,
 # under a short leep-land-bench and a 200-agent leep-swarm, and compare the
-# runs with leep-perf-compare. Counts gate hard; wall-time ratios gate only
-# on collapses, and a check whose two A runs disagree is inconclusive.
+# runs with leep-perf-compare. A warm-up run of the base comes first and is
+# shown but not judged: on CI runners the first run was the slowest. Counts
+# and work per land gate hard; wall time gates only on collapses (p99 only
+# when both B runs are slow); pool peaks are shown and not judged.
 #
 # Usage:
 #   scripts/perf-ratio.sh --pg postgres://user@host:5432/postgres \
@@ -36,7 +38,7 @@ while [ $# -gt 0 ]; do
     --base) base=$2; shift 2 ;;
     --pr) pr=$2; shift 2 ;;
     --out) out=$2; shift 2 ;;
-    -h|--help) sed -n '2,26p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,28p' "$0"; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -85,23 +87,43 @@ run() {
   db=leep_perf_${name}_$$
   psql -q "$pg" -c "DROP DATABASE IF EXISTS $db WITH (FORCE)" -c "CREATE DATABASE $db" >/dev/null
   local url=$base_url/$db
-  port=$((port + 2))
-  local api=http://127.0.0.1:$port metrics=http://127.0.0.1:$((port + 1))
-  RUST_LOG=warn "${server_cpus[@]}" "$bin/leep-server" --listen "127.0.0.1:$port" \
-    --metrics-listen "127.0.0.1:$((port + 1))" --meta "$url" --blobs "file://$dir/blobs" \
-    --meta-pool-size "$POOL" >"$dir/server.log" 2>&1 &
-  server_pid=$!
-  for _ in $(seq 1 100); do
-    curl -sf "$api/v1/health" >/dev/null 2>&1 && break
-    sleep 0.2
+  # Ports this script picks, so that a base server of any age works (one
+  # older than the listening lines' log target says nothing at warn). The
+  # start is ours only once our pid owns both sockets: a port taken
+  # meanwhile makes our server exit on the bind error, and the bench would
+  # otherwise drive whatever answers there; then the next ports are tried.
+  local api="" metrics="" started=""
+  for _ in $(seq 1 10); do
+    port=$((port + 2))
+    port_free "$port" && port_free $((port + 1)) || continue
+    RUST_LOG=warn "${server_cpus[@]}" "$bin/leep-server" --listen "127.0.0.1:$port" \
+      --metrics-listen "127.0.0.1:$((port + 1))" --meta "$url" --blobs "file://$dir/blobs" \
+      --meta-pool-size "$POOL" >"$dir/server.log" 2>&1 &
+    server_pid=$!
+    own=0
+    wait_own "$server_pid" "$port" $((port + 1)) || own=$?
+    if [ "$own" = 0 ]; then
+      started=1
+      break
+    fi
+    [ "$own" = 2 ] && die "$name: cannot show which process listens on 127.0.0.1:$port (needs ss that shows processes, or lsof), so an answer there may not be our server's"
+    # A server that lost its port exits on its own; give it the time to
+    # say why before stopping it.
+    for _ in $(seq 1 25); do kill -0 "$server_pid" 2>/dev/null || break; sleep 0.2; done
+    kill "$server_pid" 2>/dev/null || true; wait "$server_pid" 2>/dev/null || true; server_pid=""
+    grep -q "Address already in use" "$dir/server.log" ||
+      { cat "$dir/server.log" >&2; die "$name: server did not start"; }
+    echo "   $name: port $port or $((port + 1)) was taken; trying the next ones"
   done
-  curl -sf "$api/v1/health" >/dev/null || { cat "$dir/server.log" >&2; die "$name: server did not start"; }
+  [ -n "$started" ] || die "$name: no free ports in 10 tries"
+  api=http://127.0.0.1:$port metrics=http://127.0.0.1:$((port + 1))
   echo "== $name ($bin): land bench, $LAND_AGENTS agents for ${LAND_SECONDS}s"
   local cpu0 tx0
   cpu0=$(server_cpu_ticks) tx0=$(db_commits "$db")
   "${load_cpus[@]}" "$pr/leep-land-bench" --server "$api" --metrics "$metrics" --target land \
     --agents "$LAND_AGENTS" --duration "$LAND_SECONDS" --files 2 --json "$dir/land.json" \
-    >"$dir/land.txt"
+    >"$dir/land.txt" || { alive "$name" "land bench" "$dir"; die "$name: the land bench failed"; }
+  alive "$name" "land bench" "$dir"
   # Not gated: context for reading a wall-time verdict. Equal work per land
   # with unequal wall time points at the runner, not the change.
   echo "   $name land bench: server CPU $(( ($(server_cpu_ticks) - cpu0) * 1000 / $(getconf CLK_TCK) )) ms," \
@@ -109,9 +131,68 @@ run() {
   echo "== $name: swarm, $SWARM_AGENTS agents for ${SWARM_SECONDS}s"
   "${load_cpus[@]}" "$pr/leep-swarm" --server "$api" --metrics "$metrics" --database-url "$url" \
     --agents "$SWARM_AGENTS" --think-ms 500 --duration "$SWARM_SECONDS" --ramp "$SWARM_RAMP" \
-    --json "$dir/swarm.json" >"$dir/swarm.txt"
+    --json "$dir/swarm.json" >"$dir/swarm.txt" ||
+    { alive "$name" swarm "$dir"; die "$name: the swarm failed"; }
+  alive "$name" swarm "$dir"
   kill "$server_pid"; wait "$server_pid" 2>/dev/null || true; server_pid=""
   psql -q "$pg" -c "DROP DATABASE IF EXISTS $db WITH (FORCE)" >/dev/null; db=""
+}
+
+# Stop unless the server of run $1 lived through its load $2: a server that
+# died would leave readings of whatever it answered before.
+alive() {
+  kill -0 "$server_pid" 2>/dev/null && return 0
+  local status=0
+  wait "$server_pid" 2>/dev/null || status=$?
+  server_pid=""
+  tail -n 20 "$3/server.log" >&2 || true
+  die "$1: the server exited (status $status) during the $2"
+}
+
+# Whether nothing listens on 127.0.0.1:$1 yet.
+port_free() {
+  ! (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null
+}
+
+# The pids listening on 127.0.0.1:$1, one a line, from ss where it shows
+# processes (Linux), else lsof (macOS); status 2 where neither can.
+port_owners() {
+  # Whole outputs in variables, not `| grep -q`: under pipefail a grep that
+  # ends first can fail the pipe while ss still writes.
+  local all=""
+  command -v ss >/dev/null && all=$(ss -ltnpH 2>/dev/null || true)
+  if [[ $all == *pid=* ]]; then
+    all=$(ss -ltnpH "sport = :$1" 2>/dev/null || true)
+    printf '%s\n' "$all" | grep -o 'pid=[0-9]*' | cut -d= -f2 || true
+  elif command -v lsof >/dev/null; then
+    lsof -nP -iTCP:"$1" -sTCP:LISTEN -t 2>/dev/null || true
+  else
+    return 2
+  fi
+}
+
+# Wait until the server `pid` answers /v1/health on 127.0.0.1:$2 and owns
+# the sockets on ports $2 and $3. Status 1 if it exits first, another
+# process owns one of them, or 20 s pass; 2 if no owner can be shown.
+wait_own() {
+  local pid=$1 api=$2 metrics=$3 p owners mine
+  for _ in $(seq 1 100); do
+    kill -0 "$pid" 2>/dev/null || return 1
+    if curl -sf "http://127.0.0.1:$api/v1/health" >/dev/null 2>&1; then
+      mine=0
+      for p in "$api" "$metrics"; do
+        owners=$(port_owners "$p") || return 2
+        if [[ $'\n'$owners$'\n' == *$'\n'$pid$'\n'* ]]; then
+          mine=$((mine + 1))
+        elif [ -n "$owners" ]; then
+          return 1
+        fi
+      done
+      [ "$mine" = 2 ] && return 0
+    fi
+    sleep 0.2
+  done
+  return 1
 }
 
 # User plus system CPU ticks of the running server, 0 where /proc is absent.
@@ -123,9 +204,10 @@ db_commits() {
 }
 
 started=$(date +%s)
+run w0 "$base"
 run a1 "$base"
 run b1 "$pr"
 run a2 "$base"
 run b2 "$pr"
 echo "== runs took $(( $(date +%s) - started ))s; results in $out"
-"$pr/leep-perf-compare" --a "$out/a1,$out/a2" --b "$out/b1,$out/b2"
+"$pr/leep-perf-compare" --warmup "$out/w0" --a "$out/a1,$out/a2" --b "$out/b1,$out/b2"

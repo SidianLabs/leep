@@ -159,7 +159,7 @@ pub fn entry_lines(
             line.push_str("  (merge)");
         }
         if !e.subject.is_empty() {
-            line.push_str(&format!("  {}", e.subject));
+            line.push_str(&format!("  {}", crate::fmt::prose_line(&e.subject)));
         }
         out.push(line);
     }

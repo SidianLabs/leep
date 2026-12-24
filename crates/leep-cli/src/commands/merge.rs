@@ -34,7 +34,8 @@ pub struct MergeArgs {
     /// Always create a merge commit, even when the base could fast-forward.
     #[arg(long, conflicts_with = "abort")]
     pub no_ff: bool,
-    /// Give up a merge that stopped on conflicts and restore the working copy.
+    /// Give up a merge that stopped on conflicts: put back what it wrote and
+    /// keep every other change.
     #[arg(long)]
     pub abort: bool,
     /// Author of a clean merge commit (default as for `commit --author`).
@@ -51,14 +52,20 @@ pub struct MergeArgs {
     /// Agent session of a clean merge commit, as for `commit`.
     #[arg(long, env = "LEEP_AGENT_SESSION")]
     pub agent_session: Option<String>,
+    /// Merge against the base from before a squash of part of this branch
+    /// landed on REV, even though that brings back what the branch undid of
+    /// it since (see "A branch stacked on a squashed branch" in
+    /// docs/CLI.md).
+    #[arg(long, conflicts_with = "abort")]
+    pub against_old_base: bool,
 }
 
 pub fn run(ctx: &mut Ctx, args: &MergeArgs) -> Result<i32> {
     if args.abort {
-        let Some(m) = ctx.wc.state.merge_in_progress.clone() else {
+        if ctx.wc.state.merge_in_progress.is_none() {
             return Err(CliError::user("no merge is in progress"));
-        };
-        return abort(ctx, "merge", &m.added);
+        }
+        return abort(ctx, "merge");
     }
     let key = load_key(&args.sign)?;
     ctx.require_clean()?;
@@ -68,7 +75,8 @@ pub fn run(ctx: &mut Ctx, args: &MergeArgs) -> Result<i32> {
         })?;
     let name = args.rev.as_deref().unwrap_or_default();
     let other = ctx.remote().resolve(name)?;
-    let fork = ctx.client.merge_base(&base, &other)?.base;
+    let found = ctx.client.merge_base_counting(&base, &other)?;
+    let fork = found.base;
 
     if fork == Some(other) {
         if ctx.json {
@@ -103,6 +111,30 @@ pub fn run(ctx: &mut Ctx, args: &MergeArgs) -> Result<i32> {
         return Ok(0);
     }
 
+    // A server that counts what squashes hold merges against the right base
+    // itself; otherwise look for an equal tree before anything changes.
+    let counted = matches!(found.bases.as_slice(), [b] if Some(*b) != fork);
+    if let (Some(fork), false, false) = (fork, counted, args.against_old_base) {
+        let what = format!("merging {}", crate::fmt::one_line(name));
+        let branch = ctx.wc.config.target_ref.clone();
+        match crate::stacked::check(ctx, base, other, fork, false) {
+            crate::stacked::Outcome::Clear => {}
+            crate::stacked::Outcome::Unchecked(line) => eprintln!("warning: {line}"),
+            o => {
+                // The way out starts from the target by name only when it
+                // is a ref; `@`, `main~1` or a tag are printed as the id.
+                let is_ref = matches!(ctx.client.get_ref(name), Ok(r) if r.target == Some(other));
+                let out = crate::stacked::WayOut::find(
+                    &ctx.client,
+                    &branch,
+                    is_ref.then_some(name),
+                    other,
+                );
+                return Err(crate::stacked::refusal(&o, &what, &branch, name, &out));
+            }
+        }
+    }
+
     let message = super::paragraphs(&args.message)
         .unwrap_or_else(|| default_message(name, other, &ctx.wc.config.target_ref));
     let resp = ctx.client.merge(&MergeRequest {
@@ -134,14 +166,18 @@ pub fn run(ctx: &mut Ctx, args: &MergeArgs) -> Result<i32> {
                     stats.removed
                 );
                 if let Some(s) = signed {
-                    outln!("signed as {} (key {})", s.name, s.key_id);
+                    outln!(
+                        "signed as {} (key {})",
+                        crate::fmt::one_line(&s.name),
+                        crate::fmt::one_line(&s.key_id)
+                    );
                 }
             }
             Ok(0)
         }
         MergeResponse::Conflicts { conflicts, clean } => {
             check_clean_reported(ctx, fork, other, base, &conflicts, &clean)?;
-            let base_files = crate::materialize::list_files(ctx, &base)?;
+            let base_files = crate::materialize::target_files(ctx, &base)?;
             let mut plan = overlay::plan_conflicts(
                 ctx,
                 base,
@@ -155,8 +191,9 @@ pub fn run(ctx: &mut Ctx, args: &MergeArgs) -> Result<i32> {
                 other,
                 message: message.clone(),
                 added: added_paths(&plan),
+                wrote: None,
             }));
-            let stats = overlay::apply(ctx, &plan)?;
+            let stats = overlay::apply(ctx, &plan, None)?;
             if ctx.json {
                 print_json(&serde_json::json!({
                     "status": "conflicts", "base": base, "other": other, "message": message,

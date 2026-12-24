@@ -197,6 +197,10 @@ fn build_workspace(profile_dir: &Path) -> Result<(), String> {
         .clone()
 }
 
+/// A port nothing listens on just now. Not for a server's own port: the
+/// port may be taken before the server binds it (start the server on port
+/// 0 instead, [`Server::start`]); for a port that must stay unreachable,
+/// or a second address a test only names.
 pub fn free_port() -> u16 {
     TcpListener::bind("127.0.0.1:0")
         .expect("bind")
@@ -234,14 +238,25 @@ pub struct Server {
     child: Option<Child>,
     pub addr: SocketAddr,
     pub url: String,
+    /// Where `--metrics-listen` bound, read from the server's own log, so
+    /// a test can pass `127.0.0.1:0` for it.
+    pub metrics_addr: Option<SocketAddr>,
     log: PathBuf,
+    /// The log, open: a test that deletes its folder before the server is
+    /// dropped (a struct holding the folder first) can still print it.
+    log_file: Option<fs::File>,
 }
 
 impl Server {
+    /// A server on a port of its own: it listens on port 0 and the helper
+    /// reads the port it got from its log.
     pub fn start(stores: &Stores, log_dir: &Path) -> Server {
-        Self::start_on(free_port(), stores, log_dir)
+        Self::start_on(0, stores, log_dir)
     }
 
+    /// A server on `port` (0: any). A test restarting a server passes the
+    /// port the one before had; if that is taken now, this fails with the
+    /// server's bind error.
     pub fn start_on(port: u16, stores: &Stores, log_dir: &Path) -> Server {
         Self::start_with(port, stores, log_dir, &[])
     }
@@ -260,38 +275,123 @@ impl Server {
         extra: &[&str],
         rust_log: &str,
     ) -> Server {
-        let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
-        let log = log_dir.join(format!("server-{port}-{}.log", std::process::id()));
-        // Appended, so a restarted server keeps the log of the one before it.
+        Self::try_start_logged(port, stores, log_dir, extra, rust_log)
+            .unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    /// A server whose arguments name its own port (`--advertise-url`), so
+    /// it cannot be told port 0: tries free ports until one is not taken
+    /// by the time the server binds it.
+    pub fn start_advertised(
+        stores: &Stores,
+        log_dir: &Path,
+        extra: impl Fn(u16) -> Vec<String>,
+    ) -> Server {
+        Self::start_advertised_from(stores, log_dir, free_port, extra)
+    }
+
+    /// [`start_advertised`](Self::start_advertised), trying the ports
+    /// `next_port` gives.
+    pub fn start_advertised_from(
+        stores: &Stores,
+        log_dir: &Path,
+        mut next_port: impl FnMut() -> u16,
+        extra: impl Fn(u16) -> Vec<String>,
+    ) -> Server {
+        let mut last = String::new();
+        for _ in 0..10 {
+            let port = next_port();
+            let args = extra(port);
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            match Self::try_start_logged(port, stores, log_dir, &args, "warn") {
+                Ok(s) => return s,
+                Err(e) if e.contains(ADDR_IN_USE) => last = e,
+                Err(e) => panic!("{e}"),
+            }
+        }
+        panic!("no free port in 10 tries; the last:\n{last}")
+    }
+
+    /// [`start_logged`](Self::start_logged), with the reason a server did
+    /// not come up (its log, which holds a bind error) as the error.
+    pub fn try_start_logged(
+        port: u16,
+        stores: &Stores,
+        log_dir: &Path,
+        extra: &[&str],
+        rust_log: &str,
+    ) -> Result<Server, String> {
+        static STARTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let pid = std::process::id();
+        let named = |port: u16| log_dir.join(format!("server-{port}-{pid}.log"));
+        // Appended, so a server restarted on its port keeps the log of the
+        // one before it. One told to take any port is renamed once its
+        // port is known.
+        let log = if port == 0 {
+            let n = STARTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            log_dir.join(format!("server-new{n}-{pid}.log"))
+        } else {
+            named(port)
+        };
+        let from = fs::metadata(&log).map_or(0, |m| m.len());
         let out = fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(&log)
             .unwrap();
         let err = out.try_clone().unwrap();
-        let child = Command::new(bin("leep-server"))
-            .args(["--listen", &addr.to_string()])
+        let log_file = fs::File::open(&log).ok();
+        let mut child = Command::new(bin("leep-server"))
+            .args(["--listen", &format!("127.0.0.1:{port}")])
             .args(["--meta", &stores.meta, "--blobs", &stores.blobs])
             // A loaded machine must not drop the session update a test reads
             // right after a commit (the default bound is 250ms).
             .args(["--debug-session-create-bound", "10s"])
             .args(extra)
-            .env("RUST_LOG", rust_log)
+            .env("RUST_LOG", with_listening(rust_log))
             .stdin(Stdio::null())
             .stdout(out)
             .stderr(err)
             .spawn()
             .expect("spawn leep-server");
+        let addr = try_wait_listening(&mut child, &log, from, LISTENING)?;
+        if port != 0 && addr.port() != port {
+            let _ = child.kill();
+            return Err(format!(
+                "leep-server asked for port {port} listens on {addr}"
+            ));
+        }
+        let metrics_addr = match extra.contains(&"--metrics-listen") {
+            true => Some(try_wait_listening(
+                &mut child,
+                &log,
+                from,
+                METRICS_LISTENING,
+            )?),
+            false => None,
+        };
+        let log = if port == 0
+            && !named(addr.port()).exists()
+            && fs::rename(&log, named(addr.port())).is_ok()
+        {
+            named(addr.port())
+        } else {
+            log
+        };
         let mut s = Server {
             child: Some(child),
             addr,
             url: format!("http://{addr}"),
+            metrics_addr,
             log,
+            log_file,
         };
         s.wait_healthy();
-        s
+        Ok(s)
     }
 
+    /// Ready once its own listener (read from its log) answers: whatever
+    /// else answers on that address is never taken for it.
     fn wait_healthy(&mut self) {
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
@@ -348,15 +448,141 @@ impl Server {
 
 impl Drop for Server {
     fn drop(&mut self) {
+        // Whether the server was still running when the test gave up: a
+        // server that died says so, with its exit status or signal.
+        let state = match self.child.as_mut().map(|c| c.try_wait()) {
+            None => "killed by the test before".to_string(),
+            Some(Ok(None)) => "still running; killed now".to_string(),
+            Some(Ok(Some(status))) => format!("had exited: {}", exit_text(status)),
+            Some(Err(e)) => format!("unknown ({e})"),
+        };
         self.kill();
         // A failing test shows the server's side in CI, where the log file
         // is gone with the runner.
         // Not eprintln!: a failed write would panic, and a panic in a drop
         // during unwinding aborts the process.
         if std::thread::panicking() {
-            let _ = writeln!(std::io::stderr(), "{}", log_tail(&self.log, LOG_TAIL_LINES));
+            let text = match self.log_file.as_mut() {
+                Some(f) => read_from_start(f),
+                None => fs::read(&self.log).map_err(|e| e.to_string()),
+            };
+            let _ = writeln!(
+                std::io::stderr(),
+                "leep-server on {} {state}\n{}",
+                self.addr,
+                tail_of(&self.log, text, LOG_TAIL_LINES)
+            );
         }
     }
+}
+
+/// An exit status, with the signal that ended the process where there is
+/// one.
+fn exit_text(status: std::process::ExitStatus) -> String {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(sig) = status.signal() {
+            let core = if status.core_dumped() {
+                ", core dumped"
+            } else {
+                ""
+            };
+            return format!("killed by signal {sig}{core}");
+        }
+    }
+    status.to_string()
+}
+
+/// All of `f`, read from its start (it may be deleted already).
+fn read_from_start(f: &mut fs::File) -> Result<Vec<u8>, String> {
+    use std::io::Seek;
+    let mut buf = Vec::new();
+    f.seek(std::io::SeekFrom::Start(0))
+        .and_then(|_| f.read_to_end(&mut buf))
+        .map(|_| buf)
+        .map_err(|e| e.to_string())
+}
+
+/// The line a server logs once its listener is bound, and the one for its
+/// metrics listener; both carry `addr=`.
+pub const LISTENING: &str = "leep-server listening";
+pub const METRICS_LISTENING: &str = "metrics listening on /metrics";
+
+/// `rust_log` with the server's listening lines turned on, which the
+/// helpers read the bound address from.
+pub fn with_listening(rust_log: &str) -> String {
+    format!("{rust_log},leep_server::listening=info")
+}
+
+/// What the OS says when an address is taken (Linux and macOS).
+pub const ADDR_IN_USE: &str = "Address already in use";
+
+/// The address in the first `what` line (see [`LISTENING`]) that `child`
+/// wrote to the log at `path` past byte `from`; waits up to 30s. A child
+/// that exits first (its address taken, say) fails the test with its log.
+/// Needs a `leep-server` from this tree (or later): an older one logs the
+/// line under `leep_server`, which a `warn` filter hides.
+pub fn wait_listening(child: &mut Child, path: &Path, from: u64, what: &str) -> SocketAddr {
+    try_wait_listening(child, path, from, what).unwrap_or_else(|e| panic!("{e}"))
+}
+
+/// [`wait_listening`], returning the failure with the log's tail; the
+/// child is killed and reaped then.
+pub fn try_wait_listening(
+    child: &mut Child,
+    path: &Path,
+    from: u64,
+    what: &str,
+) -> Result<SocketAddr, String> {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        // Exit first, then read: a child that logged the line and exited
+        // is still seen to have logged it.
+        let exited = child.try_wait().ok().flatten();
+        let new = read_after(path, from);
+        let found = listening_addr(&new, what);
+        if let Some(addr) = found {
+            return Ok(addr);
+        }
+        if exited.is_some() || Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            let why = exited.map_or("did not log it within 30s".into(), |s| {
+                format!("exited first: {}", exit_text(s))
+            });
+            return Err(format!(
+                "no `{what}` line from leep-server: {why}\n{}",
+                tail_of(path, Ok(new), LOG_TAIL_LINES)
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// What the log at `path` holds past byte `from`: this start's lines,
+/// not those of every earlier start on the port.
+fn read_after(path: &Path, from: u64) -> Vec<u8> {
+    use std::io::Seek;
+    let mut bytes = Vec::new();
+    if let Ok(mut f) = fs::File::open(path) {
+        if f.seek(std::io::SeekFrom::Start(from)).is_ok() {
+            let _ = f.read_to_end(&mut bytes);
+        }
+    }
+    bytes
+}
+
+/// The `addr=` of the first whole `what` line in `log`. A line whose line
+/// break is not written yet is not taken: `addr=127.0.0.1:12` may be the
+/// start of port 12345.
+pub fn listening_addr(log: &[u8], what: &str) -> Option<SocketAddr> {
+    let whole = &log[..log.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1)];
+    String::from_utf8_lossy(whole)
+        .lines()
+        .filter(|l| l.contains(what))
+        .find_map(|l| l.split_whitespace().find_map(|w| w.strip_prefix("addr=")))
+        .and_then(|a| a.parse().ok())
 }
 
 /// Lines of a server's log a failing test prints.
@@ -364,7 +590,12 @@ pub const LOG_TAIL_LINES: usize = 60;
 
 /// The last `n` lines of the log at `path`, under a line naming it.
 pub fn log_tail(path: &Path, n: usize) -> String {
-    let text = fs::read(path)
+    tail_of(path, fs::read(path).map_err(|e| e.to_string()), n)
+}
+
+/// [`log_tail`] of the log at `path` already read as `bytes`.
+fn tail_of(path: &Path, bytes: Result<Vec<u8>, String>, n: usize) -> String {
+    let text = bytes
         .map(|b| String::from_utf8_lossy(&b).into_owned())
         .unwrap_or_else(|e| format!("(cannot read it: {e})"));
     let lines: Vec<&str> = text.lines().collect();
@@ -556,7 +787,11 @@ impl Client {
             .env_remove("LEEP_AGENT_PROMPT")
             .env_remove("LEEP_AGENT_TESTS")
             .env_remove("LEEP_LAND_REQUIRE_REF")
-            .env_remove("LEEP_SIGNING_KEY");
+            .env_remove("LEEP_SIGNING_KEY")
+            // Never the caller's credentials for another server: a test
+            // that needs a token sets it after this.
+            .env_remove("LEEP_TOKEN")
+            .env_remove("LEEP_EXTRA_HEADERS");
         c
     }
 

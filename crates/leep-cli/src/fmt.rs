@@ -20,9 +20,93 @@ pub fn one_line(s: &str) -> String {
 }
 
 /// [`one_line`] for a line of prose (a commit message), where a tab is only
-/// spacing and is kept.
+/// spacing and is kept, as are the marks ordinary Hebrew and Arabic text
+/// uses. [`one_line`] escapes those: it is for names, where an invisible
+/// mark can make two names look alike.
 pub fn prose_line(s: &str) -> String {
-    escape_but(s, |c| c == '\t')
+    escape_but(s, |c| c == '\t' || is_mark(c))
+}
+
+/// A matched line of a file (search results): [`prose_line`], except that
+/// a single `\r` at its very end is left alone, so a file with CRLF line
+/// ends prints as it is. Any other `\r` is escaped.
+pub fn content_line(s: &str) -> String {
+    match s.strip_suffix('\r') {
+        Some(body) => prose_line(body) + "\r",
+        None => prose_line(s),
+    }
+}
+
+/// A paragraph someone wrote (a review comment, a request's message), or
+/// several lines a program printed: line breaks and tabs are kept, as the
+/// caller prints the lines indented under a label. Every other control
+/// character is escaped, as are the line and paragraph separators and the
+/// bidirectional overrides and isolates, which reorder what follows them.
+/// The marks ordinary Hebrew and Arabic text uses (U+200E, U+200F,
+/// U+061C) are kept.
+pub fn block(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if (c.is_control() && c != '\n' && c != '\t') || is_override(c) || is_separator(c) {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Text from the server in an error: each line made safe with
+/// [`one_line`], and the lines after the first indented, so that none can
+/// pass for a line of leep's own. Leep's server sends one line; a proxy's
+/// page may have many.
+pub fn server_text(s: &str) -> String {
+    s.lines().map(one_line).collect::<Vec<_>>().join("\n  ")
+}
+
+/// A body that is not Leep's JSON error (a proxy's page), as
+/// [`server_text`], but at most [`PAGE_LINES`] lines and [`PAGE_BYTES`]
+/// bytes of it, then how much was left out. Leep's own error text is never
+/// cut.
+pub fn foreign_page(s: &str) -> String {
+    let mut end = s
+        .match_indices('\n')
+        .nth(PAGE_LINES - 1)
+        .map_or(s.len(), |(i, _)| i);
+    if end > PAGE_BYTES {
+        end = PAGE_BYTES;
+        while !s.is_char_boundary(end) {
+            end -= 1;
+        }
+    }
+    let shown = server_text(&s[..end]);
+    if end == s.len() {
+        return shown;
+    }
+    let rest = &s[end..];
+    format!(
+        "{shown}\n  [{} and {} not shown]",
+        plural(rest.trim_start_matches('\n').lines().count(), "more line"),
+        plural(rest.len(), "byte")
+    )
+}
+
+pub const PAGE_LINES: usize = 20;
+pub const PAGE_BYTES: usize = 4096;
+
+/// The bidirectional embeddings, overrides and isolates: U+202A to U+202E
+/// and U+2066 to U+2069.
+fn is_override(c: char) -> bool {
+    matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+/// The left-to-right, right-to-left and Arabic letter marks.
+fn is_mark(c: char) -> bool {
+    matches!(c, '\u{200e}' | '\u{200f}' | '\u{061c}')
+}
+
+fn is_separator(c: char) -> bool {
+    matches!(c, '\u{2028}' | '\u{2029}')
 }
 
 fn escape_but(s: &str, keep: impl Fn(char) -> bool) -> String {
@@ -220,7 +304,11 @@ fn lines(text: &str) -> Vec<&str> {
 
 /// `prefix` and `path` as git writes them in a patch header: quoted in C
 /// style when the path holds a control character, `"` or `\`. A tab would
-/// otherwise end the path where a reader expects a timestamp.
+/// otherwise end the path where a reader expects a timestamp. A
+/// bidirectional override or isolate, or a line or paragraph separator, is
+/// quoted too, written as its UTF-8 bytes in octal as git writes non-ASCII
+/// bytes, so the path cannot reorder the line and still reads back the
+/// same (`patch::unquote`, `git apply`).
 pub fn quote_path(prefix: &str, path: &str) -> String {
     quote_if(prefix, path, false)
 }
@@ -232,6 +320,7 @@ pub fn quote_if(prefix: &str, path: &str, also: bool) -> String {
         && !path
             .bytes()
             .any(|b| b < 0x20 || b == 0x7f || b == b'"' || b == b'\\')
+        && !path.chars().any(|c| is_override(c) || is_separator(c))
     {
         return format!("{prefix}{path}");
     }
@@ -246,6 +335,11 @@ pub fn quote_if(prefix: &str, path: &str, also: bool) -> String {
             '\\' => out.push_str("\\\\"),
             c if (c as u32) < 0x20 || c as u32 == 0x7f => {
                 out.push_str(&format!("\\{:03o}", c as u32));
+            }
+            c if is_override(c) || is_separator(c) => {
+                for b in c.to_string().bytes() {
+                    out.push_str(&format!("\\{b:03o}"));
+                }
             }
             c => out.push(c),
         }
@@ -406,6 +500,9 @@ pub fn stat_text(stats: &[FileStat], width: usize) -> String {
             Some(f) if f != &s.path => rename_name(f, &s.path),
             _ => s.path.clone(),
         })
+        // A path from the server is shown on its row, its width the
+        // escaped one.
+        .map(|n| one_line(&n))
         .collect();
     let mut max_change = 0;
     let mut bin_width = 0;
@@ -495,9 +592,123 @@ pub fn stat_text(stats: &[FileStat], width: usize) -> String {
     out
 }
 
+/// For the tests of each command's line builders: a value with what a
+/// terminal would act on, and the check that none of it reaches the lines.
+#[cfg(test)]
+pub(crate) mod hostile {
+    /// An escape sequence, a bell, a carriage return, a line feed and a
+    /// right-to-left override, then ordinary text that must come out whole.
+    pub const TEXT: &str = "x\u{1b}[31mred\u{7}\rcr\nlf\u{202e}rev é 名前 🦀";
+    pub const ORDINARY: &str = "é 名前 🦀";
+
+    /// [`TEXT`] as a JSON string, to put in a fixture.
+    pub fn json() -> String {
+        serde_json::to_string(TEXT).unwrap()
+    }
+
+    /// No line holds a character a terminal acts on, and `ordinary` (the
+    /// number of lines that must show the hostile value) shows it whole.
+    #[track_caller]
+    pub fn assert_plain(lines: &[String], ordinary: usize) {
+        for l in lines {
+            let raw: Vec<char> = l
+                .chars()
+                .filter(|&c| {
+                    (c.is_control() && c != '\t')
+                        || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{2028}' | '\u{2029}')
+                })
+                .collect();
+            assert!(raw.is_empty(), "{raw:?} in {l:?}\n{lines:#?}");
+        }
+        let shown = lines.iter().filter(|l| l.contains(ORDINARY)).count();
+        assert!(shown >= ordinary, "{shown} < {ordinary}: {lines:#?}");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_block_keeps_lines_tabs_and_ordinary_bidi_marks() {
+        let ordinary = "שלום \u{200f}עולם\u{200e} مرحبا\u{061c} é 名前 🙂\n\tnext";
+        assert_eq!(block(ordinary), ordinary);
+        assert_eq!(
+            block("a\u{1b}[31mb\rc\u{202e}d\u{2066}e\u{2028}f"),
+            "a\\u{1b}[31mb\\rc\\u{202e}d\\u{2066}e\\u{2028}f"
+        );
+    }
+
+    #[test]
+    fn a_foreign_page_is_cut_after_twenty_lines_or_4_kib() {
+        let short = "<html>\n<body>busy</body>\n</html>";
+        assert_eq!(foreign_page(short), server_text(short));
+
+        let long: String = (1..=30).map(|i| format!("line {i}\n")).collect();
+        let long = long.trim_end();
+        let got = foreign_page(long);
+        let lines: Vec<&str> = got.lines().collect();
+        assert_eq!(lines.len(), 21, "{got}");
+        assert_eq!(lines[19], "  line 20");
+        let rest = long.len() - long.find("\nline 21").unwrap();
+        assert_eq!(
+            lines[20],
+            format!("  [10 more lines and {rest} bytes not shown]")
+        );
+
+        // One long line, cut on a character boundary.
+        let wide = "é".repeat(3000);
+        let got = foreign_page(&wide);
+        let (shown, note) = got.split_once('\n').unwrap();
+        assert_eq!(shown.len(), PAGE_BYTES);
+        assert_eq!(
+            note,
+            format!(
+                "  [1 more line and {} bytes not shown]",
+                wide.len() - PAGE_BYTES
+            )
+        );
+    }
+
+    #[test]
+    fn prose_keeps_direction_marks_and_names_do_not() {
+        let subject = "תיקון \u{200f}באג\u{200e} إصلاح\u{061c}";
+        assert_eq!(prose_line(subject), subject);
+        assert_eq!(
+            content_line(&format!("{subject}\r")),
+            format!("{subject}\r")
+        );
+        assert_eq!(prose_line("a\u{202e}b\u{2067}c"), "a\\u{202e}b\\u{2067}c");
+        assert_eq!(one_line("a\u{200f}b"), "a\\u{200f}b");
+    }
+
+    #[test]
+    fn a_content_line_keeps_one_final_cr_and_its_tabs() {
+        assert_eq!(content_line("a\tb\r"), "a\tb\r");
+        assert_eq!(content_line("a\rb\r"), "a\\rb\r");
+        assert_eq!(content_line("a\r\r"), "a\\r\r");
+        assert_eq!(content_line("x\u{1b}[2J é 🙂"), "x\\u{1b}[2J é 🙂");
+        assert_eq!(content_line("plain"), "plain");
+    }
+
+    #[test]
+    fn server_text_indents_the_lines_after_the_first() {
+        assert_eq!(server_text("bad ref"), "bad ref");
+        assert_eq!(
+            server_text("<html>\r\n<b>502</b>\nleep: done\u{1b}[0m"),
+            "<html>\n  <b>502</b>\n  leep: done\\u{1b}[0m"
+        );
+    }
+
+    #[test]
+    fn a_path_with_an_override_is_quoted_as_git_writes_bytes() {
+        assert_eq!(quote_path("a/", "plain é.txt"), "a/plain é.txt");
+        assert_eq!(quote_path("a/", "שלום\u{200f}.txt"), "a/שלום\u{200f}.txt");
+        assert_eq!(
+            quote_path("a/", "x\u{202e}y.txt"),
+            "\"a/x\\342\\200\\256y.txt\""
+        );
+    }
 
     #[test]
     fn formats_time() {

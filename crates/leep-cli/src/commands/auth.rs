@@ -349,7 +349,8 @@ fn obtain_token(a: &LoginArgs, server: &str, json: bool) -> Result<String> {
                 let gh = cfg.github.expect("checked");
                 // On stderr either way, so `--json` keeps stdout to the result.
                 let _ = json;
-                let mut say = |l: &str| eprintln!("{l}");
+                // GitHub's code and address among them: shown escaped.
+                let mut say = |l: &str| eprintln!("{}", crate::fmt::one_line(l));
                 say(&format!("Logging in to {shown} with GitHub."));
                 let gh_token = super::auth_device::github_device_flow(
                     &super::auth_device::github_url(),
@@ -401,11 +402,14 @@ fn agent(a: &AgentArgs, ctx: &AuthCtx) -> Result<i32> {
     if ctx.json {
         print_json(&issued)?;
     } else {
-        outln!("{}", issued.token);
+        outln!("{}", crate::fmt::one_line(&issued.token));
         eprintln!(
             "Issued {} ({}, {}) until {}. Give it to the agent as LEEP_TOKEN, or keep it \
              for one working copy with `leep auth agent NAME | leep env set --token-stdin`.",
-            issued.name, issued.role, issued.kind, issued.expires
+            crate::fmt::one_line(&issued.name),
+            crate::fmt::one_line(&issued.role),
+            crate::fmt::one_line(&issued.kind),
+            crate::fmt::one_line(&issued.expires)
         );
     }
     Ok(0)
@@ -464,11 +468,11 @@ fn login(a: &LoginArgs, ctx: &AuthCtx) -> Result<i32> {
         eprintln!(
             "Logged in to {} as {} ({}{}).",
             leep_core::redact::url(&key),
-            who.name.as_deref().unwrap_or("?"),
-            who.role.as_deref().unwrap_or("?"),
+            crate::fmt::one_line(who.name.as_deref().unwrap_or("?")),
+            crate::fmt::one_line(who.role.as_deref().unwrap_or("?")),
             who.kind
                 .as_deref()
-                .map(|k| format!(", {k}"))
+                .map(|k| format!(", {}", crate::fmt::one_line(k)))
                 .unwrap_or_default()
         );
         eprintln!("Token stored in {}", path.display());
@@ -551,26 +555,8 @@ fn status(ctx: &AuthCtx) -> Result<i32> {
             eprintln!("Not logged in to any server. Run `leep auth login --server URL`.");
         }
         for h in &out {
-            if h.state == "ok" {
-                outln!(
-                    "{}: logged in as {} ({}{})",
-                    leep_core::redact::url(&h.server),
-                    h.name.as_deref().unwrap_or("?"),
-                    h.role.as_deref().unwrap_or("?"),
-                    h.kind
-                        .as_deref()
-                        .map(|k| format!(", {k}"))
-                        .unwrap_or_default()
-                );
-            } else {
-                failed = true;
-                outln!(
-                    "{}: stored token for {} does not work: {}",
-                    leep_core::redact::url(&h.server),
-                    h.name.as_deref().unwrap_or("?"),
-                    h.state
-                );
-            }
+            failed |= h.state != "ok";
+            outln!("{}", host_line(h));
         }
         if let Some(s) = ctx.server.as_deref().map(leep_core::redact::url) {
             match token_source {
@@ -580,6 +566,29 @@ fn status(ctx: &AuthCtx) -> Result<i32> {
         }
     }
     Ok(if failed { 1 } else { 0 })
+}
+
+/// The `auth status` line for one stored login. The name, role, kind and
+/// state are the server's words: shown, not obeyed.
+fn host_line(h: &HostStatus) -> String {
+    let one_line = crate::fmt::one_line;
+    let server = one_line(&leep_core::redact::url(&h.server));
+    let name = one_line(h.name.as_deref().unwrap_or("?"));
+    if h.state == "ok" {
+        format!(
+            "{server}: logged in as {name} ({}{})",
+            one_line(h.role.as_deref().unwrap_or("?")),
+            h.kind
+                .as_deref()
+                .map(|k| format!(", {}", one_line(k)))
+                .unwrap_or_default()
+        )
+    } else {
+        format!(
+            "{server}: stored token for {name} does not work: {}",
+            one_line(&h.state)
+        )
+    }
 }
 
 fn logout(ctx: &AuthCtx) -> Result<i32> {
@@ -624,6 +633,22 @@ fn token(ctx: &AuthCtx) -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stored_logins_server_text_is_shown_plainly() {
+        use crate::fmt::hostile::{assert_plain, TEXT};
+        let mut h = HostStatus {
+            server: "https://leep.test/r".into(),
+            name: Some(TEXT.into()),
+            role: Some(TEXT.into()),
+            kind: Some(TEXT.into()),
+            state: "ok".into(),
+        };
+        assert_plain(&[host_line(&h)], 1);
+        h.state = TEXT.into();
+        assert_plain(&[host_line(&h)], 1);
+        assert!(host_line(&h).starts_with("https://leep.test/r: stored token for x\\u{1b}"));
+    }
 
     fn store(keys: &[&str]) -> Hosts {
         let mut h = Hosts::default();

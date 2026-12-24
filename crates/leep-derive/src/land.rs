@@ -114,7 +114,7 @@ const BATCH_TIME_WEIGHT: f64 = 0.2;
 pub const GIT_MIRROR_OPERATION: &str = "git-mirror";
 
 /// The answer for the lands of a batch past [`MAX_BATCH_LIFETIME`].
-fn past_deadline(target_ref: &str) -> Error {
+pub(crate) fn past_deadline(target_ref: &str) -> Error {
     metrics::counter!("leep_land_batch_deadline_total").increment(1);
     Error::Conflict(format!(
         "land onto {target_ref:?} did not finish within {}s; retry",
@@ -125,13 +125,13 @@ fn past_deadline(target_ref: &str) -> Error {
 /// When a land's replay must stop: past `at`, that land answers
 /// [`past_deadline`] instead of holding the ref's queue (#158).
 #[derive(Clone, Copy)]
-struct ReplayDeadline<'a> {
-    at: tokio::time::Instant,
-    target_ref: &'a str,
+pub(crate) struct ReplayDeadline<'a> {
+    pub(crate) at: tokio::time::Instant,
+    pub(crate) target_ref: &'a str,
 }
 
 impl ReplayDeadline<'_> {
-    fn check(&self) -> Result<()> {
+    pub(crate) fn check(&self) -> Result<()> {
         if tokio::time::Instant::now() >= self.at {
             return Err(past_deadline(self.target_ref));
         }
@@ -638,6 +638,16 @@ fn land_id_reused(id: &LandId, record: &LandRecord, requested: ChangesetId) -> E
         }),
         requested,
     }
+}
+
+/// The refusal of a ref move to a changeset this store does not hold: it was
+/// never uploaded here, or a changeset sweep deleted it. A 404 that names
+/// the id, so every client shows it as it is.
+pub(crate) fn ref_target_missing(name: &str, id: ChangesetId) -> Error {
+    Error::NotFound(format!(
+        "changeset {id}: the server does not hold it, so {name:?} was not moved \
+         (a ref can only point at a stored changeset)"
+    ))
 }
 
 fn is_move(step: &Result<Step>) -> bool {
@@ -2079,7 +2089,7 @@ impl Repo {
     /// Read the rebased-origin rows of `want` into `origins`, in one batched
     /// read. A row that does not decode is not recorded and comes back in
     /// the answer, for the caller to judge.
-    async fn read_origins(
+    pub(crate) async fn read_origins(
         &self,
         want: Vec<ChangesetId>,
         origins: &mut HashMap<ChangesetId, Option<ChangesetId>>,
@@ -2114,9 +2124,11 @@ impl Repo {
     /// `rebase` count, so a changeset that merely claims `leep.rebased_from`
     /// cannot make a land look done.
     ///
-    /// A copy sits on a head that was not below `cs`, so its generation is
-    /// above `cs`'s; the walk stops at that bound, and after
+    /// A copy a land made sits on a head that was not below `cs`, so its
+    /// generation is above `cs`'s; the walk stops at that bound, and after
     /// [`LANDED_COPY_SCAN`] changesets, past which a retry may land twice.
+    /// A cherry-pick's copy onto an older base can sit below that bound and
+    /// is then missed: callers on the head's side only replay on a miss.
     /// It goes by hops from the head, not down one parent first: a long merged
     /// branch then does not use the scan up before the ref's recent lands,
     /// whichever parent of the merge leads to them.
@@ -2154,45 +2166,97 @@ impl Repo {
                 break;
             }
             for &p in self.parents(id).await?.iter() {
-                if seen.insert(p) && self.generation(p).await? > floor {
+                if !seen.insert(p) {
+                    continue;
+                }
+                if self.generation(p).await? > floor {
                     next.push_back(p);
                 }
             }
         }
-        self.copy_of_a_copy(cs, lead, origins).await
+        self.copy_of_a_copy(&HashSet::from([cs]), cs, lead, origins)
+            .await
     }
 
     /// Whether `id` (whose changeset is `cs`) is the server's copy (a
     /// `rebased-origin-v1` row, which only the server's rebase writes) of a
-    /// changeset already in `head`'s history. A server copy is a clean
-    /// rebase, so its change is its origin's, which `head` has. Every copy
-    /// names its origin in `leep.rebased_from`, so a changeset without one
-    /// is answered without reading the row; the claim alone proves nothing.
+    /// changeset already in `head`'s history, to be skipped: when it
+    /// changes nothing, or when its own parent is known not to hold the
+    /// change ([`Repo::parent_holds`]: the origin, what it was copied from,
+    /// or a server copy of any of them), so the change it brings is one
+    /// `head` has (as git skips a patch already upstream, even one upstream
+    /// reverted since). A copy made onto a parent that had the change is
+    /// the change applied again on purpose (a cherry-pick after a revert)
+    /// and is not skipped.
+    /// Every copy names its origin in `leep.rebased_from`, so a changeset
+    /// without one is answered without reading the row; the claim alone
+    /// proves nothing.
     async fn copy_of_landed(
         &self,
         id: ChangesetId,
         cs: &leep_core::Changeset,
         head: ChangesetId,
+        fork: Option<ChangesetId>,
         origins: &mut HashMap<ChangesetId, Option<ChangesetId>>,
+        looks: &mut crate::land_parent_scan::Looks,
     ) -> Result<bool> {
         if !cs.extra.contains_key(EXTRA_REBASED_FROM) {
             return Ok(false);
         }
         let origin = match origins.get(&id) {
             Some(o) => *o,
-            None => {
-                let o = self.rebased_origin(id).await?;
-                origins.insert(id, o);
-                o
-            }
+            None => match self.rebased_origin(id).await {
+                Ok(o) => {
+                    origins.insert(id, o);
+                    o
+                }
+                // Whether it copies what `head` has cannot be told: it is
+                // not left out, as for a damaged row on the parent's side.
+                Err(Error::Encoding(_)) => return Ok(false),
+                Err(e) => return Err(e),
+            },
         };
-        match origin {
-            Some(o) => Ok(o == head || self.is_ancestor(o, head).await?),
-            None => Ok(false),
+        let Some(o) = origin else {
+            return Ok(false);
+        };
+        if !(o == head || self.is_ancestor(o, head).await?) {
+            // A copy that changes nothing, of a changeset `head` holds as a
+            // server copy: the duplicate an older client sends after its
+            // `sync` replayed a commit that had landed. Never one that
+            // changes files: on the strength of its origin alone, that
+            // could drop content. An unanswerable scan replays.
+            if !cs.changes.is_empty() {
+                return Ok(false);
+            }
+            return match self.landed_copy(o, head, origins).await {
+                Ok(found) => Ok(found.is_some()),
+                Err(Error::Invalid(_) | Error::Encoding(_)) => Ok(false),
+                Err(e) => Err(e),
+            };
+        }
+        // A copy that changes nothing duplicates what `head` has.
+        if cs.changes.is_empty() {
+            return Ok(true);
+        }
+        // One that still changes files was made onto a parent lacking its
+        // origin (`leep rebase` of a branch whose change landed), or the
+        // change was applied again on purpose onto a parent that had it
+        // (after a revert): that one must land or conflict. Unless the
+        // parent is known not to hold the change, it replays.
+        let Some(&parent) = cs.parents.first() else {
+            return Ok(true);
+        };
+        // An origin's chain too long to follow or with a damaged row, or a
+        // parent's history too long to read, leaves it unknown: replay.
+        match self.parent_holds(o, parent, fork, origins, looks).await {
+            Ok(holds) => Ok(holds == crate::land_parent_scan::Holds::No),
+            Err(Error::Invalid(_) | Error::Encoding(_)) => Ok(false),
+            Err(e) => Err(e),
         }
     }
 
-    /// A copy of a copy of `cs`: the git mirror replays a ref's unpushed
+    /// A copy of a copy of `cs`, or of any of `targets` (`cs` and copies
+    /// of it, which share its author, timestamp and message): the git mirror replays a ref's unpushed
     /// lands each time git moves first (ADR 0062), so a land may sit on the
     /// ref as a copy of its server copy, whose row names only that copy.
     /// `lead` maps each origin the scan found to its copy on the ref; their
@@ -2209,8 +2273,9 @@ impl Repo {
     /// with its row, so a change copied twice is found while its copy is in
     /// the window. The middle copy of a longer chain can be swept once the
     /// retention has passed, and the walk then stops there, as before this.
-    async fn copy_of_a_copy(
+    pub(crate) async fn copy_of_a_copy(
         &self,
+        targets: &HashSet<ChangesetId>,
         cs: ChangesetId,
         mut lead: HashMap<ChangesetId, ChangesetId>,
         origins: &mut HashMap<ChangesetId, Option<ChangesetId>>,
@@ -2239,7 +2304,7 @@ impl Repo {
                     continue;
                 }
                 match origins.get(&id).copied().flatten() {
-                    Some(o) if o == cs => return Ok(Some(copy)),
+                    Some(o) if targets.contains(&o) => return Ok(Some(copy)),
                     Some(o) => {
                         deeper.entry(o).or_insert(copy);
                     }
@@ -2339,12 +2404,19 @@ impl Repo {
         // can still be removed.
         if let Some(new) = new {
             refname::validate(name)?;
+            // Refused whatever the target, so before the rescue: a tag move
+            // never fences a changeset for nothing.
+            if refname::is_tag(name) && expected.is_some() {
+                return Err(Error::Invalid(format!(
+                    "tag {name:?} is immutable and cannot be moved; delete it and create it again"
+                )));
+            }
+            // Fence before existence (ADR 0059): once rescued, a changeset
+            // that is still here stays, and one already deleted fails here.
             self.rescue_changesets(&[new], RescueBy::Ref).await?;
-        }
-        if refname::is_tag(name) && expected.is_some() && new.is_some() {
-            return Err(Error::Invalid(format!(
-                "tag {name:?} is immutable and cannot be moved; delete it and create it again"
-            )));
+            if self.meta().get_changeset(&new).await?.is_none() {
+                return Err(ref_target_missing(name, new));
+            }
         }
         let protected = self
             .land_policy
@@ -2438,50 +2510,20 @@ impl Repo {
         policy: ConflictPolicy,
         deadline: ReplayDeadline<'_>,
     ) -> Result<Result<Vec<(ChangesetId, ChangesetId)>, LandResponse>> {
-        let mut stack = Vec::new();
-        let mut members = Vec::new();
-        let mut fork = None;
-        // Whether `fork` is in `head`'s history (not a member whose copy is).
-        let mut trunk = false;
-        let mut cur = cs;
-        loop {
-            deadline.check()?;
-            let c = self.get_changeset(cur).await?;
-            if c.parents.len() > 1 {
-                return Err(Error::Invalid(format!(
-                    "cannot land {cs}: unlanded changeset {cur} is a merge; merge {head} into it instead"
-                )));
-            }
-            stack.push(cur);
-            let parent = c.parents.first().copied();
-            members.push(c);
-            match parent {
-                Some(p) if self.is_ancestor(p, head).await? => {
-                    fork = Some(p);
-                    trunk = true;
-                    break;
-                }
-                Some(p) => {
-                    if self.landed_copy(p, head, origins).await?.is_some() {
-                        fork = Some(p);
-                        break;
-                    }
-                    // `p` would be one member more: a stack of exactly the
-                    // cap still lands.
-                    if stack.len() >= MAX_LAND_STACK {
-                        return Err(Error::Invalid(format!(
-                            "cannot land {cs}: its stack of unlanded changesets is longer \
-                             than {MAX_LAND_STACK}; land it in pieces, an ancestor first"
-                        )));
-                    }
-                    cur = p;
-                }
-                None => break,
-            }
-        }
+        let crate::land_stack::Collected {
+            stack,
+            members,
+            fork,
+            trunk,
+        } = self.collect_stack(cs, head, origins, deadline).await?;
 
         let started = Instant::now();
-        if let Some(map) = fast {
+        // A server copy that changes nothing may duplicate a change the head
+        // has through a copy of its origin; only the slow path checks that.
+        let empty_copy = members
+            .iter()
+            .any(|c| c.changes.is_empty() && c.extra.contains_key(EXTRA_REBASED_FROM));
+        if let Some(map) = fast.filter(|_| !empty_copy) {
             let base = fork.filter(|_| trunk);
             if let Some(pairs) = self
                 .replay_fast(&stack, &members, base, head, map, deadline)
@@ -2591,16 +2633,60 @@ impl Repo {
     ) -> Result<Result<Vec<(ChangesetId, ChangesetId)>, LandResponse>> {
         // The whole stack's, so a long one cannot multiply the limit.
         let work = MergeWork::new();
+        // Which members are left out, decided once for every member before
+        // anything replays: the whole-stack answer below must leave out
+        // their changes too, and the replay uses these same decisions. Each
+        // depends only on `head`.
+        // The members' rows and their origins', in two reads rather than
+        // one each; a damaged one is left unread and read singly below.
+        let copies: Vec<ChangesetId> = stack
+            .iter()
+            .zip(members)
+            .filter(|(id, m)| m.extra.contains_key(EXTRA_REBASED_FROM) && !origins.contains_key(id))
+            .map(|(id, _)| *id)
+            .collect();
+        self.read_origins(copies, origins).await?;
+        let of: Vec<ChangesetId> = stack
+            .iter()
+            .filter_map(|id| origins.get(id).copied().flatten())
+            .filter(|o| !origins.contains_key(o))
+            .collect();
+        self.read_origins(of, origins).await?;
+        // The members' parent sides jump down the same first-parent chains:
+        // read each skiplist row once.
+        let skip_reads = crate::ancestry::skiplist_reads_for(true);
+        // And compare the changesets they walk, the members first, once.
+        let mut looks = crate::land_parent_scan::Looks::of_members(stack.iter().zip(members));
+        let mut skipped = Vec::with_capacity(stack.len());
+        for (&id, member) in stack.iter().zip(members) {
+            deadline.check()?;
+            let skip = crate::ancestry::SKIPLIST_READS
+                .scope(
+                    skip_reads.clone(),
+                    self.copy_of_landed(id, member, head, fork, origins, &mut looks),
+                )
+                .await?;
+            skipped.push(skip);
+        }
+        let any_skipped = skipped.contains(&true);
         // Strict judges a stack as a whole: a member that made the head's
         // own change passes alone, and a later member could then change the
         // path again on top of it.
-        // The stack's whole change against the head, as one merge.
+        // The stack's whole change against the head, as one merge, without
+        // the members left out (`land_split`).
         let mut under = vec![head, cs];
         under.extend(fork);
         let whole = || {
             Repo::reading_under(
                 &under,
                 Box::pin(async {
+                    if any_skipped {
+                        return self
+                            .whole_without(
+                                fork, head, cs, stack, members, &skipped, policy, &work, deadline,
+                            )
+                            .await;
+                    }
                     self.merge_trees_as(
                         self.tree_or_empty(fork).await?,
                         self.root_tree(head).await?,
@@ -2625,9 +2711,9 @@ impl Repo {
         let mut onto = head;
         let mut pairs = Vec::with_capacity(stack.len());
         let mut squashes = StackSquashes::new(stack);
-        for (&id, member) in stack.iter().zip(members).rev() {
+        for (&id, &skip) in stack.iter().zip(&skipped).rev() {
             deadline.check()?;
-            if self.copy_of_landed(id, member, head, origins).await? {
+            if skip {
                 continue;
             }
             match self

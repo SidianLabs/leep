@@ -282,7 +282,7 @@ measured until the response head is ready, not until the body is streamed.
 | `leep_search_duration_seconds` | histogram | none | Whole search call, including any index rows it derived. |
 | `leep_blob_cache_hits_total` | counter | none | Blob reads served from the in-memory cache. |
 | `leep_meta_pool_connections` | gauge | `pool` = `data`, `land`, `index`; `state` = `in_use`, `idle` | Open Postgres metadata connections per pool, as of that pool's last call (ADR 0067, 0073). `data` at `in_use` = `--meta-pool-size` with lands slow means request handlers are queueing for connections; `land` is the reserve of `--meta-land-pool-size`, `index` the warmer's reserve of `--meta-index-pool-size`. |
-| `leep_meta_statements_total` | counter | `op` = the `MetaStore` method (`get_ref`, `get_derived_many`, `cas_ref_logged_chain`, ...) or an internal read (`load_dicts`, `walk_step`, ...); `pool` = `data`, `land`, `index` | Queries and transactions the Postgres and SQLite metadata stores sent, one per call (a transaction counts once; lease calls are not counted). Divided by lands, it is the work per land independent of the hardware: the CI ratio bench fails when it grows by more than 30% (ADR 0081). A rate that rises while lands per second stay flat means some path makes more calls per request. SQLite reports every call under `data`. |
+| `leep_meta_statements_total` | counter | `op` = the `MetaStore` method (`get_ref`, `get_derived_many`, `cas_ref_logged_chain`, ...) or an internal read (`load_dicts`, `walk_step`, ...); `pool` = `data`, `land`, `index` | Queries and transactions the Postgres and SQLite metadata stores sent, one per call (a transaction counts once; lease calls are not counted). Divided by lands, it is the work per land independent of the hardware: the CI ratio bench fails when it grows by more than 15% (30% on the land pool; ADR 0081). A rate that rises while lands per second stay flat means some path makes more calls per request. SQLite reports every call under `data`. |
 | `leep_blob_cache_misses_total` | counter | none | Blob reads that went to the durable store. |
 | `leep_blob_cache_bytes` | gauge | none | Bytes held in the cache. |
 | `leep_blob_cache_entries` | gauge | none | Blobs held in the cache. |
@@ -297,7 +297,7 @@ measured until the response head is ready, not until the body is streamed.
 | `leep_requests_in_flight` | gauge | `token` | Requests in progress, until their response body has been sent. Only tokens that have a limit are tracked. |
 | `leep_request_body_bytes_in_flight` | gauge | none | Body bytes the requests in flight hold of the `--max-inflight-bytes` budget: each request's `Content-Length`, or its route's cap when it declares none, from admission until its handler finishes. |
 | `leep_request_body_budget_bytes` | gauge | none | The `--max-inflight-bytes` budget, for ratios. |
-| `leep_request_body_refused_total` | counter | `reason` = `budget`, `principal`, `size`; `class` = `blob`, `json` | Requests refused by the server-wide body limits: `budget` is a 503 because the budget was spent, `principal` a 429 because the token already holds its share of it, `size` a 413 over `--max-blob-bytes` (`class="blob"`) or `--max-json-body-bytes` (`class="json"`). All six series exist from startup. |
+| `leep_request_body_refused_total` | counter | `reason` = `budget`, `principal`, `size`; `class` = `blob`, `blob-batch`, `json` | Requests refused by the server-wide body limits: `budget` is a 503 because the budget was spent, `principal` a 429 because the token already holds its share of it, `size` a 413 over `--max-blob-bytes` (`class="blob"`), over the smaller of 8 MiB and `--max-blob-bytes` for a batch of blobs (`class="blob-batch"`, `POST /v1/blobs/upload`, ADR 0134), or over `--max-json-body-bytes` (`class="json"`). All nine series exist from startup. |
 | `leep_read_class_permits` | gauge | `class` = `search`, `blame`, `log_filtered` | Permits of an expensive read class (`--read-concurrency`, ADR 0060): how many such requests this server runs at once. Absent for a class that is `off`. |
 | `leep_read_class_in_flight` | gauge | `class` | Requests of the class holding a permit, until their response body has been sent or dropped. |
 | `leep_read_class_shed_total` | counter | `class` | Requests of the class refused at once with `503` `unavailable`, `Retry-After` and `Leep-Refused: read-class` because every permit was in use. They also count in `leep_http_requests_total` as 503; `LeepServerErrors` subtracts them. The series exist from startup for each limited class. |
@@ -574,6 +574,13 @@ past its share it gets `429` (`rate_limited`), while other tokens go on. Bodies 
 while they are hashed and stored, so the budget bounds that memory whatever the
 number of clients. Requests without a valid token are refused before they hold
 anything.
+
+A batch of blobs (`POST /v1/blobs/upload`, ADR 0134) is capped at the smaller of
+8 MiB and `--max-blob-bytes`. Clients fill batches up to 8 MiB, so with
+`--max-blob-bytes` under 8 MiB the first batch larger than it is a `413`: the
+client says so once and sends the rest of that command's blobs one `PUT` each.
+Commits whose new small files fit under the cap still batch; larger ones lose
+batching on such a server.
 
 - Memory: plan for `--cache-bytes` plus `--derive-cache-bytes` plus
   `--max-inflight-bytes` plus a few hundred MB, and set the budget to fit the
@@ -1521,6 +1528,19 @@ need git credentials: they land in Leep and the mirror pushes.
    A change that adds an ADR runs `scripts/check-adr-numbers.sh --refs
    main` before each land: another review ref may have taken the same
    number under another file name, which no land conflict shows.
+   **A ref started on another review ref.** Once the lower ref has landed
+   as a squash, start a new ref from `main` and cherry-pick only your own
+   commits onto it; do not merge `main` into the stacked ref or land it
+   with `--squash`. This server does not record what a squash holds (its
+   squash lands print `note: the server does not record what a squash
+   holds`), so a merge takes the `main` from before the lower ref as the
+   base, and a commit of yours that undoes part of the lower ref is lost
+   without a word ([CLI.md](CLI.md#landing-a-branch-as-one-changeset)).
+   `leep merge` and `leep land --squash` stop with exit 5 when they see
+   this, and print the commands; do not go on with `--against-old-base`.
+   They do not see it when the lower ref got more commits after yours
+   started on it, and the loss is then silent: copy your own commits
+   whenever the lower ref has been squashed.
 3. If you want GitHub's CI before landing, open a pull request
    from that branch into `main`
    (`gh pr create --head review/<area>-<desc> --base main`). The body uses
@@ -1674,8 +1694,9 @@ The metadata schema is versioned (ADR 0023). Each database records the
 migrations applied to it in the `schema_migrations` table; the server knows
 the list that was compiled into it. The newest applied version is the
 `leep_schema_version` gauge, and `leep-server migrate --status` prints it.
-After the history it prints whether each write guard is set (ADR 0128): those
-are made by `index-reviews`, not by a migration.
+Once the schema is current it also prints whether each write guard is set
+(ADR 0128; while a migration is pending it prints none): those are made by
+`index-reviews`, not by a migration.
 
 **Procedure.** For every upgrade, whether or not it changes the schema:
 
@@ -1692,7 +1713,11 @@ are made by `index-reviews`, not by a migration.
    leep-server migrate --dry-run     # the SQL of every pending migration
    ```
    Both change nothing. Read the CHANGELOG for anything that needs the old
-   servers stopped first.
+   servers stopped first. A build of `main` between releases has its notes
+   only in `changelog.d/`, in the fragments the running build lacks; there
+   can be hundreds, so search them for `older server`, `old servers`,
+   `upgrade every` and `locked out`, and read the migration paragraphs
+   below for every version that `migrate --status` lists as pending.
 3. Apply it, deliberately:
    ```sh
    leep-server migrate
@@ -1701,12 +1726,16 @@ are made by `index-reviews`, not by a migration.
    all or nothing, and may run beside servers of the previous version when the
    release notes say they can coexist. Run it from one place; if two run at
    once the second waits and finds nothing to do.
-4. Start the new servers, then run `leep-server upgrade-index` to see whether
-   this version has indexes to build ([below](#upgrading), "Derived kinds that
-   change encoding"). The commands for an install from binaries are in
+4. Start the new servers in place of the old ones, then run `leep-server
+   upgrade-index` to see whether this version has indexes to build
+   ([below](#upgrading), "Derived kinds that change encoding"). The commands for an install from binaries are in
    [DEPLOY.md](DEPLOY.md#upgrades). With `--no-migrate` (`LEEP_NO_MIGRATE=1`) a server
    refuses to start while a migration is pending, which is how to make steps
-   2 and 3 mandatory in a deployment.
+   2 and 3 mandatory in a deployment. With one server, the service is down
+   from the old server's stop to the new one's `GET /v1/ready`: under a
+   second in a rehearsal on 22,000 changesets. Once a migration that older
+   servers refuse has run (12 or 13, below), an old server that stops cannot
+   start again, so stop each one only to start its replacement.
 5. Once every server runs a version with the review index (ADR 0128), run
    `leep-server index-reviews` once. From then on older servers are locked out
    until `index-reviews --undo` has run with this version, so keep it
@@ -1719,9 +1748,25 @@ are made by `index-reviews`, not by a migration.
    marker and prints how many squashes and held ids it went through. The
    marker is what turns the feature on: until it is set, merges count no
    squash row and are the merges of before ADR 0129, at the same cost; after
-   it, a branch stacked on a squashed review ref merges against the ref's
-   tip. Running it again adds nothing and mends a row that does not decode
-   or is out of order. Before going back to a version that does not write
+   it, `leep merge` of a branch stacked on a squashed review ref merges
+   against the ref's tip. `leep land --squash` and the replay of a stack in
+   a land count no squash row either way; `leep land --squash` refuses such
+   a branch and says to merge `main` first (CLI.md, "A branch stacked on a
+   squashed branch"). Running it again adds nothing and mends a row that
+   does not decode
+   or is out of order. A squash stored before the update has no
+   `squash-of-v1` row and this step cannot add one ("Squash claims" below),
+   so a branch stacked on it still merges against the squash's parent:
+   copy such a branch's own commits onto a new ref from `main` (CLI.md, "A
+   branch stacked on a squashed branch"). It also writes the
+   `squash-looks-v1` row (ADR 0138) of every squash that lacks one or whose
+   row is damaged, where every held changeset is still stored or in an
+   inner squash's looks row, removes looks rows whose squash is no longer
+   stored, and prints how many of each and how many squashes stay without
+   one; a land through one of those replays a member it cannot judge. A
+   server older than ADR 0138 writes no looks row, for its squashes and for
+   the copies its lands make, so run the step again once the last older
+   server has stopped; it can be run any number of times. Before going back to a version that does not write
    the rows, run `leep-server index-squash-holds --undo`, which takes the
    marker away, so that squashes stored by the older version cannot be
    missed.
@@ -1993,6 +2038,21 @@ DELETE FROM schema_migrations WHERE version = 11;
 COMMIT;
 ```
 
+**Migrations 12 and 13 (agent identities, ADR 0112; note anchors, ADR
+0115).** Migration 12 creates one new, empty table (`agent_identities`)
+and its index and touches no existing table; v11 servers never read it.
+Migration 13 changes no column. It builds one index on `notes`
+(`notes_planned`, not concurrently: note writes wait for the build), and
+it exists so that a server from before it refuses the database, which may
+then hold note anchors such a server cannot read. A server refuses any
+database whose newest migration is above its own, so a v11 server already
+refuses after migration 12 (`database schema v12 is newer than this server
+(max v11); upgrade the server`, and v13 after 13). Both may run beside v11
+servers, which go on landing, reviewing and writing notes, since a running
+server does not check again, but an old server that stops cannot start
+again on the migrated database. The way back is restoring the backup of
+step 1 with the old binary ([Restoring](#restoring)).
+
 **Open review requests per requester** are capped at 100
 (`MAX_OPEN_REQUESTS`, a constant): one more is refused with 400 and code
 `too_many_review_requests`. An agent that hits it should cancel requests it
@@ -2084,7 +2144,14 @@ leep-server upgrade-index --yes --drop-retired --old-servers-stopped   # then dr
 - `--yes` derives the missing rows exactly as `repair rederive --missing
   --jobs N` does: from each ref's head, parents first, `--jobs` at a time,
   with rows, rate and an ETA every ten seconds. Stop it at any point and run
-  it again: it continues. If the counts show rows missing behind stored ones
+  it again: it continues. When the index lease it takes has had a holder
+  before, a server's warmer or an earlier run, finished or killed, it first
+  waits `--index-fence` (60 s by default) for that holder's writes. A run
+  that dies (killed, or its host lost) stops renewing its lease, which
+  another process may take 6 s after the last renewal (renewals come every
+  3 s). A run started meanwhile refuses with `the <kind> index lease is
+  held by upgrade-index-...`: run it again a few seconds later; once it has
+  the lease it waits the fence again before it derives. If the counts show rows missing behind stored ones
   (a `repair drop` of a current kind that was stopped), it checks every
   reachable changeset and fills those too. It refuses to start when the free
   space is known to be smaller than its estimate (`--skip-space-check`).
@@ -2431,7 +2498,7 @@ in brackets shows each part.
 | Derived-data caches (`leep_derive_cache_bytes`) | `--derive-cache-bytes` | 468 MiB |
 | Ancestry and skiplist caches (`ancestry`, `new-skiplists`) | entries, scaled with `--derive-cache-bytes` | about 117 MB and 26 MB |
 | Origins of unstored trees (ADR 0069) | entries, scaled the same way | a few MB |
-| Blob cache (`leep_blob_cache_bytes`) | `--cache-bytes` | 256 MiB |
+| Blob cache (`leep_blob_cache_bytes`) | `--cache-bytes`, which bounds what it keeps alive: it holds copies, never slices of a batch upload's body (ADR 0134) | 256 MiB |
 | Decoded pack objects (`leep_pack_cache_bytes`) | fixed | 64 MiB |
 | Land fast path (ADR 0066), per ref this process leads | 4096 tips, 2^20 paths and directories | small unless a ref writes many distinct paths |
 | Repack's base objects | while a repack runs | up to 256 MiB |
@@ -4051,7 +4118,12 @@ Refusals, which are the point:
 An older schema is not a refusal: it is migrated on a scratch copy and loaded
 (ADR 0023), so a backup from before an upgrade restores into the new version.
 A restore interrupted by a crash leaves the metadata empty (it is loaded last,
-in one transaction), so run the same command again with `--resume`.
+in one transaction), so run the same command again with `--resume`. One
+interrupted after the load, in its closure check (`restore: checking the
+restored stores`), leaves the metadata in place, and `--resume` refuses it
+(`destination metadata store is not empty`): run `verify --full --rehash`
+on the stores, which checks the same and more, or restore again with
+`--force`.
 
 A backup can be restored into the other metadata backend: a snapshot taken
 from Postgres loads into SQLite and the other way round. That is also the
@@ -4316,7 +4388,22 @@ target/release/leep-soak --duration 10m --seed 0x2a --out replay   # the plan of
 The soak's server runs derived segments (ADR 0104) in `--derived-segments
 retire` with small limits and a pass every 5 s (`--derived-segments build`
 or `off` to change it); a run of a minute or more fails unless passes
-sealed segments and, in `retire`, deleted rows.
+sealed segments and, in `retire`, deleted rows. Deleted rows are asked
+for only when one server process lived 240 s: a row retires once the
+process has seen its segment live for 120 s, and a restart starts that
+clock again. With `--chaos` the restarts split the run into
+`--chaos-restarts` + 1 shares, moved by up to a fifth of a share each, so
+the longest-lived process lives at least a share less the restarts' own
+time (others may live less). A chaos
+run counts for this check from (`--chaos-restarts` + 1) x 240 s plus
+about 30 s for each restart: 22 minutes with the default 4 restarts, 58
+with 12. A shorter one says "retirement NOT JUDGED" and why in its
+summary, and passes that part. Live segments are counted from the
+newest process that finished a pass (only one sets the gauge), with a
+note when that is not the last: a process stopped mid-pass leaves its
+lease for up to 60 s, and the next one's passes end busy until then. A
+last process that lived 90 s without a finished pass fails, as does one
+that lived 90 s and answered no scrape.
 
 It creates a throwaway Postgres database in the admin URL (`--postgres-url`,
 `LEEP_SOAK_POSTGRES_URL`, else `LEEP_TEST_POSTGRES_URL`; `--sqlite` or no URL

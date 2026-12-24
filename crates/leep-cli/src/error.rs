@@ -59,6 +59,9 @@ pub enum ErrorKind {
     /// 503 from a query whose index is too far behind, after the client's
     /// own retries (ADR 0058).
     Indexing,
+    /// `LEEP_SERVER` is not this working copy's server, and the command
+    /// would write (ADR 0136); nothing was sent.
+    ServerMismatch,
 }
 
 impl ErrorKind {
@@ -77,12 +80,16 @@ impl ErrorKind {
             ErrorKind::Conflict => "conflict",
             ErrorKind::NothingToDo => "nothing_to_do",
             ErrorKind::Indexing => "indexing",
+            ErrorKind::ServerMismatch => "server_mismatch",
         }
     }
 
     pub fn exit_code(self) -> i32 {
         match self {
-            ErrorKind::User | ErrorKind::Auth | ErrorKind::Ambiguous => exit::USER,
+            ErrorKind::User
+            | ErrorKind::Auth
+            | ErrorKind::Ambiguous
+            | ErrorKind::ServerMismatch => exit::USER,
             ErrorKind::Usage => exit::USAGE,
             ErrorKind::Unreachable
             | ErrorKind::Server
@@ -124,6 +131,10 @@ pub struct CliError {
     /// reads on stderr instead of `message`, with no HTTP status or request
     /// id. `--json` keeps the full `message` and `request_id`.
     guidance: Option<Box<str>>,
+    /// A command that writes files stopped and could not put all of them
+    /// back as they were (some kept the user's later edits, or failed), so
+    /// a caller must not say the working copy is unchanged.
+    left_partly: bool,
 }
 
 /// The server-side names of a failed request.
@@ -140,6 +151,8 @@ struct Origin {
     /// The `Leep-Refused` value of a `503` the server answered before doing
     /// any work (ADR 0060), such as `read-class`.
     refused: Option<String>,
+    /// The HTTP status of the answer.
+    status: Option<u16>,
 }
 
 pub type Result<T, E = CliError> = std::result::Result<T, E>;
@@ -155,6 +168,7 @@ impl CliError {
             retry_after_ms: None,
             origin: None,
             guidance: None,
+            left_partly: false,
         }
     }
 
@@ -189,6 +203,16 @@ impl CliError {
 
     pub fn server_code(&self) -> Option<&str> {
         self.origin.as_ref()?.server_code.as_deref()
+    }
+
+    pub fn with_http_status(mut self, status: u16) -> Self {
+        self.origin_mut().status = Some(status);
+        self
+    }
+
+    /// The HTTP status of the answer that failed, when there was one.
+    pub fn http_status(&self) -> Option<u16> {
+        self.origin.as_ref()?.status
     }
 
     pub fn with_land_refusal(mut self, land: Option<Box<leep_core::api::LandRefusal>>) -> Self {
@@ -264,6 +288,17 @@ impl CliError {
 
     pub fn nothing_to_do(msg: impl Into<String>) -> Self {
         Self::new(ErrorKind::NothingToDo, msg)
+    }
+
+    /// Mark a write that stopped without putting everything back.
+    pub fn with_left_partly(mut self) -> Self {
+        self.left_partly = true;
+        self
+    }
+
+    /// Whether a write stopped without putting everything back.
+    pub fn left_partly(&self) -> bool {
+        self.left_partly
     }
 
     pub fn with_hint(mut self, hint: impl Into<String>) -> Self {
@@ -423,6 +458,7 @@ mod tests {
             (ErrorKind::Conflict, "conflict", 5, false),
             (ErrorKind::NothingToDo, "nothing_to_do", 6, false),
             (ErrorKind::Indexing, "indexing", 3, true),
+            (ErrorKind::ServerMismatch, "server_mismatch", 1, false),
         ];
         for (kind, code, exit, retry) in table {
             let e = CliError::new(kind, "m");

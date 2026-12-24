@@ -21,7 +21,7 @@ use super::{print_json, Ctx};
 use crate::error::{exit, CliError, Result};
 use crate::fmt::short;
 use crate::markers::Labels;
-use crate::materialize::list_files;
+use crate::materialize::target_files;
 use crate::overlay::{self, contained_in, Keep, Pending};
 use crate::sign::AuthorKey;
 use crate::snapshot;
@@ -32,8 +32,8 @@ pub struct CherryPickArgs {
     /// Changeset to copy onto the base: branch, tag, changeset id or `@`.
     #[arg(required_unless_present = "abort")]
     pub rev: Option<String>,
-    /// Give up a cherry-pick that stopped on conflicts and restore the
-    /// working copy.
+    /// Give up a cherry-pick that stopped on conflicts: put back what it
+    /// wrote and keep every other change.
     #[arg(long)]
     pub abort: bool,
     /// Sign a clean result with this private key file. After a conflict, sign
@@ -47,7 +47,8 @@ pub struct RevertArgs {
     /// Changeset to undo: branch, tag, changeset id or `@`.
     #[arg(required_unless_present = "abort")]
     pub rev: Option<String>,
-    /// Give up a revert that stopped on conflicts and restore the working copy.
+    /// Give up a revert that stopped on conflicts: put back what it wrote and
+    /// keep every other change.
     #[arg(long)]
     pub abort: bool,
     /// Author of the revert (default as for `commit --author`).
@@ -259,13 +260,17 @@ fn finish(
                     picked_line(pick.revert, pick.from, id, stats.written, stats.removed)
                 );
                 if let Some(s) = signed {
-                    outln!("signed as {} (key {})", s.name, s.key_id);
+                    outln!(
+                        "signed as {} (key {})",
+                        crate::fmt::one_line(&s.name),
+                        crate::fmt::one_line(&s.key_id)
+                    );
                 }
             }
             Ok(0)
         }
         RebaseResponse::Conflicts { conflicts, clean } => {
-            let base_files = list_files(ctx, &base)?;
+            let base_files = target_files(ctx, &base)?;
             let mut plan = overlay::plan_conflicts(
                 ctx,
                 base,
@@ -280,8 +285,9 @@ fn finish(
                 message: pick.message.clone(),
                 revert: pick.revert,
                 added: added_paths(&plan),
+                wrote: None,
             }));
-            let stats = overlay::apply(ctx, &plan)?;
+            let stats = overlay::apply(ctx, &plan, None)?;
             // For a revert the other side is the inverse change.
             let other = pick.temp.unwrap_or(pick.from);
             if ctx.json {
@@ -295,7 +301,7 @@ fn finish(
                 outln!(
                     "Cannot {verb} {} (\"{}\") cleanly: {} conflicting",
                     short(pick.from),
-                    pick.summary,
+                    crate::fmt::prose_line(&pick.summary),
                     crate::fmt::plural(plan.conflicts.len() + plan.unmerged.len(), "file")
                 );
                 print_conflicts(
@@ -339,7 +345,7 @@ fn picked_line(
 fn abort_pick(ctx: &mut Ctx, revert: bool) -> Result<i32> {
     let what = if revert { "revert" } else { "cherry-pick" };
     match ctx.wc.state.pick_in_progress.clone() {
-        Some(p) if p.revert == revert => abort(ctx, what, &p.added),
+        Some(p) if p.revert == revert => abort(ctx, what),
         Some(p) => Err(CliError::user(format!(
             "the operation in progress is a {}; use `leep {} --abort`",
             if p.revert { "revert" } else { "cherry-pick" },

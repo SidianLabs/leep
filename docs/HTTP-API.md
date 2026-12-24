@@ -19,6 +19,7 @@ Blobs, changesets, and reads of the history they make.
 | GET  | `/v1/blobs/{hash}` | – | raw bytes, or 404 |
 | POST | `/v1/blobs/missing` | [`MissingBlobsRequest`](#missingblobsrequest) | [`MissingBlobsResponse`](#missingblobsresponse); 400 if over `100000` hashes |
 | POST | `/v1/blobs/batch` | [`BlobBatchRequest`](#blobbatchrequest) | many blobs in one `application/octet-stream` answer, framed as docs/FORMATS.md, "Batched blob download", says: the asked blobs in order, each once, a missing one as a `missing` record, stopping before the blob that would take the answer past `max_bytes` (default and cap `8388608`) unless it is the first; 400 if over `1024` hashes; advertised as `blob-batch`; a query, so a read token may call it (ADR 0111) |
+| POST | `/v1/blobs/upload` | many blobs in one `application/octet-stream` body, framed as docs/FORMATS.md, "Batched blob upload", says: at most `1024` blob records, each hash once, the body at most `8388608` (and `--max-blob-bytes`) | [`BlobUploadResponse`](#blobuploadresponse); 400 (nothing stored) if the framing is bad, a record is not a blob, a hash is repeated or a blob's bytes do not hash to its hash; 413 if the body is over the cap; 200 means every blob is stored and claimed as a `PUT` stores and claims it; advertised as `blob-upload-batch`; a write (ADR 0134) |
 | POST | `/v1/changesets?squash_of=T` | [`Changeset`](#changeset) | [`CreateChangesetResponse`](#createchangesetresponse) (with `notices` for the creator's session, ADR 0096). `squash_of` (optional, [`CreateChangesetQuery`](#createchangesetquery)) claims the changeset is a squash of `T`: one parent P, `T`'s tree, P in `T`'s history. A claim that fails, or whose list of held changesets would pass `1000`, is 400 and stores nothing; one that holds is kept in a `squash-of-v1` row written only if this write inserts the changeset, and named in `squash_of` (ADR 0129) |
 | GET  | `/v1/changesets/{id}` | – | [`ChangesetInfo`](#changesetinfo) (`id` may also be a revision as for `/v1/resolve/{rev}`, with `/` sent as `%2F`; the answer then carries `leep-resolved`; ADR 0082) |
 | GET  | `/v1/resolve/{rev}` | – | [`ResolveResponse`](#resolveresponse) (`rev` = ref name, full 64-hex id or short tag name, optionally followed by `~N` / `^N` steps; 404 if a step walks past a root, 400 if the suffix is malformed or uses `@{...}`; ADR 0064) |
@@ -32,7 +33,7 @@ Blobs, changesets, and reads of the history they make.
 | GET  | `/v1/blame/{id}?path=p` | – | [`BlameResponse`](#blameresponse) (with per-changeset [`ChangesetSummary`](#changesetsummary)) |
 | GET  | `/v1/provenance/{id}?path=prefix&limit=n` | – | [`ProvenanceResponse`](#provenanceresponse) (who and what made the changesets reachable from `id`; `limit` defaults to 10000, capped at 10000) |
 | GET  | `/v1/search/{rev}?q=text&regex=bool&i=bool&path=dir&glob=g&limit=n&after=cursor` | – | [`SearchResponse`](#searchresponse) (`rev` = ref name or full id; `limit` defaults to 100, capped at 1000; booleans are `true` or `false`; a bad regex is 400, an unknown `rev` 404; `after` is a page cursor) |
-| GET  | `/v1/merge-base?a=x&b=y` | – | [`MergeBaseResponse`](#mergebaseresponse) |
+| GET  | `/v1/merge-base?a=x&b=y[&squashes=1]` | – | [`MergeBaseResponse`](#mergebaseresponse) (`base` counts no squash; with `squashes=1`, `bases`, `squash` and `squashes_counted` say what `leep merge` counts, ADR 0129) |
 
 ### Refs and lands
 
@@ -42,7 +43,7 @@ Moving refs, landing, merging and rebasing, and the checks that gate a land.
 |---|---|---|---|
 | GET  | `/v1/refs` | – | [`RefsResponse`](#refsresponse) |
 | GET  | `/v1/refs/{name}` | – | [`RefResponse`](#refresponse) |
-| POST | `/v1/refs/{name}` | [`CasRefRequest`](#casrefrequest) | [`CasRefResponse`](#casrefresponse) (409 if it lost) |
+| POST | `/v1/refs/{name}` | [`CasRefRequest`](#casrefrequest) | [`CasRefResponse`](#casrefresponse) (409 if it lost; 404 `not_found`, naming the id, if `new` is a changeset the server does not hold, and nothing moves) |
 | GET  | `/v1/reflog?before=seq&limit=n&after=cursor` | – | [`RefLogResponse`](#reflogresponse) (every ref move, newest first; `limit` defaults to 50, capped at 1000; `before` returns entries with a smaller `seq`; `after` is a page cursor, and with `before` is 400) |
 | GET  | `/v1/reflog/{name}?before=seq&limit=n&after=cursor` | – | [`RefLogResponse`](#reflogresponse) (the moves of one ref; an unknown or never-moved ref is an empty list) |
 | POST | `/v1/changesets/{id}/checks` | [`PostCheckRequest`](#postcheckrequest) | [`PostCheckResponse`](#postcheckresponse) (records a check result; the poster is the token's name; 403 unless the token's `checks` names the check, or if the token created the changeset (or the original of a rebased copy); 400 without authentication or when no ref's first-parent chain holds the changeset; 404 if the changeset is unknown; a pass that completes a ref's required checks promotes `green/<ref>`; ADR 0091) |
@@ -575,6 +576,18 @@ pub struct BlobBatchRequest {
     /// smaller of this and [`MAX_BLOB_BATCH_BYTES`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_bytes: Option<u64>,
+}
+```
+
+### BlobUploadResponse
+
+Answer of `POST /v1/blobs/upload` (ADR 0134).
+
+```rust
+pub struct BlobUploadResponse {
+    /// Blob records in the body, every one now stored and claimed; the same
+    /// whether or not the server already had them.
+    pub stored: u32,
 }
 ```
 
@@ -1807,7 +1820,22 @@ pub struct LogSummaryResponse {
 
 ```rust
 pub struct MergeBaseResponse {
+    /// The newest common ancestor, counting no squash.
     pub base: Option<ChangesetId>,
+    /// Every best common ancestor as `leep merge` takes them, counting what
+    /// squashes hold once the store's marker is set (ADR 0129). Only with
+    /// `squashes=1`; empty without it and from older servers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bases: Vec<ChangesetId>,
+    /// With `squashes=1`, when `bases` is one changeset other than `base`: a
+    /// squash on one side that holds it, which is what made it common.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub squash: Option<ChangesetId>,
+    /// With `squashes=1`: whether merges here count what squashes hold (the
+    /// store's `squash-held-complete-v1` marker). Absent without it, from
+    /// older servers, and when counting failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub squashes_counted: Option<bool>,
 }
 ```
 
