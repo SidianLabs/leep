@@ -152,10 +152,13 @@ pub enum Delivery {
     /// An answer came but could not be read whole (cut inside its body, or
     /// not what was asked for): the server may have done the work.
     Unreadable,
-    /// leep-server's own answer, which says what came of the request.
+    /// leep-server's own answer, which says what came of the request: one
+    /// with a `Leep-` header (an echoed request id is not enough, as some
+    /// gateways echo it).
     Leep,
-    /// An answer from something in front of the server (a gateway's page
-    /// or JSON), which says nothing of whether the server got the request.
+    /// Any other answer: from something in front of the server (a
+    /// gateway's page or JSON), or from a server too old to send `Leep-`
+    /// headers. It is not taken to say whether the server got the request.
     Foreign,
     /// An earlier attempt of the same request may have reached the server,
     /// and nothing since said what came of it.
