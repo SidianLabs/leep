@@ -282,7 +282,7 @@ measured until the response head is ready, not until the body is streamed.
 | `leep_search_duration_seconds` | histogram | none | Whole search call, including any index rows it derived. |
 | `leep_blob_cache_hits_total` | counter | none | Blob reads served from the in-memory cache. |
 | `leep_meta_pool_connections` | gauge | `pool` = `data`, `land`, `index`; `state` = `in_use`, `idle` | Open Postgres metadata connections per pool, as of that pool's last call (ADR 0067, 0073). `data` at `in_use` = `--meta-pool-size` with lands slow means request handlers are queueing for connections; `land` is the reserve of `--meta-land-pool-size`, `index` the warmer's reserve of `--meta-index-pool-size`. |
-| `leep_meta_statements_total` | counter | `op` = the `MetaStore` method (`get_ref`, `get_derived_many`, `cas_ref_logged_chain`, ...) or an internal read (`load_dicts`, `walk_step`, ...); `pool` = `data`, `land`, `index` | Queries and transactions the Postgres and SQLite metadata stores sent, one per call (a transaction counts once; lease calls are not counted). Divided by lands, it is the work per land independent of the hardware: the CI ratio bench fails when it grows by more than 30% (ADR 0081). A rate that rises while lands per second stay flat means some path makes more calls per request. SQLite reports every call under `data`. |
+| `leep_meta_statements_total` | counter | `op` = the `MetaStore` method (`get_ref`, `get_derived_many`, `cas_ref_logged_chain`, ...) or an internal read (`load_dicts`, `walk_step`, ...); `pool` = `data`, `land`, `index` | Queries and transactions the Postgres and SQLite metadata stores sent, one per call (a transaction counts once; lease calls are not counted). Divided by lands, it is the work per land independent of the hardware: the CI ratio bench fails when it grows by more than 15% (30% on the land pool; ADR 0081). A rate that rises while lands per second stay flat means some path makes more calls per request. SQLite reports every call under `data`. |
 | `leep_blob_cache_misses_total` | counter | none | Blob reads that went to the durable store. |
 | `leep_blob_cache_bytes` | gauge | none | Bytes held in the cache. |
 | `leep_blob_cache_entries` | gauge | none | Blobs held in the cache. |
@@ -1758,7 +1758,15 @@ Once the schema is current it also prints whether each write guard is set
    `squash-of-v1` row and this step cannot add one ("Squash claims" below),
    so a branch stacked on it still merges against the squash's parent:
    copy such a branch's own commits onto a new ref from `main` (CLI.md, "A
-   branch stacked on a squashed branch"). Before going back to a version that does not write
+   branch stacked on a squashed branch"). It also writes the
+   `squash-looks-v1` row (ADR 0138) of every squash that lacks one or whose
+   row is damaged, where every held changeset is still stored or in an
+   inner squash's looks row, removes looks rows whose squash is no longer
+   stored, and prints how many of each and how many squashes stay without
+   one; a land through one of those replays a member it cannot judge. A
+   server older than ADR 0138 writes no looks row, for its squashes and for
+   the copies its lands make, so run the step again once the last older
+   server has stopped; it can be run any number of times. Before going back to a version that does not write
    the rows, run `leep-server index-squash-holds --undo`, which takes the
    marker away, so that squashes stored by the older version cannot be
    missed.

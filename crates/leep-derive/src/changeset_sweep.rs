@@ -677,10 +677,11 @@ fn keep_ancestors(
 /// a `rebased-origin-v1` row whose copy is gone. `verify` reports such a row,
 /// and it is right if the copy is stored again: the copy's id covers the
 /// original it names.
-const WRITTEN_WITH_CHANGESET: &[&str] = &[
+pub(crate) const WRITTEN_WITH_CHANGESET: &[&str] = &[
     crate::signatures::REBASED_ORIGIN_KIND,
     leep_core::review_request::CREATED_BY_KIND,
     leep_core::squash_of::SQUASH_OF_KIND,
+    leep_core::squash_of::SQUASH_LOOKS_KIND,
 ];
 
 /// After the index fence, remove the per-changeset rows of every deleted

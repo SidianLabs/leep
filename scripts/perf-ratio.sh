@@ -2,8 +2,10 @@
 # The ratio bench (ADR 0081; docs/PERFORMANCE.md, "Ratio bench in CI"): run
 # a base server (A) and a changed one (B) in turn on this machine, A B A B,
 # under a short leep-land-bench and a 200-agent leep-swarm, and compare the
-# runs with leep-perf-compare. Counts gate hard; wall-time ratios gate only
-# on collapses, and a check whose two A runs disagree is inconclusive.
+# runs with leep-perf-compare. A warm-up run of the base comes first and is
+# shown but not judged: on CI runners the first run was the slowest. Counts
+# and work per land gate hard; wall time gates only on collapses (p99 only
+# when both B runs are slow); pool peaks are shown and not judged.
 #
 # Usage:
 #   scripts/perf-ratio.sh --pg postgres://user@host:5432/postgres \
@@ -36,7 +38,7 @@ while [ $# -gt 0 ]; do
     --base) base=$2; shift 2 ;;
     --pr) pr=$2; shift 2 ;;
     --out) out=$2; shift 2 ;;
-    -h|--help) sed -n '2,26p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,28p' "$0"; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -120,7 +122,8 @@ run() {
   cpu0=$(server_cpu_ticks) tx0=$(db_commits "$db")
   "${load_cpus[@]}" "$pr/leep-land-bench" --server "$api" --metrics "$metrics" --target land \
     --agents "$LAND_AGENTS" --duration "$LAND_SECONDS" --files 2 --json "$dir/land.json" \
-    >"$dir/land.txt"
+    >"$dir/land.txt" || { alive "$name" "land bench" "$dir"; die "$name: the land bench failed"; }
+  alive "$name" "land bench" "$dir"
   # Not gated: context for reading a wall-time verdict. Equal work per land
   # with unequal wall time points at the runner, not the change.
   echo "   $name land bench: server CPU $(( ($(server_cpu_ticks) - cpu0) * 1000 / $(getconf CLK_TCK) )) ms," \
@@ -128,9 +131,22 @@ run() {
   echo "== $name: swarm, $SWARM_AGENTS agents for ${SWARM_SECONDS}s"
   "${load_cpus[@]}" "$pr/leep-swarm" --server "$api" --metrics "$metrics" --database-url "$url" \
     --agents "$SWARM_AGENTS" --think-ms 500 --duration "$SWARM_SECONDS" --ramp "$SWARM_RAMP" \
-    --json "$dir/swarm.json" >"$dir/swarm.txt"
+    --json "$dir/swarm.json" >"$dir/swarm.txt" ||
+    { alive "$name" swarm "$dir"; die "$name: the swarm failed"; }
+  alive "$name" swarm "$dir"
   kill "$server_pid"; wait "$server_pid" 2>/dev/null || true; server_pid=""
   psql -q "$pg" -c "DROP DATABASE IF EXISTS $db WITH (FORCE)" >/dev/null; db=""
+}
+
+# Stop unless the server of run $1 lived through its load $2: a server that
+# died would leave readings of whatever it answered before.
+alive() {
+  kill -0 "$server_pid" 2>/dev/null && return 0
+  local status=0
+  wait "$server_pid" 2>/dev/null || status=$?
+  server_pid=""
+  tail -n 20 "$3/server.log" >&2 || true
+  die "$1: the server exited (status $status) during the $2"
 }
 
 # Whether nothing listens on 127.0.0.1:$1 yet.
@@ -188,9 +204,10 @@ db_commits() {
 }
 
 started=$(date +%s)
+run w0 "$base"
 run a1 "$base"
 run b1 "$pr"
 run a2 "$base"
 run b2 "$pr"
 echo "== runs took $(( $(date +%s) - started ))s; results in $out"
-"$pr/leep-perf-compare" --a "$out/a1,$out/a2" --b "$out/b1,$out/b2"
+"$pr/leep-perf-compare" --warmup "$out/w0" --a "$out/a1,$out/a2" --b "$out/b1,$out/b2"
