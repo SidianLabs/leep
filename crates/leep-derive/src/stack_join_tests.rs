@@ -60,12 +60,45 @@ async fn the_stack_is_the_one_the_search_per_member_found() {
             (1..=n).collect()
         }
     };
-    for seed in seeds {
-        random_history_agrees(seed).await;
+    let mut seen = Shapes::default();
+    for seed in &seeds {
+        random_history_agrees(*seed, &mut seen).await;
     }
+    // The shapes the walk must meet, so a generator that stopped making
+    // one is noticed (one seed alone need not hold all).
+    if seeds.len() > 1 {
+        assert!(
+            seen.first_parent > 0
+                && seen.joined_by_walk > 0
+                && seen.walked_past > 0
+                && seen.kept_walking > 0
+                && seen.at_landed_copy > 0
+                && seen.landed_copy_after_walk > 0,
+            "{seen:?}"
+        );
+    }
+    eprintln!("{seen:?}");
 }
 
-async fn random_history_agrees(seed: u64) {
+/// What the queries of [`random_history_agrees`] met.
+#[derive(Debug, Default)]
+struct Shapes {
+    /// The stack joins the head on its first-parent chain: no walk.
+    first_parent: usize,
+    /// The walk finds where it joins (off the head's first-parent chain,
+    /// or below a parent the walk already answered).
+    joined_by_walk: usize,
+    /// A member's parent the walk had to answer no for.
+    walked_past: usize,
+    /// One walk answered for two members or more.
+    kept_walking: usize,
+    /// The stack stops at an entry whose copy the head has.
+    at_landed_copy: usize,
+    /// It stops there after the walk answered no for a member above.
+    landed_copy_after_walk: usize,
+}
+
+async fn random_history_agrees(seed: u64, seen: &mut Shapes) {
     let r = repo();
     let mut g = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
     let base = commit(&r, &[], &[("f", Some("0\n"))], "base").await;
@@ -117,7 +150,62 @@ async fn random_history_agrees(seed: u64) {
             let got = shape(r.collect_stack(cs, h, &mut origins, far("main")).await);
             let want = shape(r.collect_stack_reference(cs, h, &mut HashMap::new()).await);
             assert_eq!(got, want, "seed {seed}, query {q}: cs {cs}, head {h}");
+            if let Ok((stack, fork, trunk)) = &want {
+                count_shapes(&r, stack, *fork, *trunk, h, seen).await;
+            }
         }
+    }
+}
+
+/// Which of [`Shapes`] one collected stack met: the parents of its members
+/// in order, each with whether the walk (not a cheap answer) said so.
+async fn count_shapes(
+    r: &Repo,
+    stack: &[ChangesetId],
+    fork: Option<ChangesetId>,
+    trunk: bool,
+    head: ChangesetId,
+    seen: &mut Shapes,
+) {
+    let hg = r.generation(head).await.unwrap();
+    // A parent is the walk's to answer when it is below the head and not
+    // on its first-parent chain; only the first such one starts the walk.
+    let walked = |p: ChangesetId| async move {
+        if p == head {
+            return false;
+        }
+        let g = r.generation(p).await.unwrap();
+        g < hg && !r.on_first_parent_chain(p, g, head).await.unwrap()
+    };
+    let parents: Vec<ChangesetId> = stack[1..].iter().copied().chain(fork).collect();
+    let mut asked = 0;
+    let mut said_no = 0;
+    for (i, &p) in parents.iter().enumerate() {
+        let last = i + 1 == parents.len();
+        // Past the first walked parent every one is the walk's.
+        if asked > 0 || walked(p).await {
+            asked += 1;
+            if !(last && trunk) {
+                said_no += 1;
+            }
+        }
+    }
+    if said_no > 0 {
+        seen.walked_past += 1;
+    }
+    if asked >= 2 {
+        seen.kept_walking += 1;
+    }
+    match (fork, trunk) {
+        (Some(_), true) if asked == 0 => seen.first_parent += 1,
+        (Some(_), true) => seen.joined_by_walk += 1,
+        (Some(_), false) => {
+            seen.at_landed_copy += 1;
+            if said_no > 0 {
+                seen.landed_copy_after_walk += 1;
+            }
+        }
+        _ => {}
     }
 }
 
@@ -239,19 +327,200 @@ async fn a_long_stack_forked_far_below_is_collected_within_budget() {
     );
 }
 
-/// The walk for the stack's join stops at the land's deadline, which then
-/// answers as every past-deadline land does.
-#[tokio::test]
+/// The walk for the stack's join stops at the land's deadline, inside the
+/// walk: one member, whose parent the head holds through a merge far
+/// below, so no cheap answer and no later check of the loop would catch
+/// it. Every read waits 1 ms (paused time), so the deadline passes while
+/// the head's history is walked.
+#[tokio::test(start_paused = true)]
 async fn the_walk_for_the_join_stops_at_the_deadline() {
-    let (blobs, meta, top, head) = copies_forked_far_below(3_000).await;
-    let r = Repo::new(blobs, meta);
+    use leep_testkit::{Fault, FaultPlan, FaultyMetaStore, Op};
+    let (blobs, meta, cs, head) = joined_far_below(10_000).await;
+    let plan = FaultPlan::new(3);
+    let ms = std::time::Duration::from_millis(1);
+    for op in [Op::GetChangeset, Op::GetDerived] {
+        plan.rate(&[op], 1000, Fault::Delay(ms));
+    }
+    let slow: Arc<dyn leep_core::MetaStore> = Arc::new(FaultyMetaStore::new(meta, plan.clone()));
+    let r = Repo::new(blobs, slow);
     let soon = ReplayDeadline {
-        at: tokio::time::Instant::now() + std::time::Duration::from_millis(1),
+        at: tokio::time::Instant::now() + std::time::Duration::from_millis(40),
         target_ref: "main",
     };
-    match r.collect_stack(top, head, &mut HashMap::new(), soon).await {
+    let before = plan.calls(Op::GetChangeset);
+    match r.collect_stack(cs, head, &mut HashMap::new(), soon).await {
         Err(Error::Conflict(m)) => assert!(m.contains("did not finish"), "{m}"),
         Err(e) => panic!("{e}"),
         Ok(c) => panic!("collected {} members past the deadline", c.stack.len()),
     }
+    // The walk had started: it read changesets of the head's history.
+    assert!(plan.calls(Op::GetChangeset) > before + 2);
+}
+
+/// `cs`, one commit on `p`, a side commit on the fork merged into `main`
+/// as a second parent, with `n` changesets above the merge. Returns the
+/// stores, `cs` and `main`'s head.
+async fn joined_far_below(
+    n: usize,
+) -> (
+    Arc<dyn leep_core::BlobStore>,
+    Arc<dyn leep_core::MetaStore>,
+    ChangesetId,
+    ChangesetId,
+) {
+    let blobs: Arc<dyn leep_core::BlobStore> = Arc::new(leep_core::memory::MemoryBlobStore::new());
+    let meta: Arc<dyn leep_core::MetaStore> = Arc::new(leep_core::memory::MemoryMetaStore::new());
+    let r = Repo::new(blobs.clone(), meta.clone());
+    let content = r.blobs().put(Bytes::from_static(b"x\n")).await.unwrap();
+    let file = FileChange::Modify {
+        content,
+        kind: FileKind::Regular,
+        size: 2,
+    };
+    let mut w = r.write_batch();
+    let mut seq = 0u32;
+    let mut cs = |parents: Vec<ChangesetId>, path: Option<String>| {
+        seq += 1;
+        let mut changes = BTreeMap::new();
+        if let Some(p) = path {
+            changes.insert(RepoPath::new(p).unwrap(), file.clone());
+        }
+        Changeset {
+            parents,
+            author: "a".into(),
+            timestamp: 1_600_000_000 + i64::from(seq),
+            message: format!("c{seq}"),
+            changes,
+            extra: BTreeMap::new(),
+        }
+    };
+    let base = w
+        .create_changeset_with_rows(cs(vec![], Some("base".into())), vec![])
+        .await
+        .unwrap();
+    let c1 = w
+        .create_changeset_with_rows(cs(vec![base], Some("c1".into())), vec![])
+        .await
+        .unwrap();
+    let p = w
+        .create_changeset_with_rows(cs(vec![base], Some("p".into())), vec![])
+        .await
+        .unwrap();
+    let mut tip = w
+        .create_changeset_with_rows(cs(vec![c1, p], None), vec![])
+        .await
+        .unwrap();
+    for k in 0..n {
+        tip = w
+            .create_changeset_with_rows(cs(vec![tip], Some(format!("m{}", k % 5))), vec![])
+            .await
+            .unwrap();
+    }
+    let top = w
+        .create_changeset_with_rows(cs(vec![p], Some("top".into())), vec![])
+        .await
+        .unwrap();
+    w.flush().await.unwrap();
+    meta.cas_ref("main", None, Some(tip)).await.unwrap();
+    (blobs, meta, top, tip)
+}
+
+/// A long branch of `l` originals landed piece by piece: `main` holds a
+/// server copy of each (its row, look and claim) and 20 other commits
+/// among them; two new commits on the branch's tip land. The stack stops
+/// at the tip's landed copy, and only the head's side is walked, down to
+/// the tip's generation: about 400 keys. A walk of both sides to their
+/// merge base read every original and every copy, about 8,000 keys.
+#[tokio::test]
+async fn a_branch_landed_in_pieces_is_collected_within_budget() {
+    let l = 2_000;
+    let blobs: Arc<dyn leep_core::BlobStore> = Arc::new(leep_core::memory::MemoryBlobStore::new());
+    let meta: Arc<dyn leep_core::MetaStore> = Arc::new(leep_core::memory::MemoryMetaStore::new());
+    let r = Repo::new(blobs.clone(), meta.clone());
+    let content = r.blobs().put(Bytes::from_static(b"x\n")).await.unwrap();
+    let file = FileChange::Modify {
+        content,
+        kind: FileKind::Regular,
+        size: 2,
+    };
+    let mut w = r.write_batch();
+    let mut seq = 0u32;
+    let mut cs = |parents: Vec<ChangesetId>, path: String| {
+        seq += 1;
+        let mut changes = BTreeMap::new();
+        changes.insert(RepoPath::new(path).unwrap(), file.clone());
+        Changeset {
+            parents,
+            author: "a".into(),
+            timestamp: 1_600_000_000 + i64::from(seq),
+            message: format!("c{seq}"),
+            changes,
+            extra: BTreeMap::new(),
+        }
+    };
+    let base = w
+        .create_changeset_with_rows(cs(vec![], "base".into()), vec![])
+        .await
+        .unwrap();
+    let mut originals = Vec::new();
+    let mut tip = base;
+    for i in 0..l {
+        let c = cs(vec![tip], format!("b/{}", i % 5));
+        tip = w
+            .create_changeset_with_rows(c.clone(), vec![])
+            .await
+            .unwrap();
+        originals.push((tip, c));
+    }
+    let otip = tip;
+    let mut main = base;
+    for (i, (o, oc)) in originals.into_iter().enumerate() {
+        let mut copy = oc;
+        copy.parents = vec![main];
+        copy.extra.insert(
+            leep_core::changeset::EXTRA_REBASED_FROM.to_string(),
+            o.to_string(),
+        );
+        let row = leep_core::DerivedRow::new(
+            crate::REBASED_ORIGIN_KIND,
+            copy.id().0,
+            Bytes::copy_from_slice(&o.0 .0),
+        );
+        main = w.create_changeset_with_rows(copy, vec![row]).await.unwrap();
+        if i % 100 == 99 {
+            main = w
+                .create_changeset_with_rows(cs(vec![main], format!("m/{i}")), vec![])
+                .await
+                .unwrap();
+        }
+    }
+    let n1 = w
+        .create_changeset_with_rows(cs(vec![otip], "n/1".into()), vec![])
+        .await
+        .unwrap();
+    let n2 = w
+        .create_changeset_with_rows(cs(vec![n1], "n/2".into()), vec![])
+        .await
+        .unwrap();
+    w.flush().await.unwrap();
+    meta.cas_ref("main", None, Some(main)).await.unwrap();
+
+    let budget = leep_testkit::budget::Budget::new(blobs, meta);
+    let r = Repo::new(budget.clone(), budget.clone());
+    budget.start();
+    let got = r
+        .collect_stack(n2, main, &mut HashMap::new(), far("main"))
+        .await
+        .unwrap();
+    let usage = budget.stop();
+    assert_eq!(got.stack, vec![n2, n1]);
+    assert_eq!((got.fork, got.trunk), (Some(otip), false));
+    let keys = usage.meta_keys();
+    assert!(
+        keys <= 800,
+        "{keys} keys in {} metadata calls: {:?} {:?}",
+        usage.meta_calls(),
+        usage.ops,
+        usage.kinds
+    );
 }

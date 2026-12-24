@@ -6,15 +6,18 @@
 //! ancestry search per member. For a stack forked far below the head, each
 //! walked the head's history down to the member's generation: a stack of
 //! 200 forked 20,000 changesets below took seconds in the ref's land queue.
-//! A changeset on the landing changeset's chain is in the head's history
-//! exactly when it is a common ancestor of the two, so at or behind one of
-//! their maximal common ancestors; those are found once per land, by one
-//! walk, and every member is answered from them.
+//! Now one walk of the head's history is kept for the whole stack
+//! ([`Ancestors`]): members are asked newest first, at falling generations,
+//! so each continues the walk down to its parent's generation and no
+//! further. The stack costs what its lowest member's own search cost, and
+//! only the head's side is walked: a land on a long branch whose earlier
+//! pieces landed as copies does not walk the branch.
 
 use std::collections::HashMap;
 
 use leep_core::{Changeset, ChangesetId, Error, Result};
 
+use crate::ancestry::Ancestors;
 use crate::land::{past_deadline, ReplayDeadline, MAX_LAND_STACK};
 use crate::Repo;
 
@@ -30,14 +33,12 @@ pub(crate) struct Collected {
     pub(crate) trunk: bool,
 }
 
-/// Whether changesets on `cs`'s first-parent chain are in `head`'s
-/// history, asked newest first.
+/// Whether changesets on the landing changeset's first-parent chain are
+/// in `head`'s history, asked newest first.
 struct Joins {
-    cs: ChangesetId,
     head: ChangesetId,
-    /// The maximal common ancestors of `cs` and `head` with their
-    /// generations, once a parent needed them.
-    bases: Option<Vec<(u64, ChangesetId)>>,
+    /// The head's history, walked as far as a parent needed.
+    walk: Option<Ancestors>,
 }
 
 impl Joins {
@@ -45,43 +46,36 @@ impl Joins {
         &mut self,
         repo: &Repo,
         p: ChangesetId,
+        g: u64,
         deadline: ReplayDeadline<'_>,
     ) -> Result<bool> {
-        if self.bases.is_none() {
-            // The cheap answers first: one changeset on the head, or a
-            // stack on its first-parent chain, needs no walk.
-            if p == self.head {
-                return Ok(true);
-            }
-            let g = repo.generation(p).await?;
-            if repo.generation(self.head).await? <= g {
-                return Ok(false);
-            }
-            if repo.on_first_parent_chain(p, g, self.head).await? {
-                return Ok(true);
-            }
-            // One walk for the whole stack, about what the first member's
-            // own search walked; the land's deadline bounds it.
-            let heads =
-                match tokio::time::timeout_at(deadline.at, repo.common_heads(self.cs, self.head))
-                    .await
-                {
-                    Ok(heads) => heads?,
-                    Err(_) => return Err(past_deadline(deadline.target_ref)),
-                };
-            let mut bases = Vec::with_capacity(heads.len());
-            for b in heads {
-                bases.push((repo.generation(b).await?, b));
-            }
-            self.bases = Some(bases);
+        if p == self.head {
+            return Ok(true);
         }
-        let g = repo.generation(p).await?;
-        for &(bg, b) in self.bases.as_deref().unwrap_or_default() {
-            if g <= bg && (p == b || repo.is_ancestor(p, b).await?) {
-                return Ok(true);
+        let walk = match &mut self.walk {
+            Some(walk) => walk,
+            None => {
+                // The cheap answers first: a parent at or above the head's
+                // generation, or a stack on its first-parent chain, needs
+                // no walk. Once the walk has started, the parent that ends
+                // the stack is found by continuing it, which costs what
+                // that member's own search cost.
+                let hg = repo.generation(self.head).await?;
+                if hg <= g {
+                    return Ok(false);
+                }
+                if repo.on_first_parent_chain(p, g, self.head).await? {
+                    return Ok(true);
+                }
+                self.walk.insert(Ancestors::new(self.head, hg))
             }
+        };
+        // The deadline is checked inside the walk: an in-memory store never
+        // makes a read wait, so a timeout around it would never fire.
+        match walk.contains_by(repo, p, g, Some(deadline.at)).await? {
+            Some(found) => Ok(found),
+            None => Err(past_deadline(deadline.target_ref)),
         }
-        Ok(false)
     }
 }
 
@@ -100,12 +94,11 @@ impl Repo {
         let mut members = Vec::new();
         let mut fork = None;
         let mut trunk = false;
-        let mut joins = Joins {
-            cs,
-            head,
-            bases: None,
-        };
+        let mut joins = Joins { head, walk: None };
         let mut cur = cs;
+        // A member has one parent, one generation below it: known without
+        // a read, and kept for the landed-copy scan, which asks too.
+        let mut cur_gen = self.generation(cs).await?;
         loop {
             deadline.check()?;
             let c = self.get_changeset(cur).await?;
@@ -117,8 +110,12 @@ impl Repo {
             stack.push(cur);
             let parent = c.parents.first().copied();
             members.push(c);
+            let parent_gen = cur_gen.saturating_sub(1);
+            if let Some(p) = parent {
+                self.remember_generation(p, parent_gen);
+            }
             match parent {
-                Some(p) if joins.in_head(self, p, deadline).await? => {
+                Some(p) if joins.in_head(self, p, parent_gen, deadline).await? => {
                     fork = Some(p);
                     trunk = true;
                     break;
@@ -137,6 +134,7 @@ impl Repo {
                         )));
                     }
                     cur = p;
+                    cur_gen = parent_gen;
                 }
                 None => break,
             }
