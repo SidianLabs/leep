@@ -845,6 +845,9 @@ fn a_resolved_or_edited_merge_is_not_landed_for_you() {
         if edit {
             assert!(merged.status.success(), "{}", text(&merged.stderr));
             env.write("theirs.txt", "edited\n");
+            // The amend restamps the merge; in a later second for certain,
+            // so the merge the squash asks for again is a new one.
+            next_second();
             env.ok(&["amend"]);
         } else {
             assert_eq!(merged.status.code(), Some(5), "{}", text(&merged.stderr));
@@ -863,11 +866,28 @@ fn a_resolved_or_edited_merge_is_not_landed_for_you() {
         assert!(err.contains("nothing landed"), "{err}");
         assert_eq!(env.head("review/x"), head);
         assert_eq!(env.head("main"), main);
+        // The edited merge's metadata asks for one clean merge nobody had
+        // made; a conflicted one makes none.
         assert_eq!(
             env.made(),
-            made,
+            made + usize::from(edit),
             "{edit}: nothing is made but the merge asked again"
         );
+    }
+}
+
+/// Wait until the clock is in a later second than now, so a changeset
+/// stamped next differs from one stamped before.
+fn next_second() {
+    let secs = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    };
+    let start = secs();
+    while secs() == start {
+        std::thread::sleep(std::time::Duration::from_millis(20));
     }
 }
 
@@ -1079,8 +1099,9 @@ fn merges_that_are_not_the_targets_into_the_branch_are_refused() {
         assert_eq!(out.status.code(), Some(1), "{err}");
         assert!(err.contains(why), "{why}: {err}");
         assert_eq!((env.head("review/x"), env.head("main")), (x, main), "{why}");
-        // Asking a merge again may write that merge, nothing else.
-        assert!(env.made() <= made + 1, "{why}");
+        // Refused before any merge is asked again, or asking only for
+        // merges already made: nothing new.
+        assert_eq!(env.made(), made, "{why}");
     };
 
     // Into an older head of the branch.
