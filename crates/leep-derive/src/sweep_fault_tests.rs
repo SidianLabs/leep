@@ -328,7 +328,7 @@ async fn a_ref_move_racing_collect_never_points_at_a_deleted_changeset() {
         let at = TestClock::at(t + o.fence.as_secs() as i64 + 1);
         let collect = tokio::spawn(async move { changeset_sweep::collect(&gc, &oo, &at).await });
         let mut rng = Rng::new(seed ^ 0x2ef);
-        for _ in 0..rng.below(4) {
+        for _ in 0..rng.below(60) {
             tokio::task::yield_now().await;
         }
         let mover = w.server();
