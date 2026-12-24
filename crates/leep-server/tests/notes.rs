@@ -409,7 +409,11 @@ async fn supersede_is_the_authors_and_once() {
     );
     let r = api.add("alice", again).await;
     assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.text());
-    assert_eq!(r.retry_field(), Some(false), "the old note stays closed: never resend");
+    assert_eq!(
+        r.retry_field(),
+        Some(false),
+        "the old note stays closed: never resend"
+    );
 }
 
 /// The caps: at most 30 notes an hour (429 with `Retry-After`), at most 200

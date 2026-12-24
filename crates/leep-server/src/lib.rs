@@ -2296,11 +2296,23 @@ mod tests {
     async fn only_a_409_says_retry() {
         use http_body_util::BodyExt;
         let cases = [
-            (Error::Conflict("lost".into()), StatusCode::CONFLICT, Some(true)),
-            (Error::Stale("lost".into()), StatusCode::CONFLICT, Some(false)),
+            (
+                Error::Conflict("lost".into()),
+                StatusCode::CONFLICT,
+                Some(true),
+            ),
+            (
+                Error::Stale("lost".into()),
+                StatusCode::CONFLICT,
+                Some(false),
+            ),
             (Error::NotFound("x".into()), StatusCode::NOT_FOUND, None),
             (Error::Invalid("x".into()), StatusCode::BAD_REQUEST, None),
-            (Error::Other("x".into()), StatusCode::INTERNAL_SERVER_ERROR, None),
+            (
+                Error::Other("x".into()),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                None,
+            ),
         ];
         for (e, status, retry) in cases {
             let what = format!("{e:?}");

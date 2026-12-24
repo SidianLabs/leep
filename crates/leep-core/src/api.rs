@@ -3969,7 +3969,10 @@ mod tests {
             serde_json::from_value(serde_json::json!({ "error": "e" })).unwrap();
         assert_eq!(old.indexing, None);
         assert_eq!(old.code, None);
-        assert_eq!(old.retry, None, "an older server's 409 says nothing either way");
+        assert_eq!(
+            old.retry, None,
+            "an older server's 409 says nothing either way"
+        );
         for retry in [true, false] {
             let mut lost = ErrorResponse::new("x").with_code(error_code::CAS_LOST);
             lost.retry = Some(retry);
