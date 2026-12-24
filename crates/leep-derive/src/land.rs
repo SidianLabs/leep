@@ -2088,6 +2088,8 @@ impl Repo {
         deadline: tokio::time::Instant,
         skips: &mut Option<Vec<LandSkip>>,
     ) -> Result<Step> {
+        #[cfg(test)]
+        crate::changeset_gc::fence_log::push([crate::changeset_gc::fence_log::Event::Replayed(cs)]);
         *skips = Some(Vec::new());
         if head.is_none() && !create {
             return Err(Error::NotFound(format!(
@@ -2577,7 +2579,11 @@ impl Repo {
             }
             // Fence before existence (ADR 0059): once rescued, a changeset
             // that is still here stays, and one already deleted fails here.
-            self.rescue_changesets(&[new], RescueBy::Ref).await?;
+            self.rescue_ref_target(new, expected, RescueBy::Ref).await?;
+            #[cfg(test)]
+            crate::changeset_gc::fence_log::push([crate::changeset_gc::fence_log::Event::Moving(
+                new,
+            )]);
             if self.meta().get_changeset(&new).await?.is_none() {
                 return Err(ref_target_missing(name, new));
             }

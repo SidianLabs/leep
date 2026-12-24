@@ -165,6 +165,48 @@ impl Repo {
         self.rescue_condemned(ids, by).await
     }
 
+    /// [`rescue_changesets`](Self::rescue_changesets) of a ref move's
+    /// target `new` and, while a sweep runs, the rebase chains of what the
+    /// move brings into the ref's landed-copy scan window: the changesets
+    /// at most `LANDED_COPY_SCAN` from `new`, not in `old`'s history. The
+    /// sweep keeps those chains for every head (ADR 0059 root 3), but a
+    /// collect whose mark ran before the move did not see this one. `old`
+    /// is the ref's head before the move.
+    pub async fn rescue_ref_target(
+        &self,
+        new: ChangesetId,
+        old: Option<ChangesetId>,
+        by: RescueBy,
+    ) -> Result<()> {
+        if !self.rescues_on_write || !self.changeset_fence_active(false).await? {
+            return Ok(());
+        }
+        self.rescue_condemned(&[new], by).await?;
+        let mut window = Vec::new();
+        let mut seen = HashSet::from([new]);
+        let mut next = std::collections::VecDeque::from([new]);
+        while let Some(id) = next.pop_front() {
+            if let Some(o) = old {
+                if id == o || self.is_ancestor(id, o).await? {
+                    continue;
+                }
+            }
+            window.push(id);
+            if window.len() >= crate::land::LANDED_COPY_SCAN {
+                break;
+            }
+            let parents = match self.meta().get_changeset(&id).await? {
+                Some(cs) => cs.parents,
+                // Deleted: the caller's existence check reports `new`; a
+                // deleted ancestor ends its side, as the scan's walk does.
+                None => continue,
+            };
+            next.extend(parents.into_iter().filter(|p| seen.insert(*p)));
+        }
+        let chains = self.rebase_chains(&window).await?;
+        self.rescue_condemned(&chains, by).await
+    }
+
     /// The rebase chains of `ids`: each one's original by its
     /// `rebased-origin-v1` row, that one's in turn, and so on, up to
     /// [`MAX_REBASE_CHAIN`](crate::signatures::MAX_REBASE_CHAIN) links, one
@@ -286,6 +328,11 @@ impl Repo {
             .collect();
         if !rows.is_empty() {
             self.meta().put_derived_many(&rows).await?;
+            #[cfg(test)]
+            fence_log::push(
+                rows.iter()
+                    .map(|r| fence_log::Event::Rescued(ChangesetId(r.key))),
+            );
             metrics::counter!("leep_gc_changesets_rescued_total", "by" => by.label())
                 .increment(rows.len() as u64);
         }
@@ -428,6 +475,42 @@ pub(crate) async fn doom_for_test(repo: &Repo, id: ChangesetId, state: Doom) {
         .put_derived(CS_DOOM, &id.0, crate::gc::doom_value(c, state))
         .await
         .unwrap();
+}
+
+/// What the fence did, in order, for the sweep's race tests: each runs
+/// on a current-thread runtime, so the log of its thread is its own.
+#[cfg(test)]
+pub(crate) mod fence_log {
+    use std::cell::RefCell;
+
+    use leep_core::ChangesetId;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Event {
+        /// A rescue row was written for it.
+        Rescued(ChangesetId),
+        /// Collect announced its delete (doom *deleting*).
+        Announced(ChangesetId),
+        /// Collect deleted it.
+        Deleted(ChangesetId),
+        /// A land attempt began to replay it.
+        Replayed(ChangesetId),
+        /// A ref move to it finished its rescues and goes on to move.
+        Moving(ChangesetId),
+    }
+
+    thread_local! {
+        static LOG: RefCell<Vec<Event>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(crate) fn push(events: impl IntoIterator<Item = Event>) {
+        LOG.with(|l| l.borrow_mut().extend(events));
+    }
+
+    /// The events since the last take.
+    pub(crate) fn take() -> Vec<Event> {
+        LOG.with(|l| std::mem::take(&mut *l.borrow_mut()))
+    }
 }
 
 #[cfg(test)]

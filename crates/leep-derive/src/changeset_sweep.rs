@@ -442,6 +442,12 @@ async fn collect_leased(
             }
         }
         repo.meta().put_derived_many(&rows).await?;
+        #[cfg(test)]
+        crate::changeset_gc::fence_log::push(
+            rows.iter()
+                .filter(|r| r.kind == CS_RESCUE)
+                .map(|r| crate::changeset_gc::fence_log::Event::Rescued(ChangesetId(r.key))),
+        );
     }
 
     // The unreachable set: parents, sizes, fence states.
@@ -523,6 +529,12 @@ async fn collect_leased(
             .map(|id| DerivedRow::new(CS_DOOM, id.0, doom_value(condemned_at[id], Doom::Deleting)))
             .collect();
         repo.meta().put_derived_many(&announce).await?;
+        #[cfg(test)]
+        crate::changeset_gc::fence_log::push(
+            batch
+                .iter()
+                .map(|id| crate::changeset_gc::fence_log::Event::Announced(*id)),
+        );
         pauser.reached(PausePoint::Doom).await;
         let now = repo.cs_fences(&batch).await?;
         let mut rescued: Vec<ChangesetId> = Vec::new();
@@ -561,6 +573,12 @@ async fn collect_leased(
             repo.meta()
                 .delete_changesets(&doomed, PER_CHANGESET_KINDS)
                 .await?;
+            #[cfg(test)]
+            crate::changeset_gc::fence_log::push(
+                doomed
+                    .iter()
+                    .map(|id| crate::changeset_gc::fence_log::Event::Deleted(*id)),
+            );
             pauser.reached(PausePoint::Batch).await;
         }
         let settle: Vec<DerivedRow> = batch

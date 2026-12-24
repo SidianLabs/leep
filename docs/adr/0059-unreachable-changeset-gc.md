@@ -104,17 +104,29 @@ reachable changesets are kept. The roots are exactly:
      - A chain a sweep broke before this change stays broken: a middle
        copy already deleted has no row left to follow, and nothing
        restores it.
-     - *Amended 2026-12-24:* a land also rescues these chains. Collect's
-       own mark keeps them only for copies a head already holds; a land
-       that names a condemned middle copy after that mark (landing the
-       review ref's copy of a copy onto `main`) would otherwise see it
-       deleted under the copy it just made. Before each attempt replays,
-       `rescue_land` reads the rebase chains of the land's changeset and
-       its unlanded stack, a batched read per level up to
-       `MAX_REBASE_CHAIN`, following the copy's `leep.rebased_from` past a
-       row that does not decode, and rescues them. A collect delete that
-       comes before that rescue still wins: the land then replays the copy
-       as one whose original was swept.
+     - *Amended 2026-12-24:* lands and ref moves also rescue these
+       chains. Collect's own mark keeps them only for copies a head
+       already holds; a land or a ref move that brings a copy whose middle
+       copy is condemned into a head's window after that mark (landing the
+       review ref's copy of a copy onto `main`, or moving `main` onto it)
+       would otherwise see the middle copy deleted.
+       - A land, before each attempt replays, rescues the chains of its
+         changeset and its unlanded stack (`rescue_land`).
+       - A ref move (`cas_ref_checked`, and the git import's), while a
+         sweep runs, rescues the chains of the changesets at most
+         `LANDED_COPY_SCAN` from its target that are not in the ref's
+         history before the move (`rescue_ref_target`).
+       - Chains are read a batched read per level, up to
+         `MAX_REBASE_CHAIN`. A row that does not decode is passed through
+         its copy's `leep.rebased_from`; a missing row ends the chain, as
+         it ends the scan's.
+       - A collect delete that comes before the rescue still wins: the
+         land replays the copy as one whose original was swept, and the
+         original can then still land a second time.
+       - A green promotion needs none: it moves green only along the ref's
+         own first-parent chain, and no land scans from green. A
+         cherry-pick or rebase makes a copy no head holds; the land of it
+         rescues its chain.
    - *Amended 2026-12-19:* the window is now every changeset at most 1023
      parent hops from the head, the scan's own bound, so it also covers
      the merge case above, and no generation is read (section 4, "The
