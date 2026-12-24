@@ -574,6 +574,11 @@ impl Repo {
         self.events.hub.shutdown.send_replace(true);
     }
 
+    /// Whether [`Repo::events_shutdown`] was called: background work stops.
+    pub(crate) fn shutting_down(&self) -> bool {
+        *self.events.hub.shutdown.borrow()
+    }
+
     /// The cursor of the newest event (its epoch and `seq`): where a
     /// reader with no cursor starts. 404 when the store keeps no events.
     pub async fn events_tail(&self) -> Result<EventCursor> {

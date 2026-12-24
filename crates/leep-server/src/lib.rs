@@ -298,6 +298,11 @@ pub fn router_with_read_classes(
     read_limits: Arc<read_limits::ReadLimits>,
 ) -> Router {
     register_ready_metrics();
+    leep_derive::review_overlaps::register_metrics();
+    // Background overlap work (ADR 0140) yields to history reads.
+    if let Some(gate) = read_limits.background_gate() {
+        repo.set_review_overlap_gate(gate);
+    }
     let budget = limits::BodyBudget::new(body_limits);
     // A long-poll answers before the request timeout cuts it (ADR 0099).
     if !request_timeout.is_zero() {
@@ -1416,12 +1421,14 @@ async fn list_refs(State(repo): S) -> ApiResult<Json<RefsResponse>> {
 }
 
 /// `GET /v1/refs/{name}`, and `.../checks` and `.../culprits` of a ref
-/// (ADR 0091): ref names may hold `/`, so they share the route. A ref whose
-/// own name ends in one of those suffixes is answered as itself only when
-/// the ref before the suffix does not exist.
+/// (ADR 0091) and `.../overlaps` (ADR 0140): ref names may hold `/`, so
+/// they share the route. A ref whose own name ends in one of those suffixes
+/// is answered as itself only when the ref before the suffix does not
+/// exist.
 async fn get_ref(
     State(repo): S,
     Extension(config): Cfg,
+    auth::MaybePrincipal(who): auth::MaybePrincipal,
     Path(name): Path<String>,
     q: checks::MaybeCulprits,
 ) -> ApiResult<Response> {
@@ -1437,8 +1444,18 @@ async fn get_ref(
             return checks::culprits(&repo, base, q.0).await;
         }
     }
+    if let Some(base) = name.strip_suffix(OVERLAPS_SUFFIX) {
+        if repo.meta().get_ref(base).await?.is_some() {
+            let who = who.as_ref().map(|p| p.name.as_str());
+            return Ok(Json(repo.review_overlaps_for(base, who).await?).into_response());
+        }
+    }
     let target = repo.meta().get_ref(&name).await?;
-    if target.is_none() && (name.ends_with(CHECKS_SUFFIX) || name.ends_with(CULPRITS_SUFFIX)) {
+    if target.is_none()
+        && [CHECKS_SUFFIX, CULPRITS_SUFFIX, OVERLAPS_SUFFIX]
+            .iter()
+            .any(|s| name.ends_with(s))
+    {
         // Neither the ref nor the one it would be about.
         return Err(Error::NotFound(format!("ref {name:?}")).into());
     }
@@ -1447,6 +1464,7 @@ async fn get_ref(
 
 const CHECKS_SUFFIX: &str = "/checks";
 const CULPRITS_SUFFIX: &str = "/culprits";
+const OVERLAPS_SUFFIX: &str = "/overlaps";
 
 /// Operations only the server itself may record: lands, the git import and
 /// promotions of known-good refs (ADR 0091).
@@ -2122,6 +2140,7 @@ async fn land(
         let mut answer =
             sessions::land_answer(&repo, req.changeset, actor, &headers, resp, &facts).await;
         reported(&mut answer, &facts);
+        review_overlaps(&repo, &req.target_ref, actor, &headers, &mut answer).await;
         sessions::after_land(
             &repo,
             req.changeset,
@@ -2167,6 +2186,7 @@ async fn land(
                 let mut answer =
                     sessions::land_answer(&repo, req.changeset, actor, &headers, r, &facts).await;
                 reported(&mut answer, &landed);
+                review_overlaps(&repo, &req.target_ref, actor, &headers, &mut answer).await;
                 sessions::after_land(
                     &repo,
                     req.changeset,
@@ -2189,6 +2209,30 @@ async fn land(
             Coordinated::NotLeader => coord::not_leader(),
         },
     )
+}
+
+/// Open review refs that change files this land's review ref changes
+/// (ADR 0140), added once the answer is decided and within its own short
+/// budget. `Leep-Notices: off` leaves them out as it does the others; they
+/// need no session.
+async fn review_overlaps(
+    repo: &Repo,
+    target: &str,
+    actor: Option<&str>,
+    headers: &axum::http::HeaderMap,
+    answer: &mut leep_core::api::LandAnswer,
+) {
+    let leep_core::api::LandResponse::Landed { landed, .. } = answer.answer else {
+        return;
+    };
+    let off = headers
+        .get(leep_core::api::NOTICES_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim() == "off");
+    if !off {
+        let found = repo.review_overlap_notices(target, landed, actor).await;
+        answer.notices.extend(found);
+    }
 }
 
 /// A landed answer says whether the land moved the ref and what it left

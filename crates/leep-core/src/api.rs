@@ -44,10 +44,11 @@
 //! | GET  | `/v1/changesets/{id}/checks?ref=r` | – | [`ChecksResponse`] (the newest result of every check the server knows by name, and the green refs that hold the changeset; with `ref`, also the checks the checks policy requires for that ref, by name or pattern, and the ones with no result on the changeset) |
 //! | GET  | `/v1/refs/{name}/checks` | – | [`RefChecksResponse`] (the ref's head, its known-good `green/<name>`, how far green is behind, and whether the head is red; 404 if the ref does not exist; a ref literally named `{name}/checks` is answered as that ref only when `name` does not exist; ADR 0091) |
 //! | GET  | `/v1/refs/{name}/culprits?bad=rev&good=rev&limit=n&before=seq` | – | [`CulpritsResponse`] (suspects: the lands in the range, the ref log entries of `name` above `good` up to the one that brought `bad`, newest first; `limit` defaults to 100, capped at 500, and `before` pages by the previous page's `next`; finding `bad`'s entry reads at most 1024 entries (`truncated`); `good` defaults to `green/<name>` and `bad` to the head; never a verdict: a land whose test fails only together with a later one shows that later one as a suspect too; 400 if `bad` is at or below green (without `good`), `good` is not below `bad`, or `bad` is not on the ref; a ref literally named `{name}/culprits` is answered as that ref only when `name` does not exist; ADR 0091) |
+//! | GET  | `/v1/refs/{name}/overlaps` | – | [`ReviewOverlapsResponse`] (the open `review/` refs moved in the last 14 days that change files `name` changes against its fork from the default ref, as the `review_ref` notices a land on it carries: at most three, most recently moved first, leaving out refs below or above it in one stack and refs the default ref holds; `pending` while some refs are still being worked out in the background; empty for the default ref and refs outside `review/`; 404 if the ref does not exist; a ref literally named `{name}/overlaps` is answered as that ref only when `name` does not exist; ADR 0140) |
 //! | POST | `/v1/merge` | [`MergeRequest`] | [`MergeResponse`] |
 //! | POST | `/v1/rebase` | [`RebaseRequest`] | [`RebaseResponse`] |
 //! | POST | `/v1/landed-copies` | [`LandedCopiesRequest`] | [`LandedCopiesResponse`] (for each changeset, the server's rebased copy of it that `onto`'s history already holds, found as a land finds one; needs a write token, like `/v1/rebase`; at most [`MAX_LANDED_COPIES`] changesets, else 400; 404 if `onto` or an asked changeset is unknown; 400 when a copy's chain of copies is too long to follow and 500 when a row on it is damaged, as for a land; advertised as [`FEATURE_LANDED_COPIES`]; ADR 0135) |
-//! | POST | `/v1/land` | [`LandRequest`] | [`LandResponse`], sent as [`LandAnswer`] with `notices` beside it (ADR 0096), and `moved` and `skipped` from servers that report them (ADR 0135) (`create: false` refuses to create a missing `target_ref` with 404; absent creates it, as before; ADR 0036. `land_id` makes retries idempotent at any age; ADR 0057) |
+//! | POST | `/v1/land` | [`LandRequest`] | [`LandResponse`], sent as [`LandAnswer`] with `notices` beside it (ADR 0096; on a `review/` ref also `review_ref` notices, with or without a session, ADR 0140), and `moved` and `skipped` from servers that report them (ADR 0135) (`create: false` refuses to create a missing `target_ref` with 404; absent creates it, as before; ADR 0036. `land_id` makes retries idempotent at any age; ADR 0057) |
 //! | POST | `/v1/refs/{name}/rebase-onto` | [`RebaseOntoRequest`] | [`RebaseOntoResponse`] (replays the ref's first-parent stack above `expected_base` onto `onto` and moves the ref once, ordered with lands; 409 if the merge base of the head and `onto` is not `expected_base`; 422 `not_forward` on a `--protect-ref` ref; needs a write token; ADR 0062) |
 //!
 //! ## Review
@@ -871,6 +872,11 @@ pub const FEATURE_BLOB_UPLOAD_BATCH: &str = "blob-upload-batch";
 /// that does not name it.
 pub const FEATURE_LANDED_COPIES: &str = "landed-copies";
 
+/// In [`crate::version::FEATURES`]: lands on a review ref may carry
+/// `review_ref` notices, and `GET /v1/refs/{name}/overlaps` answers
+/// (ADR 0140).
+pub const FEATURE_REVIEW_OVERLAPS: &str = "review-overlaps";
+
 /// One store that failed its readiness check.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReadyFailure {
@@ -1675,7 +1681,8 @@ pub const NOTICE_STOPS_HEADER: &str = "leep-notice-stops";
 /// (design F.2). Clients fence or escape it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NoticeText {
-    /// The other session's title, cut to 80 bytes.
+    /// The other session's title, cut to 80 bytes; for `review_ref`, the
+    /// other ref's name.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub title: String,
     /// The path of yours the notice is about.
@@ -1687,6 +1694,10 @@ pub struct NoticeText {
     /// The task key both sessions carry (`possible_duplicate` by key).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_key: Option<String>,
+    /// `review_ref` (ADR 0140): up to five of the paths both refs change,
+    /// `path` being the first. Empty otherwise.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
 }
 
 /// One overlap notice (ADR 0096): another live session works near yours,
@@ -1741,6 +1752,29 @@ pub struct Notice {
 pub const REVIEW_REQUEST_NOTICE: &str = "review_request";
 /// The level of a notice about a new note on a path of your session.
 pub const NOTE_NOTICE: &str = "note";
+/// The level of a notice that another open review ref changes files this
+/// land's ref changes (ADR 0140). `principal` is who last moved that ref,
+/// `untrusted.title` its name and `untrusted.paths` the files both change;
+/// it names no session and never stops a land.
+pub const REVIEW_REF_NOTICE: &str = "review_ref";
+
+/// `GET /v1/refs/{name}/overlaps` (ADR 0140): the open review refs that
+/// change files `name` changes, as the notices a land on it would carry,
+/// without the land's "said once" memory.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewOverlapsResponse {
+    /// The ref's head the answer compared; absent for a ref that does not
+    /// exist.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<ChangesetId>,
+    /// At most three, the most recently moved ref first.
+    #[serde(default)]
+    pub notices: Vec<Notice>,
+    /// Some open review refs were not compared yet (the server works them
+    /// out in the background); asking again later may find more.
+    #[serde(default)]
+    pub pending: bool,
+}
 
 /// Asks `GET /v1/notices` to add the notices addressed to the caller
 /// (review requests and notes) to its overlap notices; older servers
@@ -4638,6 +4672,7 @@ mod tests {
                     path: Some("src/a.rs".into()),
                     other_path: Some("src/a.rs".into()),
                     task_key: None,
+                    paths: Vec::new(),
                 },
             };
             let v = serde_json::to_value(&n).unwrap();

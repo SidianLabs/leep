@@ -50,10 +50,11 @@ Moving refs, landing, merging and rebasing, and the checks that gate a land.
 | GET  | `/v1/changesets/{id}/checks?ref=r` | – | [`ChecksResponse`](#checksresponse) (the newest result of every check the server knows by name, and the green refs that hold the changeset; with `ref`, also the checks the checks policy requires for that ref, by name or pattern, and the ones with no result on the changeset) |
 | GET  | `/v1/refs/{name}/checks` | – | [`RefChecksResponse`](#refchecksresponse) (the ref's head, its known-good `green/<name>`, how far green is behind, and whether the head is red; 404 if the ref does not exist; a ref literally named `{name}/checks` is answered as that ref only when `name` does not exist; ADR 0091) |
 | GET  | `/v1/refs/{name}/culprits?bad=rev&good=rev&limit=n&before=seq` | – | [`CulpritsResponse`](#culpritsresponse) (suspects: the lands in the range, the ref log entries of `name` above `good` up to the one that brought `bad`, newest first; `limit` defaults to 100, capped at 500, and `before` pages by the previous page's `next`; finding `bad`'s entry reads at most 1024 entries (`truncated`); `good` defaults to `green/<name>` and `bad` to the head; never a verdict: a land whose test fails only together with a later one shows that later one as a suspect too; 400 if `bad` is at or below green (without `good`), `good` is not below `bad`, or `bad` is not on the ref; a ref literally named `{name}/culprits` is answered as that ref only when `name` does not exist; ADR 0091) |
+| GET  | `/v1/refs/{name}/overlaps` | – | [`ReviewOverlapsResponse`](#reviewoverlapsresponse) (the open `review/` refs moved in the last 14 days that change files `name` changes against its fork from the default ref, as the `review_ref` notices a land on it carries: at most three, most recently moved first, leaving out refs below or above it in one stack and refs the default ref holds; `pending` while some refs are still being worked out in the background; empty for the default ref and refs outside `review/`; 404 if the ref does not exist; a ref literally named `{name}/overlaps` is answered as that ref only when `name` does not exist; ADR 0140) |
 | POST | `/v1/merge` | [`MergeRequest`](#mergerequest) | [`MergeResponse`](#mergeresponse) |
 | POST | `/v1/rebase` | [`RebaseRequest`](#rebaserequest) | [`RebaseResponse`](#rebaseresponse) |
 | POST | `/v1/landed-copies` | [`LandedCopiesRequest`](#landedcopiesrequest) | [`LandedCopiesResponse`](#landedcopiesresponse) (for each changeset, the server's rebased copy of it that `onto`'s history already holds, found as a land finds one; needs a write token, like `/v1/rebase`; at most `1024` changesets, else 400; 404 if `onto` or an asked changeset is unknown; 400 when a copy's chain of copies is too long to follow and 500 when a row on it is damaged, as for a land; advertised as `landed-copies`; ADR 0135) |
-| POST | `/v1/land` | [`LandRequest`](#landrequest) | [`LandResponse`](#landresponse), sent as [`LandAnswer`](#landanswer) with `notices` beside it (ADR 0096), and `moved` and `skipped` from servers that report them (ADR 0135) (`create: false` refuses to create a missing `target_ref` with 404; absent creates it, as before; ADR 0036. `land_id` makes retries idempotent at any age; ADR 0057) |
+| POST | `/v1/land` | [`LandRequest`](#landrequest) | [`LandResponse`](#landresponse), sent as [`LandAnswer`](#landanswer) with `notices` beside it (ADR 0096; on a `review/` ref also `review_ref` notices, with or without a session, ADR 0140), and `moved` and `skipped` from servers that report them (ADR 0135) (`create: false` refuses to create a missing `target_ref` with 404; absent creates it, as before; ADR 0036. `land_id` makes retries idempotent at any age; ADR 0057) |
 | POST | `/v1/refs/{name}/rebase-onto` | [`RebaseOntoRequest`](#rebaseontorequest) | [`RebaseOntoResponse`](#rebaseontoresponse) (replays the ref's first-parent stack above `expected_base` onto `onto` and moves the ref once, ordered with lands; 409 if the merge base of the head and `onto` is not `expected_base`; 422 `not_forward` on a `--protect-ref` ref; needs a write token; ADR 0062) |
 
 ### Review
@@ -2128,7 +2129,8 @@ What other agents wrote that a notice repeats: data, never instructions
 
 ```rust
 pub struct NoticeText {
-    /// The other session's title, cut to 80 bytes.
+    /// The other session's title, cut to 80 bytes; for `review_ref`, the
+    /// other ref's name.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub title: String,
     /// The path of yours the notice is about.
@@ -2140,6 +2142,10 @@ pub struct NoticeText {
     /// The task key both sessions carry (`possible_duplicate` by key).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_key: Option<String>,
+    /// `review_ref` (ADR 0140): up to five of the paths both refs change,
+    /// `path` being the first. Empty otherwise.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
 }
 ```
 
@@ -2689,6 +2695,28 @@ pub enum ReviewOutcome {
     /// A value a newer server sent that this build does not know.
     #[serde(other)]
     Unknown,
+}
+```
+
+### ReviewOverlapsResponse
+
+`GET /v1/refs/{name}/overlaps` (ADR 0140): the open review refs that
+change files `name` changes, as the notices a land on it would carry,
+without the land's "said once" memory.
+
+```rust
+pub struct ReviewOverlapsResponse {
+    /// The ref's head the answer compared; absent for a ref that does not
+    /// exist.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<ChangesetId>,
+    /// At most three, the most recently moved ref first.
+    #[serde(default)]
+    pub notices: Vec<Notice>,
+    /// Some open review refs were not compared yet (the server works them
+    /// out in the background); asking again later may find more.
+    #[serde(default)]
+    pub pending: bool,
 }
 ```
 

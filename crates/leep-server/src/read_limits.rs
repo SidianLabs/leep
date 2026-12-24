@@ -359,6 +359,22 @@ impl ReadLimits {
         }))
     }
 
+    /// A gate for background history work, such as review refs' overlaps
+    /// (ADR 0140): each computation takes a `log_filtered` permit if one is
+    /// free, and stops when requests hold them all. `None` when the class is
+    /// off.
+    pub fn background_gate(&self) -> Option<leep_derive::blame_warm::WarmGate> {
+        let class = self.log_filtered.clone()?;
+        Some(Arc::new(move || {
+            class
+                .semaphore
+                .clone()
+                .try_acquire_owned()
+                .ok()
+                .map(|p| Box::new(p) as leep_derive::BlameHold)
+        }))
+    }
+
     /// The limited class a request belongs to, if any. Decided from the
     /// method, path and query alone, before any store is read.
     fn class_of(&self, method: &Method, uri: &Uri) -> Option<&Arc<Class>> {

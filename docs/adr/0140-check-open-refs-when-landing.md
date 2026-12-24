@@ -1,0 +1,70 @@
+# 0140. Check open review refs when landing
+Status: Accepted
+Date: 2026-12-24
+
+## Context
+Many agents work on one codebase, each on its own review ref. Session
+notices (ADR 0096) tell a session about other live sessions on its files,
+but only while both run with a session and a coordination store, and they
+end when a session lands. Two review refs that change the same files learn
+of each other only when the second lands on the default ref and conflicts,
+after both were reviewed. Every reader can already find this out: grants
+limit writes only (ADR 0112), so any token lists refs, reads the ref log
+with its actors and diffs any two revisions. Nobody does it by hand.
+
+## Decision
+- **A land on a review ref names the other open review refs that change
+  its files.** After the land's answer is decided, the server compares the
+  paths the landed ref changes against its fork from the default ref
+  (`--default-ref`) with those of every other `review/` ref, and adds at
+  most three `review_ref` notices to the answer: the other ref's name
+  (`untrusted.title`), who last moved it (`principal`) and up to five of
+  the paths both change (`untrusted.paths`, `untrusted.path` the first),
+  the most recently moved ref first. No session or coordination store is
+  needed; `Leep-Notices: off` leaves them out like the other notices.
+- **Left out.** Lands on the default ref and on refs outside `review/`; refs
+  not moved for 14 days; past the 200 most recently moved; refs below or
+  above the landed ref in one stack; refs the default ref holds, directly
+  or by a squash (ADR 0129); a ref that moved since it was worked out (its
+  head is read again before it is named); and a ref whose history cannot be
+  read, which drops that ref only and is logged once per head. The same
+  set of overlaps is told to a ref once, until it changes.
+- **Visibility goes through one check.** `may_read(principal, ref, path)`
+  answers yes for every reader today, since every reader may already read
+  this. If reads are ever narrowed, a ref or path it refuses is left out
+  without a word, never as "someone else": that would tell that it exists.
+  Private review refs (ADR 0130, proposed) are planned in tables of their
+  own, served by a `Repo` that shares no caches with the ordinary one, so
+  the ordinary listing never holds them and this cache never holds their
+  paths.
+- **Memory only, worked out on demand.** Each ref's changed paths (at most
+  2,000) are kept per head in a cache with a byte limit
+  (`--review-overlap-cache-bytes`, 32 MiB by default, 0 turns the feature
+  off), least recently used first out. Nothing is persisted, so nothing
+  changes format. A ref not held (after a restart, after eviction, after it
+  moved) is queued and worked out in the background, at most two at a time,
+  each taking a free `log_filtered` read permit (ADR 0060) or stopping
+  until a later command asks again, and stopping at shutdown. Its overlap
+  then shows on a later command, not this land.
+- **A land never waits for it past 50 ms.** The landed ref's own paths are
+  worked out within the answer's budget; past it the answer goes without
+  notices, counted as `timeout`. The answer itself is never changed.
+- **`GET /v1/refs/{name}/overlaps`** answers the same comparison for a
+  ref's current head, without the "told once" memory, with `pending` while
+  some refs are still being worked out. The server lists
+  `review-overlaps` in its features.
+
+## Consequences
+- Two agents changing the same files on review refs hear of it at their
+  next land, before review, without declaring sessions.
+- Only paths are compared, not lines: two refs editing different parts of a
+  file are named too. The notice says which files, and the agents decide.
+- A server's cache covers the refs it was asked about; with coordinated
+  lands (ADR 0056) the answer is made on the ref's leader, whose cache
+  fills from the lands it leads.
+- An overlap first seen by the background shows on the next command, and a
+  ref the default ref took after it was worked out is checked again before
+  it is named; the fork used for a cached ref is the one when it was worked
+  out, so a default ref that moved since can make the list a little stale.
+- Metrics: `leep_review_overlaps_cache_bytes`, `_cache_entries`,
+  `_misses_total`, `_computed_total` and `_omitted_total{reason}`.
