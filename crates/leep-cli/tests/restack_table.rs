@@ -2,8 +2,9 @@
 //! branch's base), on the target, on B's first and on B's second commit
 //! (each absent or one of up to four contents, as canonical labels), of
 //! which of B's commits conflicts elsewhere (so the stop is at the first or
-//! the second copy), of an ignore rule for it, and of what the user does at
-//! the stop. Each is run through `--abort`, through `--abort` killed at each
+//! the second copy), of an ignore rule for it, of whether B makes it
+//! executable, and of what the user does at the stop (making it executable,
+//! or not, among them). Each is run through `--abort`, through `--abort` killed at each
 //! of its points and run again, and through `--continue` the same way,
 //! following each refusal's hint. The restack functions are called in this
 //! process against the in-memory mock server, so the whole table stays fast.
@@ -14,7 +15,10 @@
 //! - `--continue` finishes, stops again or refuses with a hint that works,
 //!   and never leaves out a commit of B that it does not name;
 //! - every byte the user wrote is in the folder, in a commit named or
-//!   published, or in a file the output lists as discarded.
+//!   published, or in a file the output lists as discarded, and so is a
+//!   mode the user set;
+//! - the working copy's record is its base's files, kinds included, so no
+//!   change of the user's is taken into it unseen.
 #![cfg(unix)]
 
 mod common;
@@ -39,6 +43,7 @@ use leep_core::{ChangesetId, FileKind, Hash};
 
 const P: &str = "p.txt";
 const REG: FileKind = FileKind::Regular;
+const EXEC: FileKind = FileKind::Executable;
 
 const ABORT_KILLS: &[&str] = &[
     "abort-saved",
@@ -68,15 +73,18 @@ enum Act {
     TakeB,
     Folder,
     CommitByHand,
+    /// Flip the exec bit of what is at `p.txt`, its content as it is.
+    Chmod,
 }
 
-const ACTS: [Act; 6] = [
+const ACTS: [Act; 7] = [
     Act::Nothing,
     Act::Edit,
     Act::Delete,
     Act::TakeB,
     Act::Folder,
     Act::CommitByHand,
+    Act::Chmod,
 ];
 
 /// Each of the four positions absent or a label, labels numbered in the
@@ -121,6 +129,8 @@ struct Case {
     /// Which of B's commits conflicts in `f.txt`: 1 or 2.
     carrier: u8,
     ignored: bool,
+    /// B1 makes `p.txt` executable where it has it, and B2 keeps it so.
+    b_exec: bool,
 }
 
 struct World {
@@ -138,9 +148,22 @@ fn seed(
     parent: Option<ChangesetId>,
     files: &[(&str, Option<String>)],
 ) -> ChangesetId {
+    seed_kinds(mock, name, msg, parent, files, false)
+}
+
+/// [`seed`], with `p.txt` executable when `exec`.
+fn seed_kinds(
+    mock: &Mock,
+    name: &str,
+    msg: &str,
+    parent: Option<ChangesetId>,
+    files: &[(&str, Option<String>)],
+    exec: bool,
+) -> ChangesetId {
+    let kind = |p: &str| if exec && p == P { EXEC } else { REG };
     let put: Vec<(&str, &str, FileKind)> = files
         .iter()
-        .filter_map(|(p, b)| b.as_deref().map(|b| (*p, b, REG)))
+        .filter_map(|(p, b)| b.as_deref().map(|b| (*p, b, kind(p))))
         .collect();
     let del: Vec<&str> = files
         .iter()
@@ -185,13 +208,13 @@ fn world(c: Case) -> World {
     }
     seed(&mock, "main", "M", Some(s), &m);
     let mut f1 = vec![("h.txt", Some("h1\n".to_string()))];
-    if b1 != a {
+    if b1 != a || (c.b_exec && b1.is_some()) {
         f1.push((P, b1.clone()));
     }
     if c.carrier == 1 {
         f1.push(("f.txt", Some(f_txt("a1", "b5"))));
     }
-    let b1_id = seed(&mock, "review/b", "B1", Some(a1), &f1);
+    let b1_id = seed_kinds(&mock, "review/b", "B1", Some(a1), &f1, c.b_exec);
     let mut f2 = vec![("g.txt", Some("g2\n".to_string()))];
     if b2 != b1 {
         f2.push((P, b2.clone()));
@@ -199,7 +222,7 @@ fn world(c: Case) -> World {
     if c.carrier == 2 {
         f2.push(("f.txt", Some(f_txt("a1", "b5"))));
     }
-    let b2_id = seed(&mock, "review/b", "B2", Some(b1_id), &f2);
+    let b2_id = seed_kinds(&mock, "review/b", "B2", Some(b1_id), &f2, c.b_exec);
     World {
         mock,
         cache: tempfile::tempdir().unwrap(),
@@ -319,6 +342,8 @@ struct Run<'a> {
     mine: Vec<(String, Vec<u8>)>,
     /// Files the user wrote with B's content: theirs where they stay.
     took: Vec<(String, Vec<u8>)>,
+    /// Paths whose exec bit the user set, with what they set it to.
+    modes: Vec<(String, bool)>,
     serial: usize,
     what: String,
 }
@@ -382,6 +407,8 @@ impl Run<'_> {
     }
 
     fn move_out(&mut self, path: &str) {
+        // Moved aside, the file keeps the mode the user set.
+        self.modes.retain(|(p, _)| p != path);
         self.serial += 1;
         let to = self.aside.join(self.serial.to_string()).join(path);
         let from = self.dir.join(path);
@@ -393,8 +420,8 @@ impl Run<'_> {
     /// moved out; a tracked one is copied aside, then put back as recorded
     /// (`leep restore`, which works from the current directory).
     fn set_aside(&mut self, p: &str) {
-        let rec = self.ctx.wc.state.files.get(p).map(|f| f.content);
-        let Some(h) = rec else {
+        let rec = self.ctx.wc.state.files.get(p).map(|f| (f.content, f.kind));
+        let Some((h, kind)) = rec else {
             if self.dir.join(p).exists() {
                 self.move_out(p);
             }
@@ -410,6 +437,9 @@ impl Run<'_> {
         }
         let blob = self.w.mock.data.lock().unwrap().blobs[&h].clone();
         fs::write(self.dir.join(p), blob).unwrap();
+        // `leep restore` puts the mode back too: the user chose to drop it.
+        set_exec(&self.dir.join(p), kind == EXEC);
+        self.modes.retain(|(m, _)| m != p);
     }
 
     /// Move `p` out of the folder, whatever it is, if it is there.
@@ -500,21 +530,55 @@ impl Run<'_> {
 
     /// The files of `id`, by path.
     fn files_of(&self, id: ChangesetId) -> BTreeMap<String, Hash> {
+        self.kinds_of(id)
+            .into_iter()
+            .map(|(p, (h, _))| (p, h))
+            .collect()
+    }
+
+    /// The files of `id`, by path, with their kinds.
+    fn kinds_of(&self, id: ChangesetId) -> BTreeMap<String, (Hash, FileKind)> {
         self.ctx
             .client
             .files(&id, "")
             .unwrap()
             .files
             .into_iter()
-            .map(|f| (f.path.to_string(), f.content))
+            .map(|f| (f.path.to_string(), (f.content, f.kind)))
             .collect()
     }
 
-    /// The folder holds `tip`'s files, and what else is there is the user's.
+    /// The folder holds `tip`'s files, and what else is there is the user's;
+    /// the record is `tip`'s files, kinds included.
     fn check_folder(&self, tip: ChangesetId, may_lack: Option<&str>) {
         let disk = walk(&self.dir);
         let is_mine = |b: &[u8]| self.mine.iter().any(|(_, m)| contains(b, m));
-        for (p, h) in self.files_of(tip) {
+        let rec: BTreeMap<String, (Hash, FileKind)> = self
+            .ctx
+            .wc
+            .state
+            .files
+            .iter()
+            .map(|(p, f)| (p.clone(), (f.content, f.kind)))
+            .collect();
+        assert_eq!(
+            rec,
+            self.kinds_of(tip),
+            "{}: the record is not {tip}'s",
+            self.what
+        );
+        for (p, (h, kind)) in self.kinds_of(tip) {
+            let set = self.modes.iter().any(|(m, _)| *m == p);
+            if let Some(b) = disk.get(&p) {
+                if Hash::of_blob(b) == h && !set {
+                    assert_eq!(
+                        is_exec(&self.dir.join(&p)),
+                        kind == EXEC,
+                        "{}: {p} holds {tip}'s content but not its kind",
+                        self.what
+                    );
+                }
+            }
             match disk.get(&p) {
                 Some(b) if Hash::of_blob(b) == h || is_mine(b) => {}
                 None if may_lack == Some(p.as_str()) => {}
@@ -552,6 +616,8 @@ struct Count {
     stopped_again: usize,
     /// First stops blocked by a file in the way, passed as the hint says.
     blocked: usize,
+    /// Runs where the user set a mode of their own on `p.txt`.
+    modes: usize,
 }
 
 #[test]
@@ -567,11 +633,18 @@ fn every_combination_at_a_stop_keeps_the_users_work() {
     for vals in tuples() {
         for carrier in [1, 2] {
             for ignored in [false, true] {
-                cases.push(Case {
-                    vals,
-                    carrier,
-                    ignored,
-                });
+                // B's exec bit in a smaller set: without the ignore rule.
+                for b_exec in [false, true] {
+                    if b_exec && (ignored || vals[2].is_none()) {
+                        continue;
+                    }
+                    cases.push(Case {
+                        vals,
+                        carrier,
+                        ignored,
+                        b_exec,
+                    });
+                }
             }
         }
     }
@@ -606,11 +679,13 @@ fn every_combination_at_a_stop_keeps_the_users_work() {
         n.finished += c.finished;
         n.stopped_again += c.stopped_again;
         n.blocked += c.blocked;
+        n.modes += c.modes;
     }
     println!(
         "restack table: {} setups, {} stopped; {} aborts ({} killed and run again), {} \
          continues ({} killed), {} refusals followed, {} finished, {} stopped again, {} \
-         first stops blocked by a file in the way and passed as the hint says",
+         first stops blocked by a file in the way and passed as the hint says, {} runs \
+         with a mode the user set",
         n.setups,
         n.stops,
         n.aborts,
@@ -620,9 +695,11 @@ fn every_combination_at_a_stop_keeps_the_users_work() {
         n.refusals_followed,
         n.finished,
         n.stopped_again,
-        n.blocked
+        n.blocked,
+        n.modes
     );
     assert!(n.stops > 100 && n.abort_kills > 0 && n.continue_kills > 0 && n.blocked > 0);
+    assert!(n.modes > 0);
 }
 
 fn one_case(c: Case, n: &mut Count) {
@@ -655,7 +732,7 @@ fn one_case(c: Case, n: &mut Count) {
     let mut k = 0;
     for act in ACTS {
         let skip = match act {
-            Act::Delete => at_stop.is_none(),
+            Act::Delete | Act::Chmod => at_stop.is_none(),
             Act::TakeB => at_stop.as_deref() == b2.as_deref().map(str::as_bytes),
             _ => false,
         };
@@ -671,6 +748,7 @@ fn one_case(c: Case, n: &mut Count) {
             }
             w.mock.data.lock().unwrap().refs = refs.clone();
             let mut r = start(&w, &stop, k, act, c, &what);
+            n.modes += usize::from(!r.modes.is_empty());
             abort_and_check(&mut r, kill, act, &at_stop, b2.as_deref(), n);
         }
         let kills = std::iter::once(None).chain(CONTINUE_KILLS.iter().map(|k| Some(*k)));
@@ -682,6 +760,7 @@ fn one_case(c: Case, n: &mut Count) {
             }
             w.mock.data.lock().unwrap().refs = refs.clone();
             let mut r = start(&w, &stop, k, act, c, &what);
+            n.modes += usize::from(!r.modes.is_empty());
             continue_and_check(&mut r, kill, act, &at_stop, b2.as_deref(), n);
         }
     }
@@ -724,6 +803,7 @@ fn start<'a>(w: &'a World, stop: &Path, k: usize, act: Act, c: Case, what: &str)
         dir,
         mine: Vec::new(),
         took: Vec::new(),
+        modes: Vec::new(),
         serial: 0,
         what: what.to_string(),
     };
@@ -741,6 +821,19 @@ fn start<'a>(w: &'a World, stop: &Path, k: usize, act: Act, c: Case, what: &str)
         Act::Folder => {
             let _ = fs::remove_file(r.dir.join(P));
             r.write(&format!("{P}/inner.txt"), "folder");
+        }
+        Act::Chmod => {
+            let abs = r.dir.join(P);
+            let exec = !is_exec(&abs);
+            set_exec(&abs, exec);
+            // Back to what the stop's base has there, it is not the user's
+            // own any more than bytes written back as the base has them.
+            let h = Hash::of_blob(&fs::read(&abs).unwrap());
+            let kind = if exec { EXEC } else { REG };
+            let rec = r.ctx.wc.state.files.get(P);
+            if !rec.is_some_and(|f| f.content == h && f.kind == kind) {
+                r.modes.push((P.to_string(), exec));
+            }
         }
         Act::CommitByHand => {
             r.resolve_all();
@@ -846,6 +939,32 @@ fn check_mine(r: &Run, d: &serde_json::Value, published: &[ChangesetId]) {
             String::from_utf8_lossy(bytes)
         );
     }
+    // A mode the user set stays on the file, goes into a commit published,
+    // or is named as discarded.
+    for (path, exec) in &r.modes {
+        let abs = r.dir.join(path);
+        let here = abs.is_file() && is_exec(&abs) == *exec;
+        let kind = if *exec { EXEC } else { REG };
+        let published = published
+            .iter()
+            .any(|t| r.kinds_of(*t).get(path).is_some_and(|(_, k)| *k == kind));
+        assert!(
+            here || published || gone.iter().any(|g| g == path),
+            "{}: the mode the user set on {path} is lost (discarded {gone:?})",
+            r.what
+        );
+    }
+}
+
+fn is_exec(p: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    fs::metadata(p).unwrap().permissions().mode() & 0o111 != 0
+}
+
+fn set_exec(p: &Path, on: bool) {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = if on { 0o755 } else { 0o644 };
+    fs::set_permissions(p, fs::Permissions::from_mode(mode)).unwrap();
 }
 
 /// The killed run first, if any, then `--continue` until it finishes,
@@ -968,6 +1087,7 @@ fn a_stop_cut_off_before_its_first_write_names_only_the_restack_abort() {
             vals: [Some(0), Some(1), Some(2), Some(2)],
             carrier: 1,
             ignored: false,
+            b_exec: false,
         };
         let w = world(c);
         let dir = w.tmp.path().join("wc");
@@ -1114,6 +1234,7 @@ fn blocked(w: &World, c: Case, n: &mut Count) {
         dir,
         mine: Vec::new(),
         took: Vec::new(),
+        modes: Vec::new(),
         serial: 0,
         what: what.clone(),
     };

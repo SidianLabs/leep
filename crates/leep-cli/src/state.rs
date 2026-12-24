@@ -197,6 +197,11 @@ pub struct MergeState {
     /// cannot be sure of.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wrote: Option<BTreeMap<String, Option<Hash>>>,
+    /// The kind of each file in `wrote`, so that a mode change alone tells
+    /// a path it wrote from one it had not reached. A path missing here
+    /// (a state from a leep before it) is told by its content alone.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub wrote_kinds: BTreeMap<String, FileKind>,
 }
 
 /// A cherry-pick or revert that stopped on conflicts. The next `leep commit`
@@ -214,6 +219,9 @@ pub struct PickState {
     /// See [`MergeState::wrote`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wrote: Option<BTreeMap<String, Option<Hash>>>,
+    /// See [`MergeState::wrote_kinds`].
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub wrote_kinds: BTreeMap<String, FileKind>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -347,6 +355,10 @@ pub struct RestackState {
     /// commits.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub stop_paths: BTreeMap<String, Option<Hash>>,
+    /// The kind of each file in `stop_paths`; a path missing here (a state
+    /// from a leep before it) is told by its content alone.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub stop_kinds: BTreeMap<String, FileKind>,
     /// Copies that hold a resolution, oldest first: `--abort` names them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub resolved: Vec<ChangesetId>,
@@ -871,6 +883,7 @@ mod tests {
             message: "Merge x".into(),
             added: vec!["src/new.rs".into()],
             wrote: None,
+            wrote_kinds: Default::default(),
         });
         wc.state.pick_in_progress = Some(PickState {
             from: ChangesetId(Hash::of_blob(b"from")),
@@ -878,6 +891,7 @@ mod tests {
             revert: true,
             added: vec![],
             wrote: None,
+            wrote_kinds: Default::default(),
         });
         wc.save_state().unwrap();
         let back = WorkCopy::open(dir.path()).unwrap();

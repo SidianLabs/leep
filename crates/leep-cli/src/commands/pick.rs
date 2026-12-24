@@ -276,6 +276,7 @@ fn finish(
                 revert: pick.revert,
                 added: added_paths(&plan),
                 wrote: None,
+                wrote_kinds: Default::default(),
             }));
             let stats = overlay::apply(ctx, &plan, None)?;
             // For a revert the other side is the inverse change.

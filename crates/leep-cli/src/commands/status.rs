@@ -637,6 +637,7 @@ mod tests {
                 message: String::new(),
                 added: vec![],
                 wrote: None,
+                wrote_kinds: Default::default(),
             }),
             ..State::default()
         };
@@ -648,6 +649,7 @@ mod tests {
                 revert,
                 added: vec![],
                 wrote: None,
+                wrote_kinds: Default::default(),
             }),
             ..State::default()
         };

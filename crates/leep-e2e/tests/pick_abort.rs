@@ -548,3 +548,54 @@ fn a_commit_names_a_file_a_revert_brought_back_where_an_ignore_rule_matches() {
     let doc: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
     assert_eq!(doc["ignored_paths"], serde_json::json!(["g.txt"]));
 }
+
+#[test]
+fn a_mode_change_made_while_the_abort_runs_is_not_written_over() {
+    use std::os::unix::fs::PermissionsExt;
+    for op in OPS {
+        let s = stopped(op);
+        let mut child = s
+            .client
+            .cmd(&s.wc)
+            .args([op, "--abort"])
+            .env("LEEP_DEBUG_WAIT_BEFORE_WRITE", "f.txt")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut err = std::io::BufReader::new(child.stderr.take().unwrap());
+        let mut line = String::new();
+        while err.read_line(&mut line).unwrap() > 0 {
+            if line.contains("leep: waiting before writing f.txt") {
+                break;
+            }
+            line.clear();
+        }
+        assert!(line.contains("waiting"), "{op}: never waited");
+        let f = s.wc.join("f.txt");
+        fs::set_permissions(&f, fs::Permissions::from_mode(0o755)).unwrap();
+        {
+            use std::io::Write;
+            let mut stdin = child.stdin.take().unwrap();
+            stdin.write_all(b"\n").unwrap();
+        }
+        let mut rest = String::new();
+        std::io::Read::read_to_string(&mut err, &mut rest).unwrap();
+        let out = child.wait().unwrap();
+        assert_eq!(out.code(), Some(1), "{op}: {rest}");
+        assert!(
+            rest.contains("f.txt changed since it was looked at; it was not written over"),
+            "{op}: {rest}"
+        );
+        let mode = fs::metadata(&f).unwrap().permissions().mode();
+        assert_ne!(mode & 0o111, 0, "{op}: the mode change is kept");
+        // Run again: it is no longer what the operation wrote, so it is kept.
+        let out = s.client.run(&s.wc, &[op, "--abort"]);
+        let all = format!("{}{}", stdout(&out), stderr(&out));
+        assert_eq!(out.status.code(), Some(0), "{op}: {all}");
+        assert!(all.contains("edited since: f.txt"), "{op}: {all}");
+        let mode = fs::metadata(&f).unwrap().permissions().mode();
+        assert_ne!(mode & 0o111, 0, "{op}: {all}");
+    }
+}

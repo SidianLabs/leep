@@ -604,6 +604,12 @@ optional `unsure` (`true` when the abort's stop was recorded without
 `.leep/abort-progress` lists each path it has put back, one JSON string per
 line, appended once the path is written; a rerun reads it to name as
 discarded only what was put back, and the finished abort removes it.
+Both also gain the optional `wrote_kinds`: an object from each path in
+`wrote` that the operation writes a file to, to the kind it writes there
+(`regular`, `executable`, `symlink`), so that a mode change alone tells a
+path it wrote from one edited since. A path missing from it (a state from
+a leep before it) is told by its content alone. A file system that keeps
+no modes matches any kind but a link.
 
 An older leep ignores the new fields. Its `--abort` on such a state does
 what it always did: it puts the whole working copy back to the base and
@@ -2552,6 +2558,8 @@ the end of its run, `.leep/state.json` gains the optional `restack`:
 | `publish` | changeset id, optional | Set once every copy is made: where `name` is created. |
 | `taken` | object, optional | What the run took as already on the target: `held` (changeset id), `count`, `how` (string), `confirmed`, `forced` (booleans), and `ids` (changeset ids, newest first, only when not confirmed or forced). For the JSON output. |
 | `stop_paths` | object, optional | The paths the current stop writes, each with the content it writes there (a blob hash, or null where it removes the path), saved before its first write. A path is the stop's to throw away once the stop was written in full (`pick_in_progress`) or while it holds that content; with the conflicting commit's paths, these are the only ones `--continue` commits. |
+| `stop_kinds` | object, optional | The kind each file in `stop_paths` is written with (`regular`, `executable`, `symlink`); a path missing from it (a journal from before it) is told by its content alone. |
+| `took_ignored` | array of strings, optional | Paths an ignore rule matches that the resolution `--continue` committed took in; for its JSON output (`ignored_paths`). |
 | `resolved` | array of changeset ids, optional | Commits made while stopped (resolutions and commits by hand) that the copies hold, oldest first; `--abort` names them. |
 | `aborting` | object, optional | Set by `--abort` in one save before its first write, with what it found: `kept` and `kept_tip` (the commits made while stopped), `discarded` (paths), `branch_head` and `made`. While set, `--continue`, `commit` and `status` refuse and `--abort` runs again to the end. |
 

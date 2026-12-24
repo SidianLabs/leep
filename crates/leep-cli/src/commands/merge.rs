@@ -194,6 +194,7 @@ pub fn run(ctx: &mut Ctx, args: &MergeArgs) -> Result<i32> {
                 message: message.clone(),
                 added: added_paths(&plan),
                 wrote: None,
+                wrote_kinds: Default::default(),
             }));
             let stats = overlay::apply(ctx, &plan, None)?;
             if ctx.json {

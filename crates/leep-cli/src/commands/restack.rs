@@ -21,6 +21,7 @@ use leep_core::{ChangesetId, FileChange, RepoPath};
 
 use super::commit::CommitArgs;
 use super::integrate::{added_paths, print_conflicts};
+use super::restore::{holds, on_disk, Seen};
 use super::{print_json, Ctx};
 use crate::client::LogQuery;
 use crate::error::{exit, CliError, ErrorKind, Result};
@@ -103,6 +104,7 @@ pub fn run(ctx: &mut Ctx, args: &RestackArgs) -> Result<i32> {
         publish: None,
         taken: Some(taken),
         stop_paths: std::collections::BTreeMap::new(),
+        stop_kinds: Default::default(),
         resolved: Vec::new(),
         aborting: None,
         took_ignored: Vec::new(),
@@ -819,6 +821,7 @@ fn stop(
     // The journal and a target no server takes come first: from here on the
     // base may be a copy no ref holds.
     j.stop_paths.clear();
+    j.stop_kinds.clear();
     ctx.wc.state.restack = Some(j.clone());
     ctx.wc.save_state()?;
     ctx.wc.config.target_ref = j.stopped_target();
@@ -850,6 +853,7 @@ fn stop(
         added: added_paths(&plan),
         // `overlay::apply` records every path it writes before the first.
         wrote: None,
+        wrote_kinds: Default::default(),
     }));
     // The journal is saved and the copy checked out: `leep restack` again
     // would be refused, so a file in the way names the way on.
@@ -857,6 +861,7 @@ fn stop(
     // Before the first write: what the stop writes is all that --abort may
     // throw away and --continue may commit.
     j.stop_paths = stop_paths(&plan);
+    j.stop_kinds = overlay::written_kinds(&plan, &j.stop_paths);
     ctx.wc.state.restack = Some(j.clone());
     ctx.wc.save_state()?;
     let stats = {
@@ -1051,6 +1056,7 @@ fn go_on(ctx: &mut Ctx) -> Result<i32> {
         j.onto = base;
         j.left.remove(0);
         j.stop_paths.clear();
+        j.stop_kinds.clear();
     }
     // Else no resolution is recorded and no pick is waiting (another leep
     // gave it up): the commit is copied again, and stops again if it must.
@@ -1318,9 +1324,17 @@ fn abort(ctx: &mut Ctx) -> Result<i32> {
         let Ok(md) = std::fs::symlink_metadata(&abs) else {
             continue;
         };
-        let now = crate::status::scan_file(&abs, &md, None)?;
-        if listing.get(p).map(|f| f.content) == Some(now.content) {
-            ctx.wc.state.files.insert(p.clone(), now);
+        let mut now = crate::status::scan_file(&abs, &md, None)?;
+        let seen = Seen {
+            content: now.content,
+            kind: now.kind,
+        };
+        if let Some(f) = listing.get(p) {
+            if holds(Some(seen), Some((f.content, Some(f.kind)))) {
+                // Where the file system keeps no modes, the branch's kind.
+                now.kind = f.kind;
+                ctx.wc.state.files.insert(p.clone(), now);
+            }
         }
     }
     for p in &look.adopt_gone {
@@ -1431,7 +1445,7 @@ fn abort(ctx: &mut Ctx) -> Result<i32> {
 struct Look {
     /// Paths to put back as the stop's base (or a commit made on it) has
     /// them, or to remove where it has none, each with what was on disk.
-    put_back: Vec<(String, Option<leep_core::Hash>)>,
+    put_back: Vec<(String, Option<Seen>)>,
     /// Of those, the restack's own writes, with any edits made to them:
     /// what `--abort` says it throws away.
     discarded: Vec<String>,
@@ -1491,7 +1505,7 @@ fn look_back(
     paths.extend(added.iter().map(|p| p.to_string()));
     paths.extend(cut.iter().map(|p| p.to_string()));
     for (p, f) in listing {
-        if st.files.get(p).map(|r| r.content) != Some(f.content) {
+        if st.files.get(p).map(|r| (r.content, r.kind)) != Some((f.content, f.kind)) {
             paths.insert(p.clone());
         }
     }
@@ -1509,10 +1523,11 @@ fn look_back(
         adopt_gone: Vec::new(),
     };
     for p in paths {
-        let rec = st.files.get(&p).map(|f| f.content);
-        let want = listing.get(&p).map(|f| f.content);
-        let disk = on_disk(ctx, &p)?;
-        if disk == Some(DIR_ON_DISK) {
+        // Content and kind: a mode change alone is an edit too.
+        let rec = st.files.get(&p).map(|f| (f.content, Some(f.kind)));
+        let want = listing.get(&p).map(|f| (f.content, Some(f.kind)));
+        let disk = on_disk(&ctx.wc, &p)?;
+        if disk == Some(Seen::DIR) {
             // A folder is the user's, never the stop's: it is in the way
             // wherever going back writes or removes a file.
             if want.is_some() || rec.is_some() {
@@ -1520,8 +1535,8 @@ fn look_back(
             }
             continue;
         }
-        if disk == want {
-            if disk != rec {
+        if holds(disk, want) {
+            if !holds(disk, rec) {
                 match disk {
                     Some(_) => look.adopt.push(p),
                     None => look.adopt_gone.push(p),
@@ -1530,18 +1545,20 @@ fn look_back(
             continue;
         }
         let stop_writes = j.stop_paths.get(&p);
+        let kind = j.stop_kinds.get(&p).copied();
         let ours = (written && (stop_writes.is_some() || added.contains(p.as_str())))
-            || stop_writes.is_some_and(|h| disk == *h)
+            || stop_writes.is_some_and(|h| holds(disk, h.map(|h| (h, kind))))
             || (cut.contains(p.as_str())
-                && moving.is_some_and(|m| disk == m.get(&p).map(|f| f.content)));
+                && moving
+                    .is_some_and(|m| holds(disk, m.get(&p).map(|f| (f.content, Some(f.kind))))));
         if ours {
-            if disk != rec {
+            if !holds(disk, rec) {
                 look.put_back.push((p.clone(), disk));
                 look.discarded.push(p);
             }
             continue;
         }
-        if disk == rec {
+        if holds(disk, rec) {
             // As the stop's base or a commit made on it has it.
             continue;
         }
@@ -1569,27 +1586,11 @@ fn look_back(
     Ok(look)
 }
 
-/// What [`on_disk`] says for a directory: content no file has.
-const DIR_ON_DISK: leep_core::Hash = leep_core::Hash([0xff; 32]);
-
-/// What is at `path` on disk: its content, or `None`. A directory where a
-/// file would go reads as content no file has.
-fn on_disk(ctx: &Ctx, path: &str) -> Result<Option<leep_core::Hash>> {
-    let abs = ctx.wc.abs(path);
-    let Ok(md) = std::fs::symlink_metadata(&abs) else {
-        return Ok(None);
-    };
-    if md.is_dir() {
-        return Ok(Some(DIR_ON_DISK));
-    }
-    Ok(Some(crate::status::scan_file(&abs, &md, None)?.content))
-}
-
 /// Put each path back as the working copy's base has it, or remove it where
 /// the base has none. Every blob is fetched before the first write, and each
 /// path is looked at again just before it is written: one changed since
 /// [`look_back`] stops it.
-fn put_back(ctx: &mut Ctx, paths: &[(String, Option<leep_core::Hash>)]) -> Result<()> {
+fn put_back(ctx: &mut Ctx, paths: &[(String, Option<Seen>)]) -> Result<()> {
     for (p, _) in paths {
         if let Some(f) = ctx.wc.state.files.get(p) {
             ctx.cache.fetch(&ctx.client, &f.content)?;
@@ -1599,7 +1600,7 @@ fn put_back(ctx: &mut Ctx, paths: &[(String, Option<leep_core::Hash>)]) -> Resul
     let result = (|| -> Result<()> {
         for (p, seen) in paths {
             let abs = ctx.wc.abs_for_write(p)?;
-            if on_disk(ctx, p)? != *seen {
+            if on_disk(&ctx.wc, p)? != *seen {
                 return Err(CliError::user(format!(
                     "{p} changed since --abort looked at it; it was not written over"
                 ))
@@ -1873,6 +1874,7 @@ mod tests {
             publish: None,
             taken: None,
             stop_paths: std::collections::BTreeMap::new(),
+            stop_kinds: Default::default(),
             resolved: vec![],
             aborting: None,
             took_ignored: Vec::new(),

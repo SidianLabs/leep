@@ -9,7 +9,7 @@ use std::fs;
 
 use clap::Args;
 use leep_core::api::FileInfo;
-use leep_core::{outln, Hash};
+use leep_core::{outln, FileKind, Hash};
 
 use super::{print_json, Ctx};
 use crate::error::{CliError, Result};
@@ -204,21 +204,51 @@ pub fn discard(ctx: &mut Ctx, entries: &[StatusEntry], remove_new: bool) -> Resu
     Ok(done)
 }
 
-/// The content at `path` on disk: `None` when nothing is there, and a hash
-/// no file has for a directory.
-pub(crate) fn on_disk(wc: &crate::state::WorkCopy, path: &str) -> Result<Option<Hash>> {
+/// What a path holds on disk: a file's content and kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Seen {
+    pub content: Hash,
+    pub kind: FileKind,
+}
+
+impl Seen {
+    /// What [`on_disk`] says for a directory: content no file has.
+    pub(crate) const DIR: Seen = Seen {
+        content: Hash([0xff; 32]),
+        kind: FileKind::Regular,
+    };
+}
+
+/// What is at `path` on disk: `None` when nothing is there, and
+/// [`Seen::DIR`] for a directory.
+pub(crate) fn on_disk(wc: &crate::state::WorkCopy, path: &str) -> Result<Option<Seen>> {
     let abs = wc.abs(path);
     let Ok(md) = fs::symlink_metadata(&abs) else {
         return Ok(None);
     };
     if md.is_dir() {
-        return Ok(Some(DIR_ON_DISK));
+        return Ok(Some(Seen::DIR));
     }
-    Ok(Some(status::scan_file(&abs, &md, None)?.content))
+    let f = status::scan_file(&abs, &md, None)?;
+    Ok(Some(Seen {
+        content: f.content,
+        kind: f.kind,
+    }))
 }
 
-/// What [`on_disk`] says for a directory.
-pub(crate) const DIR_ON_DISK: Hash = Hash([0xff; 32]);
+/// Whether the disk (`disk`, as [`on_disk`] gives it) holds `want`: nothing,
+/// or a file with this content and, where the kind is known, this kind. A
+/// file system that keeps no modes matches any kind but a link
+/// ([`same_kind`](crate::materialize::same_kind)).
+pub(crate) fn holds(disk: Option<Seen>, want: Option<(Hash, Option<FileKind>)>) -> bool {
+    match (disk, want) {
+        (None, None) => true,
+        (Some(d), Some((content, kind))) => {
+            d.content == content && kind.is_none_or(|k| crate::materialize::same_kind(d.kind, k))
+        }
+        _ => false,
+    }
+}
 
 /// Put each path back as the base has it, or remove it where the base has
 /// none, but only while the disk still holds what was seen there (`seen`,
@@ -228,7 +258,7 @@ pub(crate) const DIR_ON_DISK: Hash = Hash([0xff; 32]);
 /// that looks anew; `done` is told each path once it is written.
 pub(crate) fn put_back_checked(
     ctx: &mut Ctx,
-    paths: &[(String, Option<Hash>)],
+    paths: &[(String, Option<Seen>)],
     again: &str,
     done: &mut dyn FnMut(&str) -> Result<()>,
 ) -> Result<()> {

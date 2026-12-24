@@ -23,6 +23,10 @@
   `revert` or `restack` names any file it takes in that an ignore rule
   matches (one line on stderr, and `ignored_paths` with `--json`) instead
   of taking it in without a word.
+- **Fixed.** `leep merge`, `cherry-pick`, `revert` and `restack --abort`
+  tell a file by its mode as well as its content, so a `chmod` is an edit
+  like any other: it is no longer taken as what the operation wrote, or
+  recorded as the branch's without a word.
 - **Changed.** When `leep merge` or `leep land --squash` stops because a
   merge against the old base would lose a branch's own change, the way out
   it prints is now one `leep restack` instead of a new ref and a list of

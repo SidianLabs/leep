@@ -1538,3 +1538,49 @@ fn continue_names_a_file_the_copy_added_where_an_ignore_rule_matches() {
     assert!(doc.get("ignored_paths").is_none(), "{doc}");
     assert_eq!(w.ok(&b, &["cat", "review/b-2", "n.txt"]), "n\n");
 }
+
+/// Whether `p` is executable.
+fn is_exec(p: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    fs::metadata(p).unwrap().permissions().mode() & 0o111 != 0
+}
+
+fn set_exec(p: &Path, on: bool) {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = if on { 0o755 } else { 0o644 };
+    fs::set_permissions(p, fs::Permissions::from_mode(mode)).unwrap();
+}
+
+#[test]
+fn abort_takes_a_mode_change_of_what_the_stop_wrote_as_an_edit() {
+    // The stop wrote B's a.txt; made executable since, it holds B's content
+    // but not B's file, so it is thrown away with the stop and named,
+    // not taken as B's.
+    let w = world();
+    let (_, b) = conflicting_with(&w, &[("a.txt", "b's a\n")]);
+    let before = files(&b);
+    exits(&w.run(&b, &["restack"]), 5, "1 of 3");
+    set_exec(&b.join("a.txt"), true);
+    let all = exits(&w.run(&b, &["restack", "--abort"]), 0, "Gave up");
+    assert!(all.contains("(2 changes discarded: a.txt, f.txt)"), "{all}");
+    assert_eq!(files(&b), before);
+    assert!(!is_exec(&b.join("a.txt")));
+    assert!(w.ok(&b, &["status"]).contains("nothing to commit"));
+}
+
+#[test]
+fn abort_refuses_to_take_a_mode_change_after_a_cut_off_stop_as_the_branchs() {
+    // Killed before the stop wrote f.txt: a.txt holds B's content, written
+    // by it, but the user made it executable, which is not what it wrote.
+    let w = world();
+    let (_, b) = conflicting_with(&w, &[("a.txt", "b's a\n")]);
+    kill_at(&w, &b, &["restack"], "stop-writing:f.txt");
+    assert_eq!(fs::read_to_string(b.join("a.txt")).unwrap(), "b's a\n");
+    set_exec(&b.join("a.txt"), true);
+    let all = exits(&w.run(&b, &["restack", "--abort"]), 1, "nothing changed");
+    assert!(all.contains("a.txt"), "{all}");
+    assert!(is_exec(&b.join("a.txt")), "kept as the user left it");
+    set_exec(&b.join("a.txt"), false);
+    exits(&w.run(&b, &["restack", "--abort"]), 0, "Gave up");
+    assert!(w.ok(&b, &["status"]).contains("nothing to commit"));
+}

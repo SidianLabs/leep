@@ -10,9 +10,9 @@ use std::path::PathBuf;
 
 use leep_core::api::AddSignatureResponse;
 use leep_core::outln;
-use leep_core::{ChangesetId, Hash};
+use leep_core::{ChangesetId, FileKind, Hash};
 
-use super::restore::{on_disk, DIR_ON_DISK};
+use super::restore::{holds, on_disk, Seen};
 use super::{print_json, Ctx};
 use crate::error::{CliError, Result};
 use crate::fmt::{plural, short};
@@ -100,10 +100,10 @@ pub fn abort(ctx: &mut Ctx, what: &str) -> Result<i32> {
         .base
         .ok_or_else(|| CliError::user("the working copy has no base"))?;
     let state = &ctx.wc.state;
-    let (wrote, added) = match (&state.merge_in_progress, &state.pick_in_progress) {
-        (Some(m), _) => (m.wrote.clone(), m.added.clone()),
-        (None, Some(p)) => (p.wrote.clone(), p.added.clone()),
-        (None, None) => (None, Vec::new()),
+    let (wrote, kinds, added) = match (&state.merge_in_progress, &state.pick_in_progress) {
+        (Some(m), _) => (m.wrote.clone(), m.wrote_kinds.clone(), m.added.clone()),
+        (None, Some(p)) => (p.wrote.clone(), p.wrote_kinds.clone(), p.added.clone()),
+        (None, None) => (None, BTreeMap::new(), Vec::new()),
     };
     let cut = state.overlaying.is_some();
     let rerun = state.overlaying.as_ref().filter(|o| o.aborting);
@@ -136,7 +136,7 @@ pub fn abort(ctx: &mut Ctx, what: &str) -> Result<i32> {
     }
     let entries = status(&ctx.wc)?.entries;
     let dirty: HashSet<&str> = entries.iter().map(|e| e.path.as_str()).collect();
-    let mut back: Vec<(String, Option<Hash>)> = Vec::new();
+    let mut back: Vec<(String, Option<Seen>)> = Vec::new();
     let mut not_reached: Vec<String> = Vec::new();
     for p in ours {
         let disk = on_disk(&ctx.wc, &p)?;
@@ -144,11 +144,14 @@ pub fn abort(ctx: &mut Ctx, what: &str) -> Result<i32> {
         // A file it created that an ignore rule hides from status is still
         // its own; a folder is never one.
         let changed = dirty.contains(p.as_str()) || (!tracked && disk.is_some());
-        if !changed || disk == Some(DIR_ON_DISK) {
+        if !changed || disk == Some(Seen::DIR) {
             continue;
         }
         let its_own = match (&wrote, cut) {
-            (Some(w), true) => w.get(&p) == Some(&disk),
+            // Content and kind: a mode change alone is a write too.
+            (Some(w), true) => w
+                .get(&p)
+                .is_some_and(|h| holds(disk, h.map(|h| (h, kinds.get(&p).copied())))),
             _ => true,
         };
         if its_own {
@@ -168,7 +171,8 @@ pub fn abort(ctx: &mut Ctx, what: &str) -> Result<i32> {
         if this_run.contains(p.as_str()) {
             continue;
         }
-        let as_base = on_disk(&ctx.wc, p)? == ctx.wc.state.files.get(p).map(|f| f.content);
+        let base = ctx.wc.state.files.get(p).map(|f| (f.content, Some(f.kind)));
+        let as_base = holds(on_disk(&ctx.wc, p)?, base);
         if as_base {
             gone.insert(p.clone());
         } else if put_back_before.contains(p) {
@@ -193,12 +197,21 @@ pub fn abort(ctx: &mut Ctx, what: &str) -> Result<i32> {
             discarded: planned,
             unsure: !sure,
         });
-        let left: BTreeMap<String, Option<Hash>> = back.iter().cloned().collect();
+        let left: BTreeMap<String, Option<Hash>> = back
+            .iter()
+            .map(|(p, s)| (p.clone(), s.map(|s| s.content)))
+            .collect();
+        let left_kinds: BTreeMap<String, FileKind> = back
+            .iter()
+            .filter_map(|(p, s)| s.map(|s| (p.clone(), s.kind)))
+            .collect();
         if let Some(m) = &mut state.merge_in_progress {
             m.wrote = Some(left.clone());
+            m.wrote_kinds = left_kinds.clone();
         }
         if let Some(p) = &mut state.pick_in_progress {
             p.wrote = Some(left);
+            p.wrote_kinds = left_kinds;
         }
         ctx.wc.save_state()?;
     }

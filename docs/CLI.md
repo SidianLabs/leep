@@ -1186,7 +1186,8 @@ which leaves out ignored files) at every path going back writes or
 removes. It throws away only what the restack wrote: the stop's paths,
 with your edits to them, each named (`N changes discarded: PATHS`). A path
 counts as the stop's once the stop was written in full, or while it holds
-what the stop writes there (the journal records the content for each), so
+what the stop writes there (the journal records the content and kind for
+each, so a mode you changed is an edit like any other), so
 a file of yours at a path the stop never got to write is yours. A change
 anywhere else that going back would overwrite or remove refuses before
 anything is written, naming the paths and the way past each: a file of
@@ -1745,7 +1746,8 @@ differs from the base), `not_reached_paths`, `replaced_paths` and `sure`.
 
 The operation records every path it writes, with the content it writes
 there, before its first write. When it was cut off while writing, a path goes
-back only where the disk holds what the operation wrote there; one it had not
+back only where the disk holds what the operation wrote there, content and
+mode; one it had not
 reached yet, or one edited since, is kept and named (`Kept as they are, as the
 cherry-pick was cut off before it wrote them or they were edited since`).
 The abort records the paths it puts back before its first write, too: while

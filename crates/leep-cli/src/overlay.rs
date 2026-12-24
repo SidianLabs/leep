@@ -81,15 +81,19 @@ pub enum Pending {
 }
 
 impl Pending {
-    /// This, with the paths its plan writes recorded (`wrote`).
-    fn with_wrote(&self, wrote: BTreeMap<String, Option<Hash>>) -> Pending {
+    /// This, with the paths its plan writes recorded (`wrote`, `wrote_kinds`).
+    fn with_wrote(&self, plan: &Plan) -> Pending {
+        let wrote = written_paths(plan);
+        let wrote_kinds = written_kinds(plan, &wrote);
         match self {
             Pending::Merge(m) => Pending::Merge(MergeState {
                 wrote: Some(wrote),
+                wrote_kinds,
                 ..m.clone()
             }),
             Pending::Pick(p) => Pending::Pick(PickState {
                 wrote: Some(wrote),
+                wrote_kinds,
                 ..p.clone()
             }),
         }
@@ -129,6 +133,18 @@ pub fn written_paths(plan: &Plan) -> BTreeMap<String, Option<Hash>> {
         out.entry(p.clone()).or_insert(None);
     }
     out
+}
+
+/// The kind `plan` writes at each path of `paths` that it writes a file to.
+pub fn written_kinds(
+    plan: &Plan,
+    paths: &BTreeMap<String, Option<Hash>>,
+) -> BTreeMap<String, FileKind> {
+    paths
+        .iter()
+        .filter(|(_, h)| h.is_some())
+        .filter_map(|(p, _)| plan.want.get(p).map(|w| (p.clone(), w.kind())))
+        .collect()
 }
 
 #[derive(Debug)]
@@ -589,10 +605,7 @@ pub fn apply_with(
     }
 
     let before = ctx.wc.state.clone();
-    let pending = plan
-        .pending
-        .as_ref()
-        .map(|p| p.with_wrote(written_paths(plan)));
+    let pending = plan.pending.as_ref().map(|p| p.with_wrote(plan));
     // The journal lives in memory, so a process killed while writing
     // cannot roll back, and until the final save a merge or pick is not
     // recorded as in progress (a commit would drop its other parent) and
