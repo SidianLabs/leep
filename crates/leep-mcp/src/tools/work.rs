@@ -855,6 +855,7 @@ mod tests {
                         path: Some(evil.into()),
                         other_path: Some(evil.into()),
                         task_key: Some(evil.into()),
+                        paths: Vec::new(),
                     },
                 },
             }],
