@@ -281,6 +281,7 @@ async fn zero_bytes_turns_it_off() {
 struct Hooked {
     inner: leep_core::memory::MemoryMetaStore,
     slow_ref_log_ms: std::sync::atomic::AtomicU64,
+    fail_ref_log: std::sync::Mutex<Option<String>>,
     after_list: std::sync::Mutex<Option<(String, ChangesetId)>>,
 }
 
@@ -320,6 +321,9 @@ impl leep_core::MetaStore for Hooked {
         before_seq: Option<u64>,
         limit: usize,
     ) -> leep_core::Result<Vec<leep_core::RefLogEntry>> {
+        if name.is_some() && self.fail_ref_log.lock().unwrap().as_deref() == name {
+            return Err(leep_core::Error::Storage("unreadable for the test".into()));
+        }
         let ms = self.slow_ref_log_ms.load(Ordering::SeqCst);
         if ms > 0 {
             tokio::time::sleep(Duration::from_millis(ms)).await;
@@ -412,4 +416,132 @@ async fn a_ref_that_moved_since_is_not_named() {
     let listed = r.review_overlaps_for("review/two", None).await.unwrap();
     assert!(listed.notices.is_empty() && !listed.pending, "{listed:?}");
     let _ = two;
+}
+
+/// A worker that panics gives its place back: the background starts again
+/// and works the ref out.
+#[tokio::test]
+async fn a_worker_that_panics_leaves_the_background_working() {
+    let r = repo();
+    let m = base(&r).await;
+    review(&r, "review/one", m, &["a"], "bea").await;
+    review(&r, "review/two", m, &["a"], "dan").await;
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let c = calls.clone();
+    r.set_review_overlap_gate(Arc::new(move || {
+        if c.fetch_add(1, Ordering::SeqCst) < crate::review_overlaps::WORKERS {
+            panic!("a worker fails");
+        }
+        Some(Box::new(()) as crate::BlameHold)
+    }));
+    for _ in 0..crate::review_overlaps::WORKERS {
+        assert!(
+            r.review_overlaps_for("review/two", None)
+                .await
+                .unwrap()
+                .pending
+        );
+        settle(&r).await;
+    }
+    r.review_overlaps_for("review/two", None).await.unwrap();
+    settle(&r).await;
+    let listed = r.review_overlaps_for("review/two", None).await.unwrap();
+    assert_eq!(
+        names(&listed.notices),
+        vec![("review/one".into(), vec!["a".into()])]
+    );
+}
+
+/// A ref whose history failed to read is left out for a while, then tried
+/// again.
+#[tokio::test]
+async fn an_unreadable_ref_is_tried_again_after_its_time() {
+    let (r, meta) = hooked();
+    let m = base(&r).await;
+    review(&r, "review/one", m, &["a"], "bea").await;
+    review(&r, "review/two", m, &["a"], "dan").await;
+    *meta.fail_ref_log.lock().unwrap() = Some("review/one".into());
+    r.review_overlaps_for("review/two", None).await.unwrap();
+    settle(&r).await;
+    *meta.fail_ref_log.lock().unwrap() = None;
+    // Within its time it stays out, and is not counted as pending.
+    let listed = r.review_overlaps_for("review/two", None).await.unwrap();
+    assert!(listed.notices.is_empty() && !listed.pending, "{listed:?}");
+    {
+        let mut st = r.review_overlaps.state.lock().unwrap();
+        let e = st.entries.get_mut("review/one").unwrap();
+        assert!(matches!(e.view, crate::review_overlaps::View::Unknown));
+        e.until = Some(0);
+    }
+    assert!(
+        r.review_overlaps_for("review/two", None)
+            .await
+            .unwrap()
+            .pending
+    );
+    settle(&r).await;
+    let listed = r.review_overlaps_for("review/two", None).await.unwrap();
+    assert_eq!(
+        names(&listed.notices),
+        vec![("review/one".into(), vec!["a".into()])]
+    );
+}
+
+/// A ref the default ref took after it was worked out costs one
+/// `merge_bases` over two lands, not one each.
+#[tokio::test]
+async fn a_ref_landed_after_it_was_cached_is_checked_once() {
+    use crate::ancestry::MERGE_BASES_CALLS;
+    let r = repo();
+    let m = base(&r).await;
+    let done = review(&r, "review/done", m, &["a"], "cy").await;
+    r.review_overlaps_for("review/done", None).await.unwrap();
+    put_ref(&r, "main", done, "ada").await;
+    let mut two = review(&r, "review/two", m, &["a"], "dan").await;
+    let mut calls = Vec::new();
+    for _ in 0..2 {
+        two = review(&r, "review/two", two, &["b"], "dan").await;
+        let n = MERGE_BASES_CALLS
+            .scope(std::cell::Cell::new(0), async {
+                assert!(r
+                    .review_overlap_notices("review/two", two, None)
+                    .await
+                    .is_empty());
+                MERGE_BASES_CALLS.with(|c| c.get())
+            })
+            .await;
+        calls.push(n);
+    }
+    // Each land works out its own paths once; only the first asks about
+    // `done`.
+    assert_eq!(calls, [2, 1]);
+}
+
+/// A ref changing more files than are kept reads only as many.
+#[tokio::test]
+async fn a_large_diff_is_read_only_as_far_as_kept() {
+    let r = repo().with_review_overlap_max_paths(3);
+    let m = base(&r).await;
+    let many: Vec<String> = (0..10).map(|i| format!("f{i}")).collect();
+    let files: Vec<&str> = many.iter().map(String::as_str).collect();
+    review(&r, "review/big", m, &files, "bea").await;
+    r.review_overlaps_for("review/big", None).await.unwrap();
+    assert_eq!(r.review_overlaps.last_read.load(Ordering::SeqCst), 3);
+    let st = r.review_overlaps.state.lock().unwrap();
+    let crate::review_overlaps::View::Paths(p) = &st.entries["review/big"].view else {
+        panic!("not paths");
+    };
+    assert_eq!(&p[..], ["f0", "f1", "f2"]);
+}
+
+/// Before the default ref exists, a ref's answer is used once and not
+/// kept: the next look works it out again.
+#[tokio::test]
+async fn without_a_default_ref_nothing_is_kept() {
+    let r = repo();
+    let root = commit(&r, &[], &[("a", Some("0\n"))], "root").await;
+    review(&r, "review/one", root, &["a"], "bea").await;
+    let listed = r.review_overlaps_for("review/one", None).await.unwrap();
+    assert!(listed.notices.is_empty());
+    assert_eq!(r.review_overlaps().held(), (0, 0));
 }

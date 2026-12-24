@@ -27,8 +27,17 @@ with its actors and diffs any two revisions. Nobody does it by hand.
   above the landed ref in one stack; refs the default ref holds, directly
   or by a squash (ADR 0129); a ref that moved since it was worked out (its
   head is read again before it is named); and a ref whose history cannot be
-  read, which drops that ref only and is logged once per head. The same
-  set of overlaps is told to a ref once, until it changes.
+  read, which drops that ref only, is logged once per head and is tried
+  again after five minutes. A ref found held by the default ref after it
+  was worked out is remembered as such, so later lands do not ask again
+  until it moves. The same set of overlaps is told to a ref once, until it
+  changes.
+- **Squash holds count only once the store knows them all.**
+  `Repo::merge_bases` counts what squashes hold only once
+  `squash-held-complete-v1` is set (ADR 0129); before that, in any store, a
+  ref whose work landed on the default ref only through a squash is not
+  seen as held, and can still be named until the ref is deleted or the
+  flag is set.
 - **Visibility goes through one check.** `may_read(principal, ref, path)`
   answers yes for every reader today, since every reader may already read
   this. If reads are ever narrowed, a ref or path it refuses is left out
@@ -40,18 +49,24 @@ with its actors and diffs any two revisions. Nobody does it by hand.
 - **Memory only, worked out on demand.** Each ref's changed paths (at most
   2,000) are kept per head in a cache with a byte limit
   (`--review-overlap-cache-bytes`, 32 MiB by default, 0 turns the feature
-  off), least recently used first out. Nothing is persisted, so nothing
-  changes format. A ref not held (after a restart, after eviction, after it
+  off), least recently used first out, and the diff is read only as far as
+  the paths kept. Nothing is persisted, so nothing changes format. An
+  answer that holds only for now (the default ref does not exist yet) is
+  not kept. A ref not held (after a restart, after eviction, after it
   moved) is queued and worked out in the background, at most two at a time,
   each taking a free `log_filtered` read permit (ADR 0060) or stopping
   until a later command asks again, and stopping at shutdown. Its overlap
   then shows on a later command, not this land.
 - **A land never waits for it past 50 ms.** The landed ref's own paths are
   worked out within the answer's budget; past it the answer goes without
-  notices, counted as `timeout`. The answer itself is never changed.
+  notices, counted as `timeout`. The answer itself is never changed. The
+  step runs after the land's other follow-ups (sessions, review requests)
+  have started, so a client that leaves during the wait costs only these
+  notices.
 - **`GET /v1/refs/{name}/overlaps`** answers the same comparison for a
   ref's current head, without the "told once" memory, with `pending` while
-  some refs are still being worked out. The server lists
+  some refs are still being worked out. It counts against the
+  `log_filtered` read class, like `/checks` and `/culprits`. The server lists
   `review-overlaps` in its features.
 
 ## Consequences

@@ -87,10 +87,12 @@ async fn settled(addr: SocketAddr, name: &str) -> ReviewOverlapsResponse {
 
 #[tokio::test]
 async fn lands_on_review_refs_hear_of_each_other() {
+    // A budget no runner misses: the 50 ms one is tested in leep-derive.
     let repo = Repo::new(
         Arc::new(MemoryBlobStore::new()),
         Arc::new(MemoryMetaStore::new()),
-    );
+    )
+    .with_review_overlap_budget(Duration::from_secs(30));
     let base = commit(&repo, &[], "a", "0\n").await;
     let addr = serve(repo.clone()).await;
     land(addr, base, "main", false).await;

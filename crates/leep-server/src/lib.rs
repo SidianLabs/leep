@@ -2140,7 +2140,6 @@ async fn land(
         let mut answer =
             sessions::land_answer(&repo, req.changeset, actor, &headers, resp, &facts).await;
         reported(&mut answer, &facts);
-        review_overlaps(&repo, &req.target_ref, actor, &headers, &mut answer).await;
         sessions::after_land(
             &repo,
             req.changeset,
@@ -2152,11 +2151,13 @@ async fn land(
         review_requests::after_land(
             repo.clone(),
             &config,
-            req.target_ref,
+            req.target_ref.clone(),
             req.changeset,
             actor,
             &answer.answer,
         );
+        // Last: a client gone during its wait drops only these notices.
+        review_overlaps(&repo, &req.target_ref, actor, &headers, &mut answer).await;
         return Ok(Json(answer).into_response());
     };
     // The client's body byte for byte, so fields this server does not know
@@ -2186,7 +2187,6 @@ async fn land(
                 let mut answer =
                     sessions::land_answer(&repo, req.changeset, actor, &headers, r, &facts).await;
                 reported(&mut answer, &landed);
-                review_overlaps(&repo, &req.target_ref, actor, &headers, &mut answer).await;
                 sessions::after_land(
                     &repo,
                     req.changeset,
@@ -2198,11 +2198,13 @@ async fn land(
                 review_requests::after_land(
                     repo.clone(),
                     &config,
-                    req.target_ref,
+                    req.target_ref.clone(),
                     req.changeset,
                     actor,
                     &answer.answer,
                 );
+                // Last: a client gone during its wait drops only these.
+                review_overlaps(&repo, &req.target_ref, actor, &headers, &mut answer).await;
                 Json(answer).into_response()
             }
             Coordinated::Forwarded(relayed) => relayed.into_response(),

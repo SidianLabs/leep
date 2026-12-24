@@ -42,18 +42,34 @@ pub const WORKERS: usize = 2;
 const MAX_QUEUED: usize = 1_024;
 /// The cache's byte limit unless the server sets one.
 pub const DEFAULT_CACHE_BYTES: usize = 32 << 20;
+/// How long a ref whose history could not be read stays left out before
+/// it is tried again: a short store failure must not hide it for good.
+pub const UNKNOWN_SECS: i64 = 300;
 /// What an entry costs besides its name and paths.
 const ENTRY_OVERHEAD: usize = 128;
 const PATH_OVERHEAD: usize = 24;
 
-/// The cache and background queue, shared by a repository's clones.
-pub struct ReviewOverlaps {
+/// What a server may set.
+#[derive(Clone, Copy, Debug)]
+struct Settings {
     /// Bytes the entries may take; 0 turns the feature off.
     limit: usize,
+    /// The longest a land waits for its notices.
+    budget: Duration,
+    /// Changed paths read and kept per ref.
+    max_paths: usize,
+}
+
+/// The cache and background queue, shared by a repository's clones.
+pub struct ReviewOverlaps {
+    settings: Settings,
     pub(crate) state: Mutex<State>,
     /// Taken for each background computation; none free means foreground
     /// reads fill the server, and the background stops until asked again.
     gate: Mutex<Option<WarmGate>>,
+    /// Diff entries the last computation read, for tests that bound it.
+    #[cfg(test)]
+    pub(crate) last_read: std::sync::atomic::AtomicUsize,
 }
 
 impl Default for ReviewOverlaps {
@@ -64,7 +80,7 @@ impl Default for ReviewOverlaps {
 
 #[derive(Default)]
 pub(crate) struct State {
-    entries: HashMap<String, Entry>,
+    pub(crate) entries: HashMap<String, Entry>,
     bytes: usize,
     clock: u64,
     pub(crate) queue: VecDeque<String>,
@@ -77,9 +93,11 @@ pub(crate) struct State {
 }
 
 #[derive(Clone)]
-struct Entry {
+pub(crate) struct Entry {
     head: ChangesetId,
-    view: View,
+    pub(crate) view: View,
+    /// Unix seconds after which the entry counts as not held.
+    pub(crate) until: Option<i64>,
     /// Who made the move to `head`, from the ref log.
     actor: Option<String>,
     /// When, in unix seconds.
@@ -88,24 +106,44 @@ struct Entry {
     used: u64,
 }
 
+/// What [`Repo::still_open`] found about a cached ref.
+enum Still {
+    Open,
+    /// Not to be named this time.
+    Skip,
+    /// The default ref holds it.
+    Held,
+}
+
 #[derive(Clone)]
-enum View {
+pub(crate) enum View {
     /// The paths the ref changes against its fork, sorted, cut at
     /// [`MAX_PATHS`].
     Paths(Arc<[String]>),
     /// Held by the default ref, or not moved for [`RECENT_SECS`]: compared
     /// with nothing until it moves.
     Quiet,
-    /// Its history could not be read: compared with nothing.
+    /// Its history could not be read: compared with nothing for
+    /// [`UNKNOWN_SECS`].
     Unknown,
 }
 
 impl ReviewOverlaps {
     pub fn new(limit: usize) -> Self {
-        ReviewOverlaps {
+        ReviewOverlaps::with(Settings {
             limit,
+            budget: LAND_BUDGET,
+            max_paths: MAX_PATHS,
+        })
+    }
+
+    fn with(settings: Settings) -> Self {
+        ReviewOverlaps {
+            settings,
             state: Mutex::default(),
             gate: Mutex::default(),
+            #[cfg(test)]
+            last_read: Default::default(),
         }
     }
 
@@ -120,6 +158,9 @@ impl ReviewOverlaps {
         st.clock += 1;
         let now = st.clock;
         let e = st.entries.get_mut(name).filter(|e| e.head == head)?;
+        if e.until.is_some_and(|u| u <= now_secs()) {
+            return None;
+        }
         e.used = now;
         Some(e.clone())
     }
@@ -137,8 +178,9 @@ impl ReviewOverlaps {
         if let Some(old) = st.entries.remove(name) {
             st.bytes -= old.bytes;
         }
-        if e.bytes <= self.limit {
-            while st.bytes + e.bytes > self.limit {
+        let limit = self.settings.limit;
+        if e.bytes <= limit && e.until.is_none_or(|u| u > now_secs()) {
+            while st.bytes + e.bytes > limit {
                 let Some(victim) = st
                     .entries
                     .iter()
@@ -233,7 +275,27 @@ impl Repo {
     /// Keep at most `bytes` of review refs' changed paths for overlap
     /// notices (ADR 0140); 0 turns them off.
     pub fn with_review_overlap_cache(mut self, bytes: usize) -> Self {
-        self.review_overlaps = Arc::new(ReviewOverlaps::new(bytes));
+        let mut s = self.review_overlaps.settings;
+        s.limit = bytes;
+        self.review_overlaps = Arc::new(ReviewOverlaps::with(s));
+        self
+    }
+
+    /// Let a land wait up to `budget` for its overlap notices instead of
+    /// [`LAND_BUDGET`]: for tests on slow machines.
+    pub fn with_review_overlap_budget(mut self, budget: Duration) -> Self {
+        let mut s = self.review_overlaps.settings;
+        s.budget = budget;
+        self.review_overlaps = Arc::new(ReviewOverlaps::with(s));
+        self
+    }
+
+    /// Read and keep at most `n` changed paths per ref.
+    #[cfg(test)]
+    pub(crate) fn with_review_overlap_max_paths(mut self, n: usize) -> Self {
+        let mut s = self.review_overlaps.settings;
+        s.max_paths = n;
+        self.review_overlaps = Arc::new(ReviewOverlaps::with(s));
         self
     }
 
@@ -248,7 +310,7 @@ impl Repo {
     }
 
     fn overlaps_apply(&self, name: &str) -> bool {
-        self.review_overlaps.limit > 0 && is_review_ref(name) && name != self.default_ref()
+        self.review_overlaps.settings.limit > 0 && is_review_ref(name) && name != self.default_ref()
     }
 
     /// The overlap notices for a land that moved `name` to `head`, if they
@@ -264,7 +326,8 @@ impl Repo {
             return Vec::new();
         }
         let work = self.overlaps_of(name, head, principal);
-        let found = match tokio::time::timeout(LAND_BUDGET, work).await {
+        let budget = self.review_overlaps.settings.budget;
+        let found = match tokio::time::timeout(budget, work).await {
             Ok(Ok((found, _))) => found,
             Ok(Err(e)) => {
                 tracing::warn!(target: "leep::review_overlaps", %name, error = %e, "overlaps left out");
@@ -379,8 +442,20 @@ impl Repo {
                 continue;
             }
             match self.still_open(r, h, head, default_head).await {
-                Ok(true) => {}
-                Ok(false) => continue,
+                Ok(Still::Open) => {}
+                Ok(Still::Skip) => continue,
+                Ok(Still::Held) => {
+                    // The default ref took it after it was worked out: no
+                    // later land asks again until it moves.
+                    cache.insert(
+                        r,
+                        Entry {
+                            view: View::Quiet,
+                            ..e
+                        },
+                    );
+                    continue;
+                }
                 Err(err) => {
                     // One ref's damaged history drops that ref only.
                     if cache.first_failure(r, h) {
@@ -392,7 +467,7 @@ impl Repo {
             out.push(Notice {
                 level: REVIEW_REF_NOTICE.to_string(),
                 session: None,
-                principal: e.actor.clone(),
+                principal: e.actor,
                 changeset: None,
                 count: None,
                 by: None,
@@ -420,44 +495,48 @@ impl Repo {
         h: ChangesetId,
         head: ChangesetId,
         default_head: Option<ChangesetId>,
-    ) -> Result<bool> {
+    ) -> Result<Still> {
         if self.is_ancestor(h, head).await? || self.is_ancestor(head, h).await? {
-            return Ok(false);
+            return Ok(Still::Skip);
         }
         if let Some(d) = default_head {
             if self.merge_bases(d, h).await?.contains(&h) {
-                return Ok(false);
+                return Ok(Still::Held);
             }
         }
         if self.meta().get_ref(r).await? != Some(h) {
             self.queue_review_ref(r);
-            return Ok(false);
+            return Ok(Still::Skip);
         }
-        Ok(true)
+        Ok(Still::Open)
     }
 
     /// Work out `name`'s entry at `head`. Never fails: an unreadable
     /// history gives [`View::Unknown`], logged once per head.
     async fn review_ref_entry(&self, name: &str, head: ChangesetId) -> Entry {
-        let entry = |view, actor, moved_at| Entry {
+        let entry = |view, actor, moved_at, until| Entry {
             head,
             view,
+            until,
             actor,
             moved_at,
             bytes: 0,
             used: 0,
         };
         match self.review_ref_view(name, head).await {
-            Ok((view, actor, moved_at)) => {
+            Ok((view, actor, moved_at, keep)) => {
                 metrics::counter!("leep_review_overlaps_computed_total").increment(1);
-                entry(view, actor, moved_at)
+                // An answer that holds only for now (no default ref yet)
+                // is used once and not kept.
+                entry(view, actor, moved_at, (!keep).then(now_secs))
             }
             Err(err) => {
                 if self.review_overlaps.first_failure(name, head) {
                     tracing::warn!(target: "leep::review_overlaps", %name, error = %err, "paths not read");
                     omitted("error");
                 }
-                entry(View::Unknown, None, now_secs())
+                let now = now_secs();
+                entry(View::Unknown, None, now, Some(now + UNKNOWN_SECS))
             }
         }
     }
@@ -466,33 +545,42 @@ impl Repo {
         &self,
         name: &str,
         head: ChangesetId,
-    ) -> Result<(View, Option<String>, i64)> {
+    ) -> Result<(View, Option<String>, i64, bool)> {
         let last = self.meta().ref_log(Some(name), None, 1).await?;
         let (actor, moved_at) = match last.into_iter().next() {
             Some(l) if l.new == Some(head) => (l.actor, l.time),
             _ => (None, now_secs()),
         };
         if now_secs() - moved_at > RECENT_SECS {
-            return Ok((View::Quiet, actor, moved_at));
+            return Ok((View::Quiet, actor, moved_at, true));
         }
         let Some(default_head) = self.meta().get_ref(self.default_ref()).await? else {
-            return Ok((View::Quiet, actor, moved_at));
+            return Ok((View::Quiet, actor, moved_at, false));
         };
         let bases = self.merge_bases(default_head, head).await?;
         if bases.contains(&head) {
-            return Ok((View::Quiet, actor, moved_at));
+            return Ok((View::Quiet, actor, moved_at, true));
         }
         let fork = bases.first().copied();
-        let mut paths: Vec<String> = self
-            .diff(fork, head, "")
-            .await?
+        // One page, in path order: an unrelated or huge history is read
+        // only as far as the paths kept.
+        let max = self.review_overlaps.settings.max_paths;
+        let page = self
+            .diff_page(fork, head, "", None, Some(max), None)
+            .await?;
+        #[cfg(test)]
+        self.review_overlaps
+            .last_read
+            .store(page.entries.len(), std::sync::atomic::Ordering::SeqCst);
+        let mut paths: Vec<String> = page
+            .entries
             .into_iter()
             .map(|d| d.path.as_str().to_string())
             .collect();
         paths.sort();
         paths.dedup();
-        paths.truncate(MAX_PATHS);
-        Ok((View::Paths(paths.into()), actor, moved_at))
+        paths.truncate(max);
+        Ok((View::Paths(paths.into()), actor, moved_at, true))
     }
 
     /// Ask the background to work out `name` at its current head.
@@ -523,6 +611,16 @@ impl Repo {
 
     async fn review_overlap_worker(&self) {
         let cache = &self.review_overlaps;
+        // Counted down however the worker ends, a panic included, so the
+        // background can always start again.
+        struct Slot<'a>(&'a ReviewOverlaps);
+        impl Drop for Slot<'_> {
+            fn drop(&mut self) {
+                let mut st = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
+                st.workers -= 1;
+            }
+        }
+        let _slot = Slot(cache);
         loop {
             if self.shutting_down() {
                 omitted("shutdown");
@@ -566,6 +664,5 @@ impl Repo {
             }
             drop(hold);
         }
-        cache.state.lock().unwrap().workers -= 1;
     }
 }
