@@ -145,27 +145,30 @@ impl Repo {
                 )));
             }
         }
-        let fresh: Vec<ChangesetId> = {
-            let mut seen = self
-                .land_queues
-                .damaged_origins
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            damaged
-                .iter()
-                .copied()
-                .filter(|d| seen.insert(*d))
-                .collect()
-        };
-        for d in fresh {
+        for &d in damaged {
+            self.note_damaged_origin(d, "land");
+        }
+        Ok(())
+    }
+
+    /// A row that does not decode, which `at` went past: logged and counted
+    /// once per server, whichever reader met it first.
+    pub(crate) fn note_damaged_origin(&self, d: ChangesetId, at: &'static str) {
+        let fresh = self
+            .land_queues
+            .damaged_origins
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(d);
+        if fresh {
             metrics::counter!("leep_land_damaged_origin_rows_total").increment(1);
             tracing::warn!(
                 copy = %d,
-                "{REBASED_ORIGIN_KIND} row does not decode; lands it is not related to go on; \
+                at,
+                "{REBASED_ORIGIN_KIND} row does not decode; what it is not related to goes on; \
                  repair it with `{REPAIR_COMMAND}`"
             );
         }
-        Ok(())
     }
 
     /// What `id`'s `leep.rebased_from` names, read once per land. A

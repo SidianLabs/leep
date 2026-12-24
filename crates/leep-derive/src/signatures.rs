@@ -186,6 +186,33 @@ impl Repo {
         Ok(out)
     }
 
+    /// [`Self::rebase_chain`], ending before a row that does not decode,
+    /// which `at` notes, rather than failing.
+    pub(crate) async fn rebase_chain_past_damage(
+        &self,
+        id: ChangesetId,
+        at: &'static str,
+    ) -> Result<Vec<ChangesetId>> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::from([id]);
+        let mut cur = id;
+        while out.len() < MAX_REBASE_CHAIN {
+            match self.rebased_origin(cur).await {
+                Ok(Some(o)) if seen.insert(o) => {
+                    out.push(o);
+                    cur = o;
+                }
+                Ok(_) => break,
+                Err(Error::Encoding(_)) => {
+                    self.note_damaged_origin(cur, at);
+                    break;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(out)
+    }
+
     /// The row recording that the server made `copy` by rebasing `original`.
     pub(crate) fn rebase_link(copy: ChangesetId, original: ChangesetId) -> DerivedRow {
         DerivedRow::new(
