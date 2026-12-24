@@ -206,7 +206,8 @@ upgrade it from the docs alone.
 - Merges that know what a squash holds
   ([ADR 0129](adr/0129-merges-know-what-a-squash-holds.md)):
   - [x] A squash records the tip it holds (the row and the claim)
-  - [ ] Merges read those rows (in review)
+  - [x] Merges read those rows, once the server's marker is set
+    (`leep-server index-squash-holds`; ADR 0129, "What is built")
 
 ### Repositories and identity
 - [ ] Multiple repositories per server, each with its own refs, tokens and
@@ -224,14 +225,24 @@ upgrade it from the docs alone.
 - [x] Review requests and notes addressed to you shown on every command
 - [x] `leep commit -F FILE`, `leep restore --source REV PATH` and
   `leep diff FROM TO`
-- [ ] `leep apply` for git-format patches (in review)
-- [ ] One documented `leep diff` format, and the flags agents asked for:
-  `--functions` and `leep log -L`
-- [ ] Several working copies of one checkout (`leep workspace add`)
-- [ ] Landing without a working copy, with the expected ref ids checked by
-  the server, and `land --squash` that leaves the copy on the review ref
-- [ ] Clear errors: a scope-check failure names where it came from; a 409
-  says whether resending can succeed
+- [x] `leep apply` for git-format patches (docs/CLI.md, "Applying a patch")
+- The `leep diff` format and the flags agents asked for:
+  - [ ] One documented `leep diff` format (today it is described in parts,
+    under "Reading one change" and "Applying a patch" in docs/CLI.md)
+  - [ ] `leep diff --functions`
+  - [ ] `leep log -L`
+- [x] Several working copies of one checkout (`leep workspace add`, `list`
+  and `remove`; [ADR 0133](adr/0133-workspaces.md))
+- Landing without a working copy:
+  - [ ] `leep land` of a named revision, with no working copy
+  - [ ] The server checks the ref ids the land expects
+  - [ ] `land --squash` leaves the copy on the review ref (today it moves
+    the copy to the target)
+- Clear errors:
+  - [ ] A scope-check failure names where the scope came from (today it
+    names the identity, the rule and its value)
+  - [ ] A 409 says whether resending can succeed (today every conflict is
+    `cas_lost`)
 - [ ] Named sparse profiles (`leep init --profile NAME`), so an agent checks
   out only the crates it edits and they still build (proposed:
   [ADR 0124](adr/0124-builds-and-tests-on-shared-runners.md), section 1)
