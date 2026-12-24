@@ -2404,17 +2404,19 @@ impl Repo {
         // can still be removed.
         if let Some(new) = new {
             refname::validate(name)?;
+            // Refused whatever the target, so before the rescue: a tag move
+            // never fences a changeset for nothing.
+            if refname::is_tag(name) && expected.is_some() {
+                return Err(Error::Invalid(format!(
+                    "tag {name:?} is immutable and cannot be moved; delete it and create it again"
+                )));
+            }
             // Fence before existence (ADR 0059): once rescued, a changeset
             // that is still here stays, and one already deleted fails here.
             self.rescue_changesets(&[new], RescueBy::Ref).await?;
             if self.meta().get_changeset(&new).await?.is_none() {
                 return Err(ref_target_missing(name, new));
             }
-        }
-        if refname::is_tag(name) && expected.is_some() && new.is_some() {
-            return Err(Error::Invalid(format!(
-                "tag {name:?} is immutable and cannot be moved; delete it and create it again"
-            )));
         }
         let protected = self
             .land_policy
