@@ -1,7 +1,9 @@
 //! Operator-supplied files: OWNERS, the review policy, signing keys and the
 //! tokens file. A bad file must be an error message, never a panic.
 
-use leep_derive::owners::parse_owners;
+use std::collections::BTreeSet;
+
+use leep_derive::owners::{parse_owners, OwnersFile};
 use leep_server::auth::Auth;
 use leep_server::review::ReviewPolicy;
 use leep_server::signing::SigningKeys;
@@ -34,7 +36,17 @@ pub fn owners(data: &[u8]) {
             out.push_str(line);
             out.push('\n');
         }
-        assert_eq!(parse_owners(&out), file);
+        // `patterns` keeps file order and repeats, for the line a land
+        // refusal names; written from the sorted owners, only the set of
+        // them can come back.
+        let pattern_set = |f: &OwnersFile| f.patterns.iter().cloned().collect::<BTreeSet<_>>();
+        let again = parse_owners(&out);
+        assert_eq!(pattern_set(&again), pattern_set(&file));
+        let without_patterns = |f: OwnersFile| OwnersFile {
+            patterns: Vec::new(),
+            ..f
+        };
+        assert_eq!(without_patterns(again), without_patterns(file));
     }
 }
 

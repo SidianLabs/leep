@@ -34,7 +34,8 @@ pub struct MergeArgs {
     /// Always create a merge commit, even when the base could fast-forward.
     #[arg(long, conflicts_with = "abort")]
     pub no_ff: bool,
-    /// Give up a merge that stopped on conflicts and restore the working copy.
+    /// Give up a merge that stopped on conflicts: put back what it wrote and
+    /// keep every other change.
     #[arg(long)]
     pub abort: bool,
     /// Author of a clean merge commit (default as for `commit --author`).
@@ -61,10 +62,10 @@ pub struct MergeArgs {
 
 pub fn run(ctx: &mut Ctx, args: &MergeArgs) -> Result<i32> {
     if args.abort {
-        let Some(m) = ctx.wc.state.merge_in_progress.clone() else {
+        if ctx.wc.state.merge_in_progress.is_none() {
             return Err(CliError::user("no merge is in progress"));
-        };
-        return abort(ctx, "merge", &m.added);
+        }
+        return abort(ctx, "merge");
     }
     let key = load_key(&args.sign)?;
     ctx.require_clean()?;
@@ -190,6 +191,7 @@ pub fn run(ctx: &mut Ctx, args: &MergeArgs) -> Result<i32> {
                 other,
                 message: message.clone(),
                 added: added_paths(&plan),
+                wrote: None,
             }));
             let stats = overlay::apply(ctx, &plan, None)?;
             if ctx.json {

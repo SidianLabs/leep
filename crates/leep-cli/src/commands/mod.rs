@@ -129,6 +129,35 @@ impl Ctx {
     /// cut off part-way (`overlaying`).
     pub fn refuse_overlaying(&self) -> Result<()> {
         if let Some(o) = &self.wc.state.overlaying {
+            let op = match (
+                &self.wc.state.merge_in_progress,
+                &self.wc.state.pick_in_progress,
+            ) {
+                (Some(_), _) => Some("merge"),
+                (None, Some(p)) if p.revert => Some("revert"),
+                (None, Some(_)) => Some("cherry-pick"),
+                (None, None) => None,
+            };
+            if let (Some(op), true) = (op, o.aborting) {
+                return Err(CliError::user(format!(
+                    "an abort of a {op} was cut off while putting back {}",
+                    o.paths.join(", ")
+                ))
+                .with_hint(format!(
+                    "`leep {op} --abort` runs it again to the end; it keeps any of them \
+                     edited since"
+                )));
+            }
+            if let Some(op) = op {
+                return Err(CliError::user(format!(
+                    "a {op} was cut off while writing {}; they may be a mix of before and after",
+                    o.paths.join(", ")
+                ))
+                .with_hint(format!(
+                    "`leep {op} --abort` puts them back as the base has them and keeps every \
+                     other change; then run the {op} again"
+                )));
+            }
             let (back, has) = match o.base {
                 Some(b) => (b.to_string(), "the base has".to_string()),
                 None => {
@@ -144,10 +173,12 @@ impl Ctx {
             ))
             .with_hint(format!(
                 "`leep checkout --force {back}` puts every file back as {has} it, \
-                 and discards every uncommitted edit in the working copy, not only \
-                 these files: copy any edit you want to keep elsewhere first. Files \
-                 among these that the base does not have stay; delete them. Then run \
-                 the command again"
+                 and it also drops every other uncommitted edit in the working copy, \
+                 not only these files. To keep your edits, copy the files you changed \
+                 out of the folder first (`leep diff --stat` lists every file that \
+                 differs from the base, these included), and put them back after. \
+                 Files among these that the base does not have stay; delete them. \
+                 Then run the command again"
             )));
         }
         Ok(())

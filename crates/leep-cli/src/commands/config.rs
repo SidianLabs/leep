@@ -1,6 +1,6 @@
 //! `leep config`: Leep's own settings, kept in the working copy's
-//! `.leep/config.json` or, with `--global`, in the user config file. It needs
-//! no server.
+//! `.leep/config.json` or, with `--global`, in the user config file. Only
+//! `server` asks a server: the new address, to confirm it.
 
 use clap::builder::PossibleValuesParser;
 use clap::Args;
@@ -13,14 +13,17 @@ use crate::identity::{self, user_config_path, Source, UserConfig};
 use crate::state::WorkCopy;
 
 /// The settings `leep config` knows.
-pub const KEYS: &[&str] = &["author", REQUIRE_REF];
+pub const KEYS: &[&str] = &["author", REQUIRE_REF, SERVER];
+/// This working copy's server (ADR 0136).
+const SERVER: &str = "server";
 const REQUIRE_REF: &str = "land.require-ref";
 /// `land.require-ref` from the environment, above both config files.
 pub const REQUIRE_REF_ENV: &str = "LEEP_LAND_REQUIRE_REF";
 
 #[derive(Args, Debug)]
 pub struct ConfigArgs {
-    /// Setting to read or change (supported: author, land.require-ref).
+    /// Setting to read or change (supported: author, land.require-ref,
+    /// server).
     #[arg(value_parser = PossibleValuesParser::new(KEYS))]
     pub key: String,
     /// New value. Without one, print the value in effect and where it comes
@@ -51,9 +54,13 @@ fn here() -> Result<WorkCopy> {
     WorkCopy::discover(&std::env::current_dir()?)
 }
 
-pub fn run(args: &ConfigArgs, json: bool) -> Result<i32> {
+/// `token` is `--token`, used only by `server`'s probe and never stored.
+pub fn run(args: &ConfigArgs, token: Option<&str>, json: bool) -> Result<i32> {
     if args.key == REQUIRE_REF {
         return run_require_ref(args, json);
+    }
+    if args.key == SERVER {
+        return run_server(args, token, json);
     }
     if args.unset {
         return write(None, args.global, json);
@@ -245,6 +252,159 @@ fn run_require_ref(args: &ConfigArgs, json: bool) -> Result<i32> {
         if now != on {
             eprintln!("note: {source} sets {REQUIRE_REF} to {now}, which wins");
         }
+    }
+    Ok(0)
+}
+
+#[derive(Serialize)]
+struct ServerOut {
+    /// Without credentials.
+    server: String,
+    /// The address before this change; none when only shown.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    previous: Option<String>,
+    /// The changeset the new address was confirmed by.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    confirmed_base: Option<String>,
+    /// `.leep/config.json` keeps a token, which now goes to the new address.
+    config_token: bool,
+    /// The agent environment names a token file, whose token now goes to
+    /// the new address.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    agent_token: bool,
+    /// Other working copies linked with this one (`leep workspace`), which
+    /// still name the old address.
+    #[serde(skip_serializing_if = "is_zero")]
+    workspaces_left: usize,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
+/// `leep config server [URL]`: show this working copy's server, or point it
+/// at a new address, as for a server that moved. The new address must answer
+/// for the working copy's base changeset with that changeset (its id and its
+/// hash), asked with a token meant for that address: `--token` (`flag`, never
+/// stored), `LEEP_TOKEN`, or a login stored for it. Never the token in
+/// `.leep/config.json` or the agent environment's token file, both of which
+/// were for the old address; each stays where it is, and the command says
+/// it now goes to the new address. `LEEP_EXTRA_HEADERS` go with the probe,
+/// as with every request (ADR 0136). Nothing the address chooses is shown
+/// or kept (`Client::probe_changeset`). Holds the working copy lock
+/// (`wc_lock::mode`), so no command here runs between the check and the
+/// write.
+fn run_server(args: &ConfigArgs, flag: Option<&str>, json: bool) -> Result<i32> {
+    use crate::server_match::{checked_url, shown};
+    if args.global {
+        return Err(
+            CliError::user("the server is a setting of a working copy, not of the user")
+                .with_hint("run `leep config server URL` inside the working copy"),
+        );
+    }
+    if args.unset {
+        return Err(
+            CliError::user("a working copy needs a server; it cannot be removed")
+                .with_hint("point it at another address with `leep config server URL`"),
+        );
+    }
+    let wc = here()?;
+    let old = wc.config.server.clone();
+    let agent_token = crate::agent_env::loaded().env.token_file.is_some();
+    let Some(value) = &args.value else {
+        if json {
+            print_json(&ServerOut {
+                server: leep_core::redact::without_credentials(&old),
+                previous: None,
+                confirmed_base: None,
+                config_token: wc.config.token.is_some(),
+                agent_token,
+                workspaces_left: 0,
+            })?;
+        } else {
+            outln!("{}", shown(&old));
+        }
+        return Ok(0);
+    };
+    let new = checked_url(value)?;
+    let Some(base) = wc.state.base else {
+        return Err(CliError::user(format!(
+            "this working copy has no base changeset to confirm {} by; it still points at {}",
+            shown(&new),
+            shown(&old)
+        ))
+        .with_hint("make a new working copy there with `leep init --server URL`"));
+    };
+    let set = |t: Option<String>| t.map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
+    let token = set(flag.map(str::to_string))
+        .or_else(|| set(std::env::var("LEEP_TOKEN").ok()))
+        .or_else(|| super::auth::stored_token(&new));
+    let not_confirmed = |why: String| {
+        CliError::user(format!(
+            "could not confirm that {} holds this working copy's base {}: {}; it still \
+             points at {}",
+            shown(&new),
+            crate::fmt::short(base),
+            why,
+            shown(&old)
+        ))
+        .with_hint(
+            "check the address; if the server needs a token, sign in to it with `leep auth \
+             login --server URL`, set LEEP_TOKEN, or pass --token",
+        )
+    };
+    let client = crate::client::Client::with_token(&new, token.as_deref());
+    let info = client.probe_changeset(&base).map_err(not_confirmed)?;
+    if info.id != base || info.changeset.id() != base {
+        return Err(not_confirmed(
+            "it did not answer as a Leep server with this base".into(),
+        ));
+    }
+    let mut wc = wc;
+    wc.config.server = new.clone();
+    wc.save_config()?;
+    let config_token = wc.config.token.is_some();
+    let workspaces_left = super::workspace::linked_count(&wc.root);
+    if json {
+        print_json(&ServerOut {
+            server: leep_core::redact::without_credentials(&new),
+            previous: Some(leep_core::redact::without_credentials(&old)),
+            confirmed_base: Some(base.to_string()),
+            config_token,
+            agent_token,
+            workspaces_left,
+        })?;
+    } else {
+        eprintln!(
+            "this working copy's server is now {} (was {}); it holds the base {}",
+            shown(&new),
+            shown(&old),
+            crate::fmt::short(base)
+        );
+    }
+    let kept: Vec<&str> = [
+        (config_token, ".leep/config.json"),
+        (agent_token, "the agent environment's token file"),
+    ]
+    .into_iter()
+    .filter_map(|(on, what)| on.then_some(what))
+    .collect();
+    if !kept.is_empty() {
+        eprintln!(
+            "note: {} keeps a token, which commands here now send to {}; if it was only for \
+             {}, remove it there",
+            kept.join(" and "),
+            shown(&new),
+            shown(&old)
+        );
+    }
+    if workspaces_left > 0 {
+        eprintln!(
+            "note: {workspaces_left} linked working cop{} (`leep workspace list`) still name {}; \
+             run `leep config server URL` in each",
+            if workspaces_left == 1 { "y" } else { "ies" },
+            shown(&old)
+        );
     }
     Ok(0)
 }

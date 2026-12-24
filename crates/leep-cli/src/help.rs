@@ -313,8 +313,8 @@ patch is read up to --max-patch-mib (512) and binary content unpacked up to
 --max-binary-mib (256) in all. Where the file system ignores case, paths that
 differ only in case are one file, and a patch naming both is refused. If it
 is killed while writing, commands refuse until `leep checkout --force` of the
-revision the refusal names, which discards every uncommitted edit, not only
-the files named.
+revision the refusal names, which also drops every other uncommitted edit,
+not only the files named: copy the files you changed out of the folder first.
 Nothing is sent to the server.";
 
 pub const PRIVATE: &str = "\
@@ -488,7 +488,7 @@ pub const GROUPS: &[(&str, &[&str])] = &[
 /// themselves are hidden from every command's own option list.
 const GLOBAL_OPTIONS: &str = "\
 Global options (every command accepts them):
-      --server <URL>   Server URL; overrides LEEP_SERVER, which overrides .leep/config.json
+      --server <URL>   Server URL; overrides LEEP_SERVER and .leep/config.json
       --token <TOKEN>  Bearer token; overrides LEEP_TOKEN and .leep/config.json.
                        Prefer LEEP_TOKEN: a flag is visible in process listings
       --json           Print results as JSON (usually the raw /v1 response); errors
