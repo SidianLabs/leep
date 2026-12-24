@@ -1301,7 +1301,15 @@ ref once while logging each land (ADR 0032):
 `land` records `land`, the git bridge `import`, a check promotion `promote`,
 and the server passes the token's name and the request's operation for
 `POST /v1/refs/{name}` (`land`, `import` and `promote` are reserved so
-clients cannot forge them). `GET /v1/reflog` and
+clients cannot forge them). A move to a changeset the store does not hold
+(never uploaded, or deleted by the changeset sweep) is a 404 that names it
+and moves nothing: `cas_ref_checked` reads the target after its sweep rescue
+(ADR 0059), so a move and a collect of the same changeset cannot both win
+while the sweep's `--fence` exceeds the servers' `--request-timeout` (on
+Postgres, plus `--meta-statement-timeout`) plus clock skew, as OPERATIONS.md
+requires ("Blob garbage collection"). With `--request-timeout 0` nothing
+bounds a move in flight, and both can win.
+`GET /v1/reflog` and
 `/v1/reflog/{name}` page the log newest first. `leep undo` is a client of
 existing endpoints: it reads a ref's latest log entry and compare-and-swaps the
 ref from its current value to that entry's old value, with operation `undo`,
