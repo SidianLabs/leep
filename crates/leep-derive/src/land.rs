@@ -2579,7 +2579,7 @@ impl Repo {
             }
             // Fence before existence (ADR 0059): once rescued, a changeset
             // that is still here stays, and one already deleted fails here.
-            self.rescue_ref_target(new, expected, RescueBy::Ref).await?;
+            self.rescue_ref_target(new, RescueBy::Ref).await?;
             #[cfg(test)]
             crate::changeset_gc::fence_log::push([crate::changeset_gc::fence_log::Event::Moving(
                 new,

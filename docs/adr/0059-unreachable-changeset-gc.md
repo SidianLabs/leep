@@ -113,9 +113,14 @@ reachable changesets are kept. The roots are exactly:
        - A land, before each attempt replays, rescues the chains of its
          changeset and its unlanded stack (`rescue_land`).
        - A ref move (`cas_ref_checked`, and the git import's), while a
-         sweep runs, rescues the chains of the changesets at most
-         `LANDED_COPY_SCAN` from its target that are not in the ref's
-         history before the move (`rescue_ref_target`).
+         sweep runs, rescues the chains of its target's whole scan window:
+         at most `LANDED_COPY_SCAN` changesets by parent hops, a missing
+         one ending its side (`rescue_ref_target`). Not only what the ref
+         lacked: a rewind or a move sideways brings changesets the ref
+         already held into the window from below its old one, and no mark
+         kept their chains. The window is read through the ancestry cache
+         and batched read-ahead: a cold 1,024-changeset window is about 30
+         store calls on the memory store.
        - Chains are read a batched read per level, up to
          `MAX_REBASE_CHAIN`. A row that does not decode is passed through
          its copy's `leep.rebased_from`; a missing row ends the chain, as

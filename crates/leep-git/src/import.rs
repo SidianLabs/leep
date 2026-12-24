@@ -620,7 +620,7 @@ pub async fn import(
             // As every ref move does (ADR 0059), though its map is whole now;
             // the target may be a server copy the mirror pushed, whose chain
             // the move brings into the ref's scan window.
-            repo.rescue_ref_target(head_id, cur, RescueBy::Ref).await?;
+            repo.rescue_ref_target(head_id, RescueBy::Ref).await?;
             if meta.get_changeset(&head_id).await?.is_none() {
                 return Err(Error::Conflict(format!(
                     "changeset {head_id} was deleted while importing; run the import again"

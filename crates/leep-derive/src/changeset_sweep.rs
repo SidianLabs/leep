@@ -536,6 +536,12 @@ async fn collect_leased(
                 .map(|id| crate::changeset_gc::fence_log::Event::Announced(*id)),
         );
         pauser.reached(PausePoint::Doom).await;
+        #[cfg(test)]
+        crate::changeset_gc::fence_log::push(
+            batch
+                .iter()
+                .map(|id| crate::changeset_gc::fence_log::Event::Looked(*id)),
+        );
         let now = repo.cs_fences(&batch).await?;
         let mut rescued: Vec<ChangesetId> = Vec::new();
         for (id, f) in batch.iter().zip(&now) {

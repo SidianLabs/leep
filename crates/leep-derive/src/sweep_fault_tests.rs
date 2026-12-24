@@ -1673,23 +1673,24 @@ async fn racing_collect(
 }
 
 /// Whether collect deleted `m`, from the fence log. Collect announces a
-/// delete, then looks for rescues; a writer rescues, then looks for an
+/// delete, then reads the fence rows (its look) and deletes only what no
+/// rescue reached by then; a writer rescues, then looks for an
 /// announcement and waits it out. So a rescue of `m`, or the writer's use
 /// of the chain (`began`, which a correct writer rescues before), that came
-/// before the announcement must keep `m`: a delete then is the loss this
-/// guards against and fails the test. An announcement first overtook the
-/// writer, which then did what it does after the deletes.
+/// before collect's look must keep `m`: a delete then is the loss this
+/// guards against and fails the test. A look first overtook the writer,
+/// which then did what it does after the deletes.
 fn overtaken(seed: u64, m: ChangesetId, began: Option<fence_log::Event>) -> bool {
     let events = fence_log::take();
     let at = |want: &dyn Fn(&fence_log::Event) -> bool| events.iter().position(want);
     if at(&|e| *e == fence_log::Event::Deleted(m)).is_none() {
         return false;
     }
-    let announced = at(&|e| *e == fence_log::Event::Announced(m))
-        .unwrap_or_else(|| panic!("seed {seed}: {m} deleted unannounced: {events:?}"));
+    let looked = at(&|e| *e == fence_log::Event::Looked(m))
+        .unwrap_or_else(|| panic!("seed {seed}: {m} deleted without a look: {events:?}"));
     if let Some(g) = at(&|e| *e == fence_log::Event::Rescued(m) || Some(*e) == began) {
         assert!(
-            announced < g,
+            looked < g,
             "seed {seed}: {m} was deleted after the writer rescued or used it: {events:?}"
         );
     }

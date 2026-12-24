@@ -166,45 +166,56 @@ impl Repo {
     }
 
     /// [`rescue_changesets`](Self::rescue_changesets) of a ref move's
-    /// target `new` and, while a sweep runs, the rebase chains of what the
-    /// move brings into the ref's landed-copy scan window: the changesets
-    /// at most `LANDED_COPY_SCAN` from `new`, not in `old`'s history. The
+    /// target `new` and, while a sweep runs, the rebase chains of the
+    /// copies in its landed-copy scan window ([`Repo::scan_window`]). The
     /// sweep keeps those chains for every head (ADR 0059 root 3), but a
-    /// collect whose mark ran before the move did not see this one. `old`
-    /// is the ref's head before the move.
-    pub async fn rescue_ref_target(
-        &self,
-        new: ChangesetId,
-        old: Option<ChangesetId>,
-        by: RescueBy,
-    ) -> Result<()> {
+    /// collect whose mark ran before the move did not see this one. The
+    /// whole window, not only what the ref lacked: a rewind or a move
+    /// sideways brings changesets the ref holds into the window from below
+    /// its old one, whose chains no mark kept.
+    pub async fn rescue_ref_target(&self, new: ChangesetId, by: RescueBy) -> Result<()> {
         if !self.rescues_on_write || !self.changeset_fence_active(false).await? {
             return Ok(());
         }
         self.rescue_condemned(&[new], by).await?;
+        let window = self.scan_window(new).await?;
+        let chains = self.rebase_chains(&window).await?;
+        self.rescue_condemned(&chains, by).await
+    }
+
+    /// The changesets the landed-copy scan from a head at `head` can reach:
+    /// at most `LANDED_COPY_SCAN`, by parent hops, breadth first. A changeset
+    /// not stored ends its side (it is left out), as no scan reads past it.
+    /// Parents come from the ancestry cache, else are read ahead in batches;
+    /// the read-ahead is bounded by each changeset's generation, for which
+    /// `head`'s less the hops is an upper bound. Without `head`'s, reads are
+    /// single, as the caller's existence check then reports a missing head.
+    pub(crate) async fn scan_window(&self, head: ChangesetId) -> Result<Vec<ChangesetId>> {
+        let top = self.generation(head).await.ok();
+        let mut reader = crate::ancestry::Reader::default();
         let mut window = Vec::new();
-        let mut seen = HashSet::from([new]);
-        let mut next = std::collections::VecDeque::from([new]);
-        while let Some(id) = next.pop_front() {
-            if let Some(o) = old {
-                if id == o || self.is_ancestor(id, o).await? {
-                    continue;
-                }
-            }
-            window.push(id);
+        let mut seen = HashSet::from([head]);
+        let mut next = std::collections::VecDeque::from([(head, top)]);
+        while let Some((id, at)) = next.pop_front() {
             if window.len() >= crate::land::LANDED_COPY_SCAN {
                 break;
             }
-            let parents = match self.meta().get_changeset(&id).await? {
-                Some(cs) => cs.parents,
-                // Deleted: the caller's existence check reports `new`; a
-                // deleted ancestor ends its side, as the scan's walk does.
-                None => continue,
+            let parents = match reader.parents(self, id, at.unwrap_or(u64::MAX)).await {
+                Ok(p) => p,
+                Err(Error::NotFound(_)) => continue,
+                Err(e) => return Err(e),
             };
-            next.extend(parents.into_iter().filter(|p| seen.insert(*p)));
+            window.push(id);
+            let below = at.map(|g| g.saturating_sub(1));
+            next.extend(
+                parents
+                    .iter()
+                    .copied()
+                    .filter(|p| seen.insert(*p))
+                    .map(|p| (p, below)),
+            );
         }
-        let chains = self.rebase_chains(&window).await?;
-        self.rescue_condemned(&chains, by).await
+        Ok(window)
     }
 
     /// The rebase chains of `ids`: each one's original by its
@@ -491,6 +502,9 @@ pub(crate) mod fence_log {
         Rescued(ChangesetId),
         /// Collect announced its delete (doom *deleting*).
         Announced(ChangesetId),
+        /// Collect began to read its fence rows after announcing: a rescue
+        /// written before this keeps it.
+        Looked(ChangesetId),
         /// Collect deleted it.
         Deleted(ChangesetId),
         /// A land attempt began to replay it.
