@@ -186,3 +186,135 @@ fn a_sparse_working_copy_lists_its_prefixes_and_says_so() {
     let out = ok(&leep(cache.path(), root, &["files", "--rev", "@"]));
     assert_eq!(lines(&out), ["sub/a.txt", "top.txt"]);
 }
+
+/// A conflicted file is listed while it is on disk: one with markers, and
+/// an unresolved one kept as it was (its record unchanged), but not an
+/// unresolved one the user then removed.
+#[test]
+fn conflicted_files_are_listed_while_on_disk() {
+    let mock = Mock::start();
+    let root_id = mock.seed(
+        None,
+        &[
+            ("a.txt", "a\n", REG),
+            ("b1.dat", "b1\0base", REG),
+            ("b2.dat", "b2\0base", REG),
+        ],
+        &[],
+    );
+    let cache = tempfile::tempdir().unwrap();
+    let wc = tempfile::tempdir().unwrap();
+    let root = wc.path();
+    ok(&leep(
+        cache.path(),
+        root,
+        &["--server", &mock.url, "init", "."],
+    ));
+    ok(&leep(cache.path(), root, &["switch", "-c", "review/x"]));
+    std::fs::write(root.join("a.txt"), "ours\n").unwrap();
+    std::fs::write(root.join("b1.dat"), "b1\0ours").unwrap();
+    std::fs::write(root.join("b2.dat"), "b2\0ours").unwrap();
+    ok(&leep(cache.path(), root, &["commit", "-m", "ours"]));
+    mock.seed(
+        Some(root_id),
+        &[
+            ("a.txt", "theirs\n", REG),
+            ("b1.dat", "b1\0theirs", REG),
+            ("b2.dat", "b2\0theirs", REG),
+        ],
+        &[],
+    );
+    let out = leep(cache.path(), root, &["merge", "main"]);
+    assert_eq!(
+        out.status.code(),
+        Some(5),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let st: Value =
+        serde_json::from_str(&ok(&leep(cache.path(), root, &["--json", "status"]))).unwrap();
+    assert!(
+        st.to_string().contains("b1.dat"),
+        "b1.dat is unresolved: {st}"
+    );
+    std::fs::remove_file(root.join("b2.dat")).unwrap();
+
+    let out = ok(&leep(cache.path(), root, &["files"]));
+    assert_eq!(lines(&out), ["a.txt", "b1.dat"]);
+    let v: Value =
+        serde_json::from_str(&ok(&leep(cache.path(), root, &["--json", "files"]))).unwrap();
+    let b1 = v["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["path"] == "b1.dat")
+        .unwrap();
+    assert_eq!(b1["size"], 7, "as recorded: {v}");
+}
+
+/// A name with a newline or an escape prints as `leep status` prints it, on
+/// one line and without the control character; `--json` has it exactly.
+#[test]
+fn control_characters_in_names_are_escaped_except_in_json() {
+    let (_mock, cache, wc) = offline();
+    let root = wc.path();
+    let names = ["new\nline.txt", "esc\u{1b}[31m.txt"];
+    for n in names {
+        std::fs::write(root.join(n), "x\n").unwrap();
+    }
+    let out = ok(&leep(cache.path(), root, &["files"]));
+    assert!(!out.contains('\u{1b}'), "{out:?}");
+    assert_eq!(out.lines().count(), 6, "one line each: {out:?}");
+    assert!(!lines(&out).contains(&"new"), "{out:?}");
+    let v: Value =
+        serde_json::from_str(&ok(&leep(cache.path(), root, &["--json", "files"]))).unwrap();
+    let paths: Vec<&str> = v["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["path"].as_str().unwrap())
+        .collect();
+    for n in names {
+        assert!(paths.contains(&n), "{n:?} in {paths:?}");
+    }
+}
+
+/// A path that matches nothing is named on stderr and the exit is 0; one
+/// outside a sparse copy is refused, unless a revision is asked for.
+#[test]
+fn unmatched_and_out_of_scope_paths() {
+    let (_mock, cache, wc) = offline();
+    let out = leep(cache.path(), wc.path(), &["files", "src", "nope"]);
+    assert_eq!(lines(&ok(&out)), ["src/lib.rs", "src/old.rs"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("note: no tracked file at or below nope"),
+        "{err}"
+    );
+    assert!(!err.contains("below src"), "{err}");
+
+    let mock = Mock::start();
+    mock.seed(
+        None,
+        &[("top.txt", "t\n", REG), ("sub/a.txt", "a\n", REG)],
+        &[],
+    );
+    let cache = tempfile::tempdir().unwrap();
+    let wc = tempfile::tempdir().unwrap();
+    let root = wc.path();
+    ok(&leep(
+        cache.path(),
+        root,
+        &["--server", &mock.url, "init", "--prefix", "sub", "."],
+    ));
+    let out = leep(cache.path(), root, &["files", "top.txt"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("outside this sparse checkout"), "{err}");
+    let out = ok(&leep(
+        cache.path(),
+        root,
+        &["files", "--rev", "@", "top.txt"],
+    ));
+    assert_eq!(lines(&out), ["top.txt"]);
+}

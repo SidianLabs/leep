@@ -309,10 +309,12 @@ Examples:
   leep files src docs/x.md              # only these paths (relative to here)
   leep --json files                     # with kind and size
   leep files --rev main                 # main's files, from the server
-Without --rev it reads only `.leep` and the disk, so it works offline, and
+Without --rev the listing reads only `.leep` and the disk, so it needs no
+server (a check for notices may still be sent, as for any command). It
 lists uncommitted adds and edits and leaves out uncommitted deletes. A
 sparse working copy lists only its prefixes; `--rev @` lists the base's
-whole tree.";
+whole tree. Names print as `leep status` prints them; `--json` has them
+exactly.";
 
 pub const APPLY: &str = "\
 Examples:

@@ -1,11 +1,12 @@
 //! `leep files`: the files Leep tracks, as the working copy has them (from
-//! its own records and a scan, with no request) or at a revision.
+//! its own records and a scan, needing no server) or at a revision.
 
 use clap::Args;
 use leep_core::{outln, FileKind};
 
 use super::{print_json, Ctx};
 use crate::error::Result;
+use crate::fmt::one_line;
 use crate::status::{status, Change};
 
 #[derive(Args, Debug)]
@@ -32,12 +33,15 @@ pub fn run(ctx: &Ctx, args: &FilesArgs) -> Result<i32> {
         .iter()
         .map(|p| super::restore::repo_spec(ctx, p))
         .collect::<Result<Vec<_>>>()?;
-    let under = |path: &str| {
-        specs.is_empty()
-            || specs
-                .iter()
-                .any(|s| s.is_empty() || path == s || path.starts_with(&format!("{s}/")))
-    };
+    // A sparse copy cannot say what lies outside it; a revision can.
+    if args.rev.is_none() {
+        for s in &specs {
+            super::restore::check_scope(ctx, s)?;
+        }
+    }
+    let inside =
+        |s: &str, path: &str| s.is_empty() || path == s || path.starts_with(&format!("{s}/"));
+    let under = |path: &str| specs.is_empty() || specs.iter().any(|s| inside(s, path));
     let (rev, mut listed) = match &args.rev {
         Some(rev) => {
             let id = ctx.remote().resolve(rev)?;
@@ -65,6 +69,11 @@ pub fn run(ctx: &Ctx, args: &FilesArgs) -> Result<i32> {
     };
     listed.sort_by(|a, b| a.path.cmp(&b.path));
     listed.dedup_by(|a, b| a.path == b.path);
+    for (raw, s) in args.paths.iter().zip(&specs) {
+        if !listed.iter().any(|f| inside(s, &f.path)) {
+            eprintln!("note: no tracked file at or below {}", one_line(raw));
+        }
+    }
     let prefixes = ctx.wc.prefixes();
     let sparse = rev.is_none() && prefixes != [String::new()];
     if ctx.json {
@@ -79,8 +88,9 @@ pub fn run(ctx: &Ctx, args: &FilesArgs) -> Result<i32> {
         print_json(&v)?;
         return Ok(0);
     }
+    // As `leep status` prints names; `--json` has them exactly.
     for f in &listed {
-        outln!("{}", f.path);
+        outln!("{}", one_line(&f.path));
     }
     if sparse {
         eprintln!(
@@ -105,11 +115,25 @@ fn working(ctx: &Ctx, under: &dyn Fn(&str) -> bool) -> Result<Vec<Listed>> {
         .collect();
     for e in &st.entries {
         match (&e.change, &e.now) {
-            (Change::Deleted, _) | (_, None) => {
-                files.remove(e.path.as_str());
-            }
             (_, Some(now)) => {
                 files.insert(e.path.as_str(), (now.kind, now.size));
+            }
+            // A conflicted path whose file is as recorded, or none: listed
+            // while it is on disk.
+            (Change::Conflicted, None) => match on_disk(ctx, &e.path) {
+                Some(found) => {
+                    let recorded = ctx.wc.state.files.get(&e.path);
+                    files.insert(
+                        e.path.as_str(),
+                        recorded.map_or(found, |f| (f.kind, f.size)),
+                    );
+                }
+                None => {
+                    files.remove(e.path.as_str());
+                }
+            },
+            (_, None) => {
+                files.remove(e.path.as_str());
             }
         }
     }
@@ -122,4 +146,27 @@ fn working(ctx: &Ctx, under: &dyn Fn(&str) -> bool) -> Result<Vec<Listed>> {
             size,
         })
         .collect())
+}
+
+/// The kind and size of the file at `path` on disk, if there is one.
+fn on_disk(ctx: &Ctx, path: &str) -> Option<(FileKind, u64)> {
+    let meta = std::fs::symlink_metadata(ctx.wc.root.join(path)).ok()?;
+    if meta.file_type().is_symlink() {
+        return Some((FileKind::Symlink, meta.len()));
+    }
+    if !meta.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    let executable = {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    };
+    #[cfg(not(unix))]
+    let executable = false;
+    let kind = match executable {
+        true => FileKind::Executable,
+        false => FileKind::Regular,
+    };
+    Some((kind, meta.len()))
 }

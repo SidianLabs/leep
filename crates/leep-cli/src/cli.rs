@@ -106,7 +106,7 @@ pub enum Command {
     /// Take a patch (from `leep diff` or `git diff`) into the working files.
     #[command(after_help = help::APPLY)]
     Apply(apply::ApplyArgs),
-    /// List the files Leep tracks here (no request), or at a revision
+    /// List the files Leep tracks here (no server needed), or at a revision
     #[command(after_help = help::FILES)]
     Files(files::FilesArgs),
     /// Mark conflicted files as resolved so they can be committed.
