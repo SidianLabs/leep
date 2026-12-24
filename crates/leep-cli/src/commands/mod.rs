@@ -102,18 +102,43 @@ impl Ctx {
     /// lands, or starts another merge or pick calls this, the forced and
     /// hard ones too; `leep commit` (the resolution) and `resolve` do not.
     pub fn refuse_restacking(&self) -> Result<()> {
-        match &self.wc.state.restack {
-            Some(r) => Err(CliError::conflict(format!(
-                "a restack of {} as {} is stopped here, on copies no ref holds yet",
-                crate::fmt::one_line(&r.branch),
-                crate::fmt::one_line(&r.name)
-            ))
-            .with_hint(
-                "resolve any conflicts (`leep commit` records the resolution), then `leep \
-                 restack --continue`; or `leep restack --abort` to go back to where it began",
-            )),
-            None => Ok(()),
+        let Some(r) = &self.wc.state.restack else {
+            return Ok(());
+        };
+        let st = &self.wc.state;
+        let stopped = format!(
+            "a restack of {} as {} is stopped here, on copies no ref holds yet",
+            crate::fmt::one_line(&r.branch),
+            crate::fmt::one_line(&r.name)
+        );
+        // Cut off while it wrote files, or while it went back: `--continue`
+        // cannot go on from a mix, so only the abort is named.
+        if r.aborting.is_some() {
+            return Err(
+                CliError::conflict(format!("{stopped}, and an abort of it was cut off"))
+                    .with_hint("`leep restack --abort` runs the abort again to the end"),
+            );
         }
+        if st.overlaying.is_some() || st.materializing.is_some() {
+            let paths = st
+                .overlaying
+                .as_ref()
+                .map(|o| format!(" {}", o.paths.join(", ")))
+                .unwrap_or_default();
+            return Err(CliError::conflict(format!(
+                "{stopped}, and it was cut off while writing{paths}; they may be a mix of \
+                 before and after"
+            ))
+            .with_hint(format!(
+                "`leep restack --abort` puts the files back as {} has them, keeps every \
+                 other change and gives the restack up; then run `leep restack` again",
+                crate::fmt::one_line(&r.branch)
+            )));
+        }
+        Err(CliError::conflict(stopped).with_hint(
+            "resolve any conflicts (`leep commit` records the resolution), then `leep \
+             restack --continue`; or `leep restack --abort` to go back to where it began",
+        ))
     }
 
     /// Refuse to record or move history while a bisect has the working copy
@@ -134,17 +159,13 @@ impl Ctx {
     /// Refuse while a checkout was cut off part-way: the files are a mix of
     /// two changesets, so status and commit would misreport them.
     pub fn refuse_interrupted(&self) -> Result<()> {
-        if self
-            .wc
-            .state
-            .restack
-            .as_ref()
-            .is_some_and(|r| r.aborting.is_some())
+        // Cut off during a restack: only its own --abort goes on from there
+        // (a checkout is refused while it is stopped).
+        let st = &self.wc.state;
+        if st.restack.as_ref().is_some_and(|r| r.aborting.is_some())
+            || (st.restack.is_some() && (st.overlaying.is_some() || st.materializing.is_some()))
         {
-            return Err(CliError::user(
-                "an abort of a restack was cut off here, part way back to its branch",
-            )
-            .with_hint("`leep restack --abort` runs it again to the end"));
+            self.refuse_restacking()?;
         }
         self.refuse_overlaying()?;
         match self.wc.state.materializing {
@@ -162,15 +183,9 @@ impl Ctx {
     /// cut off part-way (`overlaying`).
     pub fn refuse_overlaying(&self) -> Result<()> {
         if let Some(o) = &self.wc.state.overlaying {
-            let op = match (
-                &self.wc.state.merge_in_progress,
-                &self.wc.state.pick_in_progress,
-            ) {
-                (Some(_), _) => Some("merge"),
-                (None, Some(p)) if p.revert => Some("revert"),
-                (None, Some(_)) => Some("cherry-pick"),
-                (None, None) => None,
-            };
+            // A restack's stop: its own refusal names `leep restack --abort`.
+            self.refuse_restacking()?;
+            let op = self.wc.state.stopped_op();
             if let (Some(op), true) = (op, o.aborting) {
                 return Err(CliError::user(format!(
                     "an abort of a {op} was cut off while putting back {}",

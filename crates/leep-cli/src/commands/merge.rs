@@ -62,6 +62,8 @@ pub struct MergeArgs {
 
 pub fn run(ctx: &mut Ctx, args: &MergeArgs) -> Result<i32> {
     if args.abort {
+        // A restack's stop is given up only by its own --abort.
+        ctx.refuse_restacking()?;
         if ctx.wc.state.merge_in_progress.is_none() {
             return Err(CliError::user("no merge is in progress"));
         }

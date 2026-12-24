@@ -1258,7 +1258,8 @@ fn abort(ctx: &mut Ctx) -> Result<i32> {
     if !look.refused.is_empty() {
         let st = &ctx.wc.state;
         let conflicted = !st.conflicts.is_empty() || !st.unresolved.is_empty();
-        return Err(refusal(&j, &look.refused, conflicted));
+        let cut = st.overlaying.is_some() || st.materializing.is_some();
+        return Err(refusal(&j, &look.refused, conflicted, cut));
     }
     // One save before the first write: from here `--continue` refuses, a
     // kill leaves an abort that runs again to the end, and the commits kept
@@ -1433,7 +1434,7 @@ enum Refused {
 /// every path that going back to the branch's tip writes or removes, and
 /// sort each into what is the restack's to throw away, what loses nothing,
 /// and what is the user's. A path is the stop's own once the stop was
-/// written in full (its pick is recorded), or when it holds what the stop
+/// written in full (its pick is recorded and no write is cut off), or when it holds what the stop
 /// writes there; a path a cut-off move was writing, when it holds what the
 /// move writes. On a file system that folds case, a path is read through
 /// whatever spelling the file has.
@@ -1444,10 +1445,13 @@ fn look_back(
     moving: Option<&std::collections::BTreeMap<String, leep_core::api::FileInfo>>,
 ) -> Result<Look> {
     let st = &ctx.wc.state;
-    let written = st
-        .pick_in_progress
-        .as_ref()
-        .is_some_and(|p| j.left.first() == Some(&p.from));
+    // The pick is recorded before the stop's first write, so it says the
+    // stop was written in full only when no write is cut off.
+    let written = st.overlaying.is_none()
+        && st
+            .pick_in_progress
+            .as_ref()
+            .is_some_and(|p| j.left.first() == Some(&p.from));
     let added: HashSet<&str> = st
         .pick_in_progress
         .iter()
@@ -1601,7 +1605,14 @@ fn put_back(ctx: &mut Ctx, paths: &[(String, Option<leep_core::Hash>)]) -> Resul
 
 /// The refusal of an abort that would overwrite or remove the user's work,
 /// with the way past it for each kind of change.
-fn refusal(j: &RestackState, refused: &[(String, Refused)], conflicted: bool) -> CliError {
+/// `cut`: a write was cut off, so `leep restore` and `leep commit` refuse
+/// too, and deleting the file is the way to drop an edit.
+fn refusal(
+    j: &RestackState,
+    refused: &[(String, Refused)],
+    conflicted: bool,
+    cut: bool,
+) -> CliError {
     let of = |why: Refused| -> Vec<&str> {
         refused
             .iter()
@@ -1625,14 +1636,18 @@ fn refusal(j: &RestackState, refused: &[(String, Refused)], conflicted: bool) ->
             ("them", false)
         };
         // A commit is a way only once the stop's conflicts are resolved.
-        let commit = if conflicted {
+        let commit = if conflicted || cut {
             String::new()
         } else {
             format!(", or `leep commit` {them} and --abort names the commit")
         };
+        let drop = if cut {
+            format!("delete {them}")
+        } else {
+            format!("`leep restore {}`", edited.join(" "))
+        };
         hints.push(format!(
-            "move {} out of the folder to keep {them}, or `leep restore {}` to drop {}{commit}",
-            edited.join(" "),
+            "move {} out of the folder to keep {them}, or {drop} to drop {}{commit}",
             edited.join(" "),
             if one { "the edit" } else { "the edits" }
         ));

@@ -757,15 +757,9 @@ pub fn apply_with(
                 let _ = fs::remove_dir_all(d);
             }
         }
-        let op = match (
-            &ctx.wc.state.merge_in_progress,
-            &ctx.wc.state.pick_in_progress,
-        ) {
-            _ if done.failed.is_empty() => None,
-            (Some(_), _) => Some("merge"),
-            (None, Some(p)) if p.revert => Some("revert"),
-            (None, Some(_)) => Some("cherry-pick"),
-            (None, None) => None,
+        let op = match done.failed.is_empty() {
+            true => None,
+            false => ctx.wc.state.stopped_op(),
         };
         let back = Back {
             base,

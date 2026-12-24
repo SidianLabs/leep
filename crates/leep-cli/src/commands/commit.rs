@@ -171,7 +171,11 @@ fn make(ctx: &mut Ctx, args: &CommitArgs, say: bool) -> Result<ChangesetId> {
             Some(p) => CliError::user(format!(
                 "nothing to commit: resolving the conflicts left the working copy unchanged; \
                  `leep {} --abort` ends it",
-                if p.revert { "revert" } else { "cherry-pick" }
+                ctx.wc.state.stopped_op().unwrap_or(if p.revert {
+                    "revert"
+                } else {
+                    "cherry-pick"
+                })
             )),
             None => CliError::nothing_to_do("nothing to commit, working copy clean").with_hint(
                 "edit, add or delete files first; `leep status` shows what changed, `leep land` \

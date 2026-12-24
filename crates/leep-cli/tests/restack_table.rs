@@ -936,3 +936,131 @@ fn check_published(r: &Run, d: &serde_json::Value) {
     r.check_folder(tip, None);
     check_mine(r, d, &[tip]);
 }
+
+/// A stop cut off after it recorded its pick and before its first write:
+/// every command that refuses names `leep restack --abort` (not the pick's
+/// own abort, which, like merge's and revert's, refuses during a restack);
+/// `--continue` cannot go on; and `--abort` keeps an edit made since at a
+/// path the stop had not reached, offering to move or delete it (restore
+/// and commit refuse there), then goes back to B's tip.
+#[test]
+fn a_stop_cut_off_before_its_first_write_names_only_the_restack_abort() {
+    use leep_cli::commands::merge::{self, MergeArgs};
+    use leep_cli::commands::pick::{self, CherryPickArgs, RevertArgs};
+    use leep_cli::commands::restore::{self, RestoreArgs};
+    for edit in [false, true] {
+        let c = Case {
+            vals: [Some(0), Some(1), Some(2), Some(2)],
+            carrier: 1,
+            ignored: false,
+        };
+        let w = world(c);
+        let dir = w.tmp.path().join("wc");
+        let init = InitArgs {
+            target_ref: "review/b".into(),
+            prefixes: vec![],
+            dir: Some(dir.clone()),
+        };
+        let cache = Cache::new(w.cache.path());
+        let (mut ctx, _) =
+            capture::output(|| init::run(&init, &w.mock.url, None, false, cache, false))
+                .0
+                .unwrap();
+        ctx.json = true;
+        // The stop writes f.txt first.
+        assert!(matches!(
+            run(&mut ctx, &args(false, false), Some("stop-writing:f.txt")),
+            Ran::Killed
+        ));
+        let mut ctx = open(&w, &dir);
+        let st = &ctx.wc.state;
+        assert!(st.restack.is_some() && st.pick_in_progress.is_some() && st.overlaying.is_some());
+        let names_restack = |e: &CliError, what: &str| {
+            let said = format!("{} {}", e.message(), e.hint().unwrap_or(""));
+            assert!(said.contains("`leep restack --abort`"), "{what}: {said}");
+            assert!(!said.contains("cherry-pick"), "{what}: {said}");
+        };
+        names_restack(&ctx.refuse_interrupted().unwrap_err(), "status");
+        names_restack(&ctx.refuse_in_progress().unwrap_err(), "in progress");
+        let e = capture::output(|| commit::run(&mut ctx, &CommitArgs::default()))
+            .0
+            .unwrap_err();
+        names_restack(&e, "commit");
+        let a = CherryPickArgs {
+            abort: true,
+            ..Default::default()
+        };
+        names_restack(
+            &pick::cherry_pick(&mut ctx, &a).unwrap_err(),
+            "cherry-pick --abort",
+        );
+        let a = RevertArgs {
+            abort: true,
+            ..Default::default()
+        };
+        names_restack(&pick::revert(&mut ctx, &a).unwrap_err(), "revert --abort");
+        let a = MergeArgs {
+            abort: true,
+            ..Default::default()
+        };
+        names_restack(&merge::run(&mut ctx, &a).unwrap_err(), "merge --abort");
+        let a = RestoreArgs {
+            paths: vec![P.into()],
+            source: None,
+            force: false,
+        };
+        names_restack(&restore::run(&mut ctx, &a).unwrap_err(), "restore");
+        if edit {
+            fs::write(dir.join(P), "the user's edit\n").unwrap();
+        }
+        match run(&mut ctx, &args(false, true), None) {
+            Ran::Refused(e) => {
+                let hint = e.hint().unwrap_or("");
+                assert!(
+                    hint.contains("`leep restack --abort`") && !hint.contains("`leep commit`"),
+                    "--continue: {e} ({hint})"
+                );
+            }
+            _ => panic!("--continue went on from a cut-off stop"),
+        }
+        let mut ctx = open(&w, &dir);
+        if edit {
+            match run(&mut ctx, &args(true, false), None) {
+                Ran::Refused(e) => {
+                    let hint = e.hint().unwrap_or("");
+                    assert!(
+                        hint.contains("move p.txt out of the folder to keep it, or delete it"),
+                        "{e} ({hint})"
+                    );
+                    assert!(!hint.contains("leep restore") && !hint.contains("leep commit"));
+                }
+                _ => panic!("--abort wrote over the user's edit"),
+            }
+            assert_eq!(
+                fs::read_to_string(dir.join(P)).unwrap(),
+                "the user's edit\n"
+            );
+            fs::remove_file(dir.join(P)).unwrap();
+            ctx = open(&w, &dir);
+        }
+        let d = match run(&mut ctx, &args(true, false), None) {
+            Ran::Done(0, d) => d,
+            Ran::Refused(e) => panic!("--abort: {e} ({:?})", e.hint()),
+            _ => panic!("--abort did not finish"),
+        };
+        let st = &ctx.wc.state;
+        assert!(st.restack.is_none() && st.pick_in_progress.is_none() && st.overlaying.is_none());
+        assert_eq!(st.base, Some(w.b[1]), "{d}");
+        let disk = walk(&dir);
+        assert_eq!(
+            disk.get(P).map(Vec::as_slice),
+            Some(&b"content 2\n"[..]),
+            "{d}"
+        );
+        assert_eq!(
+            disk.get("f.txt").map(Vec::as_slice),
+            Some(f_txt("a1", "b5").as_bytes()),
+            "{d}"
+        );
+    }
+}

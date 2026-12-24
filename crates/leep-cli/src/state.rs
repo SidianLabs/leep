@@ -290,6 +290,25 @@ pub struct State {
     pub restack: Option<RestackState>,
 }
 
+impl State {
+    /// The command that gives up what is stopped here: a restack's stop is
+    /// recorded as a pick (so a commit records it as one), but only
+    /// `leep restack --abort` gives it up.
+    pub fn stopped_op(&self) -> Option<&'static str> {
+        match (
+            &self.restack,
+            &self.merge_in_progress,
+            &self.pick_in_progress,
+        ) {
+            (Some(_), _, _) => Some("restack"),
+            (None, Some(_), _) => Some("merge"),
+            (None, None, Some(p)) if p.revert => Some("revert"),
+            (None, None, Some(_)) => Some("cherry-pick"),
+            (None, None, None) => None,
+        }
+    }
+}
+
 /// See [`State::restack`]. An older leep that rewrites `state.json` drops
 /// it; the working copy's target then still names no ref the server takes
 /// ([`RestackState::stopped_target`]), so a plain land or sync from there
