@@ -924,6 +924,31 @@ pub mod test_hook {
     }
 
     pub(crate) fn before_write(path: &str) {
+        // For the crash tests, in debug builds only: wait to be killed
+        // just before `LEEP_DEBUG_PAUSE_BEFORE_WRITE` is written.
+        if cfg!(debug_assertions)
+            && std::env::var("LEEP_DEBUG_PAUSE_BEFORE_WRITE")
+                .ok()
+                .as_deref()
+                == Some(path)
+        {
+            eprintln!("leep: paused before writing {path}");
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(3600));
+            }
+        }
+        // And to wait for a line on stdin there, so a test can edit the
+        // file between the last look and the write.
+        if cfg!(debug_assertions)
+            && std::env::var("LEEP_DEBUG_WAIT_BEFORE_WRITE")
+                .ok()
+                .as_deref()
+                == Some(path)
+        {
+            eprintln!("leep: waiting before writing {path}");
+            let mut line = String::new();
+            let _ = std::io::stdin().read_line(&mut line);
+        }
         BEFORE_WRITE.with(|h| {
             if let Some(f) = h.borrow_mut().as_mut() {
                 f(path)

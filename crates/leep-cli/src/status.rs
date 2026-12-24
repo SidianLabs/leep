@@ -315,6 +315,21 @@ pub fn fold_dir_case<V>(
 pub fn status(wc: &WorkCopy) -> Result<Status> {
     let prefixes = wc.prefixes();
     let mut found = walk(&wc.root, &prefixes, &wc.state.files)?;
+    // Files a merge or cherry-pick in progress created are its own, listed
+    // even where an ignore rule matches them, so that the commit that ends
+    // it keeps them as the other side has them.
+    let made = wc.state.merge_in_progress.iter().flat_map(|m| &m.added);
+    let made = made.chain(wc.state.pick_in_progress.iter().flat_map(|p| &p.added));
+    for p in made {
+        if found.contains_key(p) || !wc.in_scope(p) {
+            continue;
+        }
+        if let Ok(md) = fs::symlink_metadata(wc.abs(p)) {
+            if is_recordable(&md) {
+                found.insert(p.clone(), md);
+            }
+        }
+    }
     if folds_case(&wc.root) {
         found = fold_dir_case(found, &wc.state.files);
     }
