@@ -12,7 +12,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use clap::Args;
-use leep_core::api::{DiffEntry, LandResponse};
+use leep_core::api::{
+    Authorship, CasRefRequest, DiffEntry, LandResponse, MergeRequest, MergeResponse,
+};
 use leep_core::{outln, Changeset, ChangesetId, FileChange, RepoPath};
 
 use super::commit::{self, with_trailers, CommitArgs};
@@ -135,7 +137,35 @@ pub fn run(ctx: &mut Ctx, target: Option<&str>, args: &SquashArgs) -> Result<i32
         ctx.wc.state.base.ok_or_else(|| {
             CliError::user("nothing to land: this working copy has no commits yet")
         })?;
+    let brought = land_merges(ctx, &branch, tip, target)?;
+    let moved = brought.map(|from| (branch.as_str(), from, tip));
+    let done = squash_and_land(ctx, &branch, tip, target, &given, args, key, moved);
+    if let (Err(_), Some(from)) = (&done, brought) {
+        eprintln!(
+            "note: {branch} moved from {} to {} with the clean merges of {target} this \
+             command landed there, and the squash did not finish here; running it again goes \
+             on from there, and lands it once",
+            short(from),
+            short(tip)
+        );
+    }
+    done
+}
 
+/// The squash itself, once the branch's head is the working copy's base.
+#[allow(clippy::too_many_arguments)]
+fn squash_and_land(
+    ctx: &mut Ctx,
+    branch: &str,
+    tip: ChangesetId,
+    target: &str,
+    given: &str,
+    args: &SquashArgs,
+    key: Option<AuthorKey>,
+    branch_moved: Option<BranchMoved>,
+) -> Result<i32> {
+    let branch = branch.to_string();
+    let given = given.to_string();
     let (id, checked) = match unanswered(ctx, tip, target) {
         Some(id) => {
             eprintln!(
@@ -152,7 +182,7 @@ pub fn run(ctx: &mut Ctx, target: Option<&str>, args: &SquashArgs) -> Result<i32
         None => match prepare(ctx, &branch, tip, target, &given, args)? {
             Prepared::Squash(id, checked) => (id, checked),
             Prepared::Already { head, why } => {
-                return already_there(ctx, &branch, tip, target, head, why)
+                return already_there(ctx, &branch, tip, target, head, why, branch_moved)
             }
         },
     };
@@ -186,10 +216,11 @@ pub fn run(ctx: &mut Ctx, target: Option<&str>, args: &SquashArgs) -> Result<i32
         } => {
             ctx.wc.state.pending_squash = None;
             ctx.wc.save_state()?;
-            let moved = follow(ctx, target, *landed);
+            let moved = follow(ctx, &branch, target, *landed);
             if ctx.json {
                 let mut v = land_json(&resp, target)?;
                 v["squashed"] = serde_json::json!({ "ref": branch, "head": tip, "changeset": id });
+                add_moved(&mut v, branch_moved);
                 print_json(&v)?;
             } else {
                 outln!("Landed {landed} on {target}: {branch} as one changeset");
@@ -202,7 +233,9 @@ pub fn run(ctx: &mut Ctx, target: Option<&str>, args: &SquashArgs) -> Result<i32
             }
             match moved {
                 Ok(()) => eprintln!(
-                    "this working copy now targets {target}; `leep switch {branch}` goes back"
+                    "this working copy now targets {target}; `leep switch {branch}` goes back. \
+                     A plain `leep land` here is refused until you name the ref once \
+                     (`leep land --ref {target}`) or run `leep switch {target}`"
                 ),
                 // It landed, so failing here would say the wrong thing.
                 Err(e) => eprintln!(
@@ -428,6 +461,7 @@ fn already_there(
     target: &str,
     head: ChangesetId,
     why: Already,
+    moved: Option<BranchMoved>,
 ) -> Result<i32> {
     if ctx.wc.state.pending_squash.is_some() {
         ctx.wc.state.pending_squash = None;
@@ -441,7 +475,7 @@ fn already_there(
         // The land answer's shape, so decoders keep working; `squashed`
         // names no changeset, since none was made. `nothing_to_land` is
         // what says that nothing landed.
-        print_json(&serde_json::json!({
+        let mut v = serde_json::json!({
             "status": "landed",
             "landed": head,
             "rebased": false,
@@ -449,7 +483,9 @@ fn already_there(
             "target_ref": target,
             "squashed": { "ref": branch, "head": tip, "changeset": null },
             "nothing_to_land": { "reason": reason, "landed_as": landed_as },
-        }))?;
+        });
+        add_moved(&mut v, moved);
+        print_json(&v)?;
         return Ok(0);
     }
     match (reason, landed_as) {
@@ -625,6 +661,121 @@ fn create_claiming(
         }
         Err(e) => Err(e),
     }
+}
+
+/// Most local merges of the target that a squash lands on the branch itself.
+const MERGES_CAP: usize = 16;
+
+/// The branch, and its head before and after the squash landed local merges
+/// on it.
+type BranchMoved<'a> = (&'a str, ChangesetId, ChangesetId);
+
+/// Name in `--json` the branch's move by this command, so a script sees it:
+/// absent when the branch did not move.
+fn add_moved(v: &mut serde_json::Value, moved: Option<BranchMoved>) {
+    if let Some((branch, from, to)) = moved {
+        v["branch_moved"] = serde_json::json!({ "ref": branch, "from": from, "to": to });
+    }
+}
+
+/// Land on `branch` the local commits above its head when every one is a
+/// merge of the target exactly as the server makes it, unedited: nothing in
+/// them was written by hand. A clean merge can still fail to build or pass
+/// its tests when both sides changed things that depend on each other, so
+/// the combination is tested only if someone tested it, and nothing on the
+/// branch has seen it before this lands it there. The move swaps from the
+/// head read here, so a branch that moved meanwhile is
+/// refused, never rebased, and the server's policy for the branch applies as
+/// to a land. Anything else is left to [`check_at_branch_head`], which
+/// refuses it as before. Returns the head it moved the branch from.
+fn land_merges(
+    ctx: &Ctx,
+    branch: &str,
+    tip: ChangesetId,
+    target: &str,
+) -> Result<Option<ChangesetId>> {
+    let Some(head) = ctx.client.get_ref(branch)?.target else {
+        return Ok(None);
+    };
+    if head == tip || !contained_in(ctx, head, tip)? {
+        return Ok(None);
+    }
+    let Some(onto) = ctx.client.get_ref(target)?.target else {
+        return Ok(None);
+    };
+    let refuse = |why: String| {
+        CliError::user(format!(
+            "this working copy has commits that are not on {branch} yet: {why}; nothing landed"
+        ))
+        .with_hint(format!(
+            "`leep land --ref {branch}`, run the checks, then squash"
+        ))
+    };
+    let mut at = tip;
+    let mut merges = 0;
+    while at != head {
+        if merges == MERGES_CAP {
+            return Err(refuse(format!(
+                "more than {MERGES_CAP}, so they are not landed for you"
+            )));
+        }
+        let cs = ctx.client.get_changeset(&at)?.changeset;
+        let &[ours, theirs] = cs.parents.as_slice() else {
+            return Err(refuse(format!("{} is not a merge of {target}", short(at))));
+        };
+        if !contained_in(ctx, head, ours)? || !contained_in(ctx, theirs, onto)? {
+            return Err(refuse(format!(
+                "{} is not a merge of {target} into {branch}",
+                short(at)
+            )));
+        }
+        let again = ctx.client.merge(&MergeRequest {
+            parents: [ours, theirs],
+            message: cs.message.clone(),
+            authorship: Authorship {
+                author: cs.author.clone(),
+                timestamp: Some(cs.timestamp),
+            },
+            extra: cs.extra.clone(),
+        })?;
+        if !matches!(again, MergeResponse::Merged { id } if id == at) {
+            return Err(refuse(format!(
+                "the merge {} is not the clean merge the server makes: it resolves conflicts \
+                 or holds edits, which nobody has reviewed or tested on {branch}",
+                short(at)
+            )));
+        }
+        merges += 1;
+        at = ours;
+    }
+    let req = CasRefRequest {
+        expected: Some(head),
+        new: Some(tip),
+        message: Some(format!("land --squash: clean merges of {target}")),
+        ..CasRefRequest::default()
+    };
+    let moved = ctx.client.cas_ref(branch, &req).map_err(|e| {
+        e.with_hint(format!(
+            "it may have moved {branch} to {} or not; running it again is safe",
+            short(tip)
+        ))
+    })?;
+    if !moved.ok {
+        let now = moved.current.map_or("nothing".to_string(), short);
+        return Err(CliError::user(format!(
+            "{branch} moved to {now} while this ran, so the merges were not landed; nothing landed"
+        ))
+        .with_hint("`leep sync` brings it in; check the result, then squash"));
+    }
+    eprintln!(
+        "landed {} on {branch} (from {}): {} of {target}, as the server makes them; the \
+         merged result was not on {branch} before, so no check that runs on {branch} has \
+         seen it",
+        short(tip),
+        short(head),
+        plural(merges, "clean merge")
+    );
+    Ok(Some(head))
 }
 
 /// The branch's head on the server is what was checked and reviewed. Local
@@ -814,12 +965,16 @@ fn co_author_lines<'a>(messages: impl Iterator<Item = &'a str>) -> Vec<String> {
 }
 
 /// Put the clean working copy on what landed, so the next work starts there.
-fn follow(ctx: &mut Ctx, target: &str, landed: ChangesetId) -> Result<()> {
+/// The mark is saved before the target, so a save that fails between them
+/// leaves a copy that refuses a plain land, never one on the target without
+/// the mark.
+fn follow(ctx: &mut Ctx, branch: &str, target: &str, landed: ChangesetId) -> Result<()> {
     materialize(ctx, landed, false)?;
-    ctx.wc.config.target_ref = target.to_string();
-    ctx.wc.save_config()?;
     ctx.wc.state.failed_switch = None;
-    ctx.wc.save_state()
+    ctx.wc.state.squashed_from = Some(branch.to_string());
+    ctx.wc.save_state()?;
+    ctx.wc.config.target_ref = target.to_string();
+    ctx.wc.save_config()
 }
 
 #[cfg(test)]

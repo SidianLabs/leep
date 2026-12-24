@@ -234,13 +234,15 @@ upgrade it from the docs alone.
 - Landing without a working copy:
   - [ ] `leep land` of a named revision, with no working copy
   - [ ] The server checks the ref ids the land expects
-  - [ ] `land --squash` leaves the copy on the review ref (today it moves
-    the copy to the target)
+  - [x] After `land --squash` moves the copy to the target, a plain
+    `leep land` there waits until the ref is named once (docs/CLI.md,
+    "Landing a branch as one changeset")
 - Clear errors:
   - [ ] A scope-check failure names where the scope came from (today it
     names the identity, the rule and its value)
-  - [ ] A 409 says whether resending can succeed (today every conflict is
-    `cas_lost`)
+  - [ ] A 409 says whether resending can succeed (today a conflict is
+    `cas_lost` unless it is a failed forward, `forward_failed`, whether or
+    not a resend can succeed)
 - [ ] Named sparse profiles (`leep init --profile NAME`), so an agent checks
   out only the crates it edits and they still build (proposed:
   [ADR 0124](adr/0124-builds-and-tests-on-shared-runners.md), section 1)
