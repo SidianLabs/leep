@@ -67,6 +67,19 @@ fn refuse_after_failed_switch(wanted: &str, target: &str) -> CliError {
     ))
 }
 
+/// The refusal of a plain land from a copy that a squash of `branch` moved
+/// to `target`: the next work would land on the target unreviewed.
+fn refuse_after_squash(branch: &str, target: &str) -> CliError {
+    CliError::user(format!(
+        "this working copy moved to {target} when {branch} was squashed onto it, so this \
+         would land on {target}"
+    ))
+    .with_hint(format!(
+        "name the ref once if you mean it: `leep land --ref {target}`, or settle it with \
+         `leep switch {target}`; `leep switch {branch}` goes back"
+    ))
+}
+
 /// The answer as `--json` prints it, with the ref added: the server's answer
 /// does not name it.
 pub(super) fn land_json(resp: &LandResponse, target_ref: &str) -> Result<serde_json::Value> {
@@ -87,6 +100,16 @@ pub fn run(ctx: &mut Ctx, args: &LandArgs) -> Result<i32> {
         // next plain land would still go to the old target.
         (Some(named), Some(_)) if *named == ctx.wc.config.target_ref => {
             ctx.wc.state.failed_switch = None;
+            ctx.wc.save_state()?;
+        }
+        _ => {}
+    }
+    match (&args.target_ref, &ctx.wc.state.squashed_from) {
+        (None, Some(branch)) => {
+            return Err(refuse_after_squash(branch, &ctx.wc.config.target_ref));
+        }
+        (Some(named), Some(_)) if *named == ctx.wc.config.target_ref => {
+            ctx.wc.state.squashed_from = None;
             ctx.wc.save_state()?;
         }
         _ => {}
