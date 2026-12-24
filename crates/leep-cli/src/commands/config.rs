@@ -335,10 +335,12 @@ fn run_server(args: &ConfigArgs, flag: Option<&str>, json: bool) -> Result<i32> 
         ))
         .with_hint("make a new working copy there with `leep init --server URL`"));
     };
-    let set = |t: Option<String>| t.map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
-    let token = set(flag.map(str::to_string))
-        .or_else(|| set(std::env::var("LEEP_TOKEN").ok()))
-        .or_else(|| super::auth::stored_token(&new));
+    // The address the folder moves to counts as its own; the folder's and
+    // the agent's tokens are never sent to it (ADR 0139).
+    let mut found = crate::credentials::Found::now(flag, None);
+    found.agent = false;
+    let place = crate::credentials::Place::Folder(&new);
+    let creds = crate::credentials::pick(&found, &new, place, super::auth::stored_token, || None);
     let not_confirmed = |why: String| {
         CliError::user(format!(
             "could not confirm that {} holds this working copy's base {}: {}; it still \
@@ -353,7 +355,11 @@ fn run_server(args: &ConfigArgs, flag: Option<&str>, json: bool) -> Result<i32> 
              login --server URL`, set LEEP_TOKEN, or pass --token",
         )
     };
-    let client = crate::client::Client::with_token(&new, token.as_deref());
+    let client = crate::client::Client::with_credentials(
+        &new,
+        creds.token.as_deref(),
+        creds.extra.as_deref(),
+    );
     let info = client.probe_changeset(&base).map_err(not_confirmed)?;
     if info.id != base || info.changeset.id() != base {
         return Err(not_confirmed(

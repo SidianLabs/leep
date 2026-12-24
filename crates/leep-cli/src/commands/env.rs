@@ -156,11 +156,13 @@ fn show(wc: Option<&WorkCopy>, json: bool) -> Result<i32> {
         .filter(|t| !t.trim().is_empty())
         .map(|_| "LEEP_TOKEN".to_string())
         .or_else(|| {
-            loaded
-                .env
-                .token_file
-                .as_ref()
-                .map(|f| format!("token file {}", f.display()))
+            loaded.env.token_file.as_ref().map(|f| {
+                let to = loaded.env.token_server.as_deref().map_or_else(
+                    || "this folder's server".to_string(),
+                    crate::server_match::shown,
+                );
+                format!("token file {}, sent only to {to}", f.display())
+            })
         });
     if json {
         print_json(&ShowOut {
@@ -241,6 +243,12 @@ fn set(a: &SetArgs, cwd: &Path, wc: Option<&WorkCopy>, json: bool) -> Result<i32
         env.model = Some(nonempty("--model", m)?);
     }
     let old_token = env.token_file.clone();
+    if a.token_stdin || a.token_file.is_some() {
+        // The token goes to this server only (ADR 0139).
+        env.token_server = wc
+            .map(|w| w.config.server.clone())
+            .or_else(crate::server_match::env_server);
+    }
     if a.token_stdin {
         let token = agent_env::read_stdin_token()?;
         let tag = wc
@@ -310,6 +318,7 @@ fn unset(a: &UnsetArgs, cwd: &Path, json: bool) -> Result<i32> {
         env.model = None;
     }
     if all || a.token_file {
+        env.token_server = None;
         if let Some(f) = env.token_file.take() {
             if agent_env::is_stored_token(&f) {
                 let _ = std::fs::remove_file(f);

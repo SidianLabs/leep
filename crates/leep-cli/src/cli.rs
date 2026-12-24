@@ -470,26 +470,29 @@ fn git_command_hint(name: &str) -> Option<(&'static str, &'static str)> {
     })
 }
 
-fn env_token() -> Option<String> {
-    std::env::var("LEEP_TOKEN").ok()
-}
-
-/// The token for `server` and where it comes from ([`auth::pick_token`]).
-fn token_for(
+/// What goes to `server` from a command run in `wc`, or with no folder
+/// in `place` ([`crate::credentials`]); says once what it holds back.
+fn creds_for(
     cli: &Cli,
     wc: Option<&WorkCopy>,
     server: &str,
-) -> (Option<String>, Option<auth::TokenSource>) {
-    let env = env_token();
-    match auth::pick_token(
+    place: crate::credentials::Place,
+) -> crate::credentials::Creds {
+    let place = match wc {
+        Some(w) => crate::credentials::Place::Folder(&w.config.server),
+        None => place,
+    };
+    crate::credentials::for_server(
         cli.token.as_deref(),
-        env.as_deref(),
         wc.and_then(|w| w.config.token.as_deref()),
-        Some(server),
-    ) {
-        Some((t, src)) => (Some(t), Some(src)),
-        None => (None, None),
-    }
+        server,
+        place,
+    )
+}
+
+/// A client for `server` sending only what `creds` lets go.
+fn client_for(server: &str, creds: &crate::credentials::Creds) -> Client {
+    Client::with_credentials(server, creds.token.as_deref(), creds.extra.as_deref())
 }
 
 /// The server `--server` or else `LEEP_SERVER` names, and which.
@@ -561,7 +564,8 @@ pub fn run(cli: Cli) -> Result<i32> {
     {
         focus.lock().unwrap().about([p.clone()]);
     }
-    let out = run_with(cli, &sink, &focus, &used);
+    // A 401 names what was held back from this server (ADR 0139).
+    let out = run_with(cli, &sink, &focus, &used).map_err(crate::credentials::explain);
     let wc = std::env::current_dir()
         .ok()
         .and_then(|d| WorkCopy::discover(&d).ok());
@@ -663,7 +667,7 @@ fn run_with(
         let wc = WorkCopy::discover(&std::env::current_dir()?);
         server_match::gate(cli.server.as_deref(), &wc, server_match::auth_refuses(c))?;
         let wc = wc.ok();
-        let env = env_token();
+        let env = std::env::var("LEEP_TOKEN").ok();
         let ctx = auth::AuthCtx {
             server: given_server(&cli)
                 .map(|(s, _)| s)
@@ -671,6 +675,7 @@ fn run_with(
             flag: cli.token.as_deref(),
             env: env.as_deref(),
             working_copy: wc.as_ref().and_then(|w| w.config.token.as_deref()),
+            folder: wc.as_ref().map(|w| w.config.server.clone()),
             json: cli.json,
         };
         return auth::run(c, &ctx);
@@ -682,10 +687,18 @@ fn run_with(
         let server = given_server(&cli)
             .map(|(s, _)| s)
             .or_else(|| wc.as_ref().map(|w| w.config.server.clone()));
-        let token = server
+        let creds = server
             .as_deref()
-            .and_then(|s| token_for(&cli, wc.as_ref(), s).0);
-        return upgrade::run(args, server.as_deref(), token.as_deref(), cli.json);
+            .map(|s| creds_for(&cli, wc.as_ref(), s, crate::credentials::Place::Outside));
+        let token = creds.as_ref().and_then(|c| c.token.clone());
+        let extra = creds.as_ref().and_then(|c| c.extra.clone());
+        return upgrade::run(
+            args,
+            server.as_deref(),
+            token.as_deref(),
+            extra.as_deref(),
+            cli.json,
+        );
     }
     let cache = Cache::from_env()?;
     if let Command::Cache(c) = &cli.command {
@@ -697,16 +710,16 @@ fn run_with(
     if let Command::Init(args) = &cli.command {
         let given = given_server(&cli).map(|(s, _)| s);
         let server = given.as_deref().unwrap_or(DEFAULT_SERVER);
-        let (token, _) = token_for(&cli, None, server);
+        let creds = creds_for(&cli, None, server, crate::credentials::Place::NewFolder);
         // Only an explicit `--token` is persisted, never an ambient env var.
         let store = cli.token.as_deref().is_some_and(|t| !t.trim().is_empty());
-        return init::run(args, server, token, store, cache, cli.json).map(|(_, code)| code);
+        return init::run_with(args, server, &creds, store, cache, cli.json).map(|(_, code)| code);
     }
     if let Command::Clone(args) = &cli.command {
         // The URL is the server; the token is used, never stored.
         let server = clone::server_url(&args.url)?;
-        let (token, _) = token_for(&cli, None, &server);
-        return clone::run(args, token, cache, cli.json);
+        let creds = creds_for(&cli, None, &server, crate::credentials::Place::NewFolder);
+        return clone::run(args, &creds, cache, cli.json);
     }
 
     let wc = WorkCopy::discover(&std::env::current_dir()?);
@@ -747,8 +760,9 @@ fn run_with(
     if let Command::Whoami = &cli.command {
         let wc = wc.as_ref().ok();
         let server = server_for(wc)?;
-        let (token, source) = token_for(&cli, wc, &server);
-        let client = Client::with_token(&server, token.as_deref())
+        let creds = creds_for(&cli, wc, &server, crate::credentials::Place::Outside);
+        let source = creds.source;
+        let client = client_for(&server, &creds)
             .with_busy_notes(!cli.json)
             .with_notice_sink(sink.clone())
             .with_notice_focus(focus.clone());
@@ -774,8 +788,13 @@ fn run_with(
     {
         let mut wc = wc.ok();
         let server = server_for(wc.as_ref())?;
-        let (token, _) = token_for(&cli, wc.as_ref(), &server);
-        let client = Client::with_token(&server, token.as_deref())
+        let creds = creds_for(
+            &cli,
+            wc.as_ref(),
+            &server,
+            crate::credentials::Place::Outside,
+        );
+        let client = client_for(&server, &creds)
             .with_busy_notes(!cli.json)
             .with_session(session::session_key(None, wc.as_ref()).as_deref())
             .with_notice_sink(sink.clone())
@@ -824,8 +843,8 @@ fn run_with(
     );
     if read_only && wc.is_err() {
         let server = server_for(None)?;
-        let (token, _) = token_for(&cli, None, &server);
-        let client = Client::with_token(&server, token.as_deref())
+        let creds = creds_for(&cli, None, &server, crate::credentials::Place::Outside);
+        let client = client_for(&server, &creds)
             .with_busy_notes(!cli.json)
             .with_session(session::session_key(None, None).as_deref())
             .with_notice_sink(sink.clone())
@@ -847,11 +866,11 @@ fn run_with(
     }
     cache.register(&wc.root);
     let server = server_for(Some(&wc))?;
-    let (token, _) = token_for(&cli, Some(&wc), &server);
+    let creds = creds_for(&cli, Some(&wc), &server, crate::credentials::Place::Outside);
     // Every request is a heartbeat of the agent's session (ADR 0095), and
     // a commit names where it is meant to land, so a session inferred from
     // it hears of lands there.
-    let client = Client::with_token(&server, token.as_deref())
+    let client = client_for(&server, &creds)
         .with_busy_notes(!cli.json)
         .with_session(session::session_key(None, Some(&wc)).as_deref())
         .with_target_ref(Some(&wc.config.target_ref))

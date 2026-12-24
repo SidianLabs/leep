@@ -280,8 +280,8 @@ checkout, so, without `--server`
   working copy (`init`, `clone`, `keygen`, `completions`, `cache`,
   `private`, `env`, and `config`, whose `server` key asks only the address
   it is given), and `upgrade`, which downloads from the release site and,
-  for a release on `LEEP_SERVER`'s own origin, may send the working
-  copy's token there (open until the token change, ADR 0136).
+  for a release on the server's own origin, sends there what "Which
+  credentials go where" below lets go to that server.
 - A working copy that is there but cannot be read (a broken
   `.leep/config.json`), or a current directory that cannot be read,
   cannot be shown to match: the commands above refuse, saying so, and the
@@ -295,6 +295,46 @@ case, `:443` or `:80` as no port, without a trailing slash, the same path.
 `https` for a recorded `http` of the same host matches; the reverse does
 not. Names are not resolved, so `localhost` and `127.0.0.1` are two
 servers. Credentials are never printed.
+
+### Which credentials go where
+
+Each credential goes only to the server it belongs to
+([ADR 0139](adr/0139-credentials-go-to-their-own-server.md)):
+
+- `LEEP_TOKEN` and `LEEP_EXTRA_HEADERS` belong to the server
+  `LEEP_SERVER` names, since they are set with it; with `LEEP_SERVER`
+  unset, to the working copy's server; outside a working copy, to the
+  server the command names. So `leep clone URL` and `leep init --server
+  URL` send them to the address typed, unless `LEEP_SERVER` names another.
+- The working copy's token (`leep init --token`) belongs to its server.
+- The agent token belongs to the server `leep env set --token-stdin` (or
+  `--token-file`) recorded with it, the working copy's (`leep env` shows
+  it). One set by an older leep records none: in a working copy it goes
+  to the folder's server, and `init` and `clone` hold it back.
+- The saved login (`leep auth login`) is found by the address in use, so
+  it is that server's; a login saved for `https://h` also serves
+  `https://h/leep` (`leep auth login --exact` saves one for the full
+  address).
+- `--token` goes to whatever server the command talks to.
+
+A server is the same as a credential's when it is the same address, as
+above: the path is part of it, and `https` for an `http` address counts
+but never the other way round, so what belongs to an `https` address does
+not go out over `http`, not even on a first request that would be
+redirected. The order is unchanged (`--token`, `LEEP_TOKEN`, the agent
+token, the working copy's token, the saved login), skipping what does not
+belong. Whatever is held back is said once per command on stderr, at its
+first request, by kind and address, never by value or header name:
+
+```
+leep: not sending LEEP_TOKEN and this folder's token to http://127.0.0.1:7070: they are for https://leep.example/leep (this folder's server); --token sends a token to it
+```
+
+If the server then refuses for want of a token (401 or 403), the hint
+names them again and `--json` adds `held_back` to the error document
+(`env_token`, `agent_token`, `folder_token`, `extra_headers`).
+
+### Moving a working copy to a new address
 
 When the server really moved, `leep config server URL` records the new
 address. It takes the working copy lock, and refuses without a base, or

@@ -46,14 +46,20 @@ unreachable, `status`, `diff` of uncommitted changes and `restore` still work.";
 
 /// `token` authenticates the requests and is never written into the clone,
 /// not even one given with `--token` (`leep init --token` stores that one).
-pub fn run(args: &CloneArgs, token: Option<String>, cache: Cache, json: bool) -> Result<i32> {
+pub fn run(
+    args: &CloneArgs,
+    creds: &crate::credentials::Creds,
+    cache: Cache,
+    json: bool,
+) -> Result<i32> {
     let server = server_url(&args.url)?;
     let dir = match &args.dir {
         Some(d) => d.clone(),
         None => PathBuf::from(repo_name(&server)?),
     };
     let existed = check_dir(&dir)?;
-    let client = Client::with_token(&server, token.as_deref()).with_busy_notes(!json);
+    let client = Client::with_credentials(&server, creds.token.as_deref(), creds.extra.as_deref())
+        .with_busy_notes(!json);
     // Asked before anything is written, so an unreachable server or a wrong
     // ref leaves the disk as it was.
     let (target_ref, head) = pick_ref(&client, args.target_ref.as_deref())?;

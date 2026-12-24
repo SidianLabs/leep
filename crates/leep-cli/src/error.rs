@@ -153,6 +153,9 @@ struct Origin {
     refused: Option<String>,
     /// The HTTP status of the answer.
     status: Option<u16>,
+    /// The kinds of credentials held back from this server
+    /// ([`crate::credentials`]), for `--json`.
+    held_back: Vec<String>,
 }
 
 pub type Result<T, E = CliError> = std::result::Result<T, E>;
@@ -301,6 +304,12 @@ impl CliError {
         self.left_partly
     }
 
+    /// Name the kinds of credentials held back (`held_back` in `--json`).
+    pub fn with_held_back(mut self, kinds: Vec<String>) -> Self {
+        self.origin_mut().held_back = kinds;
+        self
+    }
+
     pub fn with_hint(mut self, hint: impl Into<String>) -> Self {
         self.hint = Some(hint.into());
         self
@@ -350,7 +359,8 @@ impl CliError {
     /// plus `candidates` for an ambiguous short id, `server_code` when the
     /// server named the error, `request_id` when a request failed, `land`
     /// for a reused land id, and `refused` for a request the server refused
-    /// before doing any work.
+    /// before doing any work, and `held_back`, the kinds of credentials not
+    /// sent to this server.
     pub fn to_json(&self) -> serde_json::Value {
         let mut e = serde_json::json!({
             "code": self.kind.code(),
@@ -375,6 +385,9 @@ impl CliError {
         }
         if let Some(r) = self.refused() {
             e["refused"] = serde_json::json!(r);
+        }
+        if let Some(h) = self.origin.as_ref().filter(|o| !o.held_back.is_empty()) {
+            e["held_back"] = serde_json::json!(h.held_back);
         }
         serde_json::json!({ "error": e })
     }
