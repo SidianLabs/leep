@@ -21,8 +21,8 @@ env:
 jobs:
   sweep:
     runs-on: ubuntu-latest
-    # The build, then two passes (forced lazy, then the eager tests) of up
-    # to LEEP_SWEEP_TIMEOUT each.
+    # The build (uncached), then two passes (forced lazy, then the eager
+    # tests) of up to LEEP_SWEEP_TIMEOUT each.
     timeout-minutes: 330
     env:
       LEEP_SWEEP_TIMEOUT: 150m
@@ -33,7 +33,9 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: rustup show active-toolchain || rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
+      # No rust-cache: the repository's caches are already over GitHub's
+      # 10 GB, and another large one would push out those that keep the
+      # normal runs short. A night builds from scratch instead.
       - run: scripts/lazy-read-sweep.sh --keep sweep-out
       # sites: every logged site; unlisted: the ones no line allows;
       # unused: lines no site used; lazy.log, eager.log: the test runs.
