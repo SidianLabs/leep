@@ -14,7 +14,11 @@
 //!   or in a file the output lists as discarded; the count is that list's;
 //! - the last run's list names every path whose edit is gone, also those
 //!   a killed earlier run threw away (the kills include one after the
-//!   abort's last write, before it saves).
+//!   abort's last write, before it saves), with a listed path edited
+//!   between the killed run and the rerun too;
+//! - discarded, kept, not reached and replaced never contradict each other
+//!   or the folder: a discarded path is as the base has it, every path
+//!   that differs from the base is kept.
 #![cfg(unix)]
 
 mod common;
@@ -154,6 +158,8 @@ struct World {
     base: ChangesetId,
     /// `p.txt` on the other side of the operation.
     theirs: Option<String>,
+    /// The base has an ignore rule for `p.txt`.
+    ignored: bool,
 }
 
 /// The change goes from `x` to `c` at `p.txt` and from `l5` to `c5` in
@@ -205,6 +211,7 @@ fn world(c: Case) -> World {
         rev,
         base,
         theirs,
+        ignored: c.ignored,
     }
 }
 
@@ -389,6 +396,23 @@ impl Run<'_> {
         self.mine.push((path.to_string(), bytes));
     }
 
+    /// An edit of `path` between a killed abort and its rerun. Writing over
+    /// the user's own edit drops it by their own hand; an edit the killed
+    /// run already threw away must still be named.
+    fn edit_between(&mut self, path: &str) {
+        let abs = self.dir.join(path);
+        if abs.is_dir() {
+            return;
+        }
+        if let Ok(now) = fs::read(&abs) {
+            self.mine.retain(|(p, b)| !(p == path && contains(&now, b)));
+        }
+        self.serial += 1;
+        let bytes = format!("the user's edit between runs {}\n", self.serial).into_bytes();
+        fs::write(&abs, &bytes).unwrap();
+        self.mine.push((path.to_string(), bytes));
+    }
+
     fn move_out(&mut self, path: &str) {
         self.serial += 1;
         let to = self.aside.join(self.serial.to_string()).join(path);
@@ -446,6 +470,7 @@ struct Count {
     refusals_followed: usize,
     discarded: usize,
     kept: usize,
+    replaced: usize,
 }
 
 #[test]
@@ -490,14 +515,22 @@ fn every_combination_at_a_stop_keeps_the_users_other_work() {
         n.refusals_followed += c.refusals_followed;
         n.discarded += c.discarded;
         n.kept += c.kept;
+        n.replaced += c.replaced;
     }
     println!(
         "abort table: {} setups, {} runs ({} with the operation killed while it wrote, {} \
          with the abort killed and run again), {} refusals followed, {} paths discarded, {} \
-         kept",
-        n.setups, n.runs, n.op_kills, n.abort_kills, n.refusals_followed, n.discarded, n.kept
+         kept, {} put back by a killed run and edited since",
+        n.setups,
+        n.runs,
+        n.op_kills,
+        n.abort_kills,
+        n.refusals_followed,
+        n.discarded,
+        n.kept,
+        n.replaced
     );
-    assert!(n.runs > 1000 && n.op_kills > 0 && n.abort_kills > 0);
+    assert!(n.runs > 1000 && n.op_kills > 0 && n.abort_kills > 0 && n.replaced > 0);
 }
 
 fn one_case(c: Case, n: &mut Count) {
@@ -515,27 +548,39 @@ fn one_case(c: Case, n: &mut Count) {
     let mut k = 0;
     for op_kill in [None, Some(P), Some("f.txt")] {
         for abort_kill in [None, Some(P), Some("f.txt"), Some(ABORT_WRITTEN)] {
+            let betweens: &[Option<&str>] = match abort_kill {
+                None => &[None],
+                Some(_) => &[None, Some(P), Some("f.txt")],
+            };
             for act in ACTS {
-                k += 1;
-                let what = format!("{c:?} op kill {op_kill:?} {act:?} abort kill {abort_kill:?}");
-                one_run(&w, c, &before, k, op_kill, act, abort_kill, &what, n);
+                for &between in betweens {
+                    k += 1;
+                    let what = format!(
+                        "{c:?} op kill {op_kill:?} {act:?} abort kill {abort_kill:?} edit \
+                         between {between:?}"
+                    );
+                    let kills = (op_kill, abort_kill, between);
+                    one_run(&w, c, &before, k, kills, act, &what, n);
+                }
             }
         }
     }
 }
 
+/// `kills`: where the operation is killed, where the abort is, and the
+/// path edited between the killed abort and its rerun.
 #[allow(clippy::too_many_arguments)]
 fn one_run(
     w: &World,
     c: Case,
     before: &Path,
     k: usize,
-    op_kill: Option<&str>,
+    kills: (Option<&str>, Option<&str>, Option<&str>),
     act: Act,
-    abort_kill: Option<&str>,
     what: &str,
     n: &mut Count,
 ) {
+    let (op_kill, abort_kill, between) = kills;
     let dir = w.tmp.path().join(format!("run{k}"));
     copy_dir(before, &dir);
     let mut r = Run {
@@ -672,6 +717,9 @@ fn one_run(
             Ran::Killed => {
                 n.abort_kills += 1;
                 r.reopen();
+                if let Some(p) = between {
+                    r.edit_between(p);
+                }
             }
             Ran::Done(0, _) => return, // never got there: as without
             Ran::Refused(e) => {
@@ -731,6 +779,8 @@ fn check(r: &Run, d: &serde_json::Value, n: &mut Count) {
     assert_eq!(st.base, Some(r.w.base), "{what}");
     let gone = strings(&d["discarded_paths"]);
     let kept = strings(&d["kept_paths"]);
+    let not_reached = strings(&d["not_reached_paths"]);
+    let replaced = strings(&d["replaced_paths"]);
     assert_eq!(
         d["discarded"].as_u64(),
         Some(gone.len() as u64),
@@ -742,6 +792,20 @@ fn check(r: &Run, d: &serde_json::Value, n: &mut Count) {
     );
     n.discarded += gone.len();
     n.kept += kept.len();
+    n.replaced += replaced.len();
+    // The lists agree with each other.
+    for p in &gone {
+        assert!(
+            !not_reached.contains(p) && !replaced.contains(p),
+            "{what}: {p} both discarded and kept: {d}"
+        );
+    }
+    for p in not_reached.iter().chain(&replaced) {
+        assert!(
+            kept.contains(p),
+            "{what}: {p} kept but not in kept_paths: {d}"
+        );
+    }
     // The folder: the base, and the user's own changes.
     let disk = walk(&r.dir);
     let is_mine = |b: &[u8]| r.mine.iter().any(|(_, m)| contains(b, m));
@@ -778,13 +842,40 @@ fn check(r: &Run, d: &serde_json::Value, n: &mut Count) {
             );
         }
     }
+    // And with the folder: a discarded path is as the base has it, and
+    // every path that differs from the base is kept (but an ignored file
+    // the base lacks, which status does not list).
+    let differs = |p: &str| disk.get(p).map(|b| Hash::of_blob(b)) != base.get(p).copied();
+    for p in &gone {
+        assert!(
+            !differs(p),
+            "{what}: {p} discarded but not as the base has it: {d}"
+        );
+    }
+    let paths: BTreeSet<&String> = base.keys().chain(disk.keys()).collect();
+    for p in paths {
+        let under = p == P || p.starts_with(&format!("{P}/"));
+        let hidden = r.w.ignored && under && !base.contains_key(p);
+        if differs(p) && !hidden {
+            assert!(
+                kept.contains(p),
+                "{what}: {p} differs from the base, not in kept: {d}"
+            );
+        }
+    }
+    for p in &kept {
+        assert!(
+            differs(p),
+            "{what}: {p} in kept_paths, as the base has it: {d}"
+        );
+    }
     // Every edit no longer in the folder, and not moved out by the test,
     // is in the last run's list, whichever run threw it away.
     for (path, bytes) in &r.mine {
         let top = path.split('/').next().unwrap_or(path);
         if disk.get(path) != Some(bytes) && !r.moved.contains(top) && !r.moved.contains(path) {
             assert!(
-                gone.iter().any(|g| g == top || g == path),
+                gone.iter().chain(&replaced).any(|g| g == top || g == path),
                 "{what}: the user's {path} is gone and not named as discarded ({d})"
             );
         }
@@ -796,7 +887,7 @@ fn check(r: &Run, d: &serde_json::Value, n: &mut Count) {
             .values()
             .chain(aside.values())
             .any(|b| contains(b, bytes))
-            || gone.iter().any(|g| g == path)
+            || gone.iter().chain(&replaced).any(|g| g == path)
             || r.committed.is_some_and(|c| r.holds(c, bytes));
         assert!(
             found,

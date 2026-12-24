@@ -105,16 +105,25 @@ pub fn abort(ctx: &mut Ctx, what: &str) -> Result<i32> {
         (None, Some(p)) => (p.wrote.clone(), p.added.clone()),
         (None, None) => (None, Vec::new()),
     };
-    let sure = wrote.is_some();
     let cut = state.overlaying.is_some();
-    // Run again after a cut-off: what the earlier run threw away, saved
-    // before its first write, is named with what this run throws away.
-    let earlier: Vec<String> = state
-        .overlaying
-        .as_ref()
-        .filter(|o| o.aborting)
-        .map(|o| o.discarded.clone())
-        .unwrap_or_default();
+    let rerun = state.overlaying.as_ref().filter(|o| o.aborting);
+    // The first run records `wrote` where an older leep left none, so a
+    // rerun takes whether it is sure from what the first run saved.
+    let sure = match rerun {
+        Some(o) => !o.unsure,
+        None => wrote.is_some(),
+    };
+    // Run again after a cut-off: the paths the earlier run meant to throw
+    // away (saved before its first write), and those it did put back.
+    let earlier: Vec<String> = rerun.map(|o| o.discarded.clone()).unwrap_or_default();
+    let progress = Progress::of(&ctx.wc);
+    let put_back_before: BTreeSet<String> = match rerun {
+        Some(_) => progress.read(),
+        None => {
+            progress.clear()?;
+            BTreeSet::new()
+        }
+    };
     let mut ours: BTreeSet<String> = added
         .into_iter()
         .chain(wrote.iter().flat_map(|w| w.keys().cloned()))
@@ -147,7 +156,27 @@ pub fn abort(ctx: &mut Ctx, what: &str) -> Result<i32> {
             not_reached.push(p);
         }
     }
-    let all_gone: Vec<String> = earlier
+    // An earlier path is the earlier run's to name once it was put back:
+    // recorded as written, or (killed between the write and the record)
+    // as the base has it now. One edited since keeps that edit, and both
+    // facts are said.
+    let this_run: BTreeSet<&str> = back.iter().map(|(p, _)| p.as_str()).collect();
+    let mut replaced: Vec<String> = Vec::new();
+    let mut gone: BTreeSet<String> = this_run.iter().map(|p| p.to_string()).collect();
+    for p in &earlier {
+        if this_run.contains(p.as_str()) {
+            continue;
+        }
+        let as_base = on_disk(&ctx.wc, p)? == ctx.wc.state.files.get(p).map(|f| f.content);
+        if as_base {
+            gone.insert(p.clone());
+        } else if put_back_before.contains(p) {
+            replaced.push(p.clone());
+        }
+    }
+    // Said once: it was reached, by the earlier run.
+    not_reached.retain(|p| !replaced.contains(p));
+    let planned: Vec<String> = earlier
         .iter()
         .cloned()
         .chain(back.iter().map(|(p, _)| p.clone()))
@@ -160,7 +189,8 @@ pub fn abort(ctx: &mut Ctx, what: &str) -> Result<i32> {
             base: state.base,
             paths: back.iter().map(|(p, _)| p.clone()).collect(),
             aborting: true,
-            discarded: all_gone.clone(),
+            discarded: planned,
+            unsure: !sure,
         });
         let left: BTreeMap<String, Option<Hash>> = back.iter().cloned().collect();
         if let Some(m) = &mut state.merge_in_progress {
@@ -171,7 +201,9 @@ pub fn abort(ctx: &mut Ctx, what: &str) -> Result<i32> {
         }
         ctx.wc.save_state()?;
     }
-    super::restore::put_back_checked(ctx, &back, &format!("leep {what} --abort"))?;
+    super::restore::put_back_checked(ctx, &back, &format!("leep {what} --abort"), &mut |p| {
+        progress.add(p)
+    })?;
     // For the tests of a kill after the last write, before the final save.
     crate::materialize::test_hook::before_write(ABORT_WRITTEN);
     let state = &mut ctx.wc.state;
@@ -182,18 +214,25 @@ pub fn abort(ctx: &mut Ctx, what: &str) -> Result<i32> {
     state.sides.clear();
     state.overlaying = None;
     ctx.wc.save_state()?;
-    let gone: HashSet<&str> = all_gone.iter().map(String::as_str).collect();
-    let discarded: Vec<&str> = all_gone.iter().map(String::as_str).collect();
+    progress.remove();
+    let discarded: Vec<&str> = gone.iter().map(String::as_str).collect();
+    // Every path that still differs from the base: what status saw, but
+    // what this run put back, and the paths edited since an earlier run
+    // put them back (an ignored one too).
     let kept: Vec<&str> = entries
         .iter()
         .map(|e| e.path.as_str())
-        .filter(|p| !gone.contains(p))
+        .filter(|p| !this_run.contains(p))
+        .chain(replaced.iter().map(String::as_str))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
         .collect();
     if ctx.json {
         print_json(&serde_json::json!({
             "status": "aborted", "operation": what, "base": base,
             "discarded": discarded.len(), "discarded_paths": discarded,
             "kept_paths": kept, "not_reached_paths": not_reached, "sure": sure,
+            "replaced_paths": replaced,
         }))?;
         return Ok(0);
     }
@@ -207,6 +246,13 @@ pub fn abort(ctx: &mut Ctx, what: &str) -> Result<i32> {
             format!(": {}", discarded.join(", "))
         }
     );
+    if !replaced.is_empty() {
+        outln!(
+            "An earlier run of this abort threw away the {what}'s change at {}; the edit made \
+             there since is kept as it is",
+            replaced.join(", ")
+        );
+    }
     if !not_reached.is_empty() {
         outln!(
             "Kept as they are, as the {what} was cut off before it wrote them or they were \
@@ -217,7 +263,7 @@ pub fn abort(ctx: &mut Ctx, what: &str) -> Result<i32> {
     let other: Vec<&str> = kept
         .iter()
         .copied()
-        .filter(|p| !not_reached.iter().any(|n| n == p))
+        .filter(|p| !not_reached.iter().any(|n| n == p) && !replaced.iter().any(|r| r == p))
         .collect();
     if !other.is_empty() {
         if sure {
@@ -235,4 +281,45 @@ pub fn abort(ctx: &mut Ctx, what: &str) -> Result<i32> {
         }
     }
     Ok(0)
+}
+
+/// The paths a cut-off abort has put back, one JSON string per line in
+/// `.leep/abort-progress`, each added once it is written: a rerun names
+/// as discarded only what was really put back. Appending keeps it cheap
+/// where saving the state after each path would not be.
+struct Progress(PathBuf);
+
+impl Progress {
+    fn of(wc: &crate::state::WorkCopy) -> Self {
+        Progress(wc.root.join(".leep").join("abort-progress"))
+    }
+
+    fn read(&self) -> BTreeSet<String> {
+        std::fs::read_to_string(&self.0)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| serde_json::from_str::<String>(l).ok())
+            .collect()
+    }
+
+    fn clear(&self) -> Result<()> {
+        match std::fs::remove_file(&self.0) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        }
+    }
+
+    fn add(&self, path: &str) -> Result<()> {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.0)?;
+        writeln!(f, "{}", serde_json::to_string(path).unwrap_or_default())?;
+        Ok(())
+    }
+
+    fn remove(&self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }

@@ -225,11 +225,12 @@ pub(crate) const DIR_ON_DISK: Hash = Hash([0xff; 32]);
 /// as [`on_disk`] gives it): it is looked at again just before it is
 /// written, so an edit made since it was looked at is never written over.
 /// Every blob is fetched before the first write. `again` is the command
-/// that looks anew.
+/// that looks anew; `done` is told each path once it is written.
 pub(crate) fn put_back_checked(
     ctx: &mut Ctx,
     paths: &[(String, Option<Hash>)],
     again: &str,
+    done: &mut dyn FnMut(&str) -> Result<()>,
 ) -> Result<()> {
     for (p, _) in paths {
         if let Some(f) = ctx.wc.state.files.get(p) {
@@ -262,6 +263,7 @@ pub(crate) fn put_back_checked(
                     remove_file(&ctx.wc.root, &abs)?;
                 }
             }
+            done(p)?;
         }
         Ok(())
     })();

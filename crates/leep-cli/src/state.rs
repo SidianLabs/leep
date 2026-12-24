@@ -423,6 +423,10 @@ pub struct Overlaying {
     /// run already put back.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub discarded: Vec<String>,
+    /// With `aborting`: the stop was recorded by an older leep, without
+    /// `wrote`, which the abort fills in; a rerun stays as unsure.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unsure: bool,
 }
 
 /// Commits left behind that are remembered.

@@ -601,6 +601,7 @@ pub fn apply_with(
             paths: todo.iter().map(|p| p.to_string()).collect(),
             aborting: false,
             discarded: Vec::new(),
+            unsure: false,
         });
         if let Some(p) = &pending {
             p.record(&mut ctx.wc.state);
@@ -743,6 +744,7 @@ pub fn apply_with(
                     paths: done.failed.iter().map(|l| l.path.clone()).collect(),
                     aborting: false,
                     discarded: Vec::new(),
+                    unsure: false,
                 });
                 if let Some(p) = &pending {
                     p.record(&mut ctx.wc.state);

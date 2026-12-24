@@ -597,8 +597,17 @@ means `false`), so that a cut-off abort is named as one, and the optional
 `discarded` (the paths the abort throws away, recorded before its first
 write; absent means none), so that the run that finishes a cut-off abort
 names them too. A merge or pick whose write stopped and could not put back
-every file stays recorded next to `overlaying`. An older leep ignores the
-new fields.
+every file stays recorded next to `overlaying`. `overlaying` also gains the
+optional `unsure` (`true` when the abort's stop was recorded without
+`wrote`, which the abort fills in before its first write; absent means
+`false`), so that a rerun still says it cannot be sure. While an abort runs,
+`.leep/abort-progress` lists each path it has put back, one JSON string per
+line, appended once the path is written; a rerun reads it to name as
+discarded only what was put back, and the finished abort removes it.
+
+An older leep ignores the new fields. Its `--abort` on such a state does
+what it always did: it puts the whole working copy back to the base and
+drops every other uncommitted edit, the ones a newer leep would keep too.
 
 ## SQL schema (leep-meta)
 

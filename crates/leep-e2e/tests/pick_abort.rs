@@ -301,6 +301,51 @@ fn an_older_leeps_stop_keeps_what_it_cannot_be_sure_of_and_says_so() {
     );
 }
 
+/// The abort of an older leep's stop fills in `wrote` before its first
+/// write; killed there and run again, it is still not sure and says so.
+#[test]
+fn an_older_leeps_stop_stays_unsure_when_its_abort_runs_again() {
+    for json in [false, true] {
+        let s = stopped("revert");
+        let path = s.wc.join(".leep/state.json");
+        let mut state: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let pick = state["pick_in_progress"].as_object_mut().unwrap();
+        assert!(pick.remove("wrote").is_some(), "{state}");
+        fs::write(&path, serde_json::to_vec(&state).unwrap()).unwrap();
+        write(&s.wc, "g.txt", "the user's g\n");
+        killed_at(
+            &s,
+            &["revert", "--abort"],
+            ("LEEP_DEBUG_PAUSE_BEFORE_WRITE", "f.txt"),
+            "leep: paused before writing f.txt",
+        );
+        let args: &[&str] = if json {
+            &["--json", "revert", "--abort"]
+        } else {
+            &["revert", "--abort"]
+        };
+        let out = s.client.run(&s.wc, args);
+        let all = format!("{}{}", stdout(&out), stderr(&out));
+        assert_eq!(out.status.code(), Some(0), "{all}");
+        if json {
+            let d: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(d["sure"], false, "{d}");
+            assert_eq!(d["discarded_paths"], serde_json::json!(["f.txt"]), "{d}");
+            assert_eq!(
+                d["kept_paths"],
+                serde_json::json!(["a_main.txt", "g.txt"]),
+                "{d}"
+            );
+        } else {
+            assert!(
+                all.contains("This revert was started by an older leep"),
+                "{all}"
+            );
+        }
+    }
+}
+
 /// Run `args` with `env` set, and kill it once it prints `line` on stderr.
 fn killed_at(s: &Setup, args: &[&str], env: (&str, &str), line: &str) {
     let mut child = s

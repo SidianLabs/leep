@@ -1201,7 +1201,8 @@ sync` brings the folder up to where B moved). No ref is made.
 
 While it is stopped, `land` (with or without `--ref` or `--squash`),
 `switch`, `merge`, `rebase`, `sync`, `reset` (hard too), `checkout` (forced
-too), `cherry-pick` (and its `--abort`), `revert`, `amend`, `stash`,
+too), `cherry-pick` and `revert` (and the `--abort` of both, and of
+`merge`), `amend`, `stash`,
 `apply` and `bisect` refuse and name `--continue` and `--abort`; so do the
 ref writes that would act on B or put a ref on a copy: `branch -d`/`-D` of
 B or NAME, `undo` of B, NAME or the target, `branch NAME`, `tag NAME` and
@@ -1222,7 +1223,11 @@ copying: the copies made so far are held by no ref) or the journal, which
 finishes; `--abort` goes back and leaves NAME, which is complete. Killed
 while a stop writes its files, the files are a mix: `--continue` refuses
 and names `--abort`, which removes the files the restack added and puts
-the rest back. `--abort` records that it is under way, with what it found,
+the rest back; every other command that refuses (`commit`, `status`,
+`restore` and `resolve` too) names `leep restack --abort`, not the pick the
+stop is recorded as. A file edited since at a path the stop had not yet
+written is yours: `--abort` refuses and offers to move it out of the folder
+to keep it, or to delete it to drop the edit. `--abort` records that it is under way, with what it found,
 in one save before its first write; killed after that, `--continue`,
 `commit` and `status` refuse and `--abort` runs again to the end. Run
 again, it looks at the disk anew and names what the earlier run threw away
@@ -1727,8 +1732,8 @@ created is removed, an ignored one too. Every other change stays as it is,
 and the output names both lists: `Aborted the cherry-pick; ... (2 changes
 discarded: a.txt, b.txt)`, then `Kept as they are, as the cherry-pick did not
 write them: c.txt`. `--json` gives `discarded` (the count of the discarded
-paths only), `discarded_paths`, `kept_paths`, `not_reached_paths` and
-`sure`.
+paths only), `discarded_paths`, `kept_paths` (every path that still
+differs from the base), `not_reached_paths`, `replaced_paths` and `sure`.
 
 The operation records every path it writes, with the content it writes
 there, before its first write. When it was cut off while writing, a path goes
@@ -1739,11 +1744,16 @@ The abort records the paths it puts back before its first write, too: while
 it is cut off, other commands refuse and name `leep cherry-pick --abort`,
 which runs it again to the end. Each path is looked at again just before it is
 written, so a file edited after the abort looked at it is not written over:
-the abort stops and says so, and running it again keeps that file. The list
-of discarded paths is recorded before the first write as well, so the run
-that finishes a cut-off abort names what the earlier run threw away along
-with its own. While a write is cut off, `leep restore` and `leep resolve`
-refuse too.
+the abort stops and says so, and running it again keeps that file. Each
+path is recorded as it is put back, so the run that finishes a cut-off
+abort names what the earlier run threw away along with its own. A path the
+earlier run put back and you edited since keeps your new edit, and the
+output says both (`An earlier run of this abort threw away the
+cherry-pick's change at a.txt; the edit made there since is kept as it
+is`; `replaced_paths` in `--json`, and in `kept_paths`). A path the earlier
+run had not reached is only kept. A stop recorded by an older leep stays
+`sure: false` on the rerun. While a write is cut off, `leep restore` and
+`leep resolve` refuse too.
 
 When the operation stops part way and cannot put back every file it wrote
 (a folder that became read-only, say), it stays recorded with them, so

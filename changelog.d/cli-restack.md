@@ -12,7 +12,9 @@
   before writing anything that would overwrite your own work, and names
   the commits made while stopped). No ref is made
   until the last copy, and other commands that move the base or land refuse
-  meanwhile. `--dry-run` prints the plan.
+  meanwhile, as do `merge`, `cherry-pick` and `revert --abort`; after a kill
+  while it wrote files, every refusal names `leep restack --abort`.
+  `--dry-run` prints the plan.
 - **Fixed.** At a stop of `leep merge`, `cherry-pick`, `revert` or
   `restack`, a file the other side adds that an ignore rule matches is
   listed by `leep status` and kept by the commit that ends the stop;
