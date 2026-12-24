@@ -10,3 +10,5 @@
   head it read. A merge with resolved conflicts or edits is refused as
   before. If the squash then stops, a note says where things stand, and
   running it again goes on from there.
+- **Docs.** `docs/ROADMAP.md` ticks the guard and says which conflicts get
+  their own code today.
