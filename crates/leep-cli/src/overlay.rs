@@ -1345,6 +1345,7 @@ pub fn move_stack(ctx: &Ctx, base: ChangesetId, head: ChangesetId) -> Result<Mov
                 commit: *c,
                 landed_as: Some(copy),
                 reverted_by: None,
+                revert: crate::landed::RevertCheck::NotAsked,
                 why: "landed",
             });
             continue;
@@ -1358,6 +1359,7 @@ pub fn move_stack(ctx: &Ctx, base: ChangesetId, head: ChangesetId) -> Result<Mov
                     commit: *c,
                     landed_as: None,
                     reverted_by: None,
+                    revert: crate::landed::RevertCheck::NotAsked,
                     why: "empty",
                 });
             }

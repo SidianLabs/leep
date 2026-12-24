@@ -171,7 +171,8 @@ pub fn run(ctx: &mut Ctx, target: Option<&str>, args: &SquashArgs) -> Result<i32
         eprintln!("landing {} on {target}", short(id));
     }
     let result = land_creating(ctx, id, target, false);
-    let (resp, _) = result.map_err(|e| review_guidance(ctx, e, target))?;
+    let (reply, _) = result.map_err(|e| review_guidance(ctx, e, target))?;
+    let resp = reply.answer;
     match &resp {
         LandResponse::Landed {
             landed, rebased, ..

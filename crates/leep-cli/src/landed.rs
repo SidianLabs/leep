@@ -4,7 +4,7 @@
 //! second, empty copy that the next land sends (ADR 0135).
 
 use leep_core::api::{LandedCopiesRequest, FEATURE_LANDED_COPIES, MAX_LANDED_COPIES};
-use leep_core::changeset::EXTRA_REVERT_OF;
+use leep_core::changeset::{EXTRA_REBASED_FROM, EXTRA_REVERT_OF};
 use leep_core::ChangesetId;
 use serde::Serialize;
 
@@ -14,7 +14,7 @@ use crate::error::{CliError, Result};
 use crate::fmt::short;
 
 /// How far back from the head a revert of a landed copy is looked for.
-const REVERT_SCAN: u32 = 200;
+pub(crate) const REVERT_SCAN: u32 = 200;
 
 /// A local commit left out of a replay.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -27,6 +27,9 @@ pub struct Skipped {
     /// `landed_as`: the commit's change is then not there.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reverted_by: Option<ChangesetId>,
+    /// What the revert lookup found and covered.
+    #[serde(skip)]
+    pub revert: RevertCheck,
     /// `landed` (the target has its copy, whatever became of it since) or
     /// `empty` (replayed onto the target, it changes nothing).
     pub why: &'static str,
@@ -37,19 +40,13 @@ impl Skipped {
     /// known: a copy that landed may have been reverted since.
     pub fn line(&self, target: &str) -> String {
         let commit = short(self.commit);
-        match (self.landed_as, self.reverted_by) {
-            (Some(copy), Some(r)) => format!(
-                "Skipped {commit}: it landed on {target} as {}, which {} reverted since; \
-                 `leep revert {r}` brings its change back",
+        match self.landed_as {
+            Some(copy) => format!(
+                "Skipped {commit}: it landed on {target} as {}{}",
                 short(copy),
-                short(r)
+                self.revert.suffix(target)
             ),
-            (Some(copy), None) => format!(
-                "Skipped {commit}: it landed on {target} as {} (if that is reverted later, \
-                 `leep revert` of the revert brings it back)",
-                short(copy)
-            ),
-            (None, _) => format!(
+            None => format!(
                 "Skipped {commit}: replayed onto {target} it changes nothing, as {target} \
                  already has its change"
             ),
@@ -118,37 +115,269 @@ fn ask_in_chunks(
     Ok(out)
 }
 
-/// Fill in [`Skipped::reverted_by`]: the newest changeset in `head`'s
-/// recent history whose `leep.revert_of` names a landed copy (or the
-/// commit itself). One log request, only when something was left out as
-/// landed. Best effort: a failure leaves them unset.
+/// Fill in [`Skipped::reverted_by`] and [`Skipped::revert`]: the revert in
+/// `head`'s recent history that keeps a landed copy's change out, if one
+/// does. The change is looked for by the copy's ids and the commit's, as
+/// one change: when both have a revert standing, reverting either alone is
+/// not enough, and none is named. One log request, only when something was
+/// left out as landed, and a read of each such commit's record.
 pub fn note_reverts(ctx: &Ctx, head: ChangesetId, skipped: &mut [Skipped]) {
     if !skipped.iter().any(|s| s.landed_as.is_some()) {
         return;
     }
-    let q = LogQuery {
-        limit: Some(REVERT_SCAN),
-        ..LogQuery::default()
-    };
-    let Ok(log) = ctx.client.log(&head, &q) else {
-        return;
-    };
+    let log = recent_reverts(ctx, head);
     for s in skipped.iter_mut() {
         let Some(copy) = s.landed_as else {
             continue;
         };
-        let names = [copy.to_string(), s.commit.to_string()];
-        s.reverted_by = log
-            .entries
-            .iter()
-            .find(|e| {
-                e.changeset
-                    .extra
-                    .get(EXTRA_REVERT_OF)
-                    .is_some_and(|r| names.contains(r))
-            })
-            .map(|e| e.id);
+        s.revert = match &log {
+            None => RevertCheck::Failed,
+            Some(log) => {
+                let mut ids = vec![copy, s.commit];
+                let read = ctx.cache.changeset(&ctx.client, &s.commit);
+                if let Ok(info) = &read {
+                    ids.extend(copied_from(&info.changeset.extra));
+                }
+                RevertCheck::Read(look(log, &ids, &[copy], read.is_ok()))
+            }
+        };
+        s.reverted_by = s.revert.standing();
     }
+}
+
+/// One changeset of a head's recent history, as reverts are read from it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Entry {
+    pub id: ChangesetId,
+    /// `leep.revert_of`: the id the reverted changeset had when the revert
+    /// was made. A rebase keeps it, so a revert landed as a copy names the
+    /// reverted changeset's local id, not its copy's.
+    pub revert_of: Option<ChangesetId>,
+    /// `leep.rebased_from`: the ids it was copied from.
+    pub copied_from: Vec<ChangesetId>,
+}
+
+/// A head's last [`REVERT_SCAN`] changesets, newest first.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecentLog {
+    pub entries: Vec<Entry>,
+    /// Shorter than the scan: the head's whole history.
+    pub whole: bool,
+}
+
+/// The ids `extra`'s `leep.rebased_from` names. That field is a claim any
+/// client can write: here it only chooses which revert a command names in
+/// its words, and nothing is decided by it.
+pub fn copied_from(extra: &std::collections::BTreeMap<String, String>) -> Vec<ChangesetId> {
+    extra
+        .get(EXTRA_REBASED_FROM)
+        .map(|ids| {
+            ids.split(',')
+                .filter_map(|id| id.trim().parse().ok())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// `head`'s recent history for [`look`]. `None` when the server cannot say.
+pub fn recent_reverts(ctx: &Ctx, head: ChangesetId) -> Option<RecentLog> {
+    let q = LogQuery {
+        limit: Some(REVERT_SCAN),
+        ..LogQuery::default()
+    };
+    let log = ctx.client.log(&head, &q).ok()?;
+    let entries: Vec<Entry> = log
+        .entries
+        .into_iter()
+        .map(|e| Entry {
+            id: e.id,
+            revert_of: e
+                .changeset
+                .extra
+                .get(EXTRA_REVERT_OF)
+                .and_then(|id| id.trim().parse().ok()),
+            copied_from: copied_from(&e.changeset.extra),
+        })
+        .collect();
+    Some(RecentLog {
+        whole: entries.len() < REVERT_SCAN as usize,
+        entries,
+    })
+}
+
+/// What a head's recent history says about reverts of one change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reverts {
+    /// No changeset there reverts it.
+    NoneFound,
+    /// Reverting this one alone brings its change back.
+    Standing(ChangesetId),
+    /// Reverted and brought back again, or reverted twice over, so no
+    /// single revert is the way back.
+    Other,
+}
+
+impl Reverts {
+    pub fn standing(self) -> Option<ChangesetId> {
+        match self {
+            Reverts::Standing(r) => Some(r),
+            _ => None,
+        }
+    }
+}
+
+/// What a look for reverts of one change found, and what it covered.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Looked {
+    pub reverts: Reverts,
+    /// The ids the change was looked for by.
+    pub ids: Vec<ChangesetId>,
+    /// Every id the change can have in the history was known.
+    pub complete: bool,
+    /// The history read was the head's whole history.
+    pub whole: bool,
+}
+
+/// The revert lookup for one change, as a command reports it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum RevertCheck {
+    /// Not looked for.
+    #[default]
+    NotAsked,
+    /// The head's recent history could not be read.
+    Failed,
+    Read(Looked),
+}
+
+impl RevertCheck {
+    /// The revert that alone brings the change back, if one was found.
+    pub fn standing(&self) -> Option<ChangesetId> {
+        match self {
+            RevertCheck::Read(l) => l.reverts.standing(),
+            _ => None,
+        }
+    }
+
+    /// What a line about the change adds: the revert and the way back, or
+    /// what was looked for and not found. Never that there is no revert
+    /// when the look did not cover every id or the whole history.
+    pub fn suffix(&self, target: &str) -> String {
+        let l = match self {
+            RevertCheck::NotAsked => return String::new(),
+            RevertCheck::Failed => {
+                return format!("; whether {target} reverted it since could not be looked up")
+            }
+            RevertCheck::Read(l) => l,
+        };
+        match l.reverts {
+            Reverts::Standing(r) => format!(
+                ", which {} reverted since; `leep revert {r}` brings its change back",
+                short(r)
+            ),
+            Reverts::Other => format!(
+                "; its reverts on {target} were reverted or repeated, so no one revert is named"
+            ),
+            Reverts::NoneFound if l.whole && l.complete => {
+                format!("; {target}'s history has no revert of it")
+            }
+            Reverts::NoneFound => {
+                let ids = l
+                    .ids
+                    .iter()
+                    .map(|id| short(*id))
+                    .collect::<Vec<_>>()
+                    .join(" or ");
+                let besides = if l.complete {
+                    ""
+                } else {
+                    ", and other ids it may have had were not known"
+                };
+                if l.whole {
+                    format!("; {target}'s history has no revert of it as {ids}{besides}")
+                } else {
+                    format!(
+                        "; no revert of it as {ids} is among {target}'s last {REVERT_SCAN} \
+                         changesets (older ones were not looked for){besides}"
+                    )
+                }
+            }
+        }
+    }
+}
+
+/// `ids` and, again until none is new, what the changesets of `log` known
+/// by one of them were copied from: a changeset is known by its own id and
+/// by those.
+fn known_by(log: &[Entry], ids: &[ChangesetId]) -> Vec<ChangesetId> {
+    let mut out: Vec<ChangesetId> = Vec::new();
+    // In order: the ids given first, as they came.
+    let mut todo: std::collections::VecDeque<ChangesetId> = ids.iter().copied().collect();
+    while let Some(id) = todo.pop_front() {
+        if out.contains(&id) {
+            continue;
+        }
+        out.push(id);
+        if let Some(e) = log.iter().find(|e| e.id == id) {
+            todo.extend(e.copied_from.iter().copied());
+        }
+    }
+    out
+}
+
+/// Reverts in `log` of the change known by `ids` ([`known_by`]). `unread`
+/// are ids among them whose own record was not read: unless they are in
+/// the log, what they were copied from is not known, and neither is
+/// whether a revert names that. `read_all` is false when a record that
+/// was asked for could not be read.
+///
+/// Reverts form a chain, each undoing the one before: an odd chain keeps
+/// the change out and its last link is the one to revert, an even one has
+/// put it back. Each link is known by all its ids, as a revert names the
+/// id the changeset it undoes had when it was made. Two reverts of one link
+/// (not copies of each other) make it ambiguous: reverting either alone may
+/// not be enough, so none is named.
+pub fn look(
+    log: &RecentLog,
+    ids: &[ChangesetId],
+    unread: &[ChangesetId],
+    read_all: bool,
+) -> Looked {
+    let entries = &log.entries;
+    let start = known_by(entries, ids);
+    let complete = read_all && unread.iter().all(|u| entries.iter().any(|e| e.id == *u));
+    let looked = |reverts| Looked {
+        reverts,
+        ids: start.clone(),
+        complete,
+        whole: log.whole,
+    };
+    let mut link = start.clone();
+    let mut chain = 0usize;
+    loop {
+        // Only changesets newer than the link's newest instance revert it.
+        let end = entries
+            .iter()
+            .position(|e| link.contains(&e.id))
+            .unwrap_or(entries.len());
+        let reverts: Vec<&Entry> = entries[..end]
+            .iter()
+            .filter(|e| e.revert_of.is_some_and(|of| link.contains(&of)))
+            .collect();
+        let Some(newest) = reverts.first() else {
+            break;
+        };
+        let next = known_by(entries, &[newest.id]);
+        if reverts.iter().any(|r| !next.contains(&r.id)) {
+            return looked(Reverts::Other);
+        }
+        link = next;
+        chain += 1;
+    }
+    looked(match chain {
+        0 => Reverts::NoneFound,
+        n if n % 2 == 1 => Reverts::Standing(link[0]),
+        _ => Reverts::Other,
+    })
 }
 
 /// Whether the server's `copy` of `original` changes nothing while
@@ -175,6 +404,126 @@ mod tests {
         ChangesetId(Hash::of_blob(n.to_string().as_bytes()))
     }
 
+    /// A history, newest first: (id, revert of, copied from).
+    fn log(entries: &[(ChangesetId, Option<ChangesetId>, &[ChangesetId])]) -> RecentLog {
+        RecentLog {
+            entries: entries
+                .iter()
+                .map(|(id, of, from)| Entry {
+                    id: *id,
+                    revert_of: *of,
+                    copied_from: from.to_vec(),
+                })
+                .collect(),
+            whole: true,
+        }
+    }
+
+    fn reverts(l: &RecentLog, ids: &[ChangesetId]) -> Reverts {
+        look(l, ids, &[], true).reverts
+    }
+
+    #[test]
+    fn a_revert_that_was_reverted_later_is_not_named() {
+        let (a, r, rr, rrr) = (id(1), id(2), id(3), id(4));
+        let once = log(&[(r, Some(a), &[]), (a, None, &[])]);
+        assert_eq!(reverts(&once, &[a]), Reverts::Standing(r));
+        let twice = log(&[
+            (rr, Some(r), &[]),
+            (id(9), None, &[]),
+            (r, Some(a), &[]),
+            (a, None, &[]),
+        ]);
+        assert_eq!(reverts(&twice, &[a]), Reverts::Other);
+        let thrice = log(&[(rrr, Some(rr), &[]), (rr, Some(r), &[]), (r, Some(a), &[])]);
+        assert_eq!(reverts(&thrice, &[a]), Reverts::Standing(rrr));
+        assert_eq!(reverts(&thrice, &[id(8)]), Reverts::NoneFound);
+    }
+
+    /// Two reverts of the same changeset: reverting either alone leaves
+    /// the other standing, so neither is named.
+    #[test]
+    fn two_reverts_of_one_changeset_name_none() {
+        let (a, r1, r2, rr) = (id(1), id(2), id(3), id(4));
+        let two = log(&[(r2, Some(a), &[]), (r1, Some(a), &[]), (a, None, &[])]);
+        assert_eq!(reverts(&two, &[a]), Reverts::Other);
+        let deeper = log(&[
+            (rr, Some(r1), &[]),
+            (r2, Some(a), &[]),
+            (r1, Some(a), &[]),
+            (a, None, &[]),
+        ]);
+        assert_eq!(reverts(&deeper, &[a]), Reverts::Other);
+        let none = log(&[(r1, None, &[]), (a, None, &[])]);
+        assert_eq!(reverts(&none, &[a]), Reverts::NoneFound);
+    }
+
+    /// A stack of `a` and its revert `r`, landed as copies `a2` and `r2`:
+    /// `r2` names `a`, not `a2`. The copy is known by both ids.
+    #[test]
+    fn a_revert_landed_as_a_copy_is_found_by_the_reverted_ones_old_id() {
+        let (a, r, a2, r2) = (id(1), id(2), id(3), id(4));
+        let l = log(&[(r2, Some(a), &[r]), (a2, None, &[a])]);
+        assert_eq!(reverts(&l, &[a2]), Reverts::Standing(r2));
+        // `a`, `r` and `rr` (of `r`) landed together: `rr2` brought the
+        // change back, so `r2` is not the way back.
+        let (rr, rr2) = (id(5), id(6));
+        let l = log(&[(rr2, Some(r), &[rr]), (r2, Some(a), &[r]), (a2, None, &[a])]);
+        assert_eq!(reverts(&l, &[a2]), Reverts::Other);
+    }
+
+    /// A revert of the copy and one of the original: two ways the change
+    /// is kept out, so reverting either alone is not enough.
+    #[test]
+    fn a_revert_of_the_copy_and_one_of_the_original_name_none() {
+        let (a, a2, r_copy, r_orig) = (id(1), id(2), id(3), id(4));
+        let l = log(&[
+            (r_orig, Some(a), &[]),
+            (r_copy, Some(a2), &[]),
+            (a2, None, &[a]),
+        ]);
+        assert_eq!(reverts(&l, &[a2]), Reverts::Other);
+        // A copy of a revert counts once.
+        let r_copy2 = id(5);
+        let l = log(&[
+            (r_copy2, Some(a2), &[r_copy]),
+            (r_copy, Some(a2), &[]),
+            (a2, None, &[a]),
+        ]);
+        assert_eq!(reverts(&l, &[a2]), Reverts::Standing(r_copy2));
+    }
+
+    /// When the ids are not all known, or the history read is not all of
+    /// it, the words never say there is no revert.
+    #[test]
+    fn a_look_that_did_not_cover_every_id_says_what_it_looked_for() {
+        let (a, c, x) = (id(1), id(2), id(3));
+        let mut l = log(&[(x, None, &[])]);
+        let unread = look(&l, &[c, a], &[c], true);
+        assert!(!unread.complete);
+        let line = RevertCheck::Read(unread).suffix("main");
+        assert!(
+            line.contains(&format!("as {} or {}", short(c), short(a))),
+            "{line}"
+        );
+        assert!(
+            line.contains("other ids it may have had were not known"),
+            "{line}"
+        );
+        l.whole = false;
+        let line = RevertCheck::Read(look(&l, &[a], &[], true)).suffix("main");
+        assert!(line.contains("older ones were not looked for"), "{line}");
+        let line = RevertCheck::Read(look(&l, &[a], &[], false)).suffix("main");
+        assert!(line.contains("were not known"), "{line}");
+        l.whole = true;
+        let line = RevertCheck::Read(look(&l, &[a], &[], true)).suffix("main");
+        assert_eq!(line, "; main's history has no revert of it");
+        assert_eq!(
+            RevertCheck::Failed.suffix("main"),
+            "; whether main reverted it since could not be looked up"
+        );
+    }
+
     #[test]
     fn a_long_stack_is_asked_in_order_in_chunks() {
         let stack: Vec<ChangesetId> = (0..MAX_LANDED_COPIES * 2 + 3).map(id).collect();
@@ -197,18 +546,36 @@ mod tests {
 
     #[test]
     fn the_lines_say_only_what_is_known() {
-        let s = |landed_as, reverted_by, why| Skipped {
+        let s = |landed_as, revert| Skipped {
             commit: id(1),
             landed_as,
-            reverted_by,
-            why,
+            reverted_by: None,
+            revert,
+            why: "landed",
         };
-        let line = s(Some(id(2)), None, "landed").line("main");
-        assert!(line.contains("it landed on main as"), "{line}");
+        let line = s(Some(id(2)), RevertCheck::NotAsked).line("main");
+        assert!(
+            line.ends_with(&format!("it landed on main as {}", short(id(2)))),
+            "{line}"
+        );
         assert!(!line.contains("already on main"), "{line}");
-        let line = s(Some(id(2)), Some(id(3)), "landed").line("main");
+        assert!(!line.contains("reverted later"), "{line}");
+        let found = |reverts| {
+            RevertCheck::Read(Looked {
+                reverts,
+                ids: vec![id(2)],
+                complete: true,
+                whole: false,
+            })
+        };
+        let line = s(Some(id(2)), found(Reverts::NoneFound)).line("main");
+        assert!(
+            line.contains("is among main's last 200 changesets"),
+            "{line}"
+        );
+        let line = s(Some(id(2)), found(Reverts::Standing(id(3)))).line("main");
         assert!(line.contains(&format!("`leep revert {}`", id(3))), "{line}");
-        let line = s(None, None, "empty").line("main");
+        let line = s(None, RevertCheck::NotAsked).line("main");
         assert!(line.contains("changes nothing"), "{line}");
     }
 }

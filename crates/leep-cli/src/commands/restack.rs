@@ -435,6 +435,7 @@ fn plan(ctx: &Ctx, args: &RestackArgs) -> Result<Plan> {
                 commit: *c,
                 landed_as: Some(copy),
                 reverted_by: None,
+                revert: crate::landed::RevertCheck::NotAsked,
                 why: "landed",
             }),
             None => copy.push(*c),
