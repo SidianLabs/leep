@@ -757,12 +757,13 @@ pub async fn backup_loop(
 /// How a final step's process ended.
 pub enum Ran {
     Done(std::process::Output),
-    /// It passed `--final-step-timeout` and was killed, after what it was
+    /// It passed the final steps' limit and was killed, after what it was
     /// doing was saved; a violation says so.
     TimedOut,
 }
 
-/// Run a final step's process for at most `--final-step-timeout`. A process
+/// Run a final step's process for at most the final steps' limit
+/// ([`crate::final_limit`]). A process
 /// that runs past it is not a pass: before it is killed, two stack dumps a
 /// minute apart (eu-stack or gdb, when either is installed) and
 /// `pg_stat_activity` (on Postgres) go into the out directory, and the run
@@ -774,7 +775,8 @@ pub async fn run_bounded(
     stores: &Stores,
     out: &Path,
 ) -> Result<Ran> {
-    let limit = sh.args.final_step_timeout;
+    let limit = sh.final_step_limit();
+    let t0 = Instant::now();
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -783,16 +785,21 @@ pub async fn run_bounded(
     let pid = child.id();
     let mut wait = Box::pin(child.wait_with_output());
     tokio::select! {
-        out = &mut wait => Ok(Ran::Done(out.with_context(|| format!("running {what}"))?)),
+        out = &mut wait => {
+            sh.final_step_took(what, t0.elapsed().as_secs_f64(), false);
+            Ok(Ran::Done(out.with_context(|| format!("running {what}"))?))
+        }
         _ = tokio::time::sleep(limit) => {
-            eprintln!("{what} passed {limit:?}; saving what it is doing, then killing it");
+            sh.final_step_took(what, t0.elapsed().as_secs_f64(), true);
+            eprintln!("{what} passed {}; saving what it is doing, then killing it", crate::util::fmt_secs(limit));
             let saved = hung_evidence(pid, what, stores, out).await;
             // Dropping the wait drops the child, which kills it.
             drop(wait);
             sh.violate(
                 "final_step_timeout",
                 format!(
-                    "{what} did not finish within {limit:?} and was killed; saved: {}",
+                    "{what} did not finish within {} and was killed; saved: {}",
+                    crate::util::fmt_secs(limit),
                     if saved.is_empty() { "nothing".to_string() } else { saved.join(", ") }
                 ),
             );
@@ -803,6 +810,14 @@ pub async fn run_bounded(
 
 /// Most [`hung_evidence`] takes; the workflow's budget counts it per step.
 pub const HUNG_EVIDENCE_LIMIT: Duration = Duration::from_secs(300);
+
+/// Between the two stack dumps, so they show whether the step moved. The
+/// unit tests of a step that runs out of time do not wait for it.
+const DUMP_GAP: Duration = if cfg!(test) {
+    Duration::ZERO
+} else {
+    Duration::from_secs(60)
+};
 
 /// Two stack dumps of `pid` a minute apart, and `pg_stat_activity`, into
 /// the out directory, within [`HUNG_EVIDENCE_LIMIT`]; the names of the
@@ -854,7 +869,7 @@ async fn hung_evidence_into(
     let tool = ["eu-stack", "gdb"].into_iter().find(|t| on_path(t));
     for n in 1..=2 {
         if n == 2 {
-            tokio::time::sleep(Duration::from_secs(60)).await;
+            tokio::time::sleep(DUMP_GAP).await;
         }
         let (Some(pid), Some(tool)) = (pid, tool) else {
             break;
@@ -1085,6 +1100,77 @@ async fn read_after(path: &Path, from: u64) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::final_limit::FinalLimit;
+
+    /// A Shared whose final steps are bounded by `limit`, as the run sets it
+    /// from the changeset count when the swarm stops (no flag given).
+    fn bounded(limit: Duration) -> Shared {
+        let args = <crate::config::Args as clap::Parser>::parse_from(["leep-soak"]);
+        let sh = Shared::new(args, "r".into(), 1);
+        *sh.final_limit.lock().unwrap() = Some(FinalLimit {
+            limit,
+            changesets: Some(10),
+            from: "changesets",
+        });
+        sh
+    }
+
+    fn scratch(name: &str) -> (Stores, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("leep-soak-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let stores = Stores {
+            meta: format!("sqlite://{}?mode=rwc", dir.join("meta.db").display()),
+            blobs: format!("file://{}", dir.join("blobs").display()),
+            blob_dir: None,
+        };
+        (stores, dir)
+    }
+
+    /// A step that runs past the limit worked out from the count (a verify
+    /// that hangs, or became FACTOR times slower) is killed and fails the run.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_step_past_the_counted_limit_is_killed_and_fails() {
+        let sh = bounded(Duration::from_secs(1));
+        let (stores, dir) = scratch("past");
+        let mut cmd = Command::new("sleep");
+        cmd.arg("60");
+        let t0 = Instant::now();
+        let ran = run_bounded(cmd, "final verify", &sh, &stores, &dir)
+            .await
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(matches!(ran, Ran::TimedOut));
+        assert!(t0.elapsed() < Duration::from_secs(50), "{:?}", t0.elapsed());
+        let v = sh.violations.lock().unwrap().clone();
+        assert_eq!(v.len(), 1, "{v:?}");
+        assert_eq!(v[0].kind, "final_step_timeout");
+        assert!(
+            v[0].detail
+                .starts_with("final verify did not finish within 1s"),
+            "{}",
+            v[0].detail
+        );
+        let times = sh.final_times.lock().unwrap().clone();
+        assert_eq!(times.len(), 1);
+        assert!(times[0].1 >= 1.0 && times[0].2, "{times:?}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_step_inside_the_limit_records_its_time() {
+        let sh = bounded(Duration::from_secs(30));
+        let (stores, dir) = scratch("inside");
+        let ran = run_bounded(Command::new("true"), "final backup", &sh, &stores, &dir)
+            .await
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(matches!(ran, Ran::Done(o) if o.status.success()));
+        assert_eq!(sh.violation_count(), 0);
+        let times = sh.final_times.lock().unwrap().clone();
+        assert_eq!(times.len(), 1);
+        assert_eq!((times[0].0.as_str(), times[0].2), ("final backup", false));
+    }
 
     #[test]
     fn gc_output_is_parsed() {

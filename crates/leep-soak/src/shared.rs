@@ -221,6 +221,13 @@ pub struct Shared {
     pub finishing: AtomicBool,
     /// The final step running now and when it began, for the progress line.
     pub final_step: Mutex<Option<(String, Instant)>>,
+    /// What the final steps are bounded by, set when the swarm stops.
+    pub final_limit: Mutex<Option<crate::final_limit::FinalLimit>>,
+    /// Each final step's name, seconds taken and whether it ran out of time.
+    pub final_times: Mutex<Vec<(String, f64, bool)>>,
+    /// When a violation stopped the swarm before `--duration`: the second it
+    /// stopped at and the violation's kind.
+    pub stopped_early: Mutex<Option<(f64, String)>>,
     /// What a capture of evidence needs; set only when the run owns its
     /// server and stores.
     pub evidence: std::sync::OnceLock<std::sync::Arc<crate::evidence::Ctx>>,
@@ -262,6 +269,9 @@ impl Shared {
             run0_ms: AtomicU64::new(0),
             finishing: AtomicBool::new(false),
             final_step: Mutex::new(None),
+            final_limit: Mutex::new(None),
+            final_times: Mutex::new(Vec::new()),
+            stopped_early: Mutex::new(None),
             evidence: std::sync::OnceLock::new(),
             evidence_seen: Mutex::new(HashSet::new()),
             evidence_closed: AtomicBool::new(false),
@@ -345,8 +355,32 @@ impl Shared {
         out.insert(key.to_string(), lines);
     }
 
+    /// The longest a final step may run: what was set when the swarm
+    /// stopped, or before that what the flags alone give.
+    pub fn final_step_limit(&self) -> std::time::Duration {
+        self.final_limit
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|l| l.limit)
+            .unwrap_or_else(|| crate::final_limit::choose(self.args.final_step_timeout, None).limit)
+    }
+
+    /// Record how long the final step `step` took.
+    pub fn final_step_took(&self, step: &str, secs: f64, timed_out: bool) {
+        self.final_times
+            .lock()
+            .unwrap()
+            .push((step.to_string(), secs, timed_out));
+    }
+
     /// Name the final step that starts now, for the progress line.
     pub fn final_step(&self, step: &str) {
+        eprintln!(
+            "[final] {step} starts at {:.0}s (limit {})",
+            self.now_secs(),
+            crate::util::fmt_secs(self.final_step_limit())
+        );
         *self.final_step.lock().unwrap() = Some((step.to_string(), Instant::now()));
     }
 
@@ -427,6 +461,24 @@ impl Shared {
         if !self.args.no_fail_fast && !self.finishing.load(Ordering::Relaxed) {
             self.stop.store(true, Ordering::Relaxed);
         }
+    }
+
+    /// When the swarm stopped before `deadline` (seconds), which only a
+    /// violation does without `--no-fail-fast`: record it for the report
+    /// and return the line that says so.
+    pub fn note_stopped_early(&self, run_secs: f64, deadline: f64) -> Option<String> {
+        if !self.stopped() {
+            return None;
+        }
+        let first = self.violations.lock().unwrap().first().cloned();
+        let (kind, detail) = first
+            .map(|v| (v.kind, v.detail))
+            .unwrap_or_else(|| ("unknown".into(), "no violation recorded".into()));
+        *self.stopped_early.lock().unwrap() = Some((run_secs, kind.clone()));
+        Some(format!(
+            "the run stopped early, at {run_secs:.0}s of {deadline:.0}s, on a violation: \
+             [{kind}] {detail}; the final checks run on the stores as it left them"
+        ))
     }
 
     pub fn violation_count(&self) -> usize {
@@ -518,6 +570,33 @@ mod tests {
         assert_eq!(g.acks[2].place, Where::Ref("main".into()));
         // Only what was dropped unmerged may never show up in main.
         assert!(g.forbidden.contains(&key_hash("k2")) && !g.forbidden.contains(&key_hash("k1")));
+    }
+
+    #[test]
+    fn a_run_stopped_by_a_violation_says_so() {
+        let args = <crate::config::Args as clap::Parser>::parse_from(["leep-soak"]);
+        let sh = Shared::new(args, "r".into(), 1);
+        assert_eq!(sh.note_stopped_early(120.0, 120.0), None);
+        assert!(sh.stopped_early.lock().unwrap().is_none());
+        sh.violate("deadlock", "agent 3 made no progress for 120s");
+        sh.violate("stall", "a later one");
+        let line = sh.note_stopped_early(41.2, 120.0).unwrap();
+        assert_eq!(
+            line,
+            "the run stopped early, at 41s of 120s, on a violation: [deadlock] agent 3 made no \
+             progress for 120s; the final checks run on the stores as it left them"
+        );
+        let (at, kind) = sh.stopped_early.lock().unwrap().clone().unwrap();
+        assert_eq!((at, kind.as_str()), (41.2, "deadlock"));
+    }
+
+    #[test]
+    fn with_no_fail_fast_a_violation_does_not_stop_the_run() {
+        let args =
+            <crate::config::Args as clap::Parser>::parse_from(["leep-soak", "--no-fail-fast"]);
+        let sh = Shared::new(args, "r".into(), 1);
+        sh.violate("deadlock", "x");
+        assert_eq!(sh.note_stopped_early(120.0, 120.0), None);
     }
 
     #[test]

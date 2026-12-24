@@ -144,7 +144,10 @@ fault sweeps or agents landing on `leep.sidian.dev`.
   - [x] It took 1,805 s on 13,148 changesets, now 332 s with the default
     blame budget and 509 s with every blame row recomputed, under the
     soak's 20-minute `--final-step-timeout` (`docs/PERFORMANCE.md`)
-  - [ ] The soak's limit follows the changeset count
+  - [x] The soak's limit follows the changeset count (2026-12-24): four
+    times the expected verify (22.75 ms a changeset plus 0.377 ms for
+    each 1,000 in the store), at least 10 minutes, unless
+    `--final-step-timeout` is given
 - [ ] Every lazy tree read runs under a scope, so the lazy-read sweep's allow
   list can shrink to nothing (`scripts/lazy-read-sweep.sh`, ADR 0069 §5)
 - GC keeps whole copy chains:
