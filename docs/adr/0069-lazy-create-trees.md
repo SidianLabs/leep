@@ -329,6 +329,15 @@ was read: `walked_holder` derives each listed changeset's whole unstored
 chain, stack members' nodes included, and `reading_under` only extends an
 outer list, never narrows it.
 
+Since 2026-12-24 the allow list names no read site left to scope, only
+read machinery, reads that are not holes (a caught miss, or a deliberate
+read under no changeset) and test helpers. Its last two groups, the
+restricted merge and the search filter and git tree id derivations, were
+tests calling those reads on bare tree hashes; every server caller already
+read under its changesets. The tests now read under theirs, and a test on
+a cold handle that refuses unscoped reads covers each server caller
+(`scope_tests.rs`).
+
 ## Consequences
 - A create writes no tree node: on the filesystem store, a create three
   levels down added five tree files before and none now
