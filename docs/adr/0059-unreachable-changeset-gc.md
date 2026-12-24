@@ -113,14 +113,21 @@ reachable changesets are kept. The roots are exactly:
        - A land, before each attempt replays, rescues the chains of its
          changeset and its unlanded stack (`rescue_land`).
        - A ref move (`cas_ref_checked`, and the git import's), while a
-         sweep runs, rescues the chains of its target's whole scan window:
-         at most `LANDED_COPY_SCAN` changesets by parent hops, a missing
-         one ending its side (`rescue_ref_target`). Not only what the ref
-         lacked: a rewind or a move sideways brings changesets the ref
-         already held into the window from below its old one, and no mark
-         kept their chains. The window is read through the ancestry cache
-         and batched read-ahead: a cold 1,024-changeset window is about 30
-         store calls on the memory store.
+         sweep runs, rescues the chains of its target's whole scan window
+         (`rescue_ref_target`). The window is the mark's: every changeset
+         at most `LANDED_COPY_SCAN - 1` parent hops from the target, with
+         no limit on how many. A count would be too narrow: a land's scan
+         leaves out parents at or below the generation of what it looks
+         for, so an old branch merged into the head does not use up its
+         1,024, and a window counted from the head would stop short of
+         copies the scan reaches past it. A changeset not stored is left
+         out and ends its side; `landed_copy` fails on it rather than
+         reading past it. Not only what the ref lacked: a rewind or a move
+         sideways brings changesets the ref already held into the window
+         from below its old one, and no mark kept their chains. The window
+         is read through the ancestry cache and batched read-ahead: on the
+         memory store a cold linear window is about 30 store calls, and one
+         of 3,200 changesets with a merge every fifth hop about 90.
        - Chains are read a batched read per level, up to
          `MAX_REBASE_CHAIN`. A row that does not decode is passed through
          its copy's `leep.rebased_from`; a missing row ends the chain, as

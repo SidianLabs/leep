@@ -183,37 +183,54 @@ impl Repo {
         self.rescue_condemned(&chains, by).await
     }
 
-    /// The changesets the landed-copy scan from a head at `head` can reach:
-    /// at most `LANDED_COPY_SCAN`, by parent hops, breadth first. A changeset
-    /// not stored ends its side (it is left out), as no scan reads past it.
-    /// Parents come from the ancestry cache, else are read ahead in batches;
-    /// the read-ahead is bounded by each changeset's generation, for which
-    /// `head`'s less the hops is an upper bound. Without `head`'s, reads are
-    /// single, as the caller's existence check then reports a missing head.
+    /// The landed-copy scan window of a head at `head`: every changeset at
+    /// most `LANDED_COPY_SCAN - 1` parent hops from it, by its shortest
+    /// path, however many that is. The same rule as the mark's window
+    /// (`window_originals`), not a count: a land's scan leaves out parents
+    /// at or below the generation it looks for, so an old branch merged in
+    /// does not use up its count, and a count here would stop short of
+    /// copies that scan reaches. A changeset not stored is left out and
+    /// ends its side: `landed_copy` fails on reading its parents, so no
+    /// land finds a copy through it. Parents come from the ancestry cache,
+    /// else are read ahead in batches, bounded by each changeset's
+    /// generation (its child's less one bounds it before it is read).
+    /// Without `head`'s, reads are single, as the caller's existence check
+    /// then reports a missing head.
     pub(crate) async fn scan_window(&self, head: ChangesetId) -> Result<Vec<ChangesetId>> {
+        let band = crate::land::LANDED_COPY_SCAN - 1;
         let top = self.generation(head).await.ok();
         let mut reader = crate::ancestry::Reader::default();
         let mut window = Vec::new();
         let mut seen = HashSet::from([head]);
-        let mut next = std::collections::VecDeque::from([(head, top)]);
-        while let Some((id, at)) = next.pop_front() {
-            if window.len() >= crate::land::LANDED_COPY_SCAN {
+        let mut level = vec![(head, top)];
+        for hops in 0..=band {
+            if level.is_empty() {
                 break;
             }
-            let parents = match reader.parents(self, id, at.unwrap_or(u64::MAX)).await {
-                Ok(p) => p,
-                Err(Error::NotFound(_)) => continue,
-                Err(e) => return Err(e),
-            };
-            window.push(id);
-            let below = at.map(|g| g.saturating_sub(1));
-            next.extend(
-                parents
-                    .iter()
-                    .copied()
-                    .filter(|p| seen.insert(*p))
-                    .map(|p| (p, below)),
-            );
+            let mut next = Vec::new();
+            for (id, at) in level {
+                let parents = match reader.parents(self, id, at.unwrap_or(u64::MAX)).await {
+                    Ok(p) => p,
+                    Err(Error::NotFound(_)) => continue,
+                    Err(e) => return Err(e),
+                };
+                window.push(id);
+                if hops == band {
+                    continue;
+                }
+                let below = self
+                    .cached_generation(id)
+                    .or(at)
+                    .map(|g| g.saturating_sub(1));
+                next.extend(
+                    parents
+                        .iter()
+                        .copied()
+                        .filter(|p| seen.insert(*p))
+                        .map(|p| (p, below)),
+                );
+            }
+            level = next;
         }
         Ok(window)
     }

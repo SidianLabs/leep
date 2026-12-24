@@ -1898,7 +1898,8 @@ misses and occupancy as Prometheus metrics (see [OPERATIONS.md](OPERATIONS.md)).
   signature or review, a git mirror map) first reads its fence state and
   rescues it and its condemned ancestors (`Repo::rescue_changesets`;
   a land its stack's rebase chains, and a ref move during a sweep those
-  of its target's whole scan window, ADR 0059 section 1),
+  of its target's whole scan window, by parent hops as the mark's,
+  ADR 0059 section 1),
   reading the `gc-fence-active-v1` flag at most every 10 s, so the check
   costs nothing while no sweep runs. Land batches run detached from their
   requests, so each attempt reads the flag uncached before its swap, and a

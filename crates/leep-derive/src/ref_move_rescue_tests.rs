@@ -154,3 +154,41 @@ async fn a_move_whose_window_has_a_missing_ancestor_succeeds() {
         .unwrap());
     assert_eq!(r.meta().get_ref("main").await.unwrap(), Some(t));
 }
+
+/// The window goes by hops, not by count. `main` moves to `h`, a merge of a
+/// line whose far end, 601 hops down, is `x`, a copy of `o`, and of an old
+/// trunk of 600 changesets below `o`. A land of `o` leaves the trunk out
+/// (it is at or below `o`'s generation) and reaches `x`, so the move must
+/// rescue `o`; a window of `LANDED_COPY_SCAN` changesets would spend half
+/// of them on the trunk and stop short of `x`.
+#[tokio::test]
+async fn a_move_rescues_a_copy_past_an_old_branch_it_merges() {
+    let r = repo();
+    let base = commit(&r, &[], &[("base", Some("0\n"))], "base").await;
+    let trunk = *chain(&r, base, 600, "trunk").await.last().unwrap();
+    let o = commit(&r, &[trunk], &[("o", Some("o\n"))], "o").await;
+    let a = commit(&r, &[trunk], &[("a", Some("a\n"))], "a").await;
+    let x = copy(&r, o, a).await;
+    assert_eq!(r.rebased_origin(x).await.unwrap(), Some(o));
+    let line = *chain(&r, x, 600, "line").await.last().unwrap();
+    let h = r
+        .create_changeset(Changeset {
+            parents: vec![line, trunk],
+            author: "t".into(),
+            timestamp: AT,
+            message: "merge".into(),
+            changes: BTreeMap::new(),
+            extra: BTreeMap::new(),
+        })
+        .await
+        .unwrap();
+    assert!(r.meta().cas_ref("main", None, Some(base)).await.unwrap());
+    condemn_for_test(&r, &[o], AT).await;
+
+    let r = fresh(&r);
+    assert!(r
+        .cas_ref_checked("main", Some(base), Some(h), &ctx())
+        .await
+        .unwrap());
+    assert!(!is_condemned_for_test(&r, o).await, "{o} rescued");
+}
