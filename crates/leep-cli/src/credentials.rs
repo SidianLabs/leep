@@ -57,8 +57,9 @@ pub enum Place<'a> {
     Outside,
 }
 
-/// What a command may send, and what it holds back.
-#[derive(Clone, Debug, Default)]
+/// What a command may send, and what it holds back. Its `Debug` shows only
+/// whether each value is set.
+#[derive(Clone, Default)]
 pub struct Creds {
     pub token: Option<String>,
     pub source: Option<TokenSource>,
@@ -77,8 +78,9 @@ pub struct Owner {
 }
 
 /// The inputs to [`pick`], apart from the server, as they were found:
-/// tests give them by hand.
-#[derive(Clone, Debug, Default)]
+/// tests give them by hand. Its `Debug` shows only whether each value is
+/// set.
+#[derive(Clone, Default)]
 pub struct Found {
     pub flag: Option<String>,
     pub env_server: Option<String>,
@@ -89,6 +91,39 @@ pub struct Found {
     /// The server the agent environment recorded for its token.
     pub agent_server: Option<String>,
     pub folder_token: Option<String>,
+}
+
+fn set(v: &Option<String>) -> &'static str {
+    if v.is_some() {
+        "set"
+    } else {
+        "unset"
+    }
+}
+
+impl std::fmt::Debug for Creds {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Creds")
+            .field("token", &set(&self.token))
+            .field("source", &self.source)
+            .field("extra", &set(&self.extra))
+            .field("held", &self.held)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for Found {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Found")
+            .field("flag", &set(&self.flag))
+            .field("env_server", &self.env_server)
+            .field("env_token", &set(&self.env_token))
+            .field("extra", &set(&self.extra))
+            .field("agent", &self.agent)
+            .field("agent_server", &self.agent_server)
+            .field("folder_token", &set(&self.folder_token))
+            .finish()
+    }
 }
 
 impl Found {
@@ -126,23 +161,38 @@ pub fn pick(
     stored: impl Fn(&str) -> Option<String>,
     agent_token: impl Fn() -> Option<String>,
 ) -> Creds {
+    pick_for(found, server, place, Some(server), stored, agent_token)
+}
+
+/// [`pick`] for a command that may ask servers it was not given, as `leep
+/// auth status` asks every saved login's: outside a working copy, what
+/// belongs to the server the command names belongs to `named` (`--server`
+/// or `LEEP_SERVER`), and with none named to no server at all.
+pub fn pick_for(
+    found: &Found,
+    server: &str,
+    place: Place,
+    named: Option<&str>,
+    stored: impl Fn(&str) -> Option<String>,
+    agent_token: impl Fn() -> Option<String>,
+) -> Creds {
     let folder = match place {
         Place::Folder(s) => Some(s),
         _ => None,
     };
     let env_owner = match (&found.env_server, folder) {
-        (Some(e), _) => Owner {
+        (Some(e), _) => Some(Owner {
             server: e.clone(),
             why: "LEEP_SERVER",
-        },
-        (None, Some(f)) => Owner {
+        }),
+        (None, Some(f)) => Some(Owner {
             server: f.to_string(),
             why: "this folder's server",
-        },
-        (None, None) => Owner {
-            server: server.to_string(),
+        }),
+        (None, None) => named.map(|n| Owner {
+            server: n.to_string(),
             why: "the server named",
-        },
+        }),
     };
     let agent_owner = match (&found.agent_server, place) {
         (Some(a), _) => Some(Owner {
@@ -154,8 +204,8 @@ pub fn pick(
             why: "this folder's server",
         }),
         (None, Place::NewFolder) => None,
-        (None, Place::Outside) => Some(Owner {
-            server: server.to_string(),
+        (None, Place::Outside) => named.map(|n| Owner {
+            server: n.to_string(),
             why: "the server named",
         }),
     };
@@ -175,7 +225,7 @@ pub fn pick(
     // The tokens in their order; one held back is named only where it would
     // have been sent before, ahead of the one used.
     if let Some(t) = &found.env_token {
-        let o = Some(env_owner.clone());
+        let o = env_owner.clone();
         if goes(&o) {
             take(&mut c, Some(t.clone()), TokenSource::Env);
         } else if c.token.is_none() {
@@ -213,7 +263,7 @@ pub fn pick(
         c.held.clear();
     }
     if let Some(x) = &found.extra {
-        let o = Some(env_owner);
+        let o = env_owner;
         if goes(&o) {
             c.extra = Some(x.clone());
         } else {
@@ -241,11 +291,15 @@ pub fn for_server(
 
 static SAID: AtomicBool = AtomicBool::new(false);
 static HELD: Mutex<Vec<Kind>> = Mutex::new(Vec::new());
-static PENDING: Mutex<Option<String>> = Mutex::new(None);
+/// Each server something was held back from, with what, in the order
+/// asked, until the first request says it.
+#[allow(clippy::type_complexity)]
+static PENDING: Mutex<Vec<(String, Vec<(Kind, Option<Owner>)>)>> = Mutex::new(Vec::new());
 
 /// Keep, to say once per command at its first request, what was held back
-/// from `server`: a command that asks no server says nothing.
-fn say(server: &str, held: &[(Kind, Option<Owner>)]) {
+/// from `server`: a command that asks no server says nothing, and one that
+/// asks several (`leep auth status`) says it for all in one line.
+pub fn say(server: &str, held: &[(Kind, Option<Owner>)]) {
     if held.is_empty() {
         return;
     }
@@ -258,8 +312,8 @@ fn say(server: &str, held: &[(Kind, Option<Owner>)]) {
         }
     }
     let mut p = PENDING.lock().unwrap_or_else(|e| e.into_inner());
-    if p.is_none() {
-        *p = Some(line(server, held));
+    if !p.iter().any(|(s, h)| s == server && h == held) {
+        p.push((server.to_string(), held.to_vec()));
     }
 }
 
@@ -270,55 +324,86 @@ pub fn before_request() {
         return;
     }
     let pending = PENDING.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    if let Some(l) = pending {
-        if !SAID.swap(true, Ordering::SeqCst) {
-            eprintln!("{l}");
+    if pending.is_empty() || SAID.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let servers: Vec<String> = pending.iter().map(|(s, _)| s.clone()).collect();
+    let mut held: Vec<(Kind, Option<Owner>)> = Vec::new();
+    for (_, h) in pending {
+        for k in h {
+            if !held.contains(&k) {
+                held.push(k);
+            }
         }
     }
+    eprintln!("{}", line_to(&servers, &held));
 }
 
 /// The line [`say`] prints: the kinds held back and the addresses they are
 /// for, never a value or a header name.
 pub fn line(server: &str, held: &[(Kind, Option<Owner>)]) -> String {
-    let mut groups: Vec<(Option<&Owner>, Vec<&'static str>)> = Vec::new();
+    line_to(&[server.to_string()], held)
+}
+
+/// [`line`] for what was held back from each of `servers`.
+pub fn line_to(servers: &[String], held: &[(Kind, Option<Owner>)]) -> String {
+    let shown_all: Vec<String> = servers.iter().map(|s| shown(s)).collect();
+    let to = and_list(&shown_all.iter().map(String::as_str).collect::<Vec<_>>());
+    // Grouped by owner; with none, the agent token apart from the rest.
+    let mut groups: Vec<(Option<&Owner>, bool, Vec<&'static str>)> = Vec::new();
     for (k, o) in held {
-        match groups.iter_mut().find(|(g, _)| *g == o.as_ref()) {
-            Some((_, ks)) => ks.push(k.describe()),
-            None => groups.push((o.as_ref(), vec![k.describe()])),
+        let agent = o.is_none() && *k == Kind::AgentToken;
+        match groups
+            .iter_mut()
+            .find(|(g, a, _)| *g == o.as_ref() && *a == agent)
+        {
+            Some((_, _, ks)) => ks.push(k.describe()),
+            None => groups.push((o.as_ref(), agent, vec![k.describe()])),
         }
     }
     let all: Vec<&str> = held.iter().map(|(k, _)| k.describe()).collect();
     let mut whose = Vec::new();
-    for (o, ks) in &groups {
-        let what = and(ks);
-        whose.push(match o {
-            Some(o) => format!(
-                "{what} {} for {} ({})",
-                if ks.len() == 1 { "is" } else { "are" },
-                shown(&o.server),
-                o.why
+    let one = servers.len() == 1;
+    for (o, agent, ks) in &groups {
+        let what = and_list(ks);
+        let (is, they) = if ks.len() == 1 {
+            ("is", "it")
+        } else {
+            ("are", "they")
+        };
+        whose.push(match (o, agent) {
+            (Some(o), _) => format!("{what} {is} for {} ({})", shown(&o.server), o.why),
+            (None, true) => format!(
+                "{what} records no server (`leep env set --token-stdin` in a folder of {to} \
+                 keeps one for it)"
             ),
-            None => format!(
-                "{what} records no server (`leep env set --token-stdin` in a folder of {} keeps \
-                 one for it)",
-                shown(server)
+            (None, false) => format!(
+                "{what} {is} for no server named here (set LEEP_SERVER to the server {they} \
+                 {} for)",
+                if ks.len() == 1 { "is" } else { "are" }
             ),
         });
     }
     format!(
-        "leep: not sending {} to {}: {}; --token sends a token to it",
-        and(&all),
-        shown(server),
-        whose.join("; ")
+        "leep: not sending {} to {to}: {}; --token sends a token to {}",
+        and_list(&all),
+        whose.join("; "),
+        if one { "it" } else { "one of them" }
     )
 }
 
-fn and(items: &[&str]) -> String {
+/// `a`, `a and b`, `a, b and c`.
+pub fn and_list(items: &[&str]) -> String {
     match items {
         [] => String::new(),
         [one] => one.to_string(),
         [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
     }
+}
+
+/// `LEEP_SERVER` as shown, when set.
+pub fn env_server_shown() -> Option<String> {
+    env_server().map(|s| shown(&s))
 }
 
 /// What this command held back, for the hint of a 401 and `--json`.
@@ -329,20 +414,37 @@ pub fn held_back() -> Vec<Kind> {
 /// `e`, with the credentials held back named when the server refused for
 /// want of one.
 pub fn explain(e: crate::error::CliError) -> crate::error::CliError {
+    if e.kind() != crate::error::ErrorKind::Auth {
+        return e;
+    }
+    name_held(e)
+}
+
+/// `e`, with the credentials held back named, whatever its kind: for a
+/// refusal a command words itself, as `leep auth login` does.
+pub fn name_held(e: crate::error::CliError) -> crate::error::CliError {
     let held = held_back();
-    if held.is_empty() || e.kind() != crate::error::ErrorKind::Auth {
+    if held.is_empty() {
         return e;
     }
     let names: Vec<&str> = held.iter().map(|k| k.describe()).collect();
+    let mut ways = Vec::new();
+    if held.iter().any(|k| *k != Kind::ExtraHeaders) {
+        ways.push("pass --token to send a token here");
+    }
+    if held.contains(&Kind::ExtraHeaders) {
+        ways.push("set LEEP_SERVER to this server to send LEEP_EXTRA_HEADERS here");
+    }
     let note = format!(
-        "{} {} held back, as {} for another server; pass --token to send one here",
-        and(&names),
+        "{} {} held back, as {} for another server; {}",
+        and_list(&names),
         if names.len() == 1 { "was" } else { "were" },
         if names.len() == 1 {
             "it is"
         } else {
             "they are"
-        }
+        },
+        ways.join(", or ")
     );
     let hint = match e.hint() {
         Some(h) => format!("{h}; {note}"),
@@ -511,6 +613,19 @@ mod tests {
         };
         pick(&f, OWN, Place::Folder(OWN), |_| None, agent);
         assert_eq!(read.get(), 1);
+    }
+
+    #[test]
+    fn debug_shows_no_value() {
+        let mut f = found();
+        f.flag = Some("made-up-flag".into());
+        let c = run(&f, OWN, Place::Folder(OWN));
+        let shown = format!("{f:?} {c:?}");
+        assert!(
+            !shown.contains("made-up") && !shown.contains("X-Made-Up"),
+            "{shown}"
+        );
+        assert!(shown.contains("\"set\""), "{shown}");
     }
 
     #[test]

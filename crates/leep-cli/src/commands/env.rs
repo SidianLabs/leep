@@ -299,6 +299,13 @@ fn set(a: &SetArgs, cwd: &Path, wc: Option<&WorkCopy>, json: bool) -> Result<i32
         }
         if let Some(f) = &env.token_file {
             outln!("    token file: {} (owner-only)", f.display());
+            match &env.token_server {
+                Some(s) => outln!("    sent only to: {}", crate::server_match::shown(s)),
+                None => outln!(
+                    "    sent to: whatever server a command names (no working copy here and \
+                     LEEP_SERVER unset, so no server was recorded; init and clone hold it back)"
+                ),
+            }
         }
         outln!(
             "Flags and LEEP_* variables still win over these. `leep env` shows what is in force."

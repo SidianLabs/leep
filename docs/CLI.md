@@ -334,6 +334,18 @@ If the server then refuses for want of a token (401 or 403), the hint
 names them again and `--json` adds `held_back` to the error document
 (`env_token`, `agent_token`, `folder_token`, `extra_headers`).
 
+`leep auth status` asks every saved login's server, none of which you
+named, so `LEEP_TOKEN` and `LEEP_EXTRA_HEADERS` go only to the one
+`LEEP_SERVER` names, else this working copy's server, else the one
+`--server` names; with none of these, to no saved server. A login whose
+server then refuses says that `LEEP_EXTRA_HEADERS` was not sent there and
+that `LEEP_SERVER` names the server it is for. `leep env set
+--token-stdin` outside a working copy with `LEEP_SERVER` unset records no
+server and says so: that token then goes to whatever server a command
+names, and `init` and `clone` hold it back. A redirect, and `leep
+upgrade`, go by host: a redirect on the same scheme, host and port is
+followed even where it changes the path.
+
 ### Moving a working copy to a new address
 
 When the server really moved, `leep config server URL` records the new

@@ -52,13 +52,29 @@ init` sent the agent token of whatever agent environment was around.
   answers 401 or 403, the error's hint names them again, and `--json`
   adds `held_back` (`env_token`, `agent_token`, `folder_token`,
   `extra_headers`) to the error document. Standard output is unchanged.
+  A command that asks several servers (`leep auth status`) says it once,
+  for all of them.
 - **Redirects** keep their rule (`redirect.rs`), now for every request:
-  followed only to the same address or its upgrade to `https`; anywhere
-  else fails before anything is sent.
-- `leep auth login`, `auth status` and `auth agent` take the same rules
-  for the headers and the tokens they send; `leep config server URL`
-  treats the new address as the folder's own, and never sends the
-  folder's or the agent's token to it.
+  followed only on the same scheme, host and port, or the upgrade from
+  `http` to `https` there; anywhere else fails before anything is sent.
+  A redirect goes by host: it is followed even where it changes the path,
+  so a server's redirect from `https://h/leep` to `https://h/other` takes
+  the credentials along, although the two are different addresses above.
+  `leep upgrade` likewise compares only scheme, host and port.
+- **`leep auth`** takes the same rules for what it sends. `auth status`
+  asks every saved login's server, which the user did not name, so what
+  belongs to "the server the command names" is fixed once for the whole
+  command: the server `LEEP_SERVER` names, else the working copy's, else
+  the one `--server` names, else none, and then `LEEP_TOKEN` and
+  `LEEP_EXTRA_HEADERS` go to no saved server. A login whose server then
+  refuses says that `LEEP_EXTRA_HEADERS` was not sent there and that
+  `LEEP_SERVER` names the server it is for. `auth login` and `auth
+  agent` say what they hold back, and name it when they are refused.
+- **`leep config server URL`** treats the new address as the folder's
+  own and never sends the folder's or the agent's token to it. While
+  `LEEP_SERVER` still names the old address, `LEEP_TOKEN` and the headers
+  are held back from the new one; that is said, and a refusal's hint
+  names them and that `LEEP_SERVER` points elsewhere.
 
 What else sends any of these, and where:
 - `leep upgrade` sends what the rules above let go to the server in use,
@@ -84,3 +100,14 @@ no other owner; they are unchanged.
   it, and drops it when it rewrites the file, after which the token is
   sent to the folder's own server, as before.
 - Nothing changes on the wire or on the server.
+
+## Known limit
+A folder somebody else prepared (an unpacked archive with a `.leep`
+inside) controls both `.leep/config.json` and `.leep/agent.json`. Its
+`token_file` may name any owner-only file of the user, and its `server`
+or `token_server` any address, so the first line of that file is sent
+there as a token; `LEEP_TOKEN`, with `LEEP_SERVER` unset, goes to the
+folder's server the same way. This was so before this change, which does
+not close it: the rules above trust a folder's own records. A later
+change is to accept a `token_file` only where the user's own
+configuration records it with its server.

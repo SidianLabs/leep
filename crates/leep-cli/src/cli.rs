@@ -676,6 +676,7 @@ fn run_with(
             env: env.as_deref(),
             working_copy: wc.as_ref().and_then(|w| w.config.token.as_deref()),
             folder: wc.as_ref().map(|w| w.config.server.clone()),
+            named: given_server(&cli).map(|(s, _)| s),
             json: cli.json,
         };
         return auth::run(c, &ctx);

@@ -341,6 +341,26 @@ fn run_server(args: &ConfigArgs, flag: Option<&str>, json: bool) -> Result<i32> 
     found.agent = false;
     let place = crate::credentials::Place::Folder(&new);
     let creds = crate::credentials::pick(&found, &new, place, super::auth::stored_token, || None);
+    crate::credentials::say(&new, &creds.held);
+    // What was held back: set, but for the server LEEP_SERVER names.
+    let held: Vec<crate::credentials::Kind> = creds.held.iter().map(|(k, _)| *k).collect();
+    let hint = if held.is_empty() {
+        "check the address; if the server needs a token, sign in to it with `leep auth \
+         login --server URL`, set LEEP_TOKEN, or pass --token"
+            .to_string()
+    } else {
+        let names: Vec<&str> = held.iter().map(|k| k.describe()).collect();
+        format!(
+            "check the address; {} {} set but not sent, as LEEP_SERVER names {}: point \
+             LEEP_SERVER at {} or unset it to send {}, or pass --token",
+            crate::credentials::and_list(&names),
+            if names.len() == 1 { "is" } else { "are" },
+            crate::credentials::env_server_shown().unwrap_or_else(|| "another server".into()),
+            shown(&new),
+            if names.len() == 1 { "it" } else { "them" }
+        )
+    };
+    let codes: Vec<String> = held.iter().map(|k| k.code().to_string()).collect();
     let not_confirmed = |why: String| {
         CliError::user(format!(
             "could not confirm that {} holds this working copy's base {}: {}; it still \
@@ -350,10 +370,8 @@ fn run_server(args: &ConfigArgs, flag: Option<&str>, json: bool) -> Result<i32> 
             why,
             shown(&old)
         ))
-        .with_hint(
-            "check the address; if the server needs a token, sign in to it with `leep auth \
-             login --server URL`, set LEEP_TOKEN, or pass --token",
-        )
+        .with_hint(hint.clone())
+        .with_held_back(codes.clone())
     };
     let client = crate::client::Client::with_credentials(
         &new,

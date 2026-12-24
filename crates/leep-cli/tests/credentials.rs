@@ -18,6 +18,9 @@ const FOLDER_TOKEN: &str = "made-up-folder-token";
 const AGENT_TOKEN: &str = "made-up-agent-token";
 const FLAG_TOKEN: &str = "made-up-flag-token";
 const HEADERS: &str = "x-made-up-gate: made-up-gate-value";
+const SAVED_OURS: &str = "made-up-saved-ours";
+const SAVED_OTHER: &str = "made-up-saved-other";
+const LOGIN_TOKEN: &str = "made-up-login-token";
 
 /// What reached a server: one entry per request.
 #[derive(Debug, PartialEq, Eq)]
@@ -187,6 +190,29 @@ impl Env {
             }
         }
         std::fs::write(&p, serde_json::to_string_pretty(&a).unwrap()).unwrap();
+    }
+
+    /// Save a login for each of `ours` and `other`, as `leep auth login`
+    /// keeps them (owner-only).
+    fn save_logins(&self) {
+        let dir = self.home.path().join("config").join("leep");
+        std::fs::create_dir_all(&dir).unwrap();
+        let hosts = serde_json::json!({"hosts": {
+            self.ours.url.clone(): {"token": SAVED_OURS},
+            self.other.url.clone(): {"token": SAVED_OTHER},
+        }});
+        let p = dir.join("hosts.json");
+        std::fs::write(&p, serde_json::to_vec_pretty(&hosts).unwrap()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+    }
+
+    /// Whether any request to `m` carried the gateway header.
+    fn gate_seen(&self, m: &Mock) -> bool {
+        self.seen(m).iter().any(|s| s.gate)
     }
 
     fn held_lines(out: &Output) -> Vec<String> {
@@ -419,4 +445,218 @@ fn init_and_clone_hold_back_an_agent_token_that_records_no_server() {
     std::fs::create_dir(&new).unwrap();
     env.ok(&new, &["--server", &url, "init"], &vars);
     env.all(&env.ours, bearer(AGENT_TOKEN), false);
+}
+
+#[test]
+fn auth_status_sends_the_headers_only_to_the_server_they_belong_to() {
+    // `other` sits behind a gateway that refuses its saved token.
+    let other = Mock::start_with_auth(Tokens {
+        write: "made-up-write",
+        read: "made-up-read",
+    });
+    let ours = Mock::start();
+    ours.seed(None, &[("a.txt", "one\n", FileKind::Regular)], &[]);
+    let env = Env::with(ours, other);
+    env.save_logins();
+    let (a, b) = (env.ours.url.clone(), env.other.url.clone());
+    let outside = env.top.path().to_path_buf();
+    let headers = ("LEEP_EXTRA_HEADERS", HEADERS);
+    let status = |dir: &Path, args: &[&str], vars: &[(&str, &str)]| {
+        env.forget();
+        let out = env.run(dir, args, vars);
+        let lines = Env::held_lines(&out);
+        assert!(lines.len() <= 1, "said more than once: {lines:?}");
+        (out, lines)
+    };
+    // Outside a folder, nothing named: neither gets them, said once for both.
+    let (out, lines) = status(&outside, &["auth", "status"], &[headers]);
+    assert!(!env.gate_seen(&env.ours) && !env.gate_seen(&env.other));
+    assert!(!env.seen(&env.ours).is_empty() && !env.seen(&env.other).is_empty());
+    assert_eq!(lines.len(), 1, "{}", text(&out.stderr));
+    assert!(
+        lines[0].contains(&a) && lines[0].contains(&b) && lines[0].contains("for no server named"),
+        "{}",
+        lines[0]
+    );
+    // The login refused there says the headers were not sent.
+    let shown = text(&out.stdout);
+    let line = shown.lines().find(|l| l.contains(&b)).unwrap_or_default();
+    assert!(
+        line.contains("LEEP_EXTRA_HEADERS was not sent here: LEEP_SERVER names the server"),
+        "{shown}"
+    );
+    // --server names one: only that one gets them.
+    let (_, lines) = status(&outside, &["--server", &a, "auth", "status"], &[headers]);
+    assert!(env.gate_seen(&env.ours) && !env.gate_seen(&env.other));
+    assert!(lines[0].contains("(the server named)"), "{lines:?}");
+    // LEEP_SERVER names one: the same.
+    let (_, lines) = status(
+        &outside,
+        &["auth", "status"],
+        &[headers, ("LEEP_SERVER", &b)],
+    );
+    assert!(!env.gate_seen(&env.ours) && env.gate_seen(&env.other));
+    assert!(lines[0].contains("(LEEP_SERVER)"), "{lines:?}");
+    // Inside a folder of `ours`: they are its.
+    let (_, lines) = status(&env.repo(), &["auth", "status"], &[headers]);
+    assert!(env.gate_seen(&env.ours) && !env.gate_seen(&env.other));
+    assert!(lines[0].contains("(this folder's server)"), "{lines:?}");
+    // Each saved login's own token goes to its own server only.
+    for s in env.seen(&env.ours) {
+        assert_ne!(s.auth, bearer(SAVED_OTHER));
+    }
+    for s in env.seen(&env.other) {
+        assert_ne!(s.auth, bearer(SAVED_OURS));
+    }
+}
+
+#[test]
+fn auth_login_to_another_server_holds_back_the_folders_headers_and_says_so() {
+    let env = Env::new();
+    let b = env.other.url.clone();
+    let vars = [("LEEP_EXTRA_HEADERS", HEADERS)];
+    let mut c = env.cmd(
+        &env.repo(),
+        &["--server", &b, "auth", "login", "--with-token"],
+        &vars,
+    );
+    c.stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = c.spawn().unwrap();
+    {
+        use std::io::Write;
+        let mut pipe = child.stdin.take().unwrap();
+        pipe.write_all(LOGIN_TOKEN.as_bytes()).unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    env.all(&env.other, bearer(LOGIN_TOKEN), false);
+    let lines = Env::held_lines(&out);
+    assert_eq!(lines.len(), 1, "{}", text(&out.stderr));
+    assert!(
+        lines[0].contains("not sending LEEP_EXTRA_HEADERS to")
+            && lines[0].contains("(this folder's server)"),
+        "{}",
+        lines[0]
+    );
+    assert!(!text(&out.stderr).contains("made-up"));
+}
+
+#[test]
+fn a_refused_login_names_the_headers_it_held_back() {
+    let other = Mock::start_with_auth(Tokens {
+        write: "made-up-write",
+        read: "made-up-read",
+    });
+    let ours = Mock::start();
+    ours.seed(None, &[("a.txt", "one\n", FileKind::Regular)], &[]);
+    let env = Env::with(ours, other);
+    let b = env.other.url.clone();
+    let vars = [("LEEP_EXTRA_HEADERS", HEADERS)];
+    let mut c = env.cmd(
+        &env.repo(),
+        &["--json", "--server", &b, "auth", "login", "--with-token"],
+        &vars,
+    );
+    c.stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = c.spawn().unwrap();
+    {
+        use std::io::Write;
+        let mut pipe = child.stdin.take().unwrap();
+        pipe.write_all(LOGIN_TOKEN.as_bytes()).unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(!out.status.success());
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        doc["error"]["held_back"],
+        serde_json::json!(["extra_headers"]),
+        "{doc}"
+    );
+    let hint = doc["error"]["hint"].as_str().unwrap();
+    assert!(
+        hint.contains("LEEP_EXTRA_HEADERS was held back")
+            && hint.contains("set LEEP_SERVER to this server"),
+        "{hint}"
+    );
+}
+
+#[test]
+fn env_set_outside_a_folder_says_the_token_records_no_server() {
+    let env = Env::new();
+    let file = env.top.path().join("agent-env.json");
+    let mut c = env.cmd(
+        env.top.path(),
+        &["env", "set", "--token-stdin"],
+        &[("LEEP_AGENT_ENV", file.to_str().unwrap())],
+    );
+    c.stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = c.spawn().unwrap();
+    {
+        use std::io::Write;
+        let mut pipe = child.stdin.take().unwrap();
+        pipe.write_all(AGENT_TOKEN.as_bytes()).unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(
+        text(&out.stdout).contains("sent to: whatever server a command names"),
+        "{}",
+        text(&out.stdout)
+    );
+}
+
+#[test]
+fn config_server_says_what_leep_server_kept_from_the_new_address() {
+    // The new address is behind a gate; LEEP_SERVER still names the old one,
+    // so LEEP_TOKEN and the headers set with it are not sent there.
+    let other = Mock::start_with_auth(Tokens {
+        write: ENV_TOKEN,
+        read: "made-up-read",
+    });
+    let ours = Mock::start();
+    ours.seed(None, &[("a.txt", "one\n", FileKind::Regular)], &[]);
+    let env = Env::with(ours, other);
+    let snapshot = env.ours.data.lock().unwrap().changesets.clone();
+    env.other.data.lock().unwrap().changesets.extend(snapshot);
+    let (old, new) = (env.ours.url.clone(), env.other.url.clone());
+    let vars = [
+        ("LEEP_SERVER", old.as_str()),
+        ("LEEP_TOKEN", ENV_TOKEN),
+        ("LEEP_EXTRA_HEADERS", HEADERS),
+    ];
+    let out = env.run(&env.repo(), &["--json", "config", "server", &new], &vars);
+    assert!(!out.status.success(), "{}", text(&out.stderr));
+    env.all(&env.other, None, false);
+    let lines = Env::held_lines(&out);
+    assert_eq!(lines.len(), 1, "{}", text(&out.stderr));
+    assert!(lines[0].contains("(LEEP_SERVER)"), "{}", lines[0]);
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let hint = doc["error"]["hint"].as_str().unwrap();
+    assert!(
+        hint.contains(
+            "LEEP_TOKEN and LEEP_EXTRA_HEADERS are set but not sent, as LEEP_SERVER names"
+        ) && hint.contains(&old)
+            && !hint.contains("set LEEP_TOKEN"),
+        "{hint}"
+    );
+    assert_eq!(
+        doc["error"]["held_back"],
+        serde_json::json!(["env_token", "extra_headers"])
+    );
+    // With LEEP_SERVER pointing at the new address, they go, and it moves.
+    env.forget();
+    let vars = [
+        ("LEEP_SERVER", new.as_str()),
+        ("LEEP_TOKEN", ENV_TOKEN),
+        ("LEEP_EXTRA_HEADERS", HEADERS),
+    ];
+    let out = env.ok(&env.repo(), &["config", "server", &new], &vars);
+    env.all(&env.other, bearer(ENV_TOKEN), true);
+    assert!(Env::held_lines(&out).is_empty());
 }

@@ -237,20 +237,32 @@ pub struct AuthCtx<'a> {
     pub working_copy: Option<&'a str>,
     /// The working copy's server, when run in one.
     pub folder: Option<String>,
+    /// The server the command line names: `--server`, else `LEEP_SERVER`.
+    pub named: Option<String>,
     pub json: bool,
 }
 
 impl AuthCtx<'_> {
-    /// What goes to `server` ([`crate::credentials::pick`]).
+    /// What goes to `server` ([`crate::credentials::pick_for`]), kept to
+    /// be said at the first request. What belongs to the server named
+    /// belongs to the one the command line names, the same for every
+    /// server asked: `auth status` asks saved logins nobody named.
     pub fn creds(&self, server: &str) -> crate::credentials::Creds {
         let found = crate::credentials::Found::now(self.flag, self.working_copy);
         let place = match &self.folder {
             Some(f) => crate::credentials::Place::Folder(f),
             None => crate::credentials::Place::Outside,
         };
-        crate::credentials::pick(&found, server, place, stored_token, || {
-            crate::agent_env::token().map(|(t, _)| t)
-        })
+        let c = crate::credentials::pick_for(
+            &found,
+            server,
+            place,
+            self.named.as_deref(),
+            stored_token,
+            || crate::agent_env::token().map(|(t, _)| t),
+        );
+        crate::credentials::say(server, &c.held);
+        c
     }
 }
 
@@ -412,9 +424,9 @@ fn login(a: &LoginArgs, ctx: &AuthCtx) -> Result<i32> {
     let who = Client::with_credentials(&server, Some(&tok), extra.as_deref())
         .whoami()
         .map_err(|e| {
-            CliError::user(format!(
+            crate::credentials::name_held(CliError::user(format!(
                 "{shown} did not accept the token, so nothing was stored: {e}"
-            ))
+            )))
         })?;
     if who.name.is_none() {
         return Err(CliError::user(format!(
@@ -495,9 +507,22 @@ fn status(ctx: &AuthCtx) -> Result<i32> {
     let path = store_path()?;
     let hosts = Hosts::load(&path)?;
     let mut out = Vec::new();
-    for (k, e) in &hosts.hosts {
-        let url = e.checked_with.as_deref().unwrap_or(k);
-        let extra = ctx.creds(url).extra;
+    // Every server's credentials first, so the one line about what is held
+    // back, said at the first request, names them all.
+    let asked: Vec<(&String, &HostEntry, &str, crate::credentials::Creds)> = hosts
+        .hosts
+        .iter()
+        .map(|(k, e)| {
+            let url = e.checked_with.as_deref().unwrap_or(k);
+            (k, e, url, ctx.creds(url))
+        })
+        .collect();
+    for (k, e, url, creds) in asked {
+        let extra = creds.extra;
+        let headers_held = creds
+            .held
+            .iter()
+            .any(|(kind, _)| *kind == crate::credentials::Kind::ExtraHeaders);
         let s = match Client::with_credentials(url, Some(&e.token), extra.as_deref()).whoami() {
             Ok(w) => HostStatus {
                 server: leep_core::redact::without_credentials(k),
@@ -511,7 +536,16 @@ fn status(ctx: &AuthCtx) -> Result<i32> {
                 name: e.name.clone(),
                 role: None,
                 kind: None,
-                state: leep_core::redact::text(&err.to_string()),
+                state: {
+                    let mut state = leep_core::redact::text(&err.to_string());
+                    if headers_held {
+                        state.push_str(
+                            "; LEEP_EXTRA_HEADERS was not sent here: LEEP_SERVER names the \
+                             server it is for",
+                        );
+                    }
+                    state
+                },
             },
         };
         out.push(s);
