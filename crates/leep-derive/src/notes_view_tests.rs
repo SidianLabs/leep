@@ -301,7 +301,7 @@ async fn only_a_human_owner_endorses() {
     r.retract_note(closed.id, "ada").await.unwrap();
     assert!(matches!(
         r.endorse_note(closed.id, &human("hugo")).await,
-        Err(Error::Conflict(_))
+        Err(Error::Stale(_))
     ));
     // A changeset note: owners are per path.
     let cs = r
@@ -388,7 +388,7 @@ async fn only_a_human_owner_endorses() {
     commit(&r, &[("src/a.rs", Some("v3\n"))]).await;
     assert!(matches!(
         r.endorse_note(fresh.id, &human("hugo")).await,
-        Err(Error::Conflict(_))
+        Err(Error::Stale(_))
     ));
     // A directory note's owners are those of the files in it.
     let dir = note(&r, "bo", NoteTrust::Agent, "src", "the src rules").await;
@@ -646,7 +646,7 @@ async fn endorsing_races_retracting_and_superseding() {
             );
             match e {
                 Ok(e) => assert_eq!(stored.endorsed_by.as_deref(), Some("hugo"), "{e:?}"),
-                Err(Error::Conflict(_)) => assert_eq!(stored.endorsed_by, None),
+                Err(Error::Stale(_)) => assert_eq!(stored.endorsed_by, None),
                 Err(e) => panic!("{e}"),
             }
         } else {
@@ -672,7 +672,7 @@ async fn endorsing_races_retracting_and_superseding() {
             );
             match e {
                 Ok(_) => assert_eq!(old.endorsed_by.as_deref(), Some("hugo")),
-                Err(Error::Conflict(_)) => assert_eq!(old.endorsed_by, None),
+                Err(Error::Stale(_)) => assert_eq!(old.endorsed_by, None),
                 Err(e) => panic!("{e}"),
             }
         }
