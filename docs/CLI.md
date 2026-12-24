@@ -2342,6 +2342,35 @@ the server answered with, when it echoed one), and the text on stderr ends
 with `request id: ID`. Quote it in a bug report: the server logs every
 request under its id.
 
+An answer is leep-server's own when it carries a `Leep-` header
+(`Leep-Version` since the version handshake, `Leep-Refused`), or echoes the
+request id with a body that is not a page. A server from before request
+ids cannot be told from a gateway, so its errors read as a gateway's. Any
+other answer, such as a gateway's 502, 503 or 530 page or its JSON while
+the server is stopped, is one line on stderr, `HTTP 502 Bad Gateway from
+something in front of the Leep server, not from Leep`, with at most 160
+characters of its text and never a page. Its exit code and `code` follow
+its status (`server`, 3, for a 5xx). Only a 5xx hint says that
+leep-server may be stopped or restarting; the hint asks for the request
+id only when the server's own answer carried it.
+
+What a server supports is read from Leep's ready document at `GET
+/v1/ready`, or from the `Leep-Features` header of its other answers when
+something in front does not pass that path on. A gateway's page or JSON
+there is never taken for a server too old to name features; a command
+fails only when neither says anything.
+
+A `leep land` whose answer was lost, cut or unreadable may have been
+carried out; it says so, and keeps the land id it sent. Only
+leep-server's own answer to a later run ends that id: a gateway's page,
+such as a login that ran out, leaves it kept. Run the same `leep
+land` again from the same working copy, with no commit, amend or sync
+before it, and it lands once (a server without land ids makes it stop
+instead); from another working copy it is a new land. For `leep land
+--squash`, run it again from the same branch with no new commit and no
+uncommitted change: it sends the squash it made under the same id. A land
+that never reached the server (the connection was refused) says only that.
+
 `code` values are stable; new ones may be added. `retryable` says whether
 running the same command again can succeed. Commands that finish with
 conflicts (`land`, `sync`, `merge`, `cherry-pick`, `revert`, `stash apply`)

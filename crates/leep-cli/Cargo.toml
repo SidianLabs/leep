@@ -40,4 +40,5 @@ leep-core = { workspace = true, features = ["test-support"] }
 axum = "0.8"
 diffy.workspace = true
 tempfile = "3"
+futures-util.workspace = true
 tokio.workspace = true

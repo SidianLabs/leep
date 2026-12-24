@@ -58,41 +58,10 @@ pub fn block(s: &str) -> String {
 
 /// Text from the server in an error: each line made safe with
 /// [`one_line`], and the lines after the first indented, so that none can
-/// pass for a line of leep's own. Leep's server sends one line; a proxy's
-/// page may have many.
+/// pass for a line of leep's own. Leep's server usually sends one line.
 pub fn server_text(s: &str) -> String {
     s.lines().map(one_line).collect::<Vec<_>>().join("\n  ")
 }
-
-/// A body that is not Leep's JSON error (a proxy's page), as
-/// [`server_text`], but at most [`PAGE_LINES`] lines and [`PAGE_BYTES`]
-/// bytes of it, then how much was left out. Leep's own error text is never
-/// cut.
-pub fn foreign_page(s: &str) -> String {
-    let mut end = s
-        .match_indices('\n')
-        .nth(PAGE_LINES - 1)
-        .map_or(s.len(), |(i, _)| i);
-    if end > PAGE_BYTES {
-        end = PAGE_BYTES;
-        while !s.is_char_boundary(end) {
-            end -= 1;
-        }
-    }
-    let shown = server_text(&s[..end]);
-    if end == s.len() {
-        return shown;
-    }
-    let rest = &s[end..];
-    format!(
-        "{shown}\n  [{} and {} not shown]",
-        plural(rest.trim_start_matches('\n').lines().count(), "more line"),
-        plural(rest.len(), "byte")
-    )
-}
-
-pub const PAGE_LINES: usize = 20;
-pub const PAGE_BYTES: usize = 4096;
 
 /// The bidirectional embeddings, overrides and isolates: U+202A to U+202E
 /// and U+2066 to U+2069.
@@ -636,37 +605,6 @@ mod tests {
         assert_eq!(
             block("a\u{1b}[31mb\rc\u{202e}d\u{2066}e\u{2028}f"),
             "a\\u{1b}[31mb\\rc\\u{202e}d\\u{2066}e\\u{2028}f"
-        );
-    }
-
-    #[test]
-    fn a_foreign_page_is_cut_after_twenty_lines_or_4_kib() {
-        let short = "<html>\n<body>busy</body>\n</html>";
-        assert_eq!(foreign_page(short), server_text(short));
-
-        let long: String = (1..=30).map(|i| format!("line {i}\n")).collect();
-        let long = long.trim_end();
-        let got = foreign_page(long);
-        let lines: Vec<&str> = got.lines().collect();
-        assert_eq!(lines.len(), 21, "{got}");
-        assert_eq!(lines[19], "  line 20");
-        let rest = long.len() - long.find("\nline 21").unwrap();
-        assert_eq!(
-            lines[20],
-            format!("  [10 more lines and {rest} bytes not shown]")
-        );
-
-        // One long line, cut on a character boundary.
-        let wide = "é".repeat(3000);
-        let got = foreign_page(&wide);
-        let (shown, note) = got.split_once('\n').unwrap();
-        assert_eq!(shown.len(), PAGE_BYTES);
-        assert_eq!(
-            note,
-            format!(
-                "  [1 more line and {} bytes not shown]",
-                wide.len() - PAGE_BYTES
-            )
         );
     }
 

@@ -213,6 +213,8 @@ pub struct Data {
     pub uploads: Vec<Vec<Hash>>,
     /// `GET /v1/ready` requests answered.
     pub ready_calls: usize,
+    /// A gateway in front of the server, answering in its place.
+    pub gateway: Option<Gateway>,
     /// Advertise `land-id`, and answer a land whose id was seen with that
     /// land's result (ADR 0057).
     pub land_ids: bool,
@@ -472,6 +474,8 @@ impl Mock {
             data.clone(),
             log_request,
         ))
+        .layer(axum::middleware::from_fn(echo_request_id))
+        .layer(axum::middleware::from_fn_with_state(data.clone(), gateway))
         .with_state(data.clone());
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
@@ -2168,6 +2172,166 @@ async fn list_notes(
         })
         .collect();
     Ok(Json(NotesResponse { notes, next: None }))
+}
+
+/// A gateway in front of the server, as hosted servers have: its own pages,
+/// without Leep's headers.
+#[derive(Clone, Debug)]
+pub enum Gateway {
+    /// Answer every request with this page, as while the server is stopped
+    /// (502, 503, 530) or as a login page (200).
+    Page(GatewayPage),
+    /// Pass requests on; carry out the next `POST /v1/land` but answer it
+    /// with this page, and every request after it (the server stopped
+    /// right after the land).
+    CutLand(GatewayPage),
+    /// Pass requests on; carry out the next `POST /v1/land` and send its
+    /// answer, but cut the connection after half of the body.
+    CutLandBody,
+    /// Pass every request on but `GET /v1/ready`, which gets this page: a
+    /// proxy that does not route the path.
+    ReadyNotRouted(GatewayPage),
+    /// Pass every request on but `POST /v1/land`, which gets this page and
+    /// is not carried out: a gateway whose rule for writes refuses it.
+    LandPage(GatewayPage),
+}
+
+#[derive(Clone, Debug)]
+pub struct GatewayPage {
+    pub status: u16,
+    pub content_type: &'static str,
+    pub body: String,
+    /// Echo the request's `X-Request-Id`, as some proxies do.
+    pub echo_request_id: bool,
+}
+
+impl GatewayPage {
+    /// An HTML error page like a CDN's, long enough that printing it whole
+    /// would bury the message.
+    pub fn html(status: u16) -> GatewayPage {
+        let filler = "<p>Please try again in a few minutes.</p>\n".repeat(80);
+        GatewayPage {
+            status,
+            content_type: "text/html; charset=UTF-8",
+            echo_request_id: false,
+            body: format!(
+                "<!DOCTYPE html>\n<html><head><title>{status} | gateway</title></head>\n\
+                 <body><h1>Error {status}</h1>\n{filler}</body></html>\n"
+            ),
+        }
+    }
+
+    /// A gateway's own JSON, such as `{"message":"Service Unavailable"}`.
+    pub fn json(status: u16, body: &str) -> GatewayPage {
+        GatewayPage {
+            status,
+            content_type: "application/json",
+            body: body.to_string(),
+            echo_request_id: false,
+        }
+    }
+
+    /// This page with the request's id echoed.
+    pub fn echoing(mut self) -> GatewayPage {
+        self.echo_request_id = true;
+        self
+    }
+
+    /// A login page, answered with 200 as after a followed redirect.
+    pub fn login() -> GatewayPage {
+        GatewayPage {
+            status: 200,
+            echo_request_id: false,
+            content_type: "text/html",
+            body: "<!DOCTYPE html><html><body><form action=\"/login\">Sign in</form></body></html>"
+                .into(),
+        }
+    }
+}
+
+fn gateway_page(
+    p: &GatewayPage,
+    req_id: Option<axum::http::HeaderValue>,
+) -> axum::response::Response {
+    let mut resp = axum::response::Response::new(axum::body::Body::from(p.body.clone()));
+    *resp.status_mut() = StatusCode::from_u16(p.status).unwrap();
+    resp.headers_mut().insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static(p.content_type),
+    );
+    if let Some(id) = req_id.filter(|_| p.echo_request_id) {
+        resp.headers_mut().insert(REQUEST_ID_HEADER, id);
+    }
+    resp
+}
+
+/// `resp` with only half of its body sent, then the connection dropped, as
+/// when an answer is cut on its way.
+async fn cut_body(resp: axum::response::Response) -> axum::response::Response {
+    let (mut parts, body) = resp.into_parts();
+    let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+    parts.headers.remove(axum::http::header::CONTENT_LENGTH);
+    let half = bytes.slice(..bytes.len() / 2);
+    // The pause lets the headers and the first half go out before the cut.
+    let stream = futures_util::stream::unfold(Some(half), |next| async move {
+        match next {
+            Some(half) => Some((Ok::<Bytes, std::io::Error>(half), None)),
+            None => {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                Some((Err(std::io::Error::other("cut")), None))
+            }
+        }
+    });
+    axum::response::Response::from_parts(parts, axum::body::Body::from_stream(stream))
+}
+
+/// The request's id on every answer, as leep-server has sent it since
+/// request ids; what tells a client that an answer is the server's own
+/// when no version header does.
+async fn echo_request_id(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let id = req.headers().get(REQUEST_ID_HEADER).cloned();
+    let mut resp = next.run(req).await;
+    if let Some(id) = id {
+        resp.headers_mut().entry(REQUEST_ID_HEADER).or_insert(id);
+    }
+    resp
+}
+
+async fn gateway(
+    State(s): State<Shared>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let g = s.lock().unwrap().gateway.clone();
+    let id = req.headers().get(REQUEST_ID_HEADER).cloned();
+    let land = req.method() == axum::http::Method::POST && req.uri().path() == "/v1/land";
+    match g {
+        None => next.run(req).await,
+        Some(Gateway::Page(p)) => gateway_page(&p, id),
+        Some(Gateway::ReadyNotRouted(p)) if req.uri().path() == "/v1/ready" => gateway_page(&p, id),
+        Some(Gateway::ReadyNotRouted(_)) => next.run(req).await,
+        Some(Gateway::LandPage(p)) if land => gateway_page(&p, id),
+        Some(Gateway::LandPage(_)) => next.run(req).await,
+        Some(Gateway::CutLand(p)) => {
+            let resp = next.run(req).await;
+            if !land {
+                return resp;
+            }
+            s.lock().unwrap().gateway = Some(Gateway::Page(p.clone()));
+            gateway_page(&p, id)
+        }
+        Some(Gateway::CutLandBody) => {
+            let resp = next.run(req).await;
+            if !land {
+                return resp;
+            }
+            s.lock().unwrap().gateway = None;
+            cut_body(resp).await
+        }
+    }
 }
 
 /// With `feature_headers`, the version and features on every answer.
