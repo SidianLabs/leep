@@ -1681,7 +1681,7 @@ async fn racing_collect(
 /// writer, which then did what it does after the deletes.
 fn overtaken(seed: u64, m: ChangesetId, began: Option<fence_log::Event>) -> bool {
     let events = fence_log::take();
-    let at = |want: &dyn Fn(&fence_log::Event) -> bool| events.iter().position(|e| want(e));
+    let at = |want: &dyn Fn(&fence_log::Event) -> bool| events.iter().position(want);
     if at(&|e| *e == fence_log::Event::Deleted(m)).is_none() {
         return false;
     }
