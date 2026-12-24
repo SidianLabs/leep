@@ -15,8 +15,8 @@ use leep_core::signature::NOT_SIGNED_MARKER;
 use leep_core::{ChangesetId, FileChange, FileKind, RepoPath};
 
 use super::{print_json, Ctx};
-use crate::client::new_land_id;
 use crate::client::LogQuery;
+use crate::client::{new_land_id, LandReply};
 use crate::error::{exit, CliError, ErrorKind, Result};
 use crate::fmt::{one_line, plural, short};
 use crate::markers::{explain, Labels};
@@ -112,8 +112,9 @@ pub fn run(ctx: &mut Ctx, args: &LandArgs) -> Result<i32> {
             eprintln!("{}", not_landing_line(&st));
         }
     }
-    let (resp, created) = land_creating(ctx, base, &target_ref, args.create)
+    let (reply, created) = land_creating(ctx, base, &target_ref, args.create)
         .map_err(|e| review_guidance(ctx, e, &target_ref))?;
+    let resp = reply.answer.clone();
     if created {
         eprintln!("created ref {target_ref}");
     }
@@ -137,27 +138,37 @@ pub fn run(ctx: &mut Ctx, args: &LandArgs) -> Result<i32> {
         } if !dirty => materialize(ctx, *landed, false).map(|_| ()),
         _ => Ok(()),
     };
-    // Stack members the server left out, as the target had them: named, so
-    // a change the target reverted since is not taken as landed.
-    let (stack_len, skipped) = match &resp {
-        LandResponse::Landed {
-            landed,
-            rebased: true,
-            ..
-        } if *landed != base => {
-            let stack = landed_stack(ctx, base, *landed);
-            let skipped = crate::skipped_land::of_land(ctx, &stack, *landed);
-            (stack.len(), skipped)
+    // The stack members the server says it left out, exactly those, so a
+    // change the target reverted since is not taken as landed (ADR 0135).
+    let skipped = match (&resp, &reply.skipped) {
+        (LandResponse::Landed { landed, .. }, Some(list)) if !list.is_empty() => {
+            crate::skipped_land::named(ctx, *landed, list)
         }
-        _ => (0, Vec::new()),
+        _ => Vec::new(),
     };
-    let nothing_new = !skipped.is_empty() && skipped.len() == stack_len;
+    let nothing_new = reply.moved == Some(false);
     // A conflict answer is printed only after its conflicts are written
     // into the working copy (below): if writing them fails, `--json` prints
     // just that error, not the answer and then the error.
     if ctx.json && matches!(resp, LandResponse::Landed { .. }) {
         let mut v = land_json(&resp, &target_ref)?;
-        v["skipped"] = serde_json::to_value(&skipped)?;
+        // The server's fields as they came; a revert found here has its own.
+        if let Some(moved) = reply.moved {
+            v["moved"] = moved.into();
+        }
+        if let Some(raw) = &reply.raw_skipped {
+            v["skipped"] = raw.clone();
+        }
+        let reverts: Vec<serde_json::Value> = skipped
+            .iter()
+            .filter_map(|n| {
+                let r = n.standing_revert()?;
+                Some(serde_json::json!({"changeset": n.skip.changeset, "reverted_by": r}))
+            })
+            .collect();
+        if !reverts.is_empty() {
+            v["skipped_reverted_by"] = reverts.into();
+        }
         if dirty {
             v["uncommitted"] = uncommitted_json(&st, carried.as_ref());
         }
@@ -191,19 +202,15 @@ pub fn run(ctx: &mut Ctx, args: &LandArgs) -> Result<i32> {
                 let elsewhere = matches!(change, Some(CopyChange::Elsewhere));
                 let mut lines =
                     landed_lines(landed, base, rebased, &target_ref, attempts, onto, change);
-                if !skipped.is_empty() {
+                if nothing_new {
+                    lines.clear();
+                } else if elsewhere && !skipped.is_empty() {
                     // The lines below say it, member by member.
-                    lines.truncate(if nothing_new {
-                        0
-                    } else if elsewhere {
-                        1
-                    } else {
-                        lines.len()
-                    });
-                    lines.extend(skipped.iter().map(|s| s.line(&target_ref)));
-                    if nothing_new {
-                        lines.push(crate::skipped_land::nothing_new_line(&target_ref, landed));
-                    }
+                    lines.truncate(1);
+                }
+                lines.extend(skipped.iter().map(|s| s.line(&target_ref)));
+                if nothing_new {
+                    lines.push(crate::skipped_land::nothing_new_line(&target_ref, landed));
                 }
                 for line in lines {
                     outln!("{line}");
@@ -742,7 +749,7 @@ const MAX_STACK: usize = 64;
 /// first-parent chain down to the generation of its merge base with `onto`.
 /// Best effort, from one merge-base call and one summary log: on any error,
 /// just `base`.
-pub(crate) fn landed_stack(ctx: &Ctx, base: ChangesetId, onto: ChangesetId) -> Vec<ChangesetId> {
+fn landed_stack(ctx: &Ctx, base: ChangesetId, onto: ChangesetId) -> Vec<ChangesetId> {
     let q = LogQuery {
         limit: Some(MAX_STACK as u32 + 1),
         ..LogQuery::default()
@@ -822,10 +829,10 @@ pub(super) fn land_creating(
     base: ChangesetId,
     target_ref: &str,
     create: bool,
-) -> Result<(LandResponse, bool)> {
+) -> Result<(LandReply, bool)> {
     let land_id = pending_land_id(ctx, base, target_ref)?;
     let land = |create: bool| {
-        let r = ctx.client.land_resending(&LandRequest {
+        let r = ctx.client.land_reply_resending(&LandRequest {
             changeset: base,
             target_ref: target_ref.to_string(),
             create: Some(create),
@@ -914,8 +921,8 @@ fn land_creating_with(
     ctx: &Ctx,
     target_ref: &str,
     create: bool,
-    land: impl Fn(bool) -> Result<LandResponse>,
-) -> Result<(LandResponse, bool)> {
+    land: impl Fn(bool) -> Result<LandReply>,
+) -> Result<(LandReply, bool)> {
     // Whether `--create` will create or just land: asked only when it may.
     let existed = if create {
         ctx.client.get_ref(target_ref)?.target.is_some()
@@ -924,7 +931,7 @@ fn land_creating_with(
     };
     match land(create) {
         Ok(resp) => {
-            let created = !existed && landed(&resp);
+            let created = !existed && landed(&resp.answer);
             Ok((resp, created))
         }
         Err(e) if missing_ref(&e) => {
@@ -932,7 +939,7 @@ fn land_creating_with(
                 let refs = ctx.client.refs()?.refs;
                 if refs.is_empty() {
                     let resp = land(true)?;
-                    let created = landed(&resp);
+                    let created = landed(&resp.answer);
                     return Ok((resp, created));
                 }
                 // Another client's first land got there in between.

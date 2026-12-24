@@ -46,11 +46,14 @@ copy of each stack member in the head's history before replaying it
   whose `leep.revert_of` names the copy, and `leep revert` of it, which
   brings the change back. A revert that a later changeset there reverts
   in turn no longer keeps the change out, and is not named.
-- `leep land` names, in the same words, each member of its stack the
-  server left out because the ref's history has its original (or, for an
-  empty server copy, the original's landed copy), lists them in `--json`
-  as `skipped: [{commit, original?, landed_as?, reverted_by?}]`, and says
-  `Nothing new landed` when it left out every one. A refused
+- `leep land` names exactly the members of its stack the land answer's
+  `skipped` lists ("Amendment: the land answer says what it left out"),
+  with the server's reason and evidence, in the same words, and looks up
+  only the revert of that evidence; it says `Nothing new landed` only when
+  the answer's `moved` is false. Without the list it names none, and an
+  older server's answer prints as before. `--json` passes `moved` and
+  `skipped` on as they came, with a found revert in
+  `skipped_reverted_by`. A refused
   `leep cherry-pick` of a changeset the base has gives the same hint.
 - The features request, and the lookup, must answer: a failure or an
   answer of the wrong length stops the sync before anything changes, so

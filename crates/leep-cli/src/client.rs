@@ -98,9 +98,6 @@ pub struct Client {
     /// already this command; shared by clones, so a command says it once.
     busy_notes: bool,
     busy_noted: Arc<std::sync::atomic::AtomicBool>,
-    /// The server's features for [`Client::server_features_once`]. Shared
-    /// by clones.
-    features: Arc<std::sync::OnceLock<Vec<String>>>,
     /// [`ADMISSION_WAIT`], shorter in tests.
     admission_wait: Duration,
     /// In unit tests, where set: the pauses before retries, recorded
@@ -537,7 +534,6 @@ impl Client {
             refusal_retries: true,
             busy_notes: false,
             busy_noted: Arc::default(),
-            features: Arc::default(),
             admission_wait: ADMISSION_WAIT,
             #[cfg(test)]
             pauses: None,
@@ -1058,17 +1054,6 @@ impl Client {
             StatusCode::NOT_FOUND => Ok(Vec::new()),
             _ => Err(self.error_from(resp)),
         }
-    }
-
-    /// [`Client::server_features`], asked once and then kept, for the
-    /// landed-copies lookups: a `leep land` makes several, and they ask
-    /// `/v1/ready` once between them.
-    pub fn server_features_once(&self) -> Result<Vec<String>> {
-        if let Some(f) = self.features.get() {
-            return Ok(f.clone());
-        }
-        let f = self.server_features()?;
-        Ok(self.features.get_or_init(|| f).clone())
     }
 
     /// The server's features as the headers of an answer this process
@@ -2166,9 +2151,24 @@ impl Client {
     }
 
     pub fn land(&self, req: &LandRequest) -> Result<LandResponse> {
-        let r: LandAnswer = self.json(self.http.post(self.url("/v1/land")).json(req))?;
+        self.land_reply(req).map(|r| r.answer)
+    }
+
+    /// [`land`](Self::land) with what the answer says beyond
+    /// [`LandResponse`] (ADR 0135).
+    pub fn land_reply(&self, req: &LandRequest) -> Result<LandReply> {
+        let v: serde_json::Value = self.json(self.http.post(self.url("/v1/land")).json(req))?;
+        let raw_skipped = v.get("skipped").filter(|s| !s.is_null()).cloned();
+        let r: LandAnswer = serde_json::from_value(v).map_err(|e| {
+            CliError::server(format!("bad response from server: {e}")).retryable(false)
+        })?;
         self.gather(r.notices);
-        Ok(r.answer)
+        Ok(LandReply {
+            answer: r.answer,
+            moved: r.moved,
+            skipped: r.skipped,
+            raw_skipped,
+        })
     }
 
     /// `read`, asked again while the server refuses it for being busy (503
@@ -2237,10 +2237,15 @@ impl Client {
     /// client built without refusal retries (the MCP server) reports it at
     /// once instead.
     pub fn land_resending(&self, req: &LandRequest) -> Result<LandResponse> {
+        self.land_reply_resending(req).map(|r| r.answer)
+    }
+
+    /// [`land_resending`](Self::land_resending) with the whole answer.
+    pub fn land_reply_resending(&self, req: &LandRequest) -> Result<LandReply> {
         let mut resends = 0;
         let mut waited = Duration::ZERO;
         loop {
-            match self.land(req) {
+            match self.land_reply(req) {
                 Err(e) if e.refused().is_some() => {
                     let wait = jittered(
                         Duration::from_millis(e.retry_after_ms().unwrap_or(1000))
@@ -2281,6 +2286,19 @@ impl Client {
 /// Whether a request was lost with its connection: the server was there, so
 /// the next connection may well work. A refused connection or a timeout is
 /// reported at once: neither passes in a second.
+/// A land's answer as `leep land` reads it: the [`LandResponse`], and
+/// whether the land moved the ref and what it left out, as the server said
+/// (both `None` from a server that does not say, ADR 0135).
+#[derive(Clone, Debug)]
+pub struct LandReply {
+    pub answer: LandResponse,
+    pub moved: Option<bool>,
+    pub skipped: Option<Vec<LandSkip>>,
+    /// `skipped` as it came, for `--json`: a reason this client does not
+    /// know is passed on unchanged.
+    pub raw_skipped: Option<serde_json::Value>,
+}
+
 /// What became of one [`Client::put_blob_batch`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BatchPut {

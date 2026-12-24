@@ -99,10 +99,18 @@ fn a_land_of_only_a_reverted_change_names_the_revert_and_lands_nothing() {
     let p = pick_on_old_base(&s, false);
     let before = head(&s.client, &s.a);
     let v = s.client.json(&s.a, &["land", "--ref", "main"]);
-    assert_eq!(v["skipped"][0]["commit"], p.as_str(), "{v}");
-    assert_eq!(v["skipped"][0]["original"], s.a_id.as_str(), "{v}");
-    assert_eq!(v["skipped"][0]["reverted_by"], s.r.as_str(), "{v}");
+    // The server's fields as it sent them, and the revert apart.
+    assert_eq!(v["moved"], false, "{v}");
+    assert_eq!(v["skipped"][0]["changeset"], p.as_str(), "{v}");
+    assert_eq!(v["skipped"][0]["reason"], "original_in_history", "{v}");
+    assert_eq!(v["skipped"][0]["evidence"], s.a_id.as_str(), "{v}");
     assert_eq!(v["skipped"].as_array().unwrap().len(), 1, "{v}");
+    assert_eq!(v["skipped_reverted_by"][0]["changeset"], p.as_str(), "{v}");
+    assert_eq!(
+        v["skipped_reverted_by"][0]["reverted_by"],
+        s.r.as_str(),
+        "{v}"
+    );
     assert_eq!(head(&s.client, &s.a), before, "main moved");
     // The words, from the same land again.
     s.client.ok(&s.a, &["reset", "--hard", &p]);
@@ -155,6 +163,7 @@ fn a_land_names_the_member_it_left_out_and_lands_the_rest() {
     s.client.ok(&s.b, &["land", "--ref", "main"]);
     let v = s.client.json(&s.a, &["land", "--ref", "main"]);
     assert_eq!(v["rebased"], true, "{v}");
+    assert_eq!(v["moved"], true, "{v}");
     assert_eq!(v["skipped"], serde_json::json!([]), "{v}");
     assert_eq!(main_f(&s), "A\n2\n3\n");
     assert_eq!(s.client.ok(&s.a, &["cat", "main", "o.txt"]), "o\n");
@@ -171,12 +180,12 @@ fn a_revert_reverted_since_is_not_named() {
     assert_eq!(main_f(&s), "A\n2\n3\n");
     let p = pick_on_old_base(&s, false);
     let v = s.client.json(&s.a, &["land", "--ref", "main"]);
-    assert_eq!(v["skipped"][0]["commit"], p.as_str(), "{v}");
-    assert!(v["skipped"][0].get("reverted_by").is_none(), "{v}");
+    assert_eq!(v["skipped"][0]["changeset"], p.as_str(), "{v}");
+    assert!(v.get("skipped_reverted_by").is_none(), "{v}");
     s.client.ok(&s.a, &["reset", "--hard", &p]);
     let text = s.client.ok(&s.a, &["land", "--ref", "main"]);
     assert!(
-        text.contains("(if that is reverted later, `leep revert` of the revert brings it back)"),
+        text.contains("its reverts on main were reverted or repeated, so no one revert is named"),
         "{text}"
     );
     assert!(!text.contains("reverted since"), "{text}");

@@ -1817,17 +1817,22 @@ its top) names the extra paths and asks for `leep show`.
 After `leep rebase main` of a branch whose changes already landed on it,
 the server skips the stack's copies of changesets the branch has, as git
 skips a patch already upstream, and lands what the branch lacked (`main`'s
-changesets) as their own copies. `leep land` names each changeset it left
-out, never only as "already there", since the ref may have reverted that
-change since: `Skipped ID: REF's history already has its original O` (or
-`it landed on REF before as C`), then either `, which R reverted since;
-leep revert R brings its change back` (R found among the ref's last 200
-changesets; a revert that was itself reverted later is not named), or
-`(if that is reverted later, leep revert of the revert brings it back)`.
-`--json` lists them in `skipped` (`[{commit, original, landed_as,
-reverted_by}]`, empty when none). When every changeset was left out, the
-ref does not move and the land says `Nothing new landed: REF already had
-every commit of this land`; it still exits 0. A cherry-pick made on a base that had
+changesets) as their own copies. `leep land` names exactly the changesets
+the server's answer says it left out (ADR 0135), never only as "already
+there", since the ref may have reverted that change since: `Skipped ID:
+REF's history already has its original O` (or `it changes nothing, and its
+original landed on REF as C`), then what a look at the ref's last 200
+changesets found: `, which R reverted since; leep revert R brings its
+change back`, that none of them reverts it (and that older ones were not
+looked at), that its reverts were reverted or repeated so no one revert is
+named, or that the look failed. A stack the ref already had says
+`Skipped ID: this stack landed on REF before, as C`; a reason this `leep`
+does not know gets a neutral line. When the answer says the ref did not
+move, the land says `Nothing new landed: REF did not move`; it still exits
+0. An answer without the list (an older server, or one that cannot name
+every member) names none. `--json` keeps the server's `moved` and
+`skipped` (`[{changeset, reason, evidence}]`) as they came, and adds
+`skipped_reverted_by` (`[{changeset, reverted_by}]`) for the reverts found. A cherry-pick made on a base that had
 the change (its original, what that was copied from, or a copy of either;
 bringing back a change reverted since) is not skipped: it lands or
 conflicts like any change. One made on a base that lacked it is skipped

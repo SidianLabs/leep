@@ -214,6 +214,10 @@ pub struct Data {
     /// land's result (ADR 0057).
     pub land_ids: bool,
     pub land_answers: HashMap<String, LandResponse>,
+    /// Fields added to a landed answer, as a newer server sends them
+    /// (`moved`, `skipped`; ADR 0135). None: the answer as an older server
+    /// sends it.
+    pub land_extra: Option<serde_json::Value>,
     /// What a `squash_of` claim on a create meets (ADR 0129): `None` a
     /// server from before, which ignores it; `Some(true)` one that keeps
     /// it; `Some(false)` one that refuses it with a 400.
@@ -1433,7 +1437,7 @@ async fn merge(State(s): State<Shared>, Json(r): Json<MergeRequest>) -> Resp<Mer
 }
 
 /// [`land_once`], with land ids and lost answers when the test asks.
-async fn land(State(s): State<Shared>, Json(r): Json<LandRequest>) -> Resp<LandResponse> {
+async fn land(State(s): State<Shared>, Json(r): Json<LandRequest>) -> Resp<serde_json::Value> {
     let key = serde_json::to_string(&(&r.target_ref, &r.land_id)).unwrap();
     let known = {
         let d = s.lock().unwrap();
@@ -1451,7 +1455,15 @@ async fn land(State(s): State<Shared>, Json(r): Json<LandRequest>) -> Resp<LandR
         d.lose_land_answers -= 1;
         return Err(err(StatusCode::INTERNAL_SERVER_ERROR, "killed"));
     }
-    Ok(resp)
+    let mut v = serde_json::to_value(&resp.0).unwrap();
+    if let (LandResponse::Landed { .. }, Some(serde_json::Value::Object(extra))) =
+        (&resp.0, &d.land_extra)
+    {
+        for (k, x) in extra {
+            v[k] = x.clone();
+        }
+    }
+    Ok(Json(v))
 }
 
 /// Fast-forward when possible; otherwise replay the changes on the head,
