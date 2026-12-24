@@ -131,12 +131,15 @@ pub struct Args {
     /// The longest --min-backups may extend the run.
     #[arg(long, default_value = "2m", value_parser = dur)]
     pub max_overrun: Duration,
-    /// The longest each final step (the last verify, the backup and restore
-    /// drill) may run. Past it the step is killed after stack dumps and
-    /// `pg_stat_activity` are saved, and the run fails: a final step that
-    /// hangs must not take the job's whole time limit with it.
-    #[arg(long, default_value = "20m", value_parser = dur)]
-    pub final_step_timeout: Duration,
+    /// The longest each final step (the last check, verify, the backup and
+    /// restore drill) may run. Past it the step is killed after stack dumps
+    /// and `pg_stat_activity` are saved, and the run fails: a final step
+    /// that hangs must not take the job's whole time limit with it. Unset,
+    /// it follows the changesets in the store when the swarm stops: four
+    /// times the expected time of `verify --full` over them, at least 10
+    /// minutes (20 when they cannot be counted).
+    #[arg(long, value_parser = dur)]
+    pub final_step_timeout: Option<Duration>,
     /// Restart the server during the run: graceful SIGTERM, and now and then
     /// SIGKILL. 5xx and dropped connections inside a restart are attributed.
     #[arg(long)]

@@ -10,6 +10,7 @@ mod api;
 mod cli_agent;
 mod config;
 mod evidence;
+mod final_limit;
 mod invariants;
 mod metrics;
 mod ops;
@@ -704,6 +705,10 @@ async fn drive(
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
     let run_secs = sh.now_secs();
+    // Said before the final checks, which take long.
+    if let Some(line) = sh.note_stopped_early(run_secs, deadline) {
+        eprintln!("{line}");
+    }
     sh.stop.store(true, std::sync::atomic::Ordering::Relaxed);
     for t in tasks {
         let _ = tokio::time::timeout(Duration::from_secs(200), t).await;
@@ -748,6 +753,37 @@ async fn drive(
             let _ = t.await;
         }
     }
+    // The limit of each final step follows what they will read: the
+    // changesets in the store now that the swarm has stopped. Counted when
+    // a limit is given too, for the log.
+    let count = match stores.as_ref() {
+        Some(st) => match final_limit::count_changesets(&st.meta).await {
+            Ok(n) => Some(n),
+            Err(e) => {
+                eprintln!("could not count the changesets: {e:#}");
+                None
+            }
+        },
+        None => None,
+    };
+    let limit = final_limit::choose(args.final_step_timeout, count);
+    // Each step with its limit, so a run cut short by an outer timeout
+    // shows in its log which step it was in and what that step was given.
+    let mut steps = vec!["final check"];
+    if stores.is_some() && bin_dir.is_some() {
+        steps.push("final verify");
+        if args.backup_every().is_some() {
+            steps.extend([
+                "final backup",
+                "restore of the final backup",
+                "verify of the restored stores",
+            ]);
+        }
+    }
+    for line in final_limit::plan(&limit, &steps) {
+        eprintln!("{line}");
+    }
+    *sh.final_limit.lock().unwrap() = Some(limit);
     // Written now and again after the final steps: a job killed while they
     // run still leaves the swarm's report.
     finish(
@@ -776,21 +812,23 @@ async fn drive(
                 tokio::time::sleep(Duration::from_secs(60)).await;
                 if let Some((step, t0)) = sh.final_step.lock().unwrap().clone() {
                     eprintln!(
-                        "[final] {step}: {:.0}s so far (limit {:?})",
+                        "[final] {step}: {:.0}s so far (limit {})",
                         t0.elapsed().as_secs_f64(),
-                        sh.args.final_step_timeout
+                        util::fmt_secs(sh.final_step_limit())
                     );
                 }
             }
         })
     };
     sh.final_step("final check");
-    let limit = args.final_step_timeout;
+    let limit = sh.final_step_limit();
     let before = sh.violation_count();
+    let t0 = std::time::Instant::now();
     let fin = {
         let mut c = checker.lock().await;
         tokio::time::timeout(limit, c.tick(true)).await
     };
+    sh.final_step_took("final check", t0.elapsed().as_secs_f64(), fin.is_err());
     match fin {
         Ok(Ok(())) => {}
         // A check that did not complete checked nothing, so the run cannot
@@ -804,7 +842,10 @@ async fn drive(
         Ok(Err(e)) => eprintln!("final check did not complete: {e:?}"),
         Err(_) => {
             // The check runs in this process; what it waits on is the server.
-            eprintln!("the final check passed {limit:?}; saving what the server is doing");
+            eprintln!(
+                "the final check passed {}; saving what the server is doing",
+                util::fmt_secs(limit)
+            );
             let saved = match (&server, stores.as_ref()) {
                 (Some(s), Some(st)) => {
                     let pid = s.pid.load(std::sync::atomic::Ordering::Relaxed);
@@ -815,7 +856,8 @@ async fn drive(
             sh.violate(
                 "final_step_timeout",
                 format!(
-                    "the final check did not finish within {limit:?}; saved: {}",
+                    "the final check did not finish within {}; saved: {}",
+                    util::fmt_secs(limit),
                     if saved.is_empty() {
                         "nothing".to_string()
                     } else {
@@ -826,10 +868,8 @@ async fn drive(
         }
     }
     if let (Some(st), Some(bins)) = (stores.as_ref(), bin_dir) {
-        eprintln!("final verify ...");
         ops::final_verify(bins, st, sh, out, "final verify").await;
         if args.backup_every().is_some() {
-            eprintln!("final backup and restore drill ...");
             ops::final_restore_drill(bins, st, sh, &out.join("backup"), out).await;
         }
     }
