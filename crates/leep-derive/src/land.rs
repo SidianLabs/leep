@@ -640,6 +640,16 @@ fn land_id_reused(id: &LandId, record: &LandRecord, requested: ChangesetId) -> E
     }
 }
 
+/// The refusal of a ref move to a changeset this store does not hold: it was
+/// never uploaded here, or a changeset sweep deleted it. A 404 that names
+/// the id, so every client shows it as it is.
+pub(crate) fn ref_target_missing(name: &str, id: ChangesetId) -> Error {
+    Error::NotFound(format!(
+        "changeset {id}: the server does not hold it, so {name:?} was not moved \
+         (a ref can only point at a stored changeset)"
+    ))
+}
+
 fn is_move(step: &Result<Step>) -> bool {
     matches!(step, Ok(Step::Move(_)))
 }
@@ -2394,7 +2404,12 @@ impl Repo {
         // can still be removed.
         if let Some(new) = new {
             refname::validate(name)?;
+            // Fence before existence (ADR 0059): once rescued, a changeset
+            // that is still here stays, and one already deleted fails here.
             self.rescue_changesets(&[new], RescueBy::Ref).await?;
+            if self.meta().get_changeset(&new).await?.is_none() {
+                return Err(ref_target_missing(name, new));
+            }
         }
         if refname::is_tag(name) && expected.is_some() && new.is_some() {
             return Err(Error::Invalid(format!(

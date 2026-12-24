@@ -672,6 +672,64 @@ async fn refs_cas_and_resolve() {
     );
 }
 
+/// A ref never points at a changeset the store does not hold: a create, a
+/// move and a move back (what `leep undo` and the git mirror send) to one
+/// are refused with a 404 that names it, and move nothing and log nothing.
+/// A land of one is a 404 as well.
+#[tokio::test]
+async fn refs_refuse_a_changeset_the_server_does_not_hold() {
+    let c = Client::new();
+    let a = c.commit(&[], &[("a", Some("1"))], "a").await;
+    c.set_ref("main", a).await;
+    let missing = ChangesetId(Hash::of_blob(b"never stored"));
+    let before: RefLogResponse = c.get("/v1/reflog/main").await.json();
+    for (name, expected) in [("new-ref", None), ("main", Some(a)), ("main", None)] {
+        let r = c
+            .post(
+                &format!("/v1/refs/{name}"),
+                &CasRefRequest {
+                    expected,
+                    new: Some(missing),
+                    operation: Some("undo".into()),
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "{name} {expected:?}");
+        let e: ErrorResponse = r.json();
+        assert!(e.error.contains(&missing.to_string()), "{}", e.error);
+        assert!(
+            e.error.contains(&format!("{name:?} was not moved")),
+            "{}",
+            e.error
+        );
+        assert_eq!(e.code.as_deref(), Some(error_code::NOT_FOUND));
+    }
+    let refs: RefsResponse = c.get("/v1/refs").await.json();
+    assert_eq!(
+        refs.refs.into_iter().collect::<Vec<_>>(),
+        [("main".to_string(), a)]
+    );
+    let after: RefLogResponse = c.get("/v1/reflog/main").await.json();
+    assert_eq!(after.entries.len(), before.entries.len());
+
+    let r = c
+        .post(
+            "/v1/land",
+            &serde_json::json!({ "changeset": missing.to_string() }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    assert!(r
+        .json::<ErrorResponse>()
+        .error
+        .contains(&missing.to_string()));
+    assert_eq!(
+        c.get("/v1/refs/main").await.json::<RefResponse>().target,
+        Some(a)
+    );
+}
+
 /// ADR 0064: `~N` and `^N` resolve on the server; `^` arrives
 /// percent-encoded, as clients send it.
 #[tokio::test]
