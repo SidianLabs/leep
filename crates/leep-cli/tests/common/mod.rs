@@ -218,6 +218,9 @@ pub struct Data {
     /// (`moved`, `skipped`; ADR 0135). None: the answer as an older server
     /// sends it.
     pub land_extra: Option<serde_json::Value>,
+    /// The whole answer to a land, sent without landing anything (an answer
+    /// that names an earlier copy, say).
+    pub land_fixed: Option<serde_json::Value>,
     /// What a `squash_of` claim on a create meets (ADR 0129): `None` a
     /// server from before, which ignores it; `Some(true)` one that keeps
     /// it; `Some(false)` one that refuses it with a 400.
@@ -1438,6 +1441,9 @@ async fn merge(State(s): State<Shared>, Json(r): Json<MergeRequest>) -> Resp<Mer
 
 /// [`land_once`], with land ids and lost answers when the test asks.
 async fn land(State(s): State<Shared>, Json(r): Json<LandRequest>) -> Resp<serde_json::Value> {
+    if let Some(v) = s.lock().unwrap().land_fixed.clone() {
+        return Ok(Json(v));
+    }
     let key = serde_json::to_string(&(&r.target_ref, &r.land_id)).unwrap();
     let known = {
         let d = s.lock().unwrap();

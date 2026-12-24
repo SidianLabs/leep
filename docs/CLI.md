@@ -1829,7 +1829,9 @@ named, or that the look failed. A stack the ref already had says
 `Skipped ID: this stack landed on REF before, as C`; a reason this `leep`
 does not know gets a neutral line. When the answer says the ref did not
 move, the land says `Nothing new landed: REF did not move`; it still exits
-0. An answer without the list (an older server, or one that cannot name
+0. When the answer names a copy the ref had before (the stack landed
+earlier), the working copy moves to that copy, which may be behind the
+ref's head, and the land says so; `leep sync` brings it to the head. An answer without the list (an older server, or one that cannot name
 every member) names none. `--json` keeps the server's `moved` and
 `skipped` (`[{changeset, reason, evidence}]`) as they came, and adds
 `skipped_reverted_by` (`[{changeset, reverted_by}]`) for the reverts found. A cherry-pick made on a base that had

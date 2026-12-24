@@ -146,11 +146,20 @@ impl Named {
     }
 }
 
-/// What a land prints when the server says it did not move the ref.
-pub fn nothing_new_line(target: &str, head: ChangesetId) -> String {
+/// What a land prints when the server says it did not move the ref. The
+/// answer names no head (its `landed` can be an earlier copy the ref has
+/// long passed), so neither does this.
+pub fn nothing_new_line(target: &str) -> String {
+    format!("Nothing new landed: {target} did not move")
+}
+
+/// After such a land, when the working copy followed the answer to
+/// `landed`, a changeset the ref already had: it may be behind the head.
+pub fn followed_line(target: &str, landed: ChangesetId) -> String {
     format!(
-        "Nothing new landed: {target} did not move and stays at {}",
-        short(head)
+        "This working copy is now on {}, which {target} already had; `leep sync` brings it to \
+         {target}'s head",
+        short(landed)
     )
 }
 

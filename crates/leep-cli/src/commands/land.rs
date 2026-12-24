@@ -210,7 +210,10 @@ pub fn run(ctx: &mut Ctx, args: &LandArgs) -> Result<i32> {
                 }
                 lines.extend(skipped.iter().map(|s| s.line(&target_ref)));
                 if nothing_new {
-                    lines.push(crate::skipped_land::nothing_new_line(&target_ref, landed));
+                    lines.push(crate::skipped_land::nothing_new_line(&target_ref));
+                    if landed != base && ctx.wc.state.base == Some(landed) {
+                        lines.push(crate::skipped_land::followed_line(&target_ref, landed));
+                    }
                 }
                 for line in lines {
                     outln!("{line}");

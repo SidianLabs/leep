@@ -176,6 +176,53 @@ fn a_retry_with_nothing_to_do_says_nothing_new_landed() {
     assert_absent(&text, &["Landed ", "already had every commit"]);
 }
 
+/// The answer names the stack's earlier copy, which the ref has since
+/// passed: the land does not claim the ref stays there, and says that the
+/// working copy followed the answer to that copy, as it did before.
+#[test]
+fn an_earlier_copy_the_ref_has_passed_is_not_called_its_head() {
+    let mut w = wc(2);
+    let top = w.stack[1];
+    let copy = w
+        .mock
+        .seed(Some(w.main), &[("f1.txt", "1\n", FileKind::Regular)], &[]);
+    let head = w
+        .mock
+        .seed(Some(copy), &[("p.txt", "p\n", FileKind::Regular)], &[]);
+    w.mock.data.lock().unwrap().land_fixed = Some(json!({
+        "status": "landed",
+        "landed": copy,
+        "rebased": true,
+        "attempts": 1,
+        "moved": false,
+        "skipped": [skip(top, "already_landed", copy)],
+    }));
+    let text = w.land(false);
+    assert!(
+        text.contains(&format!(
+            "Skipped {}: this stack landed on main before, as {}",
+            short(top),
+            short(copy)
+        )),
+        "{text}"
+    );
+    assert!(
+        text.contains("Nothing new landed: main did not move\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!(
+            "This working copy is now on {}, which main already had; `leep sync` brings it to \
+             main's head",
+            short(copy)
+        )),
+        "{text}"
+    );
+    assert_absent(&text, &["Landed ", "stays at", &short(head)]);
+    assert_eq!(w.ctx.wc.state.base, Some(copy));
+    assert_eq!(w.mock.data.lock().unwrap().refs["main"], head);
+}
+
 /// `skipped` absent while the ref moved (the server could not name every
 /// member): no member named, nothing said about a list.
 #[test]

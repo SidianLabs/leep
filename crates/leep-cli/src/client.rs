@@ -2283,9 +2283,6 @@ impl Client {
     }
 }
 
-/// Whether a request was lost with its connection: the server was there, so
-/// the next connection may well work. A refused connection or a timeout is
-/// reported at once: neither passes in a second.
 /// A land's answer as `leep land` reads it: the [`LandResponse`], and
 /// whether the land moved the ref and what it left out, as the server said
 /// (both `None` from a server that does not say, ADR 0135).
@@ -2309,6 +2306,9 @@ pub enum BatchPut {
     Refused(u16),
 }
 
+/// Whether a request was lost with its connection: the server was there, so
+/// the next connection may well work. A refused connection or a timeout is
+/// reported at once: neither passes in a second.
 fn dropped(e: &reqwest::Error) -> bool {
     e.is_request() && !e.is_connect() && !e.is_timeout() && !e.is_redirect()
 }
