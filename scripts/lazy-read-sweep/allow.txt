@@ -12,18 +12,16 @@
 # effective_changes, gc::walk_tree or derive_tree_with, say) is allowed
 # with it. Tests of damage, where a tree really is gone, are in skip.txt.
 #
-# Classes:
-#   9, 17 a read site still to be scoped; the number groups the sites one
-#         fix closes, under the headings below (1 to 8 and 10 to 16 are
-#         closed)
+# Classes (no read site is left to scope: sites 1 to 17 are closed, the
+# last two, 9 and 17, by reading their tests under their changesets):
 #   0     not a hole: the miss is caught and derived again, or the read
 #         names its changesets (or, by design, none: ADR 0069 section 5)
 #         and logs only because log mode records every miss
 #   P     read machinery that only passes a read on; never a site itself
 #   T     a test helper that reads on its own (its own read only)
 #
-# Remove a line when its site is closed; scripts/lazy-read-sweep.sh fails
-# on any site no line allows.
+# A new site is a read outside its changesets' scope: give it one rather
+# than a line. scripts/lazy-read-sweep.sh fails on any site no line allows.
 
 # Read machinery.
 P  <leep_derive::repo::Repo>::read_tree
@@ -62,17 +60,6 @@ P  leep_derive::tree_ops::apply_changes_with
 P  leep_derive::tree_ops::apply_changes_inner
 P  <leep_derive::derived::history_tree::Cursor>::load
 P  <leep_derive::derived::history_tree::Cursor>::preload
-
-# 9: the restricted merge.
-9  <leep_derive::repo::Repo>::resolve_merge
-9  <leep_derive::repo::Repo>::merge_trees_as
-9  <leep_derive::repo::Repo>::merge_trees_full
-9  <leep_derive::repo::Repo>::collides
-9  <leep_derive::repo::Repo>::walk_entries
-
-# 17: found once the sweep logged reads the caches answered (2026-12-19).
-17 <leep_derive::repo::Repo>::missing_dirs   # tree_row, backfill, retire_search_rows
-17 <leep_derive::repo::Repo>::git_tree_id   # the git bridge's tree ids
 
 # Not holes.
 0  <leep_derive::repo::Repo>::derive_tree_with   # derive_tree catches the miss and derives from stored trees

@@ -1603,19 +1603,24 @@ async fn a_carried_memo_recomputes_the_rows_an_empty_one_does() {
 
 /// Store the filters of some directories of `root` (each with its subtree,
 /// as derivation does) and the rows of some files.
-pub(crate) async fn index_some(r: &Repo, seed: u64, root: Hash) {
+pub(crate) async fn index_some(r: &Repo, seed: u64, id: ChangesetId) {
     let mut rng = Rng(seed ^ 0x05ee_d0f1_e7e1);
     let c = super::index::Counters::default();
-    for (h, _, files) in tree_shape(r, root).await {
-        if rng.below(4) == 0 {
-            r.tree_row(h, &c).await.unwrap();
-        }
-        for (f, size) in files {
-            if rng.below(3) == 0 {
-                r.blob_row(f, size, &c).await.unwrap();
+    // Under the changeset whose tree it indexes, as a search reads.
+    Repo::under(&[id], async {
+        let root = r.root_tree(id).await.unwrap();
+        for (h, _, files) in tree_shape(r, root).await {
+            if rng.below(4) == 0 {
+                r.tree_row(h, &c).await.unwrap();
+            }
+            for (f, size) in files {
+                if rng.below(3) == 0 {
+                    r.blob_row(f, size, &c).await.unwrap();
+                }
             }
         }
-    }
+    })
+    .await
 }
 
 /// Derived in level batches over random trees and random partial indexes
@@ -1642,7 +1647,7 @@ async fn level_batches_store_the_rows_recompute_gives() {
         let c2 = commit_files(&r, &[c1], &edits).await;
         let root = r.root_tree(c2).await.unwrap();
         if rng.below(3) != 0 {
-            index_some(&r, seed, root).await;
+            index_some(&r, seed, c2).await;
         }
         assert_closed(&r, root, &what).await;
         r.derive_search(c2).await.unwrap();
