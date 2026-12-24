@@ -1454,3 +1454,43 @@ fn restore_and_resolve_refuse_while_a_write_is_cut_off() {
     );
     assert!(ctx.wc.state.overlaying.is_some());
 }
+
+/// The record of what an abort put back serves only the wording of a
+/// rerun: when it cannot be written (here a folder stands at its path),
+/// the abort still finishes.
+#[test]
+fn an_abort_finishes_when_its_record_cannot_be_written() {
+    let mock = Mock::start();
+    let o = mock.seed(None, &[("x.txt", "x\n", FileKind::Regular)], &[]);
+    let side = mock.seed_on(
+        "side",
+        Some(o),
+        &[
+            ("x.txt", "x side\n", FileKind::Regular),
+            ("y.txt", "y side\n", FileKind::Regular),
+        ],
+        &[],
+    );
+    let main = mock.seed(Some(o), &[("x.txt", "x main\n", FileKind::Regular)], &[]);
+    let (dir, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut ctx = init_wc(&mock, dir.path(), cache.path());
+    let args = CherryPickArgs {
+        rev: Some(side.to_string()),
+        ..Default::default()
+    };
+    assert_eq!(pick::cherry_pick(&mut ctx, &args).unwrap(), 5);
+    fs::create_dir_all(dir.path().join(".leep/abort-progress/in-the-way")).unwrap();
+    let abort = CherryPickArgs {
+        abort: true,
+        ..Default::default()
+    };
+    assert_eq!(pick::cherry_pick(&mut ctx, &abort).unwrap(), 0);
+    let st = &ctx.wc.state;
+    assert!(st.pick_in_progress.is_none() && st.overlaying.is_none());
+    assert_eq!(st.base, Some(main));
+    assert_eq!(
+        fs::read_to_string(dir.path().join("x.txt")).unwrap(),
+        "x main\n"
+    );
+    assert!(!dir.path().join("y.txt").exists());
+}

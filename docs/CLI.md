@@ -13,7 +13,7 @@ command's options with examples for the common ones.
 | Group | Commands |
 |---|---|
 | Work | `clone`, `init`, `checkout`, `status`, `diff`, `commit`, `amend`, `stash`, `restore`, `apply`, `resolve`, `reset`, `sync`, `land` |
-| Branches | `branch`, `switch`, `tag`, `merge`, `rebase`, `cherry-pick`, `revert` |
+| Branches | `branch`, `switch`, `tag`, `merge`, `rebase`, `restack`, `cherry-pick`, `revert` |
 | History | `log`, `show`, `bisect`, `cat`, `blame`, `last-change`, `search`, `provenance`, `merge-base`, `refs`, `reflog` |
 | Review | `review` (`approve`, `reject`, `withdraw`, `status`, `list`, `request`, `inbox`, `cancel`, `show`), `reviews`, `checks` (`post`, `status`, `ref`, `culprits`) |
 | Coordinate | `work` (`start`), `session` (`start`, `update`, `end`, `show`), `who`, `note` (`add`, `list`, `show`, `retract`, `report`, `endorse`), `watch`, `context`, `whoami`, `env` (`show`, `set`, `unset`, `export`), `agent` |
@@ -200,6 +200,14 @@ Ignore rules only hide untracked files. A tracked file that a rule matches is
 still scanned, and shows as `M` or `D` when it changes; to stop tracking it,
 delete it and commit. `.leep` and `.git`
 directories, at any depth, are never scanned.
+
+A file that a stopped `merge`, `cherry-pick`, `revert` or `restack` added
+is its own, so the commit that ends the stop (`leep commit`, or
+`leep restack --continue`) takes it in as the other side has it, even
+where a rule matches it. That commit says so in one line on stderr,
+`note: this commit takes in PATH, which an ignore rule matches: the merge
+added it`, and with `--json` lists such paths in `ignored_paths` (absent
+when there are none).
 
 ## Author of new changesets
 
@@ -953,7 +961,7 @@ what lands. Before anything is made, it refuses:
 | With `--exact`: the target has changesets the branch lacks | 5 | `leep merge main`, `leep land --ref BRANCH`, run the checks again |
 | The target has moved, and the two have merged each other, or the branch has more than 64 changesets | 5 | the same; the branch's own changes cannot be told from the target's |
 | The branch was started on a review ref that landed as a squash, and the server counts that squash | 5 | `leep merge main`, `leep land --ref BRANCH`, run the checks again |
-| The target holds the branch up to a commit as a squash, and a merge against the old base would lose what the branch did since | 5 | the commands printed: a new ref from the target with the branch's own commits ("A branch stacked on a squashed branch"); `--against-old-base` goes on all the same |
+| The target holds the branch up to a commit as a squash, and a merge against the old base would lose what the branch did since | 5 | the `leep restack` printed: a new ref from the target with the branch's own commits ("Restacking a branch"); `--against-old-base` goes on all the same |
 | The branch changes no file, and its head is not in the target's history | 6 | nothing to land (a head in it, as with no commits of its own or a branch behind the target, exits 0: below) |
 
 Then it compares the new changeset with the branch's head, and lands it only
@@ -1027,11 +1035,12 @@ squash of B, that takes the trunk from before A as the base loses, without
 a word, any commit of B that undoes part of A: A's change comes back. That
 is the base whenever the server does not record what the squash holds, or
 does not count it. Whenever the lower ref has been squashed, the safe way
-on is a new ref from the target holding only B's own commits:
+on is a new ref from the target holding only B's own commits, which `leep
+restack` makes (below, "Restacking a branch"):
 
 ```sh
-leep switch -c review/b-2 main
-leep cherry-pick ID               # each of B's own commits, oldest first
+leep switch review/b
+leep restack                      # B's own commits onto main, as review/b-2
 ```
 
 `leep merge REV` and `leep land --squash` look for this before they change
@@ -1063,12 +1072,11 @@ anything, and stop with exit 5 when they see it:
   nothing to merge, and against P it would bring back what the target
   reverted since, so it stops, says the target holds all of B, and prints
   a new ref from the target as the way on.
-- The stop prints the commands of the way out, quoted for the shell: a
-  free name for the new ref (`BRANCH-2`, or the next free one), started
-  from the target's ref, or from its id when REV is not a ref, and one
-  `leep cherry-pick` for each of B's commits that is neither in C's history
-  nor on the target. When B holds merges since C it names them and prints
-  no list, since a list would not hold what the merges resolved.
+- The stop prints the way out, quoted for the shell: `leep restack --onto
+  TARGET --as NAME`, with a free name for the new ref (`BRANCH-2`, or the
+  next free one) and the target's ref, or its id when REV is not a ref.
+  When B holds merges since C it names them: restack leaves out a merge of
+  the target or of the lower ref and stops on any other.
 - Texts are read up to 32 MiB in all, smallest paths first, and priced
   as the server prices a merge (ADR 0122), within one budget for the whole
   look; a path past either is named as not compared, and the command
@@ -1093,13 +1101,184 @@ What the look cannot see: when A got more commits after B started on it,
 no tree of B equals the squash's. A merge against P then conflicts where B
 and A's later commits meet, but a commit of B that undoes part of A
 elsewhere can still be lost without a conflict, and nothing warns. Copy
-B's own commits as above.
+B's own commits as above: `leep restack --after ID`, with ID the commit of
+A that B started on.
 
 Whether a squash is recorded shows when it lands: `leep land --squash`
 prints `note: the server does not record what a squash holds` when it is
 not, and such a squash never will be. A recorded squash counts only once
 the operator has run `leep-server index-squash-holds` (OPERATIONS.md,
 "Upgrading", step 6). A land's replay of a stack counts no squash.
+
+### Restacking a branch
+
+```sh
+leep switch review/b
+leep restack [--onto REV] [--as NAME] [--after ID [--force]] [--dry-run]
+leep restack --continue           # after a conflict is resolved
+leep restack --abort              # give it up
+```
+
+copies the branch's own commits, oldest first, onto REV (default `main`)
+as a new ref, NAME (default `BRANCH-2`, or the next free name up to
+`BRANCH-10`), and moves the working copy there. The branch itself stays as
+it is. It is for a branch B started on a review ref A that has since landed
+on REV as a squash ("A branch stacked on a squashed branch"): the copies
+hold B's commits and none of A's, so a commit of B that undoes part of A
+keeps doing so.
+
+Before anything is written it checks the working copy (no uncommitted
+changes, no merge or pick in progress, B's tip is the ref's head) and finds
+H, the last commit of A that REV holds:
+
+- `--after ID` names it. ID must be one of B's commits since its merge base
+  with REV. When the server's squash rows or an equal tree (below) show
+  another commit, it refuses, names both and says how many of B's commits
+  lie between them; `--force` takes ID all the same. When nothing confirms
+  ID it goes on and says so.
+- Otherwise, on a server that counts what squashes hold, the merge base
+  counting squashes; and on any server, a changeset of REV whose tree
+  equals that of one of B's commits, as `leep merge` finds it. Both are
+  read; when they disagree, or the trees pair up in more than one way, or
+  neither shows anything (A got commits after B started, on a server that
+  does not count squashes), it stops and asks for `--after`.
+
+Every run first prints `Taking N commits of B as already on REV, the
+newest ID ("subject"), by ...`: those commits are left out, so a wrong H
+is seen before it matters. B's own commits are those above H that REV does
+not hold. Then:
+
+- **Merges.** A merge in B is left out when each parent but the first is
+  on REV or in A up to H (B merged the trunk, or merged A again while A was
+  in review), and its tree is what the server's clean merge of its parents
+  gives (one `POST /v1/merge`, compared by root tree; the merge it makes is
+  held by no ref). Any other merge (one that resolved a conflict, holds an
+  edit of its own, or brings in commits from elsewhere) stops it before
+  anything is copied; copy such a branch by hand with `leep switch -c` and
+  `leep cherry-pick`.
+- **Left out and named:** commits REV already has as a landed copy, and
+  copies that come out empty on REV.
+- **Copying.** Each commit is copied with the server's rebase onto the
+  copy before it, as `leep rebase` copies, so each copy records
+  `leep.rebased_from`. No ref holds the copies until the last one is made;
+  then one create makes NAME there and the working copy moves to it
+  (`switch`). A NAME made meanwhile by someone else refuses (`--abort`, then
+  `--as` another name).
+- `--dry-run` prints the plan and copies nothing. Finding merges to leave
+  out may ask the server for a clean merge, which no ref holds.
+
+**A conflict** stops it as `leep cherry-pick` stops: the working copy is on
+the last copy, the conflicting commit's change is written with markers
+(`<<<<<<< NAME so far` and `>>>>>>> ID (B)`), status says `restacking B as
+NAME`, and exit is 5. The paths the stop writes are saved in the journal
+before its first write. Resolve the files (`leep resolve PATH`), then `leep
+restack --continue`: it commits the resolution with the commit's message,
+or takes the commits you made with `leep commit` on the stopped copy (any
+number, none of them a merge), and goes on. A resolution that leaves no
+change leaves the commit out. It may stop again. A changed path that
+neither the conflicting commit nor the stop touched (a scratch file, an
+edit elsewhere) refuses `--continue`, named, because the copy would hold
+it: commit it by hand if it belongs there, or move or remove it.
+
+`leep restack --abort` puts the working copy back on B's tip with B as its
+target. It asks the server first, then looks at the disk (not at status,
+which leaves out ignored files) at every path going back writes or
+removes. It throws away only what the restack wrote: the stop's paths,
+with your edits to them, each named (`N changes discarded: PATHS`). A path
+counts as the stop's once the stop was written in full, or while it holds
+what the stop writes there (the journal records the content and kind for
+each, so a mode you changed is an edit like any other), so
+a file of yours at a path the stop never got to write is yours. A change
+anywhere else that going back would overwrite or remove refuses before
+anything is written, naming the paths and the way past each: a file of
+yours where B has one (an ignored one too, and on a file system that folds
+case, one spelled otherwise): move it out of the folder; an edit of a file
+the stop's base has: move it out of the folder to keep it, or `leep
+restore` it to drop the edit, or, once the stop's conflicts are resolved,
+commit it and `--abort` names the commit. A folder of yours where going
+back writes or removes a file is in the way, too. A file you deleted comes back as B has it. An edit of a file
+that is the same at the stop and on B stays, and so does a new file of
+yours that B lacks. The files are then written as a checkout writes them,
+looking at each again just before it is written or removed: an edit made
+meanwhile stops it, and `--abort` goes on once that file is put back. The
+commits made while it was stopped (resolutions `--continue` committed, and
+commits by hand) are named with the newest that holds them; `leep branch
+--left` lists it, and `leep branch NAME ID` keeps it. If B was deleted or
+moved meanwhile from another folder, the files are still those of B's old
+tip, and it says what it found (`leep branch B ID` makes B again; `leep
+sync` brings the folder up to where B moved). No ref is made.
+
+While it is stopped, `land` (with or without `--ref` or `--squash`),
+`switch`, `merge`, `rebase`, `sync`, `reset` (hard too), `checkout` (forced
+too), `cherry-pick` and `revert` (and the `--abort` of both, and of
+`merge`), `amend`, `stash`,
+`apply` and `bisect` refuse and name `--continue` and `--abort`; so do the
+ref writes that would act on B or put a ref on a copy: `branch -d`/`-D` of
+B or NAME, `undo` of B, NAME or the target, `branch NAME`, `tag NAME` and
+`workspace add -c NAME` at a copy or a commit made on one (no REV, `@`, or
+its id), and `workspace add` without `-b` or `-c`. `commit`,
+`resolve`, `restore`, `status`, `diff` and the reads work. The working
+copy's target is then `restack:NAME`, which is not a ref name the server
+takes: an older leep that does not know restacks, and rewrites
+`.leep/state.json` without the journal, sees a cherry-pick, but its `leep
+land` and `leep sync` are refused by the server, so no ref moves to a part
+of the copies. Its `leep land --ref B` naming a ref explicitly would land
+there; use this leep, or `leep switch B` (once the pick is committed or
+aborted) to leave the stop.
+
+**Killed at any point** it leaves either nothing local (killed while
+copying: the copies made so far are held by no ref) or the journal, which
+`--continue` and `--abort` read. Killed after NAME was made, `--continue`
+finishes; `--abort` goes back and leaves NAME, which is complete. Killed
+while a stop writes its files, the files are a mix: `--continue` refuses
+and names `--abort`, which removes the files the restack added and puts
+the rest back; every other command that refuses (`commit`, `status`,
+`restore` and `resolve` too) names `leep restack --abort`, not the pick the
+stop is recorded as. A file edited since at a path the stop had not yet
+written is yours: `--abort` refuses and offers to move it out of the folder
+to keep it, or to delete it to drop the edit. `--abort` records that it is under way, with what it found,
+in one save before its first write; killed after that, `--continue`,
+`commit` and `status` refuse and `--abort` runs again to the end. Run
+again, it looks at the disk anew and names what the earlier run threw away
+and what this run throws away, an edit made since included; a file that
+already holds what B has is taken as written, so it goes on from where the
+first run was cut off without refusing the edits that going back keeps.
+
+**Copies held by no ref.** Changeset gc (ADR 0059, off by default) deletes
+unreferenced changesets stored more than `--changeset-grace` ago (7 days by
+default). Before it commits a resolution and before it makes NAME, the
+restack checks that every copy is still there, walking the log down to
+where the copies start past any commits made by hand (one request, more
+for many commits by hand); if gc took
+one it stops with `is gone from the server; nothing was published` and
+makes no ref. `--abort`, then restack again.
+
+**Reviews and pull requests.** The restack prints two lines on them:
+- Verdicts are on changesets. A clean copy is what the server's own rebase
+  makes, so a verdict on the original carries to it (ADR 0089, "rebased"),
+  except on paths under `carry identical` (ADR 0092), and for a copy whose
+  conflict you resolved, unless it is a union of two insertions. `leep
+  review status ID` on NAME's tip shows what carried. Open review requests
+  stay on B's changesets: request a review of NAME again if B had one.
+- NAME is a new ref, so the mirror pushes it as a new branch of that name.
+  A pull request from B stays on B: open one from NAME, and close B's with
+  `Restacked as NAME`. B and its branch stay until someone deletes B.
+
+**Requests.** About 6 to read the plan (two refs, the merge base, B's and
+the target's logs, the free name), one `/v1/landed-copies`, then two a
+commit (the rebase, and a read of the copy to see if it came out empty),
+one more a merge left out, and a few at the end (the ref, the files). Measured:
+16 for one commit, 54 for 20, 415 for 200.
+
+`--json` prints one document a run, `--continue` included: `{status:
+"restacked", branch, branch_tip, onto, head, name, tip, copied: [[original,
+copy]], left_out, ...}`, `{status: "conflicts", ...}` on a stop and
+`{status: "dry_run", ...}`, each with what it took: `held`, `taken` (a
+count), `how`, `confirmed` and `forced`, and, when `--after` is not
+confirmed or `--force` was used, `taken_ids`, the commits taken, newest
+first. The notes saying so go to stderr too. `{status: "aborted", branch,
+base, branch_head, discarded, discarded_paths, kept, kept_tip, made}`
+names the commits kept.
 
 ### After a switch that failed
 
@@ -1562,23 +1741,29 @@ created is removed, an ignored one too. Every other change stays as it is,
 and the output names both lists: `Aborted the cherry-pick; ... (2 changes
 discarded: a.txt, b.txt)`, then `Kept as they are, as the cherry-pick did not
 write them: c.txt`. `--json` gives `discarded` (the count of the discarded
-paths only), `discarded_paths`, `kept_paths`, `not_reached_paths` and
-`sure`.
+paths only), `discarded_paths`, `kept_paths` (every path that still
+differs from the base), `not_reached_paths`, `replaced_paths` and `sure`.
 
 The operation records every path it writes, with the content it writes
 there, before its first write. When it was cut off while writing, a path goes
-back only where the disk holds what the operation wrote there; one it had not
+back only where the disk holds what the operation wrote there, content and
+mode; one it had not
 reached yet, or one edited since, is kept and named (`Kept as they are, as the
 cherry-pick was cut off before it wrote them or they were edited since`).
 The abort records the paths it puts back before its first write, too: while
 it is cut off, other commands refuse and name `leep cherry-pick --abort`,
 which runs it again to the end. Each path is looked at again just before it is
 written, so a file edited after the abort looked at it is not written over:
-the abort stops and says so, and running it again keeps that file. The list
-of discarded paths is recorded before the first write as well, so the run
-that finishes a cut-off abort names what the earlier run threw away along
-with its own. While a write is cut off, `leep restore` and `leep resolve`
-refuse too.
+the abort stops and says so, and running it again keeps that file. Each
+path is recorded as it is put back, so the run that finishes a cut-off
+abort names what the earlier run threw away along with its own. A path the
+earlier run put back and you edited since keeps your new edit, and the
+output says both (`An earlier run of this abort threw away the
+cherry-pick's change at a.txt; the edit made there since is kept as it
+is`; `replaced_paths` in `--json`, and in `kept_paths`). A path the earlier
+run had not reached is only kept. A stop recorded by an older leep stays
+`sure: false` on the rerun. While a write is cut off, `leep restore` and
+`leep resolve` refuse too.
 
 When the operation stops part way and cannot put back every file it wrote
 (a folder that became read-only, say), it stays recorded with them, so

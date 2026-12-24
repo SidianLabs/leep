@@ -68,6 +68,19 @@ Uncommitted changes are not landed; they stay in the working copy.
 Exit 5 means conflicts: resolve them, `leep commit`, then `leep land` again.
 That commit records the changesets it replaces in `leep.rebased_from`.";
 
+pub const RESTACK: &str = "\
+Examples:
+  leep restack                          # on review/b, once its lower ref landed on main
+  leep restack --dry-run                # what would be copied, and what is left out
+  leep restack --as review/b-fix --onto release/1.0
+  leep restack --after ID               # where main shows no squash of the lower ref
+Copies the branch's own commits onto the target as a new ref (BRANCH-2 by
+default); the branch itself stays as it is. Exit 5 means a conflict: resolve
+it, then `leep restack --continue`, or `leep restack --abort`, which throws
+away only what the restack wrote. Until then land, switch, merge, rebase,
+sync, reset, cherry-pick and ref writes on the branch refuse here.
+See docs/CLI.md, \"Restacking a branch\".";
+
 pub const RESOLVE: &str = "\
 Examples:
   leep resolve src/a.rs                 # markers fixed by hand
@@ -433,6 +446,7 @@ pub const GROUPS: &[(&str, &[&str])] = &[
             "tag",
             "merge",
             "rebase",
+            "restack",
             "cherry-pick",
             "revert",
         ],

@@ -13,8 +13,10 @@
   status` and kept by the commit that ends the stop; before, the commit
   left it out.
 - **Fixed.** The run that finishes a cut-off abort also names the paths the
-  earlier run threw away. `leep restore` and `leep resolve` refuse while a
-  write is cut off.
+  earlier run threw away, recorded as each is put back; one you edited
+  since keeps the new edit and is named as both (`replaced_paths`). A stop
+  an older leep recorded stays `sure: false` on the rerun. `leep restore`
+  and `leep resolve` refuse while a write is cut off.
 - **Fixed.** A merge, cherry-pick or revert that stops part way and cannot
   put back every file it wrote stays recorded, so its `--abort` puts them
   back later and keeps every other change; before, only `leep checkout

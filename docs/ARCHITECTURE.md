@@ -1279,6 +1279,20 @@ and, for a merge, the second parent; `--abort` removes what the operation
 added and resets hard. `MergeResponse::Conflicts` carries `clean` so the client
 has the cleanly merged paths; the CLI checks that a server reported them.
 
+**Restack.** `leep restack` (`commands/restack.rs`) copies a stacked
+branch's own commits onto the target as a new ref with the same
+`POST /v1/rebase` calls, and finds where the target's squash of the lower
+ref ends with the merge base counting squashes and `stacked::find_pair`.
+No ref holds the copies until the last one; then one ref create publishes
+them. A conflict is written like a cherry-pick's, plus a `restack` journal
+in `state.json` that `--continue` and `--abort` read and that makes other
+commands refuse (`Ctx::refuse_restacking`); the target is set to a name
+the server refuses meanwhile, so an older client cannot land a part of the
+copies. The journal records the paths a stop writes before it writes them:
+`--abort` throws away only those and refuses before writing over anything
+else, and `--continue` commits nothing outside them and the conflicting
+commit's paths. FORMATS.md, "Restack journal".
+
 **Bisect.** `leep bisect` needs no endpoint of its own. Its marks live in
 `.leep/bisect.json` (`bisect.rs`), apart from `state.json`, and each step
 recomputes the candidates (ancestors of the bad changeset minus ancestors of

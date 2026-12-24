@@ -91,6 +91,8 @@ pub fn branch(ctx: &Ctx, args: &BranchArgs) -> Result<i32> {
 /// Switch, and remember a switch that failed: the target is then still the
 /// old ref, which a script that carries on would land on by mistake.
 pub fn switch(ctx: &mut Ctx, args: &SwitchArgs) -> Result<i32> {
+    // Before anything: a refused switch here is not a failed one.
+    ctx.refuse_restacking()?;
     let done = switch_to(ctx, args);
     // Read back from disk: a failure can leave `ctx` half-changed, and that
     // must not be saved. Best effort, so the switch's own error is the one
