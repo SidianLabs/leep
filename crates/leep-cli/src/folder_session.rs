@@ -71,7 +71,7 @@ fn from_file(stored: &str) -> String {
 pub fn check(root: &Path, key: Option<&str>, at: u64) -> Option<String> {
     let key = key.map(str::trim).filter(|k| !k.is_empty())?;
     let path = root.join(DIR).join(FILE);
-    let last: Option<Last> = std::fs::read(&path)
+    let last: Option<Last> = crate::records::read_plain(&path, None)
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok());
     let me = hash(key);

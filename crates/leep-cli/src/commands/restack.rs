@@ -1321,7 +1321,9 @@ fn abort(ctx: &mut Ctx) -> Result<i32> {
     put_back(ctx, &look.put_back)?;
     pause_at("abort-removed");
     for p in &look.adopt {
-        let abs = ctx.wc.abs(p);
+        let Some(abs) = ctx.wc.abs_for_read(p) else {
+            continue;
+        };
         let Ok(md) = std::fs::symlink_metadata(&abs) else {
             continue;
         };

@@ -538,6 +538,6 @@ fn leep_files(root: &std::path::Path) -> Vec<Option<Vec<u8>>> {
     let dir = root.join(crate::state::DIR);
     ["state.json", "config.json", "bisect.json"]
         .iter()
-        .map(|f| std::fs::read(dir.join(f)).ok())
+        .map(|f| crate::records::read_plain(&dir.join(f), None).ok())
         .collect()
 }

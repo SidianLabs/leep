@@ -141,6 +141,10 @@ pub fn walk(
             stack.push((String::new(), false));
             continue;
         }
+        // A prefix below a link is outside the working copy: not walked.
+        if crate::state::linked_parent(root, p) {
+            continue;
+        }
         let Ok(md) = fs::symlink_metadata(root.join(p)) else {
             continue;
         };
@@ -243,6 +247,13 @@ pub fn read_content(path: &Path, md: &Metadata) -> Result<Vec<u8>> {
 
 /// Describe a file on disk, reusing the cached hash when mtime and size match.
 pub fn scan_file(abs: &Path, md: &Metadata, prev: Option<&FileState>) -> Result<FileState> {
+    // A FIFO or a device would block the read, or never end it.
+    if !is_recordable(md) {
+        return Err(crate::error::CliError::user(format!(
+            "{} is neither a regular file nor a link",
+            abs.display()
+        )));
+    }
     let mtime = mtime_ns(md);
     if md.file_type().is_symlink() {
         let data = read_content(abs, md)?;
@@ -328,7 +339,7 @@ pub fn status(wc: &WorkCopy) -> Result<Status> {
         if found.contains_key(p) || !wc.in_scope(p) {
             continue;
         }
-        if let Ok(md) = fs::symlink_metadata(wc.abs(p)) {
+        if let Some(Ok(md)) = wc.abs_for_read(p).map(fs::symlink_metadata) {
             if is_recordable(&md) {
                 found.insert(p.clone(), md);
                 forced.insert(p.clone());
@@ -341,7 +352,10 @@ pub fn status(wc: &WorkCopy) -> Result<Status> {
     let mut entries = Vec::new();
     for (path, md) in &found {
         let prev = wc.state.files.get(path);
-        let now = scan_file(&wc.abs(path), md, prev)?;
+        // No path in `found` lies below a link: walk neither follows one nor
+        // walks a prefix below one, and the loop above checks each path.
+        let abs = wc.abs(path);
+        let now = scan_file(&abs, md, prev)?;
         let change = match prev {
             None => Change::Added,
             Some(p) if p.content != now.content || p.kind != now.kind => Change::Modified,
@@ -435,7 +449,9 @@ pub fn working_renames(
         .into_iter()
         .filter_map(|h| {
             let bytes = match on_disk.get(&h) {
-                Some(p) => fs::read(wc.abs(p)).ok(),
+                Some(p) => wc
+                    .abs_for_read(p)
+                    .and_then(|a| read_content(&a, &fs::symlink_metadata(&a).ok()?).ok()),
                 None => fetch_old(&h),
             }?;
             Some((h, Fingerprint::of(&bytes)?))
@@ -445,9 +461,11 @@ pub fn working_renames(
 }
 
 pub fn still_conflicted(wc: &WorkCopy, path: &str) -> bool {
-    fs::read_to_string(wc.abs(path))
-        .map(|s| s.lines().any(is_marker_line))
-        .unwrap_or(false)
+    // Not UTF-8 is not conflicted, as it always was.
+    wc.abs_for_read(path)
+        .and_then(|a| crate::records::read_plain(&a, None).ok())
+        .and_then(|b| String::from_utf8(b).ok())
+        .is_some_and(|s| s.lines().any(is_marker_line))
 }
 
 #[cfg(test)]
@@ -747,6 +765,27 @@ mod tests {
             .recv_timeout(std::time::Duration::from_secs(10))
             .expect("status hung on a FIFO");
         assert_eq!(got.unwrap(), 0);
+    }
+
+    /// scan_file refuses a FIFO itself, before opening it, whatever walk
+    /// skipped: a recorded path reaches it without walk.
+    #[cfg(unix)]
+    #[test]
+    fn scan_file_refuses_a_fifo_without_opening_it() {
+        let d = tempfile::tempdir().unwrap();
+        let at = d.path().join("x.fifo");
+        let c = std::ffi::CString::new(at.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let md = fs::symlink_metadata(&at).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(scan_file(&at, &md, None).map_err(|e| e.to_string()));
+        });
+        let got = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("scan_file opened the FIFO");
+        let e = got.unwrap_err();
+        assert!(e.contains("neither a regular file nor a link"), "{e}");
     }
 
     #[test]

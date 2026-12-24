@@ -297,8 +297,11 @@ fn run(
     }
 
     // Everything that can fail without touching the disk happens first.
+    // A link this checkout removes is gone before anything is written
+    // below it.
+    let removed = |a: &str| stale.iter().any(|s| s == a);
     for path in &stale {
-        ctx.wc.abs_for_write(path)?;
+        ctx.wc.abs_for_write_past(path, &removed)?;
     }
     // A new spelling of a file removed here holds that file until then:
     // the removed path's own checks cover it.
@@ -313,8 +316,14 @@ fn run(
     .map(str::to_string)
     .collect();
     for (path, info) in &todo {
-        let abs = ctx.wc.abs_for_write(path)?;
-        if !force && !ctx.wc.state.files.contains_key(*path) && !renamed.contains(*path) {
+        let abs = ctx.wc.abs_for_write_past(path, &removed)?;
+        // Below a link removed first, nothing is there to be in the way.
+        let past_link = crate::state::linked_parent(&ctx.wc.root, path);
+        if !force
+            && !past_link
+            && !ctx.wc.state.files.contains_key(*path)
+            && !renamed.contains(*path)
+        {
             check_not_in_the_way(&abs, path, &info.content)?;
         }
     }
@@ -501,10 +510,14 @@ impl Expect {
     /// Whether the path still holds what was expected. A file that cannot
     /// be read counts as changed, so nothing is written over it.
     pub(crate) fn holds(&self, wc: &crate::state::WorkCopy, path: &str) -> bool {
-        let abs = wc.abs(path);
         let gone = || match self {
             Expect::Recorded(_, removing) => *removing,
             Expect::Seen(seen, _, _) => seen.is_none(),
+        };
+        // Below a link the path counts as not there, as on_disk has it; a
+        // write there is still refused by abs_for_write.
+        let Some(abs) = wc.abs_for_read(path) else {
+            return gone();
         };
         let md = match fs::symlink_metadata(&abs) {
             // A directory holds no file: the command's own checks decide
@@ -704,7 +717,10 @@ impl OwnWrites {
         if other == path {
             return false;
         }
-        let abs = wc.abs(path);
+        // Below a link the path counts as not there.
+        let Some(abs) = wc.abs_for_read(path) else {
+            return content.is_none();
+        };
         match (fs::symlink_metadata(&abs), content) {
             (Err(e), None) => e.kind() == std::io::ErrorKind::NotFound,
             (Ok(md), Some((h, kind))) if !md.is_dir() => scan_file(&abs, &md, None)
@@ -1247,6 +1263,10 @@ pub(crate) fn check_not_in_the_way(abs: &Path, path: &str, content: &Hash) -> Re
 }
 
 pub(crate) fn prune_empty_dirs(root: &Path, file: &Path) {
+    // Only below the root: a path that leaves it prunes nothing.
+    if !below(root, file) {
+        return;
+    }
     let mut dir = file.parent();
     while let Some(d) = dir {
         if d == root || fs::remove_dir(d).is_err() {
@@ -1298,6 +1318,12 @@ fn write_file_with(
         fs::create_dir_all(parent)?;
     }
     fs::create_dir_all(tmp)?;
+    if fs::symlink_metadata(tmp)?.file_type().is_symlink() {
+        return Err(CliError::user(format!(
+            "{} is a link, and leep's temp folder is never one; nothing was written",
+            tmp.display()
+        )));
+    }
     let n = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let staged = tmp.join(format!("{}-{n}", std::process::id()));
     stage(&staged, data, kind)?;
@@ -1331,7 +1357,14 @@ fn write_beside(
     let beside = abs.with_file_name(format!(".{name}.leep-tmp-{pid}-{n}"));
     // Recorded before the temp file exists, and removed after it is gone.
     let record = tmp.join(format!("{BESIDE}{pid}-{n}"));
-    fs::write(&record, beside.to_string_lossy().as_bytes())?;
+    {
+        use std::io::Write;
+        crate::records::open_nofollow(
+            &record,
+            fs::OpenOptions::new().write(true).create_new(true),
+        )?
+        .write_all(beside.to_string_lossy().as_bytes())?;
+    }
     let result = stage(&beside, data, kind).and_then(|()| {
         rename(&beside, abs).map_err(|e| {
             let _ = fs::remove_file(&beside);
@@ -1371,6 +1404,10 @@ pub(crate) fn stage(path: &Path, data: &[u8], kind: FileKind) -> Result<()> {
 /// writing there. Failures are ignored; the next call tries again.
 pub fn clear_tmp(root: &Path) {
     let tmp = tmp_dir(root);
+    // Never a link: what it points at is not leep's to clear.
+    if !fs::symlink_metadata(&tmp).is_ok_and(|md| md.is_dir()) {
+        return;
+    }
     let Ok(entries) = fs::read_dir(&tmp) else {
         return;
     };
@@ -1378,7 +1415,9 @@ pub fn clear_tmp(root: &Path) {
         let path = e.path();
         let is_record = e.file_name().to_string_lossy().starts_with(BESIDE);
         if is_record {
-            if let Ok(named) = fs::read_to_string(&path) {
+            if let Ok(named) = crate::records::read_plain(&path, Some(64 * 1024))
+                .map(|b| String::from_utf8_lossy(&b).into_owned())
+            {
                 let named = Path::new(&named);
                 if beside_temp_file(root, named) {
                     let _ = fs::remove_file(named);
@@ -1413,8 +1452,22 @@ fn beside_temp_file(root: &Path, named: &Path) -> bool {
         })
 }
 
+/// Whether `p` is `root` joined with plain names only.
+fn below(root: &Path, p: &Path) -> bool {
+    p.strip_prefix(root).is_ok_and(|rest| {
+        rest.components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+    })
+}
+
 /// Remove a file (a missing one is fine) and any directories it leaves empty.
 pub fn remove_file(root: &Path, abs: &Path) -> Result<bool> {
+    if !below(root, abs) {
+        return Err(CliError::user(format!(
+            "refusing to remove {}: it is not inside the working copy",
+            abs.display()
+        )));
+    }
     let removed = match fs::remove_file(abs) {
         Ok(()) => true,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
@@ -1459,6 +1512,23 @@ fn set_exec(_: &Path, _: bool) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    /// Removing and pruning stay below the root, whatever path they get.
+    #[test]
+    fn removing_and_pruning_stay_below_the_root() {
+        let top = tempfile::tempdir().unwrap();
+        let root = top.path().join("wc");
+        fs::create_dir_all(root.join("d")).unwrap();
+        fs::create_dir(top.path().join("empty")).unwrap();
+        fs::write(top.path().join("keep"), "k").unwrap();
+        assert!(remove_file(&root, &root.join("../keep")).is_err());
+        assert!(remove_file(&root, &top.path().join("keep")).is_err());
+        assert!(top.path().join("keep").exists());
+        prune_empty_dirs(&root, &root.join("../empty/x"));
+        assert!(top.path().join("empty").is_dir());
+        assert!(!remove_file(&root, &root.join("d/none")).unwrap());
+        assert!(!root.join("d").exists(), "an empty folder below is pruned");
+    }
+
     use super::*;
 
     /// A new spelling stands for the removed file only when the folder
@@ -2154,5 +2224,33 @@ mod tests {
         assert!(!d.path().join("x/y").exists());
         assert!(b.exists());
         assert!(!remove_file(d.path(), &a).unwrap(), "already gone");
+    }
+
+    /// The temp folder is refused when it is a link, also when nothing
+    /// before has checked it, and nothing is written behind it.
+    #[test]
+    fn writing_through_a_linked_temp_folder_is_refused() {
+        let d = tempfile::tempdir().unwrap();
+        let other = d.path().join("other");
+        fs::create_dir(&other).unwrap();
+        let tmp = d.path().join("tmp");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&other, &tmp).unwrap();
+        #[cfg(windows)]
+        assert!(std::process::Command::new("cmd")
+            .arg("/c")
+            .arg("mklink")
+            .arg("/J")
+            // cmd takes a `/` in a path for the start of a switch.
+            .arg(tmp.components().collect::<std::path::PathBuf>())
+            .arg(other.components().collect::<std::path::PathBuf>())
+            .status()
+            .unwrap()
+            .success());
+        let abs = d.path().join("wc/a.txt");
+        let e = write_file(&tmp, &abs, b"a", FileKind::Regular).unwrap_err();
+        assert!(e.to_string().contains("is a link"), "{e}");
+        assert!(!abs.exists());
+        assert_eq!(fs::read_dir(&other).unwrap().count(), 0);
     }
 }

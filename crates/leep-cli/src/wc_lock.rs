@@ -280,6 +280,7 @@ pub fn wait_from_env() -> Result<Duration> {
 /// cannot be written), the command goes ahead unlocked, as before the
 /// lock existed; its own writes, if any, then fail on their own.
 pub fn take(root: &Path, mode: Mode, what: &'static str, wait: Duration) -> Result<WcLock> {
+    crate::records::check_dir(root)?;
     let dir = root.join(DIR);
     let mut lock = WcLock {
         root: root.to_path_buf(),
@@ -325,12 +326,14 @@ pub fn take(root: &Path, mode: Mode, what: &'static str, wait: Duration) -> Resu
 }
 
 fn open(path: &Path) -> std::io::Result<File> {
-    OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path)
+    crate::records::open_nofollow(
+        path,
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false),
+    )
 }
 
 /// Hold `lock.pid-N` and name this process in [`HOLDER_FILE`]; first
@@ -353,13 +356,19 @@ fn mark_alive(dir: &Path, what: &str) -> Option<(File, PathBuf)> {
     let path = dir.join(format!("{ALIVE_PREFIX}{pid}"));
     let f = open(&path).ok()?;
     f.try_lock().ok()?;
-    let mut h = File::create(dir.join(HOLDER_FILE)).ok()?;
+    let mut h = crate::records::open_nofollow(
+        &dir.join(HOLDER_FILE),
+        OpenOptions::new().write(true).create(true).truncate(true),
+    )
+    .ok()?;
     writeln!(h, "leep {what}, pid {pid}").ok()?;
     Some((f, path))
 }
 
 fn holder_text(dir: &Path) -> Option<String> {
-    let text = fs::read_to_string(dir.join(HOLDER_FILE)).ok()?;
+    let text =
+        String::from_utf8(crate::records::read_plain(&dir.join(HOLDER_FILE), Some(4096)).ok()?)
+            .ok()?;
     let line = text.lines().next()?.trim();
     (!line.is_empty() && line.len() < 200).then(|| line.to_string())
 }

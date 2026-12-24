@@ -94,7 +94,7 @@ pub fn in_progress(root: &Path) -> bool {
 
 impl BisectState {
     pub fn load(root: &Path) -> Result<Option<Self>> {
-        match fs::read(path(root)) {
+        match crate::records::read_plain(&path(root), None) {
             Ok(b) => serde_json::from_slice(&b)
                 .map(Some)
                 .map_err(|e| CliError::user(format!("bad .leep/{FILE}: {e}"))),

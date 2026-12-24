@@ -118,7 +118,7 @@ pub fn abort(ctx: &mut Ctx, what: &str) -> Result<i32> {
     let earlier: Vec<String> = rerun.map(|o| o.discarded.clone()).unwrap_or_default();
     let progress = Progress::of(&ctx.wc);
     let put_back_before: BTreeSet<String> = match rerun {
-        Some(_) => progress.read(),
+        Some(_) => progress.read()?,
         None => {
             // Best effort, as each append is.
             let _ = progress.clear();
@@ -311,12 +311,16 @@ impl Progress {
         Progress(wc.root.join(".leep").join("abort-progress"))
     }
 
-    fn read(&self) -> BTreeSet<String> {
-        std::fs::read_to_string(&self.0)
-            .unwrap_or_default()
+    fn read(&self) -> Result<BTreeSet<String>> {
+        let bytes = crate::records::read_plain_if_there(&self.0, None).map_err(|e| {
+            crate::error::CliError::user(format!("cannot read .leep/abort-progress: {e}"))
+        })?;
+        let paths: BTreeSet<String> = String::from_utf8_lossy(&bytes.unwrap_or_default())
             .lines()
             .filter_map(|l| serde_json::from_str::<String>(l).ok())
-            .collect()
+            .collect();
+        crate::records::check_paths("abort-progress", "a line", &paths)?;
+        Ok(paths)
     }
 
     fn clear(&self) -> std::io::Result<()> {
@@ -328,11 +332,13 @@ impl Progress {
 
     fn add(&self, path: &str) -> Result<()> {
         use std::io::{Read, Seek, SeekFrom, Write};
-        let mut f = std::fs::OpenOptions::new()
-            .create(true)
-            .read(true)
-            .append(true)
-            .open(&self.0)?;
+        let mut f = crate::records::open_nofollow(
+            &self.0,
+            std::fs::OpenOptions::new()
+                .create(true)
+                .read(true)
+                .append(true),
+        )?;
         // A line cut off by a kill must not swallow this one.
         let mut line = String::new();
         if f.metadata()?.len() > 0 {
@@ -367,7 +373,22 @@ mod tests {
         p.add("a.txt").unwrap();
         std::fs::write(&p.0, "\"a.txt\"\n\"b.t").unwrap();
         p.add("c\nd.txt").unwrap();
-        let got: Vec<String> = p.read().into_iter().collect();
+        let got: Vec<String> = p.read().unwrap().into_iter().collect();
         assert_eq!(got, ["a.txt", "c\nd.txt"]);
+    }
+
+    /// A line naming a path outside the working copy is refused.
+    #[test]
+    fn a_path_outside_is_refused() {
+        let d = tempfile::tempdir().unwrap();
+        let p = Progress(d.path().join("abort-progress"));
+        p.add("a.txt").unwrap();
+        p.add("../x").unwrap();
+        let e = p.read().unwrap_err();
+        assert!(
+            e.to_string()
+                .starts_with(".leep/abort-progress: a line names"),
+            "{e}"
+        );
     }
 }

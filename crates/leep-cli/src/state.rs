@@ -298,7 +298,58 @@ pub struct State {
     pub restack: Option<RestackState>,
 }
 
+impl Config {
+    /// Refuse a prefix that names no directory inside the working copy.
+    pub fn check_paths(&self) -> Result<()> {
+        self.prefixes
+            .iter()
+            .try_for_each(|p| crate::records::check_prefix("config.json", "prefixes", p))
+    }
+}
+
 impl State {
+    /// Refuse a state that records a path outside the working copy, in any
+    /// field: each is a path a command may write, remove or read.
+    pub fn check_paths(&self) -> Result<()> {
+        use crate::records::check_paths as each;
+        const F: &str = "state.json";
+        each(F, "files", self.files.keys())?;
+        each(F, "conflicts", &self.conflicts)?;
+        each(F, "unresolved", &self.unresolved)?;
+        each(F, "sides", self.sides.keys())?;
+        if let Some(m) = &self.merge_in_progress {
+            each(F, "merge_in_progress.added", &m.added)?;
+            each(
+                F,
+                "merge_in_progress.wrote",
+                m.wrote.iter().flat_map(|w| w.keys()),
+            )?;
+            each(F, "merge_in_progress.wrote_kinds", m.wrote_kinds.keys())?;
+        }
+        if let Some(p) = &self.pick_in_progress {
+            each(F, "pick_in_progress.added", &p.added)?;
+            each(
+                F,
+                "pick_in_progress.wrote",
+                p.wrote.iter().flat_map(|w| w.keys()),
+            )?;
+            each(F, "pick_in_progress.wrote_kinds", p.wrote_kinds.keys())?;
+        }
+        if let Some(o) = &self.overlaying {
+            each(F, "overlaying.paths", &o.paths)?;
+            each(F, "overlaying.discarded", &o.discarded)?;
+        }
+        if let Some(r) = &self.restack {
+            each(F, "restack.stop_paths", r.stop_paths.keys())?;
+            each(F, "restack.stop_kinds", r.stop_kinds.keys())?;
+            each(F, "restack.took_ignored", &r.took_ignored)?;
+            if let Some(a) = &r.aborting {
+                each(F, "restack.aborting.discarded", &a.discarded)?;
+            }
+        }
+        Ok(())
+    }
+
     /// The command that gives up what is stopped here: a restack's stop is
     /// recorded as a pick (so a commit records it as one), but only
     /// `leep restack --abort` gives it up.
@@ -521,20 +572,21 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
 /// Like [`atomic_write`]; `private` creates the file owner-only (0600 on unix)
 /// before any bytes are written, so a secret is never briefly world-readable.
 pub fn atomic_write_mode(path: &Path, bytes: &[u8], private: bool) -> Result<()> {
+    use std::io::Write;
     let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+    // A leftover temp file would keep its old, possibly wider mode, and
+    // one that is a link would be written through: the temp file is always
+    // a new one (`create_new` follows no link).
+    let _ = fs::remove_file(&tmp);
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
     if private {
-        use std::io::Write;
-        // A leftover temp file would keep its old, possibly wider mode:
-        // `mode` applies only to a file this call creates.
-        let _ = fs::remove_file(&tmp);
-        let mut opts = fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
-        opts.open(&tmp)?.write_all(bytes)?;
-    } else {
-        fs::write(&tmp, bytes)?;
     }
+    #[cfg(not(unix))]
+    let _ = private;
+    opts.open(&tmp)?.write_all(bytes)?;
     fs::rename(&tmp, path).inspect_err(|_| {
         let _ = fs::remove_file(&tmp);
     })?;
@@ -592,8 +644,15 @@ fn fs_now_ns(dir: &Path) -> Option<i64> {
         return Some(now);
     }
     let stamp = dir.join("clock");
-    fs::write(&stamp, b"").ok()?;
-    let md = fs::metadata(&stamp).ok()?;
+    let f = crate::records::open_nofollow(
+        &stamp,
+        fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true),
+    )
+    .ok()?;
+    let md = f.metadata().ok()?;
     let ns = crate::status::mtime_ns(&md);
     (ns != 0).then_some(ns)
 }
@@ -617,7 +676,8 @@ fn smudge_racy(files: &mut BTreeMap<String, FileState>, now: i64) {
 /// Whether a path component names a control directory once the filesystem
 /// has normalized it: case-insensitively, ignoring the code points HFS+
 /// drops and the trailing dots and spaces Windows drops, and including the
-/// 8.3 short names Windows gives such directories.
+/// 8.3 short names Windows gives such directories (`LEEP~1`, or `LEEP~2`
+/// and on where another name took the first).
 fn reserved_name(component: &str) -> bool {
     let ignorable = |c: &char| {
         matches!(
@@ -635,7 +695,13 @@ fn reserved_name(component: &str) -> bool {
         .collect::<String>()
         .trim_end_matches(['.', ' '])
         .to_lowercase();
-    matches!(folded.as_str(), ".leep" | ".git" | "leep~1" | "git~1")
+    let short = |base: &str| {
+        folded
+            .strip_prefix(base)
+            .and_then(|n| n.strip_prefix('~'))
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    };
+    matches!(folded.as_str(), ".leep" | ".git") || short("leep") || short("git")
 }
 
 /// Names Windows maps to devices whatever the extension.
@@ -676,6 +742,25 @@ pub fn check_repo_path(path: &str, windows: bool) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Whether a folder on the way from `root` to the repository path `path`
+/// is a link. A part missing, or a file, ends the look: nothing is below it.
+pub fn linked_parent(root: &Path, path: &str) -> bool {
+    let mut dir = root.to_path_buf();
+    let mut parts = path.split('/').peekable();
+    while let Some(part) = parts.next() {
+        if parts.peek().is_none() {
+            break;
+        }
+        dir.push(part);
+        match fs::symlink_metadata(&dir) {
+            Ok(md) if md.file_type().is_symlink() => return true,
+            Ok(md) if md.is_dir() => {}
+            _ => return false,
+        }
+    }
+    false
 }
 
 impl WorkCopy {
@@ -738,15 +823,18 @@ impl WorkCopy {
     }
 
     pub fn open(root: &Path) -> Result<Self> {
+        crate::records::check_dir(root)?;
         let dir = root.join(DIR);
         let read = |name: &str| -> Result<Vec<u8>> {
-            fs::read(dir.join(name))
+            crate::records::read_plain(&dir.join(name), None)
                 .map_err(|e| CliError::user(format!("cannot read .leep/{name}: {e}")))
         };
-        let config = serde_json::from_slice(&read("config.json")?)
+        let config: Config = serde_json::from_slice(&read("config.json")?)
             .map_err(|e| CliError::user(format!("bad .leep/config.json: {e}")))?;
-        let state = serde_json::from_slice(&read("state.json")?)
+        let state: State = serde_json::from_slice(&read("state.json")?)
             .map_err(|e| CliError::user(format!("bad .leep/state.json: {e}")))?;
+        config.check_paths()?;
+        state.check_paths()?;
         Ok(WorkCopy {
             root: root.to_path_buf(),
             config,
@@ -793,6 +881,14 @@ impl WorkCopy {
         self.root.join(path)
     }
 
+    /// Where to read the repository file `path`, or `None` when a folder on
+    /// the way is a link: what is behind it is outside the working copy, so
+    /// the path counts as not there, as the walk treats a link it meets.
+    /// The last part may be a link; callers read it as one.
+    pub fn abs_for_read(&self, path: &str) -> Option<PathBuf> {
+        (!linked_parent(&self.root, path)).then(|| self.root.join(path))
+    }
+
     /// Where to write or remove the repository file `path`, refusing what a
     /// malicious server or repository could use to reach outside the working
     /// copy or into control directories: a reserved name (see
@@ -800,8 +896,30 @@ impl WorkCopy {
     /// link, such as one an earlier write of the same checkout created. Check
     /// right before each write, since earlier writes change the answer.
     pub fn abs_for_write(&self, path: &str) -> Result<PathBuf> {
+        self.abs_for_write_past(path, &|_| false)
+    }
+
+    /// [`Self::abs_for_write`] for the checks before a command's first
+    /// write, which pass a link on the way that the same command removes
+    /// (`removed`) before it writes below it; the check right before that
+    /// write no longer finds the link.
+    pub fn abs_for_write_past(
+        &self,
+        path: &str,
+        removed: &dyn Fn(&str) -> bool,
+    ) -> Result<PathBuf> {
+        // Checked when the records were read, and again here, where a path
+        // from anywhere becomes one on disk.
+        if RepoPath::new(path).is_err() {
+            return Err(CliError::server(format!(
+                "refusing to write {}: it is not a path inside the working copy",
+                crate::fmt::one_line(&format!("{path:?}"))
+            ))
+            .retryable(false));
+        }
         check_repo_path(path, cfg!(windows))?;
         let mut dir = self.root.clone();
+        let mut done = 0;
         let mut parts = path.split('/').peekable();
         while let Some(part) = parts.next() {
             if parts.peek().is_none() {
@@ -809,6 +927,9 @@ impl WorkCopy {
             }
             dir.push(part);
             match fs::symlink_metadata(&dir) {
+                Ok(md) if md.file_type().is_symlink() && removed(&path[..done + part.len()]) => {
+                    break;
+                }
                 Ok(md) if md.file_type().is_symlink() => {
                     return Err(CliError::server(format!(
                         "refusing to write {path}: {} is a symbolic link, so the file \
@@ -817,7 +938,7 @@ impl WorkCopy {
                     ))
                     .retryable(false));
                 }
-                Ok(_) => {}
+                Ok(_) => done += part.len() + 1,
                 Err(_) => break,
             }
         }
@@ -914,6 +1035,8 @@ mod tests {
             ".g\u{200c}it/hooks/x",
             "\u{feff}.leep/x",
             "GIT~1/hooks/x",
+            "LEEP~2/config.json",
+            "git~12/config",
         ] {
             assert!(check_repo_path(bad, false).is_err(), "{bad:?}");
             assert!(check_repo_path(bad, true).is_err(), "{bad:?}");
@@ -924,6 +1047,9 @@ mod tests {
             "a/.github/x",
             "leep/x",
             "x.git",
+            "leep~",
+            "leep~x",
+            "git~1a",
         ] {
             check_repo_path(ok, false).unwrap();
             check_repo_path(ok, true).unwrap();
@@ -944,6 +1070,22 @@ mod tests {
         for ok in ["com0", "console.c", "nullable.rs", "com10"] {
             check_repo_path(ok, true).unwrap();
         }
+    }
+
+    /// Whatever passed the checks before, a path that leaves the working
+    /// copy is never turned into one to write.
+    #[test]
+    fn a_write_never_leaves_the_working_copy() {
+        let d = tempfile::tempdir().unwrap();
+        let wc = WorkCopy::init(
+            d.path(),
+            serde_json::from_str(r#"{"server":"http://127.0.0.1:1"}"#).unwrap(),
+        )
+        .unwrap();
+        for bad in ["../x", "a/../../x", "/etc/passwd", "", "a//b", "./a"] {
+            assert!(wc.abs_for_write(bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(wc.abs_for_write("a/b").unwrap(), d.path().join("a/b"));
     }
 
     #[cfg(unix)]

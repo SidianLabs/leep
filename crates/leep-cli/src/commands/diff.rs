@@ -316,7 +316,10 @@ fn only_a_path(arg: &str) -> bool {
 /// base.
 fn in_working_copy(ctx: &Ctx, spec: &str) -> bool {
     spec.is_empty()
-        || fs::symlink_metadata(ctx.wc.abs(spec)).is_ok()
+        || ctx
+            .wc
+            .abs_for_read(spec)
+            .is_some_and(|a| fs::symlink_metadata(a).is_ok())
         || ctx.wc.state.files.keys().any(|p| within(p, spec))
 }
 
@@ -505,7 +508,9 @@ fn working_items(
         }
         let new: Content = match (&e.now, e.change) {
             (Some(now), Change::Added | Change::Modified | Change::Conflicted) => {
-                let abs = ctx.wc.abs(&e.path);
+                let abs = ctx.wc.abs_for_read(&e.path).ok_or_else(|| {
+                    CliError::user(format!("{} is below a link to a folder", e.path))
+                })?;
                 Some((read_content(&abs, &fs::symlink_metadata(&abs)?)?, now.kind))
             }
             _ => None,

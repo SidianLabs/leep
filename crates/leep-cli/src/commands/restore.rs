@@ -142,8 +142,11 @@ pub fn run(ctx: &mut Ctx, args: &RestoreArgs) -> Result<i32> {
                 .collect();
             if picked.is_empty() {
                 for (raw, s) in args.paths.iter().zip(&specs) {
-                    let known =
-                        ctx.wc.state.files.keys().any(|p| within(p, s)) || ctx.wc.abs(s).exists();
+                    let known = ctx.wc.state.files.keys().any(|p| within(p, s))
+                        || ctx
+                            .wc
+                            .abs_for_read(s)
+                            .is_some_and(|a| fs::symlink_metadata(a).is_ok());
                     if !known {
                         return Err(CliError::not_found(format!(
                             "{raw} does not match any file"
@@ -222,7 +225,9 @@ impl Seen {
 /// What is at `path` on disk: `None` when nothing is there, and
 /// [`Seen::DIR`] for a directory.
 pub(crate) fn on_disk(wc: &crate::state::WorkCopy, path: &str) -> Result<Option<Seen>> {
-    let abs = wc.abs(path);
+    let Some(abs) = wc.abs_for_read(path) else {
+        return Ok(None);
+    };
     let Ok(md) = fs::symlink_metadata(&abs) else {
         return Ok(None);
     };

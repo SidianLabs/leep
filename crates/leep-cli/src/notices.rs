@@ -213,7 +213,7 @@ impl Memory {
     /// The memory in the control directory `dir`; empty when there is none
     /// or it cannot be read (it is only a filter).
     pub fn load(dir: &Path) -> Memory {
-        std::fs::read(dir.join(FILE))
+        crate::records::read_plain(&dir.join(FILE), None)
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default()

@@ -453,7 +453,11 @@ fn no_change(ctx: &Ctx, raw: &str, spec: &str) -> CliError {
         return CliError::nothing_to_do(format!("{raw} has no changes to commit"))
             .with_hint("`leep status` shows what changed; nothing was committed");
     }
-    if std::fs::symlink_metadata(ctx.wc.abs(spec)).is_ok() {
+    if ctx
+        .wc
+        .abs_for_read(spec)
+        .is_some_and(|a| std::fs::symlink_metadata(a).is_ok())
+    {
         return CliError::user(format!(
             "{raw} holds nothing to commit: it is empty or ignored (.gitignore, .leepignore)"
         ));
@@ -549,7 +553,10 @@ fn leftover_markers(ctx: &Ctx, st: &Status) -> Vec<(String, usize)> {
         {
             continue;
         }
-        let Ok(data) = std::fs::read(ctx.wc.abs(&e.path)) else {
+        let Some(abs) = ctx.wc.abs_for_read(&e.path) else {
+            continue;
+        };
+        let Ok(data) = crate::records::read_plain(&abs, Some(MAX_MARKER_SCAN)) else {
             continue;
         };
         if data.contains(&0) {

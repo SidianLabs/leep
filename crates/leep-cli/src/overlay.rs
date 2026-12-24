@@ -492,11 +492,15 @@ fn precheck(
     renamed: &HashSet<String>,
     fetch: bool,
 ) -> Result<()> {
+    let removed = |a: &str| todo.iter().any(|t| t.as_str() == a) && !plan.want.contains_key(a);
     for p in todo {
-        let abs = ctx.wc.abs_for_write(p)?;
+        let abs = ctx.wc.abs_for_write_past(p, &removed)?;
+        // Below a link removed first, nothing is there to be in the way.
+        let past_link = crate::state::linked_parent(&ctx.wc.root, p);
         // A directory this change empties is not in the way.
-        let emptied =
-            plan.want.contains_key(*p) && fs::symlink_metadata(&abs).is_ok_and(|md| md.is_dir());
+        let emptied = plan.want.contains_key(*p)
+            && !past_link
+            && fs::symlink_metadata(&abs).is_ok_and(|md| md.is_dir());
         if emptied {
             if let Some(left) = first_file_left(&abs, p, todo, plan) {
                 return Err(CliError::user(format!("{p} is a directory, and {left}"))
@@ -506,8 +510,6 @@ fn precheck(
         // A file this change keeps (an ignored one, say) where a directory
         // must be: the write would fail on it.
         if plan.want.contains_key(*p) {
-            let removed =
-                |a: &str| todo.iter().any(|t| t.as_str() == a) && !plan.want.contains_key(a);
             let mut at = 0;
             while let Some(i) = p[at..].find('/') {
                 let anc = &p[..at + i];
@@ -526,7 +528,10 @@ fn precheck(
                 at += i + 1;
             }
         }
-        let free = !emptied && disk.get(*p).copied().flatten().is_none() && !renamed.contains(*p);
+        let free = !emptied
+            && !past_link
+            && disk.get(*p).copied().flatten().is_none()
+            && !renamed.contains(*p);
         match plan.want.get(*p) {
             Some(Want::File { content, .. }) => {
                 if fetch {
@@ -729,7 +734,7 @@ pub fn apply_with(
                     content: nb.content,
                     kind: nb.kind,
                     size: nb.size,
-                    mtime_ns: mtime_ns(&fs::symlink_metadata(ctx.wc.abs(p))?),
+                    mtime_ns: mtime_ns(&fs::symlink_metadata(ctx.wc.abs_for_write(p)?)?),
                 },
                 // Differs from the base on disk: an impossible mtime makes
                 // status rehash it instead of trusting size and time.
@@ -955,12 +960,16 @@ fn save_aside(
             let secs = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_secs());
-            let d = ctx
-                .wc
-                .root
-                .join(crate::state::DIR)
-                .join("saved")
-                .join(format!("{secs}-{}", std::process::id()));
+            let saved = ctx.wc.root.join(crate::state::DIR).join("saved");
+            // Never a link: the copies would be written where it points.
+            if fs::symlink_metadata(&saved).is_ok_and(|m| m.file_type().is_symlink()) {
+                return Err(CliError::user(format!(
+                    "{} is a link, and leep's folder of saved copies is never one; \
+                     nothing was written",
+                    saved.display()
+                )));
+            }
+            let d = saved.join(format!("{secs}-{}", std::process::id()));
             fs::create_dir_all(&d)?;
             *dir = Some(d.clone());
             d

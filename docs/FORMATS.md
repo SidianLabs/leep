@@ -624,6 +624,34 @@ abort that lost `aborting` and `discarded` is refused as a cut-off write
 instead, and its rerun names only what it throws away itself, not what the
 earlier run did.
 
+### What is checked when `.leep` is read (no format change)
+
+leep checks a working copy's records each time it opens them, before any
+command reads or writes through them. Every repository path in
+`state.json` must be a plain relative path inside the working copy, with
+no `.` or `..` part, no reserved name (`.leep`, `.git` in any spelling),
+and on Windows no `\`, `:` or device name. That covers the keys of `files`
+and `sides`, `conflicts`, `unresolved`, the `added`, `wrote` and
+`wrote_kinds` of a merge or pick, `overlaying`, and a restack's
+`stop_paths`, `stop_kinds`, `took_ignored` and `aborting.discarded`. The
+same goes for `prefixes` in `config.json`, where `""` is the root, and for
+the paths in `abort-progress`. The folders in `workspace.json` and
+`workspaces.json` must be absolute. `.leep` itself, and the files and the
+`tmp` and `saved` folders leep keeps in it, must not be links, except
+`private.json`, which marks the checkout private whatever it is. A path
+with a link among its folders counts as not there when leep reads it, as
+the walk of the working copy already treated a link it met. A record that
+fails is refused with one line that names the file and the field, and
+nothing is changed.
+
+leep never wrote a path that fails these checks, with one exception. The
+reserved names now include every short name Windows can give `.leep` or
+`.git` (`leep~2`, `git~3`, and so on), where before only `leep~1` and
+`git~1` were reserved. A working copy that tracks a file or folder with
+one of those names was accepted before, and is refused now. Rename the
+file with an earlier leep, or from another checkout of the repository, and
+clone again.
+
 ## SQL schema (leep-meta)
 
 ```

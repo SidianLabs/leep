@@ -70,7 +70,7 @@ impl Private {
         if !present(&p) {
             return None;
         }
-        Some(match fs::read(&p) {
+        Some(match crate::records::read_plain(&p, None) {
             Ok(b) => match serde_json::from_slice(&b) {
                 Ok(m) => Mark::Set(m),
                 Err(e) => Mark::Unreadable {

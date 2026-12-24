@@ -29,6 +29,7 @@ pub mod overlay;
 pub mod patch;
 pub mod paths;
 pub mod private;
+pub mod records;
 pub mod redirect;
 pub mod release;
 pub mod server_match;

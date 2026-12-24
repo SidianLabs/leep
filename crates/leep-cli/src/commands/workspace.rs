@@ -122,7 +122,7 @@ fn now() -> u64 {
 }
 
 fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Option<T>> {
-    match fs::read(path) {
+    match crate::records::read_plain(path, None) {
         Ok(b) => serde_json::from_slice(&b)
             .map(Some)
             .map_err(|e| CliError::user(format!("bad {}: {e}", path.display()))),
@@ -135,11 +135,41 @@ fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Option<T>> {
 }
 
 fn link_of(root: &Path) -> Result<Option<Link>> {
-    read_json(&root.join(DIR).join(LINK_FILE))
+    let link: Option<Link> = read_json(&root.join(DIR).join(LINK_FILE))?;
+    if let Some(l) = &link {
+        folder(LINK_FILE, "origin", &l.origin)?;
+    }
+    Ok(link)
 }
 
 fn list_of(origin: &Path) -> Result<List> {
-    Ok(read_json(&origin.join(DIR).join(LIST_FILE))?.unwrap_or_default())
+    let list: List = read_json(&origin.join(DIR).join(LIST_FILE))?.unwrap_or_default();
+    for w in &list.workspaces {
+        folder(LIST_FILE, "workspaces.root", &w.root)?;
+    }
+    Ok(list)
+}
+
+/// A folder these files name: `add` records it absolute and canonical.
+fn folder(file: &str, field: &str, p: &Path) -> Result<()> {
+    let plain = p.is_absolute()
+        && p.components().all(|c| {
+            !matches!(
+                c,
+                std::path::Component::ParentDir | std::path::Component::CurDir
+            )
+        });
+    if plain {
+        return Ok(());
+    }
+    Err(crate::records::refused(
+        file,
+        field,
+        &format!(
+            "names {}, which is not an absolute folder",
+            one_line(&p.display().to_string())
+        ),
+    ))
 }
 
 /// How many other working copies are linked with the one at `root`: the

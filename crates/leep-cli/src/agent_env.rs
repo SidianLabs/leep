@@ -51,7 +51,7 @@ impl AgentEnv {
 
     /// The file's contents; a missing file is an empty environment.
     pub fn load(path: &Path) -> Result<AgentEnv> {
-        match fs::read(path) {
+        match crate::records::read_plain(path, None) {
             Ok(b) => serde_json::from_slice(&b).map_err(|e| {
                 CliError::user(format!("bad {}: {e}", path.display())).with_hint(format!(
                     "fix the JSON by hand, or remove it with `leep env unset` (or `rm {}`)",
@@ -170,17 +170,25 @@ pub fn token() -> Option<(String, PathBuf)> {
     }
 }
 
+/// The most a token file may hold: a token is one short line.
+pub const TOKEN_FILE_LIMIT: u64 = 4096;
+
 /// The token in `file`: its first line, trimmed. Refuses a file others can
 /// read, as `hosts.json` does.
 pub fn read_token_file(file: &Path) -> Result<String> {
-    let bytes = fs::read(file).map_err(|e| {
+    // Checked before a byte is read: a regular file, small, and private.
+    if let Ok(md) = fs::metadata(file) {
+        if md.is_file() {
+            check_private(file)?;
+        }
+    }
+    let bytes = crate::records::read_regular(file, Some(TOKEN_FILE_LIMIT)).map_err(|e| {
         CliError::user(format!(
             "cannot read the agent token file {}: {e}",
             file.display()
         ))
         .with_hint("set it again with `leep env set --token-stdin`, or drop it with `leep env unset --token-file`")
     })?;
-    check_private(file)?;
     let text = String::from_utf8_lossy(&bytes);
     let t = text.lines().next().unwrap_or("").trim().to_string();
     if t.is_empty() {
@@ -319,5 +327,30 @@ mod tests {
         assert!(e.hint().unwrap().contains("chmod 600"), "{e}");
         fs::set_permissions(&f, fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(read_token_file(&f).unwrap(), "tok-1");
+    }
+
+    /// Only a small regular file is read: a FIFO, a device or a large file
+    /// is refused at once instead of being waited on or read to the end.
+    #[cfg(unix)]
+    #[test]
+    fn a_token_file_is_a_small_regular_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let big = dir.path().join("big");
+        fs::write(&big, "x".repeat(TOKEN_FILE_LIMIT as usize + 1)).unwrap();
+        fs::set_permissions(&big, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(read_token_file(&big).is_err());
+        assert!(read_token_file(Path::new("/dev/zero")).is_err());
+        let fifo = dir.path().join("fifo");
+        let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        assert!(read_token_file(&fifo).is_err());
+        // A link to a private regular file is the user's choice and is read.
+        let f = dir.path().join("t");
+        fs::write(&f, "tok-2\n").unwrap();
+        fs::set_permissions(&f, fs::Permissions::from_mode(0o600)).unwrap();
+        let link = dir.path().join("l");
+        std::os::unix::fs::symlink(&f, &link).unwrap();
+        assert_eq!(read_token_file(&link).unwrap(), "tok-2");
     }
 }

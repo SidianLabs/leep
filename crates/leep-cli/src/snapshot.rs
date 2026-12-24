@@ -88,7 +88,11 @@ pub fn upload_changes(ctx: &Ctx, st: &Status) -> Result<BTreeMap<RepoPath, FileC
     let batching = missing.len() >= 2 && batches_wanted(ctx);
     let batched: Mutex<Vec<(Hash, usize)>> = Mutex::new(Vec::new());
     for_each_parallel(&work, jobs, |&(hash, path)| {
-        let abs = ctx.wc.abs(path);
+        let abs = ctx.wc.abs_for_read(path).ok_or_else(|| {
+            CliError::user(format!(
+                "{path} is below a link to a folder, outside the working copy; nothing was committed"
+            ))
+        })?;
         let data = read_content(&abs, &fs::symlink_metadata(&abs)?)?;
         if Hash::of_blob(&data) != *hash {
             return Err(CliError::user(format!(

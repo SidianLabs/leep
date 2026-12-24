@@ -152,7 +152,7 @@ fn known(dir: &Path) -> Result<Vec<Known>> {
         let (status, state) = if !root.join(DIR).is_dir() {
             ("missing", None)
         } else {
-            match fs::read(root.join(DIR).join("state.json"))
+            match crate::records::read_plain(&root.join(DIR).join("state.json"), None)
                 .ok()
                 .and_then(|b| serde_json::from_slice::<State>(&b).ok())
             {
