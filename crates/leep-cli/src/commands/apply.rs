@@ -272,6 +272,7 @@ pub fn run(ctx: &mut Ctx, args: &ApplyArgs) -> Result<i32> {
             unmerged: unresolved.clone(),
             pending: None,
             sides: BTreeMap::new(),
+            again: None,
         };
         if args.check {
             overlay::check(ctx, &plan)?;

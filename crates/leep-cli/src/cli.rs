@@ -14,8 +14,8 @@ use crate::client::Client;
 use crate::commands::{
     agent, amend, apply, auth, bisect, branch, cache as cache_cmd, checkout, checks, clone, commit,
     completions, config, context, diff, env, history, init, keygen, land, merge, note, pick,
-    rebase, reflog, reset, resolve, restore, review, search, session, squash, stash, status,
-    upgrade, watch, Ctx, Remote,
+    rebase, reflog, reset, resolve, restack, restore, review, search, session, squash, stash,
+    status, upgrade, watch, Ctx, Remote,
 };
 use crate::error::{CliError, ErrorKind, Result};
 use crate::help;
@@ -115,6 +115,9 @@ pub enum Command {
     Merge(merge::MergeArgs),
     /// Move local commits onto another revision.
     Rebase(rebase::RebaseArgs),
+    /// Copy a stacked branch's own commits onto the target as a new ref.
+    #[command(after_help = help::RESTACK)]
+    Restack(restack::RestackArgs),
     /// Copy one changeset onto the working copy's base.
     CherryPick(pick::CherryPickArgs),
     /// Undo one changeset with a new local commit.
@@ -890,10 +893,34 @@ fn run_with(
         | Command::Land(_)
         | Command::Merge(_)
         | Command::Rebase(_)
+        | Command::Restack(_)
         | Command::CherryPick(_)
         | Command::Revert(_)
         | Command::Sync(_) => ctx.refuse_bisecting()?,
         _ => {}
+    }
+    if let Some(r) = &ctx.wc.state.restack {
+        // Ref writes that would act on the stopped restack's branch or put
+        // a ref on one of its copies, which no ref may hold yet.
+        let ours = |n: &str| n == r.branch || n == r.name;
+        // A missing revision is the base; any revision is resolved.
+        let on_copy = |rev: &Option<String>| match rev {
+            None => Ok(true),
+            Some(rev) => restack::on_a_copy(&ctx, rev),
+        };
+        let moves = match &cli.command {
+            Command::Branch(a) if a.delete || a.force_delete => a.name.as_deref().is_some_and(ours),
+            Command::Branch(a) => a.name.is_some() && on_copy(&a.rev)?,
+            Command::Tag(a) => !a.delete && a.name.is_some() && on_copy(&a.rev)?,
+            Command::Undo(a) => a.refname.as_deref().is_none_or(ours),
+            Command::Workspace(crate::commands::workspace::WorkspaceCmd::Add(a)) => {
+                a.branch.is_none() && (a.create.is_none() || on_copy(&a.at)?)
+            }
+            _ => false,
+        };
+        if moves {
+            ctx.refuse_restacking()?;
+        }
     }
     match &cli.command {
         Command::Init(_)
@@ -921,6 +948,7 @@ fn run_with(
         Command::Reset(a) => reset::run(&mut ctx, a),
         Command::Merge(a) => merge::run(&mut ctx, a),
         Command::Rebase(a) => rebase::run(&mut ctx, a),
+        Command::Restack(a) => restack::run(&mut ctx, a),
         Command::CherryPick(a) => pick::cherry_pick(&mut ctx, a),
         Command::Revert(a) => pick::revert(&mut ctx, a),
         Command::Land(a) => {

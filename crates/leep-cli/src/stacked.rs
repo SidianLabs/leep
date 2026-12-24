@@ -283,7 +283,7 @@ fn state(f: &Option<FileInfo>) -> State {
 
 /// One side's changesets above generation `floor`, newest first, in at
 /// most two requests: `None` when the walk did not get there.
-fn above(
+pub(crate) fn above(
     client: &Client,
     from: &ChangesetId,
     floor: u64,
@@ -696,26 +696,34 @@ pub fn refusal(
                 ));
             }
             said.push_str(". Nothing changed");
+            let restack = match &out.name {
+                Some(n) => format!(
+                    "leep restack --onto {} --as {}",
+                    sh_word(&out.from),
+                    sh_word(n)
+                ),
+                None => format!(
+                    "leep restack --onto {} --as NAME   # NAME: a ref name not in use",
+                    sh_word(&out.from)
+                ),
+            };
             let hint = if merges.is_empty() {
-                let mut steps = vec![new_ref("")];
-                steps.extend(own.iter().map(|c| format!("leep cherry-pick {c}")));
                 format!(
-                    "start a new ref from {target} and copy {branch}'s {} after {}, oldest \
-                     first:\n  {}\nor go on all the same with --against-old-base",
+                    "copy {branch}'s {} after {} onto a new ref from {target}, which leaves \
+                     {branch} as it is:\n  {restack}\nor go on all the same with \
+                     --against-old-base",
                     plural(own.len(), "commit"),
-                    short(*held),
-                    steps.join("\n  ")
+                    short(*held)
                 )
             } else {
                 let ids: Vec<String> = merges.iter().map(|m| short(*m)).collect();
                 format!(
-                    "{branch} holds merges since {} ({}), so its own commits cannot be \
-                     copied one by one as a list here; start a new ref with\n  {}\nmake \
-                     {branch}'s own changes on it again, or go on all the same with \
-                     --against-old-base",
+                    "copy {branch}'s own commits after {} onto a new ref from {target}; \
+                     restack leaves out its merges ({}) when they only merged {target} or \
+                     the lower ref, and stops on any other:\n  {restack}\nor go on all \
+                     the same with --against-old-base",
                     short(*held),
-                    ids.join(", "),
-                    new_ref("")
+                    ids.join(", ")
                 )
             };
             CliError::new(ErrorKind::Conflict, said).with_hint(hint)
