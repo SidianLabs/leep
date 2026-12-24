@@ -120,7 +120,8 @@ pub fn abort(ctx: &mut Ctx, what: &str) -> Result<i32> {
     let put_back_before: BTreeSet<String> = match rerun {
         Some(_) => progress.read(),
         None => {
-            progress.clear()?;
+            // Best effort, as each append is.
+            let _ = progress.clear();
             BTreeSet::new()
         }
     };
@@ -201,8 +202,11 @@ pub fn abort(ctx: &mut Ctx, what: &str) -> Result<i32> {
         }
         ctx.wc.save_state()?;
     }
+    // The record serves only the wording of a rerun: failing to write it
+    // must not stop the abort, which has already put the path back.
     super::restore::put_back_checked(ctx, &back, &format!("leep {what} --abort"), &mut |p| {
-        progress.add(p)
+        let _ = progress.add(p);
+        Ok(())
     })?;
     // For the tests of a kill after the last write, before the final save.
     crate::materialize::test_hook::before_write(ABORT_WRITTEN);
@@ -302,24 +306,55 @@ impl Progress {
             .collect()
     }
 
-    fn clear(&self) -> Result<()> {
+    fn clear(&self) -> std::io::Result<()> {
         match std::fs::remove_file(&self.0) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
             _ => Ok(()),
         }
     }
 
     fn add(&self, path: &str) -> Result<()> {
-        use std::io::Write;
+        use std::io::{Read, Seek, SeekFrom, Write};
         let mut f = std::fs::OpenOptions::new()
             .create(true)
+            .read(true)
             .append(true)
             .open(&self.0)?;
-        writeln!(f, "{}", serde_json::to_string(path).unwrap_or_default())?;
+        // A line cut off by a kill must not swallow this one.
+        let mut line = String::new();
+        if f.metadata()?.len() > 0 {
+            let mut last = [0u8; 1];
+            f.seek(SeekFrom::End(-1))?;
+            f.read_exact(&mut last)?;
+            if last[0] != b'\n' {
+                line.push('\n');
+            }
+        }
+        line.push_str(&serde_json::to_string(path).unwrap_or_default());
+        line.push('\n');
+        f.write_all(line.as_bytes())?;
         Ok(())
     }
 
     fn remove(&self) {
         let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Progress;
+
+    /// A line cut off by a kill is left as it is, and the next path still
+    /// reads back whole.
+    #[test]
+    fn a_path_added_after_a_cut_off_line_reads_back() {
+        let d = tempfile::tempdir().unwrap();
+        let p = Progress(d.path().join("abort-progress"));
+        p.add("a.txt").unwrap();
+        std::fs::write(&p.0, "\"a.txt\"\n\"b.t").unwrap();
+        p.add("c\nd.txt").unwrap();
+        let got: Vec<String> = p.read().into_iter().collect();
+        assert_eq!(got, ["a.txt", "c\nd.txt"]);
     }
 }

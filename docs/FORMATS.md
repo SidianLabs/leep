@@ -608,6 +608,15 @@ discarded only what was put back, and the finished abort removes it.
 An older leep ignores the new fields. Its `--abort` on such a state does
 what it always did: it puts the whole working copy back to the base and
 drops every other uncommitted edit, the ones a newer leep would keep too.
+An older leep that rewrites `.leep/state.json` (any command that saves it,
+`leep restore` for one, which an older leep does not refuse during a
+cut-off) drops the new fields. A later `--abort` by this leep then sees a
+stop without `wrote`, as an older leep recorded it: it throws away the
+edits of the conflicted paths and of the files the operation added, keeps
+every other edit and says it cannot be sure (`sure: false`). A cut-off
+abort that lost `aborting` and `discarded` is refused as a cut-off write
+instead, and its rerun names only what it throws away itself, not what the
+earlier run did.
 
 ## SQL schema (leep-meta)
 

@@ -147,6 +147,20 @@ pub struct Plan {
     pub pending: Option<Pending>,
     /// Both sides of every conflicting path, for `leep resolve --ours/--theirs`.
     pub sides: BTreeMap<String, ConflictSides>,
+    /// What to run once a file in the way is moved, where running the
+    /// command again would be refused (a restack's stop, whose journal is
+    /// saved first); `None`: the command again, as nothing was written.
+    pub again: Option<&'static str>,
+}
+
+/// The way past a file in the way of `plan` at `p`.
+fn move_out(p: &str, plan: &Plan) -> String {
+    match plan.again {
+        Some(a) => format!("move {p} out of the folder, then {a}"),
+        None => {
+            format!("move {p} out of the folder, then run the command again; nothing was written")
+        }
+    }
 }
 
 /// The two sides of the server's conflict `c`, named as the markers name
@@ -189,6 +203,7 @@ pub fn plan(ctx: &Ctx, change: ChangesetId, onto: ChangesetId, labels: &Labels) 
                 unmerged: Vec::new(),
                 pending: None,
                 sides: BTreeMap::new(),
+                again: None,
             })
         }
         RebaseResponse::Conflicts {
@@ -292,6 +307,7 @@ pub fn plan_conflicts(
         unmerged,
         pending: None,
         sides,
+        again: None,
     })
 }
 
@@ -467,12 +483,8 @@ fn precheck(
             plan.want.contains_key(*p) && fs::symlink_metadata(&abs).is_ok_and(|md| md.is_dir());
         if emptied {
             if let Some(left) = first_file_left(&abs, p, todo, plan) {
-                return Err(
-                    CliError::user(format!("{p} is a directory, and {left}")).with_hint(format!(
-                        "move {p} out of the folder, then run the command again; nothing \
-                         was written"
-                    )),
-                );
+                return Err(CliError::user(format!("{p} is a directory, and {left}"))
+                    .with_hint(move_out(p, plan)));
             }
         }
         // A file this change keeps (an ignored one, say) where a directory
@@ -491,12 +503,8 @@ fn precheck(
                         "a file"
                     };
                     return Err(
-                        CliError::user(format!("{p}: {anc} is {what}, not a directory")).with_hint(
-                            format!(
-                        "move {anc} out of the folder, then run the command again; nothing \
-                         was written"
-                    ),
-                        ),
+                        CliError::user(format!("{p}: {anc} is {what}, not a directory"))
+                            .with_hint(move_out(anc, plan)),
                     );
                 }
                 at += i + 1;
@@ -509,11 +517,11 @@ fn precheck(
                     ctx.cache.fetch(&ctx.client, content)?;
                 }
                 if free {
-                    check_not_in_the_way(&abs, p, content).map_err(|e| in_the_way(e, p))?;
+                    check_not_in_the_way(&abs, p, content).map_err(|e| in_the_way(e, p, plan))?;
                 }
             }
             Some(w @ Want::Text { .. }) if free => {
-                check_not_in_the_way(&abs, p, &w.hash()).map_err(|e| in_the_way(e, p))?;
+                check_not_in_the_way(&abs, p, &w.hash()).map_err(|e| in_the_way(e, p, plan))?;
             }
             Some(Want::Text { .. }) => {}
             None => {}
@@ -524,11 +532,9 @@ fn precheck(
 
 /// A file of the user's where this change writes one: the commands that
 /// overlay have no `--force` for it, so the way past is to move it.
-fn in_the_way(e: CliError, p: &str) -> CliError {
+fn in_the_way(e: CliError, p: &str, plan: &Plan) -> CliError {
     e.map_message(|m| m.replace(" (use --force)", ""))
-        .with_hint(format!(
-            "move {p} out of the folder, then run the command again; nothing was written"
-        ))
+        .with_hint(move_out(p, plan))
 }
 
 /// Make the disk match `plan.want`, and record `plan.new_base` and its files
@@ -1397,6 +1403,12 @@ pub fn rebase_stack(
 /// `merge`, `rebase`, `cherry-pick` and `revert` use it instead of
 /// `materialize`, which keeps the files it already wrote.
 pub fn move_to(ctx: &mut Ctx, id: ChangesetId) -> Result<Stats> {
+    move_to_then(ctx, id, None)
+}
+
+/// [`move_to`], with what to run once a file in the way is moved
+/// ([`Plan::again`]).
+pub fn move_to_then(ctx: &mut Ctx, id: ChangesetId, again: Option<&'static str>) -> Result<Stats> {
     let base_files = target_files(ctx, &id)?;
     let want = base_files
         .iter()
@@ -1412,6 +1424,7 @@ pub fn move_to(ctx: &mut Ctx, id: ChangesetId) -> Result<Stats> {
             unmerged: Vec::new(),
             pending: None,
             sides: BTreeMap::new(),
+            again,
         },
         None,
     )

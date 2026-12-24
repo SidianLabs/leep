@@ -722,6 +722,9 @@ fn pause_at_write(point: &str) -> Option<crate::materialize::test_hook::Guard> {
     }))
 }
 
+/// The way on from a file in the way of a stop, once its journal is saved.
+const STOP_AGAIN: &str = "`leep restack --continue`, or `leep restack --abort` to give up";
+
 /// Copy what is left, then publish; stops at the first conflict.
 fn proceed(ctx: &mut Ctx, mut j: RestackState) -> Result<i32> {
     while let Some(&c) = j.left.first() {
@@ -814,7 +817,7 @@ fn stop(
     pause_at("stop-journal");
     if ctx.wc.state.base != Some(j.onto) {
         let _pause = pause_at_write("stop-moving");
-        overlay::move_to(ctx, j.onto)?;
+        overlay::move_to_then(ctx, j.onto, Some(STOP_AGAIN))?;
     }
     pause_at("stop-moved");
     let labels = Labels::new(
@@ -839,6 +842,9 @@ fn stop(
         // `overlay::apply` records every path it writes before the first.
         wrote: None,
     }));
+    // The journal is saved and the copy checked out: `leep restack` again
+    // would be refused, so a file in the way names the way on.
+    plan.again = Some(STOP_AGAIN);
     // Before the first write: what the stop writes is all that --abort may
     // throw away and --continue may commit.
     j.stop_paths = stop_paths(&plan);
@@ -1166,7 +1172,12 @@ fn publish(ctx: &mut Ctx, mut j: RestackState) -> Result<i32> {
     ctx.wc.config.target_ref = j.name.clone();
     ctx.wc.save_config()?;
     if ctx.wc.state.base != Some(tip) {
-        overlay::move_to(ctx, tip)?;
+        // The ref is made: `--continue` finishes moving there.
+        overlay::move_to_then(
+            ctx,
+            tip,
+            Some("`leep restack --continue` to finish moving there"),
+        )?;
     }
     ctx.wc.state.restack = None;
     ctx.wc.save_state()?;

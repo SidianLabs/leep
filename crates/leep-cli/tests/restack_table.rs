@@ -301,6 +301,8 @@ fn run(ctx: &mut Ctx, a: &RestackArgs, kill: Option<&str>) -> Ran {
             Ran::Killed
         }
         Ok((Ok(code), out)) => Ran::Done(code, doc(&out)),
+        // Exit 5 as an error: conflicts left to resolve (callers that need
+        // a real stop check the recorded pick).
         Ok((Err(e), _)) if e.exit_code() == 5 => Ran::Done(5, serde_json::Value::Null),
         Ok((Err(e), _)) => Ran::Refused(e),
     }
@@ -548,6 +550,8 @@ struct Count {
     refusals_followed: usize,
     finished: usize,
     stopped_again: usize,
+    /// First stops blocked by a file in the way, passed as the hint says.
+    blocked: usize,
 }
 
 #[test]
@@ -601,10 +605,12 @@ fn every_combination_at_a_stop_keeps_the_users_work() {
         n.refusals_followed += c.refusals_followed;
         n.finished += c.finished;
         n.stopped_again += c.stopped_again;
+        n.blocked += c.blocked;
     }
     println!(
         "restack table: {} setups, {} stopped; {} aborts ({} killed and run again), {} \
-         continues ({} killed), {} refusals followed, {} finished, {} stopped again",
+         continues ({} killed), {} refusals followed, {} finished, {} stopped again, {} \
+         first stops blocked by a file in the way and passed as the hint says",
         n.setups,
         n.stops,
         n.aborts,
@@ -613,14 +619,19 @@ fn every_combination_at_a_stop_keeps_the_users_work() {
         n.continue_kills,
         n.refusals_followed,
         n.finished,
-        n.stopped_again
+        n.stopped_again,
+        n.blocked
     );
-    assert!(n.stops > 100 && n.abort_kills > 0 && n.continue_kills > 0);
+    assert!(n.stops > 100 && n.abort_kills > 0 && n.continue_kills > 0 && n.blocked > 0);
 }
 
 fn one_case(c: Case, n: &mut Count) {
     let w = world(c);
     n.setups += 1;
+    // The target has p.txt and B's tip does not: the stop writes it.
+    if c.vals[1].is_some() && c.vals[3].is_none() && wanted(&format!("{c:?} blocked")) {
+        blocked(&w, c, n);
+    }
     let stop = w.tmp.path().join("stop");
     let init = InitArgs {
         target_ref: "review/b".into(),
@@ -874,7 +885,11 @@ fn continue_and_check(
             Ran::Done(code, d) => panic!("{}: --continue ended {code}: {d}", r.what),
             Ran::Refused(e) => {
                 let hint = e.hint().unwrap_or("").to_string();
-                if hint.contains("`leep restack --abort`") && !hint.contains("`leep commit`") {
+                let go_on = hint.contains("then `leep restack --continue`");
+                if hint.contains("`leep restack --abort`")
+                    && !hint.contains("`leep commit`")
+                    && !go_on
+                {
                     // A cut-off abort, or a stop it cannot go on from: the
                     // abort it names, checked as above.
                     let d = finish_abort(r, n);
@@ -1063,4 +1078,84 @@ fn a_stop_cut_off_before_its_first_write_names_only_the_restack_abort() {
             "{d}"
         );
     }
+}
+
+/// The command a hint says to run once the file is moved: `--continue`
+/// where it names it, else the command that was refused.
+fn named_go_on(hint: &str, refused: RestackArgs) -> RestackArgs {
+    if hint.contains("then `leep restack --continue`") {
+        args(false, true)
+    } else {
+        assert!(hint.contains("run the command again"), "{hint}");
+        refused
+    }
+}
+
+/// The first stop writes `p.txt`, where the user has an empty folder
+/// (status lists no change for it, so restack starts): the stop refuses,
+/// and the command its hint names, run once the folder is moved out,
+/// stops as without it; `--abort` then goes back.
+fn blocked(w: &World, c: Case, n: &mut Count) {
+    let what = format!("{c:?} blocked");
+    let dir = w.tmp.path().join("blocked");
+    let init = InitArgs {
+        target_ref: "review/b".into(),
+        prefixes: vec![],
+        dir: Some(dir.clone()),
+    };
+    let cache = Cache::new(w.cache.path());
+    let made = capture::output(|| init::run(&init, &w.mock.url, None, false, cache, false));
+    made.0.unwrap();
+    let refs = w.mock.data.lock().unwrap().refs.clone();
+    let mut r = Run {
+        w,
+        aside: w.tmp.path().join("blocked-aside"),
+        ctx: open(w, &dir),
+        dir,
+        mine: Vec::new(),
+        took: Vec::new(),
+        serial: 0,
+        what: what.clone(),
+    };
+    fs::create_dir(r.dir.join(P)).unwrap();
+    let e = match run(&mut r.ctx, &args(false, false), None) {
+        Ran::Refused(e) => e,
+        // The copy the stop is on lacks p.txt: the folder is not in the way.
+        Ran::Done(5, _) => {
+            finish_abort(&mut r, n);
+            w.mock.data.lock().unwrap().refs = refs;
+            return;
+        }
+        Ran::Done(code, d) => panic!("{what}: restack ended {code} over the user's folder: {d}"),
+        Ran::Killed => unreachable!(),
+    };
+    let hint = e.hint().unwrap_or("").to_string();
+    assert!(
+        hint.starts_with("move p.txt out of the folder"),
+        "{what}: {e} ({hint})"
+    );
+    r.move_out(P);
+    r.reopen();
+    let go_on = named_go_on(&hint, args(false, false));
+    match run(&mut r.ctx, &go_on, None) {
+        // A stop, not a refusal (which exits 5 too): the pick is recorded.
+        Ran::Done(5, _) => {
+            r.reopen();
+            let st = &r.ctx.wc.state;
+            assert!(
+                st.pick_in_progress.is_some() && !st.conflicts.is_empty(),
+                "{what}: the command the hint names did not stop at the conflict"
+            );
+        }
+        Ran::Done(code, d) => panic!("{what}: the command the hint names ended {code}: {d}"),
+        Ran::Refused(e) => panic!(
+            "{what}: the command the hint names refused: {e} ({:?})",
+            e.hint()
+        ),
+        Ran::Killed => unreachable!(),
+    }
+    let d = finish_abort(&mut r, n);
+    check_mine(&r, &d, &[]);
+    w.mock.data.lock().unwrap().refs = refs;
+    n.blocked += 1;
 }
