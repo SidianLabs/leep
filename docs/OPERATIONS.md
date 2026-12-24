@@ -1736,14 +1736,18 @@ Once the schema is current it also prints whether each write guard is set
    second in a rehearsal on 22,000 changesets. Once a migration that older
    servers refuse has run (12 or 13, below), an old server that stops cannot
    start again, so stop each one only to start its replacement.
-   A request made while no server listens fails at once with exit 3
-   (`cannot reach`). `leep land` sends its land again under the same land id
-   (up to 3 times), so it never lands twice; no other command retries, so an
-   agent runs it again.
+   A request made while no server listens fails at once with exit 3:
+   `cannot reach`, or, behind a proxy or gateway, its error page (502, 503
+   or 530) as a server error. `leep land` sends its land again under the
+   same land id (up to 3 times), so it never lands twice, and a land run
+   again once the server is back answers with the changeset the first one
+   made, if it landed; no other command retries, so an agent runs it again.
 5. Once every server runs a version with the review index (ADR 0128), run
-   `leep-server index-reviews` once. From then on older servers are locked out
-   until `index-reviews --undo` has run with this version, so keep it
-   installed until then (DEPLOY.md lists what the command exits 1 for).
+   `leep-server index-reviews` once. From then on servers without the review
+   index are locked out until `index-reviews --undo` has run with this
+   version, so keep it installed until then (DEPLOY.md lists what the command
+   exits 1 for). Servers that have the review index, older ones included,
+   read it and go on.
 6. Once every server runs a version that writes `squash-held-v1` (ADR 0129),
    run `leep-server index-squash-holds` once, when the maintainer says so. It
    lists every `squash-of-v1` row in pages, adds the squash to the
@@ -1775,17 +1779,20 @@ Once the schema is current it also prints whether each write guard is set
    marker away, so that squashes stored by the older version cannot be
    missed.
 
-**Pausing writes around an update.** Leep has no read-only mode. What
-exists is the token role: with every `"role": "write"` in the tokens file
-set to `"read"` and a SIGHUP ([Config reload](#config-reload)), reads go on
-and every write answers 403 `forbidden`, "token lacks write access" (exit
-1). Its limits: it stops every write, not only lands (notes, reviews, new
-refs, the git mirror's imports, a `leep sync` that must merge, a commit's
-blob upload); it covers only the tokens in the file; a request already
-running finishes under its old role; and clients neither wait nor retry,
-so the agents must be told. Keep a copy of the file with its permissions
-(`cp -p`) to put the roles back, and compare the roles afterwards without
-printing tokens. Whether to pause is the owner's decision, for each update.
+**Updating by a full stop.** Leep has no read-only mode, so the way to
+update with no write in flight is to stop every writer (the server, the git
+mirror, timers), back up and check the backup with the old binary, migrate
+and check the store with the new one on a port only the host reaches, then
+start the new server. The commands for an install from binaries are in
+[DEPLOY.md](DEPLOY.md#upgrades). Index commands (steps 4 to 6) run after the
+start, with lands going on. The heads to compare after the stop are the
+backup's (`manifest.json`, `refs`), not ones noted while the server still
+ran. Whether the way back after the start loses writes depends on the old
+build: if it starts on the migrated store (after `index-reviews --undo`
+where it lacks the review index), it keeps every write the new server
+acknowledged; if it refuses the schema, the way back is a restore, which
+loses every write made after the start ([Restoring](#restoring)). Read
+`migrate --status` before `migrate` to know which case it is.
 
 **Default: servers migrate on start.** Without `--no-migrate`, a starting
 server applies pending migrations itself, as it always created its tables.

@@ -1014,22 +1014,82 @@ docker compose -f deploy/docker-compose.yml run --rm leep-server migrate --dry-r
 docker compose -f deploy/docker-compose.yml run --rm leep-server migrate            # apply it, then start the servers
 ```
 
-Installed from binaries, put the new server beside the old one, so the old one
-keeps running until the last step:
+Installed from binaries, an update is a full stop: writes are off from the
+old server's stop to the new one's start (about two minutes in a rehearsal on
+22,000 changesets, most of it the backup), and nothing runs beside a server of
+another version. Build the new binaries on another machine with the same OS
+release and architecture, copy them to the host and compare `sha256sum` on
+both: a release build on the host competes with the running server for CPU,
+memory and disk. If it must be built on the host, use
+`nice -n 19 ionice -c 3 cargo build --release --locked -j 2 ...` with the
+target dir on a disk the store does not use. Then, on the host, in tmux (so a
+dropped login does not end the check server), stopping at the first command
+that does not give what it says:
 
 ```sh
-cargo build --release --locked -p leep-server -p leep-cli -p leep-git -p leep-mcp   # in the new version's source
+cargo build --release --locked -p leep-server -p leep-cli -p leep-git -p leep-mcp   # elsewhere, in the new version's source
+sudo install -D -m 0755 -t /usr/local/lib/leep-old /usr/local/bin/{leep,leep-server,leep-git,leep-mcp}   # the way back
+sudo install -D -m 0755 -t /usr/local/lib/leep-new leep leep-server leep-git leep-mcp                   # the copied build
+sudo systemctl stop <the git mirror> <leep timers>                    # every other writer
+sudo systemctl stop leep-server                                       # waits for requests in flight
 sudo -u leep leep-env leep-server backup --out /backups/leep          # with the old binary
 sudo -u leep leep-env leep-server backup-verify --from /backups/leep
-sudo install -m 0755 target/release/leep-server /usr/local/bin/leep-server.new
-sudo -u leep leep-env leep-server.new migrate --status                # what is pending
-sudo -u leep leep-env leep-server.new migrate                         # apply it
-sudo mv /usr/local/bin/leep-server.new /usr/local/bin/leep-server
-sudo install -m 0755 target/release/leep target/release/leep-git target/release/leep-mcp /usr/local/bin/
-sudo systemctl restart leep-server
-curl -s localhost:7070/v1/ready                                       # {"status":"ready",...}
+jq -r '.refs | to_entries[] | "\(.key) \(.value)"' \
+  "$(ls -d /backups/leep/snapshots/*/ | sort | tail -1)manifest.json" | sort > ~/heads.txt
+sudo -u leep leep-env /usr/local/lib/leep-new/leep-server migrate --status   # what is pending
+sudo -u leep leep-env /usr/local/lib/leep-new/leep-server migrate
+sudo -u leep leep-env /usr/local/lib/leep-new/leep-server --listen 127.0.0.1:7071 --metrics-listen 127.0.0.1:9171 &
+curl -s 127.0.0.1:7071/v1/ready                                       # {"status":"ready",...}
+env -u LEEP_EXTRA_HEADERS LEEP_SERVER=http://127.0.0.1:7071 leep refs | sort | diff - ~/heads.txt   # prints nothing
+sudo -u leep leep-env /usr/local/lib/leep-new/leep-server verify      # exits 0
+kill %1; wait %1                                                      # end the check server
+pgrep -u leep -x leep-server; ss -Hltn 'sport = :7071'               # both print nothing
+sudo install -m 0755 /usr/local/lib/leep-new/* /usr/local/bin/
+sudo systemctl start leep-server                                      # writes are on again
+curl -s localhost:7070/v1/ready
+sudo systemctl start <the git mirror> <leep timers>                   # the mirror catches up by itself
 sudo -u leep leep-env leep-server upgrade-index                       # indexes the new version still has to build
 ```
+
+The check server of port 7071 uses the same store and settings as the
+service, on a port only the host reaches. `leep refs` there needs a
+`LEEP_TOKEN` it accepts (any valid token lists every ref) and none of the
+headers a gateway in front wants. If `wait` has not returned after
+`--request-timeout` and a few seconds, interrupt it and end the server with
+`sudo pkill -KILL -u leep -x leep-server` (the service is stopped, so it is
+the only one); start the service only once `pgrep` and `ss` print nothing.
+Index commands (`upgrade-index --yes`, `index-squash-holds`,
+`index-reviews`) run after the start, with lands going on, so the stop stays
+short and the old build can start on the store for as long as possible.
+
+The way back depends on what the old binary accepts. Stop the new server and
+keep the store as it is, then:
+
+- Before `migrate`, or when the old binary starts on the migrated store:
+  install `/usr/local/lib/leep-old/*` again and start the service. Nothing
+  is lost, also after the new server opened: in a rehearsal, lands, squash
+  lands, stack lands, review refs, reviews and notes made through the new
+  server were all there through the old one, `verify` with the old binary
+  exited 0, and it went on landing.
+- After `index-reviews`, a build without the review index (ADR 0128)
+  refuses the store ("format features this server cannot read
+  (review-by-changeset)"): run `index-reviews --undo` with the new binary,
+  then as above. Nothing is lost either.
+- After a migration the old build refuses (it says the database schema is
+  newer than it), the way back is a restore of the backup into a new
+  database and blob location ([Persistence and backup](#persistence-and-backup),
+  OPERATIONS.md "Restoring"), with the old binary. Every write after the
+  new server opened is lost, and working copies based on one need a new
+  `leep init`. `migrate --status` before `migrate` shows which migrations
+  are pending; OPERATIONS.md says which ones older servers refuse.
+
+While the server is stopped, clients fail at once with exit 3: `cannot
+reach`, or, behind a proxy or gateway, its own error page (502, 503 or 530)
+as a server error. A land whose answer
+was lost, because the server stopped after carrying it out, is sent again
+under its land id a few times, then fails with exit 3; run again once the
+server is back, it answers with the changeset that land made, so it lands
+once.
 
 Once every server runs the new version, also run this once, on a new install
 too (there it is instant):
@@ -1040,12 +1100,14 @@ sudo -u leep leep-env leep-server index-reviews                       # lands re
 
 It indexes the reviews by changeset (ADR 0128), so a land's cost no longer grows
 with the number of reviewers. Not running it costs speed only. It is safe
-beside servers of this version and safe to repeat. **From then on older servers
-are locked out**: one that checks store features (ADR 0055 and later) refuses to
-start; one still running, or older than that, cannot post a review on Postgres,
-and on SQLite cannot store a commit either. Keep this version installed until
-`leep-server index-reviews --undo` has run: that is the only way back to an
-older version.
+beside servers of this version and safe to repeat. **From then on servers
+without the review index are locked out**: one that checks store features (ADR
+0055 and later) refuses to start; one still running, or older than that, cannot
+post a review on Postgres, and on SQLite cannot store a commit either. A server
+that already has the review index, even one older than this version, reads it
+and goes on. Keep this version installed until `leep-server index-reviews
+--undo` has run: that is the only way back to a version without the review
+index, short of a restore.
 
 It exits 1 when it cannot finish. Then the completeness marker, the store
 feature and the guard against older servers are as they were before the run
@@ -1063,8 +1125,8 @@ or run `--undo`. The causes:
 Exit 2 means it could not run; the feature may be recorded and the guard set.
 Run it again, or run `--undo`.
 A run that is killed is left the same way: in a rehearsal, one killed
-halfway had added rows and set the guard, so older servers were locked out,
-but not the marker. Run it again.
+halfway had added rows and set the guard, so servers without the review index
+were locked out, but not the marker. Run it again.
 
 `upgrade-index` without `--yes` changes nothing and exits 1 when it has work to
 suggest. Read the release notes before `migrate`: they say when the old servers
