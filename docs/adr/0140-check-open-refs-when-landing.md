@@ -30,7 +30,8 @@ with its actors and diffs any two revisions. Nobody does it by hand.
   read, which drops that ref only, is logged once per head and is tried
   again after five minutes. A ref found held by the default ref after it
   was worked out is remembered as such, so later lands do not ask again
-  until it moves. The same set of overlaps is told to a ref once, until it
+  until it moves; it stays left out until then even if the default ref is
+  moved back below it. The same set of overlaps is told to a ref once, until it
   changes.
 - **Squash holds count only once the store knows them all.**
   `Repo::merge_bases` counts what squashes hold only once
@@ -50,7 +51,8 @@ with its actors and diffs any two revisions. Nobody does it by hand.
   2,000) are kept per head in a cache with a byte limit
   (`--review-overlap-cache-bytes`, 32 MiB by default, 0 turns the feature
   off), least recently used first out, and the diff is read only as far as
-  the paths kept. Nothing is persisted, so nothing changes format. An
+  the paths kept: only a ref's first 2,000 changed paths, in path order,
+  are compared, so an overlap on a path past the cut is not named. Nothing is persisted, so nothing changes format. An
   answer that holds only for now (the default ref does not exist yet) is
   not kept. A ref not held (after a restart, after eviction, after it
   moved) is queued and worked out in the background, at most two at a time,
@@ -65,8 +67,10 @@ with its actors and diffs any two revisions. Nobody does it by hand.
   notices.
 - **`GET /v1/refs/{name}/overlaps`** answers the same comparison for a
   ref's current head, without the "told once" memory, with `pending` while
-  some refs are still being worked out. It counts against the
-  `log_filtered` read class, like `/checks` and `/culprits`. The server lists
+  some refs are still being worked out. `pending` can stay true for as
+  long as the server is busy or the default ref does not exist, so a client
+  limits how long it asks. It counts against the `log_filtered` read
+  class, like `/checks` and `/culprits`. The server lists
   `review-overlaps` in its features.
 
 ## Consequences
