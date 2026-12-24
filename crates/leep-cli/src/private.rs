@@ -298,6 +298,7 @@ pub fn writes(cmd: &Command) -> Option<&'static str> {
         | Command::Clone(_)
         | Command::Checkout(_)
         | Command::Status
+        | Command::Files(_)
         | Command::Diff(_)
         | Command::Keygen(_)
         | Command::Config(_)
