@@ -488,7 +488,7 @@ pub const GROUPS: &[(&str, &[&str])] = &[
 /// themselves are hidden from every command's own option list.
 const GLOBAL_OPTIONS: &str = "\
 Global options (every command accepts them):
-      --server <URL>   Server URL; overrides LEEP_SERVER, which overrides .leep/config.json
+      --server <URL>   Server URL; overrides LEEP_SERVER and .leep/config.json
       --token <TOKEN>  Bearer token; overrides LEEP_TOKEN and .leep/config.json.
                        Prefer LEEP_TOKEN: a flag is visible in process listings
       --json           Print results as JSON (usually the raw /v1 response); errors

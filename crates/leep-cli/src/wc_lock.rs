@@ -489,4 +489,22 @@ mod tests {
         let want = crate::paths::canonical(d.path()).unwrap();
         assert_eq!(root_of(&d.path().join("a/b")), Some(want));
     }
+
+    /// Re-pointing a working copy rewrites its config; showing it does not.
+    #[test]
+    fn config_server_takes_the_lock_to_set_it() {
+        use clap::Parser;
+        let mode_of = |args: &[&str]| {
+            let cli = crate::cli::Cli::try_parse_from(
+                std::iter::once("leep").chain(args.iter().copied()),
+            )
+            .unwrap();
+            mode(&cli.command).map(|(m, _)| m)
+        };
+        assert_eq!(
+            mode_of(&["config", "server", "https://h.example"]),
+            Some(Mode::Exclusive)
+        );
+        assert_eq!(mode_of(&["config", "server"]), None);
+    }
 }
