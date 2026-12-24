@@ -149,7 +149,7 @@ fn backoff(attempt: u32) -> Duration {
 
 /// Changesets that passed the land policy, and the head they passed at.
 #[derive(Default)]
-struct Checked {
+pub(crate) struct Checked {
     head: Option<Option<ChangesetId>>,
     ids: HashSet<ChangesetId>,
 }
@@ -551,9 +551,9 @@ struct Answer {
 /// What a landed answer says beyond [`LandResponse`] (ADR 0135): set by the
 /// attempt that answers, never kept from an earlier one.
 #[derive(Clone, Debug, Default)]
-struct Report {
-    moved: Option<bool>,
-    skipped: Option<Vec<LandSkip>>,
+pub(crate) struct Report {
+    pub(crate) moved: Option<bool>,
+    pub(crate) skipped: Option<Vec<LandSkip>>,
 }
 
 impl Report {
@@ -585,6 +585,20 @@ impl Report {
 enum Settled {
     Answered(Result<LandResponse>),
     Rerouted,
+}
+
+/// What [`Repo::land_one`] lands.
+pub(crate) struct OneLand<'a> {
+    pub(crate) cs: ChangesetId,
+    pub(crate) create: bool,
+    pub(crate) key: Option<&'a LandKey>,
+    /// The staged handle of the land's own repo: its policy.
+    pub(crate) repo: &'a Repo,
+    /// The changesets the replay reads trees under, the land's own first.
+    pub(crate) scope: &'a [ChangesetId],
+    /// `Some(head the attempt started from)` when a sweep is fenced: the
+    /// land's history is rescued first (ADR 0059). A check rescues nothing.
+    pub(crate) rescue_from: Option<Option<ChangesetId>>,
 }
 
 /// A land in a batch, kept across the batch's attempts.
@@ -654,7 +668,7 @@ impl InFlight {
 
 /// One land's part of a batch attempt, computed on the head left by the
 /// lands before it.
-enum Step {
+pub(crate) enum Step {
     /// Answered without moving the ref: already landed, or conflicts.
     Done(LandResponse),
     /// The ref moves to this changeset.
@@ -664,12 +678,12 @@ enum Step {
 /// The answer for a land whose id the ref already recorded: that land's
 /// result, or `Invalid` if the id named another changeset. `None` when the
 /// land must run.
-fn recorded_step(
-    q: &Queued,
+pub(crate) fn recorded_step(
+    key: Option<&LandKey>,
     recorded: &Result<HashMap<LandId, LandRecord>>,
     attempt: u32,
 ) -> Option<Result<Step>> {
-    let key = q.ctx.land.as_ref()?;
+    let key = key?;
     let found = match recorded {
         Ok(found) => found.get(&key.id)?,
         Err(e) => return Some(Err(duplicate(e))),
@@ -677,13 +691,37 @@ fn recorded_step(
     if found.changeset != key.changeset {
         return Some(Err(land_id_reused(&key.id, found, key.changeset)));
     }
-    metrics::counter!("leep_land_recorded_total").increment(1);
-    metrics::counter!("leep_land_answered_from_record_total", "original" => "present").increment(1);
+    if !crate::land_check::checking() {
+        metrics::counter!("leep_land_recorded_total").increment(1);
+        metrics::counter!("leep_land_answered_from_record_total", "original" => "present")
+            .increment(1);
+    }
     Some(Ok(Step::Done(LandResponse::Landed {
         landed: found.landed,
         rebased: found.landed != key.changeset,
         attempts: attempt,
     })))
+}
+
+/// Whether a land may move `target_ref` at all: a land and a land check
+/// (ADR 0060 section 3) refuse the same refs, before anything is read.
+pub(crate) fn land_target_ok(target_ref: &str) -> Result<()> {
+    refname::validate(target_ref)?;
+    if refname::is_tag(target_ref) {
+        return Err(Error::Invalid(format!(
+            "cannot land onto {target_ref:?}: tags are immutable"
+        )));
+    }
+    // The whole `green/` namespace, policy or not: a known-good ref
+    // nobody promoted would be a forged "known good" (ADR 0091).
+    if leep_core::check::is_green(target_ref) {
+        return Err(Error::Policy(format!(
+            "cannot land on {target_ref:?}: it {} when every required check passes \
+             (ADR 0091); land on the ref it follows",
+            leep_core::check::PROMOTION_ONLY_MARKER
+        )));
+    }
+    Ok(())
 }
 
 /// The refusal of a land whose `id` the ref recorded for another changeset.
@@ -1102,21 +1140,7 @@ impl Repo {
         led: bool,
         forwarded: bool,
     ) -> Result<Option<Result<LandResponse>>> {
-        refname::validate(target_ref)?;
-        if refname::is_tag(target_ref) {
-            return Err(Error::Invalid(format!(
-                "cannot land onto {target_ref:?}: tags are immutable"
-            )));
-        }
-        // The whole `green/` namespace, policy or not: a known-good ref
-        // nobody promoted would be a forged "known good" (ADR 0091).
-        if leep_core::check::is_green(target_ref) {
-            return Err(Error::Policy(format!(
-                "cannot land on {target_ref:?}: it {} when every required check passes \
-                 (ADR 0091); land on the ref it follows",
-                leep_core::check::PROMOTION_ONLY_MARKER
-            )));
-        }
+        land_target_ok(target_ref)?;
         let queue = self.land_queues.queue(target_ref);
         let admitted = match self.admit(&queue, cs, target_ref, &ctx, forwarded).await? {
             Ok(admitted) => admitted,
@@ -1588,68 +1612,28 @@ impl Repo {
                     .chain(start)
                     .chain(ids.iter().copied().filter(|id| *id != l.q.cs))
                     .collect();
-                // What this attempt's replay leaves out; none when the land
-                // is answered from a record.
-                let mut skips = Some(Vec::new());
-                let mut replayed = false;
-                let step = Repo::under(
-                    &scope,
-                    Box::pin(async {
-                        let step = match recorded_step(&l.q, &recorded, attempt) {
-                            Some(step) => step,
-                            None if fenced => match self.rescue_land(l.q.cs, start).await {
-                                Ok(()) => {
-                                    replayed = true;
-                                    repo.land_step(
-                                        l.q.cs,
-                                        l.q.create,
-                                        head,
-                                        target_ref,
-                                        attempt,
-                                        &mut l.checked,
-                                        &mut origins,
-                                        fast,
-                                        started + REPLAY_BUDGET,
-                                        &mut skips,
-                                    )
-                                    .await
-                                }
-                                Err(e) => Err(e),
-                            },
-                            None => {
-                                replayed = true;
-                                repo.land_step(
-                                    l.q.cs,
-                                    l.q.create,
-                                    head,
-                                    target_ref,
-                                    attempt,
-                                    &mut l.checked,
-                                    &mut origins,
-                                    fast,
-                                    started + REPLAY_BUDGET,
-                                    &mut skips,
-                                )
-                                .await
-                            }
-                        };
-                        // The ref moves to the changeset itself: store its tree if
-                        // its create left it out (ADR 0069).
-                        match step {
-                            Ok(Step::Move(new)) if new == l.q.cs => staging
-                                .stage_tree(&repo, new)
-                                .await
-                                .map(|()| Step::Move(new)),
-                            s => s,
-                        }
-                    }),
-                )
-                .await;
-                l.report = if replayed {
-                    Report::of_step(&step, skips)
-                } else {
-                    Report::recorded()
-                };
+                let (step, report) = self
+                    .land_one(
+                        &staging,
+                        OneLand {
+                            cs: l.q.cs,
+                            create: l.q.create,
+                            key: l.q.ctx.land.as_ref(),
+                            repo: &repo,
+                            scope: &scope,
+                            rescue_from: fenced.then_some(start),
+                        },
+                        head,
+                        target_ref,
+                        attempt,
+                        &recorded,
+                        &mut l.checked,
+                        &mut origins,
+                        fast,
+                        started + REPLAY_BUDGET,
+                    )
+                    .await;
+                l.report = report;
                 match step {
                     Ok(Step::Move(new)) => {
                         // A duplicate later in the batch answers with this.
@@ -1901,6 +1885,66 @@ impl Repo {
         !led || coord.still_leading(target_ref).await
     }
 
+    /// One land of a batch attempt, or a land check (ADR 0060 section 3),
+    /// which runs exactly this: the answer recorded for its land id, else,
+    /// after a rescue when a sweep is fenced, its replay onto `head` on
+    /// `staging`, under the changesets whose trees it reads (ADR 0069
+    /// section 5). A move to the changeset itself stages its tree.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn land_one(
+        &self,
+        staging: &Staging,
+        one: OneLand<'_>,
+        head: Option<ChangesetId>,
+        target_ref: &str,
+        attempt: u32,
+        recorded: &Result<HashMap<LandId, LandRecord>>,
+        checked: &mut Checked,
+        origins: &mut crate::land_damaged_origin::Origins,
+        fast: Option<&WriteMap>,
+        deadline: tokio::time::Instant,
+    ) -> (Result<Step>, Report) {
+        // What the replay leaves out; none when the land is answered from
+        // a record.
+        let mut skips = Some(Vec::new());
+        let mut replayed = false;
+        let step = Repo::under(
+            one.scope,
+            Box::pin(async {
+                if let Some(step) = recorded_step(one.key, recorded, attempt) {
+                    return step;
+                }
+                if let Some(start) = one.rescue_from {
+                    self.rescue_land(one.cs, start).await?;
+                }
+                replayed = true;
+                let step = one
+                    .repo
+                    .land_step(
+                        one.cs, one.create, head, target_ref, attempt, checked, origins, fast,
+                        deadline, &mut skips,
+                    )
+                    .await;
+                // The ref moves to the changeset itself: store its tree if
+                // its create left it out (ADR 0069).
+                match step {
+                    Ok(Step::Move(new)) if new == one.cs => staging
+                        .stage_tree(one.repo, new)
+                        .await
+                        .map(|()| Step::Move(new)),
+                    s => s,
+                }
+            }),
+        )
+        .await;
+        let report = if replayed {
+            Report::of_step(&step, skips)
+        } else {
+            Report::recorded()
+        };
+        (step, report)
+    }
+
     /// Store the merged text a conflict answer's `clean` changes name, which
     /// the replay staged: the client applies them, and a land that moves
     /// nothing never flushes its staging. Written through the GC rescue
@@ -1952,7 +1996,7 @@ impl Repo {
     /// replay, and the batch's prefetch of rebase links, which needs the
     /// generations, would read nothing. A failed read is left to the
     /// replays, which read singly.
-    async fn learn_ancestry(&self, ids: &[ChangesetId]) {
+    pub(crate) async fn learn_ancestry(&self, ids: &[ChangesetId]) {
         let missing: Vec<ChangesetId> = ids
             .iter()
             .copied()
@@ -2156,7 +2200,7 @@ impl Repo {
     /// `origins` (carried from an earlier attempt) are not read again.
     ///
     /// [`landed_copy`]: Self::landed_copy
-    async fn prefetch_origins(
+    pub(crate) async fn prefetch_origins(
         &self,
         head: ChangesetId,
         ids: &[ChangesetId],
@@ -2686,9 +2730,11 @@ impl Repo {
                 .replay_fast(&stack, &members, base, head, map, deadline)
                 .await?
             {
-                metrics::counter!("leep_land_replays_total", "path" => "fast").increment(1);
-                metrics::histogram!("leep_land_replay_seconds", "path" => "fast")
-                    .record(started.elapsed().as_secs_f64());
+                if !crate::land_check::checking() {
+                    metrics::counter!("leep_land_replays_total", "path" => "fast").increment(1);
+                    metrics::histogram!("leep_land_replay_seconds", "path" => "fast")
+                        .record(started.elapsed().as_secs_f64());
+                }
                 return Ok(Ok(pairs));
             }
         }
@@ -2697,9 +2743,11 @@ impl Repo {
                 cs, head, &stack, &members, origins, fork, policy, deadline, skips,
             )
             .await;
-        metrics::counter!("leep_land_replays_total", "path" => "slow").increment(1);
-        metrics::histogram!("leep_land_replay_seconds", "path" => "slow")
-            .record(started.elapsed().as_secs_f64());
+        if !crate::land_check::checking() {
+            metrics::counter!("leep_land_replays_total", "path" => "slow").increment(1);
+            metrics::histogram!("leep_land_replay_seconds", "path" => "slow")
+                .record(started.elapsed().as_secs_f64());
+        }
         replayed
     }
 

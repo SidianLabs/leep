@@ -262,6 +262,34 @@ fn land(c: &mut Criterion) {
                     },
                 )
             });
+            // The same land checked (ADR 0060 section 3): nothing moves, so
+            // the head stays where the land above starts.
+            let check_ref = format!("check{moved}");
+            rt.block_on(repo.meta().cas_ref(&check_ref, None, Some(head)))
+                .ok();
+            let name = format!("check_head_moved_{moved}");
+            g.bench_function(BenchmarkId::new(name, n), |b| {
+                timed(
+                    &rt,
+                    b,
+                    || {
+                        let repo = repo.clone();
+                        async move {
+                            let i = SEQ.load(Ordering::Relaxed) as usize % 400;
+                            let cs = edit(&repo, root, i).await;
+                            repo.create_changeset(cs).await.unwrap()
+                        }
+                    },
+                    |cs| {
+                        let (repo, check_ref) = (repo.clone(), check_ref.clone());
+                        async move {
+                            let (answer, _) =
+                                repo.land_check_facts(cs, &check_ref, false, None).await;
+                            answer.unwrap();
+                        }
+                    },
+                )
+            });
         }
 
         // As on a busy ref: the head's last 1,024 changesets are the server's
