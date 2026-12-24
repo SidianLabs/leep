@@ -1739,9 +1739,14 @@ Once the schema is current it also prints whether each write guard is set
    A request made while no server listens fails at once with exit 3:
    `cannot reach`, or, behind a proxy or gateway, its error page (502, 503
    or 530) as a server error. `leep land` sends its land again under the
-   same land id (up to 3 times), so it never lands twice, and a land run
-   again once the server is back answers with the changeset the first one
-   made, if it landed; no other command retries, so an agent runs it again.
+   same land id (up to 3 times) and keeps the id in the working copy. Run
+   again from the same working copy, for the same commit and ref, once the
+   server is back, it sends that id again, and a server that records land
+   ids (`land-id` in `GET /v1/ready`) answers with the changeset the first
+   one made, if it landed, so it never lands twice. From another working
+   copy, after a new commit, or against a server without land ids, it is a
+   new land: look at `leep reflog <ref>` first. No other command retries,
+   so an agent runs it again.
 5. Once every server runs a version with the review index (ADR 0128), run
    `leep-server index-reviews` once. From then on servers without the review
    index are locked out until `index-reviews --undo` has run with this
@@ -1788,10 +1793,13 @@ start the new server. The commands for an install from binaries are in
 start, with lands going on. The heads to compare after the stop are the
 backup's (`manifest.json`, `refs`), not ones noted while the server still
 ran. Whether the way back after the start loses writes depends on the old
-build: if it starts on the migrated store (after `index-reviews --undo`
-where it lacks the review index), it keeps every write the new server
-acknowledged; if it refuses the schema, the way back is a restore, which
-loses every write made after the start ([Restoring](#restoring)). Read
+build. If it starts on the migrated store, it keeps every write the new
+server acknowledged; before it starts, run with the new binary
+`index-squash-holds --undo` if the index commands ran and the old build does
+not write `squash-held-v1` (step 6), and `index-reviews --undo` if they ran
+and it lacks the review index (step 5); the next update forward runs them
+again. If it refuses the schema, the way back is a restore, which loses
+every write made after the start ([Restoring](#restoring)). Read
 `migrate --status` before `migrate` to know which case it is.
 
 **Default: servers migrate on start.** Without `--no-migrate`, a starting

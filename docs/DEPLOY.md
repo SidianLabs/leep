@@ -1048,7 +1048,10 @@ sudo install -m 0755 /usr/local/lib/leep-new/* /usr/local/bin/
 sudo systemctl start leep-server                                      # writes are on again
 curl -s localhost:7070/v1/ready
 sudo systemctl start <the git mirror> <leep timers>                   # the mirror catches up by itself
-sudo -u leep leep-env leep-server upgrade-index                       # indexes the new version still has to build
+sudo -u leep leep-env leep-server upgrade-index                       # the plan: builds nothing, exits 1 if there is work
+sudo -u leep leep-env leep-server upgrade-index --yes                 # only if the plan exited 1: builds it
+sudo -u leep leep-env leep-server index-squash-holds
+sudo -u leep leep-env leep-server index-reviews                       # lands read only the reviews that exist
 ```
 
 The check server of port 7071 uses the same store and settings as the
@@ -1066,33 +1069,52 @@ The way back depends on what the old binary accepts. Stop the new server and
 keep the store as it is, then:
 
 - Before `migrate`, or when the old binary starts on the migrated store:
-  install `/usr/local/lib/leep-old/*` again and start the service. Nothing
-  is lost, also after the new server opened: in a rehearsal, lands, squash
-  lands, stack lands, review refs, reviews and notes made through the new
-  server were all there through the old one, `verify` with the old binary
-  exited 0, and it went on landing.
-- After `index-reviews`, a build without the review index (ADR 0128)
-  refuses the store ("format features this server cannot read
-  (review-by-changeset)"): run `index-reviews --undo` with the new binary,
-  then as above. Nothing is lost either.
+  if the index commands have run, first undo what the old build does not
+  keep up, with the new binary. `index-squash-holds --undo` when the old
+  build does not write `squash-held-v1` (ADR 0129), as OPERATIONS.md
+  "Upgrading" step 6 asks, so that the marker is not left set over squashes
+  the old build stores. `index-reviews --undo` when the old build lacks the
+  review index (ADR 0128): without it, the old build refuses the store
+  ("format features this server cannot read (review-by-changeset)").
+
+  ```sh
+  sudo -u leep leep-env /usr/local/lib/leep-new/leep-server index-squash-holds --undo
+  sudo -u leep leep-env /usr/local/lib/leep-new/leep-server index-reviews --undo
+  sudo install -m 0755 /usr/local/lib/leep-old/* /usr/local/bin/
+  sudo systemctl start leep-server
+  ```
+
+  Nothing is lost, also after the new server opened: in a rehearsal,
+  lands, squash lands, stack lands, review refs, reviews and notes made
+  through the new server were all there through the old one, `verify` with
+  the old binary exited 0, and it went on landing. A squash the old build
+  stores has no squash row, also after the next update: a branch stacked on
+  it merges against the squash's parent (CLI.md, "A branch stacked on a
+  squashed branch"). The next update forward runs the index commands again.
 - After a migration the old build refuses (it says the database schema is
   newer than it), the way back is a restore of the backup into a new
   database and blob location ([Persistence and backup](#persistence-and-backup),
-  OPERATIONS.md "Restoring"), with the old binary. Every write after the
-  new server opened is lost, and working copies based on one need a new
+  OPERATIONS.md "Restoring"), with the old binary. Set `LEEP_META` and
+  `LEEP_BLOBS` in the server's environment file to the new database and
+  blob location before the old server starts. Every write after the new
+  server opened is lost, and working copies based on one need a new
   `leep init`. `migrate --status` before `migrate` shows which migrations
   are pending; OPERATIONS.md says which ones older servers refuse.
 
 While the server is stopped, clients fail at once with exit 3: `cannot
 reach`, or, behind a proxy or gateway, its own error page (502, 503 or 530)
-as a server error. A land whose answer
-was lost, because the server stopped after carrying it out, is sent again
-under its land id a few times, then fails with exit 3; run again once the
-server is back, it answers with the changeset that land made, so it lands
-once.
+as a server error. A land whose answer was lost, because the server
+stopped after carrying it out, is sent again under its land id a few times,
+then fails with exit 3. The working copy keeps that id: `leep land` run
+again from the same working copy, for the same commit and ref, once the
+server is back, sends it again, and a server that records land ids
+(`land-id` in `GET /v1/ready`) answers with the changeset the first one
+made, so it lands once. From another working copy, after a new commit, or
+against a server without land ids, it is a new land: look at
+`leep reflog <ref>` first.
 
-Once every server runs the new version, also run this once, on a new install
-too (there it is instant):
+Once every server runs the new version, also run this once (the last line of
+the block above), on a new install too (there it is instant):
 
 ```sh
 sudo -u leep leep-env leep-server index-reviews                       # lands read only the reviews that exist
