@@ -69,9 +69,13 @@ mod signatures;
 mod squash_bases_tests;
 #[cfg(test)]
 mod squash_held_tests;
+#[cfg(test)]
+mod squash_looks_tests;
 mod squash_of;
 #[cfg(test)]
 mod squash_of_tests;
+#[cfg(test)]
+mod squash_skip_tests;
 mod text_merge;
 mod tree_ops;
 pub mod warm;
@@ -174,6 +178,7 @@ pub use repo::{
 pub use review_index::FillReport;
 pub use search::{SearchIndexReport, SearchQuery};
 pub use signatures::{LandPolicy, PolicySet, REBASED_ORIGIN_KIND};
+pub use squash_of::LooksBackfill;
 pub use write_batch::WriteBatch;
 
 /// The byte prefixes of the segment blobs this crate writes to the blob

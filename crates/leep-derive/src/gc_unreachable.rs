@@ -39,6 +39,7 @@ pub const PER_CHANGESET_KINDS: &[&str] = &[
     REBASED_ORIGIN_KIND,
     leep_core::review_request::CREATED_BY_KIND,
     leep_core::squash_of::SQUASH_OF_KIND,
+    leep_core::squash_of::SQUASH_LOOKS_KIND,
     "history-tree-v4",
     "log-filter-v1",
     crate::gc::GC_MARK,

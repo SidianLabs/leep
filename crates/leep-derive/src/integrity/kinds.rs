@@ -9,7 +9,9 @@ use leep_core::review::{
 use leep_core::review_index::{REVIEW_INDEX_COMPLETE_KIND, REVIEW_INDEX_KIND};
 use leep_core::review_request::CREATED_BY_KIND;
 use leep_core::signature::SIGNATURE_KIND;
-use leep_core::squash_of::{SQUASH_HELD_COMPLETE_KIND, SQUASH_HELD_KIND, SQUASH_OF_KIND};
+use leep_core::squash_of::{
+    SQUASH_HELD_COMPLETE_KIND, SQUASH_HELD_KIND, SQUASH_LOOKS_KIND, SQUASH_OF_KIND,
+};
 use leep_core::Error;
 
 use crate::changeset_gc::{CS_CONDEMNED, CS_DOOM, CS_RESCUE, GC_FENCE_ACTIVE};
@@ -370,6 +372,18 @@ static KINDS: &[KindInfo] = &[
             "what a squash holds is recorded once, when it is stored, from a claim the \
              server checked; it is not computed from history, so a dropped row is gone \
              for good and merges of branches stacked on the squash conflict again",
+        ),
+    },
+    KindInfo {
+        name: SQUASH_LOOKS_KIND,
+        class: KindClass::Attestation,
+        summary: "the author, time and message hash of each changeset a squash holds, \
+                  written with it (ADR 0138)",
+        rederive: Rederive::No("what a squash holds may be swept since"),
+        drop: DropPolicy::Refused(
+            "written once, with the squash; without it a land cannot compare a changeset \
+             the squash holds once that changeset is swept, and replays a pick that may \
+             bring back a reverted change",
         ),
     },
     KindInfo {
