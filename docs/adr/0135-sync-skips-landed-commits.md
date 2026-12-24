@@ -89,3 +89,26 @@ copy of each stack member in the head's history before replaying it
   such a pick is still skipped. Treating every changeset as a possible
   squash would replay every copy of a change the head has, bringing back
   changes the head reverted, which the skip exists to prevent.
+
+## Amendment: the land answer says what it left out
+
+A client cannot tell from `landed` alone which members of its stack a
+land left out, and a guess from lookups afterwards is false in places
+(a stack past its first 64, a lookup bounded by generation, a retry whose
+copies were all there). The server knows exactly, so the landed answer
+says it: `moved` (the land moved the ref) and `skipped` (each member left
+out, with its reason and the changeset in the history behind it), both
+additive and absent when not known (FORMATS.md, "Land answer").
+
+- The replay fills them: `copy_of_landed` returns the reason and evidence
+  of a skip it already decided on, and the pre-check that finds the top's
+  copy already on the ref names that top only. Nothing they say changes
+  a decision.
+- Each batch attempt computes them afresh; an answer after a move whose
+  outcome was unknown carries neither, and one rebuilt from a land id's
+  record has `moved: true` and no `skipped`.
+- They reach the answer through the land's facts, on the server that
+  batched it; a forward relays the holder's answer as it is.
+- A rebased `leep land` then needs no request to find what was left out;
+  only the revert lookup (one 200-entry log request) runs, and only when
+  something was left out.

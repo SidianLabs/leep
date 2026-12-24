@@ -596,6 +596,14 @@ fn api(out: &mut Out) {
         ),
         ("LandedCopiesResponse", json!({ "copies": [tip, null] })),
         (
+            "LandAnswer",
+            json!({ "status": "landed", "landed": tip, "rebased": true, "attempts": 1,
+                    "moved": false,
+                    "skipped": [{ "changeset": tip, "reason": "original_in_history",
+                                  "evidence": root },
+                                { "changeset": root, "reason": "a_reason_added_later" }] }),
+        ),
+        (
             "LandRequest",
             json!({ "changeset": tip, "target_ref": "main" }),
         ),

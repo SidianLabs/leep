@@ -9,7 +9,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use leep_core::api::{
-    LandRefusal, LandResponse, RebaseOntoResponse, RebaseResponse, REFUSED_ADMISSION,
+    LandRefusal, LandResponse, LandSkip, LandSkipReason, RebaseOntoResponse, RebaseResponse,
+    REFUSED_ADMISSION,
 };
 use leep_core::changeset::EXTRA_REBASED_FROM;
 use leep_core::refname::{self, MISSING_REF_MARKER, NOT_FORWARD_MARKER};
@@ -175,6 +176,13 @@ pub struct LandFacts {
     /// it. `None` for every other answer: already landed, answered from a
     /// land id's record, conflicts, errors.
     pub before: Option<Option<ChangesetId>>,
+    /// Whether the land moved the ref, for a landed answer (ADR 0135):
+    /// `Some(true)` also for one rebuilt from a land id's record; `None`
+    /// when not known (a move of an earlier attempt that may have applied).
+    pub moved: Option<bool>,
+    /// What the land's replay left out, for a landed answer it computed;
+    /// `None` for one rebuilt from a record, or not known.
+    pub skipped: Option<Vec<LandSkip>>,
 }
 
 impl LandStats {
@@ -527,11 +535,47 @@ struct Answer {
     /// The ref's head just before this land's own move, when the batch
     /// that answered moved the ref for it.
     before: Option<Option<ChangesetId>>,
+    /// For a landed answer: whether the land moved the ref, and what its
+    /// replay left out ([`LandFacts`]).
+    report: Report,
     attempts: u32,
     exhausted: bool,
     /// This server stopped coordinating the ref before the land was
     /// replayed; route it again.
     rerouted: bool,
+}
+
+/// What a landed answer says beyond [`LandResponse`] (ADR 0135): set by the
+/// attempt that answers, never kept from an earlier one.
+#[derive(Clone, Debug, Default)]
+struct Report {
+    moved: Option<bool>,
+    skipped: Option<Vec<LandSkip>>,
+}
+
+impl Report {
+    /// An answer rebuilt from a land id's record: that land moved the ref,
+    /// and what it left out was not kept.
+    fn recorded() -> Report {
+        Report {
+            moved: Some(true),
+            skipped: None,
+        }
+    }
+
+    /// The report of `step`, which this attempt's replay computed with
+    /// `skips`.
+    fn of_step(step: &Result<Step>, skips: Vec<LandSkip>) -> Report {
+        let moved = match step {
+            Ok(Step::Move(_)) => true,
+            Ok(Step::Done(LandResponse::Landed { .. })) => false,
+            _ => return Report::default(),
+        };
+        Report {
+            moved: Some(moved),
+            skipped: Some(skips),
+        }
+    }
 }
 
 /// How a queued land left its queue.
@@ -552,6 +596,8 @@ struct InFlight {
     /// The head this land's move of the current attempt starts from; `None`
     /// unless its step moves the ref.
     before: Option<Option<ChangesetId>>,
+    /// The current attempt's [`Report`].
+    report: Report,
 }
 
 impl InFlight {
@@ -564,6 +610,7 @@ impl InFlight {
     /// such a move here instead. And a batch that dies drops `q.reply`, which
     /// its caller reads as "abandoned, retry" (a 500).
     fn answer(self, result: Result<LandResponse>, attempts: u32, exhausted: bool) {
+        let unsettled = self.unsettled.is_some();
         let result = match (result, self.unsettled) {
             (Ok(landed @ LandResponse::Landed { .. }), _) => Ok(landed),
             (_, Some(unknown)) => Err(unknown),
@@ -573,10 +620,17 @@ impl InFlight {
             Ok(LandResponse::Landed { .. }) => self.before,
             _ => None,
         };
+        // After a move whose outcome was unknown, this attempt may be seeing
+        // that land's own move: say nothing rather than "nothing moved".
+        let report = match &result {
+            Ok(LandResponse::Landed { .. }) if !unsettled => self.report,
+            _ => Report::default(),
+        };
         // A caller that went away no longer wants the answer.
         let _ = self.q.reply.send(Answer {
             result,
             before,
+            report,
             attempts,
             exhausted,
             rerouted: false,
@@ -587,6 +641,7 @@ impl InFlight {
         let _ = self.q.reply.send(Answer {
             result: Err(Error::Other("rerouted".into())),
             before: None,
+            report: Report::default(),
             attempts: 0,
             exhausted: false,
             rerouted: true,
@@ -941,6 +996,7 @@ impl Repo {
     /// land lease (ADR 0056): `None` when it lost the lease before the land
     /// was replayed, and the caller must route the land again. `forwarded`
     /// marks a land another server sent here, for the admission metric.
+    #[cfg(test)]
     pub(crate) async fn land_led(
         &self,
         cs: ChangesetId,
@@ -950,9 +1006,23 @@ impl Repo {
         land_id: Option<LandId>,
         forwarded: bool,
     ) -> Option<Result<LandResponse>> {
-        self.land_queued(cs, target_ref, actor, create, land_id, true, forwarded)
+        self.land_led_facts(cs, target_ref, actor, create, land_id, forwarded)
             .await
             .map(|(result, _)| result)
+    }
+
+    /// [`land_led`](Self::land_led), with the land's [`LandFacts`].
+    pub(crate) async fn land_led_facts(
+        &self,
+        cs: ChangesetId,
+        target_ref: &str,
+        actor: Option<&str>,
+        create: bool,
+        land_id: Option<LandId>,
+        forwarded: bool,
+    ) -> Option<(Result<LandResponse>, LandFacts)> {
+        self.land_queued(cs, target_ref, actor, create, land_id, true, forwarded)
+            .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1037,7 +1107,10 @@ impl Repo {
         let queue = self.land_queues.queue(target_ref);
         let admitted = match self.admit(&queue, cs, target_ref, &ctx, forwarded).await? {
             Ok(admitted) => admitted,
-            Err(answer) => return Ok(Some(Ok(answer))),
+            Err(answer) => {
+                stats.facts.moved = Report::recorded().moved;
+                return Ok(Some(Ok(answer)));
+            }
         };
         match self.get_changeset(cs).await {
             Ok(submitted) => stats.facts.submitted = Some(submitted),
@@ -1046,7 +1119,10 @@ impl Repo {
             // usual case, read nothing more.
             Err(Error::NotFound(m)) => {
                 return match self.answer_from_record(cs, target_ref, &ctx).await? {
-                    Some(answer) => Ok(Some(Ok(answer))),
+                    Some(answer) => {
+                        stats.facts.moved = Report::recorded().moved;
+                        Ok(Some(Ok(answer)))
+                    }
                     None => Err(Error::NotFound(m)),
                 }
             }
@@ -1080,6 +1156,8 @@ impl Repo {
         stats.attempts = answer.attempts;
         stats.exhausted = answer.exhausted;
         stats.facts.before = answer.before;
+        stats.facts.moved = answer.report.moved;
+        stats.facts.skipped = answer.report.skipped;
         Ok(Some(answer.result))
     }
 
@@ -1269,6 +1347,7 @@ impl Repo {
                     checked: Checked::default(),
                     unsettled: None,
                     before: None,
+                    report: Report::default(),
                 }
             })
             .collect();
@@ -1473,6 +1552,7 @@ impl Repo {
                 }
                 taken.push(l.q.cs);
                 l.before = None;
+                l.report = Report::default();
                 // Recorded as taken, before any answer, so a test that has
                 // its answers finds the batch.
                 #[cfg(test)]
@@ -1495,6 +1575,10 @@ impl Repo {
                     .chain(start)
                     .chain(ids.iter().copied().filter(|id| *id != l.q.cs))
                     .collect();
+                // What this attempt's replay leaves out; none when the land
+                // is answered from a record.
+                let mut skips = Vec::new();
+                let mut replayed = false;
                 let step = Repo::under(
                     &scope,
                     Box::pin(async {
@@ -1502,6 +1586,7 @@ impl Repo {
                             Some(step) => step,
                             None if fenced => match self.rescue_land(l.q.cs, start).await {
                                 Ok(()) => {
+                                    replayed = true;
                                     repo.land_step(
                                         l.q.cs,
                                         l.q.create,
@@ -1512,12 +1597,14 @@ impl Repo {
                                         &mut origins,
                                         fast,
                                         started + REPLAY_BUDGET,
+                                        &mut skips,
                                     )
                                     .await
                                 }
                                 Err(e) => Err(e),
                             },
                             None => {
+                                replayed = true;
                                 repo.land_step(
                                     l.q.cs,
                                     l.q.create,
@@ -1528,6 +1615,7 @@ impl Repo {
                                     &mut origins,
                                     fast,
                                     started + REPLAY_BUDGET,
+                                    &mut skips,
                                 )
                                 .await
                             }
@@ -1544,6 +1632,11 @@ impl Repo {
                     }),
                 )
                 .await;
+                l.report = if replayed {
+                    Report::of_step(&step, skips)
+                } else {
+                    Report::recorded()
+                };
                 match step {
                     Ok(Step::Move(new)) => {
                         // A duplicate later in the batch answers with this.
@@ -1906,6 +1999,7 @@ impl Repo {
                 &mut HashMap::new(),
                 None,
                 tokio::time::Instant::now() + REPLAY_BUDGET,
+                &mut Vec::new(),
             )
             .await?;
         match step {
@@ -1970,7 +2064,9 @@ impl Repo {
         origins: &mut HashMap<ChangesetId, Option<ChangesetId>>,
         fast: Option<&WriteMap>,
         deadline: tokio::time::Instant,
+        skips: &mut Vec<LandSkip>,
     ) -> Result<Step> {
+        skips.clear();
         if head.is_none() && !create {
             return Err(Error::NotFound(format!(
                 "ref {target_ref:?} {MISSING_REF_MARKER}"
@@ -1992,6 +2088,12 @@ impl Repo {
             // replaying it would add the stack a second time.
             if !fast_forward {
                 if let Some(copy) = self.landed_copy(cs, h, origins).await? {
+                    // Only the top: the members below were not looked at.
+                    skips.push(LandSkip {
+                        changeset: cs,
+                        reason: LandSkipReason::AlreadyLanded,
+                        evidence: Some(copy),
+                    });
                     return Ok(Step::Done(LandResponse::Landed {
                         landed: copy,
                         rebased: true,
@@ -2014,6 +2116,7 @@ impl Repo {
                         at: deadline,
                         target_ref,
                     },
+                    skips,
                 )
                 .await?
             {
@@ -2180,7 +2283,9 @@ impl Repo {
     /// and is not skipped.
     /// Every copy names its origin in `leep.rebased_from`, so a changeset
     /// without one is answered without reading the row; the claim alone
-    /// proves nothing.
+    /// proves nothing. A skip comes back with its reason and the changeset
+    /// in `head`'s history behind it, which the land's answer reports and
+    /// nothing decides on (ADR 0135).
     async fn copy_of_landed(
         &self,
         id: ChangesetId,
@@ -2189,9 +2294,9 @@ impl Repo {
         fork: Option<ChangesetId>,
         origins: &mut HashMap<ChangesetId, Option<ChangesetId>>,
         looks: &mut crate::land_parent_scan::Looks,
-    ) -> Result<bool> {
+    ) -> Result<Option<(LandSkipReason, ChangesetId)>> {
         if !cs.extra.contains_key(EXTRA_REBASED_FROM) {
-            return Ok(false);
+            return Ok(None);
         }
         let origin = match origins.get(&id) {
             Some(o) => *o,
@@ -2202,12 +2307,12 @@ impl Repo {
                 }
                 // Whether it copies what `head` has cannot be told: it is
                 // not left out, as for a damaged row on the parent's side.
-                Err(Error::Encoding(_)) => return Ok(false),
+                Err(Error::Encoding(_)) => return Ok(None),
                 Err(e) => return Err(e),
             },
         };
         let Some(o) = origin else {
-            return Ok(false);
+            return Ok(None);
         };
         if !(o == head || self.is_ancestor(o, head).await?) {
             // A copy that changes nothing, of a changeset `head` holds as a
@@ -2216,17 +2321,18 @@ impl Repo {
             // changes files: on the strength of its origin alone, that
             // could drop content. An unanswerable scan replays.
             if !cs.changes.is_empty() {
-                return Ok(false);
+                return Ok(None);
             }
             return match self.landed_copy(o, head, origins).await {
-                Ok(found) => Ok(found.is_some()),
-                Err(Error::Invalid(_) | Error::Encoding(_)) => Ok(false),
+                Ok(found) => Ok(found.map(|c| (LandSkipReason::CopyInHistory, c))),
+                Err(Error::Invalid(_) | Error::Encoding(_)) => Ok(None),
                 Err(e) => Err(e),
             };
         }
+        let skip = Some((LandSkipReason::OriginalInHistory, o));
         // A copy that changes nothing duplicates what `head` has.
         if cs.changes.is_empty() {
-            return Ok(true);
+            return Ok(skip);
         }
         // One that still changes files was made onto a parent lacking its
         // origin (`leep rebase` of a branch whose change landed), or the
@@ -2234,13 +2340,13 @@ impl Repo {
         // (after a revert): that one must land or conflict. Unless the
         // parent is known not to hold the change, it replays.
         let Some(&parent) = cs.parents.first() else {
-            return Ok(true);
+            return Ok(skip);
         };
         // An origin's chain too long to follow or with a damaged row, or a
         // parent's history too long to read, leaves it unknown: replay.
         match self.parent_holds(o, parent, fork, origins, looks).await {
-            Ok(holds) => Ok(holds == crate::land_parent_scan::Holds::No),
-            Err(Error::Invalid(_) | Error::Encoding(_)) => Ok(false),
+            Ok(holds) => Ok(skip.filter(|_| holds == crate::land_parent_scan::Holds::No)),
+            Err(Error::Invalid(_) | Error::Encoding(_)) => Ok(None),
             Err(e) => Err(e),
         }
     }
@@ -2484,6 +2590,7 @@ impl Repo {
     /// relative to `head`, so the client can resolve it in a single commit.
     /// Otherwise each replayed changeset with its copy, oldest first; empty
     /// when every member was skipped.
+    #[allow(clippy::too_many_arguments)]
     async fn replay_stack(
         &self,
         cs: ChangesetId,
@@ -2492,6 +2599,7 @@ impl Repo {
         fast: Option<&WriteMap>,
         policy: ConflictPolicy,
         deadline: ReplayDeadline<'_>,
+        skips: &mut Vec<LandSkip>,
     ) -> Result<Result<Vec<(ChangesetId, ChangesetId)>, LandResponse>> {
         let crate::land_stack::Collected {
             stack,
@@ -2519,7 +2627,9 @@ impl Repo {
             }
         }
         let replayed = self
-            .replay_slow(cs, head, &stack, &members, origins, fork, policy, deadline)
+            .replay_slow(
+                cs, head, &stack, &members, origins, fork, policy, deadline, skips,
+            )
             .await;
         metrics::counter!("leep_land_replays_total", "path" => "slow").increment(1);
         metrics::histogram!("leep_land_replay_seconds", "path" => "slow")
@@ -2613,6 +2723,7 @@ impl Repo {
         fork: Option<ChangesetId>,
         policy: ConflictPolicy,
         deadline: ReplayDeadline<'_>,
+        skips: &mut Vec<LandSkip>,
     ) -> Result<Result<Vec<(ChangesetId, ChangesetId)>, LandResponse>> {
         // The whole stack's, so a long one cannot multiply the limit.
         let work = MergeWork::new();
@@ -2651,7 +2762,8 @@ impl Repo {
                 .await?;
             skipped.push(skip);
         }
-        let any_skipped = skipped.contains(&true);
+        let left_out: Vec<bool> = skipped.iter().map(Option::is_some).collect();
+        let any_skipped = left_out.contains(&true);
         // Strict judges a stack as a whole: a member that made the head's
         // own change passes alone, and a later member could then change the
         // path again on top of it.
@@ -2666,7 +2778,7 @@ impl Repo {
                     if any_skipped {
                         return self
                             .whole_without(
-                                fork, head, cs, stack, members, &skipped, policy, &work, deadline,
+                                fork, head, cs, stack, members, &left_out, policy, &work, deadline,
                             )
                             .await;
                     }
@@ -2694,9 +2806,14 @@ impl Repo {
         let mut onto = head;
         let mut pairs = Vec::with_capacity(stack.len());
         let mut squashes = StackSquashes::new(stack);
-        for (&id, &skip) in stack.iter().zip(&skipped).rev() {
+        for (&id, skip) in stack.iter().zip(&skipped).rev() {
             deadline.check()?;
-            if skip {
+            if let Some((reason, evidence)) = *skip {
+                skips.push(LandSkip {
+                    changeset: id,
+                    reason,
+                    evidence: Some(evidence),
+                });
                 continue;
             }
             match self
@@ -3052,6 +3169,7 @@ impl Repo {
                     at: deadline,
                     target_ref,
                 },
+                &mut Vec::new(),
             )
             .await?
         {

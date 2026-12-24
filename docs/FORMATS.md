@@ -1912,6 +1912,32 @@ stored and no existing endpoint or field changed. Older clients never call
 it, and the CLI asks only servers listing the feature. `sync --json` and
 `rebase --json` gain a `skipped` array (`{commit, landed_as?, reverted_by?, why}`).
 
+## Land answer: `moved` and `skipped` (additive fields, ADR 0135)
+
+A landed `POST /v1/land` answer (`LandAnswer`) gains two optional fields,
+both absent when not known: from an older server, and after a move of an
+earlier attempt whose outcome was unknown.
+
+- `moved` (bool): the land this answer describes moved the ref. An answer
+  rebuilt from a land id's record (ADR 0057) is `true`, though the request
+  that got it changed nothing; such an answer has no `skipped`, as the
+  record keeps none.
+- `skipped` (array of `LandSkip { changeset, reason, evidence? }`, oldest
+  first): the changesets of the stack the land left out, each with the
+  changeset in the ref's history that the reason names. `reason` is an open
+  snake_case string: `original_in_history` (a server copy whose original
+  is in the history), `copy_in_history` (an empty server copy whose
+  original landed as `evidence`), `already_landed` (the history holds
+  `evidence`, a copy of the land's top: an earlier land of the stack). For
+  `already_landed` the list is not the full list: only the top is named,
+  as the server did not look at the members below one by one. A reason a
+  client does not know reads as `other`, so one added later never breaks
+  an answer.
+
+The fields only report: what lands is decided as before. Nothing stored
+changes; the answer is never persisted. A forwarded land (ADR 0056) is
+relayed as the lease holder's body, fields included.
+
 ## Fenced garbage collection (new derived kinds, no other format change)
 
 ADR 0012 adds the three GC kinds in the table above (`blob-claim-v1` already

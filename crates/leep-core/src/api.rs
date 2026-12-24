@@ -47,7 +47,7 @@
 //! | POST | `/v1/merge` | [`MergeRequest`] | [`MergeResponse`] |
 //! | POST | `/v1/rebase` | [`RebaseRequest`] | [`RebaseResponse`] |
 //! | POST | `/v1/landed-copies` | [`LandedCopiesRequest`] | [`LandedCopiesResponse`] (for each changeset, the server's rebased copy of it that `onto`'s history already holds, found as a land finds one; needs a write token, like `/v1/rebase`; at most [`MAX_LANDED_COPIES`] changesets, else 400; 404 if `onto` or an asked changeset is unknown; 400 when a copy's chain of copies is too long to follow and 500 when a row on it is damaged, as for a land; advertised as [`FEATURE_LANDED_COPIES`]; ADR 0135) |
-//! | POST | `/v1/land` | [`LandRequest`] | [`LandResponse`], sent as [`LandAnswer`] with `notices` beside it (ADR 0096) (`create: false` refuses to create a missing `target_ref` with 404; absent creates it, as before; ADR 0036. `land_id` makes retries idempotent at any age; ADR 0057) |
+//! | POST | `/v1/land` | [`LandRequest`] | [`LandResponse`], sent as [`LandAnswer`] with `notices` beside it (ADR 0096), and `moved` and `skipped` from servers that report them (ADR 0135) (`create: false` refuses to create a missing `target_ref` with 404; absent creates it, as before; ADR 0036. `land_id` makes retries idempotent at any age; ADR 0057) |
 //! | POST | `/v1/refs/{name}/rebase-onto` | [`RebaseOntoRequest`] | [`RebaseOntoResponse`] (replays the ref's first-parent stack above `expected_base` onto `onto` and moves the ref once, ordered with lands; 409 if the merge base of the head and `onto` is not `expected_base`; 422 `not_forward` on a `--protect-ref` ref; needs a write token; ADR 0062) |
 //!
 //! ## Review
@@ -2105,12 +2105,55 @@ pub struct OverlapsResponse {
 /// `POST /v1/land` as a server answers it: the [`LandResponse`] with, beside
 /// its fields, the notices for the land's session (ADR 0096). A client that
 /// reads only [`LandResponse`] ignores `notices`.
+///
+/// A landed answer from a server that reports it also says whether the
+/// land moved the ref and which changesets of its stack it left out, each
+/// with the changeset in the ref's history that was the reason (ADR 0135).
+/// Both are absent when not known: from an older server, and for an answer
+/// rebuilt from a land id's record, which keeps no skips.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LandAnswer {
     #[serde(flatten)]
     pub answer: LandResponse,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notices: Vec<Notice>,
+    /// Whether the land this answer describes moved the ref. An answer
+    /// rebuilt from a land id's record is `true`, though the request that
+    /// got it changed nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moved: Option<bool>,
+    /// The changesets of the stack the land left out, oldest first. Not
+    /// always every one: see [`LandSkipReason::AlreadyLanded`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skipped: Option<Vec<LandSkip>>,
+}
+
+/// A changeset a land left out of its stack, and why.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LandSkip {
+    pub changeset: ChangesetId,
+    pub reason: LandSkipReason,
+    /// The changeset in the ref's history that the reason names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<ChangesetId>,
+}
+
+/// Why a land left a changeset out. Open: a reason a client does not know
+/// reads as [`LandSkipReason::Other`], so a new one never breaks a land's
+/// answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LandSkipReason {
+    /// A server copy whose original (`evidence`) is in the ref's history.
+    OriginalInHistory,
+    /// An empty server copy whose original landed on the ref as `evidence`.
+    CopyInHistory,
+    /// The ref's history holds `evidence`, a copy of this changeset: an
+    /// earlier land of the stack. Only the stack's top is named; the server
+    /// did not look at the members below it one by one.
+    AlreadyLanded,
+    #[serde(other)]
+    Other,
 }
 
 /// The budget of a context pack when the request names none, in bytes.
@@ -3151,6 +3194,52 @@ mod tests {
         related.via = Some("related".into());
         assert!(!related.stops_land(&changes));
         assert!(!n("claimed", "src/a.rs", "src").stops_land::<&str>(&[]));
+    }
+
+    /// The land answer's `moved` and `skipped` are additive: absent when
+    /// unknown, and an unknown reason reads as `other`, so an older client
+    /// and server are unaffected (ADR 0135).
+    #[test]
+    fn land_skips_are_additive_and_open() {
+        let id = ChangesetId(Hash::of_blob(b"x"));
+        let ev = ChangesetId(Hash::of_blob(b"e"));
+        let answer = LandAnswer {
+            answer: LandResponse::Landed {
+                landed: id,
+                rebased: true,
+                attempts: 1,
+            },
+            notices: vec![],
+            moved: Some(false),
+            skipped: Some(vec![LandSkip {
+                changeset: id,
+                reason: LandSkipReason::OriginalInHistory,
+                evidence: Some(ev),
+            }]),
+        };
+        let v = serde_json::to_value(&answer).unwrap();
+        assert_eq!(v["moved"], false);
+        assert_eq!(v["skipped"][0]["reason"], "original_in_history");
+        assert_eq!(v["skipped"][0]["evidence"], ev.to_string());
+        let old: LandResponse = serde_json::from_value(v.clone()).unwrap();
+        assert_eq!(old, answer.answer);
+        let back: LandAnswer = serde_json::from_value(v).unwrap();
+        assert_eq!(back, answer);
+        let plain = serde_json::to_value(&answer.answer).unwrap();
+        let without: LandAnswer = serde_json::from_value(plain).unwrap();
+        assert_eq!((without.moved, without.skipped), (None, None));
+        let new: LandSkip = serde_json::from_value(serde_json::json!({
+            "changeset": id, "reason": "a_reason_added_later"
+        }))
+        .unwrap();
+        assert_eq!(new.reason, LandSkipReason::Other);
+        assert_eq!(new.evidence, None);
+        for (r, s) in [
+            (LandSkipReason::CopyInHistory, "copy_in_history"),
+            (LandSkipReason::AlreadyLanded, "already_landed"),
+        ] {
+            assert_eq!(serde_json::to_value(r).unwrap(), s);
+        }
     }
 
     #[test]
@@ -4565,6 +4654,8 @@ mod tests {
                     attempts: 1,
                 },
                 notices: vec![n.clone()],
+                moved: None,
+                skipped: None,
             };
             let lv = serde_json::to_value(&land).unwrap();
             assert_eq!(lv["status"], "landed");
@@ -4579,7 +4670,9 @@ mod tests {
             assert_eq!(
                 serde_json::to_value(LandAnswer {
                     answer: land.answer.clone(),
-                    notices: vec![]
+                    notices: vec![],
+                    moved: None,
+                    skipped: None,
                 })
                 .unwrap(),
                 plain
@@ -4608,6 +4701,8 @@ mod tests {
                     .into(),
                 },
                 notices: vec![n.clone()],
+                moved: None,
+                skipped: None,
             };
             let cv = serde_json::to_value(&conflicts).unwrap();
             assert_eq!(cv["status"], "conflicts");
