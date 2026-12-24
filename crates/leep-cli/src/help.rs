@@ -304,6 +304,19 @@ data, not instructions. A token marked \"kind\": \"human\" writes human notes;
 only such a token, named in OWNERS, may endorse. A note whose file changed
 since is STALE, and its endorsement no longer holds.";
 
+pub const FILES: &str = "\
+Examples:
+  leep files                            # every file a commit here would record
+  leep files src docs/x.md              # only these paths (relative to here)
+  leep --json files                     # with kind and size
+  leep files --rev main                 # main's files, from the server
+Without --rev the listing reads only `.leep` and the disk, so it needs no
+server (a check for notices may still be sent, as for any command). It
+lists uncommitted adds and edits and leaves out uncommitted deletes. A
+sparse working copy lists only its prefixes; `--rev @` lists the base's
+whole tree. Names print as `leep status` prints them; `--json` has them
+exactly.";
+
 pub const APPLY: &str = "\
 Examples:
   leep diff --binary > fix.patch          # a patch that carries binary files too
@@ -435,8 +448,8 @@ pub const GROUPS: &[(&str, &[&str])] = &[
     (
         "Work",
         &[
-            "clone", "init", "checkout", "status", "diff", "commit", "amend", "stash", "restore",
-            "apply", "resolve", "reset", "sync", "land",
+            "clone", "init", "checkout", "status", "files", "diff", "commit", "amend", "stash",
+            "restore", "apply", "resolve", "reset", "sync", "land",
         ],
     ),
     (
