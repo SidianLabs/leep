@@ -475,3 +475,76 @@ fn a_file_it_created_goes_even_where_an_ignore_rule_hides_it() {
         assert_eq!(files(&s.wc), want, "{op}");
     }
 }
+
+#[test]
+fn a_commit_names_a_file_it_created_where_an_ignore_rule_matches() {
+    for op in ["cherry-pick", "merge"] {
+        let s = stopped(op);
+        write(&s.wc, ".gitignore", "a_new.txt\n");
+        write(&s.wc, "f.txt", "1\nresolved\n3\n");
+        s.client.ok(&s.wc, &["resolve", "f.txt"]);
+        let out = s.client.run(&s.wc, &["--json", "commit", "-m", "resolved"]);
+        assert_eq!(out.status.code(), Some(0), "{op}: {}", stderr(&out));
+        let note: Vec<String> = stderr(&out)
+            .lines()
+            .filter(|l| l.contains("ignore rule"))
+            .map(str::to_string)
+            .collect();
+        assert_eq!(
+            note,
+            [format!(
+                "note: this commit takes in a_new.txt, which an ignore rule matches: the {op} added it"
+            )],
+            "{op}"
+        );
+        let doc: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+        assert_eq!(
+            doc["ignored_paths"],
+            serde_json::json!(["a_new.txt"]),
+            "{op}"
+        );
+        let id = doc["id"].as_str().unwrap();
+        let shown = s.client.ok(&s.wc, &["cat", id, "a_new.txt"]);
+        assert_eq!(shown, "side's new\n", "{op}");
+        // A commit that takes in no such file says nothing and adds no field.
+        write(&s.wc, "g.txt", "g2\n");
+        let out = s.client.run(&s.wc, &["--json", "commit", "-m", "g"]);
+        assert_eq!(out.status.code(), Some(0), "{op}: {}", stderr(&out));
+        assert!(
+            !stderr(&out).contains("ignore rule"),
+            "{op}: {}",
+            stderr(&out)
+        );
+        let doc: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+        assert!(doc.get("ignored_paths").is_none(), "{op}: {doc}");
+    }
+}
+
+#[test]
+fn a_commit_names_a_file_a_revert_brought_back_where_an_ignore_rule_matches() {
+    let (s, _) = setup("revert");
+    fs::remove_file(s.wc.join("g.txt")).unwrap();
+    write(&s.wc, "f.txt", "1\ngone\n3\n");
+    s.client.ok(&s.wc, &["commit", "-m", "drop g"]);
+    s.client.ok(&s.wc, &["land"]);
+    let dropped = head(&s.client, &s.wc, "main");
+    write(&s.wc, "f.txt", "1\nafter\n3\n");
+    write(&s.wc, ".gitignore", "g.txt\n");
+    s.client.ok(&s.wc, &["commit", "-m", "after, and ignore g"]);
+    s.client.ok(&s.wc, &["land"]);
+    let out = s.client.run(&s.wc, &["revert", &dropped]);
+    assert_eq!(out.status.code(), Some(5), "{}", stderr(&out));
+    write(&s.wc, "f.txt", "1\nresolved\n3\n");
+    s.client.ok(&s.wc, &["resolve", "f.txt"]);
+    let out = s.client.run(&s.wc, &["--json", "commit"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains(
+            "note: this commit takes in g.txt, which an ignore rule matches: the revert added it"
+        ),
+        "{}",
+        stderr(&out)
+    );
+    let doc: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(doc["ignored_paths"], serde_json::json!(["g.txt"]));
+}

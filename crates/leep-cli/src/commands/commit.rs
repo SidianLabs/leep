@@ -144,11 +144,12 @@ pub fn run(ctx: &mut Ctx, args: &CommitArgs) -> Result<i32> {
 
 /// [`run`] that prints nothing on stdout, for a command that commits as one
 /// of its steps and says what it did itself (`leep restack --continue`).
-pub(crate) fn record(ctx: &mut Ctx, args: &CommitArgs) -> Result<ChangesetId> {
+/// Also gives the paths it took in that an ignore rule matches.
+pub(crate) fn record(ctx: &mut Ctx, args: &CommitArgs) -> Result<(ChangesetId, Vec<String>)> {
     make(ctx, args, false)
 }
 
-fn make(ctx: &mut Ctx, args: &CommitArgs, say: bool) -> Result<ChangesetId> {
+fn make(ctx: &mut Ctx, args: &CommitArgs, say: bool) -> Result<(ChangesetId, Vec<String>)> {
     let from_file = args.file.as_deref().map(super::message_file).transpose()?;
     // Fail before uploading anything if the key cannot be used.
     let key = args
@@ -215,6 +216,22 @@ fn make(ctx: &mut Ctx, args: &CommitArgs, say: bool) -> Result<ChangesetId> {
 
     if !args.allow_secrets {
         warn_secrets(&st);
+    }
+    // Files the merge or pick created where an ignore rule matches: taken
+    // in so the commit holds what the other side has, and said so.
+    let ignored: Vec<String> = st
+        .entries
+        .iter()
+        .filter(|e| st.ignored.contains(&e.path))
+        .map(|e| e.path.clone())
+        .collect();
+    if !ignored.is_empty() {
+        let op = ctx.wc.state.stopped_op().unwrap_or("merge");
+        eprintln!(
+            "note: this commit takes in {}, which an ignore rule matches: the {op} added {}",
+            ignored.join(", "),
+            if ignored.len() == 1 { "it" } else { "them" }
+        );
     }
     super::status::warn_old_temp_files(ctx, &st, "committing");
 
@@ -283,14 +300,18 @@ fn make(ctx: &mut Ctx, args: &CommitArgs, say: bool) -> Result<ChangesetId> {
     ctx.wc.save_state()?;
 
     if !say {
-        return Ok(id);
+        return Ok((id, ignored));
     }
     if ctx.json {
-        print_json(&leep_core::api::CreateChangesetResponse {
+        let mut doc = serde_json::to_value(leep_core::api::CreateChangesetResponse {
             id,
             notices: vec![],
             squash_of: None,
         })?;
+        if let (false, Some(m)) = (ignored.is_empty(), doc.as_object_mut()) {
+            m.insert("ignored_paths".into(), serde_json::json!(ignored));
+        }
+        print_json(&doc)?;
     } else {
         let summary = format!(
             "committed {} ({}{})",
@@ -317,7 +338,7 @@ fn make(ctx: &mut Ctx, args: &CommitArgs, say: bool) -> Result<ChangesetId> {
             );
         }
     }
-    Ok(id)
+    Ok((id, ignored))
 }
 
 /// Narrow `st` to the changes `raw` paths name and return how many are left

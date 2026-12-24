@@ -105,6 +105,7 @@ pub fn run(ctx: &mut Ctx, args: &RestackArgs) -> Result<i32> {
         stop_paths: std::collections::BTreeMap::new(),
         resolved: Vec::new(),
         aborting: None,
+        took_ignored: Vec::new(),
     };
     proceed(ctx, j)
 }
@@ -188,6 +189,14 @@ impl Plan {
 }
 
 /// The JSON fields that say what a run took as on the target.
+/// The paths an ignore rule matches that this restack's resolutions took
+/// in (said on stderr as each was committed).
+fn ignored_field(j: &RestackState, doc: &mut serde_json::Value) {
+    if let (false, Some(m)) = (j.took_ignored.is_empty(), doc.as_object_mut()) {
+        m.insert("ignored_paths".into(), serde_json::json!(j.took_ignored));
+    }
+}
+
 fn taken_fields(t: Option<&Taken>, doc: &mut serde_json::Value) {
     let (Some(t), Some(map)) = (t, doc.as_object_mut()) else {
         return;
@@ -862,6 +871,7 @@ fn stop(
             "conflicts": plan.conflicts, "unmerged": plan.unmerged,
         });
         taken_fields(j.taken.as_ref(), &mut doc);
+        ignored_field(&j, &mut doc);
         print_json(&doc)?;
     } else {
         outln!(
@@ -972,6 +982,8 @@ fn go_on(ctx: &mut Ctx) -> Result<i32> {
     };
     // First: an abort under way must not end in a published ref.
     refuse_cut_off(ctx, &j)?;
+    // This run's output names what this run's resolution takes in.
+    j.took_ignored.clear();
     if j.publish.is_some() {
         return publish(ctx, j);
     }
@@ -1002,7 +1014,8 @@ fn go_on(ctx: &mut Ctx) -> Result<i32> {
                 .push(format!("{} left out: resolved to no change", short(c)));
             j.left.remove(0);
         } else {
-            let id = super::commit::record(ctx, &CommitArgs::default())?;
+            let (id, ignored) = super::commit::record(ctx, &CommitArgs::default())?;
+            j.took_ignored.extend(ignored);
             if !ctx.json {
                 outln!("committed {} (the resolution of {})", short(id), short(c));
             }
@@ -1188,6 +1201,7 @@ fn publish(ctx: &mut Ctx, mut j: RestackState) -> Result<i32> {
             "copied": j.copied, "left_out": j.notes,
         });
         taken_fields(j.taken.as_ref(), &mut doc);
+        ignored_field(&j, &mut doc);
         print_json(&doc)?;
         return Ok(0);
     }
@@ -1861,6 +1875,7 @@ mod tests {
             stop_paths: std::collections::BTreeMap::new(),
             resolved: vec![],
             aborting: None,
+            took_ignored: Vec::new(),
         };
         assert_eq!(j.stopped_target(), "restack:review/b-2");
         assert!(leep_core::refname::validate(&j.stopped_target()).is_err());

@@ -355,6 +355,10 @@ pub struct RestackState {
     /// it found the first time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aborting: Option<Aborting>,
+    /// Paths an ignore rule matches that a resolution `--continue`
+    /// committed took in, for its output.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub took_ignored: Vec<String>,
 }
 
 /// See [`RestackState::aborting`].

@@ -1504,3 +1504,37 @@ fn an_abort_run_again_names_an_edit_it_throws_away_since_the_first_run() {
     assert!(all.contains("(2 changes discarded: f.txt, n.txt)"), "{all}");
     assert_eq!(fs::read_to_string(b.join("n.txt")).unwrap(), "n\n");
 }
+
+#[test]
+fn continue_names_a_file_the_copy_added_where_an_ignore_rule_matches() {
+    // B1 adds n.txt, which main ignores: the copy still takes it in, as B1
+    // has it, and says so.
+    let w = world();
+    let (a, b) = conflicting_with(&w, &[("n.txt", "n\n")]);
+    fs::write(a.join(".gitignore"), "n.txt\n").unwrap();
+    w.commit(&a, "main: ignore n.txt");
+    w.ok(&a, &["land"]);
+    exits(&w.run(&b, &["restack"]), 5, "1 of 3");
+    write_f(&b, &[(2, "a1"), (5, "m5b5")]);
+    w.ok(&b, &["resolve", "f.txt"]);
+    let out = w.run(&b, &["--json", "restack", "--continue"]);
+    let all = exits(&out, 5, "\"conflicts\"");
+    let err = stderr(&out);
+    let note: Vec<&str> = err.lines().filter(|l| l.contains("ignore rule")).collect();
+    assert_eq!(
+        note,
+        ["note: this commit takes in n.txt, which an ignore rule matches: the restack added it"],
+        "{all}"
+    );
+    let doc: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(doc["ignored_paths"], serde_json::json!(["n.txt"]), "{doc}");
+    // The next run commits nothing of the kind, and names nothing.
+    fs::write(b.join("b.txt"), "main's b\nb\n").unwrap();
+    w.ok(&b, &["resolve", "b.txt"]);
+    let out = w.run(&b, &["--json", "restack", "--continue"]);
+    let all = exits(&out, 0, "");
+    assert!(!all.contains("ignore rule"), "{all}");
+    let doc: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert!(doc.get("ignored_paths").is_none(), "{doc}");
+    assert_eq!(w.ok(&b, &["cat", "review/b-2", "n.txt"]), "n\n");
+}

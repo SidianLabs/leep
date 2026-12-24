@@ -201,6 +201,14 @@ still scanned, and shows as `M` or `D` when it changes; to stop tracking it,
 delete it and commit. `.leep` and `.git`
 directories, at any depth, are never scanned.
 
+A file that a stopped `merge`, `cherry-pick`, `revert` or `restack` added
+is its own, so the commit that ends the stop (`leep commit`, or
+`leep restack --continue`) takes it in as the other side has it, even
+where a rule matches it. That commit says so in one line on stderr,
+`note: this commit takes in PATH, which an ignore rule matches: the merge
+added it`, and with `--json` lists such paths in `ignored_paths` (absent
+when there are none).
+
 ## Author of new changesets
 
 `commit`, `merge`, `cherry-pick`, `revert` and `stash` stamp new changesets
