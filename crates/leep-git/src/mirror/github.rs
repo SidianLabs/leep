@@ -300,20 +300,78 @@ struct StatusJson {
     description: Option<String>,
 }
 
-/// A completed check run's conclusion. GitHub's own required checks count
-/// `neutral` and `skipped` as passing, and so does the mirror.
-fn run_state(status: &str, conclusion: Option<&str>) -> GhCheckState {
+/// What one check run says of its commit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RunSays {
+    /// Its tests ran (`Pass`, `Fail`), or are queued or running (`Pending`,
+    /// also for `stale` or a conclusion GitHub adds later).
+    Verdict(GhCheckState),
+    /// Its job did not run there (a condition skipped it).
+    Skipped,
+    /// Stopped before it finished, often by a newer run of its workflow.
+    Cancelled,
+}
+
+fn run_says(status: &str, conclusion: Option<&str>) -> RunSays {
     if status != "completed" {
-        return GhCheckState::Pending;
+        return RunSays::Verdict(GhCheckState::Pending);
     }
     match conclusion {
-        Some("success" | "neutral" | "skipped") => GhCheckState::Pass,
-        Some("failure" | "cancelled" | "timed_out" | "action_required" | "startup_failure") => {
-            GhCheckState::Fail
+        Some("success" | "neutral") => RunSays::Verdict(GhCheckState::Pass),
+        Some("failure" | "timed_out" | "action_required" | "startup_failure") => {
+            RunSays::Verdict(GhCheckState::Fail)
         }
-        // `stale`, or a conclusion GitHub adds later: not a verdict.
-        _ => GhCheckState::Pending,
+        Some("skipped") => RunSays::Skipped,
+        Some("cancelled") => RunSays::Cancelled,
+        _ => RunSays::Verdict(GhCheckState::Pending),
     }
+}
+
+/// One check per name from all of a commit's check runs. Several runs of
+/// one workflow can cover a commit: main's push, a review ref made at it
+/// (whose jobs may be skipped, or cancelled by the ref's next push), a pull
+/// request, a re-run. The newest run whose tests ran or are running decides
+/// (a re-run has a larger id); a skipped or cancelled one never replaces
+/// it. With none of those, cancelled runs are a failure, and skipped runs
+/// alone are no check at all: no test ran, so nothing passed.
+fn run_verdicts(runs: Vec<CheckRunJson>) -> BTreeMap<String, GhCheck> {
+    let mut by_name: BTreeMap<String, Vec<(u64, RunSays, CheckRunJson)>> = BTreeMap::new();
+    for r in runs {
+        let says = run_says(&r.status, r.conclusion.as_deref());
+        by_name
+            .entry(r.name.clone())
+            .or_default()
+            .push((r.id, says, r));
+    }
+    let mut out = BTreeMap::new();
+    for (name, mut runs) in by_name {
+        runs.sort_by_key(|(id, ..)| std::cmp::Reverse(*id));
+        let ran = runs
+            .iter()
+            .find(|(_, says, _)| matches!(says, RunSays::Verdict(_)));
+        let cancelled = || runs.iter().find(|(_, says, _)| *says == RunSays::Cancelled);
+        let (state, run) = match ran {
+            Some((_, RunSays::Verdict(state), run)) => (*state, run),
+            _ => match cancelled() {
+                Some((_, _, run)) => (GhCheckState::Fail, run),
+                None => continue,
+            },
+        };
+        out.insert(
+            name.clone(),
+            GhCheck {
+                name,
+                state,
+                url: run.html_url.clone().unwrap_or_default(),
+                summary: run
+                    .output
+                    .as_ref()
+                    .and_then(|o| o.title.clone())
+                    .unwrap_or_default(),
+            },
+        );
+    }
+    out
 }
 
 fn status_state(state: &str) -> GhCheckState {
@@ -526,32 +584,19 @@ impl GitHubApi for GitHubClient {
     }
 
     fn commit_checks(&self, owner: &str, repo: &str, sha: &str) -> Result<Vec<GhCheck>> {
-        let mut runs: BTreeMap<String, (u64, GhCheck)> = BTreeMap::new();
+        let mut runs = Vec::new();
         for page in 1..=10u32 {
             let batch: CheckRunsJson = self.get(
                 &format!("/repos/{owner}/{repo}/commits/{sha}/check-runs"),
                 &[("per_page", "100".into()), ("page", page.to_string())],
             )?;
             let n = batch.check_runs.len();
-            for r in batch.check_runs {
-                // A re-run is a new check run with a larger id.
-                if runs.get(&r.name).is_some_and(|(id, _)| *id > r.id) {
-                    continue;
-                }
-                let check = GhCheck {
-                    name: r.name.clone(),
-                    state: run_state(&r.status, r.conclusion.as_deref()),
-                    url: r.html_url.unwrap_or_default(),
-                    summary: r.output.and_then(|o| o.title).unwrap_or_default(),
-                };
-                runs.insert(r.name, (r.id, check));
-            }
+            runs.extend(batch.check_runs);
             if n < 100 {
                 break;
             }
         }
-        let mut out: BTreeMap<String, GhCheck> =
-            runs.into_iter().map(|(k, (_, c))| (k, c)).collect();
+        let mut out = run_verdicts(runs);
         // Statuses come newest first; the first per context is current.
         for page in 1..=10u32 {
             let batch: Vec<StatusJson> = self.get(
@@ -827,17 +872,163 @@ mod tests {
 
     #[test]
     fn only_finished_runs_and_statuses_are_verdicts() {
-        assert_eq!(run_state("in_progress", None), GhCheckState::Pending);
-        assert_eq!(run_state("completed", Some("success")), GhCheckState::Pass);
-        assert_eq!(run_state("completed", Some("skipped")), GhCheckState::Pass);
+        let verdict = RunSays::Verdict;
         assert_eq!(
-            run_state("completed", Some("timed_out")),
-            GhCheckState::Fail
+            run_says("in_progress", None),
+            verdict(GhCheckState::Pending)
         );
-        assert_eq!(run_state("completed", Some("stale")), GhCheckState::Pending);
+        assert_eq!(
+            run_says("completed", Some("success")),
+            verdict(GhCheckState::Pass)
+        );
+        assert_eq!(
+            run_says("completed", Some("neutral")),
+            verdict(GhCheckState::Pass)
+        );
+        assert_eq!(run_says("completed", Some("skipped")), RunSays::Skipped);
+        assert_eq!(run_says("completed", Some("cancelled")), RunSays::Cancelled);
+        assert_eq!(
+            run_says("completed", Some("timed_out")),
+            verdict(GhCheckState::Fail)
+        );
+        assert_eq!(
+            run_says("completed", Some("stale")),
+            verdict(GhCheckState::Pending)
+        );
         assert_eq!(status_state("pending"), GhCheckState::Pending);
         assert_eq!(status_state("error"), GhCheckState::Fail);
         assert_eq!(status_state("success"), GhCheckState::Pass);
+    }
+
+    fn run(id: u64, name: &str, status: &str, conclusion: Option<&str>) -> CheckRunJson {
+        CheckRunJson {
+            id,
+            name: name.into(),
+            status: status.into(),
+            conclusion: conclusion.map(str::to_string),
+            html_url: Some(format!("u{id}")),
+            output: None,
+        }
+    }
+
+    fn done(id: u64, name: &str, conclusion: &str) -> CheckRunJson {
+        run(id, name, "completed", Some(conclusion))
+    }
+
+    /// The state and the run shown for `name`, `None` for no check.
+    fn verdict(runs: Vec<CheckRunJson>, name: &str) -> Option<(GhCheckState, String)> {
+        run_verdicts(runs).remove(name).map(|c| (c.state, c.url))
+    }
+
+    /// main's push run passed; the run of an empty review ref made at that
+    /// commit passed too; a third run of the commit, for the same ref, was
+    /// cancelled by its next push. Its check runs are the newest, and a
+    /// cancelled run said nothing of the tests the two before it ran.
+    #[test]
+    fn a_cancelled_run_after_two_that_passed_is_a_pass() {
+        let mut runs = Vec::new();
+        for (base, conclusion) in [(100, "success"), (200, "success"), (300, "cancelled")] {
+            runs.push(done(base, "test", conclusion));
+            runs.push(done(base + 1, "crash (segment)", conclusion));
+            runs.push(done(base + 2, "crash (other)", conclusion));
+        }
+        let checks = run_verdicts(runs);
+        assert_eq!(checks.len(), 3);
+        for c in checks.values() {
+            assert_eq!(c.state, GhCheckState::Pass, "{}", c.name);
+        }
+        assert_eq!(checks["test"].url, "u200", "the newest run that ran");
+    }
+
+    #[test]
+    fn a_skipped_or_cancelled_run_never_replaces_one_that_ran() {
+        // A skipped run after a failure: the failure stands.
+        assert_eq!(
+            verdict(
+                vec![done(1, "test", "failure"), done(2, "test", "skipped")],
+                "test"
+            ),
+            Some((GhCheckState::Fail, "u1".into()))
+        );
+        // A pull request's run, skipped, beside the push run of its head.
+        assert_eq!(
+            verdict(
+                vec![done(7, "test", "success"), done(9, "test", "skipped")],
+                "test"
+            ),
+            Some((GhCheckState::Pass, "u7".into()))
+        );
+        // Among runs that ran, the newest still decides.
+        assert_eq!(
+            verdict(
+                vec![
+                    done(1, "test", "failure"),
+                    done(3, "test", "success"),
+                    done(4, "test", "cancelled")
+                ],
+                "test"
+            ),
+            Some((GhCheckState::Pass, "u3".into()))
+        );
+        // A failure followed by a newer cancelled run stays a failure.
+        assert_eq!(
+            verdict(
+                vec![done(1, "test", "failure"), done(2, "test", "cancelled")],
+                "test"
+            ),
+            Some((GhCheckState::Fail, "u1".into()))
+        );
+        // Neutral is a pass, as before.
+        assert_eq!(
+            verdict(
+                vec![done(1, "test", "failure"), done(2, "test", "neutral")],
+                "test"
+            ),
+            Some((GhCheckState::Pass, "u2".into()))
+        );
+    }
+
+    #[test]
+    fn skipped_runs_alone_are_no_check_and_cancelled_ones_fail() {
+        assert_eq!(verdict(vec![done(1, "test", "skipped")], "test"), None);
+        assert_eq!(
+            verdict(
+                vec![done(1, "test", "skipped"), done(2, "test", "skipped")],
+                "test"
+            ),
+            None
+        );
+        assert_eq!(
+            verdict(vec![done(1, "test", "cancelled")], "test"),
+            Some((GhCheckState::Fail, "u1".into()))
+        );
+        assert_eq!(
+            verdict(
+                vec![done(1, "test", "cancelled"), done(2, "test", "skipped")],
+                "test"
+            ),
+            Some((GhCheckState::Fail, "u1".into()))
+        );
+    }
+
+    #[test]
+    fn a_rerun_still_going_is_pending_and_an_older_one_is_not() {
+        let going = run(5, "test", "in_progress", None);
+        assert_eq!(
+            verdict(vec![done(4, "test", "success"), going], "test"),
+            Some((GhCheckState::Pending, "u5".into()))
+        );
+        let queued = run(3, "test", "queued", None);
+        assert_eq!(
+            verdict(vec![queued, done(4, "test", "failure")], "test"),
+            Some((GhCheckState::Fail, "u4".into()))
+        );
+        // A run still going beside a skipped one is still going.
+        let going = run(5, "test", "in_progress", None);
+        assert_eq!(
+            verdict(vec![going, done(6, "test", "skipped")], "test"),
+            Some((GhCheckState::Pending, "u5".into()))
+        );
     }
 
     /// A GitHub API that answers each request from `answer(method, path)`
@@ -885,6 +1076,29 @@ mod tests {
             }
         });
         (url, seen)
+    }
+
+    /// A check whose runs were all skipped is no check, so a commit status
+    /// of the same name decides it (the skipped run did before).
+    #[test]
+    fn a_status_decides_a_name_whose_runs_were_all_skipped() {
+        let (url, _) = fake_api(|method, path| {
+            match (method, path) {
+            ("GET", "/repos/acme/app/commits/abc/check-runs") => r#"{"total_count":1,"check_runs":[
+                {"id":1,"name":"deploy","status":"completed","conclusion":"skipped","html_url":"u1"}]}"#
+                .into(),
+            ("GET", "/repos/acme/app/commits/abc/statuses") => r#"[
+                {"context":"deploy","state":"failure","target_url":"d1","description":"broke"}]"#
+                .into(),
+            _ => "{}".into(),
+        }
+        });
+        let c = GitHubClient::new(&url, Some("tok".into()), Duration::from_secs(5), 100).unwrap();
+        let checks = c.commit_checks("acme", "app", "abc").unwrap();
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].name, "deploy");
+        assert_eq!(checks[0].state, GhCheckState::Fail);
+        assert_eq!(checks[0].url, "d1");
     }
 
     #[test]

@@ -37,7 +37,7 @@ use reqwest::header::{
 use reqwest::StatusCode;
 use serde::de::DeserializeOwned;
 
-use crate::error::{CliError, ErrorKind, Result};
+use crate::error::{CliError, Delivery, ErrorKind, Result};
 use crate::notices::NoticeFocus;
 
 /// Tries per GET before a 429, or a 503 with `Leep-Refused`, is reported.
@@ -973,7 +973,8 @@ impl Client {
 
     fn error_from(&self, resp: Response) -> CliError {
         let sent = self.request_id();
-        next_step(error_from(resp, self.has_token, &sent), &self.base)
+        let (e, echoed) = error_from(resp, self.has_token, &sent);
+        next_step(e, &self.base, echoed)
     }
 
     /// A request that never got an answer. A timeout may have taken effect;
@@ -1042,6 +1043,11 @@ impl Client {
         )
         .with_hint(hint)
         .with_request_id(Some(self.request_id()))
+        .with_delivery(if e.is_connect() {
+            Delivery::NotSent
+        } else {
+            Delivery::Unknown
+        })
     }
 
     fn json<T: DeserializeOwned>(&self, req: RequestBuilder) -> Result<T> {
@@ -1049,20 +1055,100 @@ impl Client {
         resp.json::<T>().map_err(bad_response)
     }
 
-    /// The features `GET /v1/ready` advertises, read from a 200 or a 503
-    /// (stores down); none for a server too old to name any (no field, or no
-    /// `/v1/ready`). A server that cannot be asked is an error, so a client
-    /// never mistakes an outage for an old server.
+    /// The features `GET /v1/ready` advertises in a ready document, from a
+    /// 200 or a 503 (stores down); none from a server too old to name any
+    /// (a ready document without the field). When `/v1/ready` gives nothing
+    /// usable (a gateway's page or JSON, a proxy that does not route the
+    /// path, an old server's 404), the features the headers of this
+    /// process's other answers named (ADR 0120). An error only when neither
+    /// says anything, so that a client never mistakes an outage, or
+    /// something in front of the server, for a server without a feature.
     pub fn server_features(&self) -> Result<Vec<String>> {
         let resp = self.send_once(self.named(self.http.get(self.url("/v1/ready"))))?;
         crate::skew::observe(resp.headers());
-        match resp.status() {
-            StatusCode::OK | StatusCode::SERVICE_UNAVAILABLE => Ok(resp
-                .json::<ReadyResponse>()
-                .map_or_else(|_| Vec::new(), |r| r.features)),
-            StatusCode::NOT_FOUND => Ok(Vec::new()),
-            _ => Err(self.error_from(resp)),
+        let named = || {
+            crate::skew::seen()
+                .map(|i| i.features)
+                .filter(|f| !f.is_empty())
+        };
+        let status = resp.status();
+        if ![
+            StatusCode::OK,
+            StatusCode::SERVICE_UNAVAILABLE,
+            StatusCode::NOT_FOUND,
+        ]
+        .contains(&status)
+        {
+            return match named() {
+                Some(f) => Ok(f),
+                None => Err(self.error_from(resp)),
+            };
         }
+        let version = names_leep(resp.headers());
+        let echoed = resp.headers().contains_key(REQUEST_ID_HEADER);
+        let ct = content_type(resp.headers());
+        let body = resp.text().unwrap_or_default();
+        let html = is_html(&body, ct.as_deref());
+        let leep = from_leep(version, echoed, html);
+        if status != StatusCode::NOT_FOUND {
+            if let Some(features) = ready_features(&body, leep) {
+                return Ok(features);
+            }
+        }
+        if let Some(f) = named() {
+            return Ok(f);
+        }
+        // No answer of this process named them yet (`/v1/ready` was its first
+        // request): any answer of leep-server's does, an error included.
+        if let Ok(r) = self.send_once(self.named(self.http.get(self.url("/v1/health")))) {
+            crate::skew::observe(r.headers());
+        }
+        if let Some(f) = named() {
+            return Ok(f);
+        }
+        if status == StatusCode::NOT_FOUND {
+            // leep-server's own 404: a server without `/v1/ready`.
+            if leep {
+                return Ok(Vec::new());
+            }
+            return Err(if body.trim().is_empty() {
+                CliError::server(
+                    "GET /v1/ready answered 404, and no answer named the server's features: \
+                     cannot tell what this server supports",
+                )
+                .retryable(false)
+                .with_hint(
+                    "a server from before `/v1/ready`, or a proxy in front that does not pass \
+                     the path on; check the URL with `leep whoami`",
+                )
+            } else {
+                foreign_not_found(self.has_token)
+            }
+            .with_request_id(Some(self.request_id()))
+            .with_http_status(404));
+        }
+        let shown = foreign_message(status, leep, foreign_text(&body, html));
+        let e = if status == StatusCode::OK {
+            // What a login page in front of the server looks like once its
+            // redirect was followed; as for any answer that does not decode.
+            CliError::server(format!(
+                "bad response from server: GET /v1/ready answered with {}, not Leep's ready \
+                 document",
+                shown.trim_start_matches("server: ")
+            ))
+            .retryable(false)
+            .with_hint(
+                "something in front of the server answered instead of leep-server, often a \
+                 gateway's login page because its service token is missing or has expired: \
+                 check LEEP_EXTRA_HEADERS, and the URL with `leep whoami`",
+            )
+        } else {
+            CliError::server(shown)
+        };
+        let e = e
+            .with_request_id(Some(self.request_id()))
+            .with_http_status(status.as_u16());
+        Err(next_step(e, &self.base, echoed && leep))
     }
 
     /// The server's features as the headers of an answer this process
@@ -2251,8 +2337,31 @@ impl Client {
     pub fn land_reply_resending(&self, req: &LandRequest) -> Result<LandReply> {
         let mut resends = 0;
         let mut waited = Duration::ZERO;
+        // Whether an attempt may have reached the server: the last error
+        // alone (a refused connection) would say nothing was sent.
+        let mut maybe_sent = false;
         loop {
-            match self.land_reply(req) {
+            let r = self.land_reply(req);
+            // Whether this run's earlier attempts may have reached the server
+            // decides what a last error that says nothing of it means.
+            let sent_before = maybe_sent;
+            if let Err(e) = &r {
+                maybe_sent |= match e.delivery() {
+                    Delivery::NotSent => false,
+                    Delivery::Foreign => e.is_retryable(),
+                    _ => e.refused().is_none(),
+                };
+            }
+            let r = match r {
+                Err(e)
+                    if sent_before
+                        && matches!(e.delivery(), Delivery::NotSent | Delivery::Foreign) =>
+                {
+                    Err(e.with_delivery(Delivery::Lost))
+                }
+                r => r,
+            };
+            match r {
                 Err(e) if e.refused().is_some() => {
                     let wait = jittered(
                         Duration::from_millis(e.retry_after_ms().unwrap_or(1000))
@@ -2409,6 +2518,7 @@ fn bad_answer(e: impl std::fmt::Display) -> CliError {
         leep_core::redact::text(&e.to_string())
     ))
     .retryable(false)
+    .with_delivery(Delivery::Unreadable)
 }
 
 /// The error a non-success answer means, naming the request: by the id
@@ -2465,8 +2575,9 @@ pub(crate) fn hint_server(server: &str) -> (String, &'static str) {
 
 /// The next command to run, for a failed request whose error names none:
 /// how to get a token the server takes, what the token may do, and when
-/// running the command again is the answer.
-fn next_step(e: CliError, server: &str) -> CliError {
+/// running the command again is the answer. `echoed`: the answer carried
+/// the request id, so the server's log has it.
+fn next_step(e: CliError, server: &str, echoed: bool) -> CliError {
     if e.hint().is_some() {
         return e;
     }
@@ -2491,8 +2602,11 @@ fn next_step(e: CliError, server: &str) -> CliError {
             "`leep whoami` shows which token was sent and where it comes from; log in \
              again with `leep auth login --server {server}`{again}"
         ),
-        ErrorKind::Server => "the server failed; run the command again, and if it keeps \
-                              failing, report it with the request id below"
+        ErrorKind::Server if echoed => "the server failed; run the command again, and if it \
+                                        keeps failing, report it with the request id below"
+            .to_string(),
+        ErrorKind::Server => "the answer did not come from leep-server, which may be stopped \
+                              or restarting; run the command again later"
             .to_string(),
         ErrorKind::RateLimited => "the server is rate limiting this token; wait a minute and \
                                    run the command again"
@@ -2505,27 +2619,149 @@ fn next_step(e: CliError, server: &str) -> CliError {
     e.with_hint(hint)
 }
 
-fn error_from(resp: Response, has_token: bool, sent: &str) -> CliError {
+/// The error, and whether the answer carried the request id.
+fn error_from(resp: Response, has_token: bool, sent: &str) -> (CliError, bool) {
     let echoed = resp
         .headers()
         .get(REQUEST_ID_HEADER)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
+    let was_echoed = echoed.is_some();
     let id = Some(echoed.unwrap_or_else(|| sent.to_string()));
     let status = resp.status().as_u16();
-    classify(resp, has_token)
+    // Whether the request reached leep-server, which a land's id depends
+    // on, takes a Leep- header: some gateways echo the request id too.
+    // An older server without the header counts as something in front,
+    // which keeps a land's id: the safe side.
+    let proven = names_leep(resp.headers());
+    let (e, leep) = classify(resp, has_token);
+    let e = e
         .with_request_id(id)
         .with_http_status(status)
+        .with_delivery(if proven {
+            Delivery::Leep
+        } else {
+            Delivery::Foreign
+        });
+    (e, was_echoed && leep)
+}
+
+/// Whether an answer carries a header only leep-server sends: `Leep-Version`
+/// (servers since ADR 0120), or another `Leep-` header such as
+/// `Leep-Refused` (ADR 0060).
+fn names_leep(headers: &HeaderMap) -> bool {
+    headers.keys().any(|k| k.as_str().starts_with("leep-"))
+}
+
+/// Whether an answer came from leep-server itself. A `Leep-` header settles
+/// it ([`names_leep`]). An older server is known only by echoing the
+/// request id (since error codes, ADR 0034), which some proxies do too, so
+/// an echo counts only for a body that is not a page: Leep never answers
+/// with HTML.
+fn from_leep(version: bool, echoed: bool, html: bool) -> bool {
+    version || (echoed && !html)
+}
+
+fn content_type(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string)
+}
+
+/// A page: an HTML content type, or a body that starts like markup.
+fn is_html(body: &str, content_type: Option<&str>) -> bool {
+    content_type.is_some_and(|c| c.to_ascii_lowercase().contains("html"))
+        || body.trim_start().starts_with('<')
+}
+
+/// The features in Leep's ready document, `None` for anything else: its
+/// `status` is `ready` or `not ready`, and `failed` and `features` are
+/// arrays, each left out when empty. Other keys only in an answer with
+/// leep-server's headers (`from_leep`), as a newer server may add some; an
+/// older server, whose answers have none, never sends any.
+fn ready_features(body: &str, leep: bool) -> Option<Vec<String>> {
+    let serde_json::Value::Object(map) = serde_json::from_str(body).ok()? else {
+        return None;
+    };
+    let status = matches!(map.get("status")?.as_str()?, "ready" | "not ready");
+    let arrays = ["failed", "features"]
+        .iter()
+        .all(|k| map.get(*k).is_none_or(|v| v.is_array()));
+    let known = map
+        .keys()
+        .all(|k| matches!(k.as_str(), "status" | "failed" | "features"));
+    if !status || !arrays || !(leep || known) {
+        return None;
+    }
+    Some(
+        map.get("features")
+            .and_then(|f| f.as_array())
+            .map(|f| {
+                f.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default(),
+    )
+}
+
+/// `502 Bad Gateway`, or only the code where it has no standard name (a
+/// gateway's 530).
+fn status_text(status: StatusCode) -> String {
+    match status.canonical_reason() {
+        Some(reason) => format!("{} {reason}", status.as_u16()),
+        None => status.as_u16().to_string(),
+    }
+}
+
+/// At most this many characters of a body that is not Leep's error.
+pub const FOREIGN_TEXT_CHARS: usize = 160;
+
+/// A body that is not Leep's error document, as one short line, if it is
+/// plain text. A page (HTML) is not shown at all: it is someone else's
+/// markup, often kilobytes of it.
+fn foreign_text(body: &str, html: bool) -> Option<String> {
+    let body = body.trim();
+    if body.is_empty() || html {
+        return None;
+    }
+    Some(short_line(body))
+}
+
+/// `text` as one line made safe with [`crate::fmt::one_line`], cut at
+/// [`FOREIGN_TEXT_CHARS`].
+fn short_line(text: &str) -> String {
+    let line = crate::fmt::one_line(&text.split_whitespace().collect::<Vec<_>>().join(" "));
+    match line.char_indices().nth(FOREIGN_TEXT_CHARS) {
+        Some((end, _)) => format!("{}...", &line[..end]),
+        None => line,
+    }
+}
+
+/// The message of an answer whose body is not Leep's error document. Only
+/// an answer without Leep's headers is said to come from in front of it.
+fn foreign_message(status: StatusCode, leep: bool, text: Option<String>) -> String {
+    let st = status_text(status);
+    match (leep, text) {
+        (true, Some(t)) => format!("server: {t} ({st})"),
+        (true, None) => format!("server returned {st}"),
+        (false, text) => {
+            let what =
+                format!("HTTP {st} from something in front of the Leep server, not from Leep");
+            match text {
+                Some(t) => format!("{what}: {t}"),
+                None => what,
+            }
+        }
+    }
 }
 
 /// 401 and 403. The server explains a 401 only for a known token that has
 /// expired: by `code` `token_expired`, or by message text on servers older
 /// than error codes.
-fn classify_auth(status: StatusCode, resp: Response, has_token: bool) -> CliError {
-    let parsed = resp
-        .text()
-        .ok()
-        .and_then(|b| serde_json::from_str::<ErrorResponse>(&b).ok());
+fn classify_auth(status: StatusCode, body: &str, has_token: bool) -> CliError {
+    let parsed = serde_json::from_str::<ErrorResponse>(body).ok();
     let code = parsed.as_ref().and_then(|e| e.code.clone());
     let said = parsed
         .map(|e| crate::fmt::server_text(&e.error))
@@ -2609,10 +2845,18 @@ fn foreign_not_found(has_token: bool) -> CliError {
     )
 }
 
-fn classify(resp: Response, has_token: bool) -> CliError {
+/// The error an answer means, and whether it came from leep-server itself.
+fn classify(resp: Response, has_token: bool) -> (CliError, bool) {
     let status = resp.status();
+    let version = names_leep(resp.headers());
+    let echoed = resp.headers().contains_key(REQUEST_ID_HEADER);
+    let ct = content_type(resp.headers());
     if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
-        return classify_auth(status, resp, has_token);
+        // A login that ran out at a gateway reads the same as the server's
+        // own refusal, but only the server's says the request reached it.
+        let body = resp.text().unwrap_or_default();
+        let leep = from_leep(version, echoed, is_html(&body, ct.as_deref()));
+        return (classify_auth(status, &body, has_token), leep);
     }
     // Only a 503 promises with this header that nothing was done.
     let refused = (status == StatusCode::SERVICE_UNAVAILABLE)
@@ -2632,6 +2876,8 @@ fn classify(resp: Response, has_token: bool) -> CliError {
     .flatten()
     .map(|w| w.as_millis() as u64);
     let body = resp.text().unwrap_or_default();
+    let html = is_html(&body, ct.as_deref());
+    let leep = from_leep(version, echoed, html);
     if status == StatusCode::BAD_REQUEST {
         if let Ok(amb) = serde_json::from_str::<AmbiguousPrefixResponse>(&body) {
             let mut candidates: Vec<String> =
@@ -2639,24 +2885,35 @@ fn classify(resp: Response, has_token: bool) -> CliError {
             if amb.truncated {
                 candidates.push("...".into());
             }
-            return CliError::new(
-                ErrorKind::Ambiguous,
-                format!("server: {}", crate::fmt::server_text(&amb.error)),
-            )
-            .with_server_code(amb.code)
-            .with_candidates(candidates)
-            .with_hint("give more digits of the id; the candidates are listed above");
+            return (
+                CliError::new(
+                    ErrorKind::Ambiguous,
+                    format!("server: {}", crate::fmt::server_text(&amb.error)),
+                )
+                .with_server_code(amb.code)
+                .with_candidates(candidates)
+                .with_hint("give more digits of the id; the candidates are listed above"),
+                true,
+            );
         }
     }
     let mut parsed = serde_json::from_str::<ErrorResponse>(&body).ok();
     if status == StatusCode::NOT_FOUND && parsed.is_none() {
-        return foreign_not_found(has_token);
+        return (foreign_not_found(has_token), leep);
+    }
+    // A JSON error without Leep's headers came from in front of the server:
+    // its words are not Leep's, so they get what plain text gets.
+    if !leep {
+        if let Some(e) = parsed.take() {
+            let said = Some(short_line(&e.error)).filter(|t| !t.is_empty());
+            return (foreign_error(status, said, stated_wait), false);
+        }
     }
     let code = parsed.as_ref().and_then(|e| e.code.clone());
     let land = parsed.as_mut().and_then(|e| e.land.take());
     if let Some(info) = parsed.as_ref().and_then(|e| e.indexing.clone()) {
         if status == StatusCode::SERVICE_UNAVAILABLE {
-            return CliError::new(
+            return (CliError::new(
                 ErrorKind::Indexing,
                 format!(
                     "indexing: {} changesets behind ({})",
@@ -2666,19 +2923,27 @@ fn classify(resp: Response, has_token: bool) -> CliError {
             )
             .with_retry_after_ms(info.retry_after_ms)
             .with_server_code(code)
-            .with_hint("the server's index is catching up; run the command again later, or pass --stale-ok");
+            .with_hint("the server's index is catching up; run the command again later, or pass --stale-ok"), true);
         }
     }
-    // Made safe once here, for every command that shows it; a page that
-    // is not Leep's is also cut short.
+    // Made safe once here, for every command that shows it. A body that is
+    // not Leep's is one short line at most, never a page.
     let msg = match parsed {
-        Some(e) => crate::fmt::server_text(&e.error),
-        None => crate::fmt::foreign_page(body.trim()),
-    };
-    let msg = if msg.is_empty() {
-        format!("server returned {status}")
-    } else {
-        format!("server: {msg} ({status})")
+        Some(e) => {
+            let said = crate::fmt::server_text(&e.error);
+            if said.is_empty() {
+                format!("server returned {}", status_text(status))
+            } else {
+                format!("server: {said} ({})", status_text(status))
+            }
+        }
+        None if !leep => {
+            return (
+                foreign_error(status, foreign_text(&body, html), stated_wait),
+                false,
+            )
+        }
+        None => foreign_message(status, true, foreign_text(&body, html)),
     };
     let e = match status {
         // The server's request timeout cancels a request at any point,
@@ -2720,9 +2985,41 @@ fn classify(resp: Response, has_token: bool) -> CliError {
         s if s.is_server_error() => CliError::server(msg),
         _ => CliError::user(msg),
     };
-    e.with_server_code(code)
+    let e = e
+        .with_server_code(code)
         .with_land_refusal(land)
-        .with_refused(refused)
+        .with_refused(refused);
+    (e, leep)
+}
+
+/// The error of an answer from in front of the server: the kind its status
+/// means, a message naming where it came from, and no code, land record or
+/// refusal, which only Leep's own answers carry.
+fn foreign_error(status: StatusCode, text: Option<String>, stated_wait: Option<u64>) -> CliError {
+    let msg = foreign_message(status, false, text);
+    match status {
+        StatusCode::REQUEST_TIMEOUT => CliError::new(
+            ErrorKind::Timeout,
+            format!(
+                "{msg}; the request may or may not have taken effect, so run the command again"
+            ),
+        ),
+        StatusCode::TOO_MANY_REQUESTS => {
+            let e = CliError::new(ErrorKind::RateLimited, msg);
+            match stated_wait {
+                Some(ms) => e.with_retry_after_ms(ms),
+                None => e,
+            }
+        }
+        StatusCode::PAYLOAD_TOO_LARGE => CliError::user(msg).with_hint(
+            "something in front of the server caps request bodies; keep files this large out \
+             of the repository or ask the server's operator to raise the limit",
+        ),
+        StatusCode::NOT_FOUND => CliError::not_found(msg),
+        StatusCode::CONFLICT => CliError::lost_race(msg),
+        s if s.is_server_error() => CliError::server(msg),
+        _ => CliError::user(msg),
+    }
 }
 
 #[cfg(test)]
@@ -2781,6 +3078,7 @@ mod tests {
         let e = next_step(
             CliError::new(ErrorKind::Auth, "no token was sent"),
             "https://bot:hunter2@leep.example",
+            true,
         );
         let hint = e.hint().unwrap();
         assert!(!hint.contains("hunter2") && !hint.contains("***"), "{hint}");
@@ -2884,7 +3182,8 @@ mod tests {
                 let i = count
                     .fetch_add(1, Ordering::SeqCst)
                     .min(responses.len() - 1);
-                conn.write_all(responses[i].as_bytes()).unwrap();
+                conn.write_all(echoing(responses[i], &got).as_bytes())
+                    .unwrap();
             }
         });
         (url, seen)
@@ -2913,10 +3212,39 @@ mod tests {
                     h.push(String::from_utf8_lossy(&got).to_lowercase());
                     (h.len() - 1).min(responses.len() - 1)
                 };
-                conn.write_all(responses[i].as_bytes()).unwrap();
+                conn.write_all(echoing(&responses[i], &got).as_bytes())
+                    .unwrap();
             }
         });
         (url, seen)
+    }
+
+    /// Marks a stub's answer as not echoing the request id: from a server
+    /// older than request ids, or from something in front of the server.
+    const NO_ECHO: &str = "x-stub-no-echo: 1\r\n";
+
+    /// `response` with the request's id echoed, as leep-server does (since
+    /// request ids), so that the client takes it as the server's own. Not
+    /// for an answer that names an id of its own or carries [`NO_ECHO`].
+    fn echoing(response: &str, request: &[u8]) -> String {
+        let head = String::from_utf8_lossy(request).to_lowercase();
+        let id = head
+            .lines()
+            .find_map(|l| l.strip_prefix("x-request-id: "))
+            .map(str::trim);
+        let lower = response.to_lowercase();
+        match (id, response.find("\r\n")) {
+            (Some(id), Some(eol))
+                if !lower.contains("\r\nx-request-id:") && !response.contains(NO_ECHO) =>
+            {
+                format!(
+                    "{}\r\nx-request-id: {id}{}",
+                    &response[..eol],
+                    &response[eol..]
+                )
+            }
+            _ => response.to_string(),
+        }
     }
 
     fn reply(status: &str, extra: &str, body: &str) -> String {
@@ -3056,7 +3384,7 @@ mod tests {
     #[test]
     fn every_request_names_the_invocation_and_errors_carry_the_id() {
         // A server from before codes and request ids: no echo, no code.
-        let old = reply("404 Not Found", "", r#"{"error":"not found: x"}"#);
+        let old = reply("404 Not Found", NO_ECHO, r#"{"error":"not found: x"}"#);
         let (url, heads) = recording_stub(vec![old]);
         let c = Client::new(&url);
         assert_eq!(c.request_id(), invocation_request_id());
@@ -3774,7 +4102,8 @@ mod tests {
                     r.push((line, body, std::time::Instant::now()));
                     (r.len() - 1).min(responses.len() - 1)
                 };
-                conn.write_all(responses[i].as_bytes()).unwrap();
+                conn.write_all(echoing(&responses[i], &got[..end]).as_bytes())
+                    .unwrap();
             }
         });
         (url, seen)
@@ -3858,6 +4187,41 @@ mod tests {
         let pauses = pauses.lock().unwrap();
         assert_eq!(pauses.len(), 2, "one wait before each resend");
         assert!(jittered_from(&pauses, Duration::from_secs(1)), "{pauses:?}");
+    }
+
+    /// A gateway that refuses a resend says nothing of the attempt before
+    /// it, which may have reached the server: the land stays lost. A
+    /// refusal of the first attempt is only the gateway's.
+    #[test]
+    fn a_gateways_refusal_after_a_lost_attempt_leaves_the_land_lost() {
+        let req = land_request(true);
+        let gateway = |status: &str| reply(status, NO_ECHO, r#"{"error":"sign in"}"#);
+        let (url, seen) = body_stub(vec![gateway("502 Bad Gateway"), gateway("403 Forbidden")]);
+        let (client, _) = recording(Client::new(&url));
+        let e = client.land_resending(&req).unwrap_err();
+        assert_eq!(seen.lock().unwrap().len(), 2);
+        assert_eq!(e.delivery(), Delivery::Lost, "{e:?}");
+
+        let (url, _) = body_stub(vec![gateway("403 Forbidden")]);
+        let e = Client::new(&url).land_resending(&req).unwrap_err();
+        assert_eq!(e.delivery(), Delivery::Foreign, "{e:?}");
+        let (url, _) = body_stub(vec![reply(
+            "403 Forbidden",
+            "leep-version: 0.0.1\r\n",
+            r#"{"error":"no"}"#,
+        )]);
+        let e = Client::new(&url).land_resending(&req).unwrap_err();
+        assert_eq!(e.delivery(), Delivery::Leep, "{e:?}");
+
+        // A gateway that echoes the request id, after an attempt that timed
+        // out: its JSON reads as Leep's in messages, but proves nothing of
+        // the land, which stays lost.
+        let echoing_gateway = reply("403 Forbidden", "", r#"{"error":"sign in"}"#);
+        let (url, seen) = body_stub(vec![gateway("504 Gateway Timeout"), echoing_gateway]);
+        let (client, _) = recording(Client::new(&url));
+        let e = client.land_resending(&req).unwrap_err();
+        assert_eq!(seen.lock().unwrap().len(), 2);
+        assert_eq!(e.delivery(), Delivery::Lost, "{e:?}");
     }
 
     /// The header says nothing was queued, so even a land without an id is
@@ -4093,10 +4457,19 @@ mod tests {
         ))
         .unwrap();
         let auth = serde_json::to_string(&ErrorResponse::new("no\nleep: logged in")).unwrap();
-        // A proxy's long page is cut; Leep's own text never is.
+        // A page that is not Leep's is never shown, and plain text that is
+        // not Leep's is one escaped line, cut; Leep's own text never is.
         let page: String = (1..=40).map(|i| format!("<p>{i}</p>\n")).collect();
         let lines: String = (1..=40).map(|i| format!("{i}\n")).collect();
         let long = serde_json::to_string(&ErrorResponse::new(lines.trim_end())).unwrap();
+        let plain = format!("upstream\nconnect error\u{7} {}", "x".repeat(400));
+        let leep_plain = |status: &str, body: &str| {
+            format!(
+                "HTTP/1.1 {status}\r\ncontent-type: text/plain\r\nleep-version: 0.0.1\r\n\
+                 content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            )
+        };
         let (url, _) = recording_stub(vec![
             answer("400 Bad Request", "application/json", &json),
             answer(
@@ -4107,6 +4480,10 @@ mod tests {
             answer("403 Forbidden", "application/json", &auth),
             answer("409 Conflict", "text/html", &page),
             answer("409 Conflict", "application/json", &long),
+            // A gateway's own text, which echoes no request id.
+            answer("502 Bad Gateway", "text/plain\r\nx-stub-no-echo: 1", &plain),
+            leep_plain("413 Payload Too Large", "length limit exceeded\n"),
+            answer("530 <unknown status code>", "text/html", &page),
         ]);
         let c = Client::new(&url);
         let e = c.get_ref("main").unwrap_err();
@@ -4116,11 +4493,9 @@ mod tests {
              (400 Bad Request)"
         );
         let e = c.get_ref("main").unwrap_err();
-        assert!(
-            e.message()
-                .starts_with("server: <html>\n  <b>busy</b>\n  leep: ok\\u{7} (409"),
-            "{}",
-            e.message()
+        assert_eq!(
+            e.message(),
+            "HTTP 409 Conflict from something in front of the Leep server, not from Leep"
         );
         let e = c.get_ref("main").unwrap_err();
         assert!(
@@ -4130,14 +4505,30 @@ mod tests {
         );
         assert!(!e.message().contains("\nleep"), "{}", e.message());
         let e = c.get_ref("main").unwrap_err();
-        assert!(
-            e.message().contains("  <p>20</p>\n  [20 more lines and ")
-                && !e.message().contains("<p>21</p>"),
-            "{}",
-            e.message()
-        );
+        assert!(!e.message().contains('<'), "{}", e.message());
         let e = c.get_ref("main").unwrap_err();
         assert!(e.message().contains("\n  40 (409"), "{}", e.message());
+        let e = c.get_ref("main").unwrap_err();
+        let m = e.message();
+        assert!(
+            m.starts_with(
+                "HTTP 502 Bad Gateway from something in front of the Leep server, not from \
+                 Leep: upstream connect error\\u{7} xxx"
+            ) && m.ends_with("x...")
+                && !m.contains('\n'),
+            "{m}"
+        );
+        assert_eq!(e.hint(), Some("the answer did not come from leep-server, which may be stopped or restarting; run the command again later"));
+        let e = c.get_ref("main").unwrap_err();
+        assert_eq!(
+            e.message(),
+            "server: length limit exceeded (413 Payload Too Large)"
+        );
+        let e = c.get_ref("main").unwrap_err();
+        assert_eq!(
+            e.message(),
+            "HTTP 530 from something in front of the Leep server, not from Leep"
+        );
     }
 
     /// A client for `https://leep.test` whose HTTPS goes through a proxy
@@ -4173,6 +4564,136 @@ mod tests {
             assert!(hint.contains("allow"), "{hint}");
             assert!(!hint.contains("leep-server runs"), "{hint}");
         }
+    }
+
+    /// What servers older than features answer stays "no features"; what a
+    /// gateway answers in the server's place is an error.
+    #[test]
+    fn only_a_ready_document_or_an_old_servers_404_names_features() {
+        let answer = |status: &str, kind: &str, body: &str| {
+            format!(
+                "HTTP/1.1 {status}\r\ncontent-type: {kind}\r\ncontent-length: {}\r\n\
+                 connection: close\r\n\r\n{body}",
+                body.len()
+            )
+        };
+        let not_found = serde_json::to_string(&ErrorResponse::new("no such endpoint")).unwrap();
+        let old = [
+            // From before features: the ready document without the field,
+            // which leaves out an empty `failed` too.
+            answer("200 OK", "application/json", r#"{"status":"ready"}"#),
+            answer(
+                "200 OK",
+                "application/json\r\nx-stub-no-echo: 1",
+                r#"{"status":"ready","failed":[]}"#,
+            ),
+            answer(
+                "503 Service Unavailable",
+                "application/json",
+                r#"{"status":"not ready","failed":[{"store":"meta","error":"x"}]}"#,
+            ),
+            // A 404 that echoes the request id is Leep's own.
+            answer("404 Not Found", "application/json", &not_found),
+        ];
+        for a in old {
+            let (url, _) = recording_stub(vec![a.clone()]);
+            let f = Client::new(&url).server_features();
+            assert_eq!(f.unwrap(), Vec::<String>::new(), "{a}");
+        }
+        let (url, _) = recording_stub(vec![answer(
+            "503 Service Unavailable",
+            "application/json",
+            r#"{"status":"not ready","failed":[],"features":["land-id"]}"#,
+        )]);
+        assert_eq!(
+            Client::new(&url).server_features().unwrap(),
+            vec!["land-id"]
+        );
+
+        let page = "<!DOCTYPE html><html><body>Error</body></html>";
+        for (status, kind, exit) in [
+            ("503 Service Unavailable", ErrorKind::Server, 3),
+            ("502 Bad Gateway", ErrorKind::Server, 3),
+            ("530 <none>", ErrorKind::Server, 3),
+            ("200 OK", ErrorKind::Server, 3),
+        ] {
+            let (url, _) = recording_stub(vec![answer(status, "text/html", page)]);
+            let e = Client::new(&url).server_features().unwrap_err();
+            assert_eq!(e.kind(), kind, "{status}: {e}");
+            assert_eq!(e.exit_code(), exit, "{status}: {e}");
+            assert!(!e.message().contains('<'), "{status}: {e}");
+            assert!(e.message().contains("not from Leep"), "{status}: {e}");
+        }
+        let (url, _) = recording_stub(vec![answer("200 OK", "text/html", page)]);
+        let e = Client::new(&url).server_features().unwrap_err();
+        assert!(e.message().contains("GET /v1/ready"), "{e}");
+        assert!(!e.is_retryable());
+        assert!(e.hint().unwrap_or_default().contains("LEEP_EXTRA_HEADERS"));
+        let (url, _) = recording_stub(vec![answer("404 Not Found", "text/html", page)]);
+        assert!(Client::new(&url).server_features().is_err());
+
+        // What cannot be told from a gateway's answer names no features: a
+        // bare 404 (a server from before `/v1/ready`, or a proxy that does
+        // not route it), and JSON that is not the ready document.
+        let foreign = "text/plain\r\nx-stub-no-echo: 1";
+        let json = "application/json\r\nx-stub-no-echo: 1";
+        for (status, kind, body) in [
+            ("404 Not Found", foreign, ""),
+            ("404 Not Found", json, not_found.as_str()),
+            ("200 OK", "application/json", r#"{"status":"ok"}"#),
+            ("200 OK", json, r#"{"status":"ready","upstream":"a"}"#),
+            (
+                "503 Service Unavailable",
+                json,
+                r#"{"error":"no healthy upstream"}"#,
+            ),
+            ("502 Bad Gateway", json, r#"{"status":"ready"}"#),
+        ] {
+            let (url, _) = recording_stub(vec![answer(status, kind, body)]);
+            let e = Client::new(&url).server_features().unwrap_err();
+            assert!(
+                !e.is_retryable() || status.starts_with('5'),
+                "{status} {body}: {e}"
+            );
+        }
+    }
+
+    /// An answer without leep-server's headers is one line and named as
+    /// coming from in front of the server; only a 5xx says the server may
+    /// be restarting.
+    #[test]
+    fn a_gateways_json_error_is_one_line_and_hints_by_status() {
+        let foreign = |status: &str, body: &str| reply(status, NO_ECHO, body);
+        let long = format!(r#"{{"error":"no\nhealthy upstream {}"}}"#, "y".repeat(400));
+        let (url, _) = recording_stub(vec![
+            foreign("502 Bad Gateway", &long),
+            foreign("413 Payload Too Large", r#"{"error":"body too large"}"#),
+            foreign("408 Request Timeout", r#"{"error":"slow client"}"#),
+        ]);
+        let c = Client::new(&url);
+        let e = c.get_ref("main").unwrap_err();
+        let m = e.message();
+        assert!(
+            m.starts_with(
+                "HTTP 502 Bad Gateway from something in front of the Leep server, not from \
+                 Leep: no healthy upstream yyy"
+            ) && m.ends_with("y...")
+                && !m.contains('\n'),
+            "{m}"
+        );
+        assert!(e.hint().unwrap_or_default().contains("restarting"), "{e:?}");
+        let e = c.get_ref("main").unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::User, "{e}");
+        assert!(
+            !e.hint().unwrap_or_default().contains("restarting"),
+            "{e:?}"
+        );
+        let e = c.get_ref("main").unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Timeout, "{e}");
+        assert!(
+            !e.hint().unwrap_or_default().contains("restarting"),
+            "{e:?}"
+        );
     }
 
     #[test]

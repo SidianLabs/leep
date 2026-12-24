@@ -1036,6 +1036,11 @@ the row is logged and counted (`leep_land_damaged_origin_rows_total`)
 once per server. A land or a batch reads each such row, its changeset and
 its chain once. The claim only refuses: a row exists only for a server
 copy, whose claim the server wrote, so a client's claim blocks nothing.
+Readers whose answer can go on without the row go past it, noted in the
+same count: closing review requests (the copy still counts as one, by
+its own `leep.rebased_from`) and the context pack's history, whose
+creator chain ends there. The review judgement never does: an origin it
+cannot read may hold a rejection.
 A read that fails in the store fails the land. Past that window
 only a land id recognises the retry
 ([ADR 0057](adr/0057-land-ids.md)): a client that names its land

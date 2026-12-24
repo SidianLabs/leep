@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use clap::Args;
-use leep_core::api::LandResponse;
+use leep_core::api::{DiffEntry, LandResponse};
 use leep_core::{outln, Changeset, ChangesetId, FileChange, RepoPath};
 
 use super::commit::{self, with_trailers, CommitArgs};
@@ -24,7 +24,7 @@ use crate::error::{CliError, ErrorKind, Result};
 use crate::fmt::{one_line, plural, short};
 use crate::materialize::materialize;
 use crate::overlay::contained_in;
-use crate::sign::AuthorKey;
+use crate::sign::{AuthorKey, Checked};
 use crate::snapshot;
 use crate::state::PendingSquash;
 
@@ -136,17 +136,21 @@ pub fn run(ctx: &mut Ctx, target: Option<&str>, args: &SquashArgs) -> Result<i32
             CliError::user("nothing to land: this working copy has no commits yet")
         })?;
 
-    let id = match unanswered(ctx, tip, target) {
+    let (id, checked) = match unanswered(ctx, tip, target) {
         Some(id) => {
             eprintln!(
                 "the last squash of {} onto {target} got no answer; sending {} again",
                 short(tip),
                 short(id)
             );
-            id
+            let checked = match key {
+                Some(_) => Some(check_unanswered(ctx, id, tip, target, &given, args)?),
+                None => None,
+            };
+            (id, checked)
         }
         None => match prepare(ctx, &branch, tip, target, &given, args)? {
-            Prepared::Squash(id) => id,
+            Prepared::Squash(id, checked) => (id, checked),
             Prepared::Already { head, why } => {
                 return already_there(ctx, &branch, tip, target, head, why)
             }
@@ -155,7 +159,10 @@ pub fn run(ctx: &mut Ctx, target: Option<&str>, args: &SquashArgs) -> Result<i32
     // A changeset made by an earlier try is signed too: that try may have been
     // refused for want of a signature.
     if let Some(k) = &key {
-        let s = ctx.client.add_signature(&id, &k.sign(&id)).map_err(|e| {
+        let c = checked.ok_or_else(|| {
+            CliError::server("leep did not check what it was about to sign; nothing was signed")
+        })?;
+        let s = ctx.client.add_signature(&id, &k.sign(&c)).map_err(|e| {
             CliError::user(format!(
                 "could not sign {}: {e}; not landed, run it again",
                 short(id)
@@ -278,6 +285,109 @@ fn landed_as(
     Ok(None)
 }
 
+/// Before a squash this folder recorded is signed: it must hash to its id,
+/// sit on `onto` and hold exactly the changes from `onto` to `tip`.
+fn check_recorded(
+    ctx: &Ctx,
+    id: ChangesetId,
+    onto: Option<ChangesetId>,
+    tip: ChangesetId,
+    want: crate::sign::Expected,
+) -> Result<(Checked, Changeset)> {
+    let onto = onto.ok_or_else(|| CliError::user("no squash is recorded here"))?;
+    let diff = ctx.client.diff(Some(&onto), &tip, None)?;
+    let changes = squash_changes(diff.entries);
+    crate::sign::check_fetched(
+        &ctx.client,
+        id,
+        &crate::sign::Expected {
+            parents: Some(&[onto]),
+            changes: Some(&changes),
+            ..want
+        },
+    )
+}
+
+/// Before the squash a lost answer left open is signed. The record comes
+/// from this folder, so besides what [`check_recorded`] checks, its author
+/// and message must be the ones this command writes now: else nothing is
+/// signed or landed, and the record stays for a run that gives them.
+fn check_unanswered(
+    ctx: &Ctx,
+    id: ChangesetId,
+    tip: ChangesetId,
+    target: &str,
+    given: &str,
+    args: &SquashArgs,
+) -> Result<Checked> {
+    let onto = ctx.wc.state.pending_squash.as_ref().map(|s| s.onto);
+    let (checked, cs) = check_recorded(ctx, id, onto, tip, Default::default())?;
+    let cargs = args.as_commit();
+    let author = commit::author(ctx, &cargs)?;
+    let message = squash_message(ctx, tip, target, given, &cargs)?;
+    let mut differs = Vec::new();
+    if cs.author != author {
+        differs.push(format!(
+            "its author is {}, and this command's is {}",
+            one_line(&cs.author),
+            one_line(&author)
+        ));
+    }
+    if cs.message != message {
+        let first = |m: &str| one_line(m.lines().next().unwrap_or_default());
+        differs.push(format!(
+            "its message (\"{}\") is not the one given (\"{}\")",
+            first(&cs.message),
+            first(&message)
+        ));
+    }
+    if differs.is_empty() {
+        return Ok(checked);
+    }
+    Err(CliError::user(format!(
+        "the squash {} that got no answer was not signed or landed: {}",
+        short(id),
+        differs.join("; ")
+    ))
+    .with_hint(
+        "it is still recorded here; the same command with the message and author of the \
+         first try sends it again",
+    ))
+}
+
+/// The changes a squash of the diff from its parent to the branch's head
+/// records, where it is made and where it is checked alike.
+fn squash_changes(entries: Vec<DiffEntry>) -> BTreeMap<RepoPath, FileChange> {
+    entries
+        .into_iter()
+        .map(|e| {
+            let change = match e.new {
+                Some(f) => FileChange::Modify {
+                    content: f.content,
+                    kind: f.kind,
+                    size: f.size,
+                },
+                None => FileChange::Delete,
+            };
+            (e.path, change)
+        })
+        .collect()
+}
+
+/// The message of the squash of `tip`: `given`, with the branch's
+/// `Co-Authored-By` trailers and those the command adds.
+fn squash_message(
+    ctx: &Ctx,
+    tip: ChangesetId,
+    target: &str,
+    given: &str,
+    cargs: &CommitArgs,
+) -> Result<String> {
+    let mut trailers = co_authors(ctx, tip, target)?;
+    trailers.extend(commit::trailers(ctx, cargs)?);
+    Ok(with_trailers(given, &trailers))
+}
+
 /// The squash of `tip` a lost answer left open. Its land is sent again as it
 /// was: `target` may hold it already, and a new changeset would land twice.
 fn unanswered(ctx: &Ctx, tip: ChangesetId, target: &str) -> Option<ChangesetId> {
@@ -291,12 +401,10 @@ fn unanswered(ctx: &Ctx, tip: ChangesetId, target: &str) -> Option<ChangesetId> 
 
 /// What [`prepare`] found to land.
 enum Prepared {
-    Squash(ChangesetId),
+    /// The squash, and with `--sign` its checked id.
+    Squash(ChangesetId, Option<Checked>),
     /// A squash would land a changeset that changes nothing.
-    Already {
-        head: ChangesetId,
-        why: Already,
-    },
+    Already { head: ChangesetId, why: Already },
 }
 
 /// Why there is nothing to land. The two differ when the target has since
@@ -401,45 +509,57 @@ fn prepare(
         )));
     }
 
-    let mut trailers = co_authors(ctx, tip, target)?;
-    trailers.extend(commit::trailers(ctx, cargs)?);
-    let message = with_trailers(message, &trailers);
+    let message = squash_message(ctx, tip, target, message, cargs)?;
+    let signing = args.sign.is_some();
+    // Asked first only when signing, which also compares it.
+    let author = match signing {
+        true => Some(commit::author(ctx, cargs)?),
+        false => None,
+    };
     // A refused land (one waiting for a review) is tried again with the same
-    // changeset, or the approval of it would be for nothing.
+    // changeset, or the approval of it would be for nothing. A signed one
+    // also needs this author: else a new squash is made, with it.
     if let Some(s) = &ctx.wc.state.pending_squash {
         if s.tip == tip && s.target_ref == target && s.onto == base {
-            let old = ctx.client.get_changeset(&s.changeset);
-            if old.is_ok_and(|i| i.changeset.message == message) {
-                return Ok(Prepared::Squash(s.changeset));
+            let id = s.changeset;
+            let old = ctx.client.get_changeset(&id);
+            if old.is_ok_and(|i| {
+                i.changeset.message == message
+                    && author.as_ref().is_none_or(|a| i.changeset.author == *a)
+            }) {
+                let checked = if signing {
+                    let want = crate::sign::Expected {
+                        author: author.as_deref(),
+                        message: Some(&message),
+                        ..Default::default()
+                    };
+                    Some(check_recorded(ctx, id, Some(base), tip, want)?.0)
+                } else {
+                    None
+                };
+                return Ok(Prepared::Squash(id, checked));
             }
         }
     }
 
-    let changes: BTreeMap<_, _> = diff
-        .entries
-        .into_iter()
-        .map(|e| {
-            let change = match e.new {
-                Some(f) => FileChange::Modify {
-                    content: f.content,
-                    kind: f.kind,
-                    size: f.size,
-                },
-                None => FileChange::Delete,
-            };
-            (e.path, change)
-        })
-        .collect();
+    let changes = squash_changes(diff.entries);
     let n = changes.len();
+    let author = match author {
+        Some(a) => a,
+        None => commit::author(ctx, cargs)?,
+    };
     let cs = Changeset {
         parents: vec![base],
-        author: commit::author(ctx, cargs)?,
+        author,
         timestamp: snapshot::now_secs(),
         message,
         changes,
         extra: commit::extra(ctx, cargs),
     };
     let id = create_claiming(ctx, &cs, tip, branch, target)?;
+    let checked = signing
+        .then(|| crate::sign::check_made(&cs, id))
+        .transpose()?;
     // The whole promise of the command, so it is checked and not assumed.
     let left = ctx.client.diff(Some(&tip), &id, None)?.entries;
     if !left.is_empty() {
@@ -464,7 +584,7 @@ fn prepare(
             short(id)
         );
     }
-    Ok(Prepared::Squash(id))
+    Ok(Prepared::Squash(id, checked))
 }
 
 /// Store the squash with the claim that it holds `tip` (ADR 0129), so a

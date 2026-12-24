@@ -139,18 +139,40 @@ pub fn run(ctx: &mut Ctx, args: &MergeArgs) -> Result<i32> {
 
     let message = super::paragraphs(&args.message)
         .unwrap_or_else(|| default_message(name, other, &ctx.wc.config.target_ref));
+    let author = snapshot::author(ctx, args.author.as_deref())?;
+    let timestamp = snapshot::now_secs();
+    let extra = super::commit::made_by(ctx, &args.agent_model, &args.agent_session);
     let resp = ctx.client.merge(&MergeRequest {
         parents: [base, other],
         message: message.clone(),
         authorship: Authorship {
-            author: snapshot::author(ctx, args.author.as_deref())?,
-            timestamp: Some(snapshot::now_secs()),
+            author: author.clone(),
+            timestamp: Some(timestamp),
         },
-        extra: super::commit::made_by(ctx, &args.agent_model, &args.agent_session),
+        extra: extra.clone(),
     })?;
     match resp {
         MergeResponse::Merged { id } => {
-            let signed = sign(ctx, &key, id)?;
+            // The server made it: what it holds is fetched and hashed.
+            let checked = match key {
+                Some(_) => Some(
+                    crate::sign::check_fetched(
+                        &ctx.client,
+                        id,
+                        &crate::sign::Expected {
+                            parents: Some(&[base, other]),
+                            author: Some(&author),
+                            timestamp: Some(timestamp),
+                            message: Some(&message),
+                            extra: Some(&extra),
+                            ..Default::default()
+                        },
+                    )?
+                    .0,
+                ),
+                None => None,
+            };
+            let signed = sign(ctx, &key, checked)?;
             let stats = overlay::move_to(ctx, id)?;
             if ctx.json {
                 print_json(&serde_json::json!({

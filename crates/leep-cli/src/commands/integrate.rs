@@ -18,7 +18,7 @@ use crate::error::{CliError, Result};
 use crate::fmt::{plural, short};
 use crate::markers::{explain, Labels};
 use crate::overlay::Plan;
-use crate::sign::AuthorKey;
+use crate::sign::{AuthorKey, Checked};
 use crate::state::Overlaying;
 use crate::status::status;
 
@@ -30,22 +30,27 @@ pub fn load_key(path: &Option<PathBuf>) -> Result<Option<AuthorKey>> {
         .transpose()
 }
 
-/// Sign `id` if a key was given. Runs before the disk is touched: on failure
-/// nothing local changed and a retry only makes another changeset.
+/// Sign `checked` if a key was given; it is checked whenever one was. Runs
+/// before the disk is touched: on failure nothing local changed and a retry
+/// only makes another changeset.
 pub fn sign(
     ctx: &Ctx,
     key: &Option<AuthorKey>,
-    id: ChangesetId,
+    checked: Option<Checked>,
 ) -> Result<Option<AddSignatureResponse>> {
-    key.as_ref()
-        .map(|k| {
-            ctx.client.add_signature(&id, &k.sign(&id)).map_err(|e| {
-                CliError::user(format!(
-                    "created {id} but could not sign it: {e}; nothing changed locally, retry"
-                ))
-            })
-        })
-        .transpose()
+    let Some(k) = key else {
+        return Ok(None);
+    };
+    let c = checked.ok_or_else(|| {
+        CliError::server("leep did not check what it was about to sign; nothing was signed")
+    })?;
+    let id = c.id();
+    let signed = ctx.client.add_signature(&id, &k.sign(&c)).map_err(|e| {
+        CliError::user(format!(
+            "created {id} but could not sign it: {e}; nothing changed locally, retry"
+        ))
+    })?;
+    Ok(Some(signed))
 }
 
 /// Paths the plan creates that its base lacks, for `--abort`.

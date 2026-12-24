@@ -319,10 +319,14 @@ fn make(ctx: &mut Ctx, args: &CommitArgs, say: bool) -> Result<(ChangesetId, Vec
         extra,
     };
     let id = ctx.client.create_changeset(&cs)?;
+    let checked = key
+        .as_ref()
+        .map(|_| crate::sign::check_made(&cs, id))
+        .transpose()?;
     // Before the working copy moves: if signing fails, nothing local changed
     // and a retry just makes a new changeset.
-    let signed_by = match &key {
-        Some(k) => Some(ctx.client.add_signature(&id, &k.sign(&id)).map_err(|e| {
+    let signed_by = match key.as_ref().zip(checked) {
+        Some((k, c)) => Some(ctx.client.add_signature(&id, &k.sign(&c)).map_err(|e| {
             CliError::user(format!(
                 "created {} but could not sign it: {e}; nothing was committed locally, retry",
                 short(id)

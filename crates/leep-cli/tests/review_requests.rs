@@ -27,6 +27,20 @@ struct Data {
 
 type Shared = Arc<Mutex<Data>>;
 
+/// The request's id on every answer, as leep-server sends it: what marks
+/// an answer as the server's own rather than a gateway's.
+async fn echo_request_id(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let id = req.headers().get("x-request-id").cloned();
+    let mut resp = next.run(req).await;
+    if let Some(id) = id {
+        resp.headers_mut().entry("x-request-id").or_insert(id);
+    }
+    resp
+}
+
 /// Plays a server where the token is `ada`, and `rhea` owns everything.
 fn start(with_endpoints: bool) -> (String, Shared) {
     let data: Shared = Arc::default();
@@ -49,7 +63,9 @@ fn start(with_endpoints: bool) -> (String, Shared) {
             .route("/v1/review-requests/{id}/withdraw", post(withdraw))
             .route("/v1/changesets/{id}/review-status", get(approved));
     }
-    let app = app.with_state(data.clone());
+    let app = app
+        .with_state(data.clone())
+        .layer(axum::middleware::from_fn(echo_request_id));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let addr = listener.local_addr().unwrap();

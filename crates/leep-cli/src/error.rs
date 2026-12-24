@@ -135,6 +135,34 @@ pub struct CliError {
     /// back as they were (some kept the user's later edits, or failed), so
     /// a caller must not say the working copy is unchanged.
     left_partly: bool,
+    /// Whether the request may have reached the server, for a write whose
+    /// outcome then is unknown. Not part of `--json`.
+    delivery: Delivery,
+}
+
+/// What a failed request says about whether the server got it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Delivery {
+    /// Nothing is known: no answer came (a timeout, a dropped connection),
+    /// or the error was not a request's.
+    #[default]
+    Unknown,
+    /// No connection was made: the request was never sent.
+    NotSent,
+    /// An answer came but could not be read whole (cut inside its body, or
+    /// not what was asked for): the server may have done the work.
+    Unreadable,
+    /// leep-server's own answer, which says what came of the request: one
+    /// with a `Leep-` header (an echoed request id is not enough, as some
+    /// gateways echo it).
+    Leep,
+    /// Any other answer: from something in front of the server (a
+    /// gateway's page or JSON), or from a server too old to send `Leep-`
+    /// headers. It is not taken to say whether the server got the request.
+    Foreign,
+    /// An earlier attempt of the same request may have reached the server,
+    /// and nothing since said what came of it.
+    Lost,
 }
 
 /// The server-side names of a failed request.
@@ -172,6 +200,7 @@ impl CliError {
             origin: None,
             guidance: None,
             left_partly: false,
+            delivery: Delivery::Unknown,
         }
     }
 
@@ -297,6 +326,16 @@ impl CliError {
     pub fn with_left_partly(mut self) -> Self {
         self.left_partly = true;
         self
+    }
+
+    /// Mark what a failed request says about whether the server got it.
+    pub fn with_delivery(mut self, d: Delivery) -> Self {
+        self.delivery = d;
+        self
+    }
+
+    pub fn delivery(&self) -> Delivery {
+        self.delivery
     }
 
     /// Whether a write stopped without putting everything back.

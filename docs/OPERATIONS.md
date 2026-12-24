@@ -275,7 +275,7 @@ measured until the response head is ready, not until the body is streamed.
 | `leep_query_index_wait_refused_total` | counter | none | Requests that found every waiter's place taken and did not wait. |
 | `leep_query_rows_vanished_total` | counter | `kind` | Bounded queries that met index rows deleted under them (a `repair drop` racing them) and answered 503. |
 | `leep_create_last_merge_skipped_total` | counter | none | Changesets stored without their `last_merge-v1` row because the parent's was missing; `upgrade-index` backfills them. |
-| `leep_land_damaged_origin_rows_total` | counter | none | `rebased-origin-v1` rows in a land's scan window that did not decode and that a land went past, each counted once per server; repair them with `leep-server repair rebased-origin`. |
+| `leep_land_damaged_origin_rows_total` | counter | none | `rebased-origin-v1` rows that did not decode and that a land, the closing of review requests or a context pack went past, each counted once per server; repair them with `leep-server repair rebased-origin`. |
 | `leep_squash_held_appends_total` | counter | none | `squash-held-v1` rows a squash's write or the backfill added a squash to (ADR 0129): one compare-and-swap each, sent 256 to a call. |
 | `leep_squash_held_append_retries_total` | counter | none | Those swaps lost to another writer of the same row; each such row is read again and swapped in the next round. Steady growth means many squashes of one review ref at once. |
 | `leep_squash_held_undecodable_total` | counter | none | `squash-held-v1` rows that did not decode and were replaced, losing their other entries; run `leep-server index-squash-holds`. Should stay 0. |
@@ -1360,9 +1360,22 @@ deleted in Leep, the pull request is closed with a comment saying which.
 
 **`--github-checks`.** For every mirrored ref whose remote commit is Leep's
 head, the mirror reads the commit's check runs and commit statuses and posts
-each finished one as a Leep check on that changeset: `pass` for `success`,
-`neutral` and `skipped`; `fail` for `failure`, `cancelled`, `timed_out`,
-`action_required`, `startup_failure` and `error`. The Leep name is
+each finished one as a Leep check on that changeset: `pass` for `success`
+and `neutral`; `fail` for `failure`, `timed_out`, `action_required`,
+`startup_failure` and `error`. A commit often has several runs of one check
+(main's push, a review ref made at it, a pull request, a re-run): the newest
+run whose job ran, or is still running, decides. A `skipped` or `cancelled`
+run never replaces it. With no such run, `cancelled` is `fail`, and
+`skipped` alone is no result at all. So a check whose job a condition skips
+on a ref's push (such as `docker` and `perf` on review refs) reaches Leep
+for a commit only once a run of that job exists for it, such as an open
+pull request's: until then a policy that requires it on that ref waits.
+When a commit status has the same name as a check whose runs were all
+skipped, the status decides. A result is put right while the changeset is
+still a mirrored ref's head (the mirror looks again after a restart, and up
+to hourly once finished), but a pass already posted for skipped runs alone
+is not taken back, as there is nothing to post instead; `green/<ref>` never
+moves back. The Leep name is
 `--github-check-prefix` (default `github.`) plus the GitHub name in lower
 case with anything outside `a-z 0-9 - _ .` as `-`: `Unit tests` becomes
 `github.unit-tests`.

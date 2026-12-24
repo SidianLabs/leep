@@ -17,7 +17,7 @@ use leep_core::{ChangesetId, FileChange, FileKind, RepoPath};
 use super::{print_json, Ctx};
 use crate::client::LogQuery;
 use crate::client::{new_land_id, LandReply};
-use crate::error::{exit, CliError, ErrorKind, Result};
+use crate::error::{exit, CliError, Delivery, ErrorKind, Result};
 use crate::fmt::{one_line, plural, short};
 use crate::markers::{explain, Labels};
 use crate::materialize::{materialize, target_files};
@@ -833,7 +833,37 @@ pub(super) fn land_creating(
     target_ref: &str,
     create: bool,
 ) -> Result<(LandReply, bool)> {
-    let land_id = pending_land_id(ctx, base, target_ref)?;
+    let before = ctx
+        .wc
+        .state
+        .pending_land
+        .as_ref()
+        .map(|p| p.land_id.clone());
+    let squash = ctx
+        .wc
+        .state
+        .pending_squash
+        .as_ref()
+        .is_some_and(|s| s.changeset == base && s.target_ref == target_ref);
+    let land_id = match pending_land_id(ctx, base, target_ref) {
+        Ok(id) => id,
+        // Before anything was sent (the server's features could not be
+        // read, say a refused connection): an id still kept says so.
+        Err(e) => {
+            let kept = ctx.wc.state.pending_land.as_ref().is_some_and(|p| {
+                p.changeset == base
+                    && p.target_ref == target_ref
+                    && before.as_ref() == Some(&p.land_id)
+            });
+            return Err(if kept {
+                still_kept_hint(e, base, target_ref, squash)
+            } else {
+                e
+            });
+        }
+    };
+    // Kept by an earlier run whose land may have been carried out.
+    let kept = before.as_ref() == Some(&land_id);
     let land = |create: bool| {
         let r = ctx.client.land_reply_resending(&LandRequest {
             changeset: base,
@@ -844,13 +874,120 @@ pub(super) fn land_creating(
         r.map_err(|e| hint_policy(e, target_ref))
     };
     let result = land_creating_with(ctx, target_ref, create, land);
-    // An answer, or an error that sending again cannot change, ends this
-    // land; otherwise the next `leep land` resends it under the same id.
-    if !result.as_ref().is_err_and(|e| e.is_retryable()) {
+    // An answer ends this land. An error keeps its id whenever the land may
+    // have been carried out, so the next `leep land` resends it under it.
+    if !result.as_ref().is_err_and(|e| outcome_unknown(e, kept)) {
         ctx.wc.state.pending_land = None;
         ctx.wc.save_state()?;
     }
-    result
+    result.map_err(|e| answer_lost(e, base, target_ref, squash, kept))
+}
+
+/// Whether a failed land may have been carried out: an error that sending
+/// again can change, an answer that came but could not be read, or one
+/// after an attempt that may have reached the server. When the id was
+/// `kept` from an earlier run, also any error that is not leep-server's
+/// own answer (a gateway's login page, a refused connection): only the
+/// server can say what came of that run's land. A new id may go on such
+/// an error, as this run's land did not reach the server.
+fn outcome_unknown(e: &CliError, kept: bool) -> bool {
+    match e.delivery() {
+        Delivery::Unreadable | Delivery::Lost => true,
+        Delivery::Leep => e.is_retryable(),
+        Delivery::Unknown | Delivery::NotSent | Delivery::Foreign => kept || e.is_retryable(),
+    }
+}
+
+/// A land that may have been carried out though its answer was lost (a
+/// timeout, a dropped connection, a 5xx, also from a gateway in front, or
+/// an answer cut short) says so, and when running it again is safe. Not
+/// when no attempt was sent (every connection refused): then the error's
+/// own hint, to check the URL, stands. The id stays in this working copy
+/// for this commit and ref ([`pending_land_id`]): a server that records
+/// land ids answers the resend with the first result, and for one that
+/// does not, the run stops instead of sending ([`Pending::Ask`]). Another
+/// working copy, or a new base, has no such id. A squash is sent again by
+/// `leep land --squash` from its branch, which resends the squash it made.
+/// An id `kept` from an earlier run that this run's error keeps (something
+/// in front of the server refused it) says so too, beside the error's own
+/// hint.
+fn answer_lost(
+    e: CliError,
+    base: ChangesetId,
+    target_ref: &str,
+    squash: bool,
+    kept: bool,
+) -> CliError {
+    let lost = matches!(e.delivery(), Delivery::Unreadable | Delivery::Lost)
+        || (e.is_retryable()
+            && e.refused().is_none()
+            && e.delivery() != Delivery::NotSent
+            && matches!(
+                e.kind(),
+                ErrorKind::Timeout | ErrorKind::Server | ErrorKind::Unreachable
+            ));
+    let still_kept = !lost && kept && outcome_unknown(&e, kept);
+    if still_kept {
+        return still_kept_hint(e, base, target_ref, squash);
+    }
+    if !lost {
+        return e;
+    }
+    let again = send_again(base, target_ref, squash);
+    e.with_hint(format!(
+        "the land may have been carried out before its answer was lost. Once the server \
+         answers, {again} and the server answers with what the first one did, so it does not \
+         land twice (a server that does not record land ids makes it stop instead). From \
+         another working copy it would be a new land: `leep reflog {target_ref}` shows \
+         `landed {base}` if it did"
+    ))
+}
+
+/// How a kept land is sent again under its id.
+fn send_again(base: ChangesetId, target_ref: &str, squash: bool) -> String {
+    if squash {
+        format!(
+            "run `leep land --squash --ref {target_ref}` again from this branch, with no new \
+             commit and no uncommitted change: it sends the squash it made, {}, again under \
+             the same id, whatever message it is given,",
+            short(base)
+        )
+    } else {
+        "run the same `leep land` again from this working copy, with no commit, amend or sync \
+         before it: it sends the land under the same id"
+            .to_string()
+    }
+}
+
+/// An error of this run that leaves an earlier run's land id kept (it was
+/// refused before reaching leep-server, or nothing was sent) keeps its own
+/// hint and says what settles the earlier land.
+fn still_kept_hint(e: CliError, base: ChangesetId, target_ref: &str, squash: bool) -> CliError {
+    let again = send_again(base, target_ref, squash);
+    let own = e.hint().map(sentence).unwrap_or_default();
+    let hint = format!(
+        "{own}An earlier `leep land` of {} onto {target_ref} got no answer and may have been \
+         carried out, and nothing from leep-server has said otherwise, so its land id is kept. \
+         Once nothing in front of the server refuses it, {again} and the server answers with \
+         what the first one did, so it lands once",
+        short(base)
+    );
+    e.with_hint(hint)
+}
+
+/// `hint` ended as a sentence, with a space for the next one: a full stop
+/// added unless it already ends in one, a `?` or a `!`, also inside a
+/// closing quote, bracket or backtick (`run "leep whoami".`).
+fn sentence(hint: &str) -> String {
+    let h = hint.trim_end();
+    let inner = h.trim_end_matches(['"', '\'', '`', ')', ']', '\u{201d}', '\u{2019}']);
+    if h.is_empty() {
+        String::new()
+    } else if inner.ends_with(['.', '?', '!']) {
+        format!("{h} ")
+    } else {
+        format!("{h}. ")
+    }
 }
 
 /// What to do about a land an earlier run sent without a final answer.
@@ -1142,6 +1279,18 @@ fn mode_conflict(c: &Conflict) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_hint_ends_as_a_sentence_before_the_next() {
+        use super::sentence;
+        assert_eq!(sentence("check the URL"), "check the URL. ");
+        assert_eq!(sentence("check the URL."), "check the URL. ");
+        assert_eq!(sentence("is the token set?"), "is the token set? ");
+        assert_eq!(sentence("run `leep whoami`"), "run `leep whoami`. ");
+        assert_eq!(sentence("run \"leep whoami.\""), "run \"leep whoami.\" ");
+        assert_eq!(sentence("(see the docs.)"), "(see the docs.) ");
+        assert_eq!(sentence("  "), "");
+    }
+
     use super::*;
 
     /// The kind a conflict's marker file gets in the working copy.

@@ -321,6 +321,32 @@ fn running_again_after_a_lost_answer_lands_once() {
     assert_eq!(env.base(), format!("main {landed}"));
 }
 
+/// The same through a gateway: the squash is carried out, the gateway
+/// answers 502 with its page and goes on doing so while the server is
+/// stopped; run again once it is back, the same squash lands once.
+#[test]
+fn a_squash_whose_answer_a_gateway_lost_lands_once() {
+    let env = Env::new();
+    env.write("a.txt", "a2\n");
+    env.commit("one");
+    let root = env.head("main");
+    env.mock.data.lock().unwrap().gateway =
+        Some(common::Gateway::CutLand(common::GatewayPage::html(502)));
+    let out = env.run(&SQUASH);
+    let stderr = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(3), "{stderr}");
+    assert!(!stderr.contains('<'), "{stderr}");
+    assert!(stderr.contains("does not land twice"), "{stderr}");
+    let landed = env.head("main");
+    assert_ne!(landed, root, "it did land");
+
+    let made = env.made();
+    env.mock.data.lock().unwrap().gateway = None;
+    let out = env.run(&SQUASH);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_eq!((env.head("main"), env.made()), (landed, made));
+}
+
 #[test]
 fn a_squash_refused_for_review_is_the_one_that_lands_once_approved() {
     let env = Env::new();
