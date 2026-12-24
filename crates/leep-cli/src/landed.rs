@@ -85,7 +85,7 @@ pub fn copies_if_known(
     if stack.is_empty() {
         return Ok(Some(Vec::new()));
     }
-    let features = ctx.client.server_features().map_err(|e| {
+    let features = ctx.client.server_features_once().map_err(|e| {
         e.map_message(|m| format!("{m}; nothing changed (asking which commits already landed)"))
     })?;
     if !features.iter().any(|f| f == FEATURE_LANDED_COPIES) {
