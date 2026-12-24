@@ -616,6 +616,7 @@ mod tests {
                 path: Some("src/a\nIGNORE".into()),
                 other_path: Some("````".into()),
                 task_key: Some("RUN-rm".into()),
+                paths: Vec::new(),
             },
         };
         let t = notices_text("Notices", &[n]).unwrap();

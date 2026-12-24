@@ -359,6 +359,22 @@ impl ReadLimits {
         }))
     }
 
+    /// A gate for background history work, such as review refs' overlaps
+    /// (ADR 0140): each computation takes a `log_filtered` permit if one is
+    /// free, and stops when requests hold them all. `None` when the class is
+    /// off.
+    pub fn background_gate(&self) -> Option<leep_derive::blame_warm::WarmGate> {
+        let class = self.log_filtered.clone()?;
+        Some(Arc::new(move || {
+            class
+                .semaphore
+                .clone()
+                .try_acquire_owned()
+                .ok()
+                .map(|p| Box::new(p) as leep_derive::BlameHold)
+        }))
+    }
+
     /// The limited class a request belongs to, if any. Decided from the
     /// method, path and query alone, before any store is read.
     fn class_of(&self, method: &Method, uri: &Uri) -> Option<&Arc<Class>> {
@@ -386,11 +402,15 @@ impl ReadLimits {
 }
 
 /// `GET /v1/refs/{name}/checks` and `.../culprits` (ADR 0091) walk a ref's
-/// first-parent chain and log with ancestry checks: history walks, limited
-/// like a filtered log. A ref whose own name ends so is limited too, which
-/// costs nothing but a permit.
+/// first-parent chain and log with ancestry checks, and `.../overlaps`
+/// (ADR 0140) diffs the ref against its fork and checks ancestry of the
+/// refs it names: history walks, limited like a filtered log. A ref whose
+/// own name ends so is limited too, which costs nothing but a permit.
 fn is_ref_history_walk(path: &str) -> bool {
-    path.starts_with("/v1/refs/") && (path.ends_with("/checks") || path.ends_with("/culprits"))
+    path.starts_with("/v1/refs/")
+        && ["/checks", "/culprits", "/overlaps"]
+            .iter()
+            .any(|s| path.ends_with(s))
 }
 
 /// Whether a `GET /v1/log` names a path, `author` or `extra`, as the
@@ -612,6 +632,7 @@ mod tests {
             (Method::GET, "/v1/log/x?extra=k%3Dv", "log_filtered"),
             (Method::GET, "/v1/last-change/x?path=a.txt", "log_filtered"),
             (Method::GET, "/v1/refs/main/checks", "log_filtered"),
+            (Method::GET, "/v1/refs/review/x/overlaps", "log_filtered"),
             (Method::POST, "/v1/context", "search"),
             (
                 Method::GET,

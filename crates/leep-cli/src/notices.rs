@@ -422,6 +422,7 @@ mod tests {
                 path: Some(mine.into()),
                 other_path: Some(theirs.into()),
                 task_key: None,
+                paths: Vec::new(),
             },
         }
     }
@@ -535,6 +536,7 @@ mod tests {
                 path: Some("src/session.rs".into()),
                 other_path: Some("src/session.rs".into()),
                 task_key: None,
+                paths: Vec::new(),
             },
         }
     }

@@ -2,7 +2,7 @@
 //!
 //! What is checked: the file is what the doc comments make; the endpoint
 //! tables, one per area, have a row for every `METHOD /v1/...` that a `.route(...)` call in
-//! the server's source names, and no row that none names (but three sub-paths
+//! the server's source names, and no row that none names (but four sub-paths
 //! served by another route's handler); the server routes nothing in a way
 //! these checks cannot read (`.nest(`, `.merge(`, `any(`, ...); and the error
 //! table has every `error_code` constant with the statuses its doc names.
@@ -406,13 +406,16 @@ fn the_endpoint_table_lists_every_route() {
     );
     // Ref names may hold `/`, so the router cannot tell `{name}/checks` from
     // a ref named `.../checks`: these are routed as `/v1/refs/{*name}`, whose
-    // handler looks at the suffix (lib.rs, `CHECKS_SUFFIX`, `CULPRITS_SUFFIX`
-    // and `REBASE_ONTO_SUFFIX`).
+    // handler looks at the suffix (lib.rs, `CHECKS_SUFFIX`, `CULPRITS_SUFFIX`,
+    // `OVERLAPS_SUFFIX` and `REBASE_ONTO_SUFFIX`).
     let shared = [
         // `GET /v1/refs/{name}` answers the ref's checks for this suffix.
         "GET /v1/refs/{}/checks",
         // `GET /v1/refs/{name}` answers the ref's suspects for this suffix.
         "GET /v1/refs/{}/culprits",
+        // `GET /v1/refs/{name}` answers the ref's review overlaps for this
+        // suffix.
+        "GET /v1/refs/{}/overlaps",
         // `POST /v1/refs/{name}` rebases instead of moving for this suffix.
         "POST /v1/refs/{}/rebase-onto",
     ];
