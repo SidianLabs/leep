@@ -402,8 +402,12 @@ async fn a_file_the_stack_turned_into_a_directory_over_an_unsplit_path_is_a_conf
 /// Random stacks of members that land and picks the land leaves out, over
 /// a few paths that turn from files into directories and back, under a
 /// member that clashes with the head: the land answers without an error,
-/// no clean path is the same as, above or below a conflict's, and the
-/// clean files apply to the head. `LEEP_SPLIT_SEEDS=N` runs N stacks
+/// no clean path is the same as, above or below a conflict's, the clean
+/// files apply to the head, and every path where the stack replayed
+/// without its left-out members differs from the head is clean with that
+/// content or a conflict, so no change is dropped. A pick is left out
+/// when it changes nothing or no member below it picked the same change
+/// (the parent then lacks it). `LEEP_SPLIT_SEEDS=N` runs N stacks
 /// (default 200); `LEEP_SPLIT_SEED=S` reruns one.
 #[tokio::test]
 async fn random_stacks_of_files_and_directories_answer_consistently() {
@@ -418,8 +422,8 @@ async fn random_stacks_of_files_and_directories_answer_consistently() {
     };
     let mut seen = (0, 0, 0);
     for seed in seeds {
-        let (skipped, turned, unsplit) = random_split(seed).await;
-        seen.0 += skipped;
+        let (left_out, turned, unsplit) = random_split(seed).await;
+        seen.0 += left_out;
         seen.1 += turned;
         seen.2 += unsplit;
     }
@@ -444,6 +448,8 @@ impl SplitRng {
 const SPLIT_PATHS: &[&str] = &["p", "p/x", "p/y", "p/y/z", "p/y/w", "q"];
 
 type State = BTreeMap<String, String>;
+/// Paths and what they are set to (`None`: deleted).
+type Changes = Vec<(String, Option<String>)>;
 
 fn is_under(p: &str, dir: &str) -> bool {
     p.strip_prefix(dir).is_some_and(|r| r.starts_with('/'))
@@ -451,11 +457,7 @@ fn is_under(p: &str, dir: &str) -> bool {
 
 /// `state` with `path` written (the files above it and below it go) or,
 /// for `None`, deleted, and the changes that make it.
-fn write(
-    state: &State,
-    path: &str,
-    body: Option<String>,
-) -> (State, Vec<(String, Option<String>)>) {
+fn write(state: &State, path: &str, body: Option<String>) -> (State, Changes) {
     let mut next = state.clone();
     let mut changes = Vec::new();
     for p in state.keys() {
@@ -473,8 +475,8 @@ fn write(
 }
 
 /// The changes from `from` to `to`.
-fn between(from: &State, to: &State) -> Vec<(String, Option<String>)> {
-    let mut changes: Vec<(String, Option<String>)> = from
+fn between(from: &State, to: &State) -> Changes {
+    let mut changes: Changes = from
         .keys()
         .filter(|p| !to.contains_key(*p))
         .map(|p| (p.clone(), None))
@@ -547,14 +549,20 @@ async fn random_split(seed: u64) -> (usize, usize, usize) {
     let h = commit(&r, &[head(&r).await], &[("g", Some("H\n"))], "h").await;
     r.land(h, "main").await.unwrap();
 
-    // The stack.
+    // The stack: each member's changes, and whether it is left out.
     let mut tip = base;
     let mut state = start.clone();
-    let (mut picks, mut turned) = (0, 0);
+    // Where the stack starts: `base`, or a change of main picked onto its
+    // own parent, which is that change itself.
+    let mut fork_state = start.clone();
+    let mut members: Vec<(Changes, bool)> = Vec::new();
+    let mut picked = std::collections::HashSet::new();
+    let (mut left_out, mut turned) = (0, 0);
     for k in 0..6 {
         if !origins.is_empty() && g.below(3) == 0 {
             let o = origins[g.below(origins.len())];
             if let Ok(RebaseResponse::Rebased { id }) = r.rebase(o, tip).await {
+                let before = state.clone();
                 for p in SPLIT_PATHS {
                     match text(&r, id, p).await {
                         Some(b) => state.insert(p.to_string(), b),
@@ -562,7 +570,15 @@ async fn random_split(seed: u64) -> (usize, usize, usize) {
                     };
                 }
                 tip = id;
-                picks += 1;
+                if id == o {
+                    fork_state = state.clone();
+                    continue;
+                }
+                let changes = between(&before, &state);
+                let skip = changes.is_empty() || !picked.contains(&o);
+                picked.insert(o);
+                left_out += usize::from(skip);
+                members.push((changes, skip));
             }
             continue;
         }
@@ -579,6 +595,7 @@ async fn random_split(seed: u64) -> (usize, usize, usize) {
         if let Some(id) = commit_state(&r, tip, &changes, &format!("m{k}")).await {
             tip = id;
             state = next;
+            members.push((changes, false));
         }
     }
     let tip = clash(&r, tip).await;
@@ -590,11 +607,14 @@ async fn random_split(seed: u64) -> (usize, usize, usize) {
         }) => (conflicts, clean),
         other => panic!("seed {seed}: expected conflicts: {other:?}"),
     };
-    for p in clean.keys() {
+    // A clean file beside a conflict could not be written whichever way
+    // the conflict goes; a deletion there can (a directory turned into a
+    // file deletes what was under it).
+    for (p, change) in &clean {
         for k in &c {
             let (a, b) = (p.as_str(), k.path.as_str());
             assert!(
-                a != b && !is_under(a, b) && !is_under(b, a),
+                a != b && (*change == FileChange::Delete || (!is_under(a, b) && !is_under(b, a))),
                 "seed {seed}: clean {a} beside conflict {b}"
             );
         }
@@ -603,8 +623,59 @@ async fn random_split(seed: u64) -> (usize, usize, usize) {
     if let Err(e) = crate::tree_ops::apply_changes(&r, head_tree, &clean).await {
         panic!("seed {seed}: the clean files do not apply to the head: {e}");
     }
+    // The oracle: the stack replayed without the members left out, each
+    // writing its files as it wrote them.
+    let mut rebuilt = fork_state.clone();
+    for (changes, skip) in &members {
+        if *skip {
+            continue;
+        }
+        for (p, b) in changes {
+            match b {
+                Some(b) => rebuilt.insert(p.clone(), b.clone()),
+                None => rebuilt.remove(p),
+            };
+        }
+    }
+    let named: std::collections::HashSet<&str> = c.iter().map(|k| k.path.as_str()).collect();
+    // A conflict at the path, or above or below it: a merge names a file
+    // against a directory where it sets one, and resolving it decides the
+    // other.
+    let covered = |p: &str| {
+        named
+            .iter()
+            .any(|n| *n == p || is_under(n, p) || is_under(p, n))
+    };
+    let shown = |p: &str| {
+        format!(
+            "seed {seed}: {p} ({:?}, clean {:?})",
+            paths(&c),
+            clean.keys().collect::<Vec<_>>()
+        )
+    };
+    for p in SPLIT_PATHS.iter().chain(&["f"]) {
+        let want = rebuilt.get(*p).cloned();
+        let as_clean = Some(want.clone().unwrap_or_else(|| "<deleted>".into()));
+        let got = clean_text(&r, &clean, p).await;
+        // What the stack changed, its left-out members aside, reaches the
+        // head: it has it, it is clean, or a conflict decides it.
+        if want != fork_state.get(*p).cloned() && want != text(&r, head_id, p).await && !covered(p)
+        {
+            assert_eq!(
+                got,
+                as_clean,
+                "{}: a change of the stack is dropped",
+                shown(p)
+            );
+        }
+        // And nothing clean is other than that: a left-out member's change
+        // never is.
+        if got.is_some() {
+            assert_eq!(got, as_clean, "{}: clean, but not as replayed", shown(p));
+        }
+    }
     let unsplit = usize::from(c.iter().any(|k| k.path.as_str() != "g"));
-    (picks, turned, unsplit)
+    (left_out, turned, unsplit)
 }
 
 /// A copy whose own rebased-origin row is damaged, above a member that
@@ -661,7 +732,6 @@ async fn a_copy_with_a_damaged_row_replays() {
         .unwrap();
     let r = Repo::new(r.blobs().clone(), r.meta().clone());
     let got = r.land(m, "main").await;
-    eprintln!("DAMAGED ALONE: {got:?}");
     match got.unwrap() {
         LandResponse::Landed { landed, .. } => {
             assert_eq!(text(&r, landed, "f").await.as_deref(), Some("A\n2\n3\n"));

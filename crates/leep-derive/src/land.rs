@@ -114,7 +114,7 @@ const BATCH_TIME_WEIGHT: f64 = 0.2;
 pub const GIT_MIRROR_OPERATION: &str = "git-mirror";
 
 /// The answer for the lands of a batch past [`MAX_BATCH_LIFETIME`].
-fn past_deadline(target_ref: &str) -> Error {
+pub(crate) fn past_deadline(target_ref: &str) -> Error {
     metrics::counter!("leep_land_batch_deadline_total").increment(1);
     Error::Conflict(format!(
         "land onto {target_ref:?} did not finish within {}s; retry",
@@ -126,8 +126,8 @@ fn past_deadline(target_ref: &str) -> Error {
 /// [`past_deadline`] instead of holding the ref's queue (#158).
 #[derive(Clone, Copy)]
 pub(crate) struct ReplayDeadline<'a> {
-    at: tokio::time::Instant,
-    target_ref: &'a str,
+    pub(crate) at: tokio::time::Instant,
+    pub(crate) target_ref: &'a str,
 }
 
 impl ReplayDeadline<'_> {
@@ -638,6 +638,16 @@ fn land_id_reused(id: &LandId, record: &LandRecord, requested: ChangesetId) -> E
         }),
         requested,
     }
+}
+
+/// The refusal of a ref move to a changeset this store does not hold: it was
+/// never uploaded here, or a changeset sweep deleted it. A 404 that names
+/// the id, so every client shows it as it is.
+pub(crate) fn ref_target_missing(name: &str, id: ChangesetId) -> Error {
+    Error::NotFound(format!(
+        "changeset {id}: the server does not hold it, so {name:?} was not moved \
+         (a ref can only point at a stored changeset)"
+    ))
 }
 
 fn is_move(step: &Result<Step>) -> bool {
@@ -2394,12 +2404,19 @@ impl Repo {
         // can still be removed.
         if let Some(new) = new {
             refname::validate(name)?;
+            // Refused whatever the target, so before the rescue: a tag move
+            // never fences a changeset for nothing.
+            if refname::is_tag(name) && expected.is_some() {
+                return Err(Error::Invalid(format!(
+                    "tag {name:?} is immutable and cannot be moved; delete it and create it again"
+                )));
+            }
+            // Fence before existence (ADR 0059): once rescued, a changeset
+            // that is still here stays, and one already deleted fails here.
             self.rescue_changesets(&[new], RescueBy::Ref).await?;
-        }
-        if refname::is_tag(name) && expected.is_some() && new.is_some() {
-            return Err(Error::Invalid(format!(
-                "tag {name:?} is immutable and cannot be moved; delete it and create it again"
-            )));
+            if self.meta().get_changeset(&new).await?.is_none() {
+                return Err(ref_target_missing(name, new));
+            }
         }
         let protected = self
             .land_policy
@@ -2493,47 +2510,12 @@ impl Repo {
         policy: ConflictPolicy,
         deadline: ReplayDeadline<'_>,
     ) -> Result<Result<Vec<(ChangesetId, ChangesetId)>, LandResponse>> {
-        let mut stack = Vec::new();
-        let mut members = Vec::new();
-        let mut fork = None;
-        // Whether `fork` is in `head`'s history (not a member whose copy is).
-        let mut trunk = false;
-        let mut cur = cs;
-        loop {
-            deadline.check()?;
-            let c = self.get_changeset(cur).await?;
-            if c.parents.len() > 1 {
-                return Err(Error::Invalid(format!(
-                    "cannot land {cs}: unlanded changeset {cur} is a merge; merge {head} into it instead"
-                )));
-            }
-            stack.push(cur);
-            let parent = c.parents.first().copied();
-            members.push(c);
-            match parent {
-                Some(p) if self.is_ancestor(p, head).await? => {
-                    fork = Some(p);
-                    trunk = true;
-                    break;
-                }
-                Some(p) => {
-                    if self.landed_copy(p, head, origins).await?.is_some() {
-                        fork = Some(p);
-                        break;
-                    }
-                    // `p` would be one member more: a stack of exactly the
-                    // cap still lands.
-                    if stack.len() >= MAX_LAND_STACK {
-                        return Err(Error::Invalid(format!(
-                            "cannot land {cs}: its stack of unlanded changesets is longer \
-                             than {MAX_LAND_STACK}; land it in pieces, an ancestor first"
-                        )));
-                    }
-                    cur = p;
-                }
-                None => break,
-            }
-        }
+        let crate::land_stack::Collected {
+            stack,
+            members,
+            fork,
+            trunk,
+        } = self.collect_stack(cs, head, origins, deadline).await?;
 
         let started = Instant::now();
         // A server copy that changes nothing may duplicate a change the head

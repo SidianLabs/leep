@@ -77,3 +77,14 @@ right, so the squash has to carry the looks itself.
   it cannot judge.
 - A squash made by a server older than ADR 0129 has no row of either kind
   and stays an ordinary changeset to the walk.
+- A copy that an older server made of a new squash has no looks row, and
+  if the squash's held changesets are swept before `index-squash-holds`
+  runs, a land through that copy still answers unknown and replays.
+- `index-squash-holds` goes on while each pass writes a row and leaves
+  another squash without one, so while older servers keep landing
+  squashes beside it, it has no upper bound; it ends once they stop.
+- A land whose parent walk meets copies of squashes without looks rows
+  reads up to 1,000 held changesets for each. Measured once: 50 such
+  copies of squashes holding 1,000 each cost 935 batched store calls and
+  about 0.4 s cold (0.3 s warm) on in-memory stores, well inside a
+  replay's 30 s budget (`REPLAY_BUDGET`).

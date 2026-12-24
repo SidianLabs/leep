@@ -43,7 +43,7 @@ Moving refs, landing, merging and rebasing, and the checks that gate a land.
 |---|---|---|---|
 | GET  | `/v1/refs` | – | [`RefsResponse`](#refsresponse) |
 | GET  | `/v1/refs/{name}` | – | [`RefResponse`](#refresponse) |
-| POST | `/v1/refs/{name}` | [`CasRefRequest`](#casrefrequest) | [`CasRefResponse`](#casrefresponse) (409 if it lost) |
+| POST | `/v1/refs/{name}` | [`CasRefRequest`](#casrefrequest) | [`CasRefResponse`](#casrefresponse) (409 if it lost; 404 `not_found`, naming the id, if `new` is a changeset the server does not hold, and nothing moves) |
 | GET  | `/v1/reflog?before=seq&limit=n&after=cursor` | – | [`RefLogResponse`](#reflogresponse) (every ref move, newest first; `limit` defaults to 50, capped at 1000; `before` returns entries with a smaller `seq`; `after` is a page cursor, and with `before` is 400) |
 | GET  | `/v1/reflog/{name}?before=seq&limit=n&after=cursor` | – | [`RefLogResponse`](#reflogresponse) (the moves of one ref; an unknown or never-moved ref is an empty list) |
 | POST | `/v1/changesets/{id}/checks` | [`PostCheckRequest`](#postcheckrequest) | [`PostCheckResponse`](#postcheckresponse) (records a check result; the poster is the token's name; 403 unless the token's `checks` names the check, or if the token created the changeset (or the original of a rebased copy); 400 without authentication or when no ref's first-parent chain holds the changeset; 404 if the changeset is unknown; a pass that completes a ref's required checks promotes `green/<ref>`; ADR 0091) |
