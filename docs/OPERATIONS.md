@@ -4521,7 +4521,7 @@ history's depth.
 | `--max-blob-store-ratio`, `--auto-repack-max-age` | 0.9, 2m | Most `leep_blob_store_size_ratio` (blob store bytes over the bytes they hold) in the second half, after the server's first automatic delta repack (not judged if none ran): the repack keeps up (ADR 0101). The second is passed to the server so the repack runs within a short soak |
 | `--baseline`, `--max-regression` | none, 1.5 | Compare p99 and throughput with an earlier `report.json` |
 | `--no-fail-fast` | off | Keep running after the first violation: the agents go on, and so do the invariant rounds, each checking again |
-| `--final-step-timeout` | 20m | Longest each final step may run: the last check, verify, the final backup and its restore. Past it the step is killed, after `pg_stat_activity` (on Postgres) and two stack dumps a minute apart (`eu-stack` or `gdb`, when installed) go to `final-<step>-*`, in at most 5 minutes; the run fails with `final_step_timeout` |
+| `--final-step-timeout` | from the changesets | Longest each final step may run: the last check, verify, the final backup and its restore. Unset, it follows the changesets in the store when the swarm stops (below); given, it wins. Past it the step is killed, after `pg_stat_activity` (on Postgres) and two stack dumps a minute apart (`eu-stack` or `gdb`, when installed) go to `final-<step>-*`, in at most 5 minutes; the run fails with `final_step_timeout` |
 
 **Size `--think` to the machine.** Lands to one ref are replayed one after
 another in the server (in batches, ADR 0032), so a ref takes only as many lands
@@ -4571,6 +4571,29 @@ changing either limit.
 
 ### Reading the report
 
+**The final steps' limit follows the history.** `verify --full --rehash`
+reads every changeset in the store, so its time grows with the run, and a
+little faster than the count: on 8 vCPUs with the default blame budget,
+25.2 ms a changeset at 6,551 and 30.1 ms at 19,532 (`docs/PERFORMANCE.md`,
+"A soak store"). When the swarm stops, the soak counts the rows of the
+store's `changesets` table and gives each final step four times what that
+verify is expected to take (22.75 ms a changeset plus 0.377 ms for each
+1,000 changesets in the store, fitted to those two), and at least 10
+minutes: 11 minutes for 6,551 changesets, 24 for 13,148, 39 for 19,532,
+6 hours 43 minutes for 100,000. Four times leaves room for a runner half
+as fast and a busy disk; a verify that hangs, or has become four times
+slower than expected, still fails with `final_step_timeout`. Below about
+6,000 changesets the 10-minute floor decides. A store that cannot be
+counted (a run against `--server`, or a count that fails) gets 20
+minutes. `--final-step-timeout` overrides it all. Before the final steps
+the log has the count, each step's limit and the verifies' expected time,
+and a line as each step starts.
+
+**A run stopped by a violation says so** before the final steps, with the
+second it stopped at and the violation (`the run stopped early, at 41s of
+120s, on a violation: [...]`), since those steps can take long; the report
+has it under `stopped_early` and `summary.txt` in a `stopped` line.
+
 `summary.txt` and `report.json` are written twice: when the swarm stops,
 with `"result": "pending"` (or `fail`) and `"final_steps": "pending"`, and
 again after the final steps, with `"final_steps": "done"`. A job killed
@@ -4582,12 +4605,15 @@ the step and how long it has taken.
 
 The Soak workflow fits the hosted runners' six hours: a 355-minute job,
 the build bounded at 40 minutes, and a plan step that budgets five final
-steps of `--final-step-timeout` 20m plus up to 5 minutes each for the
-stack dumps and `pg_stat_activity` of one that runs out, evidence 10
-minutes, setup and a margin. That leaves the swarm at most 163 minutes; a
-longer `duration` is shortened to it with a warning, and one that is not
-of the form `2h`, `45m`, `90s` or `1h30m` (up to four digits a unit) is
-refused.
+steps of 20 minutes plus up to 5 minutes each for the stack dumps and
+`pg_stat_activity` of one that runs out, evidence 10 minutes, setup and a
+margin. That leaves the swarm at most 163 minutes; a longer `duration` is
+shortened to it with a warning, and one that is not of the form `2h`,
+`45m`, `90s` or `1h30m` (up to four digits a unit) is refused. The
+workflow does not pass `--final-step-timeout`: each step's limit follows
+the changesets, and a run whose final steps outgrow the budget is cut by
+the job's timeout, leaving the `pending` report and a log that names the
+step it was in and that step's limit.
 
 `summary.txt` is printed at the end and has the lines to read first:
 throughput (lands per second), client land latency (p50, p95, p99, max),
@@ -4618,7 +4644,7 @@ What fails a run, and what to do:
 | `policy`, `land_rejected`, `release` | Signing and review did not behave: an unsigned or unreviewed land was accepted, or a good one refused |
 | `verify` | `leep-server verify --full --rehash` over the stores after the swarm stopped found a problem: the message names the first ones. Run it by hand on the kept data (see Verify and repair) |
 | `final_check` | The final check, with the swarm stopped, ended without completing and without a violation of its own: the end state is unchecked, so the run does not pass |
-| `final_step_timeout` | A final step ran past `--final-step-timeout` and was killed. Read the `final-*` stack dumps for where it waited (for the final check, which runs in the harness, they are of the server), and `final-*-pg_stat_activity.json` for what the database was doing |
+| `final_step_timeout` | A final step ran past its limit (four times the expected verify for the changesets in the store, at least 10 minutes, or `--final-step-timeout`) and was killed: it hung, or became much slower. The `final steps` line of `summary.txt` has the limit, the count and what each step took. Read the `final-*` stack dumps for where it waited (for the final check, which runs in the harness, they are of the server), and `final-*-pg_stat_activity.json` for what the database was doing |
 
 **A missing tree.** When a violation names `tree <hash>` (an answer the
 harness did not expect, a gc that failed), or is a 500 while `server.log`

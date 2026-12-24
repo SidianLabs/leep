@@ -673,9 +673,28 @@ pub fn write(i: Inputs) -> Result<bool> {
         (true, _) => "pass",
     };
     let passed = result == "pass" || result == "pending";
+    let limit = sh.final_limit.lock().unwrap().clone();
+    let times = sh.final_times.lock().unwrap().clone();
+    let early = sh.stopped_early.lock().unwrap().clone();
     let report = json!({
         "result": result,
         "final_steps": i.final_steps,
+        // What bounded each final step, and what each took.
+        "final_step_limit": limit.as_ref().map(|l| json!({
+            "secs": l.limit.as_secs(),
+            "from": l.from,
+            "changesets": l.changesets,
+        })),
+        "final_step_secs": times
+            .iter()
+            .map(|(step, secs, out)| json!({ "step": step, "secs": round2(*secs), "timed_out": out }))
+            .collect::<Vec<_>>(),
+        // A violation stopped the swarm before --duration.
+        "stopped_early": early.as_ref().map(|(at, kind)| json!({
+            "at_secs": round2(*at),
+            "of_secs": args.duration.as_secs(),
+            "violation": kind,
+        })),
         "run_id": sh.run_id,
         "seed": args.seed,
         "config": {
@@ -791,6 +810,38 @@ pub fn write(i: Inputs) -> Result<bool> {
         args.seed,
         i.backend
     ));
+    if let Some((at, kind)) = &early {
+        s.push_str(&format!(
+            "stopped     early, at {at:.0}s of {}s, on a violation [{kind}]\n",
+            args.duration.as_secs()
+        ));
+    }
+    if let Some(l) = &limit {
+        let used = times
+            .iter()
+            .map(|(step, secs, out)| {
+                format!(
+                    "{step} {}{}",
+                    crate::util::fmt_secs(std::time::Duration::from_secs_f64(*secs)),
+                    if *out { " (timed out)" } else { "" }
+                )
+            })
+            .collect::<Vec<_>>();
+        s.push_str(&format!(
+            "final steps limit {} each, {}; {}\n",
+            crate::util::fmt_secs(l.limit),
+            match (l.from, l.changesets) {
+                ("given", _) => "from --final-step-timeout".to_string(),
+                (_, Some(n)) => format!("from {n} changesets"),
+                _ => "changesets not counted".to_string(),
+            },
+            if used.is_empty() {
+                "none run yet".to_string()
+            } else {
+                used.join(", ")
+            }
+        ));
+    }
     s.push_str(&format!(
         "throughput  {:.1} lands/s ({} acknowledged, {} land requests answered), {:.0} requests/s\n",
         lands / run_secs,

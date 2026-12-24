@@ -98,6 +98,7 @@ pub fn refuses(cmd: &Command) -> Option<&'static str> {
         | Command::Init(_)
         | Command::Clone(_)
         | Command::Status
+        | Command::Files(_)
         | Command::Diff(_)
         | Command::Keygen(_)
         | Command::Config(_)
