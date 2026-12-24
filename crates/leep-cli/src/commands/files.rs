@@ -76,7 +76,8 @@ pub fn run(ctx: &Ctx, args: &FilesArgs) -> Result<i32> {
         if sparse {
             v["prefixes"] = prefixes.into();
         }
-        return print_json(&v);
+        print_json(&v)?;
+        return Ok(0);
     }
     for f in &listed {
         outln!("{}", f.path);

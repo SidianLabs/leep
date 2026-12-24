@@ -85,11 +85,17 @@ fn the_working_copys_files_are_listed_without_a_server() {
     let out = ok(&leep(cache.path(), root, &["files"]));
     assert_eq!(
         lines(&out),
-        [".gitignore", "a.txt", "docs/x.md", "src/lib.rs", "src/new.rs"]
+        [
+            ".gitignore",
+            "a.txt",
+            "docs/x.md",
+            "src/lib.rs",
+            "src/new.rs"
+        ]
     );
 
-    let v: Value = serde_json::from_str(&ok(&leep(cache.path(), root, &["--json", "files"])))
-        .unwrap();
+    let v: Value =
+        serde_json::from_str(&ok(&leep(cache.path(), root, &["--json", "files"]))).unwrap();
     assert_eq!(v["rev"], Value::Null);
     assert!(v.get("prefixes").is_none(), "{v}");
     let a = v["files"]
@@ -104,7 +110,11 @@ fn the_working_copys_files_are_listed_without_a_server() {
     // Paths are relative to where it runs; a file or a directory.
     let out = ok(&leep(cache.path(), &root.join("src"), &["files", "."]));
     assert_eq!(lines(&out), ["src/lib.rs", "src/new.rs"]);
-    let out = ok(&leep(cache.path(), &root.join("src"), &["files", "../docs/x.md", "lib.rs"]));
+    let out = ok(&leep(
+        cache.path(),
+        &root.join("src"),
+        &["files", "../docs/x.md", "lib.rs"],
+    ));
     assert_eq!(lines(&out), ["docs/x.md", "src/lib.rs"]);
     // A name that only shares a prefix is not inside it.
     std::fs::write(root.join("srcs.txt"), "s\n").unwrap();
@@ -124,12 +134,20 @@ fn a_revisions_files_come_from_the_server() {
     let cache = tempfile::tempdir().unwrap();
     let wc = tempfile::tempdir().unwrap();
     let root = wc.path();
-    ok(&leep(cache.path(), root, &["--server", &mock.url, "init", "."]));
+    ok(&leep(
+        cache.path(),
+        root,
+        &["--server", &mock.url, "init", "."],
+    ));
     std::fs::write(root.join("local.txt"), "not on the server\n").unwrap();
 
     let out = ok(&leep(cache.path(), root, &["files", "--rev", "main"]));
     assert_eq!(lines(&out), ["a.txt", "src/lib.rs", "src/more.rs"]);
-    let out = ok(&leep(cache.path(), root, &["files", "-r", &root_id.to_string(), "src"]));
+    let out = ok(&leep(
+        cache.path(),
+        root,
+        &["files", "-r", &root_id.to_string(), "src"],
+    ));
     assert_eq!(lines(&out), ["src/lib.rs"]);
     let v: Value = serde_json::from_str(&ok(&leep(
         cache.path(),
