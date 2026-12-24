@@ -254,6 +254,8 @@ fn conflicted_files_are_listed_while_on_disk() {
 
 /// A name with a newline or an escape prints as `leep status` prints it, on
 /// one line and without the control character; `--json` has it exactly.
+/// Unix only: Windows refuses to create such names (os error 123).
+#[cfg(unix)]
 #[test]
 fn control_characters_in_names_are_escaped_except_in_json() {
     let (_mock, cache, wc) = offline();
