@@ -617,7 +617,7 @@ fn a_kill_while_writing_leaves_commands_refusing_until_a_checkout() {
     }
     let err = text(&b.run(&["status"]).stderr);
     assert!(
-        err.contains("discards every uncommitted edit in the working copy, not only these"),
+        err.contains("drops every other uncommitted edit in the working copy, not only these"),
         "{err}"
     );
     let base = base_named(&err);
@@ -640,9 +640,10 @@ fn a_kill_while_writing_leaves_commands_refusing_until_a_checkout() {
     assert!(!st.contains("a.txt"), "{st}");
 }
 
-/// A merge killed while writing its files has not recorded the merge yet:
-/// commit refuses instead of making a one-parent commit of the markers, and
-/// the merge run again ends in a commit with both parents.
+/// A merge killed while writing its files: commit refuses instead of making
+/// a one-parent commit of the markers and names `leep merge --abort`, which
+/// puts back what it wrote, and the merge run again ends in a commit with
+/// both parents.
 #[cfg(unix)]
 #[test]
 fn a_merge_killed_while_writing_is_not_committed_with_one_parent() {
@@ -679,11 +680,22 @@ fn a_merge_killed_while_writing_is_not_committed_with_one_parent() {
         text(&out.stderr).contains("cut off while writing"),
         "{out:?}"
     );
+    assert!(
+        text(&out.stderr).contains("`leep merge --abort` puts them back"),
+        "{out:?}"
+    );
     assert_eq!(head_of(&b), mine);
-    let base = base_named(&text(&out.stderr));
-    assert_eq!(base, mine.to_string());
-    ok(&b.run(&["checkout", "--force", &base]));
-    let _ = fs::remove_dir_all(b.path("z"));
+    // The abort puts back what the merge wrote, the files it created
+    // included, from the point where it was cut off.
+    ok(&b.run(&["merge", "--abort"]));
+    assert_eq!(
+        fs::read(b.path("a.txt")).unwrap(),
+        b"one\ntwo\n3\nfour\nfive\nsix\nseven\n"
+    );
+    assert!(
+        fs::read_dir(b.path("z")).map_or(true, |mut d| d.next().is_none()),
+        "files the merge created are left"
+    );
     let merge = b.run(&["merge", "main"]);
     assert_eq!(merge.status.code(), Some(5), "{merge:?}");
     b.write("a.txt", b"one\ntwo\nTHREE 3\nfour\nfive\nsix\nseven\n");
