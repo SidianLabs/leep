@@ -165,6 +165,56 @@ impl Repo {
         self.rescue_condemned(ids, by).await
     }
 
+    /// The rebase chains of `ids`: each one's original by its
+    /// `rebased-origin-v1` row, that one's in turn, and so on, up to
+    /// [`MAX_REBASE_CHAIN`](crate::signatures::MAX_REBASE_CHAIN) links, one
+    /// batched read a link. A land that copies `ids` makes copies found from
+    /// later lands only through these rows (ADR 0059 root 3), so a land
+    /// during a sweep rescues them as well. A row that does not decode does
+    /// not end its chain: the changeset's `leep.rebased_from`, which the
+    /// server's rebase set to the same original, is followed instead, which
+    /// can only keep more. A read that fails in the store fails the caller,
+    /// so the land makes no copy that would need what was not rescued.
+    pub(crate) async fn rebase_chains(&self, ids: &[ChangesetId]) -> Result<Vec<ChangesetId>> {
+        let mut seen: HashSet<ChangesetId> = ids.iter().copied().collect();
+        let mut out = Vec::new();
+        let mut level: Vec<ChangesetId> = ids.to_vec();
+        for _ in 0..crate::signatures::MAX_REBASE_CHAIN {
+            if level.is_empty() {
+                break;
+            }
+            let mut next = Vec::new();
+            for part in level.chunks(crate::prefetch::MAX_BATCH) {
+                let keys: Vec<Hash> = part.iter().map(|c| c.0).collect();
+                let rows = self
+                    .meta()
+                    .get_derived_many(crate::REBASED_ORIGIN_KIND, &keys)
+                    .await?;
+                for (&id, row) in part.iter().zip(rows) {
+                    let Some(row) = row else { continue };
+                    match <[u8; 32]>::try_from(row.as_ref()) {
+                        Ok(a) => next.push(ChangesetId(Hash(a))),
+                        Err(_) => {
+                            if let Some(cs) = self.meta().get_changeset(&id).await? {
+                                next.extend(
+                                    cs.extra
+                                        .get(leep_core::changeset::EXTRA_REBASED_FROM)
+                                        .into_iter()
+                                        .flat_map(|v| v.split(','))
+                                        .filter_map(|s| s.trim().parse::<ChangesetId>().ok()),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            next.retain(|o| seen.insert(*o));
+            out.extend(&next);
+            level = next;
+        }
+        Ok(out)
+    }
+
     /// [`rescue_changesets`](Self::rescue_changesets) without the flag read,
     /// for a caller that read it itself.
     pub(crate) async fn rescue_condemned(&self, ids: &[ChangesetId], by: RescueBy) -> Result<()> {

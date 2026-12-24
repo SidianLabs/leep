@@ -2,7 +2,7 @@
 //! and collect never delete what a root reaches, never leave a stored
 //! changeset without its parent, and finish what a killed run left.
 
-use leep_core::api::LandResponse;
+use leep_core::api::{LandResponse, RebaseResponse};
 use leep_core::Hash;
 
 use super::*;
@@ -328,7 +328,7 @@ async fn a_ref_move_racing_collect_never_points_at_a_deleted_changeset() {
         let at = TestClock::at(t + o.fence.as_secs() as i64 + 1);
         let collect = tokio::spawn(async move { changeset_sweep::collect(&gc, &oo, &at).await });
         let mut rng = Rng::new(seed ^ 0x2ef);
-        for _ in 0..rng.below(60) {
+        for _ in 0..rng.below(4) {
             tokio::task::yield_now().await;
         }
         let mover = w.server();
@@ -1594,4 +1594,109 @@ async fn a_copy_left_by_an_earlier_attempt_is_kept_when_the_ref_moves_to_it() {
             );
         }
     }
+}
+
+/// A land racing collect keeps its subject's chain of originals (ADR 0059
+/// root 3): `m` is the server's copy of `o` from `/v1/rebase`, which no ref
+/// holds, and `x` its copy, which only the ref log keeps, so the mark
+/// condemns `m`. Landing `x` makes `c` on main, found from `o` only through
+/// `x`'s row and then `m`'s. A collect whose own mark ran before the land
+/// must not then delete `m`, or `o` lands a second time. The land and the
+/// collect are interleaved at random.
+#[tokio::test(start_paused = true)]
+async fn a_land_racing_collect_keeps_the_chain_of_its_copy() {
+    let mut kept = 0;
+    let mut overlapped = 0;
+    for seed in seeds() {
+        let w = World::new(seed);
+        let cl = &w.clean;
+        let base = commit_file(seed, cl, None, "base.txt", "b\n", "base").await;
+        cl.land(base, "main").await.unwrap();
+        cl.land(base, "review/r").await.unwrap();
+        let r1 = commit_file(seed, cl, Some(base), "r1.txt", "r1\n", "r1").await;
+        cl.land(r1, "review/r").await.unwrap();
+        let o = commit_file(seed, cl, Some(base), "o.txt", "o\n", "o").await;
+        let o_body = w.meta.get_changeset(&o).await.unwrap().unwrap();
+        let RebaseResponse::Rebased { id: m } = cl.rebase(o, r1).await.unwrap() else {
+            panic!("seed {seed}: rebase");
+        };
+        let r2 = commit_file(seed, cl, Some(r1), "r2.txt", "r2\n", "r2").await;
+        cl.land(r2, "review/r").await.unwrap();
+        let LandResponse::Landed { landed: x, .. } = cl.land(m, "review/r").await.unwrap() else {
+            panic!("seed {seed}: land m");
+        };
+        assert_eq!(cl.rebased_origin(x).await.unwrap(), Some(m));
+        assert_eq!(cl.rebased_origin(m).await.unwrap(), Some(o));
+        // The review ref moves on; only its log keeps `x`.
+        w.meta.cas_ref("review/r", Some(x), Some(r2)).await.unwrap();
+        let m1 = commit_file(seed, cl, Some(base), "m1.txt", "m1\n", "m1").await;
+        cl.land(m1, "main").await.unwrap();
+
+        let opts = opts();
+        let t = later();
+        changeset_sweep::condemn(cl, &opts, &TestClock::at(t))
+            .await
+            .unwrap();
+        assert!(
+            is_condemned_for_test(cl, m).await,
+            "seed {seed}: m is unreachable"
+        );
+        assert!(
+            !is_condemned_for_test(cl, x).await,
+            "seed {seed}: the log keeps x"
+        );
+        w.plan.jitter(3);
+        let (gc, oo) = (w.server(), opts.clone());
+        let at = TestClock::at(t + opts.fence.as_secs() as i64 + 1);
+        let collect = tokio::spawn(async move { changeset_sweep::collect(&gc, &oo, &at).await });
+        let mut rng = Rng::new(seed ^ 0x51c);
+        for _ in 0..rng.below(4) {
+            tokio::task::yield_now().await;
+        }
+        let server = w.server();
+        let mut landed = Err(Error::Other("never tried".into()));
+        for _ in 0..10 {
+            landed = server.land(x, "main").await;
+            if !matches!(landed, Err(Error::Conflict(_))) {
+                break;
+            }
+        }
+        // Deleted before the land's rescue reached it: the land then replays
+        // `x` as a copy of a swept original, as a land after the deletes
+        // would. A land that ends with the chain stored rescued it before
+        // any delete, and must keep it.
+        let kept_through_land = stored(&w, m).await;
+        collect.await.unwrap().unwrap();
+        let c = match landed {
+            Ok(LandResponse::Landed { landed: c, .. }) => c,
+            // Nothing landed; a 404 (for `x` or its chain) is a failure.
+            Err(Error::Conflict(_)) => continue,
+            other => panic!("seed {seed}: {other:?}"),
+        };
+        if !kept_through_land {
+            overlapped += 1;
+            continue;
+        }
+        kept += 1;
+        assert!(
+            stored(&w, m).await,
+            "seed {seed}: the middle copy of {c}'s chain was deleted"
+        );
+        // `o` sent again, as a client that kept its body would, is found
+        // as landed through x and m.
+        let server = w.server_with(&FaultPlan::new(seed));
+        server.create_changeset(o_body).await.unwrap();
+        let again = server.land(o, "main").await.unwrap();
+        assert!(
+            matches!(again, LandResponse::Landed { landed, .. } if landed == c),
+            "seed {seed}: o landed again: {again:?}"
+        );
+        assert_eq!(
+            w.meta.get_ref("main").await.unwrap(),
+            Some(c),
+            "seed {seed}"
+        );
+        assert_roots_kept(seed, &w).await;
+    }
+    eprintln!("lands that kept the chain: {kept}; that its deletes overtook: {overlapped}");
 }

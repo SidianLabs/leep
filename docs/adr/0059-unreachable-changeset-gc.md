@@ -104,6 +104,17 @@ reachable changesets are kept. The roots are exactly:
      - A chain a sweep broke before this change stays broken: a middle
        copy already deleted has no row left to follow, and nothing
        restores it.
+     - *Amended 2026-12-24:* a land also rescues these chains. Collect's
+       own mark keeps them only for copies a head already holds; a land
+       that names a condemned middle copy after that mark (landing the
+       review ref's copy of a copy onto `main`) would otherwise see it
+       deleted under the copy it just made. Before each attempt replays,
+       `rescue_land` reads the rebase chains of the land's changeset and
+       its unlanded stack, a batched read per level up to
+       `MAX_REBASE_CHAIN`, following the copy's `leep.rebased_from` past a
+       row that does not decode, and rescues them. A collect delete that
+       comes before that rescue still wins: the land then replays the copy
+       as one whose original was swept.
    - *Amended 2026-12-19:* the window is now every changeset at most 1023
      parent hops from the head, the scan's own bound, so it also covers
      the merge case above, and no generation is read (section 4, "The
