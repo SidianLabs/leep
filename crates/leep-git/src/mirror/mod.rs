@@ -292,6 +292,14 @@ impl Leep for Client {
             Ok(r) if r.ok => Ok(Cas::Won),
             Ok(r) => Ok(Cas::Lost(r.current)),
             Err(e) if e.kind() == ErrorKind::User => Ok(Cas::Refused(e.message().to_string())),
+            // The id came from the map, so the map holds more than the store
+            // does: a work dir kept across a restore of the server.
+            Err(e) if e.kind() == ErrorKind::NotFound => Err(anyhow!(
+                "{}; the mirror's map names changeset {new}, which the server does not hold: \
+                 if the server was restored from a backup, run the mirror with a new, empty \
+                 work dir (docs/OPERATIONS.md, \"Restoring\")",
+                e.message()
+            )),
             Err(e) => Err(e.into()),
         }
     }

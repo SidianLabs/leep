@@ -672,6 +672,86 @@ async fn refs_cas_and_resolve() {
     );
 }
 
+/// A ref never points at a changeset the store does not hold: a create, a
+/// move and a move back (what `leep undo` and the git mirror send) to one
+/// are refused with a 404 that names it, and move nothing and log nothing.
+/// A land of one is a 404 as well, as is a new tag on one; moving an
+/// existing tag stays the 400 it always was, whatever the target.
+#[tokio::test]
+async fn refs_refuse_a_changeset_the_server_does_not_hold() {
+    let c = Client::new();
+    let a = c.commit(&[], &[("a", Some("1"))], "a").await;
+    c.set_ref("main", a).await;
+    c.set_ref("tags/v1", a).await;
+    let missing = ChangesetId(Hash::of_blob(b"never stored"));
+    let before: RefLogResponse = c.get("/v1/reflog/main").await.json();
+    for (name, expected) in [
+        ("new-ref", None),
+        ("main", Some(a)),
+        ("main", None),
+        ("tags/v2", None),
+    ] {
+        let r = c
+            .post(
+                &format!("/v1/refs/{name}"),
+                &CasRefRequest {
+                    expected,
+                    new: Some(missing),
+                    operation: Some("undo".into()),
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "{name} {expected:?}");
+        let e: ErrorResponse = r.json();
+        assert!(e.error.contains(&missing.to_string()), "{}", e.error);
+        assert!(
+            e.error.contains(&format!("{name:?} was not moved")),
+            "{}",
+            e.error
+        );
+        assert_eq!(e.code.as_deref(), Some(error_code::NOT_FOUND));
+    }
+    // Moving an existing tag is refused as such, whatever the target.
+    let r = c
+        .post(
+            "/v1/refs/tags/v1",
+            &CasRefRequest {
+                expected: Some(a),
+                new: Some(missing),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    let e: ErrorResponse = r.json();
+    assert!(e.error.contains("immutable"), "{}", e.error);
+    assert_eq!(e.code.as_deref(), Some(error_code::TAG_IMMUTABLE));
+    let refs: RefsResponse = c.get("/v1/refs").await.json();
+    assert_eq!(
+        refs.refs.into_iter().collect::<Vec<_>>(),
+        [("main".to_string(), a), ("tags/v1".to_string(), a)]
+    );
+    let after: RefLogResponse = c.get("/v1/reflog/main").await.json();
+    assert_eq!(after.entries.len(), before.entries.len());
+
+    let r = c
+        .post(
+            "/v1/land",
+            &serde_json::json!({ "changeset": missing.to_string() }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    assert!(r
+        .json::<ErrorResponse>()
+        .error
+        .contains(&missing.to_string()));
+    assert_eq!(
+        c.get("/v1/refs/main").await.json::<RefResponse>().target,
+        Some(a)
+    );
+}
+
 /// ADR 0064: `~N` and `^N` resolve on the server; `^` arrives
 /// percent-encoded, as clients send it.
 #[tokio::test]

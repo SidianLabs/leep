@@ -304,6 +304,71 @@ async fn unreachable_sweep_never_deletes_a_reachable_changeset() {
     }
 }
 
+/// A raw ref move to an abandoned changeset (one no ref or ref log entry
+/// names, such as a mirror's stale map can hold) while collect deletes it,
+/// the two interleaved at random: the move rescues it and wins, and collect then
+/// keeps it; or the delete wins, and the move is refused with a 404 that
+/// names it and moves nothing. A ref never points at a deleted changeset.
+#[tokio::test(start_paused = true)]
+async fn a_ref_move_racing_collect_never_points_at_a_deleted_changeset() {
+    let (mut won, mut refused) = (0, 0);
+    for seed in seeds() {
+        let w = World::new(seed);
+        let base = commit_file(seed, &w.clean, None, "base.txt", "base\n", "base").await;
+        w.meta.cas_ref("main", None, Some(base)).await.unwrap();
+        let x = commit_file(seed, &w.clean, Some(base), "x.txt", "x\n", "x").await;
+        let o = opts();
+        let t = later();
+        changeset_sweep::condemn(&w.clean, &o, &TestClock::at(t))
+            .await
+            .unwrap();
+        assert!(is_condemned_for_test(&w.clean, x).await, "seed {seed}");
+        w.plan.jitter(3);
+        let (gc, oo) = (w.server(), o.clone());
+        let at = TestClock::at(t + o.fence.as_secs() as i64 + 1);
+        let collect = tokio::spawn(async move { changeset_sweep::collect(&gc, &oo, &at).await });
+        let mut rng = Rng::new(seed ^ 0x2ef);
+        for _ in 0..rng.below(60) {
+            tokio::task::yield_now().await;
+        }
+        let mover = w.server();
+        let ctx = leep_core::RefUpdateContext::new("undo");
+        let mut moved = Err(Error::Other("never tried".into()));
+        for _ in 0..10 {
+            moved = mover
+                .cas_ref_checked("main", Some(base), Some(x), &ctx)
+                .await;
+            // A delete in progress was waited out and is still going.
+            if !matches!(moved, Err(Error::Conflict(_))) {
+                break;
+            }
+        }
+        collect.await.unwrap().unwrap();
+        let main = w.meta.get_ref("main").await.unwrap();
+        match moved {
+            Ok(true) => {
+                won += 1;
+                assert_eq!(main, Some(x), "seed {seed}");
+                assert!(
+                    stored(&w, x).await,
+                    "seed {seed}: main points at a deleted {x}"
+                );
+            }
+            Err(Error::NotFound(m)) => {
+                refused += 1;
+                assert!(m.contains(&x.to_string()), "seed {seed}: {m}");
+                assert_eq!(main, Some(base), "seed {seed}: the refused move moved main");
+                assert!(!stored(&w, x).await, "seed {seed}");
+            }
+            other => panic!("seed {seed}: {other:?}"),
+        }
+        assert_roots_kept(seed, &w).await;
+    }
+    if seeds().count() >= 20 {
+        assert!(won > 0 && refused > 0, "won {won}, refused {refused}");
+    }
+}
+
 /// A changeset collect skips (rescued, too young, kept) keeps every
 /// condemned ancestor, and a later collect deletes the lot once nothing
 /// keeps them.
