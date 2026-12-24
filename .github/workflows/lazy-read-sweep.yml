@@ -1,0 +1,46 @@
+name: Lazy-read sweep
+
+# Every read of a tree created without its nodes must name its changesets
+# (ADR 0069 section 5). The sweep runs the leep-derive and leep-server tests
+# with every create lazy and the caches emptied before each read, and fails
+# on a read site no line of scripts/lazy-read-sweep/allow.txt allows, or on
+# a failed test (docs/OPERATIONS.md, "Lazy-read sweep"). It takes about an
+# hour on 8 cores, so it runs once a night, never on a push, and is not a
+# required check. A failure keeps the site list and the logs.
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  sweep:
+    runs-on: ubuntu-latest
+    # The build, then two passes (forced lazy, then the eager tests) of up
+    # to LEEP_SWEEP_TIMEOUT each.
+    timeout-minutes: 330
+    env:
+      LEEP_SWEEP_TIMEOUT: 150m
+      # Frames are what the sweep reads; line tables keep inlined ones at a
+      # fraction of full debug info's size (as in rust.yml).
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - run: scripts/lazy-read-sweep.sh --keep sweep-out
+      # sites: every logged site; unlisted: the ones no line allows;
+      # unused: lines no site used; lazy.log, eager.log: the test runs.
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: lazy-read-sweep-${{ github.run_number }}
+          path: sweep-out/
+          if-no-files-found: warn
+          retention-days: 30
