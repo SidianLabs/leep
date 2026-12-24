@@ -12,7 +12,7 @@ command's options with examples for the common ones.
 
 | Group | Commands |
 |---|---|
-| Work | `clone`, `init`, `checkout`, `status`, `diff`, `commit`, `amend`, `stash`, `restore`, `apply`, `resolve`, `reset`, `sync`, `land` |
+| Work | `clone`, `init`, `checkout`, `status`, `files`, `diff`, `commit`, `amend`, `stash`, `restore`, `apply`, `resolve`, `reset`, `sync`, `land` |
 | Branches | `branch`, `switch`, `tag`, `merge`, `rebase`, `restack`, `cherry-pick`, `revert` |
 | History | `log`, `show`, `bisect`, `cat`, `blame`, `last-change`, `search`, `provenance`, `merge-base`, `refs`, `reflog` |
 | Review | `review` (`approve`, `reject`, `withdraw`, `status`, `list`, `request`, `inbox`, `cancel`, `show`), `reviews`, `checks` (`post`, `status`, `ref`, `culprits`) |
@@ -208,6 +208,21 @@ where a rule matches it. That commit says so in one line on stderr,
 `note: this commit takes in PATH, which an ignore rule matches: the merge
 added it`, and with `--json` lists such paths in `ignored_paths` (absent
 when there are none).
+
+## Listing tracked files
+
+`leep files [PATH...]` prints, one per line and sorted, the repository path
+of every file a commit here would record: the base's files as the working
+copy recorded them, with uncommitted adds and edits, without uncommitted
+deletes, and without files an ignore rule hides (above). It reads only
+`.leep` and the disk and sends no request, so it works offline. Paths are
+relative to the current directory, files or directories. `--json` prints
+`{rev: null, files: [{path, kind, size}]}`, with the sizes on disk now.
+
+A sparse working copy lists only its prefixes, says so on stderr, and adds
+`prefixes` to the JSON. `leep files --rev REV [PATH...]` (`-r`) lists a
+revision's files from the server instead (`/v1/files`), and `rev` is its
+id; `--rev @` is the base's whole tree.
 
 ## Author of new changesets
 

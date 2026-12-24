@@ -13,7 +13,7 @@ use crate::cache::Cache;
 use crate::client::Client;
 use crate::commands::{
     agent, amend, apply, auth, bisect, branch, cache as cache_cmd, checkout, checks, clone, commit,
-    completions, config, context, diff, env, history, init, keygen, land, merge, note, pick,
+    completions, config, context, diff, env, files, history, init, keygen, land, merge, note, pick,
     rebase, reflog, reset, resolve, restack, restore, review, search, session, squash, stash,
     status, upgrade, watch, Ctx, Remote,
 };
@@ -106,6 +106,9 @@ pub enum Command {
     /// Take a patch (from `leep diff` or `git diff`) into the working files.
     #[command(after_help = help::APPLY)]
     Apply(apply::ApplyArgs),
+    /// List the files Leep tracks here (no request), or at a revision
+    #[command(after_help = help::FILES)]
+    Files(files::FilesArgs),
     /// Mark conflicted files as resolved so they can be committed.
     #[command(after_help = help::RESOLVE)]
     Resolve(resolve::ResolveArgs),
@@ -944,6 +947,7 @@ fn run_with(
         Command::Stash(a) => stash::run(&mut ctx, a),
         Command::Restore(a) => restore::run(&mut ctx, a),
         Command::Apply(a) => apply::run(&mut ctx, a),
+        Command::Files(a) => files::run(&ctx, a),
         Command::Resolve(a) => resolve::run(&mut ctx, a),
         Command::Reset(a) => reset::run(&mut ctx, a),
         Command::Merge(a) => merge::run(&mut ctx, a),
