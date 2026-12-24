@@ -67,8 +67,8 @@ init` sent the agent token of whatever agent environment was around.
   command: the server `LEEP_SERVER` names, else the working copy's, else
   the one `--server` names, else none, and then `LEEP_TOKEN` and
   `LEEP_EXTRA_HEADERS` go to no saved server. A login whose server then
-  refuses says that `LEEP_EXTRA_HEADERS` was not sent there and that
-  `LEEP_SERVER` names the server it is for. `auth login` and `auth
+  refuses says that `LEEP_EXTRA_HEADERS` was not sent there, and names
+  the owner used and why, or says there is none. `auth login` and `auth
   agent` say what they hold back, and name it when they are refused.
 - **`leep config server URL`** treats the new address as the folder's
   own and never sends the folder's or the agent's token to it. While

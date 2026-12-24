@@ -503,6 +503,22 @@ struct StatusOut {
     token_source: Option<TokenSource>,
 }
 
+/// Whose `LEEP_EXTRA_HEADERS` are, for the state of a login they were
+/// not sent to: the owner is fixed once per command, by `LEEP_SERVER`,
+/// the folder or `--server`, or there is none.
+fn headers_owner(owner: Option<&crate::credentials::Owner>) -> String {
+    match owner {
+        Some(o) => format!(
+            "they are for {} ({})",
+            crate::server_match::shown(&o.server),
+            o.why
+        ),
+        None => {
+            "they are for no server named here (set LEEP_SERVER to the server they are for)".into()
+        }
+    }
+}
+
 fn status(ctx: &AuthCtx) -> Result<i32> {
     let path = store_path()?;
     let hosts = Hosts::load(&path)?;
@@ -522,7 +538,8 @@ fn status(ctx: &AuthCtx) -> Result<i32> {
         let headers_held = creds
             .held
             .iter()
-            .any(|(kind, _)| *kind == crate::credentials::Kind::ExtraHeaders);
+            .find(|(kind, _)| *kind == crate::credentials::Kind::ExtraHeaders)
+            .map(|(_, owner)| headers_owner(owner.as_ref()));
         let s = match Client::with_credentials(url, Some(&e.token), extra.as_deref()).whoami() {
             Ok(w) => HostStatus {
                 server: leep_core::redact::without_credentials(k),
@@ -538,11 +555,9 @@ fn status(ctx: &AuthCtx) -> Result<i32> {
                 kind: None,
                 state: {
                     let mut state = leep_core::redact::text(&err.to_string());
-                    if headers_held {
-                        state.push_str(
-                            "; LEEP_EXTRA_HEADERS was not sent here: LEEP_SERVER names the \
-                             server it is for",
-                        );
+                    if let Some(whose) = &headers_held {
+                        state.push_str("; LEEP_EXTRA_HEADERS was not sent here: ");
+                        state.push_str(whose);
                     }
                     state
                 },

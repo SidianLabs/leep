@@ -360,7 +360,7 @@ fn run(
         stale
             .iter()
             .map(|p| (p, None))
-            .chain(todo.iter().map(|(p, i)| (*p, Some(i.content))))
+            .chain(todo.iter().map(|(p, i)| (*p, Some((i.content, i.kind)))))
             .map(|(p, want)| {
                 let e = Expect::of(seen_dirty.get(p), ctx.wc.state.files.get(p), want);
                 (p.clone(), e)
@@ -470,21 +470,25 @@ pub(crate) enum Expect {
     /// `removing`, the checkout deletes it, so finding it gone is fine.
     Recorded(FileState, bool),
     /// What is there (`None`: nothing) per status, or for an untracked
-    /// path; either way the target's content (`want`) is fine too, as
-    /// the checks before allowed a file already holding it. The record, if
+    /// path; either way the target's content and kind (`want`) are fine
+    /// too, as the checks before allowed a file already holding them. The record, if
     /// tracked, gives the kind where the file system keeps no exec bit, as
     /// it did for status; never its size and time, so the file is hashed.
-    Seen(Option<(Hash, FileKind)>, Option<Hash>, Option<FileState>),
+    Seen(
+        Option<(Hash, FileKind)>,
+        Option<(Hash, FileKind)>,
+        Option<FileState>,
+    ),
 }
 
 impl Expect {
     /// What a path about to be written or removed (or, with `want`, given
-    /// the target's content) should still hold: what status reported
+    /// the target's content and kind) should still hold: what status reported
     /// there (`seen`, if it reported the path), else its record.
     pub(crate) fn of(
         seen: Option<&Option<(Hash, FileKind)>>,
         rec: Option<&FileState>,
-        want: Option<Hash>,
+        want: Option<(Hash, FileKind)>,
     ) -> Expect {
         let unverified = || rec.map(|r| FileState::unverified(r.content, r.kind, r.size));
         match (seen, rec) {
@@ -523,7 +527,10 @@ impl Expect {
             Expect::Recorded(rec, _) => scan_file(&abs, &md, Some(rec))
                 .is_ok_and(|now| now.content == rec.content && now.kind == rec.kind),
             Expect::Seen(seen, want, rec) => scan_file(&abs, &md, rec.as_ref()).is_ok_and(|now| {
-                *seen == Some((now.content, now.kind)) || *want == Some(now.content)
+                *seen == Some((now.content, now.kind))
+                    || want.is_some_and(|(content, kind)| {
+                        content == now.content && same_kind(now.kind, kind)
+                    })
             }),
         }
     }
@@ -1978,10 +1985,33 @@ mod tests {
             mtime_ns: 1,
         };
         let seen = Some((Hash::of_blob(b"edited\n"), FileKind::Executable));
-        let e = Expect::of(Some(&seen), Some(&rec), Some(Hash::of_blob(b"target\n")));
+        let want = (Hash::of_blob(b"target\n"), FileKind::Executable);
+        let e = Expect::of(Some(&seen), Some(&rec), Some(want));
         assert!(e.holds(&wc, "run.sh"), "{e:?}");
         fs::write(&abs, "edited again\n").unwrap();
         assert!(!e.holds(&wc, "run.sh"), "a real edit is still seen");
+    }
+
+    /// A file changed since status to the target's content still holds
+    /// only with the target's kind: a mode change made meanwhile is an
+    /// edit the write would lose.
+    #[cfg(unix)]
+    #[test]
+    fn the_targets_content_with_another_kind_does_not_hold() {
+        let d = tempfile::tempdir().unwrap();
+        let wc = crate::state::WorkCopy::init(
+            d.path(),
+            serde_json::from_str(r#"{"server":"http://127.0.0.1:1"}"#).unwrap(),
+        )
+        .unwrap();
+        let abs = d.path().join("f.txt");
+        let seen = Some((Hash::of_blob(b"edited\n"), FileKind::Regular));
+        let want = (Hash::of_blob(b"target\n"), FileKind::Regular);
+        let e = Expect::of(Some(&seen), None, Some(want));
+        fs::write(&abs, "target\n").unwrap();
+        assert!(e.holds(&wc, "f.txt"), "the target as it is: {e:?}");
+        set_exec(&abs, true).unwrap();
+        assert!(!e.holds(&wc, "f.txt"), "the target made executable");
     }
 
     /// A record naming a path through `..`, or through a folder that is

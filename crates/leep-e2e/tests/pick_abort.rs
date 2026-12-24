@@ -521,6 +521,38 @@ fn a_commit_names_a_file_it_created_where_an_ignore_rule_matches() {
 }
 
 #[test]
+fn a_commit_says_a_file_it_created_was_changed_since_where_an_ignore_rule_matches() {
+    for op in ["cherry-pick", "merge"] {
+        let s = stopped(op);
+        write(&s.wc, ".gitignore", "a_new.txt\n");
+        write(&s.wc, "a_new.txt", "the user's own\n");
+        write(&s.wc, "f.txt", "1\nresolved\n3\n");
+        s.client.ok(&s.wc, &["resolve", "f.txt"]);
+        let out = s.client.run(&s.wc, &["--json", "commit", "-m", "resolved"]);
+        assert_eq!(out.status.code(), Some(0), "{op}: {}", stderr(&out));
+        let note: Vec<String> = stderr(&out)
+            .lines()
+            .filter(|l| l.contains("ignore rule"))
+            .map(str::to_string)
+            .collect();
+        assert_eq!(
+            note,
+            [format!(
+                "note: this commit takes in a_new.txt, which an ignore rule matches: the {op} \
+                 added it, and it was changed since"
+            )],
+            "{op}"
+        );
+        let doc: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+        assert_eq!(
+            doc["ignored_paths"],
+            serde_json::json!(["a_new.txt"]),
+            "{op}"
+        );
+    }
+}
+
+#[test]
 fn a_commit_names_a_file_a_revert_brought_back_where_an_ignore_rule_matches() {
     let (s, _) = setup("revert");
     fs::remove_file(s.wc.join("g.txt")).unwrap();

@@ -190,7 +190,6 @@ impl Plan {
     }
 }
 
-/// The JSON fields that say what a run took as on the target.
 /// The paths an ignore rule matches that this restack's resolutions took
 /// in (said on stderr as each was committed).
 fn ignored_field(j: &RestackState, doc: &mut serde_json::Value) {
@@ -199,6 +198,7 @@ fn ignored_field(j: &RestackState, doc: &mut serde_json::Value) {
     }
 }
 
+/// The JSON fields that say what a run took as on the target.
 fn taken_fields(t: Option<&Taken>, doc: &mut serde_json::Value) {
     let (Some(t), Some(map)) = (t, doc.as_object_mut()) else {
         return;

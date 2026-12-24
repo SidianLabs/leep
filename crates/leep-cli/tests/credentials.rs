@@ -479,16 +479,25 @@ fn auth_status_sends_the_headers_only_to_the_server_they_belong_to() {
         lines[0]
     );
     // The login refused there says the headers were not sent.
-    let shown = text(&out.stdout);
-    let line = shown.lines().find(|l| l.contains(&b)).unwrap_or_default();
-    assert!(
-        line.contains("LEEP_EXTRA_HEADERS was not sent here: LEEP_SERVER names the server"),
-        "{shown}"
+    let refused = |out: &std::process::Output| {
+        let shown = text(&out.stdout);
+        let line = shown.lines().find(|l| l.contains(&b)).unwrap_or_default();
+        line.split_once("LEEP_EXTRA_HEADERS was not sent here: ")
+            .map(|(_, why)| why.to_string())
+            .unwrap_or_else(|| panic!("{shown}"))
+    };
+    assert_eq!(
+        refused(&out),
+        "they are for no server named here (set LEEP_SERVER to the server they are for)"
     );
     // --server names one: only that one gets them.
-    let (_, lines) = status(&outside, &["--server", &a, "auth", "status"], &[headers]);
+    let (out, lines) = status(&outside, &["--server", &a, "auth", "status"], &[headers]);
     assert!(env.gate_seen(&env.ours) && !env.gate_seen(&env.other));
     assert!(lines[0].contains("(the server named)"), "{lines:?}");
+    assert_eq!(
+        refused(&out),
+        format!("they are for {a} (the server named)")
+    );
     // LEEP_SERVER names one: the same.
     let (_, lines) = status(
         &outside,
@@ -497,10 +506,20 @@ fn auth_status_sends_the_headers_only_to_the_server_they_belong_to() {
     );
     assert!(!env.gate_seen(&env.ours) && env.gate_seen(&env.other));
     assert!(lines[0].contains("(LEEP_SERVER)"), "{lines:?}");
+    let (out, _) = status(
+        &outside,
+        &["auth", "status"],
+        &[headers, ("LEEP_SERVER", &a)],
+    );
+    assert_eq!(refused(&out), format!("they are for {a} (LEEP_SERVER)"));
     // Inside a folder of `ours`: they are its.
-    let (_, lines) = status(&env.repo(), &["auth", "status"], &[headers]);
+    let (out, lines) = status(&env.repo(), &["auth", "status"], &[headers]);
     assert!(env.gate_seen(&env.ours) && !env.gate_seen(&env.other));
     assert!(lines[0].contains("(this folder's server)"), "{lines:?}");
+    assert_eq!(
+        refused(&out),
+        format!("they are for {a} (this folder's server)")
+    );
     // Each saved login's own token goes to its own server only.
     for s in env.seen(&env.ours) {
         assert_ne!(s.auth, bearer(SAVED_OTHER));

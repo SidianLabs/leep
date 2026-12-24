@@ -138,6 +138,60 @@ fn resolving(ctx: &Ctx, plain: bool) -> Option<&ResolvingLand> {
         .filter(|r| plain && ctx.wc.state.base == Some(r.onto))
 }
 
+/// Says which files the commit takes in that an ignore rule matches,
+/// telling those the merge or pick wrote from those changed since it did.
+fn note_ignored(ctx: &Ctx, st: &Status) {
+    let state = &ctx.wc.state;
+    let wrote = state
+        .merge_in_progress
+        .as_ref()
+        .and_then(|m| m.wrote.as_ref())
+        .or_else(|| {
+            state
+                .pick_in_progress
+                .as_ref()
+                .and_then(|p| p.wrote.as_ref())
+        })
+        .or(state.restack.as_ref().map(|r| &r.stop_paths));
+    let (changed, as_written): (Vec<_>, Vec<_>) = st
+        .entries
+        .iter()
+        .filter(|e| st.ignored.contains(&e.path))
+        .partition(|e| {
+            let now = e.now.as_ref().map(|n| n.content);
+            wrote
+                .and_then(|w| w.get(&e.path))
+                .is_some_and(|w| *w != now)
+        });
+    let op = state.stopped_op().unwrap_or("merge");
+    let list = |es: &[&StatusEntry]| {
+        es.iter()
+            .map(|e| crate::fmt::one_line(&e.path))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    if !as_written.is_empty() {
+        eprintln!(
+            "note: this commit takes in {}, which an ignore rule matches: the {op} added {}",
+            list(&as_written),
+            if as_written.len() == 1 { "it" } else { "them" }
+        );
+    }
+    if !changed.is_empty() {
+        eprintln!(
+            "note: this commit takes in {}, which an ignore rule matches: the {op} added {}, \
+             and {} changed since",
+            list(&changed),
+            if changed.len() == 1 { "it" } else { "them" },
+            if changed.len() == 1 {
+                "it was"
+            } else {
+                "they were"
+            }
+        );
+    }
+}
+
 pub fn run(ctx: &mut Ctx, args: &CommitArgs) -> Result<i32> {
     make(ctx, args, true).map(|_| 0)
 }
@@ -226,12 +280,7 @@ fn make(ctx: &mut Ctx, args: &CommitArgs, say: bool) -> Result<(ChangesetId, Vec
         .map(|e| e.path.clone())
         .collect();
     if !ignored.is_empty() {
-        let op = ctx.wc.state.stopped_op().unwrap_or("merge");
-        eprintln!(
-            "note: this commit takes in {}, which an ignore rule matches: the {op} added {}",
-            ignored.join(", "),
-            if ignored.len() == 1 { "it" } else { "them" }
-        );
+        note_ignored(ctx, &st);
     }
     super::status::warn_old_temp_files(ctx, &st, "committing");
 

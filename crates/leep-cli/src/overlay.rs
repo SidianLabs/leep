@@ -815,7 +815,7 @@ fn expectations(
         .unwrap_or_default();
     todo.iter()
         .map(|p| {
-            let want = plan.want.get(p.as_str()).map(Want::hash);
+            let want = plan.want.get(p.as_str()).map(|w| (w.hash(), w.kind()));
             let e = Expect::of(
                 reported.get(p.as_str()),
                 ctx.wc.state.files.get(p.as_str()),
