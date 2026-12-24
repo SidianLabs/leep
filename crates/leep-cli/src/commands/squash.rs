@@ -508,7 +508,7 @@ fn create_claiming(
 
 /// The branch's head on the server is what was checked and reviewed. Local
 /// commits were not, and commits someone else landed there would be dropped.
-fn check_at_branch_head(ctx: &Ctx, branch: &str, tip: ChangesetId) -> Result<()> {
+pub(crate) fn check_at_branch_head(ctx: &Ctx, branch: &str, tip: ChangesetId) -> Result<()> {
     let Some(head) = ctx.client.get_ref(branch)?.target else {
         return Err(CliError::user(format!(
             "{branch} is not on the server yet, so nothing has been checked there"

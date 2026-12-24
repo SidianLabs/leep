@@ -80,6 +80,8 @@ pub fn refuses(cmd: &Command) -> Option<&'static str> {
         Command::Merge(_) => Some("merge --abort"),
         Command::CherryPick(_) => Some("cherry-pick --abort"),
         Command::Revert(_) => Some("revert --abort"),
+        // Puts back the files from the server's blobs.
+        Command::Restack(_) => Some("restack --abort"),
         Command::Bisect(BisectCmd::Log) => None,
         Command::Bisect(_) => Some("bisect"),
         Command::Workspace(WorkspaceCmd::Add(_)) => Some("workspace add"),
