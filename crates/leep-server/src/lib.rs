@@ -2119,8 +2119,9 @@ async fn land(
         let resp = resp?;
         // Notices first: the hook below ends the landing session. Both
         // reuse what the land read.
-        let answer =
+        let mut answer =
             sessions::land_answer(&repo, req.changeset, actor, &headers, resp, &facts).await;
+        reported(&mut answer, &facts);
         sessions::after_land(
             &repo,
             req.changeset,
@@ -2146,7 +2147,7 @@ async fn land(
     Ok(
         match leep_derive::land_priority::scope(
             person,
-            repo.land_coordinated(
+            repo.land_coordinated_facts(
                 req.changeset,
                 &req.target_ref,
                 actor,
@@ -2158,12 +2159,14 @@ async fn land(
         )
         .await?
         {
-            Coordinated::Landed(r) => {
+            Coordinated::Landed((r, landed)) => {
                 // Notices first: the hook below ends the landing session.
-                // A land coordinated by another server: its facts stayed there.
+                // The hooks run as before, without this land's facts; only
+                // what it reports goes into the answer.
                 let facts = leep_derive::LandFacts::default();
-                let answer =
+                let mut answer =
                     sessions::land_answer(&repo, req.changeset, actor, &headers, r, &facts).await;
+                reported(&mut answer, &landed);
                 sessions::after_land(
                     &repo,
                     req.changeset,
@@ -2186,6 +2189,15 @@ async fn land(
             Coordinated::NotLeader => coord::not_leader(),
         },
     )
+}
+
+/// A landed answer says whether the land moved the ref and what it left
+/// out (ADR 0135), when the land knew; other answers carry neither.
+fn reported(answer: &mut leep_core::api::LandAnswer, facts: &leep_derive::LandFacts) {
+    if matches!(answer.answer, leep_core::api::LandResponse::Landed { .. }) {
+        answer.moved = facts.moved;
+        answer.skipped = facts.skipped.clone();
+    }
 }
 
 #[cfg(test)]
