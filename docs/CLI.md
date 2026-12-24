@@ -23,7 +23,7 @@ Global options, accepted by every command and listed only in `leep --help`:
 
 | Option | Effect |
 |---|---|
-| `--server URL` | Server URL; overrides `LEEP_SERVER`, which overrides `.leep/config.json`. |
+| `--server URL` | Server URL; overrides `LEEP_SERVER` and `.leep/config.json`, and is never checked against either. |
 | `--token TOKEN` | Bearer token; overrides `LEEP_TOKEN`, the agent environment's token file, `.leep/config.json` and the stored login, in that order (see "Where the token comes from"). Prefer `LEEP_TOKEN`: a flag is visible in process listings. |
 | `--json` | Print results as JSON (usually the raw `/v1` response), and errors as one JSON document (below). |
 | `--color WHEN` | `auto` (default), `always` or `never`; see "Colour and paging". |
@@ -229,9 +229,11 @@ whose user is `user`, would all commit under it.
 Blank values count as unset. `amend` keeps the author unless given
 `--author`.
 
-`leep config` reads and writes Leep's own settings: `author`, and
-`land.require-ref` (see "Naming the ref of every land"). Any other key is a
-usage error (exit 2) that lists the supported ones. It needs no server.
+`leep config` reads and writes Leep's own settings: `author`,
+`land.require-ref` (see "Naming the ref of every land"), and `server`
+(see "LEEP_SERVER and a working copy's server"). Any other key is a
+usage error (exit 2) that lists the supported ones. Only setting `server`
+asks a server.
 
 | Command | Effect |
 |---|---|
@@ -246,6 +248,73 @@ one of `env`, `repo`, `user`, `git`, `login`, or `server` when nothing local
 names an author (then `author` is `null`); after a set or unset it is the
 level written (`repo` or `user`). A value with a line break or another
 control character is refused (exit 1); so is an empty one: use `--unset`.
+
+## LEEP_SERVER and a working copy's server
+
+A working copy records its server in `.leep/config.json`. `LEEP_SERVER`
+naming another one is usually an environment exported for a different
+checkout, so, without `--server`
+([ADR 0136](adr/0136-leep-server-against-the-working-copy.md)):
+
+- **Refused** before any request, exit 1, `--json` code
+  `server_mismatch`, naming both servers: every command that writes to
+  the server or writes the working files or folders from what it answers.
+  That is `commit`, `amend`, `land`, `sync`, `rebase`, `merge`,
+  `cherry-pick` and `revert` (with or without `--abort`), `switch` (and
+  `-c`), `checkout`, `restore`, `reset`, `apply`, `resolve --ours` and
+  `--theirs`, `bisect` except `bisect log`, `branch NAME`, `tag NAME`,
+  `undo`, `stash` except `stash list` and `stash show`, `review approve`,
+  `reject`, `withdraw`, `request` and `cancel`, `checks post`,
+  `session start`, `update` and `end`, `note add`, `retract`, `report`
+  and `endorse`, `work start`, `agent spawn` and `revoke`, `workspace add`
+  and `remove`, and `auth agent`.
+- **One warning**, `leep: warning: LEEP_SERVER (...) is not this working
+  copy's server (...)` on stderr, then the command reads from
+  `LEEP_SERVER` as before, its stdout and exit code unchanged: every other
+  command that runs in a working copy and asks a server (`status`, `log`,
+  `show`, `cat`, `diff`, `refs`, `whoami`, `review status`, `note list`,
+  ...), and `auth login`, `auth status`, `auth token` and `auth logout`.
+  `auth login` is let through: it sends only the token it is given or
+  gets, and keeps it for the server it names.
+- **Not checked**, and no warning: commands that need no server or no
+  working copy (`init`, `clone`, `keygen`, `completions`, `cache`,
+  `private`, `env`, and `config`, whose `server` key asks only the address
+  it is given), and `upgrade`, which downloads from the release site and,
+  for a release on `LEEP_SERVER`'s own origin, may send the working
+  copy's token there (open until the token change, ADR 0136).
+- A working copy that is there but cannot be read (a broken
+  `.leep/config.json`), or a current directory that cannot be read,
+  cannot be shown to match: the commands above refuse, saying so, and the
+  others warn. Outside any working copy nothing is checked.
+- `--server URL` is always meant and is not checked, except by
+  `workspace add`: a workspace records its origin's server, so
+  `--server` naming another server is refused before anything is made.
+
+The two match when they name the same address: scheme and host without
+case, `:443` or `:80` as no port, without a trailing slash, the same path.
+`https` for a recorded `http` of the same host matches; the reverse does
+not. Names are not resolved, so `localhost` and `127.0.0.1` are two
+servers. Credentials are never printed.
+
+When the server really moved, `leep config server URL` records the new
+address. It takes the working copy lock, and refuses without a base, or
+unless the new address answers for the base changeset with that changeset
+(its id and its hash). It asks with `--token` (used, never stored),
+`LEEP_TOKEN`, or a login stored for the new address; never with the token
+in `.leep/config.json` or the agent environment's token file, which were
+for the old one. `LEEP_EXTRA_HEADERS` go with that request, as with every
+request, so a mistyped address receives them. Afterwards it says when
+`.leep/config.json` or the agent environment keeps a token, which later
+commands then send to the new address, and when linked workspaces (`leep
+workspace list`) still name the old address (`workspaces_left` in
+`--json`): run it in each. Nothing the probed address chooses is shown
+or kept: a failure is told in Leep's own words (the HTTP status, no
+answer, the host of a redirect elsewhere, or "did not answer as a Leep
+server with this base"), never with the answer's text, and its version
+and features headers are not read, so they reach neither the version
+note nor `version-check.json`. `leep
+config server` prints the recorded address; `--global` and `--unset` are
+refused.
 
 ## Commit messages
 
@@ -443,7 +512,7 @@ of the operator's and no server stores it
 
 | Command | Effect |
 |---|---|
-| `leep whoami` | The principal on the first line alone, then `kind`, `role`, `lineage` (root `>` ... `>` you, for a delegated identity), the grants (`refs`, `paths`: `any` when unrestricted; `checks`; `may review`, `may spawn`), `expires` (UTC and how long from now, or `never`), then what is known here: `server: URL (from --server \| LEEP_SERVER \| this working copy's .leep/config.json)`, `token: from SOURCE` (see below; `none` when no token is sent), `working copy: DIR, ref REF, base ID`, and the session key and model in force with where each comes from. When the server cannot be asked or refuses the token, it prints the local lines on stderr before the error, so the server asked and the token sent are always named. `--json` prints `GET /v1/whoami` plus `local: {server, server_source, token_source, token_file?, working_copy, target_ref, base, session, model}`. Works outside a working copy. |
+| `leep whoami` | The principal on the first line alone, then `kind`, `role`, `lineage` (root `>` ... `>` you, for a delegated identity), the grants (`refs`, `paths`: `any` when unrestricted; `checks`; `may review`, `may spawn`), `expires` (UTC and how long from now, or `never`), then what is known here: `server: URL (from --server \| LEEP_SERVER \| this working copy's .leep/config.json)`, `token: from SOURCE` (see below; `none` when no token is sent), `working copy: DIR, ref REF, base ID`, and the session key and model in force with where each comes from. When the server cannot be asked or refuses the token, it prints the local lines on stderr before the error, so the server asked and the token sent are always named. `--json` prints `GET /v1/whoami` plus `local: {server, server_source, token_source, token_file?, working_copy, recorded_server?, server_mismatch, target_ref, base, session, model}`; in a working copy whose server `LEEP_SERVER` does not name, a `mismatch:` line names both. Works outside a working copy. |
 | `leep agent spawn NAME [--ttl D] [--role read\|write] [--ref P]... [--path P]... [--check C]... [--review] [--spawn] [--token-file F]` | Make `<you>/NAME` with at most your own grants (the server refuses wider ones). `--ttl` takes seconds or a number with `s`, `m`, `h` or `d`. Prints the name, grants, expiry and `token: ...` once; no server keeps it. The same identity works on every server that lists the operator's signing key. A server without the signing key spawns nothing (exit 1, `login_unavailable`). With `--token-file F` the token goes to a new file of mode 0600 instead (an existing file is refused before anything is made) and is printed nowhere. `--json` prints the server's answer: `agent` (`name`, `grants`, `expires`), `lineage` and `token` (or `token_file`). |
 | `leep agent list [--all]` | Since ADR 0119 no server stores identities, so the server refuses (exit 1) and says so; `leep whoami` with a child's token shows its grants. |
 | `leep agent revoke NAME` | Refused likewise (exit 1): the operator revokes a name, and everything under it, in the tokens file's `signed.revoked`. Tokens are short-lived (an hour by default). |
@@ -1606,13 +1675,17 @@ cherry-pick, revert, stash apply, sync or land) that is killed while
 writing cannot undo them: the files it was about to write were recorded
 first, so until `leep checkout --force BASE` puts the base's files back,
 `leep status`, `leep commit`, `leep squash`, `leep checkout` without
-`--force` and the commands that write files refuse and name them. That
-checkout discards every uncommitted edit in the working copy, not only
-these files: copy any edit you want to keep elsewhere first. Files among
-them the base does not have stay, and are yours to delete. If the command
-was a `leep sync` that had taken a snapshot of your edits, the refusal does
-not name the snapshot. A merge or pick cut off this way is not recorded,
-so run it again. `leep restore PATH` puts a file back to its base version.
+`--force`, `leep restore`, `leep resolve` and the commands that write
+files refuse and name them. That checkout also drops every other
+uncommitted edit in the working copy, not only these files: copy the files
+you changed out of the folder first (`leep diff --stat` lists them). Files
+among them the base does not have stay, and are yours to delete. If the
+command was a `leep sync` that had taken a snapshot of your edits, the
+refusal does not name the snapshot. A merge, cherry-pick or revert is
+recorded with the files before its first write, so one cut off this way is
+refused with `leep merge --abort` (or `cherry-pick`, `revert`) instead,
+which puts back only what it wrote and keeps every other change
+("Giving up a merge, cherry-pick or revert" below).
 
 ## Resolving a conflicted file
 
@@ -1644,6 +1717,48 @@ sides changed identically does not make the lines next to it conflict
 ([ADR 0071](adr/0071-criss-cross-merges-check-every-base.md) covers the
 criss-cross case: a file one side never touched after both lines merged
 the same work).
+
+## Giving up a merge, cherry-pick or revert
+
+`leep merge --abort`, `leep cherry-pick --abort` and `leep revert --abort`
+throw away only what the operation wrote: each path it wrote or removed goes
+back as the base has it, with any edits made to it since, and each file it
+created is removed, an ignored one too. Every other change stays as it is,
+and the output names both lists: `Aborted the cherry-pick; ... (2 changes
+discarded: a.txt, b.txt)`, then `Kept as they are, as the cherry-pick did not
+write them: c.txt`. `--json` gives `discarded` (the count of the discarded
+paths only), `discarded_paths`, `kept_paths`, `not_reached_paths` and
+`sure`.
+
+The operation records every path it writes, with the content it writes
+there, before its first write. When it was cut off while writing, a path goes
+back only where the disk holds what the operation wrote there; one it had not
+reached yet, or one edited since, is kept and named (`Kept as they are, as the
+cherry-pick was cut off before it wrote them or they were edited since`).
+The abort records the paths it puts back before its first write, too: while
+it is cut off, other commands refuse and name `leep cherry-pick --abort`,
+which runs it again to the end. Each path is looked at again just before it is
+written, so a file edited after the abort looked at it is not written over:
+the abort stops and says so, and running it again keeps that file. The list
+of discarded paths is recorded before the first write as well, so the run
+that finishes a cut-off abort names what the earlier run threw away along
+with its own. While a write is cut off, `leep restore` and `leep resolve`
+refuse too.
+
+When the operation stops part way and cannot put back every file it wrote
+(a folder that became read-only, say), it stays recorded with them, so
+`leep cherry-pick --abort` (or `merge`, `revert`) puts them back later and
+keeps every other change; the hint names it.
+
+A stop recorded by an older leep, which did not record every path it wrote
+(`sure` is `false`), still throws away, and names as discarded, the edits
+of the paths it conflicted on and of the files it added: those it knows it
+wrote. An edit of any other path is kept, as the abort cannot tell whether
+the operation wrote it, and the output says so. An older leep cut off while
+writing left no record of the operation: commands then refuse and name
+`leep checkout --force`, which also drops every other uncommitted edit, so
+copy the files you changed (`leep diff --stat` lists them) out of the folder
+first.
 
 ## Resolving a conflicted land
 
@@ -2108,6 +2223,7 @@ line, in addition to the usual text on stderr:
 | `not_found` | 4 | Something named does not exist. |
 | `conflict` | 5 | Conflicts to resolve, or (with `retryable: true`) a concurrent update that won. |
 | `nothing_to_do` | 6 | Nothing to record. |
+| `server_mismatch` | 1 | `LEEP_SERVER` names another server than the working copy's, or the working copy cannot be read to tell, and the command would write; or `workspace add --server` names another server. Nothing was sent (ADR 0136). |
 
 When the server named the error (servers since error codes; see
 [FORMATS.md](FORMATS.md), "Error codes"), the object also carries
@@ -2199,7 +2315,7 @@ changeset yet (exit 1: commit first, or name a ref).
 
   | Variable | Effect |
   |---|---|
-  | `LEEP_SERVER` | Server URL; `--server` overrides it, and it overrides `.leep/config.json`. |
+  | `LEEP_SERVER` | Server URL; `--server` overrides it. In a working copy whose recorded server it does not name, commands that write refuse and others warn (see "LEEP_SERVER and a working copy's server"). |
   | `LEEP_TOKEN` | Bearer token; `--token` overrides it, and it overrides the agent environment's token file, `.leep/config.json` and the stored login. |
   | `LEEP_GITHUB_URL` | For tests only: the GitHub web origin (default `https://github.com`) that `leep auth login` asks for a device code and polls, when the server logs in with GitHub. Never set it in real use: the login would go to another site. |
   | `LEEP_AGENT_ENV` | The agent environment file to use instead of the working copy's `.leep/agent.json` (see "The agent environment"). |

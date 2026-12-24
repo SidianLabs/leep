@@ -32,8 +32,8 @@ pub struct CherryPickArgs {
     /// Changeset to copy onto the base: branch, tag, changeset id or `@`.
     #[arg(required_unless_present = "abort")]
     pub rev: Option<String>,
-    /// Give up a cherry-pick that stopped on conflicts and restore the
-    /// working copy.
+    /// Give up a cherry-pick that stopped on conflicts: put back what it
+    /// wrote and keep every other change.
     #[arg(long)]
     pub abort: bool,
     /// Sign a clean result with this private key file. After a conflict, sign
@@ -47,7 +47,8 @@ pub struct RevertArgs {
     /// Changeset to undo: branch, tag, changeset id or `@`.
     #[arg(required_unless_present = "abort")]
     pub rev: Option<String>,
-    /// Give up a revert that stopped on conflicts and restore the working copy.
+    /// Give up a revert that stopped on conflicts: put back what it wrote and
+    /// keep every other change.
     #[arg(long)]
     pub abort: bool,
     /// Author of the revert (default as for `commit --author`).
@@ -274,6 +275,7 @@ fn finish(
                 message: pick.message.clone(),
                 revert: pick.revert,
                 added: added_paths(&plan),
+                wrote: None,
             }));
             let stats = overlay::apply(ctx, &plan, None)?;
             // For a revert the other side is the inverse change.
@@ -335,7 +337,7 @@ fn abort_pick(ctx: &mut Ctx, revert: bool) -> Result<i32> {
     ctx.refuse_restacking()?;
     let what = if revert { "revert" } else { "cherry-pick" };
     match ctx.wc.state.pick_in_progress.clone() {
-        Some(p) if p.revert == revert => abort(ctx, what, &p.added),
+        Some(p) if p.revert == revert => abort(ctx, what),
         Some(p) => Err(CliError::user(format!(
             "the operation in progress is a {}; use `leep {} --abort`",
             if p.revert { "revert" } else { "cherry-pick" },

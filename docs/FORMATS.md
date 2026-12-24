@@ -45,6 +45,7 @@ skill.
 | derived `check-v1` | — | `MetaStore.derived`, key = `Hash::of_object("check", changeset_id ‖ check name utf-8)`, value = postcard `Check { check: String, outcome: Outcome, by: String, url: String, summary: String, timestamp: i64 }` (`leep_core::check`); `Outcome` is `Pass` (variant 0) or `Fail` (variant 1), append only; the newest result of one check on one changeset, last write wins; `by` is the posting token, never a body field (ADR 0091) |
 | derived `rebased-origin-v1` | — | `MetaStore.derived`, key = rebased copy id, value = 32 raw bytes (id it was rebased from); written by `Repo::rebase` |
 | derived `squash-of-v1` | — | `MetaStore.derived`, key = squash id, value = postcard `SquashOf { tip: ChangesetId, holds: Vec<ChangesetId> }` (`leep_core::squash_of`): the review ref tip T whose tree the squash has, and T with its ancestors that the squash's parent lacks, newest first, then the ids in the rows of squashes among them (at most 1,000, T first); written only in the store write that first stores the squash, for a `POST /v1/changesets?squash_of=T` claim the server checked, and for the copy a land rebases it into; never for a changeset already stored, never changed while the changeset is stored, replaced with it when it is stored again after a delete; no backfill (ADR 0129) |
+| derived `squash-looks-v1` | — | `MetaStore.derived`, key = squash id, value = postcard `SquashLooks { looks: Vec<[u8; 8]> }` (`leep_core::squash_of`): the look of each changeset the squash's `squash-of-v1` row holds, in that row's order; a look is the first 8 bytes of `Hash::of_object("changeset-look", postcard((author, timestamp, message)))`; written in the same store write as the `squash-of-v1` row, for a claim and for a land's copy of a squash (which takes the original's row), only when every look can be had (a squash of a squash takes the inner squash's looks); deleted with the squash by the sweep; a row whose length differs from the holds is damaged; written for older squashes by `leep-server index-squash-holds` where every look can still be had (ADR 0138) |
 | derived `squash-held-v1` | — | `MetaStore.derived`, key = id of a changeset some squash holds, value = postcard `SquashHeld { squashes: Vec<ChangesetId> }` (`leep_core::squash_of`): every squash whose `squash-of-v1` row names the key, sorted by id, without repeats; an entry is added by compare-and-swap (`cas_derived_many`, 256 rows a call) before the squash's own store write, for a claim and for a land's copy, so an entry can name a squash that was never stored or was swept since (stale: readers and `verify` check the squash's row names the key, and skip it if not); never removed, not by gc either; built for older rows by `leep-server index-squash-holds` (ADR 0129, "Amendment (2026-12-19)") |
 | derived `squash-held-complete-v1` | — | `MetaStore.derived`, one key `Hash::of_object("squash-held", "complete")`, value = `complete`: set by `leep-server index-squash-holds` once every `squash-of-v1` row has its `squash-held-v1` entries, taken away by `--undo`; while it is unset no squash row counts in a merge (ADR 0129) |
 | derived `blob-claim-v1` | — | `MetaStore.derived`, key = blob hash, value = unix seconds as 8-byte big-endian `i64`; deleted by `gc condemn` once older than its grace plus fence (ADR 0012, "Pruning claims") |
@@ -583,6 +584,21 @@ cherry-pick keeps the original's author, message and `extra` plus
 `leep.rebased_from`, and a revert carries `leep.revert_of` (an `extra` key,
 the id of the reverted changeset) and the message `Revert "<first line>"`,
 a blank line and `This reverts <id>.`.
+
+Both later gain the optional `wrote`: an object from each path the operation
+writes or removes to the content hash it writes there (`null`: removed),
+recorded before its first write. `--abort` throws away only those paths, and
+after a cut-off write only where the disk holds that content. Absent in a
+state an older leep wrote; `--abort` then still throws away, and names, the
+edits of the conflicted paths and of the files the operation added, and
+keeps every other edit, which it cannot be sure of. `overlaying` gains the
+optional `aborting` (`true` while an `--abort` puts its paths back; absent
+means `false`), so that a cut-off abort is named as one, and the optional
+`discarded` (the paths the abort throws away, recorded before its first
+write; absent means none), so that the run that finishes a cut-off abort
+names them too. A merge or pick whose write stopped and could not put back
+every file stays recorded next to `overlaying`. An older leep ignores the
+new fields.
 
 ## SQL schema (leep-meta)
 

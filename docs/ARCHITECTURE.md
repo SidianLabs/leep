@@ -1075,7 +1075,17 @@ changesets; a walk cut
 short replays the member, and where the head still has the change, the
 replay lands an empty changeset with the member's message. The head's
 side stops at the origin's generation instead, where a miss only
-replays. A copy made onto a parent that had the change is the change
+replays. A squash (ADR 0129) holds its tip's changesets outside its
+history: once the walk has found nothing, it reads the `squash-of-v1` and
+`squash-looks-v1` rows of what it walked, one batched read of both kinds
+per 256 changesets not read before in the land, and of the changesets they
+name, to any depth, and compares those as above, a held changeset's look
+taken from the looks row, so one swept after its review ref was deleted is
+still compared ([ADR 0138](adr/0138-squashes-store-the-looks-of-what-they-hold.md)).
+A `squash-of-v1` row that does not decode, a named changeset neither
+stored nor in a looks row (a squash made before ADR 0138), or more than
+`HELD_SCAN` held changesets, replays the member. A squash stored without a row (an older server's) is an ordinary
+changeset to the walk. A copy made onto a parent that had the change is the change
 applied again on purpose, a cherry-pick after a revert (of the original or
 of the ref's own copy of it), and lands or conflicts. A copy onto a parent that lacked it is
 skipped even when the head has reverted the origin since, as git skips it;
@@ -1189,6 +1199,11 @@ taken before the cache lock, and `leep cache prune` never takes it.
 `.leep/workspace.json` (in the new one, naming the origin) and
 `.leep/workspaces.json` (in the origin, listing them); `remove` deletes only
 a folder linked both ways ([ADR 0133](adr/0133-workspaces.md)).
+`--server` and `LEEP_SERVER` are read apart: in a working copy whose
+recorded server `LEEP_SERVER` does not name (`server_match.rs`), a command
+that writes refuses before its first request and a read warns once; only
+`leep config server URL` moves a working copy to a new address
+([ADR 0136](adr/0136-leep-server-against-the-working-copy.md), Proposed).
 `leep sync` and `leep rebase` replay local commits with `POST /v1/rebase`
 (`overlay::move_stack`), and first ask `POST /v1/landed-copies` which of
 them the target already holds as server copies, found as a land finds them

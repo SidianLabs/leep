@@ -836,6 +836,8 @@ fn stop(
         message: picked.message.clone(),
         revert: false,
         added: added_paths(&plan),
+        // `overlay::apply` records every path it writes before the first.
+        wrote: None,
     }));
     // Before the first write: what the stop writes is all that --abort may
     // throw away and --continue may commit.

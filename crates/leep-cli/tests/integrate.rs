@@ -582,7 +582,7 @@ fn merge_binary_conflict_keeps_our_file_and_blocks_until_resolved() {
 }
 
 #[test]
-fn merge_abort_restores_the_working_copy_and_removes_what_the_merge_added() {
+fn merge_abort_puts_back_what_the_merge_wrote_and_keeps_other_edits() {
     let mut env = Env::new();
     let (mut ctx, main, _) = text_conflict(&mut env);
     let err = merge::run(
@@ -606,10 +606,14 @@ fn merge_abort_restores_the_working_copy_and_removes_what_the_merge_added() {
     assert!(ctx.wc.state.merge_in_progress.is_none());
     assert!(ctx.wc.state.conflicts.is_empty());
     assert_eq!(read(&ctx, "a.txt"), "a main\n");
-    assert_eq!(read(&ctx, "b.txt"), "b\n");
+    // The merge did not write b.txt, so the edit is kept.
+    assert_eq!(read(&ctx, "b.txt"), "stray edit\n");
     assert!(!exists(&ctx, "c.txt"), "the file the merge added is gone");
-    assert!(status(&ctx.wc).unwrap().is_clean());
+    let st = status(&ctx.wc).unwrap();
+    let changed: Vec<&str> = st.entries.iter().map(|e| e.path.as_str()).collect();
+    assert_eq!(changed, ["b.txt"]);
     assert!(env.reopen(&ctx).wc.state.merge_in_progress.is_none());
+    write(&ctx, "b.txt", "b\n");
     // And the same merge can be started again.
     assert_eq!(merge::run(&mut ctx, &merge_args("feature")).unwrap(), 5);
 }
