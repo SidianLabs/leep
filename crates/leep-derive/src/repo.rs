@@ -241,6 +241,9 @@ pub struct Repo {
     pub(crate) clean_merges: Arc<Mutex<crate::merge::CleanMerges>>,
     /// Seconds an idle session may stay quiet before it is stale (0: never).
     pub(crate) session_stale_after: i64,
+    /// Review refs' changed paths for overlap notices (ADR 0140), shared by
+    /// clones.
+    pub(crate) review_overlaps: Arc<crate::review_overlaps::ReviewOverlaps>,
 }
 
 /// Whether a derivation may go on writing rows: the index lease it derives
@@ -844,6 +847,7 @@ impl Repo {
             default_ref: Arc::from(crate::notices::DEFAULT_TARGET_REF),
             clean_merges: Arc::default(),
             session_stale_after: leep_core::coord::STALE_AFTER_SECS,
+            review_overlaps: Arc::default(),
         }
     }
 

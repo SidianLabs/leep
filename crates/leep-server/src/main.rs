@@ -228,6 +228,12 @@ struct Args {
     /// server's own blames), and takes a `blame` read permit per pass.
     #[arg(long, env = "LEEP_WARM_BLAME_PATHS", default_value_t = leep_derive::blame_warm::TRACKED_PATHS)]
     warm_blame_paths: usize,
+    /// Bytes of open review refs' changed paths kept in memory for overlap
+    /// notices (ADR 0140): a land on a `review/` ref hears of others that
+    /// change its files. Least recently used refs go first; a ref not held
+    /// is worked out again in the background. 0 turns the notices off.
+    #[arg(long, env = "LEEP_REVIEW_OVERLAP_CACHE_BYTES", default_value_t = leep_derive::review_overlaps::DEFAULT_CACHE_BYTES)]
+    review_overlap_cache_bytes: usize,
     /// Changesets a derivation of a missing range (the warmer's catch-up, or
     /// the first query over un-derived history) works on at once (ADR 0050).
     /// Default: the cores, up to 8.
@@ -2873,6 +2879,7 @@ async fn run() -> anyhow::Result<()> {
     leep_core::refname::validate(&args.default_ref)
         .map_err(|e| anyhow::anyhow!("--default-ref: {e}"))?;
     repo = repo.with_default_ref(&args.default_ref);
+    repo = repo.with_review_overlap_cache(args.review_overlap_cache_bytes);
     repo = repo.with_session_stale_after(match args.session_stale_after {
         DurationOrOff::Off => 0,
         DurationOrOff::For(d) => d.as_secs().max(1) as i64,

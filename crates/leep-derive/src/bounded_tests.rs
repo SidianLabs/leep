@@ -1115,7 +1115,7 @@ async fn bounded_scan_computes_the_stored_rows_and_stores_none() {
         let c = commit_files(&r, &[], &files).await;
         let root = r.root_tree(c).await.unwrap();
         if seed % 3 != 0 {
-            index_some(&r, seed, root).await;
+            index_some(&r, seed, c).await;
         }
         let rows_before = index_rows(meta.as_ref()).await;
         let scan = Arc::new(crate::indexing::bounded::SearchScan::new(&Budgets {
@@ -1124,7 +1124,9 @@ async fn bounded_scan_computes_the_stored_rows_and_stores_none() {
             ..Budgets::default()
         }));
         let counters = crate::search::index::Counters::scanning(scan.clone());
-        let got = r.tree_row(root, &counters).await.unwrap();
+        let got = Repo::under(&[c], r.tree_row(root, &counters))
+            .await
+            .unwrap();
         assert_eq!(index_rows(meta.as_ref()).await, rows_before, "seed {seed}");
         assert_eq!(
             (counters.blob_rows(), counters.tree_rows()),
@@ -1177,7 +1179,7 @@ async fn bounded_scan_over_budget_stops_early_and_stores_nothing() {
     let scan = Arc::new(crate::indexing::bounded::SearchScan::new(&budgets));
     let counters = crate::search::index::Counters::scanning(scan.clone());
     let root = r.root_tree(c).await.unwrap();
-    match r.tree_row(root, &counters).await {
+    match Repo::under(&[c], r.tree_row(root, &counters)).await {
         Err(Error::Indexing { kind, .. }) => assert_eq!(kind, crate::search::TREE_KIND),
         other => panic!("{:?}", other.map(|_| ())),
     }

@@ -127,7 +127,11 @@ reachable changesets are kept. The roots are exactly:
          from below its old one, and no mark kept their chains. The window
          is read through the ancestry cache and batched read-ahead: on the
          memory store a cold linear window is about 30 store calls, and one
-         of 3,200 changesets with a merge every fifth hop about 90.
+         of 3,200 changesets with a merge every fifth hop about 90. With no
+         count limit the window can come close to the whole history where
+         branches are merged often, and its rebase-origin rows are read
+         again on every ref move (the parents stay in the ancestry cache);
+         the cost is paid only while a sweep runs.
        - Chains are read a batched read per level, up to
          `MAX_REBASE_CHAIN`. A row that does not decode is passed through
          its copy's `leep.rebased_from`; a missing row ends the chain, as

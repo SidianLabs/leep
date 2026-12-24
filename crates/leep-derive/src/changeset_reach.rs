@@ -1254,6 +1254,11 @@ mod tests {
                 window.len() < ids.len(),
                 "seed {seed}: the window is not all"
             );
+            assert!(
+                window.len() > crate::land::LANDED_COPY_SCAN,
+                "seed {seed}: a window of {} does not go past the old count",
+                window.len()
+            );
             assert_eq!(rescued, kept, "seed {seed}");
         }
     }
