@@ -31,10 +31,12 @@ docker build -t leep:dev \
 docker run --rm leep:dev --version   # leep-server 0.0.1 (source f47f7c6806b9, built 2026-12-12)
 ```
 
-Outside Docker, set the same variables for `cargo build`. A `leep` built in a
-Leep checkout without `LEEP_BUILD_SOURCE` names the
-checkout's base changeset instead: `leep 0.0.1 (checkout f47f7c6806b9)`. It
-does not say whether the checkout had uncommitted changes, so label what you
+Outside Docker, set the same variables for `cargo build`. A `leep` or
+`leep-server` built in a Leep checkout without `LEEP_BUILD_SOURCE` names the
+checkout's base changeset instead in `--version`:
+`leep 0.0.1 (checkout f47f7c6806b9)`, `leep-server 0.0.1 (checkout
+f47f7c6806b9)`. Such a server's `leep_build_info` still shows
+`source="unknown"`: a checkout is no source label. The checkout does not say whether the checkout had uncommitted changes, so label what you
 distribute. `leep merge-base f47f7c6806b9 REV` tells whether the build holds
 changeset REV (it prints REV's id when it does).
 
