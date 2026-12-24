@@ -2109,8 +2109,13 @@ pub struct OverlapsResponse {
 /// A landed answer from a server that reports it also says whether the
 /// land moved the ref and which changesets of its stack it left out, each
 /// with the changeset in the ref's history that was the reason (ADR 0135).
-/// Both are absent when not known: from an older server, and for an answer
-/// rebuilt from a land id's record, which keeps no skips.
+/// Both are absent when not known: from an older server, and after a move
+/// of an earlier attempt whose outcome was unknown. `skipped` is also
+/// absent for an answer rebuilt from a land id's record, which keeps no
+/// skips, and when a member clashed with the head alone while the whole
+/// stack, without the members left out, came out empty against it: the
+/// ref then moves to one empty copy of the top, and which members that
+/// folds in is not known one by one.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LandAnswer {
     #[serde(flatten)]

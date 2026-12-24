@@ -564,8 +564,8 @@ impl Report {
     }
 
     /// The report of `step`, which this attempt's replay computed with
-    /// `skips`.
-    fn of_step(step: &Result<Step>, skips: Vec<LandSkip>) -> Report {
+    /// `skips` (`None` when it cannot say every member it left out).
+    fn of_step(step: &Result<Step>, skips: Option<Vec<LandSkip>>) -> Report {
         let moved = match step {
             Ok(Step::Move(_)) => true,
             Ok(Step::Done(LandResponse::Landed { .. })) => false,
@@ -573,7 +573,7 @@ impl Report {
         };
         Report {
             moved: Some(moved),
-            skipped: Some(skips),
+            skipped: skips,
         }
     }
 }
@@ -1587,7 +1587,7 @@ impl Repo {
                     .collect();
                 // What this attempt's replay leaves out; none when the land
                 // is answered from a record.
-                let mut skips = Vec::new();
+                let mut skips = Some(Vec::new());
                 let mut replayed = false;
                 let step = Repo::under(
                     &scope,
@@ -2009,7 +2009,7 @@ impl Repo {
                 &mut HashMap::new(),
                 None,
                 tokio::time::Instant::now() + REPLAY_BUDGET,
-                &mut Vec::new(),
+                &mut None,
             )
             .await?;
         match step {
@@ -2074,9 +2074,9 @@ impl Repo {
         origins: &mut HashMap<ChangesetId, Option<ChangesetId>>,
         fast: Option<&WriteMap>,
         deadline: tokio::time::Instant,
-        skips: &mut Vec<LandSkip>,
+        skips: &mut Option<Vec<LandSkip>>,
     ) -> Result<Step> {
-        skips.clear();
+        *skips = Some(Vec::new());
         if head.is_none() && !create {
             return Err(Error::NotFound(format!(
                 "ref {target_ref:?} {MISSING_REF_MARKER}"
@@ -2099,11 +2099,11 @@ impl Repo {
             if !fast_forward {
                 if let Some(copy) = self.landed_copy(cs, h, origins).await? {
                     // Only the top: the members below were not looked at.
-                    skips.push(LandSkip {
+                    *skips = Some(vec![LandSkip {
                         changeset: cs,
                         reason: LandSkipReason::AlreadyLanded,
                         evidence: Some(copy),
-                    });
+                    }]);
                     return Ok(Step::Done(LandResponse::Landed {
                         landed: copy,
                         rebased: true,
@@ -2616,7 +2616,7 @@ impl Repo {
         fast: Option<&WriteMap>,
         policy: ConflictPolicy,
         deadline: ReplayDeadline<'_>,
-        skips: &mut Vec<LandSkip>,
+        skips: &mut Option<Vec<LandSkip>>,
     ) -> Result<Result<Vec<(ChangesetId, ChangesetId)>, LandResponse>> {
         let crate::land_stack::Collected {
             stack,
@@ -2740,7 +2740,7 @@ impl Repo {
         fork: Option<ChangesetId>,
         policy: ConflictPolicy,
         deadline: ReplayDeadline<'_>,
-        skips: &mut Vec<LandSkip>,
+        skips: &mut Option<Vec<LandSkip>>,
     ) -> Result<Result<Vec<(ChangesetId, ChangesetId)>, LandResponse>> {
         // The whole stack's, so a long one cannot multiply the limit.
         let work = MergeWork::new();
@@ -2826,11 +2826,13 @@ impl Repo {
         for (&id, skip) in stack.iter().zip(&skipped).rev() {
             deadline.check()?;
             if let Some((reason, evidence)) = *skip {
-                skips.push(LandSkip {
-                    changeset: id,
-                    reason,
-                    evidence: Some(evidence),
-                });
+                if let Some(skips) = skips.as_mut() {
+                    skips.push(LandSkip {
+                        changeset: id,
+                        reason,
+                        evidence: Some(evidence),
+                    });
+                }
                 continue;
             }
             match self
@@ -2848,7 +2850,10 @@ impl Repo {
                         // already has everything the stack ends with (it
                         // landed squashed, say). An empty copy of `cs` carries
                         // nobody's change, so no member's message or author
-                        // is lost by it.
+                        // is lost by it. The members it folds in, and the
+                        // skips of those above the clash, are not known one
+                        // by one: the answer names none rather than some.
+                        *skips = None;
                         let squash = squashes.get(self, cs).await?;
                         let copy = self.rebased_copy(cs, head, m.changes, squash).await?;
                         return Ok(Ok(vec![(cs, copy)]));
@@ -3186,7 +3191,7 @@ impl Repo {
                     at: deadline,
                     target_ref,
                 },
-                &mut Vec::new(),
+                &mut None,
             )
             .await?
         {

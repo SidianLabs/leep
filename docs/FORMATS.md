@@ -1930,7 +1930,11 @@ earlier attempt whose outcome was unknown.
   original landed as `evidence`), `already_landed` (the history holds
   `evidence`, a copy of the land's top: an earlier land of the stack). For
   `already_landed` the list is not the full list: only the top is named,
-  as the server did not look at the members below one by one. A reason a
+  as the server did not look at the members below one by one. Absent when
+  a member clashed with the head alone while the whole stack, without the
+  members left out, came out empty against it: the ref moves to one empty
+  copy of the top, and which members that folds in, or which above the
+  clash were left out, is not known one by one. A reason a
   client does not know reads as `other`, so one added later never breaks
   an answer.
 

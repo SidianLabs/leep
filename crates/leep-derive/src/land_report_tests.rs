@@ -6,7 +6,7 @@ use leep_core::api::{LandResponse, LandSkip, LandSkipReason, RebaseResponse};
 use leep_core::{ChangesetId, LandId};
 
 use crate::tests::{commit, repo, text};
-use crate::{LandFacts, Repo};
+use crate::{LandConflicts, LandFacts, Repo};
 
 async fn land(r: &Repo, cs: ChangesetId, id: Option<LandId>) -> (ChangesetId, LandFacts) {
     let (resp, facts) = r.land_keyed_facts(cs, "main", None, true, id).await;
@@ -38,7 +38,10 @@ fn skip(changeset: ChangesetId, reason: LandSkipReason, evidence: ChangesetId) -
 /// Main has `base`, `y`, then `a` (on `y`, changing `f`) and its revert.
 /// Returns the repo, `base` and `a`.
 async fn a_landed_and_reverted() -> (Repo, ChangesetId, ChangesetId) {
-    let r = repo();
+    landed_and_reverted_in(repo()).await
+}
+
+async fn landed_and_reverted_in(r: Repo) -> (Repo, ChangesetId, ChangesetId) {
     let base = commit(&r, &[], &[("f", Some("1\n2\n3\n"))], "base").await;
     r.land(base, "main").await.unwrap();
     let y = commit(&r, &[base], &[("y", Some("y\n"))], "y").await;
@@ -161,6 +164,86 @@ async fn a_retry_with_the_same_land_id_says_moved_and_not_what_was_left_out() {
     assert_eq!(facts.skipped, Some(vec![]));
     let (again, facts) = land(&r, x, Some(id)).await;
     assert_eq!(again, x);
+    assert_eq!(facts.moved, Some(true));
+    assert_eq!(facts.skipped, None);
+}
+
+/// Two picks left out of one land, under a member that lands: named
+/// oldest first.
+#[tokio::test]
+async fn members_left_out_are_named_oldest_first() {
+    let r = repo();
+    let base = commit(&r, &[], &[("f", Some("1\n"))], "base").await;
+    r.land(base, "main").await.unwrap();
+    let y = commit(&r, &[base], &[("y", Some("y\n"))], "y").await;
+    r.land(y, "main").await.unwrap();
+    let a1 = commit(&r, &[y], &[("p", Some("p\n"))], "a1").await;
+    r.land(a1, "main").await.unwrap();
+    let a2 = commit(&r, &[a1], &[("q", Some("q\n"))], "a2").await;
+    r.land(a2, "main").await.unwrap();
+    let c1 = copy(&r, a1, base).await;
+    let c2 = copy(&r, a2, c1).await;
+    let x = commit(&r, &[c2], &[("x", Some("x\n"))], "x").await;
+    let (got, facts) = land(&r, x, None).await;
+    assert_eq!(text(&r, got, "x").await.as_deref(), Some("x\n"));
+    assert_eq!(facts.moved, Some(true));
+    assert_eq!(
+        facts.skipped,
+        Some(vec![
+            skip(c1, LandSkipReason::OriginalInHistory, a1),
+            skip(c2, LandSkipReason::OriginalInHistory, a2),
+        ])
+    );
+}
+
+/// Under the strict policy the stack is judged whole first, without the
+/// member left out (`whole_without`): its change, which the ref reverted,
+/// neither conflicts nor comes back, and the answer names it.
+#[tokio::test]
+async fn a_member_left_out_under_the_strict_policy_is_named() {
+    let (r, base, a) =
+        landed_and_reverted_in(repo().with_land_conflicts(LandConflicts::strict())).await;
+    let c = copy(&r, a, base).await;
+    let x = commit(&r, &[c], &[("x", Some("x\n"))], "x").await;
+    let (got, facts) = land(&r, x, None).await;
+    assert_eq!(text(&r, got, "x").await.as_deref(), Some("x\n"));
+    assert_eq!(text(&r, got, "f").await.as_deref(), Some("1\n2\n3\n"));
+    assert_eq!(facts.moved, Some(true));
+    assert_eq!(
+        facts.skipped,
+        Some(vec![skip(c, LandSkipReason::OriginalInHistory, a)])
+    );
+}
+
+/// A member `t` that clashes with the head alone, over a pick `b` left out,
+/// while the stack without `b` changes nothing against the head (`t` undoes
+/// `b`'s line, which the head changed otherwise): the stack lands as one
+/// empty copy of `t`. What that copy folds in is not known one by one, so
+/// the answer names nothing rather than a list that looks complete.
+#[tokio::test]
+async fn a_stack_landed_as_one_empty_copy_names_no_skips() {
+    let r = repo();
+    let base = commit(&r, &[], &[("k", Some("1\n2\n3\n"))], "base").await;
+    r.land(base, "main").await.unwrap();
+    let y = commit(&r, &[base], &[("y", Some("y\n"))], "y").await;
+    r.land(y, "main").await.unwrap();
+    let o = commit(&r, &[y], &[("k", Some("1\nB\n3\n"))], "o").await;
+    r.land(o, "main").await.unwrap();
+    let h = commit(&r, &[o], &[("k", Some("1\nH\n3\n"))], "h").await;
+    r.land(h, "main").await.unwrap();
+    let b = copy(&r, o, base).await;
+    let t = commit(&r, &[b], &[("k", Some("1\n2\n3\n"))], "t").await;
+    // `t` alone clashes with the head.
+    assert!(matches!(
+        r.rebase(t, h).await.unwrap(),
+        RebaseResponse::Conflicts { .. }
+    ));
+    let (got, facts) = land(&r, t, None).await;
+    assert_ne!(got, h);
+    let landed = r.get_changeset(got).await.unwrap();
+    assert_eq!(landed.parents, vec![h]);
+    assert!(landed.changes.is_empty());
+    assert_eq!(text(&r, got, "k").await.as_deref(), Some("1\nH\n3\n"));
     assert_eq!(facts.moved, Some(true));
     assert_eq!(facts.skipped, None);
 }
