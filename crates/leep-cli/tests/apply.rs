@@ -617,7 +617,7 @@ fn a_kill_while_writing_leaves_commands_refusing_until_a_checkout() {
     }
     let err = text(&b.run(&["status"]).stderr);
     assert!(
-        err.contains("discards every uncommitted edit in the working copy, not only these"),
+        err.contains("drops every other uncommitted edit in the working copy, not only these"),
         "{err}"
     );
     let base = base_named(&err);

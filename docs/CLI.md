@@ -1441,13 +1441,17 @@ cherry-pick, revert, stash apply, sync or land) that is killed while
 writing cannot undo them: the files it was about to write were recorded
 first, so until `leep checkout --force BASE` puts the base's files back,
 `leep status`, `leep commit`, `leep squash`, `leep checkout` without
-`--force` and the commands that write files refuse and name them. That
-checkout discards every uncommitted edit in the working copy, not only
-these files: copy any edit you want to keep elsewhere first. Files among
-them the base does not have stay, and are yours to delete. If the command
-was a `leep sync` that had taken a snapshot of your edits, the refusal does
-not name the snapshot. A merge or pick cut off this way is not recorded,
-so run it again. `leep restore PATH` puts a file back to its base version.
+`--force`, `leep restore`, `leep resolve` and the commands that write
+files refuse and name them. That checkout also drops every other
+uncommitted edit in the working copy, not only these files: copy the files
+you changed out of the folder first (`leep diff --stat` lists them). Files
+among them the base does not have stay, and are yours to delete. If the
+command was a `leep sync` that had taken a snapshot of your edits, the
+refusal does not name the snapshot. A merge, cherry-pick or revert is
+recorded with the files before its first write, so one cut off this way is
+refused with `leep merge --abort` (or `cherry-pick`, `revert`) instead,
+which puts back only what it wrote and keeps every other change
+("Giving up a merge, cherry-pick or revert" below).
 
 ## Resolving a conflicted file
 

@@ -313,8 +313,8 @@ patch is read up to --max-patch-mib (512) and binary content unpacked up to
 --max-binary-mib (256) in all. Where the file system ignores case, paths that
 differ only in case are one file, and a patch naming both is refused. If it
 is killed while writing, commands refuse until `leep checkout --force` of the
-revision the refusal names, which discards every uncommitted edit, not only
-the files named.
+revision the refusal names, which also drops every other uncommitted edit,
+not only the files named: copy the files you changed out of the folder first.
 Nothing is sent to the server.";
 
 pub const PRIVATE: &str = "\
