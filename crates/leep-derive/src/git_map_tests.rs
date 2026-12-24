@@ -108,7 +108,11 @@ async fn the_reverse_index_finds_commits_trees_and_blobs() {
 async fn a_tree_id_is_gits() {
     let r = repo();
     let a = commit(&r, &[], &[("README", Some("hi\n"))], "first").await;
-    let tree = r.git_tree_id(r.root_tree(a).await.unwrap()).await.unwrap();
+    // Under its changeset, as the commit derivation reads it.
+    let tree = Repo::under(&[a], async {
+        r.git_tree_id(r.root_tree(a).await.unwrap()).await.unwrap()
+    })
+    .await;
     let blob = leep_gitobj::blob_id(b"hi\n").unwrap();
     assert_eq!(blob.to_string(), "45b983be36b73c0788dc9cbcb76cbb80fc7bb057");
     let mut expected = b"100644 README\0".to_vec();

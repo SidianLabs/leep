@@ -643,3 +643,105 @@ async fn a_batch_of_unstored_lands_past_the_caches() {
         assert!(r.read_file(head, &rp(p)).await.unwrap().is_some(), "{p}");
     }
 }
+
+/// Site 9 for a rebase: the merge reads the changeset, the head it goes
+/// onto and the changeset's parent, both sides unstored.
+#[tokio::test]
+async fn a_rebase_onto_an_unstored_head_past_the_caches() {
+    let (blobs, r, base) = between_repo().await;
+    let onto = commit(&r, base, &[("a/b/c/f", Some("line 0\nline f\n"))]).await;
+    let c = commit(
+        &r,
+        base,
+        &[
+            ("a/b/c/f", Some("line f\nline 2\n")),
+            ("a/k/m/o", Some("line o\n")),
+        ],
+    )
+    .await;
+    let f = strict(&blobs, &r);
+    let id = match f.rebase(c, onto).await.unwrap() {
+        leep_core::api::RebaseResponse::Rebased { id } => id,
+        other => panic!("{other:?}"),
+    };
+    let (_, data) = f.read_file(id, &rp("a/b/c/f")).await.unwrap().unwrap();
+    assert_eq!(&data[..], b"line 0\nline f\nline 2\n");
+    assert!(f.read_file(id, &rp("a/k/m/o")).await.unwrap().is_some());
+}
+
+/// Site 9 for `/v1/merge` of a criss-cross: two unstored bases, each
+/// merged into the other's line, so the merge reconciles them.
+#[tokio::test]
+async fn a_criss_cross_merge_of_unstored_bases_past_the_caches() {
+    use crate::lazy_tree_tests::{changes, cs};
+    let (blobs, r, base) = between_repo().await;
+    let x = commit(&r, base, &[("a/k/m/x", Some("line x\n"))]).await;
+    let y = commit(&r, base, &[("s/t/u/y", Some("line y\n"))]).await;
+    let m1 = cs(
+        &[x, y],
+        changes(&r, &[("s/t/u/y", Some("line y\n"))]).await,
+        "m1",
+    );
+    let m1 = r.create_changeset(m1).await.unwrap();
+    let m2 = cs(
+        &[y, x],
+        changes(&r, &[("a/k/m/x", Some("line x\n"))]).await,
+        "m2",
+    );
+    let m2 = r.create_changeset(m2).await.unwrap();
+    let ours = commit(&r, m1, &[("a/b/c/f", Some("line 0\nline f\n"))]).await;
+    let theirs = commit(&r, m2, &[("a/b/c/f", Some("line f\nline 2\n"))]).await;
+    let f = strict(&blobs, &r);
+    let mut bases = f.merge_bases(ours, theirs).await.unwrap();
+    bases.sort();
+    let mut want = vec![x, y];
+    want.sort();
+    assert_eq!(bases, want);
+    let req = leep_core::api::MergeRequest {
+        parents: [ours, theirs],
+        message: "merge".into(),
+        authorship: leep_core::api::Authorship {
+            author: "t".into(),
+            timestamp: Some(1),
+        },
+        extra: Default::default(),
+    };
+    let id = match f.merge(req).await.unwrap() {
+        leep_core::api::MergeResponse::Merged { id } => id,
+        other => panic!("{other:?}"),
+    };
+    let (_, data) = f.read_file(id, &rp("a/b/c/f")).await.unwrap().unwrap();
+    assert_eq!(&data[..], b"line 0\nline f\nline 2\n");
+    for p in ["a/k/m/x", "s/t/u/y"] {
+        assert!(f.read_file(id, &rp(p)).await.unwrap().is_some(), "{p}");
+    }
+}
+
+/// `missing_dirs`: deriving the search rows of an unstored head reads its
+/// tree and its first parent's, under both.
+#[tokio::test]
+async fn deriving_search_rows_of_an_unstored_head_past_the_caches() {
+    let (blobs, r, base) = between_repo().await;
+    let c1 = commit(&r, base, &[("a/b/c/g", Some("line g\n"))]).await;
+    let c2 = commit(&r, c1, &[("a/k/m/o", Some("line o\n"))]).await;
+    let f = strict(&blobs, &r);
+    let report = f.derive_search(c2).await.unwrap();
+    assert!(report.tree_rows > 0, "{report:?}");
+    let root = r.root_tree(c2).await.unwrap();
+    let kind = crate::search::TREE_KIND;
+    assert!(r.meta().get_derived(kind, &root).await.unwrap().is_some());
+}
+
+/// `git_tree_id`: a changeset's git commit id walks its whole unstored
+/// tree for the tree's git id.
+#[tokio::test]
+async fn the_git_commit_of_an_unstored_changeset_past_the_caches() {
+    let (blobs, r, base) = between_repo().await;
+    let c = commit(&r, base, &[("a/b/c/g", Some("line g\n"))]).await;
+    let f = strict(&blobs, &r);
+    let oid = f.git_commit_id(c).await.unwrap();
+    assert_eq!(
+        f.git_object(&oid).await.unwrap(),
+        Some(crate::git_map::GitObject::Commit(c))
+    );
+}

@@ -15,11 +15,14 @@
 #
 # The tests in scripts/lazy-read-sweep/eager.txt assume stored trees; they
 # run in a second pass without forced lazy creation, still in log mode. The
-# tests in skip.txt do not run; each line says why.
+# tests in skip.txt do not run; each line says why. Nor do #[ignore] tests,
+# in either pass.
 #
 # Usage: scripts/lazy-read-sweep.sh [--keep DIR]
 # Memory stores only; it reports, and is not a required check yet.
-# LEEP_SWEEP_TIMEOUT bounds each pass (default 2h; `timeout` syntax).
+# LEEP_SWEEP_BUILD_TIMEOUT bounds the listing, which builds the tests
+# (default 1h), and LEEP_SWEEP_TIMEOUT each pass (default 2h); both take
+# `timeout` syntax.
 set -euo pipefail
 
 keep=""
@@ -28,7 +31,7 @@ while [ $# -gt 0 ]; do
     --keep)
       [ $# -ge 2 ] || { echo "--keep needs a directory" >&2; exit 2; }
       keep=$(mkdir -p "$2" && cd "$2" && pwd); shift 2 ;;
-    -h|--help) sed -n '2,22p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,25p' "$0"; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -43,6 +46,7 @@ data=scripts/lazy-read-sweep
 out=${keep:-$(mktemp -d "${TMPDIR:-/tmp}/lazy-read-sweep.XXXXXX")}
 [ -n "$keep" ] || trap 'rm -rf "$out"' EXIT
 limit=${LEEP_SWEEP_TIMEOUT:-2h}
+build_limit=${LEEP_SWEEP_BUILD_TIMEOUT:-1h}
 
 # Test names, one per line, without comments or blank lines.
 names() { sed -e 's/#.*//' -e 's/[[:space:]]*$//' -e '/^$/d' "$1"; }
@@ -57,7 +61,7 @@ crates=(-p leep-derive -p leep-server)
 
 # A name that matches no test runs nothing and passes, so check every name.
 echo "listing tests (log in $out/list.log)"
-if ! cargo test "${crates[@]}" -- --list > "$out/list.log" 2>&1; then
+if ! timeout "$build_limit" cargo test "${crates[@]}" -- --list > "$out/list.log" 2>&1; then
   show_tail "$out/list.log"
   exit 1
 fi
