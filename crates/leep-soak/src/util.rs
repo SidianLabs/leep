@@ -158,3 +158,25 @@ mod tests {
         assert!(t >= Duration::from_millis(10) && t <= Duration::from_secs(1));
     }
 }
+
+/// Whole seconds as `1h 2m 3s`, `20m 0s` or `42s`, for a person to read.
+pub fn fmt_secs(d: Duration) -> String {
+    let s = d.as_secs_f64().round() as u64;
+    match (s / 3600, s % 3600 / 60, s % 60) {
+        (0, 0, s) => format!("{s}s"),
+        (0, m, s) => format!("{m}m {s}s"),
+        (h, m, s) => format!("{h}h {m}m {s}s"),
+    }
+}
+
+#[cfg(test)]
+mod fmt_secs_tests {
+    use super::*;
+
+    #[test]
+    fn a_duration_reads_in_hours_minutes_and_seconds() {
+        assert_eq!(fmt_secs(Duration::from_millis(41_600)), "42s");
+        assert_eq!(fmt_secs(Duration::from_secs(1200)), "20m 0s");
+        assert_eq!(fmt_secs(Duration::from_secs(3723)), "1h 2m 3s");
+    }
+}

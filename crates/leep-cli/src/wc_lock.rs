@@ -204,6 +204,7 @@ pub fn mode(cmd: &Command) -> Option<(Mode, &'static str)> {
         // locks the folder it deletes, then the origin to unlist it.
         Command::Workspace(_) => return None,
         Command::Status => (S, "status"),
+        Command::Files(_) => (S, "files"),
         Command::Diff(_) => (S, "diff"),
         // Server only, or reading no more of the state than its base.
         Command::Branch(_)
