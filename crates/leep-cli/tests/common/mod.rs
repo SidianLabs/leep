@@ -2224,6 +2224,10 @@ pub enum Gateway {
     /// Pass every request on but `POST /v1/land`, which gets this page and
     /// is not carried out: a gateway whose rule for writes refuses it.
     LandPage(GatewayPage),
+    /// Carry out the next `POST /v1/land` but answer it with the first
+    /// page (its answer lost), then answer every later land with the
+    /// second, not carried out; pass every other request on.
+    LandThen(GatewayPage, GatewayPage),
 }
 
 #[derive(Clone, Debug)]
@@ -2345,6 +2349,12 @@ async fn gateway(
         Some(Gateway::ReadyNotRouted(_)) => next.run(req).await,
         Some(Gateway::LandPage(p)) if land => gateway_page(&p, id),
         Some(Gateway::LandPage(_)) => next.run(req).await,
+        Some(Gateway::LandThen(first, then)) if land => {
+            let _ = next.run(req).await;
+            s.lock().unwrap().gateway = Some(Gateway::LandPage(then));
+            gateway_page(&first, id)
+        }
+        Some(Gateway::LandThen(..)) => next.run(req).await,
         Some(Gateway::CutLand(p)) => {
             let resp = next.run(req).await;
             if !land {

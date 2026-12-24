@@ -499,3 +499,186 @@ fn a_land_answer_cut_inside_its_body_keeps_the_id() {
     assert_eq!(v["landed"], landed.to_string(), "{out}");
     assert_eq!(main_head(&mock), landed, "landed once");
 }
+
+/// Whether this working copy keeps a land id for a land without an answer.
+fn keeps_land_id(wc: &Path) -> bool {
+    let state = std::fs::read_to_string(wc.join(".leep/state.json")).unwrap();
+    let v: serde_json::Value = serde_json::from_str(&state).unwrap();
+    !v["pending_land"].is_null()
+}
+
+/// A gateway's JSON that echoes the request id, as some do: it reads as
+/// leep-server's in messages, but only a `Leep-` header says the request
+/// reached the server.
+fn echoing_login() -> GatewayPage {
+    GatewayPage::json(403, r#"{"error":"sign in to continue"}"#).echoing()
+}
+
+/// One run: the land is carried out but its answer lost (a 504), and the
+/// resend gets a gateway's echoing 403. The id stays, and the next run
+/// lands once.
+#[test]
+fn an_echoing_gateway_after_a_lost_attempt_keeps_the_id() {
+    let leep = Leep::new();
+    let (mock, wc) = setup(&leep, true);
+    set_gateway(
+        &mock,
+        Some(Gateway::LandThen(GatewayPage::html(504), echoing_login())),
+    );
+    let out = leep.run(wc.path(), &["land", "--ref", "main"]);
+    let stderr = text(&out.stderr);
+    assert_ne!(out.status.code(), Some(0), "{stderr}");
+    assert!(stderr.contains("may have been carried out"), "{stderr}");
+    assert!(keeps_land_id(wc.path()), "{stderr}");
+    let landed = main_head(&mock);
+
+    set_gateway(&mock, None);
+    let out = leep.ok(wc.path(), &["--json", "land", "--ref", "main"]);
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["landed"], landed.to_string(), "{out}");
+    assert_eq!(main_head(&mock), landed, "landed once");
+    assert_eq!(mock.data.lock().unwrap().land_answers.len(), 1);
+}
+
+/// An id kept from an earlier run stays when a gateway's echoing JSON
+/// refuses this run, and the run says why and what settles it.
+#[test]
+fn an_echoing_gateway_keeps_an_earlier_runs_id_and_says_so() {
+    let leep = Leep::new();
+    let (mock, wc) = setup(&leep, true);
+    set_gateway(&mock, Some(Gateway::CutLand(GatewayPage::html(502))));
+    assert_eq!(
+        leep.run(wc.path(), &["land", "--ref", "main"])
+            .status
+            .code(),
+        Some(3)
+    );
+    let landed = main_head(&mock);
+
+    set_gateway(&mock, Some(Gateway::LandPage(echoing_login())));
+    let out = leep.run(wc.path(), &["land", "--ref", "main"]);
+    let stderr = text(&out.stderr);
+    assert_ne!(out.status.code(), Some(0), "{stderr}");
+    assert!(stderr.contains("An earlier `leep land`"), "{stderr}");
+    assert!(stderr.contains("its land id is kept"), "{stderr}");
+    assert!(stderr.contains("lands once"), "{stderr}");
+    assert!(keeps_land_id(wc.path()));
+
+    set_gateway(&mock, None);
+    let out = leep.ok(wc.path(), &["--json", "land", "--ref", "main"]);
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["landed"], landed.to_string(), "{out}");
+    assert_eq!(main_head(&mock), landed, "landed once");
+    assert_eq!(mock.data.lock().unwrap().land_answers.len(), 1);
+}
+
+/// A server without `Leep-` headers that refuses a land for good keeps a
+/// kept id, which costs nothing: it refuses each run the same way, and once
+/// the cause is gone the same id lands, once.
+#[test]
+fn an_older_servers_refusal_of_a_kept_land_does_not_stick() {
+    let leep = Leep::new();
+    let (mock, wc) = setup(&leep, true);
+    // Kept, not carried out: a gateway's 502 for the land alone.
+    set_gateway(&mock, Some(Gateway::LandPage(GatewayPage::html(502))));
+    assert_eq!(
+        leep.run(wc.path(), &["land", "--ref", "main"])
+            .status
+            .code(),
+        Some(3)
+    );
+    assert!(keeps_land_id(wc.path()));
+    let before = main_head(&mock);
+
+    set_gateway(&mock, None);
+    {
+        let mut d = mock.data.lock().unwrap();
+        d.feature_headers = false;
+        d.require_review.insert("main".into());
+    }
+    for _ in 0..2 {
+        let out = leep.run(wc.path(), &["land", "--ref", "main"]);
+        let stderr = text(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{stderr}");
+        assert!(!stderr.contains("does not record land ids"), "{stderr}");
+        assert_eq!(main_head(&mock), before);
+    }
+
+    mock.data.lock().unwrap().require_review.clear();
+    leep.ok(wc.path(), &["land", "--ref", "main"]);
+    assert_ne!(main_head(&mock), before, "landed");
+    assert_eq!(mock.data.lock().unwrap().land_answers.len(), 1);
+    assert!(!keeps_land_id(wc.path()));
+}
+
+/// A gateway's answer that can come after it passed the land on (a 408, a
+/// 504, Cloudflare's 524) keeps a new id; one it gives before passing it on
+/// (a 403, a 413) does not.
+#[test]
+fn a_new_id_is_kept_on_answers_that_can_follow_a_passed_on_land() {
+    for (status, kept) in [
+        (408, true),
+        (504, true),
+        (524, true),
+        (403, false),
+        (413, false),
+    ] {
+        let leep = Leep::new();
+        let (mock, wc) = setup(&leep, true);
+        set_gateway(&mock, Some(Gateway::LandPage(GatewayPage::html(status))));
+        let out = leep.run(wc.path(), &["land", "--ref", "main"]);
+        assert_ne!(out.status.code(), Some(0), "{status}");
+        assert_eq!(
+            keeps_land_id(wc.path()),
+            kept,
+            "{status}: {}",
+            text(&out.stderr)
+        );
+    }
+}
+
+/// The hint of a run whose error keeps an earlier run's id is the error's
+/// own hint, ended as a sentence, then the sentence about the kept id: for
+/// a gateway's 401 and 403, and for a refused connection.
+#[test]
+fn a_kept_ids_hint_follows_the_errors_own_as_a_sentence() {
+    let ends_a_sentence = |hint: &str| {
+        let i = hint.find(" An earlier `leep land`").expect(hint);
+        let before = hint[..i].trim_end_matches(['"', '\'', '`', ')', ']']);
+        assert!(before.ends_with(['.', '?', '!']), "{hint}");
+        assert!(!hint.contains(".."), "{hint}");
+        assert!(!hint.contains("?."), "{hint}");
+    };
+    for status in [401, 403, 0] {
+        let leep = Leep::new();
+        let (mock, wc) = setup(&leep, true);
+        set_gateway(&mock, Some(Gateway::CutLand(GatewayPage::html(502))));
+        assert_eq!(
+            leep.run(wc.path(), &["land", "--ref", "main"])
+                .status
+                .code(),
+            Some(3)
+        );
+        let config = wc.path().join(".leep/config.json");
+        let saved = std::fs::read_to_string(&config).unwrap();
+        if status == 0 {
+            // A closed port: the connection is refused.
+            let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}", closed.local_addr().unwrap());
+            drop(closed);
+            let mut v: serde_json::Value = serde_json::from_str(&saved).unwrap();
+            v["server"] = url.into();
+            std::fs::write(&config, v.to_string()).unwrap();
+        } else {
+            set_gateway(&mock, Some(Gateway::LandPage(GatewayPage::html(status))));
+        }
+        let out = leep.run(wc.path(), &["--json", "land", "--ref", "main"]);
+        let v: serde_json::Value = serde_json::from_str(&text(&out.stdout))
+            .unwrap_or_else(|_| serde_json::from_str(&text(&out.stderr)).unwrap());
+        let hint = v["error"]["hint"].as_str().unwrap_or_default().to_string();
+        eprintln!("{status}: {hint}");
+        ends_a_sentence(&hint);
+        assert!(keeps_land_id(wc.path()), "{status}");
+        std::fs::write(&config, saved).unwrap();
+    }
+}
