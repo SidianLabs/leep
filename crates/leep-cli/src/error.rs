@@ -478,7 +478,7 @@ impl From<leep_core::Error> for CliError {
     fn from(e: leep_core::Error) -> Self {
         let kind = match &e {
             leep_core::Error::NotFound(_) => ErrorKind::NotFound,
-            leep_core::Error::Conflict(_) => ErrorKind::Conflict,
+            leep_core::Error::Conflict(_) | leep_core::Error::Stale(_) => ErrorKind::Conflict,
             _ => ErrorKind::User,
         };
         CliError::new(kind, e.to_string())

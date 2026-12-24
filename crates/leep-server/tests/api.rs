@@ -3249,10 +3249,9 @@ async fn git_style_is_recorded_once() {
         c.post("/v1/git/style", &set("plain")).await.status,
         StatusCode::OK
     );
-    assert_eq!(
-        c.post("/v1/git/style", &set("trailer")).await.status,
-        StatusCode::CONFLICT
-    );
+    let r = c.post("/v1/git/style", &set("trailer")).await;
+    assert_eq!(r.status, StatusCode::CONFLICT);
+    assert_eq!(r.json::<ErrorResponse>().retry, Some(false), "chosen once");
     assert_eq!(
         c.post("/v1/git/style", &set("fancy")).await.status,
         StatusCode::BAD_REQUEST
