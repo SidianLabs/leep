@@ -12,7 +12,7 @@ use std::path::PathBuf;
 
 use clap::Args;
 use leep_core::api::{RebaseRequest, RebaseResponse};
-use leep_core::changeset::EXTRA_REVERT_OF;
+use leep_core::changeset::{EXTRA_REBASED_FROM, EXTRA_REVERT_OF};
 use leep_core::outln;
 use leep_core::{Changeset, ChangesetId, FileChange};
 
@@ -108,6 +108,10 @@ pub fn cherry_pick(ctx: &mut Ctx, args: &CherryPickArgs) -> Result<i32> {
             None => err,
         });
     }
+    if key.is_some() {
+        // The copy is checked against it, so it must be what its id says.
+        crate::sign::check_hash(&picked, rev)?;
+    }
     let resp = ctx.client.rebase(&RebaseRequest {
         changeset: rev,
         onto: base,
@@ -117,10 +121,11 @@ pub fn cherry_pick(ctx: &mut Ctx, args: &CherryPickArgs) -> Result<i32> {
         ctx,
         &Pick {
             from: rev,
-            message: picked.message,
+            message: picked.message.clone(),
             summary: first_line,
             revert: false,
             temp: None,
+            source: picked,
         },
         base,
         resp,
@@ -181,7 +186,7 @@ pub fn revert(ctx: &mut Ctx, args: &RevertArgs) -> Result<i32> {
     }
     let summary = reverted.message.lines().next().unwrap_or("").to_string();
     let message = format!("Revert \"{summary}\"\n\nThis reverts {rev}.");
-    let inverse = ctx.client.create_changeset(&Changeset {
+    let source = Changeset {
         parents: vec![rev],
         author: snapshot::author(ctx, args.author.as_deref())?,
         timestamp: snapshot::now_secs(),
@@ -192,7 +197,13 @@ pub fn revert(ctx: &mut Ctx, args: &RevertArgs) -> Result<i32> {
             extra.insert(EXTRA_REVERT_OF.to_string(), rev.to_string());
             extra
         },
-    })?;
+    };
+    let inverse = ctx.client.create_changeset(&source)?;
+    if key.is_some() {
+        // The copy is checked against the inverse, so it must be the one
+        // leep sent.
+        crate::sign::check_made(&source, inverse)?;
+    }
     let resp = ctx.client.rebase(&RebaseRequest {
         changeset: inverse,
         onto: base,
@@ -205,6 +216,7 @@ pub fn revert(ctx: &mut Ctx, args: &RevertArgs) -> Result<i32> {
             summary,
             revert: true,
             temp: Some(inverse),
+            source,
         },
         base,
         resp,
@@ -222,6 +234,8 @@ struct Pick {
     /// The changeset that was rebased when it is not `from`: a revert's
     /// inverse.
     temp: Option<ChangesetId>,
+    /// The changeset that was rebased (`temp`, else `from`), as checked.
+    source: Changeset,
 }
 
 impl Pick {
@@ -241,6 +255,39 @@ fn base_of(ctx: &Ctx, what: &str) -> Result<ChangesetId> {
         .ok_or_else(|| CliError::user(format!("cannot {what}: the working copy has no base yet")))
 }
 
+/// The server made the copy `id` of `pick.source` on `base`: it is fetched
+/// and hashed, and must keep the source's author, time, message and
+/// metadata, adding only `leep.rebased_from` naming the source (nothing,
+/// when it is the source itself, a fast-forward), and change no path the
+/// source leaves alone. How it merged the contents is not computed again.
+fn check_copy(
+    ctx: &Ctx,
+    pick: &Pick,
+    base: ChangesetId,
+    id: ChangesetId,
+) -> Result<crate::sign::Checked> {
+    let source = &pick.source;
+    let source_id = pick.temp.unwrap_or(pick.from);
+    let mut extra = source.extra.clone();
+    if id != source_id {
+        extra.insert(EXTRA_REBASED_FROM.to_string(), source_id.to_string());
+    }
+    let (checked, _) = crate::sign::check_fetched(
+        &ctx.client,
+        id,
+        &crate::sign::Expected {
+            parents: Some(&[base]),
+            author: Some(&source.author),
+            timestamp: Some(source.timestamp),
+            message: Some(&source.message),
+            changes_within: Some(&source.changes),
+            extra: Some(&extra),
+            ..Default::default()
+        },
+    )?;
+    Ok(checked)
+}
+
 fn finish(
     ctx: &mut Ctx,
     pick: &Pick,
@@ -251,7 +298,11 @@ fn finish(
     let verb = pick.verb();
     match resp {
         RebaseResponse::Rebased { id } => {
-            let signed = sign(ctx, key, id)?;
+            let checked = match key {
+                Some(_) => Some(check_copy(ctx, pick, base, id)?),
+                None => None,
+            };
+            let signed = sign(ctx, key, checked)?;
             let stats = overlay::move_to(ctx, id)?;
             if ctx.json {
                 print_json(&serde_json::json!({

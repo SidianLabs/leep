@@ -112,12 +112,16 @@ pub fn run(ctx: &mut Ctx, args: &AmendArgs) -> Result<i32> {
         extra,
     };
     let id = ctx.client.create_changeset(&cs)?;
+    let checked = key
+        .as_ref()
+        .map(|_| crate::sign::check_made(&cs, id))
+        .transpose()?;
     let had_signatures = ctx
         .client
         .signatures(&base)
         .is_ok_and(|s| !s.signatures.is_empty());
-    let signed_by = match &key {
-        Some(k) => Some(ctx.client.add_signature(&id, &k.sign(&id)).map_err(|e| {
+    let signed_by = match key.as_ref().zip(checked) {
+        Some((k, c)) => Some(ctx.client.add_signature(&id, &k.sign(&c)).map_err(|e| {
             CliError::user(format!(
                 "created {} but could not sign it: {e}; nothing was amended locally, retry",
                 short(id)

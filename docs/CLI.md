@@ -451,6 +451,43 @@ already has is not added again. A key is letters, digits and `-`; the value
 one non-empty line; anything else is refused (exit 1). `leep config` does
 not edit the list; edit the file.
 
+## Signing changesets
+
+`--sign KEYFILE` (or `LEEP_SIGNING_KEY`) on `commit`, `amend`, `merge`,
+`cherry-pick`, `revert` and `land --squash` signs the changeset the command
+makes, with a key from `leep keygen` (ADR 0010). A signature covers a
+changeset id, so leep signs only an id it checked itself; when a check
+fails, nothing is signed (exit 3, or 1 for a squash sent again with
+another author or message).
+
+- **commit, amend, a new squash, and a revert's inverse**: leep sent the
+  whole changeset, so the id the server answers must be the one leep
+  computes from it.
+- **merge**: the server makes the merge. leep fetches it, hashes it, and
+  requires that hash to be its id, with the two parents asked for and the
+  author, time, message and metadata (`extra`, the `agent.*` keys among
+  them) it sent.
+- **cherry-pick and revert**: the server copies a changeset (the picked one,
+  whose hash must be its id, or the inverse leep made for a revert). The
+  copy, fetched and hashed, must sit on the base and keep the author, time,
+  message and metadata of what it copies, with only `leep.rebased_from`
+  naming it added or replaced (nothing, when the answer is that changeset
+  itself). It must change no path that changeset leaves alone.
+- **A squash sent again**, the one a refused land or a lost answer left
+  recorded in the working copy: fetched and hashed, it must sit on the
+  recorded base and hold exactly the branch's changes from there, with the
+  author and message this command writes. After a refused land, another
+  author or message makes a new squash. After a lost answer, it signs and
+  lands nothing and keeps the record; the same command with the first
+  message sends it again.
+
+What is not checked: how the server merged the contents of a merge, or of
+a cherry-pick or revert onto the base, is not computed again. A cherry-pick
+or revert can hold fewer changes than what it copies, since the server
+leaves out what the base already has, and leep does not work out whether
+it left out the right ones. The branch's changes a squash is compared with
+come from the server's diff.
+
 ## Review requests
 
 On a server with a tokens file, a change that needs review can ask for it
@@ -1021,8 +1058,9 @@ Then it compares the new changeset with the branch's head, and lands it only
 if no file differs.
 
 - **Credit and provenance.** `Co-Authored-By` trailers of the branch's
-  commits are copied, once each. `--trailer`, `--author`, `--sign`, the
-  `agent.*` flags and `commit.trailers` work as for `leep commit`.
+  commits are copied, once each. `--trailer`, `--author`, `--sign` (see
+  "Signing changesets"), the `agent.*` flags and `commit.trailers` work as
+  for `leep commit`.
 - **If the target has moved on**, the server rebases the changeset, as for
   any land, so nothing that landed meanwhile is undone. A note names the
   base, the head it was rebased onto and what landed: its files are not the
@@ -2456,7 +2494,7 @@ changeset yet (exit 1: commit first, or name a ref).
   | `LEEP_AUTHOR` | Author of new changesets; `--author` overrides it, and it overrides `leep config author` (see "Author of new changesets"). |
   | `LEEP_LAND_REQUIRE_REF` | `1` refuses a `leep land` without `--ref`; `0` allows it. Overrides `leep config land.require-ref` (see "Naming the ref of every land"). Recommended for agents. |
   | `LEEP_AGENT_MODEL`, `LEEP_AGENT_SESSION`, `LEEP_AGENT_PROMPT`, `LEEP_AGENT_TESTS` | Provenance recorded by `commit` and `amend` (`agent.*` metadata). `LEEP_AGENT_SESSION` is also the session key every request sends as `Leep-Session` (see "Sessions"). When `LEEP_AGENT_SESSION` or `LEEP_AGENT_MODEL` is unset, `leep env set` can keep a value for it. |
-  | `LEEP_SIGNING_KEY` | Key file that `commit`, `amend`, `merge`, `cherry-pick` and `revert` sign with. |
+  | `LEEP_SIGNING_KEY` | Key file that `commit`, `amend`, `merge`, `cherry-pick`, `revert` and `land --squash` sign with (see "Signing changesets"). |
   | `LEEP_CACHE_DIR` | Local blob cache, shared by every working copy (default `$XDG_CACHE_HOME/leep/objects`, else `~/.cache/leep/objects`). Point it at an empty directory to time a cold checkout. `leep cache` shows and prunes it (see "The object cache"). |
   | `LEEP_LOCK_WAIT` | Seconds a command waits for another one in the same working copy to finish (10; `0` fails at once with exit 5). See "One command at a time in a working copy". |
   | `LEEP_SESSION_WARN` | `0` silences (for this command; its session is still recorded) the warning a command that changes the working copy prints when a different agent session (`LEEP_AGENT_SESSION`) changed it in the last 15 minutes. See "One command at a time in a working copy". |

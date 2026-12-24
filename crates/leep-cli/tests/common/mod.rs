@@ -80,6 +80,17 @@ pub struct Data {
     pub queries: Vec<(String, String)>,
     /// Every signature request received, with the changeset it was posted to.
     pub signatures: Vec<(ChangesetId, AddSignatureRequest)>,
+    /// Answer `POST /v1/changesets` with this id, whatever it stored, as a
+    /// lying server would.
+    pub create_answer: Option<ChangesetId>,
+    /// Serve every changeset not in this set with another message: those
+    /// made after a test set it.
+    pub reword_new_reads: Option<HashSet<ChangesetId>>,
+    /// Change the copy a rebase makes before it is stored under its own id,
+    /// as a server that copies dishonestly would.
+    pub copy_tamper: Option<fn(&mut Changeset)>,
+    /// The same for the changeset a merge makes.
+    pub merge_tamper: Option<fn(&mut Changeset)>,
     /// Refs that refuse to land a changeset without a recorded signature,
     /// like a server started with `--require-signatures`.
     pub require_signed: HashSet<String>,
@@ -702,6 +713,7 @@ async fn create(
         }
     }
     let id = d.insert(cs);
+    let id = d.create_answer.unwrap_or(id);
     Ok(Json(CreateChangesetResponse {
         id,
         notices: vec![],
@@ -1277,6 +1289,16 @@ fn changeset_info(d: &Data, id: ChangesetId) -> Resp<ChangesetInfo> {
     let cs = d
         .changesets
         .get(&id)
+        .map(|cs| {
+            let mut cs = cs.clone();
+            if d.reword_new_reads
+                .as_ref()
+                .is_some_and(|known| !known.contains(&id))
+            {
+                cs.message.push_str(" (not what was made)");
+            }
+            cs
+        })
         .ok_or_else(|| err(StatusCode::NOT_FOUND, "no such changeset"))?
         .clone();
     Ok(Json(ChangesetInfo {
@@ -1362,12 +1384,16 @@ async fn rebase(State(s): State<Shared>, Json(r): Json<RebaseRequest>) -> Resp<R
         leep_core::changeset::EXTRA_REBASED_FROM.into(),
         r.changeset.to_string(),
     );
-    let id = d.insert(Changeset {
+    let mut copy = Changeset {
         parents: vec![r.onto],
         changes: clean,
         extra,
         ..orig
-    });
+    };
+    if let Some(tamper) = d.copy_tamper {
+        tamper(&mut copy);
+    }
+    let id = d.insert(copy);
     Ok(Json(RebaseResponse::Rebased { id }))
 }
 
@@ -1439,14 +1465,18 @@ async fn merge(State(s): State<Shared>, Json(r): Json<MergeRequest>) -> Resp<Mer
         }
         return Ok(Json(MergeResponse::Conflicts { conflicts, clean }));
     }
-    let id = d.insert(Changeset {
+    let mut made = Changeset {
         parents: vec![ours_id, theirs_id],
         author: r.authorship.author,
         timestamp: r.authorship.timestamp.unwrap_or(0),
         message: r.message,
         changes: clean,
         extra: r.extra,
-    });
+    };
+    if let Some(tamper) = d.merge_tamper {
+        tamper(&mut made);
+    }
+    let id = d.insert(made);
     Ok(Json(MergeResponse::Merged { id }))
 }
 
