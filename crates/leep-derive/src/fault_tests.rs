@@ -3428,7 +3428,7 @@ async fn search_rows_stay_closed_when_derivation_stops_anywhere() {
         let c = commit_files(&r, &[], &files).await;
         let root = r.root_tree(c).await.unwrap();
         if partial {
-            index_some(&r, seed, root).await;
+            index_some(&r, seed, c).await;
         }
         let before = probe.puts.load(SeqCst);
         r.derive_search(c).await.unwrap();
@@ -3442,7 +3442,7 @@ async fn search_rows_stay_closed_when_derivation_stops_anywhere() {
         let (r, probe) = probed();
         commit_files(&r, &[], &files).await;
         if partial {
-            index_some(&r, seed, root).await;
+            index_some(&r, seed, c).await;
         }
         let k = 1 + rng.below(writes as usize) as u64;
         let prefix = rng.below(64);
@@ -3460,7 +3460,7 @@ async fn search_rows_stay_closed_when_derivation_stops_anywhere() {
         let (r, _) = probed();
         commit_files(&r, &[], &files).await;
         if partial {
-            index_some(&r, seed, root).await;
+            index_some(&r, seed, c).await;
         }
         let n = rng.below(writes as usize);
         let guarded = r.with_write_guard(Arc::new(Countdown(n.into())));
