@@ -1220,6 +1220,10 @@ them the target already holds as server copies, found as a land finds them
 (`Repo::landed_copies`); those, and any whose replay comes out empty, are
 left out, so a commit that landed while the working copy stayed on it is
 not sent again ([ADR 0135](adr/0135-sync-skips-landed-commits.md)).
+A land's answer says whether it moved the ref and which members of its
+stack it left out, with the changeset behind each (`LandAnswer.moved`,
+`skipped`): the replay records each skip `copy_of_landed` decides, per
+batch attempt, and the server copies them from the land's facts.
 `WorkCopy::save_state` is the only writer of `state.json`. Uncommitted
 work is whatever differs from that record. A move to another changeset
 builds the target's files from that record and one `GET /v1/diff` from the

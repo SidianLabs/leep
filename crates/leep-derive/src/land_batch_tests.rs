@@ -2036,3 +2036,47 @@ async fn a_redone_batch_names_the_heads_of_the_attempt_that_moved() {
     assert_eq!(got[0].1, Some(Some(ids[2])), "the other server's head");
     assert_eq!(got[1].1, Some(Some(got[0].0)));
 }
+
+/// A land redone after losing its swap reports what the attempt that
+/// answered left out, not the earlier one's: here the first attempt
+/// replays a pick of `a`, the other server lands `a` before the swap, and
+/// the second attempt leaves the pick out (ADR 0135).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_redone_land_reports_what_its_last_attempt_left_out() {
+    use leep_core::api::{LandSkip, LandSkipReason, RebaseResponse};
+    use Parent::*;
+    let script = vec![
+        spec(&[Base], &[("y", Some("y\n"))], "y"),
+        spec(&[Script(0)], &[("base.txt", Some("A\n"))], "a"),
+    ];
+    let (r, gate) = gated_repo();
+    let (base, ids) = build(&r, &script).await;
+    let (y, a) = (ids[0], ids[1]);
+    r.land(y, "main").await.unwrap();
+    let RebaseResponse::Rebased { id: c } = r.rebase(a, base).await.unwrap() else {
+        panic!("conflicts")
+    };
+    let (blocker, tasks) = queue_with_facts(&r, &gate, base, &[c]).await;
+    // The other server lands `a` just before the first attempt's swap.
+    *gate.intruder.lock().unwrap() = Some((Some(y), a));
+    release(&gate);
+    blocker.await.unwrap().unwrap();
+    let (resp, facts) = tasks.into_iter().next().unwrap().await.unwrap();
+    let LandResponse::Landed {
+        landed, attempts, ..
+    } = resp.unwrap()
+    else {
+        panic!("conflicts")
+    };
+    assert_eq!(attempts, 2, "redone once");
+    assert_eq!(landed, a, "nothing new: the ref stays on `a`");
+    assert_eq!(facts.moved, Some(false));
+    assert_eq!(
+        facts.skipped,
+        Some(vec![LandSkip {
+            changeset: c,
+            reason: LandSkipReason::OriginalInHistory,
+            evidence: Some(a),
+        }])
+    );
+}
