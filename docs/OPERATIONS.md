@@ -1736,10 +1736,23 @@ Once the schema is current it also prints whether each write guard is set
    second in a rehearsal on 22,000 changesets. Once a migration that older
    servers refuse has run (12 or 13, below), an old server that stops cannot
    start again, so stop each one only to start its replacement.
+   A request made while no server listens fails at once with exit 3:
+   `cannot reach`, or, behind a proxy or gateway, its error page (502, 503
+   or 530) as a server error. `leep land` sends its land again under the
+   same land id (up to 3 times) and keeps the id in the working copy. Run
+   again from the same working copy, for the same commit and ref, once the
+   server is back, it sends that id again, and a server that records land
+   ids (`land-id` in `GET /v1/ready`) answers with the changeset the first
+   one made, if it landed, so it never lands twice. From another working
+   copy, after a new commit, or against a server without land ids, it is a
+   new land: look at `leep reflog <ref>` first. No other command retries,
+   so an agent runs it again.
 5. Once every server runs a version with the review index (ADR 0128), run
-   `leep-server index-reviews` once. From then on older servers are locked out
-   until `index-reviews --undo` has run with this version, so keep it
-   installed until then (DEPLOY.md lists what the command exits 1 for).
+   `leep-server index-reviews` once. From then on servers without the review
+   index are locked out until `index-reviews --undo` has run with this
+   version, so keep it installed until then (DEPLOY.md lists what the command
+   exits 1 for). Servers that have the review index, older ones included,
+   read it and go on.
 6. Once every server runs a version that writes `squash-held-v1` (ADR 0129),
    run `leep-server index-squash-holds` once, when the maintainer says so. It
    lists every `squash-of-v1` row in pages, adds the squash to the
@@ -1770,6 +1783,24 @@ Once the schema is current it also prints whether each write guard is set
    the rows, run `leep-server index-squash-holds --undo`, which takes the
    marker away, so that squashes stored by the older version cannot be
    missed.
+
+**Updating by a full stop.** Leep has no read-only mode, so the way to
+update with no write in flight is to stop every writer (the server, the git
+mirror, timers), back up and check the backup with the old binary, migrate
+and check the store with the new one on a port only the host reaches, then
+start the new server. The commands for an install from binaries are in
+[DEPLOY.md](DEPLOY.md#upgrades). Index commands (steps 4 to 6) run after the
+start, with lands going on. The heads to compare after the stop are the
+backup's (`manifest.json`, `refs`), not ones noted while the server still
+ran. Whether the way back after the start loses writes depends on the old
+build. If it starts on the migrated store, it keeps every write the new
+server acknowledged; before it starts, run with the new binary
+`index-squash-holds --undo` if the index commands ran and the old build does
+not write `squash-held-v1` (step 6), and `index-reviews --undo` if they ran
+and it lacks the review index (step 5); the next update forward runs them
+again. If it refuses the schema, the way back is a restore, which loses
+every write made after the start ([Restoring](#restoring)). Read
+`migrate --status` before `migrate` to know which case it is.
 
 **Default: servers migrate on start.** Without `--no-migrate`, a starting
 server applies pending migrations itself, as it always created its tables.
@@ -4094,8 +4125,23 @@ after losing the stores:
 4. Run `leep-server verify --full --rehash` (optional but recommended; it also
    recomputes derived data).
 5. Start the servers. Clients with work that landed after the snapshot find
-   their refs behind: they `leep sync` and land again; nothing else changes.
-   The ref log continues from the snapshot's last entry.
+   their refs behind: they `leep sync` and land again. A working copy whose
+   base is a changeset made after the snapshot cannot sync (exit 4, not
+   found): it needs a new `leep init`, with its uncommitted files copied over
+   by hand. The ref log continues from the snapshot's last entry.
+
+**A git mirror after a restore.** Start it with a new, empty work dir. Its
+old work dir maps git commits to changesets made after the snapshot, which
+the restored store does not hold: the server refuses to move a ref to one
+(404 naming it), and the mirror reports that error, says to use a new work
+dir, and moves nothing. With
+a new work dir, `leep-git mirror run --import` brings every land since the
+snapshot back from git as new changesets: their content, author, date and
+message, and the ref's tree. Lost for good are everything that names a
+changeset id from that window: the ids themselves, the notes and reviews of
+those changesets, the ref log (one entry for the import), other refs based
+on them, and the working copies above. The old work dir can go once the new
+one has caught up.
 
 **Write guards (ADR 0128).** In the transaction that loads the metadata,
 `restore` first removes the review guard of the target, whether `index-reviews`
