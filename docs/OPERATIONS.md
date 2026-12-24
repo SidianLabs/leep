@@ -1736,6 +1736,10 @@ Once the schema is current it also prints whether each write guard is set
    second in a rehearsal on 22,000 changesets. Once a migration that older
    servers refuse has run (12 or 13, below), an old server that stops cannot
    start again, so stop each one only to start its replacement.
+   A request made while no server listens fails at once with exit 3
+   (`cannot reach`). `leep land` sends its land again under the same land id
+   (up to 3 times), so it never lands twice; no other command retries, so an
+   agent runs it again.
 5. Once every server runs a version with the review index (ADR 0128), run
    `leep-server index-reviews` once. From then on older servers are locked out
    until `index-reviews --undo` has run with this version, so keep it
@@ -1770,6 +1774,18 @@ Once the schema is current it also prints whether each write guard is set
    the rows, run `leep-server index-squash-holds --undo`, which takes the
    marker away, so that squashes stored by the older version cannot be
    missed.
+
+**Pausing writes around an update.** Leep has no read-only mode. What
+exists is the token role: with every `"role": "write"` in the tokens file
+set to `"read"` and a SIGHUP ([Config reload](#config-reload)), reads go on
+and every write answers 403 `forbidden`, "token lacks write access" (exit
+1). Its limits: it stops every write, not only lands (notes, reviews, new
+refs, the git mirror's imports, a `leep sync` that must merge, a commit's
+blob upload); it covers only the tokens in the file; a request already
+running finishes under its old role; and clients neither wait nor retry,
+so the agents must be told. Keep a copy of the file with its permissions
+(`cp -p`) to put the roles back, and compare the roles afterwards without
+printing tokens. Whether to pause is the owner's decision, for each update.
 
 **Default: servers migrate on start.** Without `--no-migrate`, a starting
 server applies pending migrations itself, as it always created its tables.
@@ -4094,8 +4110,23 @@ after losing the stores:
 4. Run `leep-server verify --full --rehash` (optional but recommended; it also
    recomputes derived data).
 5. Start the servers. Clients with work that landed after the snapshot find
-   their refs behind: they `leep sync` and land again; nothing else changes.
-   The ref log continues from the snapshot's last entry.
+   their refs behind: they `leep sync` and land again. A working copy whose
+   base is a changeset made after the snapshot cannot sync (exit 4, not
+   found): it needs a new `leep init`, with its uncommitted files copied over
+   by hand. The ref log continues from the snapshot's last entry.
+
+**A git mirror after a restore.** Start it with a new, empty work dir. Its
+old work dir maps git commits to changesets made after the snapshot, which
+the restored store does not hold: the server refuses to move a ref to one
+(404 naming it), and the mirror reports that error, says to use a new work
+dir, and moves nothing. With
+a new work dir, `leep-git mirror run --import` brings every land since the
+snapshot back from git as new changesets: their content, author, date and
+message, and the ref's tree. Lost for good are everything that names a
+changeset id from that window: the ids themselves, the notes and reviews of
+those changesets, the ref log (one entry for the import), other refs based
+on them, and the working copies above. The old work dir can go once the new
+one has caught up.
 
 **Write guards (ADR 0128).** In the transaction that loads the metadata,
 `restore` first removes the review guard of the target, whether `index-reviews`
