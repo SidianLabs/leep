@@ -591,8 +591,14 @@ impl Repo {
     /// nothing here is trusted, and [`Self::carried_paths`] decides by
     /// content alone. A changeset without the extra has no candidates (the
     /// server's copies always carry it), which keeps the common case free.
+    /// For closing review requests, not for judging: a server row that does
+    /// not decode is left out (and noted), so fewer requests close rather
+    /// than none.
     pub async fn carry_candidates(&self, id: ChangesetId) -> Result<Vec<ChangesetId>> {
-        Ok(self.carry_walk(id).await?.0)
+        Ok(self
+            .carry_walk_inner(id, MAX_CARRY_CANDIDATES, Some("review_requests"))
+            .await?
+            .0)
     }
 
     /// [`Self::carry_candidates`], and whether there are more than it names.
@@ -607,6 +613,17 @@ impl Repo {
         &self,
         id: ChangesetId,
         limit: usize,
+    ) -> Result<(Vec<ChangesetId>, bool)> {
+        self.carry_walk_inner(id, limit, None).await
+    }
+
+    /// The walk; with `past_damage`, a `rebased-origin-v1` row that does not
+    /// decode is left out and noted there instead of failing the walk.
+    async fn carry_walk_inner(
+        &self,
+        id: ChangesetId,
+        limit: usize,
+        past_damage: Option<&'static str>,
     ) -> Result<(Vec<ChangesetId>, bool)> {
         let mut out = Vec::new();
         let mut seen = HashSet::from([id]);
@@ -623,7 +640,14 @@ impl Repo {
             let named = hint
                 .split(',')
                 .filter_map(|s| s.trim().parse::<ChangesetId>().ok());
-            let origin = self.rebased_origin(cur).await?;
+            let origin = match (self.rebased_origin(cur).await, past_damage) {
+                (Ok(origin), _) => origin,
+                (Err(Error::Encoding(_)), Some(at)) => {
+                    self.note_damaged_origin(cur, at);
+                    None
+                }
+                (Err(e), _) => return Err(e),
+            };
             for c in origin.into_iter().chain(named) {
                 if seen.insert(c) {
                     if out.len() == limit {

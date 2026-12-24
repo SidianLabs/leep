@@ -866,7 +866,9 @@ impl Repo {
                 match self.last_change_indexed(head, &p, Freshness::StaleOk).await {
                     Ok(a) => {
                         let (info, concurrent) = a.value;
-                        let by = self.created_by_through_rebases(info.id).await?;
+                        // A copy's chain cut by a row that does not decode
+                        // ends there rather than failing the pack.
+                        let by = self.created_by_past_damage(info.id, "context").await?;
                         Ok(Some((p, info, concurrent.len() as u64, by)))
                     }
                     Err(Error::NotFound(_)) | Err(Error::Invalid(_)) => Ok(None),
