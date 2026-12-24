@@ -15,11 +15,8 @@
   meanwhile, as do `merge`, `cherry-pick` and `revert --abort`; after a kill
   while it wrote files, every refusal names `leep restack --abort`.
   `--dry-run` prints the plan.
-- **Fixed.** At a stop of `leep merge`, `cherry-pick`, `revert` or
-  `restack`, a file the other side adds that an ignore rule matches is
-  listed by `leep status` and kept by the commit that ends the stop;
-  before, the commit left it out. A file or folder in the way of one of
-  those commands, or of `sync` or `apply`, is named with the way past it
+- **Fixed.** A file or folder in the way of `leep merge`, `cherry-pick`,
+  `revert`, `restack`, `sync` or `apply` is named with the way past it
   (move it out of the folder) instead of no hint or `--force`, which they
   do not have.
 - **Changed.** When `leep merge` or `leep land --squash` stops because a
