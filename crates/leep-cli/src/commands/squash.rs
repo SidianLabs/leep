@@ -1218,34 +1218,59 @@ fn reverted_refusal(
     branch: &str,
     head: ChangesetId,
 ) -> CliError {
+    let out = crate::stacked::WayOut::find(&ctx.client, branch, Some(target), head);
+    let restack = crate::stacked::restack_line(&out, "");
+    let (said, hint) = reverted_text(why, shown, reverted, target, branch, head, &restack);
+    CliError::conflict(said).with_hint(hint)
+}
+
+/// The text of [`reverted_refusal`]: the message and the hint.
+fn reverted_text(
+    why: &str,
+    shown: Shown,
+    reverted: &RevertedSquash,
+    target: &str,
+    branch: &str,
+    head: ChangesetId,
+    restack: &str,
+) -> (String, String) {
     let (b, t, held) = (one_line(branch), one_line(target), short(shown.held));
+    let (tw, bw) = (sh_word(target), sh_word(branch));
     let squash = shown.squash.map(short).unwrap_or_default();
-    let since = match reverted {
-        RevertedSquash::Standing { revert, .. } => {
-            format!("reverted it since ({})", short(*revert))
-        }
-        _ => "reverted it since, and reverted or repeated that revert".to_string(),
-    };
     let then = if head == shown.at {
         String::new()
     } else {
         format!(" (when it was at {})", short(shown.at))
     };
-    let out = crate::stacked::WayOut::find(&ctx.client, branch, Some(target), head);
-    CliError::conflict(format!(
-        "{why}; {t} landed {b} up to {held} as a squash ({squash}){then} and {since}; nothing \
-         landed"
-    ))
-    .with_hint(format!(
-        "a restack copies only {b}'s commits after {held}, so the copies leave out the changes \
-         of that squash:\n  {}\n`leep merge {}` merges against the old base and may keep them, \
-         and then the squash would land them again: `leep merge {}`, `leep land --ref {}`, run \
-         the checks again, then squash",
-        crate::stacked::restack_line(&out, ""),
-        sh_word(target),
-        sh_word(target),
-        sh_word(branch)
-    ))
+    let merge =
+        format!("`leep merge {tw}`, `leep land --ref {bw}`, run the checks again, then squash");
+    match reverted {
+        RevertedSquash::Standing { revert, .. } => (
+            format!(
+                "{why}; {t} landed {b} up to {held} as a squash ({squash}){then} and reverted \
+                 it since ({}); nothing landed",
+                short(*revert)
+            ),
+            format!(
+                "a restack copies only {b}'s commits after {held}, so the copies leave out the \
+                 changes of that squash:\n  {restack}\n`leep merge {tw}` merges against the old \
+                 base and may keep them, and then the squash would land them again: {merge}"
+            ),
+        ),
+        // Reverted and put back, or reverted twice: what the target holds
+        // of the squash now is not known here.
+        _ => (
+            format!(
+                "{why}; {t} landed {b} up to {held} as a squash ({squash}){then}, then reverted \
+                 it and reverted or repeated that revert; nothing landed"
+            ),
+            format!(
+                "what {t} holds of that squash now is not certain: `leep diff {squash} {tw}` \
+                 shows what {t} changed since it. A restack copies only {b}'s commits after \
+                 {held}:\n  {restack}\nor {merge}"
+            ),
+        ),
+    }
 }
 
 /// [`way_on`] without evidence. A branch started on a review ref that has
@@ -1390,6 +1415,50 @@ mod tests {
 
     fn id(n: u8) -> ChangesetId {
         ChangesetId(Hash::of_blob(&[n]))
+    }
+
+    #[test]
+    fn a_reverted_squash_is_said_by_what_is_known_of_it() {
+        use crate::held_squash::RevertedSquash;
+        let shown = Shown {
+            held: id(1),
+            squash: Some(id(2)),
+            rows: true,
+            tip: id(3),
+            at: id(4),
+        };
+        let short = crate::fmt::short;
+        let restack = "leep restack --onto main --as review/b-2";
+        let standing = RevertedSquash::Standing {
+            squash: id(2),
+            revert: id(5),
+            squash_subject: None,
+            revert_subject: None,
+        };
+        let (said, hint) =
+            super::reverted_text("W", shown, &standing, "main", "review/b", id(4), restack);
+        assert!(
+            said.contains(&format!("reverted it since ({})", short(id(5)))),
+            "{said}"
+        );
+        assert!(hint.contains("the copies leave out"), "{hint}");
+        assert!(hint.contains("would land them again"), "{hint}");
+        // Reverted and put back: whether main holds the changes is not known.
+        let tangled = RevertedSquash::Tangled {
+            squash: id(2),
+            squash_subject: None,
+        };
+        let (said, hint) =
+            super::reverted_text("W", shown, &tangled, "main", "review/b", id(4), restack);
+        assert!(said.contains("reverted or repeated that revert"), "{said}");
+        assert!(hint.contains("is not certain"), "{hint}");
+        assert!(
+            hint.contains(&format!("`leep diff {} main`", short(id(2)))),
+            "{hint}"
+        );
+        assert!(!hint.contains("land them again"), "{hint}");
+        assert!(!hint.contains("leave out"), "{hint}");
+        assert!(hint.contains(restack), "{hint}");
     }
 
     #[test]

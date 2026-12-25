@@ -682,6 +682,7 @@ pub fn refusal(
     out: &WayOut,
 ) -> CliError {
     let (branch_name, target_name) = (one_line(branch), one_line(target));
+    let branch_word = sh_word(branch);
     let (branch, target) = (&branch_name, &target_name);
     let list = |paths: &[String]| {
         let named: Vec<String> = paths
@@ -809,7 +810,7 @@ pub fn refusal(
         )
         .with_hint(format!(
             "name the last commit of {branch} whose changes {target} holds (`leep log \
-             {branch}` lists them) as ID, and copy {branch}'s own commits after it onto a new \
+             {branch_word}` lists them) as ID, and copy {branch}'s own commits after it onto a new \
              ref from {target}:\n  {}\nor start a new ref from {target} with\n  {}\nand \
              cherry-pick them, or go on all the same with --against-old-base",
             restack_line(out, " --after ID"),
