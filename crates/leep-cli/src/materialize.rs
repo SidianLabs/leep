@@ -315,15 +315,34 @@ fn run(
     .into_keys()
     .map(str::to_string)
     .collect();
+    let going: HashSet<&str> = stale.iter().map(String::as_str).collect();
     for (path, info) in &todo {
         let abs = ctx.wc.abs_for_write_past(path, &removed)?;
         // Below a link removed first, nothing is there to be in the way.
         let past_link = crate::state::linked_parent(&ctx.wc.root, path);
-        if !force
-            && !past_link
-            && !ctx.wc.state.files.contains_key(*path)
-            && !renamed.contains(*path)
-        {
+        if past_link {
+            continue;
+        }
+        // A folder where a file goes is in the way of `--force` too: it
+        // goes only once the files removed here empty it, and is never
+        // deleted with what else it holds.
+        if let Some(left) = left_in_folder(&abs, path, &going)? {
+            if !left.is_empty() {
+                return Err(CliError::user(format!(
+                    "{} is a folder here, where {} has a file, and it holds files this \
+                     checkout does not remove: {}; nothing was written",
+                    crate::fmt::one_line(path),
+                    short(target),
+                    left.join(", ")
+                ))
+                .with_hint(format!(
+                    "move them out of {}, then run the command again",
+                    crate::fmt::one_line(path)
+                )));
+            }
+            continue;
+        }
+        if !force && !ctx.wc.state.files.contains_key(*path) && !renamed.contains(*path) {
             check_not_in_the_way(&abs, path, &info.content)?;
         }
     }
@@ -1248,6 +1267,63 @@ fn nap(d: Duration, stopped: &impl Fn() -> bool) {
         }
         std::thread::sleep(left.min(NAP_SLICE));
     }
+}
+
+/// How many of the files left in a folder in the way a refusal names.
+const LEFT_NAMED: usize = 5;
+
+/// When `abs` (the working copy's `path`) is a folder, what in it this
+/// checkout leaves there: every file but the tracked ones in `going`, and
+/// every empty folder, escaped as printed, at most [`LEFT_NAMED`] and then
+/// "more". `None` when it is no folder.
+fn left_in_folder(abs: &Path, path: &str, going: &HashSet<&str>) -> Result<Option<Vec<String>>> {
+    match fs::symlink_metadata(abs) {
+        Ok(md) if md.is_dir() => {}
+        _ => return Ok(None),
+    }
+    let mut left = Vec::new();
+    // Each folder to read, its path when that is UTF-8 (only those can be
+    // tracked), and its path as printed.
+    let mut todo = vec![(
+        abs.to_path_buf(),
+        Some(path.to_string()),
+        crate::fmt::one_line(path),
+    )];
+    while let Some((dir, key, shown)) = todo.pop() {
+        let mut empty = true;
+        for e in fs::read_dir(&dir)? {
+            let e = e?;
+            empty = false;
+            let name = e.file_name();
+            let key = match (&key, name.to_str()) {
+                (Some(k), Some(n)) => Some(format!("{k}/{n}")),
+                _ => None,
+            };
+            let shown = format!("{shown}/{}", crate::fmt::os_name(&name));
+            if e.file_type()?.is_dir() {
+                todo.push((e.path(), key, shown));
+            } else if !key.as_deref().is_some_and(|k| going.contains(k)) {
+                left.push(shown);
+            }
+        }
+        if empty && dir != abs {
+            left.push(format!("{shown}/"));
+        }
+        if left.len() > LEFT_NAMED {
+            left.truncate(LEFT_NAMED);
+            left.push("more".into());
+            break;
+        }
+    }
+    if let Some(last) = left.pop() {
+        if left.is_empty() || last != "more" {
+            left.push(last);
+        } else {
+            let n = left.len();
+            left[n - 1] = format!("{} and more", left[n - 1]);
+        }
+    }
+    Ok(Some(left))
 }
 
 pub(crate) fn check_not_in_the_way(abs: &Path, path: &str, content: &Hash) -> Result<()> {

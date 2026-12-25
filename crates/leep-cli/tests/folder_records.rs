@@ -608,8 +608,9 @@ mod links {
 
     /// A checkout from a version where d is a link to a sibling folder that
     /// also holds an x, to one where d/x is a file, and back: the sibling's
-    /// x is never written or removed. Going back is refused without
-    /// `--force`, as for any folder that becomes a file.
+    /// x is never written or removed. Going back replaces the folder once
+    /// its tracked x is gone, as for any folder that becomes a file, and is
+    /// refused, `--force` too, while it holds a file of the user's.
     #[test]
     fn a_checkout_between_a_linked_folder_and_a_real_one_works_both_ways() {
         let mock = Mock::start();
@@ -650,16 +651,18 @@ mod links {
             assert_eq!(sibling(), "sibling\n");
             clean();
 
-            let out = run(&["checkout", &linked.to_string()]);
+            fs::write(wc.join("d/mine"), "mine\n").unwrap();
+            let out = run(&["checkout", "--force", &linked.to_string()]);
             assert!(!out.status.success());
             let err = text(&out.stderr);
             assert!(
-                err.contains("untracked file d would be overwritten"),
+                err.contains("d is a folder here") && err.contains("d/mine"),
                 "{err}"
             );
             assert_eq!(fs::read_to_string(wc.join("d/x")).unwrap(), "real\n");
+            fs::remove_file(wc.join("d/mine")).unwrap();
 
-            ok(run(&["checkout", "--force", &linked.to_string()]));
+            ok(run(&["checkout", &linked.to_string()]));
             assert!(is_link(&wc.join("d")));
             assert_eq!(fs::read_link(wc.join("d")).unwrap(), Path::new("sib"));
             assert_eq!(sibling(), "sibling\n");

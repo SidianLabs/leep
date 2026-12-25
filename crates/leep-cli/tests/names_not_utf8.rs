@@ -1,0 +1,276 @@
+//! Files whose name is not UTF-8, which leep cannot store: `status`, `diff`
+//! and `commit` name them (escaped) instead of passing over them in
+//! silence, and a checkout never deletes one. Also a folder where the
+//! target has a file, which a checkout replaces only when nothing but the
+//! tracked files it removes is in it.
+
+mod common;
+
+use std::fs;
+use std::path::Path;
+use std::process::{Command, Output};
+
+use common::Mock;
+use leep_core::FileKind;
+
+fn leep(cache: &Path, dir: &Path, args: &[&str]) -> Output {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_leep"));
+    for (k, _) in std::env::vars() {
+        if k.starts_with("LEEP_") {
+            c.env_remove(k);
+        }
+    }
+    c.current_dir(dir)
+        .env("LEEP_CACHE_DIR", cache)
+        .env("LEEP_AUTHOR", "tester")
+        .env("NO_COLOR", "1")
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn text(b: &[u8]) -> String {
+    String::from_utf8_lossy(b).into_owned()
+}
+
+fn ok(out: Output) -> (String, String) {
+    assert!(
+        out.status.success(),
+        "exit {:?}\nstdout: {}\nstderr: {}",
+        out.status.code(),
+        text(&out.stdout),
+        text(&out.stderr)
+    );
+    (text(&out.stdout), text(&out.stderr))
+}
+
+fn fails(out: Output) -> String {
+    assert!(
+        !out.status.success(),
+        "should fail\nstdout: {}",
+        text(&out.stdout)
+    );
+    text(&out.stderr)
+}
+
+struct Wc {
+    mock: Mock,
+    cache: tempfile::TempDir,
+    dir: tempfile::TempDir,
+}
+
+impl Wc {
+    fn new(files: &[(&str, &str, FileKind)]) -> Wc {
+        let mock = Mock::start();
+        mock.seed(None, files, &[]);
+        let cache = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        ok(leep(
+            cache.path(),
+            dir.path(),
+            &["--server", &mock.url, "init", "."],
+        ));
+        Wc { mock, cache, dir }
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        leep(self.cache.path(), self.dir.path(), args)
+    }
+
+    fn path(&self, rel: &str) -> std::path::PathBuf {
+        self.dir.path().join(rel)
+    }
+}
+
+/// A name that is not UTF-8 under `dir`, or `None` where the file system
+/// takes only UTF-8 names.
+#[cfg(unix)]
+fn bad(dir: &Path, bytes: &[u8]) -> Option<std::path::PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let p = dir.join(std::ffi::OsStr::from_bytes(bytes));
+    fs::write(&p, "x\n").ok().map(|_| p)
+}
+
+#[cfg(unix)]
+#[test]
+fn status_names_the_files_it_leaves_out_but_not_ignored_ones() {
+    use std::os::unix::ffi::OsStrExt;
+    let wc = Wc::new(&[
+        ("keep.txt", "ok\n", FileKind::Regular),
+        (".leepignore", "*.log\n", FileKind::Regular),
+    ]);
+    let Some(_) = bad(wc.dir.path(), b"bad\xff.txt") else {
+        return;
+    };
+    let folder = wc.dir.path().join(std::ffi::OsStr::from_bytes(b"d\xfe"));
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join("in.txt"), "x\n").unwrap();
+    bad(wc.dir.path(), b"skip\xff.log").unwrap();
+
+    let (out, err) = ok(wc.run(&["status"]));
+    assert!(out.contains("nothing to commit"), "{out}");
+    assert!(!out.contains("clean"), "not called clean: {out}");
+    assert!(
+        err.contains(
+            "warning: status leaves out 2 files whose name is not UTF-8, which leep cannot \
+             store: bad\\xff.txt, d\\xfe/"
+        ),
+        "{err}"
+    );
+    assert!(!err.contains("skip"), "an ignored file is not named: {err}");
+
+    let (out, _) = ok(wc.run(&["--json", "status"]));
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(
+        v["not_utf8"],
+        serde_json::json!(["bad\\xff.txt", "d\\xfe/"])
+    );
+    assert_eq!(v["changes"], serde_json::json!([]));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_clean_status_has_no_new_field() {
+    let wc = Wc::new(&[("keep.txt", "ok\n", FileKind::Regular)]);
+    let (out, err) = ok(wc.run(&["--json", "status"]));
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert!(v.get("not_utf8").is_none(), "{out}");
+    assert_eq!(err, "");
+}
+
+#[cfg(unix)]
+#[test]
+fn commit_names_them_and_records_the_rest() {
+    let wc = Wc::new(&[("keep.txt", "ok\n", FileKind::Regular)]);
+    let Some(b) = bad(wc.dir.path(), b"bad\xff.txt") else {
+        return;
+    };
+    // Only such files: nothing to commit, and it says why.
+    let err = fails(wc.run(&["commit", "-m", "x"]));
+    assert!(err.contains("bad\\xff.txt"), "{err}");
+    assert!(
+        err.contains("the files left are only ones whose names leep cannot store"),
+        "{err}"
+    );
+    assert!(err.contains("rename them to UTF-8 names"), "{err}");
+
+    // With a change beside them: the commit goes on, with the warning.
+    fs::write(wc.path("keep.txt"), "changed\n").unwrap();
+    let (_, err) = ok(wc.run(&["commit", "-m", "x"]));
+    assert!(
+        err.contains("warning: the commit leaves out 1 file whose name is not UTF-8"),
+        "{err}"
+    );
+    assert!(b.exists(), "the file is still there");
+    let (out, _) = ok(wc.run(&["--json", "show", "@"]));
+    assert!(
+        out.contains("keep.txt") && out.matches(".txt").count() == 1,
+        "{out}"
+    );
+    let (out, _) = ok(wc.run(&["--json", "status"]));
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["changes"], serde_json::json!([]));
+    assert_eq!(v["not_utf8"], serde_json::json!(["bad\\xff.txt"]));
+}
+
+#[cfg(unix)]
+#[test]
+fn diff_names_them() {
+    let wc = Wc::new(&[("keep.txt", "ok\n", FileKind::Regular)]);
+    if bad(wc.dir.path(), b"bad\xff.txt").is_none() {
+        return;
+    }
+    fs::write(wc.path("keep.txt"), "changed\n").unwrap();
+    let (out, err) = ok(wc.run(&["diff"]));
+    assert!(out.contains("+changed"), "{out}");
+    assert!(
+        err.contains("warning: the diff leaves out 1 file whose name is not UTF-8")
+            && err.contains("bad\\xff.txt"),
+        "{err}"
+    );
+    let (out, _) = ok(wc.run(&["--json", "diff"]));
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["not_utf8"], serde_json::json!(["bad\\xff.txt"]));
+    // A path filter that leaves it out leaves out the warning too.
+    let (_, err) = ok(wc.run(&["diff", "keep.txt"]));
+    assert!(!err.contains("UTF-8"), "{err}");
+}
+
+/// The tracked folder `d` becomes a file: the checkout removes the folder
+/// once its tracked files are gone, as `--force` always did.
+#[test]
+fn a_tracked_folder_becomes_a_file() {
+    let wc = Wc::new(&[
+        ("keep.txt", "ok\n", FileKind::Regular),
+        ("d/t.txt", "t\n", FileKind::Regular),
+    ]);
+    let main = wc.mock.data.lock().unwrap().refs["main"];
+    wc.mock.seed_on(
+        "other",
+        Some(main),
+        &[("d", "a file\n", FileKind::Regular)],
+        &["d/t.txt"],
+    );
+    let (out, _) = ok(wc.run(&["checkout", "other"]));
+    assert!(out.contains("Checked out"), "{out}");
+    assert_eq!(fs::read_to_string(wc.path("d")).unwrap(), "a file\n");
+    let (out, _) = ok(wc.run(&["status"]));
+    assert!(out.contains("working copy clean"), "{out}");
+}
+
+/// The same with more in `d` than its tracked files: refused, `--force`
+/// too, before anything is written; what is in `d` is named and kept.
+#[test]
+fn a_folder_holding_other_files_is_never_replaced() {
+    let wc = Wc::new(&[
+        ("keep.txt", "ok\n", FileKind::Regular),
+        ("d/t.txt", "t\n", FileKind::Regular),
+    ]);
+    let main = wc.mock.data.lock().unwrap().refs["main"];
+    wc.mock.seed_on(
+        "other",
+        Some(main),
+        &[("d", "a file\n", FileKind::Regular)],
+        &["d/t.txt"],
+    );
+    fs::create_dir(wc.path("d/empty")).unwrap();
+    #[cfg(unix)]
+    let odd = bad(&wc.path("d"), b"bad\xff.txt");
+    // Nothing in `d` status lists: only this check stops the checkout.
+    let err = fails(wc.run(&["checkout", "other"]));
+    assert!(err.contains("d is a folder here"), "{err}");
+    assert!(!err.contains("--force"), "--force does not help: {err}");
+    // A new file too: without --force the uncommitted change stops it
+    // first; with it, this check still does.
+    fs::write(wc.path("d/mine.txt"), "mine\n").unwrap();
+    assert!(fails(wc.run(&["checkout", "other"])).contains("uncommitted changes"));
+    for args in [
+        &["checkout", "other"][..],
+        &["checkout", "--force", "other"],
+    ] {
+        let err = fails(wc.run(args));
+        if args.len() == 3 {
+            assert!(
+                err.contains("d is a folder here") && err.contains("nothing was written"),
+                "{err}"
+            );
+            assert!(
+                err.contains("d/mine.txt") && err.contains("d/empty/"),
+                "{err}"
+            );
+            assert!(!err.contains("--force"), "--force does not help: {err}");
+        }
+        #[cfg(unix)]
+        if odd.is_some() && args.len() == 3 {
+            assert!(err.contains("d/bad\\xff.txt"), "{err}");
+        }
+        assert_eq!(fs::read_to_string(wc.path("d/t.txt")).unwrap(), "t\n");
+        assert_eq!(fs::read_to_string(wc.path("d/mine.txt")).unwrap(), "mine\n");
+        #[cfg(unix)]
+        if let Some(p) = &odd {
+            assert!(p.exists());
+        }
+        // Not left part-way: status reads as before.
+        ok(wc.run(&["status"]));
+    }
+}
