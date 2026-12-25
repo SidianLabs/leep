@@ -386,6 +386,7 @@ pub fn router_with_read_classes(
         .route("/v1/rebase", post(rebase))
         .route("/v1/landed-copies", post(landed_copies))
         .route("/v1/land", post(land))
+        .route("/v1/land/check", post(land_check))
         .fallback(no_such_endpoint);
     // Innermost: a request that reached its handler is a heartbeat of the
     // caller's session (ADR 0095); memory only.
@@ -2118,12 +2119,7 @@ async fn land(
     // a reload happened since; `land` keeps it across its retries.
     let repo = repo.with_land_policy_replaced(config.land_policy.clone());
     // Scopes (ADR 0112) before any work, on whichever server takes it.
-    if let Some(refused) = agents::ref_scope(who.as_ref(), &req.target_ref, "land on") {
-        return Ok(refused);
-    }
-    if let Some(refused) =
-        agents::path_scope(&repo, who.as_ref(), &req.target_ref, req.changeset).await?
-    {
+    if let Some(refused) = land_gate(&repo, who.as_ref(), &req.target_ref, req.changeset).await? {
         return Ok(refused);
     }
     let actor = who.as_ref().map(|p| p.name.as_str());
@@ -2242,6 +2238,86 @@ async fn review_overlaps(
         let found = repo.review_overlap_notices(target, landed, actor).await;
         answer.notices.extend(found);
     }
+}
+
+/// The scope refusals of a land (ADR 0112), which a land check (ADR 0060
+/// section 3) answers the same: the ref, then the paths of what `tip`
+/// would bring, as `repo` holds it.
+async fn land_gate(
+    repo: &Repo,
+    who: Option<&auth::Principal>,
+    target_ref: &str,
+    tip: ChangesetId,
+) -> ApiResult<Option<Response>> {
+    if let Some(refused) = land_ref_gate(who, target_ref) {
+        return Ok(Some(refused));
+    }
+    agents::path_scope(repo, who, target_ref, tip).await
+}
+
+/// The ref half of [`land_gate`], which needs no store: a land check asks
+/// it before it reads the body's squash, so a token that may not land on
+/// the ref costs no tree and gets 403 whatever the body holds.
+fn land_ref_gate(who: Option<&auth::Principal>, target_ref: &str) -> Option<Response> {
+    agents::ref_scope(who, target_ref, "land on")
+}
+
+/// `POST /v1/land/check` (ADR 0060 section 3): what `POST /v1/land` would
+/// answer now, with nothing landed, stored or moved. Never forwarded:
+/// it runs on the server that receives it, outside the land queue and
+/// lease, and sends no notice or event.
+async fn land_check(
+    State(repo): S,
+    Extension(config): Cfg,
+    auth::MaybePrincipal(who): auth::MaybePrincipal,
+    body: Bytes,
+) -> ApiResult<Response> {
+    let req: leep_core::api::LandCheckRequest = parse_json(&body)?;
+    let land = req.land;
+    if let Some(refused) = land_ref_gate(who.as_ref(), &land.target_ref) {
+        return Ok(refused);
+    }
+    let repo = repo.with_land_policy_replaced(config.land_policy.clone());
+    let check = repo.land_check();
+    if let Some(squash) = req.squash {
+        if squash.changeset.id() != land.changeset {
+            return Err(leep_core::Error::Invalid(format!(
+                "the squash in the body is {}, not the changeset {} to check",
+                squash.changeset.id(),
+                land.changeset
+            ))
+            .into());
+        }
+        let principal = who.as_ref().map(|p| p.name.as_str());
+        check
+            .stage_squash(squash.changeset, squash.tip, principal)
+            .await?;
+    }
+    // Read through the check, so a staged squash is judged as the stored
+    // one would be, with its creator. The ref is asked again: cheap, and
+    // the land's gate stays one function.
+    if let Some(refused) = land_gate(
+        &check.repo(),
+        who.as_ref(),
+        &land.target_ref,
+        land.changeset,
+    )
+    .await?
+    {
+        return Ok(refused);
+    }
+    let create = land.create.unwrap_or(true);
+    let (resp, facts) = check
+        .facts(land.changeset, &land.target_ref, create, land.land_id)
+        .await;
+    let mut answer = leep_core::api::LandAnswer {
+        answer: resp?,
+        notices: Vec::new(),
+        moved: None,
+        skipped: None,
+    };
+    reported(&mut answer, &facts);
+    Ok(Json(answer).into_response())
 }
 
 /// A landed answer says whether the land moved the ref and what it left
