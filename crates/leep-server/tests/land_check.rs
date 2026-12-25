@@ -375,3 +375,58 @@ async fn ready_lists_the_feature() {
     let ready: ReadyResponse = serde_json::from_slice(&body).unwrap();
     assert!(ready.features.contains(&FEATURE_LAND_CHECK.to_string()));
 }
+
+/// Answers 409 for a changeset whose message asks for it: `Conflict` (a
+/// race; sending again may work) or `Stale` (read the new state first).
+struct Answers409;
+
+#[async_trait::async_trait]
+impl leep_derive::LandPolicy for Answers409 {
+    fn applies_to(&self, target_ref: &str) -> bool {
+        target_ref == "main"
+    }
+
+    async fn check_land(
+        &self,
+        repo: &Repo,
+        _: &str,
+        _: Option<ChangesetId>,
+        new_history: &[ChangesetId],
+    ) -> leep_core::Result<()> {
+        for id in new_history {
+            match repo.get_changeset(*id).await?.message.as_str() {
+                "conflict" => return Err(leep_core::Error::Conflict("raced".into())),
+                "stale" => return Err(leep_core::Error::Stale("moved".into())),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A 409 from a check carries the `retry` the same 409 from the land
+/// carries: true for a race, false for a state that changed.
+#[tokio::test]
+async fn a_409_carries_the_lands_retry() {
+    let r = repo().with_land_policy(Arc::new(Answers409));
+    let base = commit(&r, &[], "b", "1\n").await;
+    r.land(base, "main").await.unwrap();
+    let app = leep_server::router_with_auth(r.clone(), 1 << 20, Some(auth()));
+    for (message, retry) in [("conflict", true), ("stale", false)] {
+        let changes = BTreeMap::from([(RepoPath::new("a").unwrap(), change(&r, message).await)]);
+        let mut cs = changeset(&[base], changes);
+        cs.message = message.into();
+        let id = r.create_changeset(cs).await.unwrap();
+        let body = land_body(id, "main");
+        let mut seen = Vec::new();
+        for uri in ["/v1/land/check", "/v1/land"] {
+            let reply = post(&app, uri, Some(WRITE), body.clone()).await;
+            assert_eq!(reply.status, StatusCode::CONFLICT, "{uri} {message}");
+            let e: leep_core::api::ErrorResponse = serde_json::from_slice(&reply.body).unwrap();
+            seen.push((e.code, e.retry));
+        }
+        assert_eq!(seen[0], seen[1], "{message}");
+        assert_eq!(seen[0].1, Some(retry), "{message}");
+    }
+    assert_eq!(r.meta().get_ref("main").await.unwrap(), Some(base));
+}
