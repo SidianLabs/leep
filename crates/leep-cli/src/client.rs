@@ -1165,6 +1165,11 @@ impl Client {
         }
     }
 
+    /// Whether requests carry a token.
+    pub fn has_token(&self) -> bool {
+        self.has_token
+    }
+
     pub fn health(&self) -> Result<()> {
         self.send(self.http.get(self.url("/v1/health"))).map(|_| ())
     }

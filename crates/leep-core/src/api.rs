@@ -25,6 +25,7 @@
 //! | GET  | `/v1/last-change/{id}?path=p` | – | [`LastChangeResponse`] (the newest changeset reachable from `id` that changed file or directory `p`, answered from the path-history index; a deleted path answers with the deleting changeset; 404 if `p` never existed) |
 //! | GET  | `/v1/diff?from=a&to=b&prefix=dir&renames=bool&rename_threshold=n&limit=n&after=cursor` | – | [`DiffResponse`] (`from` omitted = empty tree; `renames=true` adds detected renames, `rename_threshold` is 0 to 100 and defaults to 50, anything else is 400; ADR 0016. `limit` and `after` page `entries` as for `/v1/files`; each rename rides on the page holding its `to` entry) |
 //! | GET  | `/v1/blame/{id}?path=p` | – | [`BlameResponse`] (with per-changeset [`ChangesetSummary`]) |
+//! | GET  | `/v1/log/{id}/lines?path=p&start=s&end=e&limit=n&after=cursor` | – | [`LineLogResponse`] (the changesets that changed lines `s` to `e` of file `p`, newest first, through renames and merges, each with the range's text before and after; `limit` defaults to 100, capped at 1000; a page also ends at 64 MiB read, 5 s or 4 MiB of text as sent, after at least one version's step, which can pass the bytes and time by what ADR 0144 says; a range past the end, a file at `id` that is not text, over 16 MiB or over 1,000,000 lines, or a bad `after` is 400; a blame-class read; servers that list `line-log` in `features`; ADR 0144) |
 //! | GET  | `/v1/provenance/{id}?path=prefix&limit=n` | – | [`ProvenanceResponse`] (who and what made the changesets reachable from `id`; `limit` defaults to 10000, capped at 10000) |
 //! | GET  | `/v1/search/{rev}?q=text&regex=bool&i=bool&path=dir&glob=g&limit=n&after=cursor` | – | [`SearchResponse`] (`rev` = ref name or full id; `limit` defaults to 100, capped at 1000; booleans are `true` or `false`; a bad regex is 400, an unknown `rev` 404; `after` is a page cursor) |
 //! | GET  | `/v1/merge-base?a=x&b=y[&squashes=1]` | – | [`MergeBaseResponse`] (`base` counts no squash; with `squashes=1`, `bases`, `squash` and `squashes_counted` say what `leep merge` counts, ADR 0129) |
@@ -62,9 +63,9 @@
 //! | GET  | `/v1/changesets/{id}/signatures` | – | [`SignaturesResponse`] (trusted signatures, re-verified on read) |
 //! | POST | `/v1/changesets/{id}/reviews` | [`AddReviewRequest`] | [`AddReviewResponse`] (the reviewer is the token's name, or the body's `reviewer` for a `review_for` token and 403 for any other; 400 without authentication; 404 if the changeset is unknown) |
 //! | GET  | `/v1/changesets/{id}/reviews` | – | [`ReviewsResponse`] |
-//! | GET  | `/v1/changesets/{id}/review-status?ref=main` | – | [`ReviewStatusResponse`] (`ref` defaults to `main`) |
+//! | GET  | `/v1/changesets/{id}/review-status?ref=main` | – | [`ReviewStatusResponse`] (`ref` defaults to `main`; `review_required` says whether a land of this one changeset there is judged by its reviews, from the land's own policy; `unreadable_by` names the stored reviews that cannot be read, which count as rejections; `approvable`, for a write token only, says per owned path whether an owner may approve it now) |
 //! | POST | `/v1/review-requests` | [`CreateReviewRequest`] | [`CreateReviewRequestResponse`] (ask for a review of `changeset` before it lands on `target_ref`; the requester is the token's name; `reviewers` must be tokens that may review, and default to the owners of the paths the changeset still needs approved; an open request of the same requester, changeset, ref and reviewers is answered instead of a second one; 400 without authentication; 404 if the changeset is unknown, or `target_ref` is missing and no land policy covers it; 400 `too_many_review_requests` when the requester already has 100 open; ADR 0086) |
-//! | GET  | `/v1/review-requests?reviewer=n&requester=n&changeset=id&ref=r&state=s&open=bool&before=id&limit=n` | – | [`ReviewRequestsResponse`] (newest first; `reviewer` matches requests that name it and requests open to any reviewer made by someone else; `state` is `open`, `landed` or `withdrawn`, `open=true` is `state=open` and `open=false` every closed state; `limit` defaults to 50, capped at 500; `before` pages by id; ADR 0086) |
+//! | GET  | `/v1/review-requests?reviewer=n&requester=n&changeset=id&ref=r&state=s&open=bool&before=id&limit=n` | – | [`ReviewRequestsResponse`] (newest first; `reviewer` matches requests that name it and requests open to any reviewer made by someone else; `state` is `open`, `landed` or `withdrawn`, `open=true` is `state=open` and `open=false` every closed state; `limit` defaults to 50, capped at 500; `before` pages by id; `requester=me` and `reviewer=me` name the caller, always, so a token really named `me` is found that way only by itself (others list without the filter and read `requester`), the answer's `me` names who that was, and without authentication it is 400; advertised as [`FEATURE_REVIEW_REQUESTS_ME`]; ADR 0086) |
 //! | GET  | `/v1/review-requests/{id}` | – | [`ReviewRequestEntry`] (404 if unknown) |
 //! | POST | `/v1/review-requests/{id}/withdraw` | – | [`ReviewRequestEntry`] (only its requester may; 403 otherwise; a request no longer open is answered as it is) |
 //!
@@ -864,6 +865,10 @@ pub const FEATURE_LAND_ID: &str = "land-id";
 /// (ADR 0058).
 pub const FEATURE_INDEXING_RETRY: &str = "indexing-retry";
 
+/// `GET /v1/review-requests` takes `requester=me` and `reviewer=me` as the
+/// calling token's own name. A server without it reads `me` as a name.
+pub const FEATURE_REVIEW_REQUESTS_ME: &str = "review-requests-me";
+
 /// In [`ReadyResponse::features`]: the server rescues condemned changesets
 /// before it writes anything that names them, so a changeset garbage
 /// collection may run beside it (ADR 0059).
@@ -900,6 +905,11 @@ pub const FEATURE_REVIEW_OVERLAPS: &str = "review-overlaps";
 /// /v1/land/check` (ADR 0060 section 3). A client checks a land only on a
 /// server that names it, and never lands instead.
 pub const FEATURE_LAND_CHECK: &str = "land-check";
+
+/// In [`crate::version::FEATURES`]: the server answers `GET
+/// /v1/log/{id}/lines` (ADR 0144). A client asks only a server that names
+/// it; an older one answers 404 without Leep's route header.
+pub const FEATURE_LINE_LOG: &str = "line-log";
 
 /// One store that failed its readiness check.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1377,6 +1387,24 @@ pub struct PathReview {
     /// file with the `carry identical` line. Older servers leave it out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub carry_source: Option<String>,
+    /// The names in `rejected_by` whose stored review cannot be read. A
+    /// land counts such a review as a rejection until its reviewer gives a
+    /// verdict again, and names them in its refusal. Older servers leave it
+    /// out.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unreadable_by: Vec<String>,
+    /// For a path still pending or rejected that has owners, whether at
+    /// least one of them may approve it now: a write token that may review,
+    /// or a delegated identity with the review grant, outside the author's
+    /// lineage. Only for a caller with a write token, which can learn as
+    /// much from `POST /v1/review-requests` by naming the owners as
+    /// reviewers. That call refuses the caller's own name; here the caller
+    /// counts like any owner when it may approve. Absent means
+    /// not known: a read token, a path without owners (any reviewer), a
+    /// path already approved, a server without authentication, or an older
+    /// server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approvable: Option<bool>,
 }
 
 /// One changeset a judged changeset names as its origin
@@ -1447,6 +1475,17 @@ pub struct ReviewStatusResponse {
     /// or already holds the changeset. Older servers leave it out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refused: Option<String>,
+    /// Whether a land of this one changeset on `target_ref` is judged by
+    /// its reviews: the land policy requires review on the ref, and the
+    /// ref's history does not hold the changeset yet (through any parent,
+    /// as a land tests it; `on_refs` follows first parents only). When
+    /// false, `approved` decides nothing for a land there, but it is still
+    /// the reviewers' answer: whoever asked for a review waits for it as
+    /// on any ref. Other land rules (signatures, checks, protected refs)
+    /// still apply. A land judges every changeset the ref would gain, so
+    /// for a stack ask for each. Absent from older servers: not known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_required: Option<bool>,
 }
 
 /// `POST /v1/review-requests`: ask for a review (ADR 0086).
@@ -1549,6 +1588,11 @@ pub struct RequestVerdict {
     /// Unix seconds when the server stored it.
     #[serde(default)]
     pub timestamp: i64,
+    /// The stored row cannot be read: listed as a rejection, as a land
+    /// counts it, until the reviewer gives a verdict again. Older servers
+    /// leave it out.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unreadable: bool,
 }
 
 /// Most paths a [`ReviewRequestEntry`] lists.
@@ -1564,6 +1608,10 @@ pub struct ReviewRequestsResponse {
     /// Pass as `before` for the next page; absent on the last.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next: Option<u64>,
+    /// The caller's own name, when `requester=me` or `reviewer=me` asked
+    /// for it ([`FEATURE_REVIEW_REQUESTS_ME`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub me: Option<String>,
 }
 
 /// `POST /v1/sessions` (ADR 0095): declare the caller's session of
@@ -2847,6 +2895,90 @@ pub struct BlameResponse {
     pub behind: Option<u64>,
 }
 
+/// The history of a range of lines: `GET /v1/log/{id}/lines?path=P&start=S
+/// &end=E[&limit=N][&after=CURSOR]` (ADR 0144). Each changeset that changed
+/// a line of the range, newest first by generation, followed back through
+/// edits, renames and merges as blame follows a file (ADR 0065). A merge
+/// that took the range unchanged from a parent is not an entry. Lines count
+/// from 1 and `end` is inclusive. A range past the file's end, a file at
+/// `id` that is not text, over 16 MiB or over 1,000,000 lines, or a bad
+/// cursor is 400. A page ends at `limit` entries (default 100, at most
+/// 1000), 64 MiB of versions read, 5 s, or 4 MiB of range text as sent,
+/// whichever comes first, and always holds at least one version's step, so
+/// each `next` moves on; ADR 0144 says by how much that first step can pass
+/// the bounds. Never answered at an older changeset, whose line numbers
+/// would differ.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LineLogResponse {
+    pub entries: Vec<LineLogEntry>,
+    /// Lines of history this page ended before the file's creation, and
+    /// why.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stops: Vec<LineLogStop>,
+    /// Send as `after`, with the same query, for the next page; absent when
+    /// the walk is done.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
+}
+
+/// One changeset that changed the range.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LineLogEntry {
+    pub changeset: ChangesetInfo,
+    /// The file's name in this changeset.
+    pub path: RepoPath,
+    /// Its name in the parent the change is shown against, where that
+    /// differs (a rename).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<RepoPath>,
+    /// This changeset created the file: no parent has it (under this name
+    /// or a rename's source). An entry whose parents' versions could not be
+    /// read (see [`LineLogResponse::stops`]) also shows its lines whole,
+    /// but is not `created`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub created: bool,
+    /// The ranges' text is left out: with it the entry would carry over
+    /// 10,000 lines or 1 MiB as sent. Their numbers are still there; `leep
+    /// diff` of the changeset shows the change.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub text_omitted: bool,
+    /// The parts of the range that changed, in order, against the first
+    /// parent whose version could be read.
+    pub ranges: Vec<LineRange>,
+}
+
+/// A part of the range on both sides of one change: `old_lines` lines of
+/// the parent's version from line `old_start`, and `new_lines` of this
+/// changeset's from `new_start`, with their text in `old` and `new` (each
+/// line with its line ending; empty when [`LineLogEntry::text_omitted`]).
+/// No old lines means the lines were inserted after parent line
+/// `old_start`, as in a unified diff's `-N,0`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LineRange {
+    pub old_start: u32,
+    pub old_lines: u32,
+    pub new_start: u32,
+    pub new_lines: u32,
+    #[serde(default)]
+    pub old: Vec<String>,
+    #[serde(default)]
+    pub new: Vec<String>,
+}
+
+/// A line of history the walk did not follow to the file's creation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LineLogStop {
+    /// The changeset whose version it did not go into, or past.
+    pub changeset: ChangesetId,
+    /// `not_text` (the version is not UTF-8), `too_large` (over 16 MiB or
+    /// 1,000,000 lines), `walk_limit` (blame's bound on followed merges and
+    /// renames cut it), `too_many_lines` (over 64 versions, or 16 separate
+    /// ranges in one, were open at once), or `too_many_parents` (a merge's
+    /// parents past its fourth, when none of the four explains the range).
+    /// Clients print a reason they do not know as it is.
+    pub reason: String,
+}
+
 /// Changesets made by one agent model, optionally narrowed to one session.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentStat {
@@ -3815,6 +3947,7 @@ mod tests {
         let with = ReviewRequestEntry {
             outcome: Some(ReviewOutcome::Rejected),
             verdicts: vec![RequestVerdict {
+                unreadable: false,
                 reviewer: "bo".into(),
                 verdict: Verdict::Reject,
                 comment: "why".into(),
@@ -3843,6 +3976,57 @@ mod tests {
         }))
         .unwrap();
         assert!(!r.existing);
+    }
+
+    /// The fields agents read to know what to wait for: absent from older
+    /// servers (read as not known), and left out when unset.
+    #[test]
+    fn review_status_for_agents_shapes() {
+        let old: ReviewStatusResponse = serde_json::from_value(serde_json::json!({
+            "changeset": ChangesetId(Hash::of_blob(b"x")).to_string(),
+            "target_ref": "main", "approved": false,
+            "paths": [{ "path": "a", "rule": "pending", "owners": [], "approved_by": [] }]
+        }))
+        .unwrap();
+        assert_eq!(old.review_required, None);
+        assert!(old.paths[0].unreadable_by.is_empty());
+        assert_eq!(old.paths[0].approvable, None);
+        let v = serde_json::to_value(&old).unwrap();
+        assert!(v.get("review_required").is_none());
+        assert!(v["paths"][0].get("unreadable_by").is_none());
+        assert!(v["paths"][0].get("approvable").is_none());
+        let mut new = old.clone();
+        new.review_required = Some(false);
+        new.paths[0].unreadable_by = vec!["bo".into()];
+        new.paths[0].approvable = Some(false);
+        let v = serde_json::to_value(&new).unwrap();
+        assert_eq!(v["review_required"], false);
+        assert_eq!(v["paths"][0]["unreadable_by"], serde_json::json!(["bo"]));
+        assert_eq!(v["paths"][0]["approvable"], false);
+        assert_eq!(
+            serde_json::from_value::<ReviewStatusResponse>(v).unwrap(),
+            new
+        );
+
+        let list: ReviewRequestsResponse =
+            serde_json::from_value(serde_json::json!({ "requests": [] })).unwrap();
+        assert_eq!(list.me, None);
+        let v = serde_json::to_value(ReviewRequestsResponse {
+            me: Some("ada".into()),
+            ..list
+        })
+        .unwrap();
+        assert_eq!(v["me"], "ada");
+        let verdict: RequestVerdict = serde_json::from_value(serde_json::json!({
+            "reviewer": "bo", "verdict": "reject"
+        }))
+        .unwrap();
+        assert!(!verdict.unreadable);
+        assert!(serde_json::to_value(&verdict)
+            .unwrap()
+            .get("unreadable")
+            .is_none());
+        assert!(crate::version::FEATURES.contains(&FEATURE_REVIEW_REQUESTS_ME));
     }
 
     #[test]

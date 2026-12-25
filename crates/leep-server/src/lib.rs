@@ -299,6 +299,7 @@ pub fn router_with_read_classes(
 ) -> Router {
     register_ready_metrics();
     leep_derive::review_overlaps::register_metrics();
+    leep_derive::line_log::register_metrics();
     // Background overlap work (ADR 0140) yields to history reads.
     if let Some(gate) = read_limits.background_gate() {
         repo.set_review_overlap_gate(gate);
@@ -375,6 +376,7 @@ pub fn router_with_read_classes(
         .route("/v1/files/{id}", get(files))
         .route("/v1/file/{id}", get(file))
         .route("/v1/log/{id}", get(log))
+        .route("/v1/log/{id}/lines", get(log_lines))
         .route("/v1/last-change/{id}", get(last_change))
         .route("/v1/diff", get(diff))
         .route("/v1/blame/{id}", get(blame))
@@ -656,6 +658,15 @@ fn cid(s: &str) -> ApiResult<ChangesetId> {
 #[derive(Deserialize)]
 struct PathQuery {
     path: String,
+}
+
+#[derive(Deserialize)]
+struct LinesQuery {
+    path: String,
+    start: u32,
+    end: u32,
+    limit: Option<usize>,
+    after: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1403,6 +1414,7 @@ async fn get_reviews(
 async fn review_status(
     State(repo): S,
     Extension(config): Cfg,
+    auth::MaybePrincipal(who): auth::MaybePrincipal,
     Path(id): Path<String>,
     Query(q): Query<StatusQuery>,
 ) -> ApiResult<Json<ReviewStatusResponse>> {
@@ -1418,9 +1430,20 @@ async fn review_status(
         .land_policy
         .as_ref()
         .is_some_and(|p| p.requires_review(&target));
-    Ok(Json(
-        service.status(&repo, id, &target, required, &refs).await?,
-    ))
+    let mut st = service.status(&repo, id, &target, required, &refs).await?;
+    // Only a write token learns whether an owner may approve: it can learn
+    // as much by naming the owners in `POST /v1/review-requests`.
+    if let (Some(who), Some(tokens)) = (&who, config.auth.as_ref()) {
+        if who.role == auth::Role::Write {
+            let may_review: std::collections::HashSet<String> =
+                tokens.reviewers().into_iter().collect();
+            let siblings = review_lineage::siblings(&config);
+            service
+                .mark_approvable(&repo, &mut st, &may_review, siblings)
+                .await?;
+        }
+    }
+    Ok(Json(st))
 }
 
 async fn list_refs(State(repo): S) -> ApiResult<Json<RefsResponse>> {
@@ -2015,6 +2038,30 @@ async fn blame(
         .await?;
     value.answered_at = answered_at;
     value.behind = behind;
+    Ok(with_scanned(Json(value).into_response(), scanned))
+}
+
+/// The history of a range of lines (`leep log -L`, ADR 0144): a blame-class
+/// read, never answered at an older changeset.
+async fn log_lines(
+    State(repo): S,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    auth::MaybePrincipal(who): auth::MaybePrincipal,
+    Query(q): Query<LinesQuery>,
+) -> ApiResult<Response> {
+    let path = RepoPath::new(q.path)?;
+    let query = leep_derive::line_log::LineLogQuery {
+        path: &path,
+        start: q.start,
+        end: q.end,
+        limit: q.limit,
+        cursor: q.after.as_deref(),
+        principal: who.as_ref().map(|p| p.name.as_str()),
+    };
+    let Answered { value, scanned, .. } = repo
+        .line_log_indexed(cid(&id)?, &query, freshness(&headers))
+        .await?;
     Ok(with_scanned(Json(value).into_response(), scanned))
 }
 

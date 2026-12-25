@@ -203,12 +203,14 @@ async fn entries(
                 Verdict::Reject => e.rejected_by.push(r.reviewer.clone()),
                 Verdict::Withdrawn => continue,
             }
+            let unreadable = crate::review::is_unreadable(r);
             let r = crate::review::listed(r.clone());
             e.verdicts.push(RequestVerdict {
                 reviewer: r.reviewer,
                 verdict: r.verdict,
                 comment: r.comment,
                 timestamp: r.timestamp,
+                unreadable,
             });
         }
         e.approved_by.sort();
@@ -318,11 +320,14 @@ pub(crate) async fn list(
     State(repo): S,
     Extension(config): Cfg,
     auth::MaybePrincipal(who): auth::MaybePrincipal,
-    Query(q): Query<ListQuery>,
+    Query(mut q): Query<ListQuery>,
 ) -> ApiResult<Json<ReviewRequestsResponse>> {
+    let me = resolve_me(&mut q, who.as_ref())?;
     let wait = q.wait()?;
     if wait.is_zero() {
-        return Ok(Json(list_once(&repo, &config, &q).await?));
+        let mut page = list_once(&repo, &config, &q).await?;
+        page.me = me;
+        return Ok(Json(page));
     }
     let _waiter = repo
         .event_waiter(&crate::sessions::principal(&who))
@@ -331,7 +336,8 @@ pub(crate) async fn list(
     let mut changed = repo.review_requests_changed();
     loop {
         changed.borrow_and_update();
-        let page = list_once(&repo, &config, &q).await?;
+        let mut page = list_once(&repo, &config, &q).await?;
+        page.me = me.clone();
         let now = tokio::time::Instant::now();
         // A page `unanswered` emptied may have work on the next one: the
         // client reads on rather than wait.
@@ -349,6 +355,28 @@ pub(crate) async fn list(
         }
     }
 }
+
+/// `requester=me` and `reviewer=me` name the caller ([`FEATURE_REVIEW_REQUESTS_ME`]):
+/// always, so a token really named `me` is found this way only by itself.
+/// Answers the name put in, if any; 400 without authentication.
+///
+/// [`FEATURE_REVIEW_REQUESTS_ME`]: leep_core::api::FEATURE_REVIEW_REQUESTS_ME
+fn resolve_me(q: &mut ListQuery, who: Option<&auth::Principal>) -> ApiResult<Option<String>> {
+    let mut me = None;
+    for field in [&mut q.requester, &mut q.reviewer] {
+        if field.as_deref() == Some(ME) {
+            let Some(who) = who else {
+                return Err(Error::Invalid(NEEDS_AUTH.into()).into());
+            };
+            *field = Some(who.name.clone());
+            me = Some(who.name.clone());
+        }
+    }
+    Ok(me)
+}
+
+/// The word `requester` and `reviewer` take for the caller.
+const ME: &str = "me";
 
 async fn list_once(
     repo: &Repo,
@@ -394,7 +422,11 @@ async fn list_once(
     if let (true, Some(me)) = (q.unanswered, filter.reviewer.as_deref()) {
         requests.retain(|e| !answered(e, me));
     }
-    Ok(ReviewRequestsResponse { requests, next })
+    Ok(ReviewRequestsResponse {
+        requests,
+        next,
+        me: None,
+    })
 }
 
 pub(crate) async fn get_one(

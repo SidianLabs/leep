@@ -1196,6 +1196,38 @@ impl Repo {
         }
     }
 
+    /// [`Repo::line_log`] under the server's index policy (ADR 0058), as a
+    /// blame: the same walk. Never answered at an older changeset, whose
+    /// line numbers would not be the ones asked for.
+    pub async fn line_log_indexed(
+        &self,
+        id: ChangesetId,
+        q: &crate::line_log::LineLogQuery<'_>,
+        freshness: Freshness,
+    ) -> Result<Answered<leep_core::api::LineLogResponse>> {
+        let started = Instant::now();
+        let route = Route::Blame;
+        match self
+            .plan(route, freshness, id, Need::Chain(id), false, started)
+            .await?
+        {
+            Plan::Inline => Ok(Answered::fresh(self.line_log(id, q).await?)),
+            Plan::At {
+                at,
+                bounded,
+                behind,
+            } => {
+                let value = self.with_bounded(bounded.clone()).line_log(at, q).await?;
+                Ok(Answered {
+                    value,
+                    answered_at: (at != id).then_some(at),
+                    behind,
+                    scanned: Self::count_scanned(route, &bounded),
+                })
+            }
+        }
+    }
+
     /// [`Repo::search_page`] under the server's index policy (ADR 0058).
     /// Missing trigram rows are computed in memory, never stored.
     pub async fn search_page_indexed(
