@@ -262,14 +262,6 @@ impl ReviewOverlaps {
     }
 }
 
-/// Whether the caller may hear that `name` changes `path`. Every reader may
-/// list refs, read the ref log and diff any two revisions today (ADR 0112
-/// limits writes only), so this answers yes; it is the one place to narrow
-/// when reads are. A ref or path it refuses is left out without a word.
-pub fn may_read(_principal: Option<&str>, _name: &str, _path: &str) -> bool {
-    true
-}
-
 /// Whether `name` is a ref this compares.
 pub fn is_review_ref(name: &str) -> bool {
     name.starts_with(REVIEW_PREFIX) && name.len() > REVIEW_PREFIX.len()
@@ -567,7 +559,7 @@ impl Repo {
         };
         let both: Vec<String> = shared(mine, theirs)
             .into_iter()
-            .filter(|p| may_read(principal, r, p))
+            .filter(|p| crate::reads::may_read(principal, crate::reads::ReadAt::Ref(r), p))
             .collect();
         if both.is_empty() {
             return None;

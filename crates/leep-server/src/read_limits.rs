@@ -404,7 +404,7 @@ impl ReadLimits {
         let path = uri.path();
         let class = if path.starts_with("/v1/search/") {
             &self.search
-        } else if path.starts_with("/v1/blame/") {
+        } else if path.starts_with("/v1/blame/") || is_line_log(path) {
             &self.blame
         } else if path.starts_with("/v1/last-change/")
             || (path.starts_with("/v1/log/") && log_is_filtered(uri))
@@ -428,6 +428,14 @@ fn is_ref_history_walk(path: &str) -> bool {
         && ["/checks", "/culprits", "/overlaps"]
             .iter()
             .any(|s| path.ends_with(s))
+}
+
+/// Whether `path` is a line log, `/v1/log/{id}/lines` (ADR 0144): blame's
+/// walk, so blame's class.
+fn is_line_log(path: &str) -> bool {
+    path.strip_prefix("/v1/log/")
+        .and_then(|rest| rest.strip_suffix("/lines"))
+        .is_some_and(|id| !id.is_empty() && !id.contains('/'))
 }
 
 /// Whether a `GET /v1/log` names a path, `author` or `extra`, as the
@@ -648,6 +656,16 @@ mod tests {
             (Method::GET, "/v1/search/team/x?q=a", "search"),
             (Method::GET, "/v1/blame/x?path=a.txt", "blame"),
             (Method::HEAD, "/v1/blame/x?path=a.txt", "blame"),
+            (
+                Method::GET,
+                "/v1/log/x/lines?path=a.txt&start=1&end=2",
+                "blame",
+            ),
+            (
+                Method::HEAD,
+                "/v1/log/x/lines?path=a.txt&start=1&end=2",
+                "blame",
+            ),
             (Method::GET, "/v1/log/x?path=a.txt", "log_filtered"),
             (
                 Method::GET,
