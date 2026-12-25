@@ -771,3 +771,66 @@ async fn a_land_check_replays_unstored_members_past_the_caches() {
         other => panic!("{other:?}"),
     }
 }
+
+/// Site 9 for a land that leaves a stack member out under the strict
+/// policy: the stack is judged whole first without that member
+/// (`whole_without`, land_split.rs), merging each member's tree and the
+/// stack's on unstored trees. `a` landed on `main` and was reverted; a pick
+/// of it, `c` (a server copy, so stored), under `x` and `z`, client commits
+/// whose trees are not stored, is left out, and only `x` and `z` land.
+/// The caches are emptied before every tree read, so only the land's
+/// scope can derive the members' nodes.
+#[tokio::test]
+async fn a_strict_land_leaving_a_member_out_past_the_caches() {
+    use leep_core::api::{LandResponse, LandSkip, LandSkipReason, RebaseResponse};
+    let (blobs, r, base) = between_repo().await;
+    // Landed, so whether their trees are stored is not this test's.
+    let landed_on = |parent: ChangesetId,
+                     files: &'static [(&'static str, Option<&'static str>)]| {
+        let r = r.clone();
+        async move {
+            let id = r
+                .create_changeset(cs(&[parent], changes(&r, files).await, "c"))
+                .await
+                .unwrap();
+            r.land(id, "main").await.unwrap();
+            id
+        }
+    };
+    let y = landed_on(base, &[("a/k/m/y", Some("line y\n"))]).await;
+    let a = landed_on(y, &[("a/b/c/f", Some("line A\n"))]).await;
+    landed_on(a, &[("a/b/c/f", Some("line f\n"))]).await;
+    let c = match r.rebase(a, base).await.unwrap() {
+        RebaseResponse::Rebased { id } => id,
+        other => panic!("expected a copy: {other:?}"),
+    };
+    let x = commit(&r, c, &[("s/t/u/x", Some("line x\n"))]).await;
+    let z = commit(&r, x, &[("a/k/m/z", Some("line z\n"))]).await;
+
+    let f = strict(&blobs, &r)
+        .with_land_conflicts(crate::LandConflicts::strict())
+        .with_land_fast_path(false);
+    f.lazy
+        .forget_always
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let (resp, facts) = f.land_keyed_facts(z, "main", None, true, None).await;
+    let got = match resp.unwrap() {
+        LandResponse::Landed { landed, .. } => landed,
+        other => panic!("not landed: {other:?}"),
+    };
+    assert_eq!(
+        facts.skipped,
+        Some(vec![LandSkip {
+            changeset: c,
+            reason: LandSkipReason::OriginalInHistory,
+            evidence: Some(a),
+        }])
+    );
+    let read = |p: &'static str| {
+        let r = r.clone();
+        async move { r.read_file(got, &rp(p)).await.unwrap().map(|(_, d)| d) }
+    };
+    assert_eq!(read("s/t/u/x").await.as_deref(), Some(&b"line x\n"[..]));
+    assert_eq!(read("a/k/m/z").await.as_deref(), Some(&b"line z\n"[..]));
+    assert_eq!(read("a/b/c/f").await.as_deref(), Some(&b"line f\n"[..]));
+}

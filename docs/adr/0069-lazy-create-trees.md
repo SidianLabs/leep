@@ -338,10 +338,10 @@ read under its changesets. The tests now read under theirs. Tests on a
 cold handle that refuses unscoped reads (`scope_tests.rs`) cover file
 reads, blame, the path log, owners, notes, squash claims, creates, root
 rows, the warmer, the bounded search and path log, a fast forward, the
-fast and slow replays, a land batch, a rebase, a criss-cross merge, the
-search rows and the git commit id. The callers they do not cover, among
-them the retention backfill (and `whole_without`, until its guard comes),
-the nightly sweep covers instead.
+fast and slow replays, a land batch, a strict land that leaves a member
+out (`whole_without`), a rebase, a criss-cross merge, the search rows and
+the git commit id. The callers they do not cover, among them the
+retention backfill, the nightly sweep covers instead.
 
 ## Consequences
 - A create writes no tree node: on the filesystem store, a create three
