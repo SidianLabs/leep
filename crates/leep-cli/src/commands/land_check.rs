@@ -214,6 +214,7 @@ pub fn plain(ctx: &mut Ctx, args: &LandArgs) -> Result<i32> {
                 target_ref: target_ref.clone(),
                 create: Some(create),
                 land_id: land_id.clone(),
+                expect: None,
             },
             squash: None,
         })
@@ -317,6 +318,7 @@ pub(super) fn squash_request(
             target_ref: target.to_string(),
             create: Some(false),
             land_id,
+            expect: None,
         },
         squash: unstored.map(|(changeset, tip)| LandCheckSquash { changeset, tip }),
     }
