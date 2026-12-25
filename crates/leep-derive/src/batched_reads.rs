@@ -188,6 +188,7 @@ fn copy(e: &Error) -> Error {
         Error::Invalid(m) => Error::Invalid(m.clone()),
         Error::Policy(m) => Error::Policy(m.clone()),
         Error::Conflict(m) => Error::Conflict(m.clone()),
+        Error::Stale(m) => Error::Stale(m.clone()),
         Error::LandIdReused { refusal, requested } => Error::LandIdReused {
             refusal: refusal.clone(),
             requested: *requested,

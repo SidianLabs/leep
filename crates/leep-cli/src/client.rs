@@ -2927,6 +2927,9 @@ fn classify(resp: Response, has_token: bool) -> (CliError, bool) {
     }
     let code = parsed.as_ref().and_then(|e| e.code.clone());
     let land = parsed.as_mut().and_then(|e| e.land.take());
+    // Only the server's explicit `false` makes a 409 final; an older
+    // server leaves `retry` out, and its 409 stays a lost race.
+    let retry = parsed.as_ref().and_then(|e| e.retry);
     if let Some(info) = parsed.as_ref().and_then(|e| e.indexing.clone()) {
         if status == StatusCode::SERVICE_UNAVAILABLE {
             return (CliError::new(
@@ -2985,8 +2988,13 @@ fn classify(resp: Response, has_token: bool) -> (CliError, bool) {
              repository or ask the server's operator to raise the limit",
         ),
         StatusCode::NOT_FOUND => CliError::not_found(msg),
-        // Only concurrent updates answer 409 (a land that kept losing, a ref
-        // that moved); content conflicts are a normal land answer.
+        // The state the request was made against has changed (a note no
+        // longer open, a base that moved): the same request does not help
+        // until something else changes, so it is not resent.
+        StatusCode::CONFLICT if retry == Some(false) => CliError::conflict(msg),
+        // Otherwise only concurrent updates answer 409 (a land that kept
+        // losing, a ref that moved); content conflicts are a normal land
+        // answer.
         StatusCode::CONFLICT => CliError::lost_race(msg),
         s if s.is_server_error() && refused.is_some() => {
             let e = CliError::server(msg).with_hint(
@@ -4259,6 +4267,51 @@ mod tests {
         assert_eq!(seen.lock().unwrap().len(), 1, "a bare 503 promises nothing");
         assert_eq!(e.kind(), ErrorKind::Server);
         assert_eq!(e.refused(), None);
+    }
+
+    /// A 409 that lost the swap is resent under the same id whether the
+    /// server says `retry: true` or, being older, says nothing; after a
+    /// lost answer too, the land id makes the repeat the first land's
+    /// answer, so there is exactly one land either way. Only an explicit
+    /// `retry: false` is final: sent once, and not retryable.
+    #[test]
+    fn a_409_is_resent_unless_the_server_says_retry_false() {
+        let req = land_request(true);
+        let lost_answer = reply("502 Bad Gateway", NO_ECHO, "");
+        for field in [r#","retry":true"#, ""] {
+            let lost = reply(
+                "409 Conflict",
+                "",
+                &format!(r#"{{"error":"conflict: lost","code":"cas_lost"{field}}}"#),
+            );
+            let (url, seen) = body_stub(vec![lost_answer.clone(), lost, landed(req.changeset)]);
+            let (client, _) = recording(Client::new(&url));
+            let resp = client.land_resending(&req).unwrap();
+            assert!(
+                matches!(resp, LandResponse::Landed { landed, .. } if landed == req.changeset),
+                "{field:?}"
+            );
+            let seen = seen.lock().unwrap();
+            assert_eq!(seen.len(), 3, "{field:?}");
+            for (_, body, _) in seen.iter() {
+                let sent: LandRequest = serde_json::from_str(body).unwrap();
+                assert_eq!(sent, req, "every resend carries the same land id");
+            }
+        }
+
+        let stale = reply(
+            "409 Conflict",
+            "",
+            r#"{"error":"conflict: the merge base moved","code":"cas_lost","retry":false}"#,
+        );
+        let (url, seen) = body_stub(vec![stale, landed(req.changeset)]);
+        let (client, pauses) = recording(Client::new(&url));
+        let e = client.land_resending(&req).unwrap_err();
+        assert_eq!(seen.lock().unwrap().len(), 1, "retry: false is final");
+        assert!(pauses.lock().unwrap().is_empty());
+        assert_eq!(e.kind(), ErrorKind::Conflict);
+        assert!(!e.is_retryable(), "{e:?}");
+        assert_eq!(e.to_json()["error"]["retryable"], false);
     }
 
     /// A refused land is resent until one more wait would pass

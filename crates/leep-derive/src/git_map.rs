@@ -170,7 +170,7 @@ impl Repo {
     /// writers exactly one style is stored, and every other one is refused.
     pub async fn set_git_style(&self, style: CommitStyle) -> Result<CommitStyle> {
         let conflict = |have: CommitStyle| {
-            Error::Conflict(format!(
+            Error::Stale(format!(
                 "this store's git commit style is {:?}, not {:?}; it is chosen once \
                  (ADR 0090): change the flags to match it, or drop the recorded style \
                  with `leep-server repair drop --kind {GIT_STYLE_KIND}`, which drops \

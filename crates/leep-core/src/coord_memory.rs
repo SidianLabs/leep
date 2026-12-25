@@ -1520,7 +1520,8 @@ pub async fn check_notes_contract(store: &dyn CoordStore) {
     );
     assert_eq!(old.expires, Some(t0 + CLOSED_NOTE_RETENTION_SECS));
     let before = list(all.clone()).await.len();
-    assert!(matches!(store.add_note(&s).await, Err(Error::Conflict(_))));
+    // Stale, not Conflict: the 409 then says `retry: false`.
+    assert!(matches!(store.add_note(&s).await, Err(Error::Stale(_))));
     assert_eq!(list(all.clone()).await.len(), before, "nothing stored");
     assert_eq!(
         ids(store.notes_at(&anchors, 10).await.unwrap()),
@@ -1540,9 +1541,10 @@ pub async fn check_notes_contract(store: &dyn CoordStore) {
 
     // Concurrent supersessions of one note: at most one winner, the rest
     // refused and stored nothing. A loser is told the note is no longer
-    // open (409) or, on a loaded database where it waited out the note
-    // lock, to try again (503); if every writer waited it out, nothing was
-    // stored, and supersede again (a few times, while refused) to get one.
+    // open (409, `Error::Stale`) or, on a loaded database where it waited
+    // out the note lock, to try again (503); if every writer waited it out,
+    // nothing was stored, and supersede again (a few times, while refused)
+    // to get one.
     let target = store
         .add_note(&note("eve", "race/a.rs", "v0"))
         .await
@@ -1565,7 +1567,7 @@ pub async fn check_notes_contract(store: &dyn CoordStore) {
     for r in &results {
         if let Err(e) = r {
             assert!(
-                matches!(e, Error::Conflict(_))
+                matches!(e, Error::Stale(_))
                     || matches!(e, Error::Refused { refused, .. }
                         if *refused == crate::api::REFUSED_NOTE_LOCK),
                 "{e}"

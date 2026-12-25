@@ -151,7 +151,10 @@ tree node missing below a changeset that exists → 500 `internal`, logged as a
 WARN under the `request_id`: damage or a lost read, not a missing changeset
 or path), CAS loss and
 `Error::Conflict` (e.g. a land that kept losing to concurrent lands) →
-409, `Error::Indexing` → 503 with `Retry-After` and [`IndexingInfo`](#indexinginfo)
+409 with `retry: true`, `Error::Stale` (a note no longer open or stale,
+a rebase's expected base that moved, a git style already chosen, an
+agent name used before) → 409 with `retry: false` and the same
+`cas_lost` code, `Error::Indexing` → 503 with `Retry-After` and [`IndexingInfo`](#indexinginfo)
 (ADR 0058), anything else → 500, whose `error` is a generic message:
 the detail is in the server log under the response's `request_id`.
 
@@ -187,8 +190,8 @@ none) by its HTTP status. `error` stays human-readable and may change.
 | 404 | `ref_missing` | a land onto a missing ref with `create: false` (ADR 0036) |
 | 404 | `not_found` | anything else that does not exist |
 | 408 | `timeout` | the request timeout ran out; the request may or may not have applied |
-| 409 | `cas_lost` | a concurrent update won repeatedly; read again and retry |
-| 409 | `forward_failed` | the land could not reach the server coordinating its ref; retry (ADR 0056) |
+| 409 | `cas_lost` | a concurrent update won repeatedly (`retry: true`): read again and retry; or the request was made against a state that has changed, such as a note no longer open or a base that moved (`retry: false`): sending it again does not help until something else changes, so read the new state first |
+| 409 | `forward_failed` | the land could not reach the server coordinating its ref (`retry: true`); retry (ADR 0056) |
 | 410 | `cursor_expired` | an events cursor older than the oldest event kept, or from another store ([`CursorExpiredResponse`](#cursorexpiredresponse), ADR 0099) |
 | 413 | `too_large` | the body is over the server's or the token's limit (`--max-body-bytes`, `--max-blob-bytes`, `--max-json-body-bytes`, `max_body`) |
 | 429 | `rate_limited` | a request limit (rate or concurrency), or a token over its share of the body budget; see `Retry-After` |
@@ -198,6 +201,11 @@ none) by its HTTP status. `error` stays human-readable and may change.
 | 503 | `indexing` | the index is too far behind; see `indexing` and `Retry-After` (ADR 0058) |
 | 503 | `not_leader` | the server no longer coordinates lands on that ref; send again (ADR 0056) |
 | 503 | `unavailable` | overloaded or busy, including request bodies in flight at the server's limit (`--max-inflight-bytes`), an expensive read whose class is full (`--read-concurrency`) and a land whose ref's queue is full (`--land-queue-batches`), with `Retry-After` when known: back off and retry. With `leep-refused` the server refused before any work and the request may be sent again; without it nothing is promised |
+
+A 409 error body ([`ErrorResponse`](#errorresponse), `cas_lost` or `forward_failed`)
+carries `retry` from a server that knows the field. An older server leaves it out, and
+a client then treats the 409 as it always did: absence means neither
+`true` nor `false`.
 
 A lost `POST /v1/refs/{name}` swap is not an error body: it is 409 with
 [`CasRefResponse`](#casrefresponse) (`ok: false`). The constants are in `error_code`.
@@ -1326,6 +1334,15 @@ pub struct ErrorResponse {
     /// servers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub land: Option<Box<LandRefusal>>,
+    /// Set on a 409: `true` when the same request may succeed if sent
+    /// again (a concurrent update won, a forward failed), `false` when
+    /// sending it again does not help until something else changes (the
+    /// state it was made against has changed, such as a note no longer
+    /// open), so read the new state first.
+    /// Absent from older servers, and then says nothing either way: a
+    /// client goes by status as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry: Option<bool>,
 }
 ```
 

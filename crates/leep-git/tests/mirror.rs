@@ -373,7 +373,10 @@ impl Leep for Local {
                     .map(|c| c.path.as_str().to_string())
                     .collect(),
             )),
-            Err(leep_core::Error::Conflict(_)) => Ok(ReplayOutcome::StaleBase),
+            // As the HTTP client reads a 409: either kind is a moved base.
+            Err(leep_core::Error::Conflict(_) | leep_core::Error::Stale(_)) => {
+                Ok(ReplayOutcome::StaleBase)
+            }
             Err(
                 leep_core::Error::Invalid(m)
                 | leep_core::Error::Policy(m)

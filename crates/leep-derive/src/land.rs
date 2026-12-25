@@ -758,6 +758,7 @@ fn duplicate(e: &Error) -> Error {
         Error::Invalid(m) => Error::Invalid(m.clone()),
         Error::Policy(m) => Error::Policy(m.clone()),
         Error::Conflict(m) => Error::Conflict(m.clone()),
+        Error::Stale(m) => Error::Stale(m.clone()),
         Error::LandIdReused { refusal, requested } => Error::LandIdReused {
             refusal: refusal.clone(),
             requested: *requested,
@@ -3264,7 +3265,7 @@ impl Repo {
         let base = self.merge_base(head, onto).await?;
         if base != Some(expected_base) {
             let found = base.map_or_else(|| "none".to_string(), |b| b.to_string());
-            return Err(Error::Conflict(format!(
+            return Err(Error::Stale(format!(
                 "the merge base of {target_ref:?} at {head} and {onto} is {found}, not the \
                  expected {expected_base}; read the ref again"
             )));

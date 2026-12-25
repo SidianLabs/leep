@@ -480,7 +480,8 @@ pub trait IdentityStore: Send + Sync {
     /// live children at `identity.created` (refusing past
     /// [`MAX_LIVE_CHILDREN`] with [`TOO_MANY_CHILDREN_MARKER`], as
     /// `Error::Policy`). A name or a digest stored before, live or not, is
-    /// `Error::Conflict` with [`NAME_TAKEN_MARKER`]; nothing is stored then.
+    /// `Error::Stale` with [`NAME_TAKEN_MARKER`] (names are never reused, so
+    /// the same request does not help again); nothing is stored then.
     async fn create_identity(&self, new: &NewIdentity) -> Result<Identity>;
 
     /// The identity whose token digest is `digest`, with the stored digest
@@ -539,7 +540,7 @@ fn check_new(new: &NewIdentity) -> Result<()> {
 }
 
 pub fn name_taken(name: &str) -> Error {
-    Error::Conflict(format!(
+    Error::Stale(format!(
         "{NAME_TAKEN_MARKER}: {name:?} was spawned before; names are never reused, so the \
          record of who spawned and revoked it stays: pick another"
     ))
@@ -684,7 +685,7 @@ pub async fn check_identity_contract(store: &dyn IdentityStore) {
     for dup in [mk("root/a", "root", 5, 14), mk("root/z", "root", 1, 14)] {
         let e = store.create_identity(&dup).await.unwrap_err();
         assert!(
-            matches!(&e, Error::Conflict(m) if m.contains(NAME_TAKEN_MARKER)),
+            matches!(&e, Error::Stale(m) if m.contains(NAME_TAKEN_MARKER)),
             "{e}"
         );
     }
@@ -747,7 +748,7 @@ pub async fn check_identity_contract(store: &dyn IdentityStore) {
         .create_identity(&mk("root/a/b", "root/a", 8, 60))
         .await
         .unwrap_err();
-    assert!(matches!(e, Error::Conflict(_)), "{e}");
+    assert!(matches!(e, Error::Stale(_)), "{e}");
     // Live children are capped; revoked and expired ones do not count.
     let base = 1000;
     for i in 0..MAX_LIVE_CHILDREN {
