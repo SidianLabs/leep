@@ -1904,12 +1904,17 @@ fn a_restack_holds_what_the_merges_refusal_holds() {
         serde_json::json!({ "squash": s, "revert": r }),
         "{plan}"
     );
-    // Taking another commit with --force takes no squash: no note.
+    // --after M --force takes M's whole history, A1 and A2 included: the
+    // copies leave out what the reverted squash holds, and say so.
     let forced = w
         .leep
         .json(&b, &["restack", "--dry-run", "--after", &m, "--force"]);
     assert_eq!(forced["copy"], serde_json::json!([b1]), "{forced}");
-    assert!(forced.get("reverted_squash").is_none(), "{forced}");
+    assert_eq!(
+        forced["reverted_squash"],
+        serde_json::json!({ "squash": s, "revert": r }),
+        "{forced}"
+    );
     let out = sh(&w, &b, &way_out(&err));
     assert_ok(&out, "the printed way out");
     let said = stderr(&out);
@@ -1925,6 +1930,55 @@ fn a_restack_holds_what_the_merges_refusal_holds() {
     let f = lines(&f);
     assert_eq!((f[1], f[2], f[4]), ("l2", "l3", "b5"), "{f:?}");
     assert!(w.cat(&b, "@", "x.txt").is_some());
+}
+
+/// `--after X --force` on a commit of a merged ref, outside the lower ref:
+/// the copies take A's commits again, so the revert of A's squash leaves
+/// them nothing short, and no note is shown.
+#[test]
+fn a_forced_restack_that_takes_none_of_the_squash_has_no_note() {
+    let w = world(true);
+    let a = w.wc("a");
+    let body: String = (1..=LINES).map(|i| format!("l{i}\n")).collect();
+    fs::write(a.join("f.txt"), body).unwrap();
+    w.commit(&a, "base");
+    w.ok(&a, &["land"]);
+    let x = w.wc("x");
+    w.ok(&x, &["switch", "-c", "review/x"]);
+    fs::write(x.join("x.txt"), "x\n").unwrap();
+    let x1 = w.commit(&x, "X1");
+    w.ok(&x, &["land", "--ref", "review/x"]);
+    w.ok(&a, &["switch", "-c", "review/a"]);
+    set_line(&a, 2, "a1");
+    let a1 = w.commit(&a, "A1");
+    set_line(&a, 3, "a2");
+    let a2 = w.commit(&a, "A2");
+    w.ok(&a, &["land", "--ref", "review/a"]);
+    let b = w.wc("b");
+    w.ok(&b, &["switch", "review/a"]);
+    w.ok(&b, &["switch", "-c", "review/b"]);
+    w.ok(&b, &["merge", "review/x"]);
+    set_line(&b, 5, "b5");
+    let b1 = w.commit(&b, "B1");
+    w.ok(&b, &["land", "--ref", "review/b"]);
+    w.ok(&a, &["land", "--squash", "--ref", "main", "-m", "A squash"]);
+    let t = w.wc("t");
+    let s = w.head(&t, "main");
+    w.ok(&t, &["revert", &s]);
+    w.ok(&t, &["land"]);
+
+    // Unforced, the rows' commit (A2) is taken, and the merge of review/x
+    // stops it: X1 is neither on main nor below A2.
+    exits(
+        &w.run(&b, &["restack", "--dry-run"]),
+        1,
+        "restack cannot copy around it",
+    );
+    let forced = w
+        .leep
+        .json(&b, &["restack", "--dry-run", "--after", &x1, "--force"]);
+    assert_eq!(forced["copy"], serde_json::json!([a1, a2, b1]), "{forced}");
+    assert!(forced.get("reverted_squash").is_none(), "{forced}");
 }
 
 /// Equal trees that pair up in more than one way above the commit the
