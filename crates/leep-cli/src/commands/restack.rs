@@ -410,7 +410,7 @@ fn plan(ctx: &Ctx, args: &RestackArgs) -> Result<Plan> {
         }
     };
     let below_held = below(held);
-    let (own, merges) = stacked::own_commits(&branch_log, &target_log, held);
+    let (own, merges) = stacked::own_commits(&branch_log, &target_log, held, None);
     let mut notes = Vec::new();
     for m in &merges {
         let e = by_id[m];

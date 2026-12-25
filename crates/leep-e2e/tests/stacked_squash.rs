@@ -1799,3 +1799,54 @@ fn a_conflicting_merge_on_a_counted_base_keeps_the_branchs_deletion() {
     assert!(w.cat(&b, "@", "a.txt").is_none());
     assert_eq!(lines(&w.cat(&b, "@", "f.txt").unwrap())[1], "l2");
 }
+
+/// A pair inside the counted base's history must not make the look refuse.
+/// main makes A1's edit on its own (S1, A1's tree), then takes review/a as
+/// a squash (S, A2's tree), then reverts S (A1's tree again). The newest
+/// match on main is A1 and on the branch A2: two pairs that disagree. The
+/// server counted A2 and merges right, so the merge goes on, with the
+/// revert's note.
+#[test]
+fn a_pair_the_counted_base_holds_does_not_stop_a_merge() {
+    let w = world(true);
+    let a = w.wc("a");
+    let body: String = (1..=LINES).map(|i| format!("l{i}\n")).collect();
+    fs::write(a.join("f.txt"), body).unwrap();
+    w.commit(&a, "base");
+    w.ok(&a, &["land"]);
+    w.ok(&a, &["switch", "-c", "review/a"]);
+    set_line(&a, 2, "a1");
+    w.commit(&a, "A1");
+    set_line(&a, 3, "a2");
+    w.commit(&a, "A2");
+    w.ok(&a, &["land", "--ref", "review/a"]);
+    let b = w.wc("b");
+    w.ok(&b, &["switch", "review/a"]);
+    w.ok(&b, &["switch", "-c", "review/b"]);
+    set_line(&b, 5, "b5");
+    w.commit(&b, "B1");
+    w.ok(&b, &["land", "--ref", "review/b"]);
+    let m = w.wc("m");
+    set_line(&m, 2, "a1");
+    w.commit(&m, "S1 main's own a1");
+    w.ok(&m, &["land"]);
+    w.ok(&a, &["land", "--squash", "--ref", "main", "-m", "A squash"]);
+    w.ok(&m, &["sync"]);
+    let s = w.head(&m, "main");
+    w.ok(&m, &["revert", &s]);
+    w.ok(&m, &["land"]);
+    let found = w.leep.json(&b, &["merge-base", "@", "main"]);
+    assert_eq!(found["squashes_counted"], true, "{found}");
+
+    let out = merge(&w, &b, &[]);
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(0), "{}\n{err}", stdout(&out));
+    assert!(
+        err.contains("main reverted a squash this merge counted"),
+        "{err}"
+    );
+    // The server's merge against A2: B's line 5, main's revert of line 3.
+    let f = w.cat(&b, "@", "f.txt").unwrap();
+    let f = lines(&f);
+    assert_eq!((f[1], f[2], f[4]), ("a1", "l3", "b5"), "{f:?}");
+}
