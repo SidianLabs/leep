@@ -81,6 +81,11 @@ pub(crate) struct ReplayStats {
     pub(crate) replayed: usize,
     /// Checkpoints written.
     pub(crate) checkpoints: usize,
+    /// Versions whose text or credits were kept from one window to the
+    /// next at once, at most: versions still to be made from, merges'
+    /// versions and merges' accumulators.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) most_held: usize,
 }
 
 /// A changer's version of the file, or a cached blame.
@@ -319,42 +324,39 @@ pub(crate) enum Replayed {
     Fresh(CachedBlame),
 }
 
-/// A replayed version kept for the versions made from it.
+/// A replayed version's credits, kept for the versions made from it. Its
+/// text is kept apart, within a budget ([`ReplayLimits::texts`]).
 struct Held {
-    text: Option<Arc<String>>,
     /// The credit of each line, or the path of a version on its first-parent
     /// line that is not UTF-8.
-    state: std::result::Result<Vec<(ChangesetId, u32)>, RepoPath>,
+    state: std::result::Result<Vec<Credit>, RepoPath>,
     /// Versions still to be made from it.
     left: usize,
 }
 
 impl Held {
     /// A good version of this window, before it is replayed.
-    fn placeholder(text: &Arc<String>, left: usize) -> Held {
+    fn placeholder(left: usize) -> Held {
         Held {
-            text: Some(text.clone()),
             state: Ok(Vec::new()),
             left,
         }
     }
 }
 
-/// The text of version `d`, replayed before the one being judged, or why
-/// it fails.
+/// Whether version `d`, replayed before the one being judged, is good, or
+/// why it fails.
 fn source(
     bad: &HashMap<usize, RepoPath>,
     held: &HashMap<usize, Held>,
     d: usize,
-) -> std::result::Result<Arc<String>, RepoPath> {
+) -> std::result::Result<(), RepoPath> {
     if let Some(p) = bad.get(&d) {
         return Err(p.clone());
     }
-    let h = &held[&d];
-    match (&h.state, &h.text) {
-        (Err(p), _) => Err(p.clone()),
-        (Ok(_), Some(t)) => Ok(t.clone()),
-        (Ok(_), None) => unreachable!("a good version has its text"),
+    match &held[&d].state {
+        Err(p) => Err(p.clone()),
+        Ok(_) => Ok(()),
     }
 }
 
@@ -672,11 +674,26 @@ impl Repo {
     /// Lines are tracked as (changeset, line in it) and given their text
     /// from the top version at the end. The versions are read
     /// [`CONTENT_BATCH`] (and at most [`CONTENT_BYTES`]) at a time, each
-    /// window while the one before is diffed on several threads; a version
-    /// is kept only until every version made from it is replayed, so a
-    /// long chain holds two windows. A version that is not UTF-8 makes the
-    /// versions descending from it by first parents fail, and is not
-    /// followed into from a merge or rename (the merge keeps those lines).
+    /// window while the one before is diffed on several threads. A version
+    /// that is not UTF-8 makes the versions descending from it by first
+    /// parents fail, and is not followed into from a merge or rename (the
+    /// merge keeps those lines).
+    ///
+    /// Each other parent of a merge is folded into the merge when it is
+    /// replayed (ADR 0065):
+    ///
+    /// - It is diffed against the merge's version in its own window, and
+    ///   the lines the diff keeps go into one accumulator per merge, which
+    ///   keeps for each line the credit of the lowest-numbered parent that
+    ///   keeps it. That is the credit the merge gives the line when its first
+    ///   parent does not explain it, as if the parents were applied in
+    ///   order, whatever order they are replayed in.
+    /// - A version's credits are kept until every version made from it by
+    ///   first parent or rename is replayed. Its text, and a merge's for the
+    ///   folds, is kept from one window to the next up to
+    ///   [`ReplayLimits::texts`], those needed soonest first; the others are
+    ///   read again with the window that needs them (by content hash, so the
+    ///   same bytes). A long chain reads no text twice.
     ///
     /// The replay goes by generation, so once a version is replayed its
     /// lines are its complete blame, if no bound cut it. After every
@@ -693,25 +710,35 @@ impl Repo {
             complete: true,
             replayed: 0,
             checkpoints: 0,
+            most_held: 0,
         };
         if let Some(c) = g.nodes[g.top].cached.take() {
             return Ok((Replayed::Cached(c), stats));
         }
         let n = g.nodes.len();
+        let mut ids = Ids::default();
+        // Versions still to be made from each by first parent or rename
+        // (the top counts one more), and the merges each is folded into,
+        // with its parent number there.
         let mut left = vec![0usize; n];
-        let mut leaves: HashMap<usize, Vec<(ChangesetId, u32)>> = HashMap::new();
+        let mut folds: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n];
+        let mut leaves: HashMap<usize, Vec<Credit>> = HashMap::new();
         for (i, node) in g.nodes.iter_mut().enumerate() {
-            node.sides.sort_unstable();
             if let Some(c) = node.cached.take() {
                 leaves.insert(
                     i,
-                    c.1.iter().map(|l| (l.changeset, l.origin_line)).collect(),
+                    c.1.iter()
+                        .map(|l| (ids.of(l.changeset), l.origin_line))
+                        .collect(),
                 );
             }
         }
-        for node in &g.nodes {
-            for d in node.base.iter().chain(node.sides.iter().map(|(_, s)| s)) {
-                left[*d] += 1;
+        for (m, node) in g.nodes.iter().enumerate() {
+            if let Some(d) = node.base {
+                left[d] += 1;
+            }
+            for &(k, d) in &node.sides {
+                folds[d].push((m, k));
             }
         }
         left[g.top] += 1;
@@ -751,33 +778,50 @@ impl Repo {
                 }
             }
         }
-        let mut windows: Vec<&[usize]> = Vec::new();
-        let (mut start, mut bytes) = (0, 0);
-        for (i, &x) in order.iter().enumerate() {
-            let size = nodes[x].info.size;
-            if i > start && (i - start == CONTENT_BATCH || bytes + size > CONTENT_BYTES) {
-                windows.push(&order[start..i]);
-                (start, bytes) = (i, 0);
-            }
-            bytes += size;
-        }
-        if start < order.len() {
-            windows.push(&order[start..]);
-        }
+        let cached: Vec<bool> = (0..n).map(|i| leaves.contains_key(&i)).collect();
+        let windows = plan_windows(nodes, &order, &cached, &folds, self.blame_replay);
         let windows = &windows;
         let read = |k: usize| async move {
             match windows.get(k) {
                 Some(w) => {
-                    let infos: Vec<&FileInfo> = w.iter().map(|&i| &nodes[i].info).collect();
-                    self.texts_of(&infos).await.map(Some)
+                    let infos: Vec<&FileInfo> = w
+                        .nodes
+                        .iter()
+                        .chain(&w.reads)
+                        .map(|&i| &nodes[i].info)
+                        .collect();
+                    let mut texts = self.texts_of(&infos).await?;
+                    let reads = texts.split_off(w.nodes.len());
+                    Ok::<_, Error>(Some((texts, reads)))
                 }
                 None => Ok(None),
             }
         };
         let mut held: HashMap<usize, Held> = HashMap::new();
+        // Texts kept from one window to the next, and read again; `None`
+        // for one that is not UTF-8.
+        let mut kept_texts: HashMap<usize, Option<Arc<String>>> = HashMap::new();
+        // Per merge, the lowest-numbered other parent keeping each line
+        // and its credit there ([`UNKEPT`] for none yet).
+        let mut kept: HashMap<usize, Vec<(u32, Credit)>> = HashMap::new();
+        let mut top_text: Option<Arc<String>> = None;
         let mut next = read(0).await?;
-        for (k, window) in windows.iter().enumerate() {
-            let texts = next.take().expect("a window read for each window");
+        for (k, w) in windows.iter().enumerate() {
+            let (texts, reads) = next.take().expect("a window read for each window");
+            kept_texts.extend(w.reads.iter().copied().zip(reads));
+            let window = &w.nodes[..];
+            let here: HashMap<usize, usize> =
+                window.iter().enumerate().map(|(j, &i)| (i, j)).collect();
+            // The text of version `s`, read with this window or kept.
+            let text = |s: usize| -> Option<&Arc<String>> {
+                match here.get(&s) {
+                    Some(&j) => texts[j].as_ref(),
+                    None => kept_texts
+                        .get(&s)
+                        .expect("a window reads or keeps what it needs")
+                        .as_ref(),
+                }
+            };
             let mut arena: Vec<Arc<String>> = Vec::new();
             let mut at: HashMap<usize, usize> = HashMap::new();
             let mut text_of = |i: usize, t: &Arc<String>, arena: &mut Vec<Arc<String>>| {
@@ -786,45 +830,48 @@ impl Repo {
                     arena.len() - 1
                 })
             };
-            // Which versions fail, and the diffs the others need.
+            // Which versions fail, and the diffs the others need: against
+            // the version each is made from, and against each merge it is
+            // folded into.
             let mut bad: HashMap<usize, RepoPath> = HashMap::new();
             let mut pairs: Vec<(usize, usize)> = Vec::new();
             let mut base_pair: Vec<Option<usize>> = vec![None; window.len()];
-            let mut side_pairs: Vec<Vec<(usize, usize)>> = vec![Vec::new(); window.len()];
+            let mut fold_pairs: Vec<Vec<(usize, usize, usize)>> = vec![Vec::new(); window.len()];
             for (j, &i) in window.iter().enumerate() {
                 let node = &nodes[i];
                 let Some(own) = &texts[j] else {
                     bad.insert(i, node.info.path.clone());
                     continue;
                 };
-                if leaves.contains_key(&i) {
-                    held.insert(i, Held::placeholder(own, left[i]));
-                    continue;
-                }
                 let own_at = text_of(i, own, &mut arena);
-                if let Some(d) = node.base {
-                    match source(&bad, &held, d) {
-                        Ok(t) => {
-                            base_pair[j] = Some(pairs.len());
-                            pairs.push((text_of(d, &t, &mut arena), own_at));
-                        }
-                        // A rename source that fails is not followed.
-                        Err(_) if node.renamed => {}
-                        Err(p) => {
-                            bad.insert(i, p);
-                            continue;
+                if !cached[i] {
+                    if let Some(d) = node.base {
+                        match source(&bad, &held, d) {
+                            Ok(()) => {
+                                let t = text(d).expect("a good version has its text");
+                                base_pair[j] = Some(pairs.len());
+                                pairs.push((text_of(d, t, &mut arena), own_at));
+                            }
+                            // A rename source that fails is not followed.
+                            Err(_) if node.renamed => {}
+                            Err(p) => {
+                                bad.insert(i, p);
+                                continue;
+                            }
                         }
                     }
                 }
-                for &(_, d) in &node.sides {
-                    if let Ok(t) = source(&bad, &held, d) {
-                        side_pairs[j].push((d, pairs.len()));
-                        pairs.push((text_of(d, &t, &mut arena), own_at));
+                for &(m, side) in &folds[i] {
+                    // A merge that is not UTF-8 fails; nothing is folded
+                    // into it.
+                    if let Some(t) = text(m) {
+                        fold_pairs[j].push((m, side, pairs.len()));
+                        pairs.push((own_at, text_of(m, t, &mut arena)));
                     }
                 }
                 // Versions of this window are held before the next is
                 // judged, so `source` finds them.
-                held.insert(i, Held::placeholder(own, left[i]));
+                held.insert(i, Held::placeholder(left[i]));
             }
             let (ops, ahead) =
                 futures_util::future::join(diff_pairs(Arc::new(arena), pairs), read(k + 1)).await;
@@ -833,6 +880,7 @@ impl Repo {
             for (j, &i) in window.iter().enumerate() {
                 let node = &nodes[i];
                 let mut fresh = false;
+                let into = kept.remove(&i);
                 let state = if let Some(p) = bad.get(&i) {
                     Err(p.clone())
                 } else if let Some(lines) = leaves.remove(&i) {
@@ -840,47 +888,54 @@ impl Repo {
                 } else {
                     fresh = true;
                     let own = texts[j].as_ref().expect("a good version has its text");
-                    let (mut lines, mut mine) = match (base_pair[j], node.base) {
+                    let cs = ids.of(node.cs);
+                    let (mut lines, mine) = match (base_pair[j], node.base) {
                         (Some(p), Some(d)) => {
                             let from = held[&d].state.as_ref().expect("a good base");
-                            apply_base(&ops[p], from, node.cs)
+                            apply_base(&ops[p], from, cs)
                         }
                         _ => {
                             let n = split_lines(own).count();
                             (
-                                (0..n).map(|l| (node.cs, l as u32 + 1)).collect(),
+                                (0..n).map(|l| (cs, l as u32 + 1)).collect(),
                                 (0..n).collect(),
                             )
                         }
                     };
-                    for &(d, p) in &side_pairs[j] {
-                        if mine.is_empty() {
-                            break;
-                        }
-                        let from = held[&d].state.as_ref().expect("a good side");
-                        let mut kept: Vec<Option<usize>> = vec![None; lines.len()];
-                        for (tag, old, new) in &ops[p] {
-                            if *tag == DiffTag::Equal {
-                                for (o, l) in old.clone().zip(new.clone()) {
-                                    kept[l] = Some(o);
-                                }
+                    if let Some(into) = &into {
+                        for l in mine {
+                            let (side, credit) = into[l];
+                            if side != UNKEPT {
+                                lines[l] = credit;
                             }
                         }
-                        mine.retain(|&l| match kept[l] {
-                            Some(o) => {
-                                lines[l] = from[o];
-                                false
-                            }
-                            None => true,
-                        });
                     }
                     Ok(lines)
                 };
-                for d in node.base.iter().chain(node.sides.iter().map(|(_, s)| s)) {
-                    let h = held.get_mut(d).expect("a source is held until used");
+                drop(into);
+                if let Ok(lines) = &state {
+                    for &(m, side, p) in &fold_pairs[j] {
+                        let t = text(m).expect("a folded merge has its text");
+                        let into = kept
+                            .entry(m)
+                            .or_insert_with(|| vec![(UNKEPT, (0, 0)); split_lines(t).count()]);
+                        let side = side as u32;
+                        for (tag, old, new) in &ops[p] {
+                            if *tag == DiffTag::Equal {
+                                for (o, l) in old.clone().zip(new.clone()) {
+                                    if into[l].0 > side {
+                                        into[l] = (side, lines[o]);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(d) = node.base.filter(|_| !cached[i]) {
+                    let h = held.get_mut(&d).expect("a source is held until used");
                     h.left -= 1;
                     if h.left == 0 {
-                        held.remove(d);
+                        held.remove(&d);
                     }
                 }
                 if fresh {
@@ -900,8 +955,8 @@ impl Repo {
                     (None, false) => None,
                 };
                 if let (Some(keys), Ok(lines), Some(text)) = (keys, &state, &texts[j]) {
-                    let value = postcard::to_stdvec(&credited(&node.info.path, text, lines)?)?;
-                    let value = Bytes::from(value);
+                    let blame = ids.credited(&node.info.path, text, lines)?;
+                    let value = Bytes::from(postcard::to_stdvec(&blame)?);
                     for at in keys {
                         self.meta()
                             .put_derived(KIND, &cache_key(at, &node.info.path), value.clone())
@@ -912,26 +967,219 @@ impl Repo {
                         since = 0;
                     }
                 }
-                let text = texts[j].clone();
-                held.insert(
-                    i,
-                    Held {
-                        text,
-                        state,
-                        left: left[i],
-                    },
-                );
+                if i == g.top {
+                    top_text = texts[j].clone();
+                }
+                if left[i] == 0 {
+                    // Only folded into merges, which is done.
+                    held.remove(&i);
+                } else {
+                    held.insert(
+                        i,
+                        Held {
+                            state,
+                            left: left[i],
+                        },
+                    );
+                }
             }
+            kept_texts = w.keep.iter().map(|&s| (s, text(s).cloned())).collect();
+            stats.most_held = stats
+                .most_held
+                .max(held.len() + kept_texts.len() + kept.len());
         }
         let top = held.remove(&g.top).expect("the top version is held");
         let lines = top
             .state
             .map_err(|p| Error::Invalid(format!("{p} is not valid UTF-8")))?;
-        let text = top.text.expect("a good version has its text");
-        let resp = credited(path, &text, &lines)?;
+        let text = top_text.expect("a good version has its text");
+        let resp = ids.credited(path, &text, &lines)?;
         stats.complete = complete[g.top];
         Ok((Replayed::Fresh(resp), stats))
     }
+}
+
+/// Bytes of versions' texts kept from one window to the next (see
+/// [`Repo::replay_graph`]): past it a text is dropped and read again with
+/// the window that needs it.
+pub(crate) const HELD_TEXTS: u64 = 64 << 20;
+
+/// What one replay reads and keeps at once.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ReplayLimits {
+    /// Versions a window replays, at most ([`CONTENT_BATCH`]).
+    pub(crate) versions: usize,
+    /// Bytes a window reads, at most, but one version at a time may be
+    /// larger ([`CONTENT_BYTES`]).
+    pub(crate) bytes: u64,
+    /// [`HELD_TEXTS`].
+    pub(crate) texts: u64,
+}
+
+impl Default for ReplayLimits {
+    fn default() -> Self {
+        ReplayLimits {
+            versions: CONTENT_BATCH,
+            bytes: CONTENT_BYTES,
+            texts: HELD_TEXTS,
+        }
+    }
+}
+
+/// A line's credit while replaying: its changeset's index in the replay's
+/// [`Ids`], and its line there.
+type Credit = (u32, u32);
+
+/// No other parent keeps the line (yet), in a merge's accumulator.
+const UNKEPT: u32 = u32::MAX;
+
+/// The changesets one replay credits, each numbered once.
+#[derive(Default)]
+struct Ids {
+    list: Vec<ChangesetId>,
+    index: HashMap<ChangesetId, u32>,
+}
+
+impl Ids {
+    fn of(&mut self, cs: ChangesetId) -> u32 {
+        *self.index.entry(cs).or_insert_with(|| {
+            self.list.push(cs);
+            (self.list.len() - 1) as u32
+        })
+    }
+
+    /// [`credited`], from lines credited by index.
+    fn credited(&self, path: &RepoPath, text: &str, lines: &[Credit]) -> Result<CachedBlame> {
+        let lines: Vec<(ChangesetId, u32)> = lines
+            .iter()
+            .map(|&(c, l)| (self.list[c as usize], l))
+            .collect();
+        credited(path, text, &lines)
+    }
+}
+
+/// One window of a replay: the versions it replays, in replay order; the
+/// texts of earlier versions it reads again (not kept, but needed: a base,
+/// or a merge it folds into); and the texts it keeps for later windows.
+#[derive(Default)]
+struct Window {
+    nodes: Vec<usize>,
+    reads: Vec<usize>,
+    keep: Vec<usize>,
+}
+
+/// Cut the replay `order` into windows of at most `limits.versions`
+/// versions and `limits.bytes` read (texts read again included; one
+/// version at a time may be larger), deciding up front which texts each
+/// window reads and keeps, so the next window can be read while this one
+/// is diffed. A version's text is needed again by the versions made from
+/// it by first parent or rename (unless they are cached blames, which are
+/// not diffed), and a merge's by the other parents folded into it. After
+/// each window the texts still needed are kept, soonest needed first, up
+/// to `limits.texts`.
+fn plan_windows(
+    nodes: &[Node],
+    order: &[usize],
+    cached: &[bool],
+    folds: &[Vec<(usize, usize)>],
+    limits: ReplayLimits,
+) -> Vec<Window> {
+    let sources = |x: usize| {
+        nodes[x]
+            .base
+            .filter(|_| !cached[x])
+            .into_iter()
+            .chain(folds[x].iter().map(|&(m, _)| m))
+    };
+    // Where in `order` each text is needed again, ascending, and how many
+    // of those are behind.
+    let mut need: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
+    for (p, &x) in order.iter().enumerate() {
+        for s in sources(x) {
+            need[s].push(p);
+        }
+    }
+    let mut met = vec![0usize; nodes.len()];
+    let mut windows: Vec<Window> = Vec::new();
+    let mut cur = Window::default();
+    // Texts this window replays or reads, and those kept from before.
+    let mut have: HashSet<usize> = HashSet::new();
+    let mut kept: HashSet<usize> = HashSet::new();
+    let mut bytes = 0u64;
+    let close = |cur: &mut Window,
+                 have: &mut HashSet<usize>,
+                 kept: &mut HashSet<usize>,
+                 bytes: &mut u64,
+                 met: &[usize],
+                 windows: &mut Vec<Window>| {
+        let mut keep: Vec<usize> = kept
+            .iter()
+            .chain(have.iter())
+            .copied()
+            .filter(|&s| met[s] < need[s].len())
+            .collect();
+        keep.sort_unstable_by_key(|&s| (need[s][met[s]], s));
+        keep.dedup();
+        let mut held = 0u64;
+        keep.retain(|&s| {
+            let size = nodes[s].info.size;
+            let fits = held + size <= limits.texts;
+            if fits {
+                held += size;
+            }
+            fits
+        });
+        *kept = keep.iter().copied().collect();
+        cur.keep = keep;
+        have.clear();
+        *bytes = 0;
+        windows.push(std::mem::take(cur));
+    };
+    for &x in order {
+        let wanted = |kept: &HashSet<usize>, have: &HashSet<usize>| -> (Vec<usize>, u64) {
+            let mut ss: Vec<usize> = sources(x)
+                .filter(|s| !kept.contains(s) && !have.contains(s))
+                .collect();
+            ss.sort_unstable();
+            ss.dedup();
+            let size = ss.iter().map(|&s| nodes[s].info.size).sum();
+            (ss, size)
+        };
+        let (mut ss, mut size) = wanted(&kept, &have);
+        let own = nodes[x].info.size;
+        if !cur.nodes.is_empty()
+            && (cur.nodes.len() == limits.versions || bytes + own + size > limits.bytes)
+        {
+            close(
+                &mut cur,
+                &mut have,
+                &mut kept,
+                &mut bytes,
+                &met,
+                &mut windows,
+            );
+            (ss, size) = wanted(&kept, &have);
+        }
+        cur.nodes.push(x);
+        have.insert(x);
+        have.extend(ss.iter().copied());
+        cur.reads.extend(ss);
+        bytes += own + size;
+        for s in sources(x) {
+            met[s] += 1;
+        }
+    }
+    if !cur.nodes.is_empty() {
+        close(
+            &mut cur,
+            &mut have,
+            &mut kept,
+            &mut bytes,
+            &met,
+            &mut windows,
+        );
+    }
+    windows
 }
 
 /// The blame of `path` whose version is `text`, its lines credited as

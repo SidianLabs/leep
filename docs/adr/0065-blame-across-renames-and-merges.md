@@ -79,12 +79,21 @@ answers computed the old way must not be served for the new semantics.
   only `off`, so for now the per-request bounds and the request timeout are
   the limits. The API is unchanged.
 - **Memory.** A long chain holds about two windows of versions, as before.
-  A version is held until every version made from it is replayed, so a
-  merge holds its first parent's version and the version of each differing
-  other parent at once, whatever `CONTENT_BYTES` says: memory is bounded by
-  the versions still awaited, at most about the walks (1,024) times the
-  largest version, and in practice by the merges whose branch versions are
-  replayed before them.
+  A version's credits are kept until every version made from it by first
+  parent or rename is replayed. *Amended 2026-12-25:* each other parent of
+  a merge is folded into the merge when that parent is replayed, not when
+  the merge is: the pair is diffed in the parent's own window (with the
+  merge's version read for it), and the lines the diff keeps go into one
+  accumulator per merge, which keeps for each line the credit of the
+  lowest-numbered parent that keeps it. At the merge, the lines its first
+  parent does not explain take the accumulator's credit: the same answer
+  as applying the parents in order, whatever order they are replayed in.
+  A line's credit is held as an index into the replay's list of changesets
+  and the line there (8 bytes; the cached rows keep their format). Texts
+  are kept from one window to the next only up to 64 MiB, those needed
+  soonest first; the others are read again, by content hash, with the
+  window that needs them. Every pair diffed is a pair diffed before, so
+  answers and cached rows are unchanged.
 - **Non-UTF-8 versions.** One on the blamed file's first-parent line fails
   the blame (`Invalid`), as before. One reached through a merge or rename
   is not followed: the merge keeps those lines.

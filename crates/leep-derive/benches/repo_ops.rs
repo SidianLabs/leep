@@ -763,8 +763,116 @@ fn wide_dir_reads(c: &mut Criterion) {
     g.finish();
 }
 
+/// Commits `text` as `f` on `parents`.
+async fn commit_f(repo: &Repo, parents: &[ChangesetId], text: &str) -> ChangesetId {
+    let mut changes = BTreeMap::new();
+    changes.insert(
+        RepoPath::new("f").unwrap(),
+        blob(repo, text.as_bytes()).await,
+    );
+    repo.create_changeset(changeset(parents, changes))
+        .await
+        .unwrap()
+}
+
+/// `lines` with line `at` (mod their number) replaced by a new one.
+fn edit_line(lines: &mut [String], at: usize) {
+    let i = at % lines.len();
+    lines[i] = format!("edit {}\n", SEQ.fetch_add(1, Ordering::Relaxed));
+}
+
+/// A 400-line file edited 2,000 times down first parents.
+async fn blame_linear() -> (Repo, ChangesetId) {
+    let repo = new_repo();
+    let mut lines: Vec<String> = (0..400).map(|i| format!("line {i}\n")).collect();
+    let mut tip = commit_f(&repo, &[], &lines.concat()).await;
+    for i in 0..2000 {
+        edit_line(&mut lines, i * 7);
+        tip = commit_f(&repo, &[tip], &lines.concat()).await;
+    }
+    (repo, tip)
+}
+
+/// A 400-line file on 200 branches of two edits each, merged one at a
+/// time, the main line editing it too.
+async fn blame_branches() -> (Repo, ChangesetId) {
+    let repo = new_repo();
+    let mut ours: Vec<String> = (0..400).map(|i| format!("line {i}\n")).collect();
+    let mut main = commit_f(&repo, &[], &ours.concat()).await;
+    for b in 0..200 {
+        let mut theirs = ours.clone();
+        let at = [b * 11 % 400, (b * 11 + 1) % 400];
+        edit_line(&mut theirs, at[0]);
+        let side = commit_f(&repo, &[main], &theirs.concat()).await;
+        edit_line(&mut theirs, at[1]);
+        let side = commit_f(&repo, &[side], &theirs.concat()).await;
+        edit_line(&mut ours, b * 13 + 200);
+        main = commit_f(&repo, &[main], &ours.concat()).await;
+        for i in at {
+            ours[i] = theirs[i].clone();
+        }
+        main = commit_f(&repo, &[main, side], &ours.concat()).await;
+    }
+    (repo, main)
+}
+
+/// A 400-line file at a merge of 64 parents, each with an edit of its own.
+async fn blame_merge_of_64() -> (Repo, ChangesetId) {
+    let repo = new_repo();
+    let start: Vec<String> = (0..400).map(|i| format!("line {i}\n")).collect();
+    let base = commit_f(&repo, &[], &start.concat()).await;
+    let mut parents = vec![base];
+    let mut merged = start.clone();
+    for s in 0..64 {
+        let mut theirs = start.clone();
+        edit_line(&mut theirs, s * 6);
+        merged[s * 6] = theirs[s * 6].clone();
+        parents.push(commit_f(&repo, &[base], &theirs.concat()).await);
+    }
+    let tip = commit_f(&repo, &parents, &merged.concat()).await;
+    (repo, tip)
+}
+
+/// A cold blame (no blame rows cached) of a file down a long first-parent
+/// history, across merged branches, and at a merge of many parents.
+fn blame(c: &mut Criterion) {
+    let rt = Runtime::new().unwrap();
+    let cases = [
+        ("linear_2000", rt.block_on(blame_linear())),
+        ("branches_200", rt.block_on(blame_branches())),
+        ("merge_of_64", rt.block_on(blame_merge_of_64())),
+    ];
+    let f = RepoPath::new("f").unwrap();
+    let mut g = c.benchmark_group("blame");
+    for (name, (repo, tip)) in &cases {
+        g.bench_function(*name, |b| {
+            timed(
+                &rt,
+                b,
+                || {
+                    let repo = repo.clone();
+                    async move {
+                        repo.meta()
+                            .delete_derived_kind(leep_derive::integrity::kinds::BLAME_KIND)
+                            .await
+                            .unwrap();
+                    }
+                },
+                |()| {
+                    let (repo, f, tip) = (repo.clone(), f.clone(), *tip);
+                    async move {
+                        repo.blame(tip, &f).await.unwrap();
+                    }
+                },
+            )
+        });
+    }
+    g.finish();
+}
+
 criterion_group!(
     benches,
+    blame,
     detect_renames,
     create_changeset,
     land,
