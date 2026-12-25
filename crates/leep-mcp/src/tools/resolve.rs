@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use leep_core::api::{Authorship, Conflict, MergeRequest, MAX_MISSING_BLOBS};
-use leep_core::changeset::EXTRA_AGENT_REQUEST_ID;
+use leep_core::changeset::{EXTRA_AGENT_REQUEST_ID, EXTRA_REBASED_FROM};
 use leep_core::{Changeset, ChangesetId, FileChange, FileKind, Hash, RepoPath};
 use serde::Deserialize;
 use serde_json::Value;
@@ -311,6 +311,14 @@ impl Server {
         extra.insert(
             EXTRA_AGENT_REQUEST_ID.to_string(),
             pending.request_id.clone(),
+        );
+        // It replaces the changeset that conflicted, as `leep commit` after
+        // a conflicted `leep land` names what it replaces: reviews of that
+        // changeset count where the resolution reproduces its change, by the
+        // carry rules alone (ADR 0085, 0089), and nowhere else.
+        extra.insert(
+            EXTRA_REBASED_FROM.to_string(),
+            pending.changeset.to_string(),
         );
         let cs = Changeset {
             parents: vec![pending.onto],
