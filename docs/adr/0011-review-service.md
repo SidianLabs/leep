@@ -51,7 +51,8 @@ The store has no prefix listing, so `GET .../reviews` does one lookup per
 principal from the tokens file (write-role tokens only, since a read token
 cannot have reviewed; the same trick as per-key signature lookups). The cost
 is O(principals) per query. A row that does not decode, or names a different
-reviewer than its key, counts as absent.
+reviewer than its key, counts as absent. (Amended 2026-12-25, below: under a
+land policy it stands as a rejection.)
 
 **Exact ids.** An approval is of one changeset id, which commits to its full
 content. As with signatures, the policy checks the originals the client
@@ -288,3 +289,42 @@ store, unlisted and uncounted, and setting the field back to true (or removing
 it) makes them list and count again from the next request, approvals included.
 To withdraw such a token's past approvals for good, have it post a `reject` (or
 another verdict) while it may still review, or rotate it to a new name.
+
+## Amendment 2026-12-25: review rows that cannot be read
+A review row of a reviewer whose verdicts count that does not decode, or
+names another reviewer than its key, used to count as absent. For a
+rejection that is the wrong side: one approval beside a damaged rejection
+was accepted, and among a reviewer's words on several origins (ADR 0085) a
+damaged newer rejection let an older approval carry. Such a row now stands
+as a rejection, in memory only, newer than any other word of its reviewer.
+A land is refused with a 422 `needs_review` whose text names the reviewer:
+"path P has a review by R that cannot be read; R must give it again". A
+new verdict by the same reviewer rewrites the row and settles it for that
+changeset and for copies that carry from it directly. A copy of a copy whose
+carry candidates still include the damaged origin stays refused until the
+reviewer gives a verdict on that copy, or on the origin. A missing row is
+still no review. `index-reviews` does not mark the index complete while a
+row that does not decode exists; a row that names another reviewer is kept
+among the marker's orphans, and a decision finds whose key it is when it is a
+tokens-file reviewer's or a live delegated reviewer's, the only ones whose
+verdicts count (ADR 0128, amendment of 2026-12-25). The review status, the review list (which shows
+it as a rejection with this comment and timestamp 0), review requests'
+outcomes and the squash judgement read it the same way, and so does the
+carry of verdicts to a copy. Taking an approval back (`take_back`) skips
+an origin whose row cannot be read; that row already stands as a
+rejection.
+
+What this cannot see: a verdict whose reviewer is not known. The rows are
+looked up by (changeset, name), the names coming from the tokens file, the
+review index (ADR 0128) and the delegated reviewer roster (ADR 0119). A
+delegated reviewer whose roster row does not decode is not known to count:
+with the index damaged too, their row is not looked up at all, and with the
+index intact their verdict is found but does not count. A rejection by such
+a reviewer is then not seen until the roster row is rewritten (their next
+review rewrites it) or repaired.
+
+Signature rows (ADR 0010) already fail closed: one that does not decode
+counts as unsigned, so a land that requires signatures is refused with a
+422 `not_signed`. A check result that does not decode counts as no
+result, so it never passes a required check and green is not promoted;
+the ref's derived red state may then show an older result.
