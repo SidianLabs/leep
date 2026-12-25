@@ -61,14 +61,63 @@ pub fn prose_line(s: &str) -> String {
     escape_but(s, |c| c == '\t' || is_mark(c))
 }
 
-/// A matched line of a file (search results): [`prose_line`], except that
-/// a single `\r` at its very end is left alone, so a file with CRLF line
-/// ends prints as it is. Any other `\r` is escaped.
-pub fn content_line(s: &str) -> String {
-    match s.strip_suffix('\r') {
-        Some(body) => prose_line(body) + "\r",
-        None => prose_line(s),
+/// A line of a file (without its `\n`) as a person is shown it: search
+/// results always, and diffs, `blame` and `cat` on a terminal or with
+/// colour on (`term::for_eyes`). `first`: the file's first line, where a
+/// byte order mark may stand. The one table, [`content_hidden`], is
+/// shared by all of them, so they cannot drift apart.
+pub fn content_line(s: &str, first: bool) -> String {
+    let mut out = String::with_capacity(s.len());
+    push_content_line(&mut out, s, first);
+    out
+}
+
+/// [`content_line`] appended to `out`; whether any character was escaped.
+pub fn push_content_line(out: &mut String, s: &str, first: bool) -> bool {
+    let (body, cr) = match s.strip_suffix('\r') {
+        Some(b) => (b, true),
+        None => (s, false),
+    };
+    let mut escaped = false;
+    for (i, c) in body.chars().enumerate() {
+        let bom = c == '\u{feff}' && first && i == 0;
+        if content_hidden(c) && !bom {
+            out.extend(c.escape_default());
+            escaped = true;
+        } else {
+            out.push(c);
+        }
     }
+    if cr {
+        out.push('\r');
+    }
+    escaped
+}
+
+/// Whether a character of a file's line is shown escaped (`\u{1b}`,
+/// `\r`), as `char::escape_default` writes it:
+///
+/// | Characters | Shown |
+/// |---|---|
+/// | C0 controls but tab, DEL, C1 controls (ESC, BEL, the one-byte CSI U+009B) | escaped |
+/// | tab | as it is |
+/// | CR right before the line's end (CRLF files) | as it is (the caller strips it) |
+/// | CR anywhere else | escaped |
+/// | bidirectional embeddings, overrides and isolates U+202A to U+202E, U+2066 to U+2069 | escaped |
+/// | line and paragraph separators U+2028, U+2029 | escaped |
+/// | zero width space U+200B, word joiner and invisible operators U+2060 to U+2064, tag characters U+E0000 to U+E007F | escaped |
+/// | byte order mark U+FEFF | as it is first in a file, else escaped |
+/// | the marks U+200E, U+200F, U+061C, ZWNJ U+200C, ZWJ U+200D, all other UTF-8 | as it is |
+///
+/// The invisible ones have no visible form of their own.
+pub fn content_hidden(c: char) -> bool {
+    (c.is_control() && c != '\t')
+        || is_override(c)
+        || is_separator(c)
+        || matches!(
+            c,
+            '\u{200b}' | '\u{2060}'..='\u{2064}' | '\u{feff}' | '\u{e0000}'..='\u{e007f}'
+        )
 }
 
 /// A paragraph someone wrote (a review comment, a request's message), or
@@ -747,7 +796,7 @@ mod tests {
         let subject = "תיקון \u{200f}באג\u{200e} إصلاح\u{061c}";
         assert_eq!(prose_line(subject), subject);
         assert_eq!(
-            content_line(&format!("{subject}\r")),
+            content_line(&format!("{subject}\r"), false),
             format!("{subject}\r")
         );
         assert_eq!(prose_line("a\u{202e}b\u{2067}c"), "a\\u{202e}b\\u{2067}c");
@@ -756,11 +805,51 @@ mod tests {
 
     #[test]
     fn a_content_line_keeps_one_final_cr_and_its_tabs() {
-        assert_eq!(content_line("a\tb\r"), "a\tb\r");
-        assert_eq!(content_line("a\rb\r"), "a\\rb\r");
-        assert_eq!(content_line("a\r\r"), "a\\r\r");
-        assert_eq!(content_line("x\u{1b}[2J é 🙂"), "x\\u{1b}[2J é 🙂");
-        assert_eq!(content_line("plain"), "plain");
+        let c = |s: &str| content_line(s, false);
+        assert_eq!(c("a\tb\r"), "a\tb\r");
+        // A CR inside the line is escaped, one ending it kept.
+        assert_eq!(c("a\rb\r"), "a\\rb\r");
+        assert_eq!(c("secret\rshown"), "secret\\rshown");
+        assert_eq!(c("a\r\r"), "a\\r\r");
+        assert_eq!(c("x\u{1b}[2J é 🙂"), "x\\u{1b}[2J é 🙂");
+        assert_eq!(c("plain"), "plain");
+    }
+
+    #[test]
+    fn a_content_line_escapes_controls_and_invisible_characters() {
+        let c = |s: &str| content_line(s, false);
+        // Controls: ESC sequences, BEL, DEL, the one-byte CSI.
+        assert_eq!(
+            c("\u{1b}]0;title\u{7}\u{1b}[8m\u{7f}\u{9b}2J"),
+            "\\u{1b}]0;title\\u{7}\\u{1b}[8m\\u{7f}\\u{9b}2J"
+        );
+        // Reordering, separators.
+        assert_eq!(
+            c("a\u{202e}b\u{2066}c\u{2028}"),
+            "a\\u{202e}b\\u{2066}c\\u{2028}"
+        );
+        // Invisible: zero width space, word joiner, invisible operators,
+        // tag characters.
+        assert_eq!(
+            c("a\u{200b}b\u{2060}c\u{2064}d\u{e0041}\u{e007f}"),
+            "a\\u{200b}b\\u{2060}c\\u{2064}d\\u{e0041}\\u{e007f}"
+        );
+        // A byte order mark only first in the file's first line.
+        assert_eq!(content_line("\u{feff}fn", true), "\u{feff}fn");
+        assert_eq!(c("\u{feff}fn"), "\\u{feff}fn");
+        assert_eq!(content_line("a\u{feff}", true), "a\\u{feff}");
+        // Kept: tabs, ZWNJ and ZWJ (scripts, emoji), the direction marks.
+        for kept in [
+            "\tx",
+            "می\u{200c}خواهم",
+            "👩\u{200d}💻",
+            "a\u{200e}b\u{200f}\u{61c}",
+        ] {
+            assert_eq!(c(kept), kept);
+        }
+        let mut out = String::new();
+        assert!(!push_content_line(&mut out, "plain\r", false));
+        assert!(push_content_line(&mut out, "a\u{1b}", false));
     }
 
     #[test]

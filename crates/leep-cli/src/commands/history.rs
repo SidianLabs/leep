@@ -152,6 +152,10 @@ pub struct CatArgs {
     pub rev: String,
     /// Repository-relative path.
     pub path: String,
+    /// Write the file's bytes as they are even to a terminal: control
+    /// characters and all, and a binary file too.
+    #[arg(long)]
+    pub raw: bool,
 }
 
 #[derive(Args, Debug)]
@@ -538,7 +542,24 @@ pub fn signature_lines(resp: &SignaturesResponse) -> Vec<String> {
 pub fn cat(r: &Remote, args: &CatArgs) -> Result<i32> {
     let id = r.resolve(&args.rev)?;
     let (data, _) = r.client.file(&id, &args.path)?;
-    leep_core::stdout::write_all(&data)?;
+    if args.raw || !term::for_eyes() {
+        leep_core::stdout::write_all(&data)?;
+        return Ok(0);
+    }
+    // For a person: text with its control and invisible characters shown
+    // escaped, and a binary file only with --raw.
+    let text = (!data.contains(&0))
+        .then(|| std::str::from_utf8(&data).ok())
+        .flatten()
+        .ok_or_else(|| {
+            CliError::user(format!(
+                "{} is a binary file ({} bytes), not written to a terminal",
+                crate::fmt::one_line(&args.path),
+                data.len()
+            ))
+            .with_hint("redirect it to a file (`leep cat REV PATH > FILE`), or pass --raw")
+        })?;
+    leep_core::stdout::write_all(term::shown_text(text).as_bytes())?;
     Ok(0)
 }
 
@@ -609,10 +630,15 @@ pub fn blame_lines(resp: &BlameResponse, who: bool) -> Vec<String> {
                     "{} {a:<aw$} {m:<mw$} {:>4} | {}",
                     short(l.changeset),
                     i + 1,
-                    l.text
+                    term::shown_line(&l.text, i == 0)
                 )
             } else {
-                format!("{} {:>4} | {}", short(l.changeset), i + 1, l.text)
+                format!(
+                    "{} {:>4} | {}",
+                    short(l.changeset),
+                    i + 1,
+                    term::shown_line(&l.text, i == 0)
+                )
             }
         })
         .collect()
