@@ -76,6 +76,9 @@ pub enum RepackStep {
     OldPacksRemoved,
     /// The tombstones file keeps only lines for remaining packs.
     TombstonesRewritten,
+    /// Another holds the repack lock; with [`RepackOptions::lock_wait`]
+    /// left, it is asked for again after [`LOCK_POLL`].
+    LockBusy,
 }
 
 pub type RepackHook = Arc<dyn Fn(RepackStep) -> Result<()> + Send + Sync>;
@@ -142,6 +145,11 @@ pub struct RepackOptions {
     /// their bytes at once (the server's segment blobs, ADR 0108). Every
     /// mode that packs loose objects honours it.
     pub leave_loose: LeaveLoose,
+    /// Filesystem stores: how long to wait for the repack lock while
+    /// another holds it, before `Conflict`. An operator's `leep-server
+    /// repack` waits out a running server's sweep, which holds the lock a
+    /// moment each tick; the server's own work passes zero and skips.
+    pub lock_wait: std::time::Duration,
 }
 
 impl Default for RepackOptions {
@@ -158,6 +166,7 @@ impl Default for RepackOptions {
             mark: false,
             full_interval: None,
             leave_loose: LeaveLoose::default(),
+            lock_wait: std::time::Duration::ZERO,
         }
     }
 }
@@ -169,6 +178,7 @@ impl std::fmt::Debug for RepackOptions {
             .field("max_chain", &self.max_chain)
             .field("mode", &self.mode)
             .field("threads", &self.threads)
+            .field("lock_wait", &self.lock_wait)
             .finish_non_exhaustive()
     }
 }
@@ -454,6 +464,36 @@ pub(crate) fn take_repack_lock(dir: &Path) -> Result<File> {
             "another repack is running on this blob store".into(),
         )),
         Err(std::fs::TryLockError::Error(e)) => Err(storage_err(e)),
+    }
+}
+
+/// How often [`wait_for_repack_lock`] asks again.
+pub const LOCK_POLL: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// [`take_repack_lock`], asked for again every [`LOCK_POLL`] while another
+/// holds it, for at most `wait`; `busy` runs before each pause (an error
+/// stops the wait). Then `Conflict`, as without a wait.
+pub(crate) fn wait_for_repack_lock(
+    dir: &Path,
+    wait: std::time::Duration,
+    mut busy: impl FnMut() -> Result<()>,
+) -> Result<File> {
+    let start = std::time::Instant::now();
+    loop {
+        match take_repack_lock(dir) {
+            Err(Error::Conflict(_)) if start.elapsed() < wait => {
+                busy()?;
+                let left = wait.saturating_sub(start.elapsed());
+                std::thread::sleep(LOCK_POLL.min(left));
+            }
+            Err(Error::Conflict(m)) if !wait.is_zero() => {
+                return Err(Error::Conflict(format!(
+                    "{m} (waited {} ms for it)",
+                    wait.as_millis()
+                )))
+            }
+            r => return r,
+        }
     }
 }
 
@@ -882,7 +922,8 @@ impl FsBlobStore {
             )));
         }
         let dir = self.packs.dir().to_path_buf();
-        let lock = take_repack_lock(&dir)?;
+        let lock =
+            wait_for_repack_lock(&dir, opts.lock_wait, || step(&opts, RepackStep::LockBusy))?;
         let mut report = RepackReport {
             garbage_removed: remove_unpublished(&dir)?,
             ..RepackReport::default()

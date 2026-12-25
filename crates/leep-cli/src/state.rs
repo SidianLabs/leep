@@ -404,6 +404,10 @@ pub struct RestackState {
     /// What the run took as already on the target, for its JSON.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub taken: Option<Taken>,
+    /// The target's revert of the squash the run took as holding the lower
+    /// ref's commits, as `leep merge` gives it in `reverted_squash`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reverted_squash: Option<serde_json::Value>,
     /// The paths the current stop writes, each with the content it writes
     /// there (`None`: it removes the path), saved before its first write.
     /// A path is the stop's to throw away only once the stop was written

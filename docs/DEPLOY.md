@@ -83,6 +83,8 @@ docker run -d --name leep -p 127.0.0.1:7070:7070 \
   -e LEEP_INSECURE_NO_AUTH=1 -e LEEP_PROTECT_REFS=main -v leep-data:/var/lib/leep leep:dev
 curl -s localhost:7070/v1/health      # "ok": the process is up
 curl -s localhost:7070/v1/ready       # {"status":"ready","features":[...]}: it can reach its stores
+docker exec leep leep-server index-reviews         # once, on a new store ("Subcommands and a first client")
+docker exec leep leep-server index-squash-holds    # once
 ```
 
 Drive it with the CLI from the host or from the same image:
@@ -101,6 +103,8 @@ protects `main` ([Protected refs](#protected-refs)).
 
 ```sh
 docker compose -f deploy/docker-compose.yml up -d --build
+docker compose -f deploy/docker-compose.yml exec leep-server leep-server index-reviews       # once
+docker compose -f deploy/docker-compose.yml exec leep-server leep-server index-squash-holds  # once
 docker compose -f deploy/docker-compose.yml down       # keep data
 docker compose -f deploy/docker-compose.yml down -v    # delete data
 ```
@@ -156,13 +160,23 @@ the server never runs open:
 sudo -u postgres psql -c "CREATE USER leep PASSWORD 'change-me'" -c "CREATE DATABASE leep OWNER leep"
 
 umask 077
-leep-server gen-token --name alice --role write --author "Alice <alice@example.com>" > alice.out
+leep-server gen-token --name alice --role write --kind human --author "Alice <alice@example.com>" > alice.out
+leep-server gen-token --name bob --role write --kind human --author "Bob <bob@example.com>" > bob.out
 leep-server gen-token --name agent-1 --role write --no-review --expires-in 30d > agent-1.out
-echo "{\"tokens\":[$(sed -n 's/^entry: //p' alice.out),$(sed -n 's/^entry: //p' agent-1.out)]}" > tokens.json
+echo "{\"tokens\":[$(sed -n 's/^entry: //p' alice.out),$(sed -n 's/^entry: //p' bob.out),$(sed -n 's/^entry: //p' agent-1.out)]}" > tokens.json
 ```
 
 Each `.out` file holds the token on its `token:` line; hand it to its user and
-delete the file. The server's defaults differ from the image's: it listens on
+delete the file. `--kind human` marks a token a person holds: their notes
+are trusted as a person's, and their lands get the headroom kept for people
+when agents fill a ref's queue ([Authentication](#authentication)).
+
+Issue at least two people's tokens before you turn on review ([Review and
+owners](#review-and-owners)): nobody may approve their own change, nor one
+made by an agent they started, and agent tokens made with `--no-review`
+cannot review at all.
+
+The server's defaults differ from the image's: it listens on
 `127.0.0.1:7070` and, without `LEEP_META`/`LEEP_BLOBS`, keeps SQLite and blobs
 in `./leep-data` relative to the directory it starts in, so give it explicit
 stores.
@@ -242,10 +256,13 @@ EOF
 sudo chmod 0755 /usr/local/bin/leep-env
 sudo -u leep leep-env leep-server migrate --status
 sudo -u leep leep-env leep-server index-reviews       # once; lands read only the reviews that exist
+sudo -u leep leep-env leep-server index-squash-holds  # once; merges count what a squash holds
 ```
 
-`index-reviews` is instant on a new store; what it does to older servers is
-under [Upgrades](#upgrades).
+Both are instant on a new store. Without `index-squash-holds`, a merge
+after a `land --squash` does not see that the squash holds the branch, and
+says so (`note: this server's merges do not count what squashes hold yet`).
+What they do to older servers is under [Upgrades](#upgrades).
 
 From a client:
 
