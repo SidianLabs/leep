@@ -250,7 +250,7 @@ upgrade it from the docs alone.
 - The `leep diff` format and the flags agents asked for:
   - [x] One documented `leep diff` format, the one git prints (docs/CLI.md,
     "The diff format"; [ADR 0142](adr/0142-diffs-print-as-git-does.md))
-  - [ ] `leep diff --functions`
+  - [x] `leep diff --functions` ([ADR 0143](adr/0143-diff-functions-read-rust-with-a-parser.md))
   - [ ] `leep log -L`
 - [x] Several working copies of one checkout (`leep workspace add`, `list`
   and `remove`; [ADR 0133](adr/0133-workspaces.md))
