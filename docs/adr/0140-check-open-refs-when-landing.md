@@ -102,19 +102,25 @@ land on a review ref touching those files was told of it.
 
 A shared file now counts only when the default ref's head has it otherwise
 than the other ref's head: another content or another kind, where a file
-absent from both is the same. The comparison is made when a ref would be
-named, after it is found open, and covers at most 64 files per answer
-(`MAX_COMPARED`) however many refs there are. Each side is read in one
-batch (`Repo::files_at`): the head's root tree, then one batched tree read
-per directory level of the deepest shared path. The default ref's side is
-kept for the rest of the answer, so an answer naming three refs reads at
-most one root and one batch per level for each of them and for the
-default ref. The comparisons have a time limit of their own, measured
-from when the answer began: half the land's budget (25 ms of the 50 ms)
-for a land, 500 ms for `GET /v1/refs/{name}/overlaps`, which no land waits
-for but `leep status` gives 2 s. A file past the bound, one whose read
-fails, or one not read by the limit counts, so the notice stays when
-nothing is known and still goes out within the land's budget. A ref with
+absent from both is the same. The notices are first worked out exactly as before this amendment: the
+candidates, whether each is still open, at most three. Only then are
+their shared files compared, at most 64 per answer (`MAX_COMPARED`)
+however many refs there are. Each side is read in one batch
+(`Repo::files_at`): the head's root tree, then one batched tree read per
+directory level of the deepest shared path. The default ref's files
+already read are kept for the rest of the answer, so it is read once per
+ref that brings paths not read yet: an answer reads at most one root and
+one batch per level for each ref compared, and as often for the default
+ref. A ref left with no file gives its place to the next candidate, found
+and compared the same way. Everything after the first step runs under a
+limit measured from when the answer began: four fifths of the land's
+budget (40 ms of the 50 ms) for a land, 500 ms for `GET
+/v1/refs/{name}/overlaps`, which no land waits for but `leep status` gives
+2 s. Past the limit nothing waits: the notices go out as the first step
+made them, less the refs a finished comparison left out, so the land's
+own timeout fires only where it would without comparisons. A file past
+the bound, one whose read fails, or one not read by the limit counts, so
+the notice stays when nothing is known. A ref with
 no file left is not named this time; nothing is cached, as the default ref
 can move.
 

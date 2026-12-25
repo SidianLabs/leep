@@ -41,12 +41,13 @@ pub const PATHS_PER_NOTICE: usize = leep_core::api::REVIEW_REF_PATHS;
 /// however many refs and paths there are. A path past it is not compared
 /// and counts.
 pub const MAX_COMPARED: usize = 64;
-/// The part of a land's budget the comparisons with the default ref's
-/// head may use, from when the answer began: the rest is left for the
-/// answer to go out, so a slow store costs the notice its comparisons,
-/// never the notice.
+/// When a land's comparisons with the default ref's head stop, from when
+/// its answer began: four fifths of the budget (40 ms of 50). They run
+/// only after the notices are worked out as without them, and nothing
+/// waits after this point, so a slow or failing store costs the notices
+/// their comparisons, never the notices.
 pub const fn compare_window(budget: Duration) -> Duration {
-    Duration::from_nanos((budget.as_nanos() / 2) as u64)
+    Duration::from_nanos((budget.as_nanos() / 5 * 4) as u64)
 }
 /// How long `GET /v1/refs/{name}/overlaps` compares, from when the answer
 /// began: no land waits for it, but `leep status` gives it 2 s.
@@ -64,6 +65,15 @@ pub const UNKNOWN_SECS: i64 = 300;
 /// What an entry costs besides its name and paths.
 const ENTRY_OVERHEAD: usize = 128;
 const PATH_OVERHEAD: usize = 24;
+
+/// A ref an answer names, before or after its comparison.
+struct Found<'a> {
+    name: &'a str,
+    h: ChangesetId,
+    actor: Option<String>,
+    /// The shared files that count.
+    both: Vec<String>,
+}
 
 /// What one answer's comparisons with the default ref's head may still do.
 struct Compare {
@@ -456,81 +466,141 @@ impl Repo {
         candidates.sort_by(|a, b| b.2.moved_at.cmp(&a.2.moved_at).then(a.0.cmp(b.0)));
         candidates.truncate(MAX_REFS);
         let default_head = self.meta().get_ref(self.default_ref()).await?;
-        let mut compare = Compare {
-            left: MAX_COMPARED,
-            until: compare_until,
-            on_default: HashMap::new(),
-        };
-        let mut out = Vec::new();
-        for (r, h, e) in candidates {
-            if out.len() == MAX_NOTICES {
+        // Step 1, as without comparisons: the first refs still open.
+        let mut rest = candidates.into_iter();
+        let mut found: Vec<Found> = Vec::new();
+        while found.len() < MAX_NOTICES {
+            let Some((r, h, e)) = rest.next() else {
                 break;
-            }
-            let View::Paths(theirs) = &e.view else {
-                continue;
             };
-            let both: Vec<String> = shared(&mine, theirs)
-                .into_iter()
-                .filter(|p| may_read(principal, r, p))
-                .collect();
-            if both.is_empty() {
-                continue;
+            if let Some(f) = self
+                .open_overlap(r, h, e, &mine, head, default_head, principal)
+                .await
+            {
+                found.push(f);
             }
-            match self.still_open(r, h, head, default_head).await {
-                Ok(Still::Open) => {}
-                Ok(Still::Skip) => continue,
-                Ok(Still::Held) => {
-                    // The default ref took it after it was worked out: no
-                    // later land asks again until it moves.
-                    cache.insert(
-                        r,
-                        Entry {
-                            view: View::Quiet,
-                            ..e
-                        },
-                    );
-                    continue;
-                }
-                Err(err) => {
-                    // One ref's damaged history drops that ref only.
-                    if cache.first_failure(r, h) {
-                        tracing::warn!(target: "leep::review_overlaps", name = %r, error = %err, "ref left out");
+        }
+        // Step 2: a file the default ref already has as the other ref has
+        // it is not work in flight (it landed some other way: a copy, a
+        // hand resolution, the same edit made twice). Compared only on what
+        // step 1 found and only until `compare_until`; a ref left with no
+        // file gives its place to the next candidate, found under the same
+        // limit. Past the limit nothing waits, so the land's own timeout
+        // fires only where it would without comparisons.
+        if let Some(d) = default_head {
+            let mut compare = Compare {
+                left: MAX_COMPARED,
+                until: compare_until,
+                on_default: HashMap::new(),
+            };
+            let mut i = 0;
+            while Instant::now() < compare_until {
+                if i == found.len() {
+                    if found.len() == MAX_NOTICES {
+                        break;
+                    }
+                    let Some((r, h, e)) = rest.next() else {
+                        break;
+                    };
+                    let next = self.open_overlap(r, h, e, &mine, head, default_head, principal);
+                    match tokio::time::timeout_at(compare_until, next).await {
+                        Ok(Some(f)) => found.push(f),
+                        Ok(None) => {}
+                        Err(_) => break,
                     }
                     continue;
                 }
+                let f = &mut found[i];
+                let both = std::mem::take(&mut f.both);
+                f.both = self.not_on_default(both, f.h, d, &mut compare).await;
+                if f.both.is_empty() {
+                    found.remove(i);
+                } else {
+                    i += 1;
+                }
             }
-            // A file the default ref already has as this ref has it is not
-            // work in flight: it landed some other way (a copy, a hand
-            // resolution, the same edit made twice).
-            let both = match default_head {
-                Some(d) => self.not_on_default(both, h, d, &mut compare).await,
-                None => both,
-            };
-            if both.is_empty() {
-                continue;
-            }
-            // Every shared file counts; only the first few are named.
-            let n_shared = u64::try_from(both.len()).unwrap_or(u64::MAX);
-            out.push(Notice {
-                level: REVIEW_REF_NOTICE.to_string(),
-                session: None,
-                principal: e.actor,
-                changeset: None,
-                count: Some(n_shared),
-                by: None,
-                similarity: None,
-                via: None,
-                landed_on: None,
-                item: None,
-                untrusted: NoticeText {
-                    title: r.to_string(),
-                    path: both.first().cloned(),
-                    paths: both.into_iter().take(PATHS_PER_NOTICE).collect(),
-                    ..Default::default()
-                },
-            });
         }
+        let out = found
+            .into_iter()
+            .map(|f| {
+                // Every shared file counts; only the first few are named.
+                let n_shared = u64::try_from(f.both.len()).unwrap_or(u64::MAX);
+                Notice {
+                    level: REVIEW_REF_NOTICE.to_string(),
+                    session: None,
+                    principal: f.actor,
+                    changeset: None,
+                    count: Some(n_shared),
+                    by: None,
+                    similarity: None,
+                    via: None,
+                    landed_on: None,
+                    item: None,
+                    untrusted: NoticeText {
+                        title: f.name.to_string(),
+                        path: f.both.first().cloned(),
+                        paths: f.both.into_iter().take(PATHS_PER_NOTICE).collect(),
+                        ..Default::default()
+                    },
+                }
+            })
+            .collect();
         Ok((out, missing > 0))
+    }
+
+    /// Candidate `r` (cached at `h` as `e`) as a notice for a land of
+    /// `name`'s `head` with paths `mine`, before any comparison: the files
+    /// both change that the caller may read, if `r` is still open.
+    #[allow(clippy::too_many_arguments)]
+    async fn open_overlap<'a>(
+        &self,
+        r: &'a str,
+        h: ChangesetId,
+        e: Entry,
+        mine: &[String],
+        head: ChangesetId,
+        default_head: Option<ChangesetId>,
+        principal: Option<&str>,
+    ) -> Option<Found<'a>> {
+        let View::Paths(theirs) = &e.view else {
+            return None;
+        };
+        let both: Vec<String> = shared(mine, theirs)
+            .into_iter()
+            .filter(|p| may_read(principal, r, p))
+            .collect();
+        if both.is_empty() {
+            return None;
+        }
+        let cache = &self.review_overlaps;
+        match self.still_open(r, h, head, default_head).await {
+            Ok(Still::Open) => Some(Found {
+                name: r,
+                h,
+                actor: e.actor,
+                both,
+            }),
+            Ok(Still::Skip) => None,
+            Ok(Still::Held) => {
+                // The default ref took it after it was worked out: no
+                // later land asks again until it moves.
+                cache.insert(
+                    r,
+                    Entry {
+                        view: View::Quiet,
+                        ..e
+                    },
+                );
+                None
+            }
+            Err(err) => {
+                // One ref's damaged history drops that ref only.
+                if cache.first_failure(r, h) {
+                    tracing::warn!(target: "leep::review_overlaps", name = %r, error = %err, "ref left out");
+                }
+                None
+            }
+        }
     }
 
     /// `paths` less those whose file (content and kind; absent on both

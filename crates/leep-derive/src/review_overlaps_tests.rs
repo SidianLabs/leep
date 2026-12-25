@@ -683,13 +683,15 @@ async fn comparisons_stop_at_their_bound() {
     assert_eq!(found[0].untrusted.paths[0], files[MAX_COMPARED]);
 }
 
-/// Reads of one object, `target`, that wait for a minute or fail while
+/// Reads of one object, `target`, that wait for `delay` or fail while
 /// `on`: what a cold cache on a slow or broken object store does to the
 /// comparisons, and to nothing else.
 #[derive(Default)]
 struct SlowTrees {
     inner: leep_core::memory::MemoryBlobStore,
     target: std::sync::Mutex<Option<Hash>>,
+    /// How long a read of `target` waits.
+    delay: std::sync::Mutex<Duration>,
     on: AtomicBool,
     fail: AtomicBool,
 }
@@ -705,7 +707,8 @@ impl leep_core::BlobStore for SlowTrees {
             if self.fail.load(Ordering::SeqCst) {
                 return Err(leep_core::Error::Storage("injected".into()));
             }
-            tokio::time::sleep(Duration::from_secs(60)).await;
+            let delay = *self.delay.lock().unwrap();
+            tokio::time::sleep(delay).await;
         }
         self.inner.get(hash).await
     }
@@ -758,12 +761,13 @@ async fn compared_on_a_cold_store(budget: Duration) -> (Repo, Repo, Arc<SlowTree
     .await;
     put_ref(&w, "main", again, "ada").await;
     *blobs.target.lock().unwrap() = Some(w.root_tree(again).await.unwrap());
+    *blobs.delay.lock().unwrap() = Duration::from_secs(60);
     blobs.on.store(true, Ordering::SeqCst);
     (w, reader, blobs, two)
 }
 
 /// Main's tree takes a minute to read: the comparisons stop at their own
-/// limit, half the land's budget, and the notice goes out within the
+/// limit, four fifths of the land's budget, and the notice goes out within the
 /// budget with the file counted as before. The GET stops at its own limit
 /// too. The budget here is 2 s so that only the store's delay, not the
 /// machine's speed, decides.
@@ -811,4 +815,140 @@ async fn a_cold_store_that_answers_leaves_the_ref_out() {
         .review_overlap_notices("review/two", two, Some("dan"))
         .await
         .is_empty());
+}
+
+/// A metadata store whose `get_ref` of one name waits, while set: the last
+/// step of `still_open` for that ref, slow as on a busy database.
+#[derive(Default)]
+struct SlowRef {
+    inner: leep_core::memory::MemoryMetaStore,
+    slow: std::sync::Mutex<Option<(String, Duration)>>,
+}
+
+#[async_trait::async_trait]
+impl leep_core::MetaStore for SlowRef {
+    async fn put_changeset(&self, cs: &leep_core::Changeset) -> leep_core::Result<ChangesetId> {
+        self.inner.put_changeset(cs).await
+    }
+    async fn get_changeset(
+        &self,
+        id: &ChangesetId,
+    ) -> leep_core::Result<Option<leep_core::Changeset>> {
+        self.inner.get_changeset(id).await
+    }
+    async fn list_changesets(
+        &self,
+        after: Option<ChangesetId>,
+        limit: usize,
+    ) -> leep_core::Result<Vec<ChangesetId>> {
+        self.inner.list_changesets(after, limit).await
+    }
+    async fn get_ref(&self, name: &str) -> leep_core::Result<Option<ChangesetId>> {
+        let wait = self
+            .slow
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|(n, _)| n == name)
+            .map(|(_, d)| *d);
+        if let Some(d) = wait {
+            tokio::time::sleep(d).await;
+        }
+        self.inner.get_ref(name).await
+    }
+    async fn cas_ref_logged(
+        &self,
+        name: &str,
+        expected: Option<ChangesetId>,
+        new: Option<ChangesetId>,
+        ctx: &RefUpdateContext,
+    ) -> leep_core::Result<bool> {
+        self.inner.cas_ref_logged(name, expected, new, ctx).await
+    }
+    async fn ref_log(
+        &self,
+        name: Option<&str>,
+        before_seq: Option<u64>,
+        limit: usize,
+    ) -> leep_core::Result<Vec<leep_core::RefLogEntry>> {
+        self.inner.ref_log(name, before_seq, limit).await
+    }
+    async fn list_refs(
+        &self,
+    ) -> leep_core::Result<std::collections::BTreeMap<String, ChangesetId>> {
+        self.inner.list_refs().await
+    }
+    async fn get_derived(&self, kind: &str, key: &Hash) -> leep_core::Result<Option<bytes::Bytes>> {
+        self.inner.get_derived(kind, key).await
+    }
+    async fn put_derived(
+        &self,
+        kind: &str,
+        key: &Hash,
+        value: bytes::Bytes,
+    ) -> leep_core::Result<()> {
+        self.inner.put_derived(kind, key, value).await
+    }
+    async fn cas_derived(
+        &self,
+        kind: &str,
+        key: &Hash,
+        expected: Option<&[u8]>,
+        new: bytes::Bytes,
+    ) -> leep_core::Result<bool> {
+        self.inner.cas_derived(kind, key, expected, new).await
+    }
+}
+
+/// The notices are worked out first, as without comparisons; the
+/// comparisons come after, only in the time left before their limit. Here
+/// the second ref's `still_open` takes 90% of the budget and the first
+/// ref's comparison would succeed, slowly: run in between, as they once
+/// were, the two would pass the budget and lose both notices. Both still go
+/// out, in time, uncompared. Budget 4 s, so that only the delays decide.
+#[tokio::test]
+async fn slow_checks_and_a_slow_comparison_keep_the_notices_in_time() {
+    let budget = Duration::from_secs(4);
+    let blobs = Arc::new(SlowTrees::default());
+    let meta = Arc::new(SlowRef::default());
+    let w = Repo::new(blobs.clone(), meta.clone());
+    let r = Repo::new(blobs.clone(), meta.clone()).with_review_overlap_budget(budget);
+    let m = base(&w).await;
+    // Made first, so named second however the clock falls.
+    review(&w, "review/three", m, &["a"], "cy").await;
+    review(&w, "review/one", m, &["a"], "bea").await;
+    let two = review(&w, "review/two", m, &["a"], "dan").await;
+    for _ in 0..2 {
+        r.review_overlaps_for("review/two", None).await.unwrap();
+        settle(&r).await;
+    }
+    let both = || {
+        vec![
+            ("review/one".to_string(), vec!["a".to_string()]),
+            ("review/three".to_string(), vec!["a".to_string()]),
+        ]
+    };
+    let before = r.review_overlaps_for("review/two", None).await.unwrap();
+    assert_eq!(names(&before.notices), both());
+    // Main gets both refs' a.txt: a comparison that finished would leave
+    // both out.
+    let again = commit(
+        &w,
+        &[m],
+        &[("a", Some("x\n")), ("c", Some("main\n"))],
+        "again",
+    )
+    .await;
+    put_ref(&w, "main", again, "ada").await;
+    *blobs.target.lock().unwrap() = Some(w.root_tree(again).await.unwrap());
+    *blobs.delay.lock().unwrap() = budget * 15 / 100;
+    blobs.on.store(true, Ordering::SeqCst);
+    *meta.slow.lock().unwrap() = Some(("review/three".into(), budget * 90 / 100));
+    let started = std::time::Instant::now();
+    let found = r
+        .review_overlap_notices("review/two", two, Some("dan"))
+        .await;
+    let took = started.elapsed();
+    assert_eq!(names(&found), both(), "{took:?}");
+    assert!(took < budget, "{took:?}");
 }
