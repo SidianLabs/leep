@@ -2,11 +2,14 @@
 //! server (`GET /v1/log/{id}/lines`) and printed as `leep log` entries, each
 //! with the range's part of its diff.
 
+use std::collections::HashSet;
+
 use leep_core::api::{LineLogEntry, LineLogStop, FEATURE_LINE_LOG};
 use leep_core::FileKind;
 
 use super::history::{header, subject, Detail, LogArgs};
 use super::{print_json, Remote};
+
 use crate::error::{CliError, ErrorKind, Result};
 use crate::fmt::{one_line, range_block, short};
 use crate::source_items::{self, SourceItem, Unknown};
@@ -144,7 +147,7 @@ fn find_item(path: &str, data: &[u8], kind: Option<FileKind>, name: &str) -> Res
 fn stop_reason(reason: &str) -> String {
     match reason {
         "not_text" => "a version there is not text".into(),
-        "too_large" => "a version there is over 16 MiB".into(),
+        "too_large" => "a version there is over 16 MiB or 1,000,000 lines".into(),
         "walk_limit" => "the server's bound on merges and renames followed".into(),
         "too_many_lines" => "too many lines of history open at once".into(),
         "too_many_parents" => "a merge's parents past its fourth are not followed".into(),
@@ -168,8 +171,12 @@ fn omitted(e: &LineLogEntry) -> String {
         .collect();
     let path = one_line(e.path.as_str());
     let paths = match &e.from {
-        Some(f) => format!("{} {path}", one_line(f.as_str())),
-        None => path.clone(),
+        Some(f) => format!(
+            "{} {}",
+            shell_word(&from_here(f.as_str())),
+            shell_word(&from_here(e.path.as_str()))
+        ),
+        None => shell_word(&from_here(e.path.as_str())),
     };
     format!(
         "{path}: lines {} changed; the text is left out, too large to send\n\
@@ -179,6 +186,58 @@ fn omitted(e: &LineLogEntry) -> String {
     )
 }
 
+/// Repository path `path` as `leep diff` takes it from the current
+/// directory: relative to it inside a working copy (`../src/a.rs` from
+/// `docs`), else as it is.
+fn from_here(path: &str) -> String {
+    let Some(cwd) = std::env::current_dir()
+        .ok()
+        .and_then(|c| crate::paths::canonical(&c).ok())
+    else {
+        return path.to_string();
+    };
+    let Some(root) = cwd.ancestors().find(|d| d.join(crate::state::DIR).is_dir()) else {
+        return path.to_string();
+    };
+    let here: Vec<String> = cwd
+        .strip_prefix(root)
+        .map(|p| {
+            p.components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    relative_to(&here, path)
+}
+
+/// `path`, a repository path, from directory `here` (its components).
+fn relative_to(here: &[String], path: &str) -> String {
+    let parts: Vec<&str> = path.split('/').collect();
+    let common = here
+        .iter()
+        .zip(&parts)
+        .take_while(|(a, b)| a.as_str() == **b)
+        .count()
+        .min(parts.len() - 1);
+    let mut out = "../".repeat(here.len() - common);
+    out.push_str(&parts[common..].join("/"));
+    out
+}
+
+/// `word` as one word for a POSIX shell: as it is when it holds only
+/// characters no shell treats specially, else in single quotes.
+fn shell_word(word: &str) -> String {
+    let plain = !word.is_empty()
+        && word
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-./+@%=,".contains(&b));
+    if plain {
+        word.to_string()
+    } else {
+        format!("'{}'", one_line(word).replace('\'', "'\\''"))
+    }
+}
+
 /// The entry's block, as printed and as `--json`'s `patch`.
 fn patch(e: &LineLogEntry) -> String {
     let to = e.path.as_str();
@@ -186,8 +245,8 @@ fn patch(e: &LineLogEntry) -> String {
     range_block(from, to, e.created, &e.ranges)
 }
 
-pub fn log_lines(r: &Remote, args: &LogArgs, spec: &str) -> Result<i32> {
-    let (spec, path) = parse(spec)?;
+pub fn log_lines(r: &Remote, args: &LogArgs, raw: &str) -> Result<i32> {
+    let (spec, path) = parse(raw)?;
     let id = r.resolve_default(args.rev.as_deref())?;
     if !r
         .client
@@ -203,7 +262,16 @@ pub fn log_lines(r: &Remote, args: &LogArgs, spec: &str) -> Result<i32> {
     let range = match spec {
         Spec::Lines(s, e) => (s, e),
         Spec::Name(name) => {
-            let (data, kind) = r.client.file(&id, &path)?;
+            // `:NAME:FILE` splits at the last colon, so a file whose name
+            // holds one was read as part of the name.
+            let colons = raw.matches(':').count();
+            let (data, kind) = r.client.file(&id, &path).map_err(|e| {
+                if e.kind() == ErrorKind::NotFound && colons > 2 {
+                    e.with_hint("a file whose name holds a colon needs -L START,END:FILE")
+                } else {
+                    e
+                }
+            })?;
             find_item(&path, &data, kind, &name)?
         }
     };
@@ -211,6 +279,7 @@ pub fn log_lines(r: &Remote, args: &LogArgs, spec: &str) -> Result<i32> {
     let mut entries: Vec<LineLogEntry> = Vec::new();
     let mut stops: Vec<LineLogStop> = Vec::new();
     let mut after = args.after.clone();
+    let mut seen: HashSet<String> = after.iter().cloned().collect();
     let mut next: Option<String> = None;
     let mut stuck = false;
     while entries.len() < want {
@@ -227,13 +296,13 @@ pub fn log_lines(r: &Remote, args: &LogArgs, spec: &str) -> Result<i32> {
             }
         }
         next = match page.next {
-            // A cursor that does not move on would ask for the same page
-            // for ever.
-            Some(n) if after.as_deref() == Some(n.as_str()) => {
+            // A cursor seen before would ask for the same pages for ever.
+            Some(n) if seen.contains(&n) => {
                 stuck = true;
                 None
             }
             Some(n) => {
+                seen.insert(n.clone());
                 after = Some(n.clone());
                 Some(n)
             }
@@ -295,6 +364,13 @@ pub fn log_lines(r: &Remote, args: &LogArgs, spec: &str) -> Result<i32> {
             out.push('\n');
         }
         term::page(&out, false)?;
+        if let Some(n) = &next {
+            eprintln!(
+                "(more changes to these lines than the {} shown: a larger -n lists more, \
+                 and --after {n} the ones after these)",
+                entries.len()
+            );
+        }
         for s in &stops {
             eprintln!(
                 "(the range's history ends at {}: {})",
@@ -305,7 +381,7 @@ pub fn log_lines(r: &Remote, args: &LogArgs, spec: &str) -> Result<i32> {
     }
     if stuck {
         return Err(CliError::server(format!(
-            "the server answered a page cursor with itself; stopped after {} entries",
+            "the server answered with a page cursor it had already given; stopped after {} entries",
             entries.len()
         )));
     }
@@ -315,6 +391,30 @@ pub fn log_lines(r: &Remote, args: &LogArgs, spec: &str) -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paths_are_given_from_the_current_directory() {
+        let here = |d: &str| -> Vec<String> {
+            d.split('/')
+                .filter(|c| !c.is_empty())
+                .map(String::from)
+                .collect()
+        };
+        assert_eq!(relative_to(&here(""), "src/a.rs"), "src/a.rs");
+        assert_eq!(relative_to(&here("src"), "src/a.rs"), "a.rs");
+        assert_eq!(relative_to(&here("docs"), "src/a.rs"), "../src/a.rs");
+        assert_eq!(relative_to(&here("src/x/y"), "src/a.rs"), "../../a.rs");
+        // A directory named as the file is still left.
+        assert_eq!(relative_to(&here("a.rs"), "a.rs"), "../a.rs");
+    }
+
+    #[test]
+    fn words_are_quoted_where_a_shell_needs_it() {
+        assert_eq!(shell_word("../src/a-b_c.rs"), "../src/a-b_c.rs");
+        assert_eq!(shell_word("my file.rs"), "'my file.rs'");
+        assert_eq!(shell_word("it's.rs"), "'it'\\''s.rs'");
+        assert_eq!(shell_word("a$b"), "'a$b'");
+    }
 
     #[test]
     fn the_forms_parse() {

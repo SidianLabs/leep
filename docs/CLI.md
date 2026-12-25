@@ -929,7 +929,8 @@ finds items: by its full path (`:impl Repo > fn land:`), by `kind name`
 (`:fn land:`) or by its bare name (`:land:`). A name that matches more than
 one item is refused with each one's full path and lines (exit 2); the name
 is what follows the first colon up to the last one, so a name may hold
-`::` but the file may not hold a colon. Any other file is refused with "-L
+`::` but the file may not hold a colon (when such a file is not found the
+error says to use `-L START,END:FILE`, which takes any file name). Any other file is refused with "-L
 :NAME: reads the items of Rust (.rs) files only". The name is looked up
 once, at `REV`; from there the lines are followed.
 
@@ -942,15 +943,18 @@ diff in the format of `leep diff` ("The diff format"): `diff --git`, the
 across a rename), and a hunk per changed part of the range that holds the
 whole part, its unchanged lines as context. An entry too large to send
 whole (over 10,000 lines or 1 MiB) prints its line numbers, says that
-its text is left out, and names the `leep diff ID -- PATH` that shows it.
+its text is left out, and names the `leep diff ID -- PATH` that shows it,
+with PATH from the current directory and quoted where a shell needs it.
 Where the server stopped following a line of history early (a version
 that is not text, over 16 MiB or 1,000,000 lines, a merge's parents past
 its fourth, or too many merges and lines at once), a note on stderr names
 the changeset and why, once even when two pages report it.
 
-`-n` counts entries and the server stops walking once it has them; the
-CLI asks page after page until then and stops with an error if the server
-answers a page with the cursor it was sent. With `--json` the answer is
+`-n` counts entries (20 by default) and the server stops walking once it
+has them; the CLI asks page after page until then and stops with an error
+if the server answers with a cursor it already gave. When the output ends
+at `-n` and the server has more, a note on stderr says so, with the
+`--after NEXT` that goes on. With `--json` the answer is
 `{"entries": [...], "stops"?: [...], "next"?: CURSOR}`, each entry the fields
 `leep log --json` gives a changeset plus `path`, `from` (the old name
 across a rename), `created`, `ranges` (`old_start`, `old_lines`,

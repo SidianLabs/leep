@@ -357,7 +357,7 @@ fn a_cursor_that_does_not_move_on_stops_the_client() {
     let out = env.run(&["log", "-L", "2,3:src/lib.rs"]);
     assert!(!out.status.success());
     assert!(
-        text(&out.stderr).contains("answered a page cursor with itself"),
+        text(&out.stderr).contains("a page cursor it had already given"),
         "{}",
         text(&out.stderr)
     );
@@ -454,4 +454,77 @@ fn an_entry_without_its_text_names_the_change() {
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["entries"][0]["text_omitted"], true);
     assert!(v["entries"][0].get("patch").is_none());
+}
+
+/// A cursor the server gave earlier in the command, not only the last one,
+/// stops the client.
+#[test]
+fn a_cursor_seen_before_stops_the_client() {
+    let mut pages = history();
+    pages[1].next = Some("p2".into());
+    pages.push(page(vec![], Some("p1")));
+    let env = Env::new(Some(pages));
+    let out = env.run(&["log", "-L", "2,3:src/lib.rs"]);
+    assert!(!out.status.success());
+    assert!(
+        text(&out.stderr).contains("a page cursor it had already given"),
+        "{}",
+        text(&out.stderr)
+    );
+    assert_eq!(env.asked().len(), 3);
+}
+
+/// Output that ends at -n while the server has more says so, and how to
+/// go on.
+#[test]
+fn more_changes_past_n_are_noted() {
+    let env = Env::new(Some(history()));
+    let out = env.run(&["log", "-n", "2", "-L", "2,3:src/lib.rs"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let err = text(&out.stderr);
+    assert!(
+        err.contains("more changes to these lines than the 2 shown") && err.contains("--after p1"),
+        "{err}"
+    );
+    let out = env.run(&["log", "-L", "2,3:src/lib.rs"]);
+    assert!(!text(&out.stderr).contains("more changes"));
+}
+
+/// A left-out text's command quotes a path a shell would split, and names
+/// both paths across a rename.
+#[test]
+fn a_left_out_text_names_a_command_that_runs() {
+    let mut e = entry(
+        5,
+        "src/my lib.rs",
+        Some("src/old.rs"),
+        false,
+        part(1, 1, vec![], vec![]),
+    );
+    e.text_omitted = true;
+    let env = Env::new(Some(vec![page(vec![e.clone()], None)]));
+    let out = env.run(&["log", "-L", "1,2:src/lib.rs"]);
+    let id = &e.changeset.id.to_string()[..12];
+    assert!(
+        text(&out.stdout).contains(&format!("leep diff {id} -- src/old.rs 'src/my lib.rs'")),
+        "{}",
+        text(&out.stdout)
+    );
+}
+
+/// `:NAME:FILE` reads the file as what follows the last colon; when that
+/// is not found and the argument holds more colons, the hint says how to
+/// name such a file.
+#[test]
+fn a_file_with_a_colon_is_pointed_to_the_line_form() {
+    let env = Env::new(Some(history()));
+    let out = env.run(&["log", "-L", ":fn a:src/a:b.rs"]);
+    assert!(!out.status.success());
+    let err = text(&out.stderr);
+    assert!(
+        err.contains("a file whose name holds a colon needs -L START,END:FILE"),
+        "{err}"
+    );
+    let out = env.run(&["log", "-L", ":fn a:src/missing.rs"]);
+    assert!(!text(&out.stderr).contains("holds a colon"));
 }

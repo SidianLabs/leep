@@ -222,9 +222,12 @@ lines"); no version is downloaded, except the file at `REV` once for
   part, as `git log -L` prints it, its paths quoted and its messages
   escaped as `leep log` and `leep diff` do. An entry sent without its text
   prints its numbers, a line saying the text is left out, and
-  `leep diff ID -- PATH`. A stop two pages carry is printed once.
+  `leep diff ID -- PATH`, its path from the current directory and quoted
+  for a shell. A stop two pages carry is printed once.
 - `-n` counts entries and is the page size asked for, so the server stops
-  walking at it. A cursor answered with itself stops the CLI with an
+  walking at it; output that ends there while the server has more says so
+  on stderr, so the first page is not taken for the whole history. A
+  cursor the server already gave in this command stops the CLI with an
   error after it prints what came. Nothing is written but the output, so
   an interrupt between pages leaves nothing behind.
 - The CLI asks only a server that lists `line-log` in its features (the
