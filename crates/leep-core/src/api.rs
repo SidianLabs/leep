@@ -2932,8 +2932,8 @@ pub struct LineLogStop {
     /// 1,000,000 lines), `walk_limit` (blame's bound on followed merges and
     /// renames cut it), `too_many_lines` (over 64 versions, or 16 separate
     /// ranges in one, were open at once), or `too_many_parents` (a merge's
-    /// parents past its fourth). Clients print a reason they do not know as
-    /// it is.
+    /// parents past its fourth, when none of the four explains the range).
+    /// Clients print a reason they do not know as it is.
     pub reason: String,
 }
 
