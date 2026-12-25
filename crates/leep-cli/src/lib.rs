@@ -26,6 +26,7 @@ pub mod markers;
 pub mod materialize;
 pub mod notices;
 pub mod overlay;
+pub mod own_commits;
 pub mod patch;
 pub mod paths;
 pub mod private;

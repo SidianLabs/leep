@@ -217,12 +217,13 @@ fn status_on_a_branch_counts_what_main_lacks() {
     leep.ok(w, &["checkout", &rebased.to_string()]);
     let out = leep.ok(w, &["status"]);
     assert!(
-        out.contains("base is 4 commits ahead (1 not on main), 1 commit behind review/x"),
+        out.contains("base is 4 commits ahead (1 of its own), 1 commit behind review/x"),
         "{out}"
     );
     let st = leep.json(w, &["status"]);
     assert_eq!(st["ahead"], 4, "{st}");
     assert_eq!(st["ahead_not_on_main"], 1, "{st}");
+    assert_eq!(st["ahead_own"], 1, "{st}");
 
     leep.ok(w, &["checkout", "main"]);
     let out = leep.ok(w, &["status"]);
