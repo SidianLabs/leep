@@ -490,6 +490,85 @@ async fn every_per_changeset_kind_is_checked_by_recomputation_and_repaired() {
     }
 }
 
+/// A skiplist row that does not decode (short, generations not descending,
+/// naming its own changeset), which reads compute past, is still reported
+/// by `verify --full` and rewritten by repair: both compare the stored row
+/// itself.
+#[tokio::test]
+async fn a_skiplist_row_that_does_not_decode_is_reported_and_repaired() {
+    let entry = |b: u8, generation: u64| derived::SkipEntry {
+        id: ChangesetId(Hash([b; 32])),
+        generation,
+    };
+    for way in 0..3 {
+        let w = world().await;
+        let id = w.ids[2];
+        let good = row(&w, "skiplist", &id.0).await;
+        let bad = match way {
+            0 => Bytes::from_static(b"bad"),
+            1 => derived::Skiplist::encode(&[entry(1, 3), entry(2, 5)]),
+            _ => {
+                let mut own = good.to_vec();
+                own[..32].copy_from_slice(id.0.as_bytes());
+                Bytes::from(own)
+            }
+        };
+        assert!(derived::Skiplist::decode_of(id, &bad).is_err());
+        put_row(&w, "skiplist", &id.0, bad).await;
+
+        let r = run_verify(&w, &full()).await;
+        let p = only(&r, "derived_mismatch");
+        assert_eq!(
+            p.kind.as_deref(),
+            Some("skiplist"),
+            "way {way}: {:#?}",
+            r.problems
+        );
+        assert_eq!(p.changeset.as_deref(), Some(id.to_string().as_str()));
+
+        let fixed = rederive_kinds(&w, &["skiplist"], false).await;
+        assert_eq!(fixed.changed(), 1, "way {way}: {:#?}", fixed.kind_reports);
+        assert_eq!(row(&w, "skiplist", &id.0).await, good, "way {way}");
+        assert_clean(&w).await;
+    }
+}
+
+/// A generation row that does not decode is reported by `verify --full`
+/// even after the server computed the true value past it and keeps it in
+/// its cache, and repair rewrites it: both read the stored row.
+#[tokio::test]
+async fn a_generation_row_that_does_not_decode_is_reported_though_cached() {
+    let w = world().await;
+    let id = w.ids[2];
+    let good = row(&w, "generation", &id.0).await;
+    put_row(&w, "generation", &id.0, Bytes::from_static(b"bad")).await;
+    let server = Repo::new(w.repo.blobs().clone(), w.repo.meta().clone());
+    let g = server.generation(id).await.unwrap();
+    assert_eq!(g.to_be_bytes().to_vec(), good.to_vec());
+    assert_eq!(server.cached_generation(id), Some(g));
+    let r = verify(&server, &full(), &Quiet).await.unwrap();
+    let p = only(&r, "derived_mismatch");
+    assert_eq!(p.kind.as_deref(), Some("generation"), "{:#?}", r.problems);
+    assert_eq!(p.changeset.as_deref(), Some(id.to_string().as_str()));
+    let fixed = rederive(
+        &server,
+        &RederiveOptions {
+            kinds: vec!["generation"],
+            scope: Scope::All,
+            dry_run: false,
+            max_problems: 1000,
+            jobs: 4,
+            missing_only: false,
+        },
+        &Quiet,
+    )
+    .await
+    .unwrap();
+    assert_eq!(fixed.changed(), 1, "{:#?}", fixed.kind_reports);
+    assert_eq!(row(&w, "generation", &id.0).await, good);
+    assert_clean(&w).await;
+}
+
 #[tokio::test]
 async fn a_damaged_tip_row_is_found_by_the_default_sample() {
     let w = world().await;

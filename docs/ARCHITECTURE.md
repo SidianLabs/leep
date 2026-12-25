@@ -221,8 +221,8 @@ way.
 | Kind | Value | Used by |
 |---|---|---|
 | `root_tree` | 32-byte tree hash. Applies `changes` to `parents[0]`'s tree, rewriting only the directories on changed paths and pruning empty ones; a row, or a value in a derived segment (ADR 0105) | everything |
-| `generation` | `1 + max(parents)`; roots = 1; a row, or a value in a derived segment (ADR 0105) | log ordering, ancestry |
-| `skiplist` | power-of-two first-parent ancestors; a row, or a value in a derived segment (ADR 0104) | `is_ancestor`, `merge_base` |
+| `generation` | `1 + max(parents)`; roots = 1; a row, or a value in a derived segment (ADR 0105). A row that does not decode is computed from the parents for the read and not written (ADR 0003, amendment of 2026-12-25) | log ordering, ancestry |
+| `skiplist` | power-of-two first-parent ancestors; a row, or a value in a derived segment (ADR 0104). A row that does not decode is computed from the parents for the read and not written (ADR 0003, amendment of 2026-12-25) | `is_ancestor`, `merge_base` |
 | `signature-v1` / `rebased-origin-v1` | attestations and server rebase links, keyed per (changeset, key) and per copy; not pure functions of the changeset, so written by `put_signature` and `rebase` rather than derived | signed-changeset listing and the land policy |
 | `review-v1` | review verdicts, keyed per (changeset, reviewer name) (`Hash::of_object("review", id‖name)`); attestations written by `put_review`, last write wins, each with its `review-by-changeset-v1` row in the same write | review listing and the review land policy |
 | `review-by-changeset-v1` / `review-by-changeset-complete-v1` | which reviewers reviewed a changeset, the rows of one changeset being neighbours (`ReviewRef`), and the marker that no review lacks its row; written by `put_review` and `leep-server index-reviews` (ADR 0128) | the review service: with the marker one range read per changeset names its reviewers, without it every possible reviewer is looked up |

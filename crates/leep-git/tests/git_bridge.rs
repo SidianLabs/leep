@@ -1165,9 +1165,6 @@ async fn export_follows_the_recorded_style() {
     );
 }
 
-/// The git-to-leep row of an imported commit, without its leep-to-git one:
-/// what an import killed between the two left, before both went in the
-/// changeset's own write. Only the second row makes the changeset a GC root.
 /// An import that moves a ref while a sweep runs rescues the rebase chains
 /// of the new head's landed-copy window, as any ref move does (ADR 0059
 /// root 3): `x`, a copy of the copy `m` of `o`, comes into `main`'s window
@@ -1262,6 +1259,9 @@ async fn an_import_rescues_the_chains_its_ref_move_brings_in() {
     }
 }
 
+/// The git-to-leep row of an imported commit, without its leep-to-git one:
+/// what an import killed between the two left, before both went in the
+/// changeset's own write. Only the second row makes the changeset a GC root.
 async fn halve_map(repo: &Repo, id: ChangesetId) {
     let n = repo
         .meta()

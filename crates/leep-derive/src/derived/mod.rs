@@ -712,6 +712,36 @@ pub(crate) fn decode_hash(b: &[u8]) -> Result<Hash> {
     Ok(Hash(arr))
 }
 
+/// Changesets whose row of an ancestry kind did not decode and that a read
+/// computed past, each warned about and counted once per process.
+static DAMAGED: std::sync::LazyLock<std::sync::Mutex<HashSet<(&'static str, ChangesetId)>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Note that the stored `kind` row of `id` did not decode and was computed
+/// for the read instead (ADR 0003, amendment of 2026-12-25).
+pub(crate) fn note_damaged_row(kind: &'static str, id: ChangesetId) {
+    let mut seen = DAMAGED.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.len() < 100_000 && seen.insert((kind, id)) {
+        metrics::counter!("leep_derived_damaged_rows_total", "kind" => kind).increment(1);
+        tracing::warn!(
+            changeset = %id,
+            kind,
+            "derived row does not decode; computed from the parents for this read; \
+             `leep-server repair rederive --kind {kind}` rewrites it"
+        );
+    }
+}
+
+/// Whether a read went past the damaged `kind` row of `id`.
+#[cfg(test)]
+pub(crate) fn noted_damaged(kind: &str, id: ChangesetId) -> bool {
+    DAMAGED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|(k, c)| *k == kind && *c == id)
+}
+
 pub(crate) fn decode_u64(b: &[u8]) -> Result<u64> {
     let arr: [u8; 8] = b
         .try_into()

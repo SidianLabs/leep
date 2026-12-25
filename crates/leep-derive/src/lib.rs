@@ -99,6 +99,8 @@ mod context_tests;
 #[cfg(test)]
 mod criss_cross_tests;
 #[cfg(test)]
+mod damaged_ancestry_tests;
+#[cfg(test)]
 mod damaged_origin_reads_tests;
 #[cfg(test)]
 mod deep_blame_tests;

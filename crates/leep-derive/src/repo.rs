@@ -1845,15 +1845,65 @@ impl Repo {
         }
     }
 
-    /// Length of the longest parent chain to a root; roots are 1.
+    /// Length of the longest parent chain to a root; roots are 1. A stored
+    /// row that does not decode is computed from the parents for the read
+    /// ([`Repo::generation_past_damage`]); a failed store read is an error.
     pub async fn generation(&self, id: ChangesetId) -> Result<u64> {
         if let Some(g) = self.ancestry.get(&id, |e| e.generation) {
             return Ok(g);
         }
         let v = derived::derive::<Generation>(self, id).await?;
-        let g = derived::decode_u64(&v)?;
+        let g = match derived::decode_u64(&v) {
+            Ok(g) => g,
+            Err(_) => self.generation_past_damage(id).await?,
+        };
         self.ancestry.update(id, |e| e.generation = Some(g));
         Ok(g)
+    }
+
+    /// The generation of `id`, whose stored row does not decode: one more
+    /// than its parents' largest. Their rows may not decode either, a long
+    /// run of them: an explicit stack, not recursion, takes the ones still
+    /// needed, nearest the root first, each kept in the ancestry cache.
+    /// Nothing is written: `leep-server repair rederive --kind generation`
+    /// rewrites the rows, and `verify` reports them, as it compares the
+    /// stored row itself.
+    async fn generation_past_damage(&self, id: ChangesetId) -> Result<u64> {
+        let mut done: HashMap<ChangesetId, u64> = HashMap::new();
+        let mut stack = vec![id];
+        while let Some(&x) = stack.last() {
+            if done.contains_key(&x) {
+                stack.pop();
+                continue;
+            }
+            let mut max = 0;
+            let mut needs = None;
+            for &p in self.parents(x).await?.iter() {
+                let g = match done.get(&p).copied().or_else(|| self.cached_generation(p)) {
+                    Some(g) => g,
+                    None => {
+                        let v = derived::derive::<Generation>(self, p).await?;
+                        match derived::decode_u64(&v) {
+                            Ok(g) => g,
+                            Err(_) => {
+                                needs = Some(p);
+                                break;
+                            }
+                        }
+                    }
+                };
+                max = max.max(g);
+            }
+            match needs {
+                Some(p) => stack.push(p),
+                None => {
+                    derived::note_damaged_row(Generation::NAME, x);
+                    self.ancestry.update(x, |e| e.generation = Some(max + 1));
+                    done.insert(x, max + 1);
+                }
+            }
+        }
+        Ok(done[&id])
     }
 
     /// Generation of `id` if this process has seen it, without a read.
