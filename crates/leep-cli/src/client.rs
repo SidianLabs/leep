@@ -2192,6 +2192,29 @@ impl Client {
         Ok(LogSummaryResponse::from(log).entries.into_iter().next())
     }
 
+    /// One page of `id`'s summary log (all parents, newest first by
+    /// generation), from the cursor `after` when given, sent once within
+    /// `timeout` like [`Client::diff_page_once`]. A server from before
+    /// `fields=summary` sends full entries, which are projected.
+    pub fn log_summary_once(
+        &self,
+        id: &ChangesetId,
+        limit: usize,
+        after: Option<&str>,
+        timeout: Duration,
+    ) -> Result<LogSummaryResponse> {
+        let mut query = vec![("limit", limit.to_string()), ("fields", "summary".into())];
+        if let Some(a) = after {
+            query.push(("after", a.to_string()));
+        }
+        let req = self
+            .http
+            .get(self.url(&format!("/v1/log/{id}")))
+            .query(&query);
+        let log: AnyLog = self.json_once(req, timeout)?;
+        Ok(log.into())
+    }
+
     fn json_once<T: DeserializeOwned>(&self, req: RequestBuilder, timeout: Duration) -> Result<T> {
         let resp = self.send_once(self.named(req.timeout(timeout)))?;
         // As in `send`: the server's version and features (ADR 0120).
