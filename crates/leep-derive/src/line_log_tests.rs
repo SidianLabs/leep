@@ -704,14 +704,20 @@ async fn merges_read_parents_in_order_and_cap_them() {
     let resp = r.line_log(m, &q(&p, 2, 2)).await.unwrap();
     assert_eq!(ids(&resp), vec![p2, c0]);
     assert!(resp.stops.is_empty(), "{:?}", resp.stops);
-    // Six parents, none with the merge's line 2: the fifth and sixth are
-    // not followed.
+    // Six parents, none with the merge's line 2: the fifth and sixth, of
+    // 1 MiB each, are neither followed nor read.
+    let pad = "p\n".repeat(1 << 19);
     let mut parents = Vec::new();
     for k in 0..6 {
-        parents.push(commit(&r, &[c0], &[("a.rs", Some(&v(&format!("s{k}"), 0)))]).await);
+        let mut text = v(&format!("s{k}"), 0);
+        if k >= 4 {
+            text.push_str(&pad);
+        }
+        parents.push(commit(&r, &[c0], &[("a.rs", Some(&text))]).await);
     }
     let o = commit(&r, &parents, &[("a.rs", Some(&v("octopus", 0)))]).await;
-    let resp = r.line_log(o, &q(&p, 2, 2)).await.unwrap();
+    let (resp, stats) = r.line_log_page(o, &q(&p, 2, 2)).await.unwrap();
+    assert!(stats.bytes < 1 << 10, "{}", stats.bytes);
     let got = ids(&resp);
     assert_eq!(got[0], o);
     for (k, s) in parents.iter().enumerate() {
@@ -724,6 +730,157 @@ async fn merges_read_parents_in_order_and_cap_them() {
         .map(|s| s.changeset)
         .collect();
     assert_eq!(capped, parents[4..].to_vec());
+}
+
+/// A merge a parent explains reports no stops: not for the parents past
+/// the fourth, which are never read, nor for a parent before the explaining
+/// one that is not text. Nothing of the range was cut.
+#[tokio::test]
+async fn an_explained_merge_reports_no_stops() {
+    let r = repo();
+    let p = rp("a.rs");
+    let v = |two: &str| lines(6, |i| if i == 2 { two.into() } else { "c".into() });
+    let c0 = commit(&r, &[], &[("a.rs", Some(&v("c0")))]).await;
+    // Six parents, the first with the merge's line 2; the others, of 1 MiB
+    // each, are not read.
+    let pad = "p\n".repeat(1 << 19);
+    let mut parents = vec![commit(&r, &[c0], &[("a.rs", Some(&v("m")))]).await];
+    for k in 1..6 {
+        let text = format!("{}{pad}", v(&format!("s{k}")));
+        parents.push(commit(&r, &[c0], &[("a.rs", Some(&text))]).await);
+    }
+    let m = commit(&r, &parents, &[("a.rs", Some(&v("m")))]).await;
+    let got = read_pages(&r, m, &p, 2, 2, 100).await;
+    assert_eq!(got.ids, vec![parents[0], c0]);
+    assert!(got.stops.is_empty(), "{:?}", got.stops);
+    assert!(got.most_bytes < 1 << 10, "{}", got.most_bytes);
+    // A first parent that changed the line, a second that is not text, a
+    // third that explains it, and three more.
+    let mut parents = vec![
+        commit(&r, &[c0], &[("a.rs", Some(&v("p1")))]).await,
+        commit_bytes(&r, &[c0], &[("a.rs", Some(b"\xff\xfe\n"))]).await,
+        commit(&r, &[c0], &[("a.rs", Some(&v("n")))]).await,
+    ];
+    for k in 3..6 {
+        parents.push(commit(&r, &[c0], &[("a.rs", Some(&v(&format!("t{k}"))))]).await);
+    }
+    let n = commit(&r, &parents, &[("a.rs", Some(&v("n")))]).await;
+    let got = read_pages(&r, n, &p, 2, 2, 100).await;
+    assert_eq!(got.ids, vec![parents[2], c0]);
+    assert!(got.stops.is_empty(), "{:?}", got.stops);
+}
+
+/// A merge with stops that a page puts back for the next one, here for the
+/// byte bound, reports each stop once over all the pages.
+#[tokio::test]
+async fn a_merge_put_back_reports_its_stops_once() {
+    let r = repo();
+    let p = rp("a.rs");
+    // 12 MiB versions, each with its own line 1.
+    let version = |k: usize| {
+        let body = format!("{}\n", "x".repeat(12 * 1024 - 1)).repeat(999);
+        format!("first {k}\n{body}")
+    };
+    // Six parents, none explaining line 1; the third is not text.
+    let mut parents = Vec::new();
+    for k in 0..6 {
+        parents.push(if k == 2 {
+            commit_bytes(&r, &[], &[("a.rs", Some(b"\xff\xfe\n"))]).await
+        } else {
+            commit(&r, &[], &[("a.rs", Some(&version(k)))]).await
+        });
+    }
+    let m = commit(&r, &parents, &[("a.rs", Some(&version(10)))]).await;
+    let t1 = commit(&r, &[m], &[("a.rs", Some(&version(11)))]).await;
+    let t2 = commit(&r, &[t1], &[("a.rs", Some(&version(12)))]).await;
+    let got = read_pages(&r, t2, &p, 1, 1, 1000).await;
+    // The tip, t1 and m are 36 MiB; m's parents take the page past 64 MiB,
+    // so the next page has m.
+    assert!(got.pages >= 2, "{}", got.pages);
+    assert_eq!(got.ids[..3], [t2, t1, m]);
+    let count = |reason: &str| got.stops.iter().filter(|s| *s == reason).count();
+    assert_eq!(count(super::stops::TOO_MANY_PARENTS), 2, "{:?}", got.stops);
+    assert_eq!(count(super::stops::NOT_TEXT), 1, "{:?}", got.stops);
+    assert_eq!(got.stops.len(), 3, "{:?}", got.stops);
+}
+
+/// A version over 1,000,000 lines or 16 MiB is refused when asked for and
+/// ends its line with `too_large` below.
+#[tokio::test]
+async fn a_version_too_large_is_refused_or_stops_its_line() {
+    let r = repo();
+    let p = rp("a.rs");
+    let many = "\n".repeat(1_000_001);
+    let wide = "x".repeat((16 << 20) + 1);
+    for big in [many, wide] {
+        let c1 = commit(&r, &[], &[("a.rs", Some(&big))]).await;
+        let err = r.line_log(c1, &q(&p, 1, 1)).await.unwrap_err();
+        assert!(matches!(err, Error::Invalid(_)), "{err:?}");
+        let c2 = commit(&r, &[c1], &[("a.rs", Some("a\nb\n"))]).await;
+        let resp = r.line_log(c2, &q(&p, 1, 2)).await.unwrap();
+        assert_eq!(ids(&resp), vec![c2]);
+        assert!(resp.entries[0].ranges[0].old.is_empty());
+        assert_eq!(resp.entries[0].ranges[0].new, ["a\n", "b\n"]);
+        assert_eq!(resp.stops.len(), 1);
+        assert_eq!(resp.stops[0].changeset, c1);
+        assert_eq!(resp.stops[0].reason, super::stops::TOO_LARGE);
+    }
+}
+
+/// Past 64 versions open at once, the newest arrival ends with
+/// `too_many_lines`: a merge of 4 merges of 4 merges of 4 leaves opens 64
+/// leaves, and the first leaf taken opens two versions more.
+#[tokio::test]
+async fn too_many_open_versions_stop_the_newest() {
+    let r = repo();
+    let p = rp("a.rs");
+    let v = |tag: String| format!("{tag}\nsame\n");
+    let c0 = commit(&r, &[], &[("a.rs", Some(&v("c0".into())))]).await;
+    let mut n = 0;
+    let mut tag = || {
+        n += 1;
+        format!("n{n}")
+    };
+    let mut level = Vec::new();
+    for _ in 0..64 {
+        let root = commit(&r, &[], &[("a.rs", Some(&v(tag())))]).await;
+        level.push(commit(&r, &[c0, root], &[("a.rs", Some(&v(tag())))]).await);
+    }
+    while level.len() > 1 {
+        let mut up = Vec::new();
+        for four in level.chunks(4) {
+            up.push(commit(&r, four, &[("a.rs", Some(&v(tag())))]).await);
+        }
+        level = up;
+    }
+    let got = read_pages(&r, level[0], &p, 1, 1, 1000).await;
+    assert_eq!(got.stops, [super::stops::TOO_MANY_LINES]);
+    // The 85 merges, c0, and every root but the one stopped.
+    assert_eq!(got.ids.len(), 85 + 1 + 63);
+}
+
+/// Lines come back exactly as stored: the last line without its newline,
+/// and CRLF endings whole.
+#[tokio::test]
+async fn lines_come_back_as_stored() {
+    let r = repo();
+    let p = rp("a.rs");
+    let c1 = commit(&r, &[], &[("a.rs", Some("a\nb\nc"))]).await;
+    let c2 = commit(&r, &[c1], &[("a.rs", Some("a\nB\nC"))]).await;
+    let resp = r.line_log(c2, &q(&p, 2, 3)).await.unwrap();
+    assert_eq!(ids(&resp), vec![c2, c1]);
+    let r0 = &resp.entries[0].ranges[0];
+    assert_eq!(r0.old, ["b\n", "c"]);
+    assert_eq!(r0.new, ["B\n", "C"]);
+    assert_eq!(resp.entries[1].ranges[0].new, ["b\n", "c"]);
+    let d1 = commit(&r, &[], &[("b.rs", Some("a\r\nb\r\nc\r\n"))]).await;
+    let d2 = commit(&r, &[d1], &[("b.rs", Some("a\r\nB\r\nc\r\n"))]).await;
+    let resp = r.line_log(d2, &q(&rp("b.rs"), 2, 2)).await.unwrap();
+    assert_eq!(ids(&resp), vec![d2, d1]);
+    let r0 = &resp.entries[0].ranges[0];
+    assert_eq!(r0.old, ["b\r\n"]);
+    assert_eq!(r0.new, ["B\r\n"]);
+    assert_eq!(resp.entries[1].ranges[0].new, ["b\r\n"]);
 }
 
 /// Pages read at most 64 MiB of versions, the asked one included, and go

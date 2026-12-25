@@ -124,6 +124,10 @@ operator action, and their benchmarks are in `docs/PERFORMANCE.md`.
 - [x] Security review of auth, signing, review policies and GC, with findings
   fixed or written down in the relevant ADR (`docs/SECURITY-REVIEW.md`)
 - [x] Request size, rate and concurrency limits per token (ADR 0020)
+- [ ] Bound blame at a merge: every side's version is held in memory until
+  the merge is replayed, with no size or line bound on a version, so a
+  merge of 200 parents of 8 MiB holds 1.6 GB; only the 1,024 walks bound
+  it (found 2026-12-25 while bounding the line log, ADR 0144)
 
 ### Found by self-hosting
 These keep the exit clock from starting. Each one was found by the soak, the

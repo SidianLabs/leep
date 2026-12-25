@@ -43,9 +43,9 @@ starts or ends inside a changed block takes the whole block, as git does.
 
 - A parent the spans are unchanged in explains them all: the walk follows
   the first such parent only, with the spans mapped there, does not read
-  the parents after it, and the version is not an entry. For a merge that took the range from one side
-  this is `git log -L`'s rule; for a version with one parent it is a
-  change elsewhere in the file.
+  the parents after it, and the version is not an entry. For a merge
+  that took the range from one side this is `git log -L`'s rule; for a
+  version with one parent it is a change elsewhere in the file.
 - Otherwise the version is an entry, shown against its first readable
   parent, listing only the spans that changed, and the walk follows every
   parent into the lines the spans come from there.
@@ -78,7 +78,8 @@ timeout and a few hundred MiB of memory:
 - **Parents.** A version's parents are read and diffed one at a time,
   first parent first, and only until one leaves the spans unchanged (that
   one explains them, and the rest are not read). At most four are read
-  and followed; the others end with `too_many_parents`. A 200-parent merge
+  and followed; when none of them explains the spans, the others end
+  with `too_many_parents`. A 200-parent merge
   of 8 MiB versions therefore reads at most four of them.
 - **A page.** A page ends after `limit` entries (default 100, at most
   1000), 64 MiB of versions read, the asked one included, 5 s, or 4 MiB
@@ -111,7 +112,14 @@ Other stops: a version that is not UTF-8 ends with `not_text`, and a
 version whose merge or rename blame's bound of 1,024 walks cut ends with
 `walk_limit`. A stop is reported in `stops` with its changeset; an entry
 whose parents' versions all stopped shows its lines whole without
-`created`.
+`created`. A version's stops are recorded only when its step completes,
+so a version left open for the next page reports its parents' stops
+there, once. A version a parent explains reports none of its parents'
+stops: not `too_many_parents` for those past the fourth, which are not
+read, and not a `not_text` or `too_large` of a parent read before the
+explaining one. Its lines came from the explaining parent whole, so
+nothing of the range was cut, and a stop there would tell the client the
+history is incomplete when it is not.
 
 Measured on a release build (leep-derive's ignored test
 `line_log_peak_memory`), the costliest request these bounds allow (a

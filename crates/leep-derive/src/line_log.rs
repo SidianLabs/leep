@@ -592,6 +592,7 @@ fn next_cursor(w: &mut Walk<'_>, fp: Fingerprint) -> Option<String> {
 /// parent first, each read only when the ones before it did not explain the
 /// spans: its entry, if it changed them, and the spans followed into the
 /// parents. `first`: the page's first version, which always completes.
+/// Stops are recorded only by a step that returns `Done`.
 async fn step(w: &mut Walk<'_>, i: usize, spans: &[(u32, u32)], first: bool) -> Result<Stepped> {
     if !w.readable(i) {
         return Ok(Stepped::Done(None));
@@ -624,9 +625,15 @@ async fn step(w: &mut Walk<'_>, i: usize, spans: &[(u32, u32)], first: bool) -> 
         .collect();
     let (cs, path, renamed, base) = (node.cs, node.info.path.clone(), node.renamed, node.base);
     let had_parents = !parents.is_empty();
-    for p in parents.split_off(parents.len().min(MAX_PARENTS)) {
-        w.stop(p, stops::TOO_MANY_PARENTS);
-    }
+    // The parents' stops, recorded only once the step is sure to complete
+    // without a parent that explains the spans: a step put back for the
+    // next page would report them twice, and an explained version lost
+    // nothing.
+    let mut held: Vec<(usize, &'static str)> = parents
+        .split_off(parents.len().min(MAX_PARENTS))
+        .into_iter()
+        .map(|p| (p, stops::TOO_MANY_PARENTS))
+        .collect();
     // The parents read so far: (node, text, diff, each span through it).
     let mut usable: Vec<(usize, Arc<String>, Ops, Vec<Mapped>)> = Vec::new();
     for p in parents {
@@ -636,7 +643,7 @@ async fn step(w: &mut Walk<'_>, i: usize, spans: &[(u32, u32)], first: bool) -> 
         let text = match w.text(p, first).await? {
             Text::Read(t) => t,
             Text::Stop(reason) => {
-                w.stop(p, reason);
+                held.push((p, reason));
                 continue;
             }
             Text::Later(why) => return Ok(Stepped::Later(why)),
@@ -702,6 +709,9 @@ async fn step(w: &mut Walk<'_>, i: usize, spans: &[(u32, u32)], first: bool) -> 
     let bytes = if omitted { 0 } else { bytes };
     if !first && w.answer + bytes > MAX_ANSWER_BYTES {
         return Ok(Stepped::Later("answer"));
+    }
+    for (p, reason) in held {
+        w.stop(p, reason);
     }
     for (p, _, _, mapped) in &usable {
         let follow = follow_of(mapped);
