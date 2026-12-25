@@ -187,7 +187,11 @@ fn work_line(w: &ContextWork) -> String {
     if let Some(c) = n.changeset {
         line.push_str(&format!(" changeset {c} landed on the ref"));
     }
-    if let Some(count) = n.count {
+    // A `review_ref` count is of files, not sessions.
+    if let Some(count) = n
+        .count
+        .filter(|_| n.level != leep_core::api::REVIEW_REF_NOTICE)
+    {
         line.push_str(&format!(" {count} sessions"));
     }
     if let Some(p) = &n.principal {

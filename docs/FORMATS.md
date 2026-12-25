@@ -2677,9 +2677,13 @@ sent to the server.
 A landed `POST /v1/land` answer on a `review/` ref may carry notices of the
 new level `review_ref` in its existing `notices`. Each names another open
 review ref in `untrusted.title`, who last moved it in `principal`, the
-first shared path in `untrusted.path`, and up to five shared paths in the
+first shared path in `untrusted.path`, up to five shared paths in the
 new optional `NoticeText.paths` (`#[serde(default)]`, left out when
-empty). `Notice.level` was already an open string, and clients print a
+empty), and in `count` how many files the two refs share, of which `paths`
+names the first five (only each ref's first 2,000 changed paths, in path
+order, are compared, so files shared past those are not counted) (servers before it was set leave it
+out, so a client says "at least 5" when exactly five came; `count` keeps
+its meaning, a crowd's size, for the other levels). `Notice.level` was already an open string, and clients print a
 level they do not know as it is. `GET /v1/refs/{name}/overlaps` is a
 sub-path of the existing ref route (like `/checks`) and answers JSON
 `ReviewOverlapsResponse { head?, notices, pending }`; `pending` can stay
