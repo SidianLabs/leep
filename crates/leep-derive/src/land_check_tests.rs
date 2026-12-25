@@ -309,3 +309,50 @@ async fn a_check_stores_no_merged_text() {
     assert_eq!(format!("{landed:?}"), format!("{checked:?}"));
     assert!(r.blobs().contains(&merged).await.unwrap());
 }
+
+/// While a changeset sweep is under way (ADR 0059), a check of a land
+/// whose changeset the sweep condemned rescues nothing and writes nothing:
+/// the changeset stays condemned. The land afterwards rescues it, as ever.
+#[tokio::test]
+async fn a_check_rescues_nothing_while_a_sweep_runs() {
+    let r = repo(false);
+    let base = create(&r, &[], &edits(&[("a", "1\n")]), "base").await;
+    r.land(base, "main").await.unwrap();
+    let theirs = create(&r, &[base], &edits(&[("b", "2\n")]), "theirs").await;
+    r.land(theirs, "main").await.unwrap();
+    let mine = create(&r, &[base], &edits(&[("c", "3\n")]), "mine").await;
+    let opts = crate::changeset_sweep::SweepOptions {
+        grace: std::time::Duration::ZERO,
+        ..Default::default()
+    };
+    crate::changeset_sweep::condemn(&r, &opts, &crate::gc::SystemClock)
+        .await
+        .unwrap();
+    assert!(crate::changeset_gc::is_condemned_for_test(&r, mine).await);
+    assert!(r.changeset_fence_active(true).await.unwrap());
+
+    let before = contents(&r, &[]).await;
+    let (checked, facts) = r.land_check_facts(mine, "main", true, None).await;
+    assert!(
+        matches!(
+            checked,
+            Ok(LandResponse::Landed {
+                rebased: true,
+                attempts: 0,
+                ..
+            })
+        ),
+        "{checked:?}"
+    );
+    assert_eq!(facts.moved, Some(true));
+    assert_eq!(contents(&r, &[]).await, before, "the check wrote");
+    assert!(crate::changeset_gc::is_condemned_for_test(&r, mine).await);
+
+    let copy = |a: &LandResponse| match a {
+        LandResponse::Landed { landed, .. } => *landed,
+        other => panic!("{other:?}"),
+    };
+    let landed = r.land(mine, "main").await.unwrap();
+    assert_eq!(copy(&landed), copy(checked.as_ref().unwrap()));
+    assert!(!crate::changeset_gc::is_condemned_for_test(&r, mine).await);
+}

@@ -610,4 +610,7 @@ differs from the text above as follows, each for the reason given.
     every derived kind, blobs, land records) must be the same before and
     after each check. Two cases pin the copy id and the unstored merged
     text, and `scope_tests` runs a check on a cold handle that refuses
-    unscoped reads.
+    unscoped reads. Under a sweep's fence, the check of a land whose
+    changeset the sweep condemned leaves it condemned and the stores as
+    they were, and the land then rescues it: the check holds no handle
+    that writes to the stores.
