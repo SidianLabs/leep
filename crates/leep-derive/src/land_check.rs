@@ -9,9 +9,10 @@
 //! server that receives it.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use leep_core::api::LandResponse;
-use leep_core::{ChangesetId, Error, LandId, LandKey, Result};
+use leep_core::{Changeset, ChangesetId, Error, LandId, LandKey, Result};
 
 use crate::land::{land_target_ok, Checked, OneLand, Step, REPLAY_BUDGET};
 use crate::land_stage::Staging;
@@ -27,7 +28,92 @@ pub(crate) fn checking() -> bool {
     CHECKING.try_with(|_| ()).is_ok()
 }
 
+/// One land check: a dry-run handle on the stores and the staging its
+/// replay writes to, which may first hold a squash the check is about
+/// (`leep land --squash --check`). Dropped, never flushed.
+pub struct LandCheck {
+    dry: Repo,
+    staging: Arc<Staging>,
+}
+
 impl Repo {
+    /// A check of lands on this handle's stores and policy.
+    pub fn land_check(&self) -> LandCheck {
+        LandCheck {
+            dry: self.dry_run(),
+            staging: Arc::default(),
+        }
+    }
+
+    /// [`LandCheck::facts`] of a fresh check.
+    pub async fn land_check_facts(
+        &self,
+        cs: ChangesetId,
+        target_ref: &str,
+        create: bool,
+        land_id: Option<LandId>,
+    ) -> (Result<LandResponse>, LandFacts) {
+        self.land_check()
+            .facts(cs, target_ref, create, land_id)
+            .await
+    }
+}
+
+impl LandCheck {
+    /// The stores as the check sees them, what it staged included: what
+    /// the server's scope checks read a staged squash through (ADR 0112).
+    pub fn repo(&self) -> Repo {
+        self.staging.repo(&self.dry)
+    }
+
+    /// Stage `cs` as `POST /v1/changesets?squash_of=tip` by `principal`
+    /// would store it: the claim checked (ADR 0129), with its
+    /// `squash-of-v1`, `squash-looks-v1` and `created-by-v1` rows, but in
+    /// the staging only. The claim's rescue of `tip` is left out: a check
+    /// makes nothing reachable. The `squash-held-v1` entries the create
+    /// would append are staged too, as plain rows, so any merge base the
+    /// check computes reads what it would read after the create.
+    /// Under the check's scope, so the create's counters count creates.
+    pub async fn stage_squash(
+        &self,
+        cs: Changeset,
+        tip: ChangesetId,
+        principal: Option<&str>,
+    ) -> Result<ChangesetId> {
+        CHECKING
+            .scope((), self.stage_squash_inner(cs, tip, principal))
+            .await
+    }
+
+    async fn stage_squash_inner(
+        &self,
+        cs: Changeset,
+        tip: ChangesetId,
+        principal: Option<&str>,
+    ) -> Result<ChangesetId> {
+        let staged = self.repo();
+        let id = cs.id();
+        let row = staged.check_squash_claim(&cs, tip).await?;
+        // A stored changeset keeps the rows it has, as the create leaves
+        // them (ADR 0129).
+        if self.dry.meta().get_changeset(&id).await?.is_some() {
+            return Ok(id);
+        }
+        let held = staged.held_rows_for(id, &row).await?;
+        let mut rows = vec![crate::squash_of::squash_row(id, &row)];
+        if let Some(looks) = staged.looks_of(&row).await? {
+            rows.push(crate::squash_of::looks_row(id, &looks));
+        }
+        if let Some(p) = principal {
+            rows.push(crate::review_requests::created_by_row(id, p));
+        }
+        // The create writes them only if it inserts the changeset, which it
+        // would: so here they are written with it, where the check reads.
+        staged.store_changeset(cs, true, rows, Vec::new()).await?;
+        staged.meta().put_derived_many(&held).await?;
+        Ok(id)
+    }
+
     /// What [`Repo::land_keyed_facts`] would answer for `cs` on
     /// `target_ref`'s head as read now, moving and storing nothing.
     ///
@@ -36,7 +122,7 @@ impl Repo {
     /// fields from the changeset it copies and its parent from the head,
     /// but it is not stored. So are the merged blobs a conflict's `clean`
     /// names. `facts.before` is always `None`: nothing moved.
-    pub async fn land_check_facts(
+    pub async fn facts(
         &self,
         cs: ChangesetId,
         target_ref: &str,
@@ -70,7 +156,8 @@ impl Repo {
         facts: &mut LandFacts,
     ) -> Result<LandResponse> {
         land_target_ok(target_ref)?;
-        let dry = self.dry_run();
+        let dry = &self.dry;
+        let staged = self.repo();
         let head = dry.meta().get_ref(target_ref).await?;
         let key = land_id.map(|id| LandKey { id, changeset: cs });
         // After the head, as a batch reads it.
@@ -89,16 +176,14 @@ impl Repo {
                 }),
             None => Ok(HashMap::new()),
         };
-        match dry.get_changeset(cs).await {
+        match staged.get_changeset(cs).await {
             Ok(submitted) => facts.submitted = Some(submitted),
             // A keyed land whose original was swept is answered from its
             // record alone, as a land is (ADR 0059 section 5).
             Err(Error::NotFound(_)) if recorded.as_ref().is_ok_and(|r| !r.is_empty()) => {}
             Err(e) => return Err(e),
         }
-        dry.learn_ancestry(&[cs]).await;
-        let staging = std::sync::Arc::new(Staging::default());
-        let staged = staging.repo(&dry);
+        staged.learn_ancestry(&[cs]).await;
         let mut origins = crate::land_damaged_origin::Origins::default();
         if let Some(h) = head {
             staged.prefetch_origins(h, &[cs], &mut origins).await;
@@ -106,7 +191,7 @@ impl Repo {
         let scope: Vec<ChangesetId> = std::iter::once(cs).chain(head).collect();
         let (step, report) = dry
             .land_one(
-                &staging,
+                &self.staging,
                 OneLand {
                     cs,
                     create,

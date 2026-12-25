@@ -1477,7 +1477,10 @@ impl Repo {
                 id.0,
                 Bytes::copy_from_slice(&v.to_be_bytes()),
             )),
-            None => metrics::counter!("leep_create_last_merge_skipped_total").increment(1),
+            None if !crate::land_check::checking() => {
+                metrics::counter!("leep_create_last_merge_skipped_total").increment(1)
+            }
+            None => {}
         }
         rows.extend(extra);
         if if_new.is_empty() {
@@ -1498,7 +1501,9 @@ impl Repo {
             // cache with every create's, evicting the trees readers derive.
             self.lazy.remember_depth(id, depth);
             self.note_root(id, tree);
-            metrics::counter!("leep_create_lazy_trees_total").increment(1);
+            if !crate::land_check::checking() {
+                metrics::counter!("leep_create_lazy_trees_total").increment(1);
+            }
         }
         self.skiplists.insert(id, skiplist);
         let parents: Arc<[ChangesetId]> = cs.parents.into();

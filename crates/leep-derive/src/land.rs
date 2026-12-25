@@ -116,7 +116,10 @@ pub const GIT_MIRROR_OPERATION: &str = "git-mirror";
 
 /// The answer for the lands of a batch past [`MAX_BATCH_LIFETIME`].
 pub(crate) fn past_deadline(target_ref: &str) -> Error {
-    metrics::counter!("leep_land_batch_deadline_total").increment(1);
+    // A check's replay has the same budget; only lands count.
+    if !crate::land_check::checking() {
+        metrics::counter!("leep_land_batch_deadline_total").increment(1);
+    }
     Error::Conflict(format!(
         "land onto {target_ref:?} did not finish within {}s; retry",
         MAX_BATCH_LIFETIME.as_secs()
