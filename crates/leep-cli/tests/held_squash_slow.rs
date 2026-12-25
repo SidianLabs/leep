@@ -73,7 +73,9 @@ fn stacked() -> (Mock, tempfile::TempDir, tempfile::TempDir) {
 #[test]
 fn a_merge_whose_revert_lookup_hangs_finishes_and_says_so() {
     let (mock, cache, wc) = stacked();
-    mock.data.lock().unwrap().log_delay = Some(HUNG);
+    // Only the lookup's own read hangs: the merge's equal-tree look, which
+    // can stop it, waits on the server like any other request.
+    mock.data.lock().unwrap().full_log_delay = Some(HUNG);
     let started = Instant::now();
     let out = ok(cache.path(), wc.path(), &["merge", "main"]);
     let took = started.elapsed();

@@ -1031,13 +1031,17 @@ changeset, from the server's message; `@` when it names none) and this.
 ## The diff format
 
 `leep diff` (of the working copy, `REV`, `FROM TO` or `A...B`), `leep show
--p` and `leep review show --diff` print one format: what `git diff -M`
+-p`, `leep review show --diff` and the MCP tool `leep_diff` print one
+format: what `git diff -M`
 prints with `core.quotePath=false`
 ([ADR 0142](adr/0142-diffs-print-as-git-does.md)). `git apply` and
 `leep apply` take it. With the same options, the same change prints the
 same text from every command and source. The options differ: `--binary`
 is only on `leep diff`, and `--no-renames` and `-M` change which files
-pair as renames, and so the text.
+pair as renames, and so the text. `leep_diff` has no `--binary`, finds
+renames only when asked (`renames`), and leaves out a file over 1 MiB a
+side, what passes 16 MiB read in one call, or what passes 256 KiB
+printed, saying so on lines that start `[leep_diff:` (docs/MCP.md).
 
 A patch is a list of blocks, one per changed file. Each starts with
 `diff --git a/OLD b/NEW`, then the header lines that apply, in this order:
@@ -1453,10 +1457,14 @@ leep restack                      # B's own commits onto main, as review/b-2
 anything, and stop with exit 5 when they see it:
 
 - When the server counts what squashes hold and that gives another base
-  than the plain one, `leep merge` uses it and is right. `leep land
-  --squash` works from the plain base, so it refuses: the squash would
-  start from before the squash on the target; `leep merge main` first.
-- Otherwise the client looks for a changeset on the target, since the
+  than the plain one, `leep merge` uses it, and still runs the look below:
+  the server knows only squashes of B's own commits, not of copies of
+  them (a lower ref restacked, then squashed). A pair the counted base
+  does not already hold is then merged against the counted base, not P.
+  `leep land --squash` works from the plain base, so it refuses: the
+  squash would start from before the squash on the target; `leep merge
+  main` first.
+- The client looks for a changeset on the target, since the
   plain base P, whose tree equals that of a commit C of B since P (P's own
   tree does not count). Such a pair means the target holds B up to C. Each
   path P to C changed is then merged here, with the server's own line
@@ -1635,15 +1643,26 @@ H, the last commit of A that REV holds:
   ID it goes on and says so.
 - Otherwise, on a server that counts what squashes hold, the merge base
   counting squashes; and on any server, a changeset of REV whose tree
-  equals that of one of B's commits, as `leep merge` finds it. Both are
-  read; when they disagree, or the trees pair up in more than one way, or
-  neither shows anything (A got commits after B started, on a server that
-  does not count squashes), it stops and asks for `--after`.
+  equals that of one of B's commits, as `leep merge` finds it (with a
+  counted base, only among B's commits outside its history). Both are
+  read, and both are taken: the rows know only squashes of B's own
+  commits, not of copies (A restacked, then squashed), so an equal tree
+  above where they end is the later squash, and one off their line (B
+  merged another ref REV holds) is held as well. The first line says
+  which. When the trees pair up in more than one way (above the rows'
+  commit, if any), or nothing shows anything (A got commits after B started, on a server that does not
+  count squashes), it stops and asks for `--after`.
 
 Every run first prints `Taking N commits of B as already on REV, the
 newest ID ("subject"), by ...`: those commits are left out, so a wrong H
-is seen before it matters. B's own commits are those above H that REV does
-not hold. Then:
+is seen before it matters. When REV has since reverted the squash that
+holds them, a note says so, as `leep merge` does (`reverted_squash` in
+`--json`, `--dry-run` too), when at least one commit that squash holds is
+left out and not on REV, with or without `--force`: the copies then hold
+those changes only if REV got them again since, and `leep revert ID` on
+the new ref brings them back. As for `leep merge`, the look covers REV's
+last 200 changesets, so an older revert gets no note. B's own commits are
+those above H that REV does not hold. Then:
 
 - **Merges.** A merge in B is left out when each parent but the first is
   on REV or in A up to H (B merged the trunk, or merged A again while A was

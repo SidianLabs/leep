@@ -41,10 +41,10 @@ leep_resolve_and_land with the report's conflict_id and resolved content for the
 paths only. If it reports `stopped`, nothing landed either: another agent's work meets your \
 change; read the notices, then land the named changeset with force:true or change your work. \
 Without force, the same call stops again. A land of your session's newest commit ends the \
-session, and declaring it again forgets its target ref and base: to keep working, call \
-leep_task_start again with the same paths and ref (it keeps your claims and records a new base), \
-or leep_session_start with title, scope, claims and target_ref all again, since any it omits is \
-reset (scope and claims to none, target_ref to `main`). Ask for review with leep_review_request \
+session. To keep working, declare it again, and what you landed becomes the new base: \
+leep_task_start with the same paths and ref (give ref again: without it the session moves to \
+`main`; it keeps your claims), or leep_session_start with just the title, which keeps every \
+field you do not give. Ask for review with leep_review_request \
 and read requests for you with leep_review_inbox.";
 
 pub struct Server {
