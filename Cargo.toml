@@ -39,6 +39,10 @@ criterion = { version = "0.8", features = ["async_tokio"] }
 # The text merge in leep-core, the server's pricing of it in leep-derive.
 diffy = "0.5"
 similar = "3"
+# `leep diff --functions` reads Rust with a parser (ADR 0143): no proc-macro
+# feature, and span locations for line numbers.
+syn = { version = "2", default-features = false, features = ["full", "parsing", "printing", "visit"] }
+proc-macro2 = { version = "1", default-features = false, features = ["span-locations"] }
 bytes = { version = "1", features = ["serde"] }
 ed25519-dalek = "3"
 getrandom = "0.4"

@@ -76,8 +76,9 @@ pub enum RepackStep {
     OldPacksRemoved,
     /// The tombstones file keeps only lines for remaining packs.
     TombstonesRewritten,
-    /// Another holds the repack lock; with [`RepackOptions::lock_wait`]
-    /// left, it is asked for again after [`LOCK_POLL`].
+    /// Another holds the repack lock (or lease); with
+    /// [`RepackOptions::lock_wait`] left, it is asked for again after
+    /// [`LOCK_POLL`] ([`LEASE_POLL`](crate::objrepack::LEASE_POLL) for the lease).
     LockBusy,
 }
 
@@ -145,10 +146,10 @@ pub struct RepackOptions {
     /// their bytes at once (the server's segment blobs, ADR 0108). Every
     /// mode that packs loose objects honours it.
     pub leave_loose: LeaveLoose,
-    /// Filesystem stores: how long to wait for the repack lock while
-    /// another holds it, before `Conflict`. An operator's `leep-server
-    /// repack` waits out a running server's sweep, which holds the lock a
-    /// moment each tick; the server's own work passes zero and skips.
+    /// How long to wait for the repack lock (or an object store's lease)
+    /// while another holds it, before `Conflict`. An operator's
+    /// `leep-server repack` waits out a running server's sweep, which holds
+    /// it a moment; the server's own work passes zero and skips.
     pub lock_wait: std::time::Duration,
 }
 
