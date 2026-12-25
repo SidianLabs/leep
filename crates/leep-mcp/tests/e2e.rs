@@ -4183,3 +4183,313 @@ fn a_review_ref_notice_from_a_land_names_every_shared_file() {
         "no extra request: {paths:?}"
     );
 }
+
+/// The walkthrough case (ADR 0140, 2026-12-25 amendment): a review ref's
+/// work reaches main through `leep_resolve_and_land`, a new changeset its
+/// history does not hold. Main then has the ref's files, so another review
+/// ref on those files no longer names it.
+#[test]
+fn work_landed_by_resolve_and_land_is_not_named_as_an_overlap() {
+    use leep_cli::client::Client;
+    use std::time::Duration;
+
+    let repo = common::repo().with_review_overlap_budget(Duration::from_secs(30));
+    let url = serve(leep_server::router(repo));
+    let s = Server::new(config(&url));
+    let base = data(&commit(
+        &s,
+        json!({ "message": "base", "changes": [{ "path": "a.txt", "content": "1\n2\n3\n" }] }),
+    ))["landed"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let on_ref = |r: &str, body: &str| {
+        data(&commit(
+            &s,
+            json!({ "base": base, "target_ref": r, "create_ref": true, "message": r,
+                    "changes": [{ "path": "a.txt", "content": body }] }),
+        ))
+    };
+    on_ref("review/agent-x", "one\n2\n3\n");
+    on_ref("review/other", "1\n2\nthree\n");
+    let client = Client::new(&url);
+    let named = || -> Vec<String> {
+        for _ in 0..1000 {
+            let got = client
+                .review_overlaps_once("review/other", Duration::from_secs(10))
+                .unwrap();
+            if !got.pending {
+                return got
+                    .notices
+                    .iter()
+                    .map(|n| n.untrusted.title.clone())
+                    .collect();
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("still pending");
+    };
+    // Before: review/agent-x is open and changes a.txt.
+    assert_eq!(named(), ["review/agent-x"]);
+
+    // Main moves on the same line; agent-x's land on main conflicts and is
+    // resolved by keeping its own line.
+    data(&commit(
+        &s,
+        json!({ "base": base, "message": "m", "changes": [{ "path": "a.txt", "content": "uno\n2\n3\n" }] }),
+    ));
+    let r = commit(
+        &s,
+        json!({ "base": base, "message": "agent-x", "changes": [{ "path": "a.txt", "content": "one\n2\n3\n" }] }),
+    );
+    assert_eq!(r["structuredContent"]["status"], "conflict", "{r}");
+    let conflict_id = r["structuredContent"]["conflict_id"].as_str().unwrap();
+    let landed = data(&call(
+        &s,
+        "leep_resolve_and_land",
+        json!({ "conflict_id": conflict_id,
+                "resolutions": [{ "path": "a.txt", "content": "one\n2\n3\n" }] }),
+    ));
+    assert_eq!(landed["status"], "landed");
+
+    // review/agent-x's head is not in main's history, but main has its file.
+    assert_eq!(named(), Vec::<String>::new());
+}
+
+/// A protected main and a conflicted, approved change, for the tests of
+/// what `leep_resolve_and_land` carries (ADR 0089). S on main has a.txt and
+/// b.txt; X (approved) appends a line to a.txt and lands; C (approved)
+/// appends another line to a.txt from S and edits b.txt, and its land on
+/// main conflicts on a.txt. Returns the agent, alice's client, C's id and
+/// the conflict id.
+fn conflicted_reviewed_change() -> (Server, leep_cli::client::Client, String, String) {
+    use leep_cli::client::Client;
+    use leep_core::api::AddReviewRequest;
+    use leep_core::review::Verdict;
+    use leep_server::review::{RequireReview, ReviewPolicy, ReviewService};
+
+    let tokens = json!({ "tokens": [
+        { "name": "agent", "role": "write", "hash": auth::hash_token("agent-t") },
+        { "name": "alice", "role": "write", "hash": auth::hash_token("alice-t") } ] });
+    let auth = Auth::parse(&tokens.to_string()).unwrap();
+    let policy = ReviewPolicy::parse(r#"{"refs":["main"]}"#).unwrap();
+    let service = std::sync::Arc::new(ReviewService::new(auth.reviewers(), policy.rules));
+    let repo = common::repo().with_land_policy(std::sync::Arc::new(RequireReview::new(
+        service.clone(),
+        policy.refs,
+    )));
+    let url = serve(leep_server::router_with_review(
+        repo,
+        leep_server::DEFAULT_MAX_BODY_BYTES,
+        Some(auth),
+        None,
+        Some(service),
+    ));
+    let mut cfg = config(&url);
+    cfg.token = Some("agent-t".into());
+    let agent = Server::new(cfg);
+    let alice = Client::with_token(&url, Some("alice-t"));
+    let approve = |id: &str| {
+        alice
+            .add_review(
+                &id.parse().unwrap(),
+                &AddReviewRequest {
+                    verdict: Verdict::Approve,
+                    comment: String::new(),
+                    reviewer: None,
+                    source: None,
+                },
+            )
+            .unwrap();
+    };
+    // Made on a side ref, approved, then landed on main by id.
+    let reviewed = |side: &str, base: Option<&str>, changes: Value| -> String {
+        let mut args = json!({ "message": side, "target_ref": side, "create_ref": true,
+                               "changes": changes });
+        if let Some(b) = base {
+            args["base"] = json!(b);
+        }
+        let id = data(&commit(&agent, args))["landed"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        approve(&id);
+        id
+    };
+    let land_on_main = |id: &str| commit(&agent, json!({ "changeset": id, "create_ref": true }));
+    let s = reviewed(
+        "seed",
+        None,
+        json!([{ "path": "a.txt", "content": "1\n2\n3\n" },
+               { "path": "b.txt", "content": "b\n" }]),
+    );
+    assert_eq!(data(&land_on_main(&s))["status"], "landed");
+    let x = reviewed(
+        "side-x",
+        Some(&s),
+        json!([{ "path": "a.txt", "content": "1\n2\n3\nx\n" }]),
+    );
+    assert_eq!(data(&land_on_main(&x))["status"], "landed");
+    let c = reviewed(
+        "side-c",
+        Some(&s),
+        json!([{ "path": "a.txt", "content": "1\n2\n3\nc\n" },
+               { "path": "b.txt", "content": "B\n" }]),
+    );
+    let r = land_on_main(&c);
+    assert_eq!(r["structuredContent"]["status"], "conflict", "{r}");
+    let conflict_id = r["structuredContent"]["conflict_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    (agent, alice, c, conflict_id)
+}
+
+fn resolve(agent: &Server, conflict_id: &str, a_txt: &str) -> Value {
+    call(
+        agent,
+        "leep_resolve_and_land",
+        json!({ "conflict_id": conflict_id,
+                "resolutions": [{ "path": "a.txt", "content": a_txt }] }),
+    )
+}
+
+/// The resolution names the conflicted changeset, and its approval carries
+/// where the carry rules find the change reproduced: here both appended
+/// lines kept (a union), and b.txt as C changed it. It lands with no new
+/// review.
+#[test]
+fn a_resolution_keeps_the_approval_the_carry_rules_allow() {
+    let (agent, _alice, c, conflict_id) = conflicted_reviewed_change();
+    let r = resolve(&agent, &conflict_id, "1\n2\n3\nx\nc\n");
+    let landed = data(&r);
+    assert_eq!(landed["status"], "landed", "{r}");
+    let show = data(&call(&agent, "leep_show", json!({ "rev": "main" })));
+    assert_eq!(show["extra"]["leep.rebased_from"], c, "{show}");
+    assert_eq!(
+        text(&call(&agent, "leep_read_file", json!({ "path": "b.txt" }))),
+        "B\n"
+    );
+}
+
+/// A path resolved by hand is not C's change: it needs review again, and so
+/// does b.txt, which the resolution kept as C had it, because nothing
+/// carries from an origin one of whose reviewed paths is not reproduced.
+#[test]
+fn a_path_resolved_by_hand_needs_review_again() {
+    let (agent, alice, c, conflict_id) = conflicted_reviewed_change();
+    let r = resolve(&agent, &conflict_id, "1\n2\n3\nmine\n");
+    assert_eq!(r["isError"], true, "{r}");
+    let t = text(&r);
+    assert!(t.contains("needs a review"), "{t}");
+    let refused = t
+        .split("Changeset ")
+        .nth(1)
+        .unwrap()
+        .split(' ')
+        .next()
+        .unwrap()
+        .to_string();
+    let st = data(&call(
+        &agent,
+        "leep_review_status",
+        json!({ "rev": refused }),
+    ));
+    assert_eq!(st["approved"], false);
+    assert_eq!(st["blocked_paths"], json!(["a.txt", "b.txt"]), "{st}");
+    // The server compared C and said why nothing carried.
+    let full = alice
+        .review_status(&refused.parse().unwrap(), "main")
+        .unwrap();
+    assert_eq!(full.origins.len(), 1, "{full:?}");
+    let o = &full.origins[0];
+    assert_eq!(o.from.to_string(), c);
+    assert!(!o.carried);
+    assert_eq!(o.differs.len(), 1);
+    assert_eq!(o.differs[0].as_str(), "a.txt");
+}
+
+/// A rejection of the conflicted changeset, given after the conflict,
+/// stops the resolution that reproduces it, as an approval would carry.
+#[test]
+fn a_rejection_of_the_conflicted_change_stops_the_resolution() {
+    use leep_core::api::AddReviewRequest;
+    use leep_core::review::Verdict;
+
+    let (agent, alice, c, conflict_id) = conflicted_reviewed_change();
+    alice
+        .add_review(
+            &c.parse().unwrap(),
+            &AddReviewRequest {
+                verdict: Verdict::Reject,
+                comment: "not this way".into(),
+                reviewer: None,
+                source: None,
+            },
+        )
+        .unwrap();
+    let r = resolve(&agent, &conflict_id, "1\n2\n3\nx\nc\n");
+    assert_eq!(r["isError"], true, "{r}");
+    let t = text(&r);
+    assert!(t.contains("reject"), "{t}");
+    assert_eq!(
+        text(&call(&agent, "leep_read_file", json!({ "path": "a.txt" }))),
+        "1\n2\n3\nx\n"
+    );
+}
+
+/// The usual MCP case of review requests: the agent asked for review of
+/// the changeset that then conflicted, resolved a path by hand, had the
+/// resolution approved and landed it. The resolution does not reproduce
+/// the conflicted change, so only the rule that the requester's own land
+/// of a changeset naming it closes the request applies (ADR 0087); the
+/// request closes as landed, as the resolution.
+#[test]
+fn a_request_on_the_conflicted_change_closes_when_its_resolution_lands() {
+    use leep_core::api::AddReviewRequest;
+    use leep_core::review::Verdict;
+    use leep_core::review_request::ReviewRequestState;
+
+    let (agent, alice, c, conflict_id) = conflicted_reviewed_change();
+    let asked = data(&call(
+        &agent,
+        "leep_review_request",
+        json!({ "rev": c, "ref": "main" }),
+    ));
+    assert_eq!(asked["request"]["state"], "open", "{asked}");
+    let r = resolve(&agent, &conflict_id, "1\n2\n3\nmine\n");
+    assert_eq!(r["isError"], true, "{r}");
+    let refused = text(&r)
+        .split("Changeset ")
+        .nth(1)
+        .unwrap()
+        .split(' ')
+        .next()
+        .unwrap()
+        .to_string();
+    alice
+        .add_review(
+            &refused.parse().unwrap(),
+            &AddReviewRequest {
+                verdict: Verdict::Approve,
+                comment: String::new(),
+                reviewer: None,
+                source: None,
+            },
+        )
+        .unwrap();
+    let landed = data(&commit(&agent, json!({ "changeset": refused })));
+    assert_eq!(landed["status"], "landed", "{landed}");
+    let landed_id = landed["landed"].as_str().unwrap().to_string();
+    // Requests close in the land's follow-up, after it answered.
+    for _ in 0..500 {
+        let page = alice.review_requests(&[("changeset", c.clone())]).unwrap();
+        let e = &page.requests[0].request;
+        if e.state == ReviewRequestState::Landed {
+            assert_eq!(e.landed_as.map(|id| id.to_string()), Some(landed_id));
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("the request on the conflicted changeset stayed open");
+}

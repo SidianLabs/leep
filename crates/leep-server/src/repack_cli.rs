@@ -61,10 +61,12 @@ pub struct RepackArgs {
     repack_leave_segments_loose: super::Switch,
 }
 
-/// How long the command waits for the repack lock of a filesystem store.
-/// A running server's sweep holds it a moment at each tick of its
-/// background repack (every 5 s by default); a repack or merge of its own
-/// holds it far longer, and is then reported as before.
+/// How long the command waits for the store's repack lock (or lease). A
+/// running server's sweep holds it a moment at each tick of its background
+/// repack (every 5 s by default; on an object store, the sweep at the
+/// server's start always takes it, and the periodic one only when a
+/// retired pack is due); a repack or merge of its own holds it far longer,
+/// and is then reported as before.
 const LOCK_WAIT: Duration = Duration::from_secs(5);
 
 /// The blob stores that can hold packs.

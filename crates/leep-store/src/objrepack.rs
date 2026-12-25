@@ -46,6 +46,9 @@ use leep_core::intern::PackHints;
 type LivePack = (Arc<crate::objpacks::RemotePack>, HashSet<Hash>);
 
 const LEASE_KEY: &str = "packs/repack.lease";
+/// How often a repack that waits for the lease asks again: each try is a
+/// conditional PUT and a GET, so less often than the filesystem's lock.
+pub const LEASE_POLL: Duration = Duration::from_millis(500);
 /// How long a lease outlives its holder's last renewal. Only matters when a
 /// repack dies: the next one waits this long, or an operator deletes the
 /// lease object.
@@ -295,6 +298,34 @@ impl Lease {
         Err(Error::Conflict(
             "could not take the repack lease; try again".into(),
         ))
+    }
+
+    /// [`acquire`](Self::acquire), asked for again every [`LEASE_POLL`]
+    /// while another holds the lease, for at most `wait`; `busy` runs
+    /// before each pause (an error stops the wait). Then the `Conflict`,
+    /// which for a lease a killed repack left says until when it is held.
+    async fn acquire_waiting(
+        store: Arc<dyn ObjectStore>,
+        wait: Duration,
+        mut busy: impl FnMut() -> Result<()>,
+    ) -> Result<Lease> {
+        let start = std::time::Instant::now();
+        loop {
+            match Lease::acquire(store.clone()).await {
+                Err(Error::Conflict(_)) if start.elapsed() < wait => {
+                    busy()?;
+                    let left = wait.saturating_sub(start.elapsed());
+                    tokio::time::sleep(LEASE_POLL.min(left)).await;
+                }
+                Err(Error::Conflict(m)) if !wait.is_zero() => {
+                    return Err(Error::Conflict(format!(
+                        "{m} (waited {} ms for it)",
+                        wait.as_millis()
+                    )))
+                }
+                r => return r,
+            }
+        }
     }
 
     fn start(store: Arc<dyn ObjectStore>, token: String, version: UpdateVersion) -> Lease {
@@ -629,7 +660,10 @@ impl ObjectBlobStore {
                 "object stores support a full or a planned repack only".into(),
             ));
         }
-        let lease = Lease::acquire(self.store.clone()).await?;
+        let lease = Lease::acquire_waiting(self.store.clone(), opts.lock_wait, || {
+            step(&opts, RepackStep::LockBusy)
+        })
+        .await?;
         let interval = opts
             .full_interval
             .filter(|_| opts.mode == crate::RepackMode::Full);
