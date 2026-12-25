@@ -1177,6 +1177,7 @@ mod tests {
                 path: Some("crates/leep-cli".into()),
                 other_path: Some("crates/leep-cli/src/client.rs".into()),
                 task_key: None,
+                paths: Vec::new(),
             },
             ..req.clone()
         };
@@ -1215,6 +1216,7 @@ mod tests {
                 path: Some("src/a\u{1b}]0;x\u{7}".into()),
                 other_path: Some("src/a\nfake".into()),
                 task_key: Some("L-1".into()),
+                paths: Vec::new(),
             },
         };
         let lines = notice_lines(&[n]);
@@ -1250,6 +1252,7 @@ mod tests {
                 path: Some("src/billing/invoice.rs".into()),
                 other_path: Some("src/billing/invoice.rs".into()),
                 task_key: Some("BILL-42".into()),
+                paths: Vec::new(),
             },
         };
         let l = &notice_lines(&[n])[0];
@@ -1331,6 +1334,7 @@ mod tests {
                 path: Some("src/auth/keys.rs".into()),
                 other_path: Some("src/auth/keys.rs".into()),
                 task_key: None,
+                paths: Vec::new(),
             },
         };
         let l = &notice_lines(std::slice::from_ref(&n))[0];
@@ -1420,6 +1424,7 @@ mod tests {
                 path: Some("src/a.rs".into()),
                 other_path: Some("src/a.rs".into()),
                 task_key: None,
+                paths: Vec::new(),
             },
         }
     }

@@ -38,6 +38,7 @@ pub fn request_notice(r: &ReviewRequest) -> Notice {
             path: None,
             other_path: None,
             task_key: None,
+            paths: Vec::new(),
         },
     }
 }
@@ -61,6 +62,7 @@ pub fn note_notice(n: &Note, mine: &str) -> Notice {
             path: Some(mine.to_string()),
             other_path: Some(n.anchor.clone()),
             task_key: None,
+            paths: Vec::new(),
         },
     }
 }

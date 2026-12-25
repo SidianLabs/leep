@@ -1896,7 +1896,10 @@ misses and occupancy as Prometheus metrics (see [OPERATIONS.md](OPERATIONS.md)).
   clock; every writer that is about to make durable something naming an
   existing changeset (a child, a land, a rebase or merge, a ref move, a
   signature or review, a git mirror map) first reads its fence state and
-  rescues it and its condemned ancestors (`Repo::rescue_changesets`),
+  rescues it and its condemned ancestors (`Repo::rescue_changesets`;
+  a land its stack's rebase chains, and a ref move during a sweep those
+  of its target's whole scan window, by parent hops as the mark's,
+  ADR 0059 section 1),
   reading the `gc-fence-active-v1` flag at most every 10 s, so the check
   costs nothing while no sweep runs. Land batches run detached from their
   requests, so each attempt reads the flag uncached before its swap, and a
@@ -1918,6 +1921,7 @@ misses and occupancy as Prometheus metrics (see [OPERATIONS.md](OPERATIONS.md)).
 | Request cancelled by `--request-timeout` or a client disconnect | Same as a dead server for the work it had done; it performs no further writes, though a Postgres statement already sent runs on until it ends or `--meta-statement-timeout` (the request timeout plus 5 s by default) cancels it | Client retries |
 | MetaStore unavailable | Writes and uncached reads fail | Fail fast with 500; no local fallback |
 | Coordination writes fail or are slow (sessions, ADR 0095) | `leep who` goes stale and answers carry no notices (ADR 0096); every other answer is unchanged: session updates follow the answer they ride on (a create waits at most 250 ms for its own, notices at most 150 ms), and failures are counted in `leep_session_hook_errors_total` and `leep_notices_omitted_total`, never returned | Nothing to repair: the next commit, heartbeat or sweep catches up; the tables can be dropped without losing history |
+| Review overlap work is slow or fails (ADR 0140) | A land on a review ref goes without `review_ref` notices after 50 ms; a ref whose history cannot be read is left out for five minutes, logged once per head; the background stops while reads fill the `log_filtered` class | Nothing to repair: memory only, worked out again on the next command |
 | BlobStore slow | Cache tiers absorb repeated reads | — |
 | Land CAS contention | Bounded retries, then an error | Client retries `land` |
 | Server started on a database from a newer release, or whose applied migration was edited | The store refuses to open (`database schema vN is newer than this server`), before any write | Upgrade the server; never edit an applied migration (ADR 0023) |
@@ -2397,6 +2401,16 @@ a second kind of mutable state beside refs, behind its own trait,
   answer carries every notice that stops a land of its files, past the
   cap, and a notice is said again when it comes to stop a file it did not
   before (ADR 0096 amendment).
+- **Open review refs on the same files** ([ADR 0140](adr/0140-check-open-refs-when-landing.md)).
+  A land on a `review/` ref also names, in at most three `review_ref`
+  notices, the other review refs moved in the last 14 days that change its
+  files against their fork from the default ref, with who moved them and
+  up to five shared paths; no session is needed. Each ref's paths are kept
+  per head in a byte-limited memory cache and worked out in the
+  background, two at a time and only with a free `log_filtered` permit; a
+  land waits at most 50 ms and never changes its answer. Stacked refs, refs
+  the default ref holds and refs that moved since are left out.
+  `GET /v1/refs/{name}/overlaps` answers the same from the cache.
 - **Context packs** ([ADR 0097](adr/0097-context-pack.md)). `POST
   /v1/context {task, paths?, ref?, session?, task_key?, budget_bytes?}`
   answers, with no model, what the server already has on a task: files

@@ -161,3 +161,39 @@ async fn an_empty_copy_of_a_gone_original_is_found_by_rows() {
     assert_eq!(head(&r).await, got);
     assert_eq!(r.rebased_origin(c).await.unwrap(), Some(o));
 }
+
+/// An id that never existed is still a 404, landed alone and asked of
+/// `/v1/landed-copies`, and so is a stack member no longer stored. Only an
+/// original met through a copy's row counts as swept.
+#[tokio::test]
+async fn an_id_that_never_existed_is_not_found() {
+    use leep_core::{Error, Hash};
+    let meta = std::sync::Arc::new(leep_core::memory::MemoryMetaStore::new());
+    let r = Repo::new(
+        std::sync::Arc::new(leep_core::memory::MemoryBlobStore::new()),
+        meta.clone(),
+    );
+    let base = commit(&r, &[], &[("base", Some("0\n"))], "base").await;
+    r.land(base, "main").await.unwrap();
+    let y = commit(&r, &[base], &[("y", Some("y\n"))], "y").await;
+    r.land(y, "main").await.unwrap();
+    let ghost = ChangesetId(Hash::of_blob(b"never stored"));
+    let not_found = |what: &str, got: leep_core::Result<LandResponse>| match got {
+        Err(Error::NotFound(m)) => assert!(m.contains(&ghost.to_string()), "{what}: {m}"),
+        other => panic!("{what}: expected a 404: {other:?}"),
+    };
+    not_found("alone", r.land(ghost, "main").await);
+    // A stack whose lower member is no longer stored, its rows kept.
+    let gone = commit(&r, &[base], &[("g", Some("g\n"))], "gone").await;
+    let top = commit(&r, &[gone], &[("t", Some("t\n"))], "top").await;
+    assert!(meta.remove_changeset(&gone));
+    match r.land(top, "main").await {
+        Err(Error::NotFound(m)) => assert!(m.contains(&gone.to_string()), "stack member: {m}"),
+        other => panic!("stack member: expected a 404: {other:?}"),
+    }
+    assert_eq!(head(&r).await, y);
+    match r.landed_copies(y, &[ghost]).await {
+        Err(Error::NotFound(_)) => {}
+        other => panic!("landed-copies: expected a 404: {other:?}"),
+    }
+}

@@ -2649,3 +2649,22 @@ target). While it is set, a plain
 `leep land` refuses. Absent means none; an older leep ignores it, and one
 that rewrites the file drops it, which only lifts the refusal. Nothing is
 sent to the server.
+
+## Review overlap notices (new notice level, field and sub-path, ADR 0140)
+
+A landed `POST /v1/land` answer on a `review/` ref may carry notices of the
+new level `review_ref` in its existing `notices`. Each names another open
+review ref in `untrusted.title`, who last moved it in `principal`, the
+first shared path in `untrusted.path`, and up to five shared paths in the
+new optional `NoticeText.paths` (`#[serde(default)]`, left out when
+empty). `Notice.level` was already an open string, and clients print a
+level they do not know as it is. `GET /v1/refs/{name}/overlaps` is a
+sub-path of the existing ref route (like `/checks`) and answers JSON
+`ReviewOverlapsResponse { head?, notices, pending }`; `pending` can stay
+true while the server is busy or the default ref does not exist, so a
+client limits how long it asks. An older server
+answers it as a ref of that full name that does not exist (`RefResponse`
+with `target: null`), so a client asks only servers that list
+`review-overlaps` in `features` (`GET /v1/ready` and the features
+header). Nothing is stored (the paths are kept in memory only), and no
+existing endpoint or field changed.

@@ -60,6 +60,7 @@ mod renames;
 mod repo;
 pub mod review;
 mod review_index;
+pub mod review_overlaps;
 mod review_requests;
 mod reviews;
 mod revision;
@@ -154,6 +155,10 @@ mod path_page_tests;
 mod reapplied_tests;
 #[cfg(test)]
 mod rebase_onto_tests;
+#[cfg(test)]
+mod ref_move_rescue_tests;
+#[cfg(test)]
+mod review_overlaps_tests;
 #[cfg(test)]
 mod scope_maint_tests;
 #[cfg(test)]
