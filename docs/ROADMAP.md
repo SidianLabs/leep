@@ -254,7 +254,9 @@ upgrade it from the docs alone.
   and `remove`; [ADR 0133](adr/0133-workspaces.md))
 - Landing without a working copy:
   - [ ] `leep land` of a named revision, with no working copy
-  - [ ] The server checks the ref ids the land expects
+  - [x] The server checks the ref ids the land expects
+    (`POST /v1/land/expect`, [ADR 0141](adr/0141-a-land-can-name-the-head-it-expects.md);
+    the CLI flags come with `leep land` of a named revision)
   - [x] After `land --squash` moves the copy to the target, a plain
     `leep land` there waits until the ref is named once (docs/CLI.md,
     "Landing a branch as one changeset")

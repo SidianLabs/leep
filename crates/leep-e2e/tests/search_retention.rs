@@ -63,6 +63,7 @@ fn land(addr: SocketAddr, parent: Option<ChangesetId>, path: &str, body: &str) -
         target_ref: "main".into(),
         create: parent.is_none().then_some(true),
         land_id: None,
+        expect: None,
     };
     let (status, body) =
         http(addr, "POST", "/v1/land", &serde_json::to_vec(&req).unwrap()).unwrap();
@@ -80,6 +81,7 @@ fn land_ref(addr: SocketAddr, id: ChangesetId, name: &str) {
         target_ref: name.into(),
         create: Some(true),
         land_id: None,
+        expect: None,
     };
     let (status, body) =
         http(addr, "POST", "/v1/land", &serde_json::to_vec(&req).unwrap()).unwrap();

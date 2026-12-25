@@ -429,6 +429,16 @@ pub(crate) async fn queue_in_order(
     (blocker, tasks)
 }
 
+/// Hold every ref read shut until [`release`].
+pub(crate) fn hold_reads(gate: &Gate) {
+    gate.reads.send_replace(false);
+}
+
+/// Ref reads waiting at the shut gate.
+pub(crate) fn reads_waiting(gate: &Gate) -> usize {
+    gate.waiting_reads.load(Ordering::SeqCst)
+}
+
 pub(crate) fn release(gate: &Gate) {
     gate.reads.send_replace(true);
 }

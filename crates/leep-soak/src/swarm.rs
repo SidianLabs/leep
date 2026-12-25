@@ -676,6 +676,7 @@ async fn agent(s: Arc<Shared>, who: usize, start_after: Duration) -> Tally {
             target_ref: target.clone(),
             create: None,
             land_id,
+            expect: None,
         })
         .expect("encodes");
         if s.in_window() {

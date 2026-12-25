@@ -49,7 +49,8 @@
 //! | POST | `/v1/rebase` | [`RebaseRequest`] | [`RebaseResponse`] |
 //! | POST | `/v1/landed-copies` | [`LandedCopiesRequest`] | [`LandedCopiesResponse`] (for each changeset, the server's rebased copy of it that `onto`'s history already holds, found as a land finds one; needs a write token, like `/v1/rebase`; at most [`MAX_LANDED_COPIES`] changesets, else 400; 404 if `onto` or an asked changeset is unknown; 400 when a copy's chain of copies is too long to follow and 500 when a row on it is damaged, as for a land; advertised as [`FEATURE_LANDED_COPIES`]; ADR 0135) |
 //! | POST | `/v1/land` | [`LandRequest`] | [`LandResponse`], sent as [`LandAnswer`] with `notices` beside it (ADR 0096; on a `review/` ref also `review_ref` notices, with or without a session, ADR 0140), and `moved` and `skipped` from servers that report them (ADR 0135) (`create: false` refuses to create a missing `target_ref` with 404; absent creates it, as before; ADR 0036. `land_id` makes retries idempotent at any age; ADR 0057) |
-//! | POST | `/v1/land/check` | [`LandCheckRequest`] | [`LandAnswer`]: what a land of the same request onto the ref's head now would answer, landing, storing and moving nothing (ADR 0060 section 3). `attempts` is 0; a move names the copy the land would make, which is not stored, and a conflict's `clean` names merged text no store holds. `moved` and `skipped` as for a land; never `notices`. The same refusals as a land (scopes, policy, tag, `green/`, missing ref, reused land id); needs a write token and is the `land_check` read class (503 when full). With `squash`, the changeset to check is the squash in the body, not stored (ADR 0129). Advertised as [`FEATURE_LAND_CHECK`] |
+//! | POST | `/v1/land/expect` | [`LandRequest`] with `expect` | [`LandAnswer`], as `POST /v1/land`, landing only when `target_ref` is where `expect` says ([`ExpectedHead`]: `"absent"` or `{"head": id}`), compared after the land-id record and before the policy, in the same step that moves the ref (ADR 0141). A head that differs is 409 `head_moved`, `retry: false`, nothing stored. `expect` is required here and needs `land_id`; `"absent"` with `create: false` is 400. Every answer of this route carries `leep-land-expect: 1`, so a 404 without it comes from a server that does not have the route. 503 with `leep-refused: land-expect` when the server coordinating the ref does not check expected heads. `POST /v1/land` honours `expect` too; clients send it only here. Advertised as [`FEATURE_LAND_EXPECT`] |
+//! | POST | `/v1/land/check` | [`LandCheckRequest`] | [`LandAnswer`]: what a land of the same request onto the ref's head now would answer, landing, storing and moving nothing (ADR 0060 section 3). `attempts` is 0; a move names the copy the land would make, which is not stored, and a conflict's `clean` names merged text no store holds. `moved` and `skipped` as for a land; never `notices`. The same refusals as a land (scopes, policy, tag, `green/`, missing ref, reused land id); needs a write token and is the `land_check` read class (503 when full). With `squash`, the changeset to check is the squash in the body, not stored (ADR 0129). Advertised as [`FEATURE_LAND_CHECK`] . With `expect` the head is compared as `POST /v1/land/expect` compares it, with the same 409, and the answer has `expect_checked: true`; a server without [`FEATURE_LAND_EXPECT`] ignores `expect` and leaves `expect_checked` out (ADR 0141) |
 //! | POST | `/v1/refs/{name}/rebase-onto` | [`RebaseOntoRequest`] | [`RebaseOntoResponse`] (replays the ref's first-parent stack above `expected_base` onto `onto` and moves the ref once, ordered with lands; 409 if the merge base of the head and `onto` is not `expected_base`; 422 `not_forward` on a `--protect-ref` ref; needs a write token; ADR 0062) |
 //!
 //! ## Review
@@ -187,6 +188,7 @@
 //! | 408 | `timeout` | the request timeout ran out; the request may or may not have applied |
 //! | 409 | `cas_lost` | a concurrent update won repeatedly (`retry: true`): read again and retry; or the request was made against a state that has changed, such as a note no longer open or a base that moved (`retry: false`): sending it again does not help until something else changes, so read the new state first |
 //! | 409 | `forward_failed` | the land could not reach the server coordinating its ref (`retry: true`); retry (ADR 0056) |
+//! | 409 | `head_moved` | `POST /v1/land/expect` (or a land or land check with `expect`) found the ref somewhere other than where `expect` said (`retry: false`): nothing was done; read the ref and decide again (ADR 0141). The message names what was expected, never the head |
 //! | 410 | `cursor_expired` | an events cursor older than the oldest event kept, or from another store ([`CursorExpiredResponse`], ADR 0099) |
 //! | 413 | `too_large` | the body is over the server's or the token's limit (`--max-body-bytes`, `--max-blob-bytes`, `--max-json-body-bytes`, `max_body`) |
 //! | 429 | `rate_limited` | a request limit (rate or concurrency), or a token over its share of the body budget; see `Retry-After` |
@@ -477,6 +479,10 @@ pub mod error_code {
     /// ([`super::FORWARD_FAILED_MARKER`], ADR 0056). Nothing landed here;
     /// retrying can succeed once that server answers or another takes over.
     pub const FORWARD_FAILED: &str = "forward_failed";
+    /// 409 with `retry: false`: the land named the head it expected, and the
+    /// ref is not there ([`super::HEAD_MOVED_MARKER`], ADR 0141). Nothing
+    /// was done; read the ref and decide again.
+    pub const HEAD_MOVED: &str = "head_moved";
     /// 413: the request body is over the server's limit for its route or
     /// the token's `max_body`.
     pub const TOO_LARGE: &str = "too_large";
@@ -529,6 +535,7 @@ pub mod error_code {
         TIMEOUT,
         CAS_LOST,
         FORWARD_FAILED,
+        HEAD_MOVED,
         TOO_LARGE,
         RATE_LIMITED,
         INDEXING,
@@ -542,6 +549,18 @@ pub mod error_code {
 /// coordinating its ref (ADR 0056); the server maps it to
 /// [`error_code::FORWARD_FAILED`].
 pub const FORWARD_FAILED_MARKER: &str = "could not reach the server coordinating that ref";
+
+/// Stable text in the 409 of a land whose ref is not at the head it
+/// expected (ADR 0141); the server maps it to [`error_code::HEAD_MOVED`].
+/// The message names the ref and the head the caller sent, never the ref's
+/// actual head.
+pub const HEAD_MOVED_MARKER: &str = "the land expected";
+
+/// Set to `1` on every answer of `POST /v1/land/expect` (ADR 0141), errors
+/// included. A 404 there without it comes from a server that does not have
+/// the route, and nothing landed; a 404 with it is the route's own answer,
+/// such as an unknown changeset.
+pub const LAND_EXPECT_HEADER: &str = "leep-land-expect";
 
 /// Stable end of the 400 for a page that would end at a path too long for a
 /// cursor; the server maps it to [`error_code::CURSOR_UNREPRESENTABLE`]. The
@@ -640,6 +659,11 @@ pub const REFUSED_READ_CLASS: &str = "read-class";
 /// held `--land-queue-batches` batches. Nothing was queued, so even a land
 /// without a land id may be sent again.
 pub const REFUSED_ADMISSION: &str = "admission";
+/// [`REFUSED_HEADER`] value: a land with `expect` (ADR 0141) whose ref is
+/// coordinated by a server that does not compare it (its lease does not
+/// list it, or it does not have `POST /v1/land/expect`). Nothing was sent
+/// or landed; send it again once that server is upgraded or replaced.
+pub const REFUSED_LAND_EXPECT: &str = "land-expect";
 /// [`REFUSED_HEADER`] value: a request refused because the request bodies
 /// in flight were at the server's limit (`--max-inflight-bytes`).
 pub const REFUSED_BODY_BUDGET: &str = "body-budget";
@@ -900,6 +924,11 @@ pub const FEATURE_REVIEW_OVERLAPS: &str = "review-overlaps";
 /// /v1/land/check` (ADR 0060 section 3). A client checks a land only on a
 /// server that names it, and never lands instead.
 pub const FEATURE_LAND_CHECK: &str = "land-check";
+
+/// In [`ReadyResponse::features`]: the server answers `POST
+/// /v1/land/expect` and compares a land's `expect` with the ref's head
+/// (ADR 0141).
+pub const FEATURE_LAND_EXPECT: &str = "land-expect";
 
 /// One store that failed its readiness check.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -2191,6 +2220,11 @@ pub struct LandAnswer {
     /// always every one: see [`LandSkipReason::AlreadyLanded`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skipped: Option<Vec<LandSkip>>,
+    /// `true` on the answer of a land check whose land carried `expect`
+    /// and that compared it (ADR 0141); absent otherwise, and from servers
+    /// before it, which ignore `expect`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expect_checked: Option<bool>,
 }
 
 /// A changeset a land left out of its stack, and why.
@@ -3025,6 +3059,45 @@ pub struct LandRequest {
     /// retry is recognised only while its rebased copy is near the head.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub land_id: Option<LandId>,
+    /// The head `target_ref` must be at when the land moves it (ADR 0141):
+    /// absent for none. `null` is refused, so it can never stand for "the
+    /// ref must not exist", which is `"absent"`. Sent by clients only to
+    /// `POST /v1/land/expect`, which an older server does not have; on
+    /// `POST /v1/land` an older server would drop it and land.
+    #[serde(
+        default,
+        deserialize_with = "expect_not_null",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub expect: Option<ExpectedHead>,
+}
+
+/// What a land expects of its ref's head (ADR 0141). On the wire
+/// `{"head": "<id>"}` or `"absent"`; never stored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExpectedHead {
+    /// The ref must not exist.
+    Absent,
+    /// The ref's head must be this changeset.
+    Head(ChangesetId),
+}
+
+impl ExpectedHead {
+    /// Whether a ref at `head` meets it.
+    pub fn met_by(self, head: Option<ChangesetId>) -> bool {
+        match self {
+            ExpectedHead::Absent => head.is_none(),
+            ExpectedHead::Head(id) => head == Some(id),
+        }
+    }
+}
+
+/// `expect` when present: a value, never `null`.
+fn expect_not_null<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<ExpectedHead>, D::Error> {
+    ExpectedHead::deserialize(d).map(Some)
 }
 
 fn default_ref() -> String {
@@ -3237,6 +3310,55 @@ mod tests {
     }
     use super::*;
 
+    /// `expect` is written out in each case (ADR 0141): absent for none,
+    /// `{"head": ID}` and `"absent"`; `null` and anything else are refused,
+    /// so "must not exist" can never decode as "no expectation".
+    #[test]
+    fn expect_is_written_out_in_each_case() {
+        let cs = ChangesetId(crate::Hash::of_blob(b"cs"));
+        let head = ChangesetId(crate::Hash::of_blob(b"head"));
+        let id = LandId::from_bytes(&[7; 16]).unwrap();
+        let start = format!(r#"{{"changeset":"{cs}","target_ref":"main","land_id":"{id}""#);
+        let cases = [
+            (None, format!("{start}}}")),
+            (
+                Some(ExpectedHead::Head(head)),
+                format!(r#"{start},"expect":{{"head":"{head}"}}}}"#),
+            ),
+            (
+                Some(ExpectedHead::Absent),
+                format!(r#"{start},"expect":"absent"}}"#),
+            ),
+        ];
+        for (expect, text) in cases {
+            let req = LandRequest {
+                changeset: cs,
+                target_ref: "main".into(),
+                create: None,
+                land_id: Some(id.clone()),
+                expect,
+            };
+            assert_eq!(serde_json::to_string(&req).unwrap(), text);
+            let back: LandRequest = serde_json::from_str(&text).unwrap();
+            assert_eq!(back, req, "{text}");
+        }
+        for bad in [
+            "null".to_string(),
+            r#""none""#.to_string(),
+            r#""Absent""#.to_string(),
+            r#"{"head":null}"#.to_string(),
+            r#"{"head":"abc"}"#.to_string(),
+            format!(r#"{{"head":"{head}","absent":true}}"#),
+            "{}".to_string(),
+        ] {
+            let text = format!(r#"{start},"expect":{bad}}}"#);
+            assert!(
+                serde_json::from_str::<LandRequest>(&text).is_err(),
+                "{bad} must be refused"
+            );
+        }
+    }
+
     #[test]
     fn which_notices_stop_a_land() {
         let n = |level: &str, mine: &str, theirs: &str| Notice {
@@ -3304,6 +3426,7 @@ mod tests {
                 reason: LandSkipReason::OriginalInHistory,
                 evidence: Some(ev),
             }]),
+            expect_checked: None,
         };
         let v = serde_json::to_value(&answer).unwrap();
         assert_eq!(v["moved"], false);
@@ -4371,6 +4494,7 @@ mod tests {
                 target_ref: "main".into(),
                 create: Some(true),
                 land_id: None,
+                expect: None,
             })
             .unwrap();
             assert_has(&req, &["changeset", "target_ref", "create"], "LandRequest");
@@ -4795,6 +4919,7 @@ mod tests {
                 notices: vec![n.clone()],
                 moved: None,
                 skipped: None,
+                expect_checked: None,
             };
             let lv = serde_json::to_value(&land).unwrap();
             assert_eq!(lv["status"], "landed");
@@ -4812,6 +4937,7 @@ mod tests {
                     notices: vec![],
                     moved: None,
                     skipped: None,
+                    expect_checked: None,
                 })
                 .unwrap(),
                 plain
@@ -4842,6 +4968,7 @@ mod tests {
                 notices: vec![n.clone()],
                 moved: None,
                 skipped: None,
+                expect_checked: None,
             };
             let cv = serde_json::to_value(&conflicts).unwrap();
             assert_eq!(cv["status"], "conflicts");

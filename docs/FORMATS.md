@@ -2486,6 +2486,7 @@ client treats an unknown or absent code by its HTTP status.
 | 408 | `timeout` | the request timeout ran out; the request may or may not have applied |
 | 409 | `cas_lost` | a concurrent update won repeatedly (a land that kept losing, `retry: true`): read again and retry; or the request was made against a state that has changed (`retry: false`): sending it again does not help until something else changes, so read the new state first |
 | 409 | `forward_failed` | the land could not reach the server coordinating its ref (`retry: true`); nothing landed here, retry (ADR 0056) |
+| 409 | `head_moved` | a land with `expect` found the ref somewhere other than where `expect` said (`retry: false`): nothing was done; read the ref and decide again (ADR 0141) |
 | 410 | `cursor_expired` | an events cursor older than the events kept, or from another store (ADR 0099): resync and read on from `oldest` |
 | 413 | `too_large` | the body is over the server's or the token's limit (`--max-body-bytes`, `--max-blob-bytes`, `--max-json-body-bytes`, `max_body`) |
 | 429 | `rate_limited` | a rate or concurrency limit, or a token over its share of the body budget; see `Retry-After` |
@@ -2690,3 +2691,58 @@ with `target: null`), so a client asks only servers that list
 `review-overlaps` in `features` (`GET /v1/ready` and the features
 header). Nothing is stored (the paths are kept in memory only), and no
 existing endpoint or field changed.
+
+## Expected heads (additive API field, route, header and lease meta, ADR 0141)
+
+`LandRequest` gains the optional `expect`, omitted when unset. Its JSON is
+one of exactly two values:
+
+- `"expect": {"head": "<64 hex digits>"}`: land only if `target_ref`'s head
+  is that changeset;
+- `"expect": "absent"`: land only if `target_ref` does not exist.
+
+An absent field means no expectation. `null` and every other value
+(`"none"`, `"Absent"`, `{"head": null}`, a short id, extra fields, `{}`)
+are 400. In Rust it is `Option<ExpectedHead>`, `#[serde(default)]`, with
+`enum ExpectedHead { Absent, Head(ChangesetId) }` externally tagged and
+`snake_case`, and a deserializer that refuses null. `expect` needs
+`land_id` (else 400), and `"absent"` with `create: false` is 400.
+`RefUpdateContext` gains `expect`, which the store does not record: no
+ref log column, no stored type and no hash changed.
+
+- **The route.** `POST /v1/land/expect` takes the same `LandRequest`, with
+  `expect` required (400 without), and answers as `POST /v1/land` does.
+  Every answer of the route carries `Leep-Land-Expect: 1`, set by the
+  outermost layer, so 400, 401 and the route's own 404 carry it too; a
+  404 without it comes from a server or proxy without the route, and
+  nothing landed. `POST /v1/land` honours `expect` too; no client of ours
+  sends it there, as an older server would drop the field and land.
+- **The refusal.** 409 `head_moved`, `retry: false`, with the marker
+  `the land expected` in the text. The text names the ref and the head
+  that was sent, never the ref's head. An older CLI maps a 409 to a lost
+  race (exit 5, `retryable: true` in `--json`, resending only GETs), but
+  it never sends `expect` or calls the route, so it cannot meet this
+  answer; a CLI from today on reads `retry: false` and stops (exit 5).
+- **Land check.** `POST /v1/land/check` takes `expect` among the
+  `LandRequest` fields and compares the head as the land does, with the
+  same 409. `LandAnswer` gains `expect_checked` (bool, omitted when
+  unset): `true` when the body had `expect` and it was compared. A server
+  before ADR 0141 ignores `expect` and leaves the field out.
+- **Feature.** `GET /v1/ready` lists `land-expect` in `features`.
+- **Lease meta.** A land lease (scope `land`) taken by a server from ADR
+  0141 on has `meta` = `land-expect` (a comma-separated list; readers look
+  for the entry). Taking a lease writes the claimant's `meta` over the
+  row's (`meta = EXCLUDED.meta`); renewing leaves it. So when an older
+  server takes the lease over it writes `""`, and lands with `expect` on
+  that ref are then refused by followers with 503 `unavailable`,
+  `Leep-Refused: land-expect` and `Retry-After`, nothing sent; when a new
+  server takes it over it writes `land-expect` again. Older followers
+  ignore `meta` (they check `protocol` only), and `protocol` stays 1, so
+  lands without `expect` forward across versions as before.
+- **Forwarding.** A follower forwards a land with `expect` to the holder's
+  `v1/land/expect`, byte for byte, and only when the lease lists
+  `land-expect`. A holder's 404 without `Leep-Land-Expect` is answered to
+  the client as the 503 above; a 404 with it is relayed as it is.
+- **Refused header value.** `Leep-Refused` gains the value `land-expect`
+  (ADR 0060): refused before any work, and the land may be sent again
+  once the coordinating server is upgraded.

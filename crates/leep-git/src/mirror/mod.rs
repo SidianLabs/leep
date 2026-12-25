@@ -333,6 +333,7 @@ impl Leep for Client {
             target_ref: target_ref.to_string(),
             create: Some(false),
             land_id,
+            expect: None,
         };
         match Client::land_resending(self, &req) {
             Ok(LandResponse::Landed { landed, .. }) => Ok(LandOutcome::Landed(landed)),

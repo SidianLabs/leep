@@ -66,6 +66,7 @@ async fn a_refused_land_names_the_damaged_row_and_its_repair() {
         target_ref: "main".into(),
         create: None,
         land_id: None,
+        expect: None,
     })
     .unwrap();
     let req = Request::builder()

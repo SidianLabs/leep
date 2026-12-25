@@ -33,6 +33,16 @@ use crate::Repo;
 /// protocol is left alone: lands on its ref are batched where they arrive.
 pub const LAND_FORWARD_PROTOCOL: u32 = 1;
 
+/// What a land lease's `meta` lists, comma-separated (ADR 0141): this
+/// holder compares a land's `expect`. An older holder writes `meta` empty,
+/// and a holder renewing keeps what it wrote when it took the lease.
+pub const LAND_LEASE_META: &str = "land-expect";
+
+/// Whether the holder of `lease` compares a land's `expect`.
+pub fn lease_checks_expect(lease: &Lease) -> bool {
+    lease.meta.split(',').any(|m| m.trim() == LAND_LEASE_META)
+}
+
 /// Lease timing and identity of one server process.
 #[derive(Clone, Debug)]
 pub struct CoordinatorConfig {
@@ -402,7 +412,7 @@ impl LandCoordinator {
             holder: &self.cfg.holder,
             address: &self.cfg.address,
             protocol: LAND_FORWARD_PROTOCOL,
-            meta: "",
+            meta: LAND_LEASE_META,
         };
         let sent = Instant::now();
         match self.meta.acquire_lease(&claim, self.cfg.timing()).await {
@@ -705,6 +715,22 @@ impl Repo {
                 Route::Forward(lease) => {
                     if from_peer {
                         return Ok(Coordinated::NotLeader);
+                    }
+                    // A holder that does not compare `expect` would land
+                    // without it (ADR 0141): send nothing.
+                    if crate::land_expect::current().is_some() && !lease_checks_expect(&lease) {
+                        metrics::counter!("leep_land_forwarded_total", "outcome" => "expect_refused")
+                            .increment(1);
+                        return Err(Error::Refused {
+                            refused: leep_core::api::REFUSED_LAND_EXPECT,
+                            retry_after_ms: u64::try_from(coord.config().ttl.as_millis())
+                                .unwrap_or(u64::MAX),
+                            message: format!(
+                                "the server coordinating {target_ref:?} does not check expected \
+                                 heads yet; nothing was done: send it again once that server is \
+                                 upgraded"
+                            ),
+                        });
                     }
                     let outcome = tokio::select! {
                         o = forward.forward(&lease) => Some(o),

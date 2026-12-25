@@ -257,6 +257,7 @@ fn land_req(cs: ChangesetId, land_id: Option<LandId>) -> Request<Body> {
         target_ref: "main".into(),
         create: None,
         land_id,
+        expect: None,
     };
     Request::builder()
         .method(Method::POST)
@@ -594,6 +595,7 @@ fn a_follower_relays_the_leaders_refusal_unchanged() {
                     target_ref: "main".into(),
                     create: None,
                     land_id: None,
+                    expect: None,
                 })
                 .unwrap();
                 client

@@ -199,6 +199,7 @@ impl LandCheck {
                     repo: &staged,
                     scope: &scope,
                     rescue_from: None,
+                    expect: crate::land_expect::current(),
                 },
                 head,
                 target_ref,

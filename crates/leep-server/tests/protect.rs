@@ -138,6 +138,7 @@ impl Api {
                 target_ref: target.into(),
                 create: None,
                 land_id: None,
+                expect: None,
             },
         )
         .await
@@ -338,6 +339,7 @@ async fn protecting_a_reviewed_ref_still_requires_review() {
         target_ref: "main".into(),
         create: None,
         land_id: None,
+        expect: None,
     })
     .unwrap();
     let cas = serde_json::to_vec(&CasRefRequest {

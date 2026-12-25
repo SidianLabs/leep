@@ -386,6 +386,7 @@ pub fn router_with_read_classes(
         .route("/v1/rebase", post(rebase))
         .route("/v1/landed-copies", post(landed_copies))
         .route("/v1/land", post(land))
+        .route("/v1/land/expect", post(land_expecting))
         .route("/v1/land/check", post(land_check))
         .fallback(no_such_endpoint);
     // Innermost: a request that reached its handler is a heartbeat of the
@@ -432,7 +433,21 @@ pub fn router_with_read_classes(
         // Outermost, so the log span, every handler and every answer see it.
         .layer(middleware::from_fn(observe::request_id))
         .layer(middleware::from_fn(version_headers))
+        .layer(middleware::from_fn(land_expect_header))
         .with_state(repo)
+}
+
+/// Every answer of `POST /v1/land/expect` says it came from that route
+/// (ADR 0141), errors included, whichever layer made it: a 404 there
+/// without the header is from a server that does not have the route.
+async fn land_expect_header(req: axum::extract::Request, next: middleware::Next) -> Response {
+    let ours = req.uri().path() == "/v1/land/expect";
+    let mut resp = next.run(req).await;
+    if ours {
+        resp.headers_mut()
+            .insert(LAND_EXPECT_HEADER, HeaderValue::from_static("1"));
+    }
+    resp
 }
 
 /// An unknown route. Explicit, so a client can tell leep-server (a JSON
@@ -2105,16 +2120,93 @@ async fn landed_copies(
     Ok(Json(leep_core::api::LandedCopiesResponse { copies }))
 }
 
+/// `POST /v1/land/expect` (ADR 0141): a land whose `expect` is required,
+/// on a route an older server does not have, so it cannot land unchecked.
+#[allow(clippy::too_many_arguments)]
+async fn land_expecting(
+    State(repo): S,
+    config: Cfg,
+    who: auth::MaybePrincipal,
+    coordination: Option<Extension<Arc<coord::Coordination>>>,
+    from_peer: Option<Extension<coord::FromPeer>>,
+    headers: axum::http::HeaderMap,
+    body: Bytes,
+) -> ApiResult<Response> {
+    land_with(
+        repo,
+        config,
+        who,
+        coordination,
+        from_peer,
+        headers,
+        body,
+        true,
+    )
+    .await
+}
+
 async fn land(
     State(repo): S,
+    config: Cfg,
+    who: auth::MaybePrincipal,
+    coordination: Option<Extension<Arc<coord::Coordination>>>,
+    from_peer: Option<Extension<coord::FromPeer>>,
+    headers: axum::http::HeaderMap,
+    body: Bytes,
+) -> ApiResult<Response> {
+    land_with(
+        repo,
+        config,
+        who,
+        coordination,
+        from_peer,
+        headers,
+        body,
+        false,
+    )
+    .await
+}
+
+/// The checks of a land's `expect` that need no store (ADR 0141): required
+/// on its own route, and only with a land id, so a resend after the land
+/// moved the ref is answered from its record; `"absent"` only where the
+/// land may create the ref.
+fn check_expect(land: &LandRequest, required: bool) -> leep_core::Result<()> {
+    let Some(expect) = land.expect else {
+        if required {
+            return Err(Error::Invalid(
+                "POST /v1/land/expect needs `expect`: {\"head\": ID} or \"absent\"".into(),
+            ));
+        }
+        return Ok(());
+    };
+    if land.land_id.is_none() {
+        return Err(Error::Invalid(
+            "a land with `expect` needs a `land_id`, so a resend is answered from its record"
+                .into(),
+        ));
+    }
+    if expect == ExpectedHead::Absent && land.create == Some(false) {
+        return Err(Error::Invalid(
+            "`expect: \"absent\"` with `create: false` asks for a land that cannot happen".into(),
+        ));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn land_with(
+    repo: Arc<Repo>,
     Extension(config): Cfg,
     auth::MaybePrincipal(who): auth::MaybePrincipal,
     coordination: Option<Extension<Arc<coord::Coordination>>>,
     from_peer: Option<Extension<coord::FromPeer>>,
     headers: axum::http::HeaderMap,
     body: Bytes,
+    expect_route: bool,
 ) -> ApiResult<Response> {
     let req: LandRequest = parse_json(&body)?;
+    check_expect(&req, expect_route)?;
     // The policy the request arrived under, even if the body took a while or
     // a reload happened since; `land` keeps it across its retries.
     let repo = repo.with_land_policy_replaced(config.land_policy.clone());
@@ -2134,7 +2226,10 @@ async fn land(
     else {
         let (resp, facts) = leep_derive::land_priority::scope(
             person,
-            repo.land_keyed_facts(req.changeset, &req.target_ref, actor, create, req.land_id),
+            leep_derive::land_expect::scope(
+                req.expect,
+                repo.land_keyed_facts(req.changeset, &req.target_ref, actor, create, req.land_id),
+            ),
         )
         .await;
         let resp = resp?;
@@ -2164,20 +2259,29 @@ async fn land(
         return Ok(Json(answer).into_response());
     };
     // The client's body byte for byte, so fields this server does not know
-    // reach the coordinating server unchanged.
+    // reach the coordinating server unchanged. A land with `expect` goes to
+    // the holder's own route for it, which an older holder does not have.
     let forward = coord::HttpForward::new(coordination, &headers, body);
+    let forward = if req.expect.is_some() {
+        forward.to(coord::EXPECT_PATH)
+    } else {
+        forward
+    };
     use leep_derive::land_coord::Coordinated;
     Ok(
         match leep_derive::land_priority::scope(
             person,
-            repo.land_coordinated_facts(
-                req.changeset,
-                &req.target_ref,
-                actor,
-                create,
-                req.land_id,
-                from_peer.is_some(),
-                &forward,
+            leep_derive::land_expect::scope(
+                req.expect,
+                repo.land_coordinated_facts(
+                    req.changeset,
+                    &req.target_ref,
+                    actor,
+                    create,
+                    req.land_id,
+                    from_peer.is_some(),
+                    &forward,
+                ),
             ),
         )
         .await?
@@ -2277,6 +2381,7 @@ async fn land_check(
     if let Some(refused) = land_ref_gate(who.as_ref(), &land.target_ref) {
         return Ok(refused);
     }
+    check_expect(&land, false)?;
     let repo = repo.with_land_policy_replaced(config.land_policy.clone());
     let check = repo.land_check();
     if let Some(squash) = req.squash {
@@ -2307,14 +2412,19 @@ async fn land_check(
         return Ok(refused);
     }
     let create = land.create.unwrap_or(true);
-    let (resp, facts) = check
-        .facts(land.changeset, &land.target_ref, create, land.land_id)
-        .await;
+    let (resp, facts) = leep_derive::land_expect::scope(
+        land.expect,
+        check.facts(land.changeset, &land.target_ref, create, land.land_id),
+    )
+    .await;
     let mut answer = leep_core::api::LandAnswer {
         answer: resp?,
         notices: Vec::new(),
         moved: None,
         skipped: None,
+        // The answer says the head was compared: a server before ADR 0141
+        // drops `expect` and leaves this out.
+        expect_checked: land.expect.map(|_| true),
     };
     reported(&mut answer, &facts);
     Ok(Json(answer).into_response())

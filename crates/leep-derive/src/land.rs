@@ -602,6 +602,9 @@ pub(crate) struct OneLand<'a> {
     /// `Some(head the attempt started from)` when a sweep is fenced: the
     /// land's history is rescued first (ADR 0059). A check rescues nothing.
     pub(crate) rescue_from: Option<Option<ChangesetId>>,
+    /// The head the land must find (ADR 0141), compared with the head this
+    /// land would move from.
+    pub(crate) expect: Option<leep_core::api::ExpectedHead>,
 }
 
 /// A land in a batch, kept across the batch's attempts.
@@ -1097,7 +1100,8 @@ impl Repo {
             .actor(actor)
             .message(format!("landed {cs}"))
             .land(land_id.map(|id| LandKey { id, changeset: cs }))
-            .priority(crate::land_priority::current());
+            .priority(crate::land_priority::current())
+            .expect(crate::land_expect::current());
         match self
             .land_inner(cs, target_ref, create, ctx, &mut stats, led, forwarded)
             .await
@@ -1635,6 +1639,7 @@ impl Repo {
                             repo: &repo,
                             scope: &scope,
                             rescue_from: fenced.then_some(start),
+                            expect: l.q.ctx.expect,
                         },
                         head,
                         target_ref,
@@ -1926,6 +1931,14 @@ impl Repo {
             Box::pin(async {
                 if let Some(step) = recorded_step(one.key, recorded, attempt) {
                     return step;
+                }
+                // After the record, so a resend of a land that moved the
+                // ref gets its answer; before anything is replayed, rescued
+                // or judged by the policy, so a refusal stages nothing.
+                // `head` is the head this land would move from: in a batch,
+                // the result of the land before it (ADR 0141).
+                if let Some(e) = one.expect.filter(|e| !e.met_by(head)) {
+                    return Err(crate::land_expect::head_moved(target_ref, e));
                 }
                 if let Some(start) = one.rescue_from {
                     self.rescue_land(one.cs, start).await?;

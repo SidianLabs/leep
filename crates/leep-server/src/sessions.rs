@@ -446,6 +446,7 @@ pub(crate) async fn land_answer(
             notices: Vec::new(),
             moved: None,
             skipped: None,
+            expect_checked: None,
         };
     };
     let principal = actor.unwrap_or(ANONYMOUS).to_string();
@@ -482,6 +483,7 @@ pub(crate) async fn land_answer(
         notices,
         moved: None,
         skipped: None,
+        expect_checked: None,
     }
 }
 

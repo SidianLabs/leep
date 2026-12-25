@@ -250,6 +250,9 @@ pub struct RefUpdateContext {
     /// full land queue within a reserved headroom, so people are not
     /// starved behind agents' batches. Not recorded in the ref log.
     pub priority: bool,
+    /// The head the land must find the ref at (ADR 0141). Not recorded in
+    /// the ref log.
+    pub expect: Option<crate::api::ExpectedHead>,
 }
 
 impl RefUpdateContext {
@@ -260,7 +263,13 @@ impl RefUpdateContext {
             message: None,
             land: None,
             priority: false,
+            expect: None,
         }
+    }
+
+    pub fn expect(mut self, expect: Option<crate::api::ExpectedHead>) -> Self {
+        self.expect = expect;
+        self
     }
 
     pub fn priority(mut self, priority: bool) -> Self {

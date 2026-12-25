@@ -12,6 +12,7 @@ use axum::Json;
 use http_body_util::{BodyExt, Limited};
 use leep_core::api::{
     error_code, ErrorResponse, CURSOR_UNREPRESENTABLE_MARKER, FORWARD_FAILED_MARKER,
+    HEAD_MOVED_MARKER,
 };
 use leep_core::check::PROMOTION_ONLY_MARKER;
 use leep_core::refname::{MISSING_REF_MARKER, NOT_FORWARD_MARKER};
@@ -82,6 +83,7 @@ pub(crate) fn code_of(e: &Error) -> &'static str {
         Error::NotFound(m) if m.contains(MISSING_REF_MARKER) => error_code::REF_MISSING,
         Error::NotFound(_) => error_code::NOT_FOUND,
         Error::Conflict(m) if m.contains(FORWARD_FAILED_MARKER) => error_code::FORWARD_FAILED,
+        Error::Stale(m) if m.contains(HEAD_MOVED_MARKER) => error_code::HEAD_MOVED,
         Error::Conflict(_) | Error::Stale(_) => error_code::CAS_LOST,
         Error::Indexing { .. } => error_code::INDEXING,
         Error::Refused { .. } => error_code::UNAVAILABLE,

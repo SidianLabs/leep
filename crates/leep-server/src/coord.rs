@@ -430,6 +430,42 @@ impl IntoResponse for Relayed {
     }
 }
 
+/// Where a land with `expect` goes on the holder (ADR 0141).
+pub const EXPECT_PATH: &str = "v1/land/expect";
+
+/// `Retry-After` of [`expect_unknown`]: about when an upgraded server may
+/// have taken the lease over.
+const EXPECT_RETRY_SECS: u64 = 10;
+
+/// The answer for a land with `expect` whose holder does not have the
+/// route: 503 with `Leep-Refused: land-expect`, nothing sent or landed,
+/// as the follower answers when the holder's lease does not list it.
+fn expect_unknown(target_ref: &str, retry_after_secs: u64) -> Relayed {
+    let body = ErrorResponse::new(format!(
+        "the server coordinating {target_ref:?} does not check expected heads yet; nothing was \
+         done: send it again once that server is upgraded"
+    ))
+    .with_code(leep_core::api::error_code::UNAVAILABLE);
+    Relayed {
+        status: StatusCode::SERVICE_UNAVAILABLE,
+        headers: vec![
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            ),
+            (
+                header::RETRY_AFTER,
+                HeaderValue::from(retry_after_secs.max(1)),
+            ),
+            (
+                HeaderName::from_static(leep_core::api::REFUSED_HEADER),
+                HeaderValue::from_static(leep_core::api::REFUSED_LAND_EXPECT),
+            ),
+        ],
+        body: Bytes::from(serde_json::to_vec(&body).expect("an error body encodes")),
+    }
+}
+
 /// One land's forward: the client's body and token, sent to the holder.
 pub struct HttpForward {
     pub coord: Arc<Coordination>,
@@ -520,6 +556,17 @@ impl LandForward<Relayed> for HttpForward {
         {
             return Forwarded::NotLeader;
         }
+        // A holder without the route answers it 404 without the header
+        // every answer of the route carries: it would have landed without
+        // comparing `expect`, and landed nothing (ADR 0141).
+        if self.path == EXPECT_PATH
+            && status == StatusCode::NOT_FOUND
+            && !resp
+                .headers()
+                .contains_key(leep_core::api::LAND_EXPECT_HEADER)
+        {
+            return Forwarded::Answered(expect_unknown(&lease.key.name, EXPECT_RETRY_SECS));
+        }
         // `Leep-Refused` tells the client nothing was done (ADR 0060), which
         // it needs to resend an unkeyed land the leader refused.
         let headers: Vec<_> = [
@@ -597,6 +644,7 @@ mod tests {
             target_ref: "main".into(),
             create: None,
             land_id: None,
+            expect: None,
         })
         .unwrap();
         let forward = HttpForward::new(coord, &headers, Bytes::from(body));
@@ -674,6 +722,75 @@ mod tests {
         assert_eq!(h[leep_core::api::REFUSED_HEADER], "admission");
         assert_eq!(h[header::CONTENT_TYPE], "application/json");
         assert!(h.get("x-holder-only").is_none());
+    }
+
+    /// A land with `expect` forwarded to a holder without the route: its
+    /// 404 lacks the route's header, so the follower answers 503
+    /// `Leep-Refused: land-expect` (nothing landed there). A holder with
+    /// the route answers its own 404, header and all, which is relayed.
+    #[tokio::test]
+    async fn a_holder_404_without_the_route_header_is_a_refusal() {
+        use leep_core::memory::{MemoryBlobStore, MemoryMetaStore};
+        use leep_core::{ChangesetId, Hash, LandId, LeaseKey};
+
+        async fn serve(app: axum::Router) -> String {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(crate::serve(listener, app, std::future::pending()));
+            format!("http://{addr}/")
+        }
+        let older = serve(
+            axum::Router::new().route("/v1/land", axum::routing::post(|| async { StatusCode::OK })),
+        )
+        .await;
+        let newer = serve(crate::router(leep_derive::Repo::new(
+            Arc::new(MemoryBlobStore::new()),
+            Arc::new(MemoryMetaStore::new()),
+        )))
+        .await;
+        let coord = Coordination::new(
+            PeerPolicy {
+                prefixes: vec!["http://127.0.0.1:".into()],
+                ..PeerPolicy::default()
+            },
+            "sender".into(),
+        )
+        .unwrap();
+        // Unknown to the newer holder, so it answers 404 from the route.
+        let body = serde_json::to_vec(&leep_core::api::LandRequest {
+            changeset: ChangesetId(Hash::of_blob(b"never stored")),
+            target_ref: "main".into(),
+            create: None,
+            land_id: Some(LandId::from_bytes(&[1; 16]).unwrap()),
+            expect: Some(leep_core::api::ExpectedHead::Absent),
+        })
+        .unwrap();
+        let lease = |address: &str| Lease {
+            key: LeaseKey::new("land", "main"),
+            holder: "holder".into(),
+            address: address.into(),
+            protocol: LAND_FORWARD_PROTOCOL,
+            meta: leep_derive::land_coord::LAND_LEASE_META.into(),
+            epoch: 1,
+            remaining: Duration::from_secs(2),
+        };
+        let forward = HttpForward::new(coord, &HeaderMap::new(), Bytes::from(body)).to(EXPECT_PATH);
+
+        let Forwarded::Answered(relayed) = forward.forward(&lease(&older)).await else {
+            panic!("no answer for the older holder");
+        };
+        let resp = relayed.into_response();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let h = resp.headers();
+        assert_eq!(h[leep_core::api::REFUSED_HEADER], "land-expect");
+        assert!(h.contains_key(header::RETRY_AFTER));
+
+        let Forwarded::Answered(relayed) = forward.forward(&lease(&newer)).await else {
+            panic!("no answer for the newer holder");
+        };
+        assert_eq!(relayed.status, StatusCode::NOT_FOUND);
+        let e: ErrorResponse = serde_json::from_slice(&relayed.body).unwrap();
+        assert_eq!(e.code.as_deref(), Some("not_found"));
     }
 
     fn policy(prefixes: &[&str], cidrs: &[&str], plain: bool) -> PeerPolicy {

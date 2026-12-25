@@ -468,6 +468,135 @@ async fn lands_under_faults_lose_nothing_and_duplicate_nothing() {
     }
 }
 
+/// An agent landing under a land id with the head it last read (ADR 0141),
+/// and sometimes a head it knows is stale. A `head_moved` refusal must mean
+/// its land is not in `main` and holds no record, even after a try that
+/// may have landed: that try's record answers before the head is compared.
+/// Returns how many refusals it saw.
+async fn run_expecting_agent(seed: u64, repo: Repo, n: usize, steps: usize) -> (Agent, usize) {
+    use leep_core::api::ExpectedHead;
+    let mut parent = retry(seed, "read main", || repo.meta().get_ref("main")).await;
+    let mut files = Vec::new();
+    for k in 0..steps {
+        let path = format!("agent-{n}/step-{k}.txt");
+        let body = format!("agent {n} step {k}\n");
+        parent = Some(commit_file(seed, &repo, parent, &path, &body, &format!("a{n}s{k}")).await);
+        files.push((path, body));
+    }
+    let top = parent.expect("at least one step");
+    let land_id = LandId::from_bytes(&[n as u8 + 1; 16]).unwrap();
+    let mut rng = Rng::new(seed ^ (n as u64) << 8);
+    let mut reported = Vec::new();
+    let mut refused = 0;
+    let mut last_head = None;
+    for _ in 0..1000 {
+        let head = retry(seed, "read main", || repo.meta().get_ref("main")).await;
+        let expect = match rng.below(4) {
+            0 => ExpectedHead::Absent,
+            1 => last_head
+                .filter(|h| Some(*h) != head)
+                .map_or(ExpectedHead::Absent, ExpectedHead::Head),
+            _ => head.map_or(ExpectedHead::Absent, ExpectedHead::Head),
+        };
+        last_head = head;
+        let land = crate::land_expect::scope(
+            Some(expect),
+            repo.land_keyed(top, "main", None, true, Some(land_id.clone())),
+        );
+        match tokio::time::timeout(Duration::from_secs(60), land).await {
+            Ok(Ok(LandResponse::Landed { landed, .. })) => {
+                reported.push(landed);
+                break;
+            }
+            Ok(Ok(LandResponse::Conflicts { .. })) => {
+                panic!("seed {seed}: disjoint files conflict")
+            }
+            Ok(Err(Error::Stale(m))) if m.contains(leep_core::api::HEAD_MOVED_MARKER) => {
+                refused += 1;
+                // Nothing of this land is stored: no record, nothing in main.
+                let records = retry(seed, "find lands", || {
+                    repo.meta()
+                        .find_lands("main", std::slice::from_ref(&land_id))
+                })
+                .await;
+                assert_eq!(
+                    records,
+                    vec![None],
+                    "seed {seed}: agent {n} refused, but its land has a record"
+                );
+                let now = retry(seed, "read main", || repo.meta().get_ref("main")).await;
+                if let Some(now) = now {
+                    let path = rp(&files[0].0);
+                    let found = retry(seed, "read", || repo.read_file(now, &path)).await;
+                    assert!(
+                        found.is_none(),
+                        "seed {seed}: agent {n} was refused, but its land is in main"
+                    );
+                }
+            }
+            Ok(Err(Error::Conflict(e))) if e.contains("did not finish within") => {}
+            Ok(Err(e)) if is_injected(&e) || is_given_up(&e) => {}
+            Ok(Err(e)) => panic!("seed {seed}: agent {n}: land failed for real: {e}"),
+            Err(_) => {}
+        }
+    }
+    assert!(!reported.is_empty(), "seed {seed}: agent {n} never landed");
+    (Agent { n, files, reported }, refused)
+}
+
+/// Agents landing with expected heads through several servers while the
+/// stores fail: a refused land stored nothing, nothing landed is lost or
+/// doubled, and a resend after an unclear try answers from its record.
+#[tokio::test(start_paused = true)]
+async fn lands_expecting_a_head_under_faults_store_nothing_when_refused() {
+    let mut refused = 0;
+    for seed in seeds() {
+        let w = World::new(seed);
+        w.plan
+            .jitter(3)
+            .rate(&[Op::CasRef], 150, Fault::FailAfter)
+            .rate(&[Op::CasRef], 80, Fault::Fail)
+            .rate(&[Op::CasRef], 30, Fault::Stall(Duration::from_secs(600)))
+            .rate(Op::WRITES, 15, Fault::FailAfter)
+            .rate(Op::WRITES, 15, Fault::Fail)
+            .rate(Op::META, 3, Fault::Fail)
+            .rate(Op::BLOB, 3, Fault::Fail)
+            .rate(Op::META, 10, Fault::Delay(Duration::from_millis(5)));
+        let base = commit_file(seed, &w.clean, None, "base.txt", "base\n", "base").await;
+        w.meta.cas_ref("main", None, Some(base)).await.unwrap();
+        let servers: Vec<Repo> = (0..3).map(|_| w.server()).collect();
+        let mut rng = Rng::new(seed ^ 0x0141);
+        let tasks: Vec<_> = (0..AGENTS)
+            .map(|n| {
+                let steps = 1 + rng.below(3);
+                tokio::spawn(run_expecting_agent(
+                    seed,
+                    servers[n % servers.len()].clone(),
+                    n,
+                    steps,
+                ))
+            })
+            .collect();
+        let mut agents = Vec::new();
+        for t in tasks {
+            let (a, r) = t.await.unwrap();
+            agents.push(a);
+            refused += r;
+        }
+        w.plan.pause();
+        // `base` is in history too, once.
+        agents.push(Agent {
+            n: AGENTS,
+            files: vec![("base.txt".into(), "base\n".into())],
+            reported: vec![base],
+        });
+        assert_lands_kept(seed, &w, &agents).await;
+    }
+    if sweeping() {
+        assert!(refused > 0, "no land was refused");
+    }
+}
+
 /// A land whose commit is answered with an error after it applied: the
 /// caller may retry, and the retry must find its own work already landed.
 #[tokio::test(start_paused = true)]

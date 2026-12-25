@@ -65,6 +65,7 @@ async fn land(addr: SocketAddr, cs: ChangesetId) -> serde_json::Value {
         target_ref: "main".into(),
         create: None,
         land_id: None,
+        expect: None,
     })
     .unwrap();
     let resp = reqwest::Client::new()

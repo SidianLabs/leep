@@ -1050,6 +1050,19 @@ id is answered from the entry at any age. `leep land` and the MCP server
 send one (the MCP server derives it from the agent's `request_id`, the ref,
 the author and the agent session when there is one, so a retry from a restarted MCP process is answered
 too; docs/MCP.md); the scan stays for clients that do not.
+A land may name the head it expects
+([ADR 0141](adr/0141-a-land-can-name-the-head-it-expects.md)): `expect`
+is `{"head": id}` or `"absent"`, needs a land id, and is compared in
+`land_one` right after the land-id record (so a resend is answered from
+its record) and before the rescue, the replay, the fast path and the
+policy, against the head this member would land on (the previous
+member's result within a batch). A mismatch is 409 `head_moved`,
+`retry: false`, and stores nothing. Clients send it only to `POST
+/v1/land/expect`, whose every answer carries `Leep-Land-Expect: 1`, so a
+404 without it means a server without the route. A follower forwards
+such a land only to a holder whose lease `meta` lists `land-expect`,
+which a lease taken from ADR 0141 on says; otherwise it answers 503
+`Leep-Refused: land-expect`.
 A land onto a ref that does not exist creates it, unless the request says
 `create: false` ([ADR 0036](adr/0036-explicit-ref-creation-on-land.md)), which
 `leep land` does unless given `--create` (or landing the first changeset onto
@@ -2415,6 +2428,14 @@ a second kind of mutable state beside refs, behind its own trait,
   land waits at most 50 ms and never changes its answer. Stacked refs, refs
   the default ref holds and refs that moved since are left out.
   `GET /v1/refs/{name}/overlaps` answers the same from the cache.
+- **Expected heads** ([ADR 0141](adr/0141-a-land-can-name-the-head-it-expects.md)).
+  `POST /v1/land/expect` lands only when the ref is where `expect` says
+  (`{"head": id}` or `"absent"`), compared in the land step after the
+  land-id record and before the policy; otherwise 409 `head_moved`,
+  `retry: false`, nothing stored. Land checks compare it too and say so
+  with `expect_checked`. The route's `Leep-Land-Expect` header and the
+  land lease's `land-expect` meta keep an older server from landing such
+  a land unchecked.
 - **Context packs** ([ADR 0097](adr/0097-context-pack.md)). `POST
   /v1/context {task, paths?, ref?, session?, task_key?, budget_bytes?}`
   answers, with no model, what the server already has on a task: files

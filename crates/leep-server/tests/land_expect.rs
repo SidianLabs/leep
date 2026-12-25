@@ -1,0 +1,404 @@
+//! A land that names the head it expects (ADR 0141), over HTTP: the route
+//! and its header, the refusal's status, code and text, the order of
+//! refusals, the land check, and what `POST /v1/land` does with the field.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::http::{header, HeaderMap, Method, Request, StatusCode};
+use axum::Router;
+use bytes::Bytes;
+use http_body_util::BodyExt;
+use leep_core::api::{
+    LandAnswer, LandResponse, ReadyResponse, FEATURE_LAND_EXPECT, LAND_EXPECT_HEADER,
+};
+use leep_core::memory::{MemoryBlobStore, MemoryMetaStore};
+use leep_core::{Changeset, ChangesetId, FileChange, FileKind, LandId, RepoPath};
+use leep_derive::Repo;
+use leep_server::auth::{hash_token, Auth};
+use leep_server::reload::{ConfigHandle, ReloadSources};
+use serde_json::{json, Value};
+use tower::ServiceExt;
+
+const WRITE: &str = "write-token-for-tests";
+const SCOPED: &str = "scoped-token-for-tests";
+
+fn repo() -> Repo {
+    Repo::new(
+        Arc::new(MemoryBlobStore::new()),
+        Arc::new(MemoryMetaStore::new()),
+    )
+}
+
+fn auth() -> Auth {
+    Auth::parse(
+        &json!({ "tokens": [
+            { "name": "agent", "role": "write", "hash": hash_token(WRITE) },
+            { "name": "lead", "role": "write", "hash": hash_token(SCOPED),
+              "refs": ["review/lead-*"] },
+        ]})
+        .to_string(),
+    )
+    .unwrap()
+}
+
+struct Reply {
+    status: StatusCode,
+    headers: HeaderMap,
+    body: Vec<u8>,
+}
+
+impl Reply {
+    fn json(&self) -> Value {
+        serde_json::from_slice(&self.body).unwrap_or(Value::Null)
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.body).into_owned()
+    }
+
+    fn marked(&self) -> bool {
+        self.headers.get(LAND_EXPECT_HEADER).is_some()
+    }
+}
+
+async fn post(app: &Router, uri: &str, token: Option<&str>, body: Value) -> Reply {
+    let mut b = Request::builder()
+        .method(Method::POST)
+        .uri(uri)
+        .header(header::CONTENT_TYPE, "application/json");
+    if let Some(t) = token {
+        b = b.header(header::AUTHORIZATION, format!("Bearer {t}"));
+    }
+    let resp = app
+        .clone()
+        .oneshot(b.body(Body::from(body.to_string())).unwrap())
+        .await
+        .unwrap();
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let body = resp
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes()
+        .to_vec();
+    Reply {
+        status,
+        headers,
+        body,
+    }
+}
+
+async fn commit(r: &Repo, parents: &[ChangesetId], path: &str, text: &str) -> ChangesetId {
+    let content = r.blobs().put(Bytes::from(text.to_string())).await.unwrap();
+    let change = FileChange::Modify {
+        content,
+        kind: FileKind::Regular,
+        size: text.len() as u64,
+    };
+    r.create_changeset(Changeset {
+        parents: parents.to_vec(),
+        author: "t".into(),
+        timestamp: 1,
+        message: "m".into(),
+        changes: BTreeMap::from([(RepoPath::new(path).unwrap(), change)]),
+        extra: BTreeMap::new(),
+    })
+    .await
+    .unwrap()
+}
+
+fn id(n: u8) -> String {
+    LandId::from_bytes(&[n; 16]).unwrap().to_string()
+}
+
+fn body(cs: ChangesetId, target: &str, n: u8, expect: Value) -> Value {
+    json!({ "changeset": cs, "target_ref": target, "land_id": id(n), "expect": expect })
+}
+
+/// `main` at `base`; `mine` changes `a` on it.
+struct World {
+    r: Repo,
+    app: Router,
+    base: ChangesetId,
+    mine: ChangesetId,
+}
+
+async fn world() -> World {
+    let r = repo();
+    let base = commit(&r, &[], "b", "1\n").await;
+    r.land(base, "main").await.unwrap();
+    let mine = commit(&r, &[base], "a", "x\n").await;
+    let app = leep_server::router_with_auth(r.clone(), 1 << 20, Some(auth()));
+    World { r, app, base, mine }
+}
+
+fn other() -> ChangesetId {
+    ChangesetId(leep_core::Hash::of_blob(b"elsewhere"))
+}
+
+/// The refusal: 409 `head_moved`, `retry: false`, naming what was sent and
+/// never the ref's head.
+fn assert_head_moved(reply: &Reply, head: ChangesetId) {
+    assert_eq!(reply.status, StatusCode::CONFLICT, "{}", reply.text());
+    let v = reply.json();
+    assert_eq!(v["code"], "head_moved", "{v}");
+    assert_eq!(v["retry"], false, "{v}");
+    let text = reply.text();
+    assert!(
+        !text.contains(&head.to_string()[..12]),
+        "names the head: {text}"
+    );
+    assert!(text.contains("nothing was done"), "{text}");
+}
+
+#[tokio::test]
+async fn the_route_lands_on_the_expected_head_and_refuses_another() {
+    let w = world().await;
+    let stale = post(
+        &w.app,
+        "/v1/land/expect",
+        Some(WRITE),
+        body(w.mine, "main", 1, json!({ "head": other() })),
+    )
+    .await;
+    assert_head_moved(&stale, w.base);
+    assert!(stale.marked(), "the refusal carries the header");
+    assert!(
+        stale.text().contains(&other().to_string()),
+        "{}",
+        stale.text()
+    );
+    assert_eq!(w.r.meta().get_ref("main").await.unwrap(), Some(w.base));
+
+    let ok = post(
+        &w.app,
+        "/v1/land/expect",
+        Some(WRITE),
+        body(w.mine, "main", 2, json!({ "head": w.base })),
+    )
+    .await;
+    assert_eq!(ok.status, StatusCode::OK, "{}", ok.text());
+    assert!(ok.marked());
+    let a: LandAnswer = serde_json::from_slice(&ok.body).unwrap();
+    assert!(matches!(a.answer, LandResponse::Landed { landed, .. } if landed == w.mine));
+
+    // `absent` on an existing ref, and on a new one.
+    let exists = post(
+        &w.app,
+        "/v1/land/expect",
+        Some(WRITE),
+        body(w.mine, "main", 3, json!("absent")),
+    )
+    .await;
+    assert_head_moved(&exists, w.mine);
+    let made = post(
+        &w.app,
+        "/v1/land/expect",
+        Some(WRITE),
+        body(w.mine, "review/new", 4, json!("absent")),
+    )
+    .await;
+    assert_eq!(made.status, StatusCode::OK, "{}", made.text());
+}
+
+/// Every answer of the route carries the header, a 404 for an unknown
+/// changeset included; a 404 for a route the server does not have does
+/// not, which is how a client and a follower tell an older server.
+#[tokio::test]
+async fn only_the_routes_own_answers_carry_the_header() {
+    let w = world().await;
+    let missing = ChangesetId(leep_core::Hash::of_blob(b"never stored"));
+    let unknown_cs = post(
+        &w.app,
+        "/v1/land/expect",
+        Some(WRITE),
+        body(missing, "main", 1, json!({ "head": w.base })),
+    )
+    .await;
+    assert_eq!(
+        unknown_cs.status,
+        StatusCode::NOT_FOUND,
+        "{}",
+        unknown_cs.text()
+    );
+    assert_eq!(unknown_cs.json()["code"], "not_found");
+    assert!(unknown_cs.marked(), "the route's own 404");
+
+    let unknown_route = post(
+        &w.app,
+        "/v1/land/expected",
+        Some(WRITE),
+        body(w.mine, "main", 2, json!({ "head": w.base })),
+    )
+    .await;
+    assert_eq!(unknown_route.status, StatusCode::NOT_FOUND);
+    assert_eq!(unknown_route.json()["code"], "not_found");
+    assert!(!unknown_route.marked(), "an unknown route's 404");
+
+    // An authentication failure on the route carries it too.
+    let unauth = post(
+        &w.app,
+        "/v1/land/expect",
+        None,
+        body(w.mine, "main", 3, json!({ "head": w.base })),
+    )
+    .await;
+    assert_eq!(unauth.status, StatusCode::UNAUTHORIZED);
+    assert!(unauth.marked());
+}
+
+/// What the route refuses before anything is read.
+#[tokio::test]
+async fn the_route_refuses_what_cannot_be_checked() {
+    let w = world().await;
+    let cases = [
+        // `expect` is required here.
+        json!({ "changeset": w.mine, "target_ref": "main", "land_id": id(1) }),
+        // ...and needs a land id.
+        json!({ "changeset": w.mine, "target_ref": "main", "expect": { "head": w.base } }),
+        // `"absent"` on a land that may not create the ref.
+        json!({ "changeset": w.mine, "target_ref": "x", "land_id": id(2),
+                "create": false, "expect": "absent" }),
+        // `null` and other forms.
+        json!({ "changeset": w.mine, "target_ref": "main", "land_id": id(3), "expect": null }),
+        json!({ "changeset": w.mine, "target_ref": "main", "land_id": id(4), "expect": "none" }),
+        json!({ "changeset": w.mine, "target_ref": "main", "land_id": id(5),
+                "expect": { "head": null } }),
+    ];
+    for c in cases {
+        let r = post(&w.app, "/v1/land/expect", Some(WRITE), c.clone()).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{c}: {}", r.text());
+        assert!(r.marked());
+    }
+    assert_eq!(w.r.meta().get_ref("main").await.unwrap(), Some(w.base));
+}
+
+/// A token that may not land on the ref is refused for that, never told
+/// whether the head matches.
+#[tokio::test]
+async fn scope_is_refused_before_the_head_is_compared() {
+    let w = world().await;
+    for expect in [json!({ "head": other() }), json!({ "head": w.base })] {
+        let r = post(
+            &w.app,
+            "/v1/land/expect",
+            Some(SCOPED),
+            body(w.mine, "main", 1, expect),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
+        assert!(!r.text().contains("expected"), "{}", r.text());
+    }
+}
+
+/// A policy refusal (422) comes after the head: a stale land gets 409, a
+/// current one the policy's 422.
+#[tokio::test]
+async fn the_head_is_compared_before_the_policy() {
+    let dir = tempfile::tempdir().unwrap();
+    let keys = dir.path().join("keys.json");
+    let key = ed25519_dalek::SigningKey::from_bytes(&[1; 32]);
+    let public_key = leep_core::signature::format_public_key(key.verifying_key().as_bytes());
+    std::fs::write(
+        &keys,
+        json!({ "keys": [{ "name": "alice", "public_key": public_key }] }).to_string(),
+    )
+    .unwrap();
+    let config = ConfigHandle::load(ReloadSources {
+        require_signatures: vec!["main".into()],
+        signing_keys_file: Some(keys),
+        ..Default::default()
+    })
+    .unwrap();
+    let r = repo();
+    let base = commit(&r, &[], "b", "1\n").await;
+    r.meta().cas_ref("main", None, Some(base)).await.unwrap();
+    let mine = commit(&r, &[base], "a", "x\n").await;
+    let app = leep_server::router_with_config(r.clone(), 1 << 20, Duration::from_secs(60), config);
+    let stale = post(
+        &app,
+        "/v1/land/expect",
+        None,
+        body(mine, "main", 1, json!({ "head": other() })),
+    )
+    .await;
+    assert_head_moved(&stale, base);
+    let current = post(
+        &app,
+        "/v1/land/expect",
+        None,
+        body(mine, "main", 2, json!({ "head": base })),
+    )
+    .await;
+    assert_eq!(
+        current.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        current.text()
+    );
+    assert_eq!(current.json()["code"], "not_signed");
+}
+
+/// A land check gives the same refusal, and says it compared the head.
+#[tokio::test]
+async fn a_land_check_compares_the_head_too() {
+    let w = world().await;
+    let stale = body(w.mine, "main", 1, json!({ "head": other() }));
+    let checked = post(&w.app, "/v1/land/check", Some(WRITE), stale.clone()).await;
+    assert_head_moved(&checked, w.base);
+    let landed = post(&w.app, "/v1/land/expect", Some(WRITE), stale).await;
+    let without_id = |mut v: serde_json::Value| {
+        v.as_object_mut().unwrap().remove("request_id");
+        v
+    };
+    assert_eq!(
+        without_id(checked.json()),
+        without_id(landed.json()),
+        "the same refusal"
+    );
+
+    let current = body(w.mine, "main", 2, json!({ "head": w.base }));
+    let ok = post(&w.app, "/v1/land/check", Some(WRITE), current).await;
+    assert_eq!(ok.status, StatusCode::OK, "{}", ok.text());
+    assert_eq!(ok.json()["expect_checked"], true);
+    // Without `expect`, the answer says nothing about it.
+    let plain = json!({ "changeset": w.mine, "target_ref": "main" });
+    let ok = post(&w.app, "/v1/land/check", Some(WRITE), plain).await;
+    assert!(ok.json().get("expect_checked").is_none(), "{}", ok.text());
+    assert_eq!(w.r.meta().get_ref("main").await.unwrap(), Some(w.base));
+}
+
+/// `POST /v1/land` on this server honours `expect` too, from the same code;
+/// clients send it only to the new route.
+#[tokio::test]
+async fn post_land_honours_expect() {
+    let w = world().await;
+    let stale = post(
+        &w.app,
+        "/v1/land",
+        Some(WRITE),
+        body(w.mine, "main", 1, json!({ "head": other() })),
+    )
+    .await;
+    assert_head_moved(&stale, w.base);
+    assert!(!stale.marked(), "only the new route carries the header");
+}
+
+#[tokio::test]
+async fn ready_lists_the_feature() {
+    let w = world().await;
+    let resp = w
+        .app
+        .clone()
+        .oneshot(Request::get("/v1/ready").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let ready: ReadyResponse = serde_json::from_slice(&bytes).unwrap();
+    assert!(ready.features.contains(&FEATURE_LAND_EXPECT.to_string()));
+}

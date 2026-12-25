@@ -3315,6 +3315,7 @@ mod tests {
             target_ref: "main".into(),
             create: None,
             land_id: Some(id.parse().unwrap()),
+            expect: None,
         };
         let e = Client::new(&url).land(&req).unwrap_err();
         assert_eq!(e.kind(), ErrorKind::User);
@@ -3347,6 +3348,7 @@ mod tests {
             target_ref: "main".into(),
             create: None,
             land_id: None,
+            expect: None,
         };
         for (status, text, code) in [
             ("422 Unprocessable Entity", "", r#","code":"needs_review""#),
@@ -3552,6 +3554,7 @@ mod tests {
             target_ref: "main".into(),
             create: None,
             land_id: None,
+            expect: None,
         };
         Client::new(&url).land(&land).unwrap_err();
         assert_eq!(seen.load(Ordering::SeqCst), 1, "a land is sent once");
@@ -3839,6 +3842,7 @@ mod tests {
                 target_ref: "main".into(),
                 create: None,
                 land_id: None,
+                expect: None,
             })
             .unwrap_err();
         assert_eq!(e.kind(), ErrorKind::Timeout, "{e}");
@@ -3868,6 +3872,7 @@ mod tests {
             target_ref: "main".into(),
             create: None,
             land_id: Some(new_land_id()),
+            expect: None,
         };
         let (url, seen) = stub(&[TIMED_OUT, TIMED_OUT, landed]);
         let resp = Client::new(&url).land_resending(&req).unwrap();
@@ -4208,7 +4213,59 @@ mod tests {
             target_ref: "main".into(),
             create: Some(false),
             land_id: keyed.then(new_land_id),
+            expect: None,
         }
+    }
+
+    /// ADR 0141: `POST /v1/land` honours `expect`, but an older server would
+    /// land without comparing it, so no client of ours sends it there: every
+    /// `LandRequest` the CLI and MCP server build says `expect: None`.
+    #[test]
+    fn no_client_builds_a_land_request_with_expect() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut found = 0;
+        for dir in ["leep-cli/src", "leep-mcp/src"] {
+            let mut stack = vec![root.join(dir)];
+            while let Some(d) = stack.pop() {
+                for e in std::fs::read_dir(&d).unwrap() {
+                    let p = e.unwrap().path();
+                    if p.is_dir() {
+                        stack.push(p);
+                        continue;
+                    }
+                    if p.extension().is_none_or(|x| x != "rs") {
+                        continue;
+                    }
+                    let text = std::fs::read_to_string(&p).unwrap();
+                    for (i, _) in text.match_indices("LandRequest {") {
+                        let rest = &text[i + "LandRequest ".len()..];
+                        let mut depth = 0;
+                        let end = rest
+                            .char_indices()
+                            .find(|&(_, c)| {
+                                depth += match c {
+                                    '{' => 1,
+                                    '}' => -1,
+                                    _ => 0,
+                                };
+                                depth == 0
+                            })
+                            .unwrap()
+                            .0;
+                        let body = &rest[..end];
+                        if body.contains("changeset:") || body.contains("expect") {
+                            found += 1;
+                            assert!(
+                                body.contains("expect: None"),
+                                "{}: a LandRequest without `expect: None`:\n{body}",
+                                p.display()
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        assert!(found >= 5, "only {found} LandRequest literals found");
     }
 
     /// ADR 0060, section 2: a land the server did not admit is sent again
