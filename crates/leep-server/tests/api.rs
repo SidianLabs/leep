@@ -1013,6 +1013,60 @@ async fn blame_of_a_file_with_lone_crs() {
     assert_eq!(got, [("a\r\rb", a), ("c", b)]);
 }
 
+/// `GET /v1/log/{id}/lines` (ADR 0144): the changesets that changed a range,
+/// paged by `after`, with bad ranges and cursors refused.
+#[tokio::test]
+async fn log_lines_endpoint() {
+    let c = Client::new();
+    let a = c
+        .commit(&[], &[("f", Some("one\ntwo\nthree\n"))], "a")
+        .await;
+    let b = c
+        .commit(&[a], &[("f", Some("one\nTWO\nthree\n"))], "b")
+        .await;
+    let d = c
+        .commit(&[b], &[("f", Some("zero\none\nTWO\nthree\n"))], "d")
+        .await;
+    let l: LineLogResponse = c
+        .get(&format!("/v1/log/{d}/lines?path=f&start=3&end=3"))
+        .await
+        .json();
+    let ids: Vec<_> = l.entries.iter().map(|e| e.changeset.id).collect();
+    assert_eq!(ids, [b, a]);
+    assert_eq!(l.entries[0].ranges[0].old, ["two\n"]);
+    assert_eq!(l.entries[0].ranges[0].new, ["TWO\n"]);
+    assert!(l.next.is_none());
+    let p: LineLogResponse = c
+        .get(&format!("/v1/log/{d}/lines?path=f&start=3&end=3&limit=1"))
+        .await
+        .json();
+    assert_eq!(p.entries.len(), 1);
+    let next = p.next.expect("a second page");
+    let p2: LineLogResponse = c
+        .get(&format!(
+            "/v1/log/{d}/lines?path=f&start=3&end=3&after={next}"
+        ))
+        .await
+        .json();
+    assert_eq!(p2.entries[0].changeset.id, a);
+    for bad in [
+        format!("/v1/log/{d}/lines?path=f&start=0&end=1"),
+        format!("/v1/log/{d}/lines?path=f&start=2&end=9"),
+        format!("/v1/log/{d}/lines?path=f&start=x&end=1"),
+        format!("/v1/log/{d}/lines?path=f&start=2&end=3&after={next}"),
+        format!("/v1/log/{d}/lines?path=f&start=3&end=3&after=junk"),
+        "/v1/log/zz/lines?path=f&start=1&end=1".to_string(),
+    ] {
+        assert_eq!(c.get(&bad).await.status, StatusCode::BAD_REQUEST, "{bad}");
+    }
+    assert_eq!(
+        c.get(&format!("/v1/log/{d}/lines?path=g&start=1&end=1"))
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+}
+
 #[tokio::test]
 async fn log_diff_blame_merge_base() {
     let c = Client::new();

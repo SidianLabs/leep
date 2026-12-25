@@ -40,6 +40,7 @@ pub const FEATURES: &[&str] = &[
     api::FEATURE_REVIEW_OVERLAPS,
     api::FEATURE_LAND_CHECK,
     FEATURE_VERSION_HEADERS,
+    api::FEATURE_LINE_LOG,
 ];
 
 /// [`FEATURES`] as one header value.
