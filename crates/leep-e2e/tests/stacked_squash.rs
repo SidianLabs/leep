@@ -1460,3 +1460,258 @@ impl Rng {
         self.0 % n
     }
 }
+
+/// `main` reverts A's squash with `leep revert`; returns the squash and the
+/// revert.
+fn revert_squash(w: &World) -> (String, String) {
+    let m = w.wc("m");
+    w.ok(&m, &["switch", "main"]);
+    let squash_id = w.head(&m, "main");
+    w.ok(&m, &["revert", &squash_id]);
+    w.ok(&m, &["land"]);
+    (squash_id, w.head(&m, "main"))
+}
+
+#[test]
+fn a_merge_names_a_counted_squash_that_main_reverted() {
+    let (w, b) = stacked(Case::Same, true);
+    let (squash_id, revert) = revert_squash(&w);
+    let out = merge(&w, &b, &[]);
+    assert_ok(&out, "merge main");
+    let err = stderr(&out);
+    let short = |id: &str| id[..12].to_string();
+    assert!(
+        err.contains(&format!(
+            "main reverted a squash this merge counted, {} (A squash), with {}",
+            short(&squash_id),
+            short(&revert)
+        )),
+        "{err}"
+    );
+    assert!(
+        err.contains("so the merged files do not hold the changes that squash landed"),
+        "{err}"
+    );
+    assert!(
+        err.contains(&format!(
+            "`leep revert {revert}` brings them back if they are wanted here"
+        )),
+        "{err}"
+    );
+    // The merged files lack A; the printed command puts it back.
+    expect(&w, &b, "@", "l2", false, false);
+    assert_ok(&w.run(&b, &["revert", &revert]), "revert the revert");
+    expect(&w, &b, "@", "a1", true, false);
+
+    drop(w);
+    let (w, b) = stacked(Case::Same, true);
+    let (squash_id, revert) = revert_squash(&w);
+    let out = merge(&w, &b, &["--json"]);
+    assert_ok(&out, "merge main --json");
+    let v: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(
+        v["reverted_squash"],
+        serde_json::json!({ "squash": squash_id, "revert": revert }),
+        "{v}"
+    );
+
+    // Without the marker no squash is counted, and none is named. The
+    // client's equal-tree look stops this merge; past it, nothing is said.
+    drop(w);
+    let (w, b) = stacked(Case::Same, false);
+    revert_squash(&w);
+    let out = merge(&w, &b, &["--against-old-base"]);
+    assert_ok(&out, "merge main, plain");
+    assert!(
+        !stderr(&out).contains("reverted a squash"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn a_merge_that_counted_no_reverted_squash_says_nothing_of_one() {
+    let (w, b) = stacked(Case::Same, true);
+    let out = merge(&w, &b, &[]);
+    assert_ok(&out, "merge main");
+    let err = stderr(&out);
+    assert!(!err.contains("note:"), "{err}");
+
+    drop(w);
+    let (w, b) = stacked(Case::Same, true);
+    let out = w.run(&b, &["--json", "merge", "main"]);
+    assert_ok(&out, "merge main --json");
+    let v: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert!(v.get("reverted_squash").is_none(), "{v}");
+}
+
+#[test]
+fn a_conflicted_merge_says_when_the_server_counts_no_squash() {
+    let (w, b) = stacked(Case::MoreOnA, false);
+    let out = merge(&w, &b, &[]);
+    assert_eq!(out.status.code(), Some(5), "{}", stderr(&out));
+    let line = "merges do not count what squashes hold yet";
+    assert!(stderr(&out).contains(line), "{}", stderr(&out));
+    w.ok(&b, &["merge", "--abort"]);
+    let out = w.run(&b, &["--json", "merge", "main"]);
+    let v: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(v["squashes_counted"], false, "{v}");
+
+    // A clean merge on such a server says nothing of it.
+    drop(w);
+    let (w, b) = stacked(Case::Same, false);
+    let out = merge(&w, &b, &[]);
+    assert_ok(&out, "merge main, plain");
+    assert!(!stderr(&out).contains(line), "{}", stderr(&out));
+}
+
+/// After A's squash, A gets "A2 after", adding `a2.txt`, landed on
+/// review/a. A file of its own, so merges of it never conflict with B.
+fn more_on_a(w: &World) -> String {
+    let a = w.wc("a");
+    w.ok(&a, &["switch", "review/a"]);
+    fs::write(
+        a.join("a2.txt"),
+        "a2
+",
+    )
+    .unwrap();
+    let id = w.commit(&a, "A2 after");
+    w.ok(&a, &["land", "--ref", "review/a"]);
+    id
+}
+
+/// The changesets `land --squash --json` names for `review/a`.
+fn named_of_a(w: &World, wc: &Path) -> (serde_json::Value, String) {
+    let out = w.run(
+        wc,
+        &[
+            "--json", "land", "--squash", "--ref", "main", "-m", "squash",
+        ],
+    );
+    assert_ok(&out, "land --squash --json");
+    let v: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    (v, stderr(&out))
+}
+
+#[test]
+fn a_squash_names_what_the_lower_ref_got_after_it_landed() {
+    for json in [false, true] {
+        let (w, b) = stacked(Case::Same, true);
+        let a1 = w.head(&b, "review/a");
+        let a2 = more_on_a(&w);
+        w.ok(&b, &["merge", "review/a"]);
+        assert_ok(&merge(&w, &b, &[]), "merge main");
+        w.ok(&b, &["land", "--ref", "review/b"]);
+        if json {
+            let (v, _) = named_of_a(&w, &b);
+            assert_eq!(
+                v["other_refs"],
+                serde_json::json!([{ "ref": "review/a", "changesets": [a2] }]),
+                "{v}"
+            );
+            assert!(v.get("other_refs_checked").is_none(), "{v}");
+        } else {
+            let out = squash(&w, &b, &[]);
+            assert_ok(&out, "land --squash");
+            let err = stderr(&out);
+            assert!(
+                err.contains(
+                    "note: this squash lands 1 changeset of review/a that main does not hold:"
+                ),
+                "{err}"
+            );
+            assert!(err.contains(&format!("  {}  A2 after", &a2[..12])), "{err}");
+            // A1 landed as A's squash: it is not named.
+            assert!(!err.contains(&a1[..12]), "{err}");
+        }
+        expect(&w, &b, "main", "a1", true, false);
+    }
+}
+
+#[test]
+fn a_squash_names_the_part_of_the_lower_ref_that_did_not_land() {
+    let (w, _b) = stacked(Case::Same, true);
+    let a2 = more_on_a(&w);
+    // C starts on review/a after only A1 landed.
+    let c = w.wc("c");
+    w.ok(&c, &["switch", "review/a"]);
+    w.ok(&c, &["switch", "-c", "review/c"]);
+    fs::write(c.join("c.txt"), "c\n").unwrap();
+    w.commit(&c, "C1");
+    w.ok(&c, &["land", "--ref", "review/c"]);
+    assert_ok(&merge(&w, &c, &[]), "merge main");
+    w.ok(&c, &["land", "--ref", "review/c"]);
+    let (v, _) = named_of_a(&w, &c);
+    assert_eq!(
+        v["other_refs"],
+        serde_json::json!([{ "ref": "review/a", "changesets": [a2] }]),
+        "{v}"
+    );
+}
+
+#[test]
+fn a_squash_on_a_server_that_counts_no_squash_names_no_other_ref() {
+    let (w, b) = stacked(Case::Same, false);
+    more_on_a(&w);
+    w.ok(&b, &["merge", "review/a"]);
+    assert_ok(&merge(&w, &b, &[]), "merge main");
+    w.ok(&b, &["land", "--ref", "review/b"]);
+    let (v, err) = named_of_a(&w, &b);
+    assert!(v.get("other_refs").is_none(), "{v}");
+    assert!(v.get("other_refs_checked").is_none(), "{v}");
+    assert!(!err.contains("note: this squash lands"), "{err}");
+    assert!(!err.contains("other review refs"), "{err}");
+}
+
+#[test]
+fn a_branch_that_undid_the_squashed_work_itself_is_told_only_what_its_files_lack() {
+    let (w, b) = stacked(Case::Same, true);
+    // B undoes A1 on its own before main reverts A's squash.
+    let a1 = w.head(&b, "review/a");
+    w.ok(&b, &["revert", &a1]);
+    w.ok(&b, &["land", "--ref", "review/b"]);
+    let (_, revert) = revert_squash(&w);
+    let out = merge(&w, &b, &[]);
+    assert_ok(&out, "merge main");
+    let err = stderr(&out);
+    // True whoever undid it: the merged files lack A's changes.
+    assert!(
+        err.contains("so the merged files do not hold the changes that squash landed"),
+        "{err}"
+    );
+    assert!(!err.contains("took"), "{err}");
+    assert!(err.contains(&format!("`leep revert {revert}`")), "{err}");
+    expect(&w, &b, "@", "l2", false, false);
+}
+
+#[test]
+fn a_conflicted_merge_says_the_revert_command_waits_for_the_commit() {
+    let (w, b) = stacked(Case::Same, true);
+    let (_, revert) = revert_squash(&w);
+    // main also adds its own b.txt, which conflicts with B's.
+    let m = w.wc("m");
+    fs::write(m.join("b.txt"), "m\n").unwrap();
+    w.commit(&m, "main's b.txt");
+    w.ok(&m, &["land"]);
+    let out = merge(&w, &b, &[]);
+    assert_eq!(out.status.code(), Some(5), "{}", stderr(&out));
+    let err = stderr(&out);
+    assert!(
+        err.contains("so the merge's result will not hold the changes that squash landed"),
+        "{err}"
+    );
+    assert!(
+        err.contains(&format!(
+            "once `leep commit` has finished the merge, `leep revert {revert}` brings them back"
+        )),
+        "{err}"
+    );
+    // As said: the revert waits for the merge's commit, then works.
+    assert!(!w.run(&b, &["revert", &revert]).status.success());
+    w.ok(&b, &["resolve", "--ours", "b.txt"]);
+    w.ok(&b, &["commit", "-m", "merge main"]);
+    expect(&w, &b, "@", "l2", false, false);
+    assert_ok(&w.run(&b, &["revert", &revert]), "revert after the commit");
+    expect(&w, &b, "@", "a1", true, false);
+}

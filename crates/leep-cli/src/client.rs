@@ -2257,6 +2257,39 @@ impl Client {
         ]))
     }
 
+    /// [`Client::merge_base`], or with `counting` [`Client::merge_base_counting`],
+    /// sent once within `timeout` like [`Client::diff_page_once`]: for a
+    /// note that must not hold its command up.
+    pub fn merge_base_once(
+        &self,
+        a: &ChangesetId,
+        b: &ChangesetId,
+        counting: bool,
+        timeout: Duration,
+    ) -> Result<MergeBaseResponse> {
+        let mut query = vec![("a", a.to_string()), ("b", b.to_string())];
+        if counting {
+            query.push(("squashes", "1".to_string()));
+        }
+        let req = self.http.get(self.url("/v1/merge-base")).query(&query);
+        self.json_once(req, timeout)
+    }
+
+    /// `GET /v1/refs`, sent once within `timeout`.
+    pub fn refs_once(&self, timeout: Duration) -> Result<RefsResponse> {
+        self.json_once(self.http.get(self.url("/v1/refs")), timeout)
+    }
+
+    /// The first `limit` entries of `id`'s log, full, sent once within
+    /// `timeout`.
+    pub fn log_once(&self, id: &ChangesetId, limit: u32, timeout: Duration) -> Result<LogResponse> {
+        let req = self
+            .http
+            .get(self.url(&format!("/v1/log/{id}")))
+            .query(&[("limit", limit.to_string())]);
+        self.json_once(req, timeout)
+    }
+
     /// `GET /v1/git/style` (ADR 0090).
     pub fn git_style(&self) -> Result<leep_core::api::GitStyleResponse> {
         self.json(self.http.get(self.url("/v1/git/style")))
