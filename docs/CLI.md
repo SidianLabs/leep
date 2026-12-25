@@ -2814,10 +2814,14 @@ overwritten, and an edit that keeps a file's size and modification time
 not seen. `restore` writes the files you name without these checks, but
 before its first write it looks at what stands in the way: a folder where
 it puts a file, or a file or link where a file needs a folder. One that
-holds only tracked, unchanged files the restore removes (`--source` with
-a file where the working copy has a folder) is removed first; anything
-else stops it, even with `--force`, naming the path, and nothing is
-written. A link in the way is never followed.
+holds only what the restore removes anyway is removed first: tracked,
+unchanged files (`--source` with a file where the working copy has a
+folder), and with `--force` the new files the paths cover. `leep stash`
+does the same with the new files it saves. Anything else (an ignored
+file, a new file the paths leave out) stops it, naming the path, and
+nothing is written or removed; a stash then keeps its entry, so
+`leep stash drop` and stash again once the path is clear. A link in the
+way is never followed; with `--force` and named, the link itself goes.
 A writing command clears `.leep/tmp` when it starts, which is safe because
 the working copy lock keeps two from writing at once; where locks do not
 work (some network file systems), two writing commands run together can

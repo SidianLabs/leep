@@ -159,7 +159,7 @@ pub fn run(ctx: &mut Ctx, args: &RestoreArgs) -> Result<i32> {
                     }
                 }
             }
-            let mut done = discard(ctx, &picked, args.force)?;
+            let mut done = discard(ctx, &picked, args.force, AGAIN)?;
             done.were_deleted = picked
                 .iter()
                 .filter(|e| e.change == Change::Deleted && done.restored.contains(&e.path))
@@ -175,7 +175,13 @@ pub fn run(ctx: &mut Ctx, args: &RestoreArgs) -> Result<i32> {
 /// Put the base content back for each entry. New files (not in the base) are
 /// deleted only if `remove_new`. State is saved even when a write fails, so
 /// finished work is not mistaken for local edits.
-pub fn discard(ctx: &mut Ctx, entries: &[StatusEntry], remove_new: bool) -> Result<Discarded> {
+/// `again` ends the hint of a refusal: what to run once the path is clear.
+pub fn discard(
+    ctx: &mut Ctx,
+    entries: &[StatusEntry],
+    remove_new: bool,
+    again: &str,
+) -> Result<Discarded> {
     let mut done = Discarded::default();
     // Fetch first: a network failure must not leave a half-restored tree.
     for e in entries {
@@ -183,14 +189,24 @@ pub fn discard(ctx: &mut Ctx, entries: &[StatusEntry], remove_new: bool) -> Resu
             ctx.cache.fetch(&ctx.client, &f.content)?;
         }
     }
-    // Only new files are removed here, and those are never taken for files
-    // a folder in the way may hold: nothing goes first.
+    // With `remove_new`, the new files among `entries` go first: the user
+    // named them (or stash saved them), so one may stand where a folder is
+    // needed, or fill a folder where a file goes. Anything else in the way
+    // (an ignored file, a new file the paths do not cover) refuses. The set
+    // is what status saw; there is no second look before a removal, so a
+    // new file changed since is removed as it is then, as before this
+    // check.
+    let going: HashSet<&str> = entries
+        .iter()
+        .filter(|e| remove_new && !ctx.wc.state.files.contains_key(&e.path))
+        .map(|e| e.path.as_str())
+        .collect();
     let writes: Vec<&str> = entries
         .iter()
         .filter(|e| ctx.wc.state.files.contains_key(&e.path))
         .map(|e| e.path.as_str())
         .collect();
-    in_the_way(&ctx.wc, &writes, &HashSet::new())?;
+    in_the_way(&ctx.wc, &writes, &going, again)?;
     // Removals first, so a folder they empty is gone before a file is
     // written where it stood.
     let mut order: Vec<&StatusEntry> = entries.iter().collect();
@@ -421,7 +437,7 @@ fn from_source(
         .filter(|(_, w)| w.is_some())
         .map(|(p, _)| p.as_str())
         .collect();
-    in_the_way(&ctx.wc, &writes, &going)?;
+    in_the_way(&ctx.wc, &writes, &going, AGAIN)?;
     for (_, w) in &plan {
         if let Some(w) = w {
             ctx.cache.fetch(&ctx.client, &w.content)?;
@@ -460,6 +476,9 @@ fn from_source(
     Ok(done)
 }
 
+/// The end of a restore's refusal hint.
+const AGAIN: &str = "then run the restore again";
+
 /// How many of the files in the way a refusal names.
 const NAMED: usize = 5;
 
@@ -469,7 +488,12 @@ const NAMED: usize = 5;
 /// files in `going`, which this restore removes first; a link is never
 /// followed. One lstat a path and a parent, and a walk of a folder in the
 /// way.
-fn in_the_way(wc: &crate::state::WorkCopy, writes: &[&str], going: &HashSet<&str>) -> Result<()> {
+fn in_the_way(
+    wc: &crate::state::WorkCopy,
+    writes: &[&str],
+    going: &HashSet<&str>,
+    again: &str,
+) -> Result<()> {
     for p in writes {
         let mut at = 0;
         while let Some(i) = p[at..].find('/') {
@@ -487,10 +511,10 @@ fn in_the_way(wc: &crate::state::WorkCopy, writes: &[&str], going: &HashSet<&str
                     let q = crate::fmt::one_line(q);
                     return Err(CliError::user(format!(
                         "{q} is {what} where {} needs a folder, and it is not tracked as it \
-                         stands, so the restore does not remove it; nothing was restored",
+                         stands, so it is not removed; nothing was written or removed",
                         crate::fmt::one_line(p)
                     ))
-                    .with_hint(format!("move {q} away, then run the restore again")));
+                    .with_hint(format!("move {q} away, {again}")));
                 }
                 Err(_) => break,
             }
@@ -500,11 +524,11 @@ fn in_the_way(wc: &crate::state::WorkCopy, writes: &[&str], going: &HashSet<&str
         if !left.is_empty() {
             let p = crate::fmt::one_line(p);
             return Err(CliError::user(format!(
-                "{p} is a folder where the restore puts a file, and it holds files that are \
-                 not tracked or have changes: {}; nothing was restored",
+                "{p} is a folder where a file goes, and it holds files that are not tracked \
+                 or have changes: {}; nothing was written or removed",
                 left.join(", ")
             ))
-            .with_hint(format!("move them out of {p}, then run the restore again")));
+            .with_hint(format!("move them out of {p}, {again}")));
         }
     }
     Ok(())
