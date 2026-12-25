@@ -988,10 +988,14 @@ at both places. Changed lines in no item (a `use` line, a module's doc) are
 `outside`. Two items of one path in a file, such as two `cfg` variants of
 one function, are not paired: each is listed once per side it changed on,
 with its lines. Only Rust (`.rs`) is read. Any other file, and a Rust file
-that is binary, over 1 MiB, too deeply nested to parse safely, or does not
-parse, says `unknown` and why; it never changes the exit code. Without
-`--json`, the items replace the patch, so `-p --functions` is refused;
-with `--json` it gives both. Items made
+that is binary, a symbolic link, over 1 MiB, too deeply nested to parse
+safely, whose item names would pass 8 MiB, or that does not parse, says
+`unknown` and why; it never changes the exit code. A file whose content did
+not change (a change of mode only, an exact rename) has no items, in any
+language: nothing is printed under it, and its `items` and `hunks` are
+empty. Without `--json`, the items replace the patch, so `-p --functions`
+is refused, and so is `--binary --functions` without `--patch`; with
+`--json --patch` it gives both. Items made
 by a macro are not seen. Names are escaped for the terminal as paths are.
 With `--stat`, each file's items follow its stat line. `--json
 --functions` adds `functions`, beside the stat's fields, the patch or the

@@ -75,6 +75,16 @@ function the parser finds there.
   Leep's own files reach 314. proc-macro2's lexer and its drop of a token
   stream do not recurse. A thread that cannot be started leaves the file
   `unknown` (`no thread to read it`); at most 8 files are read at once.
+  A name holds the names around it, so a long outer name around many
+  items would grow as their product: the walk adds up the names' bytes
+  before it builds each, and past 8 MiB a side the file is `unknown`
+  (`names too long`). Leep's own files need at most 13 KB. Everything
+  else grows with the file or the change alone: which item holds a line
+  is a table built once, a hunk lists each item once, and the output names
+  each item once per side.
+- A symbolic link is `unknown` (`a symlink`), whatever its name. A file
+  whose content did not change (a change of mode, an exact rename) has no
+  items, and is not `unknown` in any language.
 - **Text.** In place of the patch, each file (` (new file)`,
   ` (deleted)`, ` (renamed from OLD)`), then its items indented,
   `STATUS ITEM`, escaped as paths are. With `--stat`, under each file's

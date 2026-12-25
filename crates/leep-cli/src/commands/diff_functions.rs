@@ -5,6 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use leep_core::FileKind;
 use serde::Serialize;
 
 use super::diff::Item;
@@ -141,6 +142,19 @@ pub fn file_items(item: &Item) -> FileItems {
         hunks: None,
         outside: false,
     };
+    // Nothing changed in the content (a change of mode, an exact rename):
+    // no items, whatever the file is.
+    if item.unchanged() {
+        out.items = Some(Vec::new());
+        out.hunks = Some(Vec::new());
+        return out;
+    }
+    let link = |k: Option<FileKind>| k == Some(FileKind::Symlink);
+    let (old_kind, new_kind) = item.kinds();
+    if link(old_kind) || link(new_kind) {
+        out.unknown = Some(Unknown::Symlink.reason());
+        return out;
+    }
     let sides = (side_items(old_path, old), side_items(&item.path, new));
     let (old_items, new_items) = match sides {
         (Ok(o), Ok(n)) => (o, n),

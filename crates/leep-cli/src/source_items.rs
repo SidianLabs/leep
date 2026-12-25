@@ -25,6 +25,12 @@ pub const MAX_BYTES: usize = 1 << 20;
 /// of the [`STACK`]. Leep's own files reach 314.
 pub const MAX_DEPTH: usize = 2000;
 
+/// The most bytes the names of one file's items may take. A name holds the
+/// names around it (`impl Client > fn run`), so a long outer name inside
+/// which many items sit would otherwise grow as their product. Leep's own
+/// files need at most 13 KB.
+pub const MAX_NAME_BYTES: usize = 8 << 20;
+
 /// The parse thread's stack: reserved, not committed, on every platform.
 const STACK: usize = 256 << 20;
 
@@ -51,6 +57,11 @@ pub enum Unknown {
     /// The parse thread could not be started (address space or threads
     /// exhausted): nothing about the file.
     NoThread,
+    /// The items' names, each holding the names around it, would pass
+    /// [`MAX_NAME_BYTES`].
+    NamesTooLong,
+    /// A symbolic link: its content is a path, not source.
+    Symlink,
 }
 
 impl Unknown {
@@ -63,6 +74,8 @@ impl Unknown {
             Unknown::TooDeep => "too deeply nested",
             Unknown::DoesNotParse => "does not parse",
             Unknown::NoThread => "no thread to read it",
+            Unknown::NamesTooLong => "names too long",
+            Unknown::Symlink => "a symlink",
         }
     }
 }
@@ -149,7 +162,10 @@ fn rust(src: &str) -> Result<Vec<SourceItem>, Unknown> {
     let file: syn::File = syn::parse2(tokens).map_err(|_| Unknown::DoesNotParse)?;
     let mut walk = Walk::default();
     walk.visit_file(&file);
-    Ok(walk.items)
+    match walk.too_long {
+        true => Err(Unknown::NamesTooLong),
+        false => Ok(walk.items),
+    }
 }
 
 /// An upper bound on how deep the syntax tree of `tokens` nests, and so on
@@ -282,6 +298,12 @@ pub fn depth_bound(tokens: TokenStream) -> usize {
 #[derive(Default)]
 struct Walk {
     path: Vec<String>,
+    /// The bytes of `path` joined with ` > `.
+    path_bytes: usize,
+    /// The bytes of the names made so far, and whether the next would
+    /// have passed [`MAX_NAME_BYTES`]: then the walk makes no more.
+    name_bytes: usize,
+    too_long: bool,
     items: Vec<SourceItem>,
 }
 
@@ -293,6 +315,18 @@ impl Walk {
         span: proc_macro2::Span,
         inside: impl FnOnce(&mut Self),
     ) {
+        // The size is known before the name is built, so a file cannot
+        // make leep build more than the limit.
+        let part_bytes = kind.len() + 1 + name.len();
+        let joined = match self.path.is_empty() {
+            true => part_bytes,
+            false => self.path_bytes + 3 + part_bytes,
+        };
+        if self.too_long || self.name_bytes + joined > MAX_NAME_BYTES {
+            self.too_long = true;
+            return;
+        }
+        self.name_bytes += joined;
         let part = format!("{kind} {name}");
         let full = match self.path.is_empty() {
             true => part.clone(),
@@ -304,9 +338,11 @@ impl Walk {
             start: span.start().line,
             end: span.end().line,
         });
+        let outer = std::mem::replace(&mut self.path_bytes, joined);
         self.path.push(part);
         inside(self);
         self.path.pop();
+        self.path_bytes = outer;
     }
 }
 
@@ -640,6 +676,33 @@ mod tests {
             " + 1".repeat(300)
         );
         assert_eq!(names(&ok), [("fn f".to_string(), 1, 1)]);
+    }
+
+    /// A long outer name with many items inside it, and many items deep
+    /// in nested modules: the names would hold the outer names once per
+    /// item, so past [`MAX_NAME_BYTES`] the file is refused before they
+    /// are built.
+    #[test]
+    fn names_that_repeat_their_outer_names_are_bounded() {
+        let wide = format!(
+            "mod {} {{ {} }}",
+            "m".repeat(100_000),
+            "fn a(){}\n".repeat(5000)
+        );
+        let deep = format!(
+            "{}{}{}",
+            "mod m {".repeat(450),
+            "fn a(){}\n".repeat(5000),
+            "}".repeat(450)
+        );
+        for src in [&wide, &deep] {
+            let started = std::time::Instant::now();
+            assert_eq!(find("x.rs", src.as_bytes()), Err(Unknown::NamesTooLong));
+            assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        }
+        // Under the limit, the same shapes are read.
+        let fewer = format!("mod {} {{ fn a(){{}} }}", "m".repeat(100_000));
+        assert_eq!(find("x.rs", fewer.as_bytes()).unwrap().len(), 2);
     }
 
     /// Just under the limit, the deepest shape per token parses on the

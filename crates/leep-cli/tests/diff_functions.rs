@@ -444,3 +444,74 @@ fn a_patch_with_functions_needs_json() {
         text(&out.stderr)
     );
 }
+
+/// A link named like Rust is not read as Rust; a file whose bytes did not
+/// change (a mode change, an exact rename) has no items and is not
+/// unknown, whatever its language.
+#[test]
+fn links_and_unchanged_content() {
+    let env = Env::new();
+    let (link, exe) = (FileKind::Symlink, FileKind::Executable);
+    let a = env.mock.seed(
+        Some(env.head),
+        &[
+            ("src/link.rs", "target.rs", link),
+            ("src/mode.rs", "fn m() {}\n", REG),
+            ("notes/mode.md", "x\n", REG),
+            ("src/moved.rs", "fn moved() {}\n", REG),
+            ("notes/moved.md", "y\n", REG),
+        ],
+        &[],
+    );
+    let b = env.mock.seed(
+        Some(a),
+        &[
+            ("src/link.rs", "other.rs", link),
+            ("src/mode.rs", "fn m() {}\n", exe),
+            ("notes/mode.md", "x\n", exe),
+            ("src/elsewhere.rs", "fn moved() {}\n", REG),
+            ("notes/elsewhere.md", "y\n", REG),
+        ],
+        &["src/moved.rs", "notes/moved.md"],
+    );
+    let (a, b) = (a.to_string(), b.to_string());
+    let out = env.run(&["diff", "--functions", &a, &b]);
+    let stdout = text(&out.stdout);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert!(
+        stdout.contains("src/link.rs\n    unknown  (a symlink)\n"),
+        "{stdout}"
+    );
+    for file in [
+        "src/mode.rs\n",
+        "notes/mode.md\n",
+        "src/elsewhere.rs (renamed from src/moved.rs)\n",
+        "notes/elsewhere.md (renamed from notes/moved.md)\n",
+    ] {
+        let at = stdout
+            .find(file)
+            .unwrap_or_else(|| panic!("{file}: {stdout}"));
+        let after = &stdout[at + file.len()..];
+        assert!(!after.starts_with("    "), "nothing under {file}: {stdout}");
+    }
+    let out = env.run(&["--json", "diff", "--functions", &a, &b]);
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let files = v["functions"].as_array().unwrap();
+    let mode = files.iter().find(|f| f["path"] == "notes/mode.md").unwrap();
+    assert_eq!(mode["unknown"], Value::Null, "{mode}");
+    assert_eq!(mode["items"], serde_json::json!([]));
+    assert_eq!(mode["hunks"], serde_json::json!([]));
+}
+
+/// `--binary` changes only the patch, which the items replace.
+#[test]
+fn binary_with_functions_needs_the_patch() {
+    let env = Env::new();
+    let out = env.run(&["diff", "--binary", "--functions", &env.head.to_string()]);
+    assert_ne!(out.status.code(), Some(0));
+    assert!(
+        text(&out.stderr).contains("--json --patch"),
+        "{}",
+        text(&out.stderr)
+    );
+}

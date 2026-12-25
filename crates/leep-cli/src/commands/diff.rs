@@ -180,6 +180,12 @@ impl View {
 }
 
 pub fn run(ctx: &Ctx, args: &DiffArgs) -> Result<i32> {
+    if args.binary && args.functions && !args.patch {
+        return Err(CliError::user(
+            "--binary changes the patch, which --functions prints in place of; \
+             add --json --patch to have both",
+        ));
+    }
     if args.patch && args.functions && !ctx.json {
         return Err(CliError::user(
             "--functions prints the items in place of the patch; \
@@ -358,6 +364,14 @@ pub struct Item {
     pub from: Option<(String, u8)>,
     old: Content,
     new: Content,
+    /// Both sides hold the same bytes (a change of mode only, an exact
+    /// rename), whether or not they were read.
+    unchanged: bool,
+}
+
+/// Whether both sides are there with the same bytes, read.
+fn same(old: &Content, new: &Content) -> bool {
+    matches!((old, new), (Some((o, _)), Some((n, _))) if o == n)
 }
 
 impl Item {
@@ -393,6 +407,19 @@ impl Item {
     /// The new side's bytes: `None` for a file deleted.
     pub fn new_bytes(&self) -> Option<&[u8]> {
         side(&self.new).map(|(d, _)| d)
+    }
+
+    /// The kind of each side, where it is there.
+    pub fn kinds(&self) -> (Option<FileKind>, Option<FileKind>) {
+        (
+            self.old.as_ref().map(|(_, k)| *k),
+            self.new.as_ref().map(|(_, k)| *k),
+        )
+    }
+
+    /// See [`Item::unchanged`].
+    pub fn unchanged(&self) -> bool {
+        self.unchanged
     }
 
     pub fn stat(&self) -> FileStat {
@@ -572,18 +599,26 @@ fn working_items(
         };
         let now = e.now.as_ref().map(|n| n.content);
         items.push(match moved_to.get(e.path.as_str()) {
-            Some(r) if e.change == Change::Added => Item {
-                path: e.path.clone(),
-                from: Some((r.from.to_string(), r.similarity)),
-                old: old_of(r.from.as_str(), &new, now)?,
-                new,
-            },
-            _ => Item {
-                path: e.path.clone(),
-                from: None,
-                old: old_of(&e.path, &new, now)?,
-                new,
-            },
+            Some(r) if e.change == Change::Added => {
+                let old = old_of(r.from.as_str(), &new, now)?;
+                Item {
+                    path: e.path.clone(),
+                    from: Some((r.from.to_string(), r.similarity)),
+                    unchanged: same(&old, &new),
+                    old,
+                    new,
+                }
+            }
+            _ => {
+                let old = old_of(&e.path, &new, now)?;
+                Item {
+                    path: e.path.clone(),
+                    from: None,
+                    unchanged: same(&old, &new),
+                    old,
+                    new,
+                }
+            }
         });
     }
     Ok((items, found.renames, not_utf8))
@@ -730,6 +765,7 @@ impl Pending<'_> {
             from: self.from.map(|(f, s)| (f.to_string(), s)),
             old: side(self.old)?,
             new: side(self.new)?,
+            unchanged: !read,
         })
     }
 }
