@@ -34,13 +34,20 @@ fn file_token(name: &str) -> String {
 fn auth() -> Auth {
     static KEY: std::sync::OnceLock<(String, String)> = std::sync::OnceLock::new();
     let (secret, public) = KEY.get_or_init(|| leep_server::signed::generate_key().unwrap());
-    let tokens: Vec<_> = FILE_NAMES
+    let mut tokens: Vec<_> = FILE_NAMES
         .iter()
         .map(|n| {
             serde_json::json!({ "name": n, "role": "write", "hash": hash_token(&file_token(n)),
                                 "spawn": *n == "orch" })
         })
         .collect();
+    // A read token, and a write token that may not review.
+    tokens.push(serde_json::json!({ "name": "reader", "role": "read",
+                                    "hash": hash_token(&file_token("reader")) }));
+    tokens.push(
+        serde_json::json!({ "name": "noreview", "role": "write", "review": false,
+                                    "hash": hash_token(&file_token("noreview")) }),
+    );
     Auth::parse(
         &serde_json::json!({
             "tokens": tokens,
@@ -92,6 +99,7 @@ impl Api {
             leep_server::router_with_review(repo.clone(), 1 << 20, Some(auth()), None, Some(svc));
         let tokens = FILE_NAMES
             .iter()
+            .chain(&["reader", "noreview"])
             .map(|n| (n.to_string(), file_token(n)))
             .collect();
         let mut api = Api { app, repo, tokens };
@@ -150,6 +158,41 @@ impl Api {
                     size: text.len() as u64,
                 },
             )]),
+            extra: BTreeMap::new(),
+        };
+        self.repo.create_changeset_by(cs, by).await.unwrap()
+    }
+
+    /// [`Api::commit`] writing every one of `files`.
+    async fn commit_files(
+        &self,
+        parents: &[ChangesetId],
+        by: Option<&str>,
+        files: &[(String, String)],
+    ) -> ChangesetId {
+        let mut changes = BTreeMap::new();
+        for (path, text) in files {
+            let content = self
+                .repo
+                .blobs()
+                .put(Bytes::copy_from_slice(text.as_bytes()))
+                .await
+                .unwrap();
+            changes.insert(
+                RepoPath::new(path).unwrap(),
+                FileChange::Modify {
+                    content,
+                    kind: FileKind::Regular,
+                    size: text.len() as u64,
+                },
+            );
+        }
+        let cs = Changeset {
+            parents: parents.to_vec(),
+            author: "anyone <a@b>".into(),
+            timestamp: 1,
+            message: "m".into(),
+            changes,
             extra: BTreeMap::new(),
         };
         self.repo.create_changeset_by(cs, by).await.unwrap()
@@ -267,11 +310,15 @@ impl Api {
     }
 
     async fn read<T: serde::de::DeserializeOwned>(&self, uri: &str) -> T {
+        self.read_as(uri, "other").await
+    }
+
+    async fn read_as<T: serde::de::DeserializeOwned>(&self, uri: &str, who: &str) -> T {
         let req = Request::builder()
             .uri(uri)
             .header(
                 header::AUTHORIZATION,
-                format!("Bearer {}", self.tokens["other"]),
+                format!("Bearer {}", self.tokens[who]),
             )
             .body(Body::empty())
             .unwrap();
@@ -632,4 +679,88 @@ fn the_policy_file_takes_lineage_strictly() {
         .err()
         .unwrap();
     assert!(e.contains("unknown field"), "{e}");
+}
+
+/// `approvable` says, to a write token, whether one of a pending path's
+/// owners may approve it now: a reviewing token or a delegated identity
+/// with the grant, outside the author's lineage. It agrees with what `POST
+/// /v1/review-requests` tells the same caller about each owner. A read
+/// token, a path without owners and an approved path get nothing.
+#[tokio::test]
+async fn approvable_says_whether_an_owner_may_approve() {
+    let api = Api::new(r#"{ "refs": ["main"] }"#).await;
+    let main = api.repo.meta().get_ref("main").await.unwrap().unwrap();
+    // One directory per kind of owner; `x` has none.
+    let owners = [
+        ("token", "other"),
+        ("delegated", "orch/w2"),
+        ("unknown", "nobody"),
+        ("no-review", "noreview"),
+        ("lineage", "orch"),
+    ];
+    let mut files: Vec<(String, String)> = owners
+        .iter()
+        .map(|(d, o)| (format!("{d}/OWNERS"), format!("{o}\n")))
+        .collect();
+    files.extend(
+        owners
+            .iter()
+            .map(|(d, _)| (format!("{d}/f"), "0\n".to_string())),
+    );
+    let head = api.commit_files(&[main], None, &files).await;
+    assert!(api
+        .repo
+        .meta()
+        .cas_ref("main", Some(main), Some(head))
+        .await
+        .unwrap());
+    let mut changed: Vec<(String, String)> = owners
+        .iter()
+        .map(|(d, _)| (format!("{d}/f"), "1\n".to_string()))
+        .collect();
+    changed.push(("x".into(), "1\n".into()));
+    let c = api.commit_files(&[head], Some("orch/w1"), &changed).await;
+
+    let uri = format!("/v1/changesets/{c}/review-status?ref=main");
+    let st: ReviewStatusResponse = api.read(&uri).await;
+    let of = |st: &ReviewStatusResponse, p: &str| {
+        st.paths
+            .iter()
+            .find(|q| q.path.as_str() == p)
+            .unwrap_or_else(|| panic!("{p} in {st:?}"))
+            .approvable
+    };
+    let want = [
+        ("token", Some(true)),
+        ("delegated", Some(true)),
+        ("unknown", Some(false)),
+        ("no-review", Some(false)),
+        ("lineage", Some(false)),
+    ];
+    for (d, w) in want {
+        assert_eq!(of(&st, &format!("{d}/f")), w, "{d}");
+    }
+    assert_eq!(of(&st, "x"), None, "no owners: any reviewer");
+
+    // The same, owner by owner, from a review request by a write token.
+    for ((d, owner), (_, w)) in owners.iter().zip(want) {
+        let r = api.ask(c, "orchid", &[owner]).await;
+        assert_eq!(
+            r.status == StatusCode::OK,
+            w == Some(true),
+            "{d}: {} {}",
+            r.status,
+            String::from_utf8_lossy(&r.body)
+        );
+    }
+
+    // A read token is told nothing.
+    let st: ReviewStatusResponse = api.read_as(&uri, "reader").await;
+    assert!(st.paths.iter().all(|p| p.approvable.is_none()), "{st:?}");
+
+    // An approved path is not asked about.
+    ok(&api.review(c, "other", Verdict::Approve).await);
+    let st: ReviewStatusResponse = api.read(&uri).await;
+    assert_eq!(of(&st, "token/f"), None);
+    assert_eq!(of(&st, "unknown/f"), Some(false));
 }

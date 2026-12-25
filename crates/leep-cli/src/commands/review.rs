@@ -450,7 +450,9 @@ fn report(r: &Remote, resp: &ReviewStatusResponse) -> Result<()> {
 }
 
 /// A predicate: "not approved" is exit 1, not an error (ADR 0034). A
-/// changeset the ref already holds has nothing left to wait for.
+/// changeset the ref already holds has nothing left to wait for. A ref
+/// whose land does not judge reviews changes nothing here: the verdict is
+/// still the reviewers' answer, which whoever asked for it waits for.
 fn status_exit(resp: &ReviewStatusResponse) -> i32 {
     if resp.approved || landed(resp) {
         exit::OK
@@ -459,12 +461,31 @@ fn status_exit(resp: &ReviewStatusResponse) -> i32 {
     }
 }
 
+/// The note for a ref whose land does not wait for reviews (an older
+/// server does not say). The verdict beside it is still the reviewers'.
+pub fn no_review_required(resp: &ReviewStatusResponse) -> Option<String> {
+    (resp.review_required == Some(false) && !landed(resp)).then(|| {
+        format!(
+            "{} requires no review: a land there does not wait for one",
+            one_line(&resp.target_ref)
+        )
+    })
+}
+
 fn landed(resp: &ReviewStatusResponse) -> bool {
     resp.on_refs.contains(&resp.target_ref)
 }
 
 fn rejected(resp: &ReviewStatusResponse) -> bool {
     resp.paths.iter().any(|p| p.rule == "rejected")
+}
+
+/// The first path none of whose owners can approve it now: waiting cannot
+/// help (only a write token is told).
+fn unapprovable(resp: &ReviewStatusResponse) -> Option<&PathReview> {
+    resp.paths
+        .iter()
+        .find(|p| p.rule == "pending" && p.approvable == Some(false))
 }
 
 /// How `--wait` paces its questions: the first after `first`, each later
@@ -498,10 +519,18 @@ pub fn wait(r: &Remote, id: ChangesetId, target: &str, b: &Backoff) -> Result<i3
     let mut said = false;
     loop {
         let resp = r.client.review_status(&id, target)?;
-        if resp.approved || landed(&resp) || rejected(&resp) {
+        let done = resp.approved || landed(&resp);
+        if done || rejected(&resp) || unapprovable(&resp).is_some() {
             report(r, &resp)?;
-            if rejected(&resp) && !resp.approved && !landed(&resp) {
-                eprintln!("stopped waiting: {} was rejected for {target}", short(id));
+            if !done {
+                if rejected(&resp) {
+                    eprintln!("stopped waiting: {} was rejected for {target}", short(id));
+                } else if let Some(p) = unapprovable(&resp) {
+                    eprintln!(
+                        "stopped waiting: none of the owners of {} can approve it now",
+                        one_line(p.path.as_str())
+                    );
+                }
             }
             return Ok(status_exit(&resp));
         }
@@ -517,6 +546,9 @@ pub fn wait(r: &Remote, id: ChangesetId, target: &str, b: &Backoff) -> Result<i3
         }
         if !said {
             said = true;
+            if let Some(line) = no_review_required(&resp) {
+                eprintln!("{line}");
+            }
             let pending = resp.paths.iter().filter(|p| p.rule == "pending").count();
             eprintln!(
                 "waiting for approval of {} for {target} ({} pending{})...",
@@ -594,6 +626,7 @@ pub fn status_lines_with(
             one_line(&resp.target_ref)
         ));
     } else {
+        out.extend(no_review_required(resp).map(|l| format!("  {l}")));
         for p in &resp.paths {
             let (state, why) = path_state(p);
             out.push(format!(
@@ -739,6 +772,9 @@ pub(crate) fn path_state(p: &PathReview) -> (&'static str, String) {
             why.push_str(&note);
         }
     }
+    if p.approvable == Some(false) {
+        why.push_str("; none of its owners can approve it now");
+    }
     (state, why)
 }
 
@@ -750,7 +786,28 @@ fn path_rule_state(p: &PathReview) -> (&'static str, String) {
         "owner"
     };
     let rejected = || {
-        let mut why = format!("rejected by {}", who(&p.rejected_by));
+        // A review that cannot be read counts as a rejection, as the land's
+        // refusal words it.
+        let (lost, given): (Vec<String>, Vec<String>) = p
+            .rejected_by
+            .iter()
+            .cloned()
+            .partition(|n| p.unreadable_by.contains(n));
+        let mut parts = Vec::new();
+        if !given.is_empty() {
+            parts.push(format!("rejected by {}", who(&given)));
+        }
+        match lost.as_slice() {
+            [] => {}
+            [one] => parts.push(format!(
+                "has a review by {one} that cannot be read; {one} must give it again"
+            )),
+            many => parts.push(format!(
+                "has reviews by {} that cannot be read; each must give theirs again",
+                who(many)
+            )),
+        }
+        let mut why = parts.join("; ");
         if !p.approved_by.is_empty() {
             why.push_str(&format!("; approved by {}", who(&p.approved_by)));
         }
@@ -901,6 +958,8 @@ mod tests {
     fn path(p: &str, rule: &str, owners: &[&str], ok: &[&str], no: &[&str]) -> PathReview {
         let v = |s: &[&str]| s.iter().map(|x| x.to_string()).collect();
         PathReview {
+            approvable: None,
+            unreadable_by: Vec::new(),
             path: RepoPath::new(p).unwrap(),
             rule: rule.into(),
             owners: v(owners),
@@ -912,6 +971,92 @@ mod tests {
             owners_files: vec![],
             carry_source: None,
         }
+    }
+
+    fn resp(paths: Vec<PathReview>, required: Option<bool>) -> ReviewStatusResponse {
+        ReviewStatusResponse {
+            changeset: id(),
+            target_ref: "main".into(),
+            approved: false,
+            paths,
+            on_refs: vec![],
+            origins: vec![],
+            refused: None,
+            review_required: required,
+        }
+    }
+
+    #[test]
+    fn a_ref_that_requires_no_review_keeps_the_verdict() {
+        // The policy is a note beside the verdict, which is still the
+        // reviewers' answer: not approved, PENDING, exit 1.
+        let r = resp(vec![path("a", "pending", &["bob"], &[], &[])], Some(false));
+        let lines = status_lines(&r);
+        assert!(lines[0].ends_with(": not approved"), "{lines:?}");
+        assert_eq!(
+            lines[1],
+            "  main requires no review: a land there does not wait for one"
+        );
+        assert!(lines[2].starts_with("  PENDING  a"), "{lines:?}");
+        assert_eq!(status_exit(&r), exit::USER);
+        let mut ok = r.clone();
+        ok.approved = true;
+        assert!(status_lines(&ok)[0].ends_with(": approved"));
+        assert_eq!(status_exit(&ok), exit::OK);
+        // Where the policy requires review, or an older server does not
+        // say, there is no note.
+        for required in [Some(true), None] {
+            let other = resp(vec![path("a", "pending", &["bob"], &[], &[])], required);
+            assert_eq!(
+                status_lines(&other),
+                lines[..1]
+                    .iter()
+                    .chain(&lines[2..])
+                    .cloned()
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(no_review_required(&other), None);
+            assert_eq!(status_exit(&other), exit::USER);
+        }
+        // Once the ref holds the changeset, the landed line says it all.
+        let mut held = r.clone();
+        held.on_refs = vec!["main".into()];
+        assert_eq!(no_review_required(&held), None);
+    }
+
+    #[test]
+    fn an_unreadable_review_is_named_as_the_land_names_it() {
+        let mut p = path(
+            "a",
+            "rejected",
+            &["bob", "mallory"],
+            &[],
+            &["bob", "mallory"],
+        );
+        p.unreadable_by = vec!["mallory".into()];
+        let (state, why) = path_state(&p);
+        assert_eq!(state, "REJECTED");
+        assert_eq!(
+            why,
+            "rejected by bob; has a review by mallory that cannot be read; mallory must give \
+             it again"
+        );
+    }
+
+    #[test]
+    fn a_path_nobody_can_approve_says_so_and_stops_a_wait() {
+        let mut p = path("a", "pending", &["ghost"], &[], &[]);
+        p.approvable = Some(false);
+        let (_, why) = path_state(&p);
+        assert!(
+            why.ends_with("; none of its owners can approve it now"),
+            "{why}"
+        );
+        let r = resp(vec![p], Some(true));
+        assert!(unapprovable(&r).is_some());
+        let mut ok = path("b", "pending", &["bob"], &[], &[]);
+        ok.approvable = Some(true);
+        assert!(unapprovable(&resp(vec![ok], Some(true))).is_none());
     }
 
     #[test]
@@ -952,6 +1097,7 @@ mod tests {
     #[test]
     fn status_says_what_each_path_needs() {
         let resp = ReviewStatusResponse {
+            review_required: None,
             changeset: id(),
             target_ref: "main".into(),
             approved: false,
@@ -1004,6 +1150,7 @@ mod tests {
     #[test]
     fn empty_status_says_so() {
         let resp = ReviewStatusResponse {
+            review_required: None,
             changeset: id(),
             target_ref: "main".into(),
             approved: true,
@@ -1049,6 +1196,7 @@ mod tests {
     #[test]
     fn a_landed_changeset_says_so_instead_of_not_approved() {
         let mut resp = ReviewStatusResponse {
+            review_required: None,
             changeset: id(),
             target_ref: "main".into(),
             approved: false,
@@ -1083,6 +1231,7 @@ mod tests {
     #[test]
     fn a_status_for_another_ref_names_the_default_one() {
         let mut resp = ReviewStatusResponse {
+            review_required: None,
             changeset: id(),
             target_ref: "review/x".into(),
             approved: false,
@@ -1230,6 +1379,7 @@ mod tests {
             not_counted: Vec::new(),
         };
         let resp = ReviewStatusResponse {
+            review_required: None,
             changeset: id(),
             target_ref: "main".into(),
             approved: false,
@@ -1311,6 +1461,7 @@ mod tests {
             ]
         );
         let st = ReviewStatusResponse {
+            review_required: None,
             changeset: id(),
             target_ref: "main".into(),
             approved: false,

@@ -163,6 +163,14 @@ pub fn entry_lines(
         }
         out.push(line);
     }
+    // The policy is said once, beside the states: an entry a land would
+    // not wait for is still "needs review" until its reviewers answer.
+    out.extend(
+        status
+            .iter()
+            .find_map(|(_, st)| super::review::no_review_required(st))
+            .map(|l| format!("  {l}")),
+    );
     let rest = range.len().saturating_sub(max);
     if rest > 0 || range.truncated {
         out.push(format!(
@@ -244,6 +252,8 @@ mod tests {
             target_ref: "main".into(),
             approved,
             paths: vec![PathReview {
+                approvable: None,
+                unreadable_by: Vec::new(),
                 path: RepoPath::new("src/a.rs").unwrap(),
                 rule: rule.into(),
                 owners: owners.iter().map(|s| s.to_string()).collect(),
@@ -262,6 +272,7 @@ mod tests {
             on_refs: vec![],
             origins: vec![],
             refused: None,
+            review_required: None,
         }
     }
 
@@ -308,6 +319,36 @@ mod tests {
         assert!(lines[0].contains("c subject"), "{}", lines[0]);
         assert!(lines[1].contains("needs review"), "{}", lines[1]);
         assert_eq!(lines[2], "  ... 1 more");
+    }
+
+    #[test]
+    fn a_ref_that_requires_no_review_is_a_note_not_a_state() {
+        let r = Range {
+            target_ref: "main".into(),
+            entries: vec![e("b", false), e("a", false)],
+            base: None,
+            truncated: false,
+        };
+        let mut st = vec![
+            (id("b"), status(id("b"), false, "pending", &["rhea"])),
+            (id("a"), status(id("a"), true, "owner", &[])),
+        ];
+        for (_, s) in &mut st {
+            s.review_required = Some(false);
+        }
+        let lines = entry_lines(&r, &st, 10);
+        assert!(lines[0].contains("needs review"), "{lines:?}");
+        assert!(lines[1].contains("approved"), "{lines:?}");
+        assert_eq!(
+            lines[2..],
+            ["  main requires no review: a land there does not wait for one"]
+        );
+        // Who to ask is still who has not answered.
+        assert_eq!(pending_owners(&st, "ada"), ["rhea"]);
+        for (_, s) in &mut st {
+            s.review_required = None;
+        }
+        assert_eq!(entry_lines(&r, &st, 10).len(), 2);
     }
 
     #[test]
