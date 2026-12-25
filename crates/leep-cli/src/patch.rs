@@ -1977,6 +1977,7 @@ mod tests {
             "\u{2066}a\u{2069}/\u{2028}b",
             "tab\there",
             "q\"uote\\",
+            "\x07\x08\x0b\x0c\r\n\x01\x7f",
             "שלום\u{200f}/é 🙂",
         ] {
             let quoted = crate::fmt::quote_path("a/", p);

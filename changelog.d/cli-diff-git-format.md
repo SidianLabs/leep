@@ -11,3 +11,6 @@
   a revision (beside the server's answer) and for the working copy.
 - **Changed.** An exact rename or a change of mode only downloads no
   content to print.
+- **Changed.** A quoted path in a patch header writes the bell, backspace,
+  vertical tab and form feed as git does (`\a`, `\b`, `\v`, `\f`), not in
+  octal.

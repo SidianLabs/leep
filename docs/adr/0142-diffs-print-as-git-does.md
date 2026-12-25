@@ -23,10 +23,14 @@ One writer (`leep_cli::fmt::git_block`) prints every block of `leep diff`
 (working copy and revisions), `leep show -p` and `leep review show --diff`
 as `git diff -M` prints it:
 
-- Every block starts with `diff --git a/P b/P`. Paths are quoted as before:
-  C-quoted with octal escapes where a control character, `"`, `\`, a
-  bidirectional mark or a separator needs it, UTF-8 left as it is (git
-  with `core.quotePath=false`). `git apply` reads both.
+- Every block starts with `diff --git a/P b/P`. Paths are C-quoted where
+  a control character, `"`, `\`, a bidirectional mark or a separator
+  needs it, with git's escapes: `\a` `\b` `\t` `\n` `\v` `\f` `\r` `\"`
+  `\\`, octal for the other control characters and for the bytes of a
+  mark or separator. Other UTF-8 is left as it is, which is git with
+  `core.quotePath=false`; git's default writes every non-ASCII byte in
+  octal. "As git prints it" here means git with that setting. `git apply`
+  reads both.
 - Then git's header lines, in git's order, modes in octal (`100644`,
   `100755`, `120000`): `old mode`/`new mode`; `deleted file mode`/`new
   file mode`; `similarity index N%`, `rename from`, `rename to`; and
@@ -72,8 +76,13 @@ headers, moves to the same writer in a change of its own.
 - `git apply` and `leep apply` take the same patch. A test makes one tree
   with every kind of change in a scratch git repository and in a working
   copy, compares `leep diff` with `git diff -M` block by block, and applies
-  leep's patch with both. git there reads no settings of the machine's; a
-  missing git skips it, except in CI.
+  leep's patch with both; smaller trees do the same for carriage returns,
+  quoted names, a file that becomes a folder and back, a swap of two
+  names and a mode change of an empty file. git there reads no settings
+  of the machine's but `core.quotePath=false` and `core.autocrlf=false`; a
+  missing git skips it, except in CI. The test runs on Unix only (it makes
+  symbolic links and modes, and names Windows cannot hold); on Windows
+  the unit tests pinned to git's text cover the writer.
 - Scripts that looked for `renamed:` or `mode change` in `leep diff`
   output must read `rename from`/`rename to` and `old mode`/`new mode`.
   This is the text of the CLI, not a `/v1` shape.

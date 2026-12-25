@@ -242,10 +242,10 @@ fn split(patch: &str) -> Vec<String> {
     out
 }
 
-/// What `git diff` prints for the change from `before()` to `after()`.
-fn git_patch(git: &Git, binary: bool) -> String {
-    let repo = git.repo(&before());
-    put(repo.path(), &after());
+/// What `git diff` prints for the change from `before` to `after`.
+fn git_diff(git: &Git, before: &[Spec], after: &[Spec], binary: bool) -> String {
+    let repo = git.repo(before);
+    put(repo.path(), after);
     git.run(repo.path(), &["add", "-A"]);
     let mut args = vec!["diff", "--cached", "-M"];
     if binary {
@@ -266,7 +266,7 @@ fn the_working_copy_diff_is_what_git_prints() {
     let wc = working_copy(&mock, cache.path(), &before());
     put(wc.path(), &after());
     let ours = text(leep(cache.path(), wc.path(), &["diff"]));
-    let theirs = git_patch(&git, false);
+    let theirs = git_diff(&git, &before(), &after(), false);
     assert_eq!(
         blocks(&ours),
         blocks(&theirs),
@@ -283,7 +283,7 @@ fn a_revision_diff_is_what_git_prints() {
     put(wc.path(), &after());
     leep(cache.path(), wc.path(), &["commit", "-m", "after"]);
     let ours = text(leep(cache.path(), wc.path(), &["diff", "@"]));
-    let theirs = git_patch(&git, false);
+    let theirs = git_diff(&git, &before(), &after(), false);
     assert_eq!(
         blocks(&ours),
         blocks(&theirs),
@@ -314,7 +314,7 @@ fn a_binary_diff_has_gits_headers() {
     let wc = working_copy(&mock, cache.path(), &before());
     put(wc.path(), &after());
     let ours = text(leep(cache.path(), wc.path(), &["diff", "--binary"]));
-    let theirs = git_patch(&git, true);
+    let theirs = git_diff(&git, &before(), &after(), true);
     let heads = |p: &str| -> Vec<String> {
         blocks(p)
             .iter()
@@ -392,6 +392,117 @@ fn git_apply_and_leep_apply_take_leeps_patch() {
             );
         }
     }
+}
+
+/// leep's diff of the working copy from `before` to `after` is what git
+/// prints, and `git apply` and `leep apply` both take it. The diff, or
+/// `None` where git is missing.
+fn same_as_git(before: &[Spec], after: &[Spec]) -> Option<String> {
+    let git = Git::new()?;
+    let mock = Mock::start();
+    let cache = tempfile::tempdir().unwrap();
+    let wc = working_copy(&mock, cache.path(), before);
+    put(wc.path(), after);
+    let ours = text(leep(cache.path(), wc.path(), &["diff"]));
+    let theirs = git_diff(&git, before, after, false);
+    assert_eq!(
+        blocks(&ours),
+        blocks(&theirs),
+        "ours:\n{ours}\ngit:\n{theirs}"
+    );
+
+    let file = tempfile::NamedTempFile::new().unwrap();
+    fs::write(file.path(), &ours).unwrap();
+    let path = file.path().to_str().unwrap();
+    let want = {
+        let r = git.repo(after);
+        git.tree_of(r.path())
+    };
+    let repo = git.repo(before);
+    git.run(repo.path(), &["apply", "--check", path]);
+    git.run(repo.path(), &["apply", path]);
+    assert_eq!(git.tree_of(repo.path()), want, "git apply:\n{ours}");
+
+    let other = working_copy(&mock, cache.path(), before);
+    leep(cache.path(), other.path(), &["apply", path]);
+    let wanted = tempfile::tempdir().unwrap();
+    put(wanted.path(), after);
+    assert_eq!(
+        files_of(other.path()),
+        files_of(wanted.path()),
+        "leep apply"
+    );
+    Some(ours)
+}
+
+#[test]
+fn carriage_returns_are_kept() {
+    same_as_git(
+        &[("crlf.txt", R, b"1 a\r\n2 b\r\n3 c\r\n")],
+        &[("crlf.txt", R, b"1 a\r\n2 B\r\n3 c\r\n")],
+    );
+}
+
+/// git's short escapes (`\a`, `\b`, `\t`, `\n`, `\v`, `\f`, `\r`, `\"`,
+/// `\\`) and octal for other control characters.
+#[test]
+fn names_are_quoted_as_git_quotes_them() {
+    let names = [
+        "quo\"te.txt",
+        "back\\slash.txt",
+        "bell\x07.txt",
+        "bs\x08.txt",
+        "vt\x0b.txt",
+        "ff\x0c.txt",
+        "cr\r.txt",
+        "nl\n.txt",
+        "soh\x01.txt",
+        "del\x7f.txt",
+    ];
+    let before: Vec<Spec> = names.iter().map(|n| (*n, R, &b"1 x\n"[..])).collect();
+    let after: Vec<Spec> = names.iter().map(|n| (*n, R, &b"1 y\n"[..])).collect();
+    let Some(ours) = same_as_git(&before, &after) else {
+        return;
+    };
+    for line in [
+        "diff --git \"a/bell\\a.txt\" \"b/bell\\a.txt\"\n",
+        "--- \"a/bs\\b.txt\"\n",
+        "+++ \"b/vt\\v.txt\"\n",
+        "+++ \"b/ff\\f.txt\"\n",
+        "+++ \"b/soh\\001.txt\"\n",
+        "+++ \"b/del\\177.txt\"\n",
+        "+++ \"b/quo\\\"te.txt\"\n",
+        "+++ \"b/back\\\\slash.txt\"\n",
+    ] {
+        assert!(ours.contains(line), "{line:?} not in:\n{ours}");
+    }
+}
+
+#[test]
+fn a_file_becomes_a_folder_and_a_folder_a_file() {
+    same_as_git(
+        &[("thing", R, b"1 thing\n"), ("dir/a.txt", R, b"1 a\n")],
+        &[("thing/inner.txt", R, b"1 inner\n"), ("dir", R, b"1 dir\n")],
+    );
+}
+
+#[test]
+fn two_files_swap_names() {
+    same_as_git(
+        &[
+            ("left.txt", R, b"1 left\n2 left\n3 left\n"),
+            ("right.txt", R, b"1 right\n2 right\n3 right\n"),
+        ],
+        &[
+            ("left.txt", R, b"1 right\n2 right\n3 right\n"),
+            ("right.txt", R, b"1 left\n2 left\n3 left\n"),
+        ],
+    );
+}
+
+#[test]
+fn an_empty_file_changes_mode() {
+    same_as_git(&[("empty", R, b"")], &[("empty", X, b"")]);
 }
 
 /// Every file under `dir` but `.git` and `.leep`: path, kind and bytes.

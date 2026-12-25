@@ -315,12 +315,13 @@ fn lines(text: &str) -> Vec<&str> {
 }
 
 /// `prefix` and `path` as git writes them in a patch header: quoted in C
-/// style when the path holds a control character, `"` or `\`. A tab would
-/// otherwise end the path where a reader expects a timestamp. A
-/// bidirectional override or isolate, or a line or paragraph separator, is
-/// quoted too, written as its UTF-8 bytes in octal as git writes non-ASCII
-/// bytes, so the path cannot reorder the line and still reads back the
-/// same (`patch::unquote`, `git apply`).
+/// style when the path holds a control character, `"` or `\`, with git's
+/// short escapes (`\a` `\b` `\t` `\n` `\v` `\f` `\r`) and octal for the
+/// other control characters. A tab would otherwise end the path where a
+/// reader expects a timestamp. A bidirectional override or isolate, or a
+/// line or paragraph separator, is quoted too, written as its UTF-8 bytes
+/// in octal as git writes non-ASCII bytes, so the path cannot reorder the
+/// line and still reads back the same (`patch::unquote`, `git apply`).
 pub fn quote_path(prefix: &str, path: &str) -> String {
     quote_if(prefix, path, false)
 }
@@ -340,8 +341,12 @@ pub fn quote_if(prefix: &str, path: &str, also: bool) -> String {
     out.push_str(prefix);
     for c in path.chars() {
         match c {
-            '\n' => out.push_str("\\n"),
+            '\x07' => out.push_str("\\a"),
+            '\x08' => out.push_str("\\b"),
             '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\x0b' => out.push_str("\\v"),
+            '\x0c' => out.push_str("\\f"),
             '\r' => out.push_str("\\r"),
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
@@ -716,6 +721,16 @@ mod tests {
         assert_eq!(
             quote_path("a/", "x\u{202e}y.txt"),
             "\"a/x\\342\\200\\256y.txt\""
+        );
+    }
+
+    /// git's `quote_c_style`: a short escape where C has one, octal for
+    /// the other control characters.
+    #[test]
+    fn control_characters_are_escaped_as_git_escapes_them() {
+        assert_eq!(
+            quote_path("a/", "\x07\x08\t\n\x0b\x0c\r\"\\\x01\x1b\x7f"),
+            "\"a/\\a\\b\\t\\n\\v\\f\\r\\\"\\\\\\001\\033\\177\""
         );
     }
 
