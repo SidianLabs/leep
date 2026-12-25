@@ -498,6 +498,7 @@ impl Mock {
             .route("/v1/merge-base", get(merge_base))
             .route("/v1/notices", get(notices_now))
             .route("/v1/files/{id}", get(files))
+            .route("/v1/file/{id}", get(file))
             .route("/v1/log/{id}", get(log))
             .route("/v1/log/{id}/lines", get(log_lines))
             .route("/v1/diff", get(diff))
@@ -1331,6 +1332,35 @@ fn long_path_refusal(
             ),
         )
     })
+}
+
+/// One file's bytes at a changeset, its kind in `x-leep-kind`, as the
+/// server sends them.
+async fn file(
+    State(s): State<Shared>,
+    Path(id): Path<String>,
+    RawQuery(raw): RawQuery,
+    Query(q): Query<HashMap<String, String>>,
+) -> Result<([(&'static str, String); 1], Vec<u8>), (StatusCode, Json<ErrorResponse>)> {
+    let id: ChangesetId = id
+        .parse()
+        .map_err(|_| err(StatusCode::BAD_REQUEST, "bad id"))?;
+    let mut d = s.lock().unwrap();
+    record(&mut d, "file", &raw);
+    let path = q.get("path").map(String::as_str).unwrap_or("");
+    let missing = || err(StatusCode::NOT_FOUND, "no such file");
+    let f = d
+        .files
+        .get(&id)
+        .and_then(|all| all.values().find(|f| f.path.as_str() == path))
+        .cloned()
+        .ok_or_else(missing)?;
+    let data = d.blobs.get(&f.content).cloned().ok_or_else(missing)?;
+    let kind = serde_json::to_value(f.kind)
+        .ok()
+        .and_then(|v| v.as_str().map(String::from))
+        .unwrap_or_default();
+    Ok(([("x-leep-kind", kind)], data))
 }
 
 async fn files(

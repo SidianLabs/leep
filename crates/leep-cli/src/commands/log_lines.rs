@@ -7,7 +7,7 @@ use leep_core::FileKind;
 
 use super::history::{header, subject, Detail, LogArgs};
 use super::{print_json, Remote};
-use crate::error::{CliError, Result};
+use crate::error::{CliError, ErrorKind, Result};
 use crate::fmt::{one_line, range_block, short};
 use crate::source_items::{self, SourceItem, Unknown};
 use crate::term;
@@ -28,8 +28,9 @@ const FORMS: &str = "-L takes START,END:FILE, START,+N:FILE or :NAME:FILE";
 
 /// `-L`'s value as a range or a name, and the file.
 fn parse(arg: &str) -> Result<(Spec, String)> {
-    let bad =
-        |why: &str| CliError::user(format!("bad -L {}: {why}", one_line(arg))).with_hint(FORMS);
+    let bad = |why: &str| {
+        CliError::new(ErrorKind::Usage, format!("bad -L {}: {why}", one_line(arg))).with_hint(FORMS)
+    };
     if let Some(rest) = arg.strip_prefix(':') {
         // A name may hold `::` (`impl fmt::Display for X`), so the file is
         // what follows the last colon.
@@ -125,7 +126,7 @@ fn find_item(path: &str, data: &[u8], kind: Option<FileKind>, name: &str) -> Res
                         i.end
                     ));
                 }
-                return Err(CliError::user(msg).with_hint(
+                return Err(CliError::new(ErrorKind::Usage, msg).with_hint(
                     "name one by its full path, or give its lines as -L START,END:FILE",
                 ));
             }
