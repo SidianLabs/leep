@@ -3402,9 +3402,16 @@ server stopped first, by the sweep every server runs when it starts and at
 every background interval (and `leep-server repack` at its start). The
 sweep also deletes `.tmp-*` files and packs without an index that a killed
 or failed pack write left. Each step takes the store's repack lock (or
-lease), so a `leep-server repack` started meanwhile may find it taken and
-exit with "another repack is running"; run it again. A cleanup or sweep
-that finds the lock taken waits for the next interval.
+lease). On a filesystem store, a `leep-server repack` started meanwhile
+waits up to 5 seconds for the lock, asking again every 50 ms, which a
+sweep's moment fits in; held longer (a merge, or another repack), it
+exits with "another repack is running on this blob store (waited 5000 ms
+for it)"; run it again later. Its own clean-up at the start (the sweep)
+does not wait: when the lock is taken then, it says it skipped it, and
+the holder or a later sweep does that work. On an object store it does
+not wait yet: it exits at once with an error that names the lease and
+until when it is held. A server's own cleanup, sweep or merge that finds
+the lock taken does not wait: it skips to the next interval.
 
 What operators see: `packs/retired` lists packs waiting out their fence,
 one `<pack id> <unix seconds>` line each; its packs are on disk but not
