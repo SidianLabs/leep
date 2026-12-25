@@ -2047,16 +2047,9 @@ async fn log_lines(
         cursor: q.after.as_deref(),
         principal: who.as_ref().map(|p| p.name.as_str()),
     };
-    let Answered {
-        mut value,
-        answered_at,
-        behind,
-        scanned,
-    } = repo
+    let Answered { value, scanned, .. } = repo
         .line_log_indexed(cid(&id)?, &query, freshness(&headers))
         .await?;
-    value.answered_at = answered_at;
-    value.behind = behind;
     Ok(with_scanned(Json(value).into_response(), scanned))
 }
 

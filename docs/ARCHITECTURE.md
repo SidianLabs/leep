@@ -553,14 +553,17 @@ detached; past that a blame runs inline and ends with its request.
 `GET /v1/log/{id}/lines` (`line_log.rs`) builds blame's graph of the
 file's versions and goes down it newest generation first, keeping the line
 spans followed at each version. Each version is diffed against its
-parents' versions with blame's diff, runs of changes taken as one block: a
-parent the spans are unchanged in takes them all and the version is not
+parents' versions with blame's diff, one parent at a time (at most four),
+runs of changes taken as one block: a parent the spans are unchanged in
+takes them all, the parents after it are not read, and the version is not
 listed; otherwise the version is an entry, shown against its first parent,
-and every parent is followed. A version reached from two children is
-visited once with both children's spans. A page ends at its entry limit,
-64 MiB read, 5 s or 4 MiB of text, after at least one version; its cursor
-holds the open versions, and is checked against the graph the next
-request builds. Reads go through `reads::may_read`, the one check for who
+and every parent read is followed. A version reached from two children is
+visited once with both children's spans. Versions over 16 MiB or
+1,000,000 lines are not diffed, and an entry over 10,000 lines or 1 MiB as
+sent carries numbers only. A page ends at its entry limit, 64 MiB read,
+5 s or 4 MiB of text, checked before each read and before an entry is
+built, after at least one version; its cursor holds the open versions, and
+is checked against the graph the next request builds. Reads go through `reads::may_read`, the one check for who
 may read what, which answers yes while there are no per-path read rights.
 
 **Blames kept current** ([ADR 0083](adr/0083-keep-blames-of-tracked-files-current.md)).

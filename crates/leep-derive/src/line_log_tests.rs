@@ -82,24 +82,39 @@ fn ids(resp: &LineLogResponse) -> Vec<ChangesetId> {
     resp.entries.iter().map(|e| e.changeset.id).collect()
 }
 
+/// What reading every page took.
+#[derive(Default)]
+struct Pages {
+    ids: Vec<ChangesetId>,
+    visited: usize,
+    pages: usize,
+    most_bytes: u64,
+    stops: Vec<String>,
+}
+
 /// Every page, `limit` entries at a time, until the cursor runs out.
-async fn all_pages(
+async fn read_pages(
     r: &Repo,
     at: ChangesetId,
     path: &RepoPath,
     s: u32,
     e: u32,
     limit: usize,
-) -> Vec<ChangesetId> {
-    let mut out = Vec::new();
+) -> Pages {
+    let mut out = Pages::default();
     let mut next: Option<String> = None;
     loop {
         let mut query = q(path, s, e);
         query.limit = Some(limit);
         query.cursor = next.as_deref();
-        let resp = r.line_log(at, &query).await.unwrap();
+        let (resp, stats) = r.line_log_page(at, &query).await.unwrap();
         assert!(resp.entries.len() <= limit);
-        out.extend(ids(&resp));
+        out.ids.extend(ids(&resp));
+        out.visited += stats.visited;
+        out.pages += 1;
+        out.most_bytes = out.most_bytes.max(stats.bytes);
+        out.stops
+            .extend(resp.stops.iter().map(|s| s.reason.clone()));
         match resp.next {
             Some(n) => {
                 assert_ne!(Some(&n), next.as_ref(), "a cursor that does not move on");
@@ -108,6 +123,17 @@ async fn all_pages(
             None => return out,
         }
     }
+}
+
+async fn all_pages(
+    r: &Repo,
+    at: ChangesetId,
+    path: &RepoPath,
+    s: u32,
+    e: u32,
+    limit: usize,
+) -> Vec<ChangesetId> {
+    read_pages(r, at, path, s, e, limit).await.ids
 }
 
 #[test]
@@ -326,17 +352,21 @@ async fn a_chain_of_merges_does_not_double_the_work() {
         tip = commit(&r, &[m1, s], &[("a.rs", Some(&text.concat()))]).await;
         want.extend([s, m1, tip]);
     }
-    let started = std::time::Instant::now();
-    let got = all_pages(&r, tip, &p, 1, (n + 1) as u32, 1000).await;
-    assert!(started.elapsed() < std::time::Duration::from_secs(20));
+    let one = read_pages(&r, tip, &p, 1, (n + 1) as u32, 1000).await;
+    let got = one.ids.clone();
     let mut sorted = got.clone();
     sorted.sort();
     sorted.dedup();
     assert_eq!(sorted.len(), got.len(), "a changeset listed twice");
     want.sort();
     assert_eq!(sorted, want);
-    // Paged a few at a time, the same list.
-    assert_eq!(all_pages(&r, tip, &p, 1, (n + 1) as u32, 7).await, got);
+    // Each of the 3n + 1 versions is visited once: doubling at each merge
+    // would visit the root 2^n times.
+    assert_eq!(one.visited, 3 * n + 1);
+    // Paged a few at a time, the same list, and no version visited twice.
+    let paged = read_pages(&r, tip, &p, 1, (n + 1) as u32, 7).await;
+    assert_eq!(paged.ids, got);
+    assert_eq!(paged.visited, 3 * n + 1);
 }
 
 /// Pages of one entry each list the same changesets as one page.
@@ -572,4 +602,207 @@ async fn a_version_that_is_not_text_stops_its_line() {
     assert_eq!(resp.stops.len(), 1);
     assert_eq!(resp.stops[0].changeset, c1);
     assert_eq!(resp.stops[0].reason, super::stops::NOT_TEXT);
+}
+
+/// An entry whose text would pass 10,000 lines or 1 MiB as JSON sends it
+/// carries its numbers only: empty lines count by lines, control characters
+/// by their six-byte escapes.
+#[tokio::test]
+async fn an_entry_too_large_to_send_carries_numbers_only() {
+    let r = repo();
+    let p = rp("a.rs");
+    let c1 = commit(&r, &[], &[("a.rs", Some(&"\n".repeat(20_000)))]).await;
+    let c2 = commit(&r, &[c1], &[("a.rs", Some(&"x\n".repeat(20_000)))]).await;
+    let resp = r.line_log(c2, &q(&p, 1, 20_000)).await.unwrap();
+    assert_eq!(ids(&resp), vec![c2, c1]);
+    for e in &resp.entries {
+        assert!(e.text_omitted);
+        let r0 = &e.ranges[0];
+        assert!(r0.old.is_empty() && r0.new.is_empty());
+        assert_eq!((r0.new_start, r0.new_lines), (1, 20_000));
+    }
+    assert_eq!(resp.entries[0].ranges[0].old_lines, 20_000);
+    assert_eq!(resp.entries[1].ranges[0].old_lines, 0);
+    // 2,000 lines of 100 control characters: 1.2 MB as sent.
+    let ctl = format!("{}\n", "\u{1}".repeat(100));
+    let big = commit(&r, &[], &[("b.rs", Some(&ctl.repeat(2_000)))]).await;
+    let resp = r.line_log(big, &q(&rp("b.rs"), 1, 2_000)).await.unwrap();
+    assert!(resp.entries[0].text_omitted);
+    // Half of that is sent whole.
+    let half = commit(&r, &[], &[("c.rs", Some(&ctl.repeat(1_000)))]).await;
+    let resp = r.line_log(half, &q(&rp("c.rs"), 1, 1_000)).await.unwrap();
+    assert!(!resp.entries[0].text_omitted);
+    assert_eq!(resp.entries[0].ranges[0].new.len(), 1_000);
+    let json = serde_json::to_string(&resp).unwrap();
+    assert!(
+        json.len() > 600_000 && json.len() < 700_000,
+        "{}",
+        json.len()
+    );
+}
+
+/// Bytes JSON sends for range text, as `sent` counts them.
+fn sent_bytes(resp: &LineLogResponse) -> usize {
+    resp.entries
+        .iter()
+        .flat_map(|e| &e.ranges)
+        .flat_map(|r| r.old.iter().chain(&r.new))
+        .map(|l| serde_json::to_string(l).unwrap().len() + 1)
+        .sum()
+}
+
+/// A page ends before an entry that would take its range text past 4 MiB
+/// as sent; the next page has it.
+#[tokio::test]
+async fn a_page_ends_before_an_entry_would_pass_the_answer_bound() {
+    let r = repo();
+    let p = rp("a.rs");
+    let version = |k: usize| format!("{}\n", format!("v{k} ").repeat(110)).repeat(1_000);
+    let mut tip = commit(&r, &[], &[("a.rs", Some(&version(0)))]).await;
+    for k in 1..8 {
+        tip = commit(&r, &[tip], &[("a.rs", Some(&version(k)))]).await;
+    }
+    let mut next: Option<String> = None;
+    let (mut listed, mut pages) = (0, 0);
+    loop {
+        let mut query = q(&p, 1, 1_000);
+        query.cursor = next.as_deref();
+        let resp = r.line_log(tip, &query).await.unwrap();
+        assert!(sent_bytes(&resp) <= 4 << 20, "{}", sent_bytes(&resp));
+        assert!(resp.entries.iter().all(|e| !e.text_omitted));
+        listed += resp.entries.len();
+        pages += 1;
+        match resp.next {
+            Some(n) => next = Some(n),
+            None => break,
+        }
+    }
+    assert_eq!(listed, 8);
+    assert!(pages >= 2, "{pages}");
+}
+
+/// A merge's parents are read in order and only until one explains the
+/// range; past the fourth they are not read at all.
+#[tokio::test]
+async fn merges_read_parents_in_order_and_cap_them() {
+    let r = repo();
+    let p = rp("a.rs");
+    let v = |two: &str, other: usize| {
+        lines(12, |i| match i {
+            2 => two.into(),
+            i if i == other => format!("o{other}"),
+            _ => "c0".into(),
+        })
+    };
+    let c0 = commit(&r, &[], &[("a.rs", Some(&v("c0", 0)))]).await;
+    // The first parent changed line 2; the second has it as the merge does;
+    // the third is not text, which a read would report.
+    let p1 = commit(&r, &[c0], &[("a.rs", Some(&v("p1", 0)))]).await;
+    let p2 = commit(&r, &[c0], &[("a.rs", Some(&v("m", 5)))]).await;
+    let p3 = commit_bytes(&r, &[c0], &[("a.rs", Some(b"\xff\xfe\n"))]).await;
+    let m = commit(&r, &[p1, p2, p3], &[("a.rs", Some(&v("m", 7)))]).await;
+    let resp = r.line_log(m, &q(&p, 2, 2)).await.unwrap();
+    assert_eq!(ids(&resp), vec![p2, c0]);
+    assert!(resp.stops.is_empty(), "{:?}", resp.stops);
+    // Six parents, none with the merge's line 2: the fifth and sixth are
+    // not followed.
+    let mut parents = Vec::new();
+    for k in 0..6 {
+        parents.push(commit(&r, &[c0], &[("a.rs", Some(&v(&format!("s{k}"), 0)))]).await);
+    }
+    let o = commit(&r, &parents, &[("a.rs", Some(&v("octopus", 0)))]).await;
+    let resp = r.line_log(o, &q(&p, 2, 2)).await.unwrap();
+    let got = ids(&resp);
+    assert_eq!(got[0], o);
+    for (k, s) in parents.iter().enumerate() {
+        assert_eq!(got.contains(s), k < 4, "parent {k}");
+    }
+    let capped: Vec<_> = resp
+        .stops
+        .iter()
+        .filter(|s| s.reason == super::stops::TOO_MANY_PARENTS)
+        .map(|s| s.changeset)
+        .collect();
+    assert_eq!(capped, parents[4..].to_vec());
+}
+
+/// Pages read at most 64 MiB of versions, the asked one included, and go
+/// on from there.
+#[tokio::test]
+async fn pages_stay_within_the_byte_bound() {
+    let r = repo();
+    let p = rp("a.rs");
+    // 12 MiB versions of 1,000 long lines, each changing line 1.
+    let version = |k: usize| {
+        let body = format!("{}\n", "x".repeat(12 * 1024 - 1)).repeat(999);
+        format!("first {k}\n{body}")
+    };
+    let mut tip = commit(&r, &[], &[("a.rs", Some(&version(0)))]).await;
+    let mut want = vec![tip];
+    for k in 1..8 {
+        tip = commit(&r, &[tip], &[("a.rs", Some(&version(k)))]).await;
+        want.push(tip);
+    }
+    want.reverse();
+    let got = read_pages(&r, tip, &p, 1, 1, 1000).await;
+    assert_eq!(got.ids, want);
+    assert!(got.pages >= 2, "{}", got.pages);
+    assert!(got.most_bytes <= 64 << 20, "{}", got.most_bytes);
+    assert_eq!(got.visited, 8);
+}
+
+/// The peak memory of the costliest request the bounds allow: a file of
+/// 1,000,000 lines and 16 MiB, every line different from its four parents'
+/// versions, each also 16 MiB, asked for whole. Run with
+/// `cargo test --release -p leep-derive line_log_peak -- --ignored --nocapture`
+/// on Linux.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn line_log_peak_memory() {
+    fn status(key: &str) -> u64 {
+        let s = std::fs::read_to_string("/proc/self/status").unwrap();
+        let line = s.lines().find(|l| l.starts_with(key)).unwrap().to_string();
+        line.split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse::<u64>()
+            .unwrap()
+            * 1024
+    }
+    let r = repo();
+    let p = rp("a.rs");
+    // Lines of 15 bytes plus the newline, distinct, mostly control
+    // characters: the most lines, distinct ones and escapes the bounds
+    // allow.
+    let version = |k: u8| {
+        let mut out = String::with_capacity(16 << 20);
+        for i in 0..1_000_000u32 {
+            out.push_str(&format!("{k:02x}{i:07x}\u{1}\u{2}\u{3}\u{4}\u{5}\u{6}\n"));
+        }
+        out
+    };
+    let base = commit(&r, &[], &[("a.rs", Some(&version(0)))]).await;
+    let mut parents = Vec::new();
+    for k in 1..=4 {
+        parents.push(commit(&r, &[base], &[("a.rs", Some(&version(k)))]).await);
+    }
+    let top = commit(&r, &parents, &[("a.rs", Some(&version(9)))]).await;
+    // Built and read once, so the stores' own memory is counted before.
+    let mut query = q(&p, 1, 1_000_000);
+    query.limit = Some(1);
+    let _ = r.line_log_page(top, &query).await.unwrap();
+    std::fs::write("/proc/self/clear_refs", "5").unwrap();
+    let before = status("VmRSS:");
+    let started = std::time::Instant::now();
+    let (resp, stats) = r.line_log_page(top, &query).await.unwrap();
+    let peak = status("VmHWM:");
+    eprintln!(
+        "peak {} MiB over {} MiB before; {} entries, read {} MiB, {:?}, json {} bytes",
+        (peak - before) >> 20,
+        before >> 20,
+        resp.entries.len(),
+        stats.bytes >> 20,
+        started.elapsed(),
+        serde_json::to_string(&resp).unwrap().len()
+    );
 }
