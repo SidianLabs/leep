@@ -1273,8 +1273,10 @@ Two notes come after the fact and never stop anything:
   On a server that does not count squashes there is no list and no line:
   the lower ref's landed commits would look unlanded.
 - All the lookups of one command share one limit of 5 seconds. A lookup
-  past it is not sent, or is cut off, and counts as failed. A slow or hung
-  server holds a merge or a land up for that long at most.
+  past it is not sent, or is cut off, and counts as failed. So on a slow or
+  hung server the notes add at most 5 seconds to a merge or a land. The
+  merge request itself and the reads a squash needs keep their own, longer
+  limits.
 
 The look costs two log requests, three when the target has more than 64
 changesets since P. When it finds a pair it reads three diffs (P to C, C to

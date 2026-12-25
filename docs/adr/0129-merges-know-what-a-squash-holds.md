@@ -536,8 +536,9 @@ after a merge or a squash, from requests it already makes:
   `--json`; a failed lookup for a ref that was found gets a line.
 - All the lookups of one command share one limit of 5 seconds, sent once
   each like the review-overlap lookups. A lookup past the limit counts as
-  failed, so a hung server holds a command up for that long at most, not
-  for the client's 300 s per request.
+  failed, so on a hung server the notes add at most 5 seconds to a command,
+  not the client's 300 s per request. The merge request itself and the
+  reads a squash needs keep their own, longer limits.
 
 No `/v1` field changes. The new `--json` fields are the CLI's own.
 
