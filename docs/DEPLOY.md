@@ -31,11 +31,41 @@ docker build -t leep:dev \
 docker run --rm leep:dev --version   # leep-server 0.0.1 (source f47f7c6806b9, built 2026-12-12)
 ```
 
-Outside Docker, set the same variables for `cargo build`. A `leep` or
+Outside Docker, set the same variables for `cargo build`. A build you deploy
+or hand to someone else is labelled with the checkout's own base, after
+checking that the checkout holds nothing uncommitted, and is built in a
+target directory of its own:
+
+```sh
+leep --json status | jq -e '.changes == [] and .merging == null and .picking == null'
+# false: not clean, see below; build only after it prints true
+src=$(leep --json status | jq -r .base)
+LEEP_BUILD_SOURCE="$src" CARGO_TARGET_DIR="$(mktemp -d)" \
+  cargo build --release --locked -p leep-server -p leep-cli -p leep-git -p leep-mcp
+```
+
+The label is the id of the changeset the checkout is based on, so it says
+nothing about files changed on disk: a checkout that is not clean gives a
+binary that the label misnames. Commit the changes, or put the files back
+(`leep restore PATH...`, and `--force` for new files), and finish the merge
+or pick in progress, then check again. Do not label such a build with the base
+id. Take the id from the checkout you build. Neither `main` nor the id you
+meant to check out will do, because the checkout may stand elsewhere.
+Two checkouts that share one target directory share build output, which
+cargo reuses by file times, so a build can carry output, and a label, made
+for the other checkout. For a build you deploy or label, use one target
+directory per checkout, or a new one per build as above. A shared directory
+is fine for everyday builds and tests.
+
+A `leep` or
 `leep-server` built in a Leep checkout without `LEEP_BUILD_SOURCE` names the
 checkout's base changeset instead in `--version`:
 `leep 0.0.1 (checkout f47f7c6806b9)`,
-`leep-server 0.0.1 (checkout f47f7c6806b9)`. Such a server's `leep_build_info`
+`leep-server 0.0.1 (checkout f47f7c6806b9)`. Whether a build has
+that label is settled when the build script first runs in a target
+directory, not at each build: a target directory that first built the
+sources without a `.leep` (an unpacked archive, another checkout) goes on
+giving no label. Such a server's `leep_build_info`
 still shows `source="unknown"`: a checkout is no source label. Nor does it say
 whether the checkout had uncommitted changes, so label what you distribute.
 `leep merge-base f47f7c6806b9 REV` tells whether the build holds changeset REV
@@ -109,6 +139,9 @@ cargo build --release --locked -p leep-server -p leep-cli -p leep-git -p leep-mc
 sudo install -m 0755 target/release/leep-server target/release/leep \
   target/release/leep-git target/release/leep-mcp /usr/local/bin/
 ```
+
+For a labelled build, build as the top of this page says, then install from
+`$CARGO_TARGET_DIR/release`.
 
 Create a database and a role (Postgres 14 or newer, tested on 16; the server
 creates its tables on first start), and issue tokens before the first start so
