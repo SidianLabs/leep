@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use leep_core::api::Notice;
+use leep_core::api::{Notice, REVIEW_REF_NOTICE};
 use leep_core::ChangesetId;
 use serde::{Deserialize, Serialize};
 
@@ -100,6 +100,9 @@ fn subject(n: &Notice) -> Option<String> {
     if n.is_addressed() {
         return None;
     }
+    if n.level == REVIEW_REF_NOTICE {
+        return Some(format!("r:{}", n.untrusted.title));
+    }
     match (n.changeset, n.session) {
         (Some(c), _) => Some(format!("c:{c}")),
         (None, Some(s)) => Some(format!("s:{s}")),
@@ -116,6 +119,11 @@ pub fn key(n: &Notice) -> String {
         return item_key(&n.level, id);
     }
     let t = &n.untrusted;
+    // Another review ref (ADR 0140): which ref, and which files it shares,
+    // so a changed set is said again.
+    if n.level == REVIEW_REF_NOTICE {
+        return serde_json::json!([n.level, t.title, t.paths]).to_string();
+    }
     serde_json::json!([
         n.level,
         n.session,
@@ -157,10 +165,13 @@ fn related(a: &str, b: &str) -> bool {
 /// Whether `n` is about one of `paths`: the other side's path (else, for
 /// a crowd, mine) equals, holds or lies below one. Not my path the server
 /// paired it with: that is often my scope directory, which holds them all.
-/// A notice naming no path (a duplicate by wording) is about every command.
+/// A notice naming no path (a duplicate by wording) is about every command,
+/// and so is a `review_ref` one: it is about the whole target ref, and its
+/// `path` is only the first file of several.
 pub fn is_about(n: &Notice, paths: &[String]) -> bool {
-    if n.is_addressed() {
-        // Addressed to the reader, whatever the command is about.
+    if n.is_addressed() || n.level == REVIEW_REF_NOTICE {
+        // Addressed to the reader, or about the ref, whatever the command
+        // is about.
         return true;
     }
     let t = &n.untrusted;
@@ -429,6 +440,61 @@ mod tests {
 
     fn all() -> NoticeFocus {
         NoticeFocus::default()
+    }
+
+    fn review_ref(other: &str, paths: &[&str]) -> Notice {
+        Notice {
+            session: None,
+            untrusted: NoticeText {
+                title: other.into(),
+                path: Some(paths[0].into()),
+                other_path: None,
+                paths: paths.iter().map(|p| p.to_string()).collect(),
+                ..Default::default()
+            },
+            ..notice(REVIEW_REF_NOTICE, 0, "x", "x")
+        }
+    }
+
+    /// A `review_ref` notice is about its ref (ADR 0140): two refs on one
+    /// path are each said, a listed crowd on that path does not hide them,
+    /// and the same ref with another set of paths is said again.
+    #[test]
+    fn review_ref_notices_are_about_their_ref() {
+        let mut m = Memory::default();
+        let crowd = Notice {
+            session: None,
+            count: Some(5),
+            ..notice("same_file", 0, "a.txt", "a.txt")
+        };
+        let focus = NoticeFocus {
+            listed: vec![crowd],
+            ..Default::default()
+        };
+        let one = review_ref("review/one", &["a.txt"]);
+        let two = review_ref("review/two", &["a.txt"]);
+        let shown = m.select(vec![one.clone(), two.clone()], &focus, 100);
+        assert_eq!(shown, vec![one.clone(), two]);
+        assert!(m.select(vec![one], &all(), 101).is_empty());
+        let more = review_ref("review/one", &["a.txt", "b.txt"]);
+        assert_eq!(m.select(vec![more.clone()], &all(), 102), vec![more]);
+    }
+
+    /// A `review_ref` notice is about the whole target ref: never held for
+    /// the command's paths, though its `path` is only the first shared
+    /// file.
+    #[test]
+    fn a_review_ref_notice_is_about_every_command() {
+        let n = review_ref("review/one", &["a.txt", "b.txt"]);
+        for paths in [
+            vec!["b.txt".to_string()],
+            vec!["c/d.rs".to_string()],
+            vec![],
+        ] {
+            assert!(is_about(&n, &paths), "{paths:?}");
+        }
+        let same_file = notice("same_file", 0, "a.txt", "a.txt");
+        assert!(!is_about(&same_file, &["b.txt".to_string()]));
     }
 
     #[test]
