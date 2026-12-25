@@ -329,6 +329,13 @@ pub(crate) fn above(
 /// when the target holds an equal tree does it read three diffs and the
 /// texts it merges.
 ///
+/// `counted` is the base a server that counts squashes merges against, when
+/// it is not `base`. Its rows know only the squashes of the branch's own
+/// commits: a lower ref that was restacked and squashed again holds copies
+/// they do not know. So the look still runs, from the plain base, and an
+/// equal tree that is not in `counted`'s history is merged here against
+/// `counted` instead.
+///
 /// `squashing` is for `leep land --squash`: a branch the target holds whole
 /// is then clear, since landing it again is what was asked for. (A server
 /// that counts squashes refuses that squash before it gets here.)
@@ -337,9 +344,10 @@ pub fn check(
     tip: ChangesetId,
     head: ChangesetId,
     base: ChangesetId,
+    counted: Option<ChangesetId>,
     squashing: bool,
 ) -> Outcome {
-    match check_inner(ctx, tip, head, base, squashing) {
+    match check_inner(ctx, tip, head, base, counted, squashing) {
         Ok(o) => o,
         Err(e) => Outcome::Unchecked(format!(
             "could not check for a squash of this branch on the target ({}); going on",
@@ -353,6 +361,7 @@ fn check_inner(
     tip: ChangesetId,
     head: ChangesetId,
     base: ChangesetId,
+    counted: Option<ChangesetId>,
     squashing: bool,
 ) -> Result<Outcome> {
     let client = &ctx.client;
@@ -390,10 +399,17 @@ fn check_inner(
     if held == tip && squashing {
         return Ok(Outcome::Clear);
     }
+    // A counted base at or above the held commit already merges right.
+    if let Some(c) = counted {
+        if in_history(&branch, c, held) {
+            return Ok(Outcome::Clear);
+        }
+    }
+    let from = counted.unwrap_or(base);
     // Only a path P to C changed can merge differently against the two.
-    let before = client.diff(Some(&base), &held, None)?.entries;
+    let before = client.diff(Some(&from), &held, None)?.entries;
     let since = client.diff(Some(&held), &tip, None)?.entries;
-    let on_target = client.diff(Some(&base), &head, None)?.entries;
+    let on_target = client.diff(Some(&from), &head, None)?.entries;
     let mut sizes: HashMap<Hash, u64> = HashMap::new();
     for e in before.iter().chain(&since).chain(&on_target) {
         for f in [&e.old, &e.new].into_iter().flatten() {
@@ -480,6 +496,25 @@ fn check_inner(
         own,
         merges,
     })
+}
+
+/// Whether `id` is `from` or in its history, walking only `branch` (the
+/// branch's log above the plain base).
+fn in_history(branch: &[LogSummaryEntry], from: ChangesetId, id: ChangesetId) -> bool {
+    let by_id: HashMap<ChangesetId, &LogSummaryEntry> = branch.iter().map(|e| (e.id, e)).collect();
+    let mut seen: HashSet<ChangesetId> = HashSet::from([from]);
+    let mut todo = vec![from];
+    while let Some(c) = todo.pop() {
+        if c == id {
+            return true;
+        }
+        for p in by_id.get(&c).map_or(&[][..], |e| &e.parents[..]) {
+            if by_id.contains_key(p) && seen.insert(*p) {
+                todo.push(*p);
+            }
+        }
+    }
+    false
 }
 
 /// The branch's commits that are neither in `held`'s history nor on the

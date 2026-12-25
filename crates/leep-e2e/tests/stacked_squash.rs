@@ -1715,3 +1715,87 @@ fn a_conflicted_merge_says_the_revert_command_waits_for_the_commit() {
     assert_ok(&w.run(&b, &["revert", &revert]), "revert after the commit");
     expect(&w, &b, "@", "a1", true, false);
 }
+
+/// Three levels on a counting server: C on B on A. A lands as a squash, B
+/// is restacked onto it and lands as a squash of its copies, and C, which
+/// deleted B's `b.txt`, merges main. The squash rows know A's squash, not
+/// B's copies, so the server merges C against A's tip, and `b.txt` would
+/// come back in silence; the equal tree of B's squash stops it.
+#[test]
+fn a_ref_on_a_restacked_ref_stops_a_merge_on_a_counting_server() {
+    let three = || {
+        let (w, b) = stacked(Case::Same, true);
+        let c = w.wc("c");
+        w.ok(&c, &["switch", "review/b"]);
+        w.ok(&c, &["switch", "-c", "review/c"]);
+        set_line(&c, 3, "c3");
+        fs::remove_file(c.join("b.txt")).unwrap();
+        fs::write(c.join("c.txt"), "c\n").unwrap();
+        w.commit(&c, "C1 drop b.txt");
+        w.ok(&c, &["land", "--ref", "review/c"]);
+        w.ok(&b, &["restack"]);
+        assert_eq!(w.target(&b), "review/b-2");
+        w.ok(
+            &b,
+            &["land", "--squash", "--exact", "--ref", "main", "-m", "B"],
+        );
+        (w, c)
+    };
+    let (w, c) = three();
+    let before = w.head(&c, "@");
+    let err = exits(&merge(&w, &c, &[]), 5, "already holds review/c");
+    assert!(err.contains("b.txt"), "{err}");
+    assert!(
+        err.contains("leep restack --onto main --as review/c-2\n"),
+        "{err}"
+    );
+    assert_eq!(w.head(&c, "@"), before);
+    assert!(w.ok(&c, &["status"]).contains("nothing to commit"));
+    assert!(c.join("f.txt").exists() && !c.join("b.txt").exists());
+    // A restack after B's tip keeps C's deletion. (The printed one cannot
+    // yet tell the squash rows from B's equal tree here.)
+    let b_tip = w.head(&c, "review/b");
+    w.ok(&c, &["restack", "--after", &b_tip, "--force"]);
+    w.ok(
+        &c,
+        &["land", "--squash", "--exact", "--ref", "main", "-m", "C"],
+    );
+    assert!(w.cat(&c, "main", "b.txt").is_none());
+    assert!(w.cat(&c, "main", "c.txt").is_some());
+    assert_eq!(lines(&w.cat(&c, "main", "f.txt").unwrap())[2], "c3");
+
+    // A squash of C stops too, and --against-old-base still gets past the
+    // merge's look (and brings `b.txt` back, as asked).
+    drop(w);
+    let (w, c) = three();
+    exits(&squash(&w, &c, &[]), 5, "");
+    assert_ok(&merge(&w, &c, &["--against-old-base"]), "merge anyway");
+    assert!(c.join("b.txt").exists());
+}
+
+/// A conflicting merge on a counting server: B deleted `a.txt`, which A
+/// added, and main then changes a line B changed. The server merges
+/// against A's tip and leaves `a.txt` out of its clean files, which is
+/// right: the client must not take that for a server too old to send them.
+#[test]
+fn a_conflicting_merge_on_a_counted_base_keeps_the_branchs_deletion() {
+    let (w, b) = stacked(Case::Undoes, true);
+    let m = w.wc("m");
+    set_line(&m, 5, "m5");
+    w.commit(&m, "main changes line 5");
+    w.ok(&m, &["land"]);
+    let out = merge(&w, &b, &[]);
+    assert_eq!(out.status.code(), Some(5), "{}", stderr(&out));
+    assert!(stdout(&out).contains("C f.txt"), "{}", stdout(&out));
+    assert!(
+        !stderr(&out).contains("upgrade the server"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(!b.join("a.txt").exists());
+    assert!(b.join("b.txt").exists() && b.join("c.txt").exists());
+    w.ok(&b, &["resolve", "--ours", "f.txt"]);
+    w.commit(&b, "merge main");
+    assert!(w.cat(&b, "@", "a.txt").is_none());
+    assert_eq!(lines(&w.cat(&b, "@", "f.txt").unwrap())[1], "l2");
+}

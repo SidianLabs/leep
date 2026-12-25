@@ -1016,7 +1016,7 @@ fn squashed_below(
         }
     }
     let what = format!("squashing {} onto {}", one_line(branch), one_line(target));
-    match crate::stacked::check(ctx, tip, head, base, true) {
+    match crate::stacked::check(ctx, tip, head, base, None, true) {
         crate::stacked::Outcome::Clear => Ok(()),
         crate::stacked::Outcome::Unchecked(line) => {
             eprintln!("warning: {line}");

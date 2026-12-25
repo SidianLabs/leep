@@ -113,13 +113,19 @@ pub fn run(ctx: &mut Ctx, args: &MergeArgs) -> Result<i32> {
         return Ok(0);
     }
 
-    // A server that counts what squashes hold merges against the right base
-    // itself; otherwise look for an equal tree before anything changes.
-    let counted = matches!(found.bases.as_slice(), [b] if Some(*b) != fork);
-    if let (Some(fork), false, false) = (fork, counted, args.against_old_base) {
+    // The base the server merges against: the one it counted by its squash
+    // rows, else the plain one. The rows miss a squash of copies (a lower ref
+    // restacked, then squashed), so look for an equal tree either way before
+    // anything changes.
+    let counted = match found.bases.as_slice() {
+        [b] if Some(*b) != fork => Some(*b),
+        _ => None,
+    };
+    let merged_from = counted.or(fork);
+    if let (Some(fork), false) = (fork, args.against_old_base) {
         let what = format!("merging {}", crate::fmt::one_line(name));
         let branch = ctx.wc.config.target_ref.clone();
-        match crate::stacked::check(ctx, base, other, fork, false) {
+        match crate::stacked::check(ctx, base, other, fork, counted, false) {
             crate::stacked::Outcome::Clear => {}
             crate::stacked::Outcome::Unchecked(line) => eprintln!("warning: {line}"),
             o => {
@@ -153,12 +159,10 @@ pub fn run(ctx: &mut Ctx, args: &MergeArgs) -> Result<i32> {
     })?;
     // What the server's merge did with a squash it counted, said after it:
     // a merge can be undone, so nothing here stops it.
-    let reverted = counted
-        .then(|| {
-            let budget = crate::held_squash::Budget::start();
-            crate::held_squash::reverted_squash(ctx, &found, base, other, budget)
-        })
-        .flatten();
+    let reverted = counted.and_then(|_| {
+        let budget = crate::held_squash::Budget::start();
+        crate::held_squash::reverted_squash(ctx, &found, base, other, budget)
+    });
     let say_reverted = |v: &mut serde_json::Value| {
         if let Some(r) = &reverted {
             v["reverted_squash"] = r.json();
@@ -221,7 +225,7 @@ pub fn run(ctx: &mut Ctx, args: &MergeArgs) -> Result<i32> {
             Ok(0)
         }
         MergeResponse::Conflicts { conflicts, clean } => {
-            check_clean_reported(ctx, fork, other, base, &conflicts, &clean)?;
+            check_clean_reported(ctx, merged_from, other, base, &conflicts, &clean)?;
             let base_files = crate::materialize::target_files(ctx, &base)?;
             let mut plan = overlay::plan_conflicts(
                 ctx,
@@ -290,11 +294,12 @@ fn default_message(rev: &str, other: ChangesetId, target_ref: &str) -> String {
 /// A server that predates the `clean` field answers conflicts with an empty
 /// map. Using that would drop the other side's non-conflicting changes from
 /// the merge commit without a word, so check that every path the other side
-/// changed is accounted for: reported as clean or conflicting, or already
-/// identical in the base. Nothing local has changed when this fails.
+/// changed since the base the server merged against (`from`) is accounted
+/// for: reported as clean or conflicting, or already identical in the base.
+/// Nothing local has changed when this fails.
 fn check_clean_reported(
     ctx: &Ctx,
-    fork: Option<ChangesetId>,
+    from: Option<ChangesetId>,
     other: ChangesetId,
     base: ChangesetId,
     conflicts: &[Conflict],
@@ -305,7 +310,7 @@ fn check_clean_reported(
         .map(|c| &c.path)
         .chain(clean.keys())
         .collect();
-    for e in ctx.client.diff(fork.as_ref(), &other, None)?.entries {
+    for e in ctx.client.diff(from.as_ref(), &other, None)?.entries {
         if known.contains(&e.path) {
             continue;
         }
