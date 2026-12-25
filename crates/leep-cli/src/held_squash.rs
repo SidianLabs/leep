@@ -143,6 +143,45 @@ fn named(id: ChangesetId, subject: &Option<String>) -> String {
 }
 
 impl RevertedSquash {
+    /// The lines `leep restack` prints, each a note: the copies leave out
+    /// what the squash holds of the branch, and `other` reverted it since.
+    /// `name` is the new ref.
+    pub fn restack_lines(&self, other: &str, name: &str) -> Vec<String> {
+        let (other, name) = (one_line(other), one_line(name));
+        match self {
+            RevertedSquash::Standing {
+                squash,
+                revert,
+                squash_subject,
+                revert_subject,
+            } => vec![
+                format!(
+                    "note: {other} reverted a squash this restack takes as holding the lower \
+                     ref's commits, {}, with {}, so the copies do not hold the changes that \
+                     squash landed",
+                    named(*squash, squash_subject),
+                    named(*revert, revert_subject),
+                ),
+                format!(
+                    "`leep revert {revert}` on {name} brings them back if they are wanted there"
+                ),
+            ],
+            RevertedSquash::Tangled {
+                squash,
+                squash_subject,
+            } => vec![format!(
+                "note: {other} reverted a squash this restack takes as holding the lower ref's \
+                 commits, {}, and reverted or repeated that revert, so no one revert is named",
+                named(*squash, squash_subject),
+            )],
+            RevertedSquash::Failed { squash } => vec![format!(
+                "note: whether {other} reverted a squash this restack takes as holding the lower \
+                 ref's commits, {}, could not be looked up",
+                short(*squash)
+            )],
+        }
+    }
+
     /// The lines `leep merge` prints, each a note. A merge can count more
     /// than one squash and only one is named, so the words never say it is
     /// the only one. `conflicted`: nothing is merged yet, and `leep revert`

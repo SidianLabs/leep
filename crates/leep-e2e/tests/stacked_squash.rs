@@ -1901,6 +1901,7 @@ fn a_restack_holds_what_the_merges_refusal_holds() {
     let t = w.wc("t");
     let s = w.head(&t, "main");
     w.ok(&t, &["revert", &s]);
+    let r = w.head(&t, "@");
     fs::write(t.join("x.txt"), "x\n").unwrap();
     w.commit(&t, "x.txt, as review/x has it");
     w.ok(&t, &["land"]);
@@ -1911,7 +1912,24 @@ fn a_restack_holds_what_the_merges_refusal_holds() {
     let plan = w.leep.json(&b, &["restack", "--dry-run"]);
     assert_eq!(plan["held"], x1, "{plan}");
     assert_eq!(plan["copy"], serde_json::json!([b1]), "{plan}");
-    assert_ok(&sh(&w, &b, &way_out(&err)), "the printed way out");
+    // main reverted the squash that holds A's commits, which the copies
+    // leave out: said as merge says it.
+    assert_eq!(
+        plan["reverted_squash"],
+        serde_json::json!({ "squash": s, "revert": r }),
+        "{plan}"
+    );
+    let out = sh(&w, &b, &way_out(&err));
+    assert_ok(&out, "the printed way out");
+    let said = stderr(&out);
+    assert!(
+        said.contains("note: main reverted a squash this restack takes as holding"),
+        "{said}"
+    );
+    assert!(
+        said.contains(&format!("`leep revert {r}` on review/b-2")),
+        "{said}"
+    );
     let f = w.cat(&b, "@", "f.txt").unwrap();
     let f = lines(&f);
     assert_eq!((f[1], f[2], f[4]), ("l2", "l3", "b5"), "{f:?}");
@@ -1948,4 +1966,42 @@ fn an_exact_squash_names_restack_only_on_a_stacked_branch() {
     let err = exits(&squash(&w, &p, &["--exact"]), 5, "has moved to");
     assert!(err.contains("`leep merge main`"), "{err}");
     assert!(!err.contains("restack"), "{err}");
+}
+
+/// Equal trees that pair up in more than one way above the commit the
+/// squash rows name: merge refuses, and so does restack, rather than take
+/// the rows' commit and copy what main may hold.
+#[test]
+fn ambiguous_trees_above_the_squash_rows_stop_merge_and_restack() {
+    let (w, b) = stacked(Case::Same, true);
+    // B goes on: C1 (x.txt), C2 (also y.txt), then an undo of x.txt.
+    fs::write(b.join("x.txt"), "x\n").unwrap();
+    w.commit(&b, "C1");
+    fs::write(b.join("y.txt"), "y\n").unwrap();
+    w.commit(&b, "C2");
+    // main, after A's squash, gets C2's tree first, then C1's.
+    let m = w.wc("m");
+    for f in ["b.txt", "x.txt", "y.txt"] {
+        fs::copy(b.join(f), m.join(f)).unwrap();
+    }
+    fs::copy(b.join("f.txt"), m.join("f.txt")).unwrap();
+    w.commit(&m, "M2 as C2");
+    w.ok(&m, &["land"]);
+    fs::remove_file(m.join("y.txt")).unwrap();
+    w.commit(&m, "M1 as C1");
+    w.ok(&m, &["land"]);
+    fs::remove_file(b.join("x.txt")).unwrap();
+    w.commit(&b, "undo x");
+    w.ok(&b, &["land", "--ref", "review/b"]);
+    let found = w.leep.json(&b, &["merge-base", "@", "main"]);
+    assert_eq!(found["bases"].as_array().map(Vec::len), Some(1), "{found}");
+    assert_ne!(found["bases"][0], found["base"], "{found}");
+
+    let before = w.head(&b, "@");
+    exits(&merge(&w, &b, &[]), 5, "cannot be told");
+    let err = exits(&w.run(&b, &["restack"]), 1, "cannot tell which commits");
+    assert!(err.contains("main's squash"), "{err}");
+    assert!(err.contains("more than one of its commits"), "{err}");
+    assert_eq!(w.head(&b, "@"), before);
+    assert_eq!(w.target(&b), "review/b");
 }
