@@ -2811,7 +2811,13 @@ edits, so it does not check. What is left: an edit made
 in the instant between a file's last check and its rename is still
 overwritten, and an edit that keeps a file's size and modification time
 (possible on file systems with coarse timestamps, within the same tick) is
-not seen. `restore` writes the files you name without these checks.
+not seen. `restore` writes the files you name without these checks, but
+before its first write it looks at what stands in the way: a folder where
+it puts a file, or a file or link where a file needs a folder. One that
+holds only tracked, unchanged files the restore removes (`--source` with
+a file where the working copy has a folder) is removed first; anything
+else stops it, even with `--force`, naming the path, and nothing is
+written. A link in the way is never followed.
 A writing command clears `.leep/tmp` when it starts, which is safe because
 the working copy lock keeps two from writing at once; where locks do not
 work (some network file systems), two writing commands run together can
