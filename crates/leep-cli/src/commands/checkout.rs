@@ -37,13 +37,15 @@ pub fn checkout(ctx: &mut Ctx, args: &CheckoutArgs) -> Result<i32> {
     if !args.force && ctx.wc.state.materializing != Some(id) {
         ctx.require_clean()?;
     }
+    // New prefixes are saved only once the checkout is under way: one
+    // refused before its first write keeps the old ones, on disk and here.
+    let before = ctx.wc.config.prefixes.clone();
     if !args.prefixes.is_empty() {
         ctx.wc.config.prefixes = args
             .prefixes
             .iter()
             .map(|p| normalize_prefix(p))
             .collect::<Result<_>>()?;
-        ctx.wc.save_config()?;
     } else if !args.add_prefixes.is_empty() {
         // A working copy with no prefixes holds everything already; adding
         // one would narrow it, so there is nothing to widen.
@@ -58,10 +60,19 @@ pub fn checkout(ctx: &mut Ctx, args: &CheckoutArgs) -> Result<i32> {
                 ctx.wc.config.prefixes.push(p);
             }
         }
-        ctx.wc.save_config()?;
     }
     let left = ctx.wc.state.base;
-    let stats = materialize(ctx, id, args.force)?;
+    let done = materialize(ctx, id, args.force);
+    if ctx.wc.config.prefixes != before {
+        // Stopped part way, the files of the new prefixes may be on disk
+        // and recorded: the run that finishes it needs them.
+        if done.is_ok() || ctx.wc.state.materializing == Some(id) {
+            ctx.wc.save_config()?;
+        } else {
+            ctx.wc.config.prefixes = before;
+        }
+    }
+    let stats = done?;
     report(ctx, "Checked out", id, &stats)?;
     let target = ctx.wc.config.target_ref.clone();
     if let Some(note) = left.and_then(|l| super::branch::leave_behind(ctx, l, id, &target, &target))
