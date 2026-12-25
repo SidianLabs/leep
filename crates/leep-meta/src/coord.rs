@@ -1121,7 +1121,7 @@ impl CoordStore for PgCoordStore {
             .map_err(note_err)?
             .rows_affected();
             if done != 1 {
-                return Err(Error::Conflict(format!("note {old} is no longer open")));
+                return Err(Error::Stale(format!("note {old} is no longer open")));
             }
         }
         tx.commit().await.map_err(note_err)?;
@@ -1950,7 +1950,7 @@ impl CoordStore for SqliteCoordStore {
             .map_err(storage)?
             .rows_affected();
             if done != 1 {
-                return Err(Error::Conflict(format!("note {old} is no longer open")));
+                return Err(Error::Stale(format!("note {old} is no longer open")));
             }
         }
         tx.commit().await.map_err(storage)?;

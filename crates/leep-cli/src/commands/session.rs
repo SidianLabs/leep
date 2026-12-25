@@ -832,6 +832,9 @@ pub fn notice_lines(notices: &[leep_core::api::Notice]) -> Vec<String> {
             if let Some(line) = addressed_line(n) {
                 return line;
             }
+            if let Some(line) = review_ref_line(n) {
+                return line;
+            }
             let t = &n.untrusted;
             let mut line = format!("notice: [{}]", word(&n.level));
             if let Some(c) = n.changeset {
@@ -887,6 +890,35 @@ pub fn notice_lines(notices: &[leep_core::api::Notice]) -> Vec<String> {
             line
         })
         .collect()
+}
+
+/// The line of a `review_ref` notice (ADR 0140): another open review ref
+/// that changes files yours changes, who last moved it and which files.
+/// The ref and paths are another agent's text, printed quoted. `None` for
+/// any other level.
+fn review_ref_line(n: &leep_core::api::Notice) -> Option<String> {
+    if n.level != leep_core::api::REVIEW_REF_NOTICE || n.untrusted.title.is_empty() {
+        return None;
+    }
+    let t = &n.untrusted;
+    let who = n
+        .principal
+        .as_deref()
+        .map_or_else(String::new, |p| format!(", last moved by {p:?},"));
+    let paths: Vec<String> = if t.paths.is_empty() {
+        t.path.iter().map(|p| format!("{p:?}")).collect()
+    } else {
+        t.paths.iter().map(|p| format!("{p:?}")).collect()
+    };
+    let files = if paths.is_empty() {
+        "files".to_string()
+    } else {
+        paths.join(", ")
+    };
+    Some(format!(
+        "notice: [review_ref] {:?}{who} also changes your {files}",
+        t.title
+    ))
 }
 
 /// The line of a notice addressed to the reader (ADR 0096 amendment): a

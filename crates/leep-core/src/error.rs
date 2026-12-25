@@ -22,6 +22,14 @@ pub enum Error {
     /// to HTTP 409.
     #[error("conflict: {0}")]
     Conflict(String),
+    /// A request made against a state that has since changed: the note is
+    /// no longer open, the expected base moved, the name was used. Sending
+    /// the same request again does not help until something else changes.
+    /// Maps to HTTP 409 with the same text and code as [`Error::Conflict`],
+    /// but the answer says `retry: false`, so a client reads the new state
+    /// first instead of resending.
+    #[error("conflict: {0}")]
+    Stale(String),
     /// A land id the ref already recorded for another changeset (ADR 0057).
     /// Maps to HTTP 400 like `Invalid`, with the same text, and carries the
     /// record so clients get it as data ([`LandRefusal`]).

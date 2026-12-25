@@ -141,7 +141,7 @@ async fn the_style_is_written_once() {
     assert_eq!(r.set_git_style(plain).await.unwrap(), plain);
     assert_eq!(r.set_git_style(plain).await.unwrap(), plain);
     let err = r.set_git_style(CommitStyle::default()).await.unwrap_err();
-    assert!(matches!(err, Error::Conflict(_)), "{err}");
+    assert!(matches!(err, Error::Stale(_)), "{err}");
     // A fresh handle on the same store reads it back.
     let again = Repo::new(r.blobs().clone(), r.meta().clone());
     assert_eq!(again.git_style().await.unwrap(), Some(plain));
@@ -255,7 +255,7 @@ async fn racing_first_writers_agree_on_one_style() {
         match got {
             Ok(s) => assert_eq!((s, *asked), (stored, stored)),
             Err(e) => {
-                assert!(matches!(e, Error::Conflict(_)), "{e}");
+                assert!(matches!(e, Error::Stale(_)), "{e}");
                 assert_ne!(*asked, stored);
             }
         }
