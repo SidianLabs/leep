@@ -1752,10 +1752,8 @@ fn a_ref_on_a_restacked_ref_stops_a_merge_on_a_counting_server() {
     assert_eq!(w.head(&c, "@"), before);
     assert!(w.ok(&c, &["status"]).contains("nothing to commit"));
     assert!(c.join("f.txt").exists() && !c.join("b.txt").exists());
-    // A restack after B's tip keeps C's deletion. (The printed one cannot
-    // yet tell the squash rows from B's equal tree here.)
-    let b_tip = w.head(&c, "review/b");
-    w.ok(&c, &["restack", "--after", &b_tip, "--force"]);
+    // The way out, as printed, keeps C's deletion.
+    assert_ok(&sh(&w, &c, &way_out(&err)), "the printed way out");
     w.ok(
         &c,
         &["land", "--squash", "--exact", "--ref", "main", "-m", "C"],
@@ -1849,4 +1847,58 @@ fn a_pair_the_counted_base_holds_does_not_stop_a_merge() {
     let f = w.cat(&b, "@", "f.txt").unwrap();
     let f = lines(&f);
     assert_eq!((f[1], f[2], f[4]), ("a1", "l3", "b5"), "{f:?}");
+}
+
+/// A counted base off the line of the equal tree's commit. review/b holds
+/// A1 and A2 (review/a) and merged review/x (X1, `x.txt`). main takes
+/// review/a as a squash (a row holding A2), reverts it, then gets X1's
+/// tree in a commit of its own (no row). The merge's refusal holds both
+/// X1 and A2, and the restack it prints takes the same: it copies B1 alone
+/// and leaves the merge of review/x out.
+#[test]
+fn a_restack_holds_what_the_merges_refusal_holds() {
+    let w = world(true);
+    let a = w.wc("a");
+    let body: String = (1..=LINES).map(|i| format!("l{i}\n")).collect();
+    fs::write(a.join("f.txt"), body).unwrap();
+    w.commit(&a, "base");
+    w.ok(&a, &["land"]);
+    let x = w.wc("x");
+    w.ok(&x, &["switch", "-c", "review/x"]);
+    fs::write(x.join("x.txt"), "x\n").unwrap();
+    let x1 = w.commit(&x, "X1");
+    w.ok(&x, &["land", "--ref", "review/x"]);
+    w.ok(&a, &["switch", "-c", "review/a"]);
+    set_line(&a, 2, "a1");
+    w.commit(&a, "A1");
+    set_line(&a, 3, "a2");
+    w.commit(&a, "A2");
+    w.ok(&a, &["land", "--ref", "review/a"]);
+    let b = w.wc("b");
+    w.ok(&b, &["switch", "review/a"]);
+    w.ok(&b, &["switch", "-c", "review/b"]);
+    w.ok(&b, &["merge", "review/x"]);
+    let m = w.head(&b, "@");
+    set_line(&b, 5, "b5");
+    let b1 = w.commit(&b, "B1");
+    w.ok(&b, &["land", "--ref", "review/b"]);
+    w.ok(&a, &["land", "--squash", "--ref", "main", "-m", "A squash"]);
+    let t = w.wc("t");
+    let s = w.head(&t, "main");
+    w.ok(&t, &["revert", &s]);
+    fs::write(t.join("x.txt"), "x\n").unwrap();
+    w.commit(&t, "x.txt, as review/x has it");
+    w.ok(&t, &["land"]);
+
+    let err = exits(&merge(&w, &b, &[]), 5, "already holds review/b");
+    assert!(err.contains(&format!("after {}", &x1[..12])), "{err}");
+    assert!(err.contains(&format!("its merges ({})", &m[..12])), "{err}");
+    let plan = w.leep.json(&b, &["restack", "--dry-run"]);
+    assert_eq!(plan["held"], x1, "{plan}");
+    assert_eq!(plan["copy"], serde_json::json!([b1]), "{plan}");
+    assert_ok(&sh(&w, &b, &way_out(&err)), "the printed way out");
+    let f = w.cat(&b, "@", "f.txt").unwrap();
+    let f = lines(&f);
+    assert_eq!((f[1], f[2], f[4]), ("l2", "l3", "b5"), "{f:?}");
+    assert!(w.cat(&b, "@", "x.txt").is_some());
 }

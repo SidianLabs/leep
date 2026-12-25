@@ -286,6 +286,11 @@ fn plan(ctx: &Ctx, args: &RestackArgs) -> Result<Plan> {
     // Where the target's squash ends, as the server's rows and an equal
     // tree say. Each names a commit of the branch, or nothing.
     let mut seen: Vec<(ChangesetId, String)> = Vec::new();
+    // The base the server's merges count, as `leep merge` takes it.
+    let counted = match found.bases.as_slice() {
+        [b] if *b != base && by_id.contains_key(b) => Some(*b),
+        _ => None,
+    };
     if let [b] = found.bases.as_slice() {
         if *b != base && by_id.contains_key(b) {
             let by = match found.squash {
@@ -295,7 +300,9 @@ fn plan(ctx: &Ctx, args: &RestackArgs) -> Result<Plan> {
             seen.push((*b, by));
         }
     }
-    let pair = stacked::find_pair(p.root_tree, &target_log, &branch_log);
+    // Paired as `leep merge` pairs, so that this takes what its refusal
+    // names: only commits outside the counted base's history.
+    let pair = stacked::find_pair_above(p.root_tree, &target_log, &branch_log, counted);
     if let stacked::Pair::One { squash, held } = pair {
         if !seen.iter().any(|(h, _)| *h == held) {
             seen.push((
@@ -307,6 +314,25 @@ fn plan(ctx: &Ctx, args: &RestackArgs) -> Result<Plan> {
                 ),
             ));
         }
+    }
+    // The rows know only squashes of the branch's own commits, not of
+    // copies of them (a lower ref restacked, then squashed). The tree pairs
+    // only outside the rows' history, so the two do not disagree: an equal
+    // tree above where the rows end is the later squash, and one off their
+    // line (the branch merged another ref the target holds) is held as
+    // well as the rows' commit. Both are taken, as `leep merge` takes them.
+    if let [rows, tree] = seen.as_slice() {
+        let how = if below(tree.0).contains(&rows.0) {
+            format!(
+                "{}, above where by {} it ends ({})",
+                tree.1,
+                rows.1,
+                short(rows.0)
+            )
+        } else {
+            format!("{}, and by {} up to {}", tree.1, rows.1, short(rows.0))
+        };
+        seen = vec![(tree.0, how)];
     }
     let (held, how, unconfirmed, forced) = match &args.after {
         Some(a) => {
@@ -409,8 +435,14 @@ fn plan(ctx: &Ctx, args: &RestackArgs) -> Result<Plan> {
             }
         }
     };
-    let below_held = below(held);
-    let (own, merges) = stacked::own_commits(&branch_log, &target_log, held, None);
+    // The counted base is held too unless --after was taken over what the
+    // target shows; at or below `held` it adds nothing.
+    let also = counted.filter(|_| forced.is_none());
+    let mut below_held = below(held);
+    if let Some(c) = also {
+        below_held.extend(below(c));
+    }
+    let (own, merges) = stacked::own_commits(&branch_log, &target_log, held, also);
     let mut notes = Vec::new();
     for m in &merges {
         let e = by_id[m];

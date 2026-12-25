@@ -1382,10 +1382,15 @@ H, the last commit of A that REV holds:
   ID it goes on and says so.
 - Otherwise, on a server that counts what squashes hold, the merge base
   counting squashes; and on any server, a changeset of REV whose tree
-  equals that of one of B's commits, as `leep merge` finds it. Both are
-  read; when they disagree, or the trees pair up in more than one way, or
-  neither shows anything (A got commits after B started, on a server that
-  does not count squashes), it stops and asks for `--after`.
+  equals that of one of B's commits, as `leep merge` finds it (with a
+  counted base, only among B's commits outside its history). Both are
+  read, and both are taken: the rows know only squashes of B's own
+  commits, not of copies (A restacked, then squashed), so an equal tree
+  above where they end is the later squash, and one off their line (B
+  merged another ref REV holds) is held as well. The first line says
+  which. When the trees pair up in more than one way, or nothing shows
+  anything (A got commits after B started, on a server that does not
+  count squashes), it stops and asks for `--after`.
 
 Every run first prints `Taking N commits of B as already on REV, the
 newest ID ("subject"), by ...`: those commits are left out, so a wrong H
