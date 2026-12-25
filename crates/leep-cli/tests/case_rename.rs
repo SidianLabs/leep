@@ -15,6 +15,8 @@ use leep_cli::commands::checkout::{checkout, sync, CheckoutArgs, SyncArgs};
 use leep_cli::commands::init::{self, InitArgs};
 use leep_cli::commands::land::{self, LandArgs};
 use leep_cli::commands::merge::{self, MergeArgs};
+use leep_cli::commands::restore::{self, RestoreArgs};
+use leep_cli::commands::stash::{self, IndexArg, PushArgs, StashArgs, StashCmd};
 use leep_cli::commands::Ctx;
 use leep_cli::materialize::test_hook;
 use leep_core::{ChangesetId, FileKind};
@@ -660,4 +662,139 @@ fn a_hand_rename_with_other_content_stops_the_resume() {
     assert_eq!(names(dir.path()), ["read.txt", "x.txt"]);
     assert_eq!(read(dir.path(), "read.txt"), "mine\n");
     assert!(ctx.wc.state.materializing.is_some());
+}
+
+/// [`init_wc`], saying so where the test is skipped.
+fn folding_wc(mock: &Mock, dir: &Path, cache: &Path, test: &str) -> Option<Ctx> {
+    let ctx = init_wc(mock, dir, cache);
+    if ctx.is_none() {
+        eprintln!("{test}: skipped, {} tells case apart", dir.display());
+    }
+    ctx
+}
+
+/// Rename `from` to `to` where only case differs, through a third name, as
+/// a folding disk keeps the old spelling otherwise.
+fn respell(dir: &Path, from: &str, to: &str) {
+    let via = dir.join(format!("{to}.respell"));
+    fs::rename(dir.join(from), &via).unwrap();
+    fs::rename(&via, dir.join(to)).unwrap();
+}
+
+/// A tracked file `Foo` the target replaces by `foo/bar`: `Foo` goes first,
+/// though `foo` finds it, and back again; and a tracked `foo/Sub/a` in a
+/// folder the disk spells `Foo/sub` makes way for a file `foo`.
+#[test]
+fn a_checkout_takes_a_tracked_file_or_folder_spelled_otherwise_for_going() {
+    let mock = Mock::start();
+    let one = mock.seed(
+        None,
+        &[
+            ("Foo", "f\n", FileKind::Regular),
+            ("x.txt", "x\n", FileKind::Regular),
+        ],
+        &[],
+    );
+    let two = mock.seed_on(
+        "b",
+        Some(one),
+        &[("foo/bar", "bar\n", FileKind::Regular)],
+        &["Foo"],
+    );
+    let (dir, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let test = "a_checkout_takes_a_tracked_file_or_folder_spelled_otherwise_for_going";
+    let Some(mut ctx) = folding_wc(&mock, dir.path(), cache.path(), test) else {
+        return;
+    };
+    rev(&mut ctx, two);
+    assert_eq!(names(dir.path()), ["foo", "x.txt"]);
+    assert_eq!(read(dir.path(), "foo/bar"), "bar\n");
+    assert!(clean(&ctx));
+    rev(&mut ctx, one);
+    assert_eq!(names(dir.path()), ["Foo", "x.txt"]);
+    assert!(clean(&ctx));
+
+    let three = mock.seed_on(
+        "c",
+        Some(one),
+        &[("foo/Sub/a", "a\n", FileKind::Regular)],
+        &["Foo"],
+    );
+    let four = mock.seed_on(
+        "c",
+        Some(three),
+        &[("foo", "file\n", FileKind::Regular)],
+        &["foo/Sub/a"],
+    );
+    rev(&mut ctx, three);
+    respell(&dir.path().join("foo"), "Sub", "sub");
+    respell(dir.path(), "foo", "Foo");
+    assert!(clean(&ctx));
+    rev(&mut ctx, four);
+    assert_eq!(names(dir.path()), ["foo", "x.txt"]);
+    assert_eq!(read(dir.path(), "foo"), "file\n");
+    assert!(clean(&ctx));
+}
+
+fn restore_args(paths: &[&str], source: Option<&str>, force: bool) -> RestoreArgs {
+    RestoreArgs {
+        paths: paths.iter().map(|s| s.to_string()).collect(),
+        source: source.map(Into::into),
+        force,
+    }
+}
+
+/// Restore and stash take a file spelled otherwise for one they remove,
+/// either way round: a tracked `Foo` where `foo/bar` goes (`--source`), a
+/// new `foo/bar` in a folder `foo` where `Foo` goes (`--force`), a new
+/// `Foo` where the tracked `foo/bar` was deleted (a stash), and `stash pop`
+/// putting it back over the folder.
+#[test]
+fn restore_and_stash_take_a_file_spelled_otherwise_for_going() {
+    let mock = Mock::start();
+    let one = mock.seed(
+        None,
+        &[
+            ("Foo", "f\n", FileKind::Regular),
+            ("x.txt", "x\n", FileKind::Regular),
+        ],
+        &[],
+    );
+    let two = mock.seed_on(
+        "b",
+        Some(one),
+        &[("foo/bar", "bar\n", FileKind::Regular)],
+        &["Foo"],
+    );
+    let (dir, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let test = "restore_and_stash_take_a_file_spelled_otherwise_for_going";
+    let Some(mut ctx) = folding_wc(&mock, dir.path(), cache.path(), test) else {
+        return;
+    };
+    let source = two.to_string();
+    restore::run(&mut ctx, &restore_args(&["."], Some(&source), false)).unwrap();
+    assert_eq!(names(dir.path()), ["foo", "x.txt"]);
+    assert_eq!(read(dir.path(), "foo/bar"), "bar\n");
+    restore::run(&mut ctx, &restore_args(&["."], None, true)).unwrap();
+    assert_eq!(names(dir.path()), ["Foo", "x.txt"]);
+    assert!(clean(&ctx));
+
+    rev(&mut ctx, two);
+    fs::remove_dir_all(dir.path().join("foo")).unwrap();
+    fs::write(dir.path().join("Foo"), "mine\n").unwrap();
+    let push = StashArgs {
+        cmd: None,
+        push: PushArgs::default(),
+    };
+    stash::run(&mut ctx, &push).unwrap();
+    assert_eq!(names(dir.path()), ["foo", "x.txt"]);
+    assert_eq!(read(dir.path(), "foo/bar"), "bar\n");
+    assert!(clean(&ctx));
+    let pop = StashArgs {
+        cmd: Some(StashCmd::Pop(IndexArg { index: None })),
+        push: PushArgs::default(),
+    };
+    stash::run(&mut ctx, &pop).unwrap();
+    assert_eq!(names(dir.path()), ["Foo", "x.txt"]);
+    assert_eq!(read(dir.path(), "Foo"), "mine\n");
 }

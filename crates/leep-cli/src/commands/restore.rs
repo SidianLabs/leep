@@ -4,8 +4,9 @@
 //! Every file is replaced through a temp file and rename, so a path is either
 //! untouched or fully restored. Only the paths printed are changed.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
+use std::path::Path;
 
 use clap::Args;
 use leep_core::api::FileInfo;
@@ -158,7 +159,7 @@ pub fn run(ctx: &mut Ctx, args: &RestoreArgs) -> Result<i32> {
                     }
                 }
             }
-            let mut done = discard(ctx, &picked, args.force)?;
+            let mut done = discard(ctx, &picked, args.force, AGAIN)?;
             done.were_deleted = picked
                 .iter()
                 .filter(|e| e.change == Change::Deleted && done.restored.contains(&e.path))
@@ -174,7 +175,13 @@ pub fn run(ctx: &mut Ctx, args: &RestoreArgs) -> Result<i32> {
 /// Put the base content back for each entry. New files (not in the base) are
 /// deleted only if `remove_new`. State is saved even when a write fails, so
 /// finished work is not mistaken for local edits.
-pub fn discard(ctx: &mut Ctx, entries: &[StatusEntry], remove_new: bool) -> Result<Discarded> {
+/// `again` ends the hint of a refusal: what to run once the path is clear.
+pub fn discard(
+    ctx: &mut Ctx,
+    entries: &[StatusEntry],
+    remove_new: bool,
+    again: &str,
+) -> Result<Discarded> {
     let mut done = Discarded::default();
     // Fetch first: a network failure must not leave a half-restored tree.
     for e in entries {
@@ -182,11 +189,34 @@ pub fn discard(ctx: &mut Ctx, entries: &[StatusEntry], remove_new: bool) -> Resu
             ctx.cache.fetch(&ctx.client, &f.content)?;
         }
     }
+    // With `remove_new`, the new files among `entries` go first: the user
+    // named them (or stash saved them), so one may stand where a folder is
+    // needed, or fill a folder where a file goes. Anything else in the way
+    // (an ignored file, a new file the paths do not cover) refuses. The set
+    // is what status saw; there is no second look before a removal, so a
+    // new file changed since is removed as it is then, as before this
+    // check.
+    let going: HashSet<&str> = entries
+        .iter()
+        .filter(|e| remove_new && !ctx.wc.state.files.contains_key(&e.path))
+        .map(|e| e.path.as_str())
+        .collect();
+    let writes: Vec<&str> = entries
+        .iter()
+        .filter(|e| ctx.wc.state.files.contains_key(&e.path))
+        .map(|e| e.path.as_str())
+        .collect();
+    in_the_way(&ctx.wc, &writes, &going, again)?;
+    // Removals first, so a folder they empty is gone before a file is
+    // written where it stood.
+    let mut order: Vec<&StatusEntry> = entries.iter().collect();
+    order.sort_by_key(|e| ctx.wc.state.files.contains_key(&e.path));
     let result = (|| -> Result<()> {
-        for e in entries {
+        for e in order {
             let abs = ctx.wc.abs_for_write(&e.path)?;
             match ctx.wc.state.files.get(&e.path).cloned() {
                 Some(f) => {
+                    clear_folder(&abs, &e.path)?;
                     let data = ctx.cache.get(&f.content).ok_or_else(|| {
                         CliError::server(format!("blob {} vanished from the cache", f.content))
                     })?;
@@ -393,11 +423,29 @@ fn from_source(
             if blocked.len() == 1 { "it" } else { "them" }
         )));
     }
+    // What a folder or file in the way may hold and still go: tracked
+    // files this restore removes, unchanged since the base.
+    let going: HashSet<&str> = plan
+        .iter()
+        .filter(|(p, w)| {
+            w.is_none() && ctx.wc.state.files.contains_key(p) && !entry_of.contains_key(p.as_str())
+        })
+        .map(|(p, _)| p.as_str())
+        .collect();
+    let writes: Vec<&str> = plan
+        .iter()
+        .filter(|(_, w)| w.is_some())
+        .map(|(p, _)| p.as_str())
+        .collect();
+    in_the_way(&ctx.wc, &writes, &going, AGAIN)?;
     for (_, w) in &plan {
         if let Some(w) = w {
             ctx.cache.fetch(&ctx.client, &w.content)?;
         }
     }
+    // Removals first, so a folder they empty is gone before a file is
+    // written where it stood.
+    plan.sort_by_key(|(_, w)| w.is_some());
 
     let mut done = Discarded::default();
     let result = (|| -> Result<()> {
@@ -408,6 +456,7 @@ fn from_source(
                     let data = ctx.cache.get(&w.content).ok_or_else(|| {
                         CliError::server(format!("blob {} vanished from the cache", w.content))
                     })?;
+                    clear_folder(&abs, p)?;
                     write_file(&tmp_dir(&ctx.wc.root), &abs, &data, w.kind)?;
                     done.restored.push(p.clone());
                 }
@@ -425,6 +474,134 @@ fn from_source(
     result?;
     saved?;
     Ok(done)
+}
+
+/// The end of a restore's refusal hint.
+const AGAIN: &str = "then run the restore again";
+
+/// How many of the files in the way a refusal names.
+const NAMED: usize = 5;
+
+/// Refuse before the first write when something stands in the way of
+/// `writes`: a file or a link where one needs a folder, or a folder where
+/// one goes. Each may stand there only when it holds nothing but files in
+/// `going`, which this restore removes first: tracked, unchanged files, or
+/// the new files a forced restore or a stash removes. A link is never
+/// followed. One lstat a path and a parent, and a walk of a folder in the
+/// way.
+fn in_the_way(
+    wc: &crate::state::WorkCopy,
+    writes: &[&str],
+    going: &HashSet<&str>,
+    again: &str,
+) -> Result<()> {
+    let mut gone = crate::materialize::Going::new(&wc.root, going);
+    for p in writes {
+        // A parent that goes first leaves nothing below it to be in the
+        // way, and a link there must not be looked through.
+        let mut parent_going = false;
+        let mut at = 0;
+        while let Some(i) = p[at..].find('/') {
+            let q = &p[..at + i];
+            at += i + 1;
+            match fs::symlink_metadata(wc.root.join(q)) {
+                Ok(md) if md.is_dir() => {}
+                Ok(_) if gone.holds(q) => {
+                    parent_going = true;
+                    break;
+                }
+                Ok(md) => {
+                    let what = if md.file_type().is_symlink() {
+                        "a symbolic link"
+                    } else {
+                        "a file"
+                    };
+                    let q = crate::fmt::one_line(q);
+                    return Err(CliError::user(format!(
+                        "{q} is {what} where {} needs a folder, and it is not tracked as it \
+                         stands, so it is not removed; nothing was written or removed",
+                        crate::fmt::one_line(p)
+                    ))
+                    .with_hint(format!("move {q} away, {again}")));
+                }
+                Err(_) => break,
+            }
+        }
+        wc.abs_for_write_past(p, &|q| going.contains(q))?;
+        if parent_going {
+            continue;
+        }
+        let left = left_in_folder(&wc.root.join(p), p, &mut gone)?;
+        if !left.is_empty() {
+            let p = crate::fmt::one_line(p);
+            return Err(CliError::user(format!(
+                "{p} is a folder where a file goes, and it holds files that are not tracked \
+                 or have changes: {}; nothing was written or removed",
+                left.join(", ")
+            ))
+            .with_hint(format!("move them out of {p}, {again}")));
+        }
+    }
+    Ok(())
+}
+
+/// What a folder at `abs` (the working copy's `path`) holds besides the
+/// tracked files in `going` and empty folders, as printed: at most
+/// [`NAMED`], then "more". Nothing when `abs` is no folder (a link to one
+/// is not followed).
+fn left_in_folder(
+    abs: &Path,
+    path: &str,
+    going: &mut crate::materialize::Going,
+) -> Result<Vec<String>> {
+    if !fs::symlink_metadata(abs).is_ok_and(|m| m.is_dir()) {
+        return Ok(Vec::new());
+    }
+    let mut left = Vec::new();
+    let mut todo = vec![(
+        abs.to_path_buf(),
+        Some(path.to_string()),
+        crate::fmt::one_line(path),
+    )];
+    while let Some((dir, key, shown)) = todo.pop() {
+        for e in fs::read_dir(&dir)? {
+            let e = e?;
+            let name = e.file_name();
+            let key = match (&key, name.to_str()) {
+                (Some(k), Some(n)) => Some(format!("{k}/{n}")),
+                _ => None,
+            };
+            let shown = format!("{shown}/{}", crate::fmt::os_name(&name));
+            if e.file_type()?.is_dir() {
+                todo.push((e.path(), key, shown));
+            } else if !key.as_deref().is_some_and(|k| going.holds(k)) {
+                if left.len() == NAMED {
+                    left.push("more".to_string());
+                    return Ok(left);
+                }
+                left.push(shown);
+            }
+        }
+    }
+    Ok(left)
+}
+
+/// Before a file is written at `abs`: a folder there, which [`in_the_way`]
+/// found holding only what the removals took, goes with the empty folders
+/// below it, deepest first. Only real folders are entered and only
+/// `remove_dir` is used, so anything put there since, a link to a folder
+/// included, stops it and is kept.
+fn clear_folder(abs: &Path, path: &str) -> Result<()> {
+    if !fs::symlink_metadata(abs).is_ok_and(|m| m.is_dir()) {
+        return Ok(());
+    }
+    crate::materialize::remove_empty_folders(abs, path).map_err(|e| {
+        CliError::user(format!(
+            "{} is a folder where a file goes, and it could not be removed ({e}); what is in \
+             it is kept",
+            crate::fmt::one_line(path)
+        ))
+    })
 }
 
 fn report(ctx: &Ctx, d: &Discarded, source: Option<&str>) -> Result<()> {
@@ -478,6 +655,23 @@ fn deleted_line(n: usize) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A link to a folder found in a folder being cleared is not entered:
+    /// clearing stops, and the link and what it points at are kept.
+    #[cfg(unix)]
+    #[test]
+    fn clearing_a_folder_never_enters_a_link() {
+        let d = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        fs::create_dir_all(outside.path().join("deep")).unwrap();
+        let abs = d.path().join("a.txt");
+        fs::create_dir_all(abs.join("empty")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), abs.join("empty/link")).unwrap();
+        let e = clear_folder(&abs, "a.txt").unwrap_err();
+        assert!(e.to_string().contains("could not be removed"), "{e}");
+        assert!(fs::symlink_metadata(abs.join("empty/link")).is_ok());
+        assert!(outside.path().join("deep").is_dir());
+    }
 
     #[test]
     fn restoring_deleted_files_says_what_does_not_come_back() {
