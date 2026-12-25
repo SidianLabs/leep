@@ -96,6 +96,7 @@ fn again(e: &Error) -> Error {
         Error::Invalid(m) => Error::Invalid(m.clone()),
         Error::Policy(m) => Error::Policy(m.clone()),
         Error::Conflict(m) => Error::Conflict(m.clone()),
+        Error::Stale(m) => Error::Stale(m.clone()),
         Error::NotFound(m) => Error::NotFound(m.clone()),
         Error::Indexing {
             kind,

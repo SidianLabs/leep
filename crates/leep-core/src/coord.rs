@@ -1244,7 +1244,7 @@ pub fn check_supersede(old: u64, found: Option<(&str, NoteState)>, principal: &s
         Some((p, _)) if p != principal => Err(Error::Policy(format!(
             "note {old} is another principal's; only its principal may supersede it"
         ))),
-        Some((_, s)) if s != NoteState::Open => Err(Error::Conflict(format!(
+        Some((_, s)) if s != NoteState::Open => Err(Error::Stale(format!(
             "note {old} is {}, not open: another supersession or change won",
             s.as_str()
         ))),
@@ -1642,7 +1642,8 @@ pub trait CoordStore: Send + Sync {
     /// it and, with `n.supersedes`, marks that note `superseded` by the new
     /// one. Superseding a note that is not the principal's is
     /// `Error::Policy`, one that is not open (or another supersession won)
-    /// `Error::Conflict`, an unknown one `Error::NotFound`; nothing is
+    /// `Error::Stale`, since resending can never succeed, an unknown one
+    /// `Error::NotFound`; nothing is
     /// stored then. A store without notes answers `Error::NotFound`.
     async fn add_note(&self, n: &NewNote) -> Result<Note>;
 

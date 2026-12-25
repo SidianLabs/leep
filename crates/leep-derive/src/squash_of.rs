@@ -392,6 +392,38 @@ impl Repo {
         Ok(())
     }
 
+    /// The `squash-held-v1` rows [`Self::append_held_by`] would write for
+    /// `squash` with the row `of`, as rows to put, not to swap: for a land
+    /// check's staging, which cannot swap a row and is never written.
+    pub(crate) async fn held_rows_for(
+        &self,
+        squash: ChangesetId,
+        of: &SquashOf,
+    ) -> Result<Vec<DerivedRow>> {
+        let mut seen = HashSet::with_capacity(of.holds.len());
+        let holds: Vec<ChangesetId> = of
+            .holds
+            .iter()
+            .copied()
+            .filter(|h| seen.insert(*h))
+            .collect();
+        let mut out = Vec::new();
+        for ids in holds.chunks(crate::prefetch::MAX_BATCH) {
+            let keys: Vec<_> = ids.iter().map(|c| c.0).collect();
+            let got = self
+                .meta()
+                .get_derived_many(SQUASH_HELD_KIND, &keys)
+                .await?;
+            for (&id, now) in ids.iter().zip(got) {
+                let (next, _) = held_with(squash, now.as_deref());
+                if now.as_deref() != Some(&next[..]) {
+                    out.push(DerivedRow::new(SQUASH_HELD_KIND, id.0, next.into()));
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// Add `squash` to the `squash-held-v1` rows of `holds`: one batched
     /// read per [`MAX_BATCH`](crate::prefetch::MAX_BATCH) ids, then one
     /// batched compare-and-swap per [`CAS_DERIVED_BATCH`] rows that lack it

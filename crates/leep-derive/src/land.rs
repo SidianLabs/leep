@@ -116,7 +116,10 @@ pub const GIT_MIRROR_OPERATION: &str = "git-mirror";
 
 /// The answer for the lands of a batch past [`MAX_BATCH_LIFETIME`].
 pub(crate) fn past_deadline(target_ref: &str) -> Error {
-    metrics::counter!("leep_land_batch_deadline_total").increment(1);
+    // A check's replay has the same budget; only lands count.
+    if !crate::land_check::checking() {
+        metrics::counter!("leep_land_batch_deadline_total").increment(1);
+    }
     Error::Conflict(format!(
         "land onto {target_ref:?} did not finish within {}s; retry",
         MAX_BATCH_LIFETIME.as_secs()
@@ -758,6 +761,7 @@ fn duplicate(e: &Error) -> Error {
         Error::Invalid(m) => Error::Invalid(m.clone()),
         Error::Policy(m) => Error::Policy(m.clone()),
         Error::Conflict(m) => Error::Conflict(m.clone()),
+        Error::Stale(m) => Error::Stale(m.clone()),
         Error::LandIdReused { refusal, requested } => Error::LandIdReused {
             refusal: refusal.clone(),
             requested: *requested,
@@ -3264,7 +3268,7 @@ impl Repo {
         let base = self.merge_base(head, onto).await?;
         if base != Some(expected_base) {
             let found = base.map_or_else(|| "none".to_string(), |b| b.to_string());
-            return Err(Error::Conflict(format!(
+            return Err(Error::Stale(format!(
                 "the merge base of {target_ref:?} at {head} and {onto} is {found}, not the \
                  expected {expected_base}; read the ref again"
             )));

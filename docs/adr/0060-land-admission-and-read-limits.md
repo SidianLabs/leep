@@ -627,16 +627,22 @@ differs from the text above as follows, each for the reason given.
     stored. Its id must be `changeset` (else 400). The check stages it as
     `POST /v1/changesets?squash_of=tip` would store it, its claim checked
     the same way (400 when it does not hold) and its `squash-of-v1`,
-    `squash-looks-v1` and `created-by-v1` rows with it. The claim's
+    `squash-looks-v1` and `created-by-v1` rows with it, and the
+    `squash-held-v1` entries the create would append for what it holds,
+    staged as plain rows (a staging cannot swap a row), so any merge base
+    the check computes reads what it would after the create. The claim's
     rescue of `tip` is left out. A squash already stored keeps its own
-    rows, as the create would.
+    rows, as the create would. Staging runs under the check's scope, so
+    the create's counters count only creates.
   - **The answer** is `LandAnswer`: `moved` and `skipped` as for a land,
     never `notices`. The session hooks, the review request hooks and the
     review-ref overlap notices of ADR 0140 do not run.
   - **Scopes.** The ref and path scopes of ADR 0112 run as for a land,
     through one function, `land_gate`. For a squash in the body they read
     through the check, so the squash is judged with its creator as the
-    stored one would be.
+    stored one would be. The ref scope is also asked first, before the
+    body's squash is read: a token that may not land on the ref gets 403
+    whatever the body holds, and costs no tree.
   - **The `land_check` class is built**, on by default with half the
     cores, at least one, as section 1 says. A check is a full replay
     bounded by `REPLAY_BUDGET`, outside the queue. The class bounds how

@@ -68,6 +68,15 @@ pub struct Data {
     /// Hold every `GET /v1/refs/{name}` this long, like a slow server, so a
     /// test can act while a command waits on one.
     pub ref_delay: Option<std::time::Duration>,
+    /// Advertise `review-overlaps` and answer `GET /v1/refs/{name}/overlaps`
+    /// with these notices (ADR 0140). `None`: an older server, which
+    /// answers that path as a missing ref.
+    pub review_overlaps: Option<Vec<Notice>>,
+    /// `pending` in that answer: the server is still comparing some refs.
+    pub overlaps_pending: bool,
+    /// Hold only the overlaps answer this long, like a server that accepts
+    /// the request and is slow to answer it.
+    pub overlaps_delay: Option<std::time::Duration>,
     /// Blob downloads being answered now, and the most there have been.
     pub blob_gets_in_flight: usize,
     pub max_blob_gets_in_flight: usize,
@@ -910,13 +919,31 @@ async fn list_signatures(
     }))
 }
 
-async fn get_ref(State(s): State<Shared>, Path(name): Path<String>) -> Json<RefResponse> {
-    let delay = s.lock().unwrap().ref_delay;
+async fn get_ref(State(s): State<Shared>, Path(name): Path<String>) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let (delay, overlaps_delay) = {
+        let d = s.lock().unwrap();
+        (d.ref_delay, d.overlaps_delay)
+    };
     if let Some(d) = delay {
         tokio::time::sleep(d).await;
     }
-    let target = s.lock().unwrap().refs.get(&name).copied();
-    Json(RefResponse { name, target })
+    if let (Some(d), true) = (overlaps_delay, name.ends_with("/overlaps")) {
+        tokio::time::sleep(d).await;
+    }
+    let d = s.lock().unwrap();
+    if let (Some(base), Some(notices)) = (name.strip_suffix("/overlaps"), &d.review_overlaps) {
+        if let Some(head) = d.refs.get(base).copied() {
+            return Json(ReviewOverlapsResponse {
+                head: Some(head),
+                notices: notices.clone(),
+                pending: d.overlaps_pending,
+            })
+            .into_response();
+        }
+    }
+    let target = d.refs.get(&name).copied();
+    Json(RefResponse { name, target }).into_response()
 }
 
 async fn list_refs(State(s): State<Shared>) -> Json<RefsResponse> {
@@ -2531,6 +2558,9 @@ fn features_of(d: &Data) -> Vec<String> {
     }
     if d.land_ids {
         features.push(FEATURE_LAND_ID.to_string());
+    }
+    if d.review_overlaps.is_some() {
+        features.push(FEATURE_REVIEW_OVERLAPS.to_string());
     }
     if d.land_check {
         features.push(FEATURE_LAND_CHECK.to_string());

@@ -159,6 +159,7 @@ async fn a_stale_expected_base_is_409_and_moves_nothing() {
     let reply = rebase_onto(&app, "main", s.t, s.a, None).await;
     assert_eq!(reply.status, StatusCode::CONFLICT, "{}", reply.body);
     assert_eq!(reply.body["code"], "cas_lost");
+    assert_eq!(reply.body["retry"], false, "the base is gone: never resend");
     assert_eq!(r.meta().get_ref("main").await.unwrap(), Some(s.b));
     let missing = rebase_onto(&app, "nope", s.t, s.base, None).await;
     assert_eq!(missing.status, StatusCode::NOT_FOUND);

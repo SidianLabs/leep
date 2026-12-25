@@ -77,6 +77,11 @@ impl Reply {
         self.json::<ErrorResponse>().code
     }
 
+    /// The 409 body's `retry`, `None` when left out.
+    fn retry_field(&self) -> Option<bool> {
+        self.json::<ErrorResponse>().retry
+    }
+
     fn text(&self) -> String {
         String::from_utf8_lossy(&self.body).into_owned()
     }
@@ -404,6 +409,11 @@ async fn supersede_is_the_authors_and_once() {
     );
     let r = api.add("alice", again).await;
     assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.text());
+    assert_eq!(
+        r.retry_field(),
+        Some(false),
+        "the old note stays closed: never resend"
+    );
 }
 
 /// The caps: at most 30 notes an hour (429 with `Retry-After`), at most 200
@@ -938,10 +948,9 @@ async fn endorsement_is_for_human_owners() {
     )
     .await
     .ok::<NoteEntry>();
-    assert_eq!(
-        endorse(closed.id, Some(token("hugo"))).await.status,
-        StatusCode::CONFLICT
-    );
+    let r = endorse(closed.id, Some(token("hugo"))).await;
+    assert_eq!(r.status, StatusCode::CONFLICT);
+    assert_eq!(r.retry_field(), Some(false), "{}", r.text());
     assert_eq!(
         endorse(999_999, Some(token("hugo"))).await.status,
         StatusCode::NOT_FOUND
@@ -988,11 +997,9 @@ async fn endorsement_is_for_human_owners() {
         .await
         .ok();
     land_files(&api.repo, &[("src/auth/token.rs", "v3\n")]).await;
-    assert_eq!(
-        endorse(fresh.id, Some(token("hugo"))).await.status,
-        StatusCode::CONFLICT,
-        "a stale note"
-    );
+    let r = endorse(fresh.id, Some(token("hugo"))).await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "a stale note");
+    assert_eq!(r.retry_field(), Some(false), "{}", r.text());
     let pack: ContextPack = api
         .call(
             Method::POST,
@@ -1155,6 +1162,7 @@ async fn a_writer_behind_main_anchors_at_mains_copy_and_its_owner_may_endorse() 
     let r = endorse(old.id).await;
     assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.text());
     assert!(r.text().contains("stale"), "{}", r.text());
+    assert_eq!(r.retry_field(), Some(false), "{}", r.text());
 }
 
 /// A planned path need not exist: anchored at the first revision tried,

@@ -70,8 +70,22 @@ impl LandCheck {
     /// would store it: the claim checked (ADR 0129), with its
     /// `squash-of-v1`, `squash-looks-v1` and `created-by-v1` rows, but in
     /// the staging only. The claim's rescue of `tip` is left out: a check
-    /// makes nothing reachable.
+    /// makes nothing reachable. The `squash-held-v1` entries the create
+    /// would append are staged too, as plain rows, so any merge base the
+    /// check computes reads what it would read after the create.
+    /// Under the check's scope, so the create's counters count creates.
     pub async fn stage_squash(
+        &self,
+        cs: Changeset,
+        tip: ChangesetId,
+        principal: Option<&str>,
+    ) -> Result<ChangesetId> {
+        CHECKING
+            .scope((), self.stage_squash_inner(cs, tip, principal))
+            .await
+    }
+
+    async fn stage_squash_inner(
         &self,
         cs: Changeset,
         tip: ChangesetId,
@@ -85,6 +99,7 @@ impl LandCheck {
         if self.dry.meta().get_changeset(&id).await?.is_some() {
             return Ok(id);
         }
+        let held = staged.held_rows_for(id, &row).await?;
         let mut rows = vec![crate::squash_of::squash_row(id, &row)];
         if let Some(looks) = staged.looks_of(&row).await? {
             rows.push(crate::squash_of::looks_row(id, &looks));
@@ -95,6 +110,7 @@ impl LandCheck {
         // The create writes them only if it inserts the changeset, which it
         // would: so here they are written with it, where the check reads.
         staged.store_changeset(cs, true, rows, Vec::new()).await?;
+        staged.meta().put_derived_many(&held).await?;
         Ok(id)
     }
 
