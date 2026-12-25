@@ -1143,6 +1143,13 @@ or run `--undo`. The causes:
 - More than 64 reviews are of changesets that are no longer stored: restore
   those changesets from a backup and run it again, or leave it; lands then go
   on looking every reviewer up.
+- A review row cannot be read (it does not decode): it has no index row, so
+  the index is not marked complete, and a marker an earlier run left is taken
+  away (an older build skipped such rows and marked anyway, so after
+  upgrading, run it once more). Lands go on looking every reviewer up, and
+  one that meets the row is refused with a message naming the reviewer. That
+  reviewer gives the verdict again, which rewrites the row; then run it
+  again.
 
 Exit 2 means it could not run; the feature may be recorded and the guard set.
 Run it again, or run `--undo`.

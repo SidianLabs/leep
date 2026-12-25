@@ -174,8 +174,8 @@ fault sweeps or agents landing on `leep.sidian.dev`.
   ref log, land records) still fails the land; a row that decodes to a
   wrong value is found only by `verify`; under a review policy a review
   row that cannot be read stands as a rejection naming its reviewer
-  (422), unless the reviewer's name itself is unreadable (ADR 0011,
-  amendment of 2026-12-25)
+  (422), unless it is a delegated reviewer whose roster row does not
+  decode (ADR 0011, amendment of 2026-12-25)
 - [ ] Deploy the land fixes above to `leep.sidian.dev`
 
 ### M5 exit: the clock

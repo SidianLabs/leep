@@ -409,12 +409,14 @@ mod tests {
     /// it lets `id` land on `main`.
     async fn lands(repo: &Repo, id: ChangesetId) -> Result<(), String> {
         use leep_derive::LandPolicy;
-        let rules = crate::review::ReviewPolicy::parse("{}").unwrap().rules;
-        let service = Arc::new(crate::review::ReviewService::new(
+        let rules = leep_server::review::ReviewPolicy::parse("{}")
+            .unwrap()
+            .rules;
+        let service = Arc::new(leep_server::review::ReviewService::new(
             vec!["ann".into(), "bob".into()],
             rules,
         ));
-        crate::review::RequireReview::new(service, ["main".to_string()])
+        leep_server::review::RequireReview::new(service, ["main".to_string()])
             .check_land(repo, "main", None, &[id])
             .await
             .map_err(|e| e.to_string())
@@ -430,14 +432,37 @@ mod tests {
     async fn a_review_that_cannot_be_read_keeps_the_index_from_completing() {
         for earlier_marker in [false, true] {
             let repo = unindexed().await;
-            let kept = with_orphans(&repo, 0).await;
+            let content = repo.put_blob(Bytes::from_static(b"1\n")).await.unwrap();
+            let cs = leep_core::Changeset {
+                parents: vec![],
+                author: "t".into(),
+                timestamp: 0,
+                message: "a file".into(),
+                changes: [(
+                    leep_core::RepoPath::new("a").unwrap(),
+                    leep_core::FileChange::Modify {
+                        content,
+                        kind: leep_core::FileKind::Regular,
+                        size: 2,
+                    },
+                )]
+                .into(),
+                extra: Default::default(),
+            };
+            let kept = repo.create_changeset(cs).await.unwrap();
+            // Ann's approval, as an older server stored it.
+            old_review(&**repo.meta(), kept).await;
             let bob = review_key(kept, "bob");
             repo.meta()
                 .put_derived(REVIEW_KIND, &bob, Bytes::from_static(b"bad"))
                 .await
                 .unwrap();
             if earlier_marker {
+                // As an older build left it: complete, without bob. Until this
+                // build's index-reviews runs, a decision reads only ann.
+                repo.fill_review_index(&|_| ()).await.unwrap();
                 repo.mark_review_index_complete(Vec::new()).await.unwrap();
+                lands(&repo, kept).await.unwrap();
             }
             let feature = Recorded::default();
             assert_eq!(
