@@ -905,18 +905,18 @@ fn review_ref_line(n: &leep_core::api::Notice) -> Option<String> {
         .principal
         .as_deref()
         .map_or_else(String::new, |p| format!(", last moved by {p:?},"));
-    let paths: Vec<String> = if t.paths.is_empty() {
-        t.path.iter().map(|p| format!("{p:?}")).collect()
-    } else {
-        t.paths.iter().map(|p| format!("{p:?}")).collect()
-    };
+    let (total, named) = crate::notices::review_ref_files(n);
+    let paths: Vec<String> = named.iter().map(|p| format!("{p:?}")).collect();
     let files = if paths.is_empty() {
-        "files".to_string()
+        "your files".to_string()
+    } else if total.all_named(paths.len()) {
+        format!("your {}", paths.join(", "))
     } else {
-        paths.join(", ")
+        // Cut by the server: say how many there are.
+        format!("{}: {}", total.text(paths.len()), paths.join(", "))
     };
     Some(format!(
-        "notice: [review_ref] {:?}{who} also changes your {files}",
+        "notice: [review_ref] {:?}{who} also changes {files}",
         t.title
     ))
 }
@@ -1064,6 +1064,56 @@ mod tests {
     use super::*;
     use clap::Parser;
     use leep_core::api::SessionText;
+
+    fn review_ref(paths: &[&str], count: Option<u64>) -> leep_core::api::Notice {
+        leep_core::api::Notice {
+            item: None,
+            level: leep_core::api::REVIEW_REF_NOTICE.into(),
+            session: None,
+            principal: Some("bea".into()),
+            changeset: None,
+            count,
+            by: None,
+            similarity: None,
+            via: None,
+            landed_on: None,
+            untrusted: leep_core::api::NoticeText {
+                title: "review/one".into(),
+                path: paths.first().map(|p| p.to_string()),
+                paths: paths.iter().map(|p| p.to_string()).collect(),
+                ..Default::default()
+            },
+        }
+    }
+
+    /// A `review_ref` line names the shared files, and says how many there
+    /// are when the server named only some: from `count`, or "at least"
+    /// from a server that sends none and named its most.
+    #[test]
+    fn a_review_ref_line_says_how_many_files_it_shares() {
+        let five = ["a", "b", "c", "d", "e"];
+        let line = |n| review_ref_line(&n).unwrap();
+        assert_eq!(
+            line(review_ref(&five, Some(7))),
+            "notice: [review_ref] \"review/one\", last moved by \"bea\", also changes 7 \
+             files of yours, 5 named: \"a\", \"b\", \"c\", \"d\", \"e\""
+        );
+        assert_eq!(
+            line(review_ref(&five, None)),
+            "notice: [review_ref] \"review/one\", last moved by \"bea\", also changes at \
+             least 5 files of yours: \"a\", \"b\", \"c\", \"d\", \"e\""
+        );
+        // Every shared file named: the line as before, with or without count.
+        for count in [Some(5), Some(2), None] {
+            let paths: &[&str] = if count == Some(5) { &five } else { &["a", "b"] };
+            let want =
+                format!(
+                "notice: [review_ref] \"review/one\", last moved by \"bea\", also changes your {}",
+                paths.iter().map(|p| format!("{p:?}")).collect::<Vec<_>>().join(", ")
+            );
+            assert_eq!(line(review_ref(paths, count)), want, "{count:?}");
+        }
+    }
 
     #[derive(Parser)]
     struct Cli {

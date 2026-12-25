@@ -34,7 +34,7 @@ pub const MAX_PATHS: usize = 2_000;
 /// Overlap notices per answer.
 pub const MAX_NOTICES: usize = 3;
 /// Shared paths named per notice.
-pub const PATHS_PER_NOTICE: usize = 5;
+pub const PATHS_PER_NOTICE: usize = leep_core::api::REVIEW_REF_PATHS;
 /// Background computations at once.
 pub const WORKERS: usize = 2;
 /// Refs waiting for the background; more are dropped and asked for again
@@ -464,12 +464,14 @@ impl Repo {
                     continue;
                 }
             }
+            // Every shared file counts; only the first few are named.
+            let n_shared = u64::try_from(both.len()).unwrap_or(u64::MAX);
             out.push(Notice {
                 level: REVIEW_REF_NOTICE.to_string(),
                 session: None,
                 principal: e.actor,
                 changeset: None,
-                count: None,
+                count: Some(n_shared),
                 by: None,
                 similarity: None,
                 via: None,

@@ -77,3 +77,11 @@ slow_path_lands_of_lazy_creates_derive_once_each
 # parents, so the create itself is refused (ADR 0069). Normal creation
 # stores every MAX_LAZY_DEPTH-th tree.
 ref_move_rescue_tests::a_move_rescues_a_copy_past_an_old_branch_it_merges
+
+# Deletes every other root_tree row of a line of 2,000. With every create
+# lazy, no tree is stored, so a run of missing rows passes ADR 0069's bound
+# of 8 root tree derivations and is refused: that refusal is the designed
+# behaviour, and its message names the repair. Normal creation stores the
+# trees the missing rows are computed from; the second pass runs the test
+# that way, with the caches still emptied before every read.
+damaged_root_tree_tests::alternating_damaged_and_missing_rows_are_read_without_deep_calls

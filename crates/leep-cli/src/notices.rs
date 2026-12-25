@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use leep_core::api::{Notice, REVIEW_REF_NOTICE};
+use leep_core::api::{Notice, REVIEW_REF_NOTICE, REVIEW_REF_PATHS};
 use leep_core::ChangesetId;
 use serde::{Deserialize, Serialize};
 
@@ -86,6 +86,58 @@ pub struct Memory {
     /// Addressed notices the last [`Memory::select`] left for later.
     #[serde(skip)]
     deferred: usize,
+}
+
+/// How many of the reader's files the other ref of a `review_ref` notice
+/// changes, and those it names. A server sets `count` to all of them
+/// within each ref's first 2,000 changed paths; one from before that names up to [`REVIEW_REF_PATHS`] and no total, so a
+/// full list from it may be cut.
+pub fn review_ref_files(n: &Notice) -> (SharedFiles, Vec<&String>) {
+    let t = &n.untrusted;
+    let named: Vec<&String> = if t.paths.is_empty() {
+        t.path.iter().collect()
+    } else {
+        t.paths.iter().collect()
+    };
+    let k = named.len() as u64;
+    let total = match n.count {
+        Some(c) => SharedFiles::Exactly(c.max(k)),
+        None if named.len() >= REVIEW_REF_PATHS => SharedFiles::AtLeast(k),
+        None => SharedFiles::Exactly(k),
+    };
+    (total, named)
+}
+
+/// The number of shared files in a `review_ref` notice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SharedFiles {
+    Exactly(u64),
+    /// From a server that sends no count and named as many as it names.
+    AtLeast(u64),
+}
+
+impl SharedFiles {
+    /// `7 files of yours, 5 named`, `at least 5 files of yours`, `1 file of
+    /// yours`, with `named` of them listed.
+    pub fn text(self, named: usize) -> String {
+        let files = |n: u64| {
+            if n == 1 {
+                "1 file of yours".to_string()
+            } else {
+                format!("{n} files of yours")
+            }
+        };
+        match self {
+            SharedFiles::Exactly(t) if t > named as u64 => format!("{}, {named} named", files(t)),
+            SharedFiles::Exactly(t) => files(t),
+            SharedFiles::AtLeast(t) => format!("at least {}", files(t)),
+        }
+    }
+
+    /// Whether the notice names every shared file.
+    pub fn all_named(self, named: usize) -> bool {
+        matches!(self, SharedFiles::Exactly(t) if t <= named as u64)
+    }
 }
 
 /// The key of a review request's or a note's notice.
