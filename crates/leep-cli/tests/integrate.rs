@@ -636,6 +636,36 @@ fn merge_with_a_server_that_omits_clean_changes_is_refused_and_changes_nothing()
     assert!(status(&ctx.wc).unwrap().is_clean());
 }
 
+/// On a server that counts squashes, what the other side changed is
+/// counted from the base it merged against (A1, which main's squash
+/// holds): `d.txt`, missing from an answer without `clean`, is still seen.
+#[test]
+fn merge_on_a_counted_base_with_a_server_that_omits_clean_changes_is_refused() {
+    let mut env = Env::new();
+    let p = env.mock.seed(None, &[("f.txt", "f\n", REG)], &[]);
+    let a1 = env
+        .mock
+        .seed_on("review/a", Some(p), &[("a.txt", "a\n", REG)], &[]);
+    let b = [("f.txt", "f b\n", REG), ("d.txt", "d\n", REG)];
+    env.mock.seed_on("review/b", Some(a1), &b, &[]);
+    let s = env
+        .mock
+        .seed_as("main", "A squash", Some(p), &[("a.txt", "a\n", REG)], &[]);
+    let main = env.mock.seed(Some(s), &[("f.txt", "f main\n", REG)], &[]);
+    {
+        let mut d = env.mock.data.lock().unwrap();
+        d.squash_holds.push((s, a1));
+        d.count_squashes = true;
+        d.omit_merge_clean = true;
+    }
+    let mut ctx = env.wc();
+    let m = user_err(merge::run(&mut ctx, &merge_args("review/b")).unwrap_err());
+    assert!(m.contains("upgrade the server"), "{m}");
+    assert_eq!(ctx.wc.state.base, Some(main));
+    assert!(!exists(&ctx, "d.txt"));
+    assert!(status(&ctx.wc).unwrap().is_clean());
+}
+
 #[test]
 fn merge_conflict_with_nothing_clean_works_against_such_a_server() {
     let mut env = Env::new();

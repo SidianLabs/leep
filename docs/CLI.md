@@ -1457,10 +1457,14 @@ leep restack                      # B's own commits onto main, as review/b-2
 anything, and stop with exit 5 when they see it:
 
 - When the server counts what squashes hold and that gives another base
-  than the plain one, `leep merge` uses it and is right. `leep land
-  --squash` works from the plain base, so it refuses: the squash would
-  start from before the squash on the target; `leep merge main` first.
-- Otherwise the client looks for a changeset on the target, since the
+  than the plain one, `leep merge` uses it, and still runs the look below:
+  the server knows only squashes of B's own commits, not of copies of
+  them (a lower ref restacked, then squashed). A pair the counted base
+  does not already hold is then merged against the counted base, not P.
+  `leep land --squash` works from the plain base, so it refuses: the
+  squash would start from before the squash on the target; `leep merge
+  main` first.
+- The client looks for a changeset on the target, since the
   plain base P, whose tree equals that of a commit C of B since P (P's own
   tree does not count). Such a pair means the target holds B up to C. Each
   path P to C changed is then merged here, with the server's own line
