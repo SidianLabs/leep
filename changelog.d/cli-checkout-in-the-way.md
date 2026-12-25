@@ -7,3 +7,7 @@
   and change nothing, `--force` too; the file is never removed. `merge`,
   `cherry-pick`, `revert`, `stash pop` and `sync` with local changes
   already refused this way.
+- **Fixed.** Where the disk folds case, a folder the target replaces with
+  a file of another spelling (a folder `foo` holding the tracked
+  `foo/bar`, where the target has `Foo`) no longer stops a checkout,
+  `merge`, `sync` or `stash pop` as if it held untracked files.

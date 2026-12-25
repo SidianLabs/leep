@@ -18,7 +18,7 @@ use crate::commands::Ctx;
 use crate::error::{CliError, Result};
 use crate::fmt::one_line;
 use crate::markers::{relabel, Labels};
-use crate::materialize::{case_renames, download, same_kind, stage, Expect, OwnWrites};
+use crate::materialize::{case_renames, download, same_kind, stage, Expect, Going, OwnWrites};
 use crate::materialize::{
     check_not_in_the_way, clear_tmp, files_from, remove_file, target_files, tmp_dir, write_file,
     Stats,
@@ -372,14 +372,10 @@ struct Rollback {
 }
 
 /// What stays in the directory `abs` (walked without following links):
-/// the first file this change does not remove, or an empty directory,
-/// which no removal prunes. Said as the end of a sentence.
-fn first_file_left(abs: &Path, path: &str, todo: &[&String], plan: &Plan) -> Option<String> {
-    let removed: HashSet<&str> = todo
-        .iter()
-        .filter(|p| !plan.want.contains_key(**p))
-        .map(|p| p.as_str())
-        .collect();
+/// the first file this change does not remove (`removed`, which also
+/// takes a file spelled otherwise where case folds), or an empty
+/// directory, which no removal prunes. Said as the end of a sentence.
+fn first_file_left(abs: &Path, path: &str, removed: &mut Going) -> Option<String> {
     let mut stack = vec![(abs.to_path_buf(), path.to_string())];
     while let Some((dir, rel)) = stack.pop() {
         let Ok(entries) = fs::read_dir(&dir) else {
@@ -398,7 +394,7 @@ fn first_file_left(abs: &Path, path: &str, todo: &[&String], plan: &Plan) -> Opt
             let child = format!("{rel}/{name}");
             match e.file_type() {
                 Ok(t) if t.is_dir() => stack.push((e.path(), child)),
-                _ if removed.contains(child.as_str()) => {}
+                _ if removed.holds(&child) => {}
                 _ => return Some(format!("{child} in it stays")),
             }
         }
@@ -493,6 +489,14 @@ fn precheck(
     fetch: bool,
 ) -> Result<()> {
     let removed = |a: &str| todo.iter().any(|t| t.as_str() == a) && !plan.want.contains_key(a);
+    // The same, also where the disk folds case and spells one of them
+    // otherwise.
+    let removed_set: HashSet<&str> = todo
+        .iter()
+        .filter(|p| !plan.want.contains_key(p.as_str()))
+        .map(|p| p.as_str())
+        .collect();
+    let mut going = Going::new(&ctx.wc.root, &removed_set);
     for p in todo {
         let abs = ctx.wc.abs_for_write_past(p, &removed)?;
         // Below a link removed first, nothing is there to be in the way.
@@ -502,7 +506,7 @@ fn precheck(
             && !past_link
             && fs::symlink_metadata(&abs).is_ok_and(|md| md.is_dir());
         if emptied {
-            if let Some(left) = first_file_left(&abs, p, todo, plan) {
+            if let Some(left) = first_file_left(&abs, p, &mut going) {
                 return Err(CliError::user(format!("{p} is a directory, and {left}"))
                     .with_hint(move_out(p, plan)));
             }
@@ -514,7 +518,7 @@ fn precheck(
             while let Some(i) = p[at..].find('/') {
                 let anc = &p[..at + i];
                 let md = fs::symlink_metadata(ctx.wc.root.join(anc));
-                if let Some(m) = md.ok().filter(|m| !m.is_dir() && !removed(anc)) {
+                if let Some(m) = md.ok().filter(|m| !m.is_dir() && !going.holds(anc)) {
                     let what = if m.file_type().is_symlink() {
                         "a symbolic link"
                     } else {

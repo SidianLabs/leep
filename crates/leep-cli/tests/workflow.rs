@@ -944,6 +944,42 @@ fn stash_refuses_when_an_ignored_file_stands_in_the_way() {
     assert_eq!(read(&ctx, "a.txt/new"), "mine\n");
 }
 
+/// `checkout --add-prefix` that refuses before its first write keeps the
+/// prefixes it had, in memory and on disk; once it gets there it saves
+/// the new ones.
+#[test]
+fn checkout_add_prefix_keeps_the_old_prefixes_when_it_refuses() {
+    let mut env = Env::new();
+    env.mock.seed(
+        None,
+        &[
+            ("a/x", "x\n", FileKind::Regular),
+            ("b/y", "y\n", FileKind::Regular),
+        ],
+        &[],
+    );
+    let mut ctx = env.wc();
+    let args = |prefixes: Vec<String>, add: Vec<String>| CheckoutArgs {
+        rev: "@".into(),
+        prefixes,
+        add_prefixes: add,
+        force: false,
+    };
+    checkout(&mut ctx, &args(vec!["a".into()], vec![])).unwrap();
+    assert!(!exists(&ctx, "b/y"));
+    write(&ctx, "b/y", "mine\n");
+    let e = checkout(&mut ctx, &args(vec![], vec!["b".into()])).unwrap_err();
+    assert!(user_err(e).contains("untracked file b/y would be overwritten"));
+    assert_eq!(ctx.wc.config.prefixes, ["a"]);
+    assert_eq!(env.reopen(&ctx).wc.config.prefixes, ["a"]);
+    assert_eq!(read(&ctx, "b/y"), "mine\n");
+
+    fs::remove_file(ctx.wc.abs("b/y")).unwrap();
+    checkout(&mut ctx, &args(vec![], vec!["b".into()])).unwrap();
+    assert_eq!(env.reopen(&ctx).wc.config.prefixes, ["a", "b"]);
+    assert_eq!(read(&ctx, "b/y"), "y\n");
+}
+
 /// A link where a folder is needed is never followed: it refuses with
 /// nothing written unless --force names it, and then the link itself goes.
 #[cfg(unix)]

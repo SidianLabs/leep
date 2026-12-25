@@ -495,6 +495,7 @@ fn in_the_way(
     going: &HashSet<&str>,
     again: &str,
 ) -> Result<()> {
+    let mut gone = crate::materialize::Going::new(&wc.root, going);
     for p in writes {
         // A parent that goes first leaves nothing below it to be in the
         // way, and a link there must not be looked through.
@@ -505,7 +506,7 @@ fn in_the_way(
             at += i + 1;
             match fs::symlink_metadata(wc.root.join(q)) {
                 Ok(md) if md.is_dir() => {}
-                Ok(_) if going.contains(q) => {
+                Ok(_) if gone.holds(q) => {
                     parent_going = true;
                     break;
                 }
@@ -530,7 +531,7 @@ fn in_the_way(
         if parent_going {
             continue;
         }
-        let left = left_in_folder(&wc.root.join(p), p, going)?;
+        let left = left_in_folder(&wc.root.join(p), p, &mut gone)?;
         if !left.is_empty() {
             let p = crate::fmt::one_line(p);
             return Err(CliError::user(format!(
@@ -548,7 +549,11 @@ fn in_the_way(
 /// tracked files in `going` and empty folders, as printed: at most
 /// [`NAMED`], then "more". Nothing when `abs` is no folder (a link to one
 /// is not followed).
-fn left_in_folder(abs: &Path, path: &str, going: &HashSet<&str>) -> Result<Vec<String>> {
+fn left_in_folder(
+    abs: &Path,
+    path: &str,
+    going: &mut crate::materialize::Going,
+) -> Result<Vec<String>> {
     if !fs::symlink_metadata(abs).is_ok_and(|m| m.is_dir()) {
         return Ok(Vec::new());
     }
@@ -569,7 +574,7 @@ fn left_in_folder(abs: &Path, path: &str, going: &HashSet<&str>) -> Result<Vec<S
             let shown = format!("{shown}/{}", crate::fmt::os_name(&name));
             if e.file_type()?.is_dir() {
                 todo.push((e.path(), key, shown));
-            } else if !key.as_deref().is_some_and(|k| going.contains(k)) {
+            } else if !key.as_deref().is_some_and(|k| going.holds(k)) {
                 if left.len() == NAMED {
                     left.push("more".to_string());
                     return Ok(left);
