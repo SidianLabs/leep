@@ -652,3 +652,33 @@ fn server_refuses_to_start_with_bad_signature_config() {
         msg(&out)
     );
 }
+
+/// A signature whose stored row does not decode counts as no signature: a
+/// land onto a ref that requires one is refused with a 422 `not_signed`,
+/// never let through and never a 500. Signing again rewrites the row.
+#[tokio::test]
+async fn a_signature_row_that_does_not_decode_refuses_the_land_as_unsigned() {
+    use leep_core::signature::SIGNATURE_KIND;
+    let api = policy_api();
+    let c = api.commit(&[], "a", "1\n").await;
+    assert_eq!(api.sign(c, &alice()).await.status, StatusCode::OK);
+    let meta = api.repo.meta();
+    let rows = meta
+        .list_derived(SIGNATURE_KIND, None, usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    meta.put_derived(SIGNATURE_KIND, &rows[0].0, Bytes::from_static(b"bad"))
+        .await
+        .unwrap();
+    let r = api.land(c, "main").await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(r.error(), format!("changeset {c} {NOT_SIGNED_MARKER}"));
+    assert_eq!(
+        r.json::<ErrorResponse>().code.as_deref(),
+        Some("not_signed")
+    );
+    assert!(api.repo.meta().get_ref("main").await.unwrap().is_none());
+    assert_eq!(api.sign(c, &alice()).await.status, StatusCode::OK);
+    assert_eq!(api.land(c, "main").await.status, StatusCode::OK);
+}

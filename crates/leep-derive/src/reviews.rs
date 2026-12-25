@@ -259,13 +259,29 @@ impl Repo {
 
     /// The stored reviews of each of `ids` by each of `reviewers`, read in
     /// batched lookups instead of one per pair. Rows that do not decode or
-    /// name another reviewer count as absent; ids with none are left out.
+    /// name another reviewer are left out; ids with none are left out.
     pub async fn reviews_by(
         &self,
         ids: &[ChangesetId],
         reviewers: &[String],
     ) -> Result<HashMap<ChangesetId, Vec<Review>>> {
+        Ok(self.reviews_by_noting(ids, reviewers).await?.0)
+    }
+
+    /// [`Self::reviews_by`], also naming each (changeset, reviewer) whose
+    /// row is stored but does not decode or names another reviewer: a
+    /// verdict that was given and cannot be read, which a land policy must
+    /// not take for no verdict.
+    pub async fn reviews_by_noting(
+        &self,
+        ids: &[ChangesetId],
+        reviewers: &[String],
+    ) -> Result<(
+        HashMap<ChangesetId, Vec<Review>>,
+        Vec<(ChangesetId, String)>,
+    )> {
         let mut out = HashMap::new();
+        let mut bad = Vec::new();
         // The pairs are numbered, not collected: a page of requests times
         // thousands of reviewers.
         let total = ids.len() * reviewers.len();
@@ -276,9 +292,9 @@ impl Repo {
                     (ids[i / reviewers.len()], name.as_str())
                 })
                 .collect();
-            self.read_reviews(&chunk, &mut out).await?;
+            self.read_reviews(&chunk, &mut out, &mut bad).await?;
         }
-        Ok(out)
+        Ok((out, bad))
     }
 
     /// [`Self::reviews_by`] for each (changeset, reviewer) of `pairs`.
@@ -286,26 +302,46 @@ impl Repo {
         &self,
         pairs: &[(ChangesetId, &str)],
     ) -> Result<HashMap<ChangesetId, Vec<Review>>> {
+        Ok(self.reviews_at_noting(pairs).await?.0)
+    }
+
+    /// [`Self::reviews_at`], naming the rows that cannot be read as
+    /// [`Self::reviews_by_noting`] does.
+    pub async fn reviews_at_noting(
+        &self,
+        pairs: &[(ChangesetId, &str)],
+    ) -> Result<(
+        HashMap<ChangesetId, Vec<Review>>,
+        Vec<(ChangesetId, String)>,
+    )> {
         let mut out = HashMap::new();
+        let mut bad = Vec::new();
         for chunk in pairs.chunks(LOOKUP_BATCH) {
-            self.read_reviews(chunk, &mut out).await?;
+            self.read_reviews(chunk, &mut out, &mut bad).await?;
         }
-        Ok(out)
+        Ok((out, bad))
     }
 
     async fn read_reviews(
         &self,
         pairs: &[(ChangesetId, &str)],
         out: &mut HashMap<ChangesetId, Vec<Review>>,
+        bad: &mut Vec<(ChangesetId, String)>,
     ) -> Result<()> {
         let keys: Vec<Hash> = pairs.iter().map(|(id, r)| review_key(*id, r)).collect();
         let rows = self.meta().get_derived_many(REVIEW_KIND, &keys).await?;
         for ((id, name), row) in pairs.iter().zip(rows) {
-            let Some(review) = row.and_then(|b| Review::decode(&b).ok()) else {
+            let Some(row) = row else {
                 continue;
             };
-            if review.reviewer == *name {
-                out.entry(*id).or_default().push(review);
+            match Review::decode(&row) {
+                Ok(review) if review.reviewer == *name => {
+                    out.entry(*id).or_default().push(review);
+                }
+                _ => {
+                    tracing::warn!(changeset = %id, reviewer = %name, "a review row does not decode");
+                    bad.push((*id, name.to_string()));
+                }
             }
         }
         Ok(())

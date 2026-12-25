@@ -203,10 +203,11 @@ async fn entries(
                 Verdict::Reject => e.rejected_by.push(r.reviewer.clone()),
                 Verdict::Withdrawn => continue,
             }
+            let r = crate::review::listed(r.clone());
             e.verdicts.push(RequestVerdict {
-                reviewer: r.reviewer.clone(),
+                reviewer: r.reviewer,
                 verdict: r.verdict,
-                comment: r.comment.clone(),
+                comment: r.comment,
                 timestamp: r.timestamp,
             });
         }
