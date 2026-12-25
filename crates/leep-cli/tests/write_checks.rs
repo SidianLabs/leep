@@ -322,6 +322,7 @@ fn a_land_rebased_here_keeps_an_edit_made_while_it_writes() {
     let args = LandArgs {
         target_ref: Some("main".into()),
         create: false,
+        check: false,
     };
     let code = land::run(&mut ctx, &args).unwrap();
     assert_eq!(code, 5, "conflicts");
@@ -380,6 +381,7 @@ fn a_land_rebased_here_and_stopped_puts_the_stack_back() {
     let args = LandArgs {
         target_ref: Some("main".into()),
         create: false,
+        check: false,
     };
     let e = land::run(&mut ctx, &args).unwrap_err();
     let msg = said(&e);
@@ -532,6 +534,7 @@ fn commands_that_carry_edits_download_in_batches() {
     let args = LandArgs {
         target_ref: Some("main".into()),
         create: false,
+        check: false,
     };
     assert_eq!(land::run(&mut ctx, &args).unwrap(), 5, "conflicts");
     let (gets, batches) = blob_requests(&mock);
@@ -1256,6 +1259,7 @@ fn a_land_carry_left_part_way_gives_steps_that_work() {
     let args = LandArgs {
         target_ref: Some("main".into()),
         create: false,
+        check: false,
     };
     assert_eq!(land::run(&mut ctx, &args).unwrap(), 0, "it landed");
     drop(hook);

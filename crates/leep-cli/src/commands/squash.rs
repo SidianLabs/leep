@@ -20,7 +20,7 @@ use leep_core::{outln, Changeset, ChangesetId, FileChange, RepoPath};
 use super::commit::{self, with_trailers, CommitArgs};
 use super::land::{land_creating, land_json, review_guidance, session_line};
 use super::review_range::{landing_range, RANGE_CAP};
-use super::{print_json, Ctx};
+use super::{land_check, print_json, Ctx};
 use crate::client::LogQuery;
 use crate::error::{CliError, ErrorKind, Result};
 use crate::fmt::{one_line, plural, short};
@@ -102,7 +102,13 @@ impl SquashArgs {
     }
 }
 
-pub fn run(ctx: &mut Ctx, target: Option<&str>, args: &SquashArgs) -> Result<i32> {
+/// The branch, the target and the message a squash needs, or the refusal
+/// when one is missing; a check asks for them as the land does.
+fn inputs<'a>(
+    ctx: &Ctx,
+    target: Option<&'a str>,
+    args: &SquashArgs,
+) -> Result<(String, &'a str, String)> {
     let branch = ctx.wc.config.target_ref.clone();
     let target = target.ok_or_else(|| {
         CliError::user("a squash must name the ref it lands on")
@@ -125,6 +131,11 @@ pub fn run(ctx: &mut Ctx, target: Option<&str>, args: &SquashArgs) -> Result<i32
             "`leep land --squash --ref {target} -m \"area: what and why\"`, or `-F FILE`"
         ))
     })?;
+    Ok((branch, target, given))
+}
+
+pub fn run(ctx: &mut Ctx, target: Option<&str>, args: &SquashArgs) -> Result<i32> {
+    let (branch, target, given) = inputs(ctx, target, args)?;
     let key = args
         .sign
         .as_deref()
@@ -179,10 +190,15 @@ fn squash_and_land(
             };
             (id, checked)
         }
-        None => match prepare(ctx, &branch, tip, target, &given, args)? {
+        None => match prepare(ctx, &branch, tip, target, &given, args, Run::Land)? {
             Prepared::Squash(id, checked) => (id, checked),
+            Prepared::Unstored(_) => {
+                return Err(CliError::server(
+                    "leep made a squash it did not store; nothing landed",
+                ))
+            }
             Prepared::Already { head, why } => {
-                return already_there(ctx, &branch, tip, target, head, why, branch_moved)
+                return already_there(ctx, &branch, tip, target, head, why, branch_moved, false)
             }
         },
     };
@@ -436,6 +452,8 @@ fn unanswered(ctx: &Ctx, tip: ChangesetId, target: &str) -> Option<ChangesetId> 
 enum Prepared {
     /// The squash, and with `--sign` its checked id.
     Squash(ChangesetId, Option<Checked>),
+    /// For a check: the squash a land would make, not stored.
+    Unstored(Changeset),
     /// A squash would land a changeset that changes nothing.
     Already { head: ChangesetId, why: Already },
 }
@@ -453,7 +471,8 @@ enum Already {
 
 /// Nothing is made or moved, so this is a success (exit 0); typically a
 /// land run twice. A squash left waiting for a review is settled with it.
-/// The working copy stays on the branch.
+/// The working copy stays on the branch. A `check` saves nothing.
+#[allow(clippy::too_many_arguments)]
 fn already_there(
     ctx: &mut Ctx,
     branch: &str,
@@ -462,8 +481,9 @@ fn already_there(
     head: ChangesetId,
     why: Already,
     moved: Option<BranchMoved>,
+    check: bool,
 ) -> Result<i32> {
-    if ctx.wc.state.pending_squash.is_some() {
+    if ctx.wc.state.pending_squash.is_some() && !check {
         ctx.wc.state.pending_squash = None;
         ctx.wc.save_state()?;
     }
@@ -484,7 +504,13 @@ fn already_there(
             "squashed": { "ref": branch, "head": tip, "changeset": null },
             "nothing_to_land": { "reason": reason, "landed_as": landed_as },
         });
-        add_moved(&mut v, moved);
+        if check {
+            v["check"] = true.into();
+            v["would"] = "nothing".into();
+            add_would_move(&mut v, moved);
+        } else {
+            add_moved(&mut v, moved);
+        }
         print_json(&v)?;
         return Ok(0);
     }
@@ -509,9 +535,15 @@ fn prepare(
     target: &str,
     message: &str,
     args: &SquashArgs,
+    run: Run,
 ) -> Result<Prepared> {
     let cargs = &args.as_commit();
-    check_at_branch_head(ctx, branch, tip)?;
+    // A check that found clean merges to land on the branch first checks
+    // the squash of the local tip, which they lead to.
+    if !matches!(run, Run::Check { merges: true }) {
+        check_at_branch_head(ctx, branch, tip)?;
+    }
+    let checking = matches!(run, Run::Check { .. });
     let head = ctx.client.get_ref(target)?.target.ok_or_else(|| {
         CliError::not_found(format!("ref {target} does not exist"))
             .with_hint("`leep refs` lists the refs there are")
@@ -546,7 +578,8 @@ fn prepare(
     }
 
     let message = squash_message(ctx, tip, target, message, cargs)?;
-    let signing = args.sign.is_some();
+    // A check signs nothing.
+    let signing = args.sign.is_some() && !checking;
     // Asked first only when signing, which also compares it.
     let author = match signing {
         true => Some(commit::author(ctx, cargs)?),
@@ -592,6 +625,9 @@ fn prepare(
         changes,
         extra: commit::extra(ctx, cargs),
     };
+    if checking {
+        return Ok(Prepared::Unstored(cs));
+    }
     let id = create_claiming(ctx, &cs, tip, branch, target)?;
     let checked = signing
         .then(|| crate::sign::check_made(&cs, id))
@@ -670,6 +706,108 @@ const MERGES_CAP: usize = 16;
 /// on it.
 type BranchMoved<'a> = (&'a str, ChangesetId, ChangesetId);
 
+/// Whether [`prepare`] makes the squash for a land or for a check.
+#[derive(Clone, Copy)]
+enum Run {
+    Land,
+    /// `merges`: the check found clean merges the land would put on the
+    /// branch first, so the branch's head is below the local tip.
+    Check {
+        merges: bool,
+    },
+}
+
+/// For a check: the branch's move the land would make first.
+fn add_would_move(v: &mut serde_json::Value, moved: Option<BranchMoved>) {
+    if let Some((branch, from, to)) = moved {
+        v["would_move_branch"] = serde_json::json!({ "ref": branch, "from": from, "to": to });
+    }
+}
+
+/// `leep land --squash --check`: the squash is made here, as the land would
+/// make it, and sent to be checked, not stored. A squash left waiting for a
+/// review is checked by its id instead, so a review of it counts.
+pub fn check(ctx: &mut Ctx, target: Option<&str>, args: &SquashArgs) -> Result<i32> {
+    let (branch, target, given) = inputs(ctx, target, args)?;
+    ctx.refuse_interrupted()?;
+    ctx.require_clean()?;
+    let tip =
+        ctx.wc.state.base.ok_or_else(|| {
+            CliError::user("nothing to land: this working copy has no commits yet")
+        })?;
+    land_check::require_check(ctx)?;
+    let merges = clean_merges(ctx, &branch, tip, target)?;
+    let moved = merges.map(|(from, _)| (branch.as_str(), from, tip));
+    if let (Some((from, n)), false) = (merges, ctx.json) {
+        eprintln!(
+            "the land would first put {} of {target} on {branch} (moving it from {} to {}); \
+             no check that runs on {branch} has seen the merged result. This checks the \
+             squash of {}",
+            plural(n, "clean merge"),
+            short(from),
+            short(tip),
+            short(tip)
+        );
+    }
+    let run = Run::Check {
+        merges: merges.is_some(),
+    };
+    let (id, unstored) = match unanswered(ctx, tip, target) {
+        Some(id) => (id, None),
+        None => match prepare(ctx, &branch, tip, target, &given, args, run)? {
+            Prepared::Squash(id, _) => (id, None),
+            Prepared::Unstored(cs) => (cs.id(), Some(cs)),
+            Prepared::Already { head, why } => {
+                return already_there(ctx, &branch, tip, target, head, why, moved, true)
+            }
+        },
+    };
+    let stored = unstored.is_none();
+    let land_id = ctx
+        .wc
+        .state
+        .pending_land
+        .as_ref()
+        .filter(|p| p.changeset == id && p.target_ref == target)
+        .map(|p| p.land_id.clone());
+    if !ctx.json {
+        let what = if stored {
+            ""
+        } else {
+            ", made here and not stored"
+        };
+        eprintln!(
+            "checking a land of {branch} on {target} as one changeset ({}{what})",
+            short(id)
+        );
+    }
+    let head = ctx.client.get_ref(target)?.target.ok_or_else(|| {
+        CliError::not_found(format!("ref {target} does not exist"))
+            .with_hint("`leep refs` lists the refs there are")
+    })?;
+    let req = land_check::squash_request(id, target, land_id, unstored.map(|cs| (cs, tip)));
+    let why = land_check::Unstored {
+        id,
+        branch: &branch,
+        signing: args.sign.is_some(),
+    };
+    let reply = ctx
+        .client
+        .land_check(&req)
+        .map_err(|e| land_check::refused(ctx, e, target, (!stored).then_some(&why)))?;
+    if ctx.json {
+        let mut v = land_check::check_json(&reply, target)?;
+        v["squashed"] = serde_json::json!({
+            "ref": branch, "head": tip, "changeset": id, "stored": stored
+        });
+        add_would_move(&mut v, moved);
+        print_json(&v)?;
+    } else {
+        land_check::squash_text(ctx, &reply, &branch, target, id, tip, head);
+    }
+    Ok(land_check::squash_exit(&reply))
+}
+
 /// Name in `--json` the branch's move by this command, so a script sees it:
 /// absent when the branch did not move.
 fn add_moved(v: &mut serde_json::Value, moved: Option<BranchMoved>) {
@@ -694,6 +832,49 @@ fn land_merges(
     tip: ChangesetId,
     target: &str,
 ) -> Result<Option<ChangesetId>> {
+    let Some((head, merges)) = clean_merges(ctx, branch, tip, target)? else {
+        return Ok(None);
+    };
+    let req = CasRefRequest {
+        expected: Some(head),
+        new: Some(tip),
+        message: Some(format!("land --squash: clean merges of {target}")),
+        ..CasRefRequest::default()
+    };
+    let moved = ctx.client.cas_ref(branch, &req).map_err(|e| {
+        e.with_hint(format!(
+            "it may have moved {branch} to {} or not; running it again is safe",
+            short(tip)
+        ))
+    })?;
+    if !moved.ok {
+        let now = moved.current.map_or("nothing".to_string(), short);
+        return Err(CliError::user(format!(
+            "{branch} moved to {now} while this ran, so the merges were not landed; nothing landed"
+        ))
+        .with_hint("`leep sync` brings it in; check the result, then squash"));
+    }
+    eprintln!(
+        "landed {} on {branch} (from {}): {} of {target}, as the server makes them; the \
+         merged result was not on {branch} before, so no check that runs on {branch} has \
+         seen it",
+        short(tip),
+        short(head),
+        plural(merges, "clean merge")
+    );
+    Ok(Some(head))
+}
+
+/// The branch's head and how many local commits above it are clean merges
+/// of the target, as [`land_merges`] would land them; `None` when the local
+/// tip is not above the head. Reads only, so a check asks it too, and
+/// refuses as the land does.
+fn clean_merges(
+    ctx: &Ctx,
+    branch: &str,
+    tip: ChangesetId,
+    target: &str,
+) -> Result<Option<(ChangesetId, usize)>> {
     let Some(head) = ctx.client.get_ref(branch)?.target else {
         return Ok(None);
     };
@@ -748,34 +929,7 @@ fn land_merges(
         merges += 1;
         at = ours;
     }
-    let req = CasRefRequest {
-        expected: Some(head),
-        new: Some(tip),
-        message: Some(format!("land --squash: clean merges of {target}")),
-        ..CasRefRequest::default()
-    };
-    let moved = ctx.client.cas_ref(branch, &req).map_err(|e| {
-        e.with_hint(format!(
-            "it may have moved {branch} to {} or not; running it again is safe",
-            short(tip)
-        ))
-    })?;
-    if !moved.ok {
-        let now = moved.current.map_or("nothing".to_string(), short);
-        return Err(CliError::user(format!(
-            "{branch} moved to {now} while this ran, so the merges were not landed; nothing landed"
-        ))
-        .with_hint("`leep sync` brings it in; check the result, then squash"));
-    }
-    eprintln!(
-        "landed {} on {branch} (from {}): {} of {target}, as the server makes them; the \
-         merged result was not on {branch} before, so no check that runs on {branch} has \
-         seen it",
-        short(tip),
-        short(head),
-        plural(merges, "clean merge")
-    );
-    Ok(Some(head))
+    Ok(Some((head, merges)))
 }
 
 /// The branch's head on the server is what was checked and reviewed. Local

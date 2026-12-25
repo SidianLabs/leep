@@ -2253,6 +2253,23 @@ impl Client {
     /// [`LandResponse`] (ADR 0135).
     pub fn land_reply(&self, req: &LandRequest) -> Result<LandReply> {
         let v: serde_json::Value = self.json(self.http.post(self.url("/v1/land")).json(req))?;
+        self.land_answer(v)
+    }
+
+    /// `POST /v1/land/check` (ADR 0060 section 3): what [`land_reply`]
+    /// would answer now, with nothing landed, stored or moved. Only on a
+    /// server whose features name [`FEATURE_LAND_CHECK`]. A full
+    /// `land_check` class is asked again as a busy read is.
+    ///
+    /// [`land_reply`]: Self::land_reply
+    pub fn land_check(&self, req: &LandCheckRequest) -> Result<LandReply> {
+        let v: serde_json::Value = self.read_resending("checking", || {
+            self.json(self.http.post(self.url("/v1/land/check")).json(req))
+        })?;
+        self.land_answer(v)
+    }
+
+    fn land_answer(&self, v: serde_json::Value) -> Result<LandReply> {
         let raw_skipped = v.get("skipped").filter(|s| !s.is_null()).cloned();
         let r: LandAnswer = serde_json::from_value(v).map_err(bad_answer)?;
         self.gather(r.notices);

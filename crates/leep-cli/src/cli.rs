@@ -13,9 +13,9 @@ use crate::cache::Cache;
 use crate::client::Client;
 use crate::commands::{
     agent, amend, apply, auth, bisect, branch, cache as cache_cmd, checkout, checks, clone, commit,
-    completions, config, context, diff, env, files, history, init, keygen, land, merge, note, pick,
-    rebase, reflog, reset, resolve, restack, restore, review, search, session, squash, stash,
-    status, upgrade, watch, Ctx, Remote,
+    completions, config, context, diff, env, files, history, init, keygen, land, land_check, merge,
+    note, pick, rebase, reflog, reset, resolve, restack, restore, review, search, session, squash,
+    stash, status, upgrade, watch, Ctx, Remote,
 };
 use crate::error::{CliError, ErrorKind, Result};
 use crate::help;
@@ -957,8 +957,12 @@ fn run_with(
         Command::Revert(a) => pick::revert(&mut ctx, a),
         Command::Land(a) => {
             land::check_ref_named(&ctx.wc, &a.land)?;
-            if a.squash.squash {
+            if a.squash.squash && a.land.check {
+                squash::check(&mut ctx, a.land.target_ref.as_deref(), &a.squash)
+            } else if a.squash.squash {
                 squash::run(&mut ctx, a.land.target_ref.as_deref(), &a.squash)
+            } else if a.land.check {
+                land_check::plain(&mut ctx, &a.land)
             } else {
                 land::run(&mut ctx, &a.land)
             }

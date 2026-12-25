@@ -35,6 +35,12 @@ pub struct LandArgs {
     /// first land onto `main` of an empty repository creates it unasked.
     #[arg(long)]
     pub create: bool,
+    /// Ask the server what this land would answer now, and land, store and
+    /// move nothing: exit 0 when it would land (or has nothing to land), 5
+    /// on a conflict, 1 when it would be refused. With `--squash`, the
+    /// squash is made here and sent, not stored.
+    #[arg(long)]
+    pub check: bool,
 }
 
 /// With `land.require-ref` on, refuse a land that does not name its ref.
@@ -58,7 +64,7 @@ pub fn check_ref_named(wc: &WorkCopy, args: &LandArgs) -> Result<()> {
 }
 
 /// The refusal of a plain land while the last switch is known to have failed.
-fn refuse_after_failed_switch(wanted: &str, target: &str) -> CliError {
+pub(super) fn refuse_after_failed_switch(wanted: &str, target: &str) -> CliError {
     CliError::user(format!(
         "the last switch, to {wanted}, failed, so this would land on {target}"
     ))
@@ -69,7 +75,7 @@ fn refuse_after_failed_switch(wanted: &str, target: &str) -> CliError {
 
 /// The refusal of a plain land from a copy that a squash of `branch` moved
 /// to `target`: the next work would land on the target unreviewed.
-fn refuse_after_squash(branch: &str, target: &str) -> CliError {
+pub(super) fn refuse_after_squash(branch: &str, target: &str) -> CliError {
     CliError::user(format!(
         "this working copy moved to {target} when {branch} was squashed onto it, so this \
          would land on {target}"
@@ -399,7 +405,11 @@ fn whole_stack_text(
 
 /// Landing nothing while files are uncommitted means the commit was
 /// forgotten. "Landed" would then be true of the base and false of the work.
-fn refuse_if_only_uncommitted(ctx: &Ctx, base: ChangesetId, target_ref: &str) -> Result<()> {
+pub(super) fn refuse_if_only_uncommitted(
+    ctx: &Ctx,
+    base: ChangesetId,
+    target_ref: &str,
+) -> Result<()> {
     // A land that got no answer may have put the base there itself; sending
     // it again is how its answer is found.
     let resending = ctx
@@ -445,7 +455,7 @@ fn named<'a>(paths: impl ExactSizeIterator<Item = &'a str>) -> String {
     out
 }
 
-fn not_landing_line(st: &Status) -> String {
+pub(super) fn not_landing_line(st: &Status) -> String {
     format!(
         "not landing {}: {}",
         plural(st.entries.len(), "uncommitted change"),
@@ -1080,7 +1090,7 @@ fn pending_land_id(ctx: &mut Ctx, base: ChangesetId, target_ref: &str) -> Result
     Ok(land_id)
 }
 
-fn land_creating_with(
+pub(super) fn land_creating_with(
     ctx: &Ctx,
     target_ref: &str,
     create: bool,
@@ -1128,7 +1138,7 @@ fn missing_ref(e: &CliError) -> bool {
 }
 
 /// The server names the changeset a policy refused; add what to do about it.
-fn hint_policy(e: CliError, target_ref: &str) -> CliError {
+pub(super) fn hint_policy(e: CliError, target_ref: &str) -> CliError {
     if e.kind() != ErrorKind::User {
         return e;
     }
@@ -1158,7 +1168,7 @@ fn hint_policy(e: CliError, target_ref: &str) -> CliError {
     e
 }
 
-fn needs_review(e: &CliError) -> bool {
+pub(super) fn needs_review(e: &CliError) -> bool {
     e.kind() == ErrorKind::User && e.is_server(error_code::NEEDS_REVIEW, NEEDS_REVIEW_MARKER)
 }
 

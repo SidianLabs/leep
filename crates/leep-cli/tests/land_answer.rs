@@ -81,6 +81,7 @@ impl Wc {
         let args = LandArgs {
             target_ref: None,
             create: false,
+            check: false,
         };
         let (code, out) = capture::output(|| land::run(&mut self.ctx, &args));
         assert_eq!(code.unwrap(), 0, "{out}");

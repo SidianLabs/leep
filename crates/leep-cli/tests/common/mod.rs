@@ -230,6 +230,11 @@ pub struct Data {
     /// land's result (ADR 0057).
     pub land_ids: bool,
     pub land_answers: HashMap<String, LandResponse>,
+    /// Advertise `land-check` and answer `POST /v1/land/check` (ADR 0060
+    /// section 3) as the land would, moving and storing nothing.
+    pub land_check: bool,
+    /// Every land check body received, in order.
+    pub land_checks: Vec<LandCheckRequest>,
     /// Fields added to a landed answer, as a newer server sends them
     /// (`moved`, `skipped`; ADR 0135). None: the answer as an older server
     /// sends it.
@@ -471,6 +476,7 @@ impl Mock {
             .route("/v1/provenance/{id}", get(provenance))
             .route("/v1/search/{id}", get(search))
             .route("/v1/land", post(land))
+            .route("/v1/land/check", post(land_check))
             .route("/v1/review-requests", get(list_review_requests))
             .route("/v1/review-requests/{id}", get(get_review_request))
             .route("/v1/notes", get(list_notes).post(add_note))
@@ -1548,11 +1554,60 @@ async fn land(State(s): State<Shared>, Json(r): Json<LandRequest>) -> Resp<serde
 /// reporting a conflict when both sides touched the same path differently.
 async fn land_once(State(s): State<Shared>, Json(r): Json<LandRequest>) -> Resp<LandResponse> {
     let mut d = s.lock().unwrap();
-    let cs = d
-        .changesets
-        .get(&r.changeset)
-        .cloned()
-        .ok_or_else(|| err(StatusCode::NOT_FOUND, "no such changeset"))?;
+    land_in(&mut d, r, None)
+}
+
+/// `POST /v1/land/check`: the land's answer for the body, with its squash
+/// in place of a stored changeset, and nothing inserted or moved. A land
+/// id already answered gets that answer, as the land would give it.
+async fn land_check(
+    State(s): State<Shared>,
+    Json(r): Json<LandCheckRequest>,
+) -> Resp<serde_json::Value> {
+    let mut d = s.lock().unwrap();
+    d.land_checks.push(r.clone());
+    if !d.land_check {
+        return Err(err(StatusCode::NOT_FOUND, "no such route"));
+    }
+    if let Some(sq) = &r.squash {
+        if sq.changeset.id() != r.land.changeset {
+            return Err(err(
+                StatusCode::BAD_REQUEST,
+                "the squash is not the changeset",
+            ));
+        }
+    }
+    let key = serde_json::to_string(&(&r.land.target_ref, &r.land.land_id)).unwrap();
+    let resp = match d.land_answers.get(&key).cloned() {
+        Some(resp) if r.land.land_id.is_some() => Json(resp),
+        _ => land_in(&mut d, r.land, Some(r.squash.map(|s| s.changeset)))?,
+    };
+    let mut v = serde_json::to_value(&resp.0).unwrap();
+    if let (LandResponse::Landed { .. }, Some(serde_json::Value::Object(extra))) =
+        (&resp.0, &d.land_extra)
+    {
+        for (k, x) in extra {
+            v[k] = x.clone();
+        }
+    }
+    if matches!(resp.0, LandResponse::Landed { .. }) {
+        v["attempts"] = 0.into();
+    }
+    Ok(Json(v))
+}
+
+/// The land, or with `check` (and the unstored squash it may carry) what
+/// it would answer, changing nothing.
+fn land_in(d: &mut Data, r: LandRequest, check: Option<Option<Changeset>>) -> Resp<LandResponse> {
+    let dry = check.is_some();
+    let cs = match check.flatten() {
+        Some(cs) => cs,
+        None => d
+            .changesets
+            .get(&r.changeset)
+            .cloned()
+            .ok_or_else(|| err(StatusCode::NOT_FOUND, "no such changeset"))?,
+    };
     if d.require_signed.contains(&r.target_ref)
         && !d.signatures.iter().any(|(c, _)| *c == r.changeset)
     {
@@ -1623,7 +1678,9 @@ async fn land_once(State(s): State<Shared>, Json(r): Json<LandRequest>) -> Resp<
     let parent = cs.parents.first().copied();
     let Some(head) = head.filter(|h| Some(*h) != parent) else {
         let msg = format!("landed {}", r.changeset);
-        d.set_ref(&r.target_ref, Some(r.changeset), "land", Some(msg));
+        if !dry {
+            d.set_ref(&r.target_ref, Some(r.changeset), "land", Some(msg));
+        }
         return Ok(Json(LandResponse::Landed {
             landed: r.changeset,
             rebased: false,
@@ -1676,6 +1733,13 @@ async fn land_once(State(s): State<Shared>, Json(r): Json<LandRequest>) -> Resp<
     }
     let mut rebased = cs;
     rebased.parents = vec![head];
+    if dry {
+        return Ok(Json(LandResponse::Landed {
+            landed: rebased.id(),
+            rebased: true,
+            attempts: 0,
+        }));
+    }
     let id = d.insert(rebased);
     let msg = format!("landed {}", r.changeset);
     d.set_ref(&r.target_ref, Some(id), "land", Some(msg));
@@ -2467,6 +2531,9 @@ fn features_of(d: &Data) -> Vec<String> {
     }
     if d.land_ids {
         features.push(FEATURE_LAND_ID.to_string());
+    }
+    if d.land_check {
+        features.push(FEATURE_LAND_CHECK.to_string());
     }
     features
 }
