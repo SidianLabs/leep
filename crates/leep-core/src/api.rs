@@ -49,6 +49,7 @@
 //! | POST | `/v1/rebase` | [`RebaseRequest`] | [`RebaseResponse`] |
 //! | POST | `/v1/landed-copies` | [`LandedCopiesRequest`] | [`LandedCopiesResponse`] (for each changeset, the server's rebased copy of it that `onto`'s history already holds, found as a land finds one; needs a write token, like `/v1/rebase`; at most [`MAX_LANDED_COPIES`] changesets, else 400; 404 if `onto` or an asked changeset is unknown; 400 when a copy's chain of copies is too long to follow and 500 when a row on it is damaged, as for a land; advertised as [`FEATURE_LANDED_COPIES`]; ADR 0135) |
 //! | POST | `/v1/land` | [`LandRequest`] | [`LandResponse`], sent as [`LandAnswer`] with `notices` beside it (ADR 0096; on a `review/` ref also `review_ref` notices, with or without a session, ADR 0140), and `moved` and `skipped` from servers that report them (ADR 0135) (`create: false` refuses to create a missing `target_ref` with 404; absent creates it, as before; ADR 0036. `land_id` makes retries idempotent at any age; ADR 0057) |
+//! | POST | `/v1/land/check` | [`LandCheckRequest`] | [`LandAnswer`]: what a land of the same request onto the ref's head now would answer, landing, storing and moving nothing (ADR 0060 section 3). `attempts` is 0; a move names the copy the land would make, which is not stored, and a conflict's `clean` names merged text no store holds. `moved` and `skipped` as for a land; never `notices`. The same refusals as a land (scopes, policy, tag, `green/`, missing ref, reused land id); needs a write token and is the `land_check` read class (503 when full). With `squash`, the changeset to check is the squash in the body, not stored (ADR 0129). Advertised as [`FEATURE_LAND_CHECK`] |
 //! | POST | `/v1/refs/{name}/rebase-onto` | [`RebaseOntoRequest`] | [`RebaseOntoResponse`] (replays the ref's first-parent stack above `expected_base` onto `onto` and moves the ref once, ordered with lands; 409 if the merge base of the head and `onto` is not `expected_base`; 422 `not_forward` on a `--protect-ref` ref; needs a write token; ADR 0062) |
 //!
 //! ## Review
@@ -894,6 +895,11 @@ pub const FEATURE_LANDED_COPIES: &str = "landed-copies";
 /// `review_ref` notices, and `GET /v1/refs/{name}/overlaps` answers
 /// (ADR 0140).
 pub const FEATURE_REVIEW_OVERLAPS: &str = "review-overlaps";
+
+/// In [`ReadyResponse::features`]: the server answers `POST
+/// /v1/land/check` (ADR 0060 section 3). A client checks a land only on a
+/// server that names it, and never lands instead.
+pub const FEATURE_LAND_CHECK: &str = "land-check";
 
 /// One store that failed its readiness check.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -3025,6 +3031,29 @@ fn default_ref() -> String {
     "main".into()
 }
 
+/// `POST /v1/land/check` (ADR 0060 section 3): a [`LandRequest`] to answer
+/// without landing it. A new route rather than a field on `/v1/land`,
+/// which an older server would ignore and land.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LandCheckRequest {
+    #[serde(flatten)]
+    pub land: LandRequest,
+    /// The squash `leep land --squash --check` would make, not stored: the
+    /// check runs on it, whose id must be `land.changeset`, as if it had
+    /// been created with the claim that it holds `tip` (ADR 0129).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub squash: Option<LandCheckSquash>,
+}
+
+/// The unstored squash of a [`LandCheckRequest`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LandCheckSquash {
+    pub changeset: Changeset,
+    /// The branch head the squash holds, as `POST /v1/changesets?squash_of=`
+    /// would claim it.
+    pub tip: ChangesetId,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum LandResponse {
@@ -3299,6 +3328,41 @@ mod tests {
         ] {
             assert_eq!(serde_json::to_value(r).unwrap(), s);
         }
+    }
+
+    #[test]
+    fn land_check_shapes_are_stable() {
+        let a = ChangesetId(Hash::of_blob(b"a"));
+        let r: LandCheckRequest = serde_json::from_value(serde_json::json!({
+            "changeset": a.to_string(), "target_ref": "main", "create": false
+        }))
+        .unwrap();
+        assert_eq!(r.land.changeset, a);
+        assert_eq!(r.land.create, Some(false));
+        assert_eq!(r.squash, None);
+        // A land request's body is a check request's.
+        assert_eq!(
+            serde_json::to_value(&r).unwrap(),
+            serde_json::to_value(&r.land).unwrap()
+        );
+        let squash = Changeset {
+            parents: vec![a],
+            author: "x".into(),
+            timestamp: 1,
+            message: "m".into(),
+            changes: Default::default(),
+            extra: Default::default(),
+        };
+        let r = LandCheckRequest {
+            squash: Some(LandCheckSquash {
+                changeset: squash,
+                tip: a,
+            }),
+            ..r
+        };
+        let v = serde_json::to_value(&r).unwrap();
+        assert_eq!(v["squash"]["tip"], a.to_string());
+        assert_eq!(serde_json::from_value::<LandCheckRequest>(v).unwrap(), r);
     }
 
     #[test]

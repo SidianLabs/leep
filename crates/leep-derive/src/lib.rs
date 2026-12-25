@@ -187,6 +187,7 @@ pub use land::{
     LandFacts, LandQueueBound, GIT_MIRROR_OPERATION, MAX_BATCH, MAX_BATCH_LIFETIME,
     MAX_BATCH_REPLAY, MAX_MOVE_TIME, MIN_QUEUE_BATCHES,
 };
+pub use land_check::LandCheck;
 pub use land_fast::{ConflictPolicy, LandConflicts};
 pub use repo::{
     default_derive_jobs, CacheUsage, PrefixMatch, Repo, DEFAULT_CACHE_BYTES,

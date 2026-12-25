@@ -463,7 +463,9 @@ impl Staging {
             s.late_roots.push(root);
         }
         repo.lazy.forget_depth(&id);
-        metrics::counter!("leep_lazy_tree_materialized_total").increment(1);
+        if !crate::land_check::checking() {
+            metrics::counter!("leep_lazy_tree_materialized_total").increment(1);
+        }
         Ok(())
     }
 
