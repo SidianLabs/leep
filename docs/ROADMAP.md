@@ -155,9 +155,25 @@ fault sweeps or agents landing on `leep.sidian.dev`.
 - GC keeps whole copy chains:
   - [x] Of every copy in a ref head's scan window, up to 64 links (ADR 0059
     root 3, amended 2026-12-18)
-  - [ ] Including a copy made inside the fence
-- [ ] A damaged row in the land's 1,024-changeset rebase window fails one
-  check, not every non-fast-forward land
+  - [x] Including a copy made inside the fence (2026-12-25): a land, a ref
+    move, `/v1/rebase` followed by a ref move (as `leep restack` does) and
+    the git import each rescue the chains a copy brings into a window
+    (`a_land_racing_collect_keeps_the_chain_of_its_copy`,
+    `a_ref_move_racing_collect_keeps_the_chain_of_its_target`,
+    `a_restack_rescues_the_chain_of_a_copy_made_inside_the_fence`,
+    `an_import_rescues_the_chains_its_ref_move_brings_in`)
+- [x] A damaged row in the land's 1,024-changeset rebase window no longer
+  fails every non-fast-forward land (2026-12-25): any one derived row of
+  the window that does not decode is computed for the read or passed by,
+  and the land lands what it lands with good rows
+  (`a_land_goes_past_any_one_damaged_row`,
+  `a_land_goes_past_damaged_root_tree_rows_of_the_head_and_its_parents`,
+  `a_land_goes_past_any_damaged_row_in_its_window`,
+  `damaged_ancestry_rows_change_no_answer_on_random_dags`). Data that
+  cannot be computed again (changesets, tree nodes, objects, refs, the
+  ref log, land records) still fails the land; a row that decodes to a
+  wrong value is found only by `verify`; under a review policy a review
+  row that does not decode counts as no review (422)
 - [ ] Deploy the land fixes above to `leep.sidian.dev`
 
 ### M5 exit: the clock
@@ -165,8 +181,9 @@ Exit: a full soak run and the fuzzers find nothing new for two weeks.
 
 The two weeks start on the day the "Found by self-hosting" list above is
 empty and the scheduled soak and fault sweeps pass. Last result: the
-2026-12-18 30-minute soak failed only on the verify time limit, and the
-2026-12-19 fault sweep failed on the GC generation row above.
+scheduled soak of 2026-12-21 (run 50799395641), the fault sweeps of
+2026-12-24 (run 51539377050) and the fuzzers of 2026-12-24 (run
+51568120256) passed.
 
 ## M6: Operations
 - [x] Backup and restore for metadata and blobs, with a tested restore drill

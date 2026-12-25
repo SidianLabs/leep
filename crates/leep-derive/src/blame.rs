@@ -711,9 +711,15 @@ impl Repo {
                 .map(|(c, l)| (c, l.expect("kept")))
                 .collect();
             for (i, (c, _)) in read.into_iter().enumerate() {
-                let list: Arc<[SkipEntry]> = match found.get(i).cloned().flatten() {
-                    Some(v) => {
-                        let l: Arc<[SkipEntry]> = Skiplist::decode_of(c, &v)?.into();
+                // A row that does not decode is computed by `query_skiplist`.
+                let list: Arc<[SkipEntry]> = match found
+                    .get(i)
+                    .cloned()
+                    .flatten()
+                    .and_then(|v| Skiplist::decode_of(c, &v).ok())
+                {
+                    Some(l) => {
+                        let l: Arc<[SkipEntry]> = l.into();
                         self.cache_skips(c, l.clone());
                         l
                     }
@@ -778,7 +784,10 @@ impl Repo {
         let mut entries: Vec<Option<TreeEntry>> = Vec::with_capacity(ids.len());
         for (id, v) in ids.iter().zip(stored) {
             let tree = match v {
-                Some(v) => derived::decode_hash(&v)?,
+                Some(v) => match derived::decode_hash(&v) {
+                    Ok(h) => h,
+                    Err(_) => self.root_tree(*id).await?,
+                },
                 None => self.root_tree(*id).await?,
             };
             self.note_root(*id, tree);

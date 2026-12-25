@@ -12,10 +12,21 @@ pub struct Generation;
 impl DerivedKind for Generation {
     const NAME: &'static str = "generation";
 
-    async fn derive(_: &Repo, _: ChangesetId, _: &Changeset, parents: &[Bytes]) -> Result<Bytes> {
+    /// A parent row that does not decode is computed from its own parents
+    /// ([`Repo::generation`]), so the row stored here is the true one.
+    async fn derive(
+        repo: &Repo,
+        _: ChangesetId,
+        cs: &Changeset,
+        parents: &[Bytes],
+    ) -> Result<Bytes> {
         let mut max = 0;
-        for p in parents {
-            max = max.max(decode_u64(p)?);
+        for (p, v) in cs.parents.iter().zip(parents) {
+            let g = match decode_u64(v) {
+                Ok(g) => g,
+                Err(_) => repo.generation(*p).await?,
+            };
+            max = max.max(g);
         }
         Ok(Bytes::copy_from_slice(&(max + 1).to_be_bytes()))
     }
@@ -27,7 +38,10 @@ impl DerivedKind for Generation {
     /// those the cache lacks. A read that fails leaves the check out: the
     /// derivation reads what it needs itself, and reports a failure there.
     async fn check_input(repo: &Repo, parent: ChangesetId, value: &Bytes) -> Result<()> {
-        let value = decode_u64(value)?;
+        // One that does not decode is computed in `derive` instead.
+        let Ok(value) = decode_u64(value) else {
+            return Ok(());
+        };
         let parents: Vec<ChangesetId> = match repo.cached_parents(parent) {
             Some(p) => p.to_vec(),
             None => match repo.meta().get_changeset(&parent).await {

@@ -441,7 +441,10 @@ impl Repo {
             return Ok(r);
         }
         if let Some(v) = crate::derived::existing::<RootTree>(self, id).await? {
-            let r = crate::derived::decode_hash(&v)?;
+            let r = match crate::derived::decode_hash(&v) {
+                Ok(r) => r,
+                Err(_) => self.root_tree_past_damage(id).await?,
+            };
             self.note_root(id, r);
             self.remember_root(id, r);
             return Ok(r);
@@ -835,6 +838,94 @@ impl Repo {
         })
     }
 
+    /// The root tree of `id`, whose `root_tree` row does not decode: its
+    /// changes applied to its first parent's tree, in memory. A parent
+    /// whose row does not decode either (or is missing), or whose tree is
+    /// not stored, is computed the same way first, on an explicit stack: a
+    /// run of damaged rows may be long. It reads only the changesets,
+    /// stored nodes and the nodes it built, and writes nothing, neither a
+    /// node nor a row: `leep-server repair rederive --kind root_tree`
+    /// rewrites the row and `verify` reports it. A parent's tree it had to
+    /// build is checked against that parent's row, as a derivation is.
+    pub(crate) async fn root_tree_past_damage(&self, id: ChangesetId) -> Result<Hash> {
+        use crate::derived::{DerivedKind, RootTree};
+        let empty = TreeNode::empty_hash();
+        let mut done: HashMap<ChangesetId, Hash> = HashMap::new();
+        // Nodes built here that are not stored, which a later build may read.
+        let mut local: HashMap<Hash, Arc<TreeNode>> = HashMap::new();
+        let mut stack = vec![id];
+        while let Some(&x) = stack.last() {
+            if done.contains_key(&x) {
+                stack.pop();
+                continue;
+            }
+            let cs = self.get_changeset(x).await?;
+            let base = match cs.parents.first() {
+                None => empty,
+                Some(&p) => match done.get(&p) {
+                    Some(r) => *r,
+                    None => match self.root_row(p).await? {
+                        RootRow::Good(r) if self.tree_at_hand(r, &local).await? => r,
+                        _ => {
+                            stack.push(p);
+                            continue;
+                        }
+                    },
+                },
+            };
+            self.warm_dirs(base, &cs.changes, &local, false).await?;
+            let reads = Reads::Derive {
+                local: &local,
+                cached: false,
+            };
+            let built = Box::pin(build_tree(self, reads, base, &cs.changes)).await?;
+            match self.root_row(x).await? {
+                RootRow::Good(want) if built.root != want => {
+                    return Err(Error::Storage(format!(
+                        "corrupt tree of changeset {x}: it derives to {}, but its root_tree row \
+                         is {want}",
+                        built.root
+                    )));
+                }
+                RootRow::Damaged => crate::derived::note_damaged_row(RootTree::NAME, x),
+                _ => {}
+            }
+            // A stored root is a whole stored tree (ADR 0069): what was built
+            // below it is no longer needed.
+            if built.root == empty || self.read_tree_stored_opt(built.root).await?.is_some() {
+                local.clear();
+            } else {
+                for (h, _, n) in built.nodes {
+                    local.insert(h, n);
+                }
+            }
+            done.insert(x, built.root);
+            stack.pop();
+        }
+        Ok(done[&id])
+    }
+
+    /// `id`'s `root_tree` row, read and decoded.
+    async fn root_row(&self, id: ChangesetId) -> Result<RootRow> {
+        use crate::derived::RootTree;
+        Ok(
+            match crate::derived::existing::<RootTree>(self, id).await? {
+                None => RootRow::Missing,
+                Some(v) => match crate::derived::decode_hash(&v) {
+                    Ok(r) => RootRow::Good(r),
+                    Err(_) => RootRow::Damaged,
+                },
+            },
+        )
+    }
+
+    /// Whether a build may read the tree `root` from the store or `local`.
+    async fn tree_at_hand(&self, root: Hash, local: &HashMap<Hash, Arc<TreeNode>>) -> Result<bool> {
+        Ok(root == TreeNode::empty_hash()
+            || local.contains_key(&root)
+            || self.read_tree_stored_opt(root).await?.is_some())
+    }
+
     /// Read the stored directories of `base` on the paths `changes` names
     /// into the node caches, a level at a time with one batched read each,
     /// so the build after it reads them from memory: one by one, a build on
@@ -1180,4 +1271,11 @@ fn log_sweep_site(tree: Hash, recovered: bool) {
             None => eprint!("{line}"),
         }
     }
+}
+
+/// What a `root_tree` row holds ([`Repo::root_tree_past_damage`]).
+enum RootRow {
+    Good(Hash),
+    Damaged,
+    Missing,
 }
