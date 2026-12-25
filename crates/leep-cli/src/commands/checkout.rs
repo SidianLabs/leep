@@ -17,12 +17,19 @@ pub struct CheckoutArgs {
     /// Ref or tag name, changeset id (full, or 4+ leading hex digits), or `@`.
     pub rev: String,
     /// Replace the sparse prefixes with these (repeatable). The whole set
-    /// must be given; see --add-prefix to widen.
-    #[arg(long = "prefix", conflicts_with = "add_prefixes")]
+    /// must be given; see --add-prefix to widen. Stops following a profile.
+    #[arg(long = "prefix", conflicts_with_all = ["add_prefixes", "profile", "full"])]
     pub prefixes: Vec<String>,
-    /// Add sparse prefixes to the current set (repeatable).
+    /// Add sparse prefixes to the current set (repeatable); kept beside a
+    /// profile's paths.
     #[arg(long = "add-prefix", value_name = "PREFIX")]
     pub add_prefixes: Vec<String>,
+    /// Hold and follow profile NAME of `.leepprofiles` as REV has it.
+    #[arg(long, value_name = "NAME", conflicts_with = "full")]
+    pub profile: Option<String>,
+    /// Hold the whole repository: no prefixes, no profile.
+    #[arg(long, conflicts_with = "add_prefixes")]
+    pub full: bool,
     /// Discard local changes and overwrite untracked files.
     #[arg(long)]
     pub force: bool,
@@ -39,13 +46,28 @@ pub fn checkout(ctx: &mut Ctx, args: &CheckoutArgs) -> Result<i32> {
     }
     // New prefixes are saved only once the checkout is under way: one
     // refused before its first write keeps the old ones, on disk and here.
-    let before = ctx.wc.config.prefixes.clone();
-    if !args.prefixes.is_empty() {
+    let before = sparse_of(ctx);
+    if let Some(name) = &args.profile {
+        let extra = args
+            .add_prefixes
+            .iter()
+            .map(|p| normalize_prefix(p))
+            .collect::<Result<Vec<_>>>()?;
+        ctx.wc.config.prefixes = crate::profiles::prefixes_at(&ctx.client, &id, name, &extra)?;
+        ctx.wc.config.profile = Some(name.clone());
+        ctx.wc.config.extra = extra;
+    } else if args.full {
+        ctx.wc.config.prefixes.clear();
+        ctx.wc.config.profile = None;
+        ctx.wc.config.extra.clear();
+    } else if !args.prefixes.is_empty() {
         ctx.wc.config.prefixes = args
             .prefixes
             .iter()
             .map(|p| normalize_prefix(p))
             .collect::<Result<_>>()?;
+        ctx.wc.config.profile = None;
+        ctx.wc.config.extra.clear();
     } else if !args.add_prefixes.is_empty() {
         // A working copy with no prefixes holds everything already; adding
         // one would narrow it, so there is nothing to widen.
@@ -54,8 +76,12 @@ pub fn checkout(ctx: &mut Ctx, args: &CheckoutArgs) -> Result<i32> {
                 "this working copy is not sparse: it already holds the whole repository",
             ));
         }
+        let following = ctx.wc.config.profile.is_some();
         for p in &args.add_prefixes {
             let p = normalize_prefix(p)?;
+            if following && !ctx.wc.config.extra.contains(&p) {
+                ctx.wc.config.extra.push(p.clone());
+            }
             if !ctx.wc.config.prefixes.contains(&p) {
                 ctx.wc.config.prefixes.push(p);
             }
@@ -63,13 +89,17 @@ pub fn checkout(ctx: &mut Ctx, args: &CheckoutArgs) -> Result<i32> {
     }
     let left = ctx.wc.state.base;
     let done = materialize(ctx, id, args.force);
-    if ctx.wc.config.prefixes != before {
+    if sparse_of(ctx) != before {
         // Stopped part way, the files of the new prefixes may be on disk
         // and recorded: the run that finishes it needs them.
         if done.is_ok() || ctx.wc.state.materializing == Some(id) {
             ctx.wc.save_config()?;
         } else {
-            ctx.wc.config.prefixes = before;
+            (
+                ctx.wc.config.prefixes,
+                ctx.wc.config.profile,
+                ctx.wc.config.extra,
+            ) = before;
         }
     }
     let stats = done?;
@@ -82,6 +112,12 @@ pub fn checkout(ctx: &mut Ctx, args: &CheckoutArgs) -> Result<i32> {
         }
     }
     Ok(0)
+}
+
+/// What a copy holds: its prefixes, profile and the paths beside it.
+fn sparse_of(ctx: &Ctx) -> (Vec<String>, Option<String>, Vec<String>) {
+    let c = &ctx.wc.config;
+    (c.prefixes.clone(), c.profile.clone(), c.extra.clone())
 }
 
 #[derive(Args, Debug, Default)]

@@ -24,6 +24,10 @@ pub struct InitArgs {
     /// the whole repository. Faster on slow links, since init downloads every file.
     #[arg(long = "prefix")]
     pub prefixes: Vec<String>,
+    /// Hold and follow profile NAME of the ref's `.leepprofiles`; `--prefix`
+    /// paths are kept beside it.
+    #[arg(long, value_name = "NAME")]
+    pub profile: Option<String>,
     /// Directory to initialize (default: current directory).
     pub dir: Option<PathBuf>,
 }
@@ -63,17 +67,40 @@ pub fn run_with(
     // Ask first so an unreachable server does not leave a half-made `.leep`.
     let head = head_of(&client, &args.target_ref)?;
     let dir = args.dir.clone().unwrap_or_else(|| PathBuf::from("."));
-    let made = make(
+    let (prefixes, extra) = match (&args.profile, head) {
+        (None, _) => (args.prefixes.clone(), Vec::new()),
+        (Some(name), Some(at)) => {
+            let extra = args
+                .prefixes
+                .iter()
+                .map(|p| normalize_prefix(p))
+                .collect::<Result<Vec<_>>>()?;
+            let paths = crate::profiles::prefixes_at(&client, &at, name, &extra)?;
+            (paths, extra)
+        }
+        (Some(_), None) => {
+            return Err(CliError::user(format!(
+                "ref {} does not exist yet, so it has no profiles",
+                args.target_ref
+            )))
+        }
+    };
+    let mut made = make(
         client,
         server,
         &args.target_ref,
-        &args.prefixes,
+        &prefixes,
         &dir,
         token.filter(|_| store_token),
         cache,
         json,
         head,
     )?;
+    if args.profile.is_some() {
+        made.ctx.wc.config.profile = args.profile.clone();
+        made.ctx.wc.config.extra = extra;
+        made.ctx.wc.save_config()?;
+    }
     match made.base {
         Some(id) => {
             if json {
@@ -175,6 +202,8 @@ pub(crate) fn make_in(
             author: None,
             commit: Default::default(),
             land: Default::default(),
+            profile: None,
+            extra: Vec::new(),
         },
     )?;
     if register {

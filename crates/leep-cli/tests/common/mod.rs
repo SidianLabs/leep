@@ -494,6 +494,7 @@ impl Mock {
             .route("/v1/merge-base", get(merge_base))
             .route("/v1/notices", get(notices_now))
             .route("/v1/files/{id}", get(files))
+            .route("/v1/file/{id}", get(file_at))
             .route("/v1/log/{id}", get(log))
             .route("/v1/diff", get(diff))
             .route("/v1/last-change/{id}", get(last_change))
@@ -1357,6 +1358,29 @@ async fn files(
     }
     let (files, next) = path_page(&d, matching, &q);
     Ok(Json(FilesResponse { files, next }))
+}
+
+/// `GET /v1/file/{id}?path=P`: one file's bytes, as `leep cat` reads them.
+async fn file_at(
+    State(s): State<Shared>,
+    Path(id): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Result<Vec<u8>, (StatusCode, Json<ErrorResponse>)> {
+    let id: ChangesetId = id
+        .parse()
+        .map_err(|_| err(StatusCode::BAD_REQUEST, "bad id"))?;
+    let d = s.lock().unwrap();
+    let path = q.get("path").cloned().unwrap_or_default();
+    let info = d
+        .files
+        .get(&id)
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "no such changeset"))?
+        .get(&path)
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "no such file"))?;
+    d.blobs
+        .get(&info.content)
+        .cloned()
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "no such blob"))
 }
 
 fn generation(d: &Data, id: ChangesetId) -> u64 {

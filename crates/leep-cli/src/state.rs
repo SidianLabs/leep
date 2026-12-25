@@ -33,6 +33,13 @@ pub struct Config {
     /// Set by `leep config land.require-ref`.
     #[serde(default, skip_serializing_if = "LandConfig::is_empty")]
     pub land: LandConfig,
+    /// The profile in `.leepprofiles` this copy follows (`--profile`);
+    /// `prefixes` holds its paths as of the last move.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    /// Paths added with `--add-prefix` beside the profile's.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra: Vec<String>,
 }
 
 /// `land` in `.leep/config.json` and in the user config file.
@@ -988,6 +995,8 @@ mod tests {
                 author: None,
                 commit: Default::default(),
                 land: Default::default(),
+                profile: None,
+                extra: Vec::new(),
             },
         )
         .unwrap();
@@ -1113,6 +1122,8 @@ mod tests {
                 author: None,
                 commit: Default::default(),
                 land: Default::default(),
+                profile: None,
+                extra: Vec::new(),
             },
         )
         .unwrap();
@@ -1165,6 +1176,8 @@ mod tests {
             author: None,
             commit: Default::default(),
             land: Default::default(),
+            profile: None,
+            extra: Vec::new(),
         };
         let shown = format!("{cfg:?}");
         assert!(
@@ -1187,6 +1200,8 @@ mod tests {
                 author: None,
                 commit: Default::default(),
                 land: Default::default(),
+                profile: None,
+                extra: Vec::new(),
             },
         )
         .unwrap();

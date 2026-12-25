@@ -1,0 +1,69 @@
+# Named sparse profiles: `leep init --profile NAME`, `leep checkout @
+# --profile NAME` (docs/CLI.md, "Sparse profiles"; ADR 0124). A profile
+# chooses what is on disk; it is not access control. Every profile also
+# holds .leepprofiles and .leepignore. crates/leep-cli/tests/profiles_repo.rs
+# checks this file against the crates' manifests.
+
+# Every crate's manifest and the files cargo needs to load it, so cargo
+# sees the whole workspace and Cargo.lock stays as it is (`--locked`).
+[workspace]
+Cargo.lock
+Cargo.toml
+crates/leep-cli/Cargo.toml
+crates/leep-cli/build.rs
+crates/leep-cli/src/lib.rs
+crates/leep-cli/src/main.rs
+crates/leep-core/Cargo.toml
+crates/leep-core/src/lib.rs
+crates/leep-derive/Cargo.toml
+crates/leep-derive/benches/repo_ops.rs
+crates/leep-derive/benches/search.rs
+crates/leep-derive/benches/segment_index.rs
+crates/leep-derive/src/lib.rs
+crates/leep-e2e/Cargo.toml
+crates/leep-e2e/src/lib.rs
+crates/leep-fuzz-targets/Cargo.toml
+crates/leep-fuzz-targets/src/lib.rs
+crates/leep-git/Cargo.toml
+crates/leep-git/src/lib.rs
+crates/leep-git/src/main.rs
+crates/leep-gitobj/Cargo.toml
+crates/leep-gitobj/src/lib.rs
+crates/leep-mcp/Cargo.toml
+crates/leep-mcp/src/lib.rs
+crates/leep-mcp/src/main.rs
+crates/leep-meta/Cargo.toml
+crates/leep-meta/src/lib.rs
+crates/leep-server/Cargo.toml
+crates/leep-server/build.rs
+crates/leep-server/src/lib.rs
+crates/leep-server/src/main.rs
+crates/leep-soak/Cargo.toml
+crates/leep-soak/src/land_bench.rs
+crates/leep-soak/src/main.rs
+crates/leep-soak/src/perf_compare.rs
+crates/leep-soak/src/scale/main.rs
+crates/leep-soak/src/swarm.rs
+crates/leep-store/Cargo.toml
+crates/leep-store/src/lib.rs
+crates/leep-testkit/Cargo.toml
+crates/leep-testkit/src/lib.rs
+rust-toolchain.toml
+
+# leep-cli and what its tests read: the CLI docs, the ADRs, the changelog
+# fragments and the scripts that check them.
+[cli]
+@workspace
+crates/leep-cli
+crates/leep-core
+docs/CLI.md
+docs/adr
+changelog.d
+scripts
+
+# A store backend: leep-store, its tests' kit and leep-core.
+[store]
+@workspace
+crates/leep-store
+crates/leep-core
+crates/leep-testkit

@@ -21,6 +21,7 @@ use leep_core::FileKind;
 
 fn init_wc(mock: &Mock, dir: &Path, cache: &Path) -> Ctx {
     let args = InitArgs {
+        profile: None,
         target_ref: "main".into(),
         prefixes: Vec::new(),
         dir: Some(dir.to_path_buf()),
@@ -68,6 +69,8 @@ fn a_checkout_stops_at_a_file_edited_while_it_writes_and_keeps_the_edit() {
         rev: other.to_string(),
         prefixes: Vec::new(),
         add_prefixes: Vec::new(),
+        profile: None,
+        full: false,
         force: false,
     };
     let e = checkout(&mut ctx, &args).unwrap_err();
@@ -192,6 +195,8 @@ fn a_checkout_stopped_part_way_names_every_edited_file() {
         rev: other.to_string(),
         prefixes: Vec::new(),
         add_prefixes: Vec::new(),
+        profile: None,
+        full: false,
         force: false,
     };
     let e = checkout(&mut ctx, &args).unwrap_err();
@@ -308,6 +313,8 @@ fn a_land_rebased_here_keeps_an_edit_made_while_it_writes() {
             rev: stack.to_string(),
             prefixes: Vec::new(),
             add_prefixes: Vec::new(),
+            profile: None,
+            full: false,
             force: false,
         },
     )
@@ -367,6 +374,8 @@ fn a_land_rebased_here_and_stopped_puts_the_stack_back() {
             rev: stack.to_string(),
             prefixes: Vec::new(),
             add_prefixes: Vec::new(),
+            profile: None,
+            full: false,
             force: false,
         },
     )
@@ -456,6 +465,8 @@ fn names_differing_only_in_case_are_written_where_case_is_ignored() {
             rev: head.to_string(),
             prefixes: Vec::new(),
             add_prefixes: Vec::new(),
+            profile: None,
+            full: false,
             force: false,
         },
     )
@@ -526,6 +537,8 @@ fn commands_that_carry_edits_download_in_batches() {
             rev: stack.to_string(),
             prefixes: Vec::new(),
             add_prefixes: Vec::new(),
+            profile: None,
+            full: false,
             force: false,
         },
     )
@@ -1241,6 +1254,8 @@ fn a_land_carry_left_part_way_gives_steps_that_work() {
             rev: stack.to_string(),
             prefixes: Vec::new(),
             add_prefixes: Vec::new(),
+            profile: None,
+            full: false,
             force: false,
         },
     )
@@ -1292,6 +1307,8 @@ fn a_land_carry_left_part_way_gives_steps_that_work() {
             rev: one.rsplit(' ').next().unwrap().to_string(),
             prefixes: Vec::new(),
             add_prefixes: Vec::new(),
+            profile: None,
+            full: false,
             force: true,
         },
     )

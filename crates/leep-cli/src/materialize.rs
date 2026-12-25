@@ -187,8 +187,31 @@ fn by_diff(
 /// local edits; running it again with the same target finishes it. State is
 /// saved even on failure so the files already moved are recorded.
 pub fn materialize(ctx: &mut Ctx, target: ChangesetId, force: bool) -> Result<Stats> {
-    let listing = target_files(ctx, &target)?;
-    materialize_listed(ctx, target, listing, force)
+    // A profile copy takes its profile as the target has it.
+    let followed = crate::profiles::follow(ctx, &target)?;
+    let listing = match target_files(ctx, &target) {
+        Ok(listing) => listing,
+        Err(e) => {
+            if let Some(f) = followed {
+                ctx.wc.config.prefixes = f.before;
+            }
+            return Err(e);
+        }
+    };
+    if let Some(f) = &followed {
+        crate::profiles::announce(ctx, &target, f, &listing);
+    }
+    let done = materialize_listed(ctx, target, listing, force);
+    if let Some(f) = followed {
+        // As `checkout --prefix`: a run stopped part way needs the new
+        // list to finish; one refused before writing keeps the old.
+        if done.is_ok() || ctx.wc.state.materializing == Some(target) {
+            ctx.wc.save_config()?;
+        } else {
+            ctx.wc.config.prefixes = f.before;
+        }
+    }
+    done
 }
 
 /// [`materialize`] with the target's files already listed by
@@ -2490,6 +2513,8 @@ mod tests {
                 author: None,
                 commit: Default::default(),
                 land: Default::default(),
+                profile: None,
+                extra: Vec::new(),
             },
         )
         .unwrap();

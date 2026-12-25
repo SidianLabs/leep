@@ -45,6 +45,7 @@ impl Env {
     fn wc(&mut self) -> Ctx {
         let dir = tempfile::tempdir().unwrap();
         let args = InitArgs {
+            profile: None,
             target_ref: "main".into(),
             prefixes: vec![],
             dir: Some(dir.path().to_path_buf()),
@@ -963,6 +964,8 @@ fn checkout_add_prefix_keeps_the_old_prefixes_when_it_refuses() {
         rev: "@".into(),
         prefixes,
         add_prefixes: add,
+        profile: None,
+        full: false,
         force: false,
     };
     checkout(&mut ctx, &args(vec!["a".into()], vec![])).unwrap();
@@ -1088,6 +1091,8 @@ fn checkouts_refuse_a_file_where_a_folder_is_needed() {
         rev: cs2.to_string(),
         prefixes: vec![],
         add_prefixes: vec![],
+        profile: None,
+        full: false,
         force: true,
     };
     assert_eq!(user_err(checkout(&mut ctx, &args).unwrap_err()), want);
@@ -2356,6 +2361,8 @@ fn a_land_whose_edits_cannot_follow_still_succeeds() {
         rev: landed.to_string(),
         prefixes: vec![],
         add_prefixes: vec![],
+        profile: None,
+        full: false,
         force: false,
     };
     checkout(&mut ctx, &args).unwrap();

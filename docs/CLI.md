@@ -209,6 +209,54 @@ where a rule matches it. That commit says so in one line on stderr,
 added it`, and with `--json` lists such paths in `ignored_paths` (absent
 when there are none).
 
+## Sparse profiles
+
+A sparse working copy holds only its prefixes (`leep init --prefix PATH`).
+A profile names such a list in a tracked file at the root,
+`.leepprofiles`, so it is reviewed and changed like any other file:
+
+```text
+# a comment
+[workspace]          # a group: Cargo.toml and every crate's manifest
+Cargo.toml
+crates/leep-cli/Cargo.toml
+[cli]                # any group is a profile
+@workspace           # takes in another group's paths
+crates/leep-cli      # a folder or a single file, relative to the root
+docs/CLI.md
+```
+
+A path is a folder or a file as `--prefix` takes it, without globs, `.` or
+`..` parts, a leading `/`, backslashes or `.leep`; a wrong line is refused
+naming its line. Groups may not take each other in in a circle. The file
+may be 64 KiB, with 128 groups, and a profile 2048 paths. Every profile
+also holds `.leepprofiles` and `.leepignore`.
+
+- `leep init --profile NAME` holds profile NAME as the ref has it, with any
+  `--prefix` paths beside it. `leep checkout REV --profile NAME` switches
+  to it (`--add-prefix` adds paths beside it), `--full` holds the whole
+  repository again, and `--prefix` sets a plain list without a profile.
+  `leep workspace add` carries the profile, working it out again at the
+  new folder's base, and takes `--profile NAME` and `--full` too.
+- The copy follows the profile: each move that checks out a changeset
+  (`switch`, `checkout`, `sync`, `reset --hard`, the checkout after a land)
+  reads `.leepprofiles` at the target and writes the paths it adds and
+  removes the files of those it drops, as `checkout --add-prefix` and
+  `--prefix` do. It says what it adds, in files and bytes, and what it
+  drops, on stderr; a large add is said, never asked. A sync that carries
+  uncommitted changes keeps the list until the next such move.
+- When the target has no `.leepprofiles`, or the file is wrong there, or
+  lacks the profile, the copy keeps its last list and a warning says how to
+  choose again; the move goes on.
+- A profile only chooses what is on disk. It is not access control: `leep
+  cat`, `files --rev`, search and log still read every path.
+
+`.leep/config.json` keeps the profile's name (`profile`) and the paths
+added beside it (`extra`), next to `prefixes`, which holds the list as of
+the last move. See [ADR 0124](adr/0124-builds-and-tests-on-shared-runners.md),
+"Named sparse profiles". Leep's own `.leepprofiles` has `cli` and `store`;
+a test checks it against the crates' manifests.
+
 ## Names that are not UTF-8
 
 Leep stores paths as UTF-8, so a file whose name is not (bytes that are

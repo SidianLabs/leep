@@ -2608,6 +2608,21 @@ keeps keys it does not know when it rewrites that file. Neither file is sent
 to the server; the author ends up in `Changeset.author` as before, and no
 changeset, tree, hash or API shape changed.
 
+## Sparse profiles (repository file and optional client config fields, no server change)
+
+`.leepprofiles` is an ordinary tracked file at the root of a repository; the
+server gives it no meaning. Its syntax is a line format: `[NAME]` starts a
+group, `@NAME` takes in another group, `#` after a space or at the start of
+a line starts a comment, and any other line is a path as `--prefix` takes
+it (docs/CLI.md, "Sparse profiles"). An older leep ignores it.
+
+The CLI's `.leep/config.json` gains the optional `profile` (a group name)
+and `extra` (a list of paths added beside it). Both are omitted when unset,
+load as unset when absent, and an older CLI ignores them, and drops them
+on a rewrite, as for `author` above; `prefixes` still holds the whole list,
+so an older CLI keeps the copy's paths and only stops following the
+profile. No changeset, tree, hash or API shape changed.
+
 ## Resolving a conflicted land (optional client state field, no server change)
 
 When `leep land` answers conflicts and rebases the working copy onto the

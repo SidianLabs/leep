@@ -249,3 +249,38 @@ because it is `check` of one crate, not because the checkout is sparse.
 - The whole end-to-end suite's time, and a microVM's overhead.
 - The mix of runs agents would ask for, which decides the capacity above.
 - Other versions of sccache, and a cache shared over a network.
+
+## Named sparse profiles (amendment, 2026-12-25)
+Decided, for the first point of section 1:
+- A profile is a named list of `--prefix` paths in `.leepprofiles`, a
+  tracked file at the root in a line format (`[group]`, `@group`, paths),
+  reviewed like any change. Any group is a profile; every profile also
+  holds `.leepprofiles` and `.leepignore`.
+- The client reads no build files. The list is what was reviewed: a
+  `[workspace]` group holds every crate's manifest and the files cargo
+  needs to load it, so cargo sees the whole workspace and `Cargo.lock`
+  stays whole (`--locked` works). A test in leep-cli
+  (`tests/profiles_repo.rs`) checks Leep's own file against the manifests:
+  the group, and that a profile holding a crate holds the crates it depends
+  on, dev and build dependencies included.
+- `--profile NAME` on `init`, `checkout` and `workspace add`; `--full` and
+  `--prefix` leave it. `.leep/config.json` keeps the name and the paths
+  added beside it; `prefixes` keeps the resolved list, so a copy always has
+  one on disk.
+- Each move that checks out a changeset reads the file at the target and
+  takes the profile as it is there, announcing what it adds in files and
+  bytes, and what it drops; it never asks. When the file is missing or
+  wrong at the target, or lacks the profile, the copy keeps its last list
+  and warns.
+- Paths are validated (relative, no `.` or `..`, no globs, no `.leep`),
+  groups may not take each other in in a circle, and the file (64 KiB),
+  groups (128) and paths per profile (2048) are bounded.
+- A profile is not access control.
+
+Left out: profiles worked out from `Cargo.toml` on the client; globs;
+per-user profiles outside the repository; a guard on files only a full
+copy may commit (such as a rewritten `Cargo.lock`); `leep profile list`
+and `show` (`leep cat REV .leepprofiles` reads the file); following the
+profile on a sync that carries uncommitted changes; moving leep-cli's
+repository checks out of its tests, which would make its profile smaller;
+the agent environment of section 1; a server meaning for the file.
