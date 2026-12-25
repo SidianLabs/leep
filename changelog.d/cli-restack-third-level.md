@@ -7,3 +7,7 @@
   off their line, such as a merged ref the target holds. Its first line
   says which. The restack a merge's refusal prints now copies the commits
   that refusal names.
+  When the target has since reverted the squash that holds the lower
+  ref's commits, restack says so as `leep merge` does (`reverted_squash`
+  in `--json`), and equal trees that pair up in more than one way above
+  the squash rows' commit stop it as they stop a merge.

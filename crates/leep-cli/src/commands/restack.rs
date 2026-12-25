@@ -103,6 +103,7 @@ pub fn run(ctx: &mut Ctx, args: &RestackArgs) -> Result<i32> {
         notes: plan.notes,
         publish: None,
         taken: Some(taken),
+        reverted_squash: plan.reverted.as_ref().map(|r| r.json()),
         stop_paths: std::collections::BTreeMap::new(),
         stop_kinds: Default::default(),
         resolved: Vec::new(),
@@ -134,6 +135,9 @@ struct Plan {
     taken_ids: Vec<ChangesetId>,
     /// The commits to copy, oldest first.
     copy: Vec<ChangesetId>,
+    /// The target's revert of the squash that holds the lower ref's
+    /// commits: the copies then lack those changes, so it is said.
+    reverted: Option<crate::held_squash::RevertedSquash>,
     subjects: HashMap<ChangesetId, String>,
     /// What is left out, and why.
     notes: Vec<String>,
@@ -170,6 +174,9 @@ impl Plan {
             ));
         }
         out.extend(self.forced.clone());
+        if let Some(r) = &self.reverted {
+            out.extend(r.restack_lines(&self.target, &self.name));
+        }
         out
     }
 
@@ -408,6 +415,16 @@ fn plan(ctx: &Ctx, args: &RestackArgs) -> Result<Plan> {
                 ))
             };
             match (seen.as_slice(), &pair) {
+                // As `leep merge` refuses it: above the rows' commit, the
+                // trees cannot say how far the target holds the branch.
+                ([one], stacked::Pair::Ambiguous) => {
+                    return Err(cannot(format!(
+                        "by {} it holds up to {}, and above that more than one of its commits \
+                         has a tree equal to one on it",
+                        one.1,
+                        short(one.0)
+                    )))
+                }
                 ([one], _) => (one.0, one.1.clone(), false, None),
                 ([a, b, ..], _) => {
                     return Err(cannot(format!(
@@ -516,6 +533,14 @@ fn plan(ctx: &Ctx, args: &RestackArgs) -> Result<Plan> {
         }
     };
     let subjects = copy.iter().map(|c| (*c, subject(c))).collect();
+    // One log read (and a merge base) within the lookups' limit, as merge's.
+    let reverted = crate::held_squash::reverted_squash(
+        ctx,
+        &found,
+        tip,
+        head,
+        crate::held_squash::Budget::start(),
+    );
     let taken_ids = branch_log
         .iter()
         .map(|e| e.id)
@@ -534,6 +559,7 @@ fn plan(ctx: &Ctx, args: &RestackArgs) -> Result<Plan> {
         forced,
         taken_ids,
         copy,
+        reverted,
         subjects,
         notes,
         name,
@@ -658,6 +684,9 @@ fn dry_run(ctx: &Ctx, plan: &Plan) -> Result<i32> {
             "head": plan.head, "name": plan.name, "copy": plan.copy, "left_out": plan.notes,
         });
         taken_fields(Some(&plan.taken()), &mut doc);
+        if let Some(r) = &plan.reverted {
+            doc["reverted_squash"] = r.json();
+        }
         print_json(&doc)?;
         return Ok(0);
     }
@@ -1240,6 +1269,9 @@ fn publish(ctx: &mut Ctx, mut j: RestackState) -> Result<i32> {
             "copied": j.copied, "left_out": j.notes,
         });
         taken_fields(j.taken.as_ref(), &mut doc);
+        if let Some(r) = &j.reverted_squash {
+            doc["reverted_squash"] = r.clone();
+        }
         ignored_field(&j, &mut doc);
         print_json(&doc)?;
         return Ok(0);
@@ -1845,6 +1877,7 @@ mod tests {
             forced: None,
             taken_ids: vec![id(2), id(1)],
             copy: vec![id(3)],
+            reverted: None,
             subjects: HashMap::new(),
             notes: vec![],
             name: "review/b-2".into(),
@@ -1908,6 +1941,7 @@ mod tests {
             notes: vec![],
             publish: None,
             taken: None,
+            reverted_squash: None,
             stop_paths: std::collections::BTreeMap::new(),
             stop_kinds: Default::default(),
             resolved: vec![],

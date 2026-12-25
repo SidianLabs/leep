@@ -1388,13 +1388,16 @@ H, the last commit of A that REV holds:
   commits, not of copies (A restacked, then squashed), so an equal tree
   above where they end is the later squash, and one off their line (B
   merged another ref REV holds) is held as well. The first line says
-  which. When the trees pair up in more than one way, or nothing shows
-  anything (A got commits after B started, on a server that does not
+  which. When the trees pair up in more than one way (above the rows'
+  commit, if any), or nothing shows anything (A got commits after B started, on a server that does not
   count squashes), it stops and asks for `--after`.
 
 Every run first prints `Taking N commits of B as already on REV, the
 newest ID ("subject"), by ...`: those commits are left out, so a wrong H
-is seen before it matters. B's own commits are those above H that REV does
+is seen before it matters. When REV has since reverted the squash that
+holds them, a note says so, as `leep merge` does (`reverted_squash` in
+`--json`, `--dry-run` too): the copies then lack those changes, and
+`leep revert ID` on the new ref brings them back. B's own commits are those above H that REV does
 not hold. Then:
 
 - **Merges.** A merge in B is left out when each parent but the first is
