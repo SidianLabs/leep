@@ -936,20 +936,13 @@ per parent, the signers and the changed paths; `leep show -p REV` adds the
 patch, and with `--json` puts it in a `patch` field beside the changeset.
 
 The patch of `leep diff`, `leep show -p` and `leep review show --diff` is
-what `git diff -M` prints ([ADR 0142](adr/0142-diffs-print-as-git-does.md)),
-so `git apply` takes it as `leep apply` does. Each file starts with
-`diff --git a/P b/P`, then git's header lines: `old mode`/`new mode` (octal),
-`new file mode` or `deleted file mode`, `similarity index N%` with
-`rename from` and `rename to` for a detected rename (N is leep's score, which
-can differ from git's), and `index A..B MODE`, the git blob ids of the two
-sides, where the content changed. An exact rename or a change of mode only
-is its header lines alone, and downloads no content. A file that became a
-symbolic link, or a link that became a file, is a delete and an add of the
-same path. Hunks have 3 lines of context and no function name after `@@`.
-`leep diff --json` with a revision prints the server's answer (entries and
-renames, no file content downloaded); `--patch` (`-p`) adds the text as
-`patch`, and for the working copy, whose JSON holds the text as `diff`,
-adds the same text as `patch` too, so a script reads one field for both.
+what `git diff -M` prints, so `git apply` takes it as `leep apply` does;
+"The diff format" below has it line by line. An exact rename or a change
+of mode only downloads no content. `leep diff --json` with a revision
+prints the server's answer (entries and renames, no file content
+downloaded); `--patch` (`-p`) adds the text as `patch`, and for the
+working copy, whose JSON holds the text as `diff`, adds the same text as
+`patch` too, so a script reads one field for both.
 
 To see the shape of a large change before reading it, `leep diff --stat`
 (with no revision, `REV` or `FROM TO`) prints git's `--stat` instead of
@@ -1033,6 +1026,217 @@ then twice as late each time, at most a minute apart, and prints the last
 status either way; what it is waiting for goes to stderr. A land refused
 for review names both `leep review request ID --ref REF` (the refused
 changeset, from the server's message; `@` when it names none) and this.
+
+## The diff format
+
+`leep diff` (of the working copy, `REV`, `FROM TO` or `A...B`), `leep show
+-p` and `leep review show --diff` print one format: what `git diff -M`
+prints with `core.quotePath=false`
+([ADR 0142](adr/0142-diffs-print-as-git-does.md)). `git apply` and
+`leep apply` take it. The same change prints the same text whichever
+command or source it comes from.
+
+A patch is a list of blocks, one per changed file. Each starts with
+`diff --git a/OLD b/NEW`, then the header lines that apply, in this order:
+
+- `old mode M` and `new mode M`, when only the mode changed or it changed
+  with the content. Modes are octal: `100644` a file, `100755` an
+  executable, `120000` a symbolic link.
+- `deleted file mode M` or `new file mode M`.
+- `similarity index N%`, `rename from OLD` and `rename to NEW` for a
+  detected rename (ADR 0016). N is leep's score and can differ from git's;
+  `git apply` does not read it.
+- `index A..B M`: the git blob ids of the two sides (SHA-1 of `blob LEN`,
+  a NUL and the bytes), 7 hex digits, `0000000` for a side that is
+  missing, and the mode when it did not change. There is none where the
+  content is the same on both sides: an exact rename or a change of mode
+  only is its header lines alone.
+
+Then the content. Text is `--- a/OLD` and `+++ b/NEW` (`/dev/null` for a
+missing side) and unified hunks, `@@ -A,B +C,D @@` with 3 lines of context
+and nothing after the second `@@`. A line ends only at a line feed, so a
+carriage return stays part of its line. A side that does not end in a line
+feed is followed by `\ No newline at end of file`. An empty file added or
+deleted has no `---`, `+++` or hunk. Read the hunk counts to know where a
+hunk ends: a removed line `-- x` prints as `--- x`, which only the counts
+tell from a header.
+
+<!-- diff-example edit -->
+```diff
+diff --git a/end.txt b/end.txt
+index 3db2aff..b6626b5 100644
+--- a/end.txt
++++ b/end.txt
+@@ -1,2 +1,2 @@
+ first
+-last
+\ No newline at end of file
++final
+\ No newline at end of file
+diff --git a/notes.txt b/notes.txt
+index f384549..ea14db2 100644
+--- a/notes.txt
++++ b/notes.txt
+@@ -1,4 +1,4 @@
+ one
+-two
++2
+ three
+ four
+```
+
+<!-- diff-example add-delete -->
+```diff
+diff --git a/empty.txt b/empty.txt
+new file mode 100644
+index 0000000..e69de29
+diff --git a/hello.txt b/hello.txt
+new file mode 100644
+index 0000000..ce01362
+--- /dev/null
++++ b/hello.txt
+@@ -0,0 +1 @@
++hello
+diff --git a/old.txt b/old.txt
+deleted file mode 100644
+index 3367afd..0000000
+--- a/old.txt
++++ /dev/null
+@@ -1 +0,0 @@
+-old
+diff --git a/run.sh b/run.sh
+new file mode 100755
+index 0000000..4163036
+--- /dev/null
++++ b/run.sh
+@@ -0,0 +1,2 @@
++#!/bin/sh
++echo hi
+```
+
+<!-- diff-example rename -->
+```diff
+diff --git a/logo.txt b/art/logo.txt
+similarity index 100%
+rename from logo.txt
+rename to art/logo.txt
+diff --git a/guide.md b/docs/guide.md
+similarity index 77%
+rename from guide.md
+rename to docs/guide.md
+index bc30f47..4900dba 100644
+--- a/guide.md
++++ b/docs/guide.md
+@@ -1,5 +1,5 @@
+ # Guide
+ 
+ Step one.
+-Step two.
++Step 2.
+ Step three.
+```
+
+<!-- diff-example mode -->
+```diff
+diff --git a/build.sh b/build.sh
+old mode 100644
+new mode 100755
+```
+
+A file that becomes a symbolic link, or a link that becomes a file, is a
+delete block and then an add block of the same path. A link's content is
+its target, with no line feed.
+
+<!-- diff-example link -->
+```diff
+diff --git a/current b/current
+deleted file mode 100644
+index 8494ac2..0000000
+--- a/current
++++ /dev/null
+@@ -1 +0,0 @@
+-v2
+\ No newline at end of file
+diff --git a/current b/current
+new file mode 120000
+index 0000000..8494ac2
+--- /dev/null
++++ b/current
+@@ -0,0 +1 @@
++v2
+\ No newline at end of file
+```
+
+A path is written in double quotes, C style, when it holds a control
+character, `"`, `\`, a bidirectional mark or a line or paragraph
+separator: `\a` `\b` `\t` `\n` `\v` `\f` `\r` `\"` `\\`, and octal for the
+other control characters and for the bytes of a mark or separator. Other
+UTF-8 is written as it is (git's default, `core.quotePath=true`, writes it
+in octal; both apply). A `---` or `+++` name that holds a space ends in a
+tab, as git writes it.
+
+<!-- diff-example quoted -->
+```diff
+diff --git a/my notes.txt b/my notes.txt
+index 7898192..6178079 100644
+--- a/my notes.txt	
++++ b/my notes.txt	
+@@ -1 +1 @@
+-a
++b
+diff --git "a/tab\there.txt" "b/tab\there.txt"
+index 7898192..6178079 100644
+--- "a/tab\there.txt"
++++ "b/tab\there.txt"
+@@ -1 +1 @@
+-a
++b
+```
+
+A file whose content is not UTF-8, or holds a NUL byte, is binary. Without
+`--binary` its block ends `Binary files a/OLD and b/NEW differ`, which
+says nothing to apply: `git apply` and `leep apply` refuse it. With
+`--binary`, the ids of that block are in full and `GIT binary patch` follows
+with the new content and then the old, each `literal SIZE` and zlib
+compressed in git's base85 lines.
+
+<!-- diff-example binary -->
+```diff
+diff --git a/icon.bin b/icon.bin
+index 8352675..1592e5c 100644
+Binary files a/icon.bin and b/icon.bin differ
+```
+
+<!-- diff-example binary-full -->
+```diff
+diff --git a/icon.bin b/icon.bin
+index 8352675d67aed6625ece79af41c27fdb4ee2e867..1592e5c60f1a460928916dc5681fee1a9bd10868 100644
+GIT binary patch
+literal 3
+Kc${NkWCj2L2ml2D
+
+literal 3
+Kc${NkWC8#H2LJ>B
+
+```
+
+What may change between versions: where the hunks fall (the line diff may
+pick other lines for the same change), the similarity scores, the order of
+the blocks, and the bytes zlib writes. Everything else above holds, and a
+test checks each example against what `leep diff` prints, `git apply
+--check` and `leep apply`. Color is added only on a terminal or with
+`--color always`: `---`/`+++` bold, `@@` cyan, added lines green, removed
+lines red. `leep apply` also reads what older versions printed (the
+`renamed:` and `mode change` lines, and plain `---`/`+++` blocks; see
+"Applying a patch").
+
+`--json` holds the same text. For the working copy it is
+`{diff, renames}`, the text in `diff`; with a revision it is the
+server's `/v1/diff` answer (entries with blob ids and sizes, renames),
+which downloads no file content. `--patch` (`-p`) adds the text as
+`patch` to both. `--stat` is for people: its names are escaped for a
+terminal and a rename's `{old => new}` can read two ways, so a script
+reads `--json --stat` instead.
 
 ## Landing onto a new ref
 
@@ -1840,7 +2044,7 @@ reStructuredText underline headings with it.
 ## Applying a patch
 
 `leep apply FILE` takes a patch into the working files; `-` reads standard
-input. It reads what `leep diff` prints and what git makes (`git diff`,
+input. It reads what `leep diff` prints ("The diff format") and what git makes (`git diff`,
 `git format-patch` mail, with or without `--binary`): changed, new, deleted
 and renamed files, mode changes, and binary files carried as `GIT binary
 patch` blocks, literal or delta. Paths are from the root of the working

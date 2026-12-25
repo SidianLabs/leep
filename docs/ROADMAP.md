@@ -248,8 +248,8 @@ upgrade it from the docs alone.
   `leep diff FROM TO`
 - [x] `leep apply` for git-format patches (docs/CLI.md, "Applying a patch")
 - The `leep diff` format and the flags agents asked for:
-  - [ ] One documented `leep diff` format (today it is described in parts,
-    under "Reading one change" and "Applying a patch" in docs/CLI.md)
+  - [x] One documented `leep diff` format, the one git prints (docs/CLI.md,
+    "The diff format"; [ADR 0142](adr/0142-diffs-print-as-git-does.md))
   - [ ] `leep diff --functions`
   - [ ] `leep log -L`
 - [x] Several working copies of one checkout (`leep workspace add`, `list`
