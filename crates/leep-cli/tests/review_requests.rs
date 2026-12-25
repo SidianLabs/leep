@@ -28,6 +28,11 @@ struct Data {
     takes_me: bool,
     /// `GET /v1/whoami` calls.
     whoami: usize,
+    /// Plays a ref that requires no review: rhea's verdict comes at this
+    /// many review-status asks (`usize::MAX`: never). `None`: approved.
+    verdict_at: Option<usize>,
+    /// `GET .../review-status` calls.
+    status_asks: usize,
 }
 
 type Shared = Arc<Mutex<Data>>;
@@ -200,14 +205,45 @@ async fn list(
     })
 }
 
-/// Every changeset is approved here.
-async fn approved(Path(id): Path<ChangesetId>) -> Json<ReviewStatusResponse> {
+/// Every changeset is approved here, unless `verdict_at` plays a ref that
+/// requires no review, where rhea answers late.
+async fn approved(
+    State(d): State<Shared>,
+    Path(id): Path<ChangesetId>,
+) -> Json<ReviewStatusResponse> {
+    let mut d = d.lock().unwrap();
+    d.status_asks += 1;
+    let (approved, paths, review_required) = match d.verdict_at {
+        None => (true, vec![], None),
+        Some(at) => {
+            let approved = d.status_asks >= at;
+            let path = PathReview {
+                path: leep_core::RepoPath::new("README.md").unwrap(),
+                rule: if approved { "owner" } else { "pending" }.into(),
+                owners: vec!["rhea".into()],
+                approved_by: if approved {
+                    vec!["rhea".into()]
+                } else {
+                    vec![]
+                },
+                rejected_by: vec![],
+                carried_from: None,
+                carried_rule: None,
+                carry: None,
+                owners_files: vec![],
+                carry_source: None,
+                unreadable_by: vec![],
+                approvable: Some(true),
+            };
+            (approved, vec![path], Some(false))
+        }
+    };
     Json(ReviewStatusResponse {
-        review_required: None,
+        review_required,
         changeset: id,
         target_ref: "main".into(),
-        approved: true,
-        paths: vec![],
+        approved,
+        paths,
         on_refs: vec![],
         refused: None,
         origins: vec![],
@@ -649,4 +685,36 @@ fn me_of_follows_the_servers_features() {
         let want: &[&str] = if takes_me { &["me"] } else { &["ada"] };
         assert_eq!(asked, want, "takes_me {takes_me}");
     }
+}
+
+/// On a ref that requires no review, `review request --wait` still waits
+/// for the reviewers' verdict: a script reads its exit 0 as approved.
+#[test]
+fn request_wait_on_a_ref_that_requires_no_review_waits_for_the_verdict() {
+    let (url, data) = start(true);
+    let env = Env::new(&url);
+    let r = env.remote(true);
+    let waiting = |secs| RequestArgs {
+        wait: Some(secs),
+        ..ask("@", &[], None)
+    };
+
+    // No verdict: it does not end before the limit, and says nothing yet.
+    data.lock().unwrap().verdict_at = Some(usize::MAX);
+    let start = std::time::Instant::now();
+    assert_eq!(
+        review_request::request(&r, &waiting(3)).unwrap(),
+        leep_cli::error::exit::NOTHING_YET
+    );
+    assert!(start.elapsed() >= std::time::Duration::from_secs(3));
+    assert!(data.lock().unwrap().status_asks >= 2);
+
+    // The verdict comes at the second ask: it waits for it, and ends with it.
+    {
+        let mut d = data.lock().unwrap();
+        d.status_asks = 0;
+        d.verdict_at = Some(2);
+    }
+    assert_eq!(review_request::request(&r, &waiting(60)).unwrap(), 0);
+    assert_eq!(data.lock().unwrap().status_asks, 2);
 }

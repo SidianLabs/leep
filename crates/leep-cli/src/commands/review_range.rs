@@ -163,6 +163,14 @@ pub fn entry_lines(
         }
         out.push(line);
     }
+    // The policy is said once, beside the states: an entry a land would
+    // not wait for is still "needs review" until its reviewers answer.
+    out.extend(
+        status
+            .iter()
+            .find_map(|(_, st)| super::review::no_review_required(st))
+            .map(|l| format!("  {l}")),
+    );
     let rest = range.len().saturating_sub(max);
     if rest > 0 || range.truncated {
         out.push(format!(
@@ -177,19 +185,10 @@ pub fn entry_lines(
     out
 }
 
-/// Whether a land waits on this entry's reviews: not approved, and judged
-/// by its reviews there (`review_required`; an older server does not say).
-pub fn waits(st: &ReviewStatusResponse) -> bool {
-    !st.approved && st.review_required != Some(false)
-}
-
-/// `approved`, `no review required`, `rejected` or `needs review`, for one
-/// entry.
+/// `approved`, `rejected` or `needs review`, for one entry.
 pub fn state_word(st: &ReviewStatusResponse) -> &'static str {
     if st.approved {
         "approved"
-    } else if !waits(st) {
-        "no review required"
     } else if st.paths.iter().any(|p| !p.rejected_by.is_empty()) {
         "rejected"
     } else {
@@ -202,7 +201,6 @@ pub fn state_word(st: &ReviewStatusResponse) -> &'static str {
 pub fn pending_owners(status: &[(ChangesetId, ReviewStatusResponse)], me: &str) -> Vec<String> {
     let mut owners: Vec<String> = status
         .iter()
-        .filter(|(_, st)| waits(st))
         .flat_map(|(_, st)| &st.paths)
         .filter(|p| matches!(p.rule.as_str(), "pending" | "rejected"))
         .flat_map(|p| p.owners.iter().cloned())
@@ -250,7 +248,6 @@ mod tests {
 
     fn status(c: ChangesetId, approved: bool, rule: &str, owners: &[&str]) -> ReviewStatusResponse {
         ReviewStatusResponse {
-            review_required: None,
             changeset: c,
             target_ref: "main".into(),
             approved,
@@ -275,19 +272,8 @@ mod tests {
             on_refs: vec![],
             origins: vec![],
             refused: None,
+            review_required: None,
         }
-    }
-
-    #[test]
-    fn an_entry_whose_ref_requires_no_review_does_not_wait() {
-        let c = ChangesetId(leep_core::Hash::of_blob(b"c"));
-        let mut st = status(c, false, "pending", &["rhea"]);
-        assert!(waits(&st));
-        assert_eq!(state_word(&st), "needs review");
-        st.review_required = Some(false);
-        assert!(!waits(&st));
-        assert_eq!(state_word(&st), "no review required");
-        assert!(pending_owners(&[(c, st)], "me").is_empty());
     }
 
     #[test]
@@ -333,6 +319,36 @@ mod tests {
         assert!(lines[0].contains("c subject"), "{}", lines[0]);
         assert!(lines[1].contains("needs review"), "{}", lines[1]);
         assert_eq!(lines[2], "  ... 1 more");
+    }
+
+    #[test]
+    fn a_ref_that_requires_no_review_is_a_note_not_a_state() {
+        let r = Range {
+            target_ref: "main".into(),
+            entries: vec![e("b", false), e("a", false)],
+            base: None,
+            truncated: false,
+        };
+        let mut st = vec![
+            (id("b"), status(id("b"), false, "pending", &["rhea"])),
+            (id("a"), status(id("a"), true, "owner", &[])),
+        ];
+        for (_, s) in &mut st {
+            s.review_required = Some(false);
+        }
+        let lines = entry_lines(&r, &st, 10);
+        assert!(lines[0].contains("needs review"), "{lines:?}");
+        assert!(lines[1].contains("approved"), "{lines:?}");
+        assert_eq!(
+            lines[2..],
+            ["  main requires no review: a land there does not wait for one"]
+        );
+        // Who to ask is still who has not answered.
+        assert_eq!(pending_owners(&st, "ada"), ["rhea"]);
+        for (_, s) in &mut st {
+            s.review_required = None;
+        }
+        assert_eq!(entry_lines(&r, &st, 10).len(), 2);
     }
 
     #[test]

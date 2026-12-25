@@ -450,14 +450,26 @@ fn report(r: &Remote, resp: &ReviewStatusResponse) -> Result<()> {
 }
 
 /// A predicate: "not approved" is exit 1, not an error (ADR 0034). A
-/// changeset the ref already holds, or one a land there does not judge by
-/// its reviews, has nothing left to wait for.
+/// changeset the ref already holds has nothing left to wait for. A ref
+/// whose land does not judge reviews changes nothing here: the verdict is
+/// still the reviewers' answer, which whoever asked for it waits for.
 fn status_exit(resp: &ReviewStatusResponse) -> i32 {
-    if resp.approved || landed(resp) || resp.review_required == Some(false) {
+    if resp.approved || landed(resp) {
         exit::OK
     } else {
         exit::USER
     }
+}
+
+/// The note for a ref whose land does not wait for reviews (an older
+/// server does not say). The verdict beside it is still the reviewers'.
+pub fn no_review_required(resp: &ReviewStatusResponse) -> Option<String> {
+    (resp.review_required == Some(false) && !landed(resp)).then(|| {
+        format!(
+            "{} requires no review: a land there does not wait for one",
+            one_line(&resp.target_ref)
+        )
+    })
 }
 
 fn landed(resp: &ReviewStatusResponse) -> bool {
@@ -507,7 +519,7 @@ pub fn wait(r: &Remote, id: ChangesetId, target: &str, b: &Backoff) -> Result<i3
     let mut said = false;
     loop {
         let resp = r.client.review_status(&id, target)?;
-        let done = resp.approved || landed(&resp) || resp.review_required == Some(false);
+        let done = resp.approved || landed(&resp);
         if done || rejected(&resp) || unapprovable(&resp).is_some() {
             report(r, &resp)?;
             if !done {
@@ -534,6 +546,9 @@ pub fn wait(r: &Remote, id: ChangesetId, target: &str, b: &Backoff) -> Result<i3
         }
         if !said {
             said = true;
+            if let Some(line) = no_review_required(&resp) {
+                eprintln!("{line}");
+            }
             let pending = resp.paths.iter().filter(|p| p.rule == "pending").count();
             eprintln!(
                 "waiting for approval of {} for {target} ({} pending{})...",
@@ -590,8 +605,6 @@ pub fn status_lines_with(
         if landed(resp) {
             // Its land is past: "not approved" would read as a problem.
             format!("landed on {}", resp.target_ref)
-        } else if resp.review_required == Some(false) {
-            "no review required".into()
         } else if resp.approved {
             "approved".into()
         } else {
@@ -612,13 +625,8 @@ pub fn status_lines_with(
             "  reviews decide nothing more on {}: it holds the changeset",
             one_line(&resp.target_ref)
         ));
-    } else if resp.review_required == Some(false) {
-        // Nobody needs to be waited for; PENDING lines would say otherwise.
-        out.push(format!(
-            "  reviews decide nothing on {}: a land there does not judge them",
-            one_line(&resp.target_ref)
-        ));
     } else {
+        out.extend(no_review_required(resp).map(|l| format!("  {l}")));
         for p in &resp.paths {
             let (state, why) = path_state(p);
             out.push(format!(
@@ -979,20 +987,41 @@ mod tests {
     }
 
     #[test]
-    fn a_ref_that_requires_no_review_waits_for_nobody() {
-        let r = resp(vec![path("a", "pending", &[], &[], &[])], Some(false));
+    fn a_ref_that_requires_no_review_keeps_the_verdict() {
+        // The policy is a note beside the verdict, which is still the
+        // reviewers' answer: not approved, PENDING, exit 1.
+        let r = resp(vec![path("a", "pending", &["bob"], &[], &[])], Some(false));
         let lines = status_lines(&r);
-        assert!(lines[0].ends_with(": no review required"), "{lines:?}");
-        assert!(
-            lines[1].contains("reviews decide nothing on main"),
-            "{lines:?}"
+        assert!(lines[0].ends_with(": not approved"), "{lines:?}");
+        assert_eq!(
+            lines[1],
+            "  main requires no review: a land there does not wait for one"
         );
-        assert!(!lines.iter().any(|l| l.contains("PENDING")), "{lines:?}");
-        assert_eq!(status_exit(&r), exit::OK);
-        // An older server says nothing: as before.
-        let old = resp(vec![path("a", "pending", &[], &[], &[])], None);
-        assert!(status_lines(&old).iter().any(|l| l.contains("PENDING")));
-        assert_eq!(status_exit(&old), exit::USER);
+        assert!(lines[2].starts_with("  PENDING  a"), "{lines:?}");
+        assert_eq!(status_exit(&r), exit::USER);
+        let mut ok = r.clone();
+        ok.approved = true;
+        assert!(status_lines(&ok)[0].ends_with(": approved"));
+        assert_eq!(status_exit(&ok), exit::OK);
+        // Where the policy requires review, or an older server does not
+        // say, there is no note.
+        for required in [Some(true), None] {
+            let other = resp(vec![path("a", "pending", &["bob"], &[], &[])], required);
+            assert_eq!(
+                status_lines(&other),
+                lines[..1]
+                    .iter()
+                    .chain(&lines[2..])
+                    .cloned()
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(no_review_required(&other), None);
+            assert_eq!(status_exit(&other), exit::USER);
+        }
+        // Once the ref holds the changeset, the landed line says it all.
+        let mut held = r.clone();
+        held.on_refs = vec!["main".into()];
+        assert_eq!(no_review_required(&held), None);
     }
 
     #[test]

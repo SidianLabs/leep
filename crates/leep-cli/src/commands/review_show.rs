@@ -341,10 +341,7 @@ pub fn range_lines(g: &Range, status: &[(ChangesetId, ReviewStatusResponse)]) ->
         ),
     ];
     out.extend(super::review_range::entry_lines(g, status, 30));
-    let waiting = status
-        .iter()
-        .filter(|(_, st)| super::review_range::waits(st))
-        .count();
+    let waiting = status.iter().filter(|(_, st)| !st.approved).count();
     if waiting > 0 {
         out.push(format!(
             "{} of them {} not approved yet; `leep review approve` with the request or the \

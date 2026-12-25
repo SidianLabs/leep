@@ -784,12 +784,18 @@ fn review_next_step(
             "It has landed on {target}: reviews decide nothing more there."
         ));
     }
+    // Two facts: the policy, and the verdict, which is still the
+    // reviewers' answer to whoever asked for it.
     if status.review_required == Some(false) {
-        return Some(format!(
-            "{target} requires no review for this changeset: a land there does not judge its \
-             reviews, so do not wait for an approval. Other land rules still apply. A land \
-             judges every changeset it adds, so ask for each one of a stack."
-        ));
+        return (!status.approved).then(|| {
+            format!(
+                "{target} requires no review for this changeset: its reviews do not block a \
+                 land there (other land rules still apply), so without a review request there \
+                 is nothing to wait for. If a review was asked for, its verdict is still what \
+                 the requester wants: it is not approved yet, and the request's outcome \
+                 (leep_review_inbox with `mine`) tells when the reviewers answer."
+            )
+        });
     }
     let names = |which: &dyn Fn(&Rejection) -> bool| -> Vec<String> {
         rejections
@@ -914,12 +920,20 @@ mod tests {
     }
 
     #[test]
-    fn a_ref_requiring_no_review_says_not_to_wait() {
+    fn a_ref_requiring_no_review_says_both_facts() {
         let mut st = status("pending", &[]);
         st.review_required = Some(false);
         let s = step(&st, None);
         assert!(s.contains("requires no review"), "{s}");
-        assert!(s.contains("ask for each one of a stack"), "{s}");
+        assert!(s.contains("its reviews do not block a land there"), "{s}");
+        assert!(s.contains("nothing to wait for"), "{s}");
+        assert!(
+            s.contains("its verdict is still what the requester wants"),
+            "{s}"
+        );
+        assert!(s.contains("leep_review_inbox"), "{s}");
+        st.approved = true;
+        assert_eq!(review_next_step(&st, &[], "c0ffee"), None);
     }
 
     #[test]

@@ -3,8 +3,11 @@
   `review_required`: whether a land of this one changeset on the ref is
   judged by its reviews, from the same policy the land uses. A land judges
   every changeset it adds, so a stack is asked about changeset by changeset.
-  `leep review status` then prints `no review required` and exits 0, and
-  `--wait` stops at once; the MCP's `next_step` says not to wait.
+  `leep review status`, `review show` and a stack's list add one line,
+  `REF requires no review: a land there does not wait for one`, beside the
+  verdict, which stays the reviewers' answer: the exit status and `--wait`
+  are as on any ref, and `--wait` says once on stderr that a land would
+  not wait. The MCP's `next_step` says both facts.
 - **Added.** Each path's `unreadable_by` names the reviews the server
   cannot read. A land counts them as rejections until the reviewer gives a
   verdict again, and the status now says so instead of showing a plain

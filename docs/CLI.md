@@ -1059,13 +1059,15 @@ landed there, a note on stderr gives the command for `main`. A path rejected wit
 ask `review list`.
 
 When the server says a land of the changeset on the ref is not judged by
-its reviews (`review_required` false: the ref requires no review, or holds
-the changeset), the first line ends `no review required`, the paths give
-way to `reviews decide nothing on REF: a land there does not judge them`,
-and the exit status is 0: nobody needs to be waited for. Other land rules
-(signatures, checks, protected refs) still apply. It is about this one
-changeset: a land judges every changeset it adds to the ref, so for a stack
-ask about each. A review the server cannot read (its stored row is
+its reviews (`review_required` false: the ref requires no review), the
+status adds one line after the first, `REF requires no review: a land
+there does not wait for one`. The verdict, the paths and the exit status
+stay as on any ref: the verdict is still the reviewers' answer, and
+whoever asked for a review waits for it. Other land rules (signatures,
+checks, protected refs) still apply. It is about this one changeset: a
+land judges every changeset it adds to the ref, so for a stack ask about
+each. `review show` and the list of a stack's changesets add the same
+line. A review the server cannot read (its stored row is
 damaged) shows as the land counts it: `has a review by NAME that cannot be
 read; NAME must give it again`. With a write token, a pending or rejected
 path none of whose owners may approve it now (no reviewing token or grant,
@@ -1091,12 +1093,13 @@ a review that carries from the changeset's original with
 `(carried from ID)`; such reviews count for landing.
 
 `leep review status REV --wait[=SECS]` asks again until the changeset is
-approved for the ref, the ref holds it or the ref requires no review for
-it (exit 0), a path is rejected or nobody can approve a pending path
+approved for the ref or the ref holds it (exit 0), a path is rejected or nobody can approve a pending path
 (exit 1 at once, since someone has to act first) or SECS pass (exit 1,
 default 3600; `--wait=0` waits without limit). It asks after 2 seconds,
 then twice as late each time, at most a minute apart, and prints the last
-status either way; what it is waiting for goes to stderr. A land refused
+status either way; what it is waiting for goes to stderr. On a ref that
+requires no review it says once on stderr that a land there would not wait
+for one, then waits for the verdict all the same. A land refused
 for review names both `leep review request ID --ref REF` (the refused
 changeset, from the server's message; `@` when it names none) and this.
 
@@ -2947,7 +2950,7 @@ Decided in [ADR 0034](adr/0034-cli-exit-codes-and-json-errors.md).
 | Code | Meaning |
 |---|---|
 | 0 | Success. |
-| 1 | Generic failure: bad input, a refused operation (dirty working copy, existing tag, a land that needs review), authentication. Also "no" from `search` (no match), `review status` (not approved, not yet on the ref, and a land there judges its reviews; with `--wait`, rejected or nobody can approve a path) and `checks ref` (the ref is red). |
+| 1 | Generic failure: bad input, a refused operation (dirty working copy, existing tag, a land that needs review), authentication. Also "no" from `search` (no match), `review status` (not approved and not yet on the ref, whether or not a land there judges its reviews; with `--wait`, rejected or nobody can approve a path) and `checks ref` (the ref is red). |
 | 2 | The command line does not parse. |
 | 3 | The server or the network failed: unreachable, 5xx, a timeout, rate limited after retries. Running the command again may work. An HTTPS proxy that refuses to connect to the server's host (its `CONNECT` answered 403, 407 or any other non-200, as a sandbox's network allow-list does) is exit 1 instead, with a hint to allow the host: retrying does not help unless the proxy or its upstream was down. |
 | 4 | Not found: a revision, ref, branch, tag, file, stash or log entry; also `who --overlaps` with no live session of yours. |

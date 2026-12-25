@@ -2946,11 +2946,12 @@ pub struct ReviewStatusResponse {
     /// Whether a land of this one changeset on `target_ref` is judged by
     /// its reviews: the land policy requires review on the ref, and the
     /// ref's history does not hold the changeset yet (through any parent,
-    /// as a land tests it; `on_refs` follows first parents only). When false, `approved` decides
-    /// nothing and nobody needs to be waited for; other land rules
-    /// (signatures, checks, protected refs) still apply. A land judges
-    /// every changeset the ref would gain, so for a stack ask for each.
-    /// Absent from older servers: not known.
+    /// as a land tests it; `on_refs` follows first parents only). When
+    /// false, `approved` decides nothing for a land there, but it is still
+    /// the reviewers' answer: whoever asked for a review waits for it as
+    /// on any ref. Other land rules (signatures, checks, protected refs)
+    /// still apply. A land judges every changeset the ref would gain, so
+    /// for a stack ask for each. Absent from older servers: not known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_required: Option<bool>,
 }
