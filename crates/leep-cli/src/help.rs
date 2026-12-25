@@ -40,6 +40,7 @@ Examples:
   leep diff main...feature              # what feature changed since it forked from main
   leep diff 2a954d8e 30f9056d --no-renames
   leep diff --stat main feature         # per-file line counts, as git diff --stat
+  leep diff --functions main...feature  # the functions each file's changed lines fall in (Rust)
   leep diff 2a954d8e -- src docs/x.md   # after --, everything is a path";
 
 pub const COMMIT: &str = "\

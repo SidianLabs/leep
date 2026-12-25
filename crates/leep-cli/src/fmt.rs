@@ -307,6 +307,64 @@ fn hunks(out: &mut String, a: &str, b: &str, o: &str, n: &str) {
     }
 }
 
+/// One hunk of [`hunks`]' patch: its header's numbers, and the lines it
+/// changes, 1-based.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HunkLines {
+    pub old_start: usize,
+    pub old_lines: usize,
+    pub new_start: usize,
+    pub new_lines: usize,
+    /// In the patch's order: `(true, n)` removes old line `n`,
+    /// `(false, n)` adds new line `n`.
+    pub changed: Vec<(bool, usize)>,
+}
+
+/// The hunks the patch from `o` to `n` has, from the same line diff and
+/// context as [`git_block`] writes them, so each matches its `@@` line.
+pub fn hunk_lines(o: &str, n: &str) -> Vec<HunkLines> {
+    let (ol, nl) = (lines(o), lines(n));
+    let diff = TextDiff::configure()
+        .newline_terminated(true)
+        .diff_slices(&ol, &nl);
+    let mut udiff = diff.unified_diff();
+    udiff.context_radius(3);
+    // The header's numbers as `similar` writes them: an empty side starts
+    // at the line before.
+    let start = |r: std::ops::Range<usize>| match r.len() {
+        0 => r.start,
+        _ => r.start + 1,
+    };
+    udiff
+        .iter_hunks()
+        .map(|hunk| {
+            let ops = hunk.ops();
+            let (first, last) = (ops[0], ops[ops.len() - 1]);
+            let old = first.old_range().start..last.old_range().end;
+            let new = first.new_range().start..last.new_range().end;
+            let mut h = HunkLines {
+                old_start: start(old.clone()),
+                old_lines: old.len(),
+                new_start: start(new.clone()),
+                new_lines: new.len(),
+                ..HunkLines::default()
+            };
+            for change in hunk.iter_changes() {
+                match (change.tag(), change.old_index(), change.new_index()) {
+                    (similar::ChangeTag::Delete, Some(i), _) => {
+                        h.changed.push((true, i + 1));
+                    }
+                    (similar::ChangeTag::Insert, _, Some(i)) => {
+                        h.changed.push((false, i + 1));
+                    }
+                    _ => {}
+                }
+            }
+            h
+        })
+        .collect()
+}
+
 /// Lines as git and `leep apply` count them: ended by `\n` only. A lone
 /// `\r` is part of its line (`TextDiff::from_lines` would end a line there,
 /// and the hunk counts would not match the lines a reader finds).
@@ -965,5 +1023,49 @@ mod tests {
             Some((&b"a\nb\nc\n"[..], FileKind::Executable)),
         );
         assert_eq!((same.added, same.removed), (Some(0), Some(0)));
+    }
+
+    /// [`hunk_lines`] finds the hunks the patch prints, header for header,
+    /// and the lines each removes and adds.
+    #[test]
+    fn hunk_lines_match_the_patch() {
+        let old: String = (1..=40).map(|i| format!("line {i}\n")).collect();
+        let mut new = old.replace("line 3\n", "three\n").replace("line 20\n", "");
+        new.push_str("end");
+        for (o, n) in [
+            (old.as_str(), new.as_str()),
+            ("", "a\nb\n"),
+            ("a\nb\n", ""),
+            ("x", "y"),
+        ] {
+            let block = git_block(
+                "f",
+                "f",
+                Some((o.as_bytes(), FileKind::Regular)),
+                Some((n.as_bytes(), FileKind::Regular)),
+                None,
+                false,
+            )
+            .unwrap();
+            let printed: Vec<&str> = block.lines().filter(|l| l.starts_with("@@ ")).collect();
+            let found = hunk_lines(o, n);
+            let header = |h: &HunkLines| {
+                let side = |s: usize, l: usize| match l {
+                    1 => s.to_string(),
+                    _ => format!("{s},{l}"),
+                };
+                format!(
+                    "@@ -{} +{} @@",
+                    side(h.old_start, h.old_lines),
+                    side(h.new_start, h.new_lines)
+                )
+            };
+            let made: Vec<String> = found.iter().map(header).collect();
+            assert_eq!(made, printed, "{o:?} -> {n:?}");
+        }
+        let found = hunk_lines(&old, &new);
+        assert_eq!(found[0].changed, [(true, 3), (false, 3)]);
+        assert_eq!(found[1].changed, [(true, 20)]);
+        assert_eq!(found[2].changed, [(false, 40)]);
     }
 }
