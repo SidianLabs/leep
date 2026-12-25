@@ -220,9 +220,9 @@ way.
 
 | Kind | Value | Used by |
 |---|---|---|
-| `root_tree` | 32-byte tree hash. Applies `changes` to `parents[0]`'s tree, rewriting only the directories on changed paths and pruning empty ones; a row, or a value in a derived segment (ADR 0105) | everything |
-| `generation` | `1 + max(parents)`; roots = 1; a row, or a value in a derived segment (ADR 0105) | log ordering, ancestry |
-| `skiplist` | power-of-two first-parent ancestors; a row, or a value in a derived segment (ADR 0104) | `is_ancestor`, `merge_base` |
+| `root_tree` | 32-byte tree hash. Applies `changes` to `parents[0]`'s tree, rewriting only the directories on changed paths and pruning empty ones; a row, or a value in a derived segment (ADR 0105). A row that does not decode is computed from the changeset and the first parent's tree for the read, in memory, writing no node and no row (ADR 0003, amendment of 2026-12-25) | everything |
+| `generation` | `1 + max(parents)`; roots = 1; a row, or a value in a derived segment (ADR 0105). A row that does not decode is computed from the parents for the read and not written (ADR 0003, amendment of 2026-12-25) | log ordering, ancestry |
+| `skiplist` | power-of-two first-parent ancestors; a row, or a value in a derived segment (ADR 0104). A row that does not decode is computed from the parents for the read and not written (ADR 0003, amendment of 2026-12-25) | `is_ancestor`, `merge_base` |
 | `signature-v1` / `rebased-origin-v1` | attestations and server rebase links, keyed per (changeset, key) and per copy; not pure functions of the changeset, so written by `put_signature` and `rebase` rather than derived | signed-changeset listing and the land policy |
 | `review-v1` | review verdicts, keyed per (changeset, reviewer name) (`Hash::of_object("review", id‖name)`); attestations written by `put_review`, last write wins, each with its `review-by-changeset-v1` row in the same write | review listing and the review land policy |
 | `review-by-changeset-v1` / `review-by-changeset-complete-v1` | which reviewers reviewed a changeset, the rows of one changeset being neighbours (`ReviewRef`), and the marker that no review lacks its row; written by `put_review` and `leep-server index-reviews` (ADR 0128) | the review service: with the marker one range read per changeset names its reviewers, without it every possible reviewer is looked up |
@@ -1188,11 +1188,12 @@ while agents keep the queue full: the server sets it per request through
 to `admit`, and a forwarded land gets it again from the client's token on
 the leader. The header, not the status, tells clients that nothing was
 done, so `leep land` resends even an unkeyed land after it, with jitter.
-Still proposed: `POST /v1/land/check`, which
-runs one land's step onto the current head in a staging layer that is never
-flushed, outside the queue and the lease, to answer whether it would land.
-Its core is built: `Repo::land_check_facts` runs `land_one`, the code each
-land of a batch runs, on a dry-run handle, and stores nothing.
+`POST /v1/land/check` runs one land's step onto the current head in a
+staging layer that is never flushed, outside the queue and the lease, to
+answer whether it would land: `Repo::land_check` runs `land_one`, the code
+each land of a batch runs, on a dry-run handle, and stores nothing. It is
+the `land_check` read class, and may carry the unstored squash of `leep
+land --squash --check`.
 
 **Branches and tags** ([ADR 0015](adr/0015-branches-and-tags.md)). Refs are
 branches, except those under `tags/`, which are tags. `cas_ref_checked` and
@@ -2234,7 +2235,8 @@ also share a bound on their metadata reads (`Repo::with_search_pool_permits`,
 takes a permit inside the call, under the open-ahead permit it may hold, so
 the two semaphores never wait on each other, and searches hold at most half
 of the pool. A search gives its permit back while it waits for another
-derivation of the same tree, so waiters do not starve other searches. Still proposed: the `land_check` and `diff_large` classes, which the flag
+derivation of the same tree, so waiters do not starve other searches. The `land_check` class (`POST /v1/land/check`) is on by default with
+half the cores. Still proposed: the `diff_large` class, which the flag
 parses and accepts only as `off`.
 
 **Config reload** ([ADR 0024](adr/0024-config-reload.md)). The tokens, their

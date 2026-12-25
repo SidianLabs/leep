@@ -1949,6 +1949,26 @@ whole batch before anything is stored. The answer is JSON
 endpoint or field changed; older clients never call it and the CLI sends
 batches only to servers listing the feature.
 
+## Land check (new endpoint, ADR 0060 section 3)
+
+`POST /v1/land/check` takes JSON `LandCheckRequest`: the fields of
+`LandRequest` (`changeset`, `target_ref`, `create`, `land_id`), and an
+optional `squash { changeset, tip }`, the full changeset of a squash that
+is not stored, whose id must be `changeset` (else 400). It answers
+`LandAnswer` as `POST /v1/land` would on the ref's head now, with
+`attempts: 0`, and lands, stores and moves nothing. A `landed` copy is the
+one the land would make and is not stored, nor is the merged text a
+conflict's `clean` names. `moved` and `skipped` are as for a land;
+`notices` is always absent. Refusals have the land's statuses and codes
+(scopes, policy, tag, `green/`, missing ref, `land_id_reused`); a squash
+whose claim does not hold is 400 as `POST /v1/changesets?squash_of=` is,
+unless the token may not land on the ref: that 403 comes first, whatever the
+body holds. It needs a write token and is the `land_check` read class: 503 `unavailable`
+with `Retry-After` and `Leep-Refused: read-class` when the class is full.
+`GET /v1/ready` lists `land-check` in `features`. Nothing stored and no
+existing endpoint or field changed; a client checks only on a server that
+lists the feature, and never lands instead.
+
 ## Landed copies (new endpoint, ADR 0135)
 
 `POST /v1/landed-copies` takes JSON `LandedCopiesRequest { onto, changesets }`

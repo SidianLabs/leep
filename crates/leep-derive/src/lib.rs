@@ -99,7 +99,11 @@ mod context_tests;
 #[cfg(test)]
 mod criss_cross_tests;
 #[cfg(test)]
+mod damaged_ancestry_tests;
+#[cfg(test)]
 mod damaged_origin_reads_tests;
+#[cfg(test)]
+mod damaged_root_tree_tests;
 #[cfg(test)]
 mod deep_blame_tests;
 #[cfg(test)]
@@ -187,6 +191,7 @@ pub use land::{
     LandFacts, LandQueueBound, GIT_MIRROR_OPERATION, MAX_BATCH, MAX_BATCH_LIFETIME,
     MAX_BATCH_REPLAY, MAX_MOVE_TIME, MIN_QUEUE_BATCHES,
 };
+pub use land_check::LandCheck;
 pub use land_fast::{ConflictPolicy, LandConflicts};
 pub use repo::{
     default_derive_jobs, CacheUsage, PrefixMatch, Repo, DEFAULT_CACHE_BYTES,

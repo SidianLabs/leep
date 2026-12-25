@@ -96,7 +96,9 @@ fn virtual_file(
 /// The answer when the text merge of `path` was refused. Not a conflict: the
 /// server did not look whether the two sides disagree.
 fn too_costly(path: &RepoPath) -> Error {
-    metrics::counter!("leep_text_merges_refused_total").increment(1);
+    if !crate::land_check::checking() {
+        metrics::counter!("leep_text_merges_refused_total").increment(1);
+    }
     Error::Invalid(format!(
         "cannot merge {path}: both sides changed it and their versions differ in too many \
          lines for the server to merge; make one side's change again on top of the other \

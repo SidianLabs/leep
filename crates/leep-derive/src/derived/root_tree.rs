@@ -25,9 +25,14 @@ impl DerivedKind for RootTree {
         cs: &Changeset,
         parents: &[Bytes],
     ) -> Result<Bytes> {
-        let base: Hash = match parents.first() {
-            Some(p) => decode_hash(p)?,
-            None => TreeNode::empty_hash(),
+        // A parent row that does not decode is computed, not trusted.
+        let base: Hash = match (parents.first(), cs.parents.first()) {
+            (Some(v), Some(p)) => match decode_hash(v) {
+                Ok(h) => h,
+                Err(_) => repo.root_tree_past_damage(*p).await?,
+            },
+            (Some(v), None) => decode_hash(v)?,
+            (None, _) => TreeNode::empty_hash(),
         };
         // The parent's tree may be unstored (ADR 0069).
         if let Some(p) = cs.parents.first() {

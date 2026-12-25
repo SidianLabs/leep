@@ -251,12 +251,78 @@ impl DerivedKind for Skiplist {
 
 impl Repo {
     /// The skiplist of a stored changeset: from the cache (see
-    /// `SkiplistCache`), or derived (read, or computed and stored).
+    /// `SkiplistCache`), or derived (read, or computed and stored). A stored
+    /// row that does not decode (short, generations not descending, naming
+    /// its own changeset) is computed from the parents instead, for this
+    /// read ([`Repo::skiplist_past_damage`]); a failed store read is an
+    /// error.
     pub(crate) async fn skiplist(&self, id: ChangesetId) -> Result<Arc<[SkipEntry]>> {
-        if let Some(l) = self.skiplists.get(&id) {
-            return Ok(l);
+        match self.readable_skiplist(id, &HashMap::new()).await? {
+            Some(l) => Ok(l),
+            None => self.skiplist_past_damage(id).await,
         }
-        Ok(Skiplist::decode_of(id, &derive::<Skiplist>(self, id).await?)?.into())
+    }
+
+    /// The list of `id` from `done`, the cache or its row; `None` when the
+    /// stored row does not decode.
+    async fn readable_skiplist(
+        &self,
+        id: ChangesetId,
+        done: &HashMap<ChangesetId, Arc<[SkipEntry]>>,
+    ) -> Result<Option<Arc<[SkipEntry]>>> {
+        if let Some(l) = done.get(&id).cloned().or_else(|| self.skiplists.get(&id)) {
+            return Ok(Some(l));
+        }
+        let row = derive::<Skiplist>(self, id).await?;
+        Ok(Skiplist::decode_of(id, &row).ok().map(Arc::from))
+    }
+
+    /// The skiplist of `id`, whose stored row does not decode, computed as
+    /// [`Skiplist::derive`] does from its first parent's list and the lists
+    /// that one names. Those rows may not decode either, a long run of
+    /// them: an explicit stack, not recursion, takes the lists still
+    /// needed, nearest the root first; each is kept in `done` and the
+    /// cache. Nothing is written: `leep-server repair rederive --kind
+    /// skiplist` rewrites the rows, and `verify` reports them, as it
+    /// compares the stored row itself.
+    async fn skiplist_past_damage(&self, id: ChangesetId) -> Result<Arc<[SkipEntry]>> {
+        let mut done: HashMap<ChangesetId, Arc<[SkipEntry]>> = HashMap::new();
+        let mut stack = vec![id];
+        while let Some(&x) = stack.last() {
+            if done.contains_key(&x) {
+                stack.pop();
+                continue;
+            }
+            let mut list = Vec::new();
+            let mut needs = None;
+            if let Some(&p) = self.parents(x).await?.first() {
+                list.push(SkipEntry {
+                    id: p,
+                    generation: self.generation(p).await?,
+                });
+                loop {
+                    let last = list[list.len() - 1];
+                    let Some(anc) = self.readable_skiplist(last.id, &done).await? else {
+                        needs = Some(last.id);
+                        break;
+                    };
+                    match anc.get(list.len() - 1) {
+                        Some(e) => list.push(*e),
+                        None => break,
+                    }
+                }
+            }
+            match needs {
+                Some(d) => stack.push(d),
+                None => {
+                    super::note_damaged_row(Skiplist::NAME, x);
+                    let list: Arc<[SkipEntry]> = list.into();
+                    self.skiplists.insert(x, list.clone());
+                    done.insert(x, list);
+                }
+            }
+        }
+        Ok(done.remove(&id).expect("computed last"))
     }
 
     /// A list kept by a query (see `SkipReadCache`), without a read.
@@ -308,9 +374,10 @@ mod tests {
         }
     }
 
-    /// A stored list that names its own changeset is reported, not walked.
+    /// A stored list that names its own changeset is not walked: the list
+    /// is computed from the parents instead, and the row is left as it is.
     #[tokio::test]
-    async fn a_list_naming_itself_is_corrupt() {
+    async fn a_list_naming_itself_is_computed_not_walked() {
         let r = crate::tests::repo();
         let id = crate::tests::commit(&r, &[], &[("a", Some("1"))], "a").await;
         let row = Skiplist::encode(&[entry(0, 3)]);
@@ -321,13 +388,16 @@ mod tests {
             .await
             .unwrap();
         let fresh = Repo::new(r.blobs().clone(), r.meta().clone());
-        let err = fresh.skiplist(id).await.expect_err("names itself");
-        assert!(matches!(err, Error::Storage(_)), "{err}");
+        let list = fresh.skiplist(id).await.unwrap();
+        assert!(list.is_empty(), "a root's list: {list:?}");
+        assert!(super::super::noted_damaged(Skiplist::NAME, id));
+        let stored = r.meta().get_derived(Skiplist::NAME, &id.0).await.unwrap();
+        assert!(Skiplist::decode_of(id, &stored.unwrap()).is_err());
     }
 
     /// The same row read in a batch into a derivation's skiplist cache
     /// (`prefetch_skiplists`) is refused too, so an ancestry walk served
-    /// from that cache errs instead of going round forever.
+    /// from that cache does not go round forever: it computes the list.
     #[tokio::test]
     async fn a_prefetched_list_naming_itself_is_not_walked() {
         use crate::ancestry::SKIPLIST_READS;
@@ -348,8 +418,10 @@ mod tests {
         let got = tokio::time::timeout(std::time::Duration::from_secs(10), walk)
             .await
             .expect("the walk ends");
-        let err = got.expect_err("names itself");
-        assert!(matches!(err, Error::Storage(_)), "{err}");
-        assert!(cache.get(&id).is_none(), "the row is not cached");
+        assert!(got.unwrap(), "{root} is below {id}");
+        assert!(
+            cache.get(&id).is_none_or(|l| l.iter().all(|e| e.id != id)),
+            "the row is not cached"
+        );
     }
 }

@@ -1,5 +1,5 @@
 # 0060. Protect lands from expensive reads, and admit lands per ref
-Status: Accepted (section 1, `search` class, and section 2; see "Implementation notes"); other read classes and section 3 proposed. Amended 2026-10-23: `--land-queue-batches` defaults to 4 after E5c (section 2, "Default after E5c"). Amended by ADR 0068: the default bound is `--land-queue-seconds 5s`; `--land-queue-batches` replaces it when given. Amended by ADR 0074: the `blame` and `log_filtered` classes are built and on by default. Amended 2026-12-24: section 3's check is built in `leep-derive`, not yet served ("Implementation notes", "Section 3")
+Status: Accepted (section 1, `search` and `land_check` classes, section 2 and section 3; see "Implementation notes"); the `diff_large` class proposed. Amended 2026-10-23: `--land-queue-batches` defaults to 4 after E5c (section 2, "Default after E5c"). Amended by ADR 0068: the default bound is `--land-queue-seconds 5s`; `--land-queue-batches` replaces it when given. Amended by ADR 0074: the `blame` and `log_filtered` classes are built and on by default. Amended 2026-12-24 and 2026-12-25: section 3 is built and served ("Implementation notes", "Section 3")
 Date: 2026-10-21
 
 ## Context
@@ -375,9 +375,10 @@ answers that question without the queue:
   either.
 
 ## Implementation notes
-Section 1 is built for the `search` class, and section 2 is built. The
-other classes and section 3's route are not, and stay proposed; section
-3's check is built in `leep-derive` ("Section 3" below). What is built
+Section 1 is built for the `search` class (and, with section 3, the
+`land_check` class), and sections 2 and 3 are built. The other classes
+are not, and stay proposed (`blame` and `log_filtered` came with ADR
+0074). What is built
 differs from the text above as follows, each for the reason given.
 
 ### Section 1
@@ -571,8 +572,8 @@ differs from the text above as follows, each for the reason given.
 
 ### Section 3
 - **The check in `leep-derive` (2026-12-24).** `Repo::land_check_facts`
-  answers what `land_keyed_facts` would, and the route of section 3 is
-  still to come. It differs from the text above as follows.
+  answers what `land_keyed_facts` would; "The route" below serves it. It
+  differs from the text above as follows.
   - **One code path.** Each land of a batch attempt and the check run
     `Repo::land_one`: the land id's recorded answer, else the rescue
     (lands only) and `land_step`, under the scope ADR 0069 section 5
@@ -586,7 +587,10 @@ differs from the text above as follows, each for the reason given.
     or tree node a read derives on the way stays in memory, and a write
     the dry run cannot hold (a changeset, a ref, a lease) fails the check.
     So the check writes no derived row at all, where the text above
-    allowed those any read writes.
+    allowed those any read writes. It does fill the process's shared
+    in-memory caches (ancestry, generations, tree nodes, rows), as any
+    read does; they hold only facts fixed by content, true whether or
+    not anything the check made is ever stored.
   - **The copy it names is the land's.** A copy takes its author,
     timestamp and message from the changeset it copies and its parent
     from the head, so on an unchanged head the check names the copy the
@@ -600,7 +604,8 @@ differs from the text above as follows, each for the reason given.
     notices: the hooks that send them do not run.
   - **Metrics.** `leep_land_check_total{answer}` counts checks (`landed`,
     `nothing`, `conflicts`, `refused`, `error`); the land's own counters
-    and histograms, including the replay ones, count lands only.
+    and histograms, including the replay ones, the refused text merges
+    and the lazy trees a move stages, count lands only.
   - **Tests.** `land_check_tests` checks, then lands, every land of 30
     random histories (`LEEP_LAND_CHECK_SEEDS` for more): stacks on the
     head, on older heads and on landed copies, a policy that refuses some
@@ -614,3 +619,43 @@ differs from the text above as follows, each for the reason given.
     changeset the sweep condemned leaves it condemned and the stores as
     they were, and the land then rescues it: the check holds no handle
     that writes to the stores.
+- **The route (2026-12-25).** `POST /v1/land/check` is served, as the
+  text above says, with these differences.
+  - **The body.** `LandCheckRequest` is the `LandRequest` flattened, so a
+    land's body is a check's, plus an optional `squash { changeset, tip }`
+    for `leep land --squash --check`: the squash it would make, not
+    stored. Its id must be `changeset` (else 400). The check stages it as
+    `POST /v1/changesets?squash_of=tip` would store it, its claim checked
+    the same way (400 when it does not hold) and its `squash-of-v1`,
+    `squash-looks-v1` and `created-by-v1` rows with it, and the
+    `squash-held-v1` entries the create would append for what it holds,
+    staged as plain rows (a staging cannot swap a row), so any merge base
+    the check computes reads what it would after the create. The claim's
+    rescue of `tip` is left out. A squash already stored keeps its own
+    rows, as the create would. Staging runs under the check's scope, so
+    the create's counters count only creates.
+  - **The answer** is `LandAnswer`: `moved` and `skipped` as for a land,
+    never `notices`. The session hooks, the review request hooks and the
+    review-ref overlap notices of ADR 0140 do not run.
+  - **Scopes.** The ref and path scopes of ADR 0112 run as for a land,
+    through one function, `land_gate`. For a squash in the body they read
+    through the check, so the squash is judged with its creator as the
+    stored one would be. The ref scope is also asked first, before the
+    body's squash is read: a token that may not land on the ref gets 403
+    whatever the body holds, and costs no tree.
+  - **The `land_check` class is built**, on by default with half the
+    cores, at least one, as section 1 says. A check is a full replay
+    bounded by `REPLAY_BUDGET`, outside the queue. The class bounds how
+    many run at once, so checks cannot take the cores the land leader
+    needs. A full class answers 503 `unavailable` with `Retry-After` and
+    `Leep-Refused: read-class` at once, before any read, as for the other
+    classes. `--read-concurrency land_check=N|off` sets it.
+  - **Not forwarded.** Under coordination (ADR 0056) a check runs on the
+    server that receives it; the land queue and lease are not involved.
+  - **Tests.** `crates/leep-server/tests/land_check.rs`: who may check,
+    an answer equal to the land's with nothing moved or stored, conflicts,
+    the refusals with the land's statuses (missing ref, `green/`, tag,
+    unknown changeset, ref scope), and a squash in the body: answered
+    unstored, within and outside a path scope, a claim that does not hold
+    and a body that is not the changeset. `read_limits.rs` holds one
+    check in its only permit and sheds the next before it reads anything.
