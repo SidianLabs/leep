@@ -283,6 +283,14 @@ pub struct Data {
     /// Run once when a merge is asked for, as another client would that
     /// moves a ref after this one read it.
     pub on_merge: Option<fn(&mut Data)>,
+    /// Answer `POST /v1/land/expect` with a 307 to this path, as something
+    /// in front of the server that rewrites it would.
+    pub redirect_expect_to: Option<String>,
+    /// Once a land's answer is lost, set [`Self::redirect_expect_to`] to
+    /// this: a resend in the same run meets the redirect.
+    pub redirect_after_loss: Option<String>,
+    /// Answer `GET /v1/changesets/{id}` for these with a 500.
+    pub fail_changeset_reads: HashSet<ChangesetId>,
 }
 
 pub type Shared = Arc<Mutex<Data>>;
@@ -1364,6 +1372,13 @@ async fn get_changeset(
 ) -> axum::response::Response {
     let mut d = s.lock().unwrap();
     d.changeset_reads.push(id.clone());
+    if id
+        .parse::<ChangesetId>()
+        .is_ok_and(|c| d.fail_changeset_reads.contains(&c))
+    {
+        use axum::response::IntoResponse;
+        return err(StatusCode::INTERNAL_SERVER_ERROR, "the read failed").into_response();
+    }
     match head_of(&d, &id) {
         Ok((id, resolved)) => with_resolved(changeset_info(&d, id), id, resolved),
         Err(e) => {
@@ -1628,6 +1643,9 @@ async fn land(State(s): State<Shared>, Json(r): Json<LandRequest>) -> Resp<serde
     }
     if d.lose_land_answers > 0 {
         d.lose_land_answers -= 1;
+        if let Some(to) = d.redirect_after_loss.take() {
+            d.redirect_expect_to = Some(to);
+        }
         return Err(err(StatusCode::INTERNAL_SERVER_ERROR, "killed"));
     }
     let mut v = serde_json::to_value(&resp.0).unwrap();
@@ -2614,6 +2632,13 @@ async fn gateway(
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
+    let to = s.lock().unwrap().redirect_expect_to.clone();
+    if let (Some(to), true) = (to, req.uri().path() == "/v1/land/expect") {
+        let mut resp = axum::response::Response::new(axum::body::Body::empty());
+        *resp.status_mut() = StatusCode::TEMPORARY_REDIRECT;
+        resp.headers_mut().insert("location", to.parse().unwrap());
+        return resp;
+    }
     let g = s.lock().unwrap().gateway.clone();
     let id = req.headers().get(REQUEST_ID_HEADER).cloned();
     let land = req.method() == axum::http::Method::POST && req.uri().path() == "/v1/land";

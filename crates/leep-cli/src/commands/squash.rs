@@ -263,15 +263,19 @@ fn squash_and_land(
         } => {
             ctx.wc.state.pending_squash = None;
             ctx.wc.save_state()?;
+            // Read after the land: a failure here must not end the
+            // command, which has landed.
             let unchecked = match (resent, want) {
-                (Some(_), Some(w)) => landed_elsewhere(ctx, *landed, w)?,
-                _ => false,
+                (Some(_), Some(w)) => landed_elsewhere(ctx, *landed, reply.moved, w),
+                _ => Ok(false),
             };
             let moved = follow(ctx, &branch, target, *landed);
             if ctx.json {
                 let mut v = land_json(&resp, target)?;
-                if unchecked {
-                    v["expect_checked"] = false.into();
+                match &unchecked {
+                    Ok(true) => v["expect_checked"] = false.into(),
+                    Ok(false) => {}
+                    Err(_) => v["expect_checked"] = serde_json::Value::Null,
                 }
                 v["squashed"] = serde_json::json!({ "ref": branch, "head": tip, "changeset": id });
                 add_moved(&mut v, branch_moved);
@@ -297,9 +301,22 @@ fn squash_and_land(
                      `leep switch {target}` tries again"
                 ),
             }
-            if unchecked {
-                // Exit 1, not 0: a script that named the head must not read
-                // this as a land on it.
+            // Exit 1, not 0, in both: a script that named the head must not
+            // read this as a land on it.
+            if let Err(e) = &unchecked {
+                eprintln!(
+                    "warning: it landed as {landed}, but whether the earlier try, whose answer \
+                     was lost, expected the same head could not be read: {e}\n\
+                     `leep log -n 2 {landed}` shows its first parent: if that is not {}, it \
+                     landed without this check",
+                    match want {
+                        Some(ExpectedHead::Head(h)) => short(h),
+                        _ => "the head expected".to_string(),
+                    }
+                );
+                return Ok(crate::error::exit::USER);
+            }
+            if unchecked.is_ok_and(|u| u) {
                 eprintln!(
                     "warning: it landed earlier, without this check, as {landed}: the try whose \
                      answer was lost did not expect {}, and the server answered this one from \
@@ -1275,13 +1292,24 @@ fn expected_before(
 }
 
 /// Whether a land answered from the server's record of an earlier try
-/// sits somewhere `want` does not allow. A land compared now sits on the
-/// head it expected, and so does an earlier one that happened to land
-/// there: only another first parent shows the earlier try was not compared.
-fn landed_elsewhere(ctx: &Ctx, landed: ChangesetId, want: ExpectedHead) -> Result<bool> {
+/// sits somewhere `want` does not allow. A land compared now that moves
+/// the ref sits on the head it expected, and so does an earlier one that
+/// happened to land there: only another first parent shows the earlier try
+/// was not compared. A land that moved nothing (`moved: false`, ADR 0135)
+/// was compared now, and names the head or a changeset the head already
+/// holds, whose parent says nothing; a record's answer always says it moved.
+fn landed_elsewhere(
+    ctx: &Ctx,
+    landed: ChangesetId,
+    moved: Option<bool>,
+    want: ExpectedHead,
+) -> Result<bool> {
     let ExpectedHead::Head(head) = want else {
         return Ok(false);
     };
+    if moved == Some(false) || landed == head {
+        return Ok(false);
+    }
     let info = ctx.client.get_changeset(&landed)?;
     Ok(info.changeset.parents.first() != Some(&head))
 }

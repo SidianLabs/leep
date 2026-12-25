@@ -1356,9 +1356,11 @@ on `REF` since X, nothing is done.
 | The head is not the one named | 5 | `leep: "REF" is not at X, where the land expected it; nothing was done: read the ref and decide again`, hint ``leep reflog REF` shows `landed REV` if an earlier land of it went through, rebased or not; `leep log -n 1 REF` shows its head now`` |
 | Conflicts replaying onto the expected head | 5 | `REV conflicts with REF (at X) in N files: ...; nothing landed, nothing written` |
 | A server without the route | 1 | `URL does not check expected heads ...; nothing landed`; never sent to `POST /v1/land` instead, also not by a redirect |
-| The same, after an earlier attempt got no answer | 1 | `... and an earlier attempt of this land got no answer: it may have landed on a server that checks them, so what came of it is unknown`, hint `leep reflog REF` |
+| The same, after an earlier attempt got no answer | 1 | `...; an earlier attempt of this land got no answer, so whether it landed is unknown: it may have reached a server that checks them`, hint `leep reflog REF` |
 | The ref's coordinating server is not upgraded yet (503 `Leep-Refused: land-expect`) | 3 | after the land's own resends within `Retry-After`, worded as a server that cannot compare yet, not a busy one; nothing landed |
-| A squash's lost land, answered from its record, that landed without this check | 1 | `it landed earlier, without this check, as ID` |
+| A squash's lost land, answered from its record, that landed without this check | 1 | `it landed earlier, without this check, as ID`; `--json` `"expect_checked": false` |
+| The same, when the read that tells it could not be made | 1 | landed, and the working copy follows; `whether the earlier try ... expected the same head could not be read`, with `leep log -n 2 ID` to look; `--json` `"expect_checked": null` |
+| A redirect refused, or a 503 refusal, after an earlier attempt got no answer | 1 or 3 | this try landed nothing, the earlier one is unknown; hint `leep reflog REF`, and in a working copy the land id is kept for the same command |
 | A bad `--expect-head`, `absent` without `--create` | 1 | nothing sent |
 
 With `--json`, a head that moved and a conflict both exit 5; a script tells

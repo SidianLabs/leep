@@ -166,12 +166,21 @@ was never compared; the CLI sees it because the landed changeset's first
 parent is not the head expected, says it landed earlier without this
 check, and exits 1. A new land id is never made for it, as that could
 land it twice.
-A 404 without `Leep-Land-Expect` after an earlier attempt of the same
-run timed out or got no answer says the outcome is unknown: the earlier
-attempt may have landed on an upgraded server before the resend reached
-an older one. A redirect of `POST /v1/land/expect` is followed only to a
-path that also ends in `/v1/land/expect`, so nothing in front can turn it
-into an uncompared `POST /v1/land`.
+A 404 without `Leep-Land-Expect` after an earlier attempt that timed out
+or got no answer, in the same run or in an earlier run whose land id the
+working copy kept, says the outcome is unknown and keeps the id: the
+earlier attempt may have landed on an upgraded server before the resend
+reached an older one. A redirect the client refuses and a 503 refusal
+after such an attempt say the same: this try landed nothing, the earlier
+one is unknown. `leep land REV` keeps no id, so there the hint points
+only to `leep reflog REF`. A redirect of `POST /v1/land/expect` is
+followed only to a path that also ends in `/v1/land/expect`, so nothing
+in front can turn it into an uncompared `POST /v1/land`.
+A squash's land answered "landed" with `moved: false` was compared now
+(it names the head or a changeset the head holds), so it is never taken
+for an uncompared earlier land. If the read that tells them apart fails
+after the land, the command still finishes as landed, says it could not
+tell and how to look, and exits 1.
 The REV form needs no working copy (server and token as for any command)
 and leaves one alone. Each `leep land` flag with `--expect-*`:
 

@@ -984,7 +984,10 @@ impl Client {
     /// a refused connection did not.
     fn unreachable(&self, e: reqwest::Error) -> CliError {
         if let Some(refused) = crate::redirect::refusal(&self.shown, &e) {
-            return refused.with_hint(crate::redirect::ELSEWHERE_HINT);
+            return match refused.hint() {
+                Some(_) => refused,
+                None => refused.with_hint(crate::redirect::ELSEWHERE_HINT),
+            };
         }
         if let Some(auth) = proxy_refusal(&e) {
             let host = e
@@ -2437,7 +2440,7 @@ impl Client {
                     );
                     let cannot_compare = e.refused() == Some(REFUSED_LAND_EXPECT);
                     if !self.refusal_retries || waited + wait > self.admission_wait {
-                        return Err(if cannot_compare {
+                        let e = if cannot_compare {
                             e.with_hint(format!(
                                 "the server coordinating {:?} does not check expected heads yet \
                                  (an upgrade under way, say), so nothing landed{}; run the land \
@@ -2458,6 +2461,11 @@ impl Client {
                                 waited.as_secs_f64()
                             );
                             e.with_hint(hint)
+                        };
+                        // Nothing landed by this try; an earlier one may have.
+                        return Err(match sent_before {
+                            true => after_unanswered_attempt(e, req),
+                            false => e,
                         });
                     }
                     if self.busy_notes {
@@ -2480,8 +2488,11 @@ impl Client {
                     self.pause(wait);
                     waited += wait;
                 }
-                Err(e) if sent_before && expect_route_missing(&e) => {
-                    return Err(expect_route_after_attempt(e, req))
+                Err(e)
+                    if sent_before
+                        && (expect_route_missing(&e) || crate::redirect::is_refusal(&e)) =>
+                {
+                    return Err(after_unanswered_attempt(e, req))
                 }
                 Err(e) if req.land_id.is_some() && resends < LAND_RESENDS && resend_land(&e) => {
                     self.pause(Duration::from_millis(500 << resends));
@@ -2737,7 +2748,7 @@ const NO_EXPECT_ROUTE: &str = "does not check expected heads";
 /// (or something in front of it) has no such route, so it does not
 /// compare expected heads, and this request landed nothing (ADR 0141).
 /// Whether an earlier attempt landed is for the caller to say
-/// ([`expect_route_after_attempt`]).
+/// ([`after_unanswered_attempt`]).
 fn no_expect_route(resp: &Response, shown: &str) -> Option<CliError> {
     let route = resp.url().path().ends_with("/v1/land/expect");
     if !route
@@ -2767,29 +2778,57 @@ pub fn expect_route_missing(e: &CliError) -> bool {
     e.http_status() == Some(404) && e.to_string().contains(NO_EXPECT_ROUTE)
 }
 
-/// [`no_expect_route`]'s error after an earlier attempt of the same land
-/// may have reached a server: that attempt may have landed on one that
-/// has the route (an upgraded server behind a balancer, say) before this
-/// one reached one that does not. The outcome is unknown, so the land id
-/// is kept ([`Delivery::Lost`]).
-pub fn expect_route_after_attempt(e: CliError, req: &LandRequest) -> CliError {
-    if !expect_route_missing(&e) {
-        return e;
-    }
+/// An error that says what one try did, after an earlier try of the same
+/// land got no answer, in this run or in one before it whose land id was
+/// kept: that try may have landed, so the outcome is unknown and the id is
+/// kept ([`Delivery::Lost`]). Each says only that this try landed nothing:
+/// - no route ([`no_expect_route`]): the earlier try may have reached a
+///   server that has it (an upgraded one behind a balancer, say);
+/// - a redirect the client refused ([`crate::redirect::refusal`]): the
+///   server that answered with it carried nothing out;
+/// - a refusal (503 `Leep-Refused`), `land-expect` or `admission`.
+///
+/// Anything else is returned as it is.
+pub fn after_unanswered_attempt(e: CliError, req: &LandRequest) -> CliError {
     let (target, cs) = (&req.target_ref, req.changeset);
-    e.map_message(|m| {
-        let m = m.trim_end_matches("; nothing landed");
-        format!(
-            "{m}, and an earlier attempt of this land got no answer: it may have landed on a \
-             server that checks them, so what came of it is unknown"
-        )
-    })
-    .with_hint(format!(
-        "`leep reflog {target}` shows `landed {cs}` if it did; if it did not, nothing landed. \
-         The land id stays in this working copy, so the same command sends it again under it \
-         once the server checks expected heads"
-    ))
-    .with_delivery(Delivery::Lost)
+    let look = format!(
+        "`leep reflog {target}` shows `landed {cs}` if it did; if it did not, nothing landed"
+    );
+    let earlier = "an earlier attempt of this land got no answer, so whether it landed is unknown";
+    let e = if expect_route_missing(&e) {
+        e.map_message(|m| {
+            format!(
+                "{}; {earlier}: it may have reached a server that checks them",
+                m.trim_end_matches("; nothing landed")
+            )
+        })
+        .with_hint(look)
+    } else if crate::redirect::is_refusal(&e) {
+        let hint = match e.hint() {
+            Some(h) => format!("{look}. {h}"),
+            None => look,
+        };
+        e.map_message(|m| format!("{}; {earlier}", m.trim_end_matches(", and nothing landed")))
+            .with_hint(hint)
+    } else if let Some(why) = e.refused().map(str::to_string) {
+        let why = match why == REFUSED_LAND_EXPECT {
+            true => format!("the server coordinating {target:?} does not check expected heads yet"),
+            false => format!("{target:?} was busy"),
+        };
+        e.with_hint(format!(
+            "this try landed nothing ({why}), but {earlier}: {look}"
+        ))
+    } else {
+        return e;
+    };
+    e.with_delivery(Delivery::Lost)
+}
+
+/// Whether `e` is [`after_unanswered_attempt`]'s: its own hint says how
+/// to find out what came of the land.
+pub fn unanswered_attempt(e: &CliError) -> bool {
+    e.delivery() == Delivery::Lost
+        && (expect_route_missing(e) || crate::redirect::is_refusal(e) || e.refused().is_some())
 }
 
 /// The error, and whether the answer carried the request id.
@@ -4476,7 +4515,7 @@ mod tests {
         assert_eq!(seen.lock().unwrap().len(), 2, "resent once");
         assert_eq!(e.delivery(), Delivery::Lost, "{e}");
         assert!(e.message().contains("does not check expected heads"), "{e}");
-        assert!(e.message().contains("what came of it is unknown"), "{e}");
+        assert!(e.message().contains("whether it landed is unknown"), "{e}");
         assert!(!e.message().contains("nothing landed"), "{e}");
         let hint = e.hint().unwrap_or_default();
         assert!(
@@ -4486,6 +4525,52 @@ mod tests {
             )),
             "{hint}"
         );
+    }
+
+    /// A refused redirect or a 503 refusal after a timeout: this try landed
+    /// nothing, but the first may have, so the outcome is unknown and the
+    /// error is `Lost` (the caller keeps the land id).
+    #[test]
+    fn a_refusal_after_a_timeout_leaves_the_outcome_unknown() {
+        const TIMED_OUT: &str = "HTTP/1.1 408 Request Timeout\r\ncontent-length: 0\r\n\
+            connection: close\r\n\r\n";
+        let mut req = land_request(true);
+        req.expect = Some(ExpectedHead::Head(req.changeset));
+        let reflog = format!("`leep reflog main` shows `landed {}`", req.changeset);
+        let off = reply("307 Temporary Redirect", "location: /v1/land\r\n", "");
+        let away = reply(
+            "307 Temporary Redirect",
+            "location: https://login.example/v1/land/expect\r\n",
+            "",
+        );
+        for (redirect, says) in [(off, "rewrites the path"), (away, "LEEP_EXTRA_HEADERS")] {
+            let (url, seen) = recording_stub(vec![TIMED_OUT.to_string(), redirect]);
+            let (client, _) = recording(Client::new(&url));
+            let e = client.land_reply_resending(&req).unwrap_err();
+            assert_eq!(seen.lock().unwrap().len(), 2);
+            assert_eq!(e.delivery(), Delivery::Lost, "{e}");
+            assert!(e.message().contains("whether it landed is unknown"), "{e}");
+            assert!(!e.message().contains("nothing landed"), "{e}");
+            let hint = e.hint().unwrap_or_default();
+            assert!(hint.contains(&reflog), "{hint}");
+            assert!(hint.contains(says), "{hint}");
+        }
+
+        let refused = reply(
+            "503 Service Unavailable",
+            "retry-after: 1\r\nleep-refused: land-expect\r\nleep-land-expect: 1\r\n",
+            r#"{"error":"the server coordinating main does not check expected heads yet","code":"unavailable"}"#,
+        );
+        let (url, _) = recording_stub(vec![TIMED_OUT.to_string(), refused]);
+        let (mut client, _) = recording(Client::new(&url));
+        client.admission_wait = Duration::from_secs(3);
+        let e = client.land_reply_resending(&req).unwrap_err();
+        assert_eq!(e.delivery(), Delivery::Lost, "{e}");
+        let hint = e.hint().unwrap_or_default();
+        assert!(hint.contains("this try landed nothing"), "{hint}");
+        assert!(hint.contains("whether it landed is unknown"), "{hint}");
+        assert!(hint.contains(&reflog), "{hint}");
+        assert!(!hint.contains("so nothing landed"), "{hint}");
     }
 
     /// A 307 of `POST /v1/land/expect` is followed only to the same route:

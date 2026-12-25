@@ -97,21 +97,38 @@ impl std::fmt::Display for OtherRoute {
 
 impl std::error::Error for OtherRoute {}
 
+const TO_ELSEWHERE: &str = "answered with a redirect to another address";
+const OFF_ROUTE: &str = "redirected a land with an expected head";
+
+/// Whether `e` is [`refusal`]'s: the client refused a redirect, so the
+/// server that answered with it carried nothing out.
+pub fn is_refusal(e: &CliError) -> bool {
+    let m = e.message();
+    m.contains(TO_ELSEWHERE) || m.contains(OFF_ROUTE)
+}
+
 /// The user error for a request to `from` that failed because it was
-/// redirected to another address.
+/// redirected to another address, or a land with an expected head off its
+/// route.
 pub fn refusal(from: &str, e: &reqwest::Error) -> Option<CliError> {
     let mut cur = std::error::Error::source(e);
     while let Some(err) = cur {
         if let Some(Elsewhere(to)) = err.downcast_ref() {
             return Some(CliError::user(format!(
-                "{from} answered with a redirect to another address, {to}; nothing was sent there"
+                "{from} {TO_ELSEWHERE}, {to}; nothing was sent there"
             )));
         }
         if let Some(OtherRoute(to)) = err.downcast_ref() {
-            return Some(CliError::user(format!(
-                "{from} redirected a land with an expected head to {to}, which may not compare \
-                 it; nothing was sent there, and nothing landed"
-            )));
+            return Some(
+                CliError::user(format!(
+                    "{from} {OFF_ROUTE} to {to}, which may not compare it; nothing was sent \
+                     there, and nothing landed"
+                ))
+                .with_hint(
+                    "something in front of the server rewrites the path of `POST \
+                     /v1/land/expect`; it must pass that path on unchanged",
+                ),
+            );
         }
         cur = err.source();
     }

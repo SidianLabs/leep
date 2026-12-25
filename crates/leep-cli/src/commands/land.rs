@@ -913,9 +913,19 @@ pub(super) fn land_creating(
         let r = ctx.client.land_reply_resending(&req);
         // A kept id may have landed in an earlier run, as one sent earlier
         // in this run may have.
-        let r = r.map_err(|e| match kept {
-            true => crate::client::expect_route_after_attempt(e, &req),
-            false => e,
+        let r = r.map_err(|e| {
+            let e = match kept {
+                true => crate::client::after_unanswered_attempt(e, &req),
+                false => e,
+            };
+            if !crate::client::unanswered_attempt(&e) {
+                return e;
+            }
+            let hint = e.hint().unwrap_or_default().to_string();
+            e.with_hint(format!(
+                "{hint}. The land id stays in this working copy, so the same command sends it \
+                 again under it"
+            ))
         });
         r.map_err(|e| hint_policy(e, target_ref))
     };
@@ -974,7 +984,7 @@ fn answer_lost(
             ));
     // Its own hint says how to find out, and that sending it again waits
     // for a server that checks expected heads.
-    if crate::client::expect_route_missing(&e) {
+    if crate::client::unanswered_attempt(&e) {
         return e;
     }
     let still_kept = !lost && kept && outcome_unknown(&e, kept);

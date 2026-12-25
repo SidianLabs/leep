@@ -206,6 +206,55 @@ async fn the_route_lands_on_the_expected_head_and_refuses_another() {
     assert_eq!(made.status, StatusCode::OK, "{}", made.text());
 }
 
+/// A compared land that moves nothing answers `landed` with a changeset
+/// that is not on the expected head, but says `moved: false`; one that
+/// moves the ref names a changeset on it and says `moved: true`, and so
+/// does a resend answered from its record. The CLI tells a land compared
+/// now from an earlier uncompared one by these (ADR 0141, the CLI).
+#[tokio::test]
+async fn a_compared_land_that_moves_nothing_says_so() {
+    let w = world().await;
+    let moved = post(
+        &w.app,
+        "/v1/land/expect",
+        Some(WRITE),
+        body(w.mine, "main", 1, json!({ "head": w.base })),
+    )
+    .await;
+    assert_eq!(moved.status, StatusCode::OK, "{}", moved.text());
+    assert_eq!(moved.json()["moved"], true, "{}", moved.text());
+    let top = commit(&w.r, &[w.mine], "c", "y\n").await;
+    w.r.land(top, "main").await.unwrap();
+
+    // `base` and `mine` are in the head's history: nothing to move.
+    for (cs, n) in [(w.base, 2), (w.mine, 3), (top, 4)] {
+        let again = post(
+            &w.app,
+            "/v1/land/expect",
+            Some(WRITE),
+            body(cs, "main", n, json!({ "head": top })),
+        )
+        .await;
+        assert_eq!(again.status, StatusCode::OK, "{}", again.text());
+        let v = again.json();
+        assert_eq!(v["landed"], json!(cs), "{v}");
+        assert_eq!(v["moved"], false, "{v}");
+    }
+    assert_eq!(w.r.meta().get_ref("main").await.unwrap(), Some(top));
+
+    // The first land's id again: answered from its record, which moved.
+    let resent = post(
+        &w.app,
+        "/v1/land/expect",
+        Some(WRITE),
+        body(w.mine, "main", 1, json!({ "head": top })),
+    )
+    .await;
+    assert_eq!(resent.status, StatusCode::OK, "{}", resent.text());
+    assert_eq!(resent.json()["landed"], json!(w.mine));
+    assert_eq!(resent.json()["moved"], true, "{}", resent.text());
+}
+
 /// Every answer of the route carries the header, a 404 for an unknown
 /// changeset included; a 404 for a route the server does not have does
 /// not, which is how a client and a follower tell an older server.

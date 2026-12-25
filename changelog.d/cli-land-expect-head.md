@@ -11,3 +11,6 @@
   `--expect-parent` too, and `--check` checks them.
   A squash whose answer was lost is sent again under its kept land id,
   and says so when the land it sent earlier had not named the head.
+  After an attempt that got no answer, a refused redirect, a 503 refusal
+  or a server without the route says the outcome is unknown and keeps the
+  land id, instead of saying nothing landed.

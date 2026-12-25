@@ -611,7 +611,7 @@ fn a_kept_land_that_meets_a_server_without_the_route_is_unknown() {
     let out = env.run_in(wc.path(), &cmd);
     let err = text(&out.stderr);
     assert_ne!(out.status.code(), Some(0), "{err}");
-    assert!(err.contains("what came of it is unknown"), "{err}");
+    assert!(err.contains("whether it landed is unknown"), "{err}");
     assert!(err.contains("shows `landed "), "{err}");
     assert!(!err.contains("; nothing landed"), "{err}");
 
@@ -638,4 +638,168 @@ fn a_squash_cannot_expect_an_absent_ref() {
         "{err}"
     );
     assert!(!err.contains("add --create"), "{err}");
+}
+
+/// The land id this working copy keeps for a land whose answer was lost.
+fn kept_land_id(wc: &Path) -> Option<String> {
+    let state = std::fs::read_to_string(wc.join(".leep/state.json")).unwrap();
+    let v: serde_json::Value = serde_json::from_str(&state).unwrap();
+    v["pending_land"]["land_id"].as_str().map(str::to_string)
+}
+
+/// A lost answer, then a resend that a redirect off the route stops: this
+/// try landed nothing, the first is unknown, and the kept id stays for the
+/// same command, which lands it once when the redirect is gone.
+#[test]
+fn a_kept_land_redirected_off_its_route_stays_unknown() {
+    let env = Env::new();
+    let wc = env.branch();
+    let base = short(env.base);
+    let cmd = [&SQUASH[..], &["--expect-head", &base]].concat();
+    env.mock.data.lock().unwrap().lose_land_answers = 4;
+    let out = env.run_in(wc.path(), &cmd);
+    assert_eq!(out.status.code(), Some(3), "{}", text(&out.stderr));
+    let landed = env.head().unwrap();
+    let kept = kept_land_id(wc.path()).expect("kept");
+
+    let plain = |env: &Env| {
+        env.requests()
+            .iter()
+            .filter(|r| *r == "POST /v1/land")
+            .count()
+    };
+    let before = plain(&env);
+    env.mock.data.lock().unwrap().redirect_expect_to = Some("/v1/land".into());
+    let out = env.run_in(wc.path(), &cmd);
+    let err = text(&out.stderr);
+    assert_ne!(out.status.code(), Some(0), "{err}");
+    assert!(
+        err.contains("redirected a land with an expected head"),
+        "{err}"
+    );
+    assert!(err.contains("whether it landed is unknown"), "{err}");
+    assert!(!err.contains("nothing landed\n"), "{err}");
+    assert!(err.contains("rewrites the path"), "{err}");
+    assert!(
+        err.contains("The land id stays in this working copy"),
+        "{err}"
+    );
+    assert_eq!(kept_land_id(wc.path()), Some(kept.clone()), "the id stays");
+    assert_eq!(plain(&env), before, "never sent to POST /v1/land");
+
+    env.mock.data.lock().unwrap().redirect_expect_to = None;
+    let out = env.run_in(wc.path(), &cmd);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert_eq!(env.head(), Some(landed), "landed once");
+    let d = env.mock.data.lock().unwrap();
+    assert_eq!(
+        d.expect_lands
+            .last()
+            .unwrap()
+            .land_id
+            .as_ref()
+            .map(|i| i.to_string()),
+        Some(kept)
+    );
+}
+
+/// `leep land REV` keeps no land id: after a lost answer and a refused
+/// redirect, its hint points only to the ref log.
+#[test]
+fn a_revision_whose_resend_is_redirected_points_to_the_ref_log() {
+    let env = Env::new();
+    {
+        let mut d = env.mock.data.lock().unwrap();
+        d.lose_land_answers = 1;
+        d.redirect_after_loss = Some("/v1/land".into());
+    }
+    let mine = env.mine.to_string();
+    let out = env.run(&[
+        "land",
+        &mine,
+        "--ref",
+        "main",
+        "--expect-head",
+        &short(env.base),
+    ]);
+    let err = text(&out.stderr);
+    assert_ne!(out.status.code(), Some(0), "{err}");
+    assert!(err.contains("whether it landed is unknown"), "{err}");
+    assert!(
+        err.contains(&format!("`leep reflog main` shows `landed {mine}`")),
+        "{err}"
+    );
+    assert!(!err.contains("land id stays"), "{err}");
+    assert_eq!(env.head(), Some(env.mine), "the first attempt landed");
+}
+
+/// After the land, the read that tells a compared land from an earlier
+/// uncompared one fails: the command still finishes as landed, moves the
+/// working copy, says it could not tell and how to look, and exits 1.
+#[test]
+fn a_failed_read_after_a_resent_land_still_finishes_as_landed() {
+    let env = Env::new();
+    let wc = env.branch();
+    let base = short(env.base);
+    let cmd = [&SQUASH[..], &["--expect-head", &base]].concat();
+    env.mock.data.lock().unwrap().lose_land_answers = 4;
+    let out = env.run_in(wc.path(), &cmd);
+    assert_eq!(out.status.code(), Some(3), "{}", text(&out.stderr));
+    let landed = env.head().unwrap();
+
+    env.mock
+        .data
+        .lock()
+        .unwrap()
+        .fail_changeset_reads
+        .insert(landed);
+    let json = [&cmd[..], &["--json"]].concat();
+    let out = env.run_in(wc.path(), &json);
+    let err = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("could not be read"), "{err}");
+    assert!(err.contains(&format!("`leep log -n 2 {landed}`")), "{err}");
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["status"], "landed", "{v}");
+    assert!(v["expect_checked"].is_null(), "{v}");
+    assert_eq!(kept_land_id(wc.path()), None, "settled");
+    env.mock.data.lock().unwrap().fail_changeset_reads.clear();
+    let out = env.run_in(wc.path(), &["status"]);
+    let status = text(&out.stdout);
+    assert!(
+        status.contains(&short(landed)),
+        "the working copy followed: {status}"
+    );
+}
+
+/// A resent squash answered "landed" with `moved: false`, naming a
+/// changeset the head already holds (the server found nothing to move, as
+/// it answers when the changeset is in the head's history), was compared
+/// now: it is not taken for an earlier uncompared land, though that
+/// changeset's first parent is not the head.
+#[test]
+fn a_resent_land_that_moved_nothing_is_not_called_unchecked() {
+    let env = Env::new();
+    let wc = env.branch();
+    let base = short(env.base);
+    let cmd = [&SQUASH[..], &["--expect-head", &base]].concat();
+    env.mock.data.lock().unwrap().lose_land_answers = 4;
+    let out = env.run_in(wc.path(), &cmd);
+    assert_eq!(out.status.code(), Some(3), "{}", text(&out.stderr));
+
+    // The ref put back at a head that holds the content, as if the first
+    // try had never landed and another land had brought the same files.
+    let head = env
+        .mock
+        .seed(Some(env.base), &[("a.txt", "squashed\n", REG)], &[]);
+    let other = env.mock.seed(Some(head), &[("d.txt", "d\n", REG)], &[]);
+    env.mock.data.lock().unwrap().land_fixed = Some(serde_json::json!({
+        "status": "landed", "landed": head, "rebased": false, "attempts": 1, "moved": false
+    }));
+    let at = short(other);
+    let cmd = [&SQUASH[..], &["--expect-head", &at]].concat();
+    let out = env.run_in(wc.path(), &cmd);
+    let err = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    assert!(!err.contains("without this check"), "{err}");
 }
