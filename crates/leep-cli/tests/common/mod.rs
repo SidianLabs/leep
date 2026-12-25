@@ -868,6 +868,8 @@ async fn review_status(
         .changes
         .keys()
         .map(|p| PathReview {
+            approvable: None,
+            unreadable_by: Vec::new(),
             path: p.clone(),
             rule: rule.into(),
             owners: owners.clone(),
@@ -881,6 +883,7 @@ async fn review_status(
         })
         .collect();
     Ok(Json(ReviewStatusResponse {
+        review_required: None,
         changeset: id,
         target_ref: q.get("ref").cloned().unwrap_or_else(|| "main".into()),
         approved: rule == "owner" || paths.is_empty(),
@@ -2294,6 +2297,7 @@ async fn list_review_requests(
         .cloned()
         .collect();
     Json(ReviewRequestsResponse {
+        me: None,
         requests,
         next: None,
     })

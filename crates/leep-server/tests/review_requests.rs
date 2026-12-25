@@ -26,7 +26,8 @@ fn token(name: &str) -> String {
 }
 
 fn auth() -> Auth {
-    let mut tokens: Vec<_> = ["alice", "bob", "carol"]
+    // `me` is a real name here too: `requester=me` must still mean the caller.
+    let mut tokens: Vec<_> = ["alice", "bob", "carol", "me"]
         .iter()
         .map(|n| serde_json::json!({ "name": n, "role": "write", "hash": hash_token(&token(n)) }))
         .collect();
@@ -836,4 +837,118 @@ async fn an_unanswered_request_expires() {
         api.ids("reviewer=bob&open=true").await,
         [again.request.request.id]
     );
+}
+
+/// `requester=me` and `reviewer=me` name the caller, whatever tokens exist:
+/// a token really named `me` finds its own requests that way, and nobody
+/// else finds them that way. The answer names who `me` was.
+#[tokio::test]
+async fn me_names_the_caller() {
+    let api = Api::new(true);
+    let c = api.commit(Some("alice"), &[], &[("a", "1\n")], "one").await;
+    let by_alice = api
+        .request("alice", c, &["bob"], "")
+        .await
+        .ok::<CreateReviewRequestResponse>();
+    let by_me = api
+        .request("me", c, &["carol"], "")
+        .await
+        .ok::<CreateReviewRequestResponse>();
+    let for_me = api
+        .request("carol", c, &["me"], "")
+        .await
+        .ok::<CreateReviewRequestResponse>();
+    let ids = |l: &ReviewRequestsResponse| -> Vec<u64> {
+        l.requests.iter().map(|e| e.request.id).collect()
+    };
+    let (tok_alice, tok_me, tok_bob) = (token("alice"), token("me"), token("bob"));
+
+    let l = list_as(&api, &tok_alice, "requester=me").await;
+    assert_eq!(ids(&l), [by_alice.request.request.id]);
+    assert_eq!(l.me.as_deref(), Some("alice"));
+    let l = list_as(&api, &tok_bob, "reviewer=me").await;
+    assert_eq!(ids(&l), [by_alice.request.request.id]);
+    assert_eq!(l.me.as_deref(), Some("bob"));
+    // The token named `me`.
+    let l = list_as(&api, &tok_me, "requester=me").await;
+    assert_eq!(ids(&l), [by_me.request.request.id]);
+    assert_eq!(l.me.as_deref(), Some("me"));
+    let l = list_as(&api, &tok_me, "reviewer=me").await;
+    assert_eq!(ids(&l), [for_me.request.request.id]);
+    // A read token is the caller too.
+    let l = list_as(&api, VIEWER, "requester=me").await;
+    assert!(l.requests.is_empty());
+    assert_eq!(l.me.as_deref(), Some("viewer"));
+    // Without `me`, nothing is named.
+    let l = list_as(&api, &tok_alice, "requester=alice").await;
+    assert_eq!(ids(&l), [by_alice.request.request.id]);
+    assert_eq!(l.me, None);
+
+    // Over pages: `before` keeps naming the caller.
+    let c2 = api.commit(Some("alice"), &[], &[("b", "1\n")], "two").await;
+    let c3 = api
+        .commit(Some("alice"), &[], &[("c", "1\n")], "three")
+        .await;
+    let mut mine = vec![by_alice.request.request.id];
+    for c in [c2, c3] {
+        let r = api.request("alice", c, &["bob"], "").await;
+        mine.push(r.ok::<CreateReviewRequestResponse>().request.request.id);
+    }
+    mine.reverse();
+    let first = list_as(&api, &tok_alice, "requester=me&limit=2").await;
+    assert_eq!(ids(&first), mine[..2]);
+    assert_eq!(first.me.as_deref(), Some("alice"));
+    let next = first.next.expect("a second page");
+    let second = list_as(
+        &api,
+        &tok_alice,
+        &format!("requester=me&limit=2&before={next}"),
+    )
+    .await;
+    assert_eq!(ids(&second), mine[2..]);
+    assert_eq!(second.me.as_deref(), Some("alice"));
+    // A waiting listing names the caller too: at once when something is
+    // listed, and after the wait when nothing is.
+    let l = list_as(&api, &tok_alice, "requester=me&wait=5").await;
+    assert_eq!(ids(&l), mine);
+    assert_eq!(l.me.as_deref(), Some("alice"));
+    let l = list_as(&api, VIEWER, "requester=me&wait=0.2").await;
+    assert!(l.requests.is_empty());
+    assert_eq!(l.me.as_deref(), Some("viewer"));
+
+    // Without authentication there is nobody to be.
+    let open = Api::new(false);
+    let r = open
+        .call(
+            Method::GET,
+            "/v1/review-requests?requester=me",
+            None,
+            vec![],
+        )
+        .await;
+    assert_eq!(
+        r.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        String::from_utf8_lossy(&r.body)
+    );
+
+    // Advertised, so clients send `me` only where it is understood.
+    let ready = api.call(Method::GET, "/v1/ready", None, vec![]).await;
+    let ready: ReadyResponse = ready.ok();
+    assert!(ready
+        .features
+        .iter()
+        .any(|f| f == FEATURE_REVIEW_REQUESTS_ME));
+}
+
+async fn list_as(api: &Api, tok: &str, q: &str) -> ReviewRequestsResponse {
+    api.call(
+        Method::GET,
+        &format!("/v1/review-requests?{q}"),
+        Some(tok),
+        vec![],
+    )
+    .await
+    .ok()
 }
