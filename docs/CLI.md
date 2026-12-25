@@ -1307,6 +1307,62 @@ merges, the server makes each one again, as the land does. A clean one is the
 changeset already stored. For an edited one the server's clean merge is
 stored, unreferenced, before the check refuses, as before the land refuses.
 
+### Landing only on the head you checked
+
+```sh
+leep land 1a2b3c4d --ref main --expect-head 9f8e7d6c
+leep land 1a2b3c4d --ref main --expect-parent
+leep land --squash --ref main --expect-head 9f8e7d6c -m "area: what"
+```
+
+lands `REV` on `REF` only if `REF`'s head is the one named, compared by the
+server in the same step as the land (`POST /v1/land/expect`,
+[ADR 0141](adr/0141-a-land-can-name-the-head-it-expects.md)). "Land it for
+this tip, on main at X" is then checked, not hoped for: if anything landed
+on `REF` since X, nothing is done.
+
+- `--expect-head ID` takes the id of the head, all of it or a unique prefix
+  of 4 or more hex digits, never a name: the id resolved must start with
+  what was typed, so a ref whose name looks like hex cannot stand in for
+  it. `--expect-head absent` lands only on a ref that does not exist, and
+  needs `--create`.
+- `--expect-parent` expects `REV`'s first parent (with `--squash`, the
+  squash's own parent): the land is then a fast-forward of exactly the tree
+  that was checked, or it is refused.
+- `leep land REV` needs `--ref` and one of the two, works outside a working
+  copy (the server from `--server` or `LEEP_SERVER`, the token from
+  `--token`, `LEEP_TOKEN` or the login stored for that server), and inside
+  one never touches it: no files, no state, no pending land id. A new land
+  id is made each run, and kept for the resends of that run.
+- `--squash` takes them too: with `--expect-head` the target must be at that
+  head before anything is made or moved (else exit 5, nothing made), and
+  the server compares it again; with `--expect-parent` a squash on an older
+  head is refused as `--exact` refuses it. `--against-old-base` is refused
+  with either.
+- A plain `leep land` (the working copy's base) refuses them: it moves and
+  carries the working copy.
+
+| Answer | Exit | Printed |
+|---|---|---|
+| Landed | 0 | `Landed ID on REF (N attempt; head was X)` |
+| The head is not the one named | 5 | `leep: "REF" is not at X, where the land expected it; nothing was done: read the ref and decide again`, hint ``leep log -n 1 REF` shows its head now; if that is REV, an earlier land went through`` |
+| Conflicts replaying onto the expected head | 5 | `REV conflicts with REF (at X) in N files: ...; nothing landed, nothing written` |
+| A server without the route | 1 | `URL does not check expected heads ...; nothing landed`; never sent to `POST /v1/land` instead |
+| The ref's coordinating server is not upgraded yet (503 `Leep-Refused: land-expect`) | 3 | after the land's own resends within `Retry-After`; nothing landed |
+| A bad `--expect-head`, `absent` without `--create` | 1 | nothing sent |
+
+With `--json`, a head that moved and a conflict both exit 5; a script tells
+them apart by `server_code`, `"head_moved"` for the first (the error JSON,
+with the hint above), while a conflict prints the land's answer with
+`"status": "conflicts"`. A landed answer adds `"expect": {"head": ID}` or
+`"expect": "absent"`. `--check` asks `POST /v1/land/check` with the same
+`expect`, and refuses (exit 1) an answer without `"expect_checked": true`,
+which comes from a server that ignored the field.
+
+A land that went through before its process died is refused when run
+again (a new land id, and the head is now the landed changeset), which is
+why the hint says to look at the head.
+
 ### Restacking a branch
 
 ```sh

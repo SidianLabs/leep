@@ -13,9 +13,9 @@ use crate::cache::Cache;
 use crate::client::Client;
 use crate::commands::{
     agent, amend, apply, auth, bisect, branch, cache as cache_cmd, checkout, checks, clone, commit,
-    completions, config, context, diff, env, files, history, init, keygen, land, land_check, merge,
-    note, pick, rebase, reflog, reset, resolve, restack, restore, review, search, session, squash,
-    stash, status, upgrade, watch, Ctx, Remote,
+    completions, config, context, diff, env, files, history, init, keygen, land, land_check,
+    land_expect, merge, note, pick, rebase, reflog, reset, resolve, restack, restore, review,
+    search, session, squash, stash, status, upgrade, watch, Ctx, Remote,
 };
 use crate::error::{CliError, ErrorKind, Result};
 use crate::help;
@@ -67,6 +67,8 @@ pub struct LandCmd {
     pub land: land::LandArgs,
     #[command(flatten)]
     pub squash: squash::SquashArgs,
+    #[command(flatten)]
+    pub expect: land_expect::ExpectArgs,
 }
 
 #[derive(Subcommand, Debug)]
@@ -828,6 +830,31 @@ fn run_with(
         };
     }
 
+    // `leep land REV --ref REF --expect-*` (ADR 0141) lands a revision on
+    // the server and never touches a working copy; one only names the
+    // server and the token, as for any command.
+    if let Command::Land(a) = &cli.command {
+        if a.land.rev.is_some() {
+            let wc = wc.as_ref().ok();
+            let server = server_for(wc)?;
+            let creds = creds_for(&cli, wc, &server, crate::credentials::Place::Outside);
+            let client = client_for(&server, &creds)
+                .with_busy_notes(!cli.json)
+                .with_session(session::session_key(None, wc).as_deref())
+                .with_notice_sink(sink.clone())
+                .with_notice_focus(focus.clone());
+            *used.lock().unwrap() = Some(client.clone());
+            let remote = Remote {
+                client: &client,
+                cache: &cache,
+                base: None,
+                target_ref: a.land.target_ref.as_deref().unwrap_or("main"),
+                json: cli.json,
+            };
+            return land_expect::run(&remote, &a.land, &a.expect);
+        }
+    }
+
     // Server-only commands work outside a working copy when a server is
     // given. Reviews and undo write to the server but touch no local state.
     let read_only = matches!(
@@ -957,10 +984,11 @@ fn run_with(
         Command::Revert(a) => pick::revert(&mut ctx, a),
         Command::Land(a) => {
             land::check_ref_named(&ctx.wc, &a.land)?;
+            land_expect::refuse_bare(&a.expect, &a.squash)?;
             if a.squash.squash && a.land.check {
-                squash::check(&mut ctx, a.land.target_ref.as_deref(), &a.squash)
+                squash::check(&mut ctx, a.land.target_ref.as_deref(), &a.squash, &a.expect)
             } else if a.squash.squash {
-                squash::run(&mut ctx, a.land.target_ref.as_deref(), &a.squash)
+                squash::run(&mut ctx, a.land.target_ref.as_deref(), &a.squash, &a.expect)
             } else if a.land.check {
                 land_check::plain(&mut ctx, &a.land)
             } else {

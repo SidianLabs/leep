@@ -1,5 +1,5 @@
 # 0141. A land can name the head it expects
-Status: Accepted
+Status: Accepted. Amended 2026-12-25: the CLI ("The CLI").
 Date: 2026-12-25
 
 ## Context
@@ -143,10 +143,37 @@ revision, with no working copy". This ADR covers the server part.
   routes. A balancer rule that sends lands to one instance names both
   paths, `/v1/land` and `/v1/land/expect`.
 
+## The CLI (amendment of 2026-12-25)
+`leep land REV --ref REF --expect-head ID|absent` and
+`leep land REV --ref REF --expect-parent` land a revision only on the
+head named, through `POST /v1/land/expect`, and never send `expect` to
+`POST /v1/land`. `--expect-head` takes only hex digits, and the full id
+resolved must start with them, so a ref named like an id cannot stand in
+for one. `--expect-parent` expects REV's first parent (with `--squash`,
+the squash's own parent). Exit 5 covers a head that moved and a content
+conflict alike; `--json` tells them apart by `server_code` `head_moved`.
+The refusal's hint says to look at the head, as a land that went through
+before its process died is refused when run again with a new land id.
+The REV form needs no working copy (server and token as for any command)
+and leaves one alone. Each `leep land` flag with `--expect-*`:
+
+| Flag | With REV | With `--squash` | Why |
+|---|---|---|---|
+| `REV` | required | refused (clap) | the squash is the branch's, made here |
+| `--ref` | required | required (as for every squash) | never taken from a working copy |
+| `--create` | allowed (`absent` needs it) | refused (as for every squash) | |
+| `--check` | allowed | allowed | the same `expect` to `POST /v1/land/check`; an answer without `expect_checked: true` is exit 1 |
+| `--squash` | refused | | REV is landed as it is |
+| `--exact` | refused (needs `--squash`) | allowed; `--expect-parent` implies it | |
+| `--against-old-base` | refused (needs `--squash`) | refused | it builds on another head than the one expected |
+| `-m`, `-F`, `--trailer`, `--author` | refused (need `--squash`) | allowed | |
+| `--sign`, `--agent-model`, `--agent-session`, `--agent-prompt`, `--agent-tests` | ignored, as by a plain land | allowed | they also come from the environment (`LEEP_SIGNING_KEY`, `LEEP_AGENT_*`), where refusing them would refuse every land of an agent; nothing is made |
+| global `--json`, `--server`, `--token` | allowed | allowed | |
+| none of REV and `--squash` (a plain land) | | | `--expect-*` refused: a plain land moves and carries the working copy |
+
 ## Consequences
-- "Land it for this tip, on main at X" can be checked by the server. The
-  CLI part (`leep land REV --ref main --expect-head X`, with `--expect-tip`
-  and no working copy) is a later change on top of this.
+- "Land it for this tip, on main at X" can be checked by the server, and
+  by `leep land REV --ref main --expect-head X` (above).
 - To land exactly the tree that was checked, a caller expects the head the
   changeset sits on: the land is then a fast-forward or refused. Expecting
   a later head allows a replay onto exactly that head, and onto no other.

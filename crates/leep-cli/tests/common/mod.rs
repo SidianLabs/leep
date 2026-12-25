@@ -254,6 +254,14 @@ pub struct Data {
     pub land_check: bool,
     /// Every land check body received, in order.
     pub land_checks: Vec<LandCheckRequest>,
+    /// Answer `POST /v1/land/expect` and compare `expect` in land checks
+    /// (ADR 0141); without it the route is an older server's plain 404.
+    pub land_expect: bool,
+    /// Every body sent to `POST /v1/land/expect`, in order.
+    pub expect_lands: Vec<LandRequest>,
+    /// Answer `POST /v1/land/expect` with 503 `Leep-Refused: land-expect`
+    /// this many more times, as a follower of an older leader does.
+    pub expect_refusals: usize,
     /// Fields added to a landed answer, as a newer server sends them
     /// (`moved`, `skipped`; ADR 0135). None: the answer as an older server
     /// sends it.
@@ -496,6 +504,7 @@ impl Mock {
             .route("/v1/search/{id}", get(search))
             .route("/v1/land", post(land))
             .route("/v1/land/check", post(land_check))
+            .route("/v1/land/expect", post(land_expect))
             .route("/v1/review-requests", get(list_review_requests))
             .route("/v1/review-requests/{id}", get(get_review_request))
             .route("/v1/notes", get(list_notes).post(add_note))
@@ -1639,6 +1648,76 @@ async fn land_once(State(s): State<Shared>, Json(r): Json<LandRequest>) -> Resp<
     land_in(&mut d, r, None)
 }
 
+/// `POST /v1/land/expect` (ADR 0141): the land, after its id's record and
+/// only on the head `expect` names; every answer carries the route header.
+async fn land_expect(
+    State(s): State<Shared>,
+    Json(r): Json<LandRequest>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let (on, refuse) = {
+        let mut d = s.lock().unwrap();
+        d.expect_lands.push(r.clone());
+        let refuse = d.expect_refusals > 0;
+        d.expect_refusals = d.expect_refusals.saturating_sub(1);
+        (d.land_expect, refuse)
+    };
+    if !on {
+        return err(StatusCode::NOT_FOUND, "no such route").into_response();
+    }
+    let mut resp = if refuse {
+        let mut resp = (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(
+                ErrorResponse::new(
+                    "the server coordinating main does not check expected heads yet",
+                )
+                .with_code("unavailable"),
+            ),
+        )
+            .into_response();
+        resp.headers_mut()
+            .insert("leep-refused", "land-expect".parse().unwrap());
+        resp.headers_mut()
+            .insert("retry-after", "1".parse().unwrap());
+        resp
+    } else {
+        match expect_refusal(&s, &r) {
+            Some(refusal) => refusal.into_response(),
+            None => land(State(s), Json(r)).await.into_response(),
+        }
+    };
+    resp.headers_mut()
+        .insert("leep-land-expect", "1".parse().unwrap());
+    resp
+}
+
+/// The 409 `head_moved` of a land whose ref is not where `expect` says,
+/// unless its land id was already answered (the record comes first).
+fn expect_refusal(s: &Shared, r: &LandRequest) -> Option<(StatusCode, Json<ErrorResponse>)> {
+    let d = s.lock().unwrap();
+    let expect = r.expect?;
+    let key = serde_json::to_string(&(&r.target_ref, &r.land_id)).unwrap();
+    if r.land_id.is_some() && d.land_answers.contains_key(&key) {
+        return None;
+    }
+    let head = d.refs.get(&r.target_ref).copied();
+    if expect.met_by(head) {
+        return None;
+    }
+    let sent = match expect {
+        ExpectedHead::Head(id) => format!("is not at {id}, where {HEAD_MOVED_MARKER} it"),
+        ExpectedHead::Absent => format!("exists, and {HEAD_MOVED_MARKER} it not to"),
+    };
+    let mut e = ErrorResponse::new(format!(
+        "{:?} {sent}; nothing was done: read the ref and decide again",
+        r.target_ref
+    ))
+    .with_code("head_moved");
+    e.retry = Some(false);
+    Some((StatusCode::CONFLICT, Json(e)))
+}
+
 /// `POST /v1/land/check`: the land's answer for the body, with its squash
 /// in place of a stored changeset, and nothing inserted or moved. A land
 /// id already answered gets that answer, as the land would give it.
@@ -1663,6 +1742,14 @@ async fn land_check(
             return Err(err(StatusCode::BAD_REQUEST, &why));
         }
     }
+    let checked = d.land_expect && r.land.expect.is_some();
+    if checked {
+        drop(d);
+        if let Some(refusal) = expect_refusal(&s, &r.land) {
+            return Err(refusal);
+        }
+        d = s.lock().unwrap();
+    }
     let key = serde_json::to_string(&(&r.land.target_ref, &r.land.land_id)).unwrap();
     let resp = match d.land_answers.get(&key).cloned() {
         Some(resp) if r.land.land_id.is_some() => Json(resp),
@@ -1678,6 +1765,9 @@ async fn land_check(
     }
     if matches!(resp.0, LandResponse::Landed { .. }) {
         v["attempts"] = 0.into();
+    }
+    if checked {
+        v["expect_checked"] = true.into();
     }
     Ok(Json(v))
 }

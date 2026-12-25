@@ -27,6 +27,16 @@ use crate::status::{status, Status};
 
 #[derive(Args, Debug)]
 pub struct LandArgs {
+    /// Land this revision instead of the working copy's base, leaving the
+    /// working copy alone: needs --ref and --expect-head or --expect-parent,
+    /// and works outside a working copy (ADR 0141).
+    #[arg(
+        value_name = "REV",
+        requires = "expect",
+        requires = "target_ref",
+        conflicts_with = "squash"
+    )]
+    pub rev: Option<String>,
     /// Ref to land on (default: the working copy's target ref).
     #[arg(long = "ref")]
     pub target_ref: Option<String>,
@@ -141,7 +151,7 @@ pub fn run(ctx: &mut Ctx, args: &LandArgs) -> Result<i32> {
             eprintln!("{}", not_landing_line(&st));
         }
     }
-    let (reply, created) = land_creating(ctx, base, &target_ref, args.create)
+    let (reply, created) = land_creating(ctx, base, &target_ref, args.create, None)
         .map_err(|e| review_guidance(ctx, e, &target_ref))?;
     let resp = reply.answer.clone();
     if created {
@@ -868,6 +878,7 @@ pub(super) fn land_creating(
     base: ChangesetId,
     target_ref: &str,
     create: bool,
+    expect: Option<leep_core::api::ExpectedHead>,
 ) -> Result<(LandReply, bool)> {
     let before = ctx
         .wc
@@ -906,7 +917,8 @@ pub(super) fn land_creating(
             target_ref: target_ref.to_string(),
             create: Some(create),
             land_id: Some(land_id.clone()),
-            expect: None,
+            // Sent only to `POST /v1/land/expect` (`Client::land_reply`).
+            expect,
         });
         r.map_err(|e| hint_policy(e, target_ref))
     };

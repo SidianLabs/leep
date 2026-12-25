@@ -13,12 +13,13 @@ use std::path::PathBuf;
 
 use clap::Args;
 use leep_core::api::{
-    Authorship, CasRefRequest, DiffEntry, LandResponse, MergeRequest, MergeResponse,
+    Authorship, CasRefRequest, DiffEntry, ExpectedHead, LandResponse, MergeRequest, MergeResponse,
 };
 use leep_core::{outln, Changeset, ChangesetId, FileChange, RepoPath};
 
 use super::commit::{self, with_trailers, CommitArgs};
 use super::land::{land_creating, land_json, review_guidance, session_line};
+use super::land_expect::{self, ExpectArgs};
 use super::review_range::{landing_range, RANGE_CAP};
 use super::{land_check, print_json, Ctx};
 use crate::client::LogQuery;
@@ -134,7 +135,12 @@ fn inputs<'a>(
     Ok((branch, target, given))
 }
 
-pub fn run(ctx: &mut Ctx, target: Option<&str>, args: &SquashArgs) -> Result<i32> {
+pub fn run(
+    ctx: &mut Ctx,
+    target: Option<&str>,
+    args: &SquashArgs,
+    expect: &ExpectArgs,
+) -> Result<i32> {
     let (branch, target, given) = inputs(ctx, target, args)?;
     let key = args
         .sign
@@ -148,9 +154,13 @@ pub fn run(ctx: &mut Ctx, target: Option<&str>, args: &SquashArgs) -> Result<i32
         ctx.wc.state.base.ok_or_else(|| {
             CliError::user("nothing to land: this working copy has no commits yet")
         })?;
+    // Before anything is made or moved, the branch included.
+    let want = expected_before(ctx, target, expect)?;
     let brought = land_merges(ctx, &branch, tip, target)?;
     let moved = brought.map(|from| (branch.as_str(), from, tip));
-    let done = squash_and_land(ctx, &branch, tip, target, &given, args, key, moved);
+    let done = squash_and_land(
+        ctx, &branch, tip, target, &given, args, key, moved, expect, want,
+    );
     if let (Err(_), Some(from)) = (&done, brought) {
         eprintln!(
             "note: {branch} moved from {} to {} with the clean merges of {target} this \
@@ -174,9 +184,16 @@ fn squash_and_land(
     args: &SquashArgs,
     key: Option<AuthorKey>,
     branch_moved: Option<BranchMoved>,
+    expect: &ExpectArgs,
+    want: Option<ExpectedHead>,
 ) -> Result<i32> {
     let branch = branch.to_string();
     let given = given.to_string();
+    // `--expect-parent` expects the head the squash is built on, so a
+    // squash on an older head is refused here, as `--exact` refuses it.
+    let mut exact = args.clone();
+    exact.exact |= expect.expect_parent;
+    let args = &exact;
     let (id, checked) = match unanswered(ctx, tip, target) {
         Some(id) => {
             eprintln!(
@@ -220,11 +237,20 @@ fn squash_and_land(
             crate::fmt::one_line(&s.key_id)
         );
     }
+    let want = expected_after(ctx, id, expect, want)?;
     if !ctx.json {
-        eprintln!("landing {} on {target}", short(id));
+        match want {
+            Some(w) => eprintln!(
+                "landing {} on {target}, {}",
+                short(id),
+                land_expect::describe(w, target)
+            ),
+            None => eprintln!("landing {} on {target}", short(id)),
+        }
     }
-    let result = land_creating(ctx, id, target, false);
-    let (reply, _) = result.map_err(|e| review_guidance(ctx, e, target))?;
+    let result = land_creating(ctx, id, target, false, want);
+    let (reply, _) = result
+        .map_err(|e| land_expect::hint_head_moved(review_guidance(ctx, e, target), target, id))?;
     let resp = reply.answer;
     match &resp {
         LandResponse::Landed {
@@ -733,8 +759,16 @@ fn add_would_move(v: &mut serde_json::Value, moved: Option<BranchMoved>) {
 /// `leep land --squash --check`: the squash is made here, as the land would
 /// make it, and sent to be checked, not stored. A squash left waiting for a
 /// review is checked by its id instead, so a review of it counts.
-pub fn check(ctx: &mut Ctx, target: Option<&str>, args: &SquashArgs) -> Result<i32> {
+pub fn check(
+    ctx: &mut Ctx,
+    target: Option<&str>,
+    args: &SquashArgs,
+    expect: &ExpectArgs,
+) -> Result<i32> {
     let (branch, target, given) = inputs(ctx, target, args)?;
+    let mut exact = args.clone();
+    exact.exact |= expect.expect_parent;
+    let args = &exact;
     // Loaded as the land loads it, so a key it would refuse is refused
     // here too; nothing is signed.
     args.sign
@@ -749,6 +783,7 @@ pub fn check(ctx: &mut Ctx, target: Option<&str>, args: &SquashArgs) -> Result<i
             CliError::user("nothing to land: this working copy has no commits yet")
         })?;
     land_check::require_check(ctx)?;
+    let want = expected_before(ctx, target, expect)?;
     let merges = clean_merges(ctx, &branch, tip, target)?;
     let moved = merges.map(|(from, _)| (branch.as_str(), from, tip));
     if let (Some((from, n)), false) = (merges, ctx.json) {
@@ -798,18 +833,39 @@ pub fn check(ctx: &mut Ctx, target: Option<&str>, args: &SquashArgs) -> Result<i
         CliError::not_found(format!("ref {target} does not exist"))
             .with_hint("`leep refs` lists the refs there are")
     })?;
-    let req = land_check::squash_request(id, target, land_id, unstored.map(|cs| (cs, tip)));
+    let want = match (&unstored, expect.expect_parent) {
+        (Some(cs), true) => Some(
+            cs.parents
+                .first()
+                .map_or(ExpectedHead::Absent, |p| ExpectedHead::Head(*p)),
+        ),
+        _ => expected_after(ctx, id, expect, want)?,
+    };
+    // A land with `expect` carries a land id; a check makes one it keeps
+    // nowhere.
+    let land_id = land_id.or_else(|| want.map(|_| crate::client::new_land_id()));
+    let req = land_check::squash_request(id, target, land_id, unstored.map(|cs| (cs, tip)), want);
     let why = land_check::Unstored {
         id,
         branch: &branch,
         signing: args.sign.is_some(),
     };
-    let reply = ctx
-        .client
-        .land_check(&req)
-        .map_err(|e| land_check::refused(ctx, e, target, (!stored).then_some(&why)))?;
+    let reply = ctx.client.land_check(&req).map_err(|e| {
+        land_expect::hint_head_moved(
+            land_check::refused(ctx, e, target, (!stored).then_some(&why)),
+            target,
+            id,
+        )
+    })?;
+    if want.is_some() && reply.expect_checked != Some(true) {
+        return Err(land_expect::not_compared(target));
+    }
     if ctx.json {
         let mut v = land_check::check_json(&reply, target)?;
+        if let Some(w) = want {
+            v["expect"] = land_expect::expect_json(w)?;
+            v["expect_checked"] = true.into();
+        }
         v["squashed"] = serde_json::json!({
             "ref": branch, "head": tip, "changeset": id, "stored": stored
         });
@@ -1161,4 +1217,41 @@ mod tests {
             ["Co-Authored-By: Ada <a@x>", "Co-Authored-By: Bo <b@x>"]
         );
     }
+}
+
+/// `--expect-head` before anything is made or moved: the target must be
+/// at the head named now, or nothing is done (ADR 0141). The server
+/// compares it again in the land itself.
+fn expected_before(ctx: &Ctx, target: &str, expect: &ExpectArgs) -> Result<Option<ExpectedHead>> {
+    let Some(text) = &expect.expect_head else {
+        return Ok(None);
+    };
+    let want = land_expect::expected_head(&ctx.client, text, false)?;
+    let head = ctx.client.get_ref(target)?.target;
+    if !want.met_by(head) {
+        let shown = match want {
+            ExpectedHead::Head(id) => format!("{target:?} is not at {id}"),
+            ExpectedHead::Absent => format!("{target:?} exists"),
+        };
+        return Err(CliError::conflict(format!(
+            "{shown}, where the land expected it; nothing was made or landed: read the ref and \
+             decide again"
+        ))
+        .with_hint(format!("`leep log -n 1 {target}` shows its head now")));
+    }
+    Ok(Some(want))
+}
+
+/// What the land of the squash `id` expects: the head named, or with
+/// `--expect-parent` the squash's own parent.
+fn expected_after(
+    ctx: &Ctx,
+    id: ChangesetId,
+    expect: &ExpectArgs,
+    want: Option<ExpectedHead>,
+) -> Result<Option<ExpectedHead>> {
+    if !expect.expect_parent {
+        return Ok(want);
+    }
+    land_expect::parent_head(&ctx.client, id, false).map(Some)
 }

@@ -972,6 +972,9 @@ impl Client {
     }
 
     fn error_from(&self, resp: Response) -> CliError {
+        if let Some(e) = no_expect_route(&resp, &self.shown) {
+            return e.with_request_id(Some(self.request_id()));
+        }
         let sent = self.request_id();
         let (e, echoed) = error_from(resp, self.has_token, &sent);
         next_step(e, &self.base, echoed)
@@ -2290,8 +2293,16 @@ impl Client {
 
     /// [`land`](Self::land) with what the answer says beyond
     /// [`LandResponse`] (ADR 0135).
+    ///
+    /// A land with `expect` goes to `POST /v1/land/expect` and nowhere else
+    /// (ADR 0141): an older server would land it on `/v1/land` without
+    /// comparing the head, and has no route there, so it lands nothing.
     pub fn land_reply(&self, req: &LandRequest) -> Result<LandReply> {
-        let v: serde_json::Value = self.json(self.http.post(self.url("/v1/land")).json(req))?;
+        let path = match req.expect {
+            Some(_) => "/v1/land/expect",
+            None => "/v1/land",
+        };
+        let v: serde_json::Value = self.json(self.http.post(self.url(path)).json(req))?;
         self.land_answer(v)
     }
 
@@ -2317,6 +2328,7 @@ impl Client {
             moved: r.moved,
             skipped: r.skipped,
             raw_skipped,
+            expect_checked: r.expect_checked,
         })
     }
 
@@ -2466,6 +2478,9 @@ pub struct LandReply {
     /// `skipped` as it came, for `--json`: a reason this client does not
     /// know is passed on unchanged.
     pub raw_skipped: Option<serde_json::Value>,
+    /// A land check's word that it compared `expect` (ADR 0141); `None`
+    /// from a server that ignored it.
+    pub expect_checked: Option<bool>,
 }
 
 /// What became of one [`Client::put_blob_batch`].
@@ -2676,6 +2691,32 @@ fn next_step(e: CliError, server: &str, echoed: bool) -> CliError {
 }
 
 /// The error, and whether the answer carried the request id.
+/// A 404 to `POST /v1/land/expect` without `Leep-Land-Expect`: the server
+/// (or something in front of it) has no such route, so it does not
+/// compare expected heads, and nothing landed (ADR 0141).
+fn no_expect_route(resp: &Response, shown: &str) -> Option<CliError> {
+    let route = resp.url().path().ends_with("/v1/land/expect");
+    if !route
+        || resp.status() != StatusCode::NOT_FOUND
+        || resp.headers().contains_key(LAND_EXPECT_HEADER)
+    {
+        return None;
+    }
+    Some(
+        CliError::user(format!(
+            "{shown} does not check expected heads (a leep-server older than ADR 0141, or \
+             something in front of it without that route); nothing landed"
+        ))
+        .with_hint(
+            "upgrade the server, or land without --expect-head / --expect-parent, which \
+             compares nothing",
+        )
+        .with_http_status(404)
+        // Final: without the route nothing landed, whoever answered.
+        .with_delivery(Delivery::Leep),
+    )
+}
+
 fn error_from(resp: Response, has_token: bool, sent: &str) -> (CliError, bool) {
     let echoed = resp
         .headers()
@@ -4235,10 +4276,12 @@ mod tests {
     }
 
     /// ADR 0141: `POST /v1/land` honours `expect`, but an older server would
-    /// land without comparing it, so no client of ours sends it there: every
-    /// `LandRequest` the CLI and MCP server build says `expect: None`.
+    /// land without comparing it, so no client of ours sends it there. A
+    /// land request with `expect` goes to `POST /v1/land/expect` (pinned
+    /// below), and every `LandRequest` the CLI and MCP server build names
+    /// its `expect`, so none sets it by accident through a default.
     #[test]
-    fn no_client_builds_a_land_request_with_expect() {
+    fn every_land_request_names_its_expect() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         let mut found = 0;
         for dir in ["leep-cli/src", "leep-mcp/src"] {
@@ -4273,8 +4316,8 @@ mod tests {
                         if body.contains("changeset:") || body.contains("expect") {
                             found += 1;
                             assert!(
-                                body.contains("expect: None"),
-                                "{}: a LandRequest without `expect: None`:\n{body}",
+                                body.contains("expect"),
+                                "{}: a LandRequest that does not name `expect`:\n{body}",
                                 p.display()
                             );
                         }
@@ -4283,6 +4326,49 @@ mod tests {
             }
         }
         assert!(found >= 5, "only {found} LandRequest literals found");
+    }
+
+    /// A land with `expect` goes to `POST /v1/land/expect` and one without
+    /// to `POST /v1/land` (ADR 0141).
+    #[test]
+    fn a_land_with_expect_goes_only_to_the_expect_route() {
+        let mut req = land_request(true);
+        let (url, seen) = recording_stub(vec![landed(req.changeset)]);
+        let client = Client::new(&url);
+        client.land_reply(&req).unwrap();
+        req.expect = Some(ExpectedHead::Head(req.changeset));
+        client.land_reply(&req).unwrap();
+        let seen = seen.lock().unwrap();
+        assert!(seen[0].starts_with("post /v1/land http"), "{}", seen[0]);
+        assert!(
+            seen[1].starts_with("post /v1/land/expect http"),
+            "{}",
+            seen[1]
+        );
+    }
+
+    /// A 404 to the expect route without `Leep-Land-Expect` is a server
+    /// without the route: exit 1, nothing landed, never resent; with the
+    /// header it is the route's own 404 (ADR 0141).
+    #[test]
+    fn a_404_without_the_route_header_is_an_older_server() {
+        let mut req = land_request(true);
+        req.expect = Some(ExpectedHead::Head(req.changeset));
+        let (url, seen) = recording_stub(vec![reply("404 Not Found", "", "not found")]);
+        let (client, _) = recording(Client::new(&url));
+        let e = client.land_reply_resending(&req).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::User, "{e}");
+        assert!(e.message().contains("does not check expected heads"), "{e}");
+        assert_eq!(seen.lock().unwrap().len(), 1, "sent once");
+
+        let own = reply(
+            "404 Not Found",
+            "leep-land-expect: 1\r\nleep-version: 0.0.1\r\n",
+            r#"{"error":"changeset not found","code":"not_found"}"#,
+        );
+        let (url, _) = recording_stub(vec![own]);
+        let e = Client::new(&url).land_reply(&req).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::NotFound, "{e}");
     }
 
     /// ADR 0060, section 2: a land the server did not admit is sent again

@@ -311,6 +311,7 @@ pub(super) fn squash_request(
     target: &str,
     land_id: Option<leep_core::api::LandId>,
     unstored: Option<(Changeset, ChangesetId)>,
+    expect: Option<leep_core::api::ExpectedHead>,
 ) -> LandCheckRequest {
     LandCheckRequest {
         land: LandRequest {
@@ -318,7 +319,9 @@ pub(super) fn squash_request(
             target_ref: target.to_string(),
             create: Some(false),
             land_id,
-            expect: None,
+            // The check route compares it; a server without it says so by
+            // leaving out `expect_checked`.
+            expect,
         },
         squash: unstored.map(|(changeset, tip)| LandCheckSquash { changeset, tip }),
     }
