@@ -456,10 +456,17 @@ fn patch_text(items: &[Item], binary: bool) -> String {
 }
 
 fn working_copy(ctx: &Ctx, view: &View) -> Result<i32> {
-    let (items, renames) = working_items(ctx, view.threshold, &view.filter)?;
+    let (items, renames, not_utf8) = working_items(ctx, view.threshold, &view.filter)?;
+    if let Some(line) = crate::status::not_utf8_line(&not_utf8, "the diff") {
+        eprintln!("{line}");
+    }
     if ctx.json && !view.stat {
         let text: String = patch_text(&items, view.binary);
-        print_json(&serde_json::json!({ "diff": text, "renames": renames }))?;
+        let mut v = serde_json::json!({ "diff": text, "renames": renames });
+        if !not_utf8.is_empty() {
+            v["not_utf8"] = serde_json::json!(not_utf8);
+        }
+        print_json(&v)?;
         return Ok(0);
     }
     print_items(ctx.json, &items, view)
@@ -468,19 +475,23 @@ fn working_copy(ctx: &Ctx, view: &View) -> Result<i32> {
 /// Diff text of the working copy against its base, and the renames it
 /// folded in (`None` threshold: renames off).
 pub fn working_diff(ctx: &Ctx, threshold: Option<u8>) -> Result<(String, Vec<RenameEntry>)> {
-    let (items, renames) = working_items(ctx, threshold, &PathFilter::default())?;
+    let (items, renames, _) = working_items(ctx, threshold, &PathFilter::default())?;
     Ok((items.iter().map(Item::text).collect(), renames))
 }
 
-/// The working copy's changes under `filter` as [`Item`]s. Renames are
-/// paired among the filtered paths only.
+/// The working copy's changes under `filter` as [`Item`]s, and the files
+/// under it left out for names that are not UTF-8. Renames are paired
+/// among the filtered paths only.
 fn working_items(
     ctx: &Ctx,
     threshold: Option<u8>,
     filter: &PathFilter,
-) -> Result<(Vec<Item>, Vec<RenameEntry>)> {
+) -> Result<(Vec<Item>, Vec<RenameEntry>, Vec<String>)> {
     let mut st = status(&ctx.wc)?;
     st.entries.retain(|e| filter.matches(&e.path));
+    let mut not_utf8 = std::mem::take(&mut st.not_utf8);
+    // Their folders are UTF-8, so a filter by folder still sorts them.
+    not_utf8.retain(|n| filter.matches(n.trim_end_matches('/')));
     let found = match threshold {
         Some(threshold) => working_renames(
             &ctx.wc,
@@ -530,7 +541,7 @@ fn working_items(
             },
         });
     }
-    Ok((items, found.renames))
+    Ok((items, found.renames, not_utf8))
 }
 
 fn revisions(r: &Remote, from: &str, to: &str, view: &View) -> Result<i32> {

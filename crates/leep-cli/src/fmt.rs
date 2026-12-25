@@ -19,6 +19,40 @@ pub fn one_line(s: &str) -> String {
     escape_but(s, |_| false)
 }
 
+/// A file name read from disk, made safe to print on one line as
+/// [`one_line`] makes text: bytes that are not UTF-8 are written `\xNN`.
+/// A backslash is not escaped, so a name spelled with a literal `\xff`
+/// prints as the byte 0xff does: print only, never a key.
+pub fn os_name(name: &std::ffi::OsStr) -> String {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let mut out = String::new();
+        for chunk in name.as_bytes().utf8_chunks() {
+            out.push_str(&one_line(chunk.valid()));
+            for b in chunk.invalid() {
+                out.push_str(&format!("\\x{b:02x}"));
+            }
+        }
+        out
+    }
+    #[cfg(not(unix))]
+    {
+        // Windows names are UTF-16: unpaired surrogates are written
+        // `\u{XXXX}`, one by one.
+        use std::os::windows::ffi::OsStrExt;
+        let units: Vec<u16> = name.encode_wide().collect();
+        let mut out = String::new();
+        for r in char::decode_utf16(units) {
+            match r {
+                Ok(c) => out.push_str(&one_line(c.encode_utf8(&mut [0; 4]))),
+                Err(e) => out.push_str(&format!("\\u{{{:04x}}}", e.unpaired_surrogate())),
+            }
+        }
+        out
+    }
+}
+
 /// [`one_line`] for a line of prose (a commit message), where a tab is only
 /// spacing and is kept, as are the marks ordinary Hebrew and Arabic text
 /// uses. [`one_line`] escapes those: it is for names, where an invisible
@@ -599,6 +633,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_name_from_disk_prints_escaped_and_stays_distinct() {
+        use std::ffi::OsStr;
+        assert_eq!(os_name(OsStr::new("plain é.txt")), "plain é.txt");
+        assert_eq!(os_name(OsStr::new("a\u{1b}[31mb")), "a\\u{1b}[31mb");
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let n = |b: &[u8]| os_name(OsStr::from_bytes(b));
+            assert_eq!(n(b"bad\xff.txt"), "bad\\xff.txt");
+            assert_eq!(n(b"\xc3\xa9\xc3"), "é\\xc3", "a cut-off character");
+            assert_ne!(n(b"\xfe"), n(b"\xfd"));
+        }
+    }
+
+    #[test]
     fn a_block_keeps_lines_tabs_and_ordinary_bidi_marks() {
         let ordinary = "שלום \u{200f}עולם\u{200e} مرحبا\u{061c} é 名前 🙂\n\tnext";
         assert_eq!(block(ordinary), ordinary);
@@ -606,6 +655,19 @@ mod tests {
             block("a\u{1b}[31mb\rc\u{202e}d\u{2066}e\u{2028}f"),
             "a\\u{1b}[31mb\\rc\\u{202e}d\\u{2066}e\\u{2028}f"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_name_with_an_unpaired_surrogate_prints_escaped() {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt;
+        let n = |units: &[u16]| os_name(&OsString::from_wide(units));
+        assert_eq!(n(&[0x61, 0xd800, 0x62]), "a\\u{d800}b");
+        assert_eq!(n(&[0xdc00]), "\\u{dc00}");
+        assert_ne!(n(&[0xd800]), n(&[0xdc00]));
+        // A paired surrogate is a character, printed as it is.
+        assert_eq!(n(&[0xd83d, 0xde42]), "🙂");
     }
 
     #[test]

@@ -338,12 +338,15 @@ fn outcome_line(o: &FileOutcome) -> String {
         (_, "unchanged") => '=',
         _ => 'M',
     };
+    // The names come from the patch: escaped as status escapes them, so
+    // none can drive the terminal or pass for another line.
+    let one = crate::fmt::one_line;
     let mut line = match &o.from {
-        Some(f) => format!("  {letter} {f} -> {}", o.path),
-        None => format!("  {letter} {}", o.path),
+        Some(f) => format!("  {letter} {} -> {}", one(f), one(&o.path)),
+        None => format!("  {letter} {}", one(&o.path)),
     };
     if let Some(k) = &o.kept {
-        line.push_str(&format!(" (kept as it is: {k})"));
+        line.push_str(&format!(" (kept as it is: {})", one(k)));
     } else if o.conflicts > 0 {
         line.push_str(&format!(
             " ({} of {} hunk{} did not fit: markers written)",
@@ -929,6 +932,23 @@ fn binary_want(data: Vec<u8>, kind: FileKind, blobs: &mut Vec<(Hash, Vec<u8>)>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_summary_escapes_names_from_the_patch() {
+        let o = FileOutcome {
+            path: "new\u{1b}[2J.txt".into(),
+            from: Some("old\nname".into()),
+            change: "renamed",
+            moved: Vec::new(),
+            conflicts: 0,
+            hunks: 1,
+            kept: Some("it is \u{1b}[31mred".into()),
+        };
+        assert_eq!(
+            outcome_line(&o),
+            "  C old\\nname -> new\\u{1b}[2J.txt (kept as it is: it is \\u{1b}[31mred)"
+        );
+    }
 
     fn block(old: Option<&str>, new: Option<&str>, line: usize) -> FilePatch {
         FilePatch::named(old, new, line)
