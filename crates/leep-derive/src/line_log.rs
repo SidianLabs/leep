@@ -146,7 +146,7 @@ fn union(mut spans: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
 /// whether the diff touches it (a change in it, or lines deleted inside it),
 /// and the lines it comes from in the parent, if any. A span that starts or
 /// ends in a replaced block takes the whole block.
-pub(crate) fn map_span(ops: &Ops, s: usize, e: usize) -> (bool, Option<(usize, usize)>) {
+pub(crate) fn map_span(ops: &Ops, s: usize, e: usize) -> Mapped {
     let mut changed = false;
     let (mut from, mut to) = (None, None);
     for (tag, old, new) in ops {
@@ -201,6 +201,10 @@ pub(crate) fn hunks(ops: &Ops) -> Ops {
     }
     out
 }
+
+/// A span through one diff: whether it changed, and the parent lines it
+/// comes from ([`map_span`]).
+type Mapped = (bool, Option<(usize, usize)>);
 
 /// A version's text as lines, or why it has none.
 enum Text {
@@ -589,38 +593,34 @@ async fn step(w: &mut Walk<'_>, i: usize, spans: Vec<(u32, u32)>) -> Result<Opti
         .iter()
         .map(hunks)
         .collect();
-    // Per usable parent: whether the spans changed, which did, and where
-    // they come from there.
-    let mut mapped: Vec<(bool, Vec<(bool, Option<(usize, usize)>)>)> = Vec::new();
-    for ops in &diffs {
-        let mut any = false;
-        let mut per = Vec::new();
-        for &(s, e) in &spans {
-            let (changed, from) = map_span(ops, s as usize, e as usize);
-            any |= changed;
-            per.push((changed, from));
-        }
-        mapped.push((any, per));
-    }
-    let follow = |k: usize| -> Vec<(u32, u32)> {
-        mapped[k]
-            .1
-            .iter()
+    // Per usable parent, per span: whether it changed, and where it comes
+    // from there.
+    let mapped: Vec<Vec<Mapped>> = diffs
+        .iter()
+        .map(|ops| {
+            spans
+                .iter()
+                .map(|&(s, e)| map_span(ops, s as usize, e as usize))
+                .collect()
+        })
+        .collect();
+    let follow = |per: &[Mapped]| -> Vec<(u32, u32)> {
+        per.iter()
             .filter_map(|(_, m)| m.map(|(a, b)| (a as u32, b as u32)))
             .collect()
     };
     // A parent the spans are the same in explains them all.
-    if let Some(k) = mapped.iter().position(|(any, _)| !any) {
-        let spans = follow(k);
+    if let Some(k) = mapped.iter().position(|per| per.iter().all(|m| !m.0)) {
+        let spans = follow(&mapped[k]);
         if !spans.is_empty() {
             w.open(usable[k].0, spans);
         }
         return Ok(None);
     }
-    for k in 0..usable.len() {
-        let spans = follow(k);
+    for (&(p, _), per) in usable.iter().zip(&mapped) {
+        let spans = follow(per);
         if !spans.is_empty() {
-            w.open(usable[k].0, spans);
+            w.open(p, spans);
         }
     }
     // The entry is against the first parent with text.
@@ -628,7 +628,7 @@ async fn step(w: &mut Walk<'_>, i: usize, spans: Vec<(u32, u32)>) -> Result<Opti
     let old_text = arena[t0].clone();
     let old_lines: Vec<&str> = split_lines(&old_text).collect();
     let mut ranges = Vec::new();
-    for (&(s, e), &(changed, from)) in spans.iter().zip(&mapped[0].1) {
+    for (&(s, e), &(changed, from)) in spans.iter().zip(&mapped[0]) {
         if !changed {
             continue;
         }
