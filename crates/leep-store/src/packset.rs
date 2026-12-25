@@ -441,6 +441,10 @@ pub(crate) struct PackSet {
     /// hide or remove some.
     #[cfg(test)]
     pub delete_hook: Mutex<Option<DeleteHook>>,
+    /// Run by a loose listing between reading a shard's names and stat-ing
+    /// them.
+    #[cfg(test)]
+    pub list_hook: Mutex<Option<DeleteHook>>,
 }
 
 impl PackSet {
@@ -454,12 +458,22 @@ impl PackSet {
             superseded: Mutex::default(),
             #[cfg(test)]
             delete_hook: Mutex::default(),
+            #[cfg(test)]
+            list_hook: Mutex::default(),
         }
     }
 
     #[cfg(test)]
     pub fn run_delete_hook(&self) {
         let hook = self.delete_hook.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    #[cfg(test)]
+    pub fn run_list_hook(&self) {
+        let hook = self.list_hook.lock().unwrap().clone();
         if let Some(hook) = hook {
             hook();
         }

@@ -168,6 +168,12 @@ impl FsBlobStore {
     }
 
     /// Loose blobs with hash strictly above `after`, at most `limit`.
+    /// Each shard's names are read and sorted first, and only those the
+    /// page returns are stat'ed: stat-ing the rest of a shard only to drop
+    /// it made each page cost a shard more, and a full listing grow with
+    /// the square of the store. One deleted between the two is skipped and
+    /// the next name taken, so it never shortens a page that more blobs
+    /// could fill; callers read only an empty page as the end.
     async fn list_loose(&self, after: Option<Hash>, limit: usize) -> Result<Vec<BlobMeta>> {
         let mut out = Vec::new();
         let first_shard = after.map_or(0, |h| h.0[0]);
@@ -181,7 +187,7 @@ impl FsBlobStore {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(storage_err(e)),
             };
-            let mut found = Vec::new();
+            let mut names = Vec::new();
             while let Some(entry) = dir.next_entry().await.map_err(storage_err)? {
                 // Skips in-flight `.tmp-*` files and anything foreign.
                 let name = entry.file_name();
@@ -191,22 +197,28 @@ impl FsBlobStore {
                 if after.is_some_and(|a| hash <= a) {
                     continue;
                 }
-                let meta = match entry.metadata().await {
+                names.push(hash);
+            }
+            names.sort_unstable();
+            #[cfg(test)]
+            self.packs.run_list_hook();
+            for hash in names {
+                if out.len() >= limit {
+                    break;
+                }
+                let meta = match tokio::fs::symlink_metadata(self.path_for(&hash)).await {
                     Ok(m) => m,
                     // Deleted between readdir and stat.
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                     Err(e) => return Err(storage_err(e)),
                 };
-                found.push(BlobMeta {
+                out.push(BlobMeta {
                     hash,
                     size: meta.len(),
                     modified: meta.modified().ok().and_then(unix_secs),
                 });
             }
-            found.sort_by_key(|m| m.hash);
-            out.extend(found);
         }
-        out.truncate(limit);
         Ok(out)
     }
 }
@@ -685,6 +697,85 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = FsBlobStore::new(dir.path()).with_fsync_window(Duration::from_millis(2));
         check_blob_store_contract(&store).await;
+    }
+
+    /// Blobs deleted after a page read their names and before it stat'ed
+    /// them are skipped and later ones taken in their place, so the page is
+    /// as full as the store allows. Callers stop at an empty page: one left
+    /// empty or short while blobs remain would end a GC or sync listing
+    /// early.
+    #[tokio::test]
+    async fn blobs_deleted_while_a_page_is_read_do_not_end_the_listing() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        async fn all(store: &FsBlobStore, page: usize) -> Vec<Hash> {
+            let mut out = Vec::new();
+            let mut after = None;
+            loop {
+                let batch = store.list_page(after, page).await.unwrap();
+                let Some(last) = batch.last() else {
+                    return out;
+                };
+                after = Some(last.hash);
+                out.extend(batch.iter().map(|m| m.hash));
+            }
+        }
+        // Delete `gone` once, the first time a page has read a shard's names.
+        fn on_first_list(store: &FsBlobStore, gone: Vec<std::path::PathBuf>) {
+            let fired = AtomicBool::new(false);
+            *store.packs.list_hook.lock().unwrap() = Some(Arc::new(move || {
+                if !fired.swap(true, Ordering::SeqCst) {
+                    for p in &gone {
+                        std::fs::remove_file(p).unwrap();
+                    }
+                }
+            }));
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store = FsBlobStore::new(dir.path());
+        // Thirty in shard 00 and ten in shard 01, so a page meets deleted
+        // names within a shard and goes on into the next.
+        let (mut first, mut second) = (0, 0);
+        for n in 0u32.. {
+            let data = Bytes::from(format!("blob {n}"));
+            let shard = Hash::of_blob(&data).0[0];
+            if shard == 0 && first < 30 {
+                first += 1;
+            } else if shard == 1 && second < 10 {
+                second += 1;
+            } else if first == 30 && second == 10 {
+                break;
+            } else {
+                continue;
+            }
+            store.put(data).await.unwrap();
+        }
+        let hashes = all(&store, 1000).await;
+        assert_eq!(hashes.len(), 40);
+        assert!(hashes[..30].iter().all(|h| h.0[0] == 0));
+        let path = |h: &Hash| store.path_for(h);
+
+        // The first ten go: the page is the five after them.
+        on_first_list(&store, hashes[..10].iter().map(path).collect());
+        let page: Vec<Hash> = store
+            .list_page(None, 5)
+            .await
+            .unwrap()
+            .iter()
+            .map(|m| m.hash)
+            .collect();
+        assert_eq!(page, hashes[10..15]);
+        assert_eq!(all(&store, 3).await, hashes[10..]);
+
+        // All but the last go: the page holds that one, not nothing.
+        on_first_list(&store, hashes[10..39].iter().map(path).collect());
+        let page = store.list_page(Some(hashes[10]), 5).await.unwrap();
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].hash, hashes[39]);
+        assert!(store
+            .list_page(Some(hashes[39]), 5)
+            .await
+            .unwrap()
+            .is_empty());
     }
 
     #[tokio::test]
