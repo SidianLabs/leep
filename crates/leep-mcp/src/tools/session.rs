@@ -136,6 +136,12 @@ fn fenced(sessions: &[SessionEntry]) -> Option<String> {
 /// `rows`, one JSON object a line, in a fence longer than any backtick run
 /// inside, under [`UNTRUSTED_NOTE`].
 pub(crate) fn fence_rows(rows: &[Value]) -> String {
+    fence_rows_under(UNTRUSTED_NOTE, rows)
+}
+
+/// [`fence_rows`] under another fixed line, for words that are not other
+/// agents' (a reviewer's reason).
+pub(crate) fn fence_rows_under(note: &str, rows: &[Value]) -> String {
     let body = rows
         .iter()
         .map(|r| escape_invisible(&r.to_string()))
@@ -143,7 +149,7 @@ pub(crate) fn fence_rows(rows: &[Value]) -> String {
         .join("\n");
     let longest = body.split(|c| c != '`').map(str::len).max().unwrap_or(0);
     let fence = "`".repeat(longest.max(2) + 1);
-    format!("{UNTRUSTED_NOTE}\n{fence}untrusted\n{body}\n{fence}")
+    format!("{note}\n{fence}untrusted\n{body}\n{fence}")
 }
 
 /// `json` with the characters JSON leaves raw but a reader may not see

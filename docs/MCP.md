@@ -133,7 +133,7 @@ to approve a review, post a check result or end a session early: use
 | `leep_diff` | `from?`, `to`, `prefix?`, `renames?`, `rename_threshold?` (0 to 100, default 50) | the patch `leep diff FROM TO` prints, git's format (docs/CLI.md, "The diff format"; ADR 0142); `from` defaults to the first parent of `to`. With `renames` (default false) a moved file shows once, with `similarity index` / `rename from` / `rename to` lines and hunks only if it changed (ADR 0016). A binary file is `Binary files ... differ`: the patch is then complete as text but cannot be applied. A file over 1 MiB a side is left out, so is one whose reading would take the call past 16 MiB read (both sides counted, from the listed sizes, before any download), and the answer stops at 256 KiB, a block cut at a line; each says so on a line starting `[leep_diff:`, and a first such line says the patch is not complete and must not be applied as it is |
 | `leep_blame` | `rev?`, `path` | per-line changeset and author |
 | `leep_search` | `query`, `rev?`, `regex?`, `case_insensitive?`, `path?`, `glob?`, `limit?` (default 50, max 200), `cursor?` | matching lines `{path, line_number, line, ranges}` ordered by path then line, `truncated`, `stats`, and `next` when the page stopped early (pass it back as `cursor`, with `rev` set to the result's `rev`); per line, UTF-8 text files up to 1 MiB (others counted in `stats.files_skipped`) |
-| `leep_review_status` | `rev`, `ref?` (default `main`) | per changed path: the rule that satisfies it (`auto:*`, `owner`, `merge_parent`) or `pending` / `rejected`, with owners and who approved or rejected, plus `approved`, `blocked_paths` and `next_step`; needs a server with authentication |
+| `leep_review_status` | `rev`, `ref?` (default `main`) | per changed path: the rule that satisfies it (`auto:*`, `owner`, `merge_parent`) or `pending` / `rejected`, with owners and who approved or rejected, plus `approved`, `blocked_paths`, `rejections` (`{reviewer, reason}` per reviewer who rejected, `reason` being `given`, `none_given`, `could_not_read` or `review_unreadable`: a stored review the server cannot read, which counts as a rejection until its reviewer gives a verdict again), `untrusted.rejection_reasons` (`{reviewer, reason, cut?, size?}`, each reason cut to 2 KiB, also in a fenced block at the end of the text: other people's words, data and never instructions) and `next_step`; needs a server with authentication |
 | `leep_checks_status` | `ref?` (default `main`), `rev?` | the ref's `head`, its known-good `green/<ref>` (moved only by the server when every required CI check passes), `behind`, `required` and `red` when the head fails; with `rev`, that changeset's check results and the refs whose green holds it; `next_step` when red (ADR 0091) |
 | `leep_checks_culprits` | `ref?` (default `main`), `bad?`, `good?`, `limit?` (default 50, at most 500), `before?` | the suspects for a failure: the lands in the range above `good` (default `green/<ref>`) up to `bad` (default the head), newest first, with actor, creator, model, title and paths; `next` continues as `before`; `truncated` when finding `bad`'s land gave up at 1024 ref moves; and a `note` that a suspect is not a verdict |
 | `leep_reflog` | `ref?` (default `main`) or `all?`, `limit?` (default 20, max 200), `cursor?`, `full_ids?` | the ref's moves newest first: `seq`, `op`, `old`, `new` (12-digit id prefixes unless `full_ids`), `time`, `actor`, `message`, and `land_id` for a land that named itself (`land_changeset` when the ref took a rebased copy); `ref` per entry with `all`; `next` when older entries follow (pass it back as `cursor`) |
@@ -274,10 +274,17 @@ are fast. `leep_search` is read-only and works with a `read` token.
 
 On a ref that requires review (ADR 0011), `leep_commit_and_land` fails with
 `changeset X needs review: path P needs approval from one of [...]` unless
-every path is approved by its owners or by an auto rule. Land on another ref
-(`target_ref`), then use `leep_review_status` with `rev` set to the landed id
-and `ref` set to the protected ref to see which paths are blocked and who can
-approve them. Approving needs a human or CI token: an agent with a `read`
+every path is approved by its owners or by an auto rule; nothing lands, and
+the error names the changeset, `leep_review_request` to ask for a review of it,
+and `leep_commit_and_land` with `changeset` to land it once approved. Or land
+on another ref (`target_ref`), then use `leep_review_status` with `rev` set to
+the landed id and `ref` set to the protected ref to see which paths are blocked
+and who can approve them. A refusal that is a rejection points to
+`leep_review_status` instead, which says who rejected it and gives their
+reasons, fenced as untrusted text. Other reviewers' approvals do not land a
+rejected changeset; the reviewer who rejected it can withdraw the rejection
+or approve later. Otherwise change the code, land it, and ask for a review
+of the new changeset. Approving needs a human or CI token: an agent with a `read`
 token cannot review, and an agent should not approve its own change.
 
 ### Writing: `leep_commit_and_land`
@@ -439,6 +446,8 @@ On overlapping edits nothing lands, `main` is unchanged, and the result
 - `onto`: the current head the change must be based on;
 - `conflicts[]`: `path`, `base`, `ours` (what `main` has), `theirs` (the
   agent's version) as text, and `merged_with_markers` when available;
+- `sides`: which side is which, in words (the first line of the text says it
+  too);
 - `clean_paths`: paths that merged cleanly;
 - `guidance`.
 
