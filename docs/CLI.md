@@ -1398,7 +1398,12 @@ if no file differs.
   the branch and says why: the target holds it only up to an earlier
   commit, the squash was reverted (named), the server does not count
   squashes, the squash is too old to check, or a lookup failed. `-D`
-  deletes it anyway.
+  deletes it anyway. It looks only for reverts that carry the revert mark,
+  as for a branch merged the plain way: later commits on the target that
+  change the same files are not looked for, and the squash stays in the
+  target's history with the branch's files. After `-d` the branch's own
+  commits have no name any more and garbage collection can remove them;
+  the squash is what remains.
 - **Running it again** is safe. After a lost answer it sends the same land
   again, which cannot land twice; after a refusal for review it uses the same
   changeset, as long as the branch, the target and the message are the same.

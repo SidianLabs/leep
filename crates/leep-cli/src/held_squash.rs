@@ -200,13 +200,42 @@ pub fn squashed_tip(ctx: &Ctx, tip: ChangesetId, head: ChangesetId) -> SquashedT
     let Some((recent, _)) = recent_log(ctx, head, budget) else {
         return SquashedTip::Failed;
     };
-    let looked = look(&recent, &[squash], &[], true);
-    let read = recent.entries.iter().any(|e| looked.ids.contains(&e.id));
-    if !read && !recent.whole {
+    judge_squash(&recent, squash)
+}
+
+/// What `recent` (a head's last changesets) says of `squash`, which the
+/// head holds. `-d` deletes only on [`SquashedTip::Holds`], and
+/// `leep.rebased_from` is a claim any client can write, so a claim may
+/// only ever turn Holds into a refusal: only the squash's own id shows
+/// that the read reached it, and a revert newer than the squash keeps the
+/// branch even when [`look`] counted it out through a claim.
+fn judge_squash(recent: &RecentLog, squash: ChangesetId) -> SquashedTip {
+    let at = recent.entries.iter().position(|e| e.id == squash);
+    if at.is_none() && !recent.whole {
         return SquashedTip::TooOld { squash };
     }
+    let looked = look(recent, &[squash], &[], true);
     match looked.reverts {
-        Reverts::NoneFound => SquashedTip::Holds { squash },
+        Reverts::NoneFound => {
+            // Newer changesets that say they are copies of it count as it
+            // too, oldest first so a copy of a copy is found.
+            let newer = &recent.entries[..at.unwrap_or(recent.entries.len())];
+            let mut known: HashSet<ChangesetId> = looked.ids.iter().copied().collect();
+            known.insert(squash);
+            for e in newer.iter().rev() {
+                if e.copied_from.iter().any(|f| known.contains(f)) {
+                    known.insert(e.id);
+                }
+            }
+            let reverted = newer
+                .iter()
+                .any(|e| e.revert_of.is_some_and(|of| known.contains(&of)));
+            if reverted {
+                SquashedTip::Tangled { squash }
+            } else {
+                SquashedTip::Holds { squash }
+            }
+        }
         Reverts::Standing(revert) => SquashedTip::Reverted { squash, revert },
         Reverts::Other => SquashedTip::Tangled { squash },
     }
@@ -522,6 +551,72 @@ mod tests {
 
     fn id(n: &str) -> ChangesetId {
         ChangesetId(Hash::of_blob(n.as_bytes()))
+    }
+
+    /// A history, newest first: (id, revert of, copied from).
+    fn history(
+        entries: &[(ChangesetId, Option<ChangesetId>, &[ChangesetId])],
+        whole: bool,
+    ) -> RecentLog {
+        RecentLog {
+            entries: entries
+                .iter()
+                .map(|(id, of, from)| Entry {
+                    id: *id,
+                    revert_of: *of,
+                    copied_from: from.to_vec(),
+                })
+                .collect(),
+            whole,
+        }
+    }
+
+    /// `leep.rebased_from` is a claim: one naming the squash, on the squash
+    /// or on a revert, can make `branch -d` keep a branch, never delete
+    /// one.
+    #[test]
+    fn a_false_rebased_from_never_lets_branch_delete_through() {
+        let (s, x, r, c, y) = (id("squash"), id("x"), id("revert"), id("claims"), id("y"));
+        // Plain cases.
+        assert_eq!(
+            judge_squash(&history(&[(x, None, &[]), (s, None, &[])], false), s),
+            SquashedTip::Holds { squash: s }
+        );
+        assert_eq!(
+            judge_squash(&history(&[(r, Some(s), &[]), (s, None, &[])], false), s),
+            SquashedTip::Reverted {
+                squash: s,
+                revert: r
+            }
+        );
+        // The squash is older than the read: a changeset that names it as
+        // its origin does not make the read reach it.
+        assert_eq!(
+            judge_squash(&history(&[(x, None, &[]), (c, None, &[s])], false), s),
+            SquashedTip::TooOld { squash: s }
+        );
+        // A claim on the squash naming a newer changeset would hide the
+        // revert between them from `look`; the branch is still kept.
+        let hidden = history(&[(y, None, &[]), (r, Some(s), &[]), (s, None, &[y])], false);
+        assert_eq!(
+            look(&hidden, &[s], &[], true).reverts,
+            Reverts::NoneFound,
+            "the case this guards"
+        );
+        assert_eq!(judge_squash(&hidden, s), SquashedTip::Tangled { squash: s });
+        // A newer changeset that says it is a copy of the squash: alone it
+        // changes nothing, and a revert of it keeps the branch.
+        assert_eq!(
+            judge_squash(&history(&[(c, None, &[s]), (s, None, &[])], true), s),
+            SquashedTip::Holds { squash: s }
+        );
+        assert_eq!(
+            judge_squash(
+                &history(&[(r, Some(c), &[]), (c, None, &[s]), (s, None, &[])], true),
+                s
+            ),
+            SquashedTip::Tangled { squash: s }
+        );
     }
 
     #[test]
