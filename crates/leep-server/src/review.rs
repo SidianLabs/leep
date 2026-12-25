@@ -870,7 +870,7 @@ impl ReviewService {
                 continue;
             }
             let timestamp = if theirs.timestamp >= review.timestamp {
-                theirs.timestamp + 1
+                theirs.timestamp.saturating_add(1)
             } else {
                 review.timestamp
             };
