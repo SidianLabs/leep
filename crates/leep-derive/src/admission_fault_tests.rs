@@ -148,7 +148,9 @@ async fn admission_refused_lands_nothing() {
     }
     // How many are refused on a seed depends on scheduling; across the
     // sweep the case must have been exercised.
-    assert!(refusals > 0, "no land was refused");
+    if crate::fault_tests::sweeping() {
+        assert!(refusals > 0, "no land was refused");
+    }
 }
 
 /// `main` with one changeset, and `n` changesets on it that change
@@ -578,7 +580,9 @@ async fn forwarded_lands_refused_under_faults_land_once() {
             );
         }
     }
-    assert!(refusals > 0, "no land was refused");
+    if crate::fault_tests::sweeping() {
+        assert!(refusals > 0, "no land was refused");
+    }
 }
 
 /// Agents in [`leader_killed_with_full_queue`]: more than two batches
