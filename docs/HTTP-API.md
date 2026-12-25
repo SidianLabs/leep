@@ -2341,8 +2341,10 @@ pub struct PathReview {
     /// For a path still pending or rejected that has owners, whether at
     /// least one of them may approve it now: a write token that may review,
     /// or a delegated identity with the review grant, outside the author's
-    /// lineage. Only for a caller with a write token, which can learn the
-    /// same by naming the owners in `POST /v1/review-requests`. Absent means
+    /// lineage. Only for a caller with a write token, which can learn as
+    /// much from `POST /v1/review-requests` by naming the owners as
+    /// reviewers. That call refuses the caller's own name; here the caller
+    /// counts like any owner when it may approve. Absent means
     /// not known: a read token, a path without owners (any reviewer), a
     /// path already approved, a server without authentication, or an older
     /// server.
@@ -2943,7 +2945,8 @@ pub struct ReviewStatusResponse {
     pub refused: Option<String>,
     /// Whether a land of this one changeset on `target_ref` is judged by
     /// its reviews: the land policy requires review on the ref, and the
-    /// ref does not hold the changeset yet. When false, `approved` decides
+    /// ref's history does not hold the changeset yet (through any parent,
+    /// as a land tests it; `on_refs` follows first parents only). When false, `approved` decides
     /// nothing and nobody needs to be waited for; other land rules
     /// (signatures, checks, protected refs) still apply. A land judges
     /// every changeset the ref would gain, so for a stack ask for each.
