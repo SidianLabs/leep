@@ -2720,8 +2720,9 @@ ref log column, no stored type and no hash changed.
   `Leep-Land-Expect: 1`, set by its outermost layer, so 400, 401, 403 and
   the route's own 404 carry it too; a 404 without it comes from a server
   or proxy without the route, and nothing landed. Answers made outside the
-  router (hyper's connection-level answers, a proxy's) lack it, and none
-  of them is a 404. `POST /v1/land` honours `expect` too; no client of ours
+  router (hyper's connection-level answers, a proxy's) lack it. Hyper's
+  are never a 404; a proxy's 404 without it is treated as an older
+  server's, which is right, as nothing landed. `POST /v1/land` honours `expect` too; no client of ours
   sends it there, as an older server would drop the field and land.
 - **The refusal.** 409 `head_moved`, `retry: false`, with the marker
   `the land expected` in the text. The text names the ref and the head
