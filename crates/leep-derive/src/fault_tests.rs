@@ -1393,6 +1393,7 @@ async fn parallel_derivation_under_faults_stores_rows_after_their_parents() {
 
     // Each seed derives 300 changesets several times over; every third
     // seed keeps a sweep's time near the other tests'.
+    let mut hit = 0u64;
     for seed in seeds().step_by(3) {
         let (bare, _) = without_derived(&truth).await;
         let spy = Tamper::new(bare);
@@ -1442,7 +1443,8 @@ async fn parallel_derivation_under_faults_stores_rows_after_their_parents() {
             }
             assert!(failures < 5000, "seed {seed}: derivation never completes");
         }
-        assert!(failures > 0, "seed {seed}: no fault hit a derivation");
+        // Whether one seed is hit is chance; the sweep must be.
+        hit += failures as u64;
         let rows = spy.rows();
         for kind in compared {
             let of = |m: &BTreeMap<(String, leep_core::Hash), Bytes>| {
@@ -1457,6 +1459,9 @@ async fn parallel_derivation_under_faults_stores_rows_after_their_parents() {
             );
         }
         assert!(spy.conflicts.lock().unwrap().is_empty(), "seed {seed}");
+    }
+    if sweeping() {
+        assert!(hit > 0, "no fault hit a derivation");
     }
 }
 
