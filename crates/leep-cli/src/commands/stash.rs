@@ -120,10 +120,15 @@ fn push(ctx: &mut Ctx, args: &PushArgs) -> Result<i32> {
             "{e}; the changes are saved as snapshot {id} but nothing was removed locally"
         ))
     })?;
-    let done = discard(ctx, &st.entries, true).map_err(|e| {
-        CliError::user(format!(
+    let again = "then `leep stash drop` and `leep stash` again";
+    let done = discard(ctx, &st.entries, true, again).map_err(|e| {
+        let safe = CliError::user(format!(
             "{e}; your changes are safe in stash 0 ({id}), `leep stash apply` re-applies them"
-        ))
+        ));
+        match e.hint() {
+            Some(h) => safe.with_hint(h),
+            None => safe,
+        }
     })?;
     let added = st
         .entries
