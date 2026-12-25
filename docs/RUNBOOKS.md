@@ -1592,7 +1592,10 @@ hours. **Ticket.** Expected during a rollout; a problem when it lasts. `version`
 the server crate's version, which only the maintainer bumps and stays below 0.1.0:
 **two different builds can report the same version**, so equal values do not prove
 equal builds. Its `source` label tells builds apart when they were labelled with
-`LEEP_BUILD_SOURCE` (`unknown` otherwise); compare image digests too.
+`LEEP_BUILD_SOURCE` (`unknown` otherwise). A label shows only what the
+person building passed, so it can be trusted only for builds made as
+[DEPLOY.md](DEPLOY.md) says: from a clean checkout, with its own target
+directory. Compare image digests too.
 
 **Impact.** Mixed behaviour across a fleet: a fix present on some servers only,
 different limits or messages per request depending on the balancer's choice. The

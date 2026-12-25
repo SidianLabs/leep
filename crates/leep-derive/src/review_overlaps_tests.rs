@@ -96,6 +96,31 @@ async fn a_land_hears_of_another_review_ref_on_its_files() {
     assert_eq!(found[0].untrusted.path.as_deref(), Some("a"));
     assert_eq!(found[0].session, None);
     assert_eq!(found[0].changeset, None);
+    assert_eq!(found[0].count, Some(2), "every shared file is counted");
+}
+
+/// More shared files than a notice names: `count` holds them all, `paths`
+/// the first five.
+#[tokio::test]
+async fn the_count_holds_every_shared_file() {
+    let r = repo();
+    let m = base(&r).await;
+    let files = ["f1", "f2", "f3", "f4", "f5", "f6", "f7"];
+    review(&r, "review/one", m, &files, "bea").await;
+    r.review_overlaps_for("review/one", None).await.unwrap();
+    let two = review(&r, "review/two", m, &files, "dan").await;
+    let found = r
+        .review_overlaps_for("review/two", None)
+        .await
+        .unwrap()
+        .notices;
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].count, Some(7));
+    assert_eq!(found[0].untrusted.paths, ["f1", "f2", "f3", "f4", "f5"]);
+    let told = r
+        .review_overlap_notices("review/two", two, Some("dan"))
+        .await;
+    assert_eq!(told[0].count, Some(7));
 }
 
 /// The same overlap is told once; a changed one again.
