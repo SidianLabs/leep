@@ -68,6 +68,9 @@ pub struct Data {
     /// Hold every `GET /v1/refs/{name}` this long, like a slow server, so a
     /// test can act while a command waits on one.
     pub ref_delay: Option<std::time::Duration>,
+    /// Hold every `GET /v1/log/{id}` this long, like a server that accepts
+    /// the request and is slow to answer it.
+    pub log_delay: Option<std::time::Duration>,
     /// Blob downloads being answered now, and the most there have been.
     pub blob_gets_in_flight: usize,
     pub max_blob_gets_in_flight: usize,
@@ -1735,6 +1738,10 @@ async fn log(
     Path(id): Path<String>,
     RawQuery(raw): RawQuery,
 ) -> axum::response::Response {
+    let delay = s.lock().unwrap().log_delay;
+    if let Some(t) = delay {
+        tokio::time::sleep(t).await;
+    }
     let mut d = s.lock().unwrap();
     d.log_heads.push(id.clone());
     if let Some(status) = d.log_status {

@@ -1566,14 +1566,38 @@ its target ref. `leep --json status` carries the same in `on_target`,
 | No common ancestor | `base shares no history with main` | `false` | `null` | absent |
 | Server unreachable, or no such ref | (nothing) | `null` | `null` | absent |
 
-When the target is not `main` and some of the commits ahead are on `main`,
-the line says how many are not: `base is 11 commits ahead (1 not on main), 1
-commit behind review/x` after a rebase onto `main`, or `(all on main)`.
-`--json` has that count in `ahead_not_on_main`, absent when the target is
-`main`.
+When some of the commits ahead are not the branch's own, the line says how
+many are: `base is 11 commits ahead (1 of its own), 1 commit behind
+review/x` after a rebase onto `main`, or `(all on main)` when none is its own
+and all are on `main`, as after a land. The branch's own commits are those
+on the base's first-parent chain, from the base down to the first commit the
+target or `main` already holds: a merge counts as one, and what it brings in
+(from `main` or another branch) not at all. `--json` has that count in
+`ahead_own`. A target the server does not have yet gets a line of its own,
+`review/x is not on the server yet; base has 2 commits of its own`, counted
+against `main` alone.
 
-The counts are generation differences from the merge base, exact for a
-linear history. `leep sync` moves the local commits onto the head in the
+`ahead_not_on_main` is the older count, kept as it was: of the commits ahead,
+how many `main` lacks, as a generation difference from the merge base with
+`main`, absent when the target is `main`. The two differ: after a merge of
+another unlanded branch, that branch's commits are not on `main`, so
+`ahead_not_on_main` counts them, but they are not the branch's own, so
+`ahead_own` does not.
+
+The own count comes from one page of the base's log (32 entries, about 11 KB)
+and, when the chain goes on past it, as after a merge of a busy `main`, one
+more page (1,000 entries); each is asked once, for at most 2 seconds. The
+same page gives the generations the counts above need, so status sends no
+request per commit. When those do not reach a commit the target or `main`
+holds, or the server does not answer in time, `ahead_own` is absent and the
+line says `(N not on main)` from `ahead_not_on_main`, as before. Only the
+merge base the server names is known: with two merge bases against one ref
+(a criss-cross merge), a commit that ref holds only through the other one is
+counted as the branch's own. After a rebase, `behind` also counts the target's
+old copies of the rebased commits; status does not tell them apart.
+
+`ahead` and `behind` are generation differences from the merge base, exact for
+a linear history. `leep sync` moves the local commits onto the head in the
 last two cases.
 
 `leep sync` and `leep rebase` leave out a local commit that landed on the

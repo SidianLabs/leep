@@ -13,6 +13,7 @@ use serde::Serialize;
 use super::{print_json, Ctx};
 use crate::error::Result;
 use crate::fmt::{one_line, plural, rename_line, short};
+use crate::own_commits;
 use crate::status::{status, working_renames, Change, Status};
 
 #[derive(Serialize)]
@@ -49,9 +50,17 @@ struct Report<'a> {
     ahead: Option<u64>,
     /// How many of `ahead` are not on `main` either: after a rebase onto
     /// `main` most of `ahead` is what others landed there. Absent when the
-    /// target is `main`.
+    /// target is `main`. A generation difference like `ahead`, so it also
+    /// counts what a merge of another unlanded branch brought in.
     #[serde(skip_serializing_if = "Option::is_none")]
     ahead_not_on_main: Option<u64>,
+    /// The branch's own commits, exactly: those on the base's first-parent
+    /// chain that neither the target nor `main` holds ([`own_commits`]).
+    /// A merge counts as one, and what it brings in not at all. Absent when
+    /// the server could not say within [`NOTES_WITHIN`] or the history is
+    /// too long for two log pages.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ahead_own: Option<u64>,
     /// Commits the target gained since the base left its history; only when
     /// the two have diverged.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -280,45 +289,155 @@ fn nothing_checked_out(ctx: &Ctx) {
     }
 }
 
-/// Best effort: `status` must keep working offline, so any failure is `None`.
-fn relation(ctx: &Ctx, base: ChangesetId) -> Option<Relation> {
-    let head = ctx.client.get_ref(&ctx.wc.config.target_ref).ok()?.target?;
-    let fork = ctx.client.merge_base(&base, &head).ok()?.base;
-    let Some(f) = fork else {
-        return Some(Relation::Unrelated);
+/// Where the base stands, as far as the server could say: against the
+/// target, against [`TRUNK`], and the branch's own commits. Best effort:
+/// `status` must keep working offline, so any failure leaves a field `None`.
+#[derive(Default)]
+struct Counts {
+    rel: Option<Relation>,
+    /// Of the commits ahead, how many the trunk lacks too (generations).
+    not_on_trunk: Option<u64>,
+    own: Option<u64>,
+    /// The target ref does not exist on the server.
+    target_missing: bool,
+}
+
+/// The first log page `status` reads for [`own_commits`], and the one more
+/// it reads when the walk did not end in it. Agents run `status` often, so
+/// the usual case stays one small page.
+const OWN_FIRST_PAGE: usize = 32;
+const OWN_SECOND_PAGE: usize = 1000;
+
+fn counts(ctx: &Ctx, base: ChangesetId) -> Counts {
+    let mut out = Counts::default();
+    let target = ctx.wc.config.target_ref.as_str();
+    let Ok(head) = ctx.client.get_ref(target).map(|r| r.target) else {
+        return out;
     };
-    if f == base {
-        return Some(Relation::OnTarget);
+    // `None`: no target; `Some(None)`: no common history.
+    let target_fork = match head {
+        Some(h) => match ctx.client.merge_base(&base, &h) {
+            Ok(m) => Some(m.base),
+            Err(_) => return out,
+        },
+        None => {
+            out.target_missing = true;
+            None
+        }
+    };
+    match target_fork {
+        Some(Some(f)) if f == base => {
+            out.rel = Some(Relation::OnTarget);
+            return out;
+        }
+        Some(None) => {
+            out.rel = Some(Relation::Unrelated);
+            return out;
+        }
+        _ => {}
     }
-    let gen = |id| ctx.client.get_changeset(&id).ok().map(|c| c.generation);
-    let low = gen(f)?;
-    let ahead = gen(base)?.saturating_sub(low);
-    if f == head {
-        return Some(Relation::Ahead(ahead));
+    let trunk = target != TRUNK;
+    // `None`: unknown; `Some(None)`: no common history with the trunk.
+    let trunk_fork = if trunk {
+        ctx.client
+            .get_ref(TRUNK)
+            .ok()
+            .and_then(|r| r.target)
+            .and_then(|m| ctx.client.merge_base(&base, &m).ok())
+            .map(|m| m.base)
+    } else {
+        target_fork
+    };
+    // One small page of the base's log, once and briefly: it gives the
+    // generations below as well as the ancestry for the own count.
+    let first = ctx
+        .client
+        .log_summary_once(&base, OWN_FIRST_PAGE, None, NOTES_WITHIN)
+        .ok();
+    let mut next = None;
+    let mut history = first.map(|p| {
+        let complete = p.entries.len() < OWN_FIRST_PAGE;
+        next = if complete { None } else { Some(p.next) };
+        own_commits::History::new(p.entries, complete)
+    });
+    // The own count first, so a second page also serves the generations.
+    // It needs every ref that may hold a commit: the target (unless it does
+    // not exist) and, on a branch, the trunk.
+    let can_count = if trunk {
+        trunk_fork.is_some()
+    } else {
+        !out.target_missing
+    };
+    let held: Vec<ChangesetId> = [target_fork.flatten(), trunk_fork.flatten()]
+        .into_iter()
+        .flatten()
+        .collect();
+    if let (true, Some(h)) = (can_count, history.as_mut()) {
+        out.own = own_commits::own_commits(base, &held, h);
+        if out.own.is_none() {
+            // One larger page, no more: from the cursor, or from the start
+            // for a server without cursors.
+            let more = match next.flatten() {
+                Some(after) => ctx
+                    .client
+                    .log_summary_once(&base, OWN_SECOND_PAGE, Some(&after), NOTES_WITHIN)
+                    .map(|p| (p, OWN_SECOND_PAGE, false)),
+                None => ctx
+                    .client
+                    .log_summary_once(&base, OWN_FIRST_PAGE + OWN_SECOND_PAGE, None, NOTES_WITHIN)
+                    .map(|p| (p, OWN_FIRST_PAGE + OWN_SECOND_PAGE, true)),
+            };
+            if let Ok((p, limit, fresh)) = more {
+                let complete = p.entries.len() < limit;
+                if fresh {
+                    *h = own_commits::History::new(p.entries, complete);
+                } else {
+                    h.add(p.entries, complete);
+                }
+                out.own = own_commits::own_commits(base, &held, h);
+            }
+        }
     }
-    let behind = gen(head)?.saturating_sub(low);
-    Some(Relation::Diverged { ahead, behind })
+
+    let gen = |h: &Option<own_commits::History>, id: ChangesetId| {
+        h.as_ref()
+            .and_then(|h| h.generation(id))
+            .or_else(|| ctx.client.get_changeset(&id).ok().map(|c| c.generation))
+    };
+
+    // As before: generation differences from the merge bases.
+    if let (Some(h), Some(Some(f))) = (head, target_fork) {
+        out.rel = (|| {
+            let low = gen(&history, f)?;
+            let ahead = gen(&history, base)?.saturating_sub(low);
+            if f == h {
+                return Some(Relation::Ahead(ahead));
+            }
+            let behind = gen(&history, h)?.saturating_sub(low);
+            Some(Relation::Diverged { ahead, behind })
+        })();
+    }
+    let ahead = match out.rel {
+        Some(Relation::Ahead(n) | Relation::Diverged { ahead: n, .. }) => Some(n),
+        _ => None,
+    };
+    if trunk {
+        out.not_on_trunk = ahead.and_then(|ahead| {
+            let own = match trunk_fork? {
+                Some(f) if f == base => 0,
+                Some(f) => gen(&history, base)?.saturating_sub(gen(&history, f)?),
+                None => ahead,
+            };
+            // A merge of the trunk also counts what the target already has.
+            Some(own.min(ahead))
+        });
+    }
+
+    out
 }
 
 /// The ref finished work lands on, as everywhere else in the CLI.
 const TRUNK: &str = "main";
-
-/// Of the `ahead` commits the target lacks, how many the trunk lacks too.
-/// `None` when the target is the trunk, or the trunk cannot be read.
-fn not_on_trunk(ctx: &Ctx, base: ChangesetId, ahead: u64) -> Option<u64> {
-    if ctx.wc.config.target_ref == TRUNK {
-        return None;
-    }
-    let head = ctx.client.get_ref(TRUNK).ok()?.target?;
-    let gen = |id| ctx.client.get_changeset(&id).ok().map(|c| c.generation);
-    let own = match ctx.client.merge_base(&base, &head).ok()?.base {
-        Some(f) if f == base => 0,
-        Some(f) => gen(base)?.saturating_sub(gen(f)?),
-        None => ahead,
-    };
-    // A merge of the trunk also counts what the target already has.
-    Some(own.min(ahead))
-}
 
 /// Renames among the working copy's deleted and added files. A server that
 /// refused a moment ago is not asked for each deleted file's contents; the
@@ -342,17 +461,21 @@ pub fn run(ctx: &Ctx) -> Result<i32> {
         let _ = ctx.client.notices_now();
     }
     let st = status(&ctx.wc)?;
-    let rel = ctx.wc.state.base.and_then(|b| relation(ctx, b));
+    let Counts {
+        rel,
+        not_on_trunk: own,
+        own: ahead_own,
+        target_missing,
+    } = ctx
+        .wc
+        .state
+        .base
+        .map(|b| counts(ctx, b))
+        .unwrap_or_default();
     let ahead = match rel {
         Some(Relation::Ahead(n) | Relation::Diverged { ahead: n, .. }) => Some(n),
         _ => None,
     };
-    let own = ctx
-        .wc
-        .state
-        .base
-        .zip(ahead)
-        .and_then(|(b, n)| not_on_trunk(ctx, b, n));
     let stashes = ctx.wc.state.stashes.len();
     let renames = renames(ctx, &st);
     let bisect = crate::bisect::BisectState::load(&ctx.wc.root)?;
@@ -395,6 +518,7 @@ pub fn run(ctx: &Ctx) -> Result<i32> {
             on_target: rel.as_ref().map(|r| matches!(r, Relation::OnTarget)),
             ahead,
             ahead_not_on_main: own,
+            ahead_own,
             behind: match rel {
                 Some(Relation::Diverged { behind, .. }) => Some(behind),
                 _ => None,
@@ -412,11 +536,22 @@ pub fn run(ctx: &Ctx) -> Result<i32> {
         Some(b) => outln!("base {} (target {target})", short(b)),
         None => outln!("no base yet (target {target})"),
     }
-    let of_those = match (own, ahead) {
-        (Some(0), _) => format!(" (all on {TRUNK})"),
-        (Some(own), Some(n)) if own < n => format!(" ({own} not on {TRUNK})"),
+    // The exact own count when known; else, as before, the generations.
+    let of_those = match (ahead_own, own, ahead) {
+        (Some(0), Some(0), _) => format!(" (all on {TRUNK})"),
+        (Some(0), _, _) => " (none of its own)".to_string(),
+        (Some(o), _, Some(n)) if o < n => format!(" ({o} of its own)"),
+        (Some(_), _, _) => String::new(),
+        (None, Some(0), _) => format!(" (all on {TRUNK})"),
+        (None, Some(own), Some(n)) if own < n => format!(" ({own} not on {TRUNK})"),
         _ => String::new(),
     };
+    if let (true, Some(o)) = (target_missing, ahead_own) {
+        outln!(
+            "{target} is not on the server yet; base has {} of its own",
+            plural(o as usize, "commit")
+        );
+    }
     match rel {
         Some(Relation::Ahead(n)) => outln!(
             "base is {} ahead of {target}{of_those}",
