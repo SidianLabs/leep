@@ -103,8 +103,22 @@ land on a review ref touching those files was told of it.
 A shared file now counts only when the default ref's head has it otherwise
 than the other ref's head: another content or another kind, where a file
 absent from both is the same. The comparison is made when a ref would be
-named, after it is found open, two tree lookups per shared file, at most 64
-files per answer (`MAX_COMPARED`, so at most 128 lookups however many refs
-there are). A file past that bound, or whose lookup fails, counts, so the
-notice stays when nothing is known. A ref with no file left is not named
-this time; nothing is cached, as the default ref can move.
+named, after it is found open, and covers at most 64 files per answer
+(`MAX_COMPARED`) however many refs there are. Each side is read in one
+batch (`Repo::files_at`): the head's root tree, then one batched tree read
+per directory level of the deepest shared path. The default ref's side is
+kept for the rest of the answer, so an answer naming three refs reads at
+most one root and one batch per level for each of them and for the
+default ref. The comparisons have a time limit of their own, measured
+from when the answer began: half the land's budget (25 ms of the 50 ms)
+for a land, 500 ms for `GET /v1/refs/{name}/overlaps`, which no land waits
+for but `leep status` gives 2 s. A file past the bound, one whose read
+fails, or one not read by the limit counts, so the notice stays when
+nothing is known and still goes out within the land's budget. A ref with
+no file left is not named this time; nothing is cached, as the default ref
+can move.
+
+A file the default ref has exactly as the other ref has it is left out
+even while the asker changes it too: the asker's land then meets that
+content on the default ref, as a conflict or a merge, so the overlap is
+no longer with work in flight.

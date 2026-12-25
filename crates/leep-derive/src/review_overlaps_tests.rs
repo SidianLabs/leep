@@ -682,3 +682,133 @@ async fn comparisons_stop_at_their_bound() {
     assert_eq!(found[0].count, Some(6));
     assert_eq!(found[0].untrusted.paths[0], files[MAX_COMPARED]);
 }
+
+/// Reads of one object, `target`, that wait for a minute or fail while
+/// `on`: what a cold cache on a slow or broken object store does to the
+/// comparisons, and to nothing else.
+#[derive(Default)]
+struct SlowTrees {
+    inner: leep_core::memory::MemoryBlobStore,
+    target: std::sync::Mutex<Option<Hash>>,
+    on: AtomicBool,
+    fail: AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl leep_core::BlobStore for SlowTrees {
+    async fn put_with_hash(&self, hash: Hash, data: bytes::Bytes) -> leep_core::Result<()> {
+        self.inner.put_with_hash(hash, data).await
+    }
+    async fn get(&self, hash: &Hash) -> leep_core::Result<Option<bytes::Bytes>> {
+        let hit = *self.target.lock().unwrap() == Some(*hash);
+        if hit && self.on.load(Ordering::SeqCst) {
+            if self.fail.load(Ordering::SeqCst) {
+                return Err(leep_core::Error::Storage("injected".into()));
+            }
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        }
+        self.inner.get(hash).await
+    }
+    async fn list_page(
+        &self,
+        after: Option<Hash>,
+        limit: usize,
+    ) -> leep_core::Result<Vec<leep_core::BlobMeta>> {
+        self.inner.list_page(after, limit).await
+    }
+    async fn delete(&self, hash: &Hash) -> leep_core::Result<()> {
+        self.inner.delete(hash).await
+    }
+}
+
+/// Two review refs on `a`, worked out by a second repository over the same
+/// stores (its caches cold for what comes after), and then main moved to a
+/// changeset with ref one's `a`: a comparison would leave ref one out, if
+/// main's root tree, the store's target, could be read. Returns (writer, reader, ref two's head).
+async fn compared_on_a_cold_store(budget: Duration) -> (Repo, Repo, Arc<SlowTrees>, ChangesetId) {
+    let blobs = Arc::new(SlowTrees::default());
+    let meta = Arc::new(leep_core::memory::MemoryMetaStore::new());
+    let w = Repo::new(blobs.clone(), meta.clone());
+    let reader = Repo::new(blobs.clone(), meta).with_review_overlap_budget(budget);
+    let m = base(&w).await;
+    review(&w, "review/one", m, &["a"], "bea").await;
+    let two = review(&w, "review/two", m, &["a"], "dan").await;
+    for _ in 0..2 {
+        reader
+            .review_overlaps_for("review/two", None)
+            .await
+            .unwrap();
+        settle(&reader).await;
+    }
+    let before = reader
+        .review_overlaps_for("review/two", None)
+        .await
+        .unwrap();
+    assert_eq!(
+        names(&before.notices),
+        vec![("review/one".into(), vec!["a".into()])],
+        "{before:?}"
+    );
+    let again = commit(
+        &w,
+        &[m],
+        &[("a", Some("x\n")), ("c", Some("main\n"))],
+        "again",
+    )
+    .await;
+    put_ref(&w, "main", again, "ada").await;
+    *blobs.target.lock().unwrap() = Some(w.root_tree(again).await.unwrap());
+    blobs.on.store(true, Ordering::SeqCst);
+    (w, reader, blobs, two)
+}
+
+/// Main's tree takes a minute to read: the comparisons stop at their own
+/// limit, half the land's budget, and the notice goes out within the
+/// budget with the file counted as before. The GET stops at its own limit
+/// too. The budget here is 2 s so that only the store's delay, not the
+/// machine's speed, decides.
+#[tokio::test]
+async fn a_slow_store_keeps_the_notice_within_the_budget() {
+    use crate::review_overlaps::GET_COMPARE_WINDOW;
+
+    let budget = Duration::from_secs(2);
+    let (_w, r, _blobs, two) = compared_on_a_cold_store(budget).await;
+    let started = std::time::Instant::now();
+    let found = r
+        .review_overlap_notices("review/two", two, Some("dan"))
+        .await;
+    let took = started.elapsed();
+    assert_eq!(names(&found), vec![("review/one".into(), vec!["a".into()])]);
+    assert!(took < budget, "{took:?}");
+    let started = std::time::Instant::now();
+    let listed = r.review_overlaps_for("review/two", None).await.unwrap();
+    assert_eq!(names(&listed.notices), names(&found));
+    assert!(
+        started.elapsed() < GET_COMPARE_WINDOW * 4,
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+/// A read of main's tree fails: the notice stays.
+#[tokio::test]
+async fn a_failed_lookup_keeps_the_notice() {
+    let (_w, r, blobs, two) = compared_on_a_cold_store(Duration::from_secs(30)).await;
+    blobs.fail.store(true, Ordering::SeqCst);
+    let found = r
+        .review_overlap_notices("review/two", two, Some("dan"))
+        .await;
+    assert_eq!(names(&found), vec![("review/one".into(), vec!["a".into()])]);
+}
+
+/// The control for the two above: with the store fast again, the same
+/// setup leaves ref one out.
+#[tokio::test]
+async fn a_cold_store_that_answers_leaves_the_ref_out() {
+    let (_w, r, blobs, two) = compared_on_a_cold_store(Duration::from_secs(30)).await;
+    blobs.on.store(false, Ordering::SeqCst);
+    assert!(r
+        .review_overlap_notices("review/two", two, Some("dan"))
+        .await
+        .is_empty());
+}

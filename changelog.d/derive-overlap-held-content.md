@@ -3,6 +3,7 @@
   no longer count a shared file whose content and kind the default ref's
   head already has as the other review ref has it: work that reached main
   without its history (a hand resolution through `leep_resolve_and_land`, a
-  cherry-pick) stops being named. At most 64 files are compared per answer;
-  a file past that, or whose lookup fails, still counts (ADR 0140,
-  amendment of 2026-12-25).
+  cherry-pick) stops being named. At most 64 files are compared per answer,
+  each side in one batched read, within 25 ms of a land's 50 ms (500 ms
+  for the GET); a file past that, whose lookup fails or that was not
+  compared in time still counts (ADR 0140, amendment of 2026-12-25).
