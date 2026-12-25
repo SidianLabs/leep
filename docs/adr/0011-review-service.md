@@ -303,8 +303,10 @@ new verdict by the same reviewer rewrites the row and settles it for that
 changeset and for copies that carry from it directly. A copy of a copy whose
 carry candidates still include the damaged origin stays refused until the
 reviewer gives a verdict on that copy, or on the origin. A missing row is
-still no review. `index-reviews` does not mark the index complete while such
-a row exists (ADR 0128, amendment of 2026-12-25). The review status, the review list (which shows
+still no review. `index-reviews` does not mark the index complete while a
+row that does not decode exists; a row that names another reviewer is kept
+among the marker's orphans, and a decision finds whose key it is (ADR 0128,
+amendment of 2026-12-25). The review status, the review list (which shows
 it as a rejection with this comment and timestamp 0), review requests'
 outcomes and the squash judgement read it the same way, and so does the
 carry of verdicts to a copy. Taking an approval back (`take_back`) skips

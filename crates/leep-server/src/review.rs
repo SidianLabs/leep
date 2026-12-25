@@ -377,11 +377,36 @@ impl ReviewService {
         ids: &[ChangesetId],
         seen: &mut CarryCache,
     ) -> Result<HashMap<ChangesetId, Vec<Review>>> {
-        let named = match self.index_marker(repo, seen).await? {
-            Some(complete) => repo.indexed_reviewers(&complete, ids).await?,
+        let complete = self.index_marker(repo, seen).await?;
+        let mut named = match &complete {
+            Some(complete) => repo.indexed_reviewers(complete, ids).await?,
             None => HashMap::new(),
         };
-        let (found, unread): (Vec<_>, Vec<_>) = ids.iter().partition(|id| named.contains_key(*id));
+        let (found, unread): (Vec<ChangesetId>, Vec<ChangesetId>) =
+            ids.iter().partition(|id| named.contains_key(*id));
+        // A row whose body names another reviewer than its key is among the
+        // marker's orphans under that other name, which hashes to another
+        // key, so the index names nobody for it. Find whose key it is among
+        // the names a decision looks up without the index: that reviewer's
+        // row is then read, and counts as one that cannot be read.
+        if let Some(complete) = complete.filter(|c| !c.orphans.is_empty()) {
+            let keys: HashSet<leep_core::Hash> =
+                complete.orphans.iter().map(|o| o.review_key).collect();
+            if seen.delegated.is_none() {
+                seen.delegated = Some(self.delegated(repo).await?);
+            }
+            let all = self.reviewers.iter().chain(seen.delegated.iter().flatten());
+            let all: Vec<&String> = all.collect();
+            for id in &found {
+                for name in &all {
+                    if keys.contains(&leep_core::review::review_key(*id, name)) {
+                        if let Some(names) = named.get_mut(id) {
+                            names.insert((*name).clone());
+                        }
+                    }
+                }
+            }
+        }
         self.note_counting(repo, named.values().flatten(), seen)
             .await?;
         let mut pairs: Vec<(ChangesetId, &str)> = Vec::new();

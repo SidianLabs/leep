@@ -10,7 +10,10 @@
   missing row is still no review. `leep-server index-reviews` no longer
   marks the review index complete past such a row, which it cannot index:
   it exits 1, and takes away a marker an earlier run left, so decisions go
-  on looking every reviewer up. Run it once more after upgrading.
+  on looking every reviewer up. Run it once more after upgrading. A row
+  that names another reviewer than its key stays among the marker's
+  orphans, and a decision now finds whose key it is and counts it as that
+  reviewer's rejection.
 - **Tests.** A signature row that does not decode is refused as
   `not_signed`, and long runs of damaged and missing ancestry and root
   tree rows in turn are read with a call depth that does not grow.

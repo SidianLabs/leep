@@ -386,8 +386,21 @@ A marker written by an older build stays in place until this build's
 `index-reviews` runs, and until then a decision does not see the damaged
 review; DEPLOY.md says to run it once after upgrading.
 
-A row whose reviewer no decision looks up (not a listed or delegated
-reviewer) also keeps the marker away, though it decides nothing. It names no
-one, so the output can give only its key, and `repair drop` refuses review
-rows; such a store stays without the marker, and decisions go on looking
-every reviewer up.
+Any review row that does not decode keeps the marker away, whether or not a
+decision would ever look its reviewer up. It names no one, so the output can
+give only its key, and `repair drop` refuses review rows: a row whose reviewer
+is no listed or delegated reviewer leaves the store without the marker for
+good, and decisions go on looking every reviewer up.
+
+A row that decodes but names another reviewer than its key (one damaged byte
+in a name) is different: the fill cannot match it, since its name hashes to
+another key, and keeps it among the marker's orphans under the wrong name, so
+the index does complete. A decision whose marker lists orphans therefore also
+hashes the changeset with each name it would look up without the index (the
+tokens file's reviewers and the live delegated ones) and compares the result
+with the orphans' keys; a match adds that name, its row is read, and, naming
+someone else, counts as a rejection by the key's reviewer (ADR 0011). This
+costs hashes and one read of the delegated roster per decision, only while
+the marker lists orphans, and covers markers older builds wrote. The fill's
+output says that an orphan is a review of a changeset that is not stored, or
+one whose row names another reviewer than its key.

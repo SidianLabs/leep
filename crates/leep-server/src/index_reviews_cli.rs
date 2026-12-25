@@ -137,9 +137,8 @@ async fn run(
             }
         }
         eprintln!(
-            "index-reviews: {unreadable} review row(s) cannot be read (they do not decode, or \
-             name another reviewer than their key), and a review without its index row would be \
-             missed, so the index is not marked complete{} and decisions go on looking every \
+            "index-reviews: {unreadable} review row(s) do not decode, and a review without its \
+             index row would be missed, so the index is not marked complete{} and decisions go on looking every \
              reviewer up. Such a review counts as a rejection: a land that meets it is refused \
              with a message naming its reviewer. Have that reviewer give the verdict again, which \
              rewrites the row, then run this again",
@@ -215,7 +214,9 @@ fn print_fill(r: &FillReport) {
     }
     for o in &r.orphans {
         outln!(
-            "  {REVIEW_KIND} {} by {} is of a changeset that is not stored",
+            "  {REVIEW_KIND} {} by {} is of a changeset that is not stored, or its row names \
+             another reviewer than its key (a decision finds whose key it is and counts it as a \
+             rejection)",
             o.review_key,
             o.reviewer
         );
@@ -508,6 +509,69 @@ mod tests {
                 .await
                 .unwrap();
             lands(&repo, kept).await.unwrap();
+        }
+    }
+
+    /// Bob's rejection is stored under his key with a body naming ann (one
+    /// damaged byte in a name still decodes). The fill cannot match it and
+    /// keeps it as an orphan under ann's name, so the index completes; a
+    /// decision used to read only ann then, and the land passed. Now it
+    /// finds that the orphan's key is bob's and refuses the land naming him.
+    /// The same holds for a marker an older build wrote with that orphan.
+    #[tokio::test]
+    async fn a_review_row_naming_another_reviewer_is_found_past_a_complete_index() {
+        for by_this_build in [true, false] {
+            let repo = unindexed().await;
+            let content = repo.put_blob(Bytes::from_static(b"1\n")).await.unwrap();
+            let cs = leep_core::Changeset {
+                parents: vec![],
+                author: "t".into(),
+                timestamp: 0,
+                message: "a file".into(),
+                changes: [(
+                    leep_core::RepoPath::new("a").unwrap(),
+                    leep_core::FileChange::Modify {
+                        content,
+                        kind: leep_core::FileKind::Regular,
+                        size: 2,
+                    },
+                )]
+                .into(),
+                extra: Default::default(),
+            };
+            let kept = repo.create_changeset(cs).await.unwrap();
+            old_review(&**repo.meta(), kept).await;
+            let wrong = Review {
+                reviewer: "ann".into(),
+                verdict: Verdict::Reject,
+                comment: String::new(),
+                timestamp: 8,
+            };
+            repo.meta()
+                .put_derived(
+                    REVIEW_KIND,
+                    &review_key(kept, "bob"),
+                    Bytes::from(wrong.encode()),
+                )
+                .await
+                .unwrap();
+            if by_this_build {
+                let feature = Recorded::default();
+                assert_eq!(run(&repo, &feature, false, false).await.unwrap(), EXIT_DONE);
+            } else {
+                let report = repo.fill_review_index(&|_| ()).await.unwrap();
+                repo.mark_review_index_complete(report.orphans)
+                    .await
+                    .unwrap();
+            }
+            let complete = repo.review_index_complete().await.unwrap().unwrap();
+            assert_eq!(complete.orphans.len(), 1);
+            assert_eq!(complete.orphans[0].review_key, review_key(kept, "bob"));
+            let refused = lands(&repo, kept).await.unwrap_err();
+            assert!(
+                refused.contains("has a review by bob that cannot be read; bob must give it again"),
+                "this build {by_this_build}: {refused}"
+            );
         }
     }
 }
