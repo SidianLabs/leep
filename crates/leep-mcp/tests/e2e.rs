@@ -187,6 +187,77 @@ fn delete_and_large_file_cap() {
     );
 }
 
+/// A file over the size the tool reads is left out, and one block too big
+/// for the answer is cut, each with a line no patch line can be, and a
+/// first line that says the patch is not whole.
+#[test]
+fn diff_says_what_it_leaves_out_or_cuts() {
+    let s = Server::new(config(&start_server()));
+    let lines =
+        |tag: &str, n: usize| -> String { (0..n).map(|i| format!("{tag} {i}\n")).collect() };
+    let land = |changes: Value| {
+        data(&commit(&s, json!({ "message": "m", "changes": changes })))["landed"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    // Over MAX_DIFF_FILE_BYTES (1 MiB) a side: left out, the rest shown.
+    land(
+        json!([{ "path": "huge.txt", "content": lines("old", 130_000) },
+                { "path": "small.txt", "content": "a\n" }]),
+    );
+    let id = land(
+        json!([{ "path": "huge.txt", "content": lines("new", 130_000) },
+                         { "path": "small.txt", "content": "b\n" }]),
+    );
+    let d = text(&call(&s, "leep_diff", json!({ "to": id })));
+    assert!(
+        d.starts_with("[leep_diff: this patch is not complete (1 file(s) left out); do not apply it as it is."),
+        "{d}"
+    );
+    assert!(
+        d.contains("\n[leep_diff: huge.txt left out: a side is over the 1 MiB this tool reads]\n"),
+        "{d}"
+    );
+    assert!(
+        d.contains("diff --git a/small.txt b/small.txt\n") && d.contains("-a\n+b\n"),
+        "{d}"
+    );
+
+    // Under 1 MiB, but its block is far over the answer's 256 KiB: cut at a
+    // line, and the file after it named as left out.
+    land(
+        json!([{ "path": "a_big.txt", "content": lines("old", 30_000) },
+                { "path": "b_after.txt", "content": "a\n" }]),
+    );
+    let id = land(
+        json!([{ "path": "a_big.txt", "content": lines("new", 30_000) },
+                         { "path": "b_after.txt", "content": "b\n" }]),
+    );
+    let d = text(&call(&s, "leep_diff", json!({ "to": id })));
+    assert!(d.len() < 256 * 1024 + 1024, "{} bytes", d.len());
+    assert!(
+        d.starts_with("[leep_diff: this patch is not complete (1 file(s) left out and one cut);"),
+        "{}",
+        &d[..200]
+    );
+    let note = d
+        .find("\n[leep_diff: a_big.txt cut after ")
+        .expect("cut note");
+    assert!(d[note..].contains("\n[leep_diff: 1 more file(s) left out]\n"));
+    assert!(
+        !d.contains("b_after.txt b/"),
+        "the file after the cut is not shown"
+    );
+    // Every line before the note is a whole patch line.
+    let body = &d[d.find("diff --git").unwrap()..=note];
+    assert!(
+        body.lines()
+            .all(|l| l.starts_with(['d', 'i', '-', '+', '@', ' '])),
+        "{body}"
+    );
+}
+
 #[test]
 fn conflict_is_reported_then_resolved_retry_lands() {
     let s = Server::new(config(&start_server()));
@@ -725,7 +796,10 @@ fn renames_in_diff_and_follow_in_log() {
 
     // Off by default: the delete and the add, as before.
     let d = text(&call(&s, "leep_diff", json!({ "to": second })));
-    assert!(d.contains("diff --leep a/old.txt b/old.txt"), "{d}");
+    assert!(
+        d.contains("diff --git a/old.txt b/old.txt\ndeleted file mode 100644\n"),
+        "{d}"
+    );
     assert!(!d.contains("rename from"), "{d}");
 
     let d = text(&call(
@@ -733,9 +807,12 @@ fn renames_in_diff_and_follow_in_log() {
         "leep_diff",
         json!({ "to": second, "renames": true }),
     ));
-    assert!(d.contains("diff --leep a/old.txt b/dir/new.txt\n"), "{d}");
     assert!(
-        d.contains("rename from old.txt\nrename to dir/new.txt\nsimilarity index 9"),
+        d.starts_with("diff --git a/old.txt b/dir/new.txt\nsimilarity index 9"),
+        "{d}"
+    );
+    assert!(
+        d.contains("rename from old.txt\nrename to dir/new.txt\n"),
         "{d}"
     );
     assert!(d.contains("+more\n") && !d.contains("b/old.txt"), "{d}");

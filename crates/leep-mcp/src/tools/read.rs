@@ -9,7 +9,6 @@ use leep_core::changeset::{EXTRA_AGENT_MODEL, EXTRA_AGENT_SESSION};
 use leep_core::{ChangesetId, FileKind, RepoPath};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
-use similar::TextDiff;
 
 use super::commit::non_empty;
 use super::{
@@ -363,92 +362,76 @@ impl Server {
         } else {
             self.client.diff(from.as_ref(), &to, prefix)?
         };
-        let entries = resp.entries;
-        if entries.is_empty() {
+        if resp.entries.is_empty() {
             return Ok(ToolOutput::text("No differences."));
         }
+        let files = leep_cli::commands::diff::pending(&resp);
         let mut out = String::new();
-        let mut cut = false;
-        for e in &entries {
+        let (mut left_out, mut cut) = (0usize, false);
+        for (i, f) in files.iter().enumerate() {
+            let name = leep_cli::fmt::quote_path("", f.path);
             if out.len() >= MAX_TEXT_BYTES {
-                cut = true;
-                break;
-            }
-            let path = e.path.as_str();
-            // A rename replaces its delete and add, shown at the new path.
-            if e.new.is_none() && resp.renames.iter().any(|r| r.from == e.path) {
-                continue;
-            }
-            let moved = resp
-                .renames
-                .iter()
-                .find(|r| r.to == e.path && e.old.is_none());
-            let old_file = match moved {
-                Some(r) => entries
-                    .iter()
-                    .find(|d| d.path == r.from)
-                    .and_then(|d| d.old.clone()),
-                None => e.old.clone(),
-            };
-            let old_path = moved.map_or(path, |r| r.from.as_str());
-            let _ = writeln!(out, "diff --leep a/{old_path} b/{path}");
-            if let Some(r) = moved {
+                left_out += files.len() - i;
                 let _ = writeln!(
                     out,
-                    "rename from {}\nrename to {path}\nsimilarity index {}%",
-                    r.from, r.similarity
+                    "[leep_diff: {} more file(s) left out: the answer holds at most {} KiB]",
+                    files.len() - i,
+                    MAX_TEXT_BYTES / 1024
                 );
+                break;
             }
-            if moved.is_some_and(|r| r.exact) {
-                continue;
-            }
-            let too_big = [&old_file, &e.new]
-                .into_iter()
-                .flatten()
-                .any(|f| f.size > MAX_DIFF_FILE_BYTES);
+            let too_big = f.prints_content()
+                && [f.old, f.new]
+                    .into_iter()
+                    .flatten()
+                    .any(|x| x.size > MAX_DIFF_FILE_BYTES);
             if too_big {
-                out.push_str("(file too large to diff)\n");
+                left_out += 1;
+                let _ = writeln!(
+                    out,
+                    "[leep_diff: {name} left out: a side is over the {} MiB this tool reads]",
+                    MAX_DIFF_FILE_BYTES / (1024 * 1024)
+                );
                 continue;
             }
-            let old = self.side(old_file.as_ref())?;
-            let new = self.side(e.new.as_ref())?;
-            let (Some(old), Some(new)) = (old, new) else {
-                out.push_str("Binary files differ\n");
+            let block = f.item(|x| self.blob(&x.content))?.text();
+            let room = MAX_TEXT_BYTES - out.len();
+            if block.len() <= room {
+                out.push_str(&block);
                 continue;
-            };
-            let (from_name, to_name) = (
-                if old_file.is_some() {
-                    format!("a/{old_path}")
-                } else {
-                    "/dev/null".into()
-                },
-                if e.new.is_some() {
-                    format!("b/{path}")
-                } else {
-                    "/dev/null".into()
-                },
+            }
+            // Whole lines only, so the note starts a line of its own.
+            let keep = block[..room].rfind('\n').map_or(0, |n| n + 1);
+            out.push_str(&block[..keep]);
+            cut = true;
+            let _ = writeln!(
+                out,
+                "[leep_diff: {name} cut after {keep} of {} bytes: the answer holds at most {} KiB]",
+                block.len(),
+                MAX_TEXT_BYTES / 1024
             );
-            let d = TextDiff::from_lines(old.as_str(), new.as_str());
-            out.push_str(
-                &d.unified_diff()
-                    .context_radius(3)
-                    .header(&from_name, &to_name)
-                    .to_string(),
-            );
+            let rest = files.len() - i - 1;
+            if rest > 0 {
+                left_out += rest;
+                let _ = writeln!(out, "[leep_diff: {rest} more file(s) left out]");
+            }
+            break;
         }
-        if cut {
-            out.push_str("\n[diff truncated; narrow with `prefix`]\n");
+        if left_out > 0 || cut {
+            let what = match (left_out, cut) {
+                (0, _) => "a file is cut".to_string(),
+                (n, false) => format!("{n} file(s) left out"),
+                (n, true) => format!("{n} file(s) left out and one cut"),
+            };
+            out.insert_str(
+                0,
+                &format!(
+                    "[leep_diff: this patch is not complete ({what}); do not apply it as it \
+                     is. Narrow it with `prefix`.]\n"
+                ),
+            );
         }
         Ok(ToolOutput::text(out))
-    }
-
-    /// File text for one side of a diff: empty if absent, `None` if binary.
-    fn side(&self, f: Option<&FileInfo>) -> Result<Option<String>, ToolError> {
-        let Some(f) = f else {
-            return Ok(Some(String::new()));
-        };
-        let bytes = self.blob(&f.content)?;
-        Ok(as_text(&bytes).map(str::to_string))
     }
 
     pub(super) fn search(&self, args: Value) -> ToolResult {

@@ -462,10 +462,14 @@ pub fn definitions() -> Vec<Value> {
         tool(
             "leep_diff",
             "Diff revisions",
-            "Unified diff between two revisions for text files; binary files are listed only. If \
-             `from` is omitted, `to` is compared with its first parent (the changes `to` made). \
-             With `renames`, a deleted and an added file that are mostly the same show as one \
-             rename (git-style headers, then the content diff).",
+            "The patch between two revisions, as `leep diff FROM TO` and `git diff -M` print it \
+             (docs/CLI.md, \"The diff format\"): a `diff --git` block per file with git's header \
+             lines, then hunks; a binary file is `Binary files ... differ`. If `from` is omitted, \
+             `to` is compared with its first parent (the changes `to` made). With `renames`, a \
+             deleted and an added file that are mostly the same show as one rename. Lines that \
+             start `[leep_diff:` are not patch lines: they say a file was left out or cut to keep \
+             the answer small, and the first line then says the patch is not complete and must \
+             not be applied as it is; narrow it with `prefix`.",
             json!({
                 "type": "object",
                 "properties": {

@@ -1031,13 +1031,17 @@ changeset, from the server's message; `@` when it names none) and this.
 ## The diff format
 
 `leep diff` (of the working copy, `REV`, `FROM TO` or `A...B`), `leep show
--p` and `leep review show --diff` print one format: what `git diff -M`
+-p`, `leep review show --diff` and the MCP tool `leep_diff` print one
+format: what `git diff -M`
 prints with `core.quotePath=false`
 ([ADR 0142](adr/0142-diffs-print-as-git-does.md)). `git apply` and
 `leep apply` take it. With the same options, the same change prints the
 same text from every command and source. The options differ: `--binary`
 is only on `leep diff`, and `--no-renames` and `-M` change which files
-pair as renames, and so the text.
+pair as renames, and so the text. `leep_diff` has no `--binary`, finds
+renames only when asked (`renames`), and leaves out a file over 1 MiB a
+side or what passes 256 KiB, saying so on lines that start `[leep_diff:`
+(docs/MCP.md).
 
 A patch is a list of blocks, one per changed file. Each starts with
 `diff --git a/OLD b/NEW`, then the header lines that apply, in this order:
