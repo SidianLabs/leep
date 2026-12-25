@@ -499,6 +499,49 @@ conflict, a commit of the branch that undoes part of the squashed ref.
   own commits onto a new ref is the safe way whenever the lower ref has
   been squashed.
 
+## Amendment (2026-12-25): what a merge over a squash says afterwards
+
+The bases stay as they are. `merge_bases` changes nothing. No row and no
+base is inferred from equal trees. What changes is what the client says
+after a merge or a squash, from requests it already makes:
+
+- When a merge counted a squash (`bases` is one changeset other than
+  `base`, and `squash` names it), `leep merge` reads the other side's last
+  200 changesets (`GET /v1/log`) and looks for a standing revert of that
+  squash by `leep.revert_of`, with ADR 0135's rules. When it finds one, and
+  this side does not hold it (one more merge-base, a plain one), the merged
+  files do not hold the squash's changes. Against the plain base they
+  would have stayed. Neither result is silently right, so the merge
+  finishes and names the squash, the revert and `leep revert ID`. The note
+  says only what the merged files lack, not that the merge took the changes
+  out: this side may have undone them itself, and a search for its own
+  reverts would never be complete. A conflicted merge says the result will
+  lack them, and that the revert works once the merge is committed. A merge
+  can be undone, so a stop would only need a flag to get past it. The
+  server names one squash per merge, so the note does not read as if it
+  were the only one.
+- When a merge conflicts and `squashes_counted` is false, one line says the
+  server's merges do not count squashes yet.
+- `leep land --squash`, when `squashes_counted` is true and the squash
+  holds more than one changeset, reads `GET /v1/refs` once. For each
+  review ref other than the branch whose head is among the changesets
+  landed, it makes one `merge-base?squashes=1` of that head and the
+  target's head, at most 8 such refs. The ref's changesets in the range,
+  less the counted base's history (what landed as its squash), are named:
+  work the lower ref got after it landed, or the part that did not land.
+  Without that request the list would name the lower ref's landed commits,
+  whose ids are not on the target. A ref whose head is not in the range is
+  not found, so the note never says that nothing else is another ref's.
+  The land goes on in every case. A failed refs list is said only in
+  `--json`; a failed lookup for a ref that was found gets a line.
+- All the lookups of one command share one limit of 5 seconds, sent once
+  each like the review-overlap lookups. A lookup past the limit counts as
+  failed, so on a hung server the notes add at most 5 seconds to a command,
+  not the client's 300 s per request. The merge request itself and the
+  reads a squash needs keep their own, longer limits.
+
+No `/v1` field changes. The new `--json` fields are the CLI's own.
+
 ## Related
 A private review ref, readable by named identities only, has been suggested. A
 squash of one could use the same row. But the row would then name changesets

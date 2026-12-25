@@ -19,7 +19,7 @@ use leep_core::{outln, Changeset, ChangesetId, FileChange, RepoPath};
 
 use super::commit::{self, with_trailers, CommitArgs};
 use super::land::{land_creating, land_json, review_guidance, session_line};
-use super::review_range::{landing_range, RANGE_CAP};
+use super::review_range::{landing_range, Range, RANGE_CAP};
 use super::{land_check, print_json, Ctx};
 use crate::client::LogQuery;
 use crate::error::{CliError, ErrorKind, Result};
@@ -177,7 +177,7 @@ fn squash_and_land(
 ) -> Result<i32> {
     let branch = branch.to_string();
     let given = given.to_string();
-    let (id, checked) = match unanswered(ctx, tip, target) {
+    let (id, checked, others) = match unanswered(ctx, tip, target) {
         Some(id) => {
             eprintln!(
                 "the last squash of {} onto {target} got no answer; sending {} again",
@@ -188,10 +188,10 @@ fn squash_and_land(
                 Some(_) => Some(check_unanswered(ctx, id, tip, target, &given, args)?),
                 None => None,
             };
-            (id, checked)
+            (id, checked, crate::held_squash::Others::default())
         }
         None => match prepare(ctx, &branch, tip, target, &given, args, Run::Land)? {
-            Prepared::Squash(id, checked) => (id, checked),
+            Prepared::Squash(id, checked, others) => (id, checked, others),
             Prepared::Unstored(_) => {
                 return Err(CliError::server(
                     "leep made a squash it did not store; nothing landed",
@@ -221,6 +221,9 @@ fn squash_and_land(
         );
     }
     if !ctx.json {
+        for line in others.lines(target) {
+            eprintln!("{line}");
+        }
         eprintln!("landing {} on {target}", short(id));
     }
     let result = land_creating(ctx, id, target, false);
@@ -236,6 +239,7 @@ fn squash_and_land(
             if ctx.json {
                 let mut v = land_json(&resp, target)?;
                 v["squashed"] = serde_json::json!({ "ref": branch, "head": tip, "changeset": id });
+                others.add_json(&mut v);
                 add_moved(&mut v, branch_moved);
                 print_json(&v)?;
             } else {
@@ -373,7 +377,8 @@ fn check_unanswered(
     let (checked, cs) = check_recorded(ctx, id, onto, tip, Default::default())?;
     let cargs = args.as_commit();
     let author = commit::author(ctx, &cargs)?;
-    let message = squash_message(ctx, tip, target, given, &cargs)?;
+    let range = landing_range(&ctx.remote(), tip, target)?;
+    let message = squash_message(ctx, &range, given, &cargs)?;
     let mut differs = Vec::new();
     if cs.author != author {
         differs.push(format!(
@@ -425,14 +430,8 @@ fn squash_changes(entries: Vec<DiffEntry>) -> BTreeMap<RepoPath, FileChange> {
 
 /// The message of the squash of `tip`: `given`, with the branch's
 /// `Co-Authored-By` trailers and those the command adds.
-fn squash_message(
-    ctx: &Ctx,
-    tip: ChangesetId,
-    target: &str,
-    given: &str,
-    cargs: &CommitArgs,
-) -> Result<String> {
-    let mut trailers = co_authors(ctx, tip, target)?;
+fn squash_message(ctx: &Ctx, range: &Range, given: &str, cargs: &CommitArgs) -> Result<String> {
+    let mut trailers = co_authors(ctx, range)?;
     trailers.extend(commit::trailers(ctx, cargs)?);
     Ok(with_trailers(given, &trailers))
 }
@@ -450,8 +449,9 @@ fn unanswered(ctx: &Ctx, tip: ChangesetId, target: &str) -> Option<ChangesetId> 
 
 /// What [`prepare`] found to land.
 enum Prepared {
-    /// The squash, and with `--sign` its checked id.
-    Squash(ChangesetId, Option<Checked>),
+    /// The squash, with `--sign` its checked id, and for a land what it
+    /// lands of other review refs.
+    Squash(ChangesetId, Option<Checked>, crate::held_squash::Others),
     /// For a check: the squash a land would make, not stored.
     Unstored(Changeset),
     /// A squash would land a changeset that changes nothing.
@@ -577,7 +577,21 @@ fn prepare(
         )));
     }
 
-    let message = squash_message(ctx, tip, target, message, cargs)?;
+    let range = landing_range(&ctx.remote(), tip, target)?;
+    let message = squash_message(ctx, &range, message, cargs)?;
+    // Only a land says what else it lands: a check prints the squash's own.
+    let others = match run {
+        Run::Land => crate::held_squash::other_refs(
+            ctx,
+            branch,
+            target,
+            head,
+            &range,
+            found.squashes_counted,
+            crate::held_squash::Budget::start(),
+        ),
+        Run::Check { .. } => Default::default(),
+    };
     // A check signs nothing.
     let signing = args.sign.is_some() && !checking;
     // Asked first only when signing, which also compares it.
@@ -606,7 +620,7 @@ fn prepare(
                 } else {
                     None
                 };
-                return Ok(Prepared::Squash(id, checked));
+                return Ok(Prepared::Squash(id, checked, others));
             }
         }
     }
@@ -656,7 +670,7 @@ fn prepare(
             short(id)
         );
     }
-    Ok(Prepared::Squash(id, checked))
+    Ok(Prepared::Squash(id, checked, others))
 }
 
 /// Store the squash with the claim that it holds `tip` (ADR 0129), so a
@@ -768,7 +782,7 @@ pub fn check(ctx: &mut Ctx, target: Option<&str>, args: &SquashArgs) -> Result<i
     let (id, unstored) = match unanswered(ctx, tip, target) {
         Some(id) => (id, None),
         None => match prepare(ctx, &branch, tip, target, &given, args, run)? {
-            Prepared::Squash(id, _) => (id, None),
+            Prepared::Squash(id, _, _) => (id, None),
             Prepared::Unstored(cs) => (cs.id(), Some(cs)),
             Prepared::Already { head, why } => {
                 return already_there(ctx, &branch, tip, target, head, why, moved, true)
@@ -1101,8 +1115,7 @@ fn rebased_text(
 
 /// The `Co-Authored-By` trailers of the branch's own commits, oldest first
 /// and once each: a squash keeps the credit of everyone who worked on it.
-fn co_authors(ctx: &Ctx, tip: ChangesetId, target: &str) -> Result<Vec<String>> {
-    let range = landing_range(&ctx.remote(), tip, target)?;
+fn co_authors(ctx: &Ctx, range: &Range) -> Result<Vec<String>> {
     if range.truncated {
         eprintln!(
             "warning: more than {RANGE_CAP} changesets; Co-Authored-By trailers of the oldest \
