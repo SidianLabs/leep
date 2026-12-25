@@ -29,10 +29,13 @@ jobs:
     env:
       LEEP_SWEEP_BUILD_TIMEOUT: 60m
       LEEP_SWEEP_TIMEOUT: 120m
-      # Frames are what the sweep reads; line tables keep inlined ones at a
-      # fraction of full debug info's size (as in rust.yml).
-      CARGO_PROFILE_DEV_DEBUG: line-tables-only
-      CARGO_PROFILE_TEST_DEBUG: line-tables-only
+      # Frames are what the sweep reads, and allow.txt names them by path.
+      # Without debug info they come from the symbol table, which has the
+      # paths, and the build is the smallest. Line tables (as in rust.yml)
+      # name functions without their paths, so no line can match; the
+      # script stops early when it sees that.
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
     steps:
       - uses: actions/checkout@v7
       - run: rustup show active-toolchain || rustup toolchain install
