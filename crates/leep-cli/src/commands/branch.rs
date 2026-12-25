@@ -419,25 +419,48 @@ fn delete_branch(ctx: &Ctx, name: &str, force: bool) -> Result<i32> {
         .get_ref(name)?
         .target
         .ok_or_else(|| CliError::not_found(format!("branch {name} does not exist")))?;
+    // A branch landed with `land --squash` is in the target only as the
+    // squash: deleting it is safe when that squash holds its tip and
+    // stands (ADR 0129), and only then.
+    let mut squash = None;
     if !force {
-        let merged = match ctx.client.get_ref(target)?.target {
+        let target_head = ctx.client.get_ref(target)?.target;
+        let merged = match target_head {
             Some(t) => contained_in(ctx, head, t)?,
             None => false,
         };
         if !merged {
-            return Err(CliError::user(format!(
-                "branch {name} is not fully merged into {target}; \
-                 use `leep branch -D {name}` to delete it anyway"
-            )));
+            let held = match target_head {
+                Some(t) => crate::held_squash::squashed_tip(ctx, head, t),
+                None => crate::held_squash::SquashedTip::NotHeld,
+            };
+            if let Some(why) = held.refusal(name, target) {
+                return Err(CliError::user(why));
+            }
+            if let crate::held_squash::SquashedTip::Holds { squash: s } = held {
+                squash = Some(s);
+            }
         }
     }
     swap(ctx, name, Some(head), None, || {
         format!("branch {name} moved while deleting it (409 conflict); run `leep branch` and retry")
     })?;
     if ctx.json {
-        print_json(&serde_json::json!({ "name": name, "deleted": head }))?;
+        let mut v = serde_json::json!({ "name": name, "deleted": head });
+        if let Some(s) = squash {
+            v["squash"] = serde_json::json!(s);
+        }
+        print_json(&v)?;
     } else {
-        outln!("Deleted branch {name} (was {})", short(head));
+        match squash {
+            Some(s) => outln!(
+                "Deleted branch {name} (was {}); {} holds it as squash {}",
+                short(head),
+                one_line(target),
+                short(s)
+            ),
+            None => outln!("Deleted branch {name} (was {})", short(head)),
+        }
     }
     Ok(0)
 }

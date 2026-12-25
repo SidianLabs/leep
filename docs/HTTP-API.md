@@ -31,6 +31,7 @@ Blobs, changesets, and reads of the history they make.
 | GET  | `/v1/last-change/{id}?path=p` | – | [`LastChangeResponse`](#lastchangeresponse) (the newest changeset reachable from `id` that changed file or directory `p`, answered from the path-history index; a deleted path answers with the deleting changeset; 404 if `p` never existed) |
 | GET  | `/v1/diff?from=a&to=b&prefix=dir&renames=bool&rename_threshold=n&limit=n&after=cursor` | – | [`DiffResponse`](#diffresponse) (`from` omitted = empty tree; `renames=true` adds detected renames, `rename_threshold` is 0 to 100 and defaults to 50, anything else is 400; ADR 0016. `limit` and `after` page `entries` as for `/v1/files`; each rename rides on the page holding its `to` entry) |
 | GET  | `/v1/blame/{id}?path=p` | – | [`BlameResponse`](#blameresponse) (with per-changeset [`ChangesetSummary`](#changesetsummary)) |
+| GET  | `/v1/log/{id}/lines?path=p&start=s&end=e&limit=n&after=cursor` | – | [`LineLogResponse`](#linelogresponse) (the changesets that changed lines `s` to `e` of file `p`, newest first, through renames and merges, each with the range's text before and after; `limit` defaults to 100, capped at 1000; a page also ends at 64 MiB read, 5 s or 4 MiB of text, after at least one step; a range past the end, a file that is not text, or a bad `after` is 400; a blame-class read; servers that list `line-log` in `features`; ADR 0144) |
 | GET  | `/v1/provenance/{id}?path=prefix&limit=n` | – | [`ProvenanceResponse`](#provenanceresponse) (who and what made the changesets reachable from `id`; `limit` defaults to 10000, capped at 10000) |
 | GET  | `/v1/search/{rev}?q=text&regex=bool&i=bool&path=dir&glob=g&limit=n&after=cursor` | – | [`SearchResponse`](#searchresponse) (`rev` = ref name or full id; `limit` defaults to 100, capped at 1000; booleans are `true` or `false`; a bad regex is 400, an unknown `rev` 404; `after` is a page cursor) |
 | GET  | `/v1/merge-base?a=x&b=y[&squashes=1]` | – | [`MergeBaseResponse`](#mergebaseresponse) (`base` counts no squash; with `squashes=1`, `bases`, `squash` and `squashes_counted` say what `leep merge` counts, ADR 0129) |
@@ -50,7 +51,7 @@ Moving refs, landing, merging and rebasing, and the checks that gate a land.
 | GET  | `/v1/changesets/{id}/checks?ref=r` | – | [`ChecksResponse`](#checksresponse) (the newest result of every check the server knows by name, and the green refs that hold the changeset; with `ref`, also the checks the checks policy requires for that ref, by name or pattern, and the ones with no result on the changeset) |
 | GET  | `/v1/refs/{name}/checks` | – | [`RefChecksResponse`](#refchecksresponse) (the ref's head, its known-good `green/<name>`, how far green is behind, and whether the head is red; 404 if the ref does not exist; a ref literally named `{name}/checks` is answered as that ref only when `name` does not exist; ADR 0091) |
 | GET  | `/v1/refs/{name}/culprits?bad=rev&good=rev&limit=n&before=seq` | – | [`CulpritsResponse`](#culpritsresponse) (suspects: the lands in the range, the ref log entries of `name` above `good` up to the one that brought `bad`, newest first; `limit` defaults to 100, capped at 500, and `before` pages by the previous page's `next`; finding `bad`'s entry reads at most 1024 entries (`truncated`); `good` defaults to `green/<name>` and `bad` to the head; never a verdict: a land whose test fails only together with a later one shows that later one as a suspect too; 400 if `bad` is at or below green (without `good`), `good` is not below `bad`, or `bad` is not on the ref; a ref literally named `{name}/culprits` is answered as that ref only when `name` does not exist; ADR 0091) |
-| GET  | `/v1/refs/{name}/overlaps` | – | [`ReviewOverlapsResponse`](#reviewoverlapsresponse) (the open `review/` refs moved in the last 14 days that change files `name` changes against its fork from the default ref, as the `review_ref` notices a land on it carries: at most three, most recently moved first, leaving out refs below or above it in one stack and refs the default ref holds (a ref found held stays out until it moves, even if the default ref moves back below it); only each ref's first 2,000 changed paths, in path order, are compared; `pending` while some refs are still being worked out in the background, which can last as long as the server is busy or the default ref does not exist, so a client limits how long it asks; empty for the default ref and refs outside `review/`; 404 if the ref does not exist; counts against the `log_filtered` read class; a ref literally named `{name}/overlaps` is answered as that ref only when `name` does not exist; ADR 0140) |
+| GET  | `/v1/refs/{name}/overlaps` | – | [`ReviewOverlapsResponse`](#reviewoverlapsresponse) (the open `review/` refs moved in the last 14 days that change files `name` changes against its fork from the default ref, as the `review_ref` notices a land on it carries: at most three, most recently moved first, leaving out refs below or above it in one stack and refs the default ref holds (a ref found held stays out until it moves, even if the default ref moves back below it); a shared file counts only when the default ref's head has it otherwise (content or kind; absent from both is the same), compared after the notices are worked out, at most 64 files per answer, within 500 ms of the request here and within 40 ms of the 50 ms a land waits, a file past them, whose lookup fails or not compared in time counting; only each ref's first 2,000 changed paths, in path order, are compared; `pending` while some refs are still being worked out in the background, which can last as long as the server is busy or the default ref does not exist, so a client limits how long it asks; empty for the default ref and refs outside `review/`; 404 if the ref does not exist; counts against the `log_filtered` read class; a ref literally named `{name}/overlaps` is answered as that ref only when `name` does not exist; ADR 0140) |
 | POST | `/v1/merge` | [`MergeRequest`](#mergerequest) | [`MergeResponse`](#mergeresponse) |
 | POST | `/v1/rebase` | [`RebaseRequest`](#rebaserequest) | [`RebaseResponse`](#rebaseresponse) |
 | POST | `/v1/landed-copies` | [`LandedCopiesRequest`](#landedcopiesrequest) | [`LandedCopiesResponse`](#landedcopiesresponse) (for each changeset, the server's rebased copy of it that `onto`'s history already holds, found as a land finds one; needs a write token, like `/v1/rebase`; at most `1024` changesets, else 400; 404 if `onto` or an asked changeset is unknown; 400 when a copy's chain of copies is too long to follow and 500 when a row on it is damaged, as for a land; advertised as `landed-copies`; ADR 0135) |
@@ -1848,6 +1849,97 @@ pub struct LastChangeResponse {
     pub answered_at: Option<ChangesetId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub behind: Option<u64>,
+}
+```
+
+### LineLogEntry
+
+One changeset that changed the range.
+
+```rust
+pub struct LineLogEntry {
+    pub changeset: ChangesetInfo,
+    /// The file's name in this changeset.
+    pub path: RepoPath,
+    /// Its name in the parent the change is shown against, where that
+    /// differs (a rename).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<RepoPath>,
+    /// This changeset created the file: no parent has it (under this name
+    /// or a rename's source). An entry whose parents' versions could not be
+    /// read (see [`LineLogResponse::stops`]) also shows its lines whole,
+    /// but is not `created`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub created: bool,
+    /// The parts of the range that changed, in order, against the first
+    /// parent whose version could be read.
+    pub ranges: Vec<LineRange>,
+}
+```
+
+### LineLogResponse
+
+The history of a range of lines: `GET /v1/log/{id}/lines?path=P&start=S
+&end=E[&limit=N][&after=CURSOR]` (ADR 0144). Each changeset that changed
+a line of the range, newest first by generation, followed back through
+edits, renames and merges as blame follows a file (ADR 0065). A merge
+that took the range unchanged from a parent is not an entry. Lines count
+from 1 and `end` is inclusive; a range past the file's end, a file that
+is not text, or a bad cursor is 400. A page ends at `limit` entries
+(default 100, at most 1000), 64 MiB of versions read, 5 s, or 4 MiB of
+range text, whichever comes first, and always holds at least one
+version's step, so each `next` moves on.
+
+```rust
+pub struct LineLogResponse {
+    pub entries: Vec<LineLogEntry>,
+    /// Lines of history this page ended before the file's creation, and
+    /// why.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stops: Vec<LineLogStop>,
+    /// Send as `after`, with the same query, for the next page; absent when
+    /// the walk is done.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
+    /// Always absent: a range is never answered at an older changeset,
+    /// whose line numbers would differ. Kept for the shape blame has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answered_at: Option<ChangesetId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub behind: Option<u64>,
+}
+```
+
+### LineLogStop
+
+A line of history the walk did not follow to the file's creation.
+
+```rust
+pub struct LineLogStop {
+    /// The changeset whose version it did not go into, or past.
+    pub changeset: ChangesetId,
+    /// `not_text` (the version is not UTF-8), `too_large` (over 16 MiB),
+    /// `walk_limit` (blame's bound on followed merges and renames cut it),
+    /// or `too_many_lines` (over 64 versions, or 16 separate ranges in one,
+    /// were open at once). Clients print a reason they do not know as it is.
+    pub reason: String,
+}
+```
+
+### LineRange
+
+A part of the range on both sides of one change: its lines, each with
+its line ending, in the parent's version (`old`, from line `old_start`)
+and this changeset's (`new`, from `new_start`). An empty `old` means the
+lines were inserted after parent line `old_start`, as in a unified diff's
+`-N,0`.
+
+```rust
+pub struct LineRange {
+    pub old_start: u32,
+    pub new_start: u32,
+    pub old: Vec<String>,
+    pub new: Vec<String>,
 }
 ```
 

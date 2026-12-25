@@ -34,7 +34,7 @@ async fn modify(r: &Repo, data: &[u8]) -> FileChange {
     }
 }
 
-fn changeset(
+pub(crate) fn changeset(
     parents: &[ChangesetId],
     changes: BTreeMap<RepoPath, FileChange>,
     msg: &str,

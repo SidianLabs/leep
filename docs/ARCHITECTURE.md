@@ -549,6 +549,20 @@ middleware puts a `ReadPermit` in the request's extensions), so detached
 work still counts against the class. At most `2 × max(2, cores)` blames run
 detached; past that a blame runs inline and ends with its request.
 
+**The history of a range of lines** ([ADR 0144](adr/0144-history-of-a-range-of-lines.md)).
+`GET /v1/log/{id}/lines` (`line_log.rs`) builds blame's graph of the
+file's versions and goes down it newest generation first, keeping the line
+spans followed at each version. Each version is diffed against its
+parents' versions with blame's diff, runs of changes taken as one block: a
+parent the spans are unchanged in takes them all and the version is not
+listed; otherwise the version is an entry, shown against its first parent,
+and every parent is followed. A version reached from two children is
+visited once with both children's spans. A page ends at its entry limit,
+64 MiB read, 5 s or 4 MiB of text, after at least one version; its cursor
+holds the open versions, and is checked against the graph the next
+request builds. Reads go through `reads::may_read`, the one check for who
+may read what, which answers yes while there are no per-path read rights.
+
 **Blames kept current** ([ADR 0083](adr/0083-keep-blames-of-tracked-files-current.md)).
 Every answered blame tracks its path in memory (`blame_warm::BlameTracker`,
 at most `--warm-blame-paths`, each for 30 minutes after its last blame). A
@@ -2421,7 +2435,12 @@ a second kind of mutable state beside refs, behind its own trait,
   per head in a byte-limited memory cache and worked out in the
   background, two at a time and only with a free `log_filtered` permit; a
   land waits at most 50 ms and never changes its answer. Stacked refs, refs
-  the default ref holds and refs that moved since are left out.
+  the default ref holds and refs that moved since are left out, and so is a
+  shared file the default ref's head already has as the other ref has it
+  (compared after the notices are worked out, at most 64 files per
+  answer, each side in one batched read, until 40 ms of the land's 50 ms,
+  or 500 ms for the GET; a file not compared counts, and a ref left with
+  no file gives its place to the next).
   `GET /v1/refs/{name}/overlaps` answers the same from the cache.
 - **Context packs** ([ADR 0097](adr/0097-context-pack.md)). `POST
   /v1/context {task, paths?, ref?, session?, task_key?, budget_bytes?}`

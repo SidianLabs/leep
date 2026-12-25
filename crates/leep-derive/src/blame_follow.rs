@@ -54,9 +54,9 @@ const WALKS_IN_FLIGHT: usize = 16;
 
 /// The versions of a file a blame is made of, and how they derive.
 pub(crate) struct Graph {
-    nodes: Vec<Node>,
+    pub(crate) nodes: Vec<Node>,
     /// The version at the changeset blamed.
-    top: usize,
+    pub(crate) top: usize,
     /// The newest changer of the file on the blamed changeset's first-parent
     /// chain, whose blame is the same.
     pub(crate) latest: Option<ChangesetId>,
@@ -84,24 +84,24 @@ pub(crate) struct ReplayStats {
 }
 
 /// A changer's version of the file, or a cached blame.
-struct Node {
-    cs: ChangesetId,
-    info: FileInfo,
+pub(crate) struct Node {
+    pub(crate) cs: ChangesetId,
+    pub(crate) info: FileInfo,
     /// Orders the replay: a version's sources are its ancestors' versions,
     /// with lower generations. 0 for a cached blame, which has no sources.
-    generation: u64,
+    pub(crate) generation: u64,
     cached: Option<CachedBlame>,
     /// The version at the first parent, or the rename source there.
-    base: Option<usize>,
+    pub(crate) base: Option<usize>,
     /// `base` is a rename source.
-    renamed: bool,
+    pub(crate) renamed: bool,
     /// The versions at other parents, by parent number.
-    sides: Vec<(usize, usize)>,
+    pub(crate) sides: Vec<(usize, usize)>,
     /// The bounded handle (ADR 0058) the walk that found it ran on.
     bounded: Option<Arc<Bounded>>,
     /// A merge or rename of this version was not followed (a bound was
     /// hit): its blame, and every blame made from it, is incomplete.
-    cut: bool,
+    pub(crate) cut: bool,
 }
 
 /// Where a walk's first version goes.
@@ -646,7 +646,7 @@ impl Repo {
 
     /// The text of each of `infos`, in order, with one `get_many`: `None`
     /// for one that is not UTF-8.
-    async fn texts_of(&self, infos: &[&FileInfo]) -> Result<Vec<Option<Arc<String>>>> {
+    pub(crate) async fn texts_of(&self, infos: &[&FileInfo]) -> Result<Vec<Option<Arc<String>>>> {
         let hashes: Vec<Hash> = infos.iter().map(|i| i.content).collect();
         let found = self.read_contents(&hashes).await?;
         if found.len() != infos.len() {
