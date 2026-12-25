@@ -174,6 +174,13 @@ impl FsBlobStore {
     /// the square of the store. One deleted between the two is skipped and
     /// the next name taken, so it never shortens a page that more blobs
     /// could fill; callers read only an empty page as the end.
+    ///
+    /// A page that starts inside a shard still reads all of its names
+    /// again, since a directory cannot be read from a name on. A full
+    /// listing so reads about 1 + shard size / page size entries per blob:
+    /// 3.7 for GC's pages of 1,000 at 100,000 changesets (2,700 blobs a
+    /// shard, simulated on such a store), and about 28 at a million
+    /// (estimated).
     async fn list_loose(&self, after: Option<Hash>, limit: usize) -> Result<Vec<BlobMeta>> {
         let mut out = Vec::new();
         let first_shard = after.map_or(0, |h| h.0[0]);
