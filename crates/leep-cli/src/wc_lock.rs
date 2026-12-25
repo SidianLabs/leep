@@ -166,6 +166,8 @@ pub fn mode(cmd: &Command) -> Option<(Mode, &'static str)> {
         Command::Restack(_) => (X, "restack"),
         Command::CherryPick(_) => (X, "cherry-pick"),
         Command::Revert(_) => (X, "revert"),
+        // A check reads the state and saves nothing.
+        Command::Land(a) if a.land.check => (S, "land --check"),
         Command::Land(_) => (X, "land"),
         Command::Sync(_) => (X, "sync"),
         Command::Switch(_) => (X, "switch"),

@@ -125,7 +125,8 @@ not remembered, so a restore or an undo counts from the next decision.
    Both writes are `cas_derived`, expecting no row or the row it read, so a
    review posted meanwhile keeps its own row.
    A review that does not decode names nobody and is skipped and reported; the
-   old lookup does not count it either.
+   old lookup does not count it either. (Amended 2026-12-25, below: such a
+   review keeps the marker from being written.)
 4. Read back that the guard is set, and refuse to go on if it is not, unless the
    backend has none and step 2 was let through. So a store handle that does not
    pass the guard on cannot end in success.
@@ -364,3 +365,45 @@ backends that can be restored into have a guard.
   changeset. One that is on the target only through the other side of a merge
   still shows as pending or refused there, though a land of it has nothing to
   check. Not changed by this ADR.
+
+## Amendment 2026-12-25: a review that cannot be read
+A review row that does not decode has no index row, since it names nobody.
+With the marker written, decisions ask only for the names the index holds,
+so that reviewer's row was never read: with ann's approval and bob's
+damaged rejection, both stored by an older server, the first
+`index-reviews` marked the index complete and the land passed. Since ADR
+0011's amendment of the same day a decision that does read such a row counts
+it as a rejection, so the row must stay where decisions look.
+
+`index-reviews` now ends with exit 1 when it meets any such row, listed or
+not, as it does past the orphan limit: no marker, and the guard and feature
+as this run found them. A marker an earlier run left is taken away as well,
+since an older build skipped such rows and marked anyway; decisions then go
+back to looking every reviewer up, which finds the row. The output says what
+to do: a land that meets the row is refused naming its reviewer, who gives the
+verdict again (which rewrites the row), and then `index-reviews` runs again.
+A marker written by an older build stays in place until this build's
+`index-reviews` runs, and until then a decision does not see the damaged
+review; DEPLOY.md says to run it once after upgrading.
+
+Any review row that does not decode keeps the marker away, whether or not a
+decision would ever look its reviewer up. It names no one, so the output can
+give only its key, and `repair drop` refuses review rows: a row whose reviewer
+is no listed or delegated reviewer leaves the store without the marker for
+good, and decisions go on looking every reviewer up.
+
+A row that decodes but names another reviewer than its key (one damaged byte
+in a name) is different: the fill cannot match it, since its name hashes to
+another key, and keeps it among the marker's orphans under the wrong name, so
+the index does complete. A decision whose marker lists orphans therefore also
+hashes the changeset with each name it would look up without the index (the
+tokens file's reviewers and the live delegated ones) and compares the result
+with the orphans' keys; a match adds that name, its row is read, and, naming
+someone else, counts as a rejection by the key's reviewer (ADR 0011). Only
+those names are tried: the key of a delegated reviewer whose token has
+expired or been revoked, or of anyone else, is not found, as a decision
+without the index would not count their verdict either. This
+costs hashes and one read of the delegated roster per decision, only while
+the marker lists orphans, and covers markers older builds wrote. The fill's
+output says that an orphan is a review of a changeset that is not stored, or
+one whose row names another reviewer than its key.
