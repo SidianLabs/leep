@@ -39,7 +39,7 @@ target directory of its own:
 ```sh
 leep --json status | jq -e '.changes == [] and .merging == null and .picking == null'
 # false: not clean, see below; build only after it prints true
-src=$(leep --json status | jq -er .base)   # fails if the status has no base
+src=$(leep --json status | jq -er .base)   # if this fails, stop: $src is then "null"
 export CARGO_TARGET_DIR=$(mktemp -d)
 LEEP_BUILD_SOURCE="$src" \
   cargo build --release --locked -p leep-server -p leep-cli -p leep-git -p leep-mcp
