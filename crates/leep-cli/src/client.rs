@@ -2435,8 +2435,20 @@ impl Client {
                         Duration::from_millis(e.retry_after_ms().unwrap_or(1000))
                             .max(ADMISSION_MIN_PAUSE),
                     );
+                    let cannot_compare = e.refused() == Some(REFUSED_LAND_EXPECT);
                     if !self.refusal_retries || waited + wait > self.admission_wait {
-                        return Err(if waited.is_zero() {
+                        return Err(if cannot_compare {
+                            e.with_hint(format!(
+                                "the server coordinating {:?} does not check expected heads yet \
+                                 (an upgrade under way, say), so nothing landed{}; run the land \
+                                 again once every server is upgraded",
+                                req.target_ref,
+                                match waited.is_zero() {
+                                    true => String::new(),
+                                    false => format!(" in {:.1}s", waited.as_secs_f64()),
+                                }
+                            ))
+                        } else if waited.is_zero() {
                             e
                         } else {
                             let hint = format!(
@@ -2449,13 +2461,27 @@ impl Client {
                         });
                     }
                     if self.busy_notes {
-                        eprintln!(
-                            "{}",
-                            land_refused_line(&req.target_ref, wait, waited, self.admission_wait)
-                        );
+                        let line = match cannot_compare {
+                            true => expect_refused_line(
+                                &req.target_ref,
+                                wait,
+                                waited,
+                                self.admission_wait,
+                            ),
+                            false => land_refused_line(
+                                &req.target_ref,
+                                wait,
+                                waited,
+                                self.admission_wait,
+                            ),
+                        };
+                        eprintln!("{line}");
                     }
                     self.pause(wait);
                     waited += wait;
+                }
+                Err(e) if sent_before && expect_route_missing(&e) => {
+                    return Err(expect_route_after_attempt(e, req))
                 }
                 Err(e) if req.land_id.is_some() && resends < LAND_RESENDS && resend_land(&e) => {
                     self.pause(Duration::from_millis(500 << resends));
@@ -2513,6 +2539,19 @@ fn land_refused_line(target: &str, wait: Duration, waited: Duration, budget: Dur
     format!(
         "{target:?} is busy, so the land was not admitted (nothing was done); \
          trying again in {:.1}s ({:.1}s of {}s waited)",
+        wait.as_secs_f64(),
+        waited.as_secs_f64(),
+        budget.as_secs()
+    )
+}
+
+/// [`land_refused_line`] for a 503 `land-expect`: not a busy server, one
+/// that cannot compare the head (ADR 0141).
+fn expect_refused_line(target: &str, wait: Duration, waited: Duration, budget: Duration) -> String {
+    format!(
+        "the server coordinating {target:?} does not check expected heads yet (an upgrade \
+         under way, say), so the land was not admitted (nothing was done); trying again in \
+         {:.1}s ({:.1}s of {}s waited)",
         wait.as_secs_f64(),
         waited.as_secs_f64(),
         budget.as_secs()
@@ -2690,10 +2729,15 @@ fn next_step(e: CliError, server: &str, echoed: bool) -> CliError {
     e.with_hint(hint)
 }
 
-/// The error, and whether the answer carried the request id.
+/// Begins the message of [`no_expect_route`], by which a land that sent
+/// its request before tells it apart.
+const NO_EXPECT_ROUTE: &str = "does not check expected heads";
+
 /// A 404 to `POST /v1/land/expect` without `Leep-Land-Expect`: the server
 /// (or something in front of it) has no such route, so it does not
-/// compare expected heads, and nothing landed (ADR 0141).
+/// compare expected heads, and this request landed nothing (ADR 0141).
+/// Whether an earlier attempt landed is for the caller to say
+/// ([`expect_route_after_attempt`]).
 fn no_expect_route(resp: &Response, shown: &str) -> Option<CliError> {
     let route = resp.url().path().ends_with("/v1/land/expect");
     if !route
@@ -2704,19 +2748,51 @@ fn no_expect_route(resp: &Response, shown: &str) -> Option<CliError> {
     }
     Some(
         CliError::user(format!(
-            "{shown} does not check expected heads (a leep-server older than ADR 0141, or \
-             something in front of it without that route); nothing landed"
+            "{shown} {NO_EXPECT_ROUTE} (a leep-server older than ADR 0141, or something in \
+             front of it without that route); nothing landed"
         ))
         .with_hint(
             "upgrade the server, or land without --expect-head / --expect-parent, which \
              compares nothing",
         )
         .with_http_status(404)
-        // Final: without the route nothing landed, whoever answered.
+        // Final for this request: without the route it landed nothing,
+        // whoever answered.
         .with_delivery(Delivery::Leep),
     )
 }
 
+/// Whether `e` is [`no_expect_route`]'s.
+pub fn expect_route_missing(e: &CliError) -> bool {
+    e.http_status() == Some(404) && e.to_string().contains(NO_EXPECT_ROUTE)
+}
+
+/// [`no_expect_route`]'s error after an earlier attempt of the same land
+/// may have reached a server: that attempt may have landed on one that
+/// has the route (an upgraded server behind a balancer, say) before this
+/// one reached one that does not. The outcome is unknown, so the land id
+/// is kept ([`Delivery::Lost`]).
+pub fn expect_route_after_attempt(e: CliError, req: &LandRequest) -> CliError {
+    if !expect_route_missing(&e) {
+        return e;
+    }
+    let (target, cs) = (&req.target_ref, req.changeset);
+    e.map_message(|m| {
+        let m = m.trim_end_matches("; nothing landed");
+        format!(
+            "{m}, and an earlier attempt of this land got no answer: it may have landed on a \
+             server that checks them, so what came of it is unknown"
+        )
+    })
+    .with_hint(format!(
+        "`leep reflog {target}` shows `landed {cs}` if it did; if it did not, nothing landed. \
+         The land id stays in this working copy, so the same command sends it again under it \
+         once the server checks expected heads"
+    ))
+    .with_delivery(Delivery::Lost)
+}
+
+/// The error, and whether the answer carried the request id.
 fn error_from(resp: Response, has_token: bool, sent: &str) -> (CliError, bool) {
     let echoed = resp
         .headers()
@@ -4079,6 +4155,17 @@ mod tests {
             "\"main\" is busy, so the land was not admitted (nothing was done); \
              trying again in 1.3s (4.5s of 60s waited)"
         );
+        assert_eq!(
+            expect_refused_line(
+                "main",
+                Duration::from_millis(1300),
+                Duration::from_millis(4500),
+                ADMISSION_WAIT
+            ),
+            "the server coordinating \"main\" does not check expected heads yet (an upgrade \
+             under way, say), so the land was not admitted (nothing was done); trying again in \
+             1.3s (4.5s of 60s waited)"
+        );
     }
 
     #[test]
@@ -4371,6 +4458,75 @@ mod tests {
         assert_eq!(e.kind(), ErrorKind::NotFound, "{e}");
     }
 
+    /// A timeout, then a 404 without `Leep-Land-Expect`: the first attempt
+    /// may have landed on a server with the route before the resend reached
+    /// one without it, so the outcome is unknown, never "nothing landed".
+    #[test]
+    fn a_404_without_the_route_header_after_a_timeout_leaves_the_outcome_unknown() {
+        const TIMED_OUT: &str = "HTTP/1.1 408 Request Timeout\r\ncontent-length: 0\r\n\
+            connection: close\r\n\r\n";
+        let mut req = land_request(true);
+        req.expect = Some(ExpectedHead::Head(req.changeset));
+        let (url, seen) = recording_stub(vec![
+            TIMED_OUT.to_string(),
+            reply("404 Not Found", "", "not found"),
+        ]);
+        let (client, _) = recording(Client::new(&url));
+        let e = client.land_reply_resending(&req).unwrap_err();
+        assert_eq!(seen.lock().unwrap().len(), 2, "resent once");
+        assert_eq!(e.delivery(), Delivery::Lost, "{e}");
+        assert!(e.message().contains("does not check expected heads"), "{e}");
+        assert!(e.message().contains("what came of it is unknown"), "{e}");
+        assert!(!e.message().contains("nothing landed"), "{e}");
+        let hint = e.hint().unwrap_or_default();
+        assert!(
+            hint.contains(&format!(
+                "`leep reflog main` shows `landed {}`",
+                req.changeset
+            )),
+            "{hint}"
+        );
+    }
+
+    /// A 307 of `POST /v1/land/expect` is followed only to the same route:
+    /// one to `/v1/land` would send the body to a route that may land it
+    /// without comparing the head.
+    #[test]
+    fn a_land_with_expect_is_not_redirected_off_its_route() {
+        let mut req = land_request(true);
+        req.expect = Some(ExpectedHead::Head(req.changeset));
+        let off = reply("307 Temporary Redirect", "location: /v1/land\r\n", "");
+        let (url, seen) = recording_stub(vec![off, reply("200 OK", "", "{}")]);
+        let e = Client::new(&url).land_reply(&req).unwrap_err();
+        assert!(
+            e.message()
+                .contains("redirected a land with an expected head"),
+            "{e}"
+        );
+        assert_eq!(seen.lock().unwrap().len(), 1, "nothing sent to /v1/land");
+
+        // To the same route at the same address it is followed.
+        let body = format!(
+            "{{\"status\":\"landed\",\"landed\":\"{}\",\"rebased\":false,\"attempts\":1}}",
+            req.changeset
+        );
+        let on = reply(
+            "307 Temporary Redirect",
+            "location: /base/v1/land/expect\r\n",
+            "",
+        );
+        let (url, seen) =
+            recording_stub(vec![on, reply("200 OK", "leep-land-expect: 1\r\n", &body)]);
+        Client::new(&url).land_reply(&req).unwrap();
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert!(
+            seen[1].starts_with("post /base/v1/land/expect "),
+            "{}",
+            seen[1]
+        );
+    }
+
     /// ADR 0060, section 2: a land the server did not admit is sent again
     /// after `Retry-After` plus jitter, under the same land id.
     #[test]
@@ -4549,6 +4705,30 @@ mod tests {
         );
         assert!(pauses.iter().sum::<Duration>() <= Duration::from_secs(1));
         assert_eq!(seen.lock().unwrap().len(), pauses.len() + 1);
+    }
+
+    /// A 503 `Leep-Refused: land-expect` that outlasts the wait is not
+    /// called busy: the server coordinating the ref cannot compare heads
+    /// yet, during an upgrade say (ADR 0141).
+    #[test]
+    fn a_server_that_cannot_compare_is_not_called_busy() {
+        let mut req = land_request(true);
+        req.expect = Some(ExpectedHead::Head(req.changeset));
+        let refused = reply(
+            "503 Service Unavailable",
+            "retry-after: 1\r\nleep-refused: land-expect\r\nleep-land-expect: 1\r\n",
+            r#"{"error":"the server coordinating main does not check expected heads yet","code":"unavailable"}"#,
+        );
+        let (url, seen) = body_stub(vec![refused]);
+        let (mut client, pauses) = recording(Client::new(&url));
+        client.admission_wait = Duration::from_secs(3);
+        let e = client.land_reply_resending(&req).unwrap_err();
+        assert!(!pauses.lock().unwrap().is_empty(), "waited");
+        assert!(seen.lock().unwrap().len() > 1, "resent");
+        let hint = e.hint().unwrap_or_default();
+        assert!(hint.contains("does not check expected heads yet"), "{hint}");
+        assert!(hint.contains("nothing landed"), "{hint}");
+        assert!(!hint.contains("busy"), "{hint}");
     }
 
     /// A refusal with `Retry-After: 0` is waited ADMISSION_MIN_PAUSE plus

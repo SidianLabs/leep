@@ -9,3 +9,5 @@
   land is never sent to `POST /v1/land` instead.
 - **Added.** `leep land --squash` takes `--expect-head` and
   `--expect-parent` too, and `--check` checks them.
+  A squash whose answer was lost is sent again under its kept land id,
+  and says so when the land it sent earlier had not named the head.

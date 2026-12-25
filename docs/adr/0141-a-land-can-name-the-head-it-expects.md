@@ -154,8 +154,24 @@ resolved must start with them, so a ref named like an id cannot stand in
 for one. `--expect-parent` expects REV's first parent (with `--squash`,
 the squash's own parent). Exit 5 covers a head that moved and a content
 conflict alike; `--json` tells them apart by `server_code` `head_moved`.
-The refusal's hint says to look at the head, as a land that went through
-before its process died is refused when run again with a new land id.
+The refusal's hint points to `leep reflog REF`, which shows `landed REV`
+when a land of it went through before its process died (rebased or
+not): run again with a new land id, it is refused.
+A squash whose land got no answer keeps its land id in the working copy
+and is sent again under it without comparing the head first: the server
+answers from its record of that id before it compares. When the try
+whose answer was lost did not expect that head (the same command run
+first without `--expect-*`), the record answers "landed" for a land that
+was never compared; the CLI sees it because the landed changeset's first
+parent is not the head expected, says it landed earlier without this
+check, and exits 1. A new land id is never made for it, as that could
+land it twice.
+A 404 without `Leep-Land-Expect` after an earlier attempt of the same
+run timed out or got no answer says the outcome is unknown: the earlier
+attempt may have landed on an upgraded server before the resend reached
+an older one. A redirect of `POST /v1/land/expect` is followed only to a
+path that also ends in `/v1/land/expect`, so nothing in front can turn it
+into an uncompared `POST /v1/land`.
 The REV form needs no working copy (server and token as for any command)
 and leaves one alone. Each `leep land` flag with `--expect-*`:
 

@@ -154,8 +154,12 @@ pub fn run(
         ctx.wc.state.base.ok_or_else(|| {
             CliError::user("nothing to land: this working copy has no commits yet")
         })?;
-    // Before anything is made or moved, the branch included.
-    let want = expected_before(ctx, target, expect)?;
+    // Before anything is made or moved, the branch included. A squash
+    // whose land got no answer is sent again uncompared here: it may be
+    // what moved the target, and the server answers from its record of
+    // the land id before it compares `expect`.
+    let resend = unanswered(ctx, tip, target).is_some();
+    let want = expected_before(ctx, target, expect, !resend)?;
     let brought = land_merges(ctx, &branch, tip, target)?;
     let moved = brought.map(|from| (branch.as_str(), from, tip));
     let done = squash_and_land(
@@ -194,7 +198,8 @@ fn squash_and_land(
     let mut exact = args.clone();
     exact.exact |= expect.expect_parent;
     let args = &exact;
-    let (id, checked) = match unanswered(ctx, tip, target) {
+    let resent = unanswered(ctx, tip, target);
+    let (id, checked) = match resent {
         Some(id) => {
             eprintln!(
                 "the last squash of {} onto {target} got no answer; sending {} again",
@@ -258,9 +263,16 @@ fn squash_and_land(
         } => {
             ctx.wc.state.pending_squash = None;
             ctx.wc.save_state()?;
+            let unchecked = match (resent, want) {
+                (Some(_), Some(w)) => landed_elsewhere(ctx, *landed, w)?,
+                _ => false,
+            };
             let moved = follow(ctx, &branch, target, *landed);
             if ctx.json {
                 let mut v = land_json(&resp, target)?;
+                if unchecked {
+                    v["expect_checked"] = false.into();
+                }
                 v["squashed"] = serde_json::json!({ "ref": branch, "head": tip, "changeset": id });
                 add_moved(&mut v, branch_moved);
                 print_json(&v)?;
@@ -284,6 +296,20 @@ fn squash_and_land(
                     "warning: it landed, but the working copy could not move to it: {e}\n\
                      `leep switch {target}` tries again"
                 ),
+            }
+            if unchecked {
+                // Exit 1, not 0: a script that named the head must not read
+                // this as a land on it.
+                eprintln!(
+                    "warning: it landed earlier, without this check, as {landed}: the try whose \
+                     answer was lost did not expect {}, and the server answered this one from \
+                     its record of that land",
+                    match want {
+                        Some(ExpectedHead::Head(h)) => short(h),
+                        _ => "that head".to_string(),
+                    }
+                );
+                return Ok(crate::error::exit::USER);
             }
             Ok(0)
         }
@@ -783,7 +809,17 @@ pub fn check(
             CliError::user("nothing to land: this working copy has no commits yet")
         })?;
     land_check::require_check(ctx)?;
-    let want = expected_before(ctx, target, expect)?;
+    // A squash whose land got no answer may have landed and moved the
+    // target: comparing here would say it was not landed.
+    let resend = unanswered(ctx, tip, target).is_some();
+    if resend && expect.given() && !ctx.json {
+        eprintln!(
+            "the last land of this squash got no answer and may have gone through; a check \
+             cannot tell. `leep land --squash` sends it again under the same id and says what \
+             came of it"
+        );
+    }
+    let want = expected_before(ctx, target, expect, !resend)?;
     let merges = clean_merges(ctx, &branch, tip, target)?;
     let moved = merges.map(|(from, _)| (branch.as_str(), from, tip));
     if let (Some((from, n)), false) = (merges, ctx.json) {
@@ -1203,11 +1239,26 @@ fn follow(ctx: &mut Ctx, branch: &str, target: &str, landed: ChangesetId) -> Res
 /// `--expect-head` before anything is made or moved: the target must be
 /// at the head named now, or nothing is done (ADR 0141). The server
 /// compares it again in the land itself.
-fn expected_before(ctx: &Ctx, target: &str, expect: &ExpectArgs) -> Result<Option<ExpectedHead>> {
+fn expected_before(
+    ctx: &Ctx,
+    target: &str,
+    expect: &ExpectArgs,
+    compare: bool,
+) -> Result<Option<ExpectedHead>> {
     let Some(text) = &expect.expect_head else {
         return Ok(None);
     };
+    if text == "absent" {
+        return Err(CliError::user(
+            "a squash lands only on a ref that exists (--squash and --create exclude each \
+             other), so --expect-head absent cannot be met; nothing was made or sent",
+        )
+        .with_hint("name the head you expect, by its id"));
+    }
     let want = land_expect::expected_head(&ctx.client, text, false)?;
+    if !compare {
+        return Ok(Some(want));
+    }
     let head = ctx.client.get_ref(target)?.target;
     if !want.met_by(head) {
         let shown = match want {
@@ -1221,6 +1272,18 @@ fn expected_before(ctx: &Ctx, target: &str, expect: &ExpectArgs) -> Result<Optio
         .with_hint(format!("`leep log -n 1 {target}` shows its head now")));
     }
     Ok(Some(want))
+}
+
+/// Whether a land answered from the server's record of an earlier try
+/// sits somewhere `want` does not allow. A land compared now sits on the
+/// head it expected, and so does an earlier one that happened to land
+/// there: only another first parent shows the earlier try was not compared.
+fn landed_elsewhere(ctx: &Ctx, landed: ChangesetId, want: ExpectedHead) -> Result<bool> {
+    let ExpectedHead::Head(head) = want else {
+        return Ok(false);
+    };
+    let info = ctx.client.get_changeset(&landed)?;
+    Ok(info.changeset.parents.first() != Some(&head))
 }
 
 /// What the land of the squash `id` expects: the head named, or with

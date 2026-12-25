@@ -114,14 +114,16 @@ pub fn expect_json(expect: ExpectedHead) -> Result<serde_json::Value> {
 
 /// A refusal for a head that is not the one expected. A second run after
 /// a land that went through (the process died before its answer) has a
-/// new land id, so it is refused too: the hint says how to tell.
+/// new land id, so it is refused too: the hint says how to tell. The ref
+/// log names what was landed even when the server rebased it, so the
+/// landed id may differ from `landing`.
 pub fn hint_head_moved(e: CliError, target: &str, landing: ChangesetId) -> CliError {
     if e.server_code() != Some(error_code::HEAD_MOVED) {
         return e;
     }
     e.with_hint(format!(
-        "`leep log -n 1 {target}` shows its head now; if that is {landing}, an earlier land \
-         went through"
+        "`leep reflog {target}` shows `landed {landing}` if an earlier land of it went \
+         through, rebased or not; `leep log -n 1 {target}` shows its head now"
     ))
 }
 

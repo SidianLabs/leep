@@ -145,7 +145,9 @@ fn a_moved_head_and_a_conflict_are_told_apart_by_server_code() {
     let hint = v["error"]["hint"].as_str().unwrap();
     assert!(hint.contains("`leep log -n 1 main`"), "{hint}");
     assert!(
-        hint.contains(&format!("if that is {mine}, an earlier land went through")),
+        hint.contains(&format!(
+            "`leep reflog main` shows `landed {mine}` if an earlier land of it went through"
+        )),
         "{hint}"
     );
     assert_eq!(env.head(), Some(other), "nothing moved");
@@ -162,7 +164,10 @@ fn a_moved_head_and_a_conflict_are_told_apart_by_server_code() {
     assert_eq!(out.status.code(), Some(5));
     let err = text(&out.stderr);
     assert!(err.contains("where the land expected it"), "{err}");
-    assert!(err.contains("an earlier land went through"), "{err}");
+    assert!(
+        err.contains("if an earlier land of it went through"),
+        "{err}"
+    );
 
     // A conflict on the expected head: also 5, no server_code.
     let clash = env.mock.seed_on(
@@ -475,4 +480,162 @@ fn a_squash_with_expect_parent_expects_the_squashs_parent() {
     let parent = d.changesets[&sent.changeset].parents[0];
     assert_eq!(parent, env.base);
     assert_eq!(sent.expect, Some(ExpectedHead::Head(parent)));
+}
+
+impl Env {
+    /// A working copy on `review/s`, one commit above `base` changing
+    /// `a.txt`, landed on the review ref.
+    fn branch(&self) -> tempfile::TempDir {
+        let wc = tempfile::tempdir().unwrap();
+        for args in [
+            &["init", "."][..],
+            &["switch", "-c", "review/s"],
+            &["commit", "-m", "s: one"],
+            &["land", "--ref", "review/s"],
+        ] {
+            if args[0] == "commit" {
+                std::fs::write(wc.path().join("a.txt"), "squashed\n").unwrap();
+            }
+            let out = self.run_in(wc.path(), args);
+            assert!(out.status.success(), "{args:?}: {}", text(&out.stderr));
+        }
+        wc
+    }
+}
+
+const SQUASH: [&str; 6] = ["land", "--squash", "--ref", "main", "-m", "s: all"];
+
+/// A squash whose land went through but whose answer was lost is sent
+/// again under its kept land id by the same command, which reports it
+/// landed: the target moved because of it, so the client compares nothing
+/// first, and the server answers from its record. A check meanwhile does
+/// not say that nothing landed.
+#[test]
+fn a_lost_answer_to_a_squash_with_expect_head_is_sent_again_and_reports_landed() {
+    let env = Env::new();
+    let wc = env.branch();
+    let base = short(env.base);
+    let cmd = [&SQUASH[..], &["--expect-head", &base]].concat();
+    // Enough to outlast the client's own resends.
+    env.mock.data.lock().unwrap().lose_land_answers = 4;
+    let out = env.run_in(wc.path(), &cmd);
+    assert_eq!(out.status.code(), Some(3), "{}", text(&out.stderr));
+    let landed = env.head().unwrap();
+    assert_ne!(landed, env.base, "it did land");
+
+    let check = [&cmd[..], &["--check"]].concat();
+    let out = env.run_in(wc.path(), &check);
+    let err = text(&out.stderr);
+    assert!(!err.contains("nothing was made or landed"), "{err}");
+    assert!(err.contains("may have gone through"), "{err}");
+
+    let sent = env.expect_lands();
+    let out = env.run_in(wc.path(), &cmd);
+    let err = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    assert!(err.contains("got no answer; sending"), "{err}");
+    assert!(!err.contains("without this check"), "{err}");
+    assert!(text(&out.stdout).contains(&format!("Landed {landed} on main")));
+    assert_eq!(env.head(), Some(landed), "landed once");
+    let d = env.mock.data.lock().unwrap();
+    assert_eq!(d.expect_lands.len(), sent + 1);
+    assert_eq!(d.expect_lands[0].land_id, d.expect_lands[sent].land_id);
+}
+
+/// A plain squash whose answer was lost after it landed rebased, then the
+/// same with `--expect-parent`: the kept land id is answered from the
+/// record, a land that was never compared. The command says so and exits
+/// 1, and sends no new land id.
+#[test]
+fn a_squash_landed_earlier_without_the_check_says_so() {
+    let env = Env::new();
+    let wc = env.branch();
+    // The squash is built on `base`; `main` moves, so it lands rebased.
+    let other = env.mock.seed(Some(env.base), &[("c.txt", "c\n", REG)], &[]);
+    env.mock.data.lock().unwrap().lose_land_answers = 4;
+    let out = env.run_in(wc.path(), &SQUASH);
+    assert_eq!(out.status.code(), Some(3), "{}", text(&out.stderr));
+    let landed = env.head().unwrap();
+    let parent = env.mock.data.lock().unwrap().changesets[&landed].parents[0];
+    assert_eq!(parent, other, "landed rebased");
+    let first = env
+        .requests()
+        .iter()
+        .filter(|r| *r == "POST /v1/land")
+        .count();
+    assert!(first > 0);
+
+    let cmd = [&SQUASH[..], &["--json", "--expect-parent"]].concat();
+    let out = env.run_in(wc.path(), &cmd);
+    let err = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(
+        err.contains(&format!(
+            "it landed earlier, without this check, as {landed}"
+        )),
+        "{err}"
+    );
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["expect_checked"], false, "{v}");
+    assert_eq!(env.head(), Some(landed), "nothing more landed");
+    let d = env.mock.data.lock().unwrap();
+    let sent = d.expect_lands.last().unwrap();
+    assert_eq!(sent.expect, Some(ExpectedHead::Head(env.base)));
+    let key = serde_json::to_string(&("main", &sent.land_id)).unwrap();
+    assert!(
+        d.land_answers.contains_key(&key),
+        "the kept id, not a new one"
+    );
+    assert_eq!(
+        d.land_answers.len(),
+        2,
+        "the review ref's land and this one"
+    );
+}
+
+/// A squash's kept land id whose resend meets a server without the route:
+/// the first land may have gone through, so the outcome is unknown and the
+/// id stays; once the route is back, the same command reports it landed.
+#[test]
+fn a_kept_land_that_meets_a_server_without_the_route_is_unknown() {
+    let env = Env::new();
+    let wc = env.branch();
+    let base = short(env.base);
+    let cmd = [&SQUASH[..], &["--expect-head", &base]].concat();
+    env.mock.data.lock().unwrap().lose_land_answers = 4;
+    let out = env.run_in(wc.path(), &cmd);
+    assert_eq!(out.status.code(), Some(3), "{}", text(&out.stderr));
+    let landed = env.head().unwrap();
+
+    env.mock.data.lock().unwrap().land_expect = false;
+    let out = env.run_in(wc.path(), &cmd);
+    let err = text(&out.stderr);
+    assert_ne!(out.status.code(), Some(0), "{err}");
+    assert!(err.contains("what came of it is unknown"), "{err}");
+    assert!(err.contains("shows `landed "), "{err}");
+    assert!(!err.contains("; nothing landed"), "{err}");
+
+    env.mock.data.lock().unwrap().land_expect = true;
+    let out = env.run_in(wc.path(), &cmd);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert_eq!(env.head(), Some(landed), "landed once");
+}
+
+/// `--expect-head absent` cannot be met by a squash, which needs an
+/// existing ref; the refusal says so instead of suggesting --create.
+#[test]
+fn a_squash_cannot_expect_an_absent_ref() {
+    let env = Env::new();
+    let wc = env.branch();
+    let out = env.run_in(
+        wc.path(),
+        &[&SQUASH[..], &["--expect-head", "absent"]].concat(),
+    );
+    let err = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(
+        err.contains("a squash lands only on a ref that exists"),
+        "{err}"
+    );
+    assert!(!err.contains("add --create"), "{err}");
 }

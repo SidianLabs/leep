@@ -1338,17 +1338,27 @@ on `REF` since X, nothing is done.
   head before anything is made or moved (else exit 5, nothing made), and
   the server compares it again; with `--expect-parent` a squash on an older
   head is refused as `--exact` refuses it. `--against-old-base` is refused
-  with either.
+  with either, and so is `--expect-head absent` (a squash needs an existing
+  ref).
+- A squash whose land got no answer is sent again by the same command
+  under its kept land id, without comparing the head first (its own land
+  may be what moved it): the server answers from its record. If the try
+  whose answer was lost named no head (or another), and it landed where
+  this one would not have, the command says `it landed earlier, without
+  this check, as ID`, exits 1, and `--json` has `"expect_checked": false`;
+  it never sends a new land id, which could land it twice.
 - A plain `leep land` (the working copy's base) refuses them: it moves and
   carries the working copy.
 
 | Answer | Exit | Printed |
 |---|---|---|
 | Landed | 0 | `Landed ID on REF (N attempt; head was X)` |
-| The head is not the one named | 5 | `leep: "REF" is not at X, where the land expected it; nothing was done: read the ref and decide again`, hint ``leep log -n 1 REF` shows its head now; if that is REV, an earlier land went through`` |
+| The head is not the one named | 5 | `leep: "REF" is not at X, where the land expected it; nothing was done: read the ref and decide again`, hint ``leep reflog REF` shows `landed REV` if an earlier land of it went through, rebased or not; `leep log -n 1 REF` shows its head now`` |
 | Conflicts replaying onto the expected head | 5 | `REV conflicts with REF (at X) in N files: ...; nothing landed, nothing written` |
-| A server without the route | 1 | `URL does not check expected heads ...; nothing landed`; never sent to `POST /v1/land` instead |
-| The ref's coordinating server is not upgraded yet (503 `Leep-Refused: land-expect`) | 3 | after the land's own resends within `Retry-After`; nothing landed |
+| A server without the route | 1 | `URL does not check expected heads ...; nothing landed`; never sent to `POST /v1/land` instead, also not by a redirect |
+| The same, after an earlier attempt got no answer | 1 | `... and an earlier attempt of this land got no answer: it may have landed on a server that checks them, so what came of it is unknown`, hint `leep reflog REF` |
+| The ref's coordinating server is not upgraded yet (503 `Leep-Refused: land-expect`) | 3 | after the land's own resends within `Retry-After`, worded as a server that cannot compare yet, not a busy one; nothing landed |
+| A squash's lost land, answered from its record, that landed without this check | 1 | `it landed earlier, without this check, as ID` |
 | A bad `--expect-head`, `absent` without `--create` | 1 | nothing sent |
 
 With `--json`, a head that moved and a conflict both exit 5; a script tells

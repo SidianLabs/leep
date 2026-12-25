@@ -118,6 +118,41 @@ async fn a_resend_is_answered_from_its_record_before_the_head_is_compared() {
     assert_head_moved(&land(&r, ids[0], 2, ExpectedHead::Head(base)).await, head);
 }
 
+/// `leep land REV --expect-parent` on a merge expects its first parent.
+/// With the ref there, the merge lands as a fast-forward: the ref moves to
+/// REV itself, so the landed tree is exactly REV's, whatever its second
+/// parent brings. With the fast path on and off.
+#[tokio::test]
+async fn a_merge_expecting_its_first_parent_lands_as_itself() {
+    for fast in [true, false] {
+        use Parent::*;
+        let r = plain_repo().with_land_fast_path(fast);
+        let script = vec![
+            spec(&[Base], &[("a", Some("side\n"))], "side"),
+            spec(&[Base], &[("b", Some("main\n"))], "main"),
+            // The merge of the side into main, with an edit of its own.
+            spec(
+                &[Script(1), Script(0)],
+                &[("a", Some("side\n")), ("c", Some("merge\n"))],
+                "merge",
+            ),
+        ];
+        let (_, ids) = build(&r, &script).await;
+        r.land(ids[1], "main").await.unwrap();
+        let resp = land(&r, ids[2], 1, ExpectedHead::Head(ids[1])).await;
+        match &resp {
+            Ok(LandResponse::Landed {
+                landed, rebased, ..
+            }) => {
+                assert_eq!(*landed, ids[2], "fast {fast}: REV itself");
+                assert!(!rebased, "fast {fast}");
+            }
+            other => panic!("fast {fast}: not landed: {other:?}"),
+        }
+        assert_eq!(r.meta().get_ref("main").await.unwrap(), Some(ids[2]));
+    }
+}
+
 /// Refuses every land on `main`.
 struct RefuseAll;
 

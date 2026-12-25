@@ -27,12 +27,31 @@ fn follows(visited: &[Url], to: &Url) -> bool {
     visited.last().is_some_and(|from| same_address(from, to))
 }
 
+/// The route of a land that names the head it expects (ADR 0141).
+const LAND_EXPECT_PATH: &str = "/v1/land/expect";
+
+/// Whether a redirect keeps a land with an expected head on its route. A
+/// 307 or 308 sends the body again, and `POST /v1/land` on an older
+/// server would land it without comparing the head.
+fn keeps_route(visited: &[Url], to: &Url) -> bool {
+    // Each hop is held to this, so the first request's path is enough.
+    !visited
+        .first()
+        .is_some_and(|f| f.path().ends_with(LAND_EXPECT_PATH))
+        || to.path().ends_with(LAND_EXPECT_PATH)
+}
+
 /// Follow redirects at the same address and fail at any other, without
-/// sending anything there.
+/// sending anything there. A land with an expected head is followed only
+/// to its own route.
 pub fn same_address_only() -> Policy {
     Policy::custom(|a| {
         if a.previous().len() > MAX_HOPS {
             return a.error("too many redirects");
+        }
+        if !keeps_route(a.previous(), a.url()) {
+            let to = OtherRoute(shown(a.url()));
+            return a.error(to);
         }
         if follows(a.previous(), a.url()) {
             return a.follow();
@@ -66,6 +85,18 @@ impl std::fmt::Display for Elsewhere {
 
 impl std::error::Error for Elsewhere {}
 
+/// A redirect of a land with an expected head off its route, which it names.
+#[derive(Debug)]
+struct OtherRoute(String);
+
+impl std::fmt::Display for OtherRoute {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "redirected a land with an expected head to {}", self.0)
+    }
+}
+
+impl std::error::Error for OtherRoute {}
+
 /// The user error for a request to `from` that failed because it was
 /// redirected to another address.
 pub fn refusal(from: &str, e: &reqwest::Error) -> Option<CliError> {
@@ -74,6 +105,12 @@ pub fn refusal(from: &str, e: &reqwest::Error) -> Option<CliError> {
         if let Some(Elsewhere(to)) = err.downcast_ref() {
             return Some(CliError::user(format!(
                 "{from} answered with a redirect to another address, {to}; nothing was sent there"
+            )));
+        }
+        if let Some(OtherRoute(to)) = err.downcast_ref() {
+            return Some(CliError::user(format!(
+                "{from} redirected a land with an expected head to {to}, which may not compare \
+                 it; nothing was sent there, and nothing landed"
             )));
         }
         cur = err.source();
@@ -143,6 +180,34 @@ mod tests {
         assert!(!follows(&visited, &url("https://login.h/b")));
         assert!(!follows(&visited, &url("http://h/a")));
         assert!(!follows(&[], &url("https://h/b")));
+    }
+
+    #[test]
+    fn a_land_with_an_expected_head_stays_on_its_route() {
+        let url = |s: &str| Url::parse(s).unwrap();
+        let expect = [url("http://h/v1/land/expect")];
+        assert!(keeps_route(&expect, &url("https://h/v1/land/expect")));
+        assert!(keeps_route(&expect, &url("http://h/repo/v1/land/expect")));
+        assert!(!keeps_route(&expect, &url("http://h/v1/land")));
+        assert!(!keeps_route(&expect, &url("http://h/v1/land/expect/")));
+        assert!(!keeps_route(
+            &expect,
+            &url("http://h/v1/land?x=/v1/land/expect")
+        ));
+        let deeper = [
+            url("http://h/v1/land/expect"),
+            url("https://h/v1/land/expect"),
+        ];
+        assert!(!keeps_route(&deeper, &url("https://h/v1/land")));
+        // Every other request follows as before.
+        assert!(keeps_route(
+            &[url("http://h/v1/land")],
+            &url("https://h/v1/land")
+        ));
+        assert!(keeps_route(
+            &[url("http://h/v1/refs")],
+            &url("http://h/login")
+        ));
     }
 
     #[test]

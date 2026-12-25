@@ -902,13 +902,20 @@ pub(super) fn land_creating(
     // Kept by an earlier run whose land may have been carried out.
     let kept = before.as_ref() == Some(&land_id);
     let land = |create: bool| {
-        let r = ctx.client.land_reply_resending(&LandRequest {
+        let req = LandRequest {
             changeset: base,
             target_ref: target_ref.to_string(),
             create: Some(create),
             land_id: Some(land_id.clone()),
             // Sent only to `POST /v1/land/expect` (`Client::land_reply`).
             expect,
+        };
+        let r = ctx.client.land_reply_resending(&req);
+        // A kept id may have landed in an earlier run, as one sent earlier
+        // in this run may have.
+        let r = r.map_err(|e| match kept {
+            true => crate::client::expect_route_after_attempt(e, &req),
+            false => e,
         });
         r.map_err(|e| hint_policy(e, target_ref))
     };
@@ -965,6 +972,11 @@ fn answer_lost(
                 e.kind(),
                 ErrorKind::Timeout | ErrorKind::Server | ErrorKind::Unreachable
             ));
+    // Its own hint says how to find out, and that sending it again waits
+    // for a server that checks expected heads.
+    if crate::client::expect_route_missing(&e) {
+        return e;
+    }
     let still_kept = !lost && kept && outcome_unknown(&e, kept);
     if still_kept {
         return still_kept_hint(e, base, target_ref, squash);
