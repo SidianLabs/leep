@@ -778,13 +778,12 @@ impl Server {
         clean: &BTreeMap<RepoPath, FileChange>,
     ) -> ToolResult {
         // The fields keep the merge's names, where `ours` is the ref and
-        // `theirs` the agent's own change; each conflict says so in words.
+        // `theirs` the agent's own change; the report says so in words.
         let sides = sides_text(target_ref, onto);
         let mut items = Vec::new();
         for c in conflicts {
             items.push(json!({
                 "path": c.path.to_string(),
-                "sides": sides,
                 "base": self.side_view(c.base.as_ref())?,
                 "ours": self.side_view(c.ours.as_ref())?,
                 "theirs": self.side_view(c.theirs.as_ref())?,
@@ -838,6 +837,8 @@ impl Server {
         let mut v = v;
         if conflicts.is_empty() {
             v["whole_stack"] = json!(true);
+        } else {
+            v["sides"] = json!(sides);
         }
         let mut out = ToolOutput::json(v);
         out.is_error = true;
@@ -991,6 +992,17 @@ fn land_error(e: CliError, changeset: ChangesetId, target_ref: &str) -> ToolErro
     }
     if e.kind() == ErrorKind::User && e.is_server(error_code::NEEDS_REVIEW, NEEDS_REVIEW_MARKER) {
         let id = review_refused(e.message()).unwrap_or(changeset);
+        // The server's words for a rejection, and for a stored review it
+        // cannot read (which counts as one): asking again would not help.
+        let m = e.message();
+        if m.contains("rejected by ") || m.contains("that cannot be read") {
+            return ToolError(format!(
+                "{}. Nothing was landed. Changeset {id} has a rejection that stands for \
+                 {target_ref}: call leep_review_status (rev \"{id}\", ref \"{target_ref}\") \
+                 for who rejected it and what to do next.",
+                super::describe(&e)
+            ));
+        }
         return ToolError(format!(
             "{}. Nothing was landed. Changeset {id} needs a review before it can land on \
              {target_ref}: ask for one with leep_review_request (rev \"{id}\", ref \
