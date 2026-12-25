@@ -249,13 +249,94 @@ fn diff_says_what_it_leaves_out_or_cuts() {
         !d.contains("b_after.txt b/"),
         "the file after the cut is not shown"
     );
-    // Every line before the note is a whole patch line.
-    let body = &d[d.find("diff --git").unwrap()..=note];
+    // The notes are the only lines that start with `[`: none of the
+    // patch's own does.
+    let notes: Vec<&str> = d.lines().filter(|l| l.starts_with('[')).collect();
+    assert_eq!(notes.len(), 3, "{notes:?}");
     assert!(
-        body.lines()
-            .all(|l| l.starts_with(['d', 'i', '-', '+', '@', ' '])),
-        "{body}"
+        notes.iter().all(|l| l.starts_with("[leep_diff: ")),
+        "{notes:?}"
     );
+}
+
+/// The cut falls on a line end however the bytes before it fall, with
+/// content of characters of three bytes only: of four offsets one apart,
+/// at least one puts the limit inside a character.
+#[test]
+fn diff_cuts_multi_byte_text_at_a_line() {
+    let s = Server::new(config(&start_server()));
+    let land = |changes: Value| {
+        data(&commit(&s, json!({ "message": "m", "changes": changes })))["landed"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let wide = |c: &str| -> String { format!("{}\n", c.repeat(6)).repeat(20_000) };
+    for k in 0..4 {
+        land(json!([{ "path": "a_pad.txt", "content": "a\n" },
+                    { "path": "b_wide.txt", "content": wide("日") }]));
+        let id = land(
+            json!([{ "path": "a_pad.txt", "content": format!("a{}\n", "x".repeat(k)) },
+                             { "path": "b_wide.txt", "content": wide("語") }]),
+        );
+        let r = call(&s, "leep_diff", json!({ "to": id }));
+        let d = text(&r);
+        assert_eq!(r["isError"], false, "offset {k}: {d}");
+        let note = d
+            .find("\n[leep_diff: b_wide.txt cut after ")
+            .expect("cut note");
+        assert!(
+            d[..=note].ends_with("語\n") || d[..=note].ends_with("日\n"),
+            "offset {k}"
+        );
+        assert!(d.len() < 256 * 1024 + 1024, "offset {k}: {} bytes", d.len());
+    }
+}
+
+/// One call reads at most 16 MiB, judged from the listed sizes: ten files
+/// of 900 KiB with one line changed each need 18 MiB on both sides, so the
+/// last is left out before it is downloaded, though the answer is small.
+#[test]
+fn diff_reads_at_most_its_budget() {
+    let s = Server::new(config(&start_server()));
+    let body = |first: &str| -> String {
+        let mut b = format!("{first}\n");
+        while b.len() < 900 * 1024 {
+            b.push_str("0123456789abcdef0123456789abcdef\n");
+        }
+        b.truncate(900 * 1024);
+        b
+    };
+    let files = |first: &str| -> Value {
+        (0..10)
+            .map(|i| json!({ "path": format!("f{i}.txt"), "content": body(first) }))
+            .collect()
+    };
+    data(&commit(
+        &s,
+        json!({ "message": "m", "changes": files("one") }),
+    ));
+    let id = data(&commit(
+        &s,
+        json!({ "message": "m", "changes": files("two") }),
+    ))["landed"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let d = text(&call(&s, "leep_diff", json!({ "to": id })));
+    assert!(d.len() < 16 * 1024, "{} bytes", d.len());
+    assert!(
+        d.starts_with("[leep_diff: this patch is not complete (1 file(s) left out);"),
+        "{d}"
+    );
+    assert!(
+        d.contains(
+            "\n[leep_diff: f9.txt left out: reading it would pass the 16 MiB one call reads]\n"
+        ),
+        "{d}"
+    );
+    assert_eq!(d.matches("diff --git ").count(), 9, "{d}");
+    assert!(d.contains("-one\n+two\n"), "{d}");
 }
 
 #[test]

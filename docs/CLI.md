@@ -1040,8 +1040,8 @@ same text from every command and source. The options differ: `--binary`
 is only on `leep diff`, and `--no-renames` and `-M` change which files
 pair as renames, and so the text. `leep_diff` has no `--binary`, finds
 renames only when asked (`renames`), and leaves out a file over 1 MiB a
-side or what passes 256 KiB, saying so on lines that start `[leep_diff:`
-(docs/MCP.md).
+side, what passes 16 MiB read in one call, or what passes 256 KiB
+printed, saying so on lines that start `[leep_diff:` (docs/MCP.md).
 
 A patch is a list of blocks, one per changed file. Each starts with
 `diff --git a/OLD b/NEW`, then the header lines that apply, in this order:

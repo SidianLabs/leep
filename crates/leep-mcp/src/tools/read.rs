@@ -13,7 +13,7 @@ use serde_json::{json, Map, Value};
 use super::commit::non_empty;
 use super::{
     as_text, parse_args, short, truncate, ToolError, ToolOutput, ToolResult, DEFAULT_REF,
-    MAX_DIFF_FILE_BYTES, MAX_TEXT_BYTES,
+    MAX_DIFF_FILE_BYTES, MAX_DIFF_READ_BYTES, MAX_TEXT_BYTES,
 };
 use crate::Server;
 
@@ -368,6 +368,7 @@ impl Server {
         let files = leep_cli::commands::diff::pending(&resp);
         let mut out = String::new();
         let (mut left_out, mut cut) = (0usize, false);
+        let mut read: u64 = 0;
         for (i, f) in files.iter().enumerate() {
             let name = leep_cli::fmt::quote_path("", f.path);
             if out.len() >= MAX_TEXT_BYTES {
@@ -380,11 +381,8 @@ impl Server {
                 );
                 break;
             }
-            let too_big = f.prints_content()
-                && [f.old, f.new]
-                    .into_iter()
-                    .flatten()
-                    .any(|x| x.size > MAX_DIFF_FILE_BYTES);
+            let sides = || [f.old, f.new].into_iter().flatten();
+            let too_big = f.prints_content() && sides().any(|x| x.size > MAX_DIFF_FILE_BYTES);
             if too_big {
                 left_out += 1;
                 let _ = writeln!(
@@ -394,14 +392,34 @@ impl Server {
                 );
                 continue;
             }
+            let need: u64 = if f.prints_content() {
+                sides().map(|x| x.size).sum()
+            } else {
+                0
+            };
+            if read + need > MAX_DIFF_READ_BYTES {
+                left_out += 1;
+                let _ = writeln!(
+                    out,
+                    "[leep_diff: {name} left out: reading it would pass the {} MiB one call reads]",
+                    MAX_DIFF_READ_BYTES / (1024 * 1024)
+                );
+                continue;
+            }
+            read += need;
             let block = f.item(|x| self.blob(&x.content))?.text();
             let room = MAX_TEXT_BYTES - out.len();
             if block.len() <= room {
                 out.push_str(&block);
                 continue;
             }
-            // Whole lines only, so the note starts a line of its own.
-            let keep = block[..room].rfind('\n').map_or(0, |n| n + 1);
+            // Whole lines only, so the note starts a line of its own. The
+            // search is on bytes: `room` may fall inside a character, and a
+            // line feed always ends one.
+            let keep = block.as_bytes()[..room]
+                .iter()
+                .rposition(|&b| b == b'\n')
+                .map_or(0, |n| n + 1);
             out.push_str(&block[..keep]);
             cut = true;
             let _ = writeln!(

@@ -27,6 +27,13 @@ use crate::Server;
 pub const MAX_TEXT_BYTES: usize = 256 * 1024;
 /// Largest file the diff tool will fetch, per side.
 pub const MAX_DIFF_FILE_BYTES: u64 = 1024 * 1024;
+/// Most content one diff call reads, both sides counted, from the sizes the
+/// server lists before anything is downloaded. The answer prints at most
+/// [`MAX_TEXT_BYTES`], but a one-line change costs the whole file to read,
+/// so without this a thousand changed files of 1 MiB were read whole for a
+/// small answer. 16 MiB reads eight files at the per-side cap on both
+/// sides, or thousands of source files of usual size.
+pub const MAX_DIFF_READ_BYTES: u64 = 16 * 1024 * 1024;
 pub(super) const DEFAULT_REF: &str = "main";
 
 #[derive(Debug)]
@@ -464,7 +471,8 @@ pub fn definitions() -> Vec<Value> {
             "Diff revisions",
             "The patch between two revisions, as `leep diff FROM TO` and `git diff -M` print it \
              (docs/CLI.md, \"The diff format\"): a `diff --git` block per file with git's header \
-             lines, then hunks; a binary file is `Binary files ... differ`. If `from` is omitted, \
+             lines, then hunks; a binary file is `Binary files ... differ`, which leaves the patch \
+             complete as text but not appliable. If `from` is omitted, \
              `to` is compared with its first parent (the changes `to` made). With `renames`, a \
              deleted and an added file that are mostly the same show as one rename. Lines that \
              start `[leep_diff:` are not patch lines: they say a file was left out or cut to keep \

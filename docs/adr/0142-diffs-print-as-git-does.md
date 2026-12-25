@@ -78,9 +78,10 @@ unchanged. The MCP `leep_diff` tool, which wrote its own `diff --leep`
 headers, prints through the same writer (`leep_cli::commands::diff::
 pending`, then `fmt::git_block`), so its blocks are those of `leep diff
 FROM TO` with the same rename setting. It keeps its limits, 1 MiB a side
-and 256 KiB an answer; a file left out or a block cut there is said on a
-line starting `[leep_diff:`, which no patch line can start with, and a
-first such line says the patch is not complete.
+and 256 KiB an answer, and reads at most 16 MiB in one call, judged from
+the listed sizes before any download; a file left out or a block cut is
+said on a line starting `[leep_diff:`, which no patch line can start
+with, and a first such line says the patch is not complete.
 
 ## Consequences
 - `git apply` and `leep apply` take the same patch. A test makes one tree

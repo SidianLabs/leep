@@ -7,6 +7,8 @@
   are gone. An exact rename or a change of mode only downloads nothing.
 - **Fixed.** `leep_diff` kept its 256 KiB limit only between files, so one
   large file could take an answer past 2 MiB; a block is now cut at a
-  line. A file left out or cut is named on a line starting `[leep_diff:`,
-  and a first such line says the patch is not complete and must not be
-  applied as it is.
+  line. One call reads at most 16 MiB of content, judged from the listed
+  sizes before any download, where a thousand changed files of 1 MiB were
+  read whole for a small answer. A file left out or cut is named on a line
+  starting `[leep_diff:`, and a first such line says the patch is not
+  complete and must not be applied as it is.
