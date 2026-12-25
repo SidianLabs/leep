@@ -274,7 +274,8 @@ fn squash_and_land(
                 .iter()
                 .map(|c| crate::fmt::one_line(c.path.as_str()))
                 .collect();
-            Err(merge_first(
+            Err(way_on(
+                ctx,
                 &format!(
                     "{branch} conflicts with what landed on {target} (now {}) in {}",
                     short(*onto),
@@ -282,6 +283,7 @@ fn squash_and_land(
                 ),
                 target,
                 &branch,
+                *onto,
             ))
         }
     }
@@ -1009,10 +1011,19 @@ fn squashed_below(
                 .unwrap_or_default();
             let why = format!(
                 "{target} holds {branch} up to {}{by} (a squash), and a squash of {branch} \
-                 would start from before it; leep merge {target} first",
+                 would start from before it",
                 short(*held)
             );
-            return Err(merge_first(&why, target, branch));
+            // Held whole, the branch is the squashed one, not one on it: a
+            // merge then leaves nothing to land.
+            if *held == tip {
+                return Err(merge_first(
+                    &format!("{why}; leep merge {target} first"),
+                    target,
+                    branch,
+                ));
+            }
+            return Err(restack_first(ctx, &why, target, branch, head));
         }
     }
     let what = format!("squashing {} onto {}", one_line(branch), one_line(target));
@@ -1027,6 +1038,29 @@ fn squashed_below(
             Err(crate::stacked::refusal(&o, &what, branch, target, &out))
         }
     }
+}
+
+/// The refusal of a squash that the branch must catch up with the target
+/// for first: by a restack when the branch was started on another ref (a
+/// merge of the target can bring back what it undid of that ref), else by
+/// a merge.
+fn way_on(ctx: &Ctx, why: &str, target: &str, branch: &str, head: ChangesetId) -> CliError {
+    match crate::stacked::started_elsewhere(&ctx.client, branch, head) {
+        Some(_) => restack_first(ctx, why, target, branch, head),
+        None => merge_first(why, target, branch),
+    }
+}
+
+/// [`way_on`] for a branch known to be stacked.
+fn restack_first(ctx: &Ctx, why: &str, target: &str, branch: &str, head: ChangesetId) -> CliError {
+    let out = crate::stacked::WayOut::find(&ctx.client, branch, Some(target), head);
+    let (b, t) = (one_line(branch), one_line(target));
+    CliError::conflict(format!("{why}; nothing landed")).with_hint(format!(
+        "{b} was started on another ref: copy its own commits onto a new ref from {t}, run \
+         the checks there, then squash that one:\n  {}\nor `leep merge {t}`, `leep land \
+         --ref {b}`, run the checks again, then squash",
+        crate::stacked::restack_line(&out)
+    ))
 }
 
 fn merge_first(why: &str, target: &str, branch: &str) -> CliError {
@@ -1059,7 +1093,7 @@ fn fork(
             short(head),
             short(base)
         );
-        return Err(merge_first(&why, target, branch));
+        return Err(way_on(ctx, &why, target, branch, head));
     }
     let range = landing_range(&ctx.remote(), tip, target)?;
     let own: BTreeSet<ChangesetId> = range.entries.iter().map(|e| e.id).collect();
@@ -1087,7 +1121,7 @@ fn fork(
              cannot be told from {target}'s"
         )
     };
-    Err(merge_first(&why, target, branch))
+    Err(way_on(ctx, &why, target, branch, head))
 }
 
 /// After a server rebase: what landed is not what was checked, so name all

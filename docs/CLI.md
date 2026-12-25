@@ -1076,9 +1076,9 @@ what lands. Before anything is made, it refuses:
 | Uncommitted changes, or a merge, pick or conflict in progress | 1 or 5 | finish them, or `leep stash` |
 | Local commits that are not on the branch, unless each is a clean merge of the target (below) | 1 | `leep land --ref BRANCH`, run the checks |
 | The branch has commits this copy lacks | 1 | `leep sync`, look at them |
-| With `--exact`: the target has changesets the branch lacks | 5 | `leep merge main`, `leep land --ref BRANCH`, run the checks again |
+| With `--exact`: the target has changesets the branch lacks | 5 | `leep merge main`, `leep land --ref BRANCH`, run the checks again; on a stacked branch (below) the `leep restack` printed first |
 | The target has moved, and the two have merged each other, or the branch has more than 64 changesets | 5 | the same; the branch's own changes cannot be told from the target's |
-| The branch was started on a review ref that landed as a squash, and the server counts that squash | 5 | `leep merge main`, `leep land --ref BRANCH`, run the checks again |
+| The branch was started on a review ref that landed as a squash, and the server counts that squash | 5 | the `leep restack` printed ("Stacked branches"); `leep merge main` second |
 | The target holds the branch up to a commit as a squash, and a merge against the old base would lose what the branch did since | 5 | the `leep restack` printed: a new ref from the target with the branch's own commits ("Restacking a branch"); `--against-old-base` goes on all the same |
 | The branch changes no file, and its head is not in the target's history | 6 | nothing to land (a head in it, as with no commits of its own or a branch behind the target, exits 0: below) |
 
@@ -1201,8 +1201,9 @@ anything, and stop with exit 5 when they see it:
   them (a lower ref restacked, then squashed). A pair the counted base
   does not already hold is then merged against the counted base, not P.
   `leep land --squash` works from the plain base, so it refuses: the
-  squash would start from before the squash on the target; `leep merge
-  main` first.
+  squash would start from before the squash on the target. It prints the
+  restack first and `leep merge main` second ("Stacked branches"); when
+  the target holds all of B, `leep merge main` alone.
 - The client looks for a changeset on the target, since the
   plain base P, whose tree equals that of a commit C of B since P (P's own
   tree does not count). Such a pair means the target holds B up to C. Each
@@ -1353,6 +1354,27 @@ on the branch: the check says the land would put them there first, and in
 merges, the server makes each one again, as the land does. A clean one is the
 changeset already stored. For an edited one the server's clean merge is
 stored, unreferenced, before the check refuses, as before the land refuses.
+
+### Stacked branches
+
+A branch started on another review ref (B on A) is stacked. Once A has
+landed, as a squash or not, bring B up to date one way:
+
+```sh
+leep switch review/b
+leep restack                      # B's own commits onto main, as the new ref review/b-2
+# run the checks on review/b-2, then from it:
+leep land --squash --exact --ref main -m "..."
+```
+
+Not `leep merge main`: a merge against a base from before A's squash can
+bring back, without a conflict, what B undid of A. When restack cannot tell
+which of B's commits main holds, name A's last commit that B holds with
+`--after ID`. Every refusal on a stacked branch (`leep merge`, `leep land
+--squash`, on exit 5) prints the restack to run first. A branch counts as
+stacked when the server's squash rows or an equal tree show it, or when
+its ref was created at a changeset the target does not hold (the ref log's
+creation entry, read only when a squash is refused).
 
 ### Restacking a branch
 

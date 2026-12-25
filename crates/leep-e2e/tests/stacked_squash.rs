@@ -292,8 +292,12 @@ fn a_branch_stacked_on_what_landed_as_it_was_merges_and_squashes() {
             if marker {
                 // Counting the squash, the branch's base is A's tip: a
                 // squash from before it is refused, naming the squash.
-                let err = exits(&out, 5, "leep merge main first");
-                assert!(err.contains("(a squash)"), "{err}");
+                let err = exits(&out, 5, "(a squash)");
+                assert!(
+                    err.contains("leep restack --onto main --as review/b-2\n"),
+                    "{err}"
+                );
+                assert!(err.contains("or `leep merge main`"), "{err}");
             } else {
                 assert_ok(&out, "land --squash");
                 expect(&w, &b, "main", "a1", true, false);
@@ -309,7 +313,7 @@ fn a_commit_more_on_the_squashed_branch_conflicts_in_plain_mode() {
     expect(&w, &b, "@", "a2", true, false);
     drop(w);
     let (w, b) = stacked(Case::MoreOnA, true);
-    exits(&squash(&w, &b, &[]), 5, "leep merge main first");
+    exits(&squash(&w, &b, &[]), 5, "leep restack --onto main");
 
     // Today, without the marker, the merge takes the trunk from before A as
     // the base, and line 2 conflicts though B never touched it. No tree in
@@ -322,10 +326,16 @@ fn a_commit_more_on_the_squashed_branch_conflicts_in_plain_mode() {
     assert!(stdout(&out).contains("C f.txt"), "{}", stdout(&out));
     drop(w);
     let (w, b) = stacked(Case::MoreOnA, false);
-    exits(
+    let err = exits(
         &squash(&w, &b, &[]),
         5,
         "conflicts with what landed on main",
+    );
+    // review/b was created on review/a: the restack comes first.
+    assert!(err.contains("review/b was started on another ref"), "{err}");
+    assert!(
+        err.contains("leep restack --onto main --as review/b-2\n"),
+        "{err}"
     );
 }
 
@@ -337,7 +347,7 @@ fn an_undo_of_the_squashed_branch_is_kept_or_stopped() {
     expect(&w, &b, "@", "l2", false, true);
     drop(w);
     let (w, b) = stacked(Case::Undoes, true);
-    exits(&squash(&w, &b, &[]), 5, "leep merge main first");
+    exits(&squash(&w, &b, &[]), 5, "leep restack --onto main");
 
     // Without it, both commands stop before anything changes, name the
     // paths and give the restack that copies B's own commits.
@@ -489,7 +499,12 @@ fn equal_trees_with_no_newest_pair_are_not_guessed() {
     fs::remove_file(b.join("x.txt")).unwrap();
     w.commit(&b, "undo x");
     w.ok(&b, &["land", "--ref", "review/b"]);
-    exits(&merge(&w, &b, &[]), 5, "cannot be told");
+    let err = exits(&merge(&w, &b, &[]), 5, "cannot be told");
+    // The restack that names the held commit comes first.
+    assert!(
+        err.contains("leep restack --onto main --as review/b-2 --after ID\n"),
+        "{err}"
+    );
 }
 
 #[test]
@@ -1901,4 +1916,36 @@ fn a_restack_holds_what_the_merges_refusal_holds() {
     let f = lines(&f);
     assert_eq!((f[1], f[2], f[4]), ("l2", "l3", "b5"), "{f:?}");
     assert!(w.cat(&b, "@", "x.txt").is_some());
+}
+
+/// `--exact` with main moved: a branch started on another ref gets the
+/// restack first, one started on main the merge alone.
+#[test]
+fn an_exact_squash_names_restack_only_on_a_stacked_branch() {
+    let (w, b) = stacked(Case::MoreOnA, false);
+    let err = exits(&squash(&w, &b, &["--exact"]), 5, "has moved to");
+    assert!(err.contains("review/b was started on another ref"), "{err}");
+    assert!(
+        err.contains("leep restack --onto main --as review/b-2\n"),
+        "{err}"
+    );
+    assert!(err.contains("or `leep merge main`"), "{err}");
+
+    drop(w);
+    let w = world(false);
+    let m = w.wc("m");
+    fs::write(m.join("f.txt"), "f\n").unwrap();
+    w.commit(&m, "base");
+    w.ok(&m, &["land"]);
+    let p = w.wc("p");
+    w.ok(&p, &["switch", "-c", "review/p"]);
+    fs::write(p.join("p.txt"), "p\n").unwrap();
+    w.commit(&p, "P1");
+    w.ok(&p, &["land", "--ref", "review/p"]);
+    fs::write(m.join("g.txt"), "g\n").unwrap();
+    w.commit(&m, "main moves");
+    w.ok(&m, &["land"]);
+    let err = exits(&squash(&w, &p, &["--exact"]), 5, "has moved to");
+    assert!(err.contains("`leep merge main`"), "{err}");
+    assert!(!err.contains("restack"), "{err}");
 }

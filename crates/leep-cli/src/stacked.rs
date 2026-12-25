@@ -633,6 +633,45 @@ impl WayOut {
     }
 }
 
+/// The restack that copies a branch's own commits onto a new ref from the
+/// target, as a refusal prints it.
+pub fn restack_line(out: &WayOut) -> String {
+    match &out.name {
+        Some(n) => format!(
+            "leep restack --onto {} --as {}",
+            sh_word(&out.from),
+            sh_word(n)
+        ),
+        None => format!(
+            "leep restack --onto {} --as NAME   # NAME: a ref name not in use",
+            sh_word(&out.from)
+        ),
+    }
+}
+
+/// Ref log pages read to find where a branch was created.
+const CREATED_PAGES: usize = 3;
+
+/// Where `branch` was last created, when that is not in `head`'s history:
+/// it was started on another ref, a stacked branch. One ref log page (more
+/// for a ref moved over a thousand times since) and one merge base. None
+/// when it started on the target, or when that cannot be read.
+pub fn started_elsewhere(client: &Client, branch: &str, head: ChangesetId) -> Option<ChangesetId> {
+    let mut after: Option<String> = None;
+    for _ in 0..CREATED_PAGES {
+        let page = client
+            .ref_log_page(Some(branch), None, after.as_deref(), 1000)
+            .ok()?;
+        if let Some(e) = page.entries.iter().find(|e| e.old.is_none()) {
+            let start = e.new?;
+            let base = client.merge_base(&start, &head).ok()?.base;
+            return (base != Some(start)).then_some(start);
+        }
+        after = Some(page.next?);
+    }
+    None
+}
+
 /// "1 path is", "2 paths are".
 fn paths_are(n: usize) -> String {
     if n == 1 {
@@ -749,17 +788,7 @@ pub fn refusal(
                 ));
             }
             said.push_str(". Nothing changed");
-            let restack = match &out.name {
-                Some(n) => format!(
-                    "leep restack --onto {} --as {}",
-                    sh_word(&out.from),
-                    sh_word(n)
-                ),
-                None => format!(
-                    "leep restack --onto {} --as NAME   # NAME: a ref name not in use",
-                    sh_word(&out.from)
-                ),
-            };
+            let restack = restack_line(out);
             let hint = if merges.is_empty() {
                 format!(
                     "copy {branch}'s {} after {} onto a new ref from {target}, which leaves \
@@ -790,8 +819,11 @@ pub fn refusal(
             ),
         )
         .with_hint(format!(
-            "start a new ref from {target} with\n  {}\ncherry-pick {branch}'s own commits \
-             that {target} lacks, or go on all the same with --against-old-base",
+            "name the last commit of the lower ref that {target} holds (`leep log {branch}` \
+             lists them) and copy {branch}'s own commits after it onto a new ref from \
+             {target}:\n  {} --after ID\nor start a new ref from {target} with\n  {}\nand \
+             cherry-pick them, or go on all the same with --against-old-base",
+            restack_line(out),
             new_ref("")
         )),
         Outcome::Clear | Outcome::Unchecked(_) => {
