@@ -19,9 +19,10 @@ use syn::visit::Visit;
 pub const MAX_BYTES: usize = 1 << 20;
 
 /// The highest [`depth_bound`] a file may have. A unit of it costs the
-/// parse, walk and drop at most about 41 KB of stack in a debug build
-/// (measured: a reference type `&&&…u8`, the deepest per token), so this
-/// needs about 82 MB of the [`STACK`]. Leep's own files reach 274.
+/// parse, walk and drop at most about 31 KB of stack in a debug build
+/// (measured on an 8 MiB stack: a reference type `&&&…u8` is the deepest
+/// per unit, generics with commas about 25 KB), so this needs about 62 MB
+/// of the [`STACK`]. Leep's own files reach 319.
 pub const MAX_DEPTH: usize = 2000;
 
 /// The parse thread's stack: reserved, not committed, on every platform.
@@ -47,6 +48,9 @@ pub enum Unknown {
     TooLarge,
     TooDeep,
     DoesNotParse,
+    /// The parse thread could not be started (address space or threads
+    /// exhausted): nothing about the file.
+    NoThread,
 }
 
 impl Unknown {
@@ -58,6 +62,7 @@ impl Unknown {
             Unknown::TooLarge => "too large",
             Unknown::TooDeep => "too deeply nested",
             Unknown::DoesNotParse => "does not parse",
+            Unknown::NoThread => "no thread to read it",
         }
     }
 }
@@ -85,16 +90,43 @@ pub fn find(path: &str, content: &[u8]) -> Result<Vec<SourceItem>, Unknown> {
         .name("leep-items".into())
         .stack_size(STACK)
         .spawn(move || rust(&src))
-        .map_err(|_| Unknown::DoesNotParse)?
+        .map_err(|_| Unknown::NoThread)?
         .join()
         // A panic in the parser is a file it could not read.
         .unwrap_or(Err(Unknown::DoesNotParse))
 }
 
-/// The innermost of `items` (as [`find`] orders them) holding `line`.
-pub fn holding(items: &[SourceItem], line: usize) -> Option<usize> {
-    // Siblings do not overlap, so the last that holds it is the innermost.
-    items.iter().rposition(|i| i.start <= line && line <= i.end)
+/// Which of a file's items holds each line: built once, so a file of many
+/// items and a change of many lines cost one pass over both.
+pub struct Holding(Vec<Option<usize>>);
+
+impl Holding {
+    /// For `items` as [`find`] orders them: an item before the items
+    /// inside it, and siblings in source order.
+    pub fn new(items: &[SourceItem]) -> Holding {
+        let last = items.iter().map(|i| i.end).max().unwrap_or(0);
+        let mut by_line = vec![None; last + 1];
+        // The items open at a line, innermost last. One that ended stays
+        // under a later one until that one ends too; only the top is read.
+        let mut open: Vec<usize> = Vec::new();
+        let mut next = 0;
+        for (line, slot) in by_line.iter_mut().enumerate().skip(1) {
+            while open.last().is_some_and(|&i| items[i].end < line) {
+                open.pop();
+            }
+            while next < items.len() && items[next].start <= line {
+                open.push(next);
+                next += 1;
+            }
+            *slot = open.last().copied();
+        }
+        Holding(by_line)
+    }
+
+    /// The innermost item holding `line`, an index into the items.
+    pub fn at(&self, line: usize) -> Option<usize> {
+        self.0.get(line).copied().flatten()
+    }
 }
 
 /// `text` without a byte order mark, and with a `#!` first line (not an
@@ -124,15 +156,21 @@ fn rust(src: &str) -> Result<Vec<SourceItem>, Unknown> {
 /// how deep the parser, the walk and the drop recurse, read without
 /// recursion. Within a group, the tree nests at most one level per token
 /// tree of a run (a chain of operators, method calls, `else if`, unary
-/// operators, `<` of generics, closures), plus the bound of the deepest
-/// group in that run. A run ends where the tree does not nest on: at `;`
-/// and `,`, and after a `}` where a new statement or item starts (a word
-/// or a literal but `else` and `as`), or after a `]` or `}` at the `#` of
-/// an attribute. Leep's own files reach 274.
+/// operators, closures), plus the bound of the deepest group in that run.
+/// A run ends at `,`, and where a statement or item ends: at `;`, after a
+/// `}` where a new one starts (a word or a literal but `else` and `as`),
+/// and after a `]` or `}` at the `#` of an attribute. A comma does not end
+/// what `<` (generics) and `|` (closure parameters) open, as those are not
+/// groups, so they are also counted from the statement's start and added,
+/// `<` twice.
+/// A long list of comparisons may then count as too deep, which is safe.
+/// Leep's own files reach 319.
 pub fn depth_bound(tokens: TokenStream) -> usize {
     struct Frame {
         it: proc_macro2::token_stream::IntoIter,
         run: usize,
+        /// What `<` and `|` opened since the statement began.
+        open: usize,
         best: usize,
         after_brace: bool,
         after_group: bool,
@@ -140,6 +178,7 @@ pub fn depth_bound(tokens: TokenStream) -> usize {
     let frame = |t: TokenStream| Frame {
         it: t.into_iter(),
         run: 0,
+        open: 0,
         best: 0,
         after_brace: false,
         after_group: false,
@@ -151,24 +190,33 @@ pub fn depth_bound(tokens: TokenStream) -> usize {
             let done = stack.pop().expect("just looked at");
             let depth = done.best + 1;
             match stack.last_mut() {
-                Some(up) => up.best = up.best.max(up.run + depth),
+                Some(up) => up.best = up.best.max(up.run + up.open + depth),
                 None => return depth,
             }
             continue;
         };
-        let ends_run = match &tt {
-            TokenTree::Punct(p) => {
-                matches!(p.as_char(), ';' | ',') || (top.after_group && p.as_char() == '#')
-            }
+        let ends_statement = match &tt {
+            TokenTree::Punct(p) => p.as_char() == ';' || (top.after_group && p.as_char() == '#'),
             TokenTree::Ident(i) => top.after_brace && i != "else" && i != "as",
             TokenTree::Literal(_) => top.after_brace,
             TokenTree::Group(_) => false,
         };
-        if ends_run {
+        let comma = matches!(&tt, TokenTree::Punct(p) if p.as_char() == ',');
+        if ends_statement {
+            top.open = 0;
+        }
+        if ends_statement || comma {
             top.run = 0;
         }
         top.run += 1;
-        top.best = top.best.max(top.run);
+        // A level of generics costs about twice a unit of stack, so `<`
+        // counts two.
+        top.open += match &tt {
+            TokenTree::Punct(p) if p.as_char() == '<' => 2,
+            TokenTree::Punct(p) if p.as_char() == '|' => 1,
+            _ => 0,
+        };
+        top.best = top.best.max(top.run + top.open);
         let delimiter = match &tt {
             TokenTree::Group(g) => Some(g.delimiter()),
             _ => None,
@@ -328,6 +376,21 @@ impl<'a> Visit<'a> for Walk {
             syn::visit::visit_trait_item_type(w, i)
         });
     }
+    fn visit_foreign_item_fn(&mut self, i: &'a syn::ForeignItemFn) {
+        self.item("fn", i.sig.ident.to_string(), i.span(), |w| {
+            syn::visit::visit_foreign_item_fn(w, i)
+        });
+    }
+    fn visit_foreign_item_static(&mut self, i: &'a syn::ForeignItemStatic) {
+        self.item("static", i.ident.to_string(), i.span(), |w| {
+            syn::visit::visit_foreign_item_static(w, i)
+        });
+    }
+    fn visit_foreign_item_type(&mut self, i: &'a syn::ForeignItemType) {
+        self.item("type", i.ident.to_string(), i.span(), |w| {
+            syn::visit::visit_foreign_item_type(w, i)
+        });
+    }
     fn visit_item_macro(&mut self, i: &'a syn::ItemMacro) {
         // `macro_rules! name` names its macro; another call at item level
         // is named by the macro it calls.
@@ -392,7 +455,8 @@ mod tests {
             ]
         );
         let items = find("x.rs", src.as_bytes()).unwrap();
-        let at = |l| holding(&items, l).map(|i| items[i].name.as_str());
+        let holding = Holding::new(&items);
+        let at = |l| holding.at(l).map(|i| items[i].name.as_str());
         assert_eq!(at(1), None, "a use line is in no item");
         assert_eq!(
             at(3),
@@ -402,6 +466,33 @@ mod tests {
         assert_eq!(at(11), Some("impl Display for Thing > fn fmt > fn inner"));
         assert_eq!(at(12), Some("impl Display for Thing > fn fmt"));
         assert_eq!(at(8), None);
+        assert_eq!(at(1000), None, "past the last item");
+    }
+
+    /// The table answers as a scan for the last item holding the line,
+    /// also where items share a line.
+    #[test]
+    fn the_line_table_holds_the_innermost_item() {
+        let src = "mod a {\n    fn b() {} fn c() {\n    }\n    fn d() {}\n}\nfn e() {} fn f() {}\n";
+        let items = find("x.rs", src.as_bytes()).unwrap();
+        let holding = Holding::new(&items);
+        for line in 0..10 {
+            let scan = items.iter().rposition(|i| i.start <= line && line <= i.end);
+            assert_eq!(holding.at(line), scan, "line {line}");
+        }
+    }
+
+    #[test]
+    fn items_in_an_extern_block_are_items() {
+        let src = "extern \"C\" {\n    fn strlen(s: *const u8) -> usize;\n    static ERRNO: i32;\n    type Opaque;\n}\n";
+        assert_eq!(
+            names(src),
+            [
+                ("fn strlen".to_string(), 2, 2),
+                ("static ERRNO".into(), 3, 3),
+                ("type Opaque".into(), 4, 4),
+            ]
+        );
     }
 
     #[test]
@@ -456,6 +547,13 @@ mod tests {
             format!("fn f() {{ let x = {}1; }}", "|a| ".repeat(n)),
             format!("type T = {}u8{};", "Vec<".repeat(n), ">".repeat(n)),
             format!("type T = {}u8;", "&".repeat(n)),
+            // `<` and `|` open what a comma does not close.
+            format!("fn f() {{ {}0; }}", "|a,b|".repeat(n)),
+            format!("type T = {}u8{};", "A<u8,".repeat(n), ",u8>".repeat(n)),
+            format!(
+                "fn f() {{ let x = {}0; }}",
+                "|a, #[c] b: A<u8, u8>| ".repeat(n)
+            ),
         ];
         for src in &cases {
             assert_eq!(
@@ -484,10 +582,170 @@ mod tests {
         assert_eq!(names(&src).len(), 1);
         let src = format!(
             "type T = {}u8{};",
-            "Vec<".repeat(MAX_DEPTH / 3 - 5),
-            ">".repeat(MAX_DEPTH / 3 - 5)
+            "Vec<".repeat(MAX_DEPTH / 5 - 5),
+            ">".repeat(MAX_DEPTH / 5 - 5)
         );
         assert!(depth_bound(TokenStream::from_str(&src).unwrap()) <= MAX_DEPTH);
         assert_eq!(names(&src).len(), 1);
+    }
+
+    /// A fixed sequence of numbers for the generated files.
+    struct Rng(u64);
+
+    impl Rng {
+        fn pick(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % n as u64) as usize
+        }
+    }
+
+    /// An expression nesting `d` levels down one random branch, built of
+    /// the pieces that nest: groups, operators, calls, closures (with
+    /// commas), generics, blocks with attributes and items in them.
+    fn expr(r: &mut Rng, d: usize) -> String {
+        if d == 0 {
+            return ["a", "1", "x.y", "f()"][r.pick(4)].to_string();
+        }
+        // `a`, used by every form, goes deep; the others stay shallow.
+        let a = expr(r, d - 1);
+        let mut shallow = || {
+            let d = r.pick(2).min(d - 1);
+            expr(r, d)
+        };
+        let (b, e) = (shallow(), shallow());
+        let t = ty(r, d - 1);
+        match r.pick(20) {
+            0 => format!("({a})"),
+            1 => format!("[{a}, {b}]"),
+            2 => format!("{{ ({a}) }}"),
+            3 => format!("{a} + {b}"),
+            4 => format!("{a}.m({b}, {e})"),
+            5 => format!("!{a}"),
+            6 => format!("|p, q| {a}"),
+            7 => format!("|p: {t}, #[c] q| {a}"),
+            8 => format!("if ({a}) {{ ({b}) }} else if q {{ ({e}) }} else {{ 1 }}"),
+            9 => format!("f::<{t}, u8>({a}, {b})"),
+            10 => format!("S {{ a: {a}, b: {b} }}"),
+            11 => format!("match ({a}) {{ _ => {b}, _ => {e} }}"),
+            12 => format!("({a} as {t})"),
+            13 => format!("&{a}"),
+            14 => format!("{a}?"),
+            15 => format!("(p < {a})"),
+            16 => format!("{{ #[c] let x: {t} = {a}; ({b}) }}"),
+            17 => format!("{{ #[c] fn g<T: A<{t}>, U>(p: T) -> u8 {{ ({a}) }} ({b}) }}"),
+            18 => format!("(return {a})"),
+            _ => format!("x[{a}]"),
+        }
+    }
+
+    fn ty(r: &mut Rng, d: usize) -> String {
+        if d == 0 || r.pick(3) == 0 {
+            return "u8".to_string();
+        }
+        let a = ty(r, d - 1);
+        match r.pick(9) {
+            0 => format!("Vec<{a}, u8>"),
+            1 => format!("&{a}"),
+            2 => format!("({a}, u8)"),
+            3 => format!("[{a}; 1]"),
+            4 => format!("fn({a}, u8) -> u8"),
+            5 => format!("A<u8, B = {a}>"),
+            6 => format!("(dyn Fn({a}) -> u8)"),
+            7 => format!("<{a} as A<u8>>::B"),
+            _ => format!("(impl A<{a}> + B)"),
+        }
+    }
+
+    /// How deep the tree nests, counted at the nodes that recurse.
+    #[derive(Default)]
+    struct Depth {
+        now: usize,
+        max: usize,
+    }
+
+    macro_rules! count_depth {
+        ($($f:ident: $t:ty),* $(,)?) => {
+            impl<'a> Visit<'a> for Depth {
+                $(fn $f(&mut self, n: &'a $t) {
+                    self.now += 1;
+                    self.max = self.max.max(self.now);
+                    syn::visit::$f(self, n);
+                    self.now -= 1;
+                })*
+            }
+        };
+    }
+
+    count_depth!(
+        visit_expr: syn::Expr,
+        visit_type: syn::Type,
+        visit_pat: syn::Pat,
+        visit_stmt: syn::Stmt,
+        visit_item: syn::Item,
+        visit_block: syn::Block,
+        visit_generic_argument: syn::GenericArgument,
+        visit_generic_param: syn::GenericParam,
+        visit_type_param_bound: syn::TypeParamBound,
+        visit_path_segment: syn::PathSegment,
+        visit_attribute: syn::Attribute,
+        visit_arm: syn::Arm,
+        visit_field_value: syn::FieldValue,
+        visit_signature: syn::Signature,
+    );
+
+    /// Generated files mixing every piece that nests, with and without
+    /// commas, attributes and braces between them: the tree never nests
+    /// deeper than the bound (about half of it at most), so no shape
+    /// escapes it.
+    #[test]
+    fn the_bound_follows_the_depth_of_generated_trees() {
+        // The generator, the parse and the walk all recurse: give them the
+        // parse thread's stack, not the test's.
+        std::thread::Builder::new()
+            .stack_size(STACK)
+            .spawn(generated_trees)
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    fn generated_trees() {
+        let mut r = Rng(0x9e37_79b9_7f4a_7c15);
+        let mut worst = 0.0f64;
+        for _ in 0..400 {
+            let d = 1 + r.pick(60);
+            let (t, e, e2) = (ty(&mut r, d), expr(&mut r, d), expr(&mut r, d / 2));
+            let src = format!(
+                "#[c]\nfn f<T: B<{t}>>(p: {t}) -> u8 {{ let x: {t} = {e}; ({e2}); }}\n\
+                 #[cfg(x)]\nstruct S {{ a: {t} }}\ntype T = {t};\n"
+            );
+            let tokens = TokenStream::from_str(&src).unwrap();
+            let bound = depth_bound(tokens.clone());
+            let file: syn::File = syn::parse2(tokens).unwrap_or_else(|e| panic!("{e}: {src}"));
+            let mut depth = Depth::default();
+            depth.visit_file(&file);
+            worst = worst.max(depth.max as f64 / bound as f64);
+            if std::env::var_os("LEEP_TEST_SHOW_RATIO").is_some() {
+                eprintln!("depth {} bound {bound} ratio {worst:.2}", depth.max);
+            }
+            assert!(
+                depth.max <= bound,
+                "depth {} bound {bound}: {src}",
+                depth.max
+            );
+        }
+        // The two shapes the commas once hid grow with their length.
+        for n in [10, 100] {
+            for src in [
+                format!("fn f() {{ {}0; }}", "|a,b|".repeat(n)),
+                format!("type T = {}u8{};", "A<u8,".repeat(n), ",u8>".repeat(n)),
+            ] {
+                let bound = depth_bound(TokenStream::from_str(&src).unwrap());
+                assert!(bound >= n, "{bound} for {n}");
+            }
+        }
+        assert!(worst > 0.0);
     }
 }

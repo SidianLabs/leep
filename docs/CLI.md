@@ -977,7 +977,7 @@ docs/CLI.md
 
 An item is a function (free, in an impl or in a trait), an impl block, a
 trait, a module, a struct, enum or union, a const, static or type alias,
-or a macro, named by its path from the outermost item; an impl names its
+a function, static or type of an `extern` block, or a macro, named by its path from the outermost item; an impl names its
 type without generics. Its lines include its doc comments and attributes.
 An item is listed when a changed line falls in it, the innermost item only:
 a removed line is looked up in the old file (under the old name of a
@@ -989,7 +989,9 @@ at both places. Changed lines in no item (a `use` line, a module's doc) are
 one function, are not paired: each is listed once per side it changed on,
 with its lines. Only Rust (`.rs`) is read. Any other file, and a Rust file
 that is binary, over 1 MiB, too deeply nested to parse safely, or does not
-parse, says `unknown` and why; it never changes the exit code. Items made
+parse, says `unknown` and why; it never changes the exit code. Without
+`--json`, the items replace the patch, so `-p --functions` is refused;
+with `--json` it gives both. Items made
 by a macro are not seen. Names are escaped for the terminal as paths are.
 With `--stat`, each file's items follow its stat line. `--json
 --functions` adds `functions`, beside the stat's fields, the patch or the

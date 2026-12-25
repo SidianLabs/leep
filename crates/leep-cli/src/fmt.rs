@@ -308,16 +308,14 @@ fn hunks(out: &mut String, a: &str, b: &str, o: &str, n: &str) {
 }
 
 /// One hunk of [`hunks`]' patch: its header's numbers, and the lines it
-/// removes (old numbering) and adds (new numbering), 1-based.
+/// changes, 1-based.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HunkLines {
     pub old_start: usize,
     pub old_lines: usize,
     pub new_start: usize,
     pub new_lines: usize,
-    pub removed: Vec<usize>,
-    pub added: Vec<usize>,
-    /// Both, in the patch's order: `(true, n)` removes old line `n`,
+    /// In the patch's order: `(true, n)` removes old line `n`,
     /// `(false, n)` adds new line `n`.
     pub changed: Vec<(bool, usize)>,
 }
@@ -354,11 +352,9 @@ pub fn hunk_lines(o: &str, n: &str) -> Vec<HunkLines> {
             for change in hunk.iter_changes() {
                 match (change.tag(), change.old_index(), change.new_index()) {
                     (similar::ChangeTag::Delete, Some(i), _) => {
-                        h.removed.push(i + 1);
                         h.changed.push((true, i + 1));
                     }
                     (similar::ChangeTag::Insert, _, Some(i)) => {
-                        h.added.push(i + 1);
                         h.changed.push((false, i + 1));
                     }
                     _ => {}
@@ -1068,11 +1064,8 @@ mod tests {
             assert_eq!(made, printed, "{o:?} -> {n:?}");
         }
         let found = hunk_lines(&old, &new);
-        assert_eq!(found[0].removed, [3]);
-        assert_eq!(found[0].added, [3]);
-        assert_eq!(found[1].removed, [20]);
-        assert!(found[1].added.is_empty());
-        assert!(found[2].removed.is_empty());
-        assert_eq!(found[2].added, [40]);
+        assert_eq!(found[0].changed, [(true, 3), (false, 3)]);
+        assert_eq!(found[1].changed, [(true, 20)]);
+        assert_eq!(found[2].changed, [(false, 40)]);
     }
 }

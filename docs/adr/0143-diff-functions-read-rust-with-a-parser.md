@@ -32,8 +32,8 @@ function the parser finds there.
   does not parse, is `unknown` with that reason, never a guess, and never
   changes the exit code.
 - **Items** are functions (free, in an impl, in a trait), impl blocks,
-  traits, modules, structs, enums, unions, consts, statics, type aliases
-  and macros (`macro_rules!` by its name, another call at item level by the
+  traits, modules, structs, enums, unions, consts, statics, type aliases,
+  the functions, statics and types of an `extern` block, and macros (`macro_rules!` by its name, another call at item level by the
   macro it calls). An item spans its doc comments and attributes. Its name
   is its path: `impl Client > fn run`, `impl Display for Thing > fn fmt`,
   `mod tests > fn one`; an impl names its type's last path segment without
@@ -51,14 +51,23 @@ function the parser finds there.
   lines, and `repeated: true`.
 - **Hostile files.** A file over 1 MiB is `too large`. Before the parse,
   a bound on the tree's depth is read from the tokens without recursion
-  (`source_items::depth_bound`: the longest run of tokens between
-  separators, plus the deepest bracket in it, per bracket). A file over
-  2,000 is `too deeply nested`. The parse, the walk and the drop of the
-  tree run on a thread with a 256 MiB stack, reserved, not committed. A unit
-  of the bound costs at most about 41 KB of stack in a debug build (a
-  reference type `&&&…u8`, the deepest per token), so 2,000 needs about
-  82 MB. Leep's own files reach 274. proc-macro2's lexer and its drop of a
-  token stream do not recurse.
+  (`source_items::depth_bound`: per bracket, the longest run of tokens
+  between separators plus the deepest bracket in it). A comma ends a run
+  but not what `<` (generics) and `|` (closure parameters) open, as they
+  are not brackets, so those are counted from the statement's start and
+  added, `<` twice; a long list of comparisons in one bracket may then be
+  refused, which is safe. A file over 2,000 is `too deeply nested`. A test
+  compares the bound with the real depth of generated trees mixing every
+  piece that nests, with and without commas, attributes and braces: the
+  tree reached at most 0.54 of the bound. The parse, the walk and the drop
+  of the tree run on a thread with a 256 MiB stack, reserved, not
+  committed. A unit of the bound costs at most about 31 KB of stack in a
+  debug build (the largest n of each hostile shape that parses on an
+  8 MiB stack, divided into it: a reference type `&&&…u8` is the deepest
+  per unit, generics with commas about 25 KB), so 2,000 needs about 62 MB.
+  Leep's own files reach 319. proc-macro2's lexer and its drop of a token
+  stream do not recurse. A thread that cannot be started leaves the file
+  `unknown` (`no thread to read it`); at most 8 files are read at once.
 - **Text.** In place of the patch, each file (` (new file)`,
   ` (deleted)`, ` (renamed from OLD)`), then its items indented,
   `STATUS ITEM`, escaped as paths are. With `--stat`, under each file's

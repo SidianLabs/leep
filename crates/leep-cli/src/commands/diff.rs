@@ -180,6 +180,12 @@ impl View {
 }
 
 pub fn run(ctx: &Ctx, args: &DiffArgs) -> Result<i32> {
+    if args.patch && args.functions && !ctx.json {
+        return Err(CliError::user(
+            "--functions prints the items in place of the patch; \
+             add --json to have both, as `patch` and `functions`",
+        ));
+    }
     let (revs, named) = revs_and_paths(ctx, args)?;
     let view = View::new(ctx, args, &named)?;
     match revs.as_slice() {

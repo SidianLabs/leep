@@ -3,13 +3,13 @@
 //! hunk the items it touches. An item is "changed" when a changed line
 //! falls in it, so a function that only moved shows as the diff shows it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde::Serialize;
 
 use super::diff::Item;
 use crate::fmt::{hunk_lines, one_line};
-use crate::source_items::{self, SourceItem, Unknown};
+use crate::source_items::{self, Holding, SourceItem, Unknown};
 
 /// One file, as `--json` prints it.
 #[derive(Clone, Debug, Serialize)]
@@ -88,14 +88,16 @@ enum Key<'a> {
     New(usize),
 }
 
-/// The items of `item`'s change.
 /// The items of every file, in order. Parsing is most of the cost (about
 /// 5 ms per 1,000 lines), so the files are spread over the cores.
 pub fn files_items(items: &[Item]) -> Vec<FileItems> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
+    // Each parse reserves its own large stack (`source_items`), so a few
+    // workers are enough and keep within a limit on address space.
     let workers = std::thread::available_parallelism()
         .map_or(1, |n| n.get())
+        .min(8)
         .min(items.len());
     if workers <= 1 {
         return items.iter().map(file_items).collect();
@@ -119,6 +121,7 @@ pub fn files_items(items: &[Item]) -> Vec<FileItems> {
         .collect()
 }
 
+/// The items of `item`'s change.
 pub fn file_items(item: &Item) -> FileItems {
     let from = item.from.as_ref().map(|(f, _)| f.clone());
     let old_path = from.as_deref().unwrap_or(&item.path);
@@ -153,20 +156,24 @@ pub fn file_items(item: &Item) -> FileItems {
         old_count.get(name).copied().unwrap_or(0) > 1
             || new_count.get(name).copied().unwrap_or(0) > 1
     };
-    let only = |items: &[SourceItem], name: &str| {
-        items
-            .iter()
-            .find(|i| i.name == name)
-            .map(|i| [i.start, i.end])
+    // The lines of each path, read only for a path that is not repeated.
+    let lines = |items: &[SourceItem]| -> HashMap<String, [usize; 2]> {
+        let mut m = HashMap::new();
+        for i in items {
+            m.entry(i.name.clone()).or_insert([i.start, i.end]);
+        }
+        m
     };
+    let (old_lines, new_lines) = (lines(&old_items), lines(&new_items));
+    let (old_holding, new_holding) = (Holding::new(&old_items), Holding::new(&new_items));
     let mut items: Vec<ItemOut> = Vec::new();
     let mut index: HashMap<Key, usize> = HashMap::new();
     let mut hunks = Vec::new();
     // Adds the entry for the item at `at` on one side, once.
     let mut touch = |old_side: bool, at: usize, items: &mut Vec<ItemOut>| -> usize {
         let (mine, theirs, theirs_count) = match old_side {
-            true => (&old_items, &new_items, &new_count),
-            false => (&new_items, &old_items, &old_count),
+            true => (&old_items, &new_lines, &new_count),
+            false => (&new_items, &old_lines, &old_count),
         };
         let it = &mine[at];
         let rep = repeated(&it.name);
@@ -185,7 +192,11 @@ pub fn file_items(item: &Item) -> FileItems {
             (false, false) => "added",
         };
         let span = Some([it.start, it.end]);
-        let other = if rep { None } else { only(theirs, &it.name) };
+        let other = if rep {
+            None
+        } else {
+            theirs.get(&it.name).copied()
+        };
         let (o, n) = match old_side {
             true => (span, other),
             false => (other, span),
@@ -203,13 +214,14 @@ pub fn file_items(item: &Item) -> FileItems {
     };
     for h in hunk_lines(old_text, new_text) {
         let mut touched = Vec::new();
+        let mut seen = HashSet::new();
         let mut outside = false;
         for &(old_side, line) in &h.changed {
-            let side = if old_side { &old_items } else { &new_items };
-            match source_items::holding(side, line) {
+            let side = if old_side { &old_holding } else { &new_holding };
+            match side.at(line) {
                 Some(at) => {
                     let k = touch(old_side, at, &mut items);
-                    if !touched.contains(&k) {
+                    if seen.insert(k) {
                         touched.push(k);
                     }
                 }

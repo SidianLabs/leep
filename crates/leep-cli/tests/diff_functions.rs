@@ -314,11 +314,20 @@ fn unknown_files_say_why_and_exit_zero() {
         ")".repeat(5000)
     );
     let chain = format!("fn f() {{ if a {{}}{} }}\n", " else if a {}".repeat(5000));
+    // Nesting a comma does not end: closure parameters and generics.
+    let closures = format!("fn f() {{ {}0; }}\n", "|a,b|".repeat(150_000));
+    let generics = format!(
+        "type T = {}u8{};\n",
+        "A<u8,".repeat(100_000),
+        ",u8>".repeat(100_000)
+    );
     let head = env.mock.seed(
         Some(env.head),
         &[
             ("src/deep.rs", &deep, REG),
             ("src/chain.rs", &chain, REG),
+            ("src/closures.rs", &closures, REG),
+            ("src/generics.rs", &generics, REG),
             ("src/broken.rs", "fn f( {\n", REG),
         ],
         &[],
@@ -334,6 +343,14 @@ fn unknown_files_say_why_and_exit_zero() {
         stdout.contains("src/chain.rs (new file)\n    unknown  (too deeply nested)\n"),
         "{stdout}"
     );
+    for path in ["src/closures.rs", "src/generics.rs"] {
+        assert!(
+            stdout.contains(&format!(
+                "{path} (new file)\n    unknown  (too deeply nested)\n"
+            )),
+            "{stdout}"
+        );
+    }
     assert!(
         stdout.contains("src/broken.rs (new file)\n    unknown  (does not parse)\n"),
         "{stdout}"
@@ -378,4 +395,52 @@ fn the_working_copy_lists_its_items() {
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert!(v["diff"].as_str().unwrap().contains("+    3"));
     assert_eq!(v["functions"][0]["items"][0]["item"], "fn b");
+}
+
+/// A file of many small items on both sides, and a hunk touching a
+/// thousand of them: each answered once, in order, without a scan per
+/// line.
+#[test]
+fn many_small_items_on_both_sides() {
+    let env = Env::new();
+    let n = 60_000;
+    let old: String = (0..n).map(|i| format!("fn f{i}() {{}}\n")).collect();
+    let changed =
+        |i: usize| i == 10 || i == 59_999 || (30_000..32_000).contains(&i) && i.is_multiple_of(2);
+    let new: String = (0..n)
+        .map(|i| match changed(i) {
+            true => format!("fn f{i}() {{ 1 }}\n"),
+            false => format!("fn f{i}() {{}}\n"),
+        })
+        .collect();
+    let a = env
+        .mock
+        .seed(Some(env.head), &[("src/big.rs", &old, REG)], &[]);
+    let b = env.mock.seed(Some(a), &[("src/big.rs", &new, REG)], &[]);
+    let started = std::time::Instant::now();
+    let out = env.run(&["diff", "--functions", &a.to_string(), &b.to_string()]);
+    eprintln!("many_small_items_on_both_sides: {:?}", started.elapsed());
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let want: String = std::iter::once("src/big.rs\n".to_string())
+        .chain(
+            (0..n)
+                .filter(|&i| changed(i))
+                .map(|i| format!("    changed  fn f{i}\n")),
+        )
+        .collect();
+    assert_eq!(text(&out.stdout), want);
+}
+
+/// Without `--json` the items replace the patch, so asking for both is
+/// refused rather than dropping one without a word.
+#[test]
+fn a_patch_with_functions_needs_json() {
+    let env = Env::new();
+    let out = env.run(&["diff", "-p", "--functions", &env.head.to_string()]);
+    assert_ne!(out.status.code(), Some(0));
+    assert!(
+        text(&out.stderr).contains("add --json"),
+        "{}",
+        text(&out.stderr)
+    );
 }
