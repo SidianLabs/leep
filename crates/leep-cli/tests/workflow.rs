@@ -777,6 +777,255 @@ fn restore_source_will_not_overwrite_a_new_file_without_force() {
     assert_eq!(read(&ctx, "late.txt"), "from head\n");
 }
 
+/// A folder where a file goes, or a file where a folder is needed, holding
+/// what the restore does not remove: it stops before the first write and
+/// names the path, even with --force, and nothing is written.
+#[test]
+fn restore_stops_before_writing_when_something_stands_in_the_way() {
+    let mut env = Env::new();
+    env.mock.seed(
+        None,
+        &[
+            ("a.txt", "a\n", FileKind::Regular),
+            ("q/y.txt", "y\n", FileKind::Regular),
+            ("z.txt", "z\n", FileKind::Regular),
+        ],
+        &[],
+    );
+    let mut ctx = env.wc();
+    fs::remove_file(ctx.wc.abs("a.txt")).unwrap();
+    fs::remove_file(ctx.wc.abs("z.txt")).unwrap();
+    write(&ctx, "a.txt/new", "mine\n");
+    // Without --force a new file stays, so it stands in the way.
+    let e = restore::run(&mut ctx, &restore_args(&["a.txt", "z.txt"], None, false)).unwrap_err();
+    let msg = user_err(e);
+    assert!(msg.contains("a.txt is a folder where a file goes"), "{msg}");
+    assert!(msg.contains("a.txt/new"), "{msg}");
+    assert!(!exists(&ctx, "z.txt"), "nothing is written");
+    assert_eq!(read(&ctx, "a.txt/new"), "mine\n");
+
+    // Emptied (an empty folder below it too), it goes, and all is restored.
+    fs::remove_file(ctx.wc.abs("a.txt/new")).unwrap();
+    fs::create_dir_all(ctx.wc.abs("a.txt/empty")).unwrap();
+    restore::run(&mut ctx, &restore_args(&["a.txt", "z.txt"], None, false)).unwrap();
+    assert_eq!(read(&ctx, "a.txt"), "a\n");
+    assert_eq!(read(&ctx, "z.txt"), "z\n");
+
+    // A file where a folder is needed.
+    fs::remove_dir_all(ctx.wc.abs("q")).unwrap();
+    fs::remove_file(ctx.wc.abs("a.txt")).unwrap();
+    write(&ctx, "q", "mine\n");
+    let e = restore::run(&mut ctx, &restore_args(&["a.txt", "q/y.txt"], None, true)).unwrap_err();
+    let msg = user_err(e);
+    assert!(
+        msg.contains("q is a file where q/y.txt needs a folder"),
+        "{msg}"
+    );
+    assert!(!exists(&ctx, "a.txt"), "nothing is written");
+    assert_eq!(read(&ctx, "q"), "mine\n");
+}
+
+/// With --force the new files the paths cover go first, so a file turned
+/// into a folder, or a folder into a file, is restored either way round.
+#[test]
+fn restore_force_removes_new_files_in_the_way_first() {
+    let mut env = Env::new();
+    env.mock.seed(
+        None,
+        &[
+            ("a.txt", "a\n", FileKind::Regular),
+            ("q/y.txt", "y\n", FileKind::Regular),
+        ],
+        &[],
+    );
+    let mut ctx = env.wc();
+    // A new file q where q/y.txt was.
+    fs::remove_dir_all(ctx.wc.abs("q")).unwrap();
+    write(&ctx, "q", "mine\n");
+    restore::run(&mut ctx, &restore_args(&["q", "q/y.txt"], None, true)).unwrap();
+    assert_eq!(read(&ctx, "q/y.txt"), "y\n");
+    assert!(status(&ctx.wc).unwrap().is_clean());
+    // New files below a.txt where the file a.txt was.
+    fs::remove_file(ctx.wc.abs("a.txt")).unwrap();
+    write(&ctx, "a.txt/new", "mine\n");
+    write(&ctx, "a.txt/deep/er", "mine\n");
+    restore::run(&mut ctx, &restore_args(&["."], None, true)).unwrap();
+    assert_eq!(read(&ctx, "a.txt"), "a\n");
+    assert!(status(&ctx.wc).unwrap().is_clean());
+}
+
+/// `leep stash` takes the new files in the way with it, and `stash pop`
+/// puts them back, both ways round.
+#[test]
+fn stash_and_pop_a_file_turned_into_a_folder_and_back() {
+    let mut env = Env::new();
+    env.mock.seed(
+        None,
+        &[
+            ("a.txt", "a\n", FileKind::Regular),
+            ("q/y.txt", "y\n", FileKind::Regular),
+        ],
+        &[],
+    );
+    let mut ctx = env.wc();
+    fs::remove_dir_all(ctx.wc.abs("q")).unwrap();
+    write(&ctx, "q", "mine\n");
+    stash_push(&mut ctx, None).unwrap();
+    assert_eq!(read(&ctx, "q/y.txt"), "y\n");
+    assert!(status(&ctx.wc).unwrap().is_clean());
+    stash_cmd(&mut ctx, StashCmd::Pop(IndexArg { index: None })).unwrap();
+    assert_eq!(read(&ctx, "q"), "mine\n");
+    assert_eq!(
+        changes(&ctx),
+        [
+            ("q".to_string(), Change::Added),
+            ("q/y.txt".to_string(), Change::Deleted),
+        ]
+    );
+    restore::run(&mut ctx, &restore_args(&["."], None, true)).unwrap();
+
+    fs::remove_file(ctx.wc.abs("a.txt")).unwrap();
+    write(&ctx, "a.txt/new", "mine\n");
+    stash_push(&mut ctx, None).unwrap();
+    assert_eq!(read(&ctx, "a.txt"), "a\n");
+    assert!(status(&ctx.wc).unwrap().is_clean());
+    stash_cmd(&mut ctx, StashCmd::Pop(IndexArg { index: None })).unwrap();
+    assert_eq!(read(&ctx, "a.txt/new"), "mine\n");
+    assert_eq!(
+        changes(&ctx),
+        [
+            ("a.txt".to_string(), Change::Deleted),
+            ("a.txt/new".to_string(), Change::Added),
+        ]
+    );
+    assert!(ctx.wc.state.stashes.is_empty());
+}
+
+/// An ignored file in the folder stash must turn back into a file is not
+/// stashed and never removed: the stash refuses before it removes anything,
+/// keeps the entry it saved, and says how to go on.
+#[test]
+fn stash_refuses_when_an_ignored_file_stands_in_the_way() {
+    let mut env = Env::new();
+    env.mock.seed(
+        None,
+        &[
+            (".leepignore", "*.log\n", FileKind::Regular),
+            ("a.txt", "a\n", FileKind::Regular),
+        ],
+        &[],
+    );
+    let mut ctx = env.wc();
+    fs::remove_file(ctx.wc.abs("a.txt")).unwrap();
+    write(&ctx, "a.txt/new", "mine\n");
+    write(&ctx, "a.txt/run.log", "kept\n");
+    let e = stash_push(&mut ctx, None).unwrap_err();
+    let hint = e.hint().unwrap_or_default().to_string();
+    let msg = user_err(e);
+    assert!(msg.contains("a.txt is a folder where a file goes"), "{msg}");
+    assert!(msg.contains("a.txt/run.log"), "{msg}");
+    assert!(!msg.contains("a.txt/new"), "{msg}");
+    assert!(msg.contains("your changes are safe in stash 0"), "{msg}");
+    assert!(
+        hint.contains("move them out of a.txt, then `leep stash drop` and `leep stash` again"),
+        "{hint}"
+    );
+    assert_eq!(read(&ctx, "a.txt/new"), "mine\n", "nothing is removed");
+    assert_eq!(read(&ctx, "a.txt/run.log"), "kept\n");
+    assert_eq!(ctx.wc.state.stashes.len(), 1);
+
+    // As the hint says.
+    fs::remove_file(ctx.wc.abs("a.txt/run.log")).unwrap();
+    stash_cmd(&mut ctx, StashCmd::Drop(IndexArg { index: None })).unwrap();
+    stash_push(&mut ctx, None).unwrap();
+    assert_eq!(read(&ctx, "a.txt"), "a\n");
+    assert_eq!(ctx.wc.state.stashes.len(), 1);
+    stash_cmd(&mut ctx, StashCmd::Pop(IndexArg { index: None })).unwrap();
+    assert_eq!(read(&ctx, "a.txt/new"), "mine\n");
+}
+
+/// A link where a folder is needed is never followed: it refuses with
+/// nothing written unless --force names it, and then the link itself goes.
+#[cfg(unix)]
+#[test]
+fn restore_never_writes_through_a_link_in_the_way() {
+    let mut env = Env::new();
+    env.mock.seed(
+        None,
+        &[
+            ("a.txt", "a\n", FileKind::Regular),
+            ("q/y.txt", "y\n", FileKind::Regular),
+        ],
+        &[],
+    );
+    let mut ctx = env.wc();
+    let outside = tempfile::tempdir().unwrap();
+    fs::remove_file(ctx.wc.abs("a.txt")).unwrap();
+    fs::remove_dir_all(ctx.wc.abs("q")).unwrap();
+    std::os::unix::fs::symlink(outside.path(), ctx.wc.abs("q")).unwrap();
+    // Kept without --force, and not covered by the paths with it.
+    for (paths, force) in [(["a.txt", "q"], false), (["a.txt", "q/y.txt"], true)] {
+        let e = restore::run(&mut ctx, &restore_args(&paths, None, force)).unwrap_err();
+        let msg = user_err(e);
+        assert!(
+            msg.contains("q is a symbolic link where q/y.txt needs a folder"),
+            "{msg}"
+        );
+        assert!(!exists(&ctx, "a.txt"), "nothing is written");
+        assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
+    }
+    // Named with --force, the link itself goes, and a folder takes its place.
+    restore::run(&mut ctx, &restore_args(&["a.txt", "q"], None, true)).unwrap();
+    assert!(fs::symlink_metadata(ctx.wc.abs("q")).unwrap().is_dir());
+    assert_eq!(read(&ctx, "q/y.txt"), "y\n");
+    assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
+}
+
+/// `--source` with a file where the working copy has a folder of tracked
+/// files it removes: they go first, then the file is written. A changed or
+/// new file in that folder stops it before anything is written.
+#[test]
+fn restore_source_puts_a_file_where_a_folder_of_tracked_files_was() {
+    let mut env = Env::new();
+    let cs1 = env.mock.seed(
+        None,
+        &[
+            ("p", "a file\n", FileKind::Regular),
+            ("a.txt", "a v1\n", FileKind::Regular),
+        ],
+        &[],
+    );
+    env.mock.seed(
+        Some(cs1),
+        &[
+            ("p/x", "x\n", FileKind::Regular),
+            ("p/sub/y", "y\n", FileKind::Regular),
+            ("a.txt", "a v2\n", FileKind::Regular),
+        ],
+        &["p"],
+    );
+    let mut ctx = env.wc();
+    let src = cs1.to_string();
+    write(&ctx, "p/x", "x edited\n");
+    let e = restore::run(&mut ctx, &restore_args(&["a.txt", "p"], Some(&src), false)).unwrap_err();
+    let msg = user_err(e);
+    assert!(msg.contains("p is a folder where a file goes"), "{msg}");
+    assert!(msg.contains("p/x"), "{msg}");
+    assert_eq!(read(&ctx, "a.txt"), "a v2\n", "nothing is written");
+    assert_eq!(read(&ctx, "p/x"), "x edited\n");
+
+    write(&ctx, "p/x", "x\n");
+    write(&ctx, "p/new", "mine\n");
+    let e = restore::run(&mut ctx, &restore_args(&["p"], Some(&src), true)).unwrap_err();
+    assert!(user_err(e).contains("p/new"));
+    assert_eq!(read(&ctx, "p/new"), "mine\n");
+
+    fs::remove_file(ctx.wc.abs("p/new")).unwrap();
+    restore::run(&mut ctx, &restore_args(&["a.txt", "p"], Some(&src), false)).unwrap();
+    assert_eq!(read(&ctx, "p"), "a file\n");
+    assert_eq!(read(&ctx, "a.txt"), "a v1\n");
+}
+
 // ---- amend ----
 
 #[test]
