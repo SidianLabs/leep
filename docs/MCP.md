@@ -102,17 +102,17 @@ commit on its ref, the session is `landed`: other agents stop seeing its
 scope and claims, and `leep_overlaps` has nothing to say. An agent that
 lands in steps (a first commit, then answers to review) declares the
 session again after each land it means to follow up. That makes the same
-session `active` again, but revival forgets its `target_ref`, `base`,
-`task_key` and touched paths, so the call must say them again:
+session `active` again, and what it landed becomes its base, so a later
+land by someone else on those files is a `landed` notice again:
 
 - `leep_task_start` with the same `paths` and `ref` (recommended): it
-  sets the target ref, keeps the claims, and records the ref's head (now
-  holding the land) as the new base, so a later land by someone else on
-  those files is a `landed` notice again.
-- `leep_session_start` replaces every field it is given and sends all of
-  them: a bare `{title}` leaves the session with no scope, no claims and
-  `target_ref` `main`, so its overlaps go quiet. Pass `title`, `scope`,
-  `claims` and `target_ref` again, and `base` the landed id.
+  also answers a fresh context pack. Give `ref` again: left out, it moves
+  the session to `main`. It sets the title and approach from `task`,
+  replaces the scope with `paths`, and keeps the claims.
+- `leep_session_start` with only `title` is enough: every field it is not
+  given keeps its value (scope, claims, `target_ref`, `task_key`,
+  approach). A field it is given replaces the declared one (`[]` clears
+  `scope` or `claims`).
 
 There is no tool
 to approve a review, post a check result or end a session early: use
