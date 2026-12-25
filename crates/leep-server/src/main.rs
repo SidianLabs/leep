@@ -3142,8 +3142,9 @@ async fn run() -> anyhow::Result<()> {
         ),
         Err(e) => tracing::warn!(
             error = %e,
-            "could not check whether this is a new store; merges count squashes only after \
-             `leep-server index-squash-holds`"
+            "could not finish marking a new store: merges may not count what squashes \
+             hold yet, or, if the marker was set, a squash may lack its entries; \
+             `leep-server index-squash-holds` indexes every squash and sets the marker"
         ),
     }
     start_derived_segments(&args, &repo);

@@ -603,6 +603,34 @@ the restore only if the snapshot had it, and the snapshot's row does not
 collide with it. A snapshot of a store from before the marker thus comes
 back unmarked, as it was, and `index-squash-holds` indexes its squashes.
 
+A server can start on the store while a restore runs. If it could set
+the marker before the restore commits, the store would end with the marker
+and the snapshot's squashes without entries, the one state the marker must
+never cover. The restore's own locks prevent it. On Postgres, before it
+checks that the store is empty, the restore locks every table, `derived`
+included, `IN ACCESS EXCLUSIVE MODE` until the commit. On SQLite, its
+`BEGIN IMMEDIATE` holds the single write lock until the commit. So:
+
+- A server that starts its checks during the restore waits for the commit
+  on Postgres, then sees the store not new (or marked, if the snapshot was).
+  On SQLite its reads go on and see an empty store, but its marker write
+  (step 4) waits for the commit, and step 5 indexes what the restore
+  brought.
+- A server that found the store empty before the restore began writes the
+  marker during it. The write waits for the commit on both, and step 5
+  indexes the restored squashes.
+- A marker written before the restore took its lock is one of the rows the
+  restore deletes.
+- If a wait ends on a lock or statement timeout, the marking fails and the
+  store stays unmarked, which is safe; the server warns and goes on.
+
+Nothing in the restore writes `derived` outside its own transaction, and
+the locks are the ones restores have always taken. A restore into a store
+in use is refused, or replaced with `--force`, as before. Two servers
+starting at once take no lock of their own and do not wait on each other.
+`a_server_starting_during_a_restore` runs both orders on SQLite and on
+Postgres. On Postgres it fails if `derived` is left out of the lock.
+
 **Going back.** An older server on a marked store is the case `--undo` is
 for, as before; a new store is no different.
 

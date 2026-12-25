@@ -615,6 +615,8 @@ pub async fn import_snapshot(
         sink.clear_start_rows().await?;
     }
     let info = copy(&mut source, &mut *sink).await?;
+    #[cfg(test)]
+    hold::reached(dest_url).await;
     sink.commit().await?;
     // Every row arrived after the tables were last analyzed (ADR 0042). The
     // restore has committed, so a failure here is only worth a warning.
@@ -786,7 +788,10 @@ struct SqliteSink(Transaction<'static, Sqlite>);
 impl SqliteSink {
     async fn begin(pool: &SqlitePool) -> Result<Self> {
         // The write lock is taken now, so a destination another process is
-        // writing to is reported before any row is read.
+        // writing to is reported before any row is read. Held to the commit,
+        // it also makes a starting server's squash marker wait for the
+        // restore, so the server's second pass sees what the restore brought
+        // (ADR 0129, amendment of 2026-12-25, "Restore").
         Ok(SqliteSink(
             pool.begin_with("BEGIN IMMEDIATE").await.map_err(storage)?,
         ))
@@ -1243,7 +1248,12 @@ impl Sink for PgSink {
     async fn is_empty(&mut self) -> Result<bool> {
         // Writers are excluded so that "empty" stays true until commit. A
         // concurrent server inserting meanwhile would be a deployment error;
-        // the lock turns it into a wait, not a corrupt mix.
+        // the lock turns it into a wait, not a corrupt mix. Readers wait too,
+        // so a server starting meanwhile cannot set the squash marker over
+        // squashes the restore brings without their entries: it sees the
+        // store as the restore leaves it, and a marker it wrote before the
+        // lock is deleted here (ADR 0129, amendment of 2026-12-25,
+        // "Restore").
         sqlx::query(
             "LOCK TABLE changesets, changeset_dicts, store_features, refs, derived, ref_log, \
              review_requests, review_request_reviewers, notes IN ACCESS EXCLUSIVE MODE",
@@ -1444,5 +1454,42 @@ impl Sink for PgSink {
 
     async fn commit(self: Box<Self>) -> Result<()> {
         self.0.commit().await.map_err(storage)
+    }
+}
+
+/// Tests hold a restore of one destination between its copy and its commit.
+#[cfg(test)]
+pub(crate) mod hold {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    use tokio::sync::oneshot;
+
+    type Gate = (oneshot::Sender<()>, oneshot::Receiver<()>);
+    static GATES: Mutex<Option<HashMap<String, Gate>>> = Mutex::new(None);
+
+    /// Hold the next restore into `dest_url`: the first receiver fires when
+    /// it is held, and sending on the second lets it commit.
+    pub fn set(dest_url: &str) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (held_tx, held_rx) = oneshot::channel();
+        let (go_tx, go_rx) = oneshot::channel();
+        GATES
+            .lock()
+            .unwrap()
+            .get_or_insert_with(HashMap::new)
+            .insert(dest_url.to_string(), (held_tx, go_rx));
+        (held_rx, go_tx)
+    }
+
+    pub(super) async fn reached(dest_url: &str) {
+        let gate = GATES
+            .lock()
+            .unwrap()
+            .as_mut()
+            .and_then(|g| g.remove(dest_url));
+        if let Some((held, go)) = gate {
+            let _ = held.send(());
+            let _ = go.await;
+        }
     }
 }

@@ -2617,6 +2617,7 @@ dependencies = [
  "async-trait",
  "bytes",
  "leep-core",
+ "leep-derive",
  "leep-testkit",
  "metrics",
  "serde_json",

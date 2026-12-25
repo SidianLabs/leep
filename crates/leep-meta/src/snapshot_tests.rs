@@ -1126,3 +1126,235 @@ async fn postgres_restore_into_a_marked_new_store() {
     let c = TestDb::create("leep_test_snap_mark_c").unwrap();
     restore_into_a_marked_new_store(&a.url, &b.url, &c.url).await;
 }
+
+/// Passes everything to `inner`, but the first write of the squash marker
+/// tells `paused` and waits for `resume`.
+struct PauseAtMarker {
+    inner: Arc<dyn MetaStore>,
+    gate: std::sync::Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
+}
+
+#[async_trait::async_trait]
+impl MetaStore for PauseAtMarker {
+    async fn put_changeset(
+        &self,
+        c: &leep_core::Changeset,
+    ) -> leep_core::Result<leep_core::ChangesetId> {
+        self.inner.put_changeset(c).await
+    }
+    async fn get_changeset(
+        &self,
+        id: &leep_core::ChangesetId,
+    ) -> leep_core::Result<Option<leep_core::Changeset>> {
+        self.inner.get_changeset(id).await
+    }
+    async fn list_changesets(
+        &self,
+        after: Option<leep_core::ChangesetId>,
+        limit: usize,
+    ) -> leep_core::Result<Vec<leep_core::ChangesetId>> {
+        self.inner.list_changesets(after, limit).await
+    }
+    async fn get_ref(&self, name: &str) -> leep_core::Result<Option<leep_core::ChangesetId>> {
+        self.inner.get_ref(name).await
+    }
+    async fn cas_ref_logged(
+        &self,
+        name: &str,
+        expected: Option<leep_core::ChangesetId>,
+        new: Option<leep_core::ChangesetId>,
+        ctx: &RefUpdateContext,
+    ) -> leep_core::Result<bool> {
+        self.inner.cas_ref_logged(name, expected, new, ctx).await
+    }
+    async fn ref_log(
+        &self,
+        name: Option<&str>,
+        before_seq: Option<u64>,
+        limit: usize,
+    ) -> leep_core::Result<Vec<leep_core::RefLogEntry>> {
+        self.inner.ref_log(name, before_seq, limit).await
+    }
+    async fn list_refs(
+        &self,
+    ) -> leep_core::Result<std::collections::BTreeMap<String, leep_core::ChangesetId>> {
+        self.inner.list_refs().await
+    }
+    async fn get_derived(&self, kind: &str, key: &Hash) -> leep_core::Result<Option<Bytes>> {
+        self.inner.get_derived(kind, key).await
+    }
+    async fn put_derived(&self, kind: &str, key: &Hash, value: Bytes) -> leep_core::Result<()> {
+        if kind == leep_core::squash_of::SQUASH_HELD_COMPLETE_KIND {
+            let gate = self.gate.lock().unwrap().take();
+            if let Some((paused, resume)) = gate {
+                let _ = paused.send(());
+                let _ = resume.await;
+            }
+        }
+        self.inner.put_derived(kind, key, value).await
+    }
+    async fn cas_derived(
+        &self,
+        kind: &str,
+        key: &Hash,
+        expected: Option<&[u8]>,
+        new: Bytes,
+    ) -> leep_core::Result<bool> {
+        self.inner.cas_derived(kind, key, expected, new).await
+    }
+    async fn list_derived(
+        &self,
+        kind: &str,
+        after: Option<Hash>,
+        limit: usize,
+    ) -> leep_core::Result<Vec<(Hash, Bytes)>> {
+        self.inner.list_derived(kind, after, limit).await
+    }
+    async fn delete_derived_keys(&self, kinds: &[&str], keys: &[Hash]) -> leep_core::Result<u64> {
+        self.inner.delete_derived_keys(kinds, keys).await
+    }
+}
+
+/// When a starting server's marking meets a restore of a snapshot whose
+/// squash has a `squash-of-v1` row but no `squash-held-v1` entries (a store
+/// from before them).
+#[derive(Clone, Copy, Debug)]
+enum Meet {
+    /// The marking starts while the restore is held between its check and
+    /// its commit.
+    StartsDuring,
+    /// The marking found the store empty before the restore began, and
+    /// writes the marker while the restore is held.
+    MarksDuring,
+}
+
+/// If the store has the marker afterwards, the restored squash has its
+/// entries (ADR 0129, amendment of 2026-12-25, "Restore").
+async fn a_server_starting_during_a_restore(src_url: &str, dest_url: &str, meet: Meet) {
+    use leep_core::squash_of::{SquashHeld, SquashOf, SQUASH_HELD_KIND, SQUASH_OF_KIND};
+    use tokio::sync::oneshot;
+
+    let dir = tempfile::tempdir().unwrap();
+    let src = open_meta_store(src_url).await.unwrap();
+    let held = src.put_changeset(&cs(1)).await.unwrap();
+    let squash = src.put_changeset(&cs(2)).await.unwrap();
+    assert!(src.cas_ref("main", None, Some(squash)).await.unwrap());
+    let row = SquashOf {
+        tip: held,
+        holds: vec![held],
+    };
+    src.put_derived(SQUASH_OF_KIND, &squash.0, Bytes::from(row.encode()))
+        .await
+        .unwrap();
+    let snap = dir.path().join("snap.db");
+    export_snapshot(src_url, &snap).await.unwrap();
+
+    // The destination exists, migrated, before either starts.
+    let dest = open_meta_store(dest_url).await.unwrap();
+    let (paused_tx, paused) = oneshot::channel();
+    let (resume, resume_rx) = oneshot::channel();
+    let gate = match meet {
+        Meet::StartsDuring => None,
+        Meet::MarksDuring => Some((paused_tx, resume_rx)),
+    };
+    let meta: Arc<dyn MetaStore> = Arc::new(PauseAtMarker {
+        inner: dest.clone(),
+        gate: std::sync::Mutex::new(gate),
+    });
+    let repo = leep_derive::Repo::new(Arc::new(leep_core::memory::MemoryBlobStore::new()), meta);
+    let mark = |repo: leep_derive::Repo| {
+        tokio::spawn(async move { repo.mark_new_store_squash_held().await })
+    };
+    let restore = |held_rx| {
+        let (snap, url) = (snap.clone(), dest_url.to_string());
+        let task =
+            tokio::spawn(
+                async move { import_snapshot(&snap, &url, false, SchemaMode::Migrate).await },
+            );
+        (task, held_rx)
+    };
+
+    let (marking, restoring, go) = match meet {
+        Meet::StartsDuring => {
+            let (held_rx, go) = hold::set(dest_url);
+            let (restoring, held_rx) = restore(held_rx);
+            held_rx.await.unwrap();
+            (mark(repo), restoring, go)
+        }
+        Meet::MarksDuring => {
+            let marking = mark(repo);
+            paused.await.unwrap();
+            let (held_rx, go) = hold::set(dest_url);
+            let (restoring, held_rx) = restore(held_rx);
+            held_rx.await.unwrap();
+            let _ = resume.send(());
+            (marking, restoring, go)
+        }
+    };
+    // Long enough for the marking to finish if nothing holds it back.
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    go.send(()).unwrap();
+    restoring.await.unwrap().unwrap();
+    // A lock or statement timeout would end the marking with an error and
+    // the store unmarked, which is safe; the test stores set none.
+    let marked = marking.await.unwrap().unwrap();
+
+    let entry = dest.get_derived(SQUASH_HELD_KIND, &held.0).await.unwrap();
+    let squashes = entry.map(|b| SquashHeld::decode(&b).unwrap().squashes);
+    if has_marker(&*dest).await {
+        assert_eq!(
+            squashes,
+            Some(vec![squash]),
+            "{meet:?}: the store is marked ({marked:?}) but the restored squash has no entries"
+        );
+    }
+    match meet {
+        // Postgres: the restore's lock makes the marking's reads wait, so it
+        // sees the restored store. SQLite: the reads go on, the marker
+        // waits for the commit, and the second pass indexes the squash.
+        Meet::StartsDuring => assert!(
+            matches!(
+                marked,
+                leep_derive::NewStoreMark::NotNew | leep_derive::NewStoreMark::Set
+            ),
+            "{marked:?}"
+        ),
+        // The marker waits for the commit on both.
+        Meet::MarksDuring => {
+            assert_eq!(marked, leep_derive::NewStoreMark::Set);
+            assert!(has_marker(&*dest).await);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sqlite_a_server_starting_during_a_restore() {
+    for meet in [Meet::StartsDuring, Meet::MarksDuring] {
+        let dir = tempfile::tempdir().unwrap();
+        a_server_starting_during_a_restore(
+            &sqlite_url(dir.path(), "src.db"),
+            &sqlite_url(dir.path(), "dest.db"),
+            meet,
+        )
+        .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn postgres_a_server_starting_during_a_restore() {
+    for (i, meet) in [Meet::StartsDuring, Meet::MarksDuring]
+        .into_iter()
+        .enumerate()
+    {
+        let Some(a) = TestDb::create(&format!("leep_test_snap_race_a{i}")) else {
+            return;
+        };
+        let b = TestDb::create(&format!("leep_test_snap_race_b{i}")).unwrap();
+        a_server_starting_during_a_restore(&a.url, &b.url, meet).await;
+    }
+}
