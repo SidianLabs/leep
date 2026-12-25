@@ -751,6 +751,94 @@ async fn sealed_and_retired_store_answers_as_rows_do() {
     assert_eq!(values(&sealed, &all).await, values(&plain, &all).await);
 }
 
+/// Skiplist and generation rows that do not decode under keys a segment
+/// holds (a row wins over a segment's value), then every segment reading
+/// damaged as well (it answers as gone, and the key is read as a row): the
+/// answers stay the plain store's. A segment itself never holds such a
+/// value: sealing refuses one (`damaged_values_are_not_sealed`).
+#[tokio::test]
+async fn damaged_ancestry_rows_answer_as_good_ones_beside_segments() {
+    let plain = repo();
+    let ids = build(&plain, None).await;
+    let want = answers(&plain, &ids).await;
+
+    let sealed = repo();
+    let opts = CompactOptions::small(Mode::Build);
+    let state = Arc::new(tokio::sync::Mutex::new(CompactState::default()));
+    let reports = Arc::new(Mutex::new(Vec::new()));
+    let mut each = passes_while_building(&sealed, opts.clone(), state.clone(), reports.clone());
+    assert_eq!(build(&sealed, Some(&mut each)).await, ids);
+    drop(each);
+    let mut state = Arc::try_unwrap(state).ok().unwrap().into_inner();
+    settle(&sealed, &opts, &mut state, None).await;
+    let v = fresh(&sealed);
+    v.segments().refresh(&**v.row_meta()).await.unwrap();
+    let held: Vec<ChangesetId> = ids
+        .iter()
+        .copied()
+        .filter(|id| {
+            v.segments()
+                .family(FAMILY_CHANGESET)
+                .holds(&id.0, COL_SKIPLIST)
+        })
+        .collect();
+    assert!(
+        held.len() > ids.len() / 2,
+        "{} of {}",
+        held.len(),
+        ids.len()
+    );
+    for id in held.iter().step_by(2) {
+        sealed
+            .row_meta()
+            .put_derived(Skiplist::NAME, &id.0, Bytes::from_static(b"bad"))
+            .await
+            .unwrap();
+    }
+    let gens: Vec<ChangesetId> = ids
+        .iter()
+        .copied()
+        .filter(|id| {
+            v.segments()
+                .family(FAMILY_CHANGESET_V2)
+                .holds(&id.0, COL_GENERATION)
+        })
+        .collect();
+    assert!(
+        gens.len() > ids.len() / 2,
+        "{} of {}",
+        gens.len(),
+        ids.len()
+    );
+    for id in gens.iter().skip(1).step_by(3) {
+        sealed
+            .row_meta()
+            .put_derived(Generation::NAME, &id.0, Bytes::from_static(b"bad"))
+            .await
+            .unwrap();
+    }
+    assert_eq!(answers(&sealed, &ids).await, want);
+
+    let lives = v.segments().family(FAMILY_CHANGESET).segments();
+    let lives = lives
+        .iter()
+        .chain(v.segments().family(FAMILY_CHANGESET_V2).segments().iter())
+        .cloned()
+        .collect::<Vec<_>>();
+    for live in lives {
+        sealed.blobs().delete(&live.r.data).await.unwrap();
+        sealed
+            .blobs()
+            .put_with_hash(
+                live.r.data,
+                Bytes::from_static(b"leep:derived-segment-data-v1\0x"),
+            )
+            .await
+            .unwrap();
+    }
+    assert_eq!(answers(&sealed, &ids).await, want);
+}
+
 /// A pass that lost its lease and wakes after another wrote the manifest
 /// fails on the swap and changes nothing.
 #[tokio::test]

@@ -3243,3 +3243,43 @@ async fn a_squash_of_an_approved_branch_lands_without_a_second_review() {
     let plain = api.commit(&[s], &[("c", Some("c\n"))]).await;
     assert!(!api.status(plain).await.approved);
 }
+
+/// An approval whose row (and index row) does not decode counts as no
+/// review: the land is refused as unreviewed with a 422, never let through
+/// and never a 500. A new verdict rewrites the row and the land goes on.
+#[tokio::test]
+async fn an_approval_row_that_does_not_decode_refuses_the_land_as_unreviewed() {
+    use leep_core::review::{review_key, REVIEW_KIND};
+    use leep_core::review_index::REVIEW_INDEX_KIND;
+    let api = Api::with(POLICY);
+    let c = api.commit(&[], &[("a", Some("1\n"))]).await;
+    api.approve(c, "mallory").await;
+    let meta = api.repo.meta();
+    meta.put_derived(
+        REVIEW_KIND,
+        &review_key(c, "mallory"),
+        Bytes::from_static(b"bad"),
+    )
+    .await
+    .unwrap();
+    for (k, _) in meta
+        .list_derived(REVIEW_INDEX_KIND, None, usize::MAX)
+        .await
+        .unwrap()
+    {
+        meta.put_derived(REVIEW_INDEX_KIND, &k, Bytes::from_static(b"bad"))
+            .await
+            .unwrap();
+    }
+    let r = api.land(c, "alice").await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        r.error(),
+        needs_review(c, "a", "needs approval from any reviewer")
+    );
+    assert_eq!(api.main_ref().await, None);
+    // The list leaves the row out, as the policy does.
+    assert!(api.reviews(c).await.reviews.is_empty());
+    api.approve(c, "mallory").await;
+    assert_eq!(api.land(c, "alice").await.status, StatusCode::OK);
+}
