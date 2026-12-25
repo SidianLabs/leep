@@ -23,8 +23,11 @@ struct Data {
     queries: Vec<Vec<(String, String)>>,
     /// Who has approved each request's changeset, by request id.
     approved: std::collections::HashMap<u64, Vec<String>>,
-    /// Takes `requester=me` as the caller, `ada`, as a current server does.
+    /// Takes `requester=me` as the caller, `ada`, as a current server does,
+    /// and lists the feature in `/v1/ready`.
     takes_me: bool,
+    /// `GET /v1/whoami` calls.
+    whoami: usize,
 }
 
 type Shared = Arc<Mutex<Data>>;
@@ -46,19 +49,32 @@ async fn echo_request_id(
 /// Plays a server where the token is `ada`, and `rhea` owns everything.
 fn start(with_endpoints: bool) -> (String, Shared) {
     let data: Shared = Arc::default();
-    let mut app = Router::new().route(
-        "/v1/whoami",
-        get(|| async {
-            Json(WhoAmIResponse {
-                name: Some("ada".into()),
-                role: Some("write".into()),
-                author: None,
-                kind: None,
-                checks: vec![],
-                ..Default::default()
-            })
-        }),
-    );
+    let mut app = Router::new()
+        .route(
+            "/v1/whoami",
+            get(|State(d): State<Shared>| async move {
+                d.lock().unwrap().whoami += 1;
+                Json(WhoAmIResponse {
+                    name: Some("ada".into()),
+                    role: Some("write".into()),
+                    author: None,
+                    kind: None,
+                    checks: vec![],
+                    ..Default::default()
+                })
+            }),
+        )
+        .route(
+            "/v1/ready",
+            get(|State(d): State<Shared>| async move {
+                let features: Vec<&str> = if d.lock().unwrap().takes_me {
+                    vec![FEATURE_REVIEW_REQUESTS_ME]
+                } else {
+                    vec![]
+                };
+                Json(serde_json::json!({ "status": "ready", "features": features }))
+            }),
+        );
     if with_endpoints {
         app = app
             .route("/v1/review-requests", get(list).post(create))
@@ -593,6 +609,44 @@ fn me_is_named_by_the_server_or_by_whoami() {
             })
             .collect();
         let want: &[&str] = if takes_me { &["me"] } else { &["me", "ada"] };
+        assert_eq!(asked, want, "takes_me {takes_me}");
+    }
+}
+
+/// `Me::of` asks for the caller by `me` only where the server lists the
+/// feature, without `whoami`; elsewhere it asks `whoami` for the name.
+#[test]
+fn me_of_follows_the_servers_features() {
+    for takes_me in [true, false] {
+        let (url, data) = start(true);
+        data.lock().unwrap().takes_me = takes_me;
+        let env = Env::new(&url);
+        let r = env.remote(false);
+        review_request::request(&r, &ask("@", &[], None)).unwrap();
+        {
+            let mut d = data.lock().unwrap();
+            d.queries.clear();
+            d.whoami = 0;
+        }
+        let mut me = review_request::Me::of(&env.client).unwrap().unwrap();
+        let want = if takes_me {
+            review_request::Me::Caller
+        } else {
+            review_request::Me::Named("ada".into())
+        };
+        assert_eq!(me, want, "takes_me {takes_me}");
+        let (resp, _, _) =
+            review_request::recent_requests(&env.client, &mut me, true, false, 50, None).unwrap();
+        assert_eq!(resp.requests.len(), 1);
+        let d = data.lock().unwrap();
+        assert_eq!(d.whoami, usize::from(!takes_me), "takes_me {takes_me}");
+        let asked: Vec<&str> = d
+            .queries
+            .iter()
+            .filter_map(|q| q.iter().find(|(k, _)| k == "requester"))
+            .map(|(_, v)| v.as_str())
+            .collect();
+        let want: &[&str] = if takes_me { &["me"] } else { &["ada"] };
         assert_eq!(asked, want, "takes_me {takes_me}");
     }
 }

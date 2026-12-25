@@ -884,6 +884,38 @@ async fn me_names_the_caller() {
     assert_eq!(ids(&l), [by_alice.request.request.id]);
     assert_eq!(l.me, None);
 
+    // Over pages: `before` keeps naming the caller.
+    let c2 = api.commit(Some("alice"), &[], &[("b", "1\n")], "two").await;
+    let c3 = api
+        .commit(Some("alice"), &[], &[("c", "1\n")], "three")
+        .await;
+    let mut mine = vec![by_alice.request.request.id];
+    for c in [c2, c3] {
+        let r = api.request("alice", c, &["bob"], "").await;
+        mine.push(r.ok::<CreateReviewRequestResponse>().request.request.id);
+    }
+    mine.reverse();
+    let first = list_as(&api, &tok_alice, "requester=me&limit=2").await;
+    assert_eq!(ids(&first), mine[..2]);
+    assert_eq!(first.me.as_deref(), Some("alice"));
+    let next = first.next.expect("a second page");
+    let second = list_as(
+        &api,
+        &tok_alice,
+        &format!("requester=me&limit=2&before={next}"),
+    )
+    .await;
+    assert_eq!(ids(&second), mine[2..]);
+    assert_eq!(second.me.as_deref(), Some("alice"));
+    // A waiting listing names the caller too: at once when something is
+    // listed, and after the wait when nothing is.
+    let l = list_as(&api, &tok_alice, "requester=me&wait=5").await;
+    assert_eq!(ids(&l), mine);
+    assert_eq!(l.me.as_deref(), Some("alice"));
+    let l = list_as(&api, VIEWER, "requester=me&wait=0.2").await;
+    assert!(l.requests.is_empty());
+    assert_eq!(l.me.as_deref(), Some("viewer"));
+
     // Without authentication there is nobody to be.
     let open = Api::new(false);
     let r = open

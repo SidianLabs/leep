@@ -3504,6 +3504,28 @@ async fn review_required_agrees_with_the_land() {
             assert_eq!(st.review_required, Some(false), "{policy} {target}");
         }
     }
+
+    // A changeset the ref holds through a merge's second parent: off the
+    // first-parent chain (`on_refs`), but a land adds nothing to judge.
+    let api = Api::with(POLICY);
+    let base = api.seed_main(&[("a", Some("0\n"))]).await;
+    let c = api.commit(&[base], &[("b", Some("1\n"))]).await;
+    let first = api.commit(&[base], &[("a", Some("2\n"))]).await;
+    let merge = api.commit(&[first, c], &[("b", Some("1\n"))]).await;
+    assert!(api
+        .repo
+        .meta()
+        .cas_ref("main", Some(base), Some(merge))
+        .await
+        .unwrap());
+    let st = api.status(c).await;
+    assert!(st.on_refs.is_empty(), "{st:?}");
+    assert!(!st.approved);
+    assert_eq!(st.review_required, Some(false), "{st:?}");
+    assert_eq!(st.refused, None);
+    let r = api.land(c, "alice").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.error());
+    assert_eq!(api.main_ref().await, Some(merge));
 }
 
 /// A review row that cannot be read is named in `unreadable_by` (and still

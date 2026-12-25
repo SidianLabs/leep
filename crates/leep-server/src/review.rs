@@ -965,10 +965,16 @@ impl ReviewService {
             refs.extend(policy_refs.iter().filter(|r| *r != target_ref).cloned());
             repo.refs_holding(id, &refs).await?
         };
-        // A changeset already on the target has nothing left to refuse. On
-        // another ref only (a release branch) a land on the target is still
-        // judged.
-        let landed = on_refs.iter().any(|r| r == target_ref);
+        // A changeset already in the target's history has nothing left to
+        // refuse: by the land's own test (`new_history` skips the head and
+        // its ancestors through any parent), not `on_refs`'s first-parent
+        // one, so a changeset merged in through a second parent counts.
+        // On another ref only (a release branch) a land on the target is
+        // still judged.
+        let landed = match head {
+            Some(h) => repo.is_ancestor(id, h).await?,
+            None => false,
+        };
         let refused = if requires_review && !landed {
             bad_owners_text(repo, id).await?.or(unread)
         } else {
