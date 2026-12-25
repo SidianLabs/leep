@@ -128,6 +128,44 @@ pub struct CarryCache {
     counts: HashMap<String, bool>,
     /// The reviews of each carry candidate.
     reviews: HashMap<ChangesetId, Vec<Review>>,
+    /// Reviewers with a review row that is stored and cannot be read.
+    unreadable: HashSet<String>,
+}
+
+/// The comment of a review whose stored row cannot be read (it does not
+/// decode, or names another reviewer). It stands as a rejection, newer than
+/// any other word of its reviewer, until they give a verdict again, which
+/// rewrites the row: taking it for no review could let a rejection through.
+/// Only ever in memory, never stored.
+pub const UNREADABLE_COMMENT: &str =
+    "this review cannot be read (its stored row is damaged); it counts as a rejection until \
+     its reviewer gives a verdict again";
+
+/// The timestamp of such a review: later than any other, so that among a
+/// reviewer's words on several origins it is the one that decides.
+const UNREADABLE_AT: i64 = i64::MAX;
+
+/// `reviewer`'s review of a changeset whose row cannot be read.
+fn unreadable_review(reviewer: String) -> Review {
+    Review {
+        reviewer,
+        verdict: Verdict::Reject,
+        comment: UNREADABLE_COMMENT.to_string(),
+        timestamp: UNREADABLE_AT,
+    }
+}
+
+/// Whether `r` stands for a review row that cannot be read.
+pub fn is_unreadable(r: &Review) -> bool {
+    r.timestamp == UNREADABLE_AT && r.comment == UNREADABLE_COMMENT
+}
+
+/// `r` as a listing shows it: a review that cannot be read has no time.
+pub fn listed(mut r: Review) -> Review {
+    if is_unreadable(&r) {
+        r.timestamp = 0;
+    }
+    r
 }
 
 /// The parsed policy file: the refs that require review and the auto rules.
@@ -328,8 +366,9 @@ impl ReviewService {
     }
 
     /// The stored reviews of each of `ids` that count, sorted by reviewer;
-    /// ids with none are left out. A row that does not decode or names
-    /// another reviewer counts as absent. Where the index is complete it
+    /// ids with none are left out. A row of a reviewer that counts which
+    /// does not decode or names another reviewer stands as a rejection
+    /// ([`UNREADABLE_COMMENT`]), never as no review. Where the index is complete it
     /// names who reviewed (ADR 0128); otherwise every possible reviewer is
     /// looked up, with the same answer.
     pub async fn reviews_of(
@@ -354,14 +393,20 @@ impl ReviewService {
                     .map(|n| (id, n.as_str())),
             );
         }
-        let mut out = repo.reviews_at(&pairs).await?;
+        let (mut out, mut bad) = repo.reviews_at_noting(&pairs).await?;
         if !unread.is_empty() {
             if seen.delegated.is_none() {
                 seen.delegated = Some(self.delegated(repo).await?);
             }
             let mut all = self.reviewers.clone();
             all.extend(seen.delegated.iter().flatten().cloned());
-            out.extend(repo.reviews_by(&unread, &all).await?);
+            let (more, more_bad) = repo.reviews_by_noting(&unread, &all).await?;
+            out.extend(more);
+            bad.extend(more_bad);
+        }
+        for (id, name) in bad {
+            seen.unreadable.insert(name.clone());
+            out.entry(id).or_default().push(unreadable_review(name));
         }
         for reviews in out.values_mut() {
             reviews.sort_by(|a, b| a.reviewer.cmp(&b.reviewer));
@@ -428,7 +473,7 @@ impl ReviewService {
                     .map(|s| s.source.clone())
                     .filter(|s| !s.is_empty()),
                 via: row.map(|s| s.via),
-                review,
+                review: listed(review),
                 carried_from: None,
             });
         }
@@ -480,7 +525,7 @@ impl ReviewService {
                         .map(|s| s.source.clone())
                         .filter(|s| !s.is_empty()),
                     via: row.map(|s| s.via),
-                    review,
+                    review: listed(review),
                     carried_from: Some(c.from),
                 });
             }
@@ -1020,9 +1065,36 @@ impl RequireReview {
 /// Approvals set aside (ADR 0085 rule 4) are named when the path they would
 /// have approved still needs one: without them the refusal reads as if the
 /// approval were lost. Past [`MAX_NOT_COUNTED_NAMED`] they are counted.
-fn blocker_text(id: ChangesetId, p: &leep_derive::review::PathStatus, origins: &Origins) -> String {
+fn blocker_text(
+    id: ChangesetId,
+    p: &leep_derive::review::PathStatus,
+    origins: &Origins,
+    unreadable: &HashSet<String>,
+) -> String {
     let why = match p.rule {
-        PathRule::Rejected => format!("rejected by {}", p.rejected_by.join(", ")),
+        PathRule::Rejected => {
+            let (lost, given): (Vec<&String>, Vec<&String>) =
+                p.rejected_by.iter().partition(|n| unreadable.contains(*n));
+            let mut parts = Vec::new();
+            if !given.is_empty() {
+                let names: Vec<&str> = given.iter().map(|n| n.as_str()).collect();
+                parts.push(format!("rejected by {}", names.join(", ")));
+            }
+            match lost.as_slice() {
+                [] => {}
+                [one] => parts.push(format!(
+                    "has a review by {one} that cannot be read; {one} must give it again"
+                )),
+                many => {
+                    let names: Vec<&str> = many.iter().map(|n| n.as_str()).collect();
+                    parts.push(format!(
+                        "has reviews by {} that cannot be read; each must give theirs again",
+                        names.join(", ")
+                    ))
+                }
+            }
+            parts.join("; ")
+        }
         _ if p.owners.is_empty() => "needs approval from any reviewer".to_string(),
         _ => format!("needs approval from one of [{}]", p.owners.join(", ")),
     };
@@ -1117,7 +1189,12 @@ impl LandPolicy for RequireReview {
                     continue;
                 }
                 tracing::info!(%id, target_ref, path = %p.path, "land refused: needs review");
-                return Err(Error::Policy(blocker_text(*id, p, &origins)));
+                return Err(Error::Policy(blocker_text(
+                    *id,
+                    p,
+                    &origins,
+                    &seen.unreadable,
+                )));
             }
         }
         Ok(())
@@ -1234,7 +1311,7 @@ mod tests {
         origins.covers.insert(far.from, [path("b.rs")].into());
         origins.list = vec![near.clone(), far.clone()];
 
-        let text = blocker_text(id, &blocked, &origins);
+        let text = blocker_text(id, &blocked, &origins, &HashSet::new());
         assert_eq!(
             text.matches("does not count here").count(),
             MAX_NOT_COUNTED_NAMED,
@@ -1255,7 +1332,7 @@ mod tests {
         over.not_counted[0].reviewer = "o/extra".into();
         origins.covers.insert(over.from, [path("a.rs")].into());
         origins.list.push(over);
-        let text = blocker_text(id, &blocked, &origins);
+        let text = blocker_text(id, &blocked, &origins, &HashSet::new());
         assert!(!text.contains("o/extra"), "{text}");
         assert!(
             text.ends_with("; and 1 more approval that does not count here"),
@@ -1268,7 +1345,7 @@ mod tests {
             rejected_by: vec!["bo".into()],
             ..blocked
         };
-        let text = blocker_text(id, &rejected, &origins);
+        let text = blocker_text(id, &rejected, &origins, &HashSet::new());
         assert!(!text.contains("does not count"), "{text}");
     }
 
