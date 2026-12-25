@@ -484,8 +484,9 @@ const NAMED: usize = 5;
 
 /// Refuse before the first write when something stands in the way of
 /// `writes`: a file or a link where one needs a folder, or a folder where
-/// one goes. Each may stand there only when it holds nothing but tracked
-/// files in `going`, which this restore removes first; a link is never
+/// one goes. Each may stand there only when it holds nothing but files in
+/// `going`, which this restore removes first: tracked, unchanged files, or
+/// the new files a forced restore or a stash removes. A link is never
 /// followed. One lstat a path and a parent, and a walk of a folder in the
 /// way.
 fn in_the_way(
@@ -494,14 +495,21 @@ fn in_the_way(
     going: &HashSet<&str>,
     again: &str,
 ) -> Result<()> {
+    let mut gone = crate::materialize::Going::new(&wc.root, going);
     for p in writes {
+        // A parent that goes first leaves nothing below it to be in the
+        // way, and a link there must not be looked through.
+        let mut parent_going = false;
         let mut at = 0;
         while let Some(i) = p[at..].find('/') {
             let q = &p[..at + i];
             at += i + 1;
             match fs::symlink_metadata(wc.root.join(q)) {
                 Ok(md) if md.is_dir() => {}
-                Ok(_) if going.contains(q) => break,
+                Ok(_) if gone.holds(q) => {
+                    parent_going = true;
+                    break;
+                }
                 Ok(md) => {
                     let what = if md.file_type().is_symlink() {
                         "a symbolic link"
@@ -520,7 +528,10 @@ fn in_the_way(
             }
         }
         wc.abs_for_write_past(p, &|q| going.contains(q))?;
-        let left = left_in_folder(&wc.root.join(p), p, going)?;
+        if parent_going {
+            continue;
+        }
+        let left = left_in_folder(&wc.root.join(p), p, &mut gone)?;
         if !left.is_empty() {
             let p = crate::fmt::one_line(p);
             return Err(CliError::user(format!(
@@ -538,7 +549,11 @@ fn in_the_way(
 /// tracked files in `going` and empty folders, as printed: at most
 /// [`NAMED`], then "more". Nothing when `abs` is no folder (a link to one
 /// is not followed).
-fn left_in_folder(abs: &Path, path: &str, going: &HashSet<&str>) -> Result<Vec<String>> {
+fn left_in_folder(
+    abs: &Path,
+    path: &str,
+    going: &mut crate::materialize::Going,
+) -> Result<Vec<String>> {
     if !fs::symlink_metadata(abs).is_ok_and(|m| m.is_dir()) {
         return Ok(Vec::new());
     }
@@ -559,7 +574,7 @@ fn left_in_folder(abs: &Path, path: &str, going: &HashSet<&str>) -> Result<Vec<S
             let shown = format!("{shown}/{}", crate::fmt::os_name(&name));
             if e.file_type()?.is_dir() {
                 todo.push((e.path(), key, shown));
-            } else if !key.as_deref().is_some_and(|k| going.contains(k)) {
+            } else if !key.as_deref().is_some_and(|k| going.holds(k)) {
                 if left.len() == NAMED {
                     left.push("more".to_string());
                     return Ok(left);
@@ -573,30 +588,20 @@ fn left_in_folder(abs: &Path, path: &str, going: &HashSet<&str>) -> Result<Vec<S
 
 /// Before a file is written at `abs`: a folder there, which [`in_the_way`]
 /// found holding only what the removals took, goes with the empty folders
-/// below it, deepest first, with `remove_dir` only, so anything else put
-/// there since stops it.
+/// below it, deepest first. Only real folders are entered and only
+/// `remove_dir` is used, so anything put there since, a link to a folder
+/// included, stops it and is kept.
 fn clear_folder(abs: &Path, path: &str) -> Result<()> {
     if !fs::symlink_metadata(abs).is_ok_and(|m| m.is_dir()) {
         return Ok(());
     }
-    let mut folders = vec![abs.to_path_buf()];
-    let mut i = 0;
-    while i < folders.len() {
-        for e in fs::read_dir(&folders[i])? {
-            folders.push(e?.path());
-        }
-        i += 1;
-    }
-    for f in folders.iter().rev() {
-        fs::remove_dir(f).map_err(|e| {
-            CliError::user(format!(
-                "{} is a folder where the restore puts a file, and it could not be removed \
-                 ({e}); what is in it is kept",
-                crate::fmt::one_line(path)
-            ))
-        })?;
-    }
-    Ok(())
+    crate::materialize::remove_empty_folders(abs, path).map_err(|e| {
+        CliError::user(format!(
+            "{} is a folder where a file goes, and it could not be removed ({e}); what is in \
+             it is kept",
+            crate::fmt::one_line(path)
+        ))
+    })
 }
 
 fn report(ctx: &Ctx, d: &Discarded, source: Option<&str>) -> Result<()> {
@@ -650,6 +655,23 @@ fn deleted_line(n: usize) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A link to a folder found in a folder being cleared is not entered:
+    /// clearing stops, and the link and what it points at are kept.
+    #[cfg(unix)]
+    #[test]
+    fn clearing_a_folder_never_enters_a_link() {
+        let d = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        fs::create_dir_all(outside.path().join("deep")).unwrap();
+        let abs = d.path().join("a.txt");
+        fs::create_dir_all(abs.join("empty")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), abs.join("empty/link")).unwrap();
+        let e = clear_folder(&abs, "a.txt").unwrap_err();
+        assert!(e.to_string().contains("could not be removed"), "{e}");
+        assert!(fs::symlink_metadata(abs.join("empty/link")).is_ok());
+        assert!(outside.path().join("deep").is_dir());
+    }
 
     #[test]
     fn restoring_deleted_files_says_what_does_not_come_back() {

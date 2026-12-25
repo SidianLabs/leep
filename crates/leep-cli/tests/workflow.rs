@@ -944,6 +944,42 @@ fn stash_refuses_when_an_ignored_file_stands_in_the_way() {
     assert_eq!(read(&ctx, "a.txt/new"), "mine\n");
 }
 
+/// `checkout --add-prefix` that refuses before its first write keeps the
+/// prefixes it had, in memory and on disk; once it gets there it saves
+/// the new ones.
+#[test]
+fn checkout_add_prefix_keeps_the_old_prefixes_when_it_refuses() {
+    let mut env = Env::new();
+    env.mock.seed(
+        None,
+        &[
+            ("a/x", "x\n", FileKind::Regular),
+            ("b/y", "y\n", FileKind::Regular),
+        ],
+        &[],
+    );
+    let mut ctx = env.wc();
+    let args = |prefixes: Vec<String>, add: Vec<String>| CheckoutArgs {
+        rev: "@".into(),
+        prefixes,
+        add_prefixes: add,
+        force: false,
+    };
+    checkout(&mut ctx, &args(vec!["a".into()], vec![])).unwrap();
+    assert!(!exists(&ctx, "b/y"));
+    write(&ctx, "b/y", "mine\n");
+    let e = checkout(&mut ctx, &args(vec![], vec!["b".into()])).unwrap_err();
+    assert!(user_err(e).contains("untracked file b/y would be overwritten"));
+    assert_eq!(ctx.wc.config.prefixes, ["a"]);
+    assert_eq!(env.reopen(&ctx).wc.config.prefixes, ["a"]);
+    assert_eq!(read(&ctx, "b/y"), "mine\n");
+
+    fs::remove_file(ctx.wc.abs("b/y")).unwrap();
+    checkout(&mut ctx, &args(vec![], vec!["b".into()])).unwrap();
+    assert_eq!(env.reopen(&ctx).wc.config.prefixes, ["a", "b"]);
+    assert_eq!(read(&ctx, "b/y"), "y\n");
+}
+
 /// A link where a folder is needed is never followed: it refuses with
 /// nothing written unless --force names it, and then the link itself goes.
 #[cfg(unix)]
@@ -979,6 +1015,93 @@ fn restore_never_writes_through_a_link_in_the_way() {
     assert!(fs::symlink_metadata(ctx.wc.abs("q")).unwrap().is_dir());
     assert_eq!(read(&ctx, "q/y.txt"), "y\n");
     assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
+}
+
+/// A link going first, as --force names it, is never looked through: a
+/// folder of the same name where it points is not taken for one in the way.
+#[cfg(unix)]
+#[test]
+fn restore_force_never_looks_through_a_link_that_goes_first() {
+    let mut env = Env::new();
+    env.mock
+        .seed(None, &[("q/y.txt", "y\n", FileKind::Regular)], &[]);
+    let mut ctx = env.wc();
+    let outside = tempfile::tempdir().unwrap();
+    fs::create_dir_all(outside.path().join("y.txt")).unwrap();
+    fs::write(outside.path().join("y.txt/theirs"), "kept\n").unwrap();
+    fs::remove_dir_all(ctx.wc.abs("q")).unwrap();
+    std::os::unix::fs::symlink(outside.path(), ctx.wc.abs("q")).unwrap();
+    restore::run(&mut ctx, &restore_args(&["q", "q/y.txt"], None, true)).unwrap();
+    assert!(fs::symlink_metadata(ctx.wc.abs("q")).unwrap().is_dir());
+    assert_eq!(read(&ctx, "q/y.txt"), "y\n");
+    assert_eq!(
+        fs::read_to_string(outside.path().join("y.txt/theirs")).unwrap(),
+        "kept\n"
+    );
+}
+
+/// A checkout that needs a folder where a file stands that it does not
+/// remove (untracked, or ignored) refuses before its first write, naming
+/// it, with --force too, and is not left part way. A tracked file the
+/// target replaces with a folder goes first.
+#[test]
+fn checkouts_refuse_a_file_where_a_folder_is_needed() {
+    let mut env = Env::new();
+    let cs1 = env.mock.seed(
+        None,
+        &[
+            (".leepignore", "q\n", FileKind::Regular),
+            ("a.txt", "a\n", FileKind::Regular),
+            ("t", "tracked\n", FileKind::Regular),
+        ],
+        &[],
+    );
+    let cs2 = env.mock.seed_on(
+        "other",
+        Some(cs1),
+        &[
+            ("a.txt", "a2\n", FileKind::Regular),
+            ("q/x.txt", "x\n", FileKind::Regular),
+            ("t/y.txt", "y\n", FileKind::Regular),
+        ],
+        &["t"],
+    );
+    let mut ctx = env.wc();
+    write(&ctx, "q", "mine\n");
+    let want = format!(
+        "q is a file here, where {} needs a folder for q/x.txt, and this checkout does not \
+         remove it; nothing was written",
+        short(cs2)
+    );
+    let untouched = |ctx: &Ctx| {
+        assert_eq!(read(ctx, "a.txt"), "a\n", "nothing is written");
+        assert_eq!(read(ctx, "q"), "mine\n");
+        assert_eq!(ctx.wc.state.materializing, None, "not part way");
+        assert_eq!(ctx.wc.state.base, Some(cs1));
+    };
+    let e = reset::run(&mut ctx, &reset_args(Some(&cs2.to_string()), true, true)).unwrap_err();
+    let hint = e.hint().unwrap_or_default().to_string();
+    assert_eq!(user_err(e), want);
+    assert_eq!(hint, "move q away, then run the command again");
+    untouched(&ctx);
+    let args = CheckoutArgs {
+        rev: cs2.to_string(),
+        prefixes: vec![],
+        add_prefixes: vec![],
+        force: true,
+    };
+    assert_eq!(user_err(checkout(&mut ctx, &args).unwrap_err()), want);
+    untouched(&ctx);
+    // q is ignored, so switch, which needs no --force for it, gets there.
+    let e = branch::switch(&mut ctx, &switch_args("other", false)).unwrap_err();
+    assert!(user_err(e).contains(&want));
+    untouched(&ctx);
+
+    fs::remove_file(ctx.wc.abs("q")).unwrap();
+    branch::switch(&mut ctx, &switch_args("other", false)).unwrap();
+    assert_eq!(read(&ctx, "q/x.txt"), "x\n");
+    assert_eq!(read(&ctx, "t/y.txt"), "y\n", "tracked t went first");
+    assert_eq!(ctx.wc.state.base, Some(cs2));
 }
 
 /// `--source` with a file where the working copy has a folder of tracked

@@ -2788,6 +2788,21 @@ checkout is still part way. Move those files out of the folder and run it
 again. Before, such a checkout was refused even with only tracked files in
 the folder, and `--force` stopped part way with `Is a directory`.
 
+The other way round, where the target needs a folder `q` and the working
+copy has a file or link `q`, only a tracked one the checkout removes may
+stand there. Anything else (an untracked or ignored file) is never
+removed: the checkout refuses before writing anything, `--force` too,
+with `q is a file here, where ID needs a folder for q/x, and this checkout
+does not remove it; nothing was written`, and the same after the
+downloads. A link there is never followed. Before, it stopped with
+`File exists`, after the files before it were written, and `switch` and
+`sync` left the checkout part way. Where the disk folds case (macOS and
+Windows by default), a file or folder the command removes counts as the
+one in the way under another spelling too (a tracked `Foo` where `foo/bar`
+goes), as long as the folder holds only one of the two spellings; this
+holds for every command that writes the working copy, `restore` and
+`stash` included.
+
 A command that moves the working copy checks your files for local changes
 first, then downloads what it will write, which can take minutes. A file
 edited, created or deleted meanwhile would be overwritten, so every file it
