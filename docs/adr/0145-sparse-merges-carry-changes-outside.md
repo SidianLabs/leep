@@ -51,6 +51,12 @@ needed a full checkout or a wider one first.
   nothing lies outside is taken as it is: its ids are fixed. A restack's
   picks never carry changes outside (its stops refuse them), so its
   commits ask for nothing.
+- A land's resolution is not an operation other commands refused before,
+  since in a full copy every change is on disk. In a sparse copy with
+  changes outside it now is: commands that check for an operation in
+  progress refuse, naming the land and its two ways on (`leep commit`, or
+  `leep reset --hard --force` to the stack's old tip), so a sync or a
+  stash cannot drop the record. With nothing outside, nothing changes.
 - `leep stash pop` and `apply` refuse a stash that changes paths outside
   the prefixes, naming them: no commit ends a stash, so those changes
   would be lost with it.

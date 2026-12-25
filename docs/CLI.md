@@ -2411,7 +2411,11 @@ lost (by an older leep, say) while changes outside are due; `--abort`
 then leaves the working copy as before. A land of a stack of several
 changesets that does not start where it and the target part (a merge of
 the target in it) is refused before anything is written; resolve it in a
-full working copy. `leep stash pop` and `apply` refuse a stash that
+full working copy. While a land's resolution with changes outside is
+open, commands that would replay, set aside or leave its files (`sync`,
+`stash`, `merge`, `switch`, a soft `reset` and the like) refuse and name
+the two ways on: `leep commit`, or `leep reset --hard --force` to the
+stack's old tip. `leep stash pop` and `apply` refuse a stash that
 changes paths outside the prefixes, naming them, and change nothing. See
 [ADR 0145](adr/0145-sparse-merges-carry-changes-outside.md).
 

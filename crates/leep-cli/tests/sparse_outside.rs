@@ -10,14 +10,18 @@ use std::fs;
 
 use common::Mock;
 use leep_cli::cache::Cache;
+use leep_cli::commands::branch::{self, SwitchArgs};
+use leep_cli::commands::checkout::{sync, SyncArgs};
 use leep_cli::commands::commit::{self, CommitArgs};
 use leep_cli::commands::init::{self, InitArgs};
 use leep_cli::commands::land::{self, LandArgs};
 use leep_cli::commands::merge::{self, MergeArgs};
 use leep_cli::commands::pick::{self, CherryPickArgs, RevertArgs};
+use leep_cli::commands::reset::{self, ResetArgs};
 use leep_cli::commands::stash::{self, IndexArg, PushArgs, StashArgs, StashCmd};
 use leep_cli::commands::Ctx;
 use leep_cli::error::CliError;
+use leep_cli::fmt::short;
 use leep_cli::materialize::test_hook;
 use leep_cli::state::WorkCopy;
 use leep_cli::status::status;
@@ -589,6 +593,138 @@ fn a_sparse_land_records_its_resolution_with_its_files() {
         files.iter().any(|(p, _)| p == "out/z.txt"),
         "the change outside is committed: {files:?}"
     );
+}
+
+/// A sparse land stopped on its conflict, resolved on disk but not
+/// committed, with main moved on since: the state a sync would replay.
+fn open_land(sparse: bool, outside: bool) -> (Env, Repo, Ctx, ChangesetId) {
+    let mut env = Env::new();
+    let r = repo(&env);
+    let tip = if outside {
+        stack(&env, &r, false)
+    } else {
+        env.mock.seed_on(
+            "topic",
+            Some(r.base),
+            &[("in/a.txt", "a topic\n", REG)],
+            &[],
+        )
+    };
+    let mut ctx = env.wc("topic", sparse);
+    // A copy that lands on its own target, so `sync` follows main.
+    ctx.wc.config.target_ref = "main".into();
+    ctx.wc.save_config().unwrap();
+    assert_eq!(land::run(&mut ctx, &land_args("main")).unwrap(), 5);
+    resolve_a(&ctx);
+    let main = env.mock.data.lock().unwrap().refs["main"];
+    env.mock
+        .seed(Some(main), &[("in/later.txt", "later\n", REG)], &[]);
+    (env, r, ctx, tip)
+}
+
+/// What says a land is open here: its record, the base on onto, the files.
+fn snapshot(ctx: &Ctx) -> String {
+    fs::read_to_string(ctx.wc.root.join(".leep/state.json")).unwrap()
+}
+
+/// While a sparse land resolution with changes outside is open, commands
+/// that would replay, set aside or leave its files refuse, naming the land
+/// and the ways on, and change nothing; after a reopen too.
+#[test]
+fn an_open_sparse_land_with_changes_outside_refuses_to_move() {
+    let (_env, _r, mut ctx, tip) = open_land(true, true);
+    let before = snapshot(&ctx);
+    let check = |e: CliError, what: &str| {
+        let said = format!("{e} {}", e.hint().unwrap_or(""));
+        for want in [
+            "land on main",
+            "outside this sparse checkout",
+            "`leep commit`",
+            &format!("`leep reset --hard --force {}`", short(tip)),
+        ] {
+            assert!(said.contains(want), "{what}: {said}");
+        }
+    };
+    check(sync(&mut ctx, &SyncArgs::default()).unwrap_err(), "sync");
+    let push = StashArgs {
+        cmd: None,
+        push: PushArgs::default(),
+    };
+    check(stash::run(&mut ctx, &push).unwrap_err(), "stash");
+    check(
+        merge::run(&mut ctx, &merge_args("main")).unwrap_err(),
+        "merge",
+    );
+    let sw = SwitchArgs {
+        name: "main".into(),
+        rev: None,
+        create: false,
+    };
+    check(branch::switch(&mut ctx, &sw).unwrap_err(), "switch");
+    check(
+        reset::run(
+            &mut ctx,
+            &ResetArgs {
+                rev: Some(tip.to_string()),
+                hard: false,
+                force: false,
+            },
+        )
+        .unwrap_err(),
+        "soft reset",
+    );
+    assert_eq!(snapshot(&ctx), before, "nothing changed");
+    let mut again = env_reopen(&_env, &ctx);
+    check(
+        sync(&mut again, &SyncArgs::default()).unwrap_err(),
+        "sync after a reopen",
+    );
+    // The way back: the stack's old tip, clean, nothing open.
+    let back = ResetArgs {
+        rev: Some(tip.to_string()),
+        hard: true,
+        force: true,
+    };
+    reset::run(&mut again, &back).unwrap();
+    assert_eq!(again.wc.state.base, Some(tip));
+    assert!(again.wc.state.resolving.is_none() && again.wc.state.sparse_open.is_none());
+    assert!(status(&again.wc).unwrap().is_clean());
+    // From there the land runs again.
+    assert_eq!(land::run(&mut again, &land_args("main")).unwrap(), 5);
+    assert!(again.wc.state.resolving.is_some());
+}
+
+/// The other way on: the commit records the land's changes outside, and
+/// the land goes on from there.
+#[test]
+fn an_open_sparse_land_ends_with_its_commit() {
+    let (env, _r, mut ctx, _) = open_land(true, true);
+    let done = CommitArgs {
+        message: vec!["topic: land".into()],
+        ..finish()
+    };
+    commit::run(&mut ctx, &done).unwrap();
+    let mine = ctx.wc.state.base.unwrap();
+    assert!(tree(&env, mine).iter().any(|(p, _)| p == "out/z.txt"));
+    assert_eq!(sync(&mut ctx, &SyncArgs::default()).unwrap(), 0);
+}
+
+/// A full copy, or a sparse land with nothing outside, syncs there as
+/// before.
+#[test]
+fn an_open_land_with_nothing_outside_syncs_as_before() {
+    for (sparse, outside) in [(false, true), (true, false)] {
+        let (_env, _r, mut ctx, _) = open_land(sparse, outside);
+        assert_eq!(
+            sync(&mut ctx, &SyncArgs::default()).unwrap(),
+            0,
+            "sparse={sparse} outside={outside}"
+        );
+    }
+}
+
+fn env_reopen(env: &Env, ctx: &Ctx) -> Ctx {
+    env.reopen(ctx)
 }
 
 /// A context on the env's first working copy, for reads.
