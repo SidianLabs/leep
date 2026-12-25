@@ -1743,7 +1743,9 @@ pub struct Notice {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub changeset: Option<ChangesetId>,
     /// A crowded path: at least this many sessions overlap it, reported
-    /// once instead of one notice each.
+    /// once instead of one notice each. `review_ref`: how many files the
+    /// two refs share, counted within each ref's first 2,000 changed paths
+    /// (ADR 0140).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub count: Option<u64>,
     /// `possible_duplicate`: `task_key` or `similar`.
@@ -1778,9 +1780,13 @@ pub const REVIEW_REQUEST_NOTICE: &str = "review_request";
 pub const NOTE_NOTICE: &str = "note";
 /// The level of a notice that another open review ref changes files this
 /// land's ref changes (ADR 0140). `principal` is who last moved that ref,
-/// `untrusted.title` its name and `untrusted.paths` the files both change;
-/// it names no session and never stops a land.
+/// `untrusted.title` its name, `untrusted.paths` the first
+/// [`REVIEW_REF_PATHS`] files both change and `count` how many they share
+/// (absent from servers before it was set); it names no session and never
+/// stops a land.
 pub const REVIEW_REF_NOTICE: &str = "review_ref";
+/// The most shared files a `review_ref` notice names in `untrusted.paths`.
+pub const REVIEW_REF_PATHS: usize = 5;
 
 /// `GET /v1/refs/{name}/overlaps` (ADR 0140): the open review refs that
 /// change files `name` changes, as the notices a land on it would carry,
