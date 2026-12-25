@@ -1,5 +1,5 @@
 # 0060. Protect lands from expensive reads, and admit lands per ref
-Status: Accepted (section 1, `search` class, and section 2; see "Implementation notes"); other read classes and section 3 proposed. Amended 2026-10-23: `--land-queue-batches` defaults to 4 after E5c (section 2, "Default after E5c"). Amended by ADR 0068: the default bound is `--land-queue-seconds 5s`; `--land-queue-batches` replaces it when given. Amended by ADR 0074: the `blame` and `log_filtered` classes are built and on by default
+Status: Accepted (section 1, `search` class, and section 2; see "Implementation notes"); other read classes and section 3 proposed. Amended 2026-10-23: `--land-queue-batches` defaults to 4 after E5c (section 2, "Default after E5c"). Amended by ADR 0068: the default bound is `--land-queue-seconds 5s`; `--land-queue-batches` replaces it when given. Amended by ADR 0074: the `blame` and `log_filtered` classes are built and on by default. Amended 2026-12-24: section 3's check is built in `leep-derive`, not yet served ("Implementation notes", "Section 3")
 Date: 2026-10-21
 
 ## Context
@@ -376,7 +376,8 @@ answers that question without the queue:
 
 ## Implementation notes
 Section 1 is built for the `search` class, and section 2 is built. The
-other classes and section 3 are not, and stay proposed. What is built
+other classes and section 3's route are not, and stay proposed; section
+3's check is built in `leep-derive` ("Section 3" below). What is built
 differs from the text above as follows, each for the reason given.
 
 ### Section 1
@@ -567,3 +568,49 @@ differs from the text above as follows, each for the reason given.
   refusing is shedding as designed (E5c at 500 agents refused up to 1.1k
   lands a run at `N = 4` with 4 to 5 s waits), and only a ref whose
   admitted lands still near the timeout needs capacity or a higher `N`.
+
+### Section 3
+- **The check in `leep-derive` (2026-12-24).** `Repo::land_check_facts`
+  answers what `land_keyed_facts` would, and the route of section 3 is
+  still to come. It differs from the text above as follows.
+  - **One code path.** Each land of a batch attempt and the check run
+    `Repo::land_one`: the land id's recorded answer, else the rescue
+    (lands only) and `land_step`, under the scope ADR 0069 section 5
+    asks for, with the tree of a move to the changeset itself staged. The
+    tag and `green/` refusals of `land_enqueue` are one function,
+    `land_target_ok`, that both call. The check passes no fast-path map,
+    so it always replays the slow way, which ADR 0066 makes byte for
+    byte the fast path's.
+  - **No row either.** The check runs on `Repo::dry_run`, the handle
+    operator reports use, under a staging that is dropped. A derived row
+    or tree node a read derives on the way stays in memory, and a write
+    the dry run cannot hold (a changeset, a ref, a lease) fails the check.
+    So the check writes no derived row at all, where the text above
+    allowed those any read writes.
+  - **The copy it names is the land's.** A copy takes its author,
+    timestamp and message from the changeset it copies and its parent
+    from the head, so on an unchanged head the check names the copy the
+    land then makes, not "usually a different copy". It is not stored.
+  - **`clean` names text no store holds.** A land that answers conflicts
+    stores the merged text its `clean` changes name, for the client to
+    apply. A check stores none, so those blobs cannot be fetched; a
+    client that wants them lands or syncs.
+  - **Facts as a land's.** The answer comes with `moved` and `skipped`
+    (ADR 0135) for a landed answer, as a land reports them, and with no
+    notices: the hooks that send them do not run.
+  - **Metrics.** `leep_land_check_total{answer}` counts checks (`landed`,
+    `nothing`, `conflicts`, `refused`, `error`); the land's own counters
+    and histograms, including the replay ones, count lands only.
+  - **Tests.** `land_check_tests` checks, then lands, every land of 30
+    random histories (`LEEP_LAND_CHECK_SEEDS` for more): stacks on the
+    head, on older heads and on landed copies, a policy that refuses some
+    lands, land ids sent again and reused, a missing ref, a tag and a
+    `green/` ref. The check's answer, `moved` and `skipped` must equal the
+    land's but for `attempts`, and the stores (refs, ref log, changesets,
+    every derived kind, blobs, land records) must be the same before and
+    after each check. Two cases pin the copy id and the unstored merged
+    text, and `scope_tests` runs a check on a cold handle that refuses
+    unscoped reads. Under a sweep's fence, the check of a land whose
+    changeset the sweep condemned leaves it condemned and the stores as
+    they were, and the land then rescues it: the check holds no handle
+    that writes to the stores.
