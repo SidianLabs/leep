@@ -39,10 +39,15 @@ target directory of its own:
 ```sh
 leep --json status | jq -e '.changes == [] and .merging == null and .picking == null'
 # false: not clean, see below; build only after it prints true
-src=$(leep --json status | jq -r .base)
-LEEP_BUILD_SOURCE="$src" CARGO_TARGET_DIR="$(mktemp -d)" \
+src=$(leep --json status | jq -er .base)   # fails if the status has no base
+export CARGO_TARGET_DIR=$(mktemp -d)
+LEEP_BUILD_SOURCE="$src" \
   cargo build --release --locked -p leep-server -p leep-cli -p leep-git -p leep-mcp
+"$CARGO_TARGET_DIR/release/leep-server" --version   # leep-server 0.0.1 (source <the base>)
 ```
+
+The binaries are in `$CARGO_TARGET_DIR/release`. Run the lines in one
+shell, so that the later steps can find them there.
 
 The label is the id of the changeset the checkout is based on, so it says
 nothing about files changed on disk: a checkout that is not clean gives a
@@ -140,8 +145,8 @@ sudo install -m 0755 target/release/leep-server target/release/leep \
   target/release/leep-git target/release/leep-mcp /usr/local/bin/
 ```
 
-For a labelled build, build as the top of this page says, then install from
-`$CARGO_TARGET_DIR/release`.
+For a labelled build, build as the top of this page says, then, in the same
+shell, install from `$CARGO_TARGET_DIR/release` instead of `target/release`.
 
 Create a database and a role (Postgres 14 or newer, tested on 16; the server
 creates its tables on first start), and issue tokens before the first start so
