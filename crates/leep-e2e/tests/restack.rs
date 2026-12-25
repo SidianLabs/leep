@@ -1584,3 +1584,45 @@ fn abort_refuses_to_take_a_mode_change_after_a_cut_off_stop_as_the_branchs() {
     exits(&w.run(&b, &["restack", "--abort"]), 0, "Gave up");
     assert!(w.ok(&b, &["status"]).contains("nothing to commit"));
 }
+
+/// Three levels on a counting server: C on B on A. A lands as a squash,
+/// then B is restacked and its copies land as a squash. The squash rows
+/// know only A's squash; main's tree equal to B's tip is above it in C's
+/// own history, so C's restack takes B's tip and says why. A guess below
+/// that still needs --force.
+#[test]
+fn a_third_level_takes_the_equal_tree_above_where_the_squash_rows_end() {
+    let w = world_with(true, &[]);
+    let (a, b) = stacked(&w);
+    let a1 = w.head(&a, "review/a");
+    let c = w.wc("c");
+    w.ok(&c, &["switch", "review/b"]);
+    let b_tip = w.head(&c, "@");
+    w.ok(&c, &["switch", "-c", "review/c"]);
+    set_line(&c, 9, "c9");
+    fs::remove_file(c.join("b.txt")).unwrap();
+    w.commit(&c, "C1 drop b.txt");
+    w.ok(&c, &["land", "--ref", "review/c"]);
+    w.ok(&b, &["restack"]);
+    w.ok(
+        &b,
+        &[
+            "land", "--squash", "--exact", "--ref", "main", "-m", "B squash",
+        ],
+    );
+
+    exits(&w.run(&c, &["restack", "--after", &a1]), 1, "is not where");
+    let out = w.run(&c, &["restack"]);
+    let all = exits(&out, 0, "Restacked review/c onto main as review/c-2");
+    assert!(
+        all.contains(&format!(
+            "the newest {} (\"B3 b.txt\"), by its tree, equal to main's",
+            &b_tip[..12]
+        )),
+        "{all}"
+    );
+    assert!(all.contains("above where by main's squash"), "{all}");
+    assert!(all.contains(&format!("it ends ({})", &a1[..12])), "{all}");
+    assert!(!c.join("b.txt").exists());
+    assert_eq!((line(&c, 2), line(&c, 9)), ("l2".into(), "c9".into()));
+}
