@@ -1191,6 +1191,8 @@ done, so `leep land` resends even an unkeyed land after it, with jitter.
 Still proposed: `POST /v1/land/check`, which
 runs one land's step onto the current head in a staging layer that is never
 flushed, outside the queue and the lease, to answer whether it would land.
+Its core is built: `Repo::land_check_facts` runs `land_one`, the code each
+land of a batch runs, on a dry-run handle, and stores nothing.
 
 **Branches and tags** ([ADR 0015](adr/0015-branches-and-tags.md)). Refs are
 branches, except those under `tags/`, which are tags. `cas_ref_checked` and

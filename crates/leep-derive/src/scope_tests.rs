@@ -745,3 +745,29 @@ async fn the_git_commit_of_an_unstored_changeset_past_the_caches() {
         Some(crate::git_map::GitObject::Commit(c))
     );
 }
+
+/// A land check (ADR 0060 section 3) replays unstored members as the land
+/// does, on its dry-run handle.
+#[tokio::test]
+async fn a_land_check_replays_unstored_members_past_the_caches() {
+    let (blobs, r, base) = between_repo().await;
+    let other = commit(&r, base, &[("a/b/c/f", Some("line 0\nline f\n"))]).await;
+    assert!(r.materialize_tree(other).await.unwrap());
+    let c1 = commit(&r, base, &[("a/b/c/f", Some("line f\nline 2\n"))]).await;
+    let c2 = commit(&r, c1, &[("a/k/m/n", Some("line n\nline 2\n"))]).await;
+    let f = strict(&blobs, &r).with_land_fast_path(false);
+    assert!(!landed(f.land(other, "main").await.unwrap()));
+    let (checked, _) = f.land_check_facts(c2, "main", true, None).await;
+    let landed_copy = match checked.unwrap() {
+        leep_core::api::LandResponse::Landed {
+            landed,
+            rebased: true,
+            attempts: 0,
+        } => landed,
+        other => panic!("{other:?}"),
+    };
+    match f.land(c2, "main").await.unwrap() {
+        leep_core::api::LandResponse::Landed { landed, .. } => assert_eq!(landed, landed_copy),
+        other => panic!("{other:?}"),
+    }
+}

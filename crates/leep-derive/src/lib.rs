@@ -37,6 +37,7 @@ mod history;
 pub mod indexing;
 pub mod integrity;
 mod land;
+mod land_check;
 pub mod land_coord;
 mod land_damaged_origin;
 mod land_fast;
@@ -119,6 +120,8 @@ mod git_map_tests;
 mod index_lease_tests;
 #[cfg(test)]
 mod land_batch_tests;
+#[cfg(test)]
+mod land_check_tests;
 #[cfg(test)]
 mod land_coord_tests;
 #[cfg(test)]
