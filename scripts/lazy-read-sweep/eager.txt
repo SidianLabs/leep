@@ -71,3 +71,9 @@ the_walk_stops_at_the_largest_pack
 whole_import_packs_are_compressed_once
 a_lazy_create_adds_no_file_beyond_its_uploads
 slow_path_lands_of_lazy_creates_derive_once_each
+
+# Builds first-parent lines of 600 empty changesets: with every create
+# lazy, none of them has a stored tree within MAX_LAZY_CHAIN (64) first
+# parents, so the create itself is refused (ADR 0069). Normal creation
+# stores every MAX_LAZY_DEPTH-th tree.
+ref_move_rescue_tests::a_move_rescues_a_copy_past_an_old_branch_it_merges
