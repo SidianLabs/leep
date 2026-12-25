@@ -940,7 +940,8 @@ what `git diff -M` prints, so `git apply` takes it as `leep apply` does;
 "The diff format" below has it line by line. An exact rename or a change
 of mode only downloads no content. `leep diff --json` with a revision
 prints the server's answer (entries and renames, no file content
-downloaded); `--patch` (`-p`) adds the text as `patch`, and for the
+downloaded); `--patch` (`-p`) adds the text as `patch`, downloading the
+changed files to print it, and for the
 working copy, whose JSON holds the text as `diff`, adds the same text as
 `patch` too, so a script reads one field for both.
 
@@ -1033,8 +1034,10 @@ changeset, from the server's message; `@` when it names none) and this.
 -p` and `leep review show --diff` print one format: what `git diff -M`
 prints with `core.quotePath=false`
 ([ADR 0142](adr/0142-diffs-print-as-git-does.md)). `git apply` and
-`leep apply` take it. The same change prints the same text whichever
-command or source it comes from.
+`leep apply` take it. With the same options, the same change prints the
+same text from every command and source. The options differ: `--binary`
+is only on `leep diff`, and `--no-renames` and `-M` change which files
+pair as renames, and so the text.
 
 A patch is a list of blocks, one per changed file. Each starts with
 `diff --git a/OLD b/NEW`, then the header lines that apply, in this order:
@@ -1050,7 +1053,10 @@ A patch is a list of blocks, one per changed file. Each starts with
   a NUL and the bytes), 7 hex digits, `0000000` for a side that is
   missing, and the mode when it did not change. There is none where the
   content is the same on both sides: an exact rename or a change of mode
-  only is its header lines alone.
+  only is its header lines alone. There is none either where a blob id
+  cannot be had, for content built to collide with other content (which
+  the SHA-1 check detects); with `--binary`, a binary block of such
+  content is refused.
 
 Then the content. Text is `--- a/OLD` and `+++ b/NEW` (`/dev/null` for a
 missing side) and unified hunks, `@@ -A,B +C,D @@` with 3 lines of context
@@ -1172,8 +1178,9 @@ character, `"`, `\`, a bidirectional mark or a line or paragraph
 separator: `\a` `\b` `\t` `\n` `\v` `\f` `\r` `\"` `\\`, and octal for the
 other control characters and for the bytes of a mark or separator. Other
 UTF-8 is written as it is (git's default, `core.quotePath=true`, writes it
-in octal; both apply). A `---` or `+++` name that holds a space ends in a
-tab, as git writes it.
+in octal; both apply). A rename's two paths are quoted on its `diff --git`
+line also when either holds ` b/`, where they could be split two ways. A
+`---` or `+++` name that holds a space ends in a tab, as git writes it.
 
 <!-- diff-example quoted -->
 ```diff
@@ -1193,9 +1200,13 @@ index 7898192..6178079 100644
 +b
 ```
 
-A file whose content is not UTF-8, or holds a NUL byte, is binary. Without
-`--binary` its block ends `Binary files a/OLD and b/NEW differ`, which
-says nothing to apply: `git apply` and `leep apply` refuse it. With
+A file whose content is not UTF-8, or holds a NUL byte anywhere, is
+binary. Here leep and git differ: git looks only for a NUL in the first
+8000 bytes, so it prints, for example, Latin-1 text as lines, where leep
+prints it as binary. Without `--binary` the block ends `Binary files a/OLD
+and b/NEW differ` (`/dev/null` for the missing side of a file added or
+deleted), which says nothing to apply: `git apply` and `leep apply` refuse
+it. With
 `--binary`, the ids of that block are in full and `GIT binary patch` follows
 with the new content and then the old, each `literal SIZE` and zlib
 compressed in git's base85 lines.
@@ -1224,9 +1235,11 @@ What may change between versions: where the hunks fall (the line diff may
 pick other lines for the same change), the similarity scores, the order of
 the blocks, and the bytes zlib writes. Everything else above holds, and a
 test checks each example against what `leep diff` prints, `git apply
---check` and `leep apply`. Color is added only on a terminal or with
-`--color always`: `---`/`+++` bold, `@@` cyan, added lines green, removed
-lines red. `leep apply` also reads what older versions printed (the
+--check` and `leep apply`. Color follows "Colour and paging" (a terminal,
+`--color`, `NO_COLOR`, `CLICOLOR_FORCE`): `---`/`+++` bold, `@@` cyan,
+added lines green, removed lines red, except that a removed line that
+begins `-- ` (or an added one that begins `++ `) shows bold, like a
+header. `leep apply` also reads what older versions printed (the
 `renamed:` and `mode change` lines, and plain `---`/`+++` blocks; see
 "Applying a patch").
 
@@ -1234,7 +1247,9 @@ lines red. `leep apply` also reads what older versions printed (the
 `{diff, renames}`, the text in `diff`; with a revision it is the
 server's `/v1/diff` answer (entries with blob ids and sizes, renames),
 which downloads no file content. `--patch` (`-p`) adds the text as
-`patch` to both. `--stat` is for people: its names are escaped for a
+`patch` to both; with a revision it downloads the changed files to print
+them. The working copy's JSON also has `not_utf8` when files were left
+out because their names are not UTF-8. `--stat` is for people: its names are escaped for a
 terminal and a rename's `{old => new}` can read two ways, so a script
 reads `--json --stat` instead.
 
@@ -2138,7 +2153,8 @@ git block a `/dev/null` side needs its `new file mode` or
 `deleted file mode` line, `old mode` and `new mode` come as a pair, and so
 do `rename from` and `rename to`. A git block may not turn a symbolic link
 into a file or back with `old mode`/`new mode` (git writes that as a
-deletion and a new file; leep's own `mode change` line still does it). A
+deletion and a new file; the `mode change` line that older versions of
+`leep diff` wrote still does it). A
 deletion whose hunk adds lines, a new file whose hunk takes lines away, and
 a binary deletion or new file with a non-empty part on the wrong side are
 refused. Text before the first block is
@@ -2149,11 +2165,10 @@ only when that is the one other place it is; at more than one it is a
 conflict. A mode line that does not match the file on disk keeps the file
 as it is and says so, and a symbolic link that becomes a file (or back)
 needs the new content in the block. A patch of more than 8,000,000 lines is refused before it is read
-further. `leep diff` quotes a path with a control character, `"` or `\` in
-C style as git does (git also quotes bytes from 0x80 unless
-`core.quotePath` is off; leep writes them as they are, and reads both), and
-also quotes the paths of a `renamed:` line holding ` -> ` and of a rename
-whose `diff --git` line holds ` b/`. A `diff --git` line naming one path
+further. A path quoted in C style is read as git writes it, bytes from
+0x80 in octal or as they are; how `leep diff` quotes is in "The diff
+format". Older versions of `leep diff` also quoted the paths of a
+`renamed:` line holding ` -> `. A `diff --git` line naming one path
 twice is a `git diff --no-prefix` block: that one path is read whole, `b/x
 b/x` being the file `b/x`. A rename in such a block takes its paths from
 its `rename from`/`rename to` lines, which the `---`/`+++` lines must agree
