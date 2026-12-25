@@ -92,7 +92,7 @@ pub fn run(ctx: &mut Ctx, args: &ResolveArgs) -> Result<i32> {
         return print_json(&serde_json::json!({ "resolved": picked })).map(|()| 0);
     }
     for p in &picked {
-        outln!("resolved {p}");
+        outln!("resolved {}", crate::fmt::one_line(p));
     }
     outln!("Marked {} resolved", plural(picked.len(), "file"));
     Ok(0)
@@ -169,9 +169,13 @@ fn take_side(ctx: &mut Ctx, picked: &[String], ours: bool) -> Result<i32> {
     }
     for (p, s) in &chosen {
         if s.file.is_some() {
-            outln!("resolved {p}: took {}", s.label);
+            outln!("resolved {}: took {}", crate::fmt::one_line(p), s.label);
         } else {
-            outln!("resolved {p}: took {} (deleted)", s.label);
+            outln!(
+                "resolved {}: took {} (deleted)",
+                crate::fmt::one_line(p),
+                s.label
+            );
         }
     }
     outln!("Marked {} resolved", plural(picked.len(), "file"));

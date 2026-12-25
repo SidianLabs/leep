@@ -1,5 +1,6 @@
 # 0016. Rename detection
-Status: Accepted
+Status: Accepted. Amended 2026-12-25 by [ADR 0142](0142-diffs-print-as-git-does.md):
+`leep diff` prints a rename as git does, not as a `renamed:` line.
 Date: 2026-10-15
 
 ## Context

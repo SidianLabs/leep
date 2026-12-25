@@ -12,11 +12,7 @@ use serde::Serialize;
 use super::restore::{repo_spec, within};
 use super::{print_json, Ctx, Remote};
 use crate::error::{CliError, ErrorKind, Result};
-use crate::fmt::{
-    file_diff, file_stat, rename_line, renamed_diff, renamed_patch, short, stat_text, stat_totals,
-    FileStat,
-};
-use crate::patch::mode_of_kind;
+use crate::fmt::{file_stat, git_block, short, stat_text, stat_totals, FileStat};
 use crate::state::normalize_prefix;
 use crate::status::{read_content, status, working_renames, Change};
 use crate::term;
@@ -57,6 +53,11 @@ pub struct DiffArgs {
     /// file's mode, so `leep apply` can take the patch.
     #[arg(long, conflicts_with = "stat")]
     pub binary: bool,
+    /// With `--json`, add the patch text as `patch`. Without it a
+    /// revision's JSON is the server's answer alone, which downloads no
+    /// file; for the working copy, `patch` is the text `diff` holds.
+    #[arg(short = 'p', long, conflicts_with = "stat")]
+    pub patch: bool,
     /// Only this file or directory (relative to the current directory);
     /// repeat for more. Same as paths after `--`.
     #[arg(long = "path", value_name = "PATH")]
@@ -84,6 +85,8 @@ pub struct View {
     pub stat: bool,
     /// `--binary`: see [`Item::patch`].
     pub binary: bool,
+    /// `--patch`: the text in the JSON too.
+    pub patch: bool,
     pub filter: PathFilter,
 }
 
@@ -159,6 +162,7 @@ impl View {
             threshold: args.threshold(),
             stat: args.stat,
             binary: args.binary,
+            patch: args.patch,
             filter: PathFilter::from_args(ctx, &raw)?,
         })
     }
@@ -340,60 +344,28 @@ pub struct Item {
 }
 
 impl Item {
-    /// The patch block: a rename starts with its `renamed:` line.
+    /// The block as `git diff` prints it ([`git_block`]).
     pub fn text(&self) -> String {
-        match &self.from {
-            Some((from, similarity)) => format!(
-                "{}\n{}",
-                rename_line(from, &self.path, *similarity),
-                renamed_diff(from, &self.path, side(&self.old), side(&self.new))
-            ),
-            None => file_diff(&self.path, side(&self.old), side(&self.new)),
-        }
+        // Only `--binary` can fail.
+        self.patch(false).unwrap_or_default()
     }
 
-    /// With `binary`, the block `leep apply` takes whole: a `diff --git`
-    /// line, the new or deleted file's mode, and binary content. With
-    /// `headed` alone, the same header and binary files as `Binary files
-    /// ... differ`.
-    pub fn patch(&self, binary: bool, headed: bool) -> String {
-        if !binary && !headed {
-            return self.text();
-        }
-        let from = self.from.as_ref().map_or(self.path.as_str(), |(f, _)| f);
-        // A rename's paths holding ` b/` cannot be split apart unquoted.
-        let split = from != self.path && (from.contains(" b/") || self.path.contains(" b/"));
-        let mut out = format!(
-            "diff --git {} {}\n",
-            crate::fmt::quote_if("a/", from, split),
-            crate::fmt::quote_if("b/", &self.path, split)
-        );
-        if let Some((from, similarity)) = &self.from {
-            out.push_str(&rename_line(from, &self.path, *similarity));
-            out.push('\n');
-        }
-        match (&self.old, &self.new) {
-            (None, Some((_, k))) => out.push_str(&format!("new file mode {}\n", mode_of_kind(*k))),
-            (Some((_, k)), None) => {
-                out.push_str(&format!("deleted file mode {}\n", mode_of_kind(*k)))
-            }
-            _ => {}
-        }
-        out.push_str(&renamed_patch(
+    /// [`Item::text`], and with `binary` the ids in full and binary content
+    /// whole (`GIT binary patch`), as `git diff --binary` prints them.
+    pub fn patch(&self, binary: bool) -> Result<String> {
+        let (from, similarity) = match &self.from {
+            Some((f, s)) => (f.as_str(), Some(*s)),
+            None => (self.path.as_str(), None),
+        };
+        git_block(
             from,
             &self.path,
             side(&self.old),
             side(&self.new),
+            similarity,
             binary,
-            true,
-        ));
-        out
-    }
-
-    /// Whether the plain block cannot say this file's mode
-    /// ([`crate::fmt::needs_header`]).
-    fn needs_header(&self) -> bool {
-        crate::fmt::needs_header(side(&self.old), side(&self.new))
+        )
+        .map_err(|e| CliError::user(format!("{}: {e}", crate::fmt::one_line(&self.path))))
     }
 
     pub fn stat(&self) -> FileStat {
@@ -442,24 +414,31 @@ fn print_items(json: bool, items: &[Item], view: &View) -> Result<i32> {
         }
         return Ok(0);
     }
-    let text: String = patch_text(items, view.binary);
+    let text = patch_text(items, view.binary)?;
     term::page(&term::diff(&text), false)?;
     Ok(0)
 }
 
-/// The patch of `items`: when one block needs git's header to say a mode
-/// (an empty, executable or linked file added or deleted), every block has
-/// one, so a block with no hunk does not take the next file's `---`.
-fn patch_text(items: &[Item], binary: bool) -> String {
-    let headed = binary || items.iter().any(Item::needs_header);
-    items.iter().map(|i| i.patch(binary, headed)).collect()
+/// The patch of `items`, as `git diff` prints it.
+pub fn patch_text(items: &[Item], binary: bool) -> Result<String> {
+    items.iter().map(|i| i.patch(binary)).collect()
 }
 
 fn working_copy(ctx: &Ctx, view: &View) -> Result<i32> {
-    let (items, renames) = working_items(ctx, view.threshold, &view.filter)?;
+    let (items, renames, not_utf8) = working_items(ctx, view.threshold, &view.filter)?;
+    if let Some(line) = crate::status::not_utf8_line(&not_utf8, "the diff") {
+        eprintln!("{line}");
+    }
     if ctx.json && !view.stat {
-        let text: String = patch_text(&items, view.binary);
-        print_json(&serde_json::json!({ "diff": text, "renames": renames }))?;
+        let text = patch_text(&items, view.binary)?;
+        let mut v = serde_json::json!({ "diff": text, "renames": renames });
+        if view.patch {
+            v["patch"] = v["diff"].clone();
+        }
+        if !not_utf8.is_empty() {
+            v["not_utf8"] = serde_json::json!(not_utf8);
+        }
+        print_json(&v)?;
         return Ok(0);
     }
     print_items(ctx.json, &items, view)
@@ -468,19 +447,23 @@ fn working_copy(ctx: &Ctx, view: &View) -> Result<i32> {
 /// Diff text of the working copy against its base, and the renames it
 /// folded in (`None` threshold: renames off).
 pub fn working_diff(ctx: &Ctx, threshold: Option<u8>) -> Result<(String, Vec<RenameEntry>)> {
-    let (items, renames) = working_items(ctx, threshold, &PathFilter::default())?;
+    let (items, renames, _) = working_items(ctx, threshold, &PathFilter::default())?;
     Ok((items.iter().map(Item::text).collect(), renames))
 }
 
-/// The working copy's changes under `filter` as [`Item`]s. Renames are
-/// paired among the filtered paths only.
+/// The working copy's changes under `filter` as [`Item`]s, and the files
+/// under it left out for names that are not UTF-8. Renames are paired
+/// among the filtered paths only.
 fn working_items(
     ctx: &Ctx,
     threshold: Option<u8>,
     filter: &PathFilter,
-) -> Result<(Vec<Item>, Vec<RenameEntry>)> {
+) -> Result<(Vec<Item>, Vec<RenameEntry>, Vec<String>)> {
     let mut st = status(&ctx.wc)?;
     st.entries.retain(|e| filter.matches(&e.path));
+    let mut not_utf8 = std::mem::take(&mut st.not_utf8);
+    // Their folders are UTF-8, so a filter by folder still sorts them.
+    not_utf8.retain(|n| filter.matches(n.trim_end_matches('/')));
     let found = match threshold {
         Some(threshold) => working_renames(
             &ctx.wc,
@@ -495,11 +478,20 @@ fn working_items(
     };
     let moved_to: HashMap<&str, _> = found.renames.iter().map(|r| (r.to.as_str(), r)).collect();
     let moved_from: Vec<&str> = found.renames.iter().map(|r| r.from.as_str()).collect();
-    let old_of = |path: &str| -> Result<Content> {
-        match ctx.wc.state.files.get(path) {
-            Some(f) => Ok(Some((ctx.cache.fetch(&ctx.client, &f.content)?, f.kind))),
-            None => Ok(None),
+    // The base's content, unless the block does not print it: the same
+    // bytes as on disk (an exact rename, a change of mode only) are not
+    // downloaded, unless a file became a link or a link a file.
+    let old_of = |path: &str, new: &Content, now: Option<leep_core::Hash>| -> Result<Content> {
+        let Some(f) = ctx.wc.state.files.get(path) else {
+            return Ok(None);
+        };
+        if let Some((bytes, kind)) = new {
+            let link = |k: FileKind| k == FileKind::Symlink;
+            if now == Some(f.content) && link(*kind) == link(f.kind) {
+                return Ok(Some((bytes.clone(), f.kind)));
+            }
         }
+        Ok(Some((ctx.cache.fetch(&ctx.client, &f.content)?, f.kind)))
     };
     let mut items = Vec::new();
     for e in &st.entries {
@@ -515,22 +507,23 @@ fn working_items(
             }
             _ => None,
         };
+        let now = e.now.as_ref().map(|n| n.content);
         items.push(match moved_to.get(e.path.as_str()) {
             Some(r) if e.change == Change::Added => Item {
                 path: e.path.clone(),
                 from: Some((r.from.to_string(), r.similarity)),
-                old: old_of(r.from.as_str())?,
+                old: old_of(r.from.as_str(), &new, now)?,
                 new,
             },
             _ => Item {
                 path: e.path.clone(),
                 from: None,
-                old: old_of(&e.path)?,
+                old: old_of(&e.path, &new, now)?,
                 new,
             },
         });
     }
-    Ok((items, found.renames))
+    Ok((items, found.renames, not_utf8))
 }
 
 fn revisions(r: &Remote, from: &str, to: &str, view: &View) -> Result<i32> {
@@ -586,7 +579,14 @@ pub fn view_diff(
 
 fn print_diff(r: &Remote, resp: &DiffResponse, view: &View) -> Result<i32> {
     if r.json && !view.stat {
-        print_json(resp)?;
+        if view.patch {
+            let text = patch_text(&diff_items(r, resp)?, view.binary)?;
+            let mut v = serde_json::to_value(resp)?;
+            v["patch"] = serde_json::Value::String(text);
+            print_json(&v)?;
+        } else {
+            print_json(resp)?;
+        }
         return Ok(0);
     }
     print_items(r.json, &diff_items(r, resp)?, view)
@@ -636,26 +636,45 @@ fn items(
         })
         .collect();
     let moved_from: Vec<&str> = resp.renames.iter().map(|r| r.from.as_str()).collect();
+    // Content the block does not print is not downloaded: an exact rename
+    // or a change of mode only prints none. A file and a link holding the
+    // same bytes print as a delete and an add, with both.
+    let mut both = |old: &Option<FileInfo>, new: &Option<FileInfo>| -> Result<(Content, Content)> {
+        match (old, new) {
+            (Some(o), Some(n))
+                if o.content == n.content
+                    && (o.kind == FileKind::Symlink) == (n.kind == FileKind::Symlink) =>
+            {
+                Ok((Some((Vec::new(), o.kind)), Some((Vec::new(), n.kind))))
+            }
+            _ => Ok((fetch(old)?, fetch(new)?)),
+        }
+    };
     let mut out = Vec::new();
     for e in &resp.entries {
         let path = e.path.as_str();
         if e.new.is_none() && moved_from.contains(&path) {
             continue;
         }
-        let new = fetch(&e.new)?;
         out.push(match (moved_to.get(path), old_by_path.get(path)) {
-            (Some(r), Some(old)) if e.old.is_none() => Item {
-                path: path.to_string(),
-                from: Some((r.from.to_string(), r.similarity)),
-                old: fetch(old)?,
-                new,
-            },
-            _ => Item {
-                path: path.to_string(),
-                from: None,
-                old: fetch(&e.old)?,
-                new,
-            },
+            (Some(r), Some(old)) if e.old.is_none() => {
+                let (old, new) = both(old, &e.new)?;
+                Item {
+                    path: path.to_string(),
+                    from: Some((r.from.to_string(), r.similarity)),
+                    old,
+                    new,
+                }
+            }
+            _ => {
+                let (old, new) = both(&e.old, &e.new)?;
+                Item {
+                    path: path.to_string(),
+                    from: None,
+                    old,
+                    new,
+                }
+            }
         });
     }
     Ok(out)
@@ -726,11 +745,23 @@ mod tests {
             renames_truncated: false,
             next: None,
         };
-        let blocks = render(&resp, fetch_from(&["x\ny\n", "x\ny\nz\n", "1\n", "e\n"])).unwrap();
+        // "1\n" is left out of what can be fetched: the exact rename
+        // prints no content, so it must not download any.
+        let blocks = render(&resp, fetch_from(&["x\ny\n", "x\ny\nz\n", "e\n"])).unwrap();
         assert_eq!(blocks.len(), 3);
-        assert!(blocks[0].starts_with("renamed: a.txt -> b.txt (80%)\n"));
+        assert!(
+            blocks[0].starts_with(
+                "diff --git a/a.txt b/b.txt\nsimilarity index 80%\nrename from a.txt\n\
+                 rename to b.txt\nindex "
+            ),
+            "{}",
+            blocks[0]
+        );
         assert!(blocks[0].contains("--- a/a.txt\n+++ b/b.txt\n") && blocks[0].contains("+z"));
-        assert_eq!(blocks[1], "renamed: c -> d (100%)\n");
+        assert_eq!(
+            blocks[1],
+            "diff --git a/c b/d\nsimilarity index 100%\nrename from c\nrename to d\n"
+        );
         assert!(blocks[2].contains("--- /dev/null") && blocks[2].contains("+e"));
     }
 
@@ -817,7 +848,9 @@ mod tests {
         assert_eq!(resp.renames.len(), 1);
         // old/c is outside, so src/c shows as an added file.
         let blocks = render(&resp, fetch_from(&BODIES)).unwrap();
-        assert!(blocks[0].starts_with("renamed: docs/a.md -> docs/b.md (80%)\n"));
+        assert!(blocks[0].starts_with(
+            "diff --git a/docs/a.md b/docs/b.md\nsimilarity index 80%\nrename from docs/a.md\n"
+        ));
         assert!(
             blocks[1].contains("--- /dev/null\n+++ b/src/c\n"),
             "{}",
