@@ -224,11 +224,12 @@ keys follow in a fenced `untrusted` block, one row per notice, under the
 same fixed line, with C1 controls, line separators and bidirectional controls
 escaped. A `review_ref` notice ([ADR 0140](adr/0140-check-open-refs-when-landing.md),
 another open review ref changing files the landed ref changes) says what
-`leep status` says: `[review_ref] review/one, last moved by bea, also changes
-3 files of yours (in the fenced row)`, the ref shown as `?` outside the fence
-unless made of letters, digits and `_ - . /`. Its row holds the ref and every
-shared file the land's answer named (`ref`, `your_paths`, up to five), and
-the tool sends no request for them. Structured results also get a `notices` list. Each MCP server
+`leep status` says, with the ref's name in the fence, since a readable
+name can still say anything: `[review_ref] another review ref (row 1),
+last moved by bea, also changes 7 files of yours, 5 named (in the fenced
+row)`, or `at least 5` from a server that does not count them. Its row
+holds the ref and every file the land's answer named (`ref`,
+`your_paths`, up to five), and the tool sends no request for them. Structured results also get a `notices` list. Each MCP server
 asks with a 3 s timeout, and a notice it was given is not given again. Notices are advisory: they never change what the
 server does; the one thing they change on the client is the pre-flight
 check of `leep_commit_and_land` and `leep_resolve_and_land` (below), and
