@@ -1233,6 +1233,35 @@ anything, and stop with exit 5 when they see it:
 - `--against-old-base` goes on all the same, with the old base, and loses
   what the message names.
 
+Two notes come after the fact and never stop anything:
+
+- `leep merge`, when the server counted a squash and the other side has
+  reverted it since, says so after the merge: which squash, which revert,
+  that the merge took the changes that squash landed out of this branch,
+  and `leep revert ID`, which brings them back. It looks among the other
+  side's last 200 changesets, by `leep.revert_of`, as `sync` does (ADR
+  0135). The server names one squash per merge. A merge that counted more
+  than one is told about that one only, so the note says "a squash this
+  merge counted". A revert that was itself reverted or repeated is named
+  as such, with no command. If the lookup fails, it says so, and the merge
+  stands. `--json` adds `reverted_squash: {squash, revert}` (`revert` null
+  in that tangled case, `checked: false` when the lookup failed). When a
+  merge conflicts on a server whose merges do not count what squashes hold
+  yet, one line says so, and `--json` adds `squashes_counted: false`.
+- `leep land --squash`, on a server that counts squashes, names the
+  changesets it lands that belong to another review ref and that the target
+  does not hold: those the lower ref got after it landed, or that were left
+  out when only part of it landed. It finds only review refs whose head is
+  among the changesets the squash lands (one `GET /v1/refs`, then one
+  merge-base for each such ref, at most 8). A ref that has moved past them,
+  or was deleted, is not found. So the note names what it found and never
+  says that nothing else belongs to another ref. It asks nothing when the
+  squash holds one changeset, or more than 64. When a request fails, one
+  line says so and the land goes on. `--json` adds `other_refs: [{ref,
+  changesets}]`, and `other_refs_checked: false` after a failed request.
+  On a server that does not count squashes there is no list and no line:
+  the lower ref's landed commits would look unlanded.
+
 The look costs two log requests, three when the target has more than 64
 changesets since P. When it finds a pair it reads three diffs (P to C, C to
 B's tip, P to the target's head) and the texts it merges, in batches where

@@ -19,6 +19,7 @@ pub mod error;
 pub mod fmt;
 pub mod folder_session;
 pub mod graph;
+pub mod held_squash;
 pub mod help;
 pub mod identity;
 pub mod landed;
