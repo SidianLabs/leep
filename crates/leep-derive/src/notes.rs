@@ -99,7 +99,7 @@ fn refusal(e: &Error) -> Option<&'static str> {
         Error::Invalid(m) if m.contains(NOTES_PER_HOUR_MARKER) => Some("rate"),
         Error::Invalid(m) if m.contains(leep_core::coord::NOTES_PER_DAY_MARKER) => Some("daily"),
         Error::Invalid(_) | Error::InvalidPath(..) | Error::InvalidHash(_) => Some("invalid"),
-        Error::Policy(_) | Error::Conflict(_) => Some("supersede"),
+        Error::Policy(_) | Error::Conflict(_) | Error::Stale(_) => Some("supersede"),
         e if lock_refused(e) => Some("lock"),
         _ => None,
     }
@@ -550,7 +550,7 @@ impl Repo {
             Err(e) => {
                 let reason = match e {
                     Error::Policy(_) => "endorse_forbidden",
-                    Error::Conflict(_) => "endorse_conflict",
+                    Error::Conflict(_) | Error::Stale(_) => "endorse_conflict",
                     e if lock_refused(e) => "lock",
                     _ => "endorse_other",
                 };
@@ -584,7 +584,7 @@ impl Repo {
         let now = unix_now();
         if n.state != NoteState::Open || n.expires.is_some_and(|e| e <= now) {
             let state = note_entry(n, now).state;
-            return Err(Error::Conflict(format!(
+            return Err(Error::Stale(format!(
                 "note {id} is {state}, not open; only an open note can be endorsed"
             )));
         }
@@ -599,7 +599,7 @@ impl Repo {
             .meta()
             .get_ref(&default_ref)
             .await?
-            .ok_or_else(|| Error::Conflict(format!("ref {default_ref:?} does not exist")))?;
+            .ok_or_else(|| Error::Stale(format!("ref {default_ref:?} does not exist")))?;
         if !self.owns(head, &n, actor.name).await? {
             return Err(Error::Policy(format!(
                 "{} is not named by OWNERS for note {id}'s path at {default_ref}; only an owner \
@@ -620,7 +620,7 @@ impl Repo {
         match checked {
             Some(false) => {}
             Some(true) => {
-                return Err(Error::Conflict(format!(
+                return Err(Error::Stale(format!(
                     "note {id} is stale: its path changed at {default_ref} since it was \
                      written; ask for a new note instead"
                 )))
@@ -653,7 +653,7 @@ impl Repo {
         }
         // A concurrent change closed it first.
         let n = self.stored_note(id).await?;
-        Err(Error::Conflict(format!(
+        Err(Error::Stale(format!(
             "note {id} changed while it was endorsed; it is {}",
             n.state.as_str()
         )))

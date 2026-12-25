@@ -119,7 +119,7 @@ async fn a_moved_base_is_refused_and_moves_nothing() {
     let r = repo();
     let s = split(&r).await;
     let r2 = r.rebase_onto("main", s.t, s.a, None, None).await;
-    assert!(matches!(r2, Err(Error::Conflict(_))), "{r2:?}");
+    assert!(matches!(r2, Err(Error::Stale(_))), "{r2:?}");
     assert_eq!(r.resolve("main").await.unwrap(), s.b);
     assert!(matches!(
         r.rebase_onto("nope", s.t, s.base, None, None).await,

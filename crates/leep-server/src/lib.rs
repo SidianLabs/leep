@@ -553,7 +553,7 @@ impl IntoResponse for ApiError {
                 StatusCode::INTERNAL_SERVER_ERROR
             }
             Error::NotFound(_) => StatusCode::NOT_FOUND,
-            Error::Conflict(_) => StatusCode::CONFLICT,
+            Error::Conflict(_) | Error::Stale(_) => StatusCode::CONFLICT,
             Error::Indexing { .. } | Error::Refused { .. } => StatusCode::SERVICE_UNAVAILABLE,
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         };
@@ -597,6 +597,7 @@ impl IntoResponse for ApiError {
                 code: Some(error_code::INDEXING.into()),
                 request_id: None,
                 land: None,
+                retry: None,
             };
             let mut resp = (status, Json(body)).into_response();
             let h = resp.headers_mut();
@@ -627,8 +628,14 @@ impl IntoResponse for ApiError {
             return (status, Json(body)).into_response();
         }
         let mut body = ErrorResponse::new(self.0.to_string()).with_code(errors::code_of(&self.0));
-        if let Error::LandIdReused { refusal, .. } = self.0 {
-            body.land = Some(refusal);
+        match self.0 {
+            Error::LandIdReused { refusal, .. } => body.land = Some(refusal),
+            // Whether sending the same request again can help, so a client
+            // reads the new state instead of resending (absent from older
+            // servers, which leaves a client as it was).
+            Error::Conflict(_) => body.retry = Some(true),
+            Error::Stale(_) => body.retry = Some(false),
+            _ => {}
         }
         (status, Json(body)).into_response()
     }
@@ -2400,6 +2407,61 @@ mod tests {
                 let resp = log_json(summary.entries, tail);
                 let got = resp.into_body().collect().await.unwrap().to_bytes();
                 assert_eq!(got, want, "summary: {len} entries, next {next:?}");
+            }
+        }
+    }
+
+    /// A 409 says whether sending the same request again can help: `true`
+    /// for a lost race or a failed forward, `false` for a state that has
+    /// changed (an agent name used before too), and no other answer carries
+    /// the field. Text and code are the same for both kinds of `cas_lost`.
+    #[tokio::test]
+    async fn only_a_409_says_retry() {
+        use http_body_util::BodyExt;
+        let cases = [
+            (
+                Error::Conflict("lost".into()),
+                StatusCode::CONFLICT,
+                Some(true),
+            ),
+            (
+                Error::Stale("lost".into()),
+                StatusCode::CONFLICT,
+                Some(false),
+            ),
+            (
+                leep_core::agent::name_taken("orch/w1"),
+                StatusCode::CONFLICT,
+                Some(false),
+            ),
+            (
+                Error::Conflict(format!(
+                    "land onto \"main\" {}; retry",
+                    leep_core::api::FORWARD_FAILED_MARKER
+                )),
+                StatusCode::CONFLICT,
+                Some(true),
+            ),
+            (Error::NotFound("x".into()), StatusCode::NOT_FOUND, None),
+            (Error::Invalid("x".into()), StatusCode::BAD_REQUEST, None),
+            (
+                Error::Other("x".into()),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                None,
+            ),
+        ];
+        for (e, status, retry) in cases {
+            let what = format!("{e:?}");
+            let resp = ApiError(e).into_response();
+            assert_eq!(resp.status(), status, "{what}");
+            let body = resp.into_body().collect().await.unwrap().to_bytes();
+            let body: ErrorResponse = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body.retry, retry, "{what}");
+            if body.error == "conflict: lost" {
+                assert_eq!(body.code.as_deref(), Some("cas_lost"), "{what}");
+            }
+            if body.error.contains(leep_core::api::FORWARD_FAILED_MARKER) {
+                assert_eq!(body.code.as_deref(), Some("forward_failed"), "{what}");
             }
         }
     }
