@@ -550,6 +550,67 @@ measured there. The verify of the 6,551-changeset store restored into
 SQLite took 113 s; its final backup 12 s and restore 10 s; the last
 invariant check, in the harness, 2 s at 6,551 and 10 s at 19,532.
 
+
+## Verify and GC against history length
+
+For planning a maintenance window (`docs/OPERATIONS.md`, "Verify and
+repair" and "Blob garbage collection"): how long `leep-server verify` and
+the GC mark take as the history grows. Measured 2026-12-25, with the
+release `leep-server` of main 46b6364c plus the file store listing fix
+(`changelog.d/store-fs-list-page.md`), on stores built by the ignored test
+`verify_ten_thousand_changesets` with `LEEP_VERIFY_PERF_CHANGESETS` set to
+the size (the store described under "Verify" above). SQLite metadata and a
+local `file://` blob store with every blob loose, on ext4. 8 vCPU Intel
+Xeon @ 2.60GHz, 8 GB RAM, nothing else running. Object stores and
+Postgres were not measured: their reads cost differently, so these times do
+not carry over to them.
+
+| Changesets | Blobs | Store (meta, blobs) | Runs |
+|---|---|---|---|
+| 10,000 | 69,000 | 305M (25M, 281M) | 3 |
+| 30,000 | 208,000 | 915M (74M, 838M) | 3 (`verify --full`: 2) |
+| 100,000 | 694,000 | 3.0G (251M, 2.8G) | 2 (`verify --full`: 1) |
+
+Wall time, warm (the store in the page cache), lowest to highest run:
+
+| Command | 10,000 | 30,000 | 100,000 |
+|---|---|---|---|
+| `gc condemn --full --backup-fence 1h` (full mark) | 5.8 to 6.3 s | 19.6 to 21.4 s | 70.2 to 71.4 s |
+| the same, cold (one run) | 24 s | 68 s | 285 s |
+| `gc condemn` (incremental mark) | 2.9 to 3.0 s | 9.3 to 10.0 s | 38.3 to 39.7 s |
+| `gc --unreachable --dry-run` | 0.2 to 0.3 s | 0.9 to 1.0 s | 3.4 to 5.7 s |
+| `verify` (sample) | 8.5 to 9.2 s | 22.8 to 25.5 s | 76.5 to 83.7 s |
+| `verify --full` | 38.5 to 48.5 s | 126 to 128 s | 422 s |
+
+Peak RSS: `verify --full` 195, 361 and 471 MiB; the full mark 64, 80 and
+up to 185 MiB; the rest under 150 MiB.
+
+- **Cold** is the first run after the store's files were dropped from the
+  page cache (`posix_fadvise(DONTNEED)` on each file). The kernel's caches
+  of directory entries and inodes stayed warm, so a run after a reboot can
+  take longer. A nightly job that starts cold should plan for the cold
+  column: it was 3.4 to 4 times the warm time here.
+- **Incremental** runs here followed a full mark with no changesets added
+  since, so they show the floor of an incremental run: listing every
+  changeset and blob. An incremental run also walks what is new since the
+  last mark.
+- **How it grows.** The full mark grows somewhat faster than the history:
+  3.3 times as long for 3 times the changesets from 10,000 to 30,000, and
+  3.5 times for 3.3 times from 30,000 to 100,000. The incremental mark
+  grows faster still (3.2 and 4.1 times), because listing a file store
+  reads each shard directory's names again for every page that starts
+  inside it: about 1 + blobs per shard / 1,000 names per blob, 3.7 at
+  100,000 changesets (`FsBlobStore::list_loose`). Reads of the metadata
+  and of tree nodes per changeset did not change with the size. `verify
+  --full` grew with the history (3.0 and 3.3 times).
+- Before the listing fix (release build of main 63ea917a), the same
+  store took 96.6 s (full mark) and 65.5 s (incremental) at 100,000
+  changesets, one run each, with peaks of 169 and 64 MiB.
+
+These are measurements at three sizes, not a model: longer histories were
+not measured, and a store whose blobs are mostly packed (`leep-server
+repack`) lists differently.
+
 ## Backup and restore
 
 `leep-server backup`, `backup-verify` and `restore` (ADR 0026,

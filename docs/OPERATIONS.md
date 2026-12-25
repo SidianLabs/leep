@@ -2952,6 +2952,9 @@ deletes the blobs that are still condemned. Collect acts only on condemnations
 at least `--fence` old, so the two phases can run as separate cron jobs or
 processes. A crashed run is safe: rerun it.
 
+How long the full and incremental marks take as the history grows, warm
+and cold: [PERFORMANCE.md, "Verify and GC against history length"](PERFORMANCE.md#verify-and-gc-against-history-length).
+
 GC deletes only unreferenced blobs, so it does not keep a filesystem store's
 file count down: live loose objects stay one file each until `leep-server
 repack` packs them. Schedule both ([Packing blobs](#packing-blobs)).
@@ -3734,6 +3737,9 @@ Run `verify`:
   silently;
 - on a schedule: the default mode is cheap enough for a daily cron job, and
   `--full --rehash` for a weekly one from a replica or in a quiet window.
+
+How long each mode takes as the history grows, to plan that window:
+[PERFORMANCE.md, "Verify and GC against history length"](PERFORMANCE.md#verify-and-gc-against-history-length).
 
 ```sh
 leep-server verify                             # sample: complete reachability and ref log, sampled derived rows
