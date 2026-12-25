@@ -55,6 +55,7 @@ Moving refs, landing, merging and rebasing, and the checks that gate a land.
 | POST | `/v1/rebase` | [`RebaseRequest`](#rebaserequest) | [`RebaseResponse`](#rebaseresponse) |
 | POST | `/v1/landed-copies` | [`LandedCopiesRequest`](#landedcopiesrequest) | [`LandedCopiesResponse`](#landedcopiesresponse) (for each changeset, the server's rebased copy of it that `onto`'s history already holds, found as a land finds one; needs a write token, like `/v1/rebase`; at most `1024` changesets, else 400; 404 if `onto` or an asked changeset is unknown; 400 when a copy's chain of copies is too long to follow and 500 when a row on it is damaged, as for a land; advertised as `landed-copies`; ADR 0135) |
 | POST | `/v1/land` | [`LandRequest`](#landrequest) | [`LandResponse`](#landresponse), sent as [`LandAnswer`](#landanswer) with `notices` beside it (ADR 0096; on a `review/` ref also `review_ref` notices, with or without a session, ADR 0140), and `moved` and `skipped` from servers that report them (ADR 0135) (`create: false` refuses to create a missing `target_ref` with 404; absent creates it, as before; ADR 0036. `land_id` makes retries idempotent at any age; ADR 0057) |
+| POST | `/v1/land/check` | [`LandCheckRequest`](#landcheckrequest) | [`LandAnswer`](#landanswer): what a land of the same request onto the ref's head now would answer, landing, storing and moving nothing (ADR 0060 section 3). `attempts` is 0; a move names the copy the land would make, which is not stored, and a conflict's `clean` names merged text no store holds. `moved` and `skipped` as for a land; never `notices`. The same refusals as a land (scopes, policy, tag, `green/`, missing ref, reused land id); needs a write token and is the `land_check` read class (503 when full). With `squash`, the changeset to check is the squash in the body, not stored (ADR 0129). Advertised as `land-check` |
 | POST | `/v1/refs/{name}/rebase-onto` | [`RebaseOntoRequest`](#rebaseontorequest) | [`RebaseOntoResponse`](#rebaseontoresponse) (replays the ref's first-parent stack above `expected_base` onto `onto` and moves the ref once, ordered with lands; 409 if the merge base of the head and `onto` is not `expected_base`; 422 `not_forward` on a `--protect-ref` ref; needs a write token; ADR 0062) |
 
 ### Review
@@ -1639,6 +1640,37 @@ pub struct LandAnswer {
     /// always every one: see [`LandSkipReason::AlreadyLanded`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skipped: Option<Vec<LandSkip>>,
+}
+```
+
+### LandCheckRequest
+
+`POST /v1/land/check` (ADR 0060 section 3): a [`LandRequest`](#landrequest) to answer
+without landing it. A new route rather than a field on `/v1/land`,
+which an older server would ignore and land.
+
+```rust
+pub struct LandCheckRequest {
+    #[serde(flatten)]
+    pub land: LandRequest,
+    /// The squash `leep land --squash --check` would make, not stored: the
+    /// check runs on it, whose id must be `land.changeset`, as if it had
+    /// been created with the claim that it holds `tip` (ADR 0129).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub squash: Option<LandCheckSquash>,
+}
+```
+
+### LandCheckSquash
+
+The unstored squash of a [`LandCheckRequest`](#landcheckrequest).
+
+```rust
+pub struct LandCheckSquash {
+    pub changeset: Changeset,
+    /// The branch head the squash holds, as `POST /v1/changesets?squash_of=`
+    /// would claim it.
+    pub tip: ChangesetId,
 }
 ```
 

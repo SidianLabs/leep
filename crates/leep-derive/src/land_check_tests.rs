@@ -112,6 +112,9 @@ struct Seen {
     refused: usize,
     recorded: usize,
     errors: usize,
+    /// Refused as a tag, and as a `green/` ref (ADR 0091).
+    tags: usize,
+    green: usize,
 }
 
 /// One random history: stacks built on the head, on older heads and on
@@ -159,7 +162,7 @@ async fn checked_history(seed: u64, seen: &mut Seen) {
             let target = match rng.below(20) {
                 0 => "missing".to_string(),
                 1 => "green/main".to_string(),
-                2 => "refs/tags/v1".to_string(),
+                2 => "tags/v1".to_string(),
                 _ => "main".to_string(),
             };
             let id = (rng.below(2) == 0).then(|| land_id(&mut rng));
@@ -219,6 +222,10 @@ async fn checked_history(seed: u64, seen: &mut Seen) {
                     }
                 }
                 Ok(LandResponse::Conflicts { .. }) => seen.conflicts += 1,
+                Err(Error::Invalid(m)) if m.contains("tags are immutable") => seen.tags += 1,
+                Err(Error::Policy(m)) if m.contains(leep_core::check::PROMOTION_ONLY_MARKER) => {
+                    seen.green += 1
+                }
                 Err(Error::Policy(_)) => seen.refused += 1,
                 Err(_) => seen.errors += 1,
             }
@@ -245,6 +252,8 @@ async fn a_check_answers_what_the_land_answers_on_random_histories() {
     assert!(seen.refused > 3, "{seen:?}");
     assert!(seen.recorded > 3, "{seen:?}");
     assert!(seen.errors > 3, "{seen:?}");
+    assert!(seen.tags > 3, "{seen:?}");
+    assert!(seen.green > 3, "{seen:?}");
 }
 
 /// The check of a land that would move the ref names the copy the land
@@ -355,4 +364,65 @@ async fn a_check_rescues_nothing_while_a_sweep_runs() {
     let landed = r.land(mine, "main").await.unwrap();
     assert_eq!(copy(&landed), copy(checked.as_ref().unwrap()));
     assert!(!crate::changeset_gc::is_condemned_for_test(&r, mine).await);
+}
+
+/// A squash the check staged answers what the stored squash's land then
+/// answers, with the stores unchanged by the check; a claim that does not
+/// hold is refused as the create refuses it.
+#[tokio::test]
+async fn a_staged_squash_answers_as_the_stored_one_lands() {
+    let r = repo(false);
+    let base = create(&r, &[], &edits(&[("a", "1\n"), ("b", "1\n")]), "base").await;
+    r.land(base, "main").await.unwrap();
+    let c1 = create(&r, &[base], &edits(&[("a", "2\n")]), "one").await;
+    let tip = create(&r, &[c1], &edits(&[("c", "3\n")]), "two").await;
+    let theirs = create(&r, &[base], &edits(&[("b", "9\n")]), "theirs").await;
+    r.land(theirs, "main").await.unwrap();
+    let squash = leep_core::Changeset {
+        parents: vec![base],
+        author: "t".into(),
+        timestamp: 1_700_000_000,
+        message: "squash".into(),
+        // `a` from the first commit and `c` from the second.
+        changes: r
+            .meta()
+            .get_changesets(&[c1, tip])
+            .await
+            .unwrap()
+            .into_iter()
+            .flat_map(|c| c.unwrap().changes)
+            .collect(),
+        extra: BTreeMap::new(),
+    };
+    let before = contents(&r, &[]).await;
+    let check = r.land_check();
+    let id = check
+        .stage_squash(squash.clone(), tip, Some("agent"))
+        .await
+        .unwrap();
+    assert_eq!(id, squash.id());
+    let (checked, facts) = check.facts(id, "main", true, None).await;
+    assert_eq!(contents(&r, &[]).await, before);
+    let (stored, _) = r
+        .create_squash(squash.clone(), tip, Some("agent"))
+        .await
+        .unwrap();
+    assert_eq!(stored, id);
+    let (landed, lf) = r.land_keyed_facts(id, "main", None, true, None).await;
+    assert_eq!(answer(&checked, &facts), answer(&landed, &lf));
+    assert!(matches!(
+        checked,
+        Ok(LandResponse::Landed { rebased: true, .. })
+    ));
+
+    // Not the tip's tree: refused before anything is staged.
+    let mut wrong = squash;
+    wrong.message = "wrong".into();
+    wrong.changes.clear();
+    let e = r
+        .land_check()
+        .stage_squash(wrong, tip, None)
+        .await
+        .unwrap_err();
+    assert!(matches!(e, Error::Invalid(_)), "{e:?}");
 }

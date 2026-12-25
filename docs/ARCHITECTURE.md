@@ -1188,11 +1188,12 @@ while agents keep the queue full: the server sets it per request through
 to `admit`, and a forwarded land gets it again from the client's token on
 the leader. The header, not the status, tells clients that nothing was
 done, so `leep land` resends even an unkeyed land after it, with jitter.
-Still proposed: `POST /v1/land/check`, which
-runs one land's step onto the current head in a staging layer that is never
-flushed, outside the queue and the lease, to answer whether it would land.
-Its core is built: `Repo::land_check_facts` runs `land_one`, the code each
-land of a batch runs, on a dry-run handle, and stores nothing.
+`POST /v1/land/check` runs one land's step onto the current head in a
+staging layer that is never flushed, outside the queue and the lease, to
+answer whether it would land: `Repo::land_check` runs `land_one`, the code
+each land of a batch runs, on a dry-run handle, and stores nothing. It is
+the `land_check` read class, and may carry the unstored squash of `leep
+land --squash --check`.
 
 **Branches and tags** ([ADR 0015](adr/0015-branches-and-tags.md)). Refs are
 branches, except those under `tags/`, which are tags. `cas_ref_checked` and
@@ -2234,7 +2235,8 @@ also share a bound on their metadata reads (`Repo::with_search_pool_permits`,
 takes a permit inside the call, under the open-ahead permit it may hold, so
 the two semaphores never wait on each other, and searches hold at most half
 of the pool. A search gives its permit back while it waits for another
-derivation of the same tree, so waiters do not starve other searches. Still proposed: the `land_check` and `diff_large` classes, which the flag
+derivation of the same tree, so waiters do not starve other searches. The `land_check` class (`POST /v1/land/check`) is on by default with
+half the cores. Still proposed: the `diff_large` class, which the flag
 parses and accepts only as `off`.
 
 **Config reload** ([ADR 0024](adr/0024-config-reload.md)). The tokens, their
