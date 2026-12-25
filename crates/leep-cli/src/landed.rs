@@ -166,8 +166,10 @@ pub struct RecentLog {
 }
 
 /// The ids `extra`'s `leep.rebased_from` names. That field is a claim any
-/// client can write: here it only chooses which revert a command names in
-/// its words, and nothing is decided by it.
+/// client can write. It chooses which revert a command names in its words,
+/// and `branch -d` keeps or deletes a branch by what [`look`] finds, so a
+/// decision made from it may only ever refuse more, never allow more
+/// (`held_squash::judge_squash`).
 pub fn copied_from(extra: &std::collections::BTreeMap<String, String>) -> Vec<ChangesetId> {
     extra
         .get(EXTRA_REBASED_FROM)

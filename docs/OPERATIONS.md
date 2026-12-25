@@ -1279,7 +1279,10 @@ branch of that name appears on the remote, ready for a pull request.
   rebase of a pull request gives them. A conflict is reported as
   `diverged` and nothing moves. A branch deleted on the remote deletes the
   Leep ref too when the ref's tip, or a rebased copy of it, is in a
-  mirrored `--ref`'s history (a merged pull request); otherwise the ref is
+  mirrored `--ref`'s history (a merged pull request); a landed changeset
+  there that names the ref's tip in `leep.rebased_from` counts as its
+  landing, also when it was resolved by hand (`leep commit` after a
+  conflicted `leep land`, `leep_resolve_and_land`). Otherwise the ref is
   kept and reported as `deleted-on-remote`, and the branch is not pushed
   again until the ref moves. A branch deleted while the mirror was down
   is pushed again on its next start: the mirror cannot tell that from a

@@ -57,6 +57,13 @@ const FREE_NAME_TRIES: u32 = 9;
 pub enum Outcome {
     /// Nothing found that a merge against the plain base could lose.
     Clear,
+    /// The target holds the branch up to `held`, not its tip, as `squash`,
+    /// and a merge against the plain base would lose nothing: no refusal,
+    /// but what a later refusal can name as its evidence.
+    Held {
+        squash: ChangesetId,
+        held: ChangesetId,
+    },
     /// The check could not run to the end: say this line and go on.
     Unchecked(String),
     /// The target holds the branch up to `held` as `squash`. A merge
@@ -508,7 +515,11 @@ fn check_inner(
         }
     }
     if lost.is_empty() && uncompared.is_empty() {
-        return Ok(Outcome::Clear);
+        return Ok(if held == tip {
+            Outcome::Clear
+        } else {
+            Outcome::Held { squash, held }
+        });
     }
     let (own, merges) = own_commits(&branch, &target, held, counted);
     Ok(Outcome::Risk {
@@ -633,6 +644,23 @@ impl WayOut {
     }
 }
 
+/// The restack that copies a branch's own commits onto a new ref from the
+/// target, as a refusal prints it; `more` (such as " --after ID") goes
+/// before a closing comment, so the line still runs once NAME is filled in.
+pub fn restack_line(out: &WayOut, more: &str) -> String {
+    match &out.name {
+        Some(n) => format!(
+            "leep restack --onto {} --as {}{more}",
+            sh_word(&out.from),
+            sh_word(n)
+        ),
+        None => format!(
+            "leep restack --onto {} --as NAME{more}   # NAME: a ref name not in use",
+            sh_word(&out.from)
+        ),
+    }
+}
+
 /// "1 path is", "2 paths are".
 fn paths_are(n: usize) -> String {
     if n == 1 {
@@ -654,6 +682,7 @@ pub fn refusal(
     out: &WayOut,
 ) -> CliError {
     let (branch_name, target_name) = (one_line(branch), one_line(target));
+    let branch_word = sh_word(branch);
     let (branch, target) = (&branch_name, &target_name);
     let list = |paths: &[String]| {
         let named: Vec<String> = paths
@@ -749,17 +778,7 @@ pub fn refusal(
                 ));
             }
             said.push_str(". Nothing changed");
-            let restack = match &out.name {
-                Some(n) => format!(
-                    "leep restack --onto {} --as {}",
-                    sh_word(&out.from),
-                    sh_word(n)
-                ),
-                None => format!(
-                    "leep restack --onto {} --as NAME   # NAME: a ref name not in use",
-                    sh_word(&out.from)
-                ),
-            };
+            let restack = restack_line(out, "");
             let hint = if merges.is_empty() {
                 format!(
                     "copy {branch}'s {} after {} onto a new ref from {target}, which leaves \
@@ -790,11 +809,14 @@ pub fn refusal(
             ),
         )
         .with_hint(format!(
-            "start a new ref from {target} with\n  {}\ncherry-pick {branch}'s own commits \
-             that {target} lacks, or go on all the same with --against-old-base",
+            "name the last commit of {branch} whose changes {target} holds (`leep log \
+             {branch_word}` lists them) as ID, and copy {branch}'s own commits after it onto a new \
+             ref from {target}:\n  {}\nor start a new ref from {target} with\n  {}\nand \
+             cherry-pick them, or go on all the same with --against-old-base",
+            restack_line(out, " --after ID"),
             new_ref("")
         )),
-        Outcome::Clear | Outcome::Unchecked(_) => {
+        Outcome::Clear | Outcome::Held { .. } | Outcome::Unchecked(_) => {
             CliError::new(ErrorKind::Conflict, format!("{what}: nothing to refuse"))
         }
     }
@@ -822,6 +844,36 @@ mod tests {
 
     fn id(n: u8) -> ChangesetId {
         ChangesetId(Hash::of_blob(&[n]))
+    }
+
+    #[test]
+    fn a_restack_line_keeps_its_arguments_before_the_comment() {
+        let named = WayOut {
+            from: "main".into(),
+            name: Some("review/b-2".into()),
+            all_taken: false,
+        };
+        assert_eq!(
+            restack_line(&named, " --after ID"),
+            "leep restack --onto main --as review/b-2 --after ID"
+        );
+        // No free name: the arguments still come before the comment, so
+        // the line runs once NAME is filled in.
+        for all_taken in [false, true] {
+            let none = WayOut {
+                from: "main".into(),
+                name: None,
+                all_taken,
+            };
+            assert_eq!(
+                restack_line(&none, " --after ID"),
+                "leep restack --onto main --as NAME --after ID   # NAME: a ref name not in use"
+            );
+            assert_eq!(
+                restack_line(&none, ""),
+                "leep restack --onto main --as NAME   # NAME: a ref name not in use"
+            );
+        }
     }
 
     #[test]
