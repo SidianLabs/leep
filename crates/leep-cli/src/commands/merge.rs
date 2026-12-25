@@ -235,6 +235,7 @@ pub fn run(ctx: &mut Ctx, args: &MergeArgs) -> Result<i32> {
                 clean,
                 Keep::Ours,
                 &Labels::new("yours", format!("{} (merging)", short(other))),
+                overlay::Outside::Carry,
             )?;
             plan.pending = Some(Pending::Merge(MergeState {
                 other,

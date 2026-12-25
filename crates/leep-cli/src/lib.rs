@@ -26,6 +26,7 @@ pub mod landed;
 pub mod markers;
 pub mod materialize;
 pub mod notices;
+pub mod outside;
 pub mod overlay;
 pub mod own_commits;
 pub mod patch;

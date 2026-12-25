@@ -222,6 +222,12 @@ pub struct PickState {
     /// See [`MergeState::wrote_kinds`].
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub wrote_kinds: BTreeMap<String, FileKind>,
+    /// For a revert, the inverse changeset it rebased: the commit in a
+    /// sparse working copy asks the server about it again (ADR 0145).
+    /// Absent from a file an older leep wrote; the commit then makes an
+    /// equal one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temp: Option<ChangesetId>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -302,6 +308,12 @@ pub struct State {
     /// it is set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restack: Option<RestackState>,
+    /// A merge, pick, revert or land resolution open in a sparse working
+    /// copy. Kept in the file inside [`Overlaying::sparse`], so that an
+    /// older leep stops; [`WorkCopy::open`] and [`WorkCopy::save_state`]
+    /// move it in and out.
+    #[serde(skip)]
+    pub sparse_open: Option<SparseOpen>,
 }
 
 impl Config {
@@ -359,6 +371,40 @@ impl State {
     /// The command that gives up what is stopped here: a restack's stop is
     /// recorded as a pick (so a commit records it as one), but only
     /// `leep restack --abort` gives it up.
+    /// Whether a merge, pick, revert or land resolution waits for its commit.
+    pub fn open_op(&self) -> bool {
+        self.merge_in_progress.is_some()
+            || self.pick_in_progress.is_some()
+            || self
+                .resolving
+                .as_ref()
+                .is_some_and(|r| self.base == Some(r.onto))
+    }
+
+    /// The paths the open merge, pick or revert wrote or removed, else the
+    /// conflicted ones: what an older leep's abort of a cut-off write puts
+    /// back (see [`Overlaying::sparse`]).
+    fn op_wrote(&self) -> Vec<String> {
+        let wrote = self
+            .merge_in_progress
+            .as_ref()
+            .and_then(|m| m.wrote.as_ref())
+            .or_else(|| {
+                self.pick_in_progress
+                    .as_ref()
+                    .and_then(|p| p.wrote.as_ref())
+            });
+        match wrote {
+            Some(w) => w.keys().cloned().collect(),
+            None => self
+                .conflicts
+                .iter()
+                .chain(&self.unresolved)
+                .cloned()
+                .collect(),
+        }
+    }
+
     pub fn stopped_op(&self) -> Option<&'static str> {
         match (
             &self.restack,
@@ -504,6 +550,29 @@ pub struct Overlaying {
     /// `wrote`, which the abort fills in; a rerun stays as unsure.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unsure: bool,
+    /// Set only in the file, never in memory: this entry is no cut-off but
+    /// the record of a merge, pick, revert or land resolution open in a
+    /// sparse working copy ([`State::sparse_open`]). It stands here so that
+    /// an older leep, which cannot carry the changes outside the prefixes,
+    /// takes it for a write cut off and goes no further than an abort.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sparse: Option<SparseOpen>,
+}
+
+/// A merge, cherry-pick, revert or land resolution open in a sparse
+/// working copy. The clean changes outside its prefixes are never written
+/// to disk; its commit asks the server for them again (ADR 0145), so
+/// nothing here decides what is committed.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SparseOpen {
+    /// The prefixes it started with: the commit refuses if they changed, as
+    /// a path now inside was never written and would read as deleted.
+    pub prefixes: Vec<String>,
+    /// The clean changes outside them when it started, `A`, `M` or `D` by
+    /// path: what status and diff show. The commit records what the server
+    /// answers then, and says so if that differs.
+    #[serde(default)]
+    pub outside: BTreeMap<String, String>,
 }
 
 /// Commits left behind that are remembered.
@@ -841,10 +910,20 @@ impl WorkCopy {
         };
         let config: Config = serde_json::from_slice(&read("config.json")?)
             .map_err(|e| CliError::user(format!("bad .leep/config.json: {e}")))?;
-        let state: State = serde_json::from_slice(&read("state.json")?)
+        let mut state: State = serde_json::from_slice(&read("state.json")?)
             .map_err(|e| CliError::user(format!("bad .leep/state.json: {e}")))?;
         config.check_paths()?;
         state.check_paths()?;
+        if state
+            .overlaying
+            .as_ref()
+            .is_some_and(|o| o.sparse.is_some())
+        {
+            state.sparse_open = state.overlaying.take().and_then(|o| o.sparse);
+        }
+        if !state.open_op() {
+            state.sparse_open = None;
+        }
         Ok(WorkCopy {
             root: root.to_path_buf(),
             config,
@@ -884,7 +963,22 @@ impl WorkCopy {
         if let Some(now) = fs_now_ns(&dir) {
             smudge_racy(&mut self.state.files, now);
         }
-        atomic_write(&dir.join("state.json"), &serde_json::to_vec(&self.state)?)
+        let bytes = match (&self.state.sparse_open, &self.state.overlaying) {
+            (Some(open), None) if self.state.open_op() => {
+                let mut on_disk = self.state.clone();
+                on_disk.overlaying = Some(Overlaying {
+                    base: self.state.base,
+                    paths: self.state.op_wrote(),
+                    aborting: false,
+                    discarded: Vec::new(),
+                    unsure: false,
+                    sparse: Some(open.clone()),
+                });
+                serde_json::to_vec(&on_disk)?
+            }
+            _ => serde_json::to_vec(&self.state)?,
+        };
+        atomic_write(&dir.join("state.json"), &bytes)
     }
 
     pub fn abs(&self, path: &str) -> PathBuf {
@@ -1023,6 +1117,7 @@ mod tests {
             added: vec![],
             wrote: None,
             wrote_kinds: Default::default(),
+            temp: None,
         });
         wc.save_state().unwrap();
         let back = WorkCopy::open(dir.path()).unwrap();

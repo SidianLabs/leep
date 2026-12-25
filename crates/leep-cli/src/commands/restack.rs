@@ -928,6 +928,7 @@ fn stop(
         clean,
         Keep::Ours,
         &labels,
+        overlay::Outside::Refuse,
     )?;
     plan.pending = Some(Pending::Pick(PickState {
         from: c,
@@ -937,6 +938,7 @@ fn stop(
         // `overlay::apply` records every path it writes before the first.
         wrote: None,
         wrote_kinds: Default::default(),
+        temp: None,
     }));
     // The journal is saved and the copy checked out: `leep restack` again
     // would be refused, so a file in the way names the way on.

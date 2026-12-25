@@ -280,7 +280,7 @@ pub fn run(ctx: &mut Ctx, args: &LandArgs) -> Result<i32> {
         } => {
             let from = landed_stack(ctx, base, onto);
             let message = replaced_message(ctx, &from);
-            let unmerged = rebase_locally(ctx, &target_ref, onto, &conflicts, &clean)
+            let unmerged = rebase_locally(ctx, &target_ref, onto, &conflicts, &clean, &from)
                 .map_err(|e| not_rebased(e, onto, &target_ref, base))?;
             ctx.wc.state.resolving = Some(ResolvingLand {
                 from,
@@ -1260,11 +1260,14 @@ fn rebase_locally(
     onto: ChangesetId,
     conflicts: &[Conflict],
     clean: &BTreeMap<RepoPath, FileChange>,
+    from: &[ChangesetId],
 ) -> Result<Vec<String>> {
-    let outside: Vec<String> = clean
-        .keys()
-        .chain(conflicts.iter().map(|c| &c.path))
-        .map(|p| p.to_string())
+    // A conflict outside needs its file on disk. Clean changes outside are
+    // left off it and asked for again by the resolving commit (ADR 0145),
+    // which can do that only where the stack starts where the two part.
+    let outside: Vec<String> = conflicts
+        .iter()
+        .map(|c| c.path.to_string())
         .filter(|p| !ctx.wc.in_scope(p))
         .map(|p| one_line(&p))
         .collect();
@@ -1274,6 +1277,15 @@ fn rebase_locally(
              sparse checkout ({}); widen it with `leep checkout @ --add-prefix PATH` and land again",
             outside.join(", ")
         )));
+    }
+    if clean.keys().any(|p| !ctx.wc.in_scope(p.as_str())) {
+        let probe = ResolvingLand {
+            from: from.to_vec(),
+            target_ref: target_ref.to_string(),
+            onto,
+            message: None,
+        };
+        crate::outside::check_land(ctx, onto, &probe)?;
     }
 
     // `onto`'s files with the stack's changes and the conflicts on top,
@@ -1288,6 +1300,7 @@ fn rebase_locally(
         clean.clone(),
         overlay::Keep::Theirs,
         &Labels::landed(target_ref),
+        overlay::Outside::Carry,
     )?;
     overlay::apply(ctx, &plan, None)?;
     Ok(plan.unmerged)

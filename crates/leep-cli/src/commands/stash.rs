@@ -218,6 +218,24 @@ fn apply(ctx: &mut Ctx, target: Option<&str>, pop: bool) -> Result<i32> {
             "working copy has uncommitted changes; commit or stash them first",
         ));
     }
+    // Applied cleanly, a change outside would be left off disk and then
+    // dropped with the stash; nothing here would commit it.
+    if !ctx.wc.config.prefixes.is_empty() {
+        let changes = ctx.client.get_changeset(&id)?.changeset.changes;
+        let outside: Vec<String> = changes
+            .keys()
+            .map(|p| p.to_string())
+            .filter(|p| !ctx.wc.in_scope(p))
+            .map(|p| crate::fmt::one_line(&p))
+            .collect();
+        if !outside.is_empty() {
+            return Err(CliError::user(format!(
+                "cannot apply here: the stash changes paths outside this sparse \
+                 checkout ({}); widen it with `leep checkout @ --add-prefix PATH`",
+                outside.join(", ")
+            )));
+        }
+    }
     let labels = crate::markers::Labels::new("working copy", format!("stash {}", short(id)));
     let plan = overlay::plan(ctx, id, base, &labels)?;
     let stats = overlay::apply(ctx, &plan, None)?;

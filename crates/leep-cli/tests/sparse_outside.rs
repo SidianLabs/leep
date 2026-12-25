@@ -1,0 +1,712 @@
+//! A merge, cherry-pick, revert or land resolution in a sparse working
+//! copy whose other side also changes paths outside its prefixes (ADR
+//! 0145): the clean changes outside are not written, and the commit that
+//! ends the operation records them, so its tree is the one a full working
+//! copy makes. Each case runs in a sparse and a full copy and compares.
+
+mod common;
+
+use std::fs;
+
+use common::Mock;
+use leep_cli::cache::Cache;
+use leep_cli::commands::commit::{self, CommitArgs};
+use leep_cli::commands::init::{self, InitArgs};
+use leep_cli::commands::land::{self, LandArgs};
+use leep_cli::commands::merge::{self, MergeArgs};
+use leep_cli::commands::pick::{self, CherryPickArgs, RevertArgs};
+use leep_cli::commands::stash::{self, IndexArg, PushArgs, StashArgs, StashCmd};
+use leep_cli::commands::Ctx;
+use leep_cli::error::CliError;
+use leep_cli::materialize::test_hook;
+use leep_cli::state::WorkCopy;
+use leep_cli::status::status;
+use leep_core::{ChangesetId, FileKind};
+
+const REG: FileKind = FileKind::Regular;
+
+struct Env {
+    mock: Mock,
+    cache: tempfile::TempDir,
+    dirs: Vec<tempfile::TempDir>,
+}
+
+impl Env {
+    fn new() -> Env {
+        Env {
+            mock: Mock::start(),
+            cache: tempfile::tempdir().unwrap(),
+            dirs: Vec::new(),
+        }
+    }
+
+    /// A working copy of `target`, sparse on `in` when `sparse`.
+    fn wc(&mut self, target: &str, sparse: bool) -> Ctx {
+        let dir = tempfile::tempdir().unwrap();
+        let args = InitArgs {
+            target_ref: target.into(),
+            prefixes: if sparse { vec!["in".into()] } else { vec![] },
+            dir: Some(dir.path().to_path_buf()),
+        };
+        let ctx = init::run(
+            &args,
+            &self.mock.url,
+            None,
+            false,
+            Cache::new(self.cache.path()),
+            false,
+        )
+        .map(|(c, _)| c)
+        .unwrap();
+        self.dirs.push(dir);
+        ctx
+    }
+
+    fn reopen(&self, ctx: &Ctx) -> Ctx {
+        Ctx {
+            wc: WorkCopy::open(&ctx.wc.root).unwrap(),
+            client: leep_cli::client::Client::new(&self.mock.url),
+            cache: Cache::new(self.cache.path()),
+            json: false,
+        }
+    }
+
+    /// Whether two changesets hold the same tree.
+    fn same_tree(&self, ctx: &Ctx, a: ChangesetId, b: ChangesetId) -> bool {
+        ctx.client
+            .diff(Some(&a), &b, None)
+            .unwrap()
+            .entries
+            .is_empty()
+    }
+}
+
+/// `base` on main; `topic` changes in/a.txt; `main` then changes in/a.txt
+/// too (the conflict), changes, removes and adds files outside `in`, and
+/// moves one file out of `in` and one into it.
+struct Repo {
+    base: ChangesetId,
+    topic: ChangesetId,
+    main: ChangesetId,
+}
+
+fn repo(env: &Env) -> Repo {
+    let base = env.mock.seed(
+        None,
+        &[
+            ("in/a.txt", "a\n", REG),
+            ("in/k.txt", "k\n", REG),
+            ("in/out-bound.txt", "leaving\n", REG),
+            ("out/b.txt", "b\n", REG),
+            ("out/c.txt", "c\n", REG),
+            ("out/in-bound.txt", "coming\n", REG),
+        ],
+        &[],
+    );
+    let topic = env
+        .mock
+        .seed_on("topic", Some(base), &[("in/a.txt", "a topic\n", REG)], &[]);
+    let main = env.mock.seed(
+        Some(base),
+        &[
+            ("in/a.txt", "a main\n", REG),
+            ("out/b.txt", "b main\n", REG),
+            ("out/new.txt", "new\n", REG),
+            ("out/out-bound.txt", "leaving\n", REG),
+            ("in/in-bound.txt", "coming\n", REG),
+        ],
+        &["out/c.txt", "in/out-bound.txt", "out/in-bound.txt"],
+    );
+    Repo { base, topic, main }
+}
+
+fn merge_args(rev: &str) -> MergeArgs {
+    MergeArgs {
+        rev: Some(rev.into()),
+        author: Some("tester".into()),
+        ..Default::default()
+    }
+}
+
+fn finish() -> CommitArgs {
+    CommitArgs {
+        author: Some("tester".into()),
+        ..Default::default()
+    }
+}
+
+fn resolve_a(ctx: &Ctx) {
+    fs::write(ctx.wc.abs("in/a.txt"), "a resolved\n").unwrap();
+}
+
+#[track_caller]
+fn user_err(e: CliError) -> String {
+    assert_eq!(e.exit_code(), 1, "{e}");
+    e.to_string()
+}
+
+/// Merge main into topic, resolve in/a.txt and commit: the new base.
+fn merged(env: &mut Env, r: &Repo, sparse: bool) -> (Ctx, ChangesetId) {
+    let mut ctx = env.wc("topic", sparse);
+    assert_eq!(
+        merge::run(&mut ctx, &merge_args(&r.main.to_string())).unwrap(),
+        5
+    );
+    resolve_a(&ctx);
+    commit::run(&mut ctx, &finish()).unwrap();
+    let id = ctx.wc.state.base.unwrap();
+    (ctx, id)
+}
+
+#[test]
+fn a_sparse_merge_commits_the_tree_a_full_one_does() {
+    let mut env = Env::new();
+    let r = repo(&env);
+    let (sparse, s) = merged(&mut env, &r, true);
+    let (_, f) = merged(&mut env, &r, false);
+    assert!(env.same_tree(&sparse, s, f));
+    // The moves landed once each: out of `in`, and into it.
+    let files = sparse
+        .client
+        .diff(Some(&r.topic), &s, None)
+        .unwrap()
+        .entries;
+    let paths: Vec<String> = files.iter().map(|e| e.path.to_string()).collect();
+    for p in [
+        "in/a.txt",
+        "in/in-bound.txt",
+        "in/out-bound.txt",
+        "out/b.txt",
+        "out/c.txt",
+        "out/in-bound.txt",
+        "out/new.txt",
+        "out/out-bound.txt",
+    ] {
+        assert_eq!(
+            paths.iter().filter(|q| *q == p).count(),
+            1,
+            "{p}: {paths:?}"
+        );
+    }
+    assert!(status(&sparse.wc).unwrap().is_clean());
+    assert!(sparse.wc.state.sparse_open.is_none());
+    let saved = fs::read_to_string(sparse.wc.root.join(".leep/state.json")).unwrap();
+    assert!(!saved.contains("\"overlaying\""), "{saved}");
+    let _ = r.base;
+}
+
+/// The list shown while it is open is not what is committed: with an
+/// entry dropped and another added by hand, the commit still records the
+/// server's answer, the tree a full copy commits.
+#[test]
+fn the_commit_records_the_server_answer_not_the_list() {
+    let mut env = Env::new();
+    let r = repo(&env);
+    let mut ctx = env.wc("topic", true);
+    merge::run(&mut ctx, &merge_args(&r.main.to_string())).unwrap();
+    resolve_a(&ctx);
+    let path = ctx.wc.root.join(".leep/state.json");
+    let mut v: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let outside = v["overlaying"]["sparse"]["outside"]
+        .as_object_mut()
+        .unwrap();
+    assert!(outside.remove("out/new.txt").is_some(), "{outside:?}");
+    outside.insert("out/never.txt".into(), "M".into());
+    fs::write(&path, serde_json::to_vec(&v).unwrap()).unwrap();
+    let mut again = env.reopen(&ctx);
+    commit::run(&mut again, &finish()).unwrap();
+    let s = again.wc.state.base.unwrap();
+    let (_, f) = merged(&mut env, &r, false);
+    assert!(env.same_tree(&again, s, f));
+}
+
+/// While it is open, status names the changes outside, and the file holds
+/// them inside `overlaying`, where an older leep stops.
+#[test]
+fn an_open_sparse_merge_is_recorded_where_an_older_leep_stops() {
+    let mut env = Env::new();
+    let r = repo(&env);
+    let mut ctx = env.wc("topic", true);
+    assert_eq!(
+        merge::run(&mut ctx, &merge_args(&r.main.to_string())).unwrap(),
+        5
+    );
+    let open = ctx.wc.state.sparse_open.clone().unwrap();
+    assert_eq!(open.prefixes, ["in"]);
+    let letters: Vec<(String, String)> = open.outside.into_iter().collect();
+    assert_eq!(
+        letters,
+        [
+            ("out/b.txt".to_string(), "M".to_string()),
+            ("out/c.txt".to_string(), "D".to_string()),
+            ("out/in-bound.txt".to_string(), "D".to_string()),
+            ("out/new.txt".to_string(), "M".to_string()),
+            ("out/out-bound.txt".to_string(), "M".to_string()),
+        ]
+    );
+    assert!(ctx.wc.state.overlaying.is_none(), "not in memory");
+    let saved: serde_json::Value =
+        serde_json::from_slice(&fs::read(ctx.wc.root.join(".leep/state.json")).unwrap()).unwrap();
+    assert_eq!(saved["overlaying"]["sparse"]["prefixes"][0], "in");
+    let paths = saved["overlaying"]["paths"].as_array().unwrap();
+    assert!(paths.iter().any(|p| p == "in/a.txt"), "{paths:?}");
+    assert!(!paths
+        .iter()
+        .any(|p| p.as_str().unwrap().starts_with("out/")));
+    // A new process reads it back as the open merge, not as a cut-off.
+    let again = env.reopen(&ctx);
+    assert_eq!(again.wc.state.sparse_open, ctx.wc.state.sparse_open);
+    assert!(again.wc.state.overlaying.is_none());
+}
+
+fn pick_args(rev: &str) -> CherryPickArgs {
+    CherryPickArgs {
+        rev: Some(rev.into()),
+        ..Default::default()
+    }
+}
+
+fn revert_args(rev: &str) -> RevertArgs {
+    RevertArgs {
+        rev: Some(rev.into()),
+        author: Some("tester".into()),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn a_sparse_cherry_pick_commits_the_tree_a_full_one_does() {
+    let mut env = Env::new();
+    let r = repo(&env);
+    let mut ids = Vec::new();
+    for sparse in [true, false] {
+        let mut ctx = env.wc("topic", sparse);
+        assert_eq!(
+            pick::cherry_pick(&mut ctx, &pick_args(&r.main.to_string())).unwrap(),
+            5
+        );
+        resolve_a(&ctx);
+        commit::run(&mut ctx, &finish()).unwrap();
+        ids.push((ctx.wc.state.base.unwrap(), ctx));
+    }
+    let (f, _) = ids.pop().unwrap();
+    let (s, ctx) = ids.pop().unwrap();
+    assert!(env.same_tree(&ctx, s, f));
+    assert!(!env.same_tree(&ctx, s, r.topic));
+}
+
+#[test]
+fn a_sparse_revert_commits_the_tree_a_full_one_does() {
+    let mut env = Env::new();
+    let r = repo(&env);
+    // main changes in/a.txt again after the change being reverted.
+    let later = env
+        .mock
+        .seed(Some(r.main), &[("in/a.txt", "a later\n", REG)], &[]);
+    let mut ids = Vec::new();
+    for sparse in [true, false] {
+        let mut ctx = env.wc("main", sparse);
+        assert_eq!(ctx.wc.state.base, Some(later));
+        assert_eq!(
+            pick::revert(&mut ctx, &revert_args(&r.main.to_string())).unwrap(),
+            5
+        );
+        if sparse {
+            assert!(ctx
+                .wc
+                .state
+                .pick_in_progress
+                .as_ref()
+                .unwrap()
+                .temp
+                .is_some());
+        }
+        resolve_a(&ctx);
+        commit::run(&mut ctx, &finish()).unwrap();
+        ids.push((ctx.wc.state.base.unwrap(), ctx));
+    }
+    let (f, _) = ids.pop().unwrap();
+    let (s, ctx) = ids.pop().unwrap();
+    assert!(env.same_tree(&ctx, s, f));
+}
+
+/// A revert whose record lost the inverse it made (an older leep rewrote
+/// the file): the commit makes an equal one and records the same tree.
+#[test]
+fn a_sparse_revert_without_its_inverse_makes_an_equal_one() {
+    let mut env = Env::new();
+    let r = repo(&env);
+    env.mock
+        .seed(Some(r.main), &[("in/a.txt", "a later\n", REG)], &[]);
+    let mut ids = Vec::new();
+    for sparse in [true, false] {
+        let mut ctx = env.wc("main", sparse);
+        pick::revert(&mut ctx, &revert_args(&r.main.to_string())).unwrap();
+        if let Some(p) = ctx.wc.state.pick_in_progress.as_mut() {
+            p.temp = None;
+        }
+        resolve_a(&ctx);
+        commit::run(&mut ctx, &finish()).unwrap();
+        ids.push((ctx.wc.state.base.unwrap(), ctx));
+    }
+    let (f, _) = ids.pop().unwrap();
+    let (s, ctx) = ids.pop().unwrap();
+    assert!(env.same_tree(&ctx, s, f));
+}
+
+fn land_args(target: &str) -> LandArgs {
+    LandArgs {
+        target_ref: Some(target.into()),
+        create: false,
+        check: false,
+    }
+}
+
+/// The stack to land, on top of `base`: `deep` makes it two changesets.
+/// Each changes in/a.txt (the conflict with main) and the tip also
+/// changes paths outside the prefixes, so it is made in a full copy.
+fn stack(env: &Env, r: &Repo, deep: bool) -> ChangesetId {
+    let first = if deep {
+        env.mock
+            .seed_on("topic", Some(r.base), &[("in/a.txt", "a one\n", REG)], &[])
+    } else {
+        r.base
+    };
+    env.mock.seed_on(
+        "topic",
+        Some(first),
+        &[
+            ("in/a.txt", "a topic\n", REG),
+            ("in/k.txt", "k topic\n", REG),
+            ("out/z.txt", "z topic\n", REG),
+        ],
+        &["out/in-bound.txt"],
+    )
+}
+
+/// Every file of `id` with its content, for comparing two mocks.
+fn tree(env: &Env, id: ChangesetId) -> Vec<(String, Option<String>)> {
+    let ctx = env_ctx(env);
+    let mut v: Vec<_> = ctx
+        .client
+        .diff(None, &id, None)
+        .unwrap()
+        .entries
+        .into_iter()
+        .map(|e| (e.path.to_string(), e.new.map(|n| n.content.to_string())))
+        .collect();
+    v.sort();
+    v
+}
+
+/// A land of a stack that changes paths outside the prefixes (made in a
+/// full copy) onto a main that conflicts with it inside: the resolution
+/// lands what a full copy lands, for a stack of one changeset and of two.
+#[test]
+fn a_sparse_land_resolution_lands_the_tree_a_full_one_does() {
+    for deep in [false, true] {
+        let mut landed = Vec::new();
+        for sparse in [true, false] {
+            let mut env = Env::new();
+            let r = repo(&env);
+            let tip = stack(&env, &r, deep);
+            let mut ctx = env.wc("topic", sparse);
+            assert_eq!(ctx.wc.state.base, Some(tip));
+            assert_eq!(land::run(&mut ctx, &land_args("main")).unwrap(), 5);
+            assert!(ctx.wc.state.resolving.is_some());
+            assert!(!ctx.wc.abs("out/z.txt").exists() || !sparse);
+            resolve_a(&ctx);
+            let done = CommitArgs {
+                message: vec!["topic: land".into()],
+                ..finish()
+            };
+            commit::run(&mut ctx, &done).unwrap();
+            assert_eq!(land::run(&mut ctx, &land_args("main")).unwrap(), 0);
+            let head = env.mock.data.lock().unwrap().refs["main"];
+            landed.push((env, head));
+        }
+        let (fe, f) = landed.pop().unwrap();
+        let (se, s) = landed.pop().unwrap();
+        let full = tree(&fe, f);
+        assert!(full.iter().any(|(p, _)| p == "out/z.txt"), "{full:?}");
+        assert_eq!(tree(&se, s), full, "deep={deep}");
+    }
+}
+
+/// A stack holding a merge of main does not start where main and its tip
+/// part, so the sparse land resolution refuses with a way on and changes
+/// nothing.
+#[test]
+fn a_sparse_land_of_a_stack_with_a_merge_is_refused() {
+    let mut env = Env::new();
+    let r = repo(&env);
+    let merge_cs = {
+        let mut d = env.mock.data.lock().unwrap();
+        let files = d.files[&r.main].clone();
+        let topic_a = d.files[&r.topic]["in/a.txt"].clone();
+        let mut changes = std::collections::BTreeMap::new();
+        for (p, f) in &files {
+            if d.files[&r.topic].get(p).map(|t| t.content) != Some(f.content) {
+                changes.insert(
+                    leep_core::RepoPath::new(p.as_str()).unwrap(),
+                    leep_core::FileChange::Modify {
+                        content: f.content,
+                        kind: f.kind,
+                        size: f.size,
+                    },
+                );
+            }
+        }
+        for p in d.files[&r.topic].keys() {
+            if !files.contains_key(p) {
+                changes.insert(
+                    leep_core::RepoPath::new(p.as_str()).unwrap(),
+                    leep_core::FileChange::Delete,
+                );
+            }
+        }
+        changes.insert(
+            leep_core::RepoPath::new("in/a.txt").unwrap(),
+            leep_core::FileChange::Modify {
+                content: topic_a.content,
+                kind: topic_a.kind,
+                size: topic_a.size,
+            },
+        );
+        d.insert(leep_core::Changeset {
+            parents: vec![r.topic, r.main],
+            author: "seed".into(),
+            timestamp: 2,
+            message: "merge main".into(),
+            changes,
+            extra: Default::default(),
+        })
+    };
+    let tip = env.mock.seed_on(
+        "topic",
+        Some(merge_cs),
+        &[
+            ("in/a.txt", "a after\n", REG),
+            ("out/z.txt", "z topic\n", REG),
+        ],
+        &[],
+    );
+    let main2 = env
+        .mock
+        .seed(Some(r.main), &[("in/a.txt", "a main 2\n", REG)], &[]);
+    let mut ctx = env.wc("topic", true);
+    assert_eq!(ctx.wc.state.base, Some(tip));
+    let e = land::run(&mut ctx, &land_args("main")).unwrap_err();
+    let msg = format!("{e} {:?}", e.hint());
+    assert!(msg.contains("does not start where"), "{msg}");
+    assert!(msg.contains("--add-prefix"), "{msg}");
+    assert_eq!(ctx.wc.state.base, Some(tip));
+    assert!(ctx.wc.state.resolving.is_none());
+    assert!(ctx.wc.state.overlaying.is_none());
+    assert!(status(&ctx.wc).unwrap().is_clean());
+    assert_eq!(env.mock.data.lock().unwrap().refs["main"], main2);
+}
+
+/// A context on the env's first working copy, for reads.
+fn env_ctx(env: &Env) -> Ctx {
+    Ctx {
+        wc: WorkCopy::open(env.dirs[0].path()).unwrap(),
+        client: leep_cli::client::Client::new(&env.mock.url),
+        cache: Cache::new(env.cache.path()),
+        json: false,
+    }
+}
+
+/// Each operation's abort, from a sparse copy: back on the base, clean,
+/// with nothing open and no record left.
+#[test]
+fn aborting_a_sparse_merge_pick_or_revert_leaves_the_copy_clean() {
+    let mut env = Env::new();
+    let r = repo(&env);
+    let later = env
+        .mock
+        .seed(Some(r.main), &[("in/a.txt", "a later\n", REG)], &[]);
+    let check = |ctx: &Ctx, base: ChangesetId| {
+        assert_eq!(ctx.wc.state.base, Some(base));
+        assert!(status(&ctx.wc).unwrap().is_clean());
+        assert!(ctx.wc.state.merge_in_progress.is_none());
+        assert!(ctx.wc.state.pick_in_progress.is_none());
+        assert!(ctx.wc.state.sparse_open.is_none());
+        let saved = fs::read_to_string(ctx.wc.root.join(".leep/state.json")).unwrap();
+        assert!(!saved.contains("\"overlaying\""), "{saved}");
+    };
+    let mut ctx = env.wc("topic", true);
+    merge::run(&mut ctx, &merge_args(&r.main.to_string())).unwrap();
+    let abort = MergeArgs {
+        abort: true,
+        ..Default::default()
+    };
+    merge::run(&mut ctx, &abort).unwrap();
+    check(&env.reopen(&ctx), r.topic);
+
+    pick::cherry_pick(&mut ctx, &pick_args(&r.main.to_string())).unwrap();
+    let abort = CherryPickArgs {
+        abort: true,
+        ..Default::default()
+    };
+    pick::cherry_pick(&mut ctx, &abort).unwrap();
+    check(&env.reopen(&ctx), r.topic);
+
+    let mut ctx = env.wc("main", true);
+    pick::revert(&mut ctx, &revert_args(&r.main.to_string())).unwrap();
+    let abort = RevertArgs {
+        abort: true,
+        ..Default::default()
+    };
+    pick::revert(&mut ctx, &abort).unwrap();
+    check(&env.reopen(&ctx), later);
+}
+
+/// A conflict outside the prefixes still refuses, and changes nothing.
+#[test]
+fn a_conflict_outside_the_prefixes_still_refuses() {
+    let mut env = Env::new();
+    let r = repo(&env);
+    let t2 = env.mock.seed_on(
+        "topic",
+        Some(r.topic),
+        &[("out/b.txt", "b topic\n", REG)],
+        &[],
+    );
+    let mut ctx = env.wc("topic", true);
+    let e = merge::run(&mut ctx, &merge_args(&r.main.to_string())).unwrap_err();
+    assert!(user_err(e).contains("outside this sparse checkout (out/b.txt)"));
+    assert_eq!(ctx.wc.state.base, Some(t2));
+    assert!(ctx.wc.state.merge_in_progress.is_none());
+    assert!(status(&ctx.wc).unwrap().is_clean());
+    assert_eq!(
+        fs::read_to_string(ctx.wc.abs("in/a.txt")).unwrap(),
+        "a topic\n"
+    );
+}
+
+/// The file's `sparse` mark dropped (an older leep rewrote the file): the
+/// entry reads as a write cut off, so the commit refuses and the abort
+/// still works. The whole entry gone: the commit refuses, as the record of
+/// the prefixes is gone. Neither commits from the base.
+#[test]
+fn a_lost_record_never_commits_from_the_base() {
+    let mut env = Env::new();
+    let r = repo(&env);
+    for drop_all in [false, true] {
+        let mut ctx = env.wc("topic", true);
+        merge::run(&mut ctx, &merge_args(&r.main.to_string())).unwrap();
+        resolve_a(&ctx);
+        let path = ctx.wc.root.join(".leep/state.json");
+        let mut v: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        if drop_all {
+            v.as_object_mut().unwrap().remove("overlaying");
+        } else {
+            v["overlaying"].as_object_mut().unwrap().remove("sparse");
+        }
+        fs::write(&path, serde_json::to_vec(&v).unwrap()).unwrap();
+        let mut again = env.reopen(&ctx);
+        let e = commit::run(&mut again, &finish()).unwrap_err();
+        let msg = e.to_string();
+        if drop_all {
+            assert!(
+                msg.contains("the record of the prefixes it started with is gone"),
+                "{msg}"
+            );
+        } else {
+            assert!(msg.contains("a merge was cut off while writing"), "{msg}");
+        }
+        assert_eq!(again.wc.state.base, Some(r.topic), "nothing committed");
+        let abort = MergeArgs {
+            abort: true,
+            ..Default::default()
+        };
+        merge::run(&mut again, &abort).unwrap();
+        assert_eq!(again.wc.state.base, Some(r.topic));
+        // A cut-off keeps what it did not write itself: the hand edit.
+        let st = status(&again.wc).unwrap();
+        let left: Vec<&str> = st.entries.iter().map(|e| e.path.as_str()).collect();
+        let want: &[&str] = if drop_all { &[] } else { &["in/a.txt"] };
+        assert_eq!(left, want, "drop_all={drop_all}");
+        assert!(again.wc.state.merge_in_progress.is_none());
+    }
+}
+
+/// Prefixes changed while it is open (here by hand): a path now inside was
+/// never written, so the commit refuses.
+#[test]
+fn changed_prefixes_stop_the_commit() {
+    let mut env = Env::new();
+    let r = repo(&env);
+    let mut ctx = env.wc("topic", true);
+    merge::run(&mut ctx, &merge_args(&r.main.to_string())).unwrap();
+    resolve_a(&ctx);
+    ctx.wc.config.prefixes.push("out".into());
+    let e = commit::run(&mut ctx, &finish()).unwrap_err();
+    let msg = user_err(e);
+    assert!(
+        msg.contains("the sparse prefixes changed since the merge started"),
+        "{msg}"
+    );
+    assert_eq!(ctx.wc.state.base, Some(r.topic));
+}
+
+/// A merge cut off while it writes its files is a cut-off, never the
+/// finished record: the state saved before the last write has no `sparse`.
+#[test]
+fn a_merge_cut_off_while_writing_reads_as_one() {
+    let mut env = Env::new();
+    let r = repo(&env);
+    let mut ctx = env.wc("topic", true);
+    let state = ctx.wc.root.join(".leep/state.json");
+    let copy = std::rc::Rc::new(std::cell::RefCell::new(None::<Vec<u8>>));
+    let keep = copy.clone();
+    let at = state.clone();
+    let _hook = test_hook::set(move |_| {
+        if keep.borrow().is_none() {
+            *keep.borrow_mut() = Some(fs::read(&at).unwrap());
+        }
+    });
+    merge::run(&mut ctx, &merge_args(&r.main.to_string())).unwrap();
+    drop(_hook);
+    // As if killed at the first write: that state, and that disk.
+    let cut = copy.borrow().clone().unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&cut).unwrap();
+    assert!(v["overlaying"].is_object(), "{v}");
+    assert!(v["overlaying"].get("sparse").is_none(), "{v}");
+    fs::write(&state, &cut).unwrap();
+    let mut again = env.reopen(&ctx);
+    assert!(again.wc.state.sparse_open.is_none());
+    let e = commit::run(&mut again, &finish()).unwrap_err();
+    assert!(e.to_string().contains("was cut off while writing"), "{e}");
+    assert_eq!(again.wc.state.base, Some(r.topic));
+}
+
+/// A stash holding paths outside the prefixes (made in a full copy of the
+/// same base) is refused by `stash pop`, naming them, with nothing changed.
+#[test]
+fn a_stash_with_paths_outside_is_refused_naming_them() {
+    let mut env = Env::new();
+    let r = repo(&env);
+    let mut full = env.wc("topic", false);
+    fs::write(full.wc.abs("out/b.txt"), "b stashed\n").unwrap();
+    fs::write(full.wc.abs("in/k.txt"), "k stashed\n").unwrap();
+    let push = StashArgs {
+        cmd: None,
+        push: PushArgs::default(),
+    };
+    stash::run(&mut full, &push).unwrap();
+    let stashed = full.wc.state.stashes[0].clone();
+    let mut ctx = env.wc("topic", true);
+    ctx.wc.state.stashes.push(stashed);
+    ctx.wc.save_state().unwrap();
+    let pop = StashArgs {
+        cmd: Some(StashCmd::Pop(IndexArg { index: None })),
+        push: PushArgs::default(),
+    };
+    let e = stash::run(&mut ctx, &pop).unwrap_err();
+    assert!(user_err(e).contains("outside this sparse checkout (out/b.txt)"));
+    assert_eq!(ctx.wc.state.stashes.len(), 1);
+    assert!(status(&ctx.wc).unwrap().is_clean());
+    assert_eq!(ctx.wc.state.base, Some(r.topic));
+}
