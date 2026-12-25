@@ -681,37 +681,68 @@ pub fn diff_text(r: &Remote, resp: &DiffResponse) -> Result<String> {
 
 /// Every entry's [`Item`], fetching blobs through the cache.
 pub fn diff_items(r: &Remote, resp: &DiffResponse) -> Result<Vec<Item>> {
-    let fetch = |f: &Option<FileInfo>| -> Result<Content> {
-        match f {
-            Some(f) => Ok(Some((r.cache.fetch(r.client, &f.content)?, f.kind))),
-            None => Ok(None),
-        }
-    };
-    items(resp, fetch)
+    items(resp, |f| r.cache.fetch(r.client, &f.content))
+}
+
+/// One file of a revision diff before its content is read. A rename's
+/// delete and add are one, at the new path, naming the old one. Callers
+/// that cap what they print (the MCP `leep_diff` tool) see the sizes
+/// first and read only what they print.
+pub struct Pending<'a> {
+    pub path: &'a str,
+    /// The old path and similarity of a detected rename.
+    pub from: Option<(&'a str, u8)>,
+    pub old: &'a Option<FileInfo>,
+    pub new: &'a Option<FileInfo>,
+}
+
+impl Pending<'_> {
+    /// Whether the block prints content. An exact rename or a change of
+    /// mode only prints none, so none is downloaded; a file and a link
+    /// holding the same bytes print as a delete and an add, with both.
+    pub fn prints_content(&self) -> bool {
+        !matches!((self.old, self.new), (Some(o), Some(n))
+            if o.content == n.content
+                && (o.kind == FileKind::Symlink) == (n.kind == FileKind::Symlink))
+    }
+
+    /// The [`Item`], reading content with `fetch` only where it prints.
+    pub fn item<E>(
+        &self,
+        mut fetch: impl FnMut(&FileInfo) -> std::result::Result<Vec<u8>, E>,
+    ) -> std::result::Result<Item, E> {
+        let read = self.prints_content();
+        let mut side = |f: &Option<FileInfo>| -> std::result::Result<Content, E> {
+            Ok(match f {
+                Some(f) if read => Some((fetch(f)?, f.kind)),
+                Some(f) => Some((Vec::new(), f.kind)),
+                None => None,
+            })
+        };
+        Ok(Item {
+            path: self.path.to_string(),
+            from: self.from.map(|(f, s)| (f.to_string(), s)),
+            old: side(self.old)?,
+            new: side(self.new)?,
+        })
+    }
 }
 
 /// [`diff_items`] for `--functions` alone: only files it can read are
 /// downloaded; any other's sides are left empty, and it says `unknown`
 /// for them without looking.
 fn function_items(r: &Remote, resp: &DiffResponse) -> Result<Vec<Item>> {
-    let fetch = |f: &Option<FileInfo>| -> Result<Content> {
-        match f {
-            Some(f) if source_items::known_language(f.path.as_str()) => {
-                Ok(Some((r.cache.fetch(r.client, &f.content)?, f.kind)))
-            }
-            Some(f) => Ok(Some((Vec::new(), f.kind))),
-            None => Ok(None),
+    items(resp, |f: &FileInfo| {
+        if source_items::known_language(f.path.as_str()) {
+            r.cache.fetch(r.client, &f.content)
+        } else {
+            Ok(Vec::new())
         }
-    };
-    items(resp, fetch)
+    })
 }
 
-/// One item per diff entry. A rename replaces its delete and add: the item
-/// sits at the new path and names the old one.
-fn items(
-    resp: &DiffResponse,
-    mut fetch: impl FnMut(&Option<FileInfo>) -> Result<Content>,
-) -> Result<Vec<Item>> {
+/// The files of `resp` in order, a rename's delete and add made one.
+pub fn pending(resp: &DiffResponse) -> Vec<Pending<'_>> {
     let moved_to: HashMap<&str, _> = resp.renames.iter().map(|r| (r.to.as_str(), r)).collect();
     let old_by_path: HashMap<&str, &Option<FileInfo>> = resp
         .renames
@@ -722,20 +753,6 @@ fn items(
         })
         .collect();
     let moved_from: Vec<&str> = resp.renames.iter().map(|r| r.from.as_str()).collect();
-    // Content the block does not print is not downloaded: an exact rename
-    // or a change of mode only prints none. A file and a link holding the
-    // same bytes print as a delete and an add, with both.
-    let mut both = |old: &Option<FileInfo>, new: &Option<FileInfo>| -> Result<(Content, Content)> {
-        match (old, new) {
-            (Some(o), Some(n))
-                if o.content == n.content
-                    && (o.kind == FileKind::Symlink) == (n.kind == FileKind::Symlink) =>
-            {
-                Ok((Some((Vec::new(), o.kind)), Some((Vec::new(), n.kind))))
-            }
-            _ => Ok((fetch(old)?, fetch(new)?)),
-        }
-    };
     let mut out = Vec::new();
     for e in &resp.entries {
         let path = e.path.as_str();
@@ -743,34 +760,36 @@ fn items(
             continue;
         }
         out.push(match (moved_to.get(path), old_by_path.get(path)) {
-            (Some(r), Some(old)) if e.old.is_none() => {
-                let (old, new) = both(old, &e.new)?;
-                Item {
-                    path: path.to_string(),
-                    from: Some((r.from.to_string(), r.similarity)),
-                    old,
-                    new,
-                }
-            }
-            _ => {
-                let (old, new) = both(&e.old, &e.new)?;
-                Item {
-                    path: path.to_string(),
-                    from: None,
-                    old,
-                    new,
-                }
-            }
+            (Some(r), Some(old)) if e.old.is_none() => Pending {
+                path,
+                from: Some((r.from.as_str(), r.similarity)),
+                old,
+                new: &e.new,
+            },
+            _ => Pending {
+                path,
+                from: None,
+                old: &e.old,
+                new: &e.new,
+            },
         });
     }
-    Ok(out)
+    out
+}
+
+/// One item per diff entry ([`pending`]).
+fn items(
+    resp: &DiffResponse,
+    mut fetch: impl FnMut(&FileInfo) -> Result<Vec<u8>>,
+) -> Result<Vec<Item>> {
+    pending(resp).iter().map(|p| p.item(&mut fetch)).collect()
 }
 
 /// One text block per diff entry, as [`diff_text`] joins them.
 #[cfg(test)]
 fn render(
     resp: &DiffResponse,
-    fetch: impl FnMut(&Option<FileInfo>) -> Result<Content>,
+    fetch: impl FnMut(&FileInfo) -> Result<Vec<u8>>,
 ) -> Result<Vec<String>> {
     Ok(items(resp, fetch)?.iter().map(Item::text).collect())
 }
@@ -796,12 +815,12 @@ mod tests {
         DiffEntry { path, old, new }
     }
 
-    fn fetch_from(bodies: &[&str]) -> impl FnMut(&Option<FileInfo>) -> Result<Content> {
+    fn fetch_from(bodies: &[&str]) -> impl FnMut(&FileInfo) -> Result<Vec<u8>> {
         let map: HashMap<Hash, Vec<u8>> = bodies
             .iter()
             .map(|b| (Hash::of_blob(b.as_bytes()), b.as_bytes().to_vec()))
             .collect();
-        move |f| Ok(f.as_ref().map(|f| (map[&f.content].clone(), f.kind)))
+        move |f| Ok(map[&f.content].clone())
     }
 
     #[test]
@@ -849,6 +868,54 @@ mod tests {
             "diff --git a/c b/d\nsimilarity index 100%\nrename from c\nrename to d\n"
         );
         assert!(blocks[2].contains("--- /dev/null") && blocks[2].contains("+e"));
+    }
+
+    /// What the MCP tool relies on to read only what it prints.
+    #[test]
+    fn pending_reads_content_only_where_the_block_prints_it() {
+        let resp = DiffResponse {
+            entries: vec![
+                entry(
+                    Some(info("link", "same\n", FileKind::Regular)),
+                    Some(info("link", "same\n", FileKind::Symlink)),
+                ),
+                entry(
+                    Some(info("mode", "same\n", FileKind::Regular)),
+                    Some(info("mode", "same\n", FileKind::Executable)),
+                ),
+                entry(None, Some(info("new", "same\n", FileKind::Regular))),
+                entry(Some(info("old", "same\n", FileKind::Regular)), None),
+            ],
+            renames: vec![RenameEntry {
+                from: RepoPath::new("old").unwrap(),
+                to: RepoPath::new("new").unwrap(),
+                similarity: 100,
+                exact: true,
+            }],
+            ..Default::default()
+        };
+        let files = pending(&resp);
+        let shape: Vec<(&str, Option<&str>, bool)> = files
+            .iter()
+            .map(|f| (f.path, f.from.map(|(p, _)| p), f.prints_content()))
+            .collect();
+        assert_eq!(
+            shape,
+            [
+                ("link", None, true),
+                ("mode", None, false),
+                ("new", Some("old"), false)
+            ]
+        );
+        let mut fetched = 0;
+        for f in &files {
+            f.item(|_| -> Result<Vec<u8>> {
+                fetched += 1;
+                Ok(b"same\n".to_vec())
+            })
+            .unwrap();
+        }
+        assert_eq!(fetched, 2, "only the file and link, one side each");
     }
 
     #[test]
