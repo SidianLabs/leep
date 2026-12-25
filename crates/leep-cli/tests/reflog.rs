@@ -40,7 +40,8 @@ fn land_file(ctx: &mut Ctx, body: &str) -> ChangesetId {
             ctx,
             &LandArgs {
                 target_ref: None,
-                create: false
+                create: false,
+                check: false,
             }
         )
         .unwrap(),
