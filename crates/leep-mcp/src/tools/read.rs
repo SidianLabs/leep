@@ -514,12 +514,25 @@ impl Server {
             .collect();
         let mut v = serde_json::to_value(&status).map_err(|e| ToolError(e.to_string()))?;
         v["blocked_paths"] = json!(blocked);
-        if !status.approved {
-            v["next_step"] = json!(format!(
-                "It cannot land on {target} yet. Owners of the blocked paths must approve it \
-                 (`leep review approve {}`); a path's owners are listed per path.",
-                short(&id)
-            ));
+        // The status names who rejected, not why: the reasons are the
+        // reviews' comments, asked for only when something is rejected.
+        let reasons = if status.paths.iter().any(|p| p.rule == "rejected") {
+            self.client
+                .reviews(&id)
+                .map(|r| leep_cli::commands::review::reject_reasons(&r))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let rejections = rejections(&status, &reasons);
+        if !rejections.is_empty() {
+            v["rejections"] = json!(rejections
+                .iter()
+                .map(|(who, why)| json!({ "reviewer": who, "reason": why }))
+                .collect::<Vec<_>>());
+        }
+        if let Some(step) = review_next_step(&status, &rejections, &short(&id)) {
+            v["next_step"] = json!(step);
         }
         Ok(ToolOutput::json(v))
     }
@@ -631,4 +644,64 @@ impl Server {
         header.push_str(&out);
         Ok(ToolOutput::text(header))
     }
+}
+
+/// Each reviewer a rejected path names, once, with the reason their
+/// review gave (`None` when it gave none or could not be read).
+fn rejections(
+    status: &leep_core::api::ReviewStatusResponse,
+    reasons: &[(String, String)],
+) -> Vec<(String, Option<String>)> {
+    let mut out: Vec<(String, Option<String>)> = Vec::new();
+    for p in status.paths.iter().filter(|p| p.rule == "rejected") {
+        for who in &p.rejected_by {
+            if !out.iter().any(|(w, _)| w == who) {
+                let why = reasons
+                    .iter()
+                    .find(|(r, _)| r == who)
+                    .map(|(_, w)| w.clone());
+                out.push((who.clone(), why));
+            }
+        }
+    }
+    out
+}
+
+/// What the agent does next about a changeset that cannot land yet. A
+/// rejection comes first: no approval lands a rejected changeset, so the
+/// code must change.
+fn review_next_step(
+    status: &leep_core::api::ReviewStatusResponse,
+    rejections: &[(String, Option<String>)],
+    id: &str,
+) -> Option<String> {
+    let target = &status.target_ref;
+    if !rejections.is_empty() {
+        let who: Vec<String> = rejections
+            .iter()
+            .map(|(w, why)| match why {
+                Some(why) => format!("{w} ({why:?})"),
+                None => format!("{w} (no reason given)"),
+            })
+            .collect();
+        return Some(format!(
+            "Rejected by {}. It will not land on {target}: change the code as the rejection \
+             asks, land the change with leep_commit_and_land, then ask for a review of the new \
+             changeset with leep_review_request.",
+            who.join(", ")
+        ));
+    }
+    if let Some(why) = &status.refused {
+        return Some(format!(
+            "It cannot land on {target}, whatever its reviews say: {why}"
+        ));
+    }
+    (!status.approved).then(|| {
+        format!(
+            "It cannot land on {target} yet: the blocked paths wait for an approval (each \
+             path lists who may give it). Ask with leep_review_request (rev \"{id}\", ref \
+             \"{target}\") unless you already did; a reviewer approves with `leep review \
+             approve {id}`."
+        )
+    })
 }

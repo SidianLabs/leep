@@ -533,7 +533,8 @@ pub fn definitions() -> Vec<Value> {
             "Whether a changeset could land on a ref that requires review, per changed path: the \
              rule that satisfies it (`auto:comment_only`, `auto:whitespace_only`, `auto:docs_only`, \
              `owner`, `merge_parent`), or `pending` / `rejected`, with the path's owners and who \
-             approved or rejected. Owners are read from the ref's current head. Needs a server \
+             approved or rejected; `rejections` gives each rejecting reviewer's reason, and \
+             `next_step` what to do. Owners are read from the ref's current head. Needs a server \
              with authentication.",
             json!({
                 "type": "object",

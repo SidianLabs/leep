@@ -228,6 +228,20 @@ fn conflict_is_reported_then_resolved_retry_lands() {
         .as_str()
         .unwrap()
         .contains("<<<<<<<"));
+    // Each conflict, and the first line, say which side is which.
+    let sides = c["sides"].as_str().unwrap();
+    assert!(
+        sides.contains(&format!(
+            "`ours` (and `<<<<<<< ours`) is main as it is now, at {}",
+            &head[..12]
+        )) && sides.contains("`theirs` (and `>>>>>>> theirs`) is YOUR change"),
+        "{sides}"
+    );
+    assert!(
+        text(&r).lines().next().unwrap().ends_with(sides),
+        "{}",
+        text(&r)
+    );
     assert_eq!(v["clean_paths"][0]["path"], "c.txt");
     assert!(v["guidance"].as_str().unwrap().contains(&head));
 
@@ -451,6 +465,25 @@ fn review_status_reports_owners_and_blocked_paths() {
     );
     assert_eq!(r["isError"], true);
     assert!(text(&r).contains("needs review"), "{}", text(&r));
+    // The refusal names the changeset and the tools that move it on.
+    let refused = text(&r)
+        .split("changeset ")
+        .nth(1)
+        .unwrap()
+        .split(' ')
+        .next()
+        .unwrap()
+        .to_string();
+    assert_eq!(refused.len(), 64, "{}", text(&r));
+    for want in [
+        format!(
+            "Nothing was landed. Changeset {refused} needs a review before it can land on main"
+        ),
+        format!("leep_review_request (rev \"{refused}\", ref \"main\")"),
+        format!("leep_commit_and_land (changeset \"{refused}\", target_ref \"main\")"),
+    ] {
+        assert!(text(&r).contains(&want), "{want}\n{}", text(&r));
+    }
 
     let r = commit(
         &agent,
@@ -495,6 +528,32 @@ fn review_status_reports_owners_and_blocked_paths() {
     assert_eq!(st["approved"], true);
     assert_eq!(st["blocked_paths"], json!([]));
     assert!(st.get("next_step").is_none());
+
+    // A rejection says who and why, and that the code must change.
+    alice
+        .add_review(
+            &id.parse().unwrap(),
+            &AddReviewRequest {
+                verdict: Verdict::Reject,
+                comment: "needs a test".into(),
+                reviewer: None,
+                source: None,
+            },
+        )
+        .unwrap();
+    let st = data(&call(&agent, "leep_review_status", json!({ "rev": id })));
+    assert_eq!(st["approved"], false);
+    assert_eq!(
+        st["rejections"],
+        json!([{ "reviewer": "alice", "reason": "needs a test" }])
+    );
+    let step = st["next_step"].as_str().unwrap();
+    assert!(
+        step.starts_with(
+            "Rejected by alice (\"needs a test\"). It will not land on main: change the code"
+        ),
+        "{step}"
+    );
 
     let r = call(&agent, "leep_review_status", json!({ "rev": "nope-ref" }));
     assert_eq!(r["isError"], true);

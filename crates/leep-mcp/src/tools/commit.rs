@@ -11,6 +11,7 @@ use leep_core::changeset::{
     EXTRA_AGENT_TESTS,
 };
 use leep_core::refname::MISSING_REF_MARKER;
+use leep_core::review::NEEDS_REVIEW_MARKER;
 use leep_core::{Changeset, ChangesetId, FileChange, FileKind, Hash, LandId, RepoPath};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -710,7 +711,7 @@ impl Server {
             }
             r.map(|resp| (sent, resp)).map_err(|e| (sent, Box::new(e)))
         };
-        let fail = |(sent, e): (ChangesetId, Box<CliError>)| land_error(*e, sent);
+        let fail = |(sent, e): (ChangesetId, Box<CliError>)| land_error(*e, sent, target_ref);
         match land(create) {
             Err((_, e)) if missing_ref(&e) => {
                 if target_ref == DEFAULT_REF {
@@ -776,10 +777,14 @@ impl Server {
         conflicts: &[Conflict],
         clean: &BTreeMap<RepoPath, FileChange>,
     ) -> ToolResult {
+        // The fields keep the merge's names, where `ours` is the ref and
+        // `theirs` the agent's own change; each conflict says so in words.
+        let sides = sides_text(target_ref, onto);
         let mut items = Vec::new();
         for c in conflicts {
             items.push(json!({
                 "path": c.path.to_string(),
+                "sides": sides,
                 "base": self.side_view(c.base.as_ref())?,
                 "ours": self.side_view(c.ours.as_ref())?,
                 "theirs": self.side_view(c.theirs.as_ref())?,
@@ -836,7 +841,14 @@ impl Server {
         }
         let mut out = ToolOutput::json(v);
         out.is_error = true;
-        out.text = format!("NOT LANDED: conflicts with {target_ref}.\n{}", out.text);
+        out.text = if conflicts.is_empty() {
+            format!("NOT LANDED: conflicts with {target_ref}.\n{}", out.text)
+        } else {
+            format!(
+                "NOT LANDED: conflicts with {target_ref}. {sides}\n{}",
+                out.text
+            )
+        };
         Ok(out)
     }
 
@@ -971,11 +983,22 @@ fn differing_paths(
 
 /// A failed land, with how to finish it safely when it may have applied: the
 /// server's timeout can cancel a land after it moved the ref.
-fn land_error(e: CliError, changeset: ChangesetId) -> ToolError {
+fn land_error(e: CliError, changeset: ChangesetId, target_ref: &str) -> ToolError {
     // Not admitted (ADR 0060): nothing was queued, so the land certainly
     // did not apply; the agent calls again after `retry_after`.
     if e.refused().is_some() {
         return e.into();
+    }
+    if e.kind() == ErrorKind::User && e.is_server(error_code::NEEDS_REVIEW, NEEDS_REVIEW_MARKER) {
+        let id = review_refused(e.message()).unwrap_or(changeset);
+        return ToolError(format!(
+            "{}. Nothing was landed. Changeset {id} needs a review before it can land on \
+             {target_ref}: ask for one with leep_review_request (rev \"{id}\", ref \
+             \"{target_ref}\"); leep_review_status shows what each path waits for. Once it is \
+             approved, land it with leep_commit_and_land (changeset \"{id}\", target_ref \
+             \"{target_ref}\"), which makes no new changeset.",
+            super::describe(&e)
+        ));
     }
     match e.kind() {
         ErrorKind::Timeout | ErrorKind::Unreachable | ErrorKind::Server => ToolError(format!(
@@ -986,6 +1009,28 @@ fn land_error(e: CliError, changeset: ChangesetId) -> ToolError {
         )),
         _ => e.into(),
     }
+}
+
+/// Which side of a conflict is which, in words: the report's fields and
+/// markers say `ours` for the ref and `theirs` for the agent's change.
+fn sides_text(target_ref: &str, onto: ChangesetId) -> String {
+    format!(
+        "`ours` (and `<<<<<<< ours`) is {target_ref} as it is now, at {}; `theirs` (and \
+         `>>>>>>> theirs`) is YOUR change; `base` (`||||||| original`) is the version both \
+         started from.",
+        super::short(&onto)
+    )
+}
+
+/// The changeset a `needs review` refusal names: `changeset ID needs
+/// review: ...` in the server's text.
+fn review_refused(message: &str) -> Option<ChangesetId> {
+    let rest = message.split("changeset ").nth(1)?;
+    let (id, after) = rest.split_once(' ')?;
+    after
+        .starts_with(NEEDS_REVIEW_MARKER)
+        .then(|| id.parse().ok())
+        .flatten()
 }
 
 /// A land refused because the ref does not exist and may not be created.
