@@ -68,6 +68,8 @@ pub struct Data {
     /// Hold every `GET /v1/refs/{name}` this long, like a slow server, so a
     /// test can act while a command waits on one.
     pub ref_delay: Option<std::time::Duration>,
+    /// Hold every `GET /v1/refs` (the list) this long.
+    pub refs_delay: Option<std::time::Duration>,
     /// Hold every `GET /v1/log/{id}` this long, like a server that accepts
     /// the request and is slow to answer it.
     pub log_delay: Option<std::time::Duration>,
@@ -957,6 +959,10 @@ async fn get_ref(State(s): State<Shared>, Path(name): Path<String>) -> axum::res
 }
 
 async fn list_refs(State(s): State<Shared>) -> Json<RefsResponse> {
+    let delay = s.lock().unwrap().refs_delay;
+    if let Some(t) = delay {
+        tokio::time::sleep(t).await;
+    }
     Json(RefsResponse {
         refs: s.lock().unwrap().refs.clone(),
     })
@@ -1257,15 +1263,28 @@ async fn merge_base(
     let theirs = ancestors(&d, q.b);
     let base = ancestors(&d, q.a).into_iter().find(|c| theirs.contains(c));
     let counting = d.count_squashes && matches!(q.squashes.as_deref(), Some("1" | "true"));
+    let bases = if counting {
+        best_bases(&d, q.a, q.b)
+    } else {
+        Vec::new()
+    };
+    // As the server names it: a squash on either side that holds the one
+    // counted base, when that is not the plain one.
+    let squash = match bases.as_slice() {
+        [held] if Some(*held) != base => {
+            let (a, b) = (ancestors(&d, q.a), ancestors(&d, q.b));
+            d.squash_holds
+                .iter()
+                .find(|(s, h)| h == held && (a.contains(s) || b.contains(s)))
+                .map(|(s, _)| *s)
+        }
+        _ => None,
+    };
     Ok(Json(MergeBaseResponse {
         base,
-        bases: if counting {
-            best_bases(&d, q.a, q.b)
-        } else {
-            Vec::new()
-        },
+        bases,
+        squash,
         squashes_counted: counting.then_some(true),
-        ..Default::default()
     }))
 }
 
