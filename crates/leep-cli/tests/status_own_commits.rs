@@ -111,6 +111,17 @@ fn logs(mock: &Mock) -> usize {
     d.queries.iter().filter(|(p, _)| p == "log").count()
 }
 
+/// The `limit` of the last log request.
+fn last_limit(mock: &Mock) -> usize {
+    let d = mock.data.lock().unwrap();
+    let (_, q) = d.queries.iter().rfind(|(p, _)| p == "log").unwrap();
+    let l = q
+        .split('&')
+        .find_map(|kv| kv.strip_prefix("limit="))
+        .unwrap();
+    l.parse().unwrap()
+}
+
 /// review/x forked from main, 3 commits pushed; main moved on by 20; then
 /// two more local commits and a merge of main. The merge counts once and
 /// brings nothing: 3 of its own. `ahead_not_on_main` keeps its generation
@@ -239,8 +250,10 @@ fn a_target_not_on_the_server_yet_counts_against_main() {
     );
 }
 
-/// A walk past the first page reads exactly one larger page; past that,
-/// the own count is left out and the line falls back to the generations.
+/// A walk past the first page reads exactly one more page, sized from the
+/// generations down to the merge base with the target. When even that
+/// cannot reach it, no page is asked for: the own count is left out and
+/// the line falls back to the generations.
 #[test]
 fn a_long_walk_reads_one_more_page_and_then_falls_back() {
     let (leep, mock) = (Leep::new(), Mock::start());
@@ -257,6 +270,10 @@ fn a_long_walk_reads_one_more_page_and_then_falls_back() {
     let st = leep.json(wc.path(), &["status"]);
     assert_eq!(st["ahead_own"], 2, "{st}");
     assert_eq!(logs(&mock) - before, 2, "one more page, no more");
+    // From generation 121 (the first page's last) down to 2 (the pushed
+    // commit): 120 generations, a quarter and 32 more. The mock gives no
+    // cursor, so the page starts again and adds the first page's 32.
+    assert_eq!(last_limit(&mock), 32 + 120 + 30 + 32);
 
     let main = g.line(main, 1100);
     let merge = g.commit(&[merge, main]);
@@ -266,7 +283,11 @@ fn a_long_walk_reads_one_more_page_and_then_falls_back() {
     let st = leep.json(wc.path(), &["status"]);
     assert!(st.get("ahead_own").is_none(), "{st}");
     assert_eq!(st["ahead_not_on_main"], 1, "{st}");
-    assert_eq!(logs(&mock) - before, 2, "still one more page at most");
+    assert_eq!(
+        logs(&mock) - before,
+        1,
+        "a page that cannot reach is not sent"
+    );
     let out = leep.ok(wc.path(), &["status"]);
     assert!(out.contains("(1 not on main)"), "{out}");
 }
@@ -299,4 +320,59 @@ fn a_slow_log_falls_back_within_two_seconds() {
     let st = leep.json(wc.path(), &["status"]);
     assert!(st.get("ahead_own").is_none(), "{st}");
     assert_eq!(st["ahead_not_on_main"], 1, "{st}");
+}
+
+/// A criss-cross: the target and the base each merged the other's side.
+/// A server that counts squashes names both merge bases, and nothing
+/// either holds is the branch's own; an older one names one, and the
+/// commits held only through the other count (the limit CLI.md states).
+#[test]
+fn both_merge_bases_of_a_criss_cross_hold_commits() {
+    let (leep, mock) = (Leep::new(), Mock::start());
+    let mut g = Graph::new(&mock);
+    let root = g.root();
+    let a = g.commit(&[root]);
+    let b = g.commit(&[root]);
+    let target = g.commit(&[a, b]);
+    let x = g.commit(&[b]);
+    let merge = g.commit(&[x, a]);
+    let tip = g.commit(&[merge]);
+    g.set("main", root);
+    g.set("review/t", target);
+    let wc = at(&leep, &mock, "review/t", tip);
+    // The plain merge base is `a`, so `b` looks like the branch's.
+    let st = leep.json(wc.path(), &["status"]);
+    assert_eq!(st["ahead_own"], 4, "{st}");
+    mock.data.lock().unwrap().count_squashes = true;
+    let st = leep.json(wc.path(), &["status"]);
+    assert_eq!(st["ahead_own"], 3, "tip, merge and x: {st}");
+}
+
+/// The branch's first two commits were squash-landed on main; a third
+/// came after. Main holds the two through the squash (ADR 0129), so only
+/// the third is the branch's own.
+#[test]
+fn commits_main_holds_through_a_squash_are_not_own() {
+    let (leep, mock) = (Leep::new(), Mock::start());
+    let mut g = Graph::new(&mock);
+    let root = g.root();
+    let m = g.line(root, 2);
+    let pushed = g.line(root, 2);
+    let squash = g.commit(&[m]);
+    let tip = g.commit(&[pushed]);
+    g.set("main", squash);
+    mock.data
+        .lock()
+        .unwrap()
+        .squash_holds
+        .push((squash, pushed));
+    let wc = at(&leep, &mock, "main", tip);
+    let st = leep.json(wc.path(), &["status"]);
+    assert_eq!(st["ahead_own"], 3, "an older server: {st}");
+    mock.data.lock().unwrap().count_squashes = true;
+    let st = leep.json(wc.path(), &["status"]);
+    assert_eq!(st["ahead"], 3, "{st}");
+    assert_eq!(st["ahead_own"], 1, "{st}");
+    let out = leep.ok(wc.path(), &["status"]);
+    assert!(out.contains("(1 of its own)"), "{out}");
 }

@@ -1,5 +1,6 @@
 //! `leep status`.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
@@ -302,11 +303,22 @@ struct Counts {
     target_missing: bool,
 }
 
-/// The first log page `status` reads for [`own_commits`], and the one more
-/// it reads when the walk did not end in it. Agents run `status` often, so
-/// the usual case stays one small page.
+/// The first log page `status` reads for [`own_commits`], and the most the
+/// one more page may hold when the walk did not end in it. Agents run
+/// `status` often, so the usual case stays one small page, and the second
+/// is sized from the generations it must reach (`second_page`).
 const OWN_FIRST_PAGE: usize = 32;
 const OWN_SECOND_PAGE: usize = 1000;
+
+/// How many entries the second page asks for to reach generation `low` from
+/// a first page ending at `floor`: one per generation, plus a quarter and
+/// 32 for the side branches that share them. `None` when even one per
+/// generation is over [`OWN_SECOND_PAGE`]: that page could not end the
+/// walk, so it is not asked for.
+fn second_page(floor: u64, low: u64) -> Option<usize> {
+    let gens = usize::try_from(floor.saturating_sub(low).checked_add(1)?).ok()?;
+    (gens <= OWN_SECOND_PAGE).then(|| (gens + gens / 4 + 32).min(OWN_SECOND_PAGE))
+}
 
 fn counts(ctx: &Ctx, base: ChangesetId) -> Counts {
     let mut out = Counts::default();
@@ -314,10 +326,17 @@ fn counts(ctx: &Ctx, base: ChangesetId) -> Counts {
     let Ok(head) = ctx.client.get_ref(target).map(|r| r.target) else {
         return out;
     };
-    // `None`: no target; `Some(None)`: no common history.
+    // `None`: no target; `Some(None)`: no common history. With squashes
+    // counted (ADR 0129) the server also names every best common ancestor:
+    // a second one of a criss-cross, or the branch commit a squash on the
+    // target holds. All of them hold commits; an older server names none.
+    let mut held: Vec<ChangesetId> = Vec::new();
     let target_fork = match head {
-        Some(h) => match ctx.client.merge_base(&base, &h) {
-            Ok(m) => Some(m.base),
+        Some(h) => match ctx.client.merge_base_counting(&base, &h) {
+            Ok(m) => {
+                held.extend(m.base.iter().chain(&m.bases));
+                Some(m.base)
+            }
             Err(_) => return out,
         },
         None => {
@@ -325,6 +344,8 @@ fn counts(ctx: &Ctx, base: ChangesetId) -> Counts {
             None
         }
     };
+    // The walk must get down to one of these; the trunk's may lie lower.
+    let target_held = held.clone();
     match target_fork {
         Some(Some(f)) if f == base => {
             out.rel = Some(Relation::OnTarget);
@@ -343,8 +364,11 @@ fn counts(ctx: &Ctx, base: ChangesetId) -> Counts {
             .get_ref(TRUNK)
             .ok()
             .and_then(|r| r.target)
-            .and_then(|m| ctx.client.merge_base(&base, &m).ok())
-            .map(|m| m.base)
+            .and_then(|m| ctx.client.merge_base_counting(&base, &m).ok())
+            .map(|m| {
+                held.extend(m.base.iter().chain(&m.bases));
+                m.base
+            })
     } else {
         target_fork
     };
@@ -368,42 +392,55 @@ fn counts(ctx: &Ctx, base: ChangesetId) -> Counts {
     } else {
         !out.target_missing
     };
-    let held: Vec<ChangesetId> = [target_fork.flatten(), trunk_fork.flatten()]
-        .into_iter()
-        .flatten()
-        .collect();
+    // Generations the pages lack, asked for once each.
+    let asked: RefCell<HashMap<ChangesetId, Option<u64>>> = RefCell::default();
+    let gen = |h: &Option<own_commits::History>, id: ChangesetId| {
+        h.as_ref().and_then(|h| h.generation(id)).or_else(|| {
+            *asked
+                .borrow_mut()
+                .entry(id)
+                .or_insert_with(|| ctx.client.get_changeset(&id).ok().map(|c| c.generation))
+        })
+    };
     if let (true, Some(h)) = (can_count, history.as_mut()) {
         out.own = own_commits::own_commits(base, &held, h);
-        if out.own.is_none() {
-            // One larger page, no more: from the cursor, or from the start
-            // for a server without cursors.
-            let more = match next.flatten() {
-                Some(after) => ctx
-                    .client
-                    .log_summary_once(&base, OWN_SECOND_PAGE, Some(&after), NOTES_WITHIN)
-                    .map(|p| (p, OWN_SECOND_PAGE, false)),
-                None => ctx
-                    .client
-                    .log_summary_once(&base, OWN_FIRST_PAGE + OWN_SECOND_PAGE, None, NOTES_WITHIN)
-                    .map(|p| (p, OWN_FIRST_PAGE + OWN_SECOND_PAGE, true)),
-            };
-            if let Ok((p, limit, fresh)) = more {
-                let complete = p.entries.len() < limit;
-                if fresh {
-                    *h = own_commits::History::new(p.entries, complete);
-                } else {
-                    h.add(p.entries, complete);
-                }
-                out.own = own_commits::own_commits(base, &held, h);
+    }
+    if let (true, None, Some(floor)) = (
+        can_count,
+        out.own,
+        history.as_ref().map(own_commits::History::floor),
+    ) {
+        // One more page, sized to reach the lowest merge base with the
+        // target (with the trunk when there is no target), or none at all.
+        let goal = if target_held.is_empty() {
+            &held
+        } else {
+            &target_held
+        };
+        let low = goal.iter().map(|c| gen(&history, *c)).min().flatten();
+        let size = low.and_then(|low| second_page(floor, low));
+        let h = history.as_mut().expect("can_count with a page");
+        // From the cursor, or from the start for a server without cursors.
+        let more = size.map(|size| match next.flatten() {
+            Some(after) => ctx
+                .client
+                .log_summary_once(&base, size, Some(&after), NOTES_WITHIN)
+                .map(|p| (p, size, false)),
+            None => ctx
+                .client
+                .log_summary_once(&base, OWN_FIRST_PAGE + size, None, NOTES_WITHIN)
+                .map(|p| (p, OWN_FIRST_PAGE + size, true)),
+        });
+        if let Some(Ok((p, limit, fresh))) = more {
+            let complete = p.entries.len() < limit;
+            if fresh {
+                *h = own_commits::History::new(p.entries, complete);
+            } else {
+                h.add(p.entries, complete);
             }
+            out.own = own_commits::own_commits(base, &held, h);
         }
     }
-
-    let gen = |h: &Option<own_commits::History>, id: ChangesetId| {
-        h.as_ref()
-            .and_then(|h| h.generation(id))
-            .or_else(|| ctx.client.get_changeset(&id).ok().map(|c| c.generation))
-    };
 
     // As before: generation differences from the merge bases.
     if let (Some(h), Some(Some(f))) = (head, target_fork) {
@@ -759,6 +796,18 @@ fn paint_letter(line: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_second_page_is_sized_from_the_generations() {
+        // A short way down: one per generation, a quarter and 32 more.
+        assert_eq!(second_page(122, 2), Some(121 + 30 + 32));
+        assert_eq!(second_page(10, 10), Some(1 + 32));
+        // Capped once the margin would pass 1,000.
+        assert_eq!(second_page(1000, 1), Some(1000));
+        // Over 1,000 generations no page could reach: none is asked for.
+        assert_eq!(second_page(1001, 1), None);
+        assert_eq!(second_page(u64::MAX, 0), None);
+    }
     use crate::state::{MergeState, PickState, State};
 
     /// After a merge `@` is your own side; the hint names what was merged.

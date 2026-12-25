@@ -41,6 +41,11 @@ impl History {
         self.entries.extend(entries.into_iter().map(|e| (e.id, e)));
     }
 
+    /// The lowest generation read.
+    pub fn floor(&self) -> u64 {
+        self.floor
+    }
+
     pub fn generation(&self, id: ChangesetId) -> Option<u64> {
         self.entries.get(&id).map(|e| e.generation)
     }
@@ -54,11 +59,12 @@ impl History {
 /// How many commits of `base`'s first-parent chain come before the first
 /// one that is a tip in `held` or an ancestor of one. `held` are the merge
 /// bases of `base` with the refs that count as having a commit (the target,
-/// `main`). `None` when the pages end before the walk does: read more and
-/// ask again.
+/// `main`): every best common ancestor the server names, so a criss-cross
+/// and a squash that holds branch commits count. `None` when the pages end
+/// before the walk does: read more and ask again.
 ///
-/// Only the given merge bases are known. With two merge bases against one
-/// ref (a criss-cross), a commit that ref holds only through the other is
+/// Only the given merge bases are known: given one of two (an older server
+/// names only one), a commit the ref holds only through the other is
 /// counted as the branch's own.
 pub fn own_commits(base: ChangesetId, held: &[ChangesetId], h: &History) -> Option<u64> {
     let mut below: HashSet<ChangesetId> = HashSet::new();
@@ -199,11 +205,11 @@ mod tests {
         assert_eq!(own_commits(id(105), &[id(102), id(41)], &h), Some(3));
     }
 
-    /// The limit, pinned: with two merge bases (a criss-cross), only the
-    /// one given is known, and a commit held only through the other counts
-    /// as the branch's own.
+    /// A criss-cross: with both merge bases given, nothing either holds
+    /// counts; with only one, as from an older server, the other's commits
+    /// do.
     #[test]
-    fn a_second_merge_base_is_not_seen() {
+    fn a_second_merge_base_is_seen_when_given() {
         // 1; a=2 and b=3 both on 1; target T=4 merges (2, 3); base B=5
         // merges (3, 2) and then 6 on it. Merge bases of 6 and 4: 2 and 3.
         let h = all(&[
@@ -214,10 +220,30 @@ mod tests {
             (5, vec![3, 2]),
             (6, vec![5]),
         ]);
-        // Given 3, the chain 6, 5 stops at 3: right.
-        assert_eq!(own_commits(id(6), &[id(3)], &h), Some(2));
+        // Both, in either order: the chain 6, 5 stops at 3.
+        assert_eq!(own_commits(id(6), &[id(2), id(3)], &h), Some(2));
+        assert_eq!(own_commits(id(6), &[id(3), id(2)], &h), Some(2));
         // Given 2 only, 3 (held by the target through the other base) is
         // counted too, and the walk goes on to 1.
         assert_eq!(own_commits(id(6), &[id(2)], &h), Some(3));
+    }
+
+    /// A squash on main holds the branch's first two commits (ADR 0129):
+    /// the server names the second as a merge base, and only the commit
+    /// made after the squash is the branch's own.
+    #[test]
+    fn commits_a_squash_holds_are_not_own() {
+        // main 1, 2; the branch 10, 11 on 1, squashed onto 2 as 3; then 12
+        // on 11. Plain merge base with main: 1; counting squashes: 11.
+        let h = all(&[
+            (1, vec![]),
+            (2, vec![1]),
+            (10, vec![1]),
+            (11, vec![10]),
+            (3, vec![2]),
+            (12, vec![11]),
+        ]);
+        assert_eq!(own_commits(id(12), &[id(1)], &h), Some(3));
+        assert_eq!(own_commits(id(12), &[id(1), id(11)], &h), Some(1));
     }
 }

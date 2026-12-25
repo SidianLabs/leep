@@ -1572,7 +1572,9 @@ review/x` after a rebase onto `main`, or `(all on main)` when none is its own
 and all are on `main`, as after a land. The branch's own commits are those
 on the base's first-parent chain, from the base down to the first commit the
 target or `main` already holds: a merge counts as one, and what it brings in
-(from `main` or another branch) not at all. `--json` has that count in
+(from `main` or another branch) not at all. A ref holds what a squash landed
+on it holds (ADR 0129): after a squash land, the squashed commits are no
+longer the branch's own, only those made since. `--json` has that count in
 `ahead_own`. A target the server does not have yet gets a line of its own,
 `review/x is not on the server yet; base has 2 commits of its own`, counted
 against `main` alone.
@@ -1586,14 +1588,18 @@ another unlanded branch, that branch's commits are not on `main`, so
 
 The own count comes from one page of the base's log (32 entries, about 11 KB)
 and, when the chain goes on past it, as after a merge of a busy `main`, one
-more page (1,000 entries); each is asked once, for at most 2 seconds. The
-same page gives the generations the counts above need, so status sends no
-request per commit. When those do not reach a commit the target or `main`
-holds, or the server does not answer in time, `ahead_own` is absent and the
-line says `(N not on main)` from `ahead_not_on_main`, as before. Only the
-merge base the server names is known: with two merge bases against one ref
-(a criss-cross merge), a commit that ref holds only through the other one is
-counted as the branch's own. After a rebase, `behind` also counts the target's
+more page, sized to reach the merge base with the target: an entry per
+generation between them, a quarter more and 32, at most 1,000. Each is asked
+once, for at most 2 seconds. When more than 1,000 generations lie between,
+no second page could reach, and none is asked for. The same pages give the
+generations the counts above need, so status sends no request per commit.
+When those do not reach a commit the target or `main` holds, or the server
+does not answer in time, `ahead_own` is absent and the line says
+`(N not on main)` from `ahead_not_on_main`, as before. The merge bases come
+with squashes counted, so every best common ancestor holds commits, both of
+a criss-cross merge among them. A server older than that names only one: a
+commit the ref holds only through another merge base, or through a squash,
+is then counted as the branch's own. After a rebase, `behind` also counts the target's
 old copies of the rebased commits; status does not tell them apart.
 
 `ahead` and `behind` are generation differences from the merge base, exact for

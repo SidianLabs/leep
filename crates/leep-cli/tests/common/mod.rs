@@ -71,6 +71,13 @@ pub struct Data {
     /// Hold every `GET /v1/log/{id}` this long, like a server that accepts
     /// the request and is slow to answer it.
     pub log_delay: Option<std::time::Duration>,
+    /// Answer `squashes=1` merge-base requests like a server that counts
+    /// squashes (ADR 0129): `bases` names every best common ancestor, where
+    /// a squash in [`Data::squash_holds`] holds what it names. Off, the
+    /// mock answers like an older server, without `bases`.
+    pub count_squashes: bool,
+    /// `(squash, held)`: the squash holds `held` and its ancestors.
+    pub squash_holds: Vec<(ChangesetId, ChangesetId)>,
     /// Blob downloads being answered now, and the most there have been.
     pub blob_gets_in_flight: usize,
     pub max_blob_gets_in_flight: usize,
@@ -1156,6 +1163,44 @@ fn ancestors(d: &Data, from: ChangesetId) -> Vec<ChangesetId> {
 struct BaseQuery {
     a: ChangesetId,
     b: ChangesetId,
+    squashes: Option<String>,
+}
+
+/// `from` and its ancestors, with what the squashes among them hold.
+fn holds(d: &Data, from: ChangesetId) -> HashSet<ChangesetId> {
+    let mut all: HashSet<ChangesetId> = HashSet::new();
+    let mut todo = vec![from];
+    while let Some(c) = todo.pop() {
+        if !all.insert(c) {
+            continue;
+        }
+        todo.extend(d.changesets[&c].parents.iter().copied());
+        todo.extend(
+            d.squash_holds
+                .iter()
+                .filter(|(s, _)| *s == c)
+                .map(|(_, h)| *h),
+        );
+    }
+    all
+}
+
+/// Every best common ancestor of `a` and `b`, counting squash holds: the
+/// common ones no other common one descends from.
+fn best_bases(d: &Data, a: ChangesetId, b: ChangesetId) -> Vec<ChangesetId> {
+    let (ha, hb) = (holds(d, a), holds(d, b));
+    let common: Vec<ChangesetId> = ha.intersection(&hb).copied().collect();
+    let mut out: Vec<ChangesetId> = common
+        .iter()
+        .copied()
+        .filter(|c| {
+            !common
+                .iter()
+                .any(|o| o != c && ancestors(d, *o).contains(c))
+        })
+        .collect();
+    out.sort();
+    out
 }
 
 /// The notices the test put in [`Data::notices`].
@@ -1178,8 +1223,15 @@ async fn merge_base(
     }
     let theirs = ancestors(&d, q.b);
     let base = ancestors(&d, q.a).into_iter().find(|c| theirs.contains(c));
+    let counting = d.count_squashes && matches!(q.squashes.as_deref(), Some("1" | "true"));
     Ok(Json(MergeBaseResponse {
         base,
+        bases: if counting {
+            best_bases(&d, q.a, q.b)
+        } else {
+            Vec::new()
+        },
+        squashes_counted: counting.then_some(true),
         ..Default::default()
     }))
 }
