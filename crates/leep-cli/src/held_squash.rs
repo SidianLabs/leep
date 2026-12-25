@@ -79,7 +79,17 @@ pub fn reverted_squash(
     other: ChangesetId,
     budget: Budget,
 ) -> Option<RevertedSquash> {
-    let squash = found.squash?;
+    reverted_squash_of(ctx, found.squash?, ours, other, budget)
+}
+
+/// [`reverted_squash`] for a squash found another way (an equal tree).
+pub fn reverted_squash_of(
+    ctx: &Ctx,
+    squash: ChangesetId,
+    ours: ChangesetId,
+    other: ChangesetId,
+    budget: Budget,
+) -> Option<RevertedSquash> {
     let failed = Some(RevertedSquash::Failed { squash });
     let Some((recent, subjects)) = recent_log(ctx, other, budget) else {
         return failed;

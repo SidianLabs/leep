@@ -292,8 +292,13 @@ fn a_branch_stacked_on_what_landed_as_it_was_merges_and_squashes() {
             if marker {
                 // Counting the squash, the branch's base is A's tip: a
                 // squash from before it is refused, naming the squash.
-                let err = exits(&out, 5, "leep merge main first");
-                assert!(err.contains("(a squash)"), "{err}");
+                let err = exits(&out, 5, "main holds review/b up to");
+                assert!(err.contains("as a squash ("), "{err}");
+                assert!(
+                    err.contains("leep restack --onto main --as review/b-2\n"),
+                    "{err}"
+                );
+                assert!(err.contains("or `leep merge main`"), "{err}");
             } else {
                 assert_ok(&out, "land --squash");
                 expect(&w, &b, "main", "a1", true, false);
@@ -309,7 +314,7 @@ fn a_commit_more_on_the_squashed_branch_conflicts_in_plain_mode() {
     expect(&w, &b, "@", "a2", true, false);
     drop(w);
     let (w, b) = stacked(Case::MoreOnA, true);
-    exits(&squash(&w, &b, &[]), 5, "leep merge main first");
+    exits(&squash(&w, &b, &[]), 5, "leep restack --onto main");
 
     // Today, without the marker, the merge takes the trunk from before A as
     // the base, and line 2 conflicts though B never touched it. No tree in
@@ -322,11 +327,24 @@ fn a_commit_more_on_the_squashed_branch_conflicts_in_plain_mode() {
     assert!(stdout(&out).contains("C f.txt"), "{}", stdout(&out));
     drop(w);
     let (w, b) = stacked(Case::MoreOnA, false);
-    exits(
+    let err = exits(
         &squash(&w, &b, &[]),
         5,
         "conflicts with what landed on main",
     );
+    // main shows no part of review/b (A got a commit more after B started
+    // on it): the merge comes first, and the restack after A's last commit
+    // is said for a branch started on a ref that has landed.
+    assert!(err.contains("hint: `leep merge main`"), "{err}");
+    assert!(
+        err.contains("`leep restack --onto main --after ID` instead"),
+        "{err}"
+    );
+    // ID: A1, the last commit of review/a that review/b holds.
+    let a1 = w.head(&b, "review/a~1");
+    let out = w.run(&b, &["restack", "--onto", "main", "--after", &a1]);
+    assert_ok(&out, "the restack the refusal names");
+    expect(&w, &b, "@", "a2", true, false);
 }
 
 #[test]
@@ -337,7 +355,7 @@ fn an_undo_of_the_squashed_branch_is_kept_or_stopped() {
     expect(&w, &b, "@", "l2", false, true);
     drop(w);
     let (w, b) = stacked(Case::Undoes, true);
-    exits(&squash(&w, &b, &[]), 5, "leep merge main first");
+    exits(&squash(&w, &b, &[]), 5, "leep restack --onto main");
 
     // Without it, both commands stop before anything changes, name the
     // paths and give the restack that copies B's own commits.
@@ -489,7 +507,12 @@ fn equal_trees_with_no_newest_pair_are_not_guessed() {
     fs::remove_file(b.join("x.txt")).unwrap();
     w.commit(&b, "undo x");
     w.ok(&b, &["land", "--ref", "review/b"]);
-    exits(&merge(&w, &b, &[]), 5, "cannot be told");
+    let err = exits(&merge(&w, &b, &[]), 5, "cannot be told");
+    // The restack that names the held commit comes first.
+    assert!(
+        err.contains("leep restack --onto main --as review/b-2 --after ID\n"),
+        "{err}"
+    );
 }
 
 #[test]
@@ -731,8 +754,8 @@ fn a_counting_server_lands_a_branch_it_holds_whole_again_only_against_the_old_ba
                 stdout(&out)
             );
         } else {
-            let err = exits(&squash(&w, &b, &[]), 5, "main holds review/a up to");
-            assert!(err.contains("leep merge main first"), "{err}");
+            let err = exits(&squash(&w, &b, &[]), 5, "main holds all of review/a as");
+            assert!(err.contains("`leep merge main` first"), "{err}");
         }
         // Merging main merges from the tip it holds, so main's revert
         // stays, and then nothing is left to land.
@@ -1930,6 +1953,204 @@ fn a_restack_holds_what_the_merges_refusal_holds() {
     let f = lines(&f);
     assert_eq!((f[1], f[2], f[4]), ("l2", "l3", "b5"), "{f:?}");
     assert!(w.cat(&b, "@", "x.txt").is_some());
+}
+
+/// The first command a refusal's hint prints: a line of its own (a
+/// restack), or the first one in backquotes (a merge).
+fn first_command(err: &str) -> String {
+    let hint = &err[err.find("hint: ").expect("a hint")..];
+    let line = hint.find("\n  leep ").map(|i| i + 3);
+    let quoted = hint.find("`leep ").map(|i| i + 1);
+    let start = match (line, quoted) {
+        (Some(l), Some(q)) => l.min(q),
+        (l, q) => l.or(q).expect("a command"),
+    };
+    let rest = &hint[start..];
+    let end = rest.find(['`', '\n']).unwrap_or(rest.len());
+    rest[..end].trim().to_string()
+}
+
+/// A `land --squash --exact` of `wc`'s ref after main moved by a commit of
+/// its own: refused, and the first command it prints must then work.
+#[track_caller]
+fn exact_refusal_way_on(w: &World, wc: &Path, expected: &str) -> String {
+    let m = w.wc("mover");
+    fs::write(m.join("g.txt"), "g\n").unwrap();
+    w.commit(&m, "main moves");
+    w.ok(&m, &["land"]);
+    let err = exits(&squash(w, wc, &["--exact"]), 5, "has moved to");
+    let first = first_command(&err);
+    assert!(first.starts_with(expected), "{first}\n{err}");
+    let out = sh(w, wc, &first);
+    assert_ok(&out, &first);
+    err
+}
+
+/// `--exact` with main moved, on a ref made by `land --create`: nothing on
+/// main holds part of it, so the merge comes first.
+#[test]
+fn an_exact_refusal_merges_first_for_a_ref_made_by_land_create() {
+    let w = world(false);
+    let m = w.wc("m");
+    fs::write(m.join("f.txt"), "f\n").unwrap();
+    w.commit(&m, "base");
+    w.ok(&m, &["land"]);
+    let p = w.wc("p");
+    fs::write(p.join("p.txt"), "p\n").unwrap();
+    w.commit(&p, "P1");
+    w.ok(&p, &["land", "--create", "--ref", "review/p"]);
+    w.ok(&p, &["switch", "review/p"]);
+    let err = exact_refusal_way_on(&w, &p, "leep merge main");
+    assert!(
+        err.contains("`leep restack --onto main --after ID` instead"),
+        "{err}"
+    );
+    assert!(!err.contains("--as"), "{err}");
+}
+
+/// A ref made by `leep restack` starts on main after the lower ref's
+/// squash: main holds none of its own commits, so the merge comes first.
+#[test]
+fn an_exact_refusal_merges_first_for_a_ref_made_by_restack() {
+    let (w, b) = stacked(Case::Same, false);
+    let out = w.run(&b, &["restack", "--onto", "main", "--as", "review/b-2"]);
+    assert_ok(&out, "restack");
+    exact_refusal_way_on(&w, &b, "leep merge main");
+    expect(&w, &b, "@", "a1", true, false);
+}
+
+/// A branch on a lower ref that has not landed: main holds none of it, so
+/// the merge comes first.
+#[test]
+fn an_exact_refusal_merges_first_when_the_lower_ref_has_not_landed() {
+    let w = world(false);
+    let a = w.wc("a");
+    fs::write(a.join("f.txt"), "f\n").unwrap();
+    w.commit(&a, "base");
+    w.ok(&a, &["land"]);
+    w.ok(&a, &["switch", "-c", "review/a"]);
+    fs::write(a.join("a.txt"), "a\n").unwrap();
+    w.commit(&a, "A1");
+    w.ok(&a, &["land", "--ref", "review/a"]);
+    let b = w.wc("b");
+    w.ok(&b, &["switch", "review/a"]);
+    w.ok(&b, &["switch", "-c", "review/b"]);
+    fs::write(b.join("b.txt"), "b\n").unwrap();
+    w.commit(&b, "B1");
+    w.ok(&b, &["land", "--ref", "review/b"]);
+    exact_refusal_way_on(&w, &b, "leep merge main");
+    assert!(w.cat(&b, "@", "g.txt").is_some());
+}
+
+/// A branch on a lower ref that has landed as a squash with the tree of
+/// one of its commits: main shows that it holds part of the branch, so the
+/// restack comes first, worded by that evidence, and it works.
+#[test]
+fn an_exact_refusal_restacks_first_when_main_shows_the_lower_ref() {
+    let (w, b) = stacked(Case::Same, false);
+    let a1 = w.head(&b, "review/a");
+    let err = exact_refusal_way_on(&w, &b, "leep restack --onto main --as review/b-2");
+    assert!(
+        err.contains(&format!(
+            "main holds review/b up to {} as a squash",
+            &a1[..12]
+        )),
+        "{err}"
+    );
+    assert!(err.contains("has its tree"), "{err}");
+    assert!(err.contains("or `leep merge main`"), "{err}");
+    expect(&w, &b, "@", "a1", true, false);
+    assert!(w.cat(&b, "@", "g.txt").is_some());
+}
+
+/// The server's conflict refusal names the restack first too when main
+/// shows that it holds part of the branch, by what the look read already.
+#[test]
+fn a_conflict_refusal_restacks_first_when_main_shows_the_lower_ref() {
+    let (w, b) = stacked(Case::Same, false);
+    let m = w.wc("mover");
+    fs::write(m.join("b.txt"), "main's b\n").unwrap();
+    w.commit(&m, "main adds b.txt");
+    w.ok(&m, &["land"]);
+    let err = exits(
+        &squash(&w, &b, &[]),
+        5,
+        "conflicts with what landed on main",
+    );
+    // Seen before the land, at the head the land met: said as now.
+    assert!(err.contains("main holds review/b up to"), "{err}");
+    assert!(err.contains("as a squash ("), "{err}");
+    assert!(err.contains("has its tree"), "{err}");
+    assert_eq!(
+        first_command(&err),
+        "leep restack --onto main --as review/b-2",
+        "{err}"
+    );
+}
+
+/// A's squash on main, found by its tree (`marker` false) or by the rows,
+/// then reverted there; B on A. Returns the world, B's copy, the squash
+/// and the revert.
+fn reverted_on_main(marker: bool) -> (World, PathBuf, String, String) {
+    let (w, b) = stacked(Case::Same, marker);
+    let t = w.wc("t");
+    let s = w.head(&t, "main");
+    w.ok(&t, &["revert", &s]);
+    w.ok(&t, &["land"]);
+    let r = w.head(&t, "main");
+    (w, b, s, r)
+}
+
+/// A refusal on evidence of a squash main has reverted since does not say
+/// main holds it: it names the revert and what each way does.
+#[test]
+fn a_refusal_names_the_revert_of_a_squash_found_by_its_tree() {
+    let (w, b, s, r) = reverted_on_main(false);
+    // Without the revert this would be the refusal of the paths a squash
+    // from the old base brings back, naming what main holds.
+    let err = exits(
+        &squash(&w, &b, &["--exact"]),
+        5,
+        "would start from before main's squash of it",
+    );
+    assert!(!err.contains("main holds review/b"), "{err}");
+    assert!(
+        err.contains(&format!("reverted it since ({}", &r[..12])),
+        "{err}"
+    );
+    assert!(err.contains(&s[..12]), "{err}");
+    assert!(err.contains("the copies leave out"), "{err}");
+    assert!(err.contains("land them again"), "{err}");
+}
+
+/// The same with the server's rows: the refusal of a squash from before
+/// the counted squash.
+#[test]
+fn a_refusal_names_the_revert_of_a_counted_squash() {
+    let (w, b, s, r) = reverted_on_main(true);
+    let err = exits(
+        &squash(&w, &b, &[]),
+        5,
+        "would start from before main's squash of it",
+    );
+    assert!(!err.contains("main holds review/b"), "{err}");
+    assert!(
+        err.contains(&format!("reverted it since ({}", &r[..12])),
+        "{err}"
+    );
+    assert!(err.contains(&s[..12]), "{err}");
+}
+
+/// Restack notes a reverted squash found by its tree, as one the rows name.
+#[test]
+fn a_restack_notes_a_reverted_squash_found_by_its_tree() {
+    let (w, b, s, r) = reverted_on_main(false);
+    let plan = w.leep.json(&b, &["restack", "--dry-run"]);
+    assert_eq!(
+        plan["reverted_squash"],
+        serde_json::json!({ "squash": s, "revert": r }),
+        "{plan}"
+    );
 }
 
 /// `--after X --force` on a commit of a merged ref, outside the lower ref:
