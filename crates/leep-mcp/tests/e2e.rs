@@ -4365,3 +4365,59 @@ fn a_rejection_of_the_conflicted_change_stops_the_resolution() {
         "1\n2\n3\nx\n"
     );
 }
+
+/// The usual MCP case of review requests: the agent asked for review of
+/// the changeset that then conflicted, resolved a path by hand, had the
+/// resolution approved and landed it. The resolution does not reproduce
+/// the conflicted change, so only the rule that the requester's own land
+/// of a changeset naming it closes the request applies (ADR 0087); the
+/// request closes as landed, as the resolution.
+#[test]
+fn a_request_on_the_conflicted_change_closes_when_its_resolution_lands() {
+    use leep_core::api::AddReviewRequest;
+    use leep_core::review::Verdict;
+    use leep_core::review_request::ReviewRequestState;
+
+    let (agent, alice, c, conflict_id) = conflicted_reviewed_change();
+    let asked = data(&call(
+        &agent,
+        "leep_review_request",
+        json!({ "rev": c, "ref": "main" }),
+    ));
+    assert_eq!(asked["request"]["state"], "open", "{asked}");
+    let r = resolve(&agent, &conflict_id, "1\n2\n3\nmine\n");
+    assert_eq!(r["isError"], true, "{r}");
+    let refused = text(&r)
+        .split("Changeset ")
+        .nth(1)
+        .unwrap()
+        .split(' ')
+        .next()
+        .unwrap()
+        .to_string();
+    alice
+        .add_review(
+            &refused.parse().unwrap(),
+            &AddReviewRequest {
+                verdict: Verdict::Approve,
+                comment: String::new(),
+                reviewer: None,
+                source: None,
+            },
+        )
+        .unwrap();
+    let landed = data(&commit(&agent, json!({ "changeset": refused })));
+    assert_eq!(landed["status"], "landed", "{landed}");
+    let landed_id = landed["landed"].as_str().unwrap().to_string();
+    // Requests close in the land's follow-up, after it answered.
+    for _ in 0..500 {
+        let page = alice.review_requests(&[("changeset", c.clone())]).unwrap();
+        let e = &page.requests[0].request;
+        if e.state == ReviewRequestState::Landed {
+            assert_eq!(e.landed_as.map(|id| id.to_string()), Some(landed_id));
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("the request on the conflicted changeset stayed open");
+}
