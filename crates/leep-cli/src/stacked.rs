@@ -119,6 +119,36 @@ pub fn find_pair(base_tree: Hash, target: &[LogSummaryEntry], branch: &[LogSumma
     Pair::One { squash, held }
 }
 
+/// [`find_pair`] over the branch's commits outside `counted`'s history,
+/// when a server that counts squashes merges against `counted`: one inside
+/// it is merged right, and must neither hide a pair above it nor make one
+/// ambiguous. Each side's commits that are on the other stay out, as
+/// find_pair leaves them out. `leep merge` and `leep restack` both pair so.
+pub fn find_pair_above(
+    base_tree: Hash,
+    target: &[LogSummaryEntry],
+    branch: &[LogSummaryEntry],
+    counted: Option<ChangesetId>,
+) -> Pair {
+    let Some(c) = counted else {
+        return find_pair(base_tree, target, branch);
+    };
+    let counted_held = history(branch, c);
+    let on_target: HashSet<ChangesetId> = target.iter().map(|e| e.id).collect();
+    let on_branch: HashSet<ChangesetId> = branch.iter().map(|e| e.id).collect();
+    let mine: Vec<LogSummaryEntry> = branch
+        .iter()
+        .filter(|e| !counted_held.contains(&e.id) && !on_target.contains(&e.id))
+        .cloned()
+        .collect();
+    let theirs: Vec<LogSummaryEntry> = target
+        .iter()
+        .filter(|e| !on_branch.contains(&e.id))
+        .cloned()
+        .collect();
+    find_pair(base_tree, &theirs, &mine)
+}
+
 /// One path's state: absent, or a file's kind and content.
 pub type State = Option<(FileKind, Hash)>;
 
@@ -329,6 +359,13 @@ pub(crate) fn above(
 /// when the target holds an equal tree does it read three diffs and the
 /// texts it merges.
 ///
+/// `counted` is the base a server that counts squashes merges against, when
+/// it is not `base`. Its rows know only the squashes of the branch's own
+/// commits: a lower ref that was restacked and squashed again holds copies
+/// they do not know. So the look still runs, from the plain base, over the
+/// branch's commits outside `counted`'s history (what the server merges
+/// right), and a pair found there is merged here against `counted`.
+///
 /// `squashing` is for `leep land --squash`: a branch the target holds whole
 /// is then clear, since landing it again is what was asked for. (A server
 /// that counts squashes refuses that squash before it gets here.)
@@ -337,9 +374,10 @@ pub fn check(
     tip: ChangesetId,
     head: ChangesetId,
     base: ChangesetId,
+    counted: Option<ChangesetId>,
     squashing: bool,
 ) -> Outcome {
-    match check_inner(ctx, tip, head, base, squashing) {
+    match check_inner(ctx, tip, head, base, counted, squashing) {
         Ok(o) => o,
         Err(e) => Outcome::Unchecked(format!(
             "could not check for a squash of this branch on the target ({}); going on",
@@ -353,6 +391,7 @@ fn check_inner(
     tip: ChangesetId,
     head: ChangesetId,
     base: ChangesetId,
+    counted: Option<ChangesetId>,
     squashing: bool,
 ) -> Result<Outcome> {
     let client = &ctx.client;
@@ -378,7 +417,7 @@ fn check_inner(
     let Some(target) = above(client, &head, floor, TARGET_FIRST_PAGE, TARGET_MAX)? else {
         return Ok(unchecked());
     };
-    let (squash, held) = match find_pair(base_tree, &target, &branch) {
+    let (squash, held) = match find_pair_above(base_tree, &target, &branch, counted) {
         Pair::None => return Ok(Outcome::Clear),
         Pair::Ambiguous => return Ok(Outcome::Ambiguous),
         Pair::One { squash, held } => (squash, held),
@@ -390,10 +429,11 @@ fn check_inner(
     if held == tip && squashing {
         return Ok(Outcome::Clear);
     }
+    let from = counted.unwrap_or(base);
     // Only a path P to C changed can merge differently against the two.
-    let before = client.diff(Some(&base), &held, None)?.entries;
+    let before = client.diff(Some(&from), &held, None)?.entries;
     let since = client.diff(Some(&held), &tip, None)?.entries;
-    let on_target = client.diff(Some(&base), &head, None)?.entries;
+    let on_target = client.diff(Some(&from), &head, None)?.entries;
     let mut sizes: HashMap<Hash, u64> = HashMap::new();
     for e in before.iter().chain(&since).chain(&on_target) {
         for f in [&e.old, &e.new].into_iter().flatten() {
@@ -470,7 +510,7 @@ fn check_inner(
     if lost.is_empty() && uncompared.is_empty() {
         return Ok(Outcome::Clear);
     }
-    let (own, merges) = own_commits(&branch, &target, held);
+    let (own, merges) = own_commits(&branch, &target, held, counted);
     Ok(Outcome::Risk {
         squash,
         held,
@@ -482,25 +522,38 @@ fn check_inner(
     })
 }
 
-/// The branch's commits that are neither in `held`'s history nor on the
-/// target, oldest first, and those of them that are merges. `branch` is
-/// the branch's log above the plain base, newest first; a path down from
-/// `held` to anything above the base stays above it, since generations
-/// fall along every parent.
+/// `from` and its history within `branch` (the branch's log above the
+/// plain base; a path down from `from` to anything above the base stays
+/// above it, since generations fall along every parent).
+fn history(branch: &[LogSummaryEntry], from: ChangesetId) -> HashSet<ChangesetId> {
+    let by_id: HashMap<ChangesetId, &LogSummaryEntry> = branch.iter().map(|e| (e.id, e)).collect();
+    let mut out: HashSet<ChangesetId> = HashSet::from([from]);
+    let mut todo = vec![from];
+    while let Some(c) = todo.pop() {
+        for p in by_id.get(&c).map_or(&[][..], |e| &e.parents[..]) {
+            if by_id.contains_key(p) && out.insert(*p) {
+                todo.push(*p);
+            }
+        }
+    }
+    out
+}
+
+/// The branch's commits that are neither in `held`'s history nor in
+/// `counted`'s (the base a server that counts squashes merges against) nor
+/// on the target, oldest first, and those of them that are merges.
+/// `branch` is the branch's log above the plain base, newest first. A
+/// counted base off `held`'s line (the branch merged a ref the target
+/// squashed) is held too: its commits are not the branch's to copy.
 pub fn own_commits(
     branch: &[LogSummaryEntry],
     target: &[LogSummaryEntry],
     held: ChangesetId,
+    counted: Option<ChangesetId>,
 ) -> (Vec<ChangesetId>, Vec<ChangesetId>) {
-    let by_id: HashMap<ChangesetId, &LogSummaryEntry> = branch.iter().map(|e| (e.id, e)).collect();
-    let mut below: HashSet<ChangesetId> = HashSet::from([held]);
-    let mut todo = vec![held];
-    while let Some(id) = todo.pop() {
-        for p in by_id.get(&id).map_or(&[][..], |e| &e.parents[..]) {
-            if by_id.contains_key(p) && below.insert(*p) {
-                todo.push(*p);
-            }
-        }
+    let mut below = history(branch, held);
+    if let Some(c) = counted {
+        below.extend(history(branch, c));
     }
     let landed: HashSet<ChangesetId> = target.iter().map(|e| e.id).collect();
     let own: Vec<&LogSummaryEntry> = branch
@@ -926,7 +979,7 @@ mod tests {
             with_parents(entry(3, 3, 3), &[9]),
             with_parents(entry(1, 2, 1), &[9]),
         ];
-        let (own, merges) = own_commits(&branch, &[], id(2));
+        let (own, merges) = own_commits(&branch, &[], id(2), None);
         assert_eq!(own, vec![id(3), id(4), id(5)]);
         assert_eq!(merges, vec![id(4)]);
         // Without the merge, the list is the commits after C.
@@ -935,7 +988,27 @@ mod tests {
             with_parents(entry(2, 3, 2), &[1]),
             with_parents(entry(1, 2, 1), &[9]),
         ];
-        assert_eq!(own_commits(&branch, &[], id(2)), (vec![id(5)], vec![]));
+        assert_eq!(
+            own_commits(&branch, &[], id(2), None),
+            (vec![id(5)], vec![])
+        );
+    }
+
+    #[test]
+    fn own_commits_leave_out_a_counted_base_off_the_held_line() {
+        // X1 (2, held by an equal tree) and A1 (1, the counted base) both
+        // start at the plain base; M (3) merges them, B (4) follows.
+        let branch = [
+            with_parents(entry(4, 3, 4), &[3]),
+            with_parents(entry(3, 2, 3), &[2, 1]),
+            with_parents(entry(2, 1, 2), &[9]),
+            with_parents(entry(1, 1, 1), &[9]),
+        ];
+        let (own, merges) = own_commits(&branch, &[], id(2), Some(id(1)));
+        assert_eq!((own, merges), (vec![id(3), id(4)], vec![id(3)]));
+        // Without the counted base, A1 would be copied as the branch's own.
+        let (own, _) = own_commits(&branch, &[], id(2), None);
+        assert_eq!(own, vec![id(1), id(3), id(4)]);
     }
 
     #[test]
