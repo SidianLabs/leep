@@ -668,6 +668,15 @@ fn api(out: &mut Out) {
             "/v1/land",
             json!({ "changeset": root, "target_ref": "main" }),
         ),
+        (
+            "/v1/land/expect",
+            json!({
+                "changeset": root,
+                "target_ref": "main",
+                "land_id": "00112233445566778899aabbccddeeff",
+                "expect": { "head": tip },
+            }),
+        ),
     ]);
     let routes = [
         ("GET", "/v1/health"),
@@ -712,6 +721,7 @@ fn api(out: &mut Out) {
         ("POST", "/v1/land"),
         ("POST", "/v1/landed-copies"),
         ("POST", "/v1/blobs/upload"),
+        ("POST", "/v1/land/expect"),
     ];
     for (method, tpl) in routes {
         let mut v = vec![route_index(method, tpl) as u8, 0xFF];

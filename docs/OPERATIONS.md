@@ -247,7 +247,8 @@ measured until the response head is ready, not until the body is streamed.
 | `leep_land_leases_held` | gauge | none | Refs whose land lease this server holds ([Several servers on one ref](#several-servers-on-one-ref), ADR 0056). |
 | `leep_land_lease_acquired_total` | counter | none | Land leases this server took. Under steady traffic about one per hot ref per server restart; more means leases change hands. |
 | `leep_land_lease_lost_total` | counter | `reason` = `taken`, `idle` | Leases this server stopped holding: another server took it after this one failed to renew it for the TTL (`taken`), or it released it after 30 s without a land (`idle`). |
-| `leep_land_forwarded_total` | counter | `outcome` = `answered`, `not_leader`, `failed`, `lease_changed`; with `failed`, `reason` = `not_allowed`, `connect`, `timeout`, `reset`, `redirect` | Lands this server sent to the lease holder. `failed` (no answer) is retried to the same holder or its successor, never batched here while the lease is live; `not_allowed` means the lease names an address outside the allow-list. |
+| `leep_land_forwarded_total` | counter | `outcome` = `answered`, `not_leader`, `failed`, `lease_changed`, `expect_refused`; with `failed`, `reason` = `not_allowed`, `connect`, `timeout`, `reset`, `redirect` | Lands this server sent to the lease holder. `failed` (no answer) is retried to the same holder or its successor, never batched here while the lease is live; `not_allowed` means the lease names an address outside the allow-list. `expect_refused`: a land with an expected head not sent, because the holder's lease does not say it compares one (ADR 0141). |
+| `leep_land_expect_refused_total` | counter | `reason` = `lease`, `holder` | Lands with an expected head (ADR 0141) this server refused with `503`, `Retry-After` and `Leep-Refused: land-expect` because the server batching the ref does not compare it yet: `lease`, its lease does not list `land-expect`, so nothing was sent; `holder`, it answered `POST /v1/land/expect` 404 without `Leep-Land-Expect`, so nothing landed there (also counted as `answered` in `leep_land_forwarded_total`). Expected during a rolling upgrade only. Both series exist from startup with `--land-coordination` on. They also count in `leep_http_requests_total` as 503, on this server only; `LeepServerErrors` and `LeepLandErrors` subtract them. |
 | `leep_land_lease_read_failed_total` | counter | none | Reads of a lease that failed; the land went on with the last lease read while that was still live. |
 | `leep_land_forward_gave_up_total` | counter | none | Lands answered 409 after 30 s without reaching the server coordinating their ref. |
 | `leep_land_received_forwarded_total` | counter | none | Lands forwarded here by an allowed peer. |
@@ -394,7 +395,9 @@ in any bench run), but on one shared host it cost 9 to 25% of one server's
 throughput (`docs/PERFORMANCE.md`). It will be recommended as the
 multi-server default only after throughput is measured with the servers on
 separate hosts at 95% of one server's or better. Until then the alternative
-is to route `POST /v1/land` to one instance at the balancer
+is to route `POST /v1/land` and `POST /v1/land/expect` (ADR 0141) to one
+instance at the balancer, by path prefix or by naming both: a rule on the
+exact path `/v1/land` lets lands with an expected head reach any instance
 (`docs/RUNBOOKS.md`, LeepLandExhausted).
 
 ```sh
@@ -468,7 +471,8 @@ on both servers.
 
 **Rollout.** Servers from before this change do not read leases and keep
 landing locally, racing the leader. During a rolling upgrade, keep routing
-`POST /v1/land` to one instance at the balancer, then turn coordination on
+`POST /v1/land` and `POST /v1/land/expect` (both paths, ADR 0141) to one
+instance at the balancer, then turn coordination on
 everywhere and remove the rule. Migration 0006 only adds the empty
 `leases` table. To back out, set `--land-coordination off`; leases left
 behind expire within the TTL.

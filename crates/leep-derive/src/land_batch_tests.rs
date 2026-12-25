@@ -443,6 +443,12 @@ pub(crate) fn release(gate: &Gate) {
     gate.reads.send_replace(true);
 }
 
+/// Have "another server" move `main` from `from` to `to` right before the
+/// next swap.
+pub(crate) fn intrude(gate: &Gate, from: Option<ChangesetId>, to: ChangesetId) {
+    *gate.intruder.lock().unwrap() = Some((from, to));
+}
+
 /// Land `tips` on `main` all at once: the first `held` queued in this order
 /// behind a held head read ([`queue_in_order`]), so they make one batch
 /// however loaded the machine is, the rest free to arrive as they will

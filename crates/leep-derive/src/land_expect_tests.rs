@@ -9,7 +9,7 @@ use leep_core::api::{ExpectedHead, LandResponse, HEAD_MOVED_MARKER};
 use leep_core::{ChangesetId, Error, LandId, Result};
 
 use crate::land_batch_tests::{
-    build, gated_repo, hold_reads, plain_repo, reads_waiting, release, spec, wait_for,
+    build, gated_repo, hold_reads, intrude, plain_repo, reads_waiting, release, spec, wait_for,
     whole_batches, Parent,
 };
 use crate::{land_expect, LandPolicy, Repo};
@@ -221,6 +221,76 @@ async fn the_second_of_a_batch_expecting_one_head_is_refused() {
         assert!(
             batches.iter().any(|b| b.len() == 3),
             "one batch of three, fast={fast}: {batches:?}"
+        );
+    }
+}
+
+/// A batch whose swap another server wins is redone on the new head, and
+/// each member's `expect` is compared again there: the land expecting the
+/// old head, which the lost attempt would have landed, is refused, and the
+/// land expecting the other server's head, which the lost attempt refused,
+/// lands.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_batch_that_loses_its_swap_compares_expect_again_on_the_new_head() {
+    for fast in [true, false] {
+        use Parent::*;
+        let script = vec![
+            spec(&[Base], &[("a", Some("1\n"))], "a"),
+            spec(&[Base], &[("b", Some("1\n"))], "b"),
+            // Written by the other server.
+            spec(&[Base], &[("x", Some("1\n"))], "x"),
+        ];
+        let (r, gate) = gated_repo();
+        let r = r.with_land_fast_path(fast);
+        let (base, ids) = build(&r, &script).await;
+        let x = ids[2];
+        whole_batches(&r);
+        wait_for(|| r.land_queues.idle("main")).await;
+        hold_reads(&gate);
+        let blocker = {
+            let r = r.clone();
+            tokio::spawn(async move { r.land(base, "main").await })
+        };
+        wait_for(|| reads_waiting(&gate) == 1).await;
+        let mut tasks = Vec::new();
+        for (i, expect) in [ExpectedHead::Head(base), ExpectedHead::Head(x)]
+            .into_iter()
+            .enumerate()
+        {
+            let r2 = r.clone();
+            let cs = ids[i];
+            tasks.push(tokio::spawn(async move {
+                land_expect::scope(
+                    Some(expect),
+                    r2.land_keyed(cs, "main", None, true, Some(id(i as u8 + 1))),
+                )
+                .await
+            }));
+            wait_for(|| r.land_queues.pending("main") == i + 1).await;
+        }
+        // The blocker's own batch is a no-op and swaps nothing; the next
+        // swap is the batch of the two.
+        intrude(&gate, Some(base), x);
+        release(&gate);
+        blocker.await.unwrap().unwrap();
+        let a = tasks.remove(0).await.unwrap();
+        let b = tasks.remove(0).await.unwrap();
+        assert_head_moved(&a, Some(x));
+        let b_landed = landed(&b);
+        let Ok(LandResponse::Landed { attempts, .. }) = &b else {
+            unreachable!()
+        };
+        assert_eq!(*attempts, 2, "redone once, fast={fast}");
+        assert_eq!(
+            r.get_changeset(b_landed).await.unwrap().parents,
+            vec![x],
+            "b replayed onto the other server's head, fast={fast}"
+        );
+        assert_eq!(r.meta().get_ref("main").await.unwrap(), Some(b_landed));
+        let batches = r.land_queues.batches.lock().unwrap().clone();
+        assert!(
+            batches.iter().any(|b| b.len() == 2),
+            "one batch of two, fast={fast}: {batches:?}"
         );
     }
 }

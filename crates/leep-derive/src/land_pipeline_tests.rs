@@ -452,6 +452,88 @@ async fn answers_staged_behind_wait_for_the_commit_ahead() {
     }
 }
 
+/// A land with `expect` staged behind a commit is compared against the
+/// head that commit will leave, and that answer, a refusal or a land, waits
+/// for the commit (ADR 0141). If the commit ahead loses its swap, the batch
+/// behind is dropped and compared again on the real head: the land
+/// expecting the head the lost attempt staged is refused, and the land
+/// expecting the head the redone commit leaves, refused against the
+/// staged head, lands.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn expect_staged_behind_is_compared_again_when_the_commit_ahead_is_dropped() {
+    use leep_core::api::ExpectedHead;
+    // Where `a` lands if another server lands `x` first.
+    let oracle = plain_repo();
+    let (obase, oids) = build(&oracle, &disjoint()).await;
+    oracle
+        .meta()
+        .cas_ref("main", Some(obase), Some(oids[3]))
+        .await
+        .unwrap();
+    let a_on_x = landed(&oracle.land(oids[0], "main").await.unwrap());
+    for lose in [false, true] {
+        for expect_staged in [true, false] {
+            let (r, meta, _) = held_repo();
+            let (base, ids) = build(&r, &disjoint()).await;
+            // a fast-forwards, so the head it stages is a itself.
+            let expect = if expect_staged { ids[0] } else { a_on_x };
+            wait_for(|| r.land_queues.idle("main")).await;
+            meta.swaps.send_replace(false);
+            let ta = land(&r, ids[0]);
+            wait_for(|| meta.waiting_swaps.load(Ordering::SeqCst) == 1).await;
+            let tb = {
+                let r = r.clone();
+                let b = ids[1];
+                tokio::spawn(async move {
+                    crate::land_expect::scope(
+                        Some(ExpectedHead::Head(expect)),
+                        r.land_keyed(
+                            b,
+                            "main",
+                            None,
+                            true,
+                            Some(LandId::from_bytes(&[7; 16]).unwrap()),
+                        ),
+                    )
+                    .await
+                })
+            };
+            wait_for(|| batches(&r) == 2).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            assert!(!tb.is_finished(), "answered before the commit ahead");
+            if lose {
+                *meta.intruder.lock().unwrap() = Some((Some(base), ids[3]));
+            }
+            meta.swaps.send_replace(true);
+            let a = ta.await.unwrap().unwrap();
+            let b = tb.await.unwrap();
+            assert_eq!(speculated(&r), vec![(vec![ids[1]], !lose)]);
+            let real = landed(&a);
+            assert_eq!(real, if lose { a_on_x } else { ids[0] });
+            let head = r.meta().get_ref("main").await.unwrap();
+            if expect == real {
+                let b = b.unwrap();
+                assert_eq!(
+                    r.get_changeset(landed(&b)).await.unwrap().parents,
+                    vec![real],
+                    "lose={lose} expect_staged={expect_staged}"
+                );
+                assert_eq!(head, Some(landed(&b)));
+            } else {
+                match b {
+                    Err(Error::Stale(m)) => {
+                        assert!(m.contains(leep_core::api::HEAD_MOVED_MARKER), "{m}")
+                    }
+                    other => {
+                        panic!("not refused, lose={lose} expect_staged={expect_staged}: {other:?}")
+                    }
+                }
+                assert_eq!(head, Some(real), "the refusal moved nothing");
+            }
+        }
+    }
+}
+
 /// The landed-copy scan and land ids see the batch ahead's moves before
 /// they are stored: a resend of a land from the batch ahead, keyed or not,
 /// is answered with its copy instead of landing twice.

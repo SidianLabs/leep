@@ -905,6 +905,11 @@ impl Repo {
         coordinator: Arc<crate::land_coord::LandCoordinator>,
     ) -> Self {
         self.land_coordinator = Some(coordinator);
+        // Both series from startup, so alerts can subtract them (ADR 0141).
+        for reason in crate::land_coord::EXPECT_REFUSED_REASONS {
+            metrics::counter!(crate::land_coord::EXPECT_REFUSED_METRIC, "reason" => reason)
+                .increment(0);
+        }
         self
     }
 

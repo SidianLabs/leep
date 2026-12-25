@@ -29,27 +29,34 @@ groups:
     # Leep-Refused, ADR 0060) are not failures; the last is
     # LeepBodyBudgetExhausted's ticket. A forwarded land's refusal is a 503
     # on the leader and again on the follower that relays it, so the
-    # forwarded series is subtracted twice.
-    expr: (sum(rate(leep_http_requests_total{status=~"5.."}[5m])) - (sum(rate(leep_query_indexing_answers_total[5m])) or vector(0)) - (sum(rate(leep_read_class_shed_total[5m])) or vector(0)) - (sum(rate(leep_land_admission_refused_total[5m])) or vector(0)) - (sum(rate(leep_land_admission_refused_total{route="forwarded"}[5m])) or vector(0)) - (sum(rate(leep_request_body_refused_total{reason="budget"}[5m])) or vector(0))) / sum(rate(leep_http_requests_total[5m])) > 0.01
+    # forwarded series is subtracted twice. Lands with `expect` refused
+    # while the lease holder is not upgraded yet (503 with Leep-Refused:
+    # land-expect, ADR 0141) are answered only by the server that took them.
+    expr: (sum(rate(leep_http_requests_total{status=~"5.."}[5m])) - (sum(rate(leep_query_indexing_answers_total[5m])) or vector(0)) - (sum(rate(leep_read_class_shed_total[5m])) or vector(0)) - (sum(rate(leep_land_admission_refused_total[5m])) or vector(0)) - (sum(rate(leep_land_admission_refused_total{route="forwarded"}[5m])) or vector(0)) - (sum(rate(leep_land_expect_refused_total[5m])) or vector(0)) - (sum(rate(leep_request_body_refused_total{reason="budget"}[5m])) or vector(0))) / sum(rate(leep_http_requests_total[5m])) > 0.01
     for: 5m
     labels: {severity: page}
     annotations:
       summary: "More than 1% of requests answer 5xx: a store is failing, or data is damaged."
       runbook_url: https://git.example.com/leep/blob/main/docs/RUNBOOKS.md#leepservererrors
   - alert: LeepLandErrors
-    # Counts HTTP 5xx on the land route. leep_land_total{outcome="error"} also
-    # counts refused lands (400, 404), so it is not used here. Lands not
-    # admitted (503 with Leep-Refused: admission, ADR 0060) are subtracted,
-    # forwarded ones twice (the leader's 503 and the follower's relay); while
-    # any have been refused, the first-5xx branch stays quiet, since their
-    # 503s create the series too.
+    # Counts HTTP 5xx on the land routes, /v1/land and /v1/land/expect
+    # (ADR 0141). leep_land_total{outcome="error"} also counts refused lands
+    # (400, 404), so it is not used here. Lands not admitted (503 with
+    # Leep-Refused: admission, ADR 0060) are subtracted, forwarded ones
+    # twice (the leader's 503 and the follower's relay), and so are lands
+    # with `expect` refused while the lease holder is not upgraded (503 with
+    # Leep-Refused: land-expect), once: only the server that took them
+    # answers 503. While any have been refused, the first-5xx branch stays
+    # quiet, since their 503s create the series too.
     expr: |
-      (sum(increase(leep_http_requests_total{route="/v1/land",status=~"5.."}[10m]))
+      (sum(increase(leep_http_requests_total{route=~"/v1/land|/v1/land/expect",status=~"5.."}[10m]))
         - (sum(increase(leep_land_admission_refused_total[10m])) or vector(0))
-        - (sum(increase(leep_land_admission_refused_total{route="forwarded"}[10m])) or vector(0))) > 0.5
+        - (sum(increase(leep_land_admission_refused_total{route="forwarded"}[10m])) or vector(0))
+        - (sum(increase(leep_land_expect_refused_total[10m])) or vector(0))) > 0.5
       or
-      (sum(leep_http_requests_total{route="/v1/land",status=~"5.."} unless leep_http_requests_total{route="/v1/land",status=~"5.."} offset 10m) > 0
-        unless on() (sum(leep_land_admission_refused_total) > 0))
+      (sum(leep_http_requests_total{route=~"/v1/land|/v1/land/expect",status=~"5.."} unless leep_http_requests_total{route=~"/v1/land|/v1/land/expect",status=~"5.."} offset 10m) > 0
+        unless on() (sum(leep_land_admission_refused_total) > 0)
+        unless on() (sum(leep_land_expect_refused_total) > 0))
     labels: {severity: page}
     annotations:
       summary: "A land failed with a server error (5xx): a store failed while landing. Refused lands do not count."

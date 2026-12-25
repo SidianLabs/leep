@@ -252,6 +252,29 @@ async fn only_the_routes_own_answers_carry_the_header() {
     assert!(unauth.marked());
 }
 
+/// The host check's 403 is made inside the router, so it carries the
+/// header like the route's other refusals (ADR 0141).
+#[tokio::test]
+async fn the_host_checks_refusal_carries_the_header() {
+    let r = repo();
+    let base = commit(&r, &[], "b", "1\n").await;
+    r.land(base, "main").await.unwrap();
+    let mine = commit(&r, &[base], "a", "x\n").await;
+    let open = leep_server::router_with_auth(r, 1 << 20, None);
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/land/expect")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::ORIGIN, "https://elsewhere.example")
+        .body(Body::from(
+            body(mine, "main", 1, json!({ "head": base })).to_string(),
+        ))
+        .unwrap();
+    let resp = open.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert!(resp.headers().get(LAND_EXPECT_HEADER).is_some());
+}
+
 /// What the route refuses before anything is read.
 #[tokio::test]
 async fn the_route_refuses_what_cannot_be_checked() {
@@ -401,4 +424,95 @@ async fn ready_lists_the_feature() {
     let bytes = resp.into_body().collect().await.unwrap().to_bytes();
     let ready: ReadyResponse = serde_json::from_slice(&bytes).unwrap();
     assert!(ready.features.contains(&FEATURE_LAND_EXPECT.to_string()));
+}
+
+/// One server of a coordinated pair (ADR 0056), serving on `listener`.
+async fn coordinated(
+    listener: tokio::net::TcpListener,
+    meta: Arc<dyn leep_core::MetaStore>,
+    repo: Repo,
+    holder: &str,
+) -> Arc<leep_derive::land_coord::LandCoordinator> {
+    use leep_derive::land_coord::{CoordinatorConfig, LandCoordinator};
+    let addr = listener.local_addr().unwrap();
+    let mut cfg = CoordinatorConfig::new(holder, format!("http://{addr}/"));
+    cfg.forward_wait = Duration::from_secs(5);
+    let coordinator = LandCoordinator::new(meta, cfg);
+    coordinator.start();
+    let repo = repo.with_land_coordinator(coordinator.clone());
+    let policy = leep_server::coord::PeerPolicy {
+        prefixes: vec!["http://127.0.0.1:".into()],
+        ..Default::default()
+    };
+    let http = leep_server::coord::Coordination::new(policy, holder.into()).unwrap();
+    let app = leep_server::coord::layer(leep_server::router(repo), http);
+    tokio::spawn(leep_server::serve(listener, app, std::future::pending()));
+    coordinator
+}
+
+async fn post_to(addr: std::net::SocketAddr, body: Value) -> (StatusCode, Value) {
+    let resp = reqwest::Client::new()
+        .post(format!("http://{addr}/v1/land/expect"))
+        .header("content-type", "application/json")
+        .body(body.to_string())
+        .send()
+        .await
+        .unwrap();
+    let status = StatusCode::from_u16(resp.status().as_u16()).unwrap();
+    let v = serde_json::from_slice(&resp.bytes().await.unwrap()).unwrap_or(Value::Null);
+    (status, v)
+}
+
+/// `expect` reaches the land on every path a request can take through a
+/// server (ADR 0141): it travels in a task-local, so a land moved onto
+/// another task before reading it would land unchecked. Uncoordinated
+/// lands are covered above; here the lease holder batches one itself and
+/// a follower forwards one, and each refuses a head that is not the ref's
+/// and lands on the one that is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn expect_is_compared_on_coordinated_and_forwarded_lands() {
+    let origin = std::time::Instant::now();
+    let clock = Arc::new(move || origin.elapsed().as_millis() as i64);
+    let meta: Arc<dyn leep_core::MetaStore> =
+        Arc::new(MemoryMetaStore::new().with_lease_clock(clock));
+    let blobs = Arc::new(MemoryBlobStore::new());
+    let r = Repo::new(blobs.clone(), meta.clone());
+    let base = commit(&r, &[], "b", "1\n").await;
+    r.land(base, "main").await.unwrap();
+    let leader_l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let follower_l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (leader_addr, follower_addr) = (
+        leader_l.local_addr().unwrap(),
+        follower_l.local_addr().unwrap(),
+    );
+    let leader = coordinated(leader_l, meta.clone(), r.clone(), "leader").await;
+    let follower = coordinated(
+        follower_l,
+        meta.clone(),
+        Repo::new(blobs, meta.clone()),
+        "follower",
+    )
+    .await;
+
+    // The leader batches it itself, taking the lease.
+    let a = commit(&r, &[base], "a", "x\n").await;
+    let (s, v) = post_to(leader_addr, body(a, "main", 1, json!({ "head": other() }))).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert_eq!(v["code"], "head_moved", "{v}");
+    assert_eq!(meta.get_ref("main").await.unwrap(), Some(base));
+    let (s, v) = post_to(leader_addr, body(a, "main", 2, json!({ "head": base }))).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(leader.held_epoch("main"), Some(1));
+    let head = meta.get_ref("main").await.unwrap().unwrap();
+
+    // The follower forwards it to the leader.
+    let b = commit(&r, &[base], "c", "y\n").await;
+    let (s, v) = post_to(follower_addr, body(b, "main", 3, json!({ "head": base }))).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert_eq!(v["code"], "head_moved", "{v}");
+    assert_eq!(meta.get_ref("main").await.unwrap(), Some(head));
+    let (s, v) = post_to(follower_addr, body(b, "main", 4, json!({ "head": head }))).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(follower.held_epoch("main"), None, "forwarded, not led");
+    assert_ne!(meta.get_ref("main").await.unwrap(), Some(head));
 }

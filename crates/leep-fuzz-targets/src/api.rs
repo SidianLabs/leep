@@ -224,6 +224,7 @@ fn routes() -> Vec<Route> {
         // Appended, so earlier inputs keep their route.
         route(post, "/v1/landed-copies", &[]),
         route(post, "/v1/blobs/upload", &[]),
+        route(post, "/v1/land/expect", &[]),
     ]
 }
 

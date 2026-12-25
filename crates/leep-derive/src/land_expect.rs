@@ -14,6 +14,14 @@ tokio::task_local! {
 }
 
 /// Run `f` with its lands expecting `expect`.
+///
+/// A task-local reaches only `f`'s own task: a land moved onto another
+/// task (`tokio::spawn`, a queue's leader task) before [`current`] is read
+/// would land without the comparison, and nothing would fail. The land
+/// path reads it into its `RefUpdateContext` on the caller's task, before
+/// it joins a queue; keep it that way, or pass `expect` on explicitly. The
+/// server's tests land through the route uncoordinated, led and forwarded
+/// (`crates/leep-server/tests/land_expect.rs`), which catches such a move.
 pub async fn scope<F: Future>(expect: Option<ExpectedHead>, f: F) -> F::Output {
     EXPECT.scope(expect, f).await
 }

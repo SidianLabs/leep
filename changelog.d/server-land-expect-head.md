@@ -12,3 +12,9 @@
   forwards a land with `expect` only to a leader whose lease says that.
   Otherwise, or when the leader does not have the route, it answers 503
   with `Leep-Refused: land-expect`, and nothing lands.
+  `leep_land_expect_refused_total` counts these refusals, and
+  `LeepServerErrors` and `LeepLandErrors` subtract them.
+- **Changed.** `LeepLandErrors` counts 5xx on `/v1/land/expect` as well as
+  on `/v1/land`. A balancer rule that sends lands to one instance must name
+  both paths: a rule on the exact path `/v1/land` lets lands with an
+  expected head reach any instance.

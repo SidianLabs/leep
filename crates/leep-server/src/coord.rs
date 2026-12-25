@@ -565,6 +565,11 @@ impl LandForward<Relayed> for HttpForward {
                 .headers()
                 .contains_key(leep_core::api::LAND_EXPECT_HEADER)
         {
+            metrics::counter!(
+                leep_derive::land_coord::EXPECT_REFUSED_METRIC,
+                "reason" => "holder"
+            )
+            .increment(1);
             return Forwarded::Answered(expect_unknown(&lease.key.name, EXPECT_RETRY_SECS));
         }
         // `Leep-Refused` tells the client nothing was done (ADR 0060), which

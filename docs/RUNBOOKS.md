@@ -28,7 +28,7 @@ every runbook.
 | [LeepServerDown](#leepserverdown) | page | a server's metrics endpoint has not been scrapable for 2 minutes |
 | [LeepNotReady](#leepnotready) | page | `GET /v1/ready` reported a store down for 5 minutes |
 | [LeepServerErrors](#leepservererrors) | page | more than 1% of requests answer 5xx for 5 minutes |
-| [LeepLandErrors](#leeplanderrors) | page | `POST /v1/land` answered 5xx in the last 10 minutes |
+| [LeepLandErrors](#leeplanderrors) | page | `POST /v1/land` or `POST /v1/land/expect` answered 5xx in the last 10 minutes |
 | [LeepLandExhausted](#leeplandexhausted) | ticket | a land lost the ref compare-and-swap on all 32 attempts |
 | [LeepLandBatchDeadline](#leeplandbatchdeadline) | ticket | a land batch gave up after retrying for 60 seconds |
 | [LeepLandCasLossesHigh](#leeplandcaslosseshigh) | ticket | more than one lost compare-and-swap per land, for 15 minutes |
@@ -348,7 +348,10 @@ because their class was full (503 with `Leep-Refused`, ADR 0060): see
 [LeepReadsShedding](#leepreadsshedding). So are lands not admitted because
 their ref's queue was full (503 with `Leep-Refused: admission`), a
 forwarded one twice since the follower relays the leader's 503: see
-[LeepLandAdmissionRefusing](#leeplandadmissionrefusing). So are requests
+[LeepLandAdmissionRefusing](#leeplandadmissionrefusing). So are lands
+with an expected head refused while the server batching their ref is not
+upgraded yet (503 with `Leep-Refused: land-expect`,
+`leep_land_expect_refused_total`, ADR 0141). So are requests
 refused because the bodies in flight fill `--max-inflight-bytes` (503 with
 `Leep-Refused: body-budget`): see
 [LeepBodyBudgetExhausted](#leepbodybudgetexhausted).
@@ -412,15 +415,21 @@ health output, `verify --json`, and the [standard bundle](#collecting-a-bug-repo
 
 ## LeepLandErrors
 
-**Meaning.** `POST /v1/land` answered 5xx at least once in 10 minutes: a store
-failed while landing. **Page.** The rule counts HTTP 5xx on the land route, not
+**Meaning.** `POST /v1/land` or `POST /v1/land/expect` (a land that names
+the head it expects, ADR 0141) answered 5xx at least once in 10 minutes: a
+store failed while landing. **Page.** The rule counts HTTP 5xx on the land
+routes, not
 `leep_land_total{outcome="error"}`: that outcome counts every failed land except
 a lost race, including refused lands (422: unsigned or unreviewed changeset; 400: tag
 ref, bad ref name) and unknown changesets (404), which are the caller's
 doing and would page on every policy refusal. Lands not admitted because
 their ref's queue was full (503 with `Leep-Refused: admission`, ADR 0060)
 are subtracted: nothing was done, and clients send them again (see
-[LeepLandAdmissionRefusing](#leeplandadmissionrefusing)).
+[LeepLandAdmissionRefusing](#leeplandadmissionrefusing)). So are lands
+with an expected head refused during a rolling upgrade because the server
+batching the ref does not compare it yet (503 with `Leep-Refused:
+land-expect`, `leep_land_expect_refused_total`): nothing was sent or
+landed, and they go through once that server is upgraded.
 
 **Impact.** The agent's land fails (CLI exit 3). `land` already retries a failed
 commit from a fresh read up to three times in a row before it gives up, and the
@@ -517,8 +526,9 @@ nothing is half done. Retrying is safe.
 - Turn on `--land-coordination` on every instance (`docs/OPERATIONS.md`,
   "Several servers on one ref", ADR 0056): one server per ref batches every
   land on it and the others forward to it. Until every instance runs it (a
-  rolling upgrade), send `POST /v1/land` to a single instance (route by path
-  at the balancer) instead.
+  rolling upgrade), send `POST /v1/land` and `POST /v1/land/expect` to a
+  single instance (route by path at the balancer; a rule on the exact path
+  `/v1/land` lets `/v1/land/expect` reach any instance) instead.
 - Find the looping writer by actor name; stop the agent, or revoke its token (edit
   the tokens file, then SIGHUP, see [DEPLOY.md](DEPLOY.md#reloading-config)).
 - Ask agents to land smaller stacks and sync more often.

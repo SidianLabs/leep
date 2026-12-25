@@ -38,6 +38,15 @@ pub const LAND_FORWARD_PROTOCOL: u32 = 1;
 /// and a holder renewing keeps what it wrote when it took the lease.
 pub const LAND_LEASE_META: &str = "land-expect";
 
+/// Lands with `expect` refused on the server that took them, 503 with
+/// `Leep-Refused: land-expect`, because the lease holder does not compare
+/// `expect` (ADR 0141): `lease`, its lease does not list it; `holder`, it
+/// answered the route 404. Alerts subtract them from the 5xx counts.
+pub const EXPECT_REFUSED_METRIC: &str = "leep_land_expect_refused_total";
+
+/// The `reason` values of [`EXPECT_REFUSED_METRIC`].
+pub const EXPECT_REFUSED_REASONS: [&str; 2] = ["lease", "holder"];
+
 /// Whether the holder of `lease` compares a land's `expect`.
 pub fn lease_checks_expect(lease: &Lease) -> bool {
     lease.meta.split(',').any(|m| m.trim() == LAND_LEASE_META)
@@ -721,6 +730,7 @@ impl Repo {
                     if crate::land_expect::current().is_some() && !lease_checks_expect(&lease) {
                         metrics::counter!("leep_land_forwarded_total", "outcome" => "expect_refused")
                             .increment(1);
+                        metrics::counter!(EXPECT_REFUSED_METRIC, "reason" => "lease").increment(1);
                         return Err(Error::Refused {
                             refused: leep_core::api::REFUSED_LAND_EXPECT,
                             retry_after_ms: u64::try_from(coord.config().ttl.as_millis())

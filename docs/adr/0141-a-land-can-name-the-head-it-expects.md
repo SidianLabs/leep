@@ -108,10 +108,14 @@ revision, with no working copy". This ADR covers the server part.
   requires `expect`. An older server answers 404 there, and nothing lands.
   A 404 alone is not proof of an older server, though: the route itself
   answers 404 for an unknown changeset, and a proxy may answer 404 too.
-  So every answer of the route, from the outermost layer (401 and 400
-  included), carries `Leep-Land-Expect: 1`. A 404 without it comes from
-  something that does not have the route; a 404 with it is the route's
-  own answer. On a new server, `POST /v1/land` honours `expect` too, from
+  So every answer the server's router makes on the route carries
+  `Leep-Land-Expect: 1`, set by its outermost layer (400, 401 and the
+  host check's 403 included). A 404 without it comes from something that
+  does not have the route; a 404 with it is the route's own answer. Some
+  answers are made outside the router and lack the header: hyper's own
+  answers at the connection level (a request it cannot parse, headers too
+  large), a dropped connection, and whatever sits in front of the server.
+  None of them is a 404, so none is taken for an older server. On a new server, `POST /v1/land` honours `expect` too, from
   the same code, but no client of ours sends it there (a test reads every
   `LandRequest` the CLI and MCP server build). `GET /v1/ready` lists the
   feature `land-expect`.
@@ -132,7 +136,12 @@ revision, with no working copy". This ADR covers the server part.
   that as the same 503, not as a 404. A 404 that carries the header is
   relayed as it is. Older followers ignore `meta` (`forward_to` checks the
   protocol only), and the lease `protocol` stays 1, so lands without
-  `expect` keep forwarding across versions as before.
+  `expect` keep forwarding across versions as before. The follower counts
+  both refusals in `leep_land_expect_refused_total` (`reason` `lease` or
+  `holder`), which `LeepServerErrors` and `LeepLandErrors` subtract, so a
+  rolling upgrade pages nobody; `LeepLandErrors` counts 5xx on both land
+  routes. A balancer rule that sends lands to one instance names both
+  paths, `/v1/land` and `/v1/land/expect`.
 
 ## Consequences
 - "Land it for this tip, on main at X" can be checked by the server. The
