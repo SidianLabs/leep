@@ -461,6 +461,99 @@ async fn a_repack_gives_up_on_a_lock_held_past_its_wait() {
     drop((lock, lock2));
 }
 
+/// An object store with two land packs, a lease another holds until an
+/// hour from now, and the planned merge of both, waiting up to `wait`;
+/// `busy` counts the times it found the lease held.
+async fn object_merge_waiting(
+    wait: Duration,
+) -> (
+    Arc<dyn ObjectStore>,
+    ObjectBlobStore,
+    RepackOptions,
+    Arc<std::sync::atomic::AtomicUsize>,
+    tokio::sync::mpsc::UnboundedReceiver<()>,
+) {
+    let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let store = ObjectBlobStore::new(bucket.clone());
+    land_packs(&store, &tags(0, 2)).await;
+    let ids = store
+        .pack_sizes()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|p| p.id)
+        .collect();
+    let until = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 3600;
+    bucket
+        .put(
+            &object_store::path::Path::from("packs/repack.lease"),
+            format!("leep repack lease\nholder other\nexpires {until}\n").into(),
+        )
+        .await
+        .unwrap();
+    let busy = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let seen = busy.clone();
+    let opts = RepackOptions {
+        lock_wait: wait,
+        hook: Some(Arc::new(move |s| {
+            if s == RepackStep::LockBusy {
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = tx.send(());
+            }
+            Ok(())
+        })),
+        ..planned(ids)
+    };
+    (bucket, store, opts, busy, rx)
+}
+
+/// As for the filesystem's lock: a lease let go within the wait is taken.
+/// The lease is deleted only once the repack has found it held.
+#[tokio::test]
+async fn an_object_store_repack_waits_for_a_lease_let_go_within_its_wait() {
+    let (bucket, store, opts, busy, mut rx) = object_merge_waiting(Duration::from_secs(600)).await;
+    let s = store.clone();
+    let task = tokio::spawn(async move { s.repack_publish(Vec::new(), opts).await });
+    rx.recv().await.unwrap();
+    bucket
+        .delete(&object_store::path::Path::from("packs/repack.lease"))
+        .await
+        .unwrap();
+    let p = task
+        .await
+        .unwrap()
+        .expect("the repack, once the lease is let go");
+    assert!(busy.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+    p.finish().await.unwrap();
+}
+
+/// A lease held past the wait gives the error that says until when it is
+/// held; with no wait it is not asked for again.
+#[tokio::test]
+async fn an_object_store_repack_gives_up_on_a_lease_held_past_its_wait() {
+    let (_bucket, store, opts, busy, _rx) = object_merge_waiting(Duration::from_millis(700)).await;
+    let err = store.repack_publish(Vec::new(), opts).await.err().unwrap();
+    assert!(
+        matches!(&err, Error::Conflict(m) if m.contains("held by other until unix time")
+            && m.contains("waited 700 ms")),
+        "{err}"
+    );
+    assert!(busy.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+
+    let (_bucket, store, opts, busy, _rx) = object_merge_waiting(Duration::ZERO).await;
+    let err = store.repack_publish(Vec::new(), opts).await.err().unwrap();
+    assert!(
+        matches!(&err, Error::Conflict(m) if m.contains("until unix time") && !m.contains("waited")),
+        "{err}"
+    );
+    assert_eq!(busy.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
 #[tokio::test]
 async fn an_object_store_merge_retires_its_packs_and_the_sweep_deletes_them_later() {
     let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
