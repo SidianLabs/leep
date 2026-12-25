@@ -462,7 +462,13 @@ with the conflicted change's message (or `message`) and `agent.*`
 provenance, and lands it under the same `request_id`, so a retried
 resolution lands at most once (without a `request_id`, the first conflict
 names the land, and its key `conflict:<conflict_id>` is recorded as
-`agent.request_id`). A resolution may also list other paths to change them. If
+`agent.request_id`). The new changeset names the one that conflicted in
+`leep.rebased_from`, as `leep commit` does after a conflicted `leep land`:
+reviews of the conflicted changeset count for it only where the server's
+carry rules find its change reproduced (ADR 0085, 0089), so a path
+resolved by hand needs review again, every other reviewed path of that
+changeset then does too, and a rejection of it carries as an approval
+would. A resolution may also list other paths to change them. If
 the ref moved again and the resolution conflicts, the result is a new
 conflict report with a new `conflict_id`. `onto` instead of `conflict_id`
 picks the one remembered conflict onto that id.

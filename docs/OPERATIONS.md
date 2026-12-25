@@ -1279,7 +1279,10 @@ branch of that name appears on the remote, ready for a pull request.
   rebase of a pull request gives them. A conflict is reported as
   `diverged` and nothing moves. A branch deleted on the remote deletes the
   Leep ref too when the ref's tip, or a rebased copy of it, is in a
-  mirrored `--ref`'s history (a merged pull request); otherwise the ref is
+  mirrored `--ref`'s history (a merged pull request); a landed changeset
+  there that names the ref's tip in `leep.rebased_from` counts as its
+  landing, also when it was resolved by hand (`leep commit` after a
+  conflicted `leep land`, `leep_resolve_and_land`). Otherwise the ref is
   kept and reported as `deleted-on-remote`, and the branch is not pushed
   again until the ref moves. A branch deleted while the mirror was down
   is pushed again on its next start: the mirror cannot tell that from a
@@ -3399,15 +3402,14 @@ server stopped first, by the sweep every server runs when it starts and at
 every background interval (and `leep-server repack` at its start). The
 sweep also deletes `.tmp-*` files and packs without an index that a killed
 or failed pack write left. Each step takes the store's repack lock (or
-lease). On a filesystem store, a `leep-server repack` started meanwhile
-waits up to 5 seconds for the lock, asking again every 50 ms, which a
-sweep's moment fits in; held longer (a merge, or another repack), it
-exits with "another repack is running on this blob store (waited 5000 ms
-for it)"; run it again later. Its own clean-up at the start (the sweep)
+lease). A `leep-server repack` started meanwhile waits up to 5 seconds
+for the lock, asking again every 50 ms (the lease of an object store:
+every 500 ms), which a sweep's moment fits in; held longer (a merge, or
+another repack), it exits with "another repack is running on this blob
+store ... (waited 5000 ms for it)"; run it again later. Its own clean-up at the start (the sweep)
 does not wait: when the lock is taken then, it says it skipped it, and
-the holder or a later sweep does that work. On an object store it does
-not wait yet: it exits at once with an error that names the lease and
-until when it is held. A server's own cleanup, sweep or merge that finds
+the holder or a later sweep does that work. On an object store the
+error names the lease and until when it is held. A server's own cleanup, sweep or merge that finds
 the lock taken does not wait: it skips to the next interval.
 
 What operators see: `packs/retired` lists packs waiting out their fence,
@@ -3700,9 +3702,9 @@ The same command and flags. Differences from a filesystem store:
   bucket that does not makes `repack` exit with a storage error before it
   writes anything. Reads do not need them.
 - **A killed repack holds the lease for up to 10 minutes.** A second repack
-  in that time exits with "another repack is running ... until unix time
-  T". Wait, or, if you are sure no repack is running, delete
-  `packs/repack.lease`. Everything else a kill leaves is cleaned by the next
+  in that time waits 5 seconds, then exits with "another repack is running
+  ... until unix time T (waited 5000 ms for it)". Wait until T, or, if you
+  are sure no repack is running, delete `packs/repack.lease`. Everything else a kill leaves is cleaned by the next
   runs or sweeps: a `.pack` with no `.idx` is deleted once it is older than
   the lease TTL, and retired packs (`packs/.retired`) once their fence has
   passed. The background repack reads `packs/.retired` (one GET) at each

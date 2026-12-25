@@ -533,19 +533,21 @@ fn plan(ctx: &Ctx, args: &RestackArgs) -> Result<Plan> {
         }
     };
     let subjects = copy.iter().map(|c| (*c, subject(c))).collect();
-    // One log read (and a merge base) within the lookups' limit, as merge's;
-    // only when the copies leave out a commit the counted squash holds.
-    let reverted = counted
-        .filter(|c| squash_commit_left_out(&below(*c), &below_held, &on_target))
-        .and_then(|_| {
-            crate::held_squash::reverted_squash(
-                ctx,
-                &found,
-                tip,
-                head,
-                crate::held_squash::Budget::start(),
-            )
-        });
+    // The squashes that hold what the copies leave out: the one the rows
+    // count, and one found by its tree. One log read (and a merge base)
+    // each within the lookups' limit, as merge's; the first found is said.
+    let mut squashes = Vec::new();
+    if let (Some(c), Some(s)) = (counted, found.squash) {
+        squashes.push((s, c));
+    }
+    if let stacked::Pair::One { squash, held } = pair {
+        squashes.push((squash, held));
+    }
+    let budget = crate::held_squash::Budget::start();
+    let reverted = squashes
+        .into_iter()
+        .filter(|(_, h)| squash_commit_left_out(&below(*h), &below_held, &on_target))
+        .find_map(|(s, _)| crate::held_squash::reverted_squash_of(ctx, s, tip, head, budget));
     let taken_ids = branch_log
         .iter()
         .map(|e| e.id)
