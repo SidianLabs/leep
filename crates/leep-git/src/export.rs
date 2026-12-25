@@ -104,7 +104,7 @@ async fn plan(
 
 /// Write every changeset reachable from `rev` that git does not have yet and
 /// point `refs/heads/<branch>` at the result. Initializes a bare repository if
-/// `git_dir` does not exist.
+/// `git_dir` does not exist, with HEAD on `branch`.
 pub async fn export(
     repo: &Repo,
     rev: ChangesetId,
@@ -112,10 +112,21 @@ pub async fn export(
     branch: &str,
     opts: &ExportOptions,
 ) -> Result<ExportReport> {
+    let branch_ref = format!("refs/heads/{branch}");
+    gix::refs::FullName::try_from(branch_ref.as_str())
+        .map_err(|e| Error::Invalid(format!("branch {branch:?}: {e}")))?;
     let ts = if git_dir.exists() {
         crate::open_git(git_dir)?
     } else {
-        gix::init_bare(git_dir).map_err(gerr)?
+        let g = gix::init_bare(git_dir).map_err(gerr)?;
+        // gix names HEAD after the machine's init.defaultBranch; a clone of
+        // a HEAD on a branch that is not exported checks nothing out. Set
+        // before anything is written, so an export that fails part way
+        // leaves HEAD on the branch its rerun makes. A repository that
+        // already existed keeps its HEAD: the user may have chosen it.
+        std::fs::write(g.path().join("HEAD"), format!("ref: {branch_ref}\n"))
+            .map_err(|e| Error::Storage(format!("writing HEAD in {}: {e}", git_dir.display())))?;
+        g
     }
     .into_sync();
     // A store that recorded its commit style (ADR 0090) exports under it,
@@ -250,7 +261,7 @@ pub async fn export(
             .map_err(gerr)?;
     }
     g.reference(
-        format!("refs/heads/{branch}"),
+        branch_ref,
         head,
         gix::refs::transaction::PreviousValue::Any,
         "leep-git export",
