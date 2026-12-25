@@ -702,9 +702,13 @@ fn list(ctx: &mut Ctx) -> Result<i32> {
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Snapshot {
     files: std::collections::BTreeMap<String, (u64, Option<SystemTime>)>,
-    /// Folders inside that are working copies of their own (`.leep`).
+    /// Files whose path is not UTF-8, so no tracked path, by their real
+    /// path from the root; [`odd_name`] prints one.
+    odd: std::collections::BTreeMap<PathBuf, (u64, Option<SystemTime>)>,
+    /// Folders inside that are working copies of their own (`.leep`), as
+    /// printed.
     nested: Vec<String>,
-    /// Folders inside on another device: mounted file systems.
+    /// Folders inside on another device: mounted file systems, as printed.
     mounts: Vec<String>,
 }
 
@@ -733,29 +737,40 @@ fn snapshot_with(
 ) -> Result<Snapshot> {
     let mut out = Snapshot::default();
     let home = device(root, &fs::symlink_metadata(root)?);
-    let mut todo = vec![PathBuf::new()];
-    while let Some(rel) = todo.pop() {
+    // The real path to walk, and its `/`-separated name when every part of
+    // it is UTF-8 (only those can be tracked paths).
+    let mut todo = vec![(PathBuf::new(), Some(String::new()))];
+    while let Some((rel, at)) = todo.pop() {
+        let print = |rel: &Path, at: &Option<String>| match at {
+            Some(p) => crate::fmt::quote_path("", p),
+            None => odd_name(rel),
+        };
         for e in fs::read_dir(root.join(&rel))? {
             let e = e?;
-            let name = e.file_name().to_string_lossy().into_owned();
-            let r = rel.join(&name);
-            let shown = r.to_string_lossy().replace('\\', "/");
+            let file_name = e.file_name();
+            let r = rel.join(&file_name);
+            let name = match (&at, file_name.to_str()) {
+                (Some(a), Some(n)) if a.is_empty() => Some(n.to_owned()),
+                (Some(a), Some(n)) => Some(format!("{a}/{n}")),
+                _ => None,
+            };
             let md = fs::symlink_metadata(e.path())?;
-            if name == DIR {
+            if file_name == DIR {
                 if !rel.as_os_str().is_empty() {
-                    let at = rel.to_string_lossy().replace('\\', "/");
-                    out.nested.push(at);
+                    out.nested.push(print(&rel, &at));
                 }
                 continue;
             }
             if md.is_dir() {
                 if device(&e.path(), &md) != home {
-                    out.mounts.push(shown);
+                    out.mounts.push(print(&r, &name));
                     continue;
                 }
-                todo.push(r);
-            } else {
+                todo.push((r, name));
+            } else if let Some(shown) = name {
                 out.files.insert(shown, (md.len(), md.modified().ok()));
+            } else {
+                out.odd.insert(r, (md.len(), md.modified().ok()));
             }
         }
     }
@@ -807,17 +822,18 @@ fn what_would_be_lost(
             named(changed.iter().map(String::as_str))
         ));
     }
-    let other: Vec<&str> = on_disk
+    let other: Vec<String> = on_disk
         .files
         .keys()
         .filter(|p| !wc.state.files.contains_key(*p) && !changed.contains(*p))
-        .map(String::as_str)
+        .map(|p| crate::fmt::quote_path("", p))
+        .chain(on_disk.odd.keys().map(|p| odd_name(p)))
         .collect();
     if !other.is_empty() {
         why.push(format!(
-            "it has files leep does not track (ignored, or outside its paths), which may \
-             exist nowhere else: {}",
-            named(other.into_iter())
+            "it has files leep does not track (ignored, outside its paths, or with a \
+             name that is not UTF-8), which may exist nowhere else: {}",
+            listed(other)
         ));
     }
     if wc.config.server != ctx.wc.config.server {
@@ -876,14 +892,15 @@ fn what_would_be_lost(
 }
 
 fn named<'a>(paths: impl Iterator<Item = &'a str>) -> String {
-    let all: Vec<&str> = paths.collect();
-    let mut s: Vec<String> = all
-        .iter()
-        .take(NAMED)
-        .map(|p| crate::fmt::quote_path("", p))
-        .collect();
-    if all.len() > NAMED {
-        s.push(format!("and {} more", all.len() - NAMED));
+    listed(paths.map(|p| crate::fmt::quote_path("", p)).collect())
+}
+
+/// [`named`] for names already made printable.
+fn listed(all: Vec<String>) -> String {
+    let more = all.len().saturating_sub(NAMED);
+    let mut s: Vec<String> = all.into_iter().take(NAMED).collect();
+    if more > 0 {
+        s.push(format!("and {more} more"));
     }
     s.join(", ")
 }
@@ -961,21 +978,34 @@ fn put_back(hidden: &Path, target: &Path, why: String) -> CliError {
     }
 }
 
+/// The files that differ between `a` and `b`, as printed.
 fn changed_between(a: &Snapshot, b: &Snapshot) -> Vec<String> {
-    let mut out: Vec<String> = a
-        .files
+    type Files<K> = std::collections::BTreeMap<K, (u64, Option<SystemTime>)>;
+    fn diff<K: Ord + Clone>(a: &Files<K>, b: &Files<K>) -> Vec<K> {
+        let mut out: Vec<K> = a
+            .iter()
+            .filter(|(p, v)| b.get(*p) != Some(v))
+            .map(|(p, _)| p.clone())
+            .collect();
+        out.extend(b.keys().filter(|p| !a.contains_key(*p)).cloned());
+        out.sort();
+        out
+    }
+    let mut out: Vec<String> = diff(&a.files, &b.files)
         .iter()
-        .filter(|(p, v)| b.files.get(*p) != Some(v))
-        .map(|(p, _)| p.clone())
+        .map(|p| crate::fmt::quote_path("", p))
         .collect();
-    out.extend(
-        b.files
-            .keys()
-            .filter(|p| !a.files.contains_key(*p))
-            .cloned(),
-    );
-    out.sort();
+    out.extend(diff(&a.odd, &b.odd).iter().map(|p| odd_name(p)));
     out
+}
+
+/// A path from the root that is not UTF-8, as printed: each part escaped
+/// ([`crate::fmt::os_name`]), joined with `/`.
+fn odd_name(rel: &Path) -> String {
+    rel.components()
+        .map(|c| crate::fmt::os_name(c.as_os_str()))
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 fn remove(ctx: &mut Ctx, args: &RemoveArgs) -> Result<i32> {
@@ -1016,7 +1046,7 @@ fn remove(ctx: &mut Ctx, args: &RemoveArgs) -> Result<i32> {
             "{} was not removed: it holds another working copy, in {}; leep workspace remove \
              never deletes one, even with --force",
             target.display(),
-            named(before.nested.iter().map(String::as_str))
+            listed(before.nested.clone())
         ))
         .with_hint("move it out first, or delete it yourself"));
     }
@@ -1025,7 +1055,7 @@ fn remove(ctx: &mut Ctx, args: &RemoveArgs) -> Result<i32> {
             "{} was not removed: a file system is mounted inside it, at {}; leep workspace \
              remove never deletes across one, even with --force",
             target.display(),
-            named(before.mounts.iter().map(String::as_str))
+            listed(before.mounts.clone())
         )));
     }
     if !args.force {
@@ -1095,7 +1125,7 @@ fn remove(ctx: &mut Ctx, args: &RemoveArgs) -> Result<i32> {
                 &target,
                 format!(
                     "files changed while it was being checked: {}",
-                    named(changed.iter().map(String::as_str))
+                    listed(changed)
                 ),
             ));
         }
@@ -1192,6 +1222,37 @@ mod tests {
         fs::remove_file(d.path().join("b")).unwrap();
         let two = snapshot(d.path()).unwrap();
         assert_eq!(changed_between(&one, &two), ["a", "b", "c"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn names_that_are_not_utf8_stay_distinct_and_print_escaped() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join(OsStr::from_bytes(b"d\xff"));
+        if let Err(e) = fs::create_dir(&dir) {
+            eprintln!("skipped: this file system takes only UTF-8 names ({e})");
+            return;
+        }
+        fs::write(dir.join("in.txt"), "1").unwrap();
+        fs::write(d.path().join(OsStr::from_bytes(b"f\xfe")), "1").unwrap();
+        fs::write(d.path().join(OsStr::from_bytes(b"f\xfd")), "1").unwrap();
+        fs::write(d.path().join("ok.txt"), "1").unwrap();
+        let one = snapshot(d.path()).unwrap();
+        let files: Vec<&str> = one.files.keys().map(String::as_str).collect();
+        assert_eq!(files, ["ok.txt"]);
+        let odd: Vec<String> = one.odd.keys().map(|p| odd_name(p)).collect();
+        assert_eq!(odd, ["d\\xff/in.txt", "f\\xfd", "f\\xfe"]);
+        fs::write(dir.join("in.txt"), "22").unwrap();
+        let two = snapshot(d.path()).unwrap();
+        assert_eq!(changed_between(&one, &two), ["d\\xff/in.txt"]);
+        // A name spelled with a literal backslash prints the same as the
+        // byte, and is still a file of its own.
+        fs::write(d.path().join("f\\xfe"), "1").unwrap();
+        let both = snapshot(d.path()).unwrap();
+        assert_eq!(both.odd.len(), 3);
+        assert!(both.files.contains_key("f\\xfe"));
     }
 
     #[test]

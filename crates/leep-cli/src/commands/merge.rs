@@ -151,6 +151,24 @@ pub fn run(ctx: &mut Ctx, args: &MergeArgs) -> Result<i32> {
         },
         extra: extra.clone(),
     })?;
+    // What the server's merge did with a squash it counted, said after it:
+    // a merge can be undone, so nothing here stops it.
+    let reverted = counted
+        .then(|| {
+            let budget = crate::held_squash::Budget::start();
+            crate::held_squash::reverted_squash(ctx, &found, base, other, budget)
+        })
+        .flatten();
+    let say_reverted = |v: &mut serde_json::Value| {
+        if let Some(r) = &reverted {
+            v["reverted_squash"] = r.json();
+        }
+    };
+    let print_reverted = |conflicted: bool| {
+        for line in reverted.iter().flat_map(|r| r.lines(name, conflicted)) {
+            eprintln!("{line}");
+        }
+    };
     match resp {
         MergeResponse::Merged { id } => {
             // The server made it: what it holds is fetched and hashed.
@@ -175,11 +193,13 @@ pub fn run(ctx: &mut Ctx, args: &MergeArgs) -> Result<i32> {
             let signed = sign(ctx, &key, checked)?;
             let stats = overlay::move_to(ctx, id)?;
             if ctx.json {
-                print_json(&serde_json::json!({
+                let mut v = serde_json::json!({
                     "status": "merged", "base": id, "previous": base, "other": other,
                     "written": stats.written, "removed": stats.removed,
                     "signed": signed.is_some(),
-                }))?;
+                });
+                say_reverted(&mut v);
+                print_json(&v)?;
             } else {
                 outln!(
                     "Merged {} into {}: {} ({} written, {} removed)",
@@ -196,6 +216,7 @@ pub fn run(ctx: &mut Ctx, args: &MergeArgs) -> Result<i32> {
                         crate::fmt::one_line(&s.key_id)
                     );
                 }
+                print_reverted(false);
             }
             Ok(0)
         }
@@ -219,12 +240,18 @@ pub fn run(ctx: &mut Ctx, args: &MergeArgs) -> Result<i32> {
                 wrote_kinds: Default::default(),
             }));
             let stats = overlay::apply(ctx, &plan, None)?;
+            let not_counted = crate::held_squash::not_counted_line(&found);
             if ctx.json {
-                print_json(&serde_json::json!({
+                let mut v = serde_json::json!({
                     "status": "conflicts", "base": base, "other": other, "message": message,
                     "written": stats.written, "removed": stats.removed,
                     "conflicts": plan.conflicts, "unmerged": plan.unmerged,
-                }))?;
+                });
+                say_reverted(&mut v);
+                if not_counted.is_some() {
+                    v["squashes_counted"] = false.into();
+                }
+                print_json(&v)?;
             } else {
                 outln!(
                     "Cannot merge {} cleanly: {} conflicting",
@@ -240,6 +267,10 @@ pub fn run(ctx: &mut Ctx, args: &MergeArgs) -> Result<i32> {
                     "Resolve them (`leep resolve PATH` once chosen, or `--ours|--theirs PATH` for one side whole), then `leep commit` to finish the \
                      merge, or `leep merge --abort`."
                 );
+                print_reverted(true);
+                if let Some(line) = not_counted {
+                    eprintln!("{line}");
+                }
             }
             Ok(exit::CONFLICT)
         }

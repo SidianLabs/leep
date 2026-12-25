@@ -209,6 +209,28 @@ where a rule matches it. That commit says so in one line on stderr,
 added it`, and with `--json` lists such paths in `ignored_paths` (absent
 when there are none).
 
+## Names that are not UTF-8
+
+Leep stores paths as UTF-8, so a file whose name is not (bytes that are
+not UTF-8 on Linux or macOS, an unpaired surrogate on Windows) cannot be
+committed. `status`, `diff` (of the working copy) and `commit` leave such
+files out and say so, on stderr, naming the first five escaped (`\xNN` per
+byte, `\u{XXXX}` per surrogate; a folder with such a name ends in `/` and
+stands for everything in it) and counting the rest:
+
+```text
+warning: status leaves out 2 files whose name is not UTF-8, which leep cannot store: bad\xff.txt, d\xfe/
+```
+
+With `--json` the same names are in `not_utf8`, absent when there are none.
+Files an ignore rule matches are not named. The rest of the command goes
+on as without them, with the same exit code; `status` then says "nothing
+to commit", not "working copy clean", and a `commit` with nothing else to
+record refuses (exit 6) with "the files left are only ones whose names leep
+cannot store". No command deletes or overwrites such a file: a checkout
+that would have to remove the folder it is in refuses (see "How files are
+written"). Rename it to a UTF-8 name to commit it.
+
 ## Listing tracked files
 
 `leep files [PATH...]` prints, one per line and sorted, the repository path
@@ -1234,6 +1256,49 @@ anything, and stop with exit 5 when they see it:
   bounded: about two seconds at worst in the cases measured.
 - `--against-old-base` goes on all the same, with the old base, and loses
   what the message names.
+
+Two notes come after the fact and never stop anything:
+
+- `leep merge`, when the server counted a squash and the other side has
+  reverted it since, says so after the merge: which squash, which revert,
+  that the merged files therefore do not hold the changes that squash
+  landed, and that `leep revert ID` brings them back if they are wanted
+  here. It does not say the merge took them out: the branch may have
+  undone them itself, and no lookup could tell that for certain. When the
+  merge stops on conflicts, it says the merge's result will not hold them,
+  and that `leep revert ID` works once `leep commit` has finished the
+  merge. It looks among the other side's last 200 changesets, by
+  `leep.revert_of`, as `sync` does (ADR 0135), and checks with a plain
+  merge base that this branch does not hold that revert already. The
+  server names one squash per merge. A merge that counted more than one is
+  told about that one only, so the note says "a squash this merge
+  counted". A revert that was itself reverted or repeated is named as
+  such, with no command. If the lookup fails, it says so, and the merge
+  stands. `--json` adds `reverted_squash: {squash, revert}` (`revert` null
+  in that tangled case, `checked: false` when the lookup failed). When a
+  merge conflicts on a server whose merges do not count what squashes hold
+  yet, one line says so, and `--json` adds `squashes_counted: false`.
+- `leep land --squash`, on a server that counts squashes, names the
+  changesets it lands that belong to another review ref and that the target
+  does not hold: those the lower ref got after it landed, or that were left
+  out when only part of it landed. It finds only review refs whose head is
+  among the changesets the squash lands (one `GET /v1/refs`, then one
+  merge-base for each such ref, at most 8). A ref that has moved past them,
+  or was deleted, is not found. So the note names what it found and never
+  says that nothing else belongs to another ref. It asks nothing when the
+  squash holds one changeset, or more than 64, and a land that sends again
+  a squash whose answer was lost makes no list. When a lookup for a ref it
+  found fails, one line says so and the land goes on. When the list of
+  refs itself cannot be read, only `--json` says so: a line under every
+  land would give nothing to act on. `--json` adds `other_refs: [{ref,
+  changesets}]`, and `other_refs_checked: false` after a failed request.
+  On a server that does not count squashes there is no list and no line:
+  the lower ref's landed commits would look unlanded.
+- All the lookups of one command share one limit of 5 seconds. A lookup
+  past it is not sent, or is cut off, and counts as failed. So on a slow or
+  hung server the notes add at most 5 seconds to a merge or a land. The
+  merge request itself and the reads a squash needs keep their own, longer
+  limits.
 
 The look costs two log requests, three when the target has more than 64
 changesets since P. When it finds a pair it reads three diffs (P to C, C to
@@ -2297,7 +2362,7 @@ sharing the object cache ([ADR 0133](adr/0133-workspaces.md)):
 |---|---|
 | `leep workspace add [PATH] [-c NAME [--at REV] \| -b NAME]` | A new folder (default beside the origin, the first working copy, named after it: `../<origin>-<branch>`). `-c` creates the branch on the server at this working copy's base (or `--at`), `-b` takes an existing one, neither keeps this working copy's ref; the branch is always printed. Carries over the server, the sparse paths (`--prefix`, `--full` to change them), `author`, the `commit` and `land` settings and a private mark; never a token. It gets a new session key in its `.leep/agent.json` (`--session KEY` to choose it), so every command run there is that session's. `--json`: `{path, target_ref, created_branch, base, written, session, prefixes, private, token_source, agent_token_not_copied, config_token_not_copied, warnings}`. A failure leaves no folder; a branch `-c` made stays, and the error says so. |
 | `leep workspace list` | The origin and its workspaces: path, ref, base, `clean`, `changes`, `busy` (another command at work there), `missing` or `unreadable` (its `.leep` cannot be read). |
-| `leep workspace remove PATH [--force]` | Delete a workspace `add` made, and end its session if `add` made the key. Refuses while it holds work that exists nowhere else: uncommitted changes, conflicts, stashes, ignored or untracked files (a few are named), a base not landed on its branch or the origin's ref, or a branch gone from the server. It moves the folder out of sight first and checks it again there; a file changed meanwhile puts it back. `--force` deletes anyway, but never a folder `add` did not make, the one you are in, one holding another working copy or a mounted file system, and never a folder it could not first move out of sight. |
+| `leep workspace remove PATH [--force]` | Delete a workspace `add` made, and end its session if `add` made the key. Refuses while it holds work that exists nowhere else: uncommitted changes, conflicts, stashes, ignored or untracked files or ones whose name is not UTF-8 (a few are named, escaped), a base not landed on its branch or the origin's ref, or a branch gone from the server. It moves the folder out of sight first and checks it again there; a file changed meanwhile puts it back. `--force` deletes anyway, but never a folder `add` did not make, the one you are in, one holding another working copy or a mounted file system, and never a folder it could not first move out of sight. |
 
 If the origin uses an agent token of its own (`leep env set
 --token-stdin`), the new folder does not share it and uses `LEEP_TOKEN` or
@@ -2353,6 +2418,22 @@ leave one that a commit would record. `status`, `commit` and `amend` now
 warn about a new file of that shape next to a tracked `NAME`, but still
 list and commit it and never delete it: delete it yourself unless it is
 yours.
+
+Where the target has a file and the working copy has a folder of that
+name (say a tracked folder `d` becomes a file `d`), a checkout removes the
+folder, if it is empty once the tracked files it removes are gone, and
+writes the file. If the folder holds anything else (an untracked or
+ignored file, an empty folder those removals do not prune, a file whose
+name is not UTF-8), the checkout refuses before writing anything,
+`--force` too, and names what is there: `d is a folder here, where ID has
+a file, and it holds files this checkout does not remove: ...; nothing was
+written`. It looks again after the downloads, so a file put there
+meanwhile stops it the same way. A file put there after it began writing
+is kept too, but stops the checkout part way, as an edit made then does. A checkout run again to finish one
+stopped part way says instead that nothing more was written and that the
+checkout is still part way. Move those files out of the folder and run it
+again. Before, such a checkout was refused even with only tracked files in
+the folder, and `--force` stopped part way with `Is a directory`.
 
 A command that moves the working copy checks your files for local changes
 first, then downloads what it will write, which can take minutes. A file
