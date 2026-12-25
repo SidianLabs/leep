@@ -316,6 +316,7 @@ fn sync_with_conflicts_writes_markers_and_blocks_commit() {
         &LandArgs {
             target_ref: None,
             create: false,
+            check: false,
         },
     )
     .unwrap_err();
@@ -399,7 +400,8 @@ fn sync_moves_local_commits_and_keeps_edits() {
             &mut ctx,
             &LandArgs {
                 target_ref: None,
-                create: false
+                create: false,
+                check: false,
             }
         )
         .unwrap(),
@@ -864,6 +866,7 @@ fn amend_refuses_a_landed_base_nothing_to_do_and_conflicts() {
         &LandArgs {
             target_ref: None,
             create: false,
+            check: false,
         },
     )
     .unwrap();
@@ -1162,6 +1165,7 @@ fn resolve_takes_a_whole_side_after_a_land() {
     let land_args = LandArgs {
         target_ref: None,
         create: false,
+        check: false,
     };
     assert_eq!(land::run(&mut ctx, &land_args).unwrap(), 5);
     let marked = read(&ctx, "a.txt");
@@ -1222,6 +1226,7 @@ fn sync_binary_conflict_blocks_commit_until_resolved() {
             &LandArgs {
                 target_ref: None,
                 create: false,
+                check: false,
             },
         )
         .unwrap_err(),
@@ -1243,7 +1248,8 @@ fn sync_binary_conflict_blocks_commit_until_resolved() {
             &mut ctx,
             &LandArgs {
                 target_ref: None,
-                create: false
+                create: false,
+                check: false,
             }
         )
         .unwrap(),
@@ -1279,6 +1285,7 @@ fn land_binary_conflict_blocks_commit_until_resolved() {
     let land_args = LandArgs {
         target_ref: None,
         create: false,
+        check: false,
     };
     assert_eq!(land::run(&mut ctx, &land_args).unwrap(), 5);
     assert_eq!(ctx.wc.state.base, Some(head));
@@ -1323,6 +1330,7 @@ fn a_land_conflict_keeps_same_size_local_changes_visible() {
     let land_args = LandArgs {
         target_ref: None,
         create: false,
+        check: false,
     };
     let mut theirs = env.wc();
     let mut mine = env.wc();
@@ -1448,6 +1456,7 @@ fn same_tick_edits_after_a_rebased_land_are_seen() {
     let land_args = LandArgs {
         target_ref: None,
         create: false,
+        check: false,
     };
     assert_eq!(in_one_tick(|| land::run(&mut ctx, &land_args)).unwrap(), 0);
     assert_eq!(read(&ctx, "a.txt"), "a theirs\n");
@@ -1472,6 +1481,7 @@ fn same_tick_edits_after_a_land_conflict_are_seen() {
     let land_args = LandArgs {
         target_ref: None,
         create: false,
+        check: false,
     };
     assert_eq!(in_one_tick(|| land::run(&mut ctx, &land_args)).unwrap(), 5);
     assert_eq!(read(&ctx, "b.txt"), "b theirs\n");
@@ -1762,6 +1772,7 @@ fn land_on(target_ref: Option<&str>) -> LandArgs {
     LandArgs {
         target_ref: target_ref.map(Into::into),
         create: false,
+        check: false,
     }
 }
 
@@ -1870,6 +1881,7 @@ fn land_main(ctx: &mut Ctx) -> Result<i32, CliError> {
     let args = LandArgs {
         target_ref: None,
         create: false,
+        check: false,
     };
     land::run(ctx, &args)
 }

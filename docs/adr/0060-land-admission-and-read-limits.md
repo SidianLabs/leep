@@ -659,3 +659,34 @@ differs from the text above as follows, each for the reason given.
     unstored, within and outside a path scope, a claim that does not hold
     and a body that is not the changeset. `read_limits.rs` holds one
     check in its only permit and sheds the next before it reads anything.
+- **The client (2026-12-25).** `leep land --check` and `leep land --squash
+  --check` (docs/CLI.md, "Checking a land without landing it") differ
+  from the plan above in these ways.
+  - **Nothing to land exits 0**, as the land does, with `"would":
+    "nothing"` in `--json`. Exit 6 is for `commit`, `amend` and `stash
+    push` finding nothing to record (ADR 0034), and a check would widen it.
+  - **Local merges.** A squash check does not land clean local merges of
+    the target on the branch; it says the land would, names them in
+    `would_move_branch`, and checks the squash of the local tip. Telling a
+    clean merge from an edited one asks `POST /v1/merge` again, as the land
+    does: a clean merge is the changeset already stored, and an edited
+    one leaves the server's clean merge stored, unreferenced, before the
+    refusal, as it does before the land's.
+  - **A new squash needs review.** The check of a squash that is not
+    stored says that no review of it can exist yet, and that the land
+    would store it first and then wait for its review, without the
+    commands that ask for one, which need it stored.
+  - **Signatures and claims.** A check loads `--sign`'s key as the land
+    does, signs nothing and sends no signature: a refusal for a missing
+    one says the check cannot tell. A claim the server will not record
+    (the condition `create_claiming` goes on after) says the land would
+    store the squash without it and go on, and that the check cannot
+    tell the rest. An unstored squash's id holds the time it was made,
+    so the land's squash, and its copy, have other ids.
+  - **Tests.** `crates/leep-cli/tests/land_check.rs`, against the mock
+    server: fast-forward and moved answers with the copy the land then
+    makes, a conflict with no markers written, a refusal for review, an
+    older server sent nothing, a check under a lost land's id, a squash
+    sent unstored and refused for review, local merges left unmoved, and
+    nothing to land; every one with the refs, changesets, writes and
+    `.leep` unchanged.
