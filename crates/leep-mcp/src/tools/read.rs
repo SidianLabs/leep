@@ -727,6 +727,15 @@ fn rejections(
             if out.iter().any(|r| &r.reviewer == who) {
                 continue;
             }
+            // The server says so itself; older servers only through the
+            // review's comment, below.
+            if p.unreadable_by.contains(who) {
+                out.push(Rejected {
+                    reviewer: who.clone(),
+                    state: Rejection::Damaged,
+                });
+                continue;
+            }
             // Reviews listed `via` another changeset do not count here.
             let state = match reviews.filter(|r| r.via.is_none()) {
                 None => Rejection::Unknown,
@@ -773,6 +782,13 @@ fn review_next_step(
     if status.on_refs.contains(&status.target_ref) {
         return Some(format!(
             "It has landed on {target}: reviews decide nothing more there."
+        ));
+    }
+    if status.review_required == Some(false) {
+        return Some(format!(
+            "{target} requires no review for this changeset: a land there does not judge its \
+             reviews, so do not wait for an approval. Other land rules still apply. A land \
+             judges every changeset it adds, so ask for each one of a stack."
         ));
     }
     let names = |which: &dyn Fn(&Rejection) -> bool| -> Vec<String> {
@@ -838,6 +854,20 @@ fn review_next_step(
              server's reason."
         ));
     }
+    let stuck: Vec<String> = status
+        .paths
+        .iter()
+        .filter(|p| p.rule == "pending" && p.approvable == Some(false))
+        .map(|p| one_line(p.path.as_str()))
+        .collect();
+    if !stuck.is_empty() && !status.approved {
+        return Some(format!(
+            "Nobody can approve {} now: none of the owners each path lists may review it (no \
+             reviewing token or grant, or of the author's lineage). Waiting will not help; tell \
+             a maintainer, who can change the owners or who may review.",
+            stuck.join(", ")
+        ));
+    }
     (!status.approved).then(|| {
         format!(
             "It cannot land on {target} yet: the blocked paths wait for an approval (each \
@@ -881,6 +911,35 @@ mod tests {
 
     fn step(st: &ReviewStatusResponse, r: Option<&ReviewsResponse>) -> String {
         review_next_step(st, &rejections(st, r), "c0ffee").unwrap()
+    }
+
+    #[test]
+    fn a_ref_requiring_no_review_says_not_to_wait() {
+        let mut st = status("pending", &[]);
+        st.review_required = Some(false);
+        let s = step(&st, None);
+        assert!(s.contains("requires no review"), "{s}");
+        assert!(s.contains("ask for each one of a stack"), "{s}");
+    }
+
+    #[test]
+    fn a_path_nobody_can_approve_is_said_at_once() {
+        let mut st = status("pending", &[]);
+        st.paths[0].owners = vec!["ghost".into()];
+        st.paths[0].approvable = Some(false);
+        let s = step(&st, None);
+        assert!(s.starts_with("Nobody can approve a.rs now"), "{s}");
+        st.paths[0].approvable = Some(true);
+        assert!(step(&st, None).contains("leep_review_request"));
+    }
+
+    #[test]
+    fn the_server_naming_an_unreadable_review_needs_no_review_list() {
+        let mut st = status("rejected", &["bo"]);
+        st.paths[0].unreadable_by = vec!["bo".into()];
+        let got = rejections(&st, None);
+        assert_eq!(got[0].state, Rejection::Damaged);
+        assert!(step(&st, None).contains("cannot read the stored review of bo"));
     }
 
     #[test]

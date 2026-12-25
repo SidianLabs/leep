@@ -3456,3 +3456,106 @@ async fn a_damaged_rejection_does_not_bring_back_an_older_approval() {
         assert_eq!(r.error(), needs_review(z, "src/a.rs", want), "{case}");
     }
 }
+
+/// `review_required` and the land agree, for a table of policies and refs:
+/// where the field says so, a land of the unreviewed changeset is refused
+/// for review, and elsewhere it is not; once the ref holds the changeset
+/// the field is false.
+#[tokio::test]
+async fn review_required_agrees_with_the_land() {
+    let policies: [&'static str; 3] = [
+        r#"{ "refs": ["main"] }"#,
+        r#"{ "refs": ["main", "release/1"] }"#,
+        r#"{ "refs": [] }"#,
+    ];
+    for policy in policies {
+        for target in ["main", "release/1", "dev"] {
+            let api = Api::with(policy);
+            let base = api.commit(&[], &[("a", Some("0\n"))]).await;
+            assert!(api
+                .repo
+                .meta()
+                .cas_ref(target, None, Some(base))
+                .await
+                .unwrap());
+            let c = api.commit(&[base], &[("a", Some("1\n"))]).await;
+            let st = api.status_on(c, target).await;
+            let required = st.review_required.expect("a current server says");
+            let r = api.land_on(c, target, "alice").await;
+            let refused = r.status == StatusCode::UNPROCESSABLE_ENTITY
+                && r.error().contains(NEEDS_REVIEW_MARKER);
+            assert_eq!(
+                required,
+                refused,
+                "{policy} {target}: {} {}",
+                r.status,
+                String::from_utf8_lossy(&r.body)
+            );
+            if required {
+                assert!(!st.approved);
+                api.approve(c, "bob").await;
+                let r = api.land_on(c, target, "alice").await;
+                assert_eq!(r.status, StatusCode::OK, "{}", r.error());
+            } else {
+                assert_eq!(r.status, StatusCode::OK, "{}", r.error());
+            }
+            // Held by the ref now: nothing is judged there any more.
+            let st = api.status_on(c, target).await;
+            assert_eq!(st.review_required, Some(false), "{policy} {target}");
+        }
+    }
+}
+
+/// A review row that cannot be read is named in `unreadable_by` (and still
+/// in `rejected_by`, as the land counts it), with the land's refusal
+/// naming the same reviewer, and marked in the request's verdicts.
+#[tokio::test]
+async fn status_names_the_reviews_that_cannot_be_read() {
+    let api = Api::with(POLICY);
+    let c = api.commit(&[], &[("a", Some("1\n"))]).await;
+    let asked = api
+        .post(
+            "/v1/review-requests",
+            "carol",
+            &CreateReviewRequest {
+                changeset: c,
+                target_ref: "main".into(),
+                reviewers: vec!["mallory".into(), "bob".into()],
+                message: String::new(),
+            },
+        )
+        .await;
+    assert_eq!(asked.status, StatusCode::OK, "{}", asked.error());
+    assert_eq!(
+        api.review(c, "bob", Verdict::Reject).await.status,
+        StatusCode::OK
+    );
+    api.approve(c, "mallory").await;
+    damage_review(&api, c, "mallory", true).await;
+
+    let st = api.status(c).await;
+    let p = &st.paths[0];
+    assert_eq!(p.rejected_by, ["bob", "mallory"]);
+    assert_eq!(p.unreadable_by, ["mallory"]);
+    let r = api.land(c, "alice").await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        r.error()
+            .contains("has a review by mallory that cannot be read"),
+        "{}",
+        r.error()
+    );
+
+    let listed: ReviewRequestsResponse = api
+        .get(&format!("/v1/review-requests?changeset={c}"))
+        .await
+        .json();
+    let verdicts = &listed.requests[0].verdicts;
+    let by = |n: &str| verdicts.iter().find(|v| v.reviewer == n).unwrap();
+    assert!(by("mallory").unreadable);
+    assert!(!by("bob").unreadable);
+
+    // A new verdict rewrites the row: nothing unreadable is left.
+    api.approve(c, "mallory").await;
+    assert!(api.status(c).await.paths[0].unreadable_by.is_empty());
+}

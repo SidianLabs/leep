@@ -240,10 +240,13 @@ mod tests {
 
     fn status(c: ChangesetId, approved: bool, rule: &str, owners: &[&str]) -> ReviewStatusResponse {
         ReviewStatusResponse {
+            review_required: None,
             changeset: c,
             target_ref: "main".into(),
             approved,
             paths: vec![PathReview {
+                approvable: None,
+                unreadable_by: Vec::new(),
                 path: RepoPath::new("src/a.rs").unwrap(),
                 rule: rule.into(),
                 owners: owners.iter().map(|s| s.to_string()).collect(),

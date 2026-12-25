@@ -62,9 +62,9 @@
 //! | GET  | `/v1/changesets/{id}/signatures` | – | [`SignaturesResponse`] (trusted signatures, re-verified on read) |
 //! | POST | `/v1/changesets/{id}/reviews` | [`AddReviewRequest`] | [`AddReviewResponse`] (the reviewer is the token's name, or the body's `reviewer` for a `review_for` token and 403 for any other; 400 without authentication; 404 if the changeset is unknown) |
 //! | GET  | `/v1/changesets/{id}/reviews` | – | [`ReviewsResponse`] |
-//! | GET  | `/v1/changesets/{id}/review-status?ref=main` | – | [`ReviewStatusResponse`] (`ref` defaults to `main`) |
+//! | GET  | `/v1/changesets/{id}/review-status?ref=main` | – | [`ReviewStatusResponse`] (`ref` defaults to `main`; `review_required` says whether a land of this one changeset there is judged by its reviews, from the land's own policy; `unreadable_by` names the stored reviews that cannot be read, which count as rejections; `approvable`, for a write token only, says per owned path whether an owner may approve it now) |
 //! | POST | `/v1/review-requests` | [`CreateReviewRequest`] | [`CreateReviewRequestResponse`] (ask for a review of `changeset` before it lands on `target_ref`; the requester is the token's name; `reviewers` must be tokens that may review, and default to the owners of the paths the changeset still needs approved; an open request of the same requester, changeset, ref and reviewers is answered instead of a second one; 400 without authentication; 404 if the changeset is unknown, or `target_ref` is missing and no land policy covers it; 400 `too_many_review_requests` when the requester already has 100 open; ADR 0086) |
-//! | GET  | `/v1/review-requests?reviewer=n&requester=n&changeset=id&ref=r&state=s&open=bool&before=id&limit=n` | – | [`ReviewRequestsResponse`] (newest first; `reviewer` matches requests that name it and requests open to any reviewer made by someone else; `state` is `open`, `landed` or `withdrawn`, `open=true` is `state=open` and `open=false` every closed state; `limit` defaults to 50, capped at 500; `before` pages by id; ADR 0086) |
+//! | GET  | `/v1/review-requests?reviewer=n&requester=n&changeset=id&ref=r&state=s&open=bool&before=id&limit=n` | – | [`ReviewRequestsResponse`] (newest first; `reviewer` matches requests that name it and requests open to any reviewer made by someone else; `state` is `open`, `landed` or `withdrawn`, `open=true` is `state=open` and `open=false` every closed state; `limit` defaults to 50, capped at 500; `before` pages by id; `requester=me` and `reviewer=me` name the caller, always, so a token really named `me` is found that way only by itself (others list without the filter and read `requester`), the answer's `me` names who that was, and without authentication it is 400; advertised as [`FEATURE_REVIEW_REQUESTS_ME`]; ADR 0086) |
 //! | GET  | `/v1/review-requests/{id}` | – | [`ReviewRequestEntry`] (404 if unknown) |
 //! | POST | `/v1/review-requests/{id}/withdraw` | – | [`ReviewRequestEntry`] (only its requester may; 403 otherwise; a request no longer open is answered as it is) |
 //!
@@ -864,6 +864,10 @@ pub const FEATURE_LAND_ID: &str = "land-id";
 /// (ADR 0058).
 pub const FEATURE_INDEXING_RETRY: &str = "indexing-retry";
 
+/// `GET /v1/review-requests` takes `requester=me` and `reviewer=me` as the
+/// calling token's own name. A server without it reads `me` as a name.
+pub const FEATURE_REVIEW_REQUESTS_ME: &str = "review-requests-me";
+
 /// In [`ReadyResponse::features`]: the server rescues condemned changesets
 /// before it writes anything that names them, so a changeset garbage
 /// collection may run beside it (ADR 0059).
@@ -1377,6 +1381,22 @@ pub struct PathReview {
     /// file with the `carry identical` line. Older servers leave it out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub carry_source: Option<String>,
+    /// The names in `rejected_by` whose stored review cannot be read. A
+    /// land counts such a review as a rejection until its reviewer gives a
+    /// verdict again, and names them in its refusal. Older servers leave it
+    /// out.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unreadable_by: Vec<String>,
+    /// For a path still pending or rejected that has owners, whether at
+    /// least one of them may approve it now: a write token that may review,
+    /// or a delegated identity with the review grant, outside the author's
+    /// lineage. Only for a caller with a write token, which can learn the
+    /// same by naming the owners in `POST /v1/review-requests`. Absent means
+    /// not known: a read token, a path without owners (any reviewer), a
+    /// path already approved, a server without authentication, or an older
+    /// server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approvable: Option<bool>,
 }
 
 /// One changeset a judged changeset names as its origin
@@ -1447,6 +1467,15 @@ pub struct ReviewStatusResponse {
     /// or already holds the changeset. Older servers leave it out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refused: Option<String>,
+    /// Whether a land of this one changeset on `target_ref` is judged by
+    /// its reviews: the land policy requires review on the ref, and the
+    /// ref does not hold the changeset yet. When false, `approved` decides
+    /// nothing and nobody needs to be waited for; other land rules
+    /// (signatures, checks, protected refs) still apply. A land judges
+    /// every changeset the ref would gain, so for a stack ask for each.
+    /// Absent from older servers: not known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_required: Option<bool>,
 }
 
 /// `POST /v1/review-requests`: ask for a review (ADR 0086).
@@ -1549,6 +1578,11 @@ pub struct RequestVerdict {
     /// Unix seconds when the server stored it.
     #[serde(default)]
     pub timestamp: i64,
+    /// The stored row cannot be read: listed as a rejection, as a land
+    /// counts it, until the reviewer gives a verdict again. Older servers
+    /// leave it out.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unreadable: bool,
 }
 
 /// Most paths a [`ReviewRequestEntry`] lists.
@@ -1564,6 +1598,10 @@ pub struct ReviewRequestsResponse {
     /// Pass as `before` for the next page; absent on the last.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next: Option<u64>,
+    /// The caller's own name, when `requester=me` or `reviewer=me` asked
+    /// for it ([`FEATURE_REVIEW_REQUESTS_ME`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub me: Option<String>,
 }
 
 /// `POST /v1/sessions` (ADR 0095): declare the caller's session of
@@ -3815,6 +3853,7 @@ mod tests {
         let with = ReviewRequestEntry {
             outcome: Some(ReviewOutcome::Rejected),
             verdicts: vec![RequestVerdict {
+                unreadable: false,
                 reviewer: "bo".into(),
                 verdict: Verdict::Reject,
                 comment: "why".into(),
@@ -3843,6 +3882,57 @@ mod tests {
         }))
         .unwrap();
         assert!(!r.existing);
+    }
+
+    /// The fields agents read to know what to wait for: absent from older
+    /// servers (read as not known), and left out when unset.
+    #[test]
+    fn review_status_for_agents_shapes() {
+        let old: ReviewStatusResponse = serde_json::from_value(serde_json::json!({
+            "changeset": ChangesetId(Hash::of_blob(b"x")).to_string(),
+            "target_ref": "main", "approved": false,
+            "paths": [{ "path": "a", "rule": "pending", "owners": [], "approved_by": [] }]
+        }))
+        .unwrap();
+        assert_eq!(old.review_required, None);
+        assert!(old.paths[0].unreadable_by.is_empty());
+        assert_eq!(old.paths[0].approvable, None);
+        let v = serde_json::to_value(&old).unwrap();
+        assert!(v.get("review_required").is_none());
+        assert!(v["paths"][0].get("unreadable_by").is_none());
+        assert!(v["paths"][0].get("approvable").is_none());
+        let mut new = old.clone();
+        new.review_required = Some(false);
+        new.paths[0].unreadable_by = vec!["bo".into()];
+        new.paths[0].approvable = Some(false);
+        let v = serde_json::to_value(&new).unwrap();
+        assert_eq!(v["review_required"], false);
+        assert_eq!(v["paths"][0]["unreadable_by"], serde_json::json!(["bo"]));
+        assert_eq!(v["paths"][0]["approvable"], false);
+        assert_eq!(
+            serde_json::from_value::<ReviewStatusResponse>(v).unwrap(),
+            new
+        );
+
+        let list: ReviewRequestsResponse =
+            serde_json::from_value(serde_json::json!({ "requests": [] })).unwrap();
+        assert_eq!(list.me, None);
+        let v = serde_json::to_value(ReviewRequestsResponse {
+            me: Some("ada".into()),
+            ..list
+        })
+        .unwrap();
+        assert_eq!(v["me"], "ada");
+        let verdict: RequestVerdict = serde_json::from_value(serde_json::json!({
+            "reviewer": "bo", "verdict": "reject"
+        }))
+        .unwrap();
+        assert!(!verdict.unreadable);
+        assert!(serde_json::to_value(&verdict)
+            .unwrap()
+            .get("unreadable")
+            .is_none());
+        assert!(crate::version::FEATURES.contains(&FEATURE_REVIEW_REQUESTS_ME));
     }
 
     #[test]

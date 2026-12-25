@@ -23,6 +23,8 @@ struct Data {
     queries: Vec<Vec<(String, String)>>,
     /// Who has approved each request's changeset, by request id.
     approved: std::collections::HashMap<u64, Vec<String>>,
+    /// Takes `requester=me` as the caller, `ada`, as a current server does.
+    takes_me: bool,
 }
 
 type Shared = Arc<Mutex<Data>>;
@@ -150,6 +152,18 @@ async fn list(
 ) -> Json<ReviewRequestsResponse> {
     let mut d = d.lock().unwrap();
     d.queries.push(q.clone());
+    let mut me = None;
+    let q: Vec<(String, String)> = q
+        .into_iter()
+        .map(|(k, v)| {
+            if d.takes_me && v == "me" && (k == "requester" || k == "reviewer") {
+                me = Some("ada".to_string());
+                (k, "ada".to_string())
+            } else {
+                (k, v)
+            }
+        })
+        .collect();
     let get = |k: &str| q.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
     let requests = d
         .requests
@@ -164,6 +178,7 @@ async fn list(
         })
         .collect();
     Json(ReviewRequestsResponse {
+        me,
         requests,
         next: None,
     })
@@ -172,6 +187,7 @@ async fn list(
 /// Every changeset is approved here.
 async fn approved(Path(id): Path<ChangesetId>) -> Json<ReviewStatusResponse> {
     Json(ReviewStatusResponse {
+        review_required: None,
         changeset: id,
         target_ref: "main".into(),
         approved: true,
@@ -345,14 +361,28 @@ fn mine_lists_recent_requests() {
     // The newer request was made just now, the first long ago.
     data.lock().unwrap().requests[0].created = 1_760_000_000;
     let day = Some(now - 86_400);
-    let (resp, _, older) =
-        review_request::recent_requests(&env.client, "ada", true, false, 50, day).unwrap();
+    let (resp, _, older) = review_request::recent_requests(
+        &env.client,
+        &mut review_request::Me::Named("ada".into()),
+        true,
+        false,
+        50,
+        day,
+    )
+    .unwrap();
     let ids: Vec<u64> = resp.requests.iter().map(|e| e.request.id).collect();
     assert_eq!(ids, [2]);
     assert!(older);
     assert_eq!(resp.next, None);
-    let (resp, _, older) =
-        review_request::recent_requests(&env.client, "ada", true, false, 50, None).unwrap();
+    let (resp, _, older) = review_request::recent_requests(
+        &env.client,
+        &mut review_request::Me::Named("ada".into()),
+        true,
+        false,
+        50,
+        None,
+    )
+    .unwrap();
     assert_eq!(resp.requests.len(), 2);
     assert!(!older);
     // The command itself, with its default window.
@@ -531,4 +561,38 @@ fn inbox_wait_long_polls_the_server() {
         !q.iter().any(|(k, _)| k == "wait" || k == "unanswered"),
         "{q:?}"
     );
+}
+
+/// Listing as the caller (`requester=me`): a server that takes it names the
+/// caller and is asked once; one that read `me` as a name (no `me` in the
+/// answer) is asked who this is, and the listing is made again by name.
+#[test]
+fn me_is_named_by_the_server_or_by_whoami() {
+    for takes_me in [true, false] {
+        let (url, data) = start(true);
+        data.lock().unwrap().takes_me = takes_me;
+        let env = Env::new(&url);
+        let r = env.remote(false);
+        review_request::request(&r, &ask("@", &[], None)).unwrap();
+        data.lock().unwrap().queries.clear();
+        let mut me = review_request::Me::Caller;
+        let (resp, _, _) =
+            review_request::recent_requests(&env.client, &mut me, true, false, 50, None).unwrap();
+        assert_eq!(resp.requests.len(), 1, "takes_me {takes_me}");
+        assert_eq!(me, review_request::Me::Named("ada".into()));
+        let asked: Vec<String> = data
+            .lock()
+            .unwrap()
+            .queries
+            .iter()
+            .map(|q| {
+                q.iter()
+                    .find(|(k, _)| k == "requester")
+                    .map(|(_, v)| v.clone())
+                    .unwrap()
+            })
+            .collect();
+        let want: &[&str] = if takes_me { &["me"] } else { &["me", "ada"] };
+        assert_eq!(asked, want, "takes_me {takes_me}");
+    }
 }

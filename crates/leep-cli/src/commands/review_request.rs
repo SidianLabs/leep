@@ -248,7 +248,7 @@ fn window_text(secs: u64) -> String {
 }
 
 pub fn inbox(r: &Remote, args: &InboxArgs) -> Result<i32> {
-    let me = r.client.whoami()?.name.ok_or_else(|| {
+    let mut me = Me::of(r.client)?.ok_or_else(|| {
         CliError::new(
             crate::error::ErrorKind::Auth,
             "review requests need a token, and none is set",
@@ -261,10 +261,10 @@ pub fn inbox(r: &Remote, args: &InboxArgs) -> Result<i32> {
     let cutoff = window.map(|w| now_secs().saturating_sub(w as i64));
     let (resp, hidden, code) = match args.wait {
         None => {
-            let (resp, hidden) = inbox_page(r, args, &me, cutoff)?;
+            let (resp, hidden) = inbox_page(r, args, &mut me, cutoff)?;
             (resp, hidden, exit::OK)
         }
-        Some(secs) => wait_for_inbox(r, args, &me, cutoff, &Backoff::waiting(secs))?,
+        Some(secs) => wait_for_inbox(r, args, &mut me, cutoff, &Backoff::waiting(secs))?,
     };
     let (hidden, older) = hidden;
     if r.json {
@@ -286,7 +286,7 @@ pub fn inbox(r: &Remote, args: &InboxArgs) -> Result<i32> {
         );
     }
     for e in &resp.requests {
-        for line in entry_lines(e, Some(&me)) {
+        for line in entry_lines(e, me.name()) {
             outln!("{line}");
         }
         // Why it was rejected, so the author need not ask `review list`.
@@ -328,7 +328,7 @@ fn now_secs() -> i64 {
 fn inbox_page(
     r: &Remote,
     args: &InboxArgs,
-    me: &str,
+    me: &mut Me,
     cutoff: Option<i64>,
 ) -> Result<(ReviewRequestsResponse, (usize, bool))> {
     let (resp, hidden, older) = recent_requests(
@@ -347,13 +347,51 @@ fn inbox_page(
 /// and whether any such were met.
 pub fn recent_requests(
     client: &crate::client::Client,
-    me: &str,
+    me: &mut Me,
     mine: bool,
     all: bool,
     limit: usize,
     cutoff: Option<i64>,
 ) -> Result<(ReviewRequestsResponse, usize, bool)> {
     listed_requests(client, me, mine, all, limit, None, cutoff)
+}
+
+/// Whose requests a listing is about: a name, or the caller as the server
+/// knows its token (`requester=me`, `reviewer=me`), named by the first
+/// page's `me`. Saves the `whoami` a listing would otherwise ask first.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Me {
+    Named(String),
+    Caller,
+}
+
+impl Me {
+    /// [`Me::Caller`] when the server takes `me`
+    /// ([`leep_core::api::FEATURE_REVIEW_REQUESTS_ME`]) and a token is set;
+    /// else the token's name from `whoami`, `None` without one.
+    pub fn of(client: &crate::client::Client) -> Result<Option<Me>> {
+        let takes_me = client.has_token()
+            && client.known_features().is_ok_and(|f| {
+                f.iter()
+                    .any(|f| f == leep_core::api::FEATURE_REVIEW_REQUESTS_ME)
+            });
+        if takes_me {
+            return Ok(Some(Me::Caller));
+        }
+        Ok(client.whoami()?.name.map(Me::Named))
+    }
+
+    /// The name, once known.
+    pub fn name(&self) -> Option<&str> {
+        match self {
+            Me::Named(n) => Some(n),
+            Me::Caller => None,
+        }
+    }
+
+    fn query(&self) -> &str {
+        self.name().unwrap_or("me")
+    }
 }
 
 /// Requests listed per inbox when no limit is given.
@@ -369,7 +407,7 @@ const INBOX_PAGES: usize = 10;
 /// the list and how many answered requests were left out.
 pub fn waiting_requests(
     client: &crate::client::Client,
-    me: &str,
+    me: &mut Me,
     mine: bool,
     all: bool,
     limit: usize,
@@ -386,7 +424,7 @@ pub fn waiting_requests(
 /// so the first one ends the listing, and the third value says one was met.
 fn listed_requests(
     client: &crate::client::Client,
-    me: &str,
+    me: &mut Me,
     mine: bool,
     all: bool,
     limit: usize,
@@ -394,7 +432,10 @@ fn listed_requests(
     cutoff: Option<i64>,
 ) -> Result<(ReviewRequestsResponse, usize, bool)> {
     let limit = limit.max(1);
-    let mut base = vec![(if mine { "requester" } else { "reviewer" }, me.to_string())];
+    let mut base = vec![(
+        if mine { "requester" } else { "reviewer" },
+        me.query().to_string(),
+    )];
     if !all {
         base.push(("open", "true".into()));
     }
@@ -407,6 +448,7 @@ fn listed_requests(
         }
     }
     let mut out = ReviewRequestsResponse {
+        me: None,
         requests: Vec::new(),
         next: None,
     };
@@ -418,6 +460,24 @@ fn listed_requests(
             query.push(("before", b.to_string()));
         }
         let page = client.review_requests(&query)?;
+        if *me == Me::Caller {
+            match &page.me {
+                Some(name) => *me = Me::Named(name.clone()),
+                // The server read `me` as a name after all: ask who this
+                // is, and list again by name.
+                None => {
+                    let name = client.whoami()?.name.ok_or_else(|| {
+                        CliError::new(
+                            crate::error::ErrorKind::Auth,
+                            "review requests need a token, and none is set",
+                        )
+                    })?;
+                    *me = Me::Named(name);
+                    return listed_requests(client, me, mine, all, limit, wait, cutoff);
+                }
+            }
+        }
+        let name = me.query().to_string();
         // Only the first page waits.
         query_wait_done(&mut base);
         for e in page.requests {
@@ -427,7 +487,7 @@ fn listed_requests(
             }
             // What waits for you is what you have not answered yet. A
             // withdrawn verdict is no answer, so the request comes back.
-            if filter && answered_by(&e, me) {
+            if filter && answered_by(&e, &name) {
                 hidden += 1;
             } else if out.requests.len() < limit {
                 out.requests.push(e);
@@ -465,7 +525,7 @@ const LONG_POLL: Duration = Duration::from_secs(30);
 fn wait_for_inbox(
     r: &Remote,
     args: &InboxArgs,
-    me: &str,
+    me: &mut Me,
     cutoff: Option<i64>,
     b: &Backoff,
 ) -> Result<(ReviewRequestsResponse, (usize, bool), i32)> {
@@ -966,6 +1026,7 @@ mod tests {
             changed: 0,
             outcome: Some(ReviewOutcome::Pending),
             verdicts: vec![RequestVerdict {
+                unreadable: false,
                 reviewer: "rhea".into(),
                 verdict: Verdict::Approve,
                 comment: "fine by me".into(),
@@ -986,6 +1047,7 @@ mod tests {
         e.verdicts.insert(
             0,
             RequestVerdict {
+                unreadable: false,
                 reviewer: "bo".into(),
                 verdict: Verdict::Reject,
                 comment: "tests missing\n\nadd one for the empty case".into(),

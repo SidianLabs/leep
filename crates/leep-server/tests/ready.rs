@@ -104,7 +104,7 @@ async fn ready_with_working_stores() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
         String::from_utf8(body).unwrap(),
-        r#"{"status":"ready","features":["land-id","indexing-retry","changeset-rescue","land-clean-blobs","blob-batch","blob-upload-batch","landed-copies","review-overlaps","land-check","version-headers"]}"#
+        r#"{"status":"ready","features":["land-id","indexing-retry","changeset-rescue","land-clean-blobs","blob-batch","blob-upload-batch","landed-copies","review-overlaps","land-check","review-requests-me","version-headers"]}"#
     );
     // It really asked both stores, once each.
     assert_eq!(r.meta_plan.calls(Op::GetRef), 1);

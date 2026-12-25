@@ -947,13 +947,16 @@ impl ReviewService {
         let head = repo.meta().get_ref(target_ref).await?;
         let mut owners = OwnersResolver::new(repo, head).await?;
         let mut origins = Origins::default();
+        // One cache for the judging and the squash check, as a land keeps
+        // it: its `unreadable` names the reviews the land would name.
+        let mut seen = CarryCache::default();
         let (review, unread) = self
             .judge(
                 repo,
                 id,
                 target_ref,
                 &mut owners,
-                &mut CarryCache::default(),
+                &mut seen,
                 Some(&mut origins),
             )
             .await?;
@@ -976,15 +979,8 @@ impl ReviewService {
         let squash_of = if review.approved() || refused.is_some() {
             None
         } else {
-            self.squash_judged(
-                repo,
-                id,
-                target_ref,
-                &review,
-                &mut owners,
-                &mut CarryCache::default(),
-            )
-            .await?
+            self.squash_judged(repo, id, target_ref, &review, &mut owners, &mut seen)
+                .await?
         };
         if let Some(tip) = squash_of {
             origins.list.push(OriginStatus {
@@ -1028,7 +1024,6 @@ impl ReviewService {
                     },
                     owners: p.owners,
                     approved_by: p.approved_by,
-                    rejected_by: p.rejected_by,
                     carried_from: match squash_of {
                         Some(tip) if p.rule == PathRule::Pending => Some(tip),
                         _ => p.carried_from,
@@ -1044,11 +1039,65 @@ impl ReviewService {
                     ),
                     owners_files,
                     carry_source: source.map(|s| s.to_string()),
+                    unreadable_by: p
+                        .rejected_by
+                        .iter()
+                        .filter(|n| seen.unreadable.contains(*n))
+                        .cloned()
+                        .collect(),
+                    approvable: None,
+                    rejected_by: p.rejected_by,
                 })
                 .collect(),
             origins: origins.list,
             refused,
+            review_required: Some(requires_review && !landed),
         })
+    }
+
+    /// Sets `approvable` on each path of `st` still pending or rejected that
+    /// has owners: whether one of them may approve it now. An owner may when
+    /// `POST /v1/review-requests` would take it as a reviewer: a token in
+    /// `may_review`, or a delegated identity with the review grant
+    /// ([`Self::may_review`]), and not of the author's lineage. For write
+    /// callers only, who can learn the same by naming the owners there.
+    pub async fn mark_approvable(
+        &self,
+        repo: &Repo,
+        st: &mut ReviewStatusResponse,
+        may_review: &HashSet<String>,
+        siblings: bool,
+    ) -> Result<()> {
+        let author = repo
+            .created_by_through_rebases(st.changeset)
+            .await?
+            .map(|c| c.principal);
+        let mut known: HashMap<String, bool> = HashMap::new();
+        for p in &mut st.paths {
+            if !(p.rule == "pending" || p.rule == "rejected") || p.owners.is_empty() {
+                continue;
+            }
+            let mut any = false;
+            for o in &p.owners {
+                let ok = match known.get(o) {
+                    Some(ok) => *ok,
+                    None => {
+                        let may = may_review.contains(o) || self.may_review(repo, o).await?;
+                        let family = author.as_deref().is_some_and(|a| {
+                            crate::review_lineage::refusal_text(o, a, siblings).is_some()
+                        });
+                        known.insert(o.clone(), may && !family);
+                        may && !family
+                    }
+                };
+                if ok {
+                    any = true;
+                    break;
+                }
+            }
+            p.approvable = Some(any);
+        }
+        Ok(())
     }
 }
 
