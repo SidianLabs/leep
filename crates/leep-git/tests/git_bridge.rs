@@ -1165,6 +1165,100 @@ async fn export_follows_the_recorded_style() {
     );
 }
 
+/// An import that moves a ref while a sweep runs rescues the rebase chains
+/// of the new head's landed-copy window, as any ref move does (ADR 0059
+/// root 3): `x`, a copy of the copy `m` of `o`, comes into `main`'s window
+/// through a git commit on it, so `m` and `o`, condemned while no head's
+/// window held `x`, must be rescued, though neither is an ancestor of the
+/// head.
+#[tokio::test]
+async fn an_import_rescues_the_chains_its_ref_move_brings_in() {
+    use leep_core::api::RebaseResponse;
+    use leep_core::MetaStore;
+    use leep_derive::changeset_gc::{fence_flag_key, CS_CONDEMNED, CS_RESCUE, GC_FENCE_ACTIVE};
+
+    let blobs = Arc::new(MemoryBlobStore::new());
+    let meta = Arc::new(MemoryMetaStore::new());
+    let repo = Repo::new(blobs.clone(), meta.clone());
+    let make = |parent: Option<ChangesetId>, name: &'static str, t: i64| {
+        let repo = repo.clone();
+        async move {
+            let data = Bytes::from(format!("{name}\n"));
+            let content = repo.put_blob(data.clone()).await.unwrap();
+            repo.create_changeset(Changeset {
+                parents: parent.into_iter().collect(),
+                author: "agent".into(),
+                timestamp: t,
+                message: name.into(),
+                changes: BTreeMap::from([(
+                    RepoPath::new(format!("{name}.txt")).unwrap(),
+                    FileChange::Modify {
+                        content,
+                        kind: FileKind::Regular,
+                        size: data.len() as u64,
+                    },
+                )]),
+                extra: BTreeMap::new(),
+            })
+            .await
+            .unwrap()
+        }
+    };
+    let base = make(None, "base", 0).await;
+    let a = make(Some(base), "a", 1).await;
+    let b = make(Some(a), "b", 2).await;
+    let o = make(Some(base), "o", 3).await;
+    let copy = |cs: ChangesetId, onto: ChangesetId| {
+        let repo = repo.clone();
+        async move {
+            match repo.rebase(cs, onto).await.unwrap() {
+                RebaseResponse::Rebased { id } => id,
+                other => panic!("{other:?}"),
+            }
+        }
+    };
+    let m = copy(o, a).await;
+    let x = copy(m, b).await;
+    assert!(meta.cas_ref("main", None, Some(b)).await.unwrap());
+
+    let out = tempfile::tempdir().unwrap();
+    let bare = out.path().join("out.git");
+    export(&repo, x, &bare, "main", &ExportOptions::default())
+        .await
+        .unwrap();
+    let work = out.path().join("work");
+    git(out.path(), &["clone", "-q", "out.git", "work"]);
+    write(&work, "y.txt", "y");
+    commit(&work, "y");
+
+    // Condemn the chain and raise the flag, as a sweep's condemn would.
+    let at = Bytes::copy_from_slice(&1_000i64.to_be_bytes());
+    for id in [m, o] {
+        meta.put_derived(CS_CONDEMNED, &id.0, at.clone())
+            .await
+            .unwrap();
+    }
+    meta.put_derived(GC_FENCE_ACTIVE, &fence_flag_key(), at.clone())
+        .await
+        .unwrap();
+
+    let repo = Repo::new(blobs, meta.clone());
+    let opts = ImportOptions {
+        set_ref: Some("main".into()),
+        ..Default::default()
+    };
+    let r = import(&repo, &work, "main", &opts).await.unwrap();
+    assert_eq!(r.commits_imported, 1, "{r:?}");
+    assert_eq!(meta.get_ref("main").await.unwrap(), r.head);
+    for id in [m, o] {
+        assert_eq!(
+            meta.get_derived(CS_RESCUE, &id.0).await.unwrap(),
+            Some(at.clone()),
+            "{id} rescued"
+        );
+    }
+}
+
 /// The git-to-leep row of an imported commit, without its leep-to-git one:
 /// what an import killed between the two left, before both went in the
 /// changeset's own write. Only the second row makes the changeset a GC root.
@@ -1389,4 +1483,80 @@ async fn an_import_during_a_collect_keeps_the_head_it_sets() {
     assert_eq!((imported.head, imported.maps_completed), (Some(head), 1));
     assert_eq!(repo.meta().get_ref("main").await.unwrap(), Some(head));
     assert_main_is_stored(&repo).await;
+}
+
+/// An export that creates its repository puts HEAD on the exported branch,
+/// not on the machine's `init.defaultBranch`, so a clone checks it out. A
+/// repository that existed keeps the HEAD its user chose.
+#[tokio::test]
+async fn an_export_puts_a_new_head_on_its_branch_and_keeps_a_chosen_one() {
+    let blobs = Arc::new(MemoryBlobStore::new());
+    let meta = Arc::new(MemoryMetaStore::new());
+    let repo = Repo::new(blobs, meta);
+    let make = |parent: Option<ChangesetId>, name: &'static str| {
+        let repo = repo.clone();
+        async move {
+            let data = Bytes::from(format!("{name}\n"));
+            let content = repo.put_blob(data.clone()).await.unwrap();
+            repo.create_changeset(Changeset {
+                parents: parent.into_iter().collect(),
+                author: "agent".into(),
+                timestamp: 0,
+                message: name.into(),
+                changes: BTreeMap::from([(
+                    RepoPath::new(format!("{name}.txt")).unwrap(),
+                    FileChange::Modify {
+                        content,
+                        kind: FileKind::Regular,
+                        size: data.len() as u64,
+                    },
+                )]),
+                extra: BTreeMap::new(),
+            })
+            .await
+            .unwrap()
+        }
+    };
+    let a = make(None, "a").await;
+    let b = make(Some(a), "b").await;
+
+    let out = tempfile::tempdir().unwrap();
+    let bare = out.path().join("out.git");
+    // A name that is nobody's default branch.
+    export(&repo, a, &bare, "trunk", &ExportOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        git(&bare, &["symbolic-ref", "HEAD"]).trim(),
+        "refs/heads/trunk"
+    );
+    git(out.path(), &["clone", "-q", "out.git", "work"]);
+    let work = out.path().join("work");
+    assert_eq!(
+        git(&work, &["rev-parse", "--abbrev-ref", "HEAD"]).trim(),
+        "trunk"
+    );
+    assert_eq!(std::fs::read_to_string(work.join("a.txt")).unwrap(), "a\n");
+
+    // The user points HEAD elsewhere; the next export leaves it there.
+    git(&bare, &["symbolic-ref", "HEAD", "refs/heads/other"]);
+    let r = export(&repo, b, &bare, "trunk", &ExportOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        git(&bare, &["symbolic-ref", "HEAD"]).trim(),
+        "refs/heads/other"
+    );
+    assert_eq!(
+        git(&bare, &["rev-parse", "refs/heads/trunk"]).trim(),
+        r.head.unwrap().to_string()
+    );
+
+    // A branch git cannot name creates no repository.
+    let none = out.path().join("none.git");
+    let err = export(&repo, a, &none, "bad..name", &ExportOptions::default())
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("bad..name"), "{err}");
+    assert!(!none.exists());
 }

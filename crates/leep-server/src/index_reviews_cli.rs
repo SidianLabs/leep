@@ -4,7 +4,8 @@
 //!
 //! Exit codes: 0 done; 1 the index cannot be trusted yet (any index rows
 //! written stay, unused without the marker; marker, feature and guard are as
-//! before this run); 2 could not run (the feature may be recorded and the
+//! before this run, except that a review row that cannot be read also takes
+//! an earlier run's marker away); 2 could not run (the feature may be recorded and the
 //! guard set). After 1 or 2: run it again, or `--undo`.
 
 use std::sync::atomic::Ordering;
@@ -118,6 +119,37 @@ async fn run(
     let had_feature = feature.has().await?;
     feature.add().await?;
     let report = index(repo).await?;
+    let unreadable = report.undecodable.len() as u64 + report.undecodable_unlisted;
+    if unreadable > 0 {
+        // Such a review has no index row, so with a marker no decision would
+        // look its reviewer up and a rejection would be missed. That holds
+        // for a marker an earlier run (or an older build, which skipped such
+        // rows and marked anyway) left too: it is taken away. The guard and
+        // feature of an earlier run stay; this run's are undone.
+        let earlier = repo.review_index_complete().await?.is_some();
+        repo.unmark_review_index().await?;
+        if !earlier {
+            if guard == WriteGuard::Unset {
+                repo.meta().set_write_guard(REVIEW_KIND, false).await?;
+            }
+            if !had_feature {
+                feature.remove().await?;
+            }
+        }
+        eprintln!(
+            "index-reviews: {unreadable} review row(s) do not decode, and a review without its \
+             index row would be missed, so the index is not marked complete{} and decisions go on looking every \
+             reviewer up. Such a review counts as a rejection: a land that meets it is refused \
+             with a message naming its reviewer. Have that reviewer give the verdict again, which \
+             rewrites the row, then run this again",
+            if earlier {
+                " (the marker of an earlier run is taken away)"
+            } else {
+                ""
+            }
+        );
+        return Ok(EXIT_NOT_TRUSTED);
+    }
     if report.orphans_unlisted > 0 {
         // Marker, guard and feature back to how this run found them: an
         // earlier run's stay. The rows written stay too; without the marker
@@ -169,7 +201,10 @@ fn print_fill(r: &FillReport) {
         r.replaced
     );
     for key in &r.undecodable {
-        outln!("  skipped {REVIEW_KIND} {key}: it does not decode, and counts for nobody");
+        outln!(
+            "  {REVIEW_KIND} {key} does not decode: it cannot be indexed, and a decision that \
+             looks its reviewer up counts it as a rejection"
+        );
     }
     if r.undecodable_unlisted > 0 {
         outln!(
@@ -179,7 +214,9 @@ fn print_fill(r: &FillReport) {
     }
     for o in &r.orphans {
         outln!(
-            "  {REVIEW_KIND} {} by {} is of a changeset that is not stored",
+            "  {REVIEW_KIND} {} by {} is of a changeset that is not stored, or its row names \
+             another reviewer than its key (a decision finds whose key it is, if it is a \
+             tokens-file reviewer's or a live delegated one's, and counts it as a rejection)",
             o.review_key,
             o.reviewer
         );
@@ -367,5 +404,198 @@ mod tests {
             repo.meta().write_guard(REVIEW_KIND).await.unwrap(),
             WriteGuard::Unset
         );
+    }
+
+    /// A land policy over `repo` with ann and bob as reviewers, and those
+    /// delegated below `root`, and whether it lets `id` land on `main`.
+    async fn lands(repo: &Repo, id: ChangesetId) -> Result<(), String> {
+        use leep_derive::LandPolicy;
+        let rules = leep_server::review::ReviewPolicy::parse("{}")
+            .unwrap()
+            .rules;
+        let service = Arc::new(
+            leep_server::review::ReviewService::new(vec!["ann".into(), "bob".into()], rules)
+                .with_delegated_roots(vec![("root".into(), None)]),
+        );
+        leep_server::review::RequireReview::new(service, ["main".to_string()])
+            .check_land(repo, "main", None, &[id])
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    /// Ann approved and bob rejected, both on an older server (no index
+    /// rows), and bob's row is damaged. Run for the first time, index-reviews
+    /// used to mark the index complete without bob, and the land passed.
+    /// Now it stops short of the marker, the land is refused naming bob,
+    /// and once bob gave his verdict again it completes. A marker an earlier
+    /// run left (an older build that skipped such a row) is taken away.
+    #[tokio::test]
+    async fn a_review_that_cannot_be_read_keeps_the_index_from_completing() {
+        for earlier_marker in [false, true] {
+            let repo = unindexed().await;
+            let content = repo.put_blob(Bytes::from_static(b"1\n")).await.unwrap();
+            let cs = leep_core::Changeset {
+                parents: vec![],
+                author: "t".into(),
+                timestamp: 0,
+                message: "a file".into(),
+                changes: [(
+                    leep_core::RepoPath::new("a").unwrap(),
+                    leep_core::FileChange::Modify {
+                        content,
+                        kind: leep_core::FileKind::Regular,
+                        size: 2,
+                    },
+                )]
+                .into(),
+                extra: Default::default(),
+            };
+            let kept = repo.create_changeset(cs).await.unwrap();
+            // Ann's approval, as an older server stored it.
+            old_review(&**repo.meta(), kept).await;
+            let bob = review_key(kept, "bob");
+            repo.meta()
+                .put_derived(REVIEW_KIND, &bob, Bytes::from_static(b"bad"))
+                .await
+                .unwrap();
+            if earlier_marker {
+                // As an older build left it: complete, without bob. Until this
+                // build's index-reviews runs, a decision reads only ann.
+                repo.fill_review_index(&|_| ()).await.unwrap();
+                repo.mark_review_index_complete(Vec::new()).await.unwrap();
+                lands(&repo, kept).await.unwrap();
+            }
+            let feature = Recorded::default();
+            assert_eq!(
+                run(&repo, &feature, false, false).await.unwrap(),
+                EXIT_NOT_TRUSTED,
+                "earlier marker {earlier_marker}"
+            );
+            assert!(repo.review_index_complete().await.unwrap().is_none());
+            if !earlier_marker {
+                assert!(!feature.has().await.unwrap());
+                assert_eq!(
+                    repo.meta().write_guard(REVIEW_KIND).await.unwrap(),
+                    WriteGuard::Unset
+                );
+            }
+            let refused = lands(&repo, kept).await.unwrap_err();
+            assert!(
+                refused.contains("has a review by bob that cannot be read; bob must give it again"),
+                "{refused}"
+            );
+
+            // Bob says it again: the row is rewritten, the index completes,
+            // and his rejection still stands.
+            let again = Review {
+                reviewer: "bob".into(),
+                verdict: Verdict::Reject,
+                comment: String::new(),
+                timestamp: 9,
+            };
+            repo.put_review(kept, &again, leep_core::review_index::Posted::Listed)
+                .await
+                .unwrap();
+            assert_eq!(run(&repo, &feature, false, false).await.unwrap(), EXIT_DONE);
+            assert!(repo.review_index_complete().await.unwrap().is_some());
+            let refused = lands(&repo, kept).await.unwrap_err();
+            assert!(refused.contains("rejected by bob"), "{refused}");
+            let approve = Review {
+                verdict: Verdict::Approve,
+                timestamp: 10,
+                ..again
+            };
+            repo.put_review(kept, &approve, leep_core::review_index::Posted::Listed)
+                .await
+                .unwrap();
+            lands(&repo, kept).await.unwrap();
+        }
+    }
+
+    /// A rejection is stored under a reviewer's key with a body naming ann
+    /// (one damaged byte in a name still decodes): bob's, from the tokens
+    /// file, or root/rev's, a live delegated reviewer. The fill cannot match
+    /// it and keeps it as an orphan under ann's name, so the index completes;
+    /// a decision used to read only ann then, and the land passed. Now it
+    /// finds whose key the orphan's is and refuses the land naming them. The
+    /// same holds for a marker an older build wrote with that orphan. The
+    /// key of a delegated reviewer whose token has expired is not found, as
+    /// a verdict of theirs would not count either.
+    #[tokio::test]
+    async fn a_review_row_naming_another_reviewer_is_found_past_a_complete_index() {
+        let now = leep_core::store::unix_now();
+        let cases = [
+            ("bob", None, true),
+            ("root/rev", Some(now + 3600), true),
+            ("root/old", Some(now - 1), false),
+        ];
+        for (who, token, found) in cases {
+            for by_this_build in [true, false] {
+                let repo = unindexed().await;
+                if let Some(expires) = token {
+                    let row = leep_core::review::DelegatedReviewer {
+                        name: who.into(),
+                        expires,
+                        jti: format!("id-{who}"),
+                    };
+                    repo.note_delegated_reviewer(&row, &[]).await.unwrap();
+                }
+                let content = repo.put_blob(Bytes::from_static(b"1\n")).await.unwrap();
+                let cs = leep_core::Changeset {
+                    parents: vec![],
+                    author: "t".into(),
+                    timestamp: 0,
+                    message: "a file".into(),
+                    changes: [(
+                        leep_core::RepoPath::new("a").unwrap(),
+                        leep_core::FileChange::Modify {
+                            content,
+                            kind: leep_core::FileKind::Regular,
+                            size: 2,
+                        },
+                    )]
+                    .into(),
+                    extra: Default::default(),
+                };
+                let kept = repo.create_changeset(cs).await.unwrap();
+                old_review(&**repo.meta(), kept).await;
+                let wrong = Review {
+                    reviewer: "ann".into(),
+                    verdict: Verdict::Reject,
+                    comment: String::new(),
+                    timestamp: 8,
+                };
+                repo.meta()
+                    .put_derived(
+                        REVIEW_KIND,
+                        &review_key(kept, who),
+                        Bytes::from(wrong.encode()),
+                    )
+                    .await
+                    .unwrap();
+                if by_this_build {
+                    let feature = Recorded::default();
+                    assert_eq!(run(&repo, &feature, false, false).await.unwrap(), EXIT_DONE);
+                } else {
+                    let report = repo.fill_review_index(&|_| ()).await.unwrap();
+                    repo.mark_review_index_complete(report.orphans)
+                        .await
+                        .unwrap();
+                }
+                let complete = repo.review_index_complete().await.unwrap().unwrap();
+                assert_eq!(complete.orphans.len(), 1);
+                assert_eq!(complete.orphans[0].review_key, review_key(kept, who));
+                let landed = lands(&repo, kept).await;
+                let case = format!("{who}, this build {by_this_build}: {landed:?}");
+                if found {
+                    let want = format!(
+                        "has a review by {who} that cannot be read; {who} must give it again"
+                    );
+                    assert!(landed.unwrap_err().contains(&want), "{case}");
+                } else {
+                    assert!(landed.is_ok(), "{case}");
+                }
+            }
+        }
     }
 }

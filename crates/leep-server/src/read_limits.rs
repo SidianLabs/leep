@@ -34,7 +34,7 @@ pub enum ReadClass {
     /// `GET /v1/search/{rev}`, and `POST /v1/context`, which searches
     /// (ADR 0097).
     Search,
-    /// `POST /v1/land/check` (ADR 0060, section 3; not built).
+    /// `POST /v1/land/check` (ADR 0060, section 3).
     LandCheck,
     /// `GET /v1/blame/{id}`.
     Blame,
@@ -73,7 +73,7 @@ impl ReadClass {
     pub fn is_built(self) -> bool {
         matches!(
             self,
-            ReadClass::Search | ReadClass::Blame | ReadClass::LogFiltered
+            ReadClass::Search | ReadClass::LandCheck | ReadClass::Blame | ReadClass::LogFiltered
         )
     }
 }
@@ -92,6 +92,13 @@ const MAX_PERMITS: usize = 1 << 20;
 /// least one, so on a two-core host one core always serves lands and cheap
 /// reads. `available_parallelism` reads the CPU quota on Linux.
 pub fn default_search_permits() -> usize {
+    (cores() / 2).max(1)
+}
+
+/// The `land_check` class's default, as search's: half the cores, at
+/// least one. A check is one land's replay, CPU-bound, and a burst of them
+/// must not take the cores the land leader needs (ADR 0060 section 1).
+pub fn default_land_check_permits() -> usize {
     (cores() / 2).max(1)
 }
 
@@ -125,6 +132,7 @@ pub fn default_search_pool_permits(pool_size: u32) -> usize {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReadConcurrency {
     pub search: ClassLimit,
+    pub land_check: ClassLimit,
     pub blame: ClassLimit,
     pub log_filtered: ClassLimit,
 }
@@ -133,6 +141,7 @@ impl Default for ReadConcurrency {
     fn default() -> Self {
         ReadConcurrency {
             search: ClassLimit::Permits(default_search_permits()),
+            land_check: ClassLimit::Permits(default_land_check_permits()),
             blame: ClassLimit::Permits(default_blame_permits()),
             log_filtered: ClassLimit::Permits(default_log_filtered_permits()),
         }
@@ -144,6 +153,7 @@ impl ReadConcurrency {
     pub fn off() -> Self {
         ReadConcurrency {
             search: ClassLimit::Off,
+            land_check: ClassLimit::Off,
             blame: ClassLimit::Off,
             log_filtered: ClassLimit::Off,
         }
@@ -153,6 +163,7 @@ impl ReadConcurrency {
     pub fn get(&self, class: ReadClass) -> ClassLimit {
         match class {
             ReadClass::Search => self.search,
+            ReadClass::LandCheck => self.land_check,
             ReadClass::Blame => self.blame,
             ReadClass::LogFiltered => self.log_filtered,
             _ => ClassLimit::Off,
@@ -202,6 +213,7 @@ impl ReadConcurrency {
             };
             match class {
                 ReadClass::Search => out.search = limit,
+                ReadClass::LandCheck => out.land_check = limit,
                 ReadClass::Blame => out.blame = limit,
                 ReadClass::LogFiltered => out.log_filtered = limit,
                 // Off is what this server does for them already.
@@ -209,8 +221,8 @@ impl ReadConcurrency {
                 _ => {
                     return Err(format!(
                         "--read-concurrency {}: this server does not limit that class yet \
-                         (ADR 0060); only search, blame and log_filtered can be limited, \
-                         and the others only set to off",
+                         (ADR 0060); only search, land_check, blame and log_filtered can be \
+                         limited, and the others only set to off",
                         class.name()
                     ))
                 }
@@ -219,7 +231,7 @@ impl ReadConcurrency {
         Ok(out)
     }
 
-    /// `search=1,blame=2,log_filtered=4` style, for the startup log.
+    /// `search=1,land_check=1,blame=2,log_filtered=4` style, for the startup log.
     pub fn describe(&self) -> String {
         ReadClass::ALL
             .into_iter()
@@ -327,6 +339,7 @@ impl Drop for Held {
 /// The read classes of one server. Flags, so they do not reload.
 pub struct ReadLimits {
     search: Option<Arc<Class>>,
+    land_check: Option<Arc<Class>>,
     blame: Option<Arc<Class>>,
     log_filtered: Option<Arc<Class>>,
 }
@@ -339,6 +352,7 @@ impl ReadLimits {
         };
         Arc::new(ReadLimits {
             search: class(ReadClass::Search),
+            land_check: class(ReadClass::LandCheck),
             blame: class(ReadClass::Blame),
             log_filtered: class(ReadClass::LogFiltered),
         })
@@ -380,6 +394,9 @@ impl ReadLimits {
     fn class_of(&self, method: &Method, uri: &Uri) -> Option<&Arc<Class>> {
         if method == Method::POST && uri.path() == "/v1/context" {
             return self.search.as_ref();
+        }
+        if method == Method::POST && uri.path() == "/v1/land/check" {
+            return self.land_check.as_ref();
         }
         if method != Method::GET && method != Method::HEAD {
             return None;
@@ -537,11 +554,17 @@ mod tests {
         assert_eq!(both.log_filtered, ClassLimit::Off);
         assert_eq!(both.search, d.search);
         // Classes this server does not limit may be set to what it does.
-        for c in ["land_check", "diff_large"] {
-            assert_eq!(p(&[&format!("{c}=off")]).unwrap(), d, "{c}");
-            let e = p(&[&format!("{c}=4")]).unwrap_err();
-            assert!(e.contains(c) && e.contains("does not limit"), "{e}");
-        }
+        assert_eq!(
+            p(&["land_check=2"]).unwrap().land_check,
+            ClassLimit::Permits(2)
+        );
+        assert_eq!(p(&["land_check=off"]).unwrap().land_check, ClassLimit::Off);
+        assert_eq!(p(&["diff_large=off"]).unwrap(), d);
+        let e = p(&["diff_large=4"]).unwrap_err();
+        assert!(
+            e.contains("diff_large") && e.contains("does not limit"),
+            "{e}"
+        );
         for (bad, want) in [
             ("search", "CLASS=N"),
             ("search=0", "whole number"),
@@ -561,12 +584,14 @@ mod tests {
         let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
         let d = ReadConcurrency::default();
         assert_eq!(d.search, ClassLimit::Permits((cores / 2).max(1)));
+        assert_eq!(d.land_check, ClassLimit::Permits((cores / 2).max(1)));
         assert_eq!(d.blame, ClassLimit::Permits(cores.max(2)));
         assert_eq!(d.log_filtered, ClassLimit::Permits(2 * cores.max(2)));
         assert_eq!(
             d.describe(),
             format!(
-                "search={},blame={},log_filtered={}",
+                "search={},land_check={},blame={},log_filtered={}",
+                (cores / 2).max(1),
                 (cores / 2).max(1),
                 cores.max(2),
                 2 * cores.max(2)
@@ -574,7 +599,7 @@ mod tests {
         );
         assert_eq!(
             ReadConcurrency::off().describe(),
-            "search=off,blame=off,log_filtered=off"
+            "search=off,land_check=off,blame=off,log_filtered=off"
         );
     }
 
@@ -610,6 +635,7 @@ mod tests {
     fn requests_are_classified_by_route_and_filter() {
         let l = ReadLimits::new(&ReadConcurrency {
             search: ClassLimit::Permits(1),
+            land_check: ClassLimit::Permits(1),
             blame: ClassLimit::Permits(1),
             log_filtered: ClassLimit::Permits(1),
         });
@@ -634,6 +660,7 @@ mod tests {
             (Method::GET, "/v1/refs/main/checks", "log_filtered"),
             (Method::GET, "/v1/refs/review/x/overlaps", "log_filtered"),
             (Method::POST, "/v1/context", "search"),
+            (Method::POST, "/v1/land/check", "land_check"),
             (
                 Method::GET,
                 "/v1/refs/team/x/culprits?bad=a",
@@ -647,6 +674,7 @@ mod tests {
             (Method::GET, "/v1/refs/main"),
             (Method::GET, "/v1/changesets/abc/checks"),
             (Method::POST, "/v1/land"),
+            (Method::GET, "/v1/land/check"),
             (Method::GET, "/v1/searchy"),
             (Method::GET, "/v1/log/x"),
             (Method::GET, "/v1/log/x?limit=20&fields=summary"),

@@ -198,6 +198,7 @@ fn land_carries_edits_over_a_case_rename() {
     let args = LandArgs {
         target_ref: Some("main".into()),
         create: false,
+        check: false,
     };
     land::test_hook::take_warnings();
     assert_eq!(land::run(&mut ctx, &args).unwrap(), 0);

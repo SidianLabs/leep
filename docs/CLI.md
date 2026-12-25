@@ -1257,6 +1257,54 @@ not, and such a squash never will be. A recorded squash counts only once
 the operator has run `leep-server index-squash-holds` (OPERATIONS.md,
 "Upgrading", step 6). A land's replay of a stack counts no squash.
 
+### Checking a land without landing it
+
+```sh
+leep land --check --ref main
+leep land --squash --check --ref main -m "area: what"
+```
+
+asks the server what the land would answer now (`POST /v1/land/check`,
+ADR 0060 section 3), and lands, stores and moves nothing. The land's own
+refusals here come first, as for the land. No land id is made and no state
+is saved; only `.leep/notices.json` may change, as with any command that
+polls notices. A land that got no answer is checked under its id, so the
+check answers what sending it again would.
+
+| Answer | Exit | Printed |
+|---|---|---|
+| It would land | 0 | `would land ID on REF; nothing landed`, with the head it would be rebased onto, and the members it would skip |
+| Nothing to land | 0 | the land's words; `--json` says `"would": "nothing"` |
+| A conflict | 5 | `would conflict with REF (now ID) in ...; nothing landed, no markers written` |
+| Refused (review, signature, scope, tag, missing ref) | 1 or 4 | the land's message and guidance after `would be refused:` |
+| With `--squash`: a missing signature when `--sign` is given, or a claim the server will not record | 1 | `this check cannot tell ...`: the land would sign the squash first, or store it without the claim and go on |
+| The server cannot check | 1 | `this server cannot check a land without landing it; nothing was sent` |
+
+`--json` prints the land's answer with `"check": true` and `"would"`
+(`"land"`, `"nothing"` or `"conflict"`), and `uncommitted` as the land does
+when files are uncommitted; `attempts` is 0, and a landed id the server
+names is the copy the land would make, not stored. Refusals are the usual
+error JSON. A server without `land-check` in its features is never
+sent the land instead.
+
+With `--squash` the squash is made here as the land would make it and sent
+in the body, not stored (`"squashed": {"stored": false}`). Its id holds the
+time it was made, so the land makes a squash with another id, and the copy
+the check names is not the one the land would make. A squash already
+recorded for this branch and target (one refused for review, say) is checked
+by its id, so a review of it counts. A new squash has no review yet: when
+the target needs one, the check says the land would store it first, then
+wait for its review. With `--sign` the key is loaded as for the land, so a
+key the land would refuse is refused, but nothing is signed: a refusal for
+a missing signature says the check cannot tell. When the server will not
+record what the squash holds (ADR 0129), the land stores the squash without
+that record and goes on; the check says it cannot tell the rest. Clean local merges of the target are not landed
+on the branch: the check says the land would put them there first, and in
+`--json` names `would_move_branch: {ref, from, to}`. To tell them from edited
+merges, the server makes each one again, as the land does. A clean one is the
+changeset already stored. For an edited one the server's clean merge is
+stored, unreferenced, before the check refuses, as before the land refuses.
+
 ### Restacking a branch
 
 ```sh
@@ -1572,11 +1620,42 @@ its target ref. `leep --json status` carries the same in `on_target`,
 | No common ancestor | `base shares no history with main` | `false` | `null` | absent |
 | Server unreachable, or no such ref | (nothing) | `null` | `null` | absent |
 
-When the target is not `main` and some of the commits ahead are on `main`,
-the line says how many are not: `base is 11 commits ahead (1 not on main), 1
-commit behind review/x` after a rebase onto `main`, or `(all on main)`.
-`--json` has that count in `ahead_not_on_main`, absent when the target is
-`main`.
+When some of the commits ahead are not the branch's own, the line says how
+many are: `base is 11 commits ahead (1 of its own), 1 commit behind
+review/x` after a rebase onto `main`, or `(all on main)` when none is its own
+and all are on `main`, as after a land. The branch's own commits are those
+on the base's first-parent chain, from the base down to the first commit the
+target or `main` already holds: a merge counts as one, and what it brings in
+(from `main` or another branch) not at all. A ref holds what a squash landed
+on it holds (ADR 0129): after a squash land, the squashed commits are no
+longer the branch's own, only those made since. `--json` has that count in
+`ahead_own`. A target the server does not have yet gets a line of its own,
+`review/x is not on the server yet; base has 2 commits of its own`, counted
+against `main` alone.
+
+`ahead_not_on_main` is the older count, kept as it was: of the commits ahead,
+how many `main` lacks, as a generation difference from the merge base with
+`main`, absent when the target is `main`. The two differ: after a merge of
+another unlanded branch, that branch's commits are not on `main`, so
+`ahead_not_on_main` counts them, but they are not the branch's own, so
+`ahead_own` does not.
+
+The own count comes from one page of the base's log (32 entries, about 11 KB)
+and, when the chain goes on past it, as after a merge of a busy `main`, one
+more page, sized to reach the merge base with the target: an entry per
+generation between them, a quarter more and 32, at most 1,000. Each is asked
+once, for at most 2 seconds. When more than 1,000 generations lie between,
+no second page could reach, and none is asked for. The same pages give the
+generations the counts above need, so status sends no request per commit.
+When those do not reach a commit the target or `main` holds, or the server
+does not answer in time, `ahead_own` is absent and the line says
+`(N not on main)` from `ahead_not_on_main`, as before. The merge bases come
+with squashes counted, so every best common ancestor holds commits, both of
+a criss-cross merge among them. A server older than that names only one: a
+commit the ref holds only through another merge base, or through a squash,
+is then counted as the branch's own. After a rebase, `behind` also counts
+the target's old copies of the rebased commits; status does not tell them
+apart.
 
 On a review ref, `status` also lists the other open review refs that change
 files yours changes (ADR 0140), as `[review_ref]` notice lines after the
@@ -1591,8 +1670,8 @@ While the server is still comparing some refs, `--json` adds
 then means "none found yet", not "none"; the text output says nothing
 about it.
 
-The counts are generation differences from the merge base, exact for a
-linear history. `leep sync` moves the local commits onto the head in the
+`ahead` and `behind` are generation differences from the merge base, exact for
+a linear history. `leep sync` moves the local commits onto the head in the
 last two cases.
 
 `leep sync` and `leep rebase` leave out a local commit that landed on the

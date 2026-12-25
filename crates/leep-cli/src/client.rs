@@ -2192,6 +2192,29 @@ impl Client {
         Ok(LogSummaryResponse::from(log).entries.into_iter().next())
     }
 
+    /// One page of `id`'s summary log (all parents, newest first by
+    /// generation), from the cursor `after` when given, sent once within
+    /// `timeout` like [`Client::diff_page_once`]. A server from before
+    /// `fields=summary` sends full entries, which are projected.
+    pub fn log_summary_once(
+        &self,
+        id: &ChangesetId,
+        limit: usize,
+        after: Option<&str>,
+        timeout: Duration,
+    ) -> Result<LogSummaryResponse> {
+        let mut query = vec![("limit", limit.to_string()), ("fields", "summary".into())];
+        if let Some(a) = after {
+            query.push(("after", a.to_string()));
+        }
+        let req = self
+            .http
+            .get(self.url(&format!("/v1/log/{id}")))
+            .query(&query);
+        let log: AnyLog = self.json_once(req, timeout)?;
+        Ok(log.into())
+    }
+
     fn json_once<T: DeserializeOwned>(&self, req: RequestBuilder, timeout: Duration) -> Result<T> {
         let resp = self.send_once(self.named(req.timeout(timeout)))?;
         // As in `send`: the server's version and features (ADR 0120).
@@ -2269,6 +2292,23 @@ impl Client {
     /// [`LandResponse`] (ADR 0135).
     pub fn land_reply(&self, req: &LandRequest) -> Result<LandReply> {
         let v: serde_json::Value = self.json(self.http.post(self.url("/v1/land")).json(req))?;
+        self.land_answer(v)
+    }
+
+    /// `POST /v1/land/check` (ADR 0060 section 3): what [`land_reply`]
+    /// would answer now, with nothing landed, stored or moved. Only on a
+    /// server whose features name [`FEATURE_LAND_CHECK`]. A full
+    /// `land_check` class is asked again as a busy read is.
+    ///
+    /// [`land_reply`]: Self::land_reply
+    pub fn land_check(&self, req: &LandCheckRequest) -> Result<LandReply> {
+        let v: serde_json::Value = self.read_resending("checking", || {
+            self.json(self.http.post(self.url("/v1/land/check")).json(req))
+        })?;
+        self.land_answer(v)
+    }
+
+    fn land_answer(&self, v: serde_json::Value) -> Result<LandReply> {
         let raw_skipped = v.get("skipped").filter(|s| !s.is_null()).cloned();
         let r: LandAnswer = serde_json::from_value(v).map_err(bad_answer)?;
         self.gather(r.notices);

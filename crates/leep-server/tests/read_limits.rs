@@ -844,3 +844,57 @@ async fn a_full_search_class_sheds_a_context_pack() {
         String::from_utf8_lossy(&ok.body)
     );
 }
+
+fn post_json(uri: &str, body: serde_json::Value) -> Request<Body> {
+    Request::builder()
+        .method(Method::POST)
+        .uri(uri)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap()
+}
+
+/// `POST /v1/land/check` is the `land_check` class (ADR 0060 section 3): a
+/// check that holds the only permit sheds the next at once, before it
+/// reads anything; once it answers, checks run again.
+#[tokio::test]
+async fn a_full_land_check_class_refuses_the_next_check() {
+    let r = rig_with(
+        ReadConcurrency {
+            land_check: ClassLimit::Permits(1),
+            ..ReadConcurrency::off()
+        },
+        Duration::from_secs(60),
+    )
+    .await;
+    let body = serde_json::json!({ "changeset": r.child, "target_ref": "main" });
+    r.gate.armed_all.store(true, Ordering::SeqCst);
+    let app = r.app.clone();
+    let first_body = body.clone();
+    let first =
+        tokio::spawn(async move { send(&app, post_json("/v1/land/check", first_body)).await });
+    until_stalled(&r.gate).await;
+    let before = r.meta.calls.load(Ordering::SeqCst);
+    let refused = send(&r.app, post_json("/v1/land/check", body.clone())).await;
+    assert_refused(&refused);
+    assert_eq!(
+        r.meta.calls.load(Ordering::SeqCst),
+        before,
+        "a shed check reads nothing"
+    );
+    r.gate.open();
+    let done = first.await.unwrap();
+    assert_eq!(
+        done.status,
+        StatusCode::OK,
+        "{:?}",
+        String::from_utf8_lossy(&done.body)
+    );
+    let again = send(&r.app, post_json("/v1/land/check", body)).await;
+    assert_eq!(again.status, StatusCode::OK);
+    assert_eq!(
+        r.meta.get_ref("main").await.unwrap(),
+        Some(r.head),
+        "no check moved the ref"
+    );
+}

@@ -262,6 +262,64 @@ fn land(c: &mut Criterion) {
                     },
                 )
             });
+            // The same lands while checks run beside them without a pause,
+            // as many as the `land_check` class admits by default (half the
+            // cores): what checks cost the lands they share cores with.
+            if moved == 10 {
+                let busy = (std::thread::available_parallelism().map_or(1, |n| n.get()) / 2).max(1);
+                let check_ref = "checking".to_string();
+                rt.block_on(repo.meta().cas_ref(&check_ref, None, Some(head)))
+                    .ok();
+                let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let checkers: Vec<_> = (0..busy)
+                    .map(|k| {
+                        let (repo, stop, check_ref) =
+                            (repo.clone(), stop.clone(), check_ref.clone());
+                        rt.spawn(async move {
+                            let cs = edit(&repo, root, 300 + k).await;
+                            let cs = repo.create_changeset(cs).await.unwrap();
+                            while !stop.load(Ordering::Relaxed) {
+                                let (answer, _) =
+                                    repo.land_check_facts(cs, &check_ref, false, None).await;
+                                answer.unwrap();
+                            }
+                        })
+                    })
+                    .collect();
+                let name = format!("replay_head_moved_{moved}_beside_{busy}_checks");
+                let ref_name = format!("beside{moved}");
+                g.bench_function(BenchmarkId::new(name, n), |b| {
+                    rt.block_on(repo.meta().cas_ref(&ref_name, None, Some(head)))
+                        .ok();
+                    timed(
+                        &rt,
+                        b,
+                        || {
+                            let (repo, ref_name) = (repo.clone(), ref_name.clone());
+                            async move {
+                                let cur = repo.meta().get_ref(&ref_name).await.unwrap();
+                                repo.meta()
+                                    .cas_ref(&ref_name, cur, Some(head))
+                                    .await
+                                    .unwrap();
+                                let i = SEQ.load(Ordering::Relaxed) as usize % 400;
+                                let cs = edit(&repo, root, i).await;
+                                repo.create_changeset(cs).await.unwrap()
+                            }
+                        },
+                        |cs| {
+                            let (repo, ref_name) = (repo.clone(), ref_name.clone());
+                            async move {
+                                repo.land(cs, &ref_name).await.unwrap();
+                            }
+                        },
+                    )
+                });
+                stop.store(true, Ordering::Relaxed);
+                for c in checkers {
+                    rt.block_on(c).unwrap();
+                }
+            }
             // The same land checked (ADR 0060 section 3): nothing moves, so
             // the head stays where the land above starts.
             let check_ref = format!("check{moved}");

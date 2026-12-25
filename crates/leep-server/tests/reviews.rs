@@ -3243,3 +3243,216 @@ async fn a_squash_of_an_approved_branch_lands_without_a_second_review() {
     let plain = api.commit(&[s], &[("c", Some("c\n"))]).await;
     assert!(!api.status(plain).await.approved);
 }
+
+/// An approval whose row (and index row) does not decode stands as a
+/// rejection: the land is refused with a 422 naming the reviewer, never let
+/// through and never a 500. A new verdict rewrites the row and the land
+/// goes on.
+#[tokio::test]
+async fn an_approval_row_that_does_not_decode_refuses_the_land_naming_the_reviewer() {
+    use leep_core::review::{review_key, REVIEW_KIND};
+    use leep_core::review_index::REVIEW_INDEX_KIND;
+    let api = Api::with(POLICY);
+    let c = api.commit(&[], &[("a", Some("1\n"))]).await;
+    api.approve(c, "mallory").await;
+    let meta = api.repo.meta();
+    meta.put_derived(
+        REVIEW_KIND,
+        &review_key(c, "mallory"),
+        Bytes::from_static(b"bad"),
+    )
+    .await
+    .unwrap();
+    for (k, _) in meta
+        .list_derived(REVIEW_INDEX_KIND, None, usize::MAX)
+        .await
+        .unwrap()
+    {
+        meta.put_derived(REVIEW_INDEX_KIND, &k, Bytes::from_static(b"bad"))
+            .await
+            .unwrap();
+    }
+    let r = api.land(c, "alice").await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        r.error(),
+        needs_review(
+            c,
+            "a",
+            "has a review by mallory that cannot be read; mallory must give it again"
+        )
+    );
+    assert_eq!(api.main_ref().await, None);
+    // The list shows it as the policy reads it: a rejection without a time.
+    let listed = api.reviews(c).await.reviews;
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].review.verdict, Verdict::Reject);
+    assert_eq!(listed[0].review.timestamp, 0);
+    assert_eq!(
+        listed[0].review.comment,
+        leep_server::review::UNREADABLE_COMMENT
+    );
+    api.approve(c, "mallory").await;
+    assert_eq!(api.land(c, "alice").await.status, StatusCode::OK);
+}
+
+/// Damage `who`'s review row of `id`, and every review index row (so the
+/// index cannot name the reviewers either).
+async fn damage_review(api: &Api, id: ChangesetId, who: &str, index_too: bool) {
+    use leep_core::review::{review_key, REVIEW_KIND};
+    use leep_core::review_index::REVIEW_INDEX_KIND;
+    let meta = api.repo.meta();
+    meta.put_derived(
+        REVIEW_KIND,
+        &review_key(id, who),
+        Bytes::from_static(b"bad"),
+    )
+    .await
+    .unwrap();
+    if index_too {
+        for (k, _) in meta
+            .list_derived(REVIEW_INDEX_KIND, None, usize::MAX)
+            .await
+            .unwrap()
+        {
+            meta.put_derived(REVIEW_INDEX_KIND, &k, Bytes::from_static(b"bad"))
+                .await
+                .unwrap();
+        }
+    }
+}
+
+/// A rejection whose row does not decode must not turn into "no review":
+/// beside an approval, the land is refused with a 422 naming the reviewer,
+/// until they give a verdict again.
+#[tokio::test]
+async fn a_rejection_row_that_does_not_decode_refuses_the_land() {
+    for index_too in [false, true] {
+        let api = Api::with(POLICY_AUTO);
+        let head = api
+            .seed_main(&[
+                ("OWNERS", Some("alice\nbob\n")),
+                ("a.rs", Some("fn a() {}\n")),
+            ])
+            .await;
+        let c = api
+            .commit(&[head], &[("a.rs", Some("fn a() { 1 }\n"))])
+            .await;
+        api.approve(c, "alice").await;
+        assert_eq!(
+            api.review(c, "bob", Verdict::Reject).await.status,
+            StatusCode::OK
+        );
+        damage_review(&api, c, "bob", index_too).await;
+        let r = api.land(c, "carol").await;
+        assert_eq!(
+            r.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "index {index_too}"
+        );
+        assert_eq!(api.main_ref().await, Some(head), "index {index_too}");
+        assert_eq!(
+            r.error(),
+            needs_review(
+                c,
+                "a.rs",
+                "has a review by bob that cannot be read; bob must give it again"
+            ),
+            "index {index_too}"
+        );
+        api.approve(c, "bob").await;
+        assert_eq!(api.land(c, "carol").await.status, StatusCode::OK);
+    }
+}
+
+/// A damaged rejection must not bring back an older verdict of the same
+/// reviewer: alice approved `x`, then rejected `y`, a newer copy of it, and
+/// `z` copies `y`. Among the origins the newest word decides; with the
+/// rejection's row damaged it is still the newest, so `z` stays refused.
+/// (Posting the rejection takes the approval on `x` back; the rows are set
+/// to the state before that, which a take-back that could not run leaves.)
+/// The rejection's row is readable, does not decode, or names another
+/// reviewer than its key: index-reviews then keeps it as an orphan under
+/// that name and completes the index, and a decision used to miss it, so
+/// the approval on `x` carried to `z`.
+#[tokio::test]
+async fn a_damaged_rejection_does_not_bring_back_an_older_approval() {
+    use leep_core::review::{review_key, Review, REVIEW_KIND};
+    use leep_core::review_index::REVIEW_INDEX_KIND;
+    for (damaged, wrong_name) in [(false, false), (true, false), (true, true)] {
+        let c = carry_setup().await;
+        let api = &c.api;
+        api.approve(c.x, "alice").await;
+        let y = c.resolve(A1, Some(c.x)).await;
+        assert!(api.status(y).await.approved);
+        let z = api
+            .commit_from(
+                &[c.head],
+                &[
+                    ("src/a.rs", Some(A1)),
+                    ("CHANGELOG.md", Some("# log\n- other\n- x\n- z\n")),
+                ],
+                Some(&y.to_string()),
+            )
+            .await;
+        assert_eq!(
+            api.review(y, "alice", Verdict::Reject).await.status,
+            StatusCode::OK
+        );
+        let put = |id: ChangesetId, verdict: Verdict, timestamp: i64| {
+            let row = Review {
+                reviewer: "alice".into(),
+                verdict,
+                comment: String::new(),
+                timestamp,
+            }
+            .encode();
+            let meta = api.repo.meta().clone();
+            async move {
+                meta.put_derived(REVIEW_KIND, &review_key(id, "alice"), Bytes::from(row))
+                    .await
+                    .unwrap()
+            }
+        };
+        put(c.x, Verdict::Approve, 1_700_000_000).await;
+        put(y, Verdict::Reject, 1_700_000_100).await;
+        let want = if wrong_name {
+            let row = Review {
+                reviewer: "mallory".into(),
+                verdict: Verdict::Reject,
+                comment: String::new(),
+                timestamp: 1_700_000_100,
+            };
+            let meta = api.repo.meta();
+            meta.put_derived(
+                REVIEW_KIND,
+                &review_key(y, "alice"),
+                Bytes::from(row.encode()),
+            )
+            .await
+            .unwrap();
+            // As after an upgrade from a server without the index.
+            api.repo.unmark_review_index().await.unwrap();
+            meta.delete_derived_kind(REVIEW_INDEX_KIND).await.unwrap();
+            let report = api.repo.fill_review_index(&|_| ()).await.unwrap();
+            assert_eq!(report.orphans.len(), 1);
+            assert_eq!(report.orphans[0].review_key, review_key(y, "alice"));
+            api.repo
+                .mark_review_index_complete(report.orphans)
+                .await
+                .unwrap();
+            "has a review by alice that cannot be read; alice must give it again"
+        } else if damaged {
+            damage_review(api, y, "alice", false).await;
+            "has a review by alice that cannot be read; alice must give it again"
+        } else {
+            "rejected by alice"
+        };
+        let s = api.status(z).await;
+        let case = format!("damaged {damaged}, wrong name {wrong_name}");
+        assert!(!s.approved, "{case}: {s:?}");
+        let r = api.land(z, "bob").await;
+        assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{case}");
+        assert_eq!(r.error(), needs_review(z, "src/a.rs", want), "{case}");
+    }
+}

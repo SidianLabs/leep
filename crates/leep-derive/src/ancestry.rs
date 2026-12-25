@@ -1534,6 +1534,86 @@ mod tests {
         );
     }
 
+    /// Skiplist and generation rows that do not decode, at random on random
+    /// histories: is_ancestor, merge_base and lands answer as with good
+    /// rows.
+    #[tokio::test]
+    async fn damaged_ancestry_rows_change_no_answer_on_random_dags() {
+        use crate::derived::{DerivedKind, Generation, Skiplist};
+        for seed in 1..=8u64 {
+            let mut rng = Lcg(seed);
+            let mut good = Fixture::new(Counter::default());
+            let mut bad = Fixture::new(Counter::default());
+            let n = 80 + rng.below(220);
+            let ids = random_dag(&mut good, &mut Lcg(seed), n).await;
+            assert_eq!(random_dag(&mut bad, &mut Lcg(seed), n).await, ids);
+            let mut hit = 0;
+            for &id in &ids {
+                if rng.below(6) == 0 {
+                    bad.meta
+                        .put_derived(Generation::NAME, &id.0, Bytes::from_static(b"bad"))
+                        .await
+                        .unwrap();
+                    hit += 1;
+                }
+                let row = match rng.below(8) {
+                    0 => Bytes::from_static(b"bad"),
+                    1 => {
+                        let mut own = vec![0u8; 40];
+                        own[..32].copy_from_slice(id.0.as_bytes());
+                        own[39] = 1;
+                        Bytes::from(own)
+                    }
+                    2 => {
+                        let mut up = vec![0u8; 80];
+                        up[39] = 1;
+                        up[79] = 2;
+                        Bytes::from(up)
+                    }
+                    _ => continue,
+                };
+                bad.meta
+                    .put_derived(Skiplist::NAME, &id.0, row)
+                    .await
+                    .unwrap();
+                hit += 1;
+            }
+            assert!(hit > 0, "seed {seed}");
+            let (g, b) = (good.cold(), bad.cold());
+            for _ in 0..300 {
+                let (x, y) = (ids[rng.below(ids.len())], ids[rng.below(ids.len())]);
+                assert_eq!(
+                    b.is_ancestor(x, y).await.unwrap(),
+                    g.is_ancestor(x, y).await.unwrap(),
+                    "seed {seed}: is_ancestor({x}, {y})"
+                );
+                assert_eq!(
+                    b.merge_base(x, y).await.unwrap(),
+                    g.merge_base(x, y).await.unwrap(),
+                    "seed {seed}: merge_base({x}, {y})"
+                );
+            }
+            for k in 0..12 {
+                let (at, cs) = (ids[rng.below(ids.len())], ids[rng.below(ids.len())]);
+                let name = format!("r{k}");
+                assert!(g.meta().cas_ref(&name, None, Some(at)).await.unwrap());
+                assert!(b.meta().cas_ref(&name, None, Some(at)).await.unwrap());
+                let show = |r: leep_core::Result<leep_core::api::LandResponse>| match r {
+                    Ok(leep_core::api::LandResponse::Landed { landed, .. }) => {
+                        format!("landed {landed}")
+                    }
+                    Ok(other) => format!("{other:?}"),
+                    Err(e) => format!("error {e}"),
+                };
+                assert_eq!(
+                    show(b.land(cs, &name).await),
+                    show(g.land(cs, &name).await),
+                    "seed {seed}: land {cs} on {at}"
+                );
+            }
+        }
+    }
+
     #[tokio::test]
     async fn merge_base_matches_the_reference_walk_on_random_dags() {
         for seed in 1..=12u64 {

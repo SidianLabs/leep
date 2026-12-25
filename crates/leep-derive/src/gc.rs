@@ -2640,6 +2640,56 @@ mod tests {
         assert_eq!(read_everything(&r2).await, before);
     }
 
+    /// A `root_tree` row that does not decode is not used by the mark, even
+    /// after a read computed that root and keeps it cached: the mark
+    /// computes the root itself (counting and warning), leaves the row as
+    /// it is, and collects nothing a changeset reaches.
+    #[tokio::test]
+    async fn the_mark_computes_the_root_of_a_row_that_does_not_decode() {
+        use crate::derived::{DerivedKind, RootTree};
+        let (r, blobs) = setup();
+        let ids = build_history(&r).await;
+        r.meta().cas_ref("main", None, Some(ids[6])).await.unwrap();
+        let before = read_everything(&r).await;
+        let mut want = Vec::new();
+        for id in &ids {
+            want.push(r.root_tree(*id).await.unwrap());
+        }
+        // left2, the merge and the tip.
+        let bad = [ids[2], ids[5], ids[6]];
+        for id in &bad {
+            r.meta()
+                .put_derived(RootTree::NAME, &id.0, Bytes::from_static(b"bad"))
+                .await
+                .unwrap();
+        }
+        let r2 = Repo::new(blobs.clone(), r.meta().clone());
+        assert_eq!(r2.root_tree(ids[6]).await.unwrap(), want[6]);
+        assert_eq!(r2.cached_root(ids[6]), Some(want[6]));
+
+        let mut memo = HashMap::new();
+        let mut stats = MarkStats::default();
+        let got = mark_roots(&r2, &ids, &mut memo, &mut stats).await.unwrap();
+        let got: Vec<Hash> = got.into_iter().map(|r| r.0).collect();
+        assert_eq!(got, want);
+        assert_eq!(stats.root_rows_undecodable, 3);
+        for id in &bad {
+            assert!(memo.contains_key(id), "{id} computed by the mark");
+        }
+
+        age_all(&blobs).await;
+        let report = gc(&r2, 0, false).await;
+        assert_eq!(report.collect.deleted, 0);
+        for id in &bad {
+            assert_eq!(
+                r.meta().get_derived(RootTree::NAME, &id.0).await.unwrap(),
+                Some(Bytes::from_static(b"bad"))
+            );
+        }
+        let r3 = Repo::new(blobs.clone(), r.meta().clone());
+        assert_eq!(read_everything(&r3).await, before);
+    }
+
     /// An empty changeset above a lazily created one (ADR 0069) has its
     /// anchor's tree as its root, and nothing of that tree is stored: the
     /// mark reads it under the anchor, whose row is kept. With every row
