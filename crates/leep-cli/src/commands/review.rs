@@ -406,7 +406,27 @@ pub fn status(r: &Remote, args: &StatusArgs) -> Result<i32> {
     }
     let resp = r.client.review_status(&id, target)?;
     report(r, &resp)?;
+    if !r.json && args.target_ref.is_none() {
+        if let Some(note) = other_ref_note(&resp) {
+            eprintln!("{note}");
+        }
+    }
     Ok(status_exit(&resp))
+}
+
+/// When the ref judged is the working copy's target and not the default
+/// ref (a review ref, say): the status is about that ref, which may need
+/// no review at all, so name the command for the default ref.
+fn other_ref_note(resp: &ReviewStatusResponse) -> Option<String> {
+    let default = super::clone::DEFAULT_REF;
+    (resp.target_ref != default && (!resp.approved || landed(resp))).then(|| {
+        format!(
+            "note: judged for {}, this working copy's target; for {default}: \
+                 `leep review status {} --ref {default}`",
+            one_line(&resp.target_ref),
+            short(resp.changeset)
+        )
+    })
 }
 
 fn report(r: &Remote, resp: &ReviewStatusResponse) -> Result<()> {
@@ -566,15 +586,24 @@ pub fn status_lines_with(
         .map(|p| one_line(p.path.as_str()).chars().count())
         .max()
         .unwrap_or(0);
-    for p in &resp.paths {
-        let (state, why) = path_state(p);
+    if landed(resp) {
+        // What each path would need no longer decides anything there; a
+        // PENDING line would read as work left to do.
         out.push(format!(
-            "  {state:<8} {:<width$}  {why}",
-            one_line(p.path.as_str())
+            "  reviews decide nothing more on {}: it holds the changeset",
+            one_line(&resp.target_ref)
         ));
-    }
-    if resp.paths.is_empty() {
-        out.push("  (no changed paths)".into());
+    } else {
+        for p in &resp.paths {
+            let (state, why) = path_state(p);
+            out.push(format!(
+                "  {state:<8} {:<width$}  {why}",
+                one_line(p.path.as_str())
+            ));
+        }
+        if resp.paths.is_empty() {
+            out.push("  (no changed paths)".into());
+        }
     }
     out.extend(reason_lines(resp, reasons));
     for o in &resp.origins {
@@ -1039,8 +1068,43 @@ mod tests {
         resp.refused = None;
         assert_eq!(status_exit(&resp), exit::USER);
         resp.on_refs.push("main".into());
-        assert!(status_lines(&resp)[0].ends_with(": landed on main"));
+        let lines = status_lines(&resp);
+        assert!(lines[0].ends_with(": landed on main"));
+        // No PENDING line for a ref that already holds it.
+        assert_eq!(
+            lines[1],
+            "  reviews decide nothing more on main: it holds the changeset"
+        );
+        assert!(!lines.iter().any(|l| l.contains("PENDING")), "{lines:?}");
         assert_eq!(status_exit(&resp), exit::OK);
+        assert_eq!(other_ref_note(&resp), None);
+    }
+
+    #[test]
+    fn a_status_for_another_ref_names_the_default_one() {
+        let mut resp = ReviewStatusResponse {
+            changeset: id(),
+            target_ref: "review/x".into(),
+            approved: false,
+            paths: vec![path("a.rs", "pending", &[], &[], &[])],
+            on_refs: vec![],
+            refused: None,
+            origins: vec![],
+        };
+        let want = format!(
+            "note: judged for review/x, this working copy's target; for main: \
+             `leep review status {} --ref main`",
+            short(id())
+        );
+        assert_eq!(other_ref_note(&resp).as_deref(), Some(want.as_str()));
+        resp.on_refs = vec!["review/x".into()];
+        assert_eq!(other_ref_note(&resp).as_deref(), Some(want.as_str()));
+        resp.on_refs.clear();
+        resp.approved = true;
+        assert_eq!(other_ref_note(&resp), None);
+        resp.target_ref = "main".into();
+        resp.approved = false;
+        assert_eq!(other_ref_note(&resp), None);
     }
 
     #[test]
