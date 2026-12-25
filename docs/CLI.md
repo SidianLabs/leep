@@ -1333,7 +1333,7 @@ what lands. Before anything is made, it refuses:
 | Uncommitted changes, or a merge, pick or conflict in progress | 1 or 5 | finish them, or `leep stash` |
 | Local commits that are not on the branch, unless each is a clean merge of the target (below) | 1 | `leep land --ref BRANCH`, run the checks |
 | The branch has commits this copy lacks | 1 | `leep sync`, look at them |
-| With `--exact`: the target has changesets the branch lacks | 5 | `leep merge main`, `leep land --ref BRANCH`, run the checks again; on a stacked branch (below) the `leep restack` printed first |
+| With `--exact`: the target has changesets the branch lacks | 5 | `leep merge main`, `leep land --ref BRANCH`, run the checks again; the `leep restack` printed first when the target shows it holds part of the branch ("Stacked branches") |
 | The target has moved, and the two have merged each other, or the branch has more than 64 changesets | 5 | the same; the branch's own changes cannot be told from the target's |
 | The branch was started on a review ref that landed as a squash, and the server counts that squash | 5 | the `leep restack` printed ("Stacked branches"); `leep merge main` second |
 | The target holds the branch up to a commit as a squash, and a merge against the old base would lose what the branch did since | 5 | the `leep restack` printed: a new ref from the target with the branch's own commits ("Restacking a branch"); `--against-old-base` goes on all the same |
@@ -1627,11 +1627,14 @@ leep land --squash --exact --ref main -m "..."
 Not `leep merge main`: a merge against a base from before A's squash can
 bring back, without a conflict, what B undid of A. When restack cannot tell
 which of B's commits main holds, name A's last commit that B holds with
-`--after ID`. Every refusal on a stacked branch (`leep merge`, `leep land
---squash`, on exit 5) prints the restack to run first. A branch counts as
-stacked when the server's squash rows or an equal tree show it, or when
-its ref was created at a changeset the target does not hold (the ref log's
-creation entry, read only when a squash is refused).
+`--after ID`. A refusal of `leep merge` or `leep land --squash` (exit 5)
+prints the restack first when the target shows that it holds part of the
+branch: by the server's squash rows, or by a changeset with the tree of
+one of the branch's commits, as the command's own look found it. Otherwise
+`leep land --squash` prints `leep merge main`, and says that a branch
+started on a review ref that has landed since takes `leep restack --onto
+main --after ID` instead, ID being the last commit of that ref the branch
+holds: when A got commits after B started, main shows nothing of B.
 
 ### Restacking a branch
 

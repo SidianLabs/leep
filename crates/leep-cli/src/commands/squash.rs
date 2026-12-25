@@ -177,7 +177,7 @@ fn squash_and_land(
 ) -> Result<i32> {
     let branch = branch.to_string();
     let given = given.to_string();
-    let (id, checked, others) = match unanswered(ctx, tip, target) {
+    let (id, checked, others, shown) = match unanswered(ctx, tip, target) {
         Some(id) => {
             eprintln!(
                 "the last squash of {} onto {target} got no answer; sending {} again",
@@ -188,10 +188,10 @@ fn squash_and_land(
                 Some(_) => Some(check_unanswered(ctx, id, tip, target, &given, args)?),
                 None => None,
             };
-            (id, checked, crate::held_squash::Others::default())
+            (id, checked, crate::held_squash::Others::default(), None)
         }
         None => match prepare(ctx, &branch, tip, target, &given, args, Run::Land)? {
-            Prepared::Squash(id, checked, others) => (id, checked, others),
+            Prepared::Squash(id, checked, others, shown) => (id, checked, others, shown),
             Prepared::Unstored(_) => {
                 return Err(CliError::server(
                     "leep made a squash it did not store; nothing landed",
@@ -281,6 +281,7 @@ fn squash_and_land(
                     short(*onto),
                     paths.join(", ")
                 ),
+                shown,
                 target,
                 &branch,
                 *onto,
@@ -451,9 +452,15 @@ fn unanswered(ctx: &Ctx, tip: ChangesetId, target: &str) -> Option<ChangesetId> 
 
 /// What [`prepare`] found to land.
 enum Prepared {
-    /// The squash, with `--sign` its checked id, and for a land what it
-    /// lands of other review refs.
-    Squash(ChangesetId, Option<Checked>, crate::held_squash::Others),
+    /// The squash, with `--sign` its checked id, for a land what it lands
+    /// of other review refs, and what the target showed it holds of the
+    /// branch, for a refusal of the land.
+    Squash(
+        ChangesetId,
+        Option<Checked>,
+        crate::held_squash::Others,
+        Option<Shown>,
+    ),
     /// For a check: the squash a land would make, not stored.
     Unstored(Changeset),
     /// A squash would land a changeset that changes nothing.
@@ -569,10 +576,11 @@ fn prepare(
         let why = Already::HasFiles(landed_as(ctx, head, base, tip, &changed)?);
         return Ok(Prepared::Already { head, why });
     }
-    if base != head && !args.against_old_base {
-        squashed_below(ctx, &found, tip, head, base, branch, target)?;
-    }
-    let base = fork(ctx, branch, tip, target, head, base, args.exact)?;
+    let shown = match base != head && !args.against_old_base {
+        true => squashed_below(ctx, &found, tip, head, base, branch, target)?,
+        false => None,
+    };
+    let base = fork(ctx, branch, tip, target, head, base, args.exact, shown)?;
     if diff.entries.is_empty() {
         return Err(CliError::nothing_to_do(format!(
             "nothing to land: {branch} changes no file"
@@ -622,7 +630,7 @@ fn prepare(
                 } else {
                     None
                 };
-                return Ok(Prepared::Squash(id, checked, others));
+                return Ok(Prepared::Squash(id, checked, others, shown));
             }
         }
     }
@@ -672,7 +680,7 @@ fn prepare(
             short(id)
         );
     }
-    Ok(Prepared::Squash(id, checked, others))
+    Ok(Prepared::Squash(id, checked, others, shown))
 }
 
 /// Store the squash with the claim that it holds `tip` (ADR 0129), so a
@@ -784,7 +792,7 @@ pub fn check(ctx: &mut Ctx, target: Option<&str>, args: &SquashArgs) -> Result<i
     let (id, unstored) = match unanswered(ctx, tip, target) {
         Some(id) => (id, None),
         None => match prepare(ctx, &branch, tip, target, &given, args, run)? {
-            Prepared::Squash(id, _, _) => (id, None),
+            Prepared::Squash(id, ..) => (id, None),
             Prepared::Unstored(cs) => (cs.id(), Some(cs)),
             Prepared::Already { head, why } => {
                 return already_there(ctx, &branch, tip, target, head, why, moved, true)
@@ -990,10 +998,36 @@ pub(crate) fn check_at_branch_head(ctx: &Ctx, branch: &str, tip: ChangesetId) ->
     .with_hint("`leep sync` brings it in; check the result, then squash"))
 }
 
+/// What the target shows it holds of the branch, short of its tip: the
+/// evidence a refusal needs to print a restack before a merge.
+#[derive(Clone, Copy)]
+struct Shown {
+    held: ChangesetId,
+    squash: Option<ChangesetId>,
+    /// By the server's squash rows; else by an equal tree.
+    rows: bool,
+}
+
+impl Shown {
+    fn said(&self, target: &str, branch: &str) -> String {
+        let (t, b, held) = (one_line(target), one_line(branch), short(self.held));
+        match (self.rows, self.squash) {
+            (true, Some(s)) => format!("{t} holds {b} up to {held} as a squash ({})", short(s)),
+            (true, None) => format!("{t} holds {b} up to {held} as a squash"),
+            (false, Some(s)) => format!(
+                "{t} holds {b} up to {held} as a squash ({} has its tree)",
+                short(s)
+            ),
+            (false, None) => format!("{t} holds {b} up to {held} as a squash"),
+        }
+    }
+}
+
 /// Refuse to squash from the plain base when the target holds part of the
 /// branch as a squash: by the server's rows when it counts them, else by
 /// an equal tree (see [`crate::stacked`]). Either way the branch's commits
-/// that undid part of the squashed branch would lose to it.
+/// that undid part of the squashed branch would lose to it. An equal tree
+/// that loses nothing is not refused, and is returned for a later refusal.
 fn squashed_below(
     ctx: &Ctx,
     found: &leep_core::api::MergeBaseResponse,
@@ -1002,36 +1036,48 @@ fn squashed_below(
     base: ChangesetId,
     branch: &str,
     target: &str,
-) -> Result<()> {
+) -> Result<Option<Shown>> {
     if let [held] = found.bases.as_slice() {
         if *held != base {
-            let by = found
-                .squash
-                .map(|s| format!(" as {}", short(s)))
-                .unwrap_or_default();
-            let why = format!(
-                "{target} holds {branch} up to {}{by} (a squash), and a squash of {branch} \
-                 would start from before it",
-                short(*held)
-            );
             // Held whole, the branch is the squashed one, not one on it: a
             // merge then leaves nothing to land.
             if *held == tip {
+                let by = found
+                    .squash
+                    .map(|s| format!(" as {}", short(s)))
+                    .unwrap_or_default();
                 return Err(merge_first(
-                    &format!("{why}; leep merge {target} first"),
+                    &format!(
+                        "{target} holds all of {branch}{by} (a squash), and a squash of \
+                         {branch} would start from before it; leep merge {target} first"
+                    ),
                     target,
                     branch,
                 ));
             }
-            return Err(restack_first(ctx, &why, target, branch, head));
+            let shown = Shown {
+                held: *held,
+                squash: found.squash,
+                rows: true,
+            };
+            let why = format!(
+                "{}, and a squash of {branch} would start from before it",
+                shown.said(target, branch)
+            );
+            return Err(restack_first(ctx, &why, shown, target, branch, head));
         }
     }
     let what = format!("squashing {} onto {}", one_line(branch), one_line(target));
     match crate::stacked::check(ctx, tip, head, base, None, true) {
-        crate::stacked::Outcome::Clear => Ok(()),
+        crate::stacked::Outcome::Clear => Ok(None),
+        crate::stacked::Outcome::Held { squash, held } => Ok(Some(Shown {
+            held,
+            squash: Some(squash),
+            rows: false,
+        })),
         crate::stacked::Outcome::Unchecked(line) => {
             eprintln!("warning: {line}");
-            Ok(())
+            Ok(None)
         }
         o => {
             let out = crate::stacked::WayOut::find(&ctx.client, branch, Some(target), head);
@@ -1041,31 +1087,54 @@ fn squashed_below(
 }
 
 /// The refusal of a squash that the branch must catch up with the target
-/// for first: by a restack when the branch was started on another ref (a
-/// merge of the target can bring back what it undid of that ref), else by
-/// a merge.
-fn way_on(ctx: &Ctx, why: &str, target: &str, branch: &str, head: ChangesetId) -> CliError {
-    match crate::stacked::started_elsewhere(&ctx.client, branch, head) {
-        Some(_) => restack_first(ctx, why, target, branch, head),
+/// for first: by a restack when the target shows it holds part of the
+/// branch (a merge of the target can bring back what the branch undid of
+/// that part), else by a merge.
+fn way_on(
+    ctx: &Ctx,
+    why: &str,
+    shown: Option<Shown>,
+    target: &str,
+    branch: &str,
+    head: ChangesetId,
+) -> CliError {
+    match shown {
+        Some(s) => {
+            let why = format!("{why}; {}", s.said(target, branch));
+            restack_first(ctx, &why, s, target, branch, head)
+        }
         None => merge_first(why, target, branch),
     }
 }
 
-/// [`way_on`] for a branch known to be stacked.
-fn restack_first(ctx: &Ctx, why: &str, target: &str, branch: &str, head: ChangesetId) -> CliError {
+/// [`way_on`] with the evidence: `why` already says it.
+fn restack_first(
+    ctx: &Ctx,
+    why: &str,
+    shown: Shown,
+    target: &str,
+    branch: &str,
+    head: ChangesetId,
+) -> CliError {
     let out = crate::stacked::WayOut::find(&ctx.client, branch, Some(target), head);
     let (b, t) = (one_line(branch), one_line(target));
     CliError::conflict(format!("{why}; nothing landed")).with_hint(format!(
-        "{b} was started on another ref: copy its own commits onto a new ref from {t}, run \
-         the checks there, then squash that one:\n  {}\nor `leep merge {t}`, `leep land \
-         --ref {b}`, run the checks again, then squash",
-        crate::stacked::restack_line(&out)
+        "copy {b}'s own commits after {} onto a new ref from {t}, run the checks there, then \
+         squash that one:\n  {}\nor `leep merge {t}`, `leep land --ref {b}`, run the checks \
+         again, then squash",
+        short(shown.held),
+        crate::stacked::restack_line(&out, "")
     ))
 }
 
+/// [`way_on`] without evidence. A branch started on a review ref that has
+/// landed since may still be one: only its owner knows, so it is said.
 fn merge_first(why: &str, target: &str, branch: &str) -> CliError {
+    let (b, t) = (one_line(branch), one_line(target));
     CliError::conflict(format!("{why}; nothing landed")).with_hint(format!(
-        "`leep merge {target}`, `leep land --ref {branch}`, run the checks again, then squash"
+        "`leep merge {t}`, `leep land --ref {b}`, run the checks again, then squash. If {b} was \
+         started on another review ref that has landed since: `leep restack --onto {t} --after \
+         ID` instead, with ID the last commit of that ref {b} holds"
     ))
 }
 
@@ -1075,6 +1144,7 @@ fn merge_first(why: &str, target: &str, branch: &str) -> CliError {
 /// took an older head of the branch; from that head the diff also has the
 /// target's changes, and landing them would bring back any the target has
 /// reverted since.
+#[allow(clippy::too_many_arguments)]
 fn fork(
     ctx: &Ctx,
     branch: &str,
@@ -1083,6 +1153,7 @@ fn fork(
     head: ChangesetId,
     base: ChangesetId,
     exact: bool,
+    shown: Option<Shown>,
 ) -> Result<ChangesetId> {
     if base == head {
         return Ok(base);
@@ -1093,7 +1164,7 @@ fn fork(
             short(head),
             short(base)
         );
-        return Err(way_on(ctx, &why, target, branch, head));
+        return Err(way_on(ctx, &why, shown, target, branch, head));
     }
     let range = landing_range(&ctx.remote(), tip, target)?;
     let own: BTreeSet<ChangesetId> = range.entries.iter().map(|e| e.id).collect();
@@ -1121,7 +1192,7 @@ fn fork(
              cannot be told from {target}'s"
         )
     };
-    Err(way_on(ctx, &why, target, branch, head))
+    Err(way_on(ctx, &why, shown, target, branch, head))
 }
 
 /// After a server rebase: what landed is not what was checked, so name all
