@@ -1,7 +1,8 @@
 //! `leep land --check` and `leep land --squash --check`: what the land would
 //! answer now, from the server (`POST /v1/land/check`, ADR 0060 section 3).
-//! Nothing lands, nothing is stored and no ref moves; nothing in `.leep`
-//! changes either, so no land id is made and no state is saved.
+//! Nothing lands, nothing is stored and no ref moves. No land id is made
+//! and no state is saved; `.leep/notices.json` may change, as with every
+//! command that polls notices.
 
 use leep_core::api::{
     LandCheckRequest, LandCheckSquash, LandRequest, LandResponse, FEATURE_LAND_CHECK,
@@ -109,13 +110,24 @@ pub(super) fn refused(
         if land::needs_review(&e) {
             return unstored_needs_review(e, u, target);
         }
+        if super::squash::claim_refused(&e) {
+            return e
+                .map_message(|m| {
+                    format!(
+                        "this check cannot tell what the land would answer: the server would \
+                         not record what the squash holds ({m}); the land would store the \
+                         squash without that record and go on"
+                    )
+                })
+                .with_hint("without --check, the land stores the squash unclaimed and lands it");
+        }
         if u.signing && e.is_server(leep_core::api::error_code::NOT_SIGNED, NOT_SIGNED_MARKER) {
             return e
                 .map_message(|m| {
                     format!(
-                        "would be refused: {m}\nthe land would sign the squash first (--sign); a \
-                         check sends no signature, so it cannot tell whether the signed squash \
-                         would be accepted"
+                        "this check cannot tell whether the land would be refused: {m}\nthe \
+                         land would sign the squash first (--sign), and a check sends no \
+                         signature"
                     )
                 })
                 .with_hint("without --check, the land signs the squash, then lands it");
@@ -212,6 +224,9 @@ pub fn plain(ctx: &mut Ctx, args: &LandArgs) -> Result<i32> {
         let mut v = check_json(&reply, &target_ref)?;
         if created {
             v["would_create"] = true.into();
+        }
+        if dirty {
+            v["uncommitted"] = land::uncommitted_json(&st, None);
         }
         print_json(&v)?;
         return Ok(exit_code(&reply));
@@ -351,12 +366,17 @@ pub(super) fn squash_text(
                 .iter()
                 .map(|c| one_line(c.path.as_str()))
                 .collect();
+            // A squash is one changeset, so the server names its paths; a
+            // list without any is said plainly all the same.
+            let place = match paths.is_empty() {
+                true => String::new(),
+                false => format!(" in {}", paths.join(", ")),
+            };
             outln!(
-                "would conflict: {branch} conflicts with what landed on {target} (now {}) in \
-                 {}; nothing landed\n`leep merge {target}`, `leep land --ref {branch}`, run \
-                 the checks again, then squash",
+                "would conflict: {branch} conflicts with what landed on {target} (now \
+                 {}){place}; nothing landed\n`leep merge {target}`, `leep land --ref \
+                 {branch}`, run the checks again, then squash",
                 short(*onto),
-                paths.join(", ")
             );
         }
     }

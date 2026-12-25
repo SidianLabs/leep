@@ -508,7 +508,10 @@ fn carry(
     Ok(plan)
 }
 
-fn uncommitted_json(st: &Status, carried: Option<&Result<overlay::Plan>>) -> serde_json::Value {
+pub(super) fn uncommitted_json(
+    st: &Status,
+    carried: Option<&Result<overlay::Plan>>,
+) -> serde_json::Value {
     let paths: Vec<&str> = st.entries.iter().map(|e| e.path.as_str()).collect();
     let (conflicts, unmerged, error) = match carried {
         Some(Ok(p)) => (&p.conflicts[..], &p.unmerged[..], None),

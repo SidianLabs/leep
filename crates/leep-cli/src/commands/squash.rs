@@ -688,7 +688,7 @@ fn create_claiming(
             unrecorded("the server does not record what a squash holds");
             Ok(id)
         }
-        Err(e) if e.kind() == ErrorKind::User && e.message().contains("squash_of=") => {
+        Err(e) if claim_refused(&e) => {
             unrecorded(&format!(
                 "the server did not record what the squash holds ({})",
                 e.message()
@@ -697,6 +697,12 @@ fn create_claiming(
         }
         Err(e) => Err(e),
     }
+}
+
+/// Whether the server refused a squash's claim (ADR 0129), which a land
+/// goes on without: [`create_claiming`] stores the squash unclaimed.
+pub(super) fn claim_refused(e: &CliError) -> bool {
+    e.kind() == ErrorKind::User && e.message().contains("squash_of=")
 }
 
 /// Most local merges of the target that a squash lands on the branch itself.
@@ -729,6 +735,13 @@ fn add_would_move(v: &mut serde_json::Value, moved: Option<BranchMoved>) {
 /// review is checked by its id instead, so a review of it counts.
 pub fn check(ctx: &mut Ctx, target: Option<&str>, args: &SquashArgs) -> Result<i32> {
     let (branch, target, given) = inputs(ctx, target, args)?;
+    // Loaded as the land loads it, so a key it would refuse is refused
+    // here too; nothing is signed.
+    args.sign
+        .as_deref()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(AuthorKey::load)
+        .transpose()?;
     ctx.refuse_interrupted()?;
     ctx.require_clean()?;
     let tip =

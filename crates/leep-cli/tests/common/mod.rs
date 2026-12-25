@@ -1658,6 +1658,10 @@ async fn land_check(
                 "the squash is not the changeset",
             ));
         }
+        if d.squash_claims == Some(false) {
+            let why = format!("squash_of={}: the squash would hold too much", sq.tip);
+            return Err(err(StatusCode::BAD_REQUEST, &why));
+        }
     }
     let key = serde_json::to_string(&(&r.land.target_ref, &r.land.land_id)).unwrap();
     let resp = match d.land_answers.get(&key).cloned() {

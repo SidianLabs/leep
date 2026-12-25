@@ -238,6 +238,13 @@ fn a_refusal_is_the_lands_and_an_older_server_gets_nothing() {
     assert_eq!(code, Some(1));
     assert_eq!(v["error"]["server_code"], "needs_review", "{v}");
 
+    let checks = |d: &common::Data| {
+        d.requests
+            .iter()
+            .filter(|r| *r == "POST /v1/land/check")
+            .count()
+    };
+    let sent = checks(&env.mock.data.lock().unwrap());
     env.mock.data.lock().unwrap().land_check = false;
     let out = env.run(&["land", "--check", "--ref", "main"]);
     assert_eq!(out.status.code(), Some(1));
@@ -251,6 +258,7 @@ fn a_refusal_is_the_lands_and_an_older_server_gets_nothing() {
         !d.requests.iter().any(|r| r == "POST /v1/land"),
         "a land was sent"
     );
+    assert_eq!(checks(&d), sent, "a check was sent to the older server");
 }
 
 /// A land that got no answer is checked under its id: the check answers
@@ -376,4 +384,86 @@ fn a_squash_check_with_nothing_to_land_exits_0() {
         (true.into(), "nothing".into())
     );
     assert!(v["nothing_to_land"].is_object(), "{v}");
+}
+
+/// `--sign`: a key the land would refuse is refused by the check too; with
+/// a good one, a refusal for a missing signature says the check cannot tell.
+#[test]
+fn a_squash_check_loads_the_key_and_cannot_judge_a_signature() {
+    let env = Env::new();
+    env.write("a.txt", "a2\n");
+    env.commit("one", true);
+    let keys = tempfile::tempdir().unwrap();
+    let missing = keys.path().join("missing");
+    let missing = missing.to_str().unwrap();
+    for check in [true, false] {
+        let mut args = [&SQUASH[..], &["--sign", missing]].concat();
+        if check {
+            args.push("--check");
+        }
+        let out = env.run(&args);
+        assert_eq!(out.status.code(), Some(1), "check {check}");
+    }
+    assert!(env.mock.data.lock().unwrap().land_checks.is_empty());
+
+    let key = keys.path().join("key");
+    let key = key.to_str().unwrap();
+    env.ok(&["keygen", "--out", key]);
+    {
+        let mut d = env.mock.data.lock().unwrap();
+        d.require_signed.insert("main".into());
+        d.codes = true;
+    }
+    let before = env.snapshot();
+    let out = env.run(&[&SQUASH[..], &["--sign", key, "--check"]].concat());
+    assert_eq!(out.status.code(), Some(1));
+    let err = text(&out.stderr);
+    assert!(
+        err.contains("this check cannot tell whether the land would be refused"),
+        "{err}"
+    );
+    assert!(!err.contains("leep: would be refused"), "{err}");
+    assert!(env.mock.data.lock().unwrap().signatures.is_empty());
+    assert_eq!(env.snapshot(), before);
+}
+
+/// A server that will not record the claim: the land stores the squash
+/// without it and goes on, so the check says it cannot tell the rest.
+#[test]
+fn a_squash_check_whose_claim_is_refused_cannot_tell() {
+    let env = Env::new();
+    env.write("a.txt", "a2\n");
+    env.commit("one", true);
+    env.mock.data.lock().unwrap().squash_claims = Some(false);
+    let out = env.run(&[&SQUASH[..], &["--check"]].concat());
+    assert_eq!(out.status.code(), Some(1));
+    let err = text(&out.stderr);
+    assert!(
+        err.contains("this check cannot tell what the land would answer"),
+        "{err}"
+    );
+    assert!(
+        err.contains("the land would store the squash without that record and go on"),
+        "{err}"
+    );
+    assert!(!err.contains("leep: would be refused"), "{err}");
+    // And the land does go on.
+    env.ok(&SQUASH);
+}
+
+/// Uncommitted files: the land leaves them and names them in
+/// `uncommitted`; the check's `--json` does the same.
+#[test]
+fn a_check_names_the_uncommitted_files_as_the_land_does() {
+    let env = Env::new();
+    env.write("a.txt", "a2\n");
+    env.commit("one", false);
+    env.write("b.txt", "dirty\n");
+    let (code, v) = env.json(&["land", "--check", "--ref", "main"]);
+    assert_eq!(code, Some(0), "{v}");
+    assert_eq!(
+        v["uncommitted"]["paths"],
+        serde_json::json!(["b.txt"]),
+        "{v}"
+    );
 }

@@ -676,8 +676,13 @@ differs from the text above as follows, each for the reason given.
     stored says that no review of it can exist yet, and that the land
     would store it first and then wait for its review, without the
     commands that ask for one, which need it stored.
-  - **Signatures.** A check signs nothing and sends no signature: a
-    refusal for a missing one says so.
+  - **Signatures and claims.** A check loads `--sign`'s key as the land
+    does, signs nothing and sends no signature: a refusal for a missing
+    one says the check cannot tell. A claim the server will not record
+    (the condition `create_claiming` goes on after) says the land would
+    store the squash without it and go on, and that the check cannot
+    tell the rest. An unstored squash's id holds the time it was made,
+    so the land's squash, and its copy, have other ids.
   - **Tests.** `crates/leep-cli/tests/land_check.rs`, against the mock
     server: fast-forward and moved answers with the copy the land then
     makes, a conflict with no markers written, a refusal for review, an
