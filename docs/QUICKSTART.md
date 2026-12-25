@@ -176,6 +176,37 @@ This working copy still targets main: a plain `leep land` lands there. `leep lan
 
 `--create` is needed the first time, so a typo cannot make a ref.
 
+### Work on a branch, land it as one changeset
+
+For work that takes more than one commit, make a branch, land on it as
+you go, and land it on `main` as one changeset when it is done:
+
+```console
+$ leep switch -c review/alice-greeting
+Switched to branch review/alice-greeting at e334ca9d9612 (0 written, 0 removed)
+$ leep commit -m "wip: greeting" && leep land          # lands on the branch, the working copy's target
+committed 7c52c4551796 (1 file)
+landing 7c52c4551796 on review/alice-greeting
+Landed 7c52c4551796beb384fdaa8f31d1a8bb9b4ba3532af8c567402324d07c9d8cb9 on review/alice-greeting (1 attempt)
+$ leep commit -m "wip: more" && leep land             # as often as you like
+...
+$ leep land --squash --ref main -m "readme: greet reviewers"
+squashed review/alice-greeting (6bc27c9db0c8, 1 file) into 21ce2abff7f1
+landing 21ce2abff7f1 on main
+Landed 21ce2abff7f1ae61969fcd7c040924b18529c3c6aec8993dbc7cb88945ec46ad on main: review/alice-greeting as one changeset
+this working copy now targets main; `leep switch review/alice-greeting` goes back. ...
+$ leep switch main
+```
+
+`--squash` makes one new changeset holding the branch's changes, with the
+message you give, and lands that; the branch stays as it was. If `main`
+moved meanwhile, the server rebases the squash and a note says so. If
+`main` needs review, the squash is refused with its id and the commands to
+ask for one (section 6); once it is approved, run the same
+`leep land --squash` again and it lands that changeset. On a conflict
+(exit 5) nothing landed: `leep merge main`, `leep land`, and squash again.
+[CLI.md](CLI.md#landing-a-branch-as-one-changeset) has the details.
+
 ## 6. Ask for a review
 
 If a ref needs review (the server's policy, `OWNERS` files), or you just
@@ -332,6 +363,8 @@ leep-server gen-token --name alice --role write --kind human > alice.out
 leep-server gen-token --name bob --role write --kind human > bob.out
 echo "{\"tokens\":[$(sed -n 's/^entry: //p' alice.out),$(sed -n 's/^entry: //p' bob.out)]}" > tokens.json
 LEEP_TOKENS_FILE=$PWD/tokens.json leep-server &     # http://127.0.0.1:7070, data in ./leep-data
+curl -so /dev/null --retry 20 --retry-connrefused --retry-delay 1 localhost:7070/v1/health   # waits until it is up
+leep-server index-reviews && leep-server index-squash-holds   # once, on a new store
 SERVER=http://127.0.0.1:7070
 sed -n 's/^token: //p' alice.out | leep auth login --server $SERVER --with-token
 ```
