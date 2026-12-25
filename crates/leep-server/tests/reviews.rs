@@ -3288,7 +3288,10 @@ async fn an_approval_row_that_does_not_decode_refuses_the_land_naming_the_review
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].review.verdict, Verdict::Reject);
     assert_eq!(listed[0].review.timestamp, 0);
-    assert_eq!(listed[0].review.comment, leep_server::review::UNREADABLE_COMMENT);
+    assert_eq!(
+        listed[0].review.comment,
+        leep_server::review::UNREADABLE_COMMENT
+    );
     api.approve(c, "mallory").await;
     assert_eq!(api.land(c, "alice").await.status, StatusCode::OK);
 }
@@ -3359,5 +3362,73 @@ async fn a_rejection_row_that_does_not_decode_refuses_the_land() {
         );
         api.approve(c, "bob").await;
         assert_eq!(api.land(c, "carol").await.status, StatusCode::OK);
+    }
+}
+
+/// A damaged rejection must not bring back an older verdict of the same
+/// reviewer: alice approved `x`, then rejected `y`, a newer copy of it, and
+/// `z` copies `y`. Among the origins the newest word decides; with the
+/// rejection's row damaged it is still the newest, so `z` stays refused.
+/// (Posting the rejection takes the approval on `x` back; the rows are set
+/// to the state before that, which a take-back that could not run leaves.)
+#[tokio::test]
+async fn a_damaged_rejection_does_not_bring_back_an_older_approval() {
+    use leep_core::review::{review_key, Review, REVIEW_KIND};
+    for damaged in [false, true] {
+        let c = carry_setup().await;
+        let api = &c.api;
+        api.approve(c.x, "alice").await;
+        let y = c.resolve(A1, Some(c.x)).await;
+        assert!(api.status(y).await.approved);
+        let z = api
+            .commit_from(
+                &[c.head],
+                &[
+                    ("src/a.rs", Some(A1)),
+                    ("CHANGELOG.md", Some("# log\n- other\n- x\n- z\n")),
+                ],
+                Some(&y.to_string()),
+            )
+            .await;
+        assert_eq!(
+            api.review(y, "alice", Verdict::Reject).await.status,
+            StatusCode::OK
+        );
+        let put = |id: ChangesetId, verdict: Verdict, timestamp: i64| {
+            let row = Review {
+                reviewer: "alice".into(),
+                verdict,
+                comment: String::new(),
+                timestamp,
+            }
+            .encode();
+            let meta = api.repo.meta().clone();
+            async move {
+                meta.put_derived(REVIEW_KIND, &review_key(id, "alice"), Bytes::from(row))
+                    .await
+                    .unwrap()
+            }
+        };
+        put(c.x, Verdict::Approve, 1_700_000_000).await;
+        put(y, Verdict::Reject, 1_700_000_100).await;
+        let want = if damaged {
+            damage_review(api, y, "alice", false).await;
+            "has a review by alice that cannot be read; alice must give it again"
+        } else {
+            "rejected by alice"
+        };
+        let s = api.status(z).await;
+        assert!(!s.approved, "damaged {damaged}: {s:?}");
+        let r = api.land(z, "bob").await;
+        assert_eq!(
+            r.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "damaged {damaged}"
+        );
+        assert_eq!(
+            r.error(),
+            needs_review(z, "src/a.rs", want),
+            "damaged {damaged}"
+        );
     }
 }
