@@ -19,6 +19,40 @@ pub fn one_line(s: &str) -> String {
     escape_but(s, |_| false)
 }
 
+/// A file name read from disk, made safe to print on one line as
+/// [`one_line`] makes text: bytes that are not UTF-8 are written `\xNN`.
+/// A backslash is not escaped, so a name spelled with a literal `\xff`
+/// prints as the byte 0xff does: print only, never a key.
+pub fn os_name(name: &std::ffi::OsStr) -> String {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let mut out = String::new();
+        for chunk in name.as_bytes().utf8_chunks() {
+            out.push_str(&one_line(chunk.valid()));
+            for b in chunk.invalid() {
+                out.push_str(&format!("\\x{b:02x}"));
+            }
+        }
+        out
+    }
+    #[cfg(not(unix))]
+    {
+        // Windows names are UTF-16: unpaired surrogates are written
+        // `\u{XXXX}`, one by one.
+        use std::os::windows::ffi::OsStrExt;
+        let units: Vec<u16> = name.encode_wide().collect();
+        let mut out = String::new();
+        for r in char::decode_utf16(units) {
+            match r {
+                Ok(c) => out.push_str(&one_line(c.encode_utf8(&mut [0; 4]))),
+                Err(e) => out.push_str(&format!("\\u{{{:04x}}}", e.unpaired_surrogate())),
+            }
+        }
+        out
+    }
+}
+
 /// [`one_line`] for a line of prose (a commit message), where a tab is only
 /// spacing and is kept, as are the marks ordinary Hebrew and Arabic text
 /// uses. [`one_line`] escapes those: it is for names, where an invisible
@@ -125,21 +159,8 @@ pub fn utc_time(ts: i64) -> String {
     )
 }
 
-fn kind_name(k: FileKind) -> &'static str {
-    match k {
-        FileKind::Regular => "regular",
-        FileKind::Executable => "executable",
-        FileKind::Symlink => "symlink",
-    }
-}
-
 /// One side of a file diff: content and kind.
 pub type Side<'a> = Option<(&'a [u8], FileKind)>;
-
-/// Unified diff for one path; "Binary files differ" for non-UTF-8 or NUL data.
-pub fn file_diff(path: &str, old: Side, new: Side) -> String {
-    renamed_diff(path, path, old, new)
-}
 
 /// `renamed: old -> new (97%)`, the line `leep diff` and `leep status` print
 /// for a detected rename. A path holding ` -> ` is quoted, so the line
@@ -154,114 +175,136 @@ pub fn rename_line(from: &str, to: &str, similarity: u8) -> String {
     )
 }
 
-/// [`file_diff`] for a file that moved from `from` to `to`. An unchanged
-/// content prints nothing, so an exact rename is just its `renamed:` line.
-pub fn renamed_diff(from: &str, to: &str, old: Side, new: Side) -> String {
-    renamed_patch(from, to, old, new, false, false)
-}
-
-/// A file added or deleted whose mode the plain block cannot say: an
-/// empty one (no hunk at all), an executable or a link.
-pub fn needs_header(old: Side, new: Side) -> bool {
-    match (old, new) {
-        (None, Some((d, k))) | (Some((d, k)), None) => d.is_empty() || k != FileKind::Regular,
-        _ => false,
-    }
-}
-
-/// [`renamed_diff`], and with `binary` a binary file's content as git's
-/// `GIT binary patch` (the new side, then the old), so `leep apply` can
-/// take it. `headed`: the caller wrote the block's `diff --git` header.
-pub fn renamed_patch(
+/// One file's block of a patch as `git diff` prints it (ADR 0142), so
+/// `git apply` and `leep apply` both take it: `diff --git`, then git's
+/// header lines (modes in octal, a rename as `similarity index` / `rename
+/// from` / `rename to`, an `index` line of git blob ids when the content
+/// changed), then the hunks or the binary part. A change between a file
+/// and a link is a delete and an add, as git prints it. `similarity` is a
+/// detected rename's (`from` differs from `to`); with `binary` binary
+/// content is carried whole (`GIT binary patch`), its block's ids in full.
+/// `Err` only then, for binary content whose blob id cannot be had (built
+/// to collide with another); elsewhere such a block has no `index` line.
+pub fn git_block(
     from: &str,
     to: &str,
     old: Side,
     new: Side,
+    similarity: Option<u8>,
     binary: bool,
-    headed: bool,
-) -> String {
-    let mut out = String::new();
-    let a = old.map_or("/dev/null".to_string(), |_| quote_path("a/", from));
-    let b = new.map_or("/dev/null".to_string(), |_| quote_path("b/", to));
-    // A file added or deleted says its mode only in git's header: without
-    // it an empty file's block would be empty and the change lost, and an
-    // executable or a link would be made a plain file. A patch of several
-    // files with one such block heads every block
-    // ([`crate::commands::diff::Item::patch`]): a `---` after a block with
-    // no hunk would otherwise be read as part of it.
-    if !headed && needs_header(old, new) {
-        let added_or_deleted = match (old, new) {
-            (None, Some((d, k))) => Some(("new", d, k)),
-            (Some((d, k)), None) => Some(("deleted", d, k)),
-            _ => None,
-        };
-        if let Some((what, d, k)) = added_or_deleted {
-            out.push_str(&format!(
-                "diff --git {} {}\n{what} file mode {}\n",
-                quote_path("a/", from),
-                quote_path("b/", to),
-                crate::patch::mode_of_kind(k)
-            ));
-            if d.is_empty() {
-                return out;
-            }
-        }
+) -> std::result::Result<String, String> {
+    let link = |s: Side| s.is_some_and(|(_, k)| k == FileKind::Symlink);
+    if old.is_some() && new.is_some() && link(old) != link(new) {
+        let mut out = git_block(from, from, old, None, None, binary)?;
+        out.push_str(&git_block(to, to, None, new, None, binary)?);
+        return Ok(out);
     }
-    if let (Some((_, ok)), Some((_, nk))) = (old, new) {
-        if ok != nk {
-            out.push_str(&format!(
-                "mode change {}: {} -> {}\n",
-                quote_if("", to, to.starts_with('"')),
-                kind_name(ok),
-                kind_name(nk)
-            ));
+    let mode = crate::patch::mode_of_kind;
+    // A rename's paths holding ` b/` cannot be split apart unquoted.
+    let split = from != to && (from.contains(" b/") || to.contains(" b/"));
+    let mut out = format!(
+        "diff --git {} {}\n",
+        quote_if("a/", from, split),
+        quote_if("b/", to, split)
+    );
+    match (old, new) {
+        (Some((_, ok)), Some((_, nk))) if ok != nk => {
+            out.push_str(&format!("old mode {}\nnew mode {}\n", mode(ok), mode(nk)));
         }
+        (None, Some((_, k))) => out.push_str(&format!("new file mode {}\n", mode(k))),
+        (Some((_, k)), None) => out.push_str(&format!("deleted file mode {}\n", mode(k))),
+        _ => {}
+    }
+    if from != to {
+        out.push_str(&format!(
+            "similarity index {}%\nrename from {}\nrename to {}\n",
+            similarity.unwrap_or(100),
+            quote_path("", from),
+            quote_path("", to)
+        ));
     }
     let old_bytes = old.map_or(&[][..], |(d, _)| d);
     let new_bytes = new.map_or(&[][..], |(d, _)| d);
-    if old_bytes == new_bytes && old.is_some() && new.is_some() {
-        return out;
+    if old.is_some() && new.is_some() && old_bytes == new_bytes {
+        // An exact rename or a change of mode only: no content to show.
+        return Ok(out);
     }
-    match (as_text(old_bytes), as_text(new_bytes)) {
-        (Some(o), Some(n)) => {
-            let (ol, nl) = (lines(o), lines(n));
-            let diff = TextDiff::configure()
-                .newline_terminated(true)
-                .diff_slices(&ol, &nl);
-            // Written here rather than by `similar`, which takes a last
-            // line ending in a bare `\r` for one that ends: it would write
-            // neither the `\n` nor the `\ No newline` marker.
-            let mut udiff = diff.unified_diff();
-            udiff.context_radius(3);
-            for (k, hunk) in udiff.iter_hunks().enumerate() {
-                if k == 0 {
-                    out.push_str(&format!("--- {a}\n+++ {b}\n"));
-                }
-                out.push_str(&format!("{}\n", hunk.header()));
-                for change in hunk.iter_changes() {
-                    out.push(match change.tag() {
-                        similar::ChangeTag::Delete => '-',
-                        similar::ChangeTag::Insert => '+',
-                        similar::ChangeTag::Equal => ' ',
-                    });
-                    let line = change.value();
-                    out.push_str(line);
-                    if !line.ends_with('\n') {
-                        out.push_str("\n\\ No newline at end of file\n");
-                    }
-                }
+    let id = |s: Side| -> std::result::Result<String, String> {
+        let Some((d, _)) = s else {
+            return Ok("0".repeat(40));
+        };
+        crate::patch::git_blob_id(d).ok_or_else(|| {
+            "a file's git blob id cannot be had (its content is built to collide)".to_string()
+        })
+    };
+    let texts = (as_text(old_bytes), as_text(new_bytes));
+    let is_text = texts.0.is_some() && texts.1.is_some();
+    let (a_id, b_id) = match (id(old), id(new)) {
+        (Ok(a), Ok(b)) => (Some(a), Some(b)),
+        // git apply takes binary content only with its ids.
+        (Err(e), _) | (_, Err(e)) if binary && !is_text => return Err(e),
+        _ => (None, None),
+    };
+    if let (Some(a_id), Some(b_id)) = (a_id, b_id) {
+        // In full where the block carries binary content, as `git diff
+        // --binary` writes them (git apply needs them there); short
+        // elsewhere, text blocks of a `--binary` patch included.
+        let short = if binary && !is_text { 40 } else { 7 };
+        out.push_str(&format!("index {}..{}", &a_id[..short], &b_id[..short]));
+        if let (Some((_, ok)), Some((_, nk))) = (old, new) {
+            if ok == nk {
+                out.push_str(&format!(" {}", mode(nk)));
             }
         }
-        _ => {
-            out.push_str(&format!("Binary files {a} and {b} differ\n"));
-            if binary {
-                out.push_str("GIT binary patch\n");
-                out.push_str(&crate::patch::literal_block(new_bytes));
-                out.push_str(&crate::patch::literal_block(old_bytes));
+        out.push('\n');
+    }
+    let a = old.map_or("/dev/null".to_string(), |_| quote_path("a/", from));
+    let b = new.map_or("/dev/null".to_string(), |_| quote_path("b/", to));
+    match texts {
+        (Some(o), Some(n)) => hunks(&mut out, &a, &b, o, n),
+        _ if binary => {
+            out.push_str("GIT binary patch\n");
+            out.push_str(&crate::patch::literal_block(new_bytes));
+            out.push_str(&crate::patch::literal_block(old_bytes));
+        }
+        _ => out.push_str(&format!("Binary files {a} and {b} differ\n")),
+    }
+    Ok(out)
+}
+
+/// The unified hunks from `o` to `n`, 3 lines of context, after a `---`
+/// and `+++` pair; nothing when there is no hunk (an empty file).
+fn hunks(out: &mut String, a: &str, b: &str, o: &str, n: &str) {
+    let (ol, nl) = (lines(o), lines(n));
+    let diff = TextDiff::configure()
+        .newline_terminated(true)
+        .diff_slices(&ol, &nl);
+    // Written here rather than by `similar`, which takes a last line
+    // ending in a bare `\r` for one that ends: it would write neither the
+    // `\n` nor the `\ No newline` marker.
+    let mut udiff = diff.unified_diff();
+    udiff.context_radius(3);
+    for (k, hunk) in udiff.iter_hunks().enumerate() {
+        if k == 0 {
+            // As git does, a name with a space ends in a tab, so a reader
+            // cannot take its end for a timestamp.
+            let tab = |n: &str| if n.contains(' ') { "\t" } else { "" };
+            out.push_str(&format!("--- {a}{}\n+++ {b}{}\n", tab(a), tab(b)));
+        }
+        out.push_str(&format!("{}\n", hunk.header()));
+        for change in hunk.iter_changes() {
+            out.push(match change.tag() {
+                similar::ChangeTag::Delete => '-',
+                similar::ChangeTag::Insert => '+',
+                similar::ChangeTag::Equal => ' ',
+            });
+            let line = change.value();
+            out.push_str(line);
+            if !line.ends_with('\n') {
+                out.push_str("\n\\ No newline at end of file\n");
             }
         }
     }
-    out
 }
 
 /// Lines as git and `leep apply` count them: ended by `\n` only. A lone
@@ -272,12 +315,13 @@ fn lines(text: &str) -> Vec<&str> {
 }
 
 /// `prefix` and `path` as git writes them in a patch header: quoted in C
-/// style when the path holds a control character, `"` or `\`. A tab would
-/// otherwise end the path where a reader expects a timestamp. A
-/// bidirectional override or isolate, or a line or paragraph separator, is
-/// quoted too, written as its UTF-8 bytes in octal as git writes non-ASCII
-/// bytes, so the path cannot reorder the line and still reads back the
-/// same (`patch::unquote`, `git apply`).
+/// style when the path holds a control character, `"` or `\`, with git's
+/// short escapes (`\a` `\b` `\t` `\n` `\v` `\f` `\r`) and octal for the
+/// other control characters. A tab would otherwise end the path where a
+/// reader expects a timestamp. A bidirectional override or isolate, or a
+/// line or paragraph separator, is quoted too, written as its UTF-8 bytes
+/// in octal as git writes non-ASCII bytes, so the path cannot reorder the
+/// line and still reads back the same (`patch::unquote`, `git apply`).
 pub fn quote_path(prefix: &str, path: &str) -> String {
     quote_if(prefix, path, false)
 }
@@ -297,8 +341,12 @@ pub fn quote_if(prefix: &str, path: &str, also: bool) -> String {
     out.push_str(prefix);
     for c in path.chars() {
         match c {
-            '\n' => out.push_str("\\n"),
+            '\x07' => out.push_str("\\a"),
+            '\x08' => out.push_str("\\b"),
             '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\x0b' => out.push_str("\\v"),
+            '\x0c' => out.push_str("\\f"),
             '\r' => out.push_str("\\r"),
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
@@ -599,6 +647,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_name_from_disk_prints_escaped_and_stays_distinct() {
+        use std::ffi::OsStr;
+        assert_eq!(os_name(OsStr::new("plain é.txt")), "plain é.txt");
+        assert_eq!(os_name(OsStr::new("a\u{1b}[31mb")), "a\\u{1b}[31mb");
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let n = |b: &[u8]| os_name(OsStr::from_bytes(b));
+            assert_eq!(n(b"bad\xff.txt"), "bad\\xff.txt");
+            assert_eq!(n(b"\xc3\xa9\xc3"), "é\\xc3", "a cut-off character");
+            assert_ne!(n(b"\xfe"), n(b"\xfd"));
+        }
+    }
+
+    #[test]
     fn a_block_keeps_lines_tabs_and_ordinary_bidi_marks() {
         let ordinary = "שלום \u{200f}עולם\u{200e} مرحبا\u{061c} é 名前 🙂\n\tnext";
         assert_eq!(block(ordinary), ordinary);
@@ -606,6 +669,19 @@ mod tests {
             block("a\u{1b}[31mb\rc\u{202e}d\u{2066}e\u{2028}f"),
             "a\\u{1b}[31mb\\rc\\u{202e}d\\u{2066}e\\u{2028}f"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_name_with_an_unpaired_surrogate_prints_escaped() {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt;
+        let n = |units: &[u16]| os_name(&OsString::from_wide(units));
+        assert_eq!(n(&[0x61, 0xd800, 0x62]), "a\\u{d800}b");
+        assert_eq!(n(&[0xdc00]), "\\u{dc00}");
+        assert_ne!(n(&[0xd800]), n(&[0xdc00]));
+        // A paired surrogate is a character, printed as it is.
+        assert_eq!(n(&[0xd83d, 0xde42]), "🙂");
     }
 
     #[test]
@@ -648,106 +724,150 @@ mod tests {
         );
     }
 
+    /// git's `quote_c_style`: a short escape where C has one, octal for
+    /// the other control characters.
+    #[test]
+    fn control_characters_are_escaped_as_git_escapes_them() {
+        assert_eq!(
+            quote_path("a/", "\x07\x08\t\n\x0b\x0c\r\"\\\x01\x1b\x7f"),
+            "\"a/\\a\\b\\t\\n\\v\\f\\r\\\"\\\\\\001\\033\\177\""
+        );
+    }
+
     #[test]
     fn formats_time() {
         assert_eq!(utc_time(0), "1970-01-01 00:00:00");
         assert_eq!(utc_time(1_760_000_000), "2025-10-09 08:53:20");
     }
 
+    fn blk(path: &str, old: Side, new: Side) -> String {
+        git_block(path, path, old, new, None, false).unwrap()
+    }
+
+    const REG: FileKind = FileKind::Regular;
+
+    /// Each kind of change, as `git diff -M` (git 2.x) prints it, byte for
+    /// byte: the reference text was taken from git itself.
     #[test]
-    fn text_and_binary_diffs() {
-        let d = file_diff(
-            "a.txt",
-            Some((b"one\ntwo\n", FileKind::Regular)),
-            Some((b"one\n2\n", FileKind::Regular)),
+    fn blocks_are_what_git_prints() {
+        let text = |b: &'static [u8]| Some((b, REG));
+        assert_eq!(
+            blk("a.txt", text(b"one\ntwo\n"), text(b"one\n2\n")),
+            "diff --git a/a.txt b/a.txt\nindex 814f4a4..99b356d 100644\n--- a/a.txt\n\
+             +++ b/a.txt\n@@ -1,2 +1,2 @@\n one\n-two\n+2\n"
         );
-        assert!(d.contains("--- a/a.txt") && d.contains("-two") && d.contains("+2"));
-        let b = file_diff(
-            "x.bin",
-            Some((&[0, 1], FileKind::Regular)),
-            Some((&[0, 2], FileKind::Regular)),
+        assert_eq!(
+            blk("x.bin", text(b"\0\x01"), text(b"\0\x02")),
+            "diff --git a/x.bin b/x.bin\nindex bdc955b..8835708 100644\n\
+             Binary files a/x.bin and b/x.bin differ\n"
         );
-        assert!(b.contains("Binary files"));
-        let add = file_diff("n", None, Some((b"x\n", FileKind::Regular)));
-        assert!(add.contains("--- /dev/null") && add.contains("+x"));
+        assert_eq!(
+            blk("n", None, text(b"x\n")),
+            "diff --git a/n b/n\nnew file mode 100644\nindex 0000000..587be6b\n\
+             --- /dev/null\n+++ b/n\n@@ -0,0 +1 @@\n+x\n"
+        );
+        assert_eq!(
+            blk("e", None, text(b"")),
+            "diff --git a/e b/e\nnew file mode 100644\nindex 0000000..e69de29\n"
+        );
+        assert_eq!(
+            blk("ee", Some((b"", FileKind::Executable)), None),
+            "diff --git a/ee b/ee\ndeleted file mode 100755\nindex e69de29..0000000\n"
+        );
+        assert_eq!(
+            blk("r", None, Some((b"x\n", FileKind::Executable))),
+            "diff --git a/r b/r\nnew file mode 100755\nindex 0000000..587be6b\n\
+             --- /dev/null\n+++ b/r\n@@ -0,0 +1 @@\n+x\n"
+        );
+        assert_eq!(
+            blk(
+                "run",
+                text(b"one\n"),
+                Some((b"one\n", FileKind::Executable))
+            ),
+            "diff --git a/run b/run\nold mode 100644\nnew mode 100755\n",
+            "a change of mode only has no index line"
+        );
+        assert_eq!(
+            git_block("a", "b", text(b"one\n"), text(b"one\n"), Some(100), false).unwrap(),
+            "diff --git a/a b/b\nsimilarity index 100%\nrename from a\nrename to b\n",
+            "an exact rename has no index line"
+        );
+        // A link that became a file: a delete and an add.
+        assert_eq!(
+            blk("lnk", Some((b"tgt", FileKind::Symlink)), text(b"tgt")),
+            "diff --git a/lnk b/lnk\ndeleted file mode 120000\nindex c7e58fc..0000000\n\
+             --- a/lnk\n+++ /dev/null\n@@ -1 +0,0 @@\n-tgt\n\\ No newline at end of file\n\
+             diff --git a/lnk b/lnk\nnew file mode 100644\nindex 0000000..c7e58fc\n\
+             --- /dev/null\n+++ b/lnk\n@@ -0,0 +1 @@\n+tgt\n\\ No newline at end of file\n"
+        );
+    }
+
+    #[test]
+    fn a_rename_with_a_mode_change_and_an_edit_has_every_line_in_git_order() {
+        let p = git_block(
+            "x",
+            "y",
+            Some((b"a\nb\nc\n", REG)),
+            Some((b"a\nb\nC\n", FileKind::Executable)),
+            Some(66),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            p,
+            "diff --git a/x b/y\nold mode 100644\nnew mode 100755\nsimilarity index 66%\n\
+             rename from x\nrename to y\nindex de98044..6dcce7d\n--- a/x\n+++ b/y\n\
+             @@ -1,3 +1,3 @@\n a\n b\n-c\n+C\n"
+        );
+    }
+
+    #[test]
+    fn binary_blocks_say_dev_null_and_carry_full_ids_with_binary() {
+        let bin = Some((&b"new\0"[..], REG));
+        assert_eq!(
+            blk("nb", None, bin),
+            "diff --git a/nb b/nb\nnew file mode 100644\nindex 0000000..c984a04\n\
+             Binary files /dev/null and b/nb differ\n"
+        );
+        assert!(blk("nb", bin, None).ends_with("Binary files a/nb and /dev/null differ\n"));
+        let p = git_block("nb", "nb", None, bin, None, true).unwrap();
+        // `printf 'new\0' | git hash-object --stdin`
+        assert!(
+            p.starts_with(
+                "diff --git a/nb b/nb\nnew file mode 100644\nindex \
+                 0000000000000000000000000000000000000000..\
+                 c984a0442d5fba744241e9c2dd75d27f612d6cb2\nGIT binary patch\nliteral 4\n"
+            ),
+            "{p}"
+        );
+        // The old side, empty: git writes `HcmV?d00001`, another zlib level
+        // of the same nothing; both decode alike.
+        assert!(p.contains("\n\nliteral 0\nH") && p.ends_with("\n\n"), "{p}");
     }
 
     #[test]
     fn a_last_line_ending_in_a_bare_carriage_return_has_the_marker() {
-        let p = renamed_patch(
-            "f",
-            "f",
-            Some((&b"a\nx\r"[..], FileKind::Regular)),
-            Some((&b"a\n"[..], FileKind::Regular)),
-            false,
-            false,
-        );
+        let p = blk("f", Some((b"a\nx\r", REG)), Some((b"a\n", REG)));
         assert!(p.ends_with("-x\r\n\\ No newline at end of file\n"), "{p:?}");
-        let p = renamed_patch(
-            "f",
-            "f",
-            Some((&b"a\n"[..], FileKind::Regular)),
-            Some((&b"a\ny\r"[..], FileKind::Regular)),
-            false,
-            false,
-        );
+        let p = blk("f", Some((b"a\n", REG)), Some((b"a\ny\r", REG)));
         assert!(p.ends_with("+y\r\n\\ No newline at end of file\n"), "{p:?}");
     }
 
     #[test]
-    fn an_empty_or_unplain_file_added_or_deleted_says_its_mode() {
-        let empty = Some((&b""[..], FileKind::Regular));
-        assert_eq!(
-            file_diff("e", None, empty),
-            "diff --git a/e b/e\nnew file mode 100644\n"
-        );
-        let exec = Some((&b""[..], FileKind::Executable));
-        assert_eq!(
-            file_diff("e", exec, None),
-            "diff --git a/e b/e\ndeleted file mode 100755\n"
-        );
-        // A new executable or link says its mode before its hunk; a plain
-        // file as before.
-        let run = Some((&b"x\n"[..], FileKind::Executable));
-        assert_eq!(
-            file_diff("r", None, run),
-            "diff --git a/r b/r\nnew file mode 100755\n--- /dev/null\n+++ b/r\n@@ -0,0 +1 @@\n+x\n"
-        );
-        let plain = Some((&b"x\n"[..], FileKind::Regular));
-        assert_eq!(
-            file_diff("r", None, plain),
-            "--- /dev/null\n+++ b/r\n@@ -0,0 +1 @@\n+x\n"
-        );
-    }
-
-    #[test]
     fn a_lone_carriage_return_does_not_end_a_line() {
-        let d = file_diff("cr", None, Some((b"a\rb\nc", FileKind::Regular)));
+        let d = blk("cr", None, Some((b"a\rb\nc", REG)));
         assert!(
             d.contains("@@ -0,0 +1,2 @@\n+a\rb\n+c\n\\ No newline at end of file\n"),
             "{d:?}"
         );
-        let s = file_stat("cr", None, None, Some((b"a\rb\n", FileKind::Regular)));
+        let s = file_stat("cr", None, None, Some((b"a\rb\n", REG)));
         assert_eq!(s.added, Some(1));
     }
 
     #[test]
-    fn renamed_diffs_name_both_paths() {
+    fn the_rename_line_of_status_and_log() {
         assert_eq!(rename_line("a", "d/b", 97), "renamed: a -> d/b (97%)");
-        let same = Some((&b"one\n"[..], FileKind::Regular));
-        assert_eq!(renamed_diff("a", "b", same, same), "");
-        let d = renamed_diff("a", "b", same, Some((b"one\ntwo\n", FileKind::Regular)));
-        assert!(
-            d.contains("--- a/a\n+++ b/b\n") && d.contains("+two"),
-            "{d}"
-        );
-        let m = renamed_diff(
-            "run",
-            "bin/run",
-            same,
-            Some((b"one\n", FileKind::Executable)),
-        );
-        assert_eq!(m, "mode change bin/run: regular -> executable\n");
     }
 
     fn st(path: &str, from: Option<&str>, lines: Option<(usize, usize)>) -> FileStat {
@@ -827,7 +947,7 @@ mod tests {
         let old = Some((&b"a\nb\nc\n"[..], FileKind::Regular));
         let new = Some((&b"a\nB\nc\nd\n"[..], FileKind::Regular));
         let s = file_stat("f", None, old, new);
-        let patch = file_diff("f", old, new);
+        let patch = blk("f", old, new);
         let count = |c: char| {
             patch
                 .lines()

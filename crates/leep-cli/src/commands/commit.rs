@@ -215,6 +215,14 @@ fn make(ctx: &mut Ctx, args: &CommitArgs, say: bool) -> Result<(ChangesetId, Vec
     ctx.refuse_interrupted()?;
     let mut st = status(&ctx.wc)?;
     st.refuse_conflicts()?;
+    // Said before a refusal too: "nothing to commit" while such files sit
+    // there is when they would be lost.
+    if let (true, Some(line)) = (
+        say,
+        crate::status::not_utf8_line(&st.not_utf8, "the commit"),
+    ) {
+        eprintln!("{line}");
+    }
     let merge = ctx.wc.state.merge_in_progress.clone();
     let pick = ctx.wc.state.pick_in_progress.clone();
     let left = select(ctx, &args.paths, &mut st)?;
@@ -232,6 +240,10 @@ fn make(ctx: &mut Ctx, args: &CommitArgs, say: bool) -> Result<(ChangesetId, Vec
                     "cherry-pick"
                 })
             )),
+            None if !st.not_utf8.is_empty() => CliError::nothing_to_do(
+                "nothing to commit: the files left are only ones whose names leep cannot store",
+            )
+            .with_hint("rename them to UTF-8 names to commit them"),
             None => CliError::nothing_to_do("nothing to commit, working copy clean").with_hint(
                 "edit, add or delete files first; `leep status` shows what changed, `leep land` \
                  sends commits you already made",
@@ -262,8 +274,9 @@ fn make(ctx: &mut Ctx, args: &CommitArgs, say: bool) -> Result<(ChangesetId, Vec
     if !args.allow_markers {
         for (path, line) in leftover_markers(ctx, &st) {
             eprintln!(
-                "warning: {path}:{line}: a `<<<<<<<`, `=======`, `>>>>>>>` conflict looks \
-                 unresolved; committing it anyway (`--allow-markers` silences this)"
+                "warning: {}:{line}: a `<<<<<<<`, `=======`, `>>>>>>>` conflict looks \
+                 unresolved; committing it anyway (`--allow-markers` silences this)",
+                crate::fmt::one_line(&path)
             );
         }
     }
@@ -363,6 +376,9 @@ fn make(ctx: &mut Ctx, args: &CommitArgs, say: bool) -> Result<(ChangesetId, Vec
         })?;
         if let (false, Some(m)) = (ignored.is_empty(), doc.as_object_mut()) {
             m.insert("ignored_paths".into(), serde_json::json!(ignored));
+        }
+        if let (false, Some(m)) = (st.not_utf8.is_empty(), doc.as_object_mut()) {
+            m.insert("not_utf8".into(), serde_json::json!(st.not_utf8));
         }
         print_json(&doc)?;
     } else {

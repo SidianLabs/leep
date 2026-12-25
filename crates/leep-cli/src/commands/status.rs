@@ -24,6 +24,10 @@ struct Report<'a> {
     base: Option<String>,
     target_ref: String,
     changes: Vec<Entry>,
+    /// Files left out because their names are not UTF-8, escaped
+    /// (`\xNN` for each byte that is not).
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    not_utf8: &'a [String],
     stashes: usize,
     /// A merge waiting for its commit: the changeset being merged in.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -562,6 +566,7 @@ pub fn run(ctx: &Ctx) -> Result<i32> {
                     status: e.change,
                 })
                 .collect(),
+            not_utf8: &st.not_utf8,
             stashes,
             merging: ctx
                 .wc
@@ -701,9 +706,15 @@ pub fn run(ctx: &Ctx) -> Result<i32> {
             if stashes == 1 { "stash" } else { "stashes" }
         );
     }
-    if st.is_clean() {
+    if st.is_clean() && st.not_utf8.is_empty() {
         outln!("nothing to commit, working copy clean");
         nothing_checked_out(ctx);
+    } else if st.is_clean() {
+        // Not clean: there are files, only none leep can store.
+        outln!("nothing to commit");
+    }
+    if let Some(line) = crate::status::not_utf8_line(&st.not_utf8, "status") {
+        eprintln!("{line}");
     }
     for line in change_lines(&st, &renames) {
         let note = match line.strip_prefix("C ") {
