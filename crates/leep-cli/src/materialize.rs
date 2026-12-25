@@ -315,15 +315,25 @@ fn run(
     .into_keys()
     .map(str::to_string)
     .collect();
-    let going: HashSet<&str> = stale.iter().map(String::as_str).collect();
+    let going_set: HashSet<&str> = stale.iter().map(String::as_str).collect();
+    let mut going = Going::new(&ctx.wc.root, &going_set);
+    let mut folders = HashSet::new();
     for (path, info) in &todo {
         let abs = ctx.wc.abs_for_write_past(path, &removed)?;
+        file_in_the_way(
+            &ctx.wc.root,
+            path,
+            &mut going,
+            &mut folders,
+            target,
+            resuming,
+        )?;
         // Below a link removed first, nothing is there to be in the way.
         let past_link = crate::state::linked_parent(&ctx.wc.root, path);
         if past_link {
             continue;
         }
-        if folder_in_the_way(&abs, path, &going, target, resuming)? {
+        if folder_in_the_way(&abs, path, &mut going, target, resuming)? {
             continue;
         }
         if !force && !ctx.wc.state.files.contains_key(*path) && !renamed.contains(*path) {
@@ -404,12 +414,21 @@ fn run(
     // A folder may have been made, or filled, where a file goes while the
     // files downloaded: look again before the first write. One lstat a
     // path; the rest only for a folder.
+    let mut folders = HashSet::new();
     for (path, _) in &todo {
+        file_in_the_way(
+            &ctx.wc.root,
+            path,
+            &mut going,
+            &mut folders,
+            target,
+            resuming,
+        )?;
         let folder =
             fs::symlink_metadata(ctx.wc.root.join(path.as_str())).is_ok_and(|m| m.is_dir());
         if folder && !crate::state::linked_parent(&ctx.wc.root, path) {
             let abs = ctx.wc.abs_for_write_past(path, &removed)?;
-            folder_in_the_way(&abs, path, &going, target, resuming)?;
+            folder_in_the_way(&abs, path, &mut going, target, resuming)?;
         }
     }
     if !stale.is_empty() || !todo.is_empty() {
@@ -886,6 +905,70 @@ fn pair_spellings<'a>(
     out
 }
 
+/// The paths a command removes before it writes, which a file or folder
+/// in the way may stand for. Where the disk folds case
+/// ([`status::folds_case`]), a path also stands for one of them spelled
+/// otherwise when the folders hold only one of the two spellings
+/// ([`Listings::spelled`], either way round): the tracked file `Foo` a
+/// checkout removes is what `foo/bar` finds as its parent. A disk that
+/// tells case apart compares exactly, as `Foo` and `foo` are two files
+/// there.
+pub(crate) struct Going<'a> {
+    set: &'a HashSet<&'a str>,
+    /// Each folded name with its one path of the set (`None`: two share
+    /// it, so neither stands for it), and the folders listed so far.
+    folded: Option<(HashMap<String, Option<&'a str>>, Listings)>,
+}
+
+impl<'a> Going<'a> {
+    pub(crate) fn new(root: &Path, set: &'a HashSet<&'a str>) -> Going<'a> {
+        Going::folding(root, set, !set.is_empty() && status::folds_case(root))
+    }
+
+    fn folding(root: &Path, set: &'a HashSet<&'a str>, folds: bool) -> Going<'a> {
+        let folded = folds.then(|| {
+            let mut by_folded: HashMap<String, Option<&str>> = HashMap::new();
+            for g in set {
+                by_folded
+                    .entry(g.to_lowercase())
+                    .and_modify(|v| *v = None)
+                    .or_insert(Some(g));
+            }
+            (by_folded, Listings::new(root))
+        });
+        Going { set, folded }
+    }
+
+    /// Whether `p` goes: a path of the set, or the same file on disk as one.
+    pub(crate) fn holds(&mut self, p: &str) -> bool {
+        if self.set.contains(p) {
+            return true;
+        }
+        let Some((by_folded, listings)) = &mut self.folded else {
+            return false;
+        };
+        match by_folded.get(&p.to_lowercase()) {
+            Some(Some(g)) => listings.spelled(g, p) || listings.spelled(p, g),
+            _ => false,
+        }
+    }
+
+    /// Whether a path of the set lies below the folder `p`, folding case
+    /// where the disk does.
+    pub(crate) fn has_below(&self, p: &str) -> bool {
+        let below = format!("{p}/");
+        if self.set.iter().any(|g| g.starts_with(&below)) {
+            return true;
+        }
+        let below = below.to_lowercase();
+        self.folded.is_some()
+            && self
+                .set
+                .iter()
+                .any(|g| g.to_lowercase().starts_with(&below))
+    }
+}
+
 /// The names in each folder of a working copy, each folder listed once:
 /// a rename of many files in one folder lists it once, not once a file.
 struct Listings {
@@ -1292,7 +1375,7 @@ fn nap(d: Duration, stopped: &impl Fn() -> bool) {
 fn folder_in_the_way(
     abs: &Path,
     path: &str,
-    going: &HashSet<&str>,
+    going: &mut Going,
     target: ChangesetId,
     resuming: bool,
 ) -> Result<bool> {
@@ -1323,12 +1406,71 @@ fn folder_in_the_way(
     })
 }
 
+/// A file or link where `target` needs a folder above `path` is in the way
+/// of `--force` too: only a tracked one this checkout removes (`going`) may
+/// stand there, as it goes before the first write. Anything else, an
+/// ignored file say, is never removed: refuses before the first write,
+/// naming it. A link is not followed. `folders` holds the parents already
+/// found to be folders, so a checkout looks at each one once.
+fn file_in_the_way<'a>(
+    root: &Path,
+    path: &'a str,
+    going: &mut Going,
+    folders: &mut HashSet<&'a str>,
+    target: ChangesetId,
+    resuming: bool,
+) -> Result<()> {
+    let mut at = 0;
+    while let Some(i) = path[at..].find('/') {
+        let q = &path[..at + i];
+        at += i + 1;
+        if folders.contains(q) {
+            continue;
+        }
+        let md = match fs::symlink_metadata(root.join(q)) {
+            Ok(md) if md.is_dir() => {
+                folders.insert(q);
+                continue;
+            }
+            Ok(md) => md,
+            // Nothing there: the write makes the folders from here down.
+            Err(_) => return Ok(()),
+        };
+        if going.holds(q) {
+            return Ok(());
+        }
+        let what = if md.file_type().is_symlink() {
+            "a symbolic link"
+        } else {
+            "a file"
+        };
+        let q = crate::fmt::one_line(q);
+        let held = format!(
+            "{q} is {what} here, where {} needs a folder for {}, and this checkout does not \
+             remove it",
+            short(target),
+            crate::fmt::one_line(path)
+        );
+        let move_it = format!("move {q} away, then run the command again");
+        return Err(if resuming {
+            CliError::user(format!(
+                "{held}; nothing more was written, and the checkout of {} is still part way",
+                short(target)
+            ))
+            .with_hint(format!("{move_it}; {}", part_way_hint(target, None)))
+        } else {
+            CliError::user(format!("{held}; nothing was written")).with_hint(move_it)
+        });
+    }
+    Ok(())
+}
+
 /// Remove the folder `abs` (the working copy's `path`) and the empty
 /// folders below it, deepest first,
 /// with `remove_dir` only: a link is not followed, a file is not removed,
 /// and anything but an empty folder (a file, a link, a mount point) stops
 /// it with an error.
-fn remove_empty_folders(abs: &Path, path: &str) -> std::io::Result<()> {
+pub(crate) fn remove_empty_folders(abs: &Path, path: &str) -> std::io::Result<()> {
     // Each folder after the one holding it: removed in reverse order.
     let mut folders = vec![abs.to_path_buf()];
     let mut i = 0;
@@ -1366,7 +1508,7 @@ const LEFT_NAMED: usize = 5;
 /// every empty folder but those removing a file of `going` prunes, escaped
 /// as printed, at most [`LEFT_NAMED`] and then "more". `None` when it is no
 /// folder; an empty list when the checkout empties and removes it.
-fn left_in_folder(abs: &Path, path: &str, going: &HashSet<&str>) -> Result<Option<Vec<String>>> {
+fn left_in_folder(abs: &Path, path: &str, going: &mut Going) -> Result<Option<Vec<String>>> {
     match fs::symlink_metadata(abs) {
         Ok(md) if md.is_dir() => {}
         _ => return Ok(None),
@@ -1392,14 +1534,11 @@ fn left_in_folder(abs: &Path, path: &str, going: &HashSet<&str>) -> Result<Optio
             let shown = format!("{shown}/{}", crate::fmt::os_name(&name));
             if e.file_type()?.is_dir() {
                 todo.push((e.path(), key, shown));
-            } else if !key.as_deref().is_some_and(|k| going.contains(k)) {
+            } else if !key.as_deref().is_some_and(|k| going.holds(k)) {
                 left.push(shown);
             }
         }
-        let pruned = key.as_deref().is_some_and(|k| {
-            let k = format!("{k}/");
-            going.iter().any(|g| g.starts_with(&k))
-        });
+        let pruned = key.as_deref().is_some_and(|k| going.has_below(k));
         if empty && dir != abs && !pruned {
             left.push(format!("{shown}/"));
         }
@@ -1700,6 +1839,40 @@ mod tests {
     }
 
     use super::*;
+
+    /// Where case folds, a path goes when the disk holds a going path's
+    /// spelling and not its own (or the other way round), or it is one;
+    /// where case does not fold, only exact paths go. Runs on any disk: the
+    /// folding is chosen, and the listings read the folders as spelled.
+    #[test]
+    fn a_path_goes_as_another_spelling_only_where_case_folds() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        fs::write(root.join("Foo"), "tracked").unwrap();
+        fs::create_dir_all(root.join("bar/sub")).unwrap();
+        fs::write(root.join("bar/sub/a"), "tracked").unwrap();
+        let set: HashSet<&str> = ["Foo", "bar/Sub/a"].into_iter().collect();
+        let mut folds = Going::folding(root, &set, true);
+        assert!(folds.holds("Foo"));
+        assert!(folds.holds("foo"), "the disk spells it Foo");
+        assert!(folds.holds("bar/sub/a"), "the disk spells it sub");
+        assert!(!folds.holds("other"));
+        assert!(folds.has_below("bar/sub"));
+        let mut exact = Going::folding(root, &set, false);
+        assert!(exact.holds("Foo"));
+        assert!(!exact.holds("foo"));
+        assert!(!exact.holds("bar/sub/a"));
+        assert!(!exact.has_below("bar/sub"));
+        assert!(exact.has_below("bar/Sub"));
+        // Two going paths of one folded name: neither stands for a third.
+        let two: HashSet<&str> = ["Foo", "FOO"].into_iter().collect();
+        assert!(!Going::folding(root, &two, true).holds("foo"));
+        // Both spellings on disk (a folder that keeps case): two files.
+        fs::write(root.join("foo"), "untracked").unwrap();
+        if fs::read(root.join("Foo")).unwrap() == b"tracked" {
+            assert!(!Going::folding(root, &set, true).holds("foo"));
+        }
+    }
 
     /// A new spelling stands for the removed file only when the folder
     /// spells the removed name and not the new one, in each folder where
