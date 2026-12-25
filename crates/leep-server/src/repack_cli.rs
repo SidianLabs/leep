@@ -143,7 +143,17 @@ pub async fn run_repack(meta: &str, blobs: &str, args: RepackArgs) -> anyhow::Re
     // retired by a repack (or a server's background merge) that stopped
     // before deleting them. A store held by another repack is refused by
     // the publish below.
-    let swept = target.sweep(args.fence).await?.unwrap_or_default();
+    let swept = match target.sweep(args.fence).await? {
+        Some(r) => r,
+        None => {
+            eprintln!(
+                "repack: skipped the clean-up of what earlier runs left: the store's repack \
+                 lock was taken (a running server's sweep, or another repack), and its holder \
+                 or a later sweep does it"
+            );
+            Default::default()
+        }
+    };
     if swept.retired_waiting > 0 {
         tracing::info!(
             waiting = swept.retired_waiting,
