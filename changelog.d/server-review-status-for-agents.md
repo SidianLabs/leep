@@ -7,7 +7,9 @@
   `REF requires no review: a land there does not wait for one`, beside the
   verdict, which stays the reviewers' answer: the exit status and `--wait`
   are as on any ref, and `--wait` says once on stderr that a land would
-  not wait. The MCP's `next_step` says both facts.
+  not wait. The MCP's `next_step` says both facts, and on such a ref still
+  names a rejection or an unreadable review and what to do about it, with
+  that landing over it is the requester's decision, not the agent's.
 - **Added.** Each path's `unreadable_by` names the reviews the server
   cannot read. A land counts them as rejections until the reviewer gives a
   verdict again, and the status now says so instead of showing a plain
