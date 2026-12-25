@@ -593,7 +593,8 @@ impl Repo {
     /// server's copies always carry it), which keeps the common case free.
     /// For closing review requests, not for judging: a server row that does
     /// not decode is left out (and noted), so fewer requests close rather
-    /// than none.
+    /// than none. A judgement must use [`Self::carry_walk`], which fails on
+    /// such a row instead: an origin it leaves out may hold a rejection.
     pub async fn carry_candidates(&self, id: ChangesetId) -> Result<Vec<ChangesetId>> {
         Ok(self
             .carry_walk_inner(id, MAX_CARRY_CANDIDATES, Some("review_requests"))

@@ -1438,6 +1438,102 @@ mod tests {
         ids
     }
 
+    /// A ref move during a sweep reads its target's whole landed-copy window
+    /// (ADR 0059) a batch at a time, not one changeset per read: on a cold
+    /// handle, a linear history of 1,100 changesets costs a few dozen
+    /// calls, and a warm one reads no changeset again.
+    #[tokio::test]
+    async fn a_ref_move_reads_its_rescue_window_in_batches() {
+        let mut f = Fixture::new(Counter::default());
+        let r = f.cold();
+        let mut tip = f.add(&r, vec![]).await;
+        for _ in 0..1_100 {
+            tip = f.add(&r, vec![tip]).await;
+        }
+        crate::changeset_gc::condemn_for_test(&r, &[], 1_700_000_000).await;
+        let counts = |m: &Counter| {
+            let (singles, batches) = m.take();
+            (
+                singles,
+                batches,
+                m.cs_singles.swap(0, Ordering::Relaxed),
+                m.cs_batches.swap(0, Ordering::Relaxed),
+            )
+        };
+        let cold = f.cold();
+        counts(&f.meta);
+        cold.rescue_ref_target(tip, crate::changeset_gc::RescueBy::Ref)
+            .await
+            .unwrap();
+        let (singles, batches, cs_singles, cs_batches) = counts(&f.meta);
+        eprintln!(
+            "cold: {singles} single reads ({cs_singles} changesets), {batches} batched \
+             ({cs_batches} of changesets)"
+        );
+        assert!(
+            singles + batches <= 60,
+            "{singles} single, {batches} batched"
+        );
+        cold.rescue_ref_target(tip, crate::changeset_gc::RescueBy::Ref)
+            .await
+            .unwrap();
+        let (singles, batches, cs_singles, cs_batches) = counts(&f.meta);
+        eprintln!(
+            "warm: {singles} single reads ({cs_singles} changesets), {batches} batched \
+             ({cs_batches} of changesets)"
+        );
+        assert_eq!(
+            cs_singles + cs_batches,
+            0,
+            "a warm window reads no changeset"
+        );
+    }
+
+    /// The same with merges: a main line of 1,100 where every fifth
+    /// changeset merges a side branch of 10 from 40 changesets back, so the
+    /// window holds far more than 1,024 changesets.
+    #[tokio::test]
+    async fn a_ref_move_reads_a_window_of_merges_in_batches() {
+        let mut f = Fixture::new(Counter::default());
+        let r = f.cold();
+        let mut line = vec![f.add(&r, vec![]).await];
+        for i in 1..=1_100usize {
+            let tip = *line.last().unwrap();
+            let next = if i % 5 == 0 && line.len() > 40 {
+                let mut side = line[line.len() - 40];
+                for _ in 0..10 {
+                    side = f.add(&r, vec![side]).await;
+                }
+                f.add(&r, vec![tip, side]).await
+            } else {
+                f.add(&r, vec![tip]).await
+            };
+            line.push(next);
+        }
+        let tip = *line.last().unwrap();
+        crate::changeset_gc::condemn_for_test(&r, &[], 1_700_000_000).await;
+        let window = f.cold().scan_window(tip).await.unwrap().len();
+        let cold = f.cold();
+        f.meta.take();
+        f.meta.cs_singles.swap(0, Ordering::Relaxed);
+        f.meta.cs_batches.swap(0, Ordering::Relaxed);
+        cold.rescue_ref_target(tip, crate::changeset_gc::RescueBy::Ref)
+            .await
+            .unwrap();
+        let (singles, batches) = f.meta.take();
+        let cs_singles = f.meta.cs_singles.swap(0, Ordering::Relaxed);
+        let cs_batches = f.meta.cs_batches.swap(0, Ordering::Relaxed);
+        eprintln!(
+            "merges: window of {window}; {singles} single reads ({cs_singles} changesets), \
+             {batches} batched ({cs_batches} of changesets)"
+        );
+        assert!(window > crate::land::LANDED_COPY_SCAN);
+        assert!(
+            singles + batches <= 200,
+            "{singles} single, {batches} batched"
+        );
+    }
+
     #[tokio::test]
     async fn merge_base_matches_the_reference_walk_on_random_dags() {
         for seed in 1..=12u64 {
