@@ -1634,7 +1634,11 @@ which of B's commits main holds, name A's last commit that B holds with
 `--after ID`. A refusal of `leep merge` or `leep land --squash` (exit 5)
 prints the restack first when the target shows that it holds part of the
 branch: by the server's squash rows, or by a changeset with the tree of
-one of the branch's commits, as the command's own look found it. Otherwise
+one of the branch's commits, as the command's own look found it. When the
+target has reverted that squash since, `leep land --squash` says so
+instead of that it holds it, and says what each way does: the restack
+leaves the squash's changes out, and `leep merge main` against the old
+base may keep them, so that the squash lands them again. Otherwise
 `leep land --squash` prints `leep merge main`, and says that a branch
 started on a review ref that has landed since takes `leep restack --onto
 main --after ID` instead, ID being the last commit of that ref the branch

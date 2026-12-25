@@ -755,7 +755,7 @@ fn a_counting_server_lands_a_branch_it_holds_whole_again_only_against_the_old_ba
             );
         } else {
             let err = exits(&squash(&w, &b, &[]), 5, "main holds all of review/a as");
-            assert!(err.contains("leep merge main first"), "{err}");
+            assert!(err.contains("`leep merge main` first"), "{err}");
         }
         // Merging main merges from the tip it holds, so main's revert
         // stays, and then nothing is left to land.
@@ -2077,12 +2077,79 @@ fn a_conflict_refusal_restacks_first_when_main_shows_the_lower_ref() {
         5,
         "conflicts with what landed on main",
     );
+    // Seen before the land, at the head the land met: said as now.
+    assert!(err.contains("main holds review/b up to"), "{err}");
     assert!(err.contains("as a squash ("), "{err}");
     assert!(err.contains("has its tree"), "{err}");
     assert_eq!(
         first_command(&err),
         "leep restack --onto main --as review/b-2",
         "{err}"
+    );
+}
+
+/// A's squash on main, found by its tree (`marker` false) or by the rows,
+/// then reverted there; B on A. Returns the world, B's copy, the squash
+/// and the revert.
+fn reverted_on_main(marker: bool) -> (World, PathBuf, String, String) {
+    let (w, b) = stacked(Case::Same, marker);
+    let t = w.wc("t");
+    let s = w.head(&t, "main");
+    w.ok(&t, &["revert", &s]);
+    w.ok(&t, &["land"]);
+    let r = w.head(&t, "main");
+    (w, b, s, r)
+}
+
+/// A refusal on evidence of a squash main has reverted since does not say
+/// main holds it: it names the revert and what each way does.
+#[test]
+fn a_refusal_names_the_revert_of_a_squash_found_by_its_tree() {
+    let (w, b, s, r) = reverted_on_main(false);
+    // Without the revert this would be the refusal of the paths a squash
+    // from the old base brings back, naming what main holds.
+    let err = exits(
+        &squash(&w, &b, &["--exact"]),
+        5,
+        "would start from before main's squash of it",
+    );
+    assert!(!err.contains("main holds review/b"), "{err}");
+    assert!(
+        err.contains(&format!("reverted it since ({}", &r[..12])),
+        "{err}"
+    );
+    assert!(err.contains(&s[..12]), "{err}");
+    assert!(err.contains("the copies leave out"), "{err}");
+    assert!(err.contains("land them again"), "{err}");
+}
+
+/// The same with the server's rows: the refusal of a squash from before
+/// the counted squash.
+#[test]
+fn a_refusal_names_the_revert_of_a_counted_squash() {
+    let (w, b, s, r) = reverted_on_main(true);
+    let err = exits(
+        &squash(&w, &b, &[]),
+        5,
+        "would start from before main's squash of it",
+    );
+    assert!(!err.contains("main holds review/b"), "{err}");
+    assert!(
+        err.contains(&format!("reverted it since ({}", &r[..12])),
+        "{err}"
+    );
+    assert!(err.contains(&s[..12]), "{err}");
+}
+
+/// Restack notes a reverted squash found by its tree, as one the rows name.
+#[test]
+fn a_restack_notes_a_reverted_squash_found_by_its_tree() {
+    let (w, b, s, r) = reverted_on_main(false);
+    let plan = w.leep.json(&b, &["restack", "--dry-run"]);
+    assert_eq!(
+        plan["reverted_squash"],
+        serde_json::json!({ "squash": s, "revert": r }),
+        "{plan}"
     );
 }
 

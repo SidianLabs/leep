@@ -24,10 +24,12 @@ use super::{land_check, print_json, Ctx};
 use crate::client::LogQuery;
 use crate::error::{CliError, ErrorKind, Result};
 use crate::fmt::{one_line, plural, short};
+use crate::held_squash::RevertedSquash;
 use crate::materialize::materialize;
 use crate::overlay::contained_in;
 use crate::sign::{AuthorKey, Checked};
 use crate::snapshot;
+use crate::stacked::sh_word;
 use crate::state::PendingSquash;
 
 /// What only a squash takes: it makes a changeset, so what `commit` does.
@@ -1006,19 +1008,28 @@ struct Shown {
     squash: Option<ChangesetId>,
     /// By the server's squash rows; else by an equal tree.
     rows: bool,
+    /// The branch's tip and the target's head the look read.
+    tip: ChangesetId,
+    at: ChangesetId,
 }
 
 impl Shown {
-    fn said(&self, target: &str, branch: &str) -> String {
+    /// What the target held, said as of `at` when the target is at `now`
+    /// no longer (the conflict refusal, after a land the server rebased).
+    fn said(&self, target: &str, branch: &str, now: ChangesetId) -> String {
         let (t, b, held) = (one_line(target), one_line(branch), short(self.held));
-        match (self.rows, self.squash) {
-            (true, Some(s)) => format!("{t} holds {b} up to {held} as a squash ({})", short(s)),
-            (true, None) => format!("{t} holds {b} up to {held} as a squash"),
-            (false, Some(s)) => format!(
-                "{t} holds {b} up to {held} as a squash ({} has its tree)",
-                short(s)
-            ),
-            (false, None) => format!("{t} holds {b} up to {held} as a squash"),
+        let by = match (self.rows, self.squash) {
+            (true, Some(s)) => format!(" ({})", short(s)),
+            (false, Some(s)) => format!(" ({} has its tree)", short(s)),
+            (_, None) => String::new(),
+        };
+        if now == self.at {
+            format!("{t} holds {b} up to {held} as a squash{by}")
+        } else {
+            format!(
+                "{t} held {b} up to {held} as a squash{by} when it was at {}",
+                short(self.at)
+            )
         }
     }
 }
@@ -1048,8 +1059,12 @@ fn squashed_below(
                     .unwrap_or_default();
                 return Err(merge_first(
                     &format!(
-                        "{target} holds all of {branch}{by} (a squash), and a squash of \
-                         {branch} would start from before it; leep merge {target} first"
+                        "{} holds all of {}{by} (a squash), and a squash of {} would start \
+                         from before it; `leep merge {}` first",
+                        one_line(target),
+                        one_line(branch),
+                        one_line(branch),
+                        sh_word(target)
                     ),
                     target,
                     branch,
@@ -1059,31 +1074,67 @@ fn squashed_below(
                 held: *held,
                 squash: found.squash,
                 rows: true,
+                tip,
+                at: head,
             };
             let why = format!(
-                "{}, and a squash of {branch} would start from before it",
-                shown.said(target, branch)
+                "a squash of {} would start from before {}'s squash of it",
+                one_line(branch),
+                one_line(target)
             );
             return Err(restack_first(ctx, &why, shown, target, branch, head));
         }
     }
     let what = format!("squashing {} onto {}", one_line(branch), one_line(target));
-    match crate::stacked::check(ctx, tip, head, base, None, true) {
-        crate::stacked::Outcome::Clear => Ok(None),
-        crate::stacked::Outcome::Held { squash, held } => Ok(Some(Shown {
-            held,
-            squash: Some(squash),
-            rows: false,
-        })),
+    let o = crate::stacked::check(ctx, tip, head, base, None, true);
+    match o {
+        crate::stacked::Outcome::Clear => return Ok(None),
+        crate::stacked::Outcome::Held { squash, held } => {
+            return Ok(Some(Shown {
+                held,
+                squash: Some(squash),
+                rows: false,
+                tip,
+                at: head,
+            }))
+        }
         crate::stacked::Outcome::Unchecked(line) => {
             eprintln!("warning: {line}");
-            Ok(None)
+            return Ok(None);
         }
-        o => {
-            let out = crate::stacked::WayOut::find(&ctx.client, branch, Some(target), head);
-            Err(crate::stacked::refusal(&o, &what, branch, target, &out))
+        // The paths it names may come back because the target reverted the
+        // squash: then that is said, and what each way does.
+        crate::stacked::Outcome::Risk {
+            squash,
+            held,
+            whole: false,
+            ..
+        } => {
+            let shown = Shown {
+                held,
+                squash: Some(squash),
+                rows: false,
+                tip,
+                at: head,
+            };
+            let budget = crate::held_squash::Budget::start();
+            match crate::held_squash::reverted_squash_of(ctx, squash, tip, head, budget) {
+                Some(RevertedSquash::Failed { .. }) => lookup_failed(target, squash),
+                Some(r) => {
+                    let why = format!(
+                        "a squash of {} would start from before {}'s squash of it",
+                        one_line(branch),
+                        one_line(target)
+                    );
+                    return Err(reverted_refusal(ctx, &why, shown, &r, target, branch, head));
+                }
+                None => {}
+            }
         }
+        _ => {}
     }
+    let out = crate::stacked::WayOut::find(&ctx.client, branch, Some(target), head);
+    Err(crate::stacked::refusal(&o, &what, branch, target, &out))
 }
 
 /// The refusal of a squash that the branch must catch up with the target
@@ -1099,15 +1150,14 @@ fn way_on(
     head: ChangesetId,
 ) -> CliError {
     match shown {
-        Some(s) => {
-            let why = format!("{why}; {}", s.said(target, branch));
-            restack_first(ctx, &why, s, target, branch, head)
-        }
+        Some(s) => restack_first(ctx, why, s, target, branch, head),
         None => merge_first(why, target, branch),
     }
 }
 
-/// [`way_on`] with the evidence: `why` already says it.
+/// [`way_on`] with the evidence. Unless the target has reverted the squash
+/// since: one log read (and a merge base when a revert is found), only
+/// when refusing, within the lookups' time limit.
 fn restack_first(
     ctx: &Ctx,
     why: &str,
@@ -1116,25 +1166,96 @@ fn restack_first(
     branch: &str,
     head: ChangesetId,
 ) -> CliError {
+    let looked = shown.squash.map(|s| {
+        let budget = crate::held_squash::Budget::start();
+        (
+            s,
+            crate::held_squash::reverted_squash_of(ctx, s, shown.tip, head, budget),
+        )
+    });
+    match looked {
+        Some((_, Some(r @ (RevertedSquash::Standing { .. } | RevertedSquash::Tangled { .. })))) => {
+            return reverted_refusal(ctx, why, shown, &r, target, branch, head)
+        }
+        Some((s, Some(RevertedSquash::Failed { .. }))) => lookup_failed(target, s),
+        _ => {}
+    }
     let out = crate::stacked::WayOut::find(&ctx.client, branch, Some(target), head);
     let (b, t) = (one_line(branch), one_line(target));
-    CliError::conflict(format!("{why}; nothing landed")).with_hint(format!(
+    CliError::conflict(format!(
+        "{why}; {}; nothing landed",
+        shown.said(target, branch, head)
+    ))
+    .with_hint(format!(
         "copy {b}'s own commits after {} onto a new ref from {t}, run the checks there, then \
-         squash that one:\n  {}\nor `leep merge {t}`, `leep land --ref {b}`, run the checks \
+         squash that one:\n  {}\nor `leep merge {}`, `leep land --ref {}`, run the checks \
          again, then squash",
         short(shown.held),
-        crate::stacked::restack_line(&out, "")
+        crate::stacked::restack_line(&out, ""),
+        sh_word(target),
+        sh_word(branch)
+    ))
+}
+
+/// The one line said when the revert lookup did not finish: the refusal
+/// then says what it would have said without it.
+fn lookup_failed(target: &str, squash: ChangesetId) {
+    eprintln!(
+        "warning: could not look up in time whether {} has reverted {} since",
+        one_line(target),
+        short(squash)
+    );
+}
+
+/// The target reverted the squash that held part of the branch: it does
+/// not hold it now, and neither way keeps both sides, so both are said.
+fn reverted_refusal(
+    ctx: &Ctx,
+    why: &str,
+    shown: Shown,
+    reverted: &RevertedSquash,
+    target: &str,
+    branch: &str,
+    head: ChangesetId,
+) -> CliError {
+    let (b, t, held) = (one_line(branch), one_line(target), short(shown.held));
+    let squash = shown.squash.map(short).unwrap_or_default();
+    let since = match reverted {
+        RevertedSquash::Standing { revert, .. } => {
+            format!("reverted it since ({})", short(*revert))
+        }
+        _ => "reverted it since, and reverted or repeated that revert".to_string(),
+    };
+    let then = if head == shown.at {
+        String::new()
+    } else {
+        format!(" (when it was at {})", short(shown.at))
+    };
+    let out = crate::stacked::WayOut::find(&ctx.client, branch, Some(target), head);
+    CliError::conflict(format!(
+        "{why}; {t} landed {b} up to {held} as a squash ({squash}){then} and {since}; nothing \
+         landed"
+    ))
+    .with_hint(format!(
+        "a restack copies only {b}'s commits after {held}, so the copies leave out the changes \
+         of that squash:\n  {}\n`leep merge {}` merges against the old base and may keep them, \
+         and then the squash would land them again: `leep merge {}`, `leep land --ref {}`, run \
+         the checks again, then squash",
+        crate::stacked::restack_line(&out, ""),
+        sh_word(target),
+        sh_word(target),
+        sh_word(branch)
     ))
 }
 
 /// [`way_on`] without evidence. A branch started on a review ref that has
 /// landed since may still be one: only its owner knows, so it is said.
 fn merge_first(why: &str, target: &str, branch: &str) -> CliError {
-    let (b, t) = (one_line(branch), one_line(target));
+    let (b, tw, bw) = (one_line(branch), sh_word(target), sh_word(branch));
     CliError::conflict(format!("{why}; nothing landed")).with_hint(format!(
-        "`leep merge {t}`, `leep land --ref {b}`, run the checks again, then squash. If {b} was \
-         started on another review ref that has landed since: `leep restack --onto {t} --after \
-         ID` instead, with ID the last commit of that ref {b} holds"
+        "`leep merge {tw}`, `leep land --ref {bw}`, run the checks again, then squash. If {b} \
+         was started on another review ref that has landed since: `leep restack --onto {tw} \
+         --after ID` instead, with ID the last commit of that ref {b} holds"
     ))
 }
 
@@ -1264,7 +1385,41 @@ fn follow(ctx: &mut Ctx, branch: &str, target: &str, landed: ChangesetId) -> Res
 
 #[cfg(test)]
 mod tests {
-    use super::co_author_lines;
+    use super::{co_author_lines, Shown};
+    use leep_core::{ChangesetId, Hash};
+
+    fn id(n: u8) -> ChangesetId {
+        ChangesetId(Hash::of_blob(&[n]))
+    }
+
+    #[test]
+    fn what_the_target_held_is_said_as_of_the_head_the_look_read() {
+        let shown = |rows| Shown {
+            held: id(1),
+            squash: Some(id(2)),
+            rows,
+            tip: id(3),
+            at: id(4),
+        };
+        let (h, s, at) = (
+            crate::fmt::short(id(1)),
+            crate::fmt::short(id(2)),
+            crate::fmt::short(id(4)),
+        );
+        assert_eq!(
+            shown(true).said("main", "review/b", id(4)),
+            format!("main holds review/b up to {h} as a squash ({s})")
+        );
+        assert_eq!(
+            shown(false).said("main", "review/b", id(4)),
+            format!("main holds review/b up to {h} as a squash ({s} has its tree)")
+        );
+        // The target moved after the look (a land the server rebased).
+        assert_eq!(
+            shown(true).said("main", "review/b", id(5)),
+            format!("main held review/b up to {h} as a squash ({s}) when it was at {at}")
+        );
+    }
 
     #[test]
     fn co_authors_are_kept_once_from_trailer_blocks_only() {

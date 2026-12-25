@@ -125,7 +125,8 @@ the squash and a note says so: the landed files are then not the ones your
 checks ran on, so run the checks for what you touched again on the landed
 changeset. `--exact` refuses instead. Use `--exact` for any change to gc, land, a store
 backend or the ref log; the server's rebase is fine for the rest. On exit 5 nothing landed:
-do what the refusal prints, run the checks, try again.
+do what the refusal prints, run the checks, try again; a new ref a restack
+makes goes through the same checks and review.
 
 **Squashing by hand** is the fallback, for a `leep` without `--squash`.
 Squash with `leep reset` + `leep commit` only when the
