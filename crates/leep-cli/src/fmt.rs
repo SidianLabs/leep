@@ -20,8 +20,9 @@ pub fn one_line(s: &str) -> String {
 }
 
 /// A file name read from disk, made safe to print on one line as
-/// [`one_line`] makes text: bytes that are not UTF-8 are written `\xNN`,
-/// so two such names never print the same.
+/// [`one_line`] makes text: bytes that are not UTF-8 are written `\xNN`.
+/// A backslash is not escaped, so a name spelled with a literal `\xff`
+/// prints as the byte 0xff does: print only, never a key.
 pub fn os_name(name: &std::ffi::OsStr) -> String {
     #[cfg(unix)]
     {
@@ -654,6 +655,19 @@ mod tests {
             block("a\u{1b}[31mb\rc\u{202e}d\u{2066}e\u{2028}f"),
             "a\\u{1b}[31mb\\rc\\u{202e}d\\u{2066}e\\u{2028}f"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_name_with_an_unpaired_surrogate_prints_escaped() {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt;
+        let n = |units: &[u16]| os_name(&OsString::from_wide(units));
+        assert_eq!(n(&[0x61, 0xd800, 0x62]), "a\\u{d800}b");
+        assert_eq!(n(&[0xdc00]), "\\u{dc00}");
+        assert_ne!(n(&[0xd800]), n(&[0xdc00]));
+        // A paired surrogate is a character, printed as it is.
+        assert_eq!(n(&[0xd83d, 0xde42]), "🙂");
     }
 
     #[test]

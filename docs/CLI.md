@@ -2377,15 +2377,19 @@ list and commit it and never delete it: delete it yourself unless it is
 yours.
 
 Where the target has a file and the working copy has a folder of that
-name (say a tracked folder `d` becomes a file `d`), the checkout writes
-the file once the tracked files it removes have emptied the folder. If the
-folder holds anything else (an untracked or ignored file, an empty folder,
-a file whose name is not UTF-8), the checkout refuses before writing
-anything, `--force` too, and names what is there: `d is a folder here,
-where ID has a file, and it holds files this checkout does not remove:
-...; nothing was written`. Move those out of the folder and run it again.
-Before, such a checkout was refused even with only tracked files in the
-folder, and `--force` stopped part way with `Is a directory`.
+name (say a tracked folder `d` becomes a file `d`), a checkout removes the
+folder, if it is empty once the tracked files it removes are gone, and
+writes the file. If the folder holds anything else (an untracked or
+ignored file, an empty folder those removals do not prune, a file whose
+name is not UTF-8), the checkout refuses before writing anything,
+`--force` too, and names what is there: `d is a folder here, where ID has
+a file, and it holds files this checkout does not remove: ...; nothing was
+written`. It looks again after the downloads, so a file put there
+meanwhile stops it the same way. A checkout run again to finish one
+stopped part way says instead that nothing more was written and that the
+checkout is still part way. Move those files out of the folder and run it
+again. Before, such a checkout was refused even with only tracked files in
+the folder, and `--force` stopped part way with `Is a directory`.
 
 A command that moves the working copy checks your files for local changes
 first, then downloads what it will write, which can take minutes. A file

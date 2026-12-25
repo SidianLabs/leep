@@ -88,7 +88,13 @@ impl Wc {
 fn bad(dir: &Path, bytes: &[u8]) -> Option<std::path::PathBuf> {
     use std::os::unix::ffi::OsStrExt;
     let p = dir.join(std::ffi::OsStr::from_bytes(bytes));
-    fs::write(&p, "x\n").ok().map(|_| p)
+    match fs::write(&p, "x\n") {
+        Ok(()) => Some(p),
+        Err(e) => {
+            eprintln!("skipped: this file system takes only UTF-8 names ({e})");
+            None
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -271,6 +277,171 @@ fn a_folder_holding_other_files_is_never_replaced() {
             assert!(p.exists());
         }
         // Not left part-way: status reads as before.
+        ok(wc.run(&["status"]));
+    }
+}
+
+/// main has `d/...` from `files`, `other` has the file `d` instead.
+fn folder_then_file(files: &[(&str, &str, FileKind)], gone: &[&str]) -> Wc {
+    let wc = Wc::new(files);
+    let main = wc.mock.data.lock().unwrap().refs["main"];
+    wc.mock.seed_on(
+        "other",
+        Some(main),
+        &[("d", "a file\n", FileKind::Regular)],
+        gone,
+    );
+    wc
+}
+
+fn is_the_file(wc: &Wc) {
+    assert_eq!(fs::read_to_string(wc.path("d")).unwrap(), "a file\n");
+    let (out, _) = ok(wc.run(&["status"]));
+    assert!(out.contains("working copy clean"), "{out}");
+}
+
+/// An empty folder of the user's where the target adds a file: it goes,
+/// as an empty folder holds nothing to lose; with --force or without.
+#[test]
+fn an_empty_folder_where_a_file_goes_is_replaced() {
+    for force in [false, true] {
+        let wc = folder_then_file(&[("keep.txt", "ok\n", FileKind::Regular)], &[]);
+        fs::create_dir(wc.path("d")).unwrap();
+        let mut args = vec!["checkout", "other"];
+        if force {
+            args.push("--force");
+        }
+        ok(wc.run(&args));
+        is_the_file(&wc);
+    }
+}
+
+/// A tracked file the user replaced with an empty folder: --force puts the
+/// file back; without it the deleted file is a change, and it refuses.
+#[test]
+fn a_tracked_file_replaced_by_an_empty_folder() {
+    let wc = Wc::new(&[("f", "one\n", FileKind::Regular)]);
+    let main = wc.mock.data.lock().unwrap().refs["main"];
+    wc.mock.seed_on(
+        "other",
+        Some(main),
+        &[("f", "two\n", FileKind::Regular)],
+        &[],
+    );
+    fs::remove_file(wc.path("f")).unwrap();
+    fs::create_dir(wc.path("f")).unwrap();
+    fails(wc.run(&["checkout", "other"]));
+    assert!(wc.path("f").is_dir());
+    ok(wc.run(&["checkout", "--force", "other"]));
+    assert_eq!(fs::read_to_string(wc.path("f")).unwrap(), "two\n");
+}
+
+/// An empty folder inside `d` that removing a tracked file prunes anyway
+/// is not in the way.
+#[test]
+fn an_empty_folder_the_checkout_prunes_is_not_in_the_way() {
+    let wc = folder_then_file(
+        &[("d/sub/t.txt", "t\n", FileKind::Regular)],
+        &["d/sub/t.txt"],
+    );
+    fs::remove_file(wc.path("d/sub/t.txt")).unwrap();
+    ok(wc.run(&["checkout", "--force", "other"]));
+    is_the_file(&wc);
+}
+
+/// Run `checkout other` until it pauses just before writing `d`, and kill
+/// it there: the tracked files below `d` are removed, the file not written.
+#[cfg(debug_assertions)]
+fn killed_before_writing_d(wc: &Wc) {
+    use std::io::{BufRead, BufReader};
+    let mut c = Command::new(env!("CARGO_BIN_EXE_leep"));
+    for (k, _) in std::env::vars() {
+        if k.starts_with("LEEP_") {
+            c.env_remove(k);
+        }
+    }
+    let mut child = c
+        .current_dir(wc.dir.path())
+        .env("LEEP_CACHE_DIR", wc.cache.path())
+        .env("LEEP_AUTHOR", "tester")
+        .env("LEEP_DEBUG_PAUSE_BEFORE_WRITE", "d")
+        .args(["checkout", "other"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+    let paused = lines.any(|l| l.unwrap().contains("paused before writing d"));
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(paused, "the checkout never got to writing d");
+}
+
+/// A checkout killed after it emptied `d`, with `d` made again (empty) as
+/// a kill before the pruning leaves it: run again, it finishes.
+#[cfg(debug_assertions)]
+#[test]
+fn a_checkout_killed_before_the_folder_went_finishes() {
+    let wc = folder_then_file(&[("d/t.txt", "t\n", FileKind::Regular)], &["d/t.txt"]);
+    killed_before_writing_d(&wc);
+    fs::create_dir_all(wc.path("d")).unwrap();
+    ok(wc.run(&["checkout", "other"]));
+    is_the_file(&wc);
+}
+
+/// The same with a file of the user's put in `d` before running it again:
+/// refused, and the message says the checkout is still part way.
+#[cfg(debug_assertions)]
+#[test]
+fn a_resumed_checkout_refused_says_it_is_still_part_way() {
+    let wc = folder_then_file(&[("d/t.txt", "t\n", FileKind::Regular)], &["d/t.txt"]);
+    killed_before_writing_d(&wc);
+    fs::create_dir_all(wc.path("d")).unwrap();
+    fs::write(wc.path("d/mine.txt"), "mine\n").unwrap();
+    let err = fails(wc.run(&["checkout", "other"]));
+    assert!(err.contains("d is a folder here"), "{err}");
+    assert!(
+        err.contains("nothing more was written") && err.contains("still part way"),
+        "{err}"
+    );
+    assert!(!err.contains("; nothing was written"), "{err}");
+    assert_eq!(fs::read_to_string(wc.path("d/mine.txt")).unwrap(), "mine\n");
+}
+
+/// A file made in `d` while the files download: the look again before the
+/// first write refuses, and nothing was written.
+#[test]
+fn a_file_put_in_the_folder_during_the_download_stops_it_before_any_write() {
+    for force in [false, true] {
+        let wc = folder_then_file(
+            &[
+                ("keep.txt", "ok\n", FileKind::Regular),
+                ("d/t.txt", "t\n", FileKind::Regular),
+            ],
+            &["d/t.txt"],
+        );
+        let late = wc.path("d/late.txt");
+        wc.mock.data.lock().unwrap().on_first_blob = Some(Box::new(move || {
+            fs::write(&late, "late\n").unwrap();
+        }));
+        let mut args = vec!["checkout", "other"];
+        if force {
+            args.push("--force");
+        }
+        let err = fails(wc.run(&args));
+        assert!(
+            wc.mock.data.lock().unwrap().on_first_blob.take().is_none(),
+            "nothing was downloaded"
+        );
+        assert!(
+            err.contains("d is a folder here")
+                && err.contains("d/late.txt")
+                && err.contains("nothing was written"),
+            "{err}"
+        );
+        assert_eq!(fs::read_to_string(wc.path("d/t.txt")).unwrap(), "t\n");
+        assert_eq!(fs::read_to_string(wc.path("d/late.txt")).unwrap(), "late\n");
+        // Not part way: status reads.
         ok(wc.run(&["status"]));
     }
 }

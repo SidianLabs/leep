@@ -323,23 +323,7 @@ fn run(
         if past_link {
             continue;
         }
-        // A folder where a file goes is in the way of `--force` too: it
-        // goes only once the files removed here empty it, and is never
-        // deleted with what else it holds.
-        if let Some(left) = left_in_folder(&abs, path, &going)? {
-            if !left.is_empty() {
-                return Err(CliError::user(format!(
-                    "{} is a folder here, where {} has a file, and it holds files this \
-                     checkout does not remove: {}; nothing was written",
-                    crate::fmt::one_line(path),
-                    short(target),
-                    left.join(", ")
-                ))
-                .with_hint(format!(
-                    "move them out of {}, then run the command again",
-                    crate::fmt::one_line(path)
-                )));
-            }
+        if folder_in_the_way(&abs, path, &going, target, resuming)? {
             continue;
         }
         if !force && !ctx.wc.state.files.contains_key(*path) && !renamed.contains(*path) {
@@ -417,6 +401,14 @@ fn run(
         }
         return Err(edited_while_downloading(&edited));
     }
+    // A folder may have been made, or filled, where a file goes while the
+    // files downloaded: look again before the first write.
+    for (path, _) in &todo {
+        if !crate::state::linked_parent(&ctx.wc.root, path) {
+            let abs = ctx.wc.abs_for_write_past(path, &removed)?;
+            folder_in_the_way(&abs, path, &going, target, resuming)?;
+        }
+    }
     if !stale.is_empty() || !todo.is_empty() {
         ctx.wc.state.materializing = Some(target);
         ctx.wc.save_state()?;
@@ -459,6 +451,19 @@ fn run(
         if changed(ctx, &own, path) {
             let edits = edits_at_stop(ctx, &listing, &expect, &own);
             return Err(edited_while_writing(path, target, &stats, total, edits));
+        }
+        // A folder where the file goes was found empty but for what this
+        // checkout removed ([`left_in_folder`]); `remove_dir` fails on one
+        // that is not, so nothing put there since is lost.
+        if fs::symlink_metadata(&abs).is_ok_and(|m| m.is_dir()) {
+            fs::remove_dir(&abs).map_err(|e| {
+                CliError::user(format!(
+                    "{} is a folder where {} has a file, and it could not be removed ({e})",
+                    crate::fmt::one_line(path),
+                    short(target)
+                ))
+                .with_hint("move what is in it elsewhere, then run the command again")
+            })?;
         }
         write_file(&tmp, &abs, &data, info.kind)?;
         own.wrote(path, Some((info.content, info.kind)));
@@ -1269,13 +1274,53 @@ fn nap(d: Duration, stopped: &impl Fn() -> bool) {
     }
 }
 
+/// A folder where `target` has the file `path` is in the way of `--force`
+/// too: it goes only once the files this checkout removes (`going`) empty
+/// it, and is never deleted with anything else it holds. Refuses before the
+/// first write when it holds more; `true` when it is a folder this checkout
+/// empties, `false` when `abs` is no folder.
+fn folder_in_the_way(
+    abs: &Path,
+    path: &str,
+    going: &HashSet<&str>,
+    target: ChangesetId,
+    resuming: bool,
+) -> Result<bool> {
+    let Some(left) = left_in_folder(abs, path, going)? else {
+        return Ok(false);
+    };
+    if left.is_empty() {
+        return Ok(true);
+    }
+    let path = crate::fmt::one_line(path);
+    let held = format!(
+        "{path} is a folder here, where {} has a file, and it holds files this checkout does \
+         not remove: {}",
+        short(target),
+        left.join(", ")
+    );
+    let move_them = format!("move them out of {path}, then run the command again");
+    Err(if resuming {
+        // Commit and stash refuse while it is part way: the way out is the
+        // one for a checkout stopped.
+        CliError::user(format!(
+            "{held}; nothing more was written, and the checkout of {} is still part way",
+            short(target)
+        ))
+        .with_hint(format!("{move_them}; {}", part_way_hint(target, None)))
+    } else {
+        CliError::user(format!("{held}; nothing was written")).with_hint(move_them)
+    })
+}
+
 /// How many of the files left in a folder in the way a refusal names.
 const LEFT_NAMED: usize = 5;
 
 /// When `abs` (the working copy's `path`) is a folder, what in it this
 /// checkout leaves there: every file but the tracked ones in `going`, and
-/// every empty folder, escaped as printed, at most [`LEFT_NAMED`] and then
-/// "more". `None` when it is no folder.
+/// every empty folder but those removing a file of `going` prunes, escaped
+/// as printed, at most [`LEFT_NAMED`] and then "more". `None` when it is no
+/// folder; an empty list when the checkout empties and removes it.
 fn left_in_folder(abs: &Path, path: &str, going: &HashSet<&str>) -> Result<Option<Vec<String>>> {
     match fs::symlink_metadata(abs) {
         Ok(md) if md.is_dir() => {}
@@ -1306,7 +1351,11 @@ fn left_in_folder(abs: &Path, path: &str, going: &HashSet<&str>) -> Result<Optio
                 left.push(shown);
             }
         }
-        if empty && dir != abs {
+        let pruned = key.as_deref().is_some_and(|k| {
+            let k = format!("{k}/");
+            going.iter().any(|g| g.starts_with(&k))
+        });
+        if empty && dir != abs && !pruned {
             left.push(format!("{shown}/"));
         }
         if left.len() > LEFT_NAMED {
