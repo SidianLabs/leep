@@ -264,9 +264,9 @@ measured until the response head is ready, not until the body is streamed.
 | `leep_blame_tracked_paths` | gauge | | Files whose blames the blame warmer keeps current: those blamed in the last 30 minutes, at most `--warm-blame-paths`. |
 | `leep_line_log_pages_total` | counter | none | Pages of `GET /v1/log/{id}/lines` answered (ADR 0144). Each page builds the file's version graph as a cold blame does, then diffs the versions it steps through. |
 | `leep_line_log_versions_total` | counter | none | Versions a line log stepped through (one diff against each parent's version). Against `leep_line_log_pages_total`, the work per page. |
-| `leep_line_log_bytes_read_total` | counter | none | File bytes line logs read, at most 64 MiB a page. |
-| `leep_line_log_page_ends_total` | counter | `end` = `done`, `entries`, `bytes`, `time`, `answer` | Why each page ended: the walk finished, or it reached `limit` entries, 64 MiB read, 5 s, or 4 MiB of range text, and answered `next`. A rising `time` share means line logs of large files are slow; clients page on, each page still making progress. |
-| `leep_line_log_stops_total` | counter | `reason` = `not_text`, `too_large`, `walk_limit`, `too_many_lines` | Lines of history a line log ended early, as its `stops` say: a version not UTF-8 or over 16 MiB, blame's bound of 1,024 followed walks, or over 64 versions (16 ranges in one) open at once. |
+| `leep_line_log_bytes_read_total` | counter | none | File bytes line logs read: at most 64 MiB a page, or 96 MiB when a page's first version, its four parents and the asked one are each 16 MiB (ADR 0144). |
+| `leep_line_log_page_ends_total` | counter | `end` = `done`, `entries`, `bytes`, `time`, `answer` | Why each page ended: the walk finished, or it reached `limit` entries, 64 MiB read, 5 s, or 4 MiB of range text as sent, and answered `next`. A rising `time` share means line logs of large files are slow; clients page on, each page still making progress. |
+| `leep_line_log_stops_total` | counter | `reason` = `not_text`, `too_large`, `walk_limit`, `too_many_lines`, `too_many_parents` | Lines of history a line log ended early, as its `stops` say: a version not UTF-8 or over 16 MiB or 1,000,000 lines, blame's bound of 1,024 followed walks, over 64 versions (16 ranges in one) open at once, or a merge's parents past its fourth. |
 | `leep_warm_delay_seconds` | histogram | `group` = `history`, `log-filter`, `search` | Time from a ref move until the warmer stored that head's indexes of one group, at **1-second resolution**: the ref log records whole seconds, so every sample is an integer and 0 means the same second. Recorded only for moves the ref-log tail found, not for refs a full listing turned up. How far the indexes trail the refs; 0 or 1 when the warmer keeps up, so read it as a count of slow warms rather than a latency below a second. |
 | `leep_index_lease_held` | gauge | `kind` | 1 while this server holds the index lease of the group named by its primary kind (`history-tree-v4`, `log-filter-v1`, `tree-trigrams-v2`), `--indexing lease` only (ADR 0058). |
 | `leep_index_lease_acquired_total` | counter | `kind` | Index leases this server took (a new epoch). |
@@ -3407,15 +3407,14 @@ server stopped first, by the sweep every server runs when it starts and at
 every background interval (and `leep-server repack` at its start). The
 sweep also deletes `.tmp-*` files and packs without an index that a killed
 or failed pack write left. Each step takes the store's repack lock (or
-lease). On a filesystem store, a `leep-server repack` started meanwhile
-waits up to 5 seconds for the lock, asking again every 50 ms, which a
-sweep's moment fits in; held longer (a merge, or another repack), it
-exits with "another repack is running on this blob store (waited 5000 ms
-for it)"; run it again later. Its own clean-up at the start (the sweep)
+lease). A `leep-server repack` started meanwhile waits up to 5 seconds
+for the lock, asking again every 50 ms (the lease of an object store:
+every 500 ms), which a sweep's moment fits in; held longer (a merge, or
+another repack), it exits with "another repack is running on this blob
+store ... (waited 5000 ms for it)"; run it again later. Its own clean-up at the start (the sweep)
 does not wait: when the lock is taken then, it says it skipped it, and
-the holder or a later sweep does that work. On an object store it does
-not wait yet: it exits at once with an error that names the lease and
-until when it is held. A server's own cleanup, sweep or merge that finds
+the holder or a later sweep does that work. On an object store the
+error names the lease and until when it is held. A server's own cleanup, sweep or merge that finds
 the lock taken does not wait: it skips to the next interval.
 
 What operators see: `packs/retired` lists packs waiting out their fence,
@@ -3708,9 +3707,9 @@ The same command and flags. Differences from a filesystem store:
   bucket that does not makes `repack` exit with a storage error before it
   writes anything. Reads do not need them.
 - **A killed repack holds the lease for up to 10 minutes.** A second repack
-  in that time exits with "another repack is running ... until unix time
-  T". Wait, or, if you are sure no repack is running, delete
-  `packs/repack.lease`. Everything else a kill leaves is cleaned by the next
+  in that time waits 5 seconds, then exits with "another repack is running
+  ... until unix time T (waited 5000 ms for it)". Wait until T, or, if you
+  are sure no repack is running, delete `packs/repack.lease`. Everything else a kill leaves is cleaned by the next
   runs or sweeps: a `.pack` with no `.idx` is deleted once it is older than
   the lease TTL, and retired packs (`packs/.retired`) once their fence has
   passed. The background repack reads `packs/.retired` (one GET) at each

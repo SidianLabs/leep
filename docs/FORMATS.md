@@ -2698,11 +2698,11 @@ existing endpoint or field changed.
 ## Line log (new endpoint, ADR 0144)
 
 `GET /v1/log/{id}/lines?path=P&start=S&end=E[&limit=N][&after=CURSOR]` is
-new and answers `LineLogResponse { entries, stops?, next?, answered_at?,
-behind? }`, each entry a `LineLogEntry { changeset, path, from?, created?,
-ranges }` and each range a `LineRange { old_start, new_start, old, new }`;
-`LineLogStop.reason` is an open string (`not_text`, `too_large`,
-`walk_limit`, `too_many_lines` today) that clients print as it is when they
+new and answers `LineLogResponse { entries, stops?, next? }`, each entry a
+`LineLogEntry { changeset, path, from?, created?, text_omitted?, ranges }`
+and each range a `LineRange { old_start, old_lines, new_start, new_lines,
+old, new }`; `LineLogStop.reason` is an open string (`not_text`,
+`too_large`, `walk_limit`, `too_many_lines`, `too_many_parents` today) that clients print as it is when they
 do not know it. Its cursor is a new kind in the existing cursor layout, so a
 cursor of another endpoint is refused. Servers that answer it list
 `line-log` in `features` (`GET /v1/ready` and the features header); an older
