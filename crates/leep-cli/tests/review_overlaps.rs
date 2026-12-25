@@ -279,3 +279,35 @@ fn a_land_prints_an_overlap_named_by_its_second_file() {
         "{err}"
     );
 }
+
+/// A ref sharing more files than the notice names: the line says how many,
+/// from `count`, and "at least" from a server that sent five and no count.
+#[test]
+fn status_says_how_many_files_a_ref_shares_when_some_are_unnamed() {
+    let leep = Leep::new();
+    let mock = Mock::start();
+    let five = ["a.txt", "b.txt", "c", "d", "e"];
+    let mut counted = overlap("review/one", "bea", &five);
+    counted.count = Some(7);
+    let older = overlap("review/two", "cy", &five);
+    {
+        let mut d = mock.data.lock().unwrap();
+        d.feature_headers = true;
+        d.review_overlaps = Some(vec![counted, older]);
+    }
+    let wc = on(&leep, &mock, "review/x");
+    let out = stdout(&leep.ok(wc.path(), &["status"]));
+    let names = "\"a.txt\", \"b.txt\", \"c\", \"d\", \"e\"";
+    assert!(
+        out.contains(&format!(
+            "\"review/one\", last moved by \"bea\", also changes 7 files of yours, 5 named: {names}"
+        )),
+        "{out}"
+    );
+    assert!(
+        out.contains(&format!(
+            "\"review/two\", last moved by \"cy\", also changes at least 5 files of yours: {names}"
+        )),
+        "{out}"
+    );
+}

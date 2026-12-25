@@ -1,5 +1,6 @@
 # 0140. Check open review refs when landing
-Status: Accepted
+Status: Accepted. Amended 2026-12-25: `count` holds how many files the
+refs share ("Decision").
 Date: 2026-12-24
 
 ## Context
@@ -20,7 +21,11 @@ with its actors and diffs any two revisions. Nobody does it by hand.
   most three `review_ref` notices to the answer: the other ref's name
   (`untrusted.title`), who last moved it (`principal`) and up to five of
   the paths both change (`untrusted.paths`, `untrusted.path` the first),
-  the most recently moved ref first. No session or coordination store is
+  the most recently moved ref first. `count` holds how many files they
+  share, so a client can say how many went unnamed (amendment of
+  2026-12-25; a server before it leaves `count` out). Each ref's list is
+  one diff page of its first 2,000 changed paths in path order, so files
+  shared past that are not counted. No session or coordination store is
   needed; `Leep-Notices: off` leaves them out like the other notices.
 - **Left out.** Lands on the default ref and on refs outside `review/`; refs
   not moved for 14 days; past the 200 most recently moved; refs below or
