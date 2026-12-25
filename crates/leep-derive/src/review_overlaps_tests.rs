@@ -20,6 +20,13 @@ async fn put_ref(r: &Repo, name: &str, to: ChangesetId, who: &str) {
         .unwrap());
 }
 
+/// A repository whose lands may compare for 8 s (four fifths of a 10 s
+/// budget), so a loaded machine cannot cut short what a test checks; the
+/// tests of the limit itself set their own.
+fn roomy() -> Repo {
+    repo().with_review_overlap_budget(Duration::from_secs(10))
+}
+
 /// `main` at a base with `a`, `b` and `c`.
 async fn base(r: &Repo) -> ChangesetId {
     let b = commit(
@@ -576,7 +583,7 @@ async fn without_a_default_ref_nothing_is_kept() {
 /// neither its history nor a squash) is not named.
 #[tokio::test]
 async fn a_ref_whose_files_main_already_has_is_not_named() {
-    let r = repo();
+    let r = roomy();
     let m = base(&r).await;
     review(&r, "review/one", m, &["a", "b"], "bea").await;
     r.review_overlaps_for("review/one", None).await.unwrap();
@@ -600,7 +607,7 @@ async fn a_ref_whose_files_main_already_has_is_not_named() {
 /// other is named and counted.
 #[tokio::test]
 async fn only_the_files_main_lacks_are_named() {
-    let r = repo();
+    let r = roomy();
     let m = base(&r).await;
     review(&r, "review/one", m, &["a", "b"], "bea").await;
     r.review_overlaps_for("review/one", None).await.unwrap();
@@ -624,7 +631,7 @@ async fn kind_counts_and_a_file_gone_from_both_is_the_same() {
 
     use crate::tests::{changeset, rp};
 
-    let r = repo();
+    let r = roomy();
     let m = base(&r).await;
     // review/one deletes c and sets a to x.
     let one = commit(&r, &[m], &[("a", Some("x\n")), ("c", None)], "one").await;
@@ -659,13 +666,47 @@ async fn kind_counts_and_a_file_gone_from_both_is_the_same() {
     assert_eq!(names(&found), vec![("review/one".into(), vec!["a".into()])]);
 }
 
+/// A ref left out because main has its files gives its place to the next
+/// open ref: of four on `a`, main has the first one's, so the other three
+/// are named, in order. With main lacking it, only the first three are.
+#[tokio::test]
+async fn a_ref_main_already_has_gives_its_place_to_the_next() {
+    use crate::review_overlaps::MAX_NOTICES;
+
+    for main_has_first in [true, false] {
+        let r = roomy();
+        let m = base(&r).await;
+        // Made from the last to the first, so the newest-first order and
+        // the name order agree whatever second each lands in.
+        for i in (1..=4).rev() {
+            let name = format!("review/r{i}");
+            let body = format!("r{i}\n");
+            let id = commit(&r, &[m], &[("a", Some(body.as_str()))], &name).await;
+            put_ref(&r, &name, id, "bea").await;
+            r.review_overlaps_for(&name, None).await.unwrap();
+        }
+        if main_has_first {
+            let again = commit(&r, &[m], &[("a", Some("r1\n"))], "r1 again").await;
+            put_ref(&r, "main", again, "ada").await;
+        }
+        let me = commit(&r, &[m], &[("a", Some("me\n"))], "me").await;
+        put_ref(&r, "review/me", me, "dan").await;
+        let found = r.review_overlap_notices("review/me", me, Some("dan")).await;
+        let want: Vec<(String, Vec<String>)> = if main_has_first { 2..=4 } else { 1..=3 }
+            .map(|i| (format!("review/r{i}"), vec!["a".to_string()]))
+            .collect();
+        assert_eq!(names(&found), want, "main has r1: {main_has_first}");
+        assert_eq!(found.len(), MAX_NOTICES);
+    }
+}
+
 /// At most `MAX_COMPARED` shared files are compared in one call; the rest
 /// count as not on main, so the notice stays.
 #[tokio::test]
 async fn comparisons_stop_at_their_bound() {
     use crate::review_overlaps::MAX_COMPARED;
 
-    let r = repo();
+    let r = roomy();
     let m = base(&r).await;
     let files: Vec<String> = (0..MAX_COMPARED + 6).map(|i| format!("f{i:03}")).collect();
     let names_: Vec<&str> = files.iter().map(String::as_str).collect();
