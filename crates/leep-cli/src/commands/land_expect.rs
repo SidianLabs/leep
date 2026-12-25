@@ -126,11 +126,7 @@ pub fn hint_head_moved(e: CliError, target: &str, landing: ChangesetId) -> CliEr
 }
 
 /// `leep land REV --ref REF --expect-*`, with or without `--check`.
-pub fn run(remote: &Remote, args: &LandArgs, expect: &ExpectArgs) -> Result<i32> {
-    let rev = args
-        .rev
-        .as_deref()
-        .ok_or_else(|| CliError::user("no revision to land"))?;
+pub fn run(remote: &Remote, rev: &str, args: &LandArgs, expect: &ExpectArgs) -> Result<i32> {
     let target = args.target_ref.as_deref().ok_or_else(|| {
         CliError::user("leep land REV needs --ref: the ref is never taken from a working copy")
     })?;

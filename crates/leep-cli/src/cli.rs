@@ -63,6 +63,16 @@ pub struct Cli {
 /// `leep land`, and with `--squash` what the one changeset is made with.
 #[derive(clap::Args, Debug)]
 pub struct LandCmd {
+    /// Land this revision instead of the working copy's base, leaving the
+    /// working copy alone: needs --ref and --expect-head or --expect-parent,
+    /// and works outside a working copy (ADR 0141).
+    #[arg(
+        value_name = "REV",
+        requires = "expect",
+        requires = "target_ref",
+        conflicts_with = "squash"
+    )]
+    pub rev: Option<String>,
     #[command(flatten)]
     pub land: land::LandArgs,
     #[command(flatten)]
@@ -834,7 +844,7 @@ fn run_with(
     // the server and never touches a working copy; one only names the
     // server and the token, as for any command.
     if let Command::Land(a) = &cli.command {
-        if a.land.rev.is_some() {
+        if let Some(rev) = &a.rev {
             let wc = wc.as_ref().ok();
             let server = server_for(wc)?;
             let creds = creds_for(&cli, wc, &server, crate::credentials::Place::Outside);
@@ -851,7 +861,7 @@ fn run_with(
                 target_ref: a.land.target_ref.as_deref().unwrap_or("main"),
                 json: cli.json,
             };
-            return land_expect::run(&remote, &a.land, &a.expect);
+            return land_expect::run(&remote, rev, &a.land, &a.expect);
         }
     }
 

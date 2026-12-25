@@ -1200,25 +1200,6 @@ fn follow(ctx: &mut Ctx, branch: &str, target: &str, landed: ChangesetId) -> Res
     ctx.wc.save_config()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::co_author_lines;
-
-    #[test]
-    fn co_authors_are_kept_once_from_trailer_blocks_only() {
-        let messages = [
-            "a\n\nwhy\n\nRefs: #1\nCo-Authored-By: Ada <a@x>",
-            "b\n\nCo-authored-by:  ada <A@x>\nCo-Authored-By: Bo <b@x>",
-            "c\n\nCo-Authored-By: Not A Trailer, this is prose\n\nmore",
-            "no body",
-        ];
-        assert_eq!(
-            co_author_lines(messages.into_iter()),
-            ["Co-Authored-By: Ada <a@x>", "Co-Authored-By: Bo <b@x>"]
-        );
-    }
-}
-
 /// `--expect-head` before anything is made or moved: the target must be
 /// at the head named now, or nothing is done (ADR 0141). The server
 /// compares it again in the land itself.
@@ -1254,4 +1235,23 @@ fn expected_after(
         return Ok(want);
     }
     land_expect::parent_head(&ctx.client, id, false).map(Some)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::co_author_lines;
+
+    #[test]
+    fn co_authors_are_kept_once_from_trailer_blocks_only() {
+        let messages = [
+            "a\n\nwhy\n\nRefs: #1\nCo-Authored-By: Ada <a@x>",
+            "b\n\nCo-authored-by:  ada <A@x>\nCo-Authored-By: Bo <b@x>",
+            "c\n\nCo-Authored-By: Not A Trailer, this is prose\n\nmore",
+            "no body",
+        ];
+        assert_eq!(
+            co_author_lines(messages.into_iter()),
+            ["Co-Authored-By: Ada <a@x>", "Co-Authored-By: Bo <b@x>"]
+        );
+    }
 }

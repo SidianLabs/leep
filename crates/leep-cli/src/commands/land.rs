@@ -27,16 +27,6 @@ use crate::status::{status, Status};
 
 #[derive(Args, Debug)]
 pub struct LandArgs {
-    /// Land this revision instead of the working copy's base, leaving the
-    /// working copy alone: needs --ref and --expect-head or --expect-parent,
-    /// and works outside a working copy (ADR 0141).
-    #[arg(
-        value_name = "REV",
-        requires = "expect",
-        requires = "target_ref",
-        conflicts_with = "squash"
-    )]
-    pub rev: Option<String>,
     /// Ref to land on (default: the working copy's target ref).
     #[arg(long = "ref")]
     pub target_ref: Option<String>,
