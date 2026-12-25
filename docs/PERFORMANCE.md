@@ -550,14 +550,13 @@ measured there. The verify of the 6,551-changeset store restored into
 SQLite took 113 s; its final backup 12 s and restore 10 s; the last
 invariant check, in the harness, 2 s at 6,551 and 10 s at 19,532.
 
-
 ## Verify and GC against history length
 
 For planning a maintenance window (`docs/OPERATIONS.md`, "Verify and
 repair" and "Blob garbage collection"): how long `leep-server verify` and
 the GC mark take as the history grows. Measured 2026-12-25, with the
 release `leep-server` of main 46b6364c plus the file store listing fix
-(`changelog.d/store-fs-list-page.md`), on stores built by the ignored test
+(review ref `review/store-fs-list-page`), on stores built by the ignored test
 `verify_ten_thousand_changesets` with `LEEP_VERIFY_PERF_CHANGESETS` set to
 the size (the store described under "Verify" above). SQLite metadata and a
 local `file://` blob store with every blob loose, on ext4. 8 vCPU Intel

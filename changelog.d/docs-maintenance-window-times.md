@@ -6,4 +6,5 @@
   file:// blob store on 8 vCPU and 8 GB, so an operator can plan a
   maintenance window. Object stores and Postgres were not measured. The
   full mark grows somewhat faster than the history. `docs/OPERATIONS.md`
-  links it from "Verify and repair" and "Blob garbage collection".
+  links it from "Verify and repair" and "Blob garbage collection", and
+  the ROADMAP ticks M6's item for it (the milestone stays open).

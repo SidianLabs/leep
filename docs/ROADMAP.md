@@ -15,7 +15,7 @@ Updated 2026-12-24. Update this section in the same change that ticks a box.
 | M3 Agent-native | Closed 2026-11-02 | — |
 | M4 History and search | Closed 2026-11-02 | — |
 | M5 Hardening | Five "found by self-hosting" items open | Those items, then the two clean weeks: see [M5 exit](#m5-exit-the-clock) |
-| M6 Operations | All but two items | Design partners running Leep for real work; published verify and GC times |
+| M6 Operations | All but one item | Design partners running Leep for real work |
 | M7 Product | Under half shipped | Multiple repositories, a second identity provider, the web view, sparse profiles |
 | M8 Scale out | Not started | — |
 | M9 Release candidate | Not started | — |
@@ -202,8 +202,9 @@ scheduled soak of 2026-12-21 (run 50799395641), the fault sweeps of
 - [x] Config reload without restart (tokens, keys, policies; SIGHUP, ADR 0024)
 - [ ] Two or three design partners from the first market (see
   [PRODUCT.md](PRODUCT.md)) running Leep for real work
-- [ ] Published times for `verify --full` and GC against history length, so
-  an operator can plan the maintenance window (`docs/OPERATIONS.md`)
+- [x] Published times for `verify --full` and GC against history length, so
+  an operator can plan the maintenance window (`docs/OPERATIONS.md`;
+  [PERFORMANCE.md, "Verify and GC against history length"](PERFORMANCE.md#verify-and-gc-against-history-length))
 
 Exit: an operator who has never seen Leep can deploy, back up, restore and
 upgrade it from the docs alone.
