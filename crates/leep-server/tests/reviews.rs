@@ -3371,10 +3371,15 @@ async fn a_rejection_row_that_does_not_decode_refuses_the_land() {
 /// rejection's row damaged it is still the newest, so `z` stays refused.
 /// (Posting the rejection takes the approval on `x` back; the rows are set
 /// to the state before that, which a take-back that could not run leaves.)
+/// The rejection's row is readable, does not decode, or names another
+/// reviewer than its key: index-reviews then keeps it as an orphan under
+/// that name and completes the index, and a decision used to miss it, so
+/// the approval on `x` carried to `z`.
 #[tokio::test]
 async fn a_damaged_rejection_does_not_bring_back_an_older_approval() {
     use leep_core::review::{review_key, Review, REVIEW_KIND};
-    for damaged in [false, true] {
+    use leep_core::review_index::REVIEW_INDEX_KIND;
+    for (damaged, wrong_name) in [(false, false), (true, false), (true, true)] {
         let c = carry_setup().await;
         let api = &c.api;
         api.approve(c.x, "alice").await;
@@ -3411,24 +3416,43 @@ async fn a_damaged_rejection_does_not_bring_back_an_older_approval() {
         };
         put(c.x, Verdict::Approve, 1_700_000_000).await;
         put(y, Verdict::Reject, 1_700_000_100).await;
-        let want = if damaged {
+        let want = if wrong_name {
+            let row = Review {
+                reviewer: "mallory".into(),
+                verdict: Verdict::Reject,
+                comment: String::new(),
+                timestamp: 1_700_000_100,
+            };
+            let meta = api.repo.meta();
+            meta.put_derived(
+                REVIEW_KIND,
+                &review_key(y, "alice"),
+                Bytes::from(row.encode()),
+            )
+            .await
+            .unwrap();
+            // As after an upgrade from a server without the index.
+            api.repo.unmark_review_index().await.unwrap();
+            meta.delete_derived_kind(REVIEW_INDEX_KIND).await.unwrap();
+            let report = api.repo.fill_review_index(&|_| ()).await.unwrap();
+            assert_eq!(report.orphans.len(), 1);
+            assert_eq!(report.orphans[0].review_key, review_key(y, "alice"));
+            api.repo
+                .mark_review_index_complete(report.orphans)
+                .await
+                .unwrap();
+            "has a review by alice that cannot be read; alice must give it again"
+        } else if damaged {
             damage_review(api, y, "alice", false).await;
             "has a review by alice that cannot be read; alice must give it again"
         } else {
             "rejected by alice"
         };
         let s = api.status(z).await;
-        assert!(!s.approved, "damaged {damaged}: {s:?}");
+        let case = format!("damaged {damaged}, wrong name {wrong_name}");
+        assert!(!s.approved, "{case}: {s:?}");
         let r = api.land(z, "bob").await;
-        assert_eq!(
-            r.status,
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "damaged {damaged}"
-        );
-        assert_eq!(
-            r.error(),
-            needs_review(z, "src/a.rs", want),
-            "damaged {damaged}"
-        );
+        assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{case}");
+        assert_eq!(r.error(), needs_review(z, "src/a.rs", want), "{case}");
     }
 }

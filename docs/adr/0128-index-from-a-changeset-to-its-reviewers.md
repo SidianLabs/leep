@@ -399,7 +399,10 @@ the index does complete. A decision whose marker lists orphans therefore also
 hashes the changeset with each name it would look up without the index (the
 tokens file's reviewers and the live delegated ones) and compares the result
 with the orphans' keys; a match adds that name, its row is read, and, naming
-someone else, counts as a rejection by the key's reviewer (ADR 0011). This
+someone else, counts as a rejection by the key's reviewer (ADR 0011). Only
+those names are tried: the key of a delegated reviewer whose token has
+expired or been revoked, or of anyone else, is not found, as a decision
+without the index would not count their verdict either. This
 costs hashes and one read of the delegated roster per decision, only while
 the marker lists orphans, and covers markers older builds wrote. The fill's
 output says that an orphan is a review of a changeset that is not stored, or
