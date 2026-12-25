@@ -251,6 +251,18 @@ A sparse working copy lists only its prefixes, says so on stderr, and adds
 files from the server instead (`/v1/files`), and `rev` is its id; a sparse
 copy does not limit its paths, and `--rev @` is the base's whole tree.
 
+## Resetting in a sparse working copy
+
+`leep reset REV` without `--hard` keeps the files and compares them with
+REV from then on. In a sparse working copy the paths outside the prefixes
+are on no disk, so what differs there between the base and REV would never
+reach the next commit, which a full working copy would make of it. Such a
+reset is refused, backward and forward, naming those paths, with nothing
+changed: widen the copy over them first (`leep checkout @ --add-prefix
+PATH`), or, to squash a branch, use `leep land --squash`, which works on
+the server. A reset where nothing outside the prefixes differs, such as
+undoing a commit made in this copy, goes on as before.
+
 ## Author of new changesets
 
 `commit`, `merge`, `cherry-pick`, `revert` and `stash` stamp new changesets
