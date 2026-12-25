@@ -5,15 +5,17 @@
 //! that fails or finds nothing never stops the command.
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::time::{Duration, Instant};
 
 use leep_core::api::MergeBaseResponse;
+use leep_core::changeset::EXTRA_REVERT_OF;
 use leep_core::ChangesetId;
 use serde::Serialize;
 
 use crate::commands::review_range::Range;
 use crate::commands::Ctx;
 use crate::fmt::{one_line, prose_line, short};
-use crate::landed::{look, recent_reverts, Reverts};
+use crate::landed::{copied_from, look, Entry, RecentLog, Reverts, REVERT_SCAN};
 
 /// The prefix of review refs, as the server's review-overlap notices use it
 /// (ADR 0140).
@@ -23,98 +25,186 @@ pub const REVIEW_PREFIX: &str = "review/";
 /// merge-base request.
 pub const MAX_OTHER_REFS: usize = 8;
 
+/// How long all the lookups of one command may take together. They only
+/// add a note, so a slow or hung server must not hold a merge or a land
+/// for long; a lookup past it counts as failed.
+pub const LOOKUPS_WITHIN: Duration = Duration::from_secs(5);
+
+/// The time left for one command's lookups.
+#[derive(Clone, Copy, Debug)]
+pub struct Budget(Instant);
+
+impl Budget {
+    pub fn start() -> Budget {
+        Budget(Instant::now() + LOOKUPS_WITHIN)
+    }
+
+    /// None once it is spent: the next lookup is not sent.
+    fn left(&self) -> Option<Duration> {
+        let left = self.0.saturating_duration_since(Instant::now());
+        (!left.is_zero()).then_some(left)
+    }
+}
+
 /// What a merge's revert lookup found for the squash it counted.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RevertedSquash {
     /// The other side reverted `squash` with `revert`, and this side does
-    /// not hold that revert: the merge took the squash's changes out.
+    /// not hold that revert. Subjects come from the log read, when there.
     Standing {
         squash: ChangesetId,
         revert: ChangesetId,
+        squash_subject: Option<String>,
+        revert_subject: Option<String>,
     },
     /// Reverted and put back, or reverted twice: no one revert is named.
-    Tangled { squash: ChangesetId },
-    /// The other side's history could not be read.
+    Tangled {
+        squash: ChangesetId,
+        squash_subject: Option<String>,
+    },
+    /// The other side's history could not be read in time.
     Failed { squash: ChangesetId },
 }
 
-/// The squash `found` counted, and whether `other`'s recent history reverts
-/// it while `ours` does not hold that revert. None when the merge counted
-/// no squash or nothing reverts it. One log request and one merge-base.
+/// The squash `found` counted, and whether `other`'s last
+/// [`REVERT_SCAN`] changesets revert it while `ours` does not hold that
+/// revert (a plain merge-base). None when the merge counted no squash or
+/// nothing reverts it. Ours may have undone the squash's changes itself,
+/// which no lookup could tell for certain, so the note says only what the
+/// merged files lack.
 pub fn reverted_squash(
     ctx: &Ctx,
     found: &MergeBaseResponse,
     ours: ChangesetId,
     other: ChangesetId,
+    budget: Budget,
 ) -> Option<RevertedSquash> {
     let squash = found.squash?;
-    let Some(log) = recent_reverts(ctx, other) else {
-        return Some(RevertedSquash::Failed { squash });
+    let failed = Some(RevertedSquash::Failed { squash });
+    let Some(log) = budget
+        .left()
+        .and_then(|t| ctx.client.log_once(&other, REVERT_SCAN, t).ok())
+    else {
+        return failed;
     };
-    match look(&log, &[squash], &[], true).reverts {
+    let mut subjects: BTreeMap<ChangesetId, String> = BTreeMap::new();
+    let entries: Vec<Entry> = log
+        .entries
+        .into_iter()
+        .map(|e| {
+            let subject = crate::commands::history::subject(&e.changeset.message);
+            subjects.insert(e.id, subject.to_string());
+            Entry {
+                id: e.id,
+                revert_of: e
+                    .changeset
+                    .extra
+                    .get(EXTRA_REVERT_OF)
+                    .and_then(|id| id.trim().parse().ok()),
+                copied_from: copied_from(&e.changeset.extra),
+            }
+        })
+        .collect();
+    let recent = RecentLog {
+        whole: entries.len() < REVERT_SCAN as usize,
+        entries,
+    };
+    let squash_subject = subjects.get(&squash).cloned();
+    match look(&recent, &[squash], &[], true).reverts {
         Reverts::NoneFound => None,
-        Reverts::Other => Some(RevertedSquash::Tangled { squash }),
+        Reverts::Other => Some(RevertedSquash::Tangled {
+            squash,
+            squash_subject,
+        }),
         Reverts::Standing(revert) => {
-            // Ours already had the revert: the merge brought nothing new.
-            match ctx.client.merge_base(&revert, &ours) {
-                Ok(r) if r.base == Some(revert) => None,
-                Ok(_) => Some(RevertedSquash::Standing { squash, revert }),
-                Err(_) => Some(RevertedSquash::Failed { squash }),
+            let held = budget
+                .left()
+                .and_then(|t| ctx.client.merge_base_once(&revert, &ours, false, t).ok());
+            match held {
+                // Ours already had the revert: the merge brought nothing new.
+                Some(r) if r.base == Some(revert) => None,
+                Some(_) => Some(RevertedSquash::Standing {
+                    squash,
+                    revert,
+                    squash_subject,
+                    revert_subject: subjects.get(&revert).cloned(),
+                }),
+                None => failed,
             }
         }
     }
 }
 
-impl RevertedSquash {
-    fn subject(ctx: &Ctx, id: ChangesetId) -> String {
-        match ctx.cache.changeset(&ctx.client, &id) {
-            Ok(info) => {
-                let s = crate::commands::history::subject(&info.changeset.message);
-                format!(" ({})", prose_line(s))
-            }
-            Err(_) => String::new(),
-        }
+fn named(id: ChangesetId, subject: &Option<String>) -> String {
+    match subject {
+        Some(s) if !s.is_empty() => format!("{} ({})", short(id), prose_line(s)),
+        _ => short(id),
     }
+}
 
+impl RevertedSquash {
     /// The lines `leep merge` prints, each a note. A merge can count more
     /// than one squash and only one is named, so the words never say it is
-    /// the only one.
-    pub fn lines(&self, ctx: &Ctx, other: &str) -> Vec<String> {
+    /// the only one. `conflicted`: nothing is merged yet, and `leep revert`
+    /// works only once the merge is committed.
+    pub fn lines(&self, other: &str, conflicted: bool) -> Vec<String> {
         let other = one_line(other);
-        match *self {
-            RevertedSquash::Standing { squash, revert } => vec![
-                format!(
-                    "note: {other} reverted a squash this merge counted, {}{}, with {}{}: the \
-                     merge took the changes that squash landed out of this branch",
-                    short(squash),
-                    Self::subject(ctx, squash),
-                    short(revert),
-                    Self::subject(ctx, revert),
-                ),
-                format!("`leep revert {revert}` here brings them back"),
-            ],
-            RevertedSquash::Tangled { squash } => vec![format!(
-                "note: {other} reverted a squash this merge counted, {}{}, and reverted or \
-                 repeated that revert, so the merge may have taken its changes out of this \
-                 branch; no one revert is named",
-                short(squash),
-                Self::subject(ctx, squash),
+        match self {
+            RevertedSquash::Standing {
+                squash,
+                revert,
+                squash_subject,
+                revert_subject,
+            } => {
+                let what = format!(
+                    "note: {other} reverted a squash this merge counted, {}, with {}",
+                    named(*squash, squash_subject),
+                    named(*revert, revert_subject),
+                );
+                if conflicted {
+                    vec![
+                        format!(
+                            "{what}, so the merge's result will not hold the changes that squash \
+                             landed"
+                        ),
+                        format!(
+                            "once `leep commit` has finished the merge, `leep revert {revert}` \
+                             brings them back if they are wanted here"
+                        ),
+                    ]
+                } else {
+                    vec![
+                        format!(
+                            "{what}, so the merged files do not hold the changes that squash \
+                             landed"
+                        ),
+                        format!("`leep revert {revert}` brings them back if they are wanted here"),
+                    ]
+                }
+            }
+            RevertedSquash::Tangled {
+                squash,
+                squash_subject,
+            } => vec![format!(
+                "note: {other} reverted a squash this merge counted, {}, and reverted or \
+                 repeated that revert, so no one revert is named",
+                named(*squash, squash_subject),
             )],
             RevertedSquash::Failed { squash } => vec![format!(
                 "note: whether {other} reverted a squash this merge counted, {}, could not be \
                  looked up",
-                short(squash)
+                short(*squash)
             )],
         }
     }
 
     /// `reverted_squash` in `--json`.
     pub fn json(&self) -> serde_json::Value {
-        match *self {
-            RevertedSquash::Standing { squash, revert } => {
+        match self {
+            RevertedSquash::Standing { squash, revert, .. } => {
                 serde_json::json!({ "squash": squash, "revert": revert })
             }
-            RevertedSquash::Tangled { squash } => {
+            RevertedSquash::Tangled { squash, .. } => {
                 serde_json::json!({ "squash": squash, "revert": null })
             }
             RevertedSquash::Failed { squash } => {
@@ -150,8 +240,12 @@ pub struct OtherRef {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Others {
     pub refs: Vec<OtherRef>,
-    /// A request failed: refs may hold changesets that are not named.
+    /// A lookup for a ref that was found failed or ran out of time: that
+    /// ref may hold changesets that are not named. Said in a line.
     pub failed: bool,
+    /// `GET /v1/refs` itself failed or ran out of time. Said only in
+    /// `--json`: a line under every land would say nothing to act on.
+    pub list_failed: bool,
     /// Review refs past [`MAX_OTHER_REFS`] that were not looked at.
     pub skipped: usize,
 }
@@ -170,16 +264,17 @@ pub fn other_refs(
     head: ChangesetId,
     range: &Range,
     counted: Option<bool>,
+    budget: Budget,
 ) -> Others {
     let mut out = Others::default();
     if counted != Some(true) || range.entries.len() <= 1 || range.truncated {
         return out;
     }
     let ids: HashSet<ChangesetId> = range.entries.iter().map(|e| e.id).collect();
-    let refs = match ctx.client.refs() {
-        Ok(r) => r.refs,
-        Err(_) => {
-            out.failed = true;
+    let refs = match budget.left().map(|t| ctx.client.refs_once(t)) {
+        Some(Ok(r)) => r.refs,
+        _ => {
+            out.list_failed = true;
             return out;
         }
     };
@@ -193,15 +288,18 @@ pub fn other_refs(
     for (name, at) in found.into_iter().take(MAX_OTHER_REFS) {
         // What of the ref landed as a squash: the base a merge with the
         // target counts. Its history in the range is on the target already.
-        let landed = match ctx.client.merge_base_counting(&at, &head) {
-            Ok(r) if r.squashes_counted == Some(true) => {
+        let asked = budget
+            .left()
+            .map(|t| ctx.client.merge_base_once(&at, &head, true, t));
+        let landed = match asked {
+            Some(Ok(r)) if r.squashes_counted == Some(true) => {
                 if r.bases.is_empty() {
                     r.base.into_iter().collect()
                 } else {
                     r.bases
                 }
             }
-            Ok(_) | Err(_) => {
+            _ => {
                 out.failed = true;
                 continue;
             }
@@ -290,7 +388,7 @@ impl Others {
         if !self.refs.is_empty() {
             v["other_refs"] = serde_json::json!(self.refs);
         }
-        if self.failed {
+        if self.failed || self.list_failed {
             v["other_refs_checked"] = false.into();
         }
     }
@@ -314,6 +412,7 @@ mod tests {
                 subjects: vec!["A2\rsubject\u{202e}".into()],
             }],
             failed: true,
+            list_failed: false,
             skipped: 0,
         };
         let lines = others.lines("main");
@@ -332,6 +431,41 @@ mod tests {
         );
         assert!(v["other_refs"][0].get("subjects").is_none(), "{v}");
         assert_eq!(v["other_refs_checked"], false);
+    }
+
+    #[test]
+    fn a_failed_refs_list_is_said_only_in_json() {
+        let others = Others {
+            list_failed: true,
+            ..Others::default()
+        };
+        assert!(others.lines("main").is_empty());
+        let mut v = serde_json::json!({});
+        others.add_json(&mut v);
+        assert_eq!(v, serde_json::json!({ "other_refs_checked": false }));
+    }
+
+    #[test]
+    fn a_reverted_squash_says_what_the_result_lacks_and_when_to_revert() {
+        let r = RevertedSquash::Standing {
+            squash: id("s"),
+            revert: id("v"),
+            squash_subject: Some("A squash".into()),
+            revert_subject: Some("Revert \u{1b}[31m".into()),
+        };
+        let merged = r.lines("main\n", false);
+        assert!(merged[0].starts_with("note: main\\n reverted a squash this merge counted"));
+        assert!(merged[0].contains("(A squash)"), "{}", merged[0]);
+        assert!(merged[0].contains("Revert \\u{1b}[31m"), "{}", merged[0]);
+        assert!(
+            merged[0].ends_with("so the merged files do not hold the changes that squash landed")
+        );
+        assert!(merged[1].starts_with(&format!("`leep revert {}`", id("v"))));
+        let conflicted = r.lines("main", true);
+        assert!(conflicted[0]
+            .ends_with("so the merge's result will not hold the changes that squash landed"));
+        assert!(conflicted[1].starts_with("once `leep commit` has finished the merge"));
+        assert!(!merged.iter().chain(&conflicted).any(|l| l.contains("took")));
     }
 
     #[test]

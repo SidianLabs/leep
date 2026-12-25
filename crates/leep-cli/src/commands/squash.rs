@@ -588,6 +588,7 @@ fn prepare(
             head,
             &range,
             found.squashes_counted,
+            crate::held_squash::Budget::start(),
         ),
         Run::Check { .. } => Default::default(),
     };

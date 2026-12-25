@@ -1237,13 +1237,19 @@ Two notes come after the fact and never stop anything:
 
 - `leep merge`, when the server counted a squash and the other side has
   reverted it since, says so after the merge: which squash, which revert,
-  that the merge took the changes that squash landed out of this branch,
-  and `leep revert ID`, which brings them back. It looks among the other
-  side's last 200 changesets, by `leep.revert_of`, as `sync` does (ADR
-  0135). The server names one squash per merge. A merge that counted more
-  than one is told about that one only, so the note says "a squash this
-  merge counted". A revert that was itself reverted or repeated is named
-  as such, with no command. If the lookup fails, it says so, and the merge
+  that the merged files therefore do not hold the changes that squash
+  landed, and that `leep revert ID` brings them back if they are wanted
+  here. It does not say the merge took them out: the branch may have
+  undone them itself, and no lookup could tell that for certain. When the
+  merge stops on conflicts, it says the merge's result will not hold them,
+  and that `leep revert ID` works once `leep commit` has finished the
+  merge. It looks among the other side's last 200 changesets, by
+  `leep.revert_of`, as `sync` does (ADR 0135), and checks with a plain
+  merge base that this branch does not hold that revert already. The
+  server names one squash per merge. A merge that counted more than one is
+  told about that one only, so the note says "a squash this merge
+  counted". A revert that was itself reverted or repeated is named as
+  such, with no command. If the lookup fails, it says so, and the merge
   stands. `--json` adds `reverted_squash: {squash, revert}` (`revert` null
   in that tangled case, `checked: false` when the lookup failed). When a
   merge conflicts on a server whose merges do not count what squashes hold
@@ -1256,11 +1262,17 @@ Two notes come after the fact and never stop anything:
   merge-base for each such ref, at most 8). A ref that has moved past them,
   or was deleted, is not found. So the note names what it found and never
   says that nothing else belongs to another ref. It asks nothing when the
-  squash holds one changeset, or more than 64. When a request fails, one
-  line says so and the land goes on. `--json` adds `other_refs: [{ref,
+  squash holds one changeset, or more than 64, and a land that sends again
+  a squash whose answer was lost makes no list. When a lookup for a ref it
+  found fails, one line says so and the land goes on. When the list of
+  refs itself cannot be read, only `--json` says so: a line under every
+  land would give nothing to act on. `--json` adds `other_refs: [{ref,
   changesets}]`, and `other_refs_checked: false` after a failed request.
   On a server that does not count squashes there is no list and no line:
   the lower ref's landed commits would look unlanded.
+- All the lookups of one command share one limit of 5 seconds. A lookup
+  past it is not sent, or is cut off, and counts as failed. A slow or hung
+  server holds a merge or a land up for that long at most.
 
 The look costs two log requests, three when the target has more than 64
 changesets since P. When it finds a pair it reads three diffs (P to C, C to

@@ -1489,10 +1489,16 @@ fn a_merge_names_a_counted_squash_that_main_reverted() {
         "{err}"
     );
     assert!(
-        err.contains(&format!("`leep revert {revert}` here")),
+        err.contains("so the merged files do not hold the changes that squash landed"),
         "{err}"
     );
-    // The merge took A out; the printed command puts it back.
+    assert!(
+        err.contains(&format!(
+            "`leep revert {revert}` brings them back if they are wanted here"
+        )),
+        "{err}"
+    );
+    // The merged files lack A; the printed command puts it back.
     expect(&w, &b, "@", "l2", false, false);
     assert_ok(&w.run(&b, &["revert", &revert]), "revert the revert");
     expect(&w, &b, "@", "a1", true, false);
@@ -1656,4 +1662,56 @@ fn a_squash_on_a_server_that_counts_no_squash_names_no_other_ref() {
     assert!(v.get("other_refs_checked").is_none(), "{v}");
     assert!(!err.contains("note: this squash lands"), "{err}");
     assert!(!err.contains("other review refs"), "{err}");
+}
+
+#[test]
+fn a_branch_that_undid_the_squashed_work_itself_is_told_only_what_its_files_lack() {
+    let (w, b) = stacked(Case::Same, true);
+    // B undoes A1 on its own before main reverts A's squash.
+    let a1 = w.head(&b, "review/a");
+    w.ok(&b, &["revert", &a1]);
+    w.ok(&b, &["land", "--ref", "review/b"]);
+    let (_, revert) = revert_squash(&w);
+    let out = merge(&w, &b, &[]);
+    assert_ok(&out, "merge main");
+    let err = stderr(&out);
+    // True whoever undid it: the merged files lack A's changes.
+    assert!(
+        err.contains("so the merged files do not hold the changes that squash landed"),
+        "{err}"
+    );
+    assert!(!err.contains("took"), "{err}");
+    assert!(err.contains(&format!("`leep revert {revert}`")), "{err}");
+    expect(&w, &b, "@", "l2", false, false);
+}
+
+#[test]
+fn a_conflicted_merge_says_the_revert_command_waits_for_the_commit() {
+    let (w, b) = stacked(Case::Same, true);
+    let (_, revert) = revert_squash(&w);
+    // main also adds its own b.txt, which conflicts with B's.
+    let m = w.wc("m");
+    fs::write(m.join("b.txt"), "m\n").unwrap();
+    w.commit(&m, "main's b.txt");
+    w.ok(&m, &["land"]);
+    let out = merge(&w, &b, &[]);
+    assert_eq!(out.status.code(), Some(5), "{}", stderr(&out));
+    let err = stderr(&out);
+    assert!(
+        err.contains("so the merge's result will not hold the changes that squash landed"),
+        "{err}"
+    );
+    assert!(
+        err.contains(&format!(
+            "once `leep commit` has finished the merge, `leep revert {revert}` brings them back"
+        )),
+        "{err}"
+    );
+    // As said: the revert waits for the merge's commit, then works.
+    assert!(!w.run(&b, &["revert", &revert]).status.success());
+    w.ok(&b, &["resolve", "--ours", "b.txt"]);
+    w.ok(&b, &["commit", "-m", "merge main"]);
+    expect(&w, &b, "@", "l2", false, false);
+    assert_ok(&w.run(&b, &["revert", &revert]), "revert after the commit");
+    expect(&w, &b, "@", "a1", true, false);
 }

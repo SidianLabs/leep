@@ -154,15 +154,18 @@ pub fn run(ctx: &mut Ctx, args: &MergeArgs) -> Result<i32> {
     // What the server's merge did with a squash it counted, said after it:
     // a merge can be undone, so nothing here stops it.
     let reverted = counted
-        .then(|| crate::held_squash::reverted_squash(ctx, &found, base, other))
+        .then(|| {
+            let budget = crate::held_squash::Budget::start();
+            crate::held_squash::reverted_squash(ctx, &found, base, other, budget)
+        })
         .flatten();
     let say_reverted = |v: &mut serde_json::Value| {
         if let Some(r) = &reverted {
             v["reverted_squash"] = r.json();
         }
     };
-    let print_reverted = |ctx: &Ctx| {
-        for line in reverted.iter().flat_map(|r| r.lines(ctx, name)) {
+    let print_reverted = |conflicted: bool| {
+        for line in reverted.iter().flat_map(|r| r.lines(name, conflicted)) {
             eprintln!("{line}");
         }
     };
@@ -213,7 +216,7 @@ pub fn run(ctx: &mut Ctx, args: &MergeArgs) -> Result<i32> {
                         crate::fmt::one_line(&s.key_id)
                     );
                 }
-                print_reverted(ctx);
+                print_reverted(false);
             }
             Ok(0)
         }
@@ -264,7 +267,7 @@ pub fn run(ctx: &mut Ctx, args: &MergeArgs) -> Result<i32> {
                     "Resolve them (`leep resolve PATH` once chosen, or `--ours|--theirs PATH` for one side whole), then `leep commit` to finish the \
                      merge, or `leep merge --abort`."
                 );
-                print_reverted(ctx);
+                print_reverted(true);
                 if let Some(line) = not_counted {
                     eprintln!("{line}");
                 }
