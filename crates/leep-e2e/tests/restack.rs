@@ -53,7 +53,9 @@ fn world_with(marker: bool, extra: &[&str]) -> World {
     };
     let mut args: Vec<&str> = POOL.to_vec();
     args.extend_from_slice(extra);
-    let mut server = Server::start_with(0, &stores, tmp.path(), &args);
+    let mut first = args.clone();
+    first.push(UNMARKED);
+    let mut server = Server::start_with(0, &stores, tmp.path(), &first);
     if marker {
         server.kill();
         let mut cmd = vec!["index-squash-holds"];

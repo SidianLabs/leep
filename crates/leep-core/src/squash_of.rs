@@ -60,6 +60,17 @@ pub fn squash_held_complete_key() -> crate::Hash {
     crate::Hash::of_object("squash-held", b"complete")
 }
 
+/// Whether `meta` is a new store: no changesets, no refs and no ref log
+/// entries. A server starting on one sets [`SQUASH_HELD_COMPLETE_KIND`]
+/// itself (ADR 0129, amendment of 2026-12-25, "A new store"), since every squash it will
+/// hold is stored by a server that writes the entries. Derived rows do not
+/// count: the marker itself, or a server's start, leaves some.
+pub async fn is_new_store(meta: &dyn crate::MetaStore) -> Result<bool> {
+    Ok(meta.list_changesets(None, 1).await?.is_empty()
+        && meta.list_refs().await?.is_empty()
+        && meta.ref_log(None, None, 1).await?.is_empty())
+}
+
 /// The squashes that hold one changeset, sorted by id without repeats.
 /// Persisted with postcard (field order is part of the format, see
 /// FORMATS.md).

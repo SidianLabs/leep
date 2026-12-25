@@ -49,6 +49,8 @@ mod land_stage;
 mod landed_copies;
 pub mod lazy_tree;
 mod merge;
+#[cfg(test)]
+mod new_store_mark_tests;
 pub mod notes;
 pub mod notes_view;
 pub mod notices;
@@ -200,7 +202,7 @@ pub use repo::{
 pub use review_index::FillReport;
 pub use search::{SearchIndexReport, SearchQuery};
 pub use signatures::{LandPolicy, PolicySet, REBASED_ORIGIN_KIND};
-pub use squash_of::LooksBackfill;
+pub use squash_of::{LooksBackfill, NewStoreMark};
 pub use write_batch::WriteBatch;
 
 /// The byte prefixes of the segment blobs this crate writes to the blob

@@ -364,6 +364,18 @@ impl<'a> StackSquashes<'a> {
     }
 }
 
+/// What [`Repo::mark_new_store_squash_held`] found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NewStoreMark {
+    /// The store was new; the marker is set now.
+    Set,
+    /// The marker was there already.
+    AlreadySet,
+    /// The store holds changesets, refs or a ref log, and no marker: its
+    /// squashes need `leep-server index-squash-holds`.
+    NotNew,
+}
+
 /// Rounds of swaps a `squash-held-v1` append tries before it gives up. A
 /// swap loses only to another writer of the same row, so this many losses
 /// in a row means a store that never takes the swap, not contention.
@@ -471,6 +483,55 @@ impl Repo {
     /// paged, so a store of any size is covered; running it again appends
     /// nothing. Answers the squashes and held ids it went through.
     pub async fn index_squash_holds(&self) -> Result<(u64, u64)> {
+        let counts = self.index_squash_rows().await?;
+        self.put_squash_held_marker().await?;
+        Ok(counts)
+    }
+
+    /// Set `squash-held-complete-v1` on a new store
+    /// ([`leep_core::squash_of::is_new_store`]) when a server starts on it,
+    /// so its merges count squashes from the first one (ADR 0129, amendment
+    /// of 2026-12-25, "A new store"). A store that held anything before is
+    /// left alone: its older squash rows may lack their entries, and
+    /// `leep-server index-squash-holds` is what indexes them.
+    ///
+    /// In this order: the store is checked new; every `squash-of-v1` row is
+    /// indexed (none, unless a squash landed since the check, and a land
+    /// writes the entries before its squash); the marker is set; the rows
+    /// are indexed again, for a row stored between that listing and the
+    /// marker by a server that does not write the entries. Two servers
+    /// starting at once both run it, to the same end.
+    pub async fn mark_new_store_squash_held(&self) -> Result<NewStoreMark> {
+        if self.squash_held_complete().await? {
+            return Ok(NewStoreMark::AlreadySet);
+        }
+        if !leep_core::squash_of::is_new_store(&**self.meta()).await? {
+            // Another server starting at once may have marked it and landed
+            // since the first look.
+            if self.squash_held_complete().await? {
+                return Ok(NewStoreMark::AlreadySet);
+            }
+            return Ok(NewStoreMark::NotNew);
+        }
+        self.index_squash_rows().await?;
+        self.put_squash_held_marker().await?;
+        self.index_squash_rows().await?;
+        Ok(NewStoreMark::Set)
+    }
+
+    async fn put_squash_held_marker(&self) -> Result<()> {
+        self.meta()
+            .put_derived(
+                SQUASH_HELD_COMPLETE_KIND,
+                &squash_held_complete_key(),
+                Bytes::from_static(b"complete"),
+            )
+            .await
+    }
+
+    /// Give every stored `squash-of-v1` row its `squash-held-v1` entries,
+    /// in pages; answers the squashes and held ids it went through.
+    async fn index_squash_rows(&self) -> Result<(u64, u64)> {
         let (mut squashes, mut held) = (0u64, 0u64);
         let mut after = None;
         loop {
@@ -490,13 +551,6 @@ impl Repo {
                 self.append_held_by(ChangesetId(key), row.holds).await?;
             }
         }
-        self.meta()
-            .put_derived(
-                SQUASH_HELD_COMPLETE_KIND,
-                &squash_held_complete_key(),
-                Bytes::from_static(b"complete"),
-            )
-            .await?;
         Ok((squashes, held))
     }
 

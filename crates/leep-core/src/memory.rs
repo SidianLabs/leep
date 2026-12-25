@@ -1922,6 +1922,52 @@ async fn check_put_derived_if_absent(store: &dyn MetaStore) {
     }
 }
 
+/// What [`crate::squash_of::is_new_store`] reads, on a store that has had
+/// nothing written yet: it is new, stays new with derived rows (the marker
+/// among them), and stops being new with a changeset, a ref, or a ref log
+/// entry left by a ref since deleted. Run on a fresh store; it leaves one
+/// changeset and one ref log entry.
+pub async fn check_new_store_contract(store: &dyn MetaStore) {
+    use crate::squash_of::{is_new_store, squash_held_complete_key, SQUASH_HELD_COMPLETE_KIND};
+
+    assert!(is_new_store(store).await.unwrap(), "a fresh store is new");
+    store
+        .put_derived(
+            SQUASH_HELD_COMPLETE_KIND,
+            &squash_held_complete_key(),
+            Bytes::from_static(b"complete"),
+        )
+        .await
+        .unwrap();
+    assert!(
+        is_new_store(store).await.unwrap(),
+        "derived rows do not make a store old"
+    );
+    let cs = Changeset {
+        parents: vec![],
+        author: "t".into(),
+        timestamp: 1,
+        message: "new-store".into(),
+        changes: BTreeMap::new(),
+        extra: BTreeMap::new(),
+    };
+    let id = store.put_changeset(&cs).await.unwrap();
+    assert!(!is_new_store(store).await.unwrap(), "a changeset");
+    // A ref alone, then the ref log a deleted ref leaves: a store whose
+    // changesets were swept is not new either.
+    store.delete_changesets(&[id], &[]).await.unwrap();
+    assert!(store.list_changesets(None, 1).await.unwrap().is_empty());
+    assert!(store.cas_ref("new-store", None, Some(id)).await.unwrap());
+    assert!(!is_new_store(store).await.unwrap(), "a ref");
+    assert!(store.cas_ref("new-store", Some(id), None).await.unwrap());
+    assert!(store.list_refs().await.unwrap().is_empty());
+    assert!(!is_new_store(store).await.unwrap(), "a ref log entry");
+    store
+        .delete_derived_keys(&[SQUASH_HELD_COMPLETE_KIND], &[squash_held_complete_key()])
+        .await
+        .unwrap();
+}
+
 pub async fn check_meta_store_contract(store: &dyn MetaStore) {
     use crate::{FileChange, FileKind, RepoPath};
 
@@ -3404,6 +3450,7 @@ mod tests {
 
     #[tokio::test]
     async fn memory_stores_pass_contract() {
+        check_new_store_contract(&MemoryMetaStore::new()).await;
         check_meta_store_contract(&MemoryMetaStore::new()).await;
         check_blob_store_contract(&MemoryBlobStore::new()).await;
     }

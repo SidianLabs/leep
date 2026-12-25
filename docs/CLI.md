@@ -1583,7 +1583,7 @@ Whether a squash is recorded shows when it lands: `leep land --squash`
 prints `note: the server does not record what a squash holds` when it is
 not, and such a squash never will be. A recorded squash counts only once
 the operator has run `leep-server index-squash-holds` (OPERATIONS.md,
-"Upgrading", step 6). A land's replay of a stack counts no squash.
+"Upgrading", step 6), or the store was new when its first server started. A land's replay of a stack counts no squash.
 
 ### Checking a land without landing it
 

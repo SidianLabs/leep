@@ -84,7 +84,6 @@ docker run -d --name leep -p 127.0.0.1:7070:7070 \
 curl -s localhost:7070/v1/health      # "ok": the process is up
 curl -s localhost:7070/v1/ready       # {"status":"ready","features":[...]}: it can reach its stores
 docker exec leep leep-server index-reviews         # once, on a new store ("Subcommands and a first client")
-docker exec leep leep-server index-squash-holds    # once
 ```
 
 Drive it with the CLI from the host or from the same image:
@@ -104,7 +103,6 @@ protects `main` ([Protected refs](#protected-refs)).
 ```sh
 docker compose -f deploy/docker-compose.yml up -d --build
 docker compose -f deploy/docker-compose.yml exec leep-server leep-server index-reviews       # once
-docker compose -f deploy/docker-compose.yml exec leep-server leep-server index-squash-holds  # once
 docker compose -f deploy/docker-compose.yml down       # keep data
 docker compose -f deploy/docker-compose.yml down -v    # delete data
 ```
@@ -256,13 +254,16 @@ EOF
 sudo chmod 0755 /usr/local/bin/leep-env
 sudo -u leep leep-env leep-server migrate --status
 sudo -u leep leep-env leep-server index-reviews       # once; lands read only the reviews that exist
-sudo -u leep leep-env leep-server index-squash-holds  # once; merges count what a squash holds
 ```
 
-Both are instant on a new store. Without `index-squash-holds`, a merge
+It is instant on a new store. A server that starts on a new store (no
+changesets, refs or ref log yet) also marks it so that merges count what a
+squash holds, and logs `new store: merges count what squashes hold`. A
+store that held anything before it started, an import or a restore
+included, needs `leep-server index-squash-holds` once; until then a merge
 after a `land --squash` does not see that the squash holds the branch, and
 says so (`note: this server's merges do not count what squashes hold yet`).
-What they do to older servers is under [Upgrades](#upgrades).
+What both do to older servers is under [Upgrades](#upgrades).
 
 From a client:
 

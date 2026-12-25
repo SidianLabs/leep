@@ -60,7 +60,11 @@ fn world(marker: bool) -> World {
         Some(db) => Stores::with_meta(&tmp.path().join("data"), db.url.clone()),
         None => Stores::sqlite(tmp.path()),
     };
-    let mut server = Server::start_with(0, &stores, tmp.path(), POOL);
+    // Unmarked, as a store from before a server marked new stores; the
+    // marker then comes from `index-squash-holds`, as on such a store.
+    let mut first = POOL.to_vec();
+    first.push(UNMARKED);
+    let mut server = Server::start_with(0, &stores, tmp.path(), &first);
     if marker {
         // The marker is set with the server stopped, as an operator would
         // after an upgrade, and read by the server it starts next.
@@ -2017,4 +2021,42 @@ fn ambiguous_trees_above_the_squash_rows_stop_merge_and_restack() {
     assert!(err.contains("more than one of its commits"), "{err}");
     assert_eq!(w.head(&b, "@"), before);
     assert_eq!(w.target(&b), "review/b");
+}
+
+/// A server that starts on a new store marks it, so merges count squashes
+/// without `index-squash-holds`; a store that held data before the first
+/// such server started is left for that step (ADR 0129, amendment of
+/// 2026-12-25).
+#[test]
+fn a_new_store_counts_squashes_without_the_index_step() {
+    let tmp = tempfile::tempdir().unwrap();
+    let stores = Stores::sqlite(tmp.path());
+    let server = Server::start_with(0, &stores, tmp.path(), POOL);
+    let leep = Client::new(&server.url, &tmp.path().join("cache"));
+    let a = tmp.path().join("a");
+    leep.ok(tmp.path(), &["init", a.to_str().unwrap()]);
+    fs::write(a.join("f.txt"), "f\n").unwrap();
+    leep.ok(&a, &["commit", "-m", "base"]);
+    leep.ok(&a, &["land"]);
+    let found = leep.json(&a, &["merge-base", "main", "main"]);
+    assert_eq!(found["squashes_counted"], true, "{found}");
+
+    // A store with data before any server marked it stays unmarked across
+    // a restart.
+    let old = tempfile::tempdir().unwrap();
+    let stores = Stores::sqlite(old.path());
+    let mut first = POOL.to_vec();
+    first.push(UNMARKED);
+    let mut server = Server::start_with(0, &stores, old.path(), &first);
+    let leep = Client::new(&server.url, &old.path().join("cache"));
+    let b = old.path().join("b");
+    leep.ok(old.path(), &["init", b.to_str().unwrap()]);
+    fs::write(b.join("f.txt"), "f\n").unwrap();
+    leep.ok(&b, &["commit", "-m", "base"]);
+    leep.ok(&b, &["land"]);
+    server.kill();
+    let server = Server::start_with(0, &stores, old.path(), POOL);
+    let leep = Client::new(&server.url, &old.path().join("cache"));
+    let found = leep.json(&b, &["merge-base", "main", "main"]);
+    assert_eq!(found["squashes_counted"], false, "{found}");
 }

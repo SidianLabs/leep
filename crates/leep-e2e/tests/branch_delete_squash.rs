@@ -25,7 +25,7 @@ struct World {
 fn world(marker: bool) -> World {
     let tmp = tempfile::tempdir().unwrap();
     let stores = Stores::sqlite(tmp.path());
-    let mut server = Server::start_with(0, &stores, tmp.path(), &[]);
+    let mut server = Server::start_with(0, &stores, tmp.path(), &[UNMARKED]);
     if marker {
         server.kill();
         assert_ok(

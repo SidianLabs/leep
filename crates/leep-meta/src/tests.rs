@@ -114,6 +114,8 @@ async fn check_ref_log_race(store: Arc<dyn MetaStore>) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sqlite_memory() {
     let s = SqliteMetaStore::connect("sqlite::memory:").await.unwrap();
+    leep_core::memory::check_new_store_contract(&s).await;
+    let s = SqliteMetaStore::connect("sqlite::memory:").await.unwrap();
     check_meta_store_contract(&s).await;
     check_cas_race(Arc::new(s)).await;
     let s = SqliteMetaStore::connect("sqlite::memory:").await.unwrap();
@@ -1186,6 +1188,10 @@ async fn postgres_contract() {
         return;
     };
     check_meta_store_contract(&s).await;
+    let Some((fresh, _fresh_schema)) = pg_store("new_store").await else {
+        return;
+    };
+    leep_core::memory::check_new_store_contract(&fresh).await;
     // Re-running migrations is a no-op.
     PostgresMetaStore::connect_with_schema(&schema.url, &schema.name)
         .await

@@ -1778,7 +1778,10 @@ Once the schema is current it also prints whether each write guard is set
    exits 1 for). Servers that have the review index, older ones included,
    read it and go on.
 6. Once every server runs a version that writes `squash-held-v1` (ADR 0129),
-   run `leep-server index-squash-holds` once, when the maintainer says so. It
+   run `leep-server index-squash-holds` once, when the maintainer says so
+   (a store that a server of this version started on while it was new is
+   marked already, and the step adds nothing; ADR 0129, amendment of
+   2026-12-25). It
    lists every `squash-of-v1` row in pages, adds the squash to the
    `squash-held-v1` row of each changeset it holds (reads batched, 4
    compare-and-swaps at a time), then sets the `squash-held-complete-v1`

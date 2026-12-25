@@ -605,6 +605,11 @@ struct Args {
     /// reads next.
     #[arg(long, hide = true, value_parser = parse_nonzero_interval)]
     debug_session_create_bound: Option<std::time::Duration>,
+    /// Testing only: leave a new store unmarked at start, so tests can run
+    /// a current server on a store whose merges count no squash yet, as
+    /// one from before ADR 0129's amendment of 2026-12-25.
+    #[arg(long, hide = true)]
+    debug_keep_new_store_unmarked: bool,
     /// Testing only: when the first search row retention pass runs after
     /// start (default 10 minutes, plus up to 5 of jitter).
     #[arg(long, hide = true, value_parser = parse_interval)]
@@ -3119,6 +3124,27 @@ async fn run() -> anyhow::Result<()> {
         DurationOrOff::Off => {
             tracing::info!("search row retention off (--search-retention off)")
         }
+    }
+    // A new store counts squashes in merges from its first land (ADR 0129,
+    // amendment of 2026-12-25); an existing one waits for
+    // `index-squash-holds`. A failure here only leaves the store as before.
+    match if args.debug_keep_new_store_unmarked {
+        Ok(leep_derive::NewStoreMark::AlreadySet)
+    } else {
+        repo.mark_new_store_squash_held().await
+    } {
+        Ok(leep_derive::NewStoreMark::Set) => tracing::info!(
+            "new store: merges count what squashes hold (squash-held-complete-v1 set)"
+        ),
+        Ok(leep_derive::NewStoreMark::AlreadySet) => {}
+        Ok(leep_derive::NewStoreMark::NotNew) => tracing::info!(
+            "merges do not count what squashes hold until `leep-server index-squash-holds` runs"
+        ),
+        Err(e) => tracing::warn!(
+            error = %e,
+            "could not check whether this is a new store; merges count squashes only after \
+             `leep-server index-squash-holds`"
+        ),
     }
     start_derived_segments(&args, &repo);
     let coordination = match args.land_coordination {

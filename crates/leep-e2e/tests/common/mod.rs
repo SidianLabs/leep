@@ -506,6 +506,10 @@ fn read_from_start(f: &mut fs::File) -> Result<Vec<u8>, String> {
 
 /// The line a server logs once its listener is bound, and the one for its
 /// metrics listener; both carry `addr=`.
+/// Server flag that leaves a new store unmarked at start, as a store from
+/// before a server marked new stores (ADR 0129, amendment of 2026-12-25).
+pub const UNMARKED: &str = "--debug-keep-new-store-unmarked";
+
 pub const LISTENING: &str = "leep-server listening";
 pub const METRICS_LISTENING: &str = "metrics listening on /metrics";
 

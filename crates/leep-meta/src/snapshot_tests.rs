@@ -1041,3 +1041,88 @@ async fn postgres_snapshot_during_writes_is_one_point_in_time() {
     }
     drop(src);
 }
+
+async fn has_marker(store: &dyn MetaStore) -> bool {
+    use leep_core::squash_of::{squash_held_complete_key, SQUASH_HELD_COMPLETE_KIND};
+    store
+        .get_derived(SQUASH_HELD_COMPLETE_KIND, &squash_held_complete_key())
+        .await
+        .unwrap()
+        .is_some()
+}
+
+async fn set_marker(store: &dyn MetaStore) {
+    use leep_core::squash_of::{squash_held_complete_key, SQUASH_HELD_COMPLETE_KIND};
+    store
+        .put_derived(
+            SQUASH_HELD_COMPLETE_KIND,
+            &squash_held_complete_key(),
+            Bytes::new(),
+        )
+        .await
+        .unwrap();
+}
+
+/// A server started on an empty store marks it (ADR 0129, "A new store").
+/// The restore still takes that store without `--force`, and afterwards
+/// the store has the marker only if the snapshot had it.
+async fn restore_into_a_marked_new_store(src_url: &str, dest_url: &str, other_url: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let src = open_meta_store(src_url).await.unwrap();
+    populate(&*src).await;
+    let unmarked = dir.path().join("unmarked.db");
+    export_snapshot(src_url, &unmarked).await.unwrap();
+    set_marker(&*src).await;
+    let marked = dir.path().join("marked.db");
+    export_snapshot(src_url, &marked).await.unwrap();
+
+    let dest = open_meta_store(dest_url).await.unwrap();
+    set_marker(&*dest).await;
+    import_snapshot(&unmarked, dest_url, false, SchemaMode::Migrate)
+        .await
+        .unwrap();
+    assert!(!has_marker(&*dest).await, "the snapshot had no marker");
+    assert_eq!(dest.list_refs().await.unwrap().len(), 2);
+
+    let other = open_meta_store(other_url).await.unwrap();
+    set_marker(&*other).await;
+    import_snapshot(&marked, other_url, false, SchemaMode::Migrate)
+        .await
+        .unwrap();
+    assert!(has_marker(&*other).await, "the snapshot's marker is kept");
+    assert_eq!(dump(&*src).await, dump(&*other).await);
+
+    // Anything else derived still makes the store one in use.
+    let busy_url = sqlite_url(dir.path(), "busy.db");
+    let b = open_meta_store(&busy_url).await.unwrap();
+    set_marker(&*b).await;
+    b.put_derived("gen", &cs(1).id().0, Bytes::from_static(b"x"))
+        .await
+        .unwrap();
+    let err = import_snapshot(&marked, &busy_url, false, SchemaMode::Migrate)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("not empty"), "{err}");
+}
+
+#[tokio::test]
+async fn sqlite_restore_into_a_marked_new_store() {
+    let dir = tempfile::tempdir().unwrap();
+    restore_into_a_marked_new_store(
+        &sqlite_url(dir.path(), "src.db"),
+        &sqlite_url(dir.path(), "dest.db"),
+        &sqlite_url(dir.path(), "other.db"),
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn postgres_restore_into_a_marked_new_store() {
+    let Some(a) = TestDb::create("leep_test_snap_mark_a") else {
+        return;
+    };
+    let b = TestDb::create("leep_test_snap_mark_b").unwrap();
+    let c = TestDb::create("leep_test_snap_mark_c").unwrap();
+    restore_into_a_marked_new_store(&a.url, &b.url, &c.url).await;
+}

@@ -16,6 +16,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
+use leep_core::squash_of::SQUASH_HELD_COMPLETE_KIND;
 use leep_core::{ChangesetId, Error, Result};
 use sqlx::{AssertSqlSafe, PgPool, Postgres, QueryBuilder, Row, Sqlite, SqlitePool, Transaction};
 
@@ -253,7 +254,14 @@ trait Source: Send {
 /// One write transaction on the destination.
 #[async_trait]
 trait Sink: Send {
+    /// No rows a restore would mix with: the squash marker a server sets
+    /// when it starts on a new store does not count (ADR 0129, amendment of
+    /// 2026-12-25).
     async fn is_empty(&mut self) -> Result<bool>;
+    /// Delete the rows [`Sink::is_empty`] does not count, before a restore
+    /// into such a store: after it the store has the marker only if the
+    /// snapshot had it.
+    async fn clear_start_rows(&mut self) -> Result<()>;
     async fn clear(&mut self) -> Result<()>;
     async fn put_changesets(&mut self, rows: &[ChangesetRow]) -> Result<()>;
     async fn put_changeset_dicts(&mut self, rows: &[DictRow]) -> Result<()>;
@@ -544,7 +552,8 @@ pub async fn open_snapshot(file: &Path) -> Result<OpenedSnapshot> {
 }
 
 /// Whether the store at `url` holds no changesets, refs, derived rows or ref
-/// log entries, so a restore can tell before it copies anything. The schema
+/// log entries, so a restore can tell before it copies anything. The squash
+/// marker a server sets on a new store does not count. The schema
 /// is created or migrated as usual (`mode`).
 pub async fn destination_is_empty(url: &str, mode: SchemaMode) -> Result<bool> {
     if is_sqlite(url) {
@@ -564,7 +573,10 @@ pub async fn destination_is_empty(url: &str, mode: SchemaMode) -> Result<bool> {
 /// Load the snapshot file `src` into the metadata store at `dest_url`, in one
 /// transaction: either every row arrives or none does. The destination must
 /// hold no changesets, refs, derived rows or ref log entries unless `force`,
-/// which deletes them first (inside the same transaction). The destination
+/// which deletes them first (inside the same transaction). The squash
+/// marker a server sets on a new store does not count, and is deleted
+/// before the copy, so the store has it afterwards only if the snapshot
+/// had it. The destination
 /// schema is created or migrated as usual (`mode`); a snapshot from a newer
 /// schema is refused and an older one is migrated first.
 pub async fn import_snapshot(
@@ -599,6 +611,8 @@ pub async fn import_snapshot(
             ));
         }
         sink.clear().await?;
+    } else {
+        sink.clear_start_rows().await?;
     }
     let info = copy(&mut source, &mut *sink).await?;
     sink.commit().await?;
@@ -825,17 +839,27 @@ impl Sink for SqliteSink {
         let n: i64 = sqlx::query_scalar(
             "SELECT (SELECT COUNT(*) FROM (SELECT 1 FROM changesets LIMIT 1)) \
              + (SELECT COUNT(*) FROM (SELECT 1 FROM refs LIMIT 1)) \
-             + (SELECT COUNT(*) FROM (SELECT 1 FROM derived LIMIT 1)) \
+             + (SELECT COUNT(*) FROM (SELECT 1 FROM derived WHERE kind <> ? LIMIT 1)) \
              + (SELECT COUNT(*) FROM (SELECT 1 FROM ref_log LIMIT 1)) \
              + (SELECT COUNT(*) FROM (SELECT 1 FROM changeset_dicts LIMIT 1)) \
              + (SELECT COUNT(*) FROM (SELECT 1 FROM store_features LIMIT 1)) \
              + (SELECT COUNT(*) FROM (SELECT 1 FROM review_requests LIMIT 1)) \
              + (SELECT COUNT(*) FROM (SELECT 1 FROM notes LIMIT 1))",
         )
+        .bind(SQUASH_HELD_COMPLETE_KIND)
         .fetch_one(&mut *self.0)
         .await
         .map_err(storage)?;
         Ok(n == 0)
+    }
+
+    async fn clear_start_rows(&mut self) -> Result<()> {
+        sqlx::query("DELETE FROM derived WHERE kind = ?")
+            .bind(SQUASH_HELD_COMPLETE_KIND)
+            .execute(&mut *self.0)
+            .await
+            .map_err(storage)?;
+        Ok(())
     }
 
     async fn clear(&mut self) -> Result<()> {
@@ -1230,17 +1254,27 @@ impl Sink for PgSink {
         let n: i64 = sqlx::query_scalar(
             "SELECT (SELECT COUNT(*) FROM (SELECT 1 FROM changesets LIMIT 1) a) \
              + (SELECT COUNT(*) FROM (SELECT 1 FROM refs LIMIT 1) b) \
-             + (SELECT COUNT(*) FROM (SELECT 1 FROM derived LIMIT 1) c) \
+             + (SELECT COUNT(*) FROM (SELECT 1 FROM derived WHERE kind <> $1 LIMIT 1) c) \
              + (SELECT COUNT(*) FROM (SELECT 1 FROM ref_log LIMIT 1) d) \
              + (SELECT COUNT(*) FROM (SELECT 1 FROM changeset_dicts LIMIT 1) e) \
              + (SELECT COUNT(*) FROM (SELECT 1 FROM store_features LIMIT 1) f) \
              + (SELECT COUNT(*) FROM (SELECT 1 FROM review_requests LIMIT 1) g) \
              + (SELECT COUNT(*) FROM (SELECT 1 FROM notes LIMIT 1) h)",
         )
+        .bind(SQUASH_HELD_COMPLETE_KIND)
         .fetch_one(&mut *self.0)
         .await
         .map_err(storage)?;
         Ok(n == 0)
+    }
+
+    async fn clear_start_rows(&mut self) -> Result<()> {
+        sqlx::query("DELETE FROM derived WHERE kind = $1")
+            .bind(SQUASH_HELD_COMPLETE_KIND)
+            .execute(&mut *self.0)
+            .await
+            .map_err(storage)?;
+        Ok(())
     }
 
     async fn clear(&mut self) -> Result<()> {

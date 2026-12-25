@@ -542,6 +542,80 @@ after a merge or a squash, from requests it already makes:
 
 No `/v1` field changes. The new `--json` fields are the CLI's own.
 
+## Amendment (2026-12-25): a new store
+
+A new operator had to run `leep-server index-squash-holds` once on a store
+with nothing in it, or merges did not count squashes. A store with nothing
+in it has no squash rows to index, so the step only set the marker.
+
+**Decision.** A server that starts on a new store sets
+`squash-held-complete-v1` itself. A new store has no changesets, no refs
+and no ref log entries (`leep_core::squash_of::is_new_store`); derived rows
+do not count, so the marker a server sets does not make the store old. A
+store that held anything before is never marked at start: its older squash
+rows may lack their entries, and `index-squash-holds` is still what checks
+that and sets the marker. The step stays, and running it on a marked store
+adds nothing.
+
+**The order.** At start, before the server takes requests
+(`Repo::mark_new_store_squash_held`):
+
+1. If the marker is set, nothing is done.
+2. If the store is not new, nothing is done (the marker is read once more,
+   so a server that started at the same moment and marked it is reported as
+   such).
+3. Every `squash-of-v1` row is given its entries.
+4. The marker is set.
+5. Every `squash-of-v1` row is given its entries again.
+
+A squash can arrive between step 2 and step 4, from another server of the
+store. A server with this ADR writes the entries before it stores the
+squash (`append_squash_held`), marker or not, so its squash is indexed
+whenever it lands. A server older than the first part of this ADR writes a
+row without entries: if the row was stored before step 3 lists, step 3
+indexes it; if it was stored before step 4, step 5 does. Only a row stored
+by such a server after step 5 has started listing is left without entries,
+and that is the case the marker already rules out on any store: the marker
+waits until every server of the store writes the entries ("Older servers"
+above). On a new store that means: do not start an older server on it, and
+if one must run, run `index-squash-holds --undo` first. `verify --full`
+reports such a row as `missing_squash_held`, and `index-squash-holds`
+repairs it.
+
+**Two servers starting at once** both pass step 2 and both run steps 3 to
+5. The marker is a plain put of one fixed value, so both writes leave the
+same row, and each server's step 5 indexes what landed before it. A
+server whose step 1 sees the marker set does nothing.
+
+**Imports.** `leep import` (leep-git) and the git mirror store changesets
+and move refs but write no `squash-of-v1` rows: only a server land with
+`--squash` writes them. A store filled by an import has no squash rows for
+the marker to call indexed, and a squash landed after it is indexed by the
+land. An import into a store no server has started on makes it not new, so
+the first server does not mark it; `index-squash-holds` then finds no rows
+and sets the marker in one pass.
+
+**Restore.** `leep-server restore` (`import_snapshot`) refuses a store that is in use.
+The marker row is left out of that test, so a restore into a store a server
+has started on (and marked) still needs no `--force`. Before it copies the
+snapshot, the restore deletes that row, so the store has the marker after
+the restore only if the snapshot had it, and the snapshot's row does not
+collide with it. A snapshot of a store from before the marker thus comes
+back unmarked, as it was, and `index-squash-holds` indexes its squashes.
+
+**Going back.** An older server on a marked store is the case `--undo` is
+for, as before; a new store is no different.
+
+**Left out.** The review index marker (ADR 0128) is not set on a new store
+by this change. Without it lookups are slower, never wrong, and setting it
+at start safely needs the write guard that `index-reviews` takes, which a
+starting server does not hold. A new operator still runs `index-reviews`
+once.
+
+The contract check `check_new_store_contract` (leep-core) runs on memory,
+SQLite and Postgres: a store is new until a changeset, a ref or a ref log
+entry is stored, and the marker row does not change that.
+
 ## Related
 A private review ref, readable by named identities only, has been suggested. A
 squash of one could use the same row. But the row would then name changesets

@@ -1422,7 +1422,8 @@ Malformed suffixes and reflog syntax (`@{...}`) are 400, a walk past a root 404.
 
 **Merge**: three-way, per path, against the first of `merge_bases(ours,
 theirs)`. That is `merge_base(ours, theirs)` unless a squash row applies
-(once the store's `squash-held-complete-v1` marker is set): a changeset
+(once the store's `squash-held-complete-v1` marker is set, by
+`index-squash-holds` or by the first server to start on a new store): a changeset
 that a `squash-of-v1` row of a squash only one side holds names, and that
 only the other side holds, counts as common, so a branch stacked on a
 squashed review tip merges against that tip, not against the squash's
