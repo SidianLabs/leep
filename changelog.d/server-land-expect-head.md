@@ -18,3 +18,8 @@
   on `/v1/land`. A balancer rule that sends lands to one instance must name
   both paths: a rule on the exact path `/v1/land` lets lands with an
   expected head reach any instance.
+- **Fixed.** `LeepLandErrors` stayed quiet for good after the first land
+  refused for admission, missing a first 5xx weeks later. A new 5xx series
+  other than 503 now always pages, and a new 503 series is left out only
+  while lands were refused in the last 15 minutes. Rule tests are in
+  `deploy/prometheus/leep-alerts.test.yml` (`promtool test rules`).

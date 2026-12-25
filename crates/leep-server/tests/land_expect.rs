@@ -252,27 +252,38 @@ async fn only_the_routes_own_answers_carry_the_header() {
     assert!(unauth.marked());
 }
 
-/// The host check's 403 is made inside the router, so it carries the
-/// header like the route's other refusals (ADR 0141).
+/// Both refusals of the host check on a server without authentication, a
+/// foreign `Origin` and a `Host` outside the allow-list, are made inside
+/// the router, so their 403s carry the header like the route's other
+/// answers (ADR 0141).
 #[tokio::test]
-async fn the_host_checks_refusal_carries_the_header() {
+async fn the_host_checks_refusals_carry_the_header() {
     let r = repo();
     let base = commit(&r, &[], "b", "1\n").await;
     r.land(base, "main").await.unwrap();
     let mine = commit(&r, &[base], "a", "x\n").await;
     let open = leep_server::router_with_auth(r, 1 << 20, None);
-    let req = Request::builder()
-        .method(Method::POST)
-        .uri("/v1/land/expect")
-        .header(header::CONTENT_TYPE, "application/json")
-        .header(header::ORIGIN, "https://elsewhere.example")
-        .body(Body::from(
-            body(mine, "main", 1, json!({ "head": base })).to_string(),
-        ))
-        .unwrap();
-    let resp = open.oneshot(req).await.unwrap();
-    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
-    assert!(resp.headers().get(LAND_EXPECT_HEADER).is_some());
+    for (name, value) in [
+        (header::ORIGIN, "https://elsewhere.example"),
+        (header::HOST, "leep.elsewhere.example"),
+    ] {
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/v1/land/expect")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(name.clone(), value)
+            .body(Body::from(
+                body(mine, "main", 1, json!({ "head": base })).to_string(),
+            ))
+            .unwrap();
+        let resp = open.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{name}");
+        assert_eq!(
+            resp.headers().get(LAND_EXPECT_HEADER).map(|v| v.as_bytes()),
+            Some(&b"1"[..]),
+            "{name}: the route header"
+        );
+    }
 }
 
 /// What the route refuses before anything is read.
@@ -437,6 +448,9 @@ async fn coordinated(
     let addr = listener.local_addr().unwrap();
     let mut cfg = CoordinatorConfig::new(holder, format!("http://{addr}/"));
     cfg.forward_wait = Duration::from_secs(5);
+    // Long, so a late renewal on a loaded machine never hands the lease
+    // to the follower mid-test.
+    cfg.ttl = Duration::from_secs(600);
     let coordinator = LandCoordinator::new(meta, cfg);
     coordinator.start();
     let repo = repo.with_land_coordinator(coordinator.clone());
@@ -515,4 +529,102 @@ async fn expect_is_compared_on_coordinated_and_forwarded_lands() {
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(follower.held_epoch("main"), None, "forwarded, not led");
     assert_ne!(meta.get_ref("main").await.unwrap(), Some(head));
+}
+
+fn with_metrics<F: std::future::Future<Output = ()>>(fut: F) -> String {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    metrics::with_local_recorder(&recorder, || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(fut)
+    });
+    handle.render()
+}
+
+fn metric(text: &str, name: &str, part: &str) -> f64 {
+    let line = text
+        .lines()
+        .find(|l| l.split(['{', ' ']).next() == Some(name) && l.contains(part))
+        .unwrap_or_else(|| panic!("no {name} line with {part} in:\n{text}"));
+    line.rsplit(' ').next().unwrap().parse().unwrap()
+}
+
+/// Each 503 `Leep-Refused: land-expect` a follower answers is counted once
+/// in `leep_land_expect_refused_total`: `lease` when the holder's lease
+/// does not list `land-expect` (nothing sent), `holder` when the holder
+/// answered the route 404 without its header (ADR 0141).
+#[test]
+fn each_expect_refusal_is_counted_once_by_reason() {
+    use leep_core::{LeaseClaim, LeaseKey, MetaStore};
+    use leep_derive::land_coord::{
+        CoordinatorConfig, LandCoordinator, LAND_FORWARD_PROTOCOL, LAND_LEASE_META,
+    };
+    let text = with_metrics(async {
+        let older_l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let older = format!("http://{}/", older_l.local_addr().unwrap());
+        let older_app =
+            Router::new().route("/v1/land", axum::routing::post(|| async { StatusCode::OK }));
+        tokio::spawn(leep_server::serve(
+            older_l,
+            older_app,
+            std::future::pending(),
+        ));
+        for (meta, address) in [
+            ("", "http://127.0.0.1:1/"),
+            (LAND_LEASE_META, older.as_str()),
+        ] {
+            let store: Arc<dyn MetaStore> = Arc::new(MemoryMetaStore::new());
+            let mut cfg = CoordinatorConfig::new("follower", "http://127.0.0.1:2/");
+            // Long, so the lease outlives any pause of a loaded machine.
+            cfg.ttl = Duration::from_secs(600);
+            store
+                .acquire_lease(
+                    &LeaseClaim {
+                        key: &LeaseKey::land("main"),
+                        holder: "leader",
+                        address,
+                        protocol: LAND_FORWARD_PROTOCOL,
+                        meta,
+                    },
+                    cfg.timing(),
+                )
+                .await
+                .unwrap();
+            let r = Repo::new(Arc::new(MemoryBlobStore::new()), store.clone())
+                .with_land_coordinator(LandCoordinator::new(store.clone(), cfg));
+            let base = commit(&r, &[], "b", "1\n").await;
+            assert!(store.cas_ref("main", None, Some(base)).await.unwrap());
+            let mine = commit(&r, &[base], "a", "x\n").await;
+            let policy = leep_server::coord::PeerPolicy {
+                prefixes: vec!["http://127.0.0.1:".into()],
+                ..Default::default()
+            };
+            let http = leep_server::coord::Coordination::new(policy, "follower".into()).unwrap();
+            let app = leep_server::coord::layer(leep_server::router(r), http);
+            let reply = post(
+                &app,
+                "/v1/land/expect",
+                None,
+                body(mine, "main", 1, json!({ "head": base })),
+            )
+            .await;
+            assert_eq!(
+                reply.status,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "meta {meta:?}: {}",
+                reply.text()
+            );
+            assert_eq!(
+                reply.headers[leep_core::api::REFUSED_HEADER],
+                leep_core::api::REFUSED_LAND_EXPECT
+            );
+            assert_eq!(store.get_ref("main").await.unwrap(), Some(base));
+        }
+    });
+    let name = "leep_land_expect_refused_total";
+    assert_eq!(metric(&text, name, "reason=\"lease\""), 1.0, "{text}");
+    assert_eq!(metric(&text, name, "reason=\"holder\""), 1.0, "{text}");
 }

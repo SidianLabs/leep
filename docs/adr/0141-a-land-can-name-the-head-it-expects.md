@@ -115,7 +115,9 @@ revision, with no working copy". This ADR covers the server part.
   answers are made outside the router and lack the header: hyper's own
   answers at the connection level (a request it cannot parse, headers too
   large), a dropped connection, and whatever sits in front of the server.
-  None of them is a 404, so none is taken for an older server. On a new server, `POST /v1/land` honours `expect` too, from
+  Hyper's answers are never a 404. A proxy's 404 without the header is
+  treated as an older server's: refused, which is right, because nothing
+  reached the route and nothing landed. On a new server, `POST /v1/land` honours `expect` too, from
   the same code, but no client of ours sends it there (a test reads every
   `LandRequest` the CLI and MCP server build). `GET /v1/ready` lists the
   feature `land-expect`.
