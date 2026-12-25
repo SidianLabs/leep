@@ -40,6 +40,10 @@ pub struct Discarded {
     pub removed: Vec<String>,
     /// New files left alone because `--force` was not given.
     pub kept: Vec<String>,
+    /// How many of `restored` had been deleted: only their committed
+    /// content comes back, which the summary says.
+    #[serde(skip)]
+    pub were_deleted: usize,
 }
 
 /// True if `path` is `spec` or below it; the empty spec is the whole tree.
@@ -154,7 +158,12 @@ pub fn run(ctx: &mut Ctx, args: &RestoreArgs) -> Result<i32> {
                     }
                 }
             }
-            discard(ctx, &picked, args.force)?
+            let mut done = discard(ctx, &picked, args.force)?;
+            done.were_deleted = picked
+                .iter()
+                .filter(|e| e.change == Change::Deleted && done.restored.contains(&e.path))
+                .count();
+            done
         }
         Some(rev) => from_source(ctx, rev, &specs, &st.entries, args.force)?,
     };
@@ -444,12 +453,46 @@ fn report(ctx: &Ctx, d: &Discarded, source: Option<&str>) -> Result<()> {
             plural(d.removed.len(), "file")
         );
     }
+    if let Some(line) = deleted_line(d.were_deleted) {
+        outln!("{line}");
+    }
     Ok(())
+}
+
+/// What a restore of deleted files cannot give back. Leep keeps only what
+/// was committed: edits made to a file before it was deleted, and new
+/// files in a folder removed with it, were never sent anywhere.
+fn deleted_line(n: usize) -> Option<String> {
+    (n > 0).then(|| {
+        let (files, them) = match n {
+            1 => ("the deleted file".to_string(), "it"),
+            n => (format!("the {n} deleted files"), "them"),
+        };
+        format!(
+            "note: {files} came back as last committed; uncommitted edits to {them}, and new \
+             files deleted along with {them}, cannot be recovered"
+        )
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restoring_deleted_files_says_what_does_not_come_back() {
+        assert_eq!(deleted_line(0), None);
+        assert_eq!(
+            deleted_line(1).unwrap(),
+            "note: the deleted file came back as last committed; uncommitted edits to it, and \
+             new files deleted along with it, cannot be recovered"
+        );
+        assert_eq!(
+            deleted_line(2).unwrap(),
+            "note: the 2 deleted files came back as last committed; uncommitted edits to them, \
+             and new files deleted along with them, cannot be recovered"
+        );
+    }
 
     #[test]
     fn within_matches_whole_components() {

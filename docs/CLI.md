@@ -997,8 +997,12 @@ new commit names the originals again. A ref that requires no review refuses
 nothing, so status on it has no such line. Once the ref
 holds the changeset (the server's `on_refs` names it,
 [ADR 0087](adr/0087-review-requests-close-by-content.md)), the first line
-says `landed on main` instead of `not approved` and the exit status is 0:
-nothing is left to wait for. A path rejected with a reason is followed by
+says `landed on main` instead of `not approved`, the paths give way to
+`reviews decide nothing more on main: it holds the changeset`, and the exit
+status is 0: nothing is left to wait for. Without `--ref`, the ref judged is
+the working copy's target; when that is not `main` (a review ref, which may
+need no review at all) and the changeset is not approved there or has
+landed there, a note on stderr gives the command for `main`. A path rejected with a reason is followed by
 `rejected by NAME: "REASON"` (in `review show` too), so the author need not
 ask `review list`.
 
@@ -1386,6 +1390,15 @@ if no file differs.
   meaning. `leep bisect reset` keeps the mark. The guard is the CLI's: the
   MCP server's land and a new copy made by `leep workspace add` do not
   carry it.
+- **Deleting the branch.** `leep branch -d BRANCH` deletes it once the
+  target holds it as the squash: the server counts what squashes hold
+  (ADR 0129), the squash holds the branch's tip, and the target's last
+  200 changesets do not revert it. It prints `Deleted branch B (was ID);
+  main holds it as squash S` (`--json` adds `squash`). Otherwise it keeps
+  the branch and says why: the target holds it only up to an earlier
+  commit, the squash was reverted (named), the server does not count
+  squashes, the squash is too old to check, or a lookup failed. `-D`
+  deletes it anyway.
 - **Running it again** is safe. After a lost answer it sends the same land
   again, which cannot land twice; after a refusal for review it uses the same
   changeset, as long as the branch, the target and the message are the same.
