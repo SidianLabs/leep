@@ -2416,7 +2416,9 @@ a second kind of mutable state beside refs, behind its own trait,
   per head in a byte-limited memory cache and worked out in the
   background, two at a time and only with a free `log_filtered` permit; a
   land waits at most 50 ms and never changes its answer. Stacked refs, refs
-  the default ref holds and refs that moved since are left out.
+  the default ref holds and refs that moved since are left out, and so is a
+  shared file the default ref's head already has as the other ref has it
+  (at most 64 compared per answer).
   `GET /v1/refs/{name}/overlaps` answers the same from the cache.
 - **Context packs** ([ADR 0097](adr/0097-context-pack.md)). `POST
   /v1/context {task, paths?, ref?, session?, task_key?, budget_bytes?}`

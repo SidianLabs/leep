@@ -92,3 +92,19 @@ with its actors and diffs any two revisions. Nobody does it by hand.
   out, so a default ref that moved since can make the list a little stale.
 - Metrics: `leep_review_overlaps_cache_bytes`, `_cache_entries`,
   `_misses_total`, `_computed_total` and `_omitted_total{reason}`.
+
+## Amendment (2026-12-25): files the default ref already has
+
+A ref's work can reach the default ref without its history and without a
+squash: `leep_resolve_and_land` lands a new changeset, a cherry-pick or the
+same edit made again lands another. The ref then looked open, and every
+land on a review ref touching those files was told of it.
+
+A shared file now counts only when the default ref's head has it otherwise
+than the other ref's head: another content or another kind, where a file
+absent from both is the same. The comparison is made when a ref would be
+named, after it is found open, two tree lookups per shared file, at most 64
+files per answer (`MAX_COMPARED`, so at most 128 lookups however many refs
+there are). A file past that bound, or whose lookup fails, counts, so the
+notice stays when nothing is known. A ref with no file left is not named
+this time; nothing is cached, as the default ref can move.

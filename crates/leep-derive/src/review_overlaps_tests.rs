@@ -570,3 +570,115 @@ async fn without_a_default_ref_nothing_is_kept() {
     assert!(listed.notices.is_empty());
     assert_eq!(r.review_overlaps().held(), (0, 0));
 }
+
+/// A ref whose files main already has as the ref has them (its work landed
+/// some other way, as `leep_resolve_and_land` lands it: a new changeset,
+/// neither its history nor a squash) is not named.
+#[tokio::test]
+async fn a_ref_whose_files_main_already_has_is_not_named() {
+    let r = repo();
+    let m = base(&r).await;
+    review(&r, "review/one", m, &["a", "b"], "bea").await;
+    r.review_overlaps_for("review/one", None).await.unwrap();
+    // The same edits, made again on main as a new changeset.
+    let again = commit(&r, &[m], &[("a", Some("x\n")), ("b", Some("x\n"))], "again").await;
+    put_ref(&r, "main", again, "ada").await;
+    let two = review(&r, "review/two", m, &["a", "b"], "dan").await;
+    assert!(r
+        .review_overlaps_for("review/two", None)
+        .await
+        .unwrap()
+        .notices
+        .is_empty());
+    assert!(r
+        .review_overlap_notices("review/two", two, Some("dan"))
+        .await
+        .is_empty());
+}
+
+/// Of two shared files, the one main already has is left out: only the
+/// other is named and counted.
+#[tokio::test]
+async fn only_the_files_main_lacks_are_named() {
+    let r = repo();
+    let m = base(&r).await;
+    review(&r, "review/one", m, &["a", "b"], "bea").await;
+    r.review_overlaps_for("review/one", None).await.unwrap();
+    let a_only = commit(&r, &[m], &[("a", Some("x\n"))], "a only").await;
+    put_ref(&r, "main", a_only, "ada").await;
+    let two = review(&r, "review/two", m, &["a", "b"], "dan").await;
+    let found = r
+        .review_overlap_notices("review/two", two, Some("dan"))
+        .await;
+    assert_eq!(names(&found), vec![("review/one".into(), vec!["b".into()])]);
+    assert_eq!(found[0].count, Some(1));
+}
+
+/// The kind counts as the content does, and a file both deleted is the
+/// same on both.
+#[tokio::test]
+async fn kind_counts_and_a_file_gone_from_both_is_the_same() {
+    use std::collections::BTreeMap;
+
+    use leep_core::{FileChange, FileKind};
+
+    use crate::tests::{changeset, rp};
+
+    let r = repo();
+    let m = base(&r).await;
+    // review/one deletes c and sets a to x.
+    let one = commit(&r, &[m], &[("a", Some("x\n")), ("c", None)], "one").await;
+    put_ref(&r, "review/one", one, "bea").await;
+    r.review_overlaps_for("review/one", None).await.unwrap();
+    // main deletes c too, and has a's content, but executable.
+    let x = r
+        .blobs()
+        .put(bytes::Bytes::from_static(b"x\n"))
+        .await
+        .unwrap();
+    let mut changes = BTreeMap::new();
+    changes.insert(
+        rp("a"),
+        FileChange::Modify {
+            content: x,
+            kind: FileKind::Executable,
+            size: 2,
+        },
+    );
+    changes.insert(rp("c"), FileChange::Delete);
+    let on_main = r
+        .create_changeset(changeset(&[m], changes, "main"))
+        .await
+        .unwrap();
+    put_ref(&r, "main", on_main, "ada").await;
+    let two = commit(&r, &[m], &[("a", Some("y\n")), ("c", None)], "two").await;
+    put_ref(&r, "review/two", two, "dan").await;
+    let found = r
+        .review_overlap_notices("review/two", two, Some("dan"))
+        .await;
+    assert_eq!(names(&found), vec![("review/one".into(), vec!["a".into()])]);
+}
+
+/// At most `MAX_COMPARED` shared files are compared in one call; the rest
+/// count as not on main, so the notice stays.
+#[tokio::test]
+async fn comparisons_stop_at_their_bound() {
+    use crate::review_overlaps::MAX_COMPARED;
+
+    let r = repo();
+    let m = base(&r).await;
+    let files: Vec<String> = (0..MAX_COMPARED + 6).map(|i| format!("f{i:03}")).collect();
+    let names_: Vec<&str> = files.iter().map(String::as_str).collect();
+    review(&r, "review/one", m, &names_, "bea").await;
+    r.review_overlaps_for("review/one", None).await.unwrap();
+    let edits: Vec<(&str, Option<&str>)> = names_.iter().map(|f| (*f, Some("x\n"))).collect();
+    let again = commit(&r, &[m], &edits, "all again").await;
+    put_ref(&r, "main", again, "ada").await;
+    let two = review(&r, "review/two", m, &names_, "dan").await;
+    let found = r
+        .review_overlap_notices("review/two", two, Some("dan"))
+        .await;
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].count, Some(6));
+    assert_eq!(found[0].untrusted.paths[0], files[MAX_COMPARED]);
+}

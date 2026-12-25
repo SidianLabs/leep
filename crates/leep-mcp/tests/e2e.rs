@@ -3882,3 +3882,75 @@ fn a_review_ref_notice_from_a_land_names_every_shared_file() {
         "no extra request: {paths:?}"
     );
 }
+
+/// The walkthrough case (ADR 0140, 2026-12-25 amendment): a review ref's
+/// work reaches main through `leep_resolve_and_land`, a new changeset its
+/// history does not hold. Main then has the ref's files, so another review
+/// ref on those files no longer names it.
+#[test]
+fn work_landed_by_resolve_and_land_is_not_named_as_an_overlap() {
+    use leep_cli::client::Client;
+    use std::time::Duration;
+
+    let repo = common::repo().with_review_overlap_budget(Duration::from_secs(30));
+    let url = serve(leep_server::router(repo));
+    let s = Server::new(config(&url));
+    let base = data(&commit(
+        &s,
+        json!({ "message": "base", "changes": [{ "path": "a.txt", "content": "1\n2\n3\n" }] }),
+    ))["landed"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let on_ref = |r: &str, body: &str| {
+        data(&commit(
+            &s,
+            json!({ "base": base, "target_ref": r, "create_ref": true, "message": r,
+                    "changes": [{ "path": "a.txt", "content": body }] }),
+        ))
+    };
+    on_ref("review/agent-x", "one\n2\n3\n");
+    on_ref("review/other", "1\n2\nthree\n");
+    let client = Client::new(&url);
+    let named = || -> Vec<String> {
+        for _ in 0..1000 {
+            let got = client
+                .review_overlaps_once("review/other", Duration::from_secs(10))
+                .unwrap();
+            if !got.pending {
+                return got
+                    .notices
+                    .iter()
+                    .map(|n| n.untrusted.title.clone())
+                    .collect();
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("still pending");
+    };
+    // Before: review/agent-x is open and changes a.txt.
+    assert_eq!(named(), ["review/agent-x"]);
+
+    // Main moves on the same line; agent-x's land on main conflicts and is
+    // resolved by keeping its own line.
+    data(&commit(
+        &s,
+        json!({ "base": base, "message": "m", "changes": [{ "path": "a.txt", "content": "uno\n2\n3\n" }] }),
+    ));
+    let r = commit(
+        &s,
+        json!({ "base": base, "message": "agent-x", "changes": [{ "path": "a.txt", "content": "one\n2\n3\n" }] }),
+    );
+    assert_eq!(r["structuredContent"]["status"], "conflict", "{r}");
+    let conflict_id = r["structuredContent"]["conflict_id"].as_str().unwrap();
+    let landed = data(&call(
+        &s,
+        "leep_resolve_and_land",
+        json!({ "conflict_id": conflict_id,
+                "resolutions": [{ "path": "a.txt", "content": "one\n2\n3\n" }] }),
+    ));
+    assert_eq!(landed["status"], "landed");
+
+    // review/agent-x's head is not in main's history, but main has its file.
+    assert_eq!(named(), Vec::<String>::new());
+}

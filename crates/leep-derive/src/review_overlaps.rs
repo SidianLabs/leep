@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use leep_core::api::{Notice, NoticeText, ReviewOverlapsResponse, REVIEW_REF_NOTICE};
-use leep_core::{ChangesetId, Result};
+use leep_core::{ChangesetId, RepoPath, Result};
 
 use crate::blame_warm::WarmGate;
 use crate::Repo;
@@ -35,6 +35,10 @@ pub const MAX_PATHS: usize = 2_000;
 pub const MAX_NOTICES: usize = 3;
 /// Shared paths named per notice.
 pub const PATHS_PER_NOTICE: usize = leep_core::api::REVIEW_REF_PATHS;
+/// Most shared paths one call compares with the default ref's head, two
+/// tree lookups each: at most `2 * MAX_COMPARED` lookups however many refs
+/// and paths there are. A path past it is not compared and counts.
+pub const MAX_COMPARED: usize = 64;
 /// Background computations at once.
 pub const WORKERS: usize = 2;
 /// Refs waiting for the background; more are dropped and asked for again
@@ -426,6 +430,7 @@ impl Repo {
         candidates.sort_by(|a, b| b.2.moved_at.cmp(&a.2.moved_at).then(a.0.cmp(b.0)));
         candidates.truncate(MAX_REFS);
         let default_head = self.meta().get_ref(self.default_ref()).await?;
+        let mut compare_left = MAX_COMPARED;
         let mut out = Vec::new();
         for (r, h, e) in candidates {
             if out.len() == MAX_NOTICES {
@@ -464,6 +469,16 @@ impl Repo {
                     continue;
                 }
             }
+            // A file the default ref already has as this ref has it is not
+            // work in flight: it landed some other way (a copy, a hand
+            // resolution, the same edit made twice).
+            let both = match default_head {
+                Some(d) => self.not_on_default(both, h, d, &mut compare_left).await,
+                None => both,
+            };
+            if both.is_empty() {
+                continue;
+            }
             // Every shared file counts; only the first few are named.
             let n_shared = u64::try_from(both.len()).unwrap_or(u64::MAX);
             out.push(Notice {
@@ -486,6 +501,40 @@ impl Repo {
             });
         }
         Ok((out, missing > 0))
+    }
+
+    /// `paths` less those whose file (content and kind; absent on both
+    /// counts as equal) is the same at `h` and at `default_head`. A path
+    /// whose lookup fails, or past `left` comparisons, stays.
+    async fn not_on_default(
+        &self,
+        paths: Vec<String>,
+        h: ChangesetId,
+        default_head: ChangesetId,
+        left: &mut usize,
+    ) -> Vec<String> {
+        let mut out = Vec::with_capacity(paths.len());
+        for p in paths {
+            if *left == 0 {
+                out.push(p);
+                continue;
+            }
+            *left -= 1;
+            let Ok(path) = RepoPath::new(p.as_str()) else {
+                out.push(p);
+                continue;
+            };
+            let theirs = self.lookup_file(h, &path).await;
+            let default = self.lookup_file(default_head, &path).await;
+            let same = match (theirs, default) {
+                (Ok(a), Ok(b)) => a.map(|f| (f.content, f.kind)) == b.map(|f| (f.content, f.kind)),
+                _ => false,
+            };
+            if !same {
+                out.push(p);
+            }
+        }
+        out
     }
 
     /// Whether `r`, cached at `h`, is still worth naming to a land of
