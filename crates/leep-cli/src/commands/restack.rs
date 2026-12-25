@@ -103,6 +103,7 @@ pub fn run(ctx: &mut Ctx, args: &RestackArgs) -> Result<i32> {
         notes: plan.notes,
         publish: None,
         taken: Some(taken),
+        reverted_squash: plan.reverted.as_ref().map(|r| r.json()),
         stop_paths: std::collections::BTreeMap::new(),
         stop_kinds: Default::default(),
         resolved: Vec::new(),
@@ -134,6 +135,9 @@ struct Plan {
     taken_ids: Vec<ChangesetId>,
     /// The commits to copy, oldest first.
     copy: Vec<ChangesetId>,
+    /// The target's revert of the squash that holds the lower ref's
+    /// commits: the copies then lack those changes, so it is said.
+    reverted: Option<crate::held_squash::RevertedSquash>,
     subjects: HashMap<ChangesetId, String>,
     /// What is left out, and why.
     notes: Vec<String>,
@@ -170,6 +174,9 @@ impl Plan {
             ));
         }
         out.extend(self.forced.clone());
+        if let Some(r) = &self.reverted {
+            out.extend(r.restack_lines(&self.target, &self.name));
+        }
         out
     }
 
@@ -286,6 +293,11 @@ fn plan(ctx: &Ctx, args: &RestackArgs) -> Result<Plan> {
     // Where the target's squash ends, as the server's rows and an equal
     // tree say. Each names a commit of the branch, or nothing.
     let mut seen: Vec<(ChangesetId, String)> = Vec::new();
+    // The base the server's merges count, as `leep merge` takes it.
+    let counted = match found.bases.as_slice() {
+        [b] if *b != base && by_id.contains_key(b) => Some(*b),
+        _ => None,
+    };
     if let [b] = found.bases.as_slice() {
         if *b != base && by_id.contains_key(b) {
             let by = match found.squash {
@@ -295,7 +307,9 @@ fn plan(ctx: &Ctx, args: &RestackArgs) -> Result<Plan> {
             seen.push((*b, by));
         }
     }
-    let pair = stacked::find_pair(p.root_tree, &target_log, &branch_log);
+    // Paired as `leep merge` pairs, so that this takes what its refusal
+    // names: only commits outside the counted base's history.
+    let pair = stacked::find_pair_above(p.root_tree, &target_log, &branch_log, counted);
     if let stacked::Pair::One { squash, held } = pair {
         if !seen.iter().any(|(h, _)| *h == held) {
             seen.push((
@@ -307,6 +321,25 @@ fn plan(ctx: &Ctx, args: &RestackArgs) -> Result<Plan> {
                 ),
             ));
         }
+    }
+    // The rows know only squashes of the branch's own commits, not of
+    // copies of them (a lower ref restacked, then squashed). The tree pairs
+    // only outside the rows' history, so the two do not disagree: an equal
+    // tree above where the rows end is the later squash, and one off their
+    // line (the branch merged another ref the target holds) is held as
+    // well as the rows' commit. Both are taken, as `leep merge` takes them.
+    if let [rows, tree] = seen.as_slice() {
+        let how = if below(tree.0).contains(&rows.0) {
+            format!(
+                "{}, above where by {} it ends ({})",
+                tree.1,
+                rows.1,
+                short(rows.0)
+            )
+        } else {
+            format!("{}, and by {} up to {}", tree.1, rows.1, short(rows.0))
+        };
+        seen = vec![(tree.0, how)];
     }
     let (held, how, unconfirmed, forced) = match &args.after {
         Some(a) => {
@@ -382,6 +415,16 @@ fn plan(ctx: &Ctx, args: &RestackArgs) -> Result<Plan> {
                 ))
             };
             match (seen.as_slice(), &pair) {
+                // As `leep merge` refuses it: above the rows' commit, the
+                // trees cannot say how far the target holds the branch.
+                ([one], stacked::Pair::Ambiguous) => {
+                    return Err(cannot(format!(
+                        "by {} it holds up to {}, and above that more than one of its commits \
+                         has a tree equal to one on it",
+                        one.1,
+                        short(one.0)
+                    )))
+                }
                 ([one], _) => (one.0, one.1.clone(), false, None),
                 ([a, b, ..], _) => {
                     return Err(cannot(format!(
@@ -409,8 +452,14 @@ fn plan(ctx: &Ctx, args: &RestackArgs) -> Result<Plan> {
             }
         }
     };
-    let below_held = below(held);
-    let (own, merges) = stacked::own_commits(&branch_log, &target_log, held, None);
+    // The counted base is held too unless --after was taken over what the
+    // target shows; at or below `held` it adds nothing.
+    let also = counted.filter(|_| forced.is_none());
+    let mut below_held = below(held);
+    if let Some(c) = also {
+        below_held.extend(below(c));
+    }
+    let (own, merges) = stacked::own_commits(&branch_log, &target_log, held, also);
     let mut notes = Vec::new();
     for m in &merges {
         let e = by_id[m];
@@ -484,6 +533,19 @@ fn plan(ctx: &Ctx, args: &RestackArgs) -> Result<Plan> {
         }
     };
     let subjects = copy.iter().map(|c| (*c, subject(c))).collect();
+    // One log read (and a merge base) within the lookups' limit, as merge's;
+    // only when the copies leave out a commit the counted squash holds.
+    let reverted = counted
+        .filter(|c| squash_commit_left_out(&below(*c), &below_held, &on_target))
+        .and_then(|_| {
+            crate::held_squash::reverted_squash(
+                ctx,
+                &found,
+                tip,
+                head,
+                crate::held_squash::Budget::start(),
+            )
+        });
     let taken_ids = branch_log
         .iter()
         .map(|e| e.id)
@@ -502,10 +564,25 @@ fn plan(ctx: &Ctx, args: &RestackArgs) -> Result<Plan> {
         forced,
         taken_ids,
         copy,
+        reverted,
         subjects,
         notes,
         name,
     })
+}
+
+/// Whether the copies leave out a commit the counted squash holds: one in
+/// `counted` (its commits) that is taken as held and is not on the target.
+/// With `--after ... --force` the commits taken may be none of them, and
+/// then a revert of that squash takes nothing from the copies.
+fn squash_commit_left_out(
+    counted: &HashSet<ChangesetId>,
+    taken: &HashSet<ChangesetId>,
+    on_target: &HashSet<ChangesetId>,
+) -> bool {
+    counted
+        .iter()
+        .any(|c| taken.contains(c) && !on_target.contains(c))
 }
 
 /// `h` and its ancestors among the branch's commits above the merge base.
@@ -626,6 +703,9 @@ fn dry_run(ctx: &Ctx, plan: &Plan) -> Result<i32> {
             "head": plan.head, "name": plan.name, "copy": plan.copy, "left_out": plan.notes,
         });
         taken_fields(Some(&plan.taken()), &mut doc);
+        if let Some(r) = &plan.reverted {
+            doc["reverted_squash"] = r.json();
+        }
         print_json(&doc)?;
         return Ok(0);
     }
@@ -1208,6 +1288,9 @@ fn publish(ctx: &mut Ctx, mut j: RestackState) -> Result<i32> {
             "copied": j.copied, "left_out": j.notes,
         });
         taken_fields(j.taken.as_ref(), &mut doc);
+        if let Some(r) = &j.reverted_squash {
+            doc["reverted_squash"] = r.clone();
+        }
         ignored_field(&j, &mut doc);
         print_json(&doc)?;
         return Ok(0);
@@ -1799,6 +1882,32 @@ mod tests {
         assert_eq!(below(&by_id, id(1)), HashSet::from([id(1)]));
     }
 
+    #[test]
+    fn the_note_needs_a_squash_commit_left_out() {
+        let set = |ns: &[u8]| -> HashSet<ChangesetId> { ns.iter().map(|n| id(*n)).collect() };
+        // The squash holds 1 and 2. Taken (left out) 1 and 2, or with
+        // --after 1 --force just 1: a commit it holds is left out.
+        assert!(squash_commit_left_out(
+            &set(&[1, 2]),
+            &set(&[1, 2, 3]),
+            &set(&[])
+        ));
+        assert!(squash_commit_left_out(&set(&[1, 2]), &set(&[1]), &set(&[])));
+        // With --force on a commit outside it (3), none of them is taken:
+        // the copies hold 1 and 2, so a revert of the squash takes nothing.
+        assert!(!squash_commit_left_out(
+            &set(&[1, 2]),
+            &set(&[3]),
+            &set(&[])
+        ));
+        // A commit the target has as it is was not left out by the copies.
+        assert!(!squash_commit_left_out(
+            &set(&[1, 2]),
+            &set(&[1, 2]),
+            &set(&[1, 2])
+        ));
+    }
+
     fn plan(unconfirmed: bool) -> Plan {
         Plan {
             branch: "review/b".into(),
@@ -1813,6 +1922,7 @@ mod tests {
             forced: None,
             taken_ids: vec![id(2), id(1)],
             copy: vec![id(3)],
+            reverted: None,
             subjects: HashMap::new(),
             notes: vec![],
             name: "review/b-2".into(),
@@ -1876,6 +1986,7 @@ mod tests {
             notes: vec![],
             publish: None,
             taken: None,
+            reverted_squash: None,
             stop_paths: std::collections::BTreeMap::new(),
             stop_kinds: Default::default(),
             resolved: vec![],

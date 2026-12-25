@@ -1643,15 +1643,26 @@ H, the last commit of A that REV holds:
   ID it goes on and says so.
 - Otherwise, on a server that counts what squashes hold, the merge base
   counting squashes; and on any server, a changeset of REV whose tree
-  equals that of one of B's commits, as `leep merge` finds it. Both are
-  read; when they disagree, or the trees pair up in more than one way, or
-  neither shows anything (A got commits after B started, on a server that
-  does not count squashes), it stops and asks for `--after`.
+  equals that of one of B's commits, as `leep merge` finds it (with a
+  counted base, only among B's commits outside its history). Both are
+  read, and both are taken: the rows know only squashes of B's own
+  commits, not of copies (A restacked, then squashed), so an equal tree
+  above where they end is the later squash, and one off their line (B
+  merged another ref REV holds) is held as well. The first line says
+  which. When the trees pair up in more than one way (above the rows'
+  commit, if any), or nothing shows anything (A got commits after B started, on a server that does not
+  count squashes), it stops and asks for `--after`.
 
 Every run first prints `Taking N commits of B as already on REV, the
 newest ID ("subject"), by ...`: those commits are left out, so a wrong H
-is seen before it matters. B's own commits are those above H that REV does
-not hold. Then:
+is seen before it matters. When REV has since reverted the squash that
+holds them, a note says so, as `leep merge` does (`reverted_squash` in
+`--json`, `--dry-run` too), when at least one commit that squash holds is
+left out and not on REV, with or without `--force`: the copies then hold
+those changes only if REV got them again since, and `leep revert ID` on
+the new ref brings them back. As for `leep merge`, the look covers REV's
+last 200 changesets, so an older revert gets no note. B's own commits are
+those above H that REV does not hold. Then:
 
 - **Merges.** A merge in B is left out when each parent but the first is
   on REV or in A up to H (B merged the trunk, or merged A again while A was

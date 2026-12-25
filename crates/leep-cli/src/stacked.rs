@@ -119,6 +119,36 @@ pub fn find_pair(base_tree: Hash, target: &[LogSummaryEntry], branch: &[LogSumma
     Pair::One { squash, held }
 }
 
+/// [`find_pair`] over the branch's commits outside `counted`'s history,
+/// when a server that counts squashes merges against `counted`: one inside
+/// it is merged right, and must neither hide a pair above it nor make one
+/// ambiguous. Each side's commits that are on the other stay out, as
+/// find_pair leaves them out. `leep merge` and `leep restack` both pair so.
+pub fn find_pair_above(
+    base_tree: Hash,
+    target: &[LogSummaryEntry],
+    branch: &[LogSummaryEntry],
+    counted: Option<ChangesetId>,
+) -> Pair {
+    let Some(c) = counted else {
+        return find_pair(base_tree, target, branch);
+    };
+    let counted_held = history(branch, c);
+    let on_target: HashSet<ChangesetId> = target.iter().map(|e| e.id).collect();
+    let on_branch: HashSet<ChangesetId> = branch.iter().map(|e| e.id).collect();
+    let mine: Vec<LogSummaryEntry> = branch
+        .iter()
+        .filter(|e| !counted_held.contains(&e.id) && !on_target.contains(&e.id))
+        .cloned()
+        .collect();
+    let theirs: Vec<LogSummaryEntry> = target
+        .iter()
+        .filter(|e| !on_branch.contains(&e.id))
+        .cloned()
+        .collect();
+    find_pair(base_tree, &theirs, &mine)
+}
+
 /// One path's state: absent, or a file's kind and content.
 pub type State = Option<(FileKind, Hash)>;
 
@@ -387,24 +417,7 @@ fn check_inner(
     let Some(target) = above(client, &head, floor, TARGET_FIRST_PAGE, TARGET_MAX)? else {
         return Ok(unchecked());
     };
-    // With a counted base, only the branch's commits outside its history can
-    // pair: one inside it is merged right, and must neither hide a pair
-    // above it nor make one ambiguous. Each side's commits that are on the
-    // other stay out, as find_pair leaves them out.
-    let counted_held = counted.map_or_else(HashSet::new, |c| history(&branch, c));
-    let on_target: HashSet<ChangesetId> = target.iter().map(|e| e.id).collect();
-    let on_branch: HashSet<ChangesetId> = branch.iter().map(|e| e.id).collect();
-    let mine: Vec<LogSummaryEntry> = branch
-        .iter()
-        .filter(|e| !counted_held.contains(&e.id) && !on_target.contains(&e.id))
-        .cloned()
-        .collect();
-    let theirs: Vec<LogSummaryEntry> = target
-        .iter()
-        .filter(|e| !on_branch.contains(&e.id))
-        .cloned()
-        .collect();
-    let (squash, held) = match find_pair(base_tree, &theirs, &mine) {
+    let (squash, held) = match find_pair_above(base_tree, &target, &branch, counted) {
         Pair::None => return Ok(Outcome::Clear),
         Pair::Ambiguous => return Ok(Outcome::Ambiguous),
         Pair::One { squash, held } => (squash, held),
