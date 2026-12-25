@@ -4432,7 +4432,11 @@ name in either that is not a test fails the run, as does a second pass
 that ran fewer tests than `eager.txt` lists. Memory stores only, about an
 hour on 8 cores; `LEEP_SWEEP_BUILD_TIMEOUT` bounds the listing, which
 builds the tests (default `1h`), and `LEEP_SWEEP_TIMEOUT` each pass
-(default `2h`).
+(default `2h`). Build without debug info (`CARGO_PROFILE_DEV_DEBUG=0`,
+`CARGO_PROFILE_TEST_DEBUG=0`): the frames then come from the symbol
+table, with their paths, as `allow.txt` names them. `line-tables-only`
+names functions without their paths; the script sees that from one test
+before the passes and stops.
 The Lazy-read sweep workflow (`.github/workflows/lazy-read-sweep.yml`)
 runs it every night, and by hand from the Actions tab, never on a push; it
 is not a required check. A failed night keeps the `--keep` directory as
