@@ -244,9 +244,9 @@ upgrade it from the docs alone.
 - Clear errors:
   - [ ] A scope-check failure names where the scope came from (today it
     names the identity, the rule and its value)
-  - [ ] A 409 says whether resending can succeed (today a conflict is
-    `cas_lost` unless it is a failed forward, `forward_failed`, whether or
-    not a resend can succeed)
+  - [x] A 409 says whether resending can succeed: `retry` on its error
+    body, `false` when the state it was made against has changed
+    (2026-12-25)
 - [ ] Named sparse profiles (`leep init --profile NAME`), so an agent checks
   out only the crates it edits and they still build (proposed:
   [ADR 0124](adr/0124-builds-and-tests-on-shared-runners.md), section 1)

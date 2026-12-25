@@ -4,7 +4,9 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
-use leep_core::api::{NoteEntry, RenameEntry};
+use leep_core::api::{
+    NoteEntry, Notice, RenameEntry, ReviewOverlapsResponse, FEATURE_REVIEW_OVERLAPS,
+};
 use leep_core::coord::{ancestors, normalize_path, MAX_NOTE_FILTER_ANCHORS, MAX_NOTE_FILTER_PATHS};
 use leep_core::outln;
 use leep_core::rename::RenameOptions;
@@ -75,6 +77,15 @@ struct Report<'a> {
     /// there are none, or the server could not say within 2 s.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     notes: Vec<StatusNote>,
+    /// On a review ref, the other open review refs that change the same
+    /// files (ADR 0140), as `review_ref` notices. Absent outside a review
+    /// ref, offline, and from a server without the feature.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    review_overlaps: Option<Vec<Notice>>,
+    /// The server is still comparing some refs, so `review_overlaps` may
+    /// grow if asked later. Left out when false.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    review_overlaps_pending: bool,
 }
 
 #[derive(Serialize)]
@@ -473,6 +484,25 @@ fn counts(ctx: &Ctx, base: ChangesetId) -> Counts {
     out
 }
 
+/// The review refs that change files the target review ref changes
+/// (ADR 0140), and whether the server is still comparing some. Asked only
+/// on a review ref, and only of a server that named the feature in an
+/// answer this command already had, so `status` sends nothing more
+/// offline, to an older server, or on any other ref. Asked once, within
+/// [`NOTES_WITHIN`] like the notes: a failure or a slow server is "not
+/// known" (`None`), never a wait.
+fn review_overlaps(ctx: &Ctx) -> Option<ReviewOverlapsResponse> {
+    let target = &ctx.wc.config.target_ref;
+    if !target.starts_with("review/") {
+        return None;
+    }
+    let seen = crate::skew::seen()?;
+    if !seen.features.iter().any(|f| f == FEATURE_REVIEW_OVERLAPS) {
+        return None;
+    }
+    ctx.client.review_overlaps_once(target, NOTES_WITHIN).ok()
+}
+
 /// The ref finished work lands on, as everywhere else in the CLI.
 const TRUNK: &str = "main";
 
@@ -519,6 +549,7 @@ pub fn run(ctx: &Ctx) -> Result<i32> {
     let marked = crate::private::marked_root(&ctx.wc.root);
     let private = marked.as_deref().and_then(crate::private::Private::load);
     let notes = changed_notes(ctx, &st, marked.is_some());
+    let overlaps = review_overlaps(ctx);
     if ctx.json {
         print_json(&Report {
             base: ctx.wc.state.base.map(|b| b.to_string()),
@@ -562,6 +593,8 @@ pub fn run(ctx: &Ctx) -> Result<i32> {
             },
             renames,
             notes: notes.notes.iter().map(StatusNote::from).collect(),
+            review_overlaps_pending: overlaps.as_ref().is_some_and(|o| o.pending),
+            review_overlaps: overlaps.map(|o| o.notices),
         })?;
         return Ok(0);
     }
@@ -601,6 +634,10 @@ pub fn run(ctx: &Ctx) -> Result<i32> {
         ),
         Some(Relation::Unrelated) => outln!("base shares no history with {target}"),
         _ => {}
+    }
+    let overlap_notices = overlaps.map(|o| o.notices).unwrap_or_default();
+    for line in super::session::notice_lines(&overlap_notices) {
+        outln!("{line}");
     }
     if let Some(m) = &ctx.wc.state.merge_in_progress {
         outln!(
