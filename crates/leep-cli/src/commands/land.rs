@@ -280,15 +280,16 @@ pub fn run(ctx: &mut Ctx, args: &LandArgs) -> Result<i32> {
         } => {
             let from = landed_stack(ctx, base, onto);
             let message = replaced_message(ctx, &from);
-            let unmerged = rebase_locally(ctx, &target_ref, onto, &conflicts, &clean, &from)
-                .map_err(|e| not_rebased(e, onto, &target_ref, base))?;
-            ctx.wc.state.resolving = Some(ResolvingLand {
+            let resolving = ResolvingLand {
                 from,
                 target_ref: target_ref.clone(),
                 onto,
                 message,
-            });
-            ctx.wc.save_state()?;
+            };
+            // Recorded by the overlay's last save, with the files and any
+            // sparse record: a stop between two saves cannot lose it.
+            let unmerged = rebase_locally(ctx, &resolving, &conflicts, &clean)
+                .map_err(|e| not_rebased(e, onto, &target_ref, base))?;
             if ctx.json {
                 // No conflicting path: the stack lands only as one changeset.
                 let whole_stack = conflicts.is_empty();
@@ -1256,12 +1257,11 @@ fn plain_server_text(m: &str) -> &str {
 /// markers.
 fn rebase_locally(
     ctx: &mut Ctx,
-    target_ref: &str,
-    onto: ChangesetId,
+    resolving: &ResolvingLand,
     conflicts: &[Conflict],
     clean: &BTreeMap<RepoPath, FileChange>,
-    from: &[ChangesetId],
 ) -> Result<Vec<String>> {
+    let (target_ref, onto) = (resolving.target_ref.as_str(), resolving.onto);
     // A conflict outside needs its file on disk. Clean changes outside are
     // left off it and asked for again by the resolving commit (ADR 0145),
     // which can do that only where the stack starts where the two part.
@@ -1279,13 +1279,7 @@ fn rebase_locally(
         )));
     }
     if clean.keys().any(|p| !ctx.wc.in_scope(p.as_str())) {
-        let probe = ResolvingLand {
-            from: from.to_vec(),
-            target_ref: target_ref.to_string(),
-            onto,
-            message: None,
-        };
-        crate::outside::check_land(ctx, onto, &probe)?;
+        crate::outside::check_land(ctx, onto, resolving)?;
     }
 
     // `onto`'s files with the stack's changes and the conflicts on top,
@@ -1302,6 +1296,10 @@ fn rebase_locally(
         &Labels::landed(target_ref),
         overlay::Outside::Carry,
     )?;
+    let plan = overlay::Plan {
+        land: Some(resolving.clone()),
+        ..plan
+    };
     overlay::apply(ctx, &plan, None)?;
     Ok(plan.unmerged)
 }

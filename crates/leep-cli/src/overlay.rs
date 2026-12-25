@@ -171,6 +171,9 @@ pub struct Plan {
     /// its prefixes and the clean changes outside them, which are not
     /// written. Recorded with the pending operation at the last save.
     pub sparse: Option<SparseOpen>,
+    /// A land resolution: recorded in the same save as `sparse` and the
+    /// files, so the record never stands without its operation.
+    pub land: Option<crate::state::ResolvingLand>,
 }
 
 /// The way past a file in the way of `plan` at `p`.
@@ -225,6 +228,7 @@ pub fn plan(ctx: &Ctx, change: ChangesetId, onto: ChangesetId, labels: &Labels) 
                 sides: BTreeMap::new(),
                 again: None,
                 sparse: None,
+                land: None,
             })
         }
         RebaseResponse::Conflicts {
@@ -361,6 +365,7 @@ pub fn plan_conflicts(
         sides,
         again: None,
         sparse,
+        land: None,
     })
 }
 
@@ -822,6 +827,9 @@ pub fn apply_with(
         }
         // Only now, with every file written: a write cut off before this
         // must read as one ([`Overlaying::sparse`]).
+        if let Some(r) = &plan.land {
+            ctx.wc.state.resolving = Some(r.clone());
+        }
         ctx.wc.state.sparse_open = plan.sparse.clone();
         ctx.wc.save_state()
     });
@@ -1523,6 +1531,7 @@ pub fn move_to_then(ctx: &mut Ctx, id: ChangesetId, again: Option<&'static str>)
             sides: BTreeMap::new(),
             again,
             sparse: None,
+            land: None,
         },
         None,
     )

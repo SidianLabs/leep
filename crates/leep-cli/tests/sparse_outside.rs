@@ -433,13 +433,10 @@ fn a_sparse_land_resolution_lands_the_tree_a_full_one_does() {
     }
 }
 
-/// A stack holding a merge of main does not start where main and its tip
-/// part, so the sparse land resolution refuses with a way on and changes
-/// nothing.
-#[test]
-fn a_sparse_land_of_a_stack_with_a_merge_is_refused() {
-    let mut env = Env::new();
-    let r = repo(&env);
+/// `topic` with a merge of main in it, then a tip that changes in/a.txt
+/// (and out/z.txt when `outside`); main moves on with in/a.txt so the land
+/// conflicts. Returns the tip and main's new head.
+fn stack_with_merge(env: &Env, r: &Repo, outside: bool) -> (ChangesetId, ChangesetId) {
     let merge_cs = {
         let mut d = env.mock.data.lock().unwrap();
         let files = d.files[&r.main].clone();
@@ -482,18 +479,25 @@ fn a_sparse_land_of_a_stack_with_a_merge_is_refused() {
             extra: Default::default(),
         })
     };
-    let tip = env.mock.seed_on(
-        "topic",
-        Some(merge_cs),
-        &[
-            ("in/a.txt", "a after\n", REG),
-            ("out/z.txt", "z topic\n", REG),
-        ],
-        &[],
-    );
+    let mut files = vec![("in/a.txt", "a after\n", REG)];
+    if outside {
+        files.push(("out/z.txt", "z topic\n", REG));
+    }
+    let tip = env.mock.seed_on("topic", Some(merge_cs), &files, &[]);
     let main2 = env
         .mock
         .seed(Some(r.main), &[("in/a.txt", "a main 2\n", REG)], &[]);
+    (tip, main2)
+}
+
+/// A stack holding a merge of main does not start where main and its tip
+/// part, so the sparse land resolution refuses with a way on and changes
+/// nothing.
+#[test]
+fn a_sparse_land_of_a_stack_with_a_merge_is_refused() {
+    let mut env = Env::new();
+    let r = repo(&env);
+    let (tip, main2) = stack_with_merge(&env, &r, true);
     let mut ctx = env.wc("topic", true);
     assert_eq!(ctx.wc.state.base, Some(tip));
     let e = land::run(&mut ctx, &land_args("main")).unwrap_err();
@@ -505,6 +509,86 @@ fn a_sparse_land_of_a_stack_with_a_merge_is_refused() {
     assert!(ctx.wc.state.overlaying.is_none());
     assert!(status(&ctx.wc).unwrap().is_clean());
     assert_eq!(env.mock.data.lock().unwrap().refs["main"], main2);
+}
+
+/// The same stack with every change inside the prefixes resolves and lands
+/// as in a full copy: its record says nothing lies outside, and the commit
+/// takes that without asking again.
+#[test]
+fn a_sparse_land_of_a_stack_with_a_merge_inside_lands_as_a_full_one() {
+    let mut landed = Vec::new();
+    for sparse in [true, false] {
+        let mut env = Env::new();
+        let r = repo(&env);
+        let (tip, _) = stack_with_merge(&env, &r, false);
+        let mut ctx = env.wc("topic", sparse);
+        assert_eq!(ctx.wc.state.base, Some(tip));
+        assert_eq!(land::run(&mut ctx, &land_args("main")).unwrap(), 5);
+        if sparse {
+            let open = ctx.wc.state.sparse_open.as_ref().unwrap();
+            assert!(open.outside.is_empty(), "{open:?}");
+        }
+        resolve_a(&ctx);
+        let done = CommitArgs {
+            message: vec!["topic: land".into()],
+            ..finish()
+        };
+        commit::run(&mut ctx, &done).unwrap();
+        assert_eq!(land::run(&mut ctx, &land_args("main")).unwrap(), 0);
+        let head = env.mock.data.lock().unwrap().refs["main"];
+        landed.push((env, head));
+    }
+    let (fe, f) = landed.pop().unwrap();
+    let (se, s) = landed.pop().unwrap();
+    assert_eq!(tree(&se, s), tree(&fe, f));
+}
+
+/// The land records its resolution in the save that writes its last file,
+/// with the record of the changes outside: no state on the way holds the
+/// record without the land, and a copy stopped right after the overlay
+/// commits what a full copy commits.
+#[test]
+fn a_sparse_land_records_its_resolution_with_its_files() {
+    let mut env = Env::new();
+    let r = repo(&env);
+    let tip = stack(&env, &r, false);
+    let mut ctx = env.wc("topic", true);
+    assert_eq!(ctx.wc.state.base, Some(tip));
+    let state = ctx.wc.root.join(".leep/state.json");
+    let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::<serde_json::Value>::new()));
+    let keep = seen.clone();
+    let at = state.clone();
+    let _hook = test_hook::set(move |_| {
+        keep.borrow_mut()
+            .push(serde_json::from_slice(&fs::read(&at).unwrap()).unwrap());
+    });
+    assert_eq!(land::run(&mut ctx, &land_args("main")).unwrap(), 5);
+    drop(_hook);
+    assert!(!seen.borrow().is_empty());
+    for v in seen.borrow().iter() {
+        let sparse = v["overlaying"].get("sparse").is_some();
+        assert!(!sparse || v["resolving"].is_object(), "{v}");
+    }
+    let v: serde_json::Value = serde_json::from_slice(&fs::read(&state).unwrap()).unwrap();
+    assert!(v["resolving"].is_object(), "{v}");
+    assert_eq!(
+        v["overlaying"]["sparse"]["outside"]["out/z.txt"], "M",
+        "{v}"
+    );
+    // As if stopped right there: a new process from what is on disk.
+    let mut again = env.reopen(&ctx);
+    resolve_a(&again);
+    let done = CommitArgs {
+        message: vec!["topic: land".into()],
+        ..finish()
+    };
+    commit::run(&mut again, &done).unwrap();
+    let mine = again.wc.state.base.unwrap();
+    let files = tree(&env, mine);
+    assert!(
+        files.iter().any(|(p, _)| p == "out/z.txt"),
+        "the change outside is committed: {files:?}"
+    );
 }
 
 /// A context on the env's first working copy, for reads.
@@ -630,6 +714,26 @@ fn a_lost_record_never_commits_from_the_base() {
         assert_eq!(left, want, "drop_all={drop_all}");
         assert!(again.wc.state.merge_in_progress.is_none());
     }
+}
+
+/// Prefixes taken away while it is open (by hand in config.json): the
+/// copy is no longer sparse, the paths outside were never written, and the
+/// commit refuses on the record instead of reading the copy as full.
+#[test]
+fn removed_prefixes_stop_the_commit() {
+    let mut env = Env::new();
+    let r = repo(&env);
+    let mut ctx = env.wc("topic", true);
+    merge::run(&mut ctx, &merge_args(&r.main.to_string())).unwrap();
+    resolve_a(&ctx);
+    ctx.wc.config.prefixes.clear();
+    let e = commit::run(&mut ctx, &finish()).unwrap_err();
+    let msg = user_err(e);
+    assert!(
+        msg.contains("the sparse prefixes changed since the merge started"),
+        "{msg}"
+    );
+    assert_eq!(ctx.wc.state.base, Some(r.topic));
 }
 
 /// Prefixes changed while it is open (here by hand): a path now inside was

@@ -42,7 +42,15 @@ needed a full checkout or a wider one first.
   the last file. An older leep reads any `overlaying` as a write that was
   cut off: it refuses every command but `--abort` and `checkout --force`,
   so it never commits the operation without the changes outside. A real
-  cut-off has no `sparse` and stays one.
+  cut-off has no `sparse` and stays one. The record is saved together
+  with the operation it belongs to (a land's `resolving` included), and a
+  save of the record with no merge, pick or land resolution open is
+  refused, so a stop between two saves cannot leave the record alone.
+- The commit compares the prefixes with the record before anything else,
+  so prefixes removed by hand are refused too. A land whose record says
+  nothing lies outside is taken as it is: its ids are fixed. A restack's
+  picks never carry changes outside (its stops refuse them), so its
+  commits ask for nothing.
 - `leep stash pop` and `apply` refuse a stash that changes paths outside
   the prefixes, naming them: no commit ends a stash, so those changes
   would be lost with it.

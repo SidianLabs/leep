@@ -55,10 +55,12 @@ impl Open<'_> {
 /// when the prefixes changed since the operation started, when a conflict
 /// lies outside them, and when the record of a carried change is gone.
 pub fn changes(ctx: &Ctx, base: ChangesetId, op: &Open) -> Result<BTreeMap<RepoPath, FileChange>> {
-    if ctx.wc.config.prefixes.is_empty() {
+    let record = ctx.wc.state.sparse_open.as_ref();
+    // A restack's picks never carry changes outside: its stops refuse them
+    // (`Outside::Refuse`), so there is nothing to ask for.
+    if record.is_none() && (ctx.wc.config.prefixes.is_empty() || ctx.wc.state.restack.is_some()) {
         return Ok(BTreeMap::new());
     }
-    let record = ctx.wc.state.sparse_open.as_ref();
     if let Some(r) = record.filter(|r| r.prefixes != ctx.wc.config.prefixes) {
         return Err(CliError::user(format!(
             "the sparse prefixes changed since the {} started (then {}, now {}): a path \
@@ -72,6 +74,14 @@ pub fn changes(ctx: &Ctx, base: ChangesetId, op: &Open) -> Result<BTreeMap<RepoP
             "put the prefixes back as they were, or {}",
             op.way_out()
         )));
+    }
+    // A land's ids are fixed, so a record that says nothing lies outside
+    // stands; asking again could only refuse a stack holding a merge
+    // (`check_land`), which needs no answer here.
+    if let (Open::Land(_), Some(r)) = (op, record) {
+        if r.outside.is_empty() {
+            return Ok(BTreeMap::new());
+        }
     }
     let (conflicts, clean) = ask(ctx, base, op)?;
     let outside_conflicts: Vec<String> = conflicts

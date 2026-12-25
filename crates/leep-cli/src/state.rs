@@ -368,9 +368,6 @@ impl State {
         Ok(())
     }
 
-    /// The command that gives up what is stopped here: a restack's stop is
-    /// recorded as a pick (so a commit records it as one), but only
-    /// `leep restack --abort` gives it up.
     /// Whether a merge, pick, revert or land resolution waits for its commit.
     pub fn open_op(&self) -> bool {
         self.merge_in_progress.is_some()
@@ -405,6 +402,9 @@ impl State {
         }
     }
 
+    /// The command that gives up what is stopped here: a restack's stop is
+    /// recorded as a pick (so a commit records it as one), but only
+    /// `leep restack --abort` gives it up.
     pub fn stopped_op(&self) -> Option<&'static str> {
         match (
             &self.restack,
@@ -963,6 +963,17 @@ impl WorkCopy {
         if let Some(now) = fs_now_ns(&dir) {
             smudge_racy(&mut self.state.files, now);
         }
+        // The record of what a commit must ask for goes with the operation
+        // that commit ends; alone, a commit would leave those changes out.
+        if self.state.sparse_open.is_some()
+            && self.state.overlaying.is_none()
+            && !self.state.open_op()
+        {
+            return Err(CliError::user(
+                "internal error: the record of the changes outside this sparse checkout \
+                 has no merge, pick or land resolution to go with; nothing was saved",
+            ));
+        }
         let bytes = match (&self.state.sparse_open, &self.state.overlaying) {
             (Some(open), None) if self.state.open_op() => {
                 let mut on_disk = self.state.clone();
@@ -1068,6 +1079,48 @@ impl WorkCopy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A record of changes outside with no operation open is never saved:
+    /// a commit after it would leave those changes out.
+    #[test]
+    fn a_sparse_record_without_its_operation_is_not_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut wc = WorkCopy::init(
+            dir.path(),
+            Config {
+                server: "http://x".into(),
+                target_ref: "main".into(),
+                prefixes: vec!["src".into()],
+                token: None,
+                author: None,
+                commit: Default::default(),
+                land: Default::default(),
+            },
+        )
+        .unwrap();
+        let base = ChangesetId(Hash::of_blob(b"cs"));
+        wc.state.base = Some(base);
+        wc.save_state().unwrap();
+        let before = fs::read(dir.path().join(DIR).join("state.json")).unwrap();
+        wc.state.sparse_open = Some(SparseOpen {
+            prefixes: vec!["src".into()],
+            outside: [("doc/a.md".to_string(), "M".to_string())].into(),
+        });
+        let e = wc.save_state().unwrap_err();
+        assert!(e.to_string().contains("internal error"), "{e}");
+        assert_eq!(
+            fs::read(dir.path().join(DIR).join("state.json")).unwrap(),
+            before
+        );
+        // With the land it goes with, it is saved.
+        wc.state.resolving = Some(ResolvingLand {
+            from: vec![base],
+            target_ref: "main".into(),
+            onto: base,
+            message: None,
+        });
+        wc.save_state().unwrap();
+    }
 
     #[test]
     fn state_round_trip() {
