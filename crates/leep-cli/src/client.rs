@@ -2972,9 +2972,9 @@ fn classify(resp: Response, has_token: bool) -> (CliError, bool) {
              repository or ask the server's operator to raise the limit",
         ),
         StatusCode::NOT_FOUND => CliError::not_found(msg),
-        // The state the request was made against is gone (a note no
-        // longer open, a base that moved): the same request cannot succeed,
-        // so it is neither resent nor worth running again as it is.
+        // The state the request was made against has changed (a note no
+        // longer open, a base that moved): the same request does not help
+        // until something else changes, so it is not resent.
         StatusCode::CONFLICT if retry == Some(false) => CliError::conflict(msg),
         // Otherwise only concurrent updates answer 409 (a land that kept
         // losing, a ref that moved); content conflicts are a normal land

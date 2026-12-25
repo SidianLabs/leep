@@ -1381,8 +1381,8 @@ and `endorsed_at` existed since 0010 and are now written. Added:
   unless the token is `kind: human`, may review, is named by `OWNERS` for
   the anchor at the default ref's head (a directory's owners are a file's
   in it) and did not write the note; 400 for a changeset note; 409
-  (`cas_lost`, `retry: false`) for a note not open, expired or stale (or
-  whose staleness could not be checked); 404 unknown. An endorsed note is answered as it
+  (`cas_lost`) for a note not open, expired or stale (`retry: false`), or
+  whose staleness could not be checked (`retry: true`); 404 unknown. An endorsed note is answered as it
   is renewed. Endorsing sets `expires` to `endorsed_at` plus 365 days.
 - `notes_at` answers endorsed, then human, then agent notes, each newest
   first, before its cap. `CoordStore::unendorse_notes(id?, endorser?)`
@@ -2464,8 +2464,8 @@ client treats an unknown or absent code by its HTTP status.
 | 404 | `ref_missing` | a land onto a missing ref with `create: false` (ADR 0036) |
 | 404 | `not_found` | anything else that does not exist |
 | 408 | `timeout` | the request timeout ran out; the request may or may not have applied |
-| 409 | `cas_lost` | a concurrent update won repeatedly (a land that kept losing, `retry: true`): read again and retry; or the request was made against a state that is gone (`retry: false`): sending it again cannot succeed |
-| 409 | `forward_failed` | the land could not reach the server coordinating its ref; nothing landed here, retry (ADR 0056) |
+| 409 | `cas_lost` | a concurrent update won repeatedly (a land that kept losing, `retry: true`): read again and retry; or the request was made against a state that has changed (`retry: false`): sending it again does not help until something else changes, so read the new state first |
+| 409 | `forward_failed` | the land could not reach the server coordinating its ref (`retry: true`); nothing landed here, retry (ADR 0056) |
 | 410 | `cursor_expired` | an events cursor older than the events kept, or from another store (ADR 0099): resync and read on from `oldest` |
 | 413 | `too_large` | the body is over the server's or the token's limit (`--max-body-bytes`, `--max-blob-bytes`, `--max-json-body-bytes`, `max_body`) |
 | 429 | `rate_limited` | a rate or concurrency limit, or a token over its share of the body budget; see `Retry-After` |
@@ -2503,13 +2503,15 @@ Clients read it instead of parsing `error`, whose text is unchanged; older
 servers never send it, and older clients ignore it. Nothing persisted
 changed.
 
-`ErrorResponse` later gained `retry` (bool), set on a 409 `cas_lost` error
-body and omitted otherwise. `true`: a
-concurrent update won, and the same request may succeed if sent again.
-`false`: the request was made against a state that is gone (a note no
-longer open or stale, a rebase's `expected_base` that moved, a git style
-already chosen), so the same request never can, and a client reads the new
-state instead. Text and code are unchanged (`cas_lost` either way). An older
+`ErrorResponse` later gained `retry` (bool), set on a 409 error body
+(`cas_lost`, and `forward_failed`, which is always `true`) and omitted
+otherwise. `true`: a concurrent update won or a forward failed, and the
+same request may succeed if sent again. `false`: the request was made
+against a state that has changed (a note no longer open or stale, a
+rebase's `expected_base` that moved, a git style already chosen, an agent
+name used before), so sending it again does not help until something else
+changes, and a client reads the new state first. Text and code are
+unchanged (`cas_lost` either way). An older
 server leaves `retry` out, and that absence says neither: a client goes by
 status as before. A lost `POST /v1/refs/{name}` swap is still a
 `CasRefResponse`, not an error body. Nothing persisted changed.

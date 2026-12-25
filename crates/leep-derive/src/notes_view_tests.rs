@@ -646,7 +646,9 @@ async fn endorsing_races_retracting_and_superseding() {
             );
             match e {
                 Ok(e) => assert_eq!(stored.endorsed_by.as_deref(), Some("hugo"), "{e:?}"),
-                Err(Error::Stale(_)) => assert_eq!(stored.endorsed_by, None),
+                // Closed first (Stale), or its staleness could not be told
+                // while the note changed under it (Conflict).
+                Err(Error::Stale(_) | Error::Conflict(_)) => assert_eq!(stored.endorsed_by, None),
                 Err(e) => panic!("{e}"),
             }
         } else {
@@ -672,7 +674,8 @@ async fn endorsing_races_retracting_and_superseding() {
             );
             match e {
                 Ok(_) => assert_eq!(old.endorsed_by.as_deref(), Some("hugo")),
-                Err(Error::Stale(_)) => assert_eq!(old.endorsed_by, None),
+                // As above: Stale, or Conflict when staleness could not be told.
+                Err(Error::Stale(_) | Error::Conflict(_)) => assert_eq!(old.endorsed_by, None),
                 Err(e) => panic!("{e}"),
             }
         }

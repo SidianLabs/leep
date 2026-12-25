@@ -629,8 +629,8 @@ impl IntoResponse for ApiError {
         let mut body = ErrorResponse::new(self.0.to_string()).with_code(errors::code_of(&self.0));
         match self.0 {
             Error::LandIdReused { refusal, .. } => body.land = Some(refusal),
-            // Whether sending the same request again can succeed, so a
-            // client stops resending what never can (absent from older
+            // Whether sending the same request again can help, so a client
+            // reads the new state instead of resending (absent from older
             // servers, which leaves a client as it was).
             Error::Conflict(_) => body.retry = Some(true),
             Error::Stale(_) => body.retry = Some(false),
@@ -2335,9 +2335,10 @@ mod tests {
         }
     }
 
-    /// A 409 says whether the same request can succeed again: `true` for a
-    /// lost race, `false` for a state that is gone, and no other answer
-    /// carries the field. Text and code are the same for both 409s.
+    /// A 409 says whether sending the same request again can help: `true`
+    /// for a lost race or a failed forward, `false` for a state that has
+    /// changed (an agent name used before too), and no other answer carries
+    /// the field. Text and code are the same for both kinds of `cas_lost`.
     #[tokio::test]
     async fn only_a_409_says_retry() {
         use http_body_util::BodyExt;
@@ -2351,6 +2352,19 @@ mod tests {
                 Error::Stale("lost".into()),
                 StatusCode::CONFLICT,
                 Some(false),
+            ),
+            (
+                leep_core::agent::name_taken("orch/w1"),
+                StatusCode::CONFLICT,
+                Some(false),
+            ),
+            (
+                Error::Conflict(format!(
+                    "land onto \"main\" {}; retry",
+                    leep_core::api::FORWARD_FAILED_MARKER
+                )),
+                StatusCode::CONFLICT,
+                Some(true),
             ),
             (Error::NotFound("x".into()), StatusCode::NOT_FOUND, None),
             (Error::Invalid("x".into()), StatusCode::BAD_REQUEST, None),
@@ -2367,11 +2381,11 @@ mod tests {
             let body = resp.into_body().collect().await.unwrap().to_bytes();
             let body: ErrorResponse = serde_json::from_slice(&body).unwrap();
             assert_eq!(body.retry, retry, "{what}");
-            if status == StatusCode::CONFLICT {
-                assert_eq!(
-                    (body.error.as_str(), body.code.as_deref()),
-                    ("conflict: lost", Some("cas_lost"))
-                );
+            if body.error == "conflict: lost" {
+                assert_eq!(body.code.as_deref(), Some("cas_lost"), "{what}");
+            }
+            if body.error.contains(leep_core::api::FORWARD_FAILED_MARKER) {
+                assert_eq!(body.code.as_deref(), Some("forward_failed"), "{what}");
             }
         }
     }
