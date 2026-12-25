@@ -104,6 +104,45 @@ reachable changesets are kept. The roots are exactly:
      - A chain a sweep broke before this change stays broken: a middle
        copy already deleted has no row left to follow, and nothing
        restores it.
+     - *Amended 2026-12-24:* lands and ref moves also rescue these
+       chains. Collect's own mark keeps them only for copies a head
+       already holds; a land or a ref move that brings a copy whose middle
+       copy is condemned into a head's window after that mark (landing the
+       review ref's copy of a copy onto `main`, or moving `main` onto it)
+       would otherwise see the middle copy deleted.
+       - A land, before each attempt replays, rescues the chains of its
+         changeset and its unlanded stack (`rescue_land`).
+       - A ref move (`cas_ref_checked`, and the git import's), while a
+         sweep runs, rescues the chains of its target's whole scan window
+         (`rescue_ref_target`). The window is the mark's: every changeset
+         at most `LANDED_COPY_SCAN - 1` parent hops from the target, with
+         no limit on how many. A count would be too narrow: a land's scan
+         leaves out parents at or below the generation of what it looks
+         for, so an old branch merged into the head does not use up its
+         1,024, and a window counted from the head would stop short of
+         copies the scan reaches past it. A changeset not stored is left
+         out and ends its side; `landed_copy` fails on it rather than
+         reading past it. Not only what the ref lacked: a rewind or a move
+         sideways brings changesets the ref already held into the window
+         from below its old one, and no mark kept their chains. The window
+         is read through the ancestry cache and batched read-ahead: on the
+         memory store a cold linear window is about 30 store calls, and one
+         of 3,200 changesets with a merge every fifth hop about 90. With no
+         count limit the window can come close to the whole history where
+         branches are merged often, and its rebase-origin rows are read
+         again on every ref move (the parents stay in the ancestry cache);
+         the cost is paid only while a sweep runs.
+       - Chains are read a batched read per level, up to
+         `MAX_REBASE_CHAIN`. A row that does not decode is passed through
+         its copy's `leep.rebased_from`; a missing row ends the chain, as
+         it ends the scan's.
+       - A collect delete that comes before the rescue still wins: the
+         land replays the copy as one whose original was swept, and the
+         original can then still land a second time.
+       - A green promotion needs none: it moves green only along the ref's
+         own first-parent chain, and no land scans from green. A
+         cherry-pick or rebase makes a copy no head holds; the land of it
+         rescues its chain.
    - *Amended 2026-12-19:* the window is now every changeset at most 1023
      parent hops from the head, the scan's own bound, so it also covers
      the merge case above, and no generation is read (section 4, "The

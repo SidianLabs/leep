@@ -165,6 +165,126 @@ impl Repo {
         self.rescue_condemned(ids, by).await
     }
 
+    /// [`rescue_changesets`](Self::rescue_changesets) of a ref move's
+    /// target `new` and, while a sweep runs, the rebase chains of the
+    /// copies in its landed-copy scan window ([`Repo::scan_window`]). The
+    /// sweep keeps those chains for every head (ADR 0059 root 3), but a
+    /// collect whose mark ran before the move did not see this one. The
+    /// whole window, not only what the ref lacked: a rewind or a move
+    /// sideways brings changesets the ref holds into the window from below
+    /// its old one, whose chains no mark kept.
+    pub async fn rescue_ref_target(&self, new: ChangesetId, by: RescueBy) -> Result<()> {
+        if !self.rescues_on_write || !self.changeset_fence_active(false).await? {
+            return Ok(());
+        }
+        self.rescue_condemned(&[new], by).await?;
+        let window = self.scan_window(new).await?;
+        let chains = self.rebase_chains(&window).await?;
+        self.rescue_condemned(&chains, by).await
+    }
+
+    /// The landed-copy scan window of a head at `head`: every changeset at
+    /// most `LANDED_COPY_SCAN - 1` parent hops from it, by its shortest
+    /// path, however many that is. The same rule as the mark's window
+    /// (`window_originals`), not a count: a land's scan leaves out parents
+    /// at or below the generation it looks for, so an old branch merged in
+    /// does not use up its count, and a count here would stop short of
+    /// copies that scan reaches. A changeset not stored is left out and
+    /// ends its side: `landed_copy` fails on reading its parents, so no
+    /// land finds a copy through it. Parents come from the ancestry cache,
+    /// else are read ahead in batches, bounded by each changeset's
+    /// generation (its child's less one bounds it before it is read).
+    /// Without `head`'s, reads are single, as the caller's existence check
+    /// then reports a missing head.
+    pub(crate) async fn scan_window(&self, head: ChangesetId) -> Result<Vec<ChangesetId>> {
+        let band = crate::land::LANDED_COPY_SCAN - 1;
+        let top = self.generation(head).await.ok();
+        let mut reader = crate::ancestry::Reader::default();
+        let mut window = Vec::new();
+        let mut seen = HashSet::from([head]);
+        let mut level = vec![(head, top)];
+        for hops in 0..=band {
+            if level.is_empty() {
+                break;
+            }
+            let mut next = Vec::new();
+            for (id, at) in level {
+                let parents = match reader.parents(self, id, at.unwrap_or(u64::MAX)).await {
+                    Ok(p) => p,
+                    Err(Error::NotFound(_)) => continue,
+                    Err(e) => return Err(e),
+                };
+                window.push(id);
+                if hops == band {
+                    continue;
+                }
+                let below = self
+                    .cached_generation(id)
+                    .or(at)
+                    .map(|g| g.saturating_sub(1));
+                next.extend(
+                    parents
+                        .iter()
+                        .copied()
+                        .filter(|p| seen.insert(*p))
+                        .map(|p| (p, below)),
+                );
+            }
+            level = next;
+        }
+        Ok(window)
+    }
+
+    /// The rebase chains of `ids`: each one's original by its
+    /// `rebased-origin-v1` row, that one's in turn, and so on, up to
+    /// [`MAX_REBASE_CHAIN`](crate::signatures::MAX_REBASE_CHAIN) links, one
+    /// batched read a link. A land that copies `ids` makes copies found from
+    /// later lands only through these rows (ADR 0059 root 3), so a land
+    /// during a sweep rescues them as well. A row that does not decode does
+    /// not end its chain: the changeset's `leep.rebased_from`, which the
+    /// server's rebase set to the same original, is followed instead, which
+    /// can only keep more. A read that fails in the store fails the caller,
+    /// so the land makes no copy that would need what was not rescued.
+    pub(crate) async fn rebase_chains(&self, ids: &[ChangesetId]) -> Result<Vec<ChangesetId>> {
+        let mut seen: HashSet<ChangesetId> = ids.iter().copied().collect();
+        let mut out = Vec::new();
+        let mut level: Vec<ChangesetId> = ids.to_vec();
+        for _ in 0..crate::signatures::MAX_REBASE_CHAIN {
+            if level.is_empty() {
+                break;
+            }
+            let mut next = Vec::new();
+            for part in level.chunks(crate::prefetch::MAX_BATCH) {
+                let keys: Vec<Hash> = part.iter().map(|c| c.0).collect();
+                let rows = self
+                    .meta()
+                    .get_derived_many(crate::REBASED_ORIGIN_KIND, &keys)
+                    .await?;
+                for (&id, row) in part.iter().zip(rows) {
+                    let Some(row) = row else { continue };
+                    match <[u8; 32]>::try_from(row.as_ref()) {
+                        Ok(a) => next.push(ChangesetId(Hash(a))),
+                        Err(_) => {
+                            if let Some(cs) = self.meta().get_changeset(&id).await? {
+                                next.extend(
+                                    cs.extra
+                                        .get(leep_core::changeset::EXTRA_REBASED_FROM)
+                                        .into_iter()
+                                        .flat_map(|v| v.split(','))
+                                        .filter_map(|s| s.trim().parse::<ChangesetId>().ok()),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            next.retain(|o| seen.insert(*o));
+            out.extend(&next);
+            level = next;
+        }
+        Ok(out)
+    }
+
     /// [`rescue_changesets`](Self::rescue_changesets) without the flag read,
     /// for a caller that read it itself.
     pub(crate) async fn rescue_condemned(&self, ids: &[ChangesetId], by: RescueBy) -> Result<()> {
@@ -236,6 +356,11 @@ impl Repo {
             .collect();
         if !rows.is_empty() {
             self.meta().put_derived_many(&rows).await?;
+            #[cfg(test)]
+            fence_log::push(
+                rows.iter()
+                    .map(|r| fence_log::Event::Rescued(ChangesetId(r.key))),
+            );
             metrics::counter!("leep_gc_changesets_rescued_total", "by" => by.label())
                 .increment(rows.len() as u64);
         }
@@ -378,6 +503,45 @@ pub(crate) async fn doom_for_test(repo: &Repo, id: ChangesetId, state: Doom) {
         .put_derived(CS_DOOM, &id.0, crate::gc::doom_value(c, state))
         .await
         .unwrap();
+}
+
+/// What the fence did, in order, for the sweep's race tests: each runs
+/// on a current-thread runtime, so the log of its thread is its own.
+#[cfg(test)]
+pub(crate) mod fence_log {
+    use std::cell::RefCell;
+
+    use leep_core::ChangesetId;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Event {
+        /// A rescue row was written for it.
+        Rescued(ChangesetId),
+        /// Collect announced its delete (doom *deleting*).
+        Announced(ChangesetId),
+        /// Collect began to read its fence rows after announcing: a rescue
+        /// written before this keeps it.
+        Looked(ChangesetId),
+        /// Collect deleted it.
+        Deleted(ChangesetId),
+        /// A land attempt began to replay it.
+        Replayed(ChangesetId),
+        /// A ref move to it finished its rescues and goes on to move.
+        Moving(ChangesetId),
+    }
+
+    thread_local! {
+        static LOG: RefCell<Vec<Event>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(crate) fn push(events: impl IntoIterator<Item = Event>) {
+        LOG.with(|l| l.borrow_mut().extend(events));
+    }
+
+    /// The events since the last take.
+    pub(crate) fn take() -> Vec<Event> {
+        LOG.with(|l| std::mem::take(&mut *l.borrow_mut()))
+    }
 }
 
 #[cfg(test)]
