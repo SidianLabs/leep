@@ -784,7 +784,10 @@ impl Repo {
         let mut entries: Vec<Option<TreeEntry>> = Vec::with_capacity(ids.len());
         for (id, v) in ids.iter().zip(stored) {
             let tree = match v {
-                Some(v) => derived::decode_hash(&v)?,
+                Some(v) => match derived::decode_hash(&v) {
+                    Ok(h) => h,
+                    Err(_) => self.root_tree(*id).await?,
+                },
                 None => self.root_tree(*id).await?,
             };
             self.note_root(*id, tree);

@@ -220,7 +220,7 @@ way.
 
 | Kind | Value | Used by |
 |---|---|---|
-| `root_tree` | 32-byte tree hash. Applies `changes` to `parents[0]`'s tree, rewriting only the directories on changed paths and pruning empty ones; a row, or a value in a derived segment (ADR 0105) | everything |
+| `root_tree` | 32-byte tree hash. Applies `changes` to `parents[0]`'s tree, rewriting only the directories on changed paths and pruning empty ones; a row, or a value in a derived segment (ADR 0105). A row that does not decode is computed from the changeset and the first parent's tree for the read, in memory, writing no node and no row (ADR 0003, amendment of 2026-12-25) | everything |
 | `generation` | `1 + max(parents)`; roots = 1; a row, or a value in a derived segment (ADR 0105). A row that does not decode is computed from the parents for the read and not written (ADR 0003, amendment of 2026-12-25) | log ordering, ancestry |
 | `skiplist` | power-of-two first-parent ancestors; a row, or a value in a derived segment (ADR 0104). A row that does not decode is computed from the parents for the read and not written (ADR 0003, amendment of 2026-12-25) | `is_ancestor`, `merge_base` |
 | `signature-v1` / `rebased-origin-v1` | attestations and server rebase links, keyed per (changeset, key) and per copy; not pure functions of the changeset, so written by `put_signature` and `rebase` rather than derived | signed-changeset listing and the land policy |

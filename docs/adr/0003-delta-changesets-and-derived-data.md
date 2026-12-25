@@ -35,3 +35,18 @@ stored row itself, and `leep-server repair rederive --kind KIND` rewrites
 it (ADR 0025). A row that decodes to a wrong value is not detected here;
 verify reports it. A failed store read is still an error, and so is a
 changeset that is not stored.
+
+A `root_tree` row that does not decode is handled the same way, with one
+difference: the root is not read from the parents' rows but computed
+from the changeset and its first parent's tree. The changes are applied
+to that tree in memory with the create's own build, reading only stored
+nodes and the nodes this computation built, as a tree created without its
+nodes is derived (ADR 0069), and nothing is written: no node and no row.
+A parent whose row does not decode either, or whose tree is not stored,
+is computed first on the same explicit stack; a parent's tree built this
+way is checked against that parent's row when it decodes. A changeset
+created on such a parent, and a fast-forward to one, store the rows and
+nodes they store with a good row. The GC mark does not use this: it reads
+the row itself, and for one that does not decode computes the root as it
+did before (counted in its stats and warned about), so a root a read
+computed is never taken for a stored row there.

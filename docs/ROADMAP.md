@@ -162,8 +162,18 @@ fault sweeps or agents landing on `leep.sidian.dev`.
     `a_ref_move_racing_collect_keeps_the_chain_of_its_target`,
     `a_restack_rescues_the_chain_of_a_copy_made_inside_the_fence`,
     `an_import_rescues_the_chains_its_ref_move_brings_in`)
-- [ ] A damaged row in the land's 1,024-changeset rebase window fails one
-  check, not every non-fast-forward land
+- [x] A damaged row in the land's 1,024-changeset rebase window no longer
+  fails every non-fast-forward land (2026-12-25): any one derived row of
+  the window that does not decode is computed for the read or passed by,
+  and the land lands what it lands with good rows
+  (`a_land_goes_past_any_one_damaged_row`,
+  `a_land_goes_past_damaged_root_tree_rows_of_the_head_and_its_parents`,
+  `a_land_goes_past_any_damaged_row_in_its_window`,
+  `damaged_ancestry_rows_change_no_answer_on_random_dags`). Data that
+  cannot be computed again (changesets, tree nodes, objects, refs, the
+  ref log, land records) still fails the land; a row that decodes to a
+  wrong value is found only by `verify`; under a review policy a review
+  row that does not decode counts as no review (422)
 - [ ] Deploy the land fixes above to `leep.sidian.dev`
 
 ### M5 exit: the clock

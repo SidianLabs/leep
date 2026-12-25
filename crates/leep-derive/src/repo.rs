@@ -1740,7 +1740,9 @@ impl Repo {
     /// a tenth of a busy server's statements. Only a value read or derived
     /// is kept, never a miss or an error. A row damaged in the store and
     /// repaired by another process stays cached until this process
-    /// restarts, like [`SkipReadCache`].
+    /// restarts, like [`SkipReadCache`]. A row that does not decode is
+    /// computed for the read, writing nothing
+    /// ([`Repo::root_tree_past_damage`]); a failed store read is an error.
     pub async fn root_tree(&self, id: ChangesetId) -> Result<Hash> {
         if self.root_cache {
             if let Some(r) = self.ancestry.get(&id, |e| e.root) {
@@ -1749,7 +1751,10 @@ impl Repo {
             }
         }
         let v = derived::derive::<RootTree>(self, id).await?;
-        let root = derived::decode_hash(&v)?;
+        let root = match derived::decode_hash(&v) {
+            Ok(r) => r,
+            Err(_) => self.root_tree_past_damage(id).await?,
+        };
         self.note_root(id, root);
         self.remember_root(id, root);
         Ok(root)

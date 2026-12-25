@@ -569,6 +569,43 @@ async fn a_generation_row_that_does_not_decode_is_reported_though_cached() {
     assert_clean(&w).await;
 }
 
+/// A root_tree row that does not decode is reported by `verify --full`, and
+/// by nothing else, even after the server computed the true root past it
+/// and keeps it in its cache; repair rewrites it. Both read the stored row.
+#[tokio::test]
+async fn a_root_tree_row_that_does_not_decode_is_reported_though_cached() {
+    let w = world().await;
+    let id = w.ids[2];
+    let good = row(&w, "root_tree", &id.0).await;
+    put_row(&w, "root_tree", &id.0, Bytes::from_static(b"bad")).await;
+    let server = Repo::new(w.repo.blobs().clone(), w.repo.meta().clone());
+    let root = server.root_tree(id).await.unwrap();
+    assert_eq!(root.as_bytes().to_vec(), good.to_vec());
+    assert_eq!(server.cached_root(id), Some(root));
+    let r = verify(&server, &full(), &Quiet).await.unwrap();
+    let p = only(&r, "derived_mismatch");
+    assert_eq!(p.kind.as_deref(), Some("root_tree"), "{:#?}", r.problems);
+    assert_eq!(p.changeset.as_deref(), Some(id.to_string().as_str()));
+    assert_eq!(r.problems.len(), 1, "{:#?}", r.problems);
+    let fixed = rederive(
+        &server,
+        &RederiveOptions {
+            kinds: vec!["root_tree"],
+            scope: Scope::All,
+            dry_run: false,
+            max_problems: 1000,
+            jobs: 4,
+            missing_only: false,
+        },
+        &Quiet,
+    )
+    .await
+    .unwrap();
+    assert_eq!(fixed.changed(), 1, "{:#?}", fixed.kind_reports);
+    assert_eq!(row(&w, "root_tree", &id.0).await, good);
+    assert_clean(&w).await;
+}
+
 #[tokio::test]
 async fn a_damaged_tip_row_is_found_by_the_default_sample() {
     let w = world().await;
