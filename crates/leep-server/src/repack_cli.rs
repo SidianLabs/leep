@@ -61,6 +61,12 @@ pub struct RepackArgs {
     repack_leave_segments_loose: super::Switch,
 }
 
+/// How long the command waits for the repack lock of a filesystem store.
+/// A running server's sweep holds it a moment at each tick of its
+/// background repack (every 5 s by default); a repack or merge of its own
+/// holds it far longer, and is then reported as before.
+const LOCK_WAIT: Duration = Duration::from_secs(5);
+
 /// The blob stores that can hold packs.
 enum Target {
     Fs(FsBlobStore),
@@ -197,6 +203,7 @@ pub async fn run_repack(meta: &str, blobs: &str, args: RepackArgs) -> anyhow::Re
         mark: true,
         // Segment blobs stay loose, where GC deletes them outright (ADR 0108).
         leave_loose: super::leave_segments_loose(args.repack_leave_segments_loose),
+        lock_wait: LOCK_WAIT,
         ..RepackOptions::default()
     };
     let walk = Walk {

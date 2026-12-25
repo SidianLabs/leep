@@ -378,6 +378,89 @@ async fn a_sweep_removes_temp_files_and_packs_without_an_index_and_waits_for_the
     assert!(!empty.path().join(PACKS_DIR).exists());
 }
 
+/// A store with two land packs, and the planned merge of both, waiting up
+/// to `wait` for the lock; `busy` counts the times it found it held.
+async fn merge_waiting(
+    wait: Duration,
+) -> (
+    tempfile::TempDir,
+    FsBlobStore,
+    RepackOptions,
+    Arc<std::sync::atomic::AtomicUsize>,
+    tokio::sync::mpsc::UnboundedReceiver<()>,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = FsBlobStore::new(dir.path());
+    land_packs(&store, &tags(0, 2)).await;
+    let ids = store
+        .pack_sizes()
+        .unwrap()
+        .into_iter()
+        .map(|p| p.id)
+        .collect();
+    let busy = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let seen = busy.clone();
+    let opts = RepackOptions {
+        lock_wait: wait,
+        hook: Some(Arc::new(move |s| {
+            if s == RepackStep::LockBusy {
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = tx.send(());
+            }
+            Ok(())
+        })),
+        ..planned(ids)
+    };
+    (dir, store, opts, busy, rx)
+}
+
+/// A server's sweep holds the lock a moment: an operator's repack that
+/// waits for it goes on once it is let go. The wait is far longer than the
+/// test, and the lock is let go only once the repack has found it held, so
+/// nothing depends on the machine's speed.
+#[tokio::test]
+async fn a_repack_waits_for_a_lock_let_go_within_its_wait() {
+    let (_dir, store, opts, busy, mut rx) = merge_waiting(Duration::from_secs(600)).await;
+    let lock = crate::repack::take_repack_lock(store.packs.dir()).unwrap();
+    let s = store.clone();
+    let task = tokio::spawn(async move { s.repack_publish(Vec::new(), opts).await });
+    rx.recv().await.unwrap();
+    drop(lock);
+    let p = task
+        .await
+        .unwrap()
+        .expect("the repack, once the lock is let go");
+    assert!(busy.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+    p.finish().await.unwrap();
+}
+
+/// A lock held past the wait (another repack, or a server's merge) gets
+/// the error it got without one; with no wait (the server's own work) it
+/// is not asked for again.
+#[tokio::test]
+async fn a_repack_gives_up_on_a_lock_held_past_its_wait() {
+    let (_dir, store, opts, busy, _rx) = merge_waiting(Duration::from_millis(200)).await;
+    let lock = crate::repack::take_repack_lock(store.packs.dir()).unwrap();
+    let err = store.repack_publish(Vec::new(), opts).await.err().unwrap();
+    assert!(
+        matches!(&err, Error::Conflict(m) if m.contains("another repack is running")
+            && m.contains("waited 200 ms")),
+        "{err}"
+    );
+    assert!(busy.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+
+    let (_dir2, store2, opts, busy, _rx) = merge_waiting(Duration::ZERO).await;
+    let lock2 = crate::repack::take_repack_lock(store2.packs.dir()).unwrap();
+    let err = store2.repack_publish(Vec::new(), opts).await.err().unwrap();
+    assert!(
+        matches!(&err, Error::Conflict(m) if m == "another repack is running on this blob store"),
+        "{err}"
+    );
+    assert_eq!(busy.load(std::sync::atomic::Ordering::SeqCst), 0);
+    drop((lock, lock2));
+}
+
 #[tokio::test]
 async fn an_object_store_merge_retires_its_packs_and_the_sweep_deletes_them_later() {
     let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
