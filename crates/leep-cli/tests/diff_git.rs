@@ -153,6 +153,24 @@ impl Git {
         out
     }
 
+    /// Whether `git ARGS` succeeds.
+    fn ok(&self, dir: &Path, args: &[&str]) -> bool {
+        Command::new("git")
+            .current_dir(dir)
+            .env("GIT_CONFIG_GLOBAL", self.empty.path())
+            .env("GIT_CONFIG_SYSTEM", self.empty.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("HOME", self.home.path())
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .args(["-c", "core.autocrlf=false", "-c", "core.quotePath=false"])
+            .args(args)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    }
+
     /// A repository holding `tree`, committed.
     fn repo(&self, tree: &[Spec]) -> tempfile::TempDir {
         let d = tempfile::tempdir().unwrap();
@@ -539,4 +557,226 @@ fn files_of(dir: &Path) -> Vec<(PathBuf, String, Vec<u8>)> {
     }
     out.sort();
     out
+}
+
+/// An example of docs/CLI.md, "The diff format": its name, the files
+/// before and after, and whether it is printed with `--binary`.
+struct Example {
+    name: &'static str,
+    before: Vec<Spec>,
+    after: Vec<Spec>,
+    binary: bool,
+}
+
+fn examples() -> Vec<Example> {
+    let ex = |name, before, after| Example {
+        name,
+        before,
+        after,
+        binary: false,
+    };
+    vec![
+        ex(
+            "edit",
+            vec![
+                ("notes.txt", R, b"one\ntwo\nthree\nfour\n"),
+                ("end.txt", R, b"first\nlast"),
+            ],
+            vec![
+                ("notes.txt", R, b"one\n2\nthree\nfour\n"),
+                ("end.txt", R, b"first\nfinal"),
+            ],
+        ),
+        ex(
+            "add-delete",
+            vec![("old.txt", R, b"old\n")],
+            vec![
+                ("hello.txt", R, b"hello\n"),
+                ("run.sh", X, b"#!/bin/sh\necho hi\n"),
+                ("empty.txt", R, b""),
+            ],
+        ),
+        ex(
+            "rename",
+            vec![
+                (
+                    "guide.md",
+                    R,
+                    b"# Guide\n\nStep one.\nStep two.\nStep three.\n",
+                ),
+                ("logo.txt", R, b"(o)\n"),
+            ],
+            vec![
+                (
+                    "docs/guide.md",
+                    R,
+                    b"# Guide\n\nStep one.\nStep 2.\nStep three.\n",
+                ),
+                ("art/logo.txt", R, b"(o)\n"),
+            ],
+        ),
+        ex(
+            "mode",
+            vec![("build.sh", R, b"make\n")],
+            vec![("build.sh", X, b"make\n")],
+        ),
+        ex(
+            "link",
+            vec![("current", R, b"v2")],
+            vec![("current", L, b"v2")],
+        ),
+        ex(
+            "quoted",
+            vec![("tab\there.txt", R, b"a\n"), ("my notes.txt", R, b"a\n")],
+            vec![("tab\there.txt", R, b"b\n"), ("my notes.txt", R, b"b\n")],
+        ),
+        ex(
+            "binary",
+            vec![("icon.bin", R, b"\0\x01\x02")],
+            vec![("icon.bin", R, b"\0\x01\x03")],
+        ),
+        Example {
+            binary: true,
+            ..ex(
+                "binary-full",
+                vec![("icon.bin", R, b"\0\x01\x02")],
+                vec![("icon.bin", R, b"\0\x01\x03")],
+            )
+        },
+    ]
+}
+
+/// The ```diff blocks of docs/CLI.md, each after a `<!-- diff-example
+/// NAME -->` line, by name.
+fn doc_examples() -> std::collections::BTreeMap<String, String> {
+    let doc = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/CLI.md"))
+        .unwrap();
+    let mut out = std::collections::BTreeMap::new();
+    let mut lines = doc.split_inclusive('\n');
+    while let Some(line) = lines.next() {
+        let Some(name) = line
+            .trim_end()
+            .strip_prefix("<!-- diff-example ")
+            .and_then(|r| r.strip_suffix(" -->"))
+        else {
+            continue;
+        };
+        assert_eq!(lines.next(), Some("```diff\n"), "after {line}");
+        let mut body = String::new();
+        for l in lines.by_ref() {
+            if l == "```\n" {
+                break;
+            }
+            body.push_str(l);
+        }
+        assert!(
+            out.insert(name.to_string(), body).is_none(),
+            "two examples named {name}"
+        );
+    }
+    out
+}
+
+/// The text of a patch without the base85 lines of its binary literals,
+/// which hold zlib's output: the section says those bytes may change.
+fn without_literal_data(patch: &str) -> String {
+    let mut out = String::new();
+    let mut in_literal = false;
+    for line in patch.split_inclusive('\n') {
+        if line.starts_with("literal ") || line.starts_with("delta ") {
+            in_literal = true;
+            out.push_str(line);
+        } else if in_literal && line != "\n" {
+            continue;
+        } else {
+            in_literal = false;
+            out.push_str(line);
+        }
+    }
+    out
+}
+
+/// Each example of the section is what `leep diff` prints for it, byte
+/// for byte (bar the zlib data); `git apply --check` and `leep apply` take
+/// it, except the binary example without `--binary`, which both refuse.
+#[test]
+fn the_diff_format_section_shows_what_leep_prints() {
+    let doc = doc_examples();
+    let names: Vec<&str> = examples().iter().map(|e| e.name).collect();
+    assert_eq!(
+        doc.keys().map(String::as_str).collect::<Vec<_>>(),
+        {
+            let mut n = names.clone();
+            n.sort();
+            n
+        },
+        "docs/CLI.md has these examples"
+    );
+    let git = Git::new();
+    let mut wrong = Vec::new();
+    for e in examples() {
+        let mock = Mock::start();
+        let cache = tempfile::tempdir().unwrap();
+        let wc = working_copy(&mock, cache.path(), &e.before);
+        put(wc.path(), &e.after);
+        let mut args = vec!["diff"];
+        if e.binary {
+            args.push("--binary");
+        }
+        let ours = text(leep(cache.path(), wc.path(), &args));
+        if without_literal_data(&ours) != without_literal_data(&doc[e.name]) {
+            wrong.push(format!(
+                "<!-- diff-example {} -->\n```diff\n{ours}```\n",
+                e.name
+            ));
+            continue;
+        }
+        let file = tempfile::NamedTempFile::new().unwrap();
+        fs::write(file.path(), &doc[e.name]).unwrap();
+        let path = file.path().to_str().unwrap();
+        let takes = e.name != "binary";
+
+        let other = working_copy(&mock, cache.path(), &e.before);
+        let applied = leep_status(cache.path(), other.path(), &["apply", path]);
+        assert_eq!(applied, takes, "leep apply of example {}", e.name);
+        if takes {
+            let wanted = tempfile::tempdir().unwrap();
+            put(wanted.path(), &e.after);
+            assert_eq!(
+                files_of(other.path()),
+                files_of(wanted.path()),
+                "leep apply of example {}",
+                e.name
+            );
+        }
+        if let Some(git) = &git {
+            let repo = git.repo(&e.before);
+            let ok = git.ok(repo.path(), &["apply", "--check", path]);
+            assert_eq!(ok, takes, "git apply --check of example {}", e.name);
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "docs/CLI.md differs from what leep prints; leep prints:\n{}",
+        wrong.join("\n")
+    );
+}
+
+/// Whether `leep ARGS` succeeds.
+fn leep_status(cache: &Path, dir: &Path, args: &[&str]) -> bool {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_leep"));
+    for (k, _) in std::env::vars() {
+        if k.starts_with("LEEP_") {
+            c.env_remove(k);
+        }
+    }
+    c.current_dir(dir)
+        .env("LEEP_CACHE_DIR", cache)
+        .env("LEEP_AUTHOR", "tester")
+        .env("NO_COLOR", "1")
+        .args(args)
+        .output()
+        .unwrap()
+        .status
+        .success()
 }

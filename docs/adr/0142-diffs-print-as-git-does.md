@@ -47,6 +47,11 @@ as `git diff -M` prints it:
 - Hunks as before: 3 lines of context, no function name after `@@`, and
   `\ No newline at end of file`. A `---`/`+++` name with a space ends in a
   tab, as git writes it.
+- A file is binary when its content is not UTF-8 or holds a NUL byte
+  anywhere, as before this decision. git looks only for a NUL in the first
+  8000 bytes, so git prints Latin-1 text, for example, as lines where leep
+  prints `Binary files ... differ`. leep keeps its rule: its line diff
+  works on UTF-8 text.
 - A binary file without `--binary` is `Binary files a/P and b/P differ`,
   `/dev/null` for a missing side; with it, `GIT binary patch` and the two
   literal parts (new, then old), as before.
