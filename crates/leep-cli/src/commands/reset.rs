@@ -154,10 +154,10 @@ fn report(
         }));
     }
     for p in discarded {
-        outln!("discarded {p}");
+        outln!("discarded {}", crate::fmt::one_line(p));
     }
     for p in kept {
-        outln!("kept new file {p}");
+        outln!("kept new file {}", crate::fmt::one_line(p));
     }
     if hard {
         outln!(

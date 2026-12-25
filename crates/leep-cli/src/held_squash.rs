@@ -144,7 +144,7 @@ fn named(id: ChangesetId, subject: &Option<String>) -> String {
 
 impl RevertedSquash {
     /// The lines `leep restack` prints, each a note: the copies leave out
-    /// what the squash holds of the branch, and `other` reverted it since.
+    /// the commits the squash holds, and `other` reverted it since.
     /// `name` is the new ref.
     pub fn restack_lines(&self, other: &str, name: &str) -> Vec<String> {
         let (other, name) = (one_line(other), one_line(name));
@@ -157,8 +157,8 @@ impl RevertedSquash {
             } => vec![
                 format!(
                     "note: {other} reverted a squash this restack takes as holding the lower \
-                     ref's commits, {}, with {}, so the copies do not hold the changes that \
-                     squash landed",
+                     ref's commits, {}, with {}, so the copies hold the changes that squash \
+                     landed only if {other} got them again since",
                     named(*squash, squash_subject),
                     named(*revert, revert_subject),
                 ),

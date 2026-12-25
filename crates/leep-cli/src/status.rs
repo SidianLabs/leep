@@ -61,6 +61,35 @@ pub struct Status {
     /// Paths among `entries` that an ignore rule matches, listed because
     /// the merge or pick in progress created them: a commit takes them in.
     pub ignored: Vec<String>,
+    /// Files (and folders, with a trailing `/`) left out because their
+    /// name is not UTF-8, which a repository path must be: printed with
+    /// [`crate::fmt::os_name`], so each can be named but none stored.
+    /// Ignored ones are not listed.
+    pub not_utf8: Vec<String>,
+}
+
+/// Most names of [`Status::not_utf8`] a line names before it counts.
+pub const NOT_UTF8_NAMED: usize = 5;
+
+/// The line that says which files were left out for their names, or None.
+/// `what` is how the command puts it: "status", "the diff", "the commit".
+pub fn not_utf8_line(names: &[String], what: &str) -> Option<String> {
+    if names.is_empty() {
+        return None;
+    }
+    let mut shown: Vec<&str> = names
+        .iter()
+        .take(NOT_UTF8_NAMED)
+        .map(String::as_str)
+        .collect();
+    let more = names.len().saturating_sub(NOT_UTF8_NAMED);
+    let more = (more > 0).then(|| format!("and {more} more"));
+    shown.extend(more.as_deref());
+    Some(format!(
+        "warning: {what} leaves out {} whose name is not UTF-8, which leep cannot store: {}",
+        crate::fmt::plural(names.len(), "file"),
+        shown.join(", ")
+    ))
 }
 
 impl Status {
@@ -131,6 +160,18 @@ pub fn walk(
     prefixes: &[String],
     tracked: &BTreeMap<String, FileState>,
 ) -> Result<BTreeMap<String, Metadata>> {
+    walk_naming(root, prefixes, tracked, &mut Vec::new())
+}
+
+/// [`walk`], adding to `not_utf8` each file or folder it leaves out because
+/// its name is not UTF-8 and no ignore rule matches it (a folder once,
+/// with a trailing `/`: nothing below it can be stored).
+pub fn walk_naming(
+    root: &Path,
+    prefixes: &[String],
+    tracked: &BTreeMap<String, FileState>,
+    not_utf8: &mut Vec<String>,
+) -> Result<BTreeMap<String, Metadata>> {
     let ignore = load_ignore(root);
     let mut out = BTreeMap::new();
     // Each directory carries whether it is ignored: one is still walked when
@@ -168,6 +209,30 @@ pub fn walk(
         for entry in rd {
             let entry = entry?;
             let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                // Matched as the lossy name: a rule is UTF-8, and the bytes
+                // it cannot spell are none of its own.
+                let os = entry.file_name();
+                let lossy = os.to_string_lossy();
+                let rel = if dir.is_empty() {
+                    lossy.into_owned()
+                } else {
+                    format!("{dir}/{lossy}")
+                };
+                let md = entry.metadata()?;
+                let is_dir = md.is_dir();
+                if dir_ignored
+                    || ignore.matched(&rel, is_dir).is_ignore()
+                    || !(is_dir || is_recordable(&md))
+                {
+                    continue;
+                }
+                let shown = crate::fmt::os_name(&os);
+                let shown = if dir.is_empty() {
+                    shown
+                } else {
+                    format!("{}/{shown}", crate::fmt::one_line(&dir))
+                };
+                not_utf8.push(if is_dir { format!("{shown}/") } else { shown });
                 continue;
             };
             if name == DIR || name == ".git" {
@@ -328,7 +393,9 @@ pub fn fold_dir_case<V>(
 /// Compare the working directory with the materialized state.
 pub fn status(wc: &WorkCopy) -> Result<Status> {
     let prefixes = wc.prefixes();
-    let mut found = walk(&wc.root, &prefixes, &wc.state.files)?;
+    let mut not_utf8 = Vec::new();
+    let mut found = walk_naming(&wc.root, &prefixes, &wc.state.files, &mut not_utf8)?;
+    not_utf8.sort();
     // Files a merge or cherry-pick in progress created are its own, listed
     // even where an ignore rule matches them, so that the commit that ends
     // it keeps them as the other side has them.
@@ -407,7 +474,11 @@ pub fn status(wc: &WorkCopy) -> Result<Status> {
         .filter(|e| forced.contains(&e.path))
         .map(|e| e.path.clone())
         .collect();
-    Ok(Status { entries, ignored })
+    Ok(Status {
+        entries,
+        ignored,
+        not_utf8,
+    })
 }
 
 /// Renames among the files `st` reports deleted and added. Exact renames

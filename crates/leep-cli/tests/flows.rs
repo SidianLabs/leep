@@ -1098,11 +1098,16 @@ fn working_copy_status_and_diff_fold_renames() {
     let (text, found) = working_diff(&ctx, DiffArgs::default().threshold()).unwrap();
     assert_eq!(found.len(), 2);
     assert!(
-        text.contains("renamed: a.txt -> dir/a.txt (96%)\n"),
+        text.contains(
+            "diff --git a/a.txt b/dir/a.txt\nsimilarity index 96%\nrename from a.txt\n\
+             rename to dir/a.txt\nindex "
+        ),
         "{text}"
     );
     assert!(text.contains("--- a/a.txt\n+++ b/dir/a.txt\n") && text.contains("+extra"));
-    assert!(text.contains("renamed: b.txt -> c.txt (100%)\n"));
+    assert!(text.contains(
+        "diff --git a/b.txt b/c.txt\nsimilarity index 100%\nrename from b.txt\nrename to c.txt\n"
+    ));
     assert!(
         !text.contains("--- a/b.txt"),
         "an exact rename has no content diff"
@@ -1116,7 +1121,7 @@ fn working_copy_status_and_diff_fold_renames() {
     };
     assert_eq!(off.threshold(), None);
     let (text, found) = working_diff(&ctx, off.threshold()).unwrap();
-    assert!(found.is_empty() && !text.contains("renamed:"));
+    assert!(found.is_empty() && !text.contains("rename from"));
     assert!(text.contains("+++ /dev/null") && text.contains("--- /dev/null"));
 
     // A stricter threshold drops the edited one.
@@ -1149,7 +1154,10 @@ fn diff_between_revisions_sends_rename_params() {
     let resp = revisions_diff(&r, &f, &s, Some(50)).unwrap();
     assert_eq!(resp.renames.len(), 1);
     let text = diff_text(&r, &resp).unwrap();
-    assert!(text.starts_with("renamed: a.txt -> b.txt ("), "{text}");
+    assert!(
+        text.starts_with("diff --git a/a.txt b/b.txt\nsimilarity index "),
+        "{text}"
+    );
     assert!(text.contains("+tail"));
     let q = queries(&mock, "diff").pop().unwrap();
     assert!(
@@ -1169,7 +1177,64 @@ fn diff_between_revisions_sends_rename_params() {
     assert!(resp.renames.is_empty());
     assert!(!queries(&mock, "diff").pop().unwrap().contains("renames"));
     let text = diff_text(&r, &resp).unwrap();
-    assert!(!text.contains("renamed:") && text.contains("+++ /dev/null"));
+    assert!(!text.contains("rename from") && text.contains("+++ /dev/null"));
+}
+
+/// An exact rename and a change of mode only print no content, so the
+/// diff downloads none for them; an edited file is downloaded.
+#[test]
+fn a_diff_downloads_no_content_it_does_not_print() {
+    use leep_cli::commands::diff::{diff_text, revisions_diff};
+
+    let mock = Mock::start();
+    mock.seed(None, &[("other.txt", "x\n", FileKind::Regular)], &[]);
+    let (wc_dir, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let ctx = init_wc(&mock, wc_dir.path(), cache.path(), &[]).unwrap();
+    let a = long_text("moved");
+    let first = mock.seed_on(
+        "side",
+        None,
+        &[
+            ("a.txt", &a, FileKind::Regular),
+            ("run", "echo run\n", FileKind::Regular),
+            ("edit.txt", "one\n", FileKind::Regular),
+        ],
+        &[],
+    );
+    let second = mock.seed_on(
+        "side",
+        Some(first),
+        &[
+            ("b.txt", &a, FileKind::Regular),
+            ("run", "echo run\n", FileKind::Executable),
+            ("edit.txt", "two\n", FileKind::Regular),
+        ],
+        &["a.txt"],
+    );
+    let r = ctx.remote();
+    let resp = revisions_diff(&r, &first.to_string(), &second.to_string(), Some(50)).unwrap();
+    let blobs = |m: &Mock| {
+        m.data
+            .lock()
+            .unwrap()
+            .requests
+            .iter()
+            .filter(|q| q.contains("/blob"))
+            .count()
+    };
+    let before = blobs(&mock);
+    let text = diff_text(&r, &resp).unwrap();
+    assert!(
+        text.contains("rename from a.txt\nrename to b.txt\n")
+            && text.contains("old mode 100644\nnew mode 100755\n")
+            && text.contains("+two"),
+        "{text}"
+    );
+    assert_eq!(
+        blobs(&mock) - before,
+        2,
+        "only edit.txt's two sides are downloaded: {text}"
+    );
 }
 
 #[test]

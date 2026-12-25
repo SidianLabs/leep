@@ -533,14 +533,19 @@ fn plan(ctx: &Ctx, args: &RestackArgs) -> Result<Plan> {
         }
     };
     let subjects = copy.iter().map(|c| (*c, subject(c))).collect();
-    // One log read (and a merge base) within the lookups' limit, as merge's.
-    let reverted = crate::held_squash::reverted_squash(
-        ctx,
-        &found,
-        tip,
-        head,
-        crate::held_squash::Budget::start(),
-    );
+    // One log read (and a merge base) within the lookups' limit, as merge's;
+    // only when the copies leave out a commit the counted squash holds.
+    let reverted = counted
+        .filter(|c| squash_commit_left_out(&below(*c), &below_held, &on_target))
+        .and_then(|_| {
+            crate::held_squash::reverted_squash(
+                ctx,
+                &found,
+                tip,
+                head,
+                crate::held_squash::Budget::start(),
+            )
+        });
     let taken_ids = branch_log
         .iter()
         .map(|e| e.id)
@@ -564,6 +569,20 @@ fn plan(ctx: &Ctx, args: &RestackArgs) -> Result<Plan> {
         notes,
         name,
     })
+}
+
+/// Whether the copies leave out a commit the counted squash holds: one in
+/// `counted` (its commits) that is taken as held and is not on the target.
+/// With `--after ... --force` the commits taken may be none of them, and
+/// then a revert of that squash takes nothing from the copies.
+fn squash_commit_left_out(
+    counted: &HashSet<ChangesetId>,
+    taken: &HashSet<ChangesetId>,
+    on_target: &HashSet<ChangesetId>,
+) -> bool {
+    counted
+        .iter()
+        .any(|c| taken.contains(c) && !on_target.contains(c))
 }
 
 /// `h` and its ancestors among the branch's commits above the merge base.
@@ -1861,6 +1880,32 @@ mod tests {
         let want: HashSet<ChangesetId> = [1, 2, 3, 4].map(id).into();
         assert_eq!(got, want);
         assert_eq!(below(&by_id, id(1)), HashSet::from([id(1)]));
+    }
+
+    #[test]
+    fn the_note_needs_a_squash_commit_left_out() {
+        let set = |ns: &[u8]| -> HashSet<ChangesetId> { ns.iter().map(|n| id(*n)).collect() };
+        // The squash holds 1 and 2. Taken (left out) 1 and 2, or with
+        // --after 1 --force just 1: a commit it holds is left out.
+        assert!(squash_commit_left_out(
+            &set(&[1, 2]),
+            &set(&[1, 2, 3]),
+            &set(&[])
+        ));
+        assert!(squash_commit_left_out(&set(&[1, 2]), &set(&[1]), &set(&[])));
+        // With --force on a commit outside it (3), none of them is taken:
+        // the copies hold 1 and 2, so a revert of the squash takes nothing.
+        assert!(!squash_commit_left_out(
+            &set(&[1, 2]),
+            &set(&[3]),
+            &set(&[])
+        ));
+        // A commit the target has as it is was not left out by the copies.
+        assert!(!squash_commit_left_out(
+            &set(&[1, 2]),
+            &set(&[1, 2]),
+            &set(&[1, 2])
+        ));
     }
 
     fn plan(unconfirmed: bool) -> Plan {

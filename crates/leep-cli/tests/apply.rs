@@ -174,7 +174,10 @@ fn a_binary_diff_carries_every_change_to_another_working_copy() {
     change_everything(&a);
     let patch = a.patch_file(&["diff", "--binary"]);
     let text = fs::read_to_string(patch.path()).unwrap();
-    assert!(text.contains("renamed: c.txt -> d.txt"), "{text}");
+    assert!(
+        text.contains("rename from c.txt\nrename to d.txt\n"),
+        "{text}"
+    );
     assert!(text.contains("GIT binary patch"), "{text}");
 
     // --check writes nothing.
@@ -1108,7 +1111,7 @@ fn a_plain_diff_carries_empty_and_executable_files_and_mode_flips() {
     let text = fs::read_to_string(patch.path()).unwrap();
     assert_eq!(
         text,
-        "diff --git a/empty b/empty\ndeleted file mode 100644\n"
+        "diff --git a/empty b/empty\ndeleted file mode 100644\nindex e69de29..0000000\n"
     );
     ok(&d.run(&["apply", patch.path().to_str().unwrap()]));
     assert!(!d.path("empty").exists());

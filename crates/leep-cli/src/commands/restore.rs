@@ -423,13 +423,16 @@ fn report(ctx: &Ctx, d: &Discarded, source: Option<&str>) -> Result<()> {
         return print_json(d);
     }
     for p in &d.restored {
-        outln!("restored {p}");
+        outln!("restored {}", crate::fmt::one_line(p));
     }
     for p in &d.removed {
-        outln!("removed {p}");
+        outln!("removed {}", crate::fmt::one_line(p));
     }
     for p in &d.kept {
-        outln!("kept new file {p} (use --force to delete it)");
+        outln!(
+            "kept new file {} (use --force to delete it)",
+            crate::fmt::one_line(p)
+        );
     }
     let from = source.map(|s| format!(" from {s}")).unwrap_or_default();
     if d.restored.is_empty() && d.removed.is_empty() {

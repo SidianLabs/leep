@@ -1977,6 +1977,7 @@ mod tests {
             "\u{2066}a\u{2069}/\u{2028}b",
             "tab\there",
             "q\"uote\\",
+            "\x07\x08\x0b\x0c\r\n\x01\x7f",
             "שלום\u{200f}/é 🙂",
         ] {
             let quoted = crate::fmt::quote_path("a/", p);
@@ -2549,11 +2550,15 @@ diff --git a/g b/g\n--- a/g\n+++ b/g\n@@ -1 +1 @@\n-c\n+d\n";
     #[test]
     fn paths_leep_diff_quotes_read_back() {
         for path in ["tab\there", "nl\nx", "q\"uote", "back\\slash", "plain/é"] {
-            let text = crate::fmt::file_diff(
+            let text = crate::fmt::git_block(
+                path,
                 path,
                 Some((b"a\n", FileKind::Regular)),
                 Some((b"b\n", FileKind::Regular)),
-            );
+                None,
+                false,
+            )
+            .unwrap();
             assert_eq!(one(&text).new_path.as_deref(), Some(path), "{text}");
             let a = crate::fmt::quote_path("a/", path);
             let b = crate::fmt::quote_path("b/", path);
