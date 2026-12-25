@@ -167,10 +167,14 @@ echo "{\"tokens\":[$(sed -n 's/^entry: //p' alice.out),$(sed -n 's/^entry: //p' 
 ```
 
 Each `.out` file holds the token on its `token:` line; hand it to its user and
-delete the file. `--kind human` marks a person's token. Issue at least two
-people's tokens before you turn on review ([Review and owners](#review-and-owners)):
-nobody may approve their own change, nor one made by an agent they started,
-and agent tokens made with `--no-review` cannot review at all.
+delete the file. `--kind human` marks a token a person holds: their notes
+are trusted as a person's, and their lands get the headroom kept for people
+when agents fill a ref's queue ([Authentication](#authentication)).
+
+Issue at least two people's tokens before you turn on review ([Review and
+owners](#review-and-owners)): nobody may approve their own change, nor one
+made by an agent they started, and agent tokens made with `--no-review`
+cannot review at all.
 
 The server's defaults differ from the image's: it listens on
 `127.0.0.1:7070` and, without `LEEP_META`/`LEEP_BLOBS`, keeps SQLite and blobs

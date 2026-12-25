@@ -363,7 +363,8 @@ leep-server gen-token --name alice --role write --kind human > alice.out
 leep-server gen-token --name bob --role write --kind human > bob.out
 echo "{\"tokens\":[$(sed -n 's/^entry: //p' alice.out),$(sed -n 's/^entry: //p' bob.out)]}" > tokens.json
 LEEP_TOKENS_FILE=$PWD/tokens.json leep-server &     # http://127.0.0.1:7070, data in ./leep-data
-sleep 1; leep-server index-reviews && leep-server index-squash-holds   # once, after it made ./leep-data
+curl -so /dev/null --retry 20 --retry-connrefused --retry-delay 1 localhost:7070/v1/health   # waits until it is up
+leep-server index-reviews && leep-server index-squash-holds   # once, on a new store
 SERVER=http://127.0.0.1:7070
 sed -n 's/^token: //p' alice.out | leep auth login --server $SERVER --with-token
 ```
