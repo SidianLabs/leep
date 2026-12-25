@@ -1788,7 +1788,7 @@ fn renames_in_diff_status_and_log_follow() {
     assert!(!status.contains("D src/old_name.rs") && !status.contains("A lib/new_name.rs"));
     let diff = client.ok(&wc, &["diff"]);
     assert!(
-        diff.contains("renamed: src/old_name.rs -> lib/new_name.rs ("),
+        diff.contains("rename from src/old_name.rs\nrename to lib/new_name.rs\n"),
         "{diff}"
     );
     assert!(
@@ -1798,7 +1798,7 @@ fn renames_in_diff_status_and_log_follow() {
     assert!(diff.contains("+fn step_14() {}"), "{diff}");
     let off = client.ok(&wc, &["diff", "--no-renames"]);
     assert!(
-        !off.contains("renamed:") && off.contains("+++ /dev/null"),
+        !off.contains("rename from") && off.contains("+++ /dev/null"),
         "{off}"
     );
     let j = client.json(&wc, &["status"]);
@@ -1825,7 +1825,7 @@ fn renames_in_diff_status_and_log_follow() {
     let before = log["entries"][2]["id"].as_str().unwrap().to_string();
     let diff = client.ok(&wc, &["diff", &before, &rename_cs]);
     assert!(
-        diff.contains("renamed: src/old_name.rs -> lib/new_name.rs ("),
+        diff.contains("rename from src/old_name.rs\nrename to lib/new_name.rs\n"),
         "{diff}"
     );
     let v = client.json(&wc, &["diff", &before, &rename_cs]);
@@ -1833,7 +1833,7 @@ fn renames_in_diff_status_and_log_follow() {
     assert_eq!(v["renames"][0]["to"], "lib/new_name.rs");
     assert_eq!(v["renames"][0]["exact"], false);
     let strict = client.ok(&wc, &["diff", "-M=99", &before, &rename_cs]);
-    assert!(!strict.contains("renamed:"), "{strict}");
+    assert!(!strict.contains("rename from"), "{strict}");
 
     // History: the plain path log stops at the rename, --follow does not.
     let plain = client.json(&wc, &["log", "--path", "lib/new_name.rs"]);

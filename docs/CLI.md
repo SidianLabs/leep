@@ -935,6 +935,22 @@ revisions.
 per parent, the signers and the changed paths; `leep show -p REV` adds the
 patch, and with `--json` puts it in a `patch` field beside the changeset.
 
+The patch of `leep diff`, `leep show -p` and `leep review show --diff` is
+what `git diff -M` prints ([ADR 0142](adr/0142-diffs-print-as-git-does.md)),
+so `git apply` takes it as `leep apply` does. Each file starts with
+`diff --git a/P b/P`, then git's header lines: `old mode`/`new mode` (octal),
+`new file mode` or `deleted file mode`, `similarity index N%` with
+`rename from` and `rename to` for a detected rename (N is leep's score, which
+can differ from git's), and `index A..B MODE`, the git blob ids of the two
+sides, where the content changed. An exact rename or a change of mode only
+is its header lines alone, and downloads no content. A file that became a
+symbolic link, or a link that became a file, is a delete and an add of the
+same path. Hunks have 3 lines of context and no function name after `@@`.
+`leep diff --json` with a revision prints the server's answer (entries and
+renames, no file content downloaded); `--patch` (`-p`) adds the text as
+`patch`, and for the working copy, whose JSON holds the text as `diff`,
+adds the same text as `patch` too, so a script reads one field for both.
+
 To see the shape of a large change before reading it, `leep diff --stat`
 (with no revision, `REV` or `FROM TO`) prints git's `--stat` instead of
 the patch: one line per file with its changed-line count and a `+`/`-`
@@ -1797,13 +1813,13 @@ git format-patch -1 --binary --stdout | leep apply -
 
 `leep diff` prints `Binary files ... differ` for a binary file, which says
 nothing to apply; `--binary` carries the file whole instead (new side, then
-old, zlib and base85 as git writes them), and starts each file with a
-`diff --git` line and the mode of a new or deleted file. Without it, a
-patch with a binary change is refused. Plain `leep diff` writes that header
-too when a block needs it to say a mode: an empty file added or deleted
-(which has no hunk), or an executable or symbolic link added or deleted;
-then every block of the patch has one, so a block with no hunk never takes
-the next file's `---` line.
+old, zlib and base85 as git writes them), with that block's ids in full, as
+`git diff --binary` writes them. Without it, a patch with a binary change is
+refused. Every block starts with its `diff --git` line and says its modes,
+so an empty file added or deleted (which has no hunk) and an executable or
+symbolic link travel too. `leep apply` still reads the `renamed:` and
+`mode change` lines and the plain `---`/`+++` blocks that `leep diff` wrote
+before ADR 0142.
 
 A hunk applies where its old lines match exactly: at the line it names, or
 the nearest other place after the hunk before it, as when lines were added
@@ -1868,7 +1884,7 @@ with prefixes other than `a/` and `b/` (`diff.mnemonicPrefix`,
 `--src-prefix`) outside `--no-prefix`. A `renamed: ... (100%)` or `mode
 change` line with no hunk of its own (a pure rename, a mode flip) is
 followed by the next file's `---` line: other paths there start a block, as
-`leep diff` writes it; after a `diff --git` line or a rename under 100% they
+older `leep diff` wrote it; after a `diff --git` line or a rename under 100% they
 are refused. Where the other lines name both
 sides, the `diff --git` line must split into exactly those two paths. In a
 git block a `/dev/null` side needs its `new file mode` or

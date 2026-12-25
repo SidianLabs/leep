@@ -631,7 +631,10 @@ the pairs beside the unchanged `entries` when asked (`renames=true`), the CLI's
 working-copy `diff` and `status` run the same code, and `GET /v1/log` with
 `follow=true` continues a file's path log under its old name by detecting the
 rename at the changeset that created the file. Blame continues the same way
-(ADR 0065).
+(ADR 0065). `leep diff` prints a detected rename, and every other change, as
+`git diff -M` prints it, so `git apply` takes the patch ([ADR
+0142](adr/0142-diffs-print-as-git-does.md)); `leep status` and
+`log --follow` keep their `renamed: A -> B (N%)` lines.
 
 **Provenance queries.** `agent.*` keys in `extra` (see `EXTRA_AGENT_*`) are
 queryable without any new data on changesets. `GET /v1/log` takes `author`
