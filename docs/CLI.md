@@ -1653,8 +1653,11 @@ Every run first prints `Taking N commits of B as already on REV, the
 newest ID ("subject"), by ...`: those commits are left out, so a wrong H
 is seen before it matters. When REV has since reverted the squash that
 holds them, a note says so, as `leep merge` does (`reverted_squash` in
-`--json`, `--dry-run` too): the copies then lack those changes, and
-`leep revert ID` on the new ref brings them back. B's own commits are those above H that REV does
+`--json`, `--dry-run` too), only when those commits were taken by the
+squash (not with `--after ... --force`): the copies then hold those
+changes only if REV got them again since, and `leep revert ID` on the new
+ref brings them back. As for `leep merge`, the look covers REV's last 200
+changesets, so an older revert gets no note. B's own commits are those above H that REV does
 not hold. Then:
 
 - **Merges.** A merge in B is left out when each parent but the first is

@@ -533,14 +533,17 @@ fn plan(ctx: &Ctx, args: &RestackArgs) -> Result<Plan> {
         }
     };
     let subjects = copy.iter().map(|c| (*c, subject(c))).collect();
-    // One log read (and a merge base) within the lookups' limit, as merge's.
-    let reverted = crate::held_squash::reverted_squash(
-        ctx,
-        &found,
-        tip,
-        head,
-        crate::held_squash::Budget::start(),
-    );
+    // One log read (and a merge base) within the lookups' limit, as merge's;
+    // only when the squash's commits were taken as held.
+    let reverted = also.and_then(|_| {
+        crate::held_squash::reverted_squash(
+            ctx,
+            &found,
+            tip,
+            head,
+            crate::held_squash::Budget::start(),
+        )
+    });
     let taken_ids = branch_log
         .iter()
         .map(|e| e.id)

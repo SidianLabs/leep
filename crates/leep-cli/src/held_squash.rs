@@ -157,8 +157,8 @@ impl RevertedSquash {
             } => vec![
                 format!(
                     "note: {other} reverted a squash this restack takes as holding the lower \
-                     ref's commits, {}, with {}, so the copies do not hold the changes that \
-                     squash landed",
+                     ref's commits, {}, with {}, so the copies hold the changes that squash \
+                     landed only if {other} got them again since",
                     named(*squash, squash_subject),
                     named(*revert, revert_subject),
                 ),

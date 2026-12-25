@@ -1904,6 +1904,12 @@ fn a_restack_holds_what_the_merges_refusal_holds() {
         serde_json::json!({ "squash": s, "revert": r }),
         "{plan}"
     );
+    // Taking another commit with --force takes no squash: no note.
+    let forced = w
+        .leep
+        .json(&b, &["restack", "--dry-run", "--after", &m, "--force"]);
+    assert_eq!(forced["copy"], serde_json::json!([b1]), "{forced}");
+    assert!(forced.get("reverted_squash").is_none(), "{forced}");
     let out = sh(&w, &b, &way_out(&err));
     assert_ok(&out, "the printed way out");
     let said = stderr(&out);
