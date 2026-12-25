@@ -1257,6 +1257,54 @@ not, and such a squash never will be. A recorded squash counts only once
 the operator has run `leep-server index-squash-holds` (OPERATIONS.md,
 "Upgrading", step 6). A land's replay of a stack counts no squash.
 
+### Checking a land without landing it
+
+```sh
+leep land --check --ref main
+leep land --squash --check --ref main -m "area: what"
+```
+
+asks the server what the land would answer now (`POST /v1/land/check`,
+ADR 0060 section 3), and lands, stores and moves nothing. The land's own
+refusals here come first, as for the land. No land id is made and no state
+is saved; only `.leep/notices.json` may change, as with any command that
+polls notices. A land that got no answer is checked under its id, so the
+check answers what sending it again would.
+
+| Answer | Exit | Printed |
+|---|---|---|
+| It would land | 0 | `would land ID on REF; nothing landed`, with the head it would be rebased onto, and the members it would skip |
+| Nothing to land | 0 | the land's words; `--json` says `"would": "nothing"` |
+| A conflict | 5 | `would conflict with REF (now ID) in ...; nothing landed, no markers written` |
+| Refused (review, signature, scope, tag, missing ref) | 1 or 4 | the land's message and guidance after `would be refused:` |
+| With `--squash`: a missing signature when `--sign` is given, or a claim the server will not record | 1 | `this check cannot tell ...`: the land would sign the squash first, or store it without the claim and go on |
+| The server cannot check | 1 | `this server cannot check a land without landing it; nothing was sent` |
+
+`--json` prints the land's answer with `"check": true` and `"would"`
+(`"land"`, `"nothing"` or `"conflict"`), and `uncommitted` as the land does
+when files are uncommitted; `attempts` is 0, and a landed id the server
+names is the copy the land would make, not stored. Refusals are the usual
+error JSON. A server without `land-check` in its features is never
+sent the land instead.
+
+With `--squash` the squash is made here as the land would make it and sent
+in the body, not stored (`"squashed": {"stored": false}`). Its id holds the
+time it was made, so the land makes a squash with another id, and the copy
+the check names is not the one the land would make. A squash already
+recorded for this branch and target (one refused for review, say) is checked
+by its id, so a review of it counts. A new squash has no review yet: when
+the target needs one, the check says the land would store it first, then
+wait for its review. With `--sign` the key is loaded as for the land, so a
+key the land would refuse is refused, but nothing is signed: a refusal for
+a missing signature says the check cannot tell. When the server will not
+record what the squash holds (ADR 0129), the land stores the squash without
+that record and goes on; the check says it cannot tell the rest. Clean local merges of the target are not landed
+on the branch: the check says the land would put them there first, and in
+`--json` names `would_move_branch: {ref, from, to}`. To tell them from edited
+merges, the server makes each one again, as the land does. A clean one is the
+changeset already stored. For an edited one the server's clean merge is
+stored, unreferenced, before the check refuses, as before the land refuses.
+
 ### Restacking a branch
 
 ```sh

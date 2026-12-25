@@ -265,6 +265,7 @@ fn land_fast_forward_rebase_and_conflict() {
     let land_args = LandArgs {
         target_ref: None,
         create: false,
+        check: false,
     };
 
     // A fast-forwards.
@@ -580,7 +581,8 @@ mod auth {
                 &mut ctx,
                 &LandArgs {
                     target_ref: None,
-                    create: false
+                    create: false,
+                    check: false,
                 }
             )
             .unwrap(),
@@ -944,6 +946,7 @@ mod signing {
             &LandArgs {
                 target_ref: None,
                 create: false,
+                check: false,
             },
         )
         .unwrap_err();
@@ -977,6 +980,7 @@ mod signing {
             &LandArgs {
                 target_ref: None,
                 create: false,
+                check: false,
             },
         )
         .unwrap_err();
@@ -998,7 +1002,8 @@ mod signing {
                 &mut ctx,
                 &LandArgs {
                     target_ref: None,
-                    create: false
+                    create: false,
+                    check: false,
                 }
             )
             .unwrap(),
@@ -1412,7 +1417,8 @@ fn branch_create_switch_land_and_delete() {
             &mut ctx,
             &LandArgs {
                 target_ref: None,
-                create: false
+                create: false,
+                check: false,
             }
         )
         .unwrap(),
@@ -2276,6 +2282,7 @@ fn a_land_text_conflict_keeps_the_executable_bit() {
     let land_args = LandArgs {
         target_ref: None,
         create: false,
+        check: false,
     };
     // Writing an existing file keeps its mode, so both edits stay 755.
     write(&wcs[0], "run.sh", "#!/bin/sh\necho A\n");

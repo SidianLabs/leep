@@ -233,7 +233,8 @@ fn clean_merge_makes_a_two_parent_local_commit_that_lands() {
             &mut ctx,
             &LandArgs {
                 target_ref: None,
-                create: false
+                create: false,
+                check: false,
             }
         )
         .unwrap(),
@@ -343,6 +344,7 @@ fn merge_conflict_writes_markers_then_commit_records_both_parents() {
             &LandArgs {
                 target_ref: None,
                 create: false,
+                check: false,
             },
         )
         .unwrap_err(),
@@ -411,7 +413,8 @@ fn merge_conflict_writes_markers_then_commit_records_both_parents() {
             &mut ctx,
             &LandArgs {
                 target_ref: None,
-                create: false
+                create: false,
+                check: false,
             }
         )
         .unwrap(),
@@ -559,6 +562,7 @@ fn merge_binary_conflict_keeps_our_file_and_blocks_until_resolved() {
             &LandArgs {
                 target_ref: None,
                 create: false,
+                check: false,
             },
         )
         .unwrap_err(),
@@ -738,7 +742,8 @@ fn rebase_without_an_argument_goes_onto_the_target_head() {
             &mut ctx,
             &LandArgs {
                 target_ref: None,
-                create: false
+                create: false,
+                check: false,
             }
         )
         .unwrap(),
@@ -873,7 +878,8 @@ fn cherry_pick_copies_one_change_onto_the_base() {
             &mut ctx,
             &LandArgs {
                 target_ref: None,
-                create: false
+                create: false,
+                check: false,
             }
         )
         .unwrap(),
