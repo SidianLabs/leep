@@ -388,6 +388,28 @@ fn stops_are_noted() {
     assert!(err.contains("new_reason\\u{1b}[31m"), "{err}");
 }
 
+/// A stop two pages carry (a version the server put back at a page's end)
+/// is printed once, and listed once in `--json`.
+#[test]
+fn a_stop_on_two_pages_is_noted_once() {
+    let mut pages = history();
+    let stop = LineLogStop {
+        changeset: info(1, "x").id,
+        reason: "too_many_parents".into(),
+    };
+    pages[0].stops = vec![stop.clone()];
+    pages[1].stops = vec![stop];
+    let env = Env::new(Some(pages));
+    let out = env.run(&["log", "-L", "2,3:src/lib.rs"]);
+    assert!(out.status.success());
+    let err = text(&out.stderr);
+    assert_eq!(err.matches("ends at").count(), 1, "{err}");
+    assert!(err.contains("past its fourth"), "{err}");
+    let out = env.run(&["--json", "log", "-L", "2,3:src/lib.rs"]);
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["stops"].as_array().unwrap().len(), 1, "{v}");
+}
+
 #[test]
 fn messages_and_paths_are_escaped() {
     let mut e = entry(
@@ -422,7 +444,8 @@ fn an_entry_without_its_text_names_the_change() {
     let id = &e.changeset.id.to_string()[..12];
     assert!(
         stdout.contains(&format!(
-            "src/lib.rs: lines -1,20000 +1,20000 changed, too many to show here; `leep show -p {id}` shows the change"
+            "src/lib.rs: lines -1,20000 +1,20000 changed; the text is left out, too large to send\n\
+             see it with: leep diff {id} -- src/lib.rs\n"
         )),
         "{stdout}"
     );

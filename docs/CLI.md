@@ -941,11 +941,12 @@ diff in the format of `leep diff` ("The diff format"): `diff --git`, the
 `---` and `+++` lines (`/dev/null` where the file was created, the old name
 across a rename), and a hunk per changed part of the range that holds the
 whole part, its unchanged lines as context. An entry too large to send
-whole (over 10,000 lines or 1 MiB) prints its line numbers and the `leep
-show -p` that shows it. Where the server stopped following a line of
-history early (a version that is not text, over 16 MiB or 1,000,000
-lines, or too many merges and lines at once), a note on stderr names the
-changeset and why.
+whole (over 10,000 lines or 1 MiB) prints its line numbers, says that
+its text is left out, and names the `leep diff ID -- PATH` that shows it.
+Where the server stopped following a line of history early (a version
+that is not text, over 16 MiB or 1,000,000 lines, a merge's parents past
+its fourth, or too many merges and lines at once), a note on stderr names
+the changeset and why, once even when two pages report it.
 
 `-n` counts entries and the server stops walking once it has them; the
 CLI asks page after page until then and stops with an error if the server

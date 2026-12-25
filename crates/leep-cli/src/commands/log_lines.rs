@@ -146,12 +146,14 @@ fn stop_reason(reason: &str) -> String {
         "too_large" => "a version there is over 16 MiB".into(),
         "walk_limit" => "the server's bound on merges and renames followed".into(),
         "too_many_lines" => "too many lines of history open at once".into(),
+        "too_many_parents" => "a merge's parents past its fourth are not followed".into(),
         other => one_line(other),
     }
 }
 
 /// What prints for an entry whose text the server left out (too large to
-/// send): the parts' numbers, and where to see the change.
+/// send): that it is left out, the parts' numbers, and the diff that
+/// shows the change.
 fn omitted(e: &LineLogEntry) -> String {
     let parts: Vec<String> = e
         .ranges
@@ -163,9 +165,14 @@ fn omitted(e: &LineLogEntry) -> String {
             )
         })
         .collect();
+    let path = one_line(e.path.as_str());
+    let paths = match &e.from {
+        Some(f) => format!("{} {path}", one_line(f.as_str())),
+        None => path.clone(),
+    };
     format!(
-        "{}: lines {} changed, too many to show here; `leep show -p {}` shows the change\n",
-        one_line(e.path.as_str()),
+        "{path}: lines {} changed; the text is left out, too large to send\n\
+         see it with: leep diff {} -- {paths}\n",
         parts.join(" "),
         short(e.changeset.id)
     )
@@ -211,7 +218,13 @@ pub fn log_lines(r: &Remote, args: &LogArgs, spec: &str) -> Result<i32> {
             .client
             .log_lines(&id, &path, range, ask, after.as_deref())?;
         entries.extend(page.entries);
-        stops.extend(page.stops);
+        // A version put back at a page's end may carry a stop the next
+        // page reports again.
+        for s in page.stops {
+            if !stops.contains(&s) {
+                stops.push(s);
+            }
+        }
         next = match page.next {
             // A cursor that does not move on would ask for the same page
             // for ever.

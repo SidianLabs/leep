@@ -213,7 +213,8 @@ lines"); no version is downloaded, except the file at `REV` once for
   built from the ranges the server sent: a hunk per part holding the whole
   part, as `git log -L` prints it, its paths quoted and its messages
   escaped as `leep log` and `leep diff` do. An entry sent without its text
-  prints its numbers and `leep show -p ID`.
+  prints its numbers, a line saying the text is left out, and
+  `leep diff ID -- PATH`. A stop two pages carry is printed once.
 - `-n` counts entries and is the page size asked for, so the server stops
   walking at it. A cursor answered with itself stops the CLI with an
   error after it prints what came. Nothing is written but the output, so
