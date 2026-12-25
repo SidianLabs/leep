@@ -890,7 +890,9 @@ async fn failing_lease_reads_keep_lands_on_the_leader() {
     }
     // How many reads a seed makes depends on scheduling; across the sweep
     // the case must have been exercised.
-    assert!(failed_reads > 0, "no lease read failed");
+    if crate::fault_tests::sweeping() {
+        assert!(failed_reads > 0, "no lease read failed");
+    }
 }
 
 /// Store faults, lost and reset forwards, and a leader killed or paused at
