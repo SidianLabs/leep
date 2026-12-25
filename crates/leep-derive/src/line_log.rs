@@ -336,7 +336,7 @@ impl Walk<'_> {
 
 /// What one version's step came to.
 enum Stepped {
-    Done(Option<LineLogEntry>),
+    Done(Option<Box<LineLogEntry>>),
     /// Not taken: it would pass the page's bound on bytes, time or answer
     /// size (the label). The version stays open for the next page.
     Later(&'static str),
@@ -475,7 +475,7 @@ impl Repo {
                 Stepped::Done(entry) => {
                     stats.visited += 1;
                     metrics::counter!("leep_line_log_versions_total").increment(1);
-                    entries.extend(entry);
+                    entries.extend(entry.map(|e| *e));
                 }
                 Stepped::Later(why) => {
                     w.spans.insert(i, spans);
@@ -733,14 +733,14 @@ async fn step(w: &mut Walk<'_>, i: usize, spans: &[(u32, u32)], first: bool) -> 
         .filter(|u| renamed && base == Some(u.0))
         .map(|u| w.g.nodes[u.0].info.path.clone())
         .filter(|p| *p != path);
-    Ok(Stepped::Done(Some(LineLogEntry {
+    Ok(Stepped::Done(Some(Box::new(LineLogEntry {
         changeset: w.repo.info(cs).await?,
         path,
         from,
         created: !had_parents,
         text_omitted: omitted,
         ranges,
-    })))
+    }))))
 }
 
 /// The parent spans a version's spans come from, through one diff.
