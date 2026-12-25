@@ -2174,7 +2174,9 @@ pub struct Notice {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub changeset: Option<ChangesetId>,
     /// A crowded path: at least this many sessions overlap it, reported
-    /// once instead of one notice each.
+    /// once instead of one notice each. `review_ref`: how many files the
+    /// two refs share, counted within each ref's first 2,000 changed paths
+    /// (ADR 0140).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub count: Option<u64>,
     /// `possible_duplicate`: `task_key` or `similar`.

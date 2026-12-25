@@ -1484,3 +1484,79 @@ async fn an_import_during_a_collect_keeps_the_head_it_sets() {
     assert_eq!(repo.meta().get_ref("main").await.unwrap(), Some(head));
     assert_main_is_stored(&repo).await;
 }
+
+/// An export that creates its repository puts HEAD on the exported branch,
+/// not on the machine's `init.defaultBranch`, so a clone checks it out. A
+/// repository that existed keeps the HEAD its user chose.
+#[tokio::test]
+async fn an_export_puts_a_new_head_on_its_branch_and_keeps_a_chosen_one() {
+    let blobs = Arc::new(MemoryBlobStore::new());
+    let meta = Arc::new(MemoryMetaStore::new());
+    let repo = Repo::new(blobs, meta);
+    let make = |parent: Option<ChangesetId>, name: &'static str| {
+        let repo = repo.clone();
+        async move {
+            let data = Bytes::from(format!("{name}\n"));
+            let content = repo.put_blob(data.clone()).await.unwrap();
+            repo.create_changeset(Changeset {
+                parents: parent.into_iter().collect(),
+                author: "agent".into(),
+                timestamp: 0,
+                message: name.into(),
+                changes: BTreeMap::from([(
+                    RepoPath::new(format!("{name}.txt")).unwrap(),
+                    FileChange::Modify {
+                        content,
+                        kind: FileKind::Regular,
+                        size: data.len() as u64,
+                    },
+                )]),
+                extra: BTreeMap::new(),
+            })
+            .await
+            .unwrap()
+        }
+    };
+    let a = make(None, "a").await;
+    let b = make(Some(a), "b").await;
+
+    let out = tempfile::tempdir().unwrap();
+    let bare = out.path().join("out.git");
+    // A name that is nobody's default branch.
+    export(&repo, a, &bare, "trunk", &ExportOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        git(&bare, &["symbolic-ref", "HEAD"]).trim(),
+        "refs/heads/trunk"
+    );
+    git(out.path(), &["clone", "-q", "out.git", "work"]);
+    let work = out.path().join("work");
+    assert_eq!(
+        git(&work, &["rev-parse", "--abbrev-ref", "HEAD"]).trim(),
+        "trunk"
+    );
+    assert_eq!(std::fs::read_to_string(work.join("a.txt")).unwrap(), "a\n");
+
+    // The user points HEAD elsewhere; the next export leaves it there.
+    git(&bare, &["symbolic-ref", "HEAD", "refs/heads/other"]);
+    let r = export(&repo, b, &bare, "trunk", &ExportOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        git(&bare, &["symbolic-ref", "HEAD"]).trim(),
+        "refs/heads/other"
+    );
+    assert_eq!(
+        git(&bare, &["rev-parse", "refs/heads/trunk"]).trim(),
+        r.head.unwrap().to_string()
+    );
+
+    // A branch git cannot name creates no repository.
+    let none = out.path().join("none.git");
+    let err = export(&repo, a, &none, "bad..name", &ExportOptions::default())
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("bad..name"), "{err}");
+    assert!(!none.exists());
+}

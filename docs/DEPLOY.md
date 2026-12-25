@@ -31,11 +31,46 @@ docker build -t leep:dev \
 docker run --rm leep:dev --version   # leep-server 0.0.1 (source f47f7c6806b9, built 2026-12-12)
 ```
 
-Outside Docker, set the same variables for `cargo build`. A `leep` or
+Outside Docker, set the same variables for `cargo build`. A build you deploy
+or hand to someone else is labelled with the checkout's own base, after
+checking that the checkout holds nothing uncommitted, and is built in a
+target directory of its own:
+
+```sh
+leep --json status | jq -e '.changes == [] and .merging == null and .picking == null'
+# false: not clean, see below; build only after it prints true
+src=$(leep --json status | jq -er .base)   # if this fails, stop: $src is then "null"
+export CARGO_TARGET_DIR=$(mktemp -d)
+LEEP_BUILD_SOURCE="$src" \
+  cargo build --release --locked -p leep-server -p leep-cli -p leep-git -p leep-mcp
+"$CARGO_TARGET_DIR/release/leep-server" --version   # leep-server 0.0.1 (source <the base>)
+```
+
+The binaries are in `$CARGO_TARGET_DIR/release`. Run the lines in one
+shell, so that the later steps can find them there.
+
+The label is the id of the changeset the checkout is based on, so it says
+nothing about files changed on disk: a checkout that is not clean gives a
+binary that the label misnames. Commit the changes, or put the files back
+(`leep restore PATH...`, and `--force` for new files), and finish the merge
+or pick in progress, then check again. Do not label such a build with the base
+id. Take the id from the checkout you build. Neither `main` nor the id you
+meant to check out will do, because the checkout may stand elsewhere.
+Two checkouts that share one target directory share build output, which
+cargo reuses by file times, so a build can carry output, and a label, made
+for the other checkout. For a build you deploy or label, use one target
+directory per checkout, or a new one per build as above. A shared directory
+is fine for everyday builds and tests.
+
+A `leep` or
 `leep-server` built in a Leep checkout without `LEEP_BUILD_SOURCE` names the
 checkout's base changeset instead in `--version`:
 `leep 0.0.1 (checkout f47f7c6806b9)`,
-`leep-server 0.0.1 (checkout f47f7c6806b9)`. Such a server's `leep_build_info`
+`leep-server 0.0.1 (checkout f47f7c6806b9)`. Whether a build has
+that label is settled when the build script first runs in a target
+directory, not at each build: a target directory that first built the
+sources without a `.leep` (an unpacked archive, another checkout) goes on
+giving no label. Such a server's `leep_build_info`
 still shows `source="unknown"`: a checkout is no source label. Nor does it say
 whether the checkout had uncommitted changes, so label what you distribute.
 `leep merge-base f47f7c6806b9 REV` tells whether the build holds changeset REV
@@ -109,6 +144,9 @@ cargo build --release --locked -p leep-server -p leep-cli -p leep-git -p leep-mc
 sudo install -m 0755 target/release/leep-server target/release/leep \
   target/release/leep-git target/release/leep-mcp /usr/local/bin/
 ```
+
+For a labelled build, build as the top of this page says, then, in the same
+shell, install from `$CARGO_TARGET_DIR/release` instead of `target/release`.
 
 Create a database and a role (Postgres 14 or newer, tested on 16; the server
 creates its tables on first start), and issue tokens before the first start so
@@ -1143,6 +1181,17 @@ or run `--undo`. The causes:
 - More than 64 reviews are of changesets that are no longer stored: restore
   those changesets from a backup and run it again, or leave it; lands then go
   on looking every reviewer up.
+- A review row does not decode: it has no index row, so the index is not
+  marked complete, and a marker an earlier run left is taken away. Lands go
+  on looking every reviewer up, and one that meets the row is refused with a
+  message naming the reviewer. That reviewer gives the verdict again, which
+  rewrites the row; then run it again.
+
+**After upgrading to a version from 2026-12-25 or later, run
+`index-reviews` once more.** An older build skipped a review row that does
+not decode and marked the index complete anyway; until this version's
+`index-reviews` runs, decisions trust that marker and do not see such a
+review.
 
 Exit 2 means it could not run; the feature may be recorded and the guard set.
 Run it again, or run `--undo`.
