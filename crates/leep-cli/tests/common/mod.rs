@@ -73,6 +73,10 @@ pub struct Data {
     /// Hold every `GET /v1/log/{id}` this long, like a server that accepts
     /// the request and is slow to answer it.
     pub log_delay: Option<std::time::Duration>,
+    /// Hold only full `GET /v1/log/{id}` requests (no `fields=summary`)
+    /// this long: what the merge's revert lookup reads, and not what its
+    /// equal-tree look reads.
+    pub full_log_delay: Option<std::time::Duration>,
     /// Answer `squashes=1` merge-base requests like a server that counts
     /// squashes (ADR 0129): `bases` names every best common ancestor, where
     /// a squash in [`Data::squash_holds`] holds what it names. Off, the
@@ -1904,8 +1908,12 @@ async fn log(
     Path(id): Path<String>,
     RawQuery(raw): RawQuery,
 ) -> axum::response::Response {
-    let delay = s.lock().unwrap().log_delay;
-    if let Some(t) = delay {
+    let (delay, full) = {
+        let d = s.lock().unwrap();
+        (d.log_delay, d.full_log_delay)
+    };
+    let summary = raw.as_deref().is_some_and(|q| q.contains("fields=summary"));
+    if let Some(t) = delay.or(full.filter(|_| !summary)) {
         tokio::time::sleep(t).await;
     }
     let mut d = s.lock().unwrap();

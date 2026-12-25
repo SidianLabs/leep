@@ -24,8 +24,14 @@ cargo run -p leep-server -- \
   --meta "sqlite:///tmp/leep/meta.db?mode=rwc" \
   --blobs file:///tmp/leep/blobs
 ```
-Check that `curl -s localhost:7070/v1/health` prints `"ok"`. Run `leep-server --help`
-for the authoritative flags, since they may have changed since this was written.
+Check that `curl -s localhost:7070/v1/health` prints `"ok"`. On a new store,
+run these once, with the same `--meta` and `--blobs` (until the second has
+run, merges say they `do not count what squashes hold yet`):
+```sh
+cargo run -q -p leep-server -- index-reviews --meta "sqlite:///tmp/leep/meta.db?mode=rwc" --blobs file:///tmp/leep/blobs
+cargo run -q -p leep-server -- index-squash-holds --meta "sqlite:///tmp/leep/meta.db?mode=rwc" --blobs file:///tmp/leep/blobs
+```
+Run `leep-server --help` for the authoritative flags, since they may have changed since this was written.
 
 ## Client smoke test
 
