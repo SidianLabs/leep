@@ -126,7 +126,7 @@ pub fn run(ctx: &mut Ctx, args: &MergeArgs) -> Result<i32> {
         let what = format!("merging {}", crate::fmt::one_line(name));
         let branch = ctx.wc.config.target_ref.clone();
         match crate::stacked::check(ctx, base, other, fork, counted, false) {
-            crate::stacked::Outcome::Clear => {}
+            crate::stacked::Outcome::Clear | crate::stacked::Outcome::Held { .. } => {}
             crate::stacked::Outcome::Unchecked(line) => eprintln!("warning: {line}"),
             o => {
                 // The way out starts from the target by name only when it
