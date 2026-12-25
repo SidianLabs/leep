@@ -990,6 +990,10 @@ holds one target dir (a few GB with the settings below) only while it runs.
   builds outside such a loop does the same: `export
   CARGO_TARGET_DIR=$(mktemp -d)/target` when it starts, `rm -rf` of that
   directory when it finishes, and never a directory another agent uses.
+  These target dirs are for checks. Build a binary you deploy or label in
+  a target dir of its own, from a clean checkout, as
+  [DEPLOY.md](DEPLOY.md) says (labelling builds). Output reused from
+  another checkout can carry that checkout's label, or no label.
 - **`CARGO_INCREMENTAL=0`.** Incremental caches only pay off when the same
   crate is rebuilt in small steps; CI builds each version once, and the
   caches are most of the growth.
