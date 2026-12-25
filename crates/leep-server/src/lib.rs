@@ -2242,10 +2242,17 @@ async fn land_gate(
     target_ref: &str,
     tip: ChangesetId,
 ) -> ApiResult<Option<Response>> {
-    if let Some(refused) = agents::ref_scope(who, target_ref, "land on") {
+    if let Some(refused) = land_ref_gate(who, target_ref) {
         return Ok(Some(refused));
     }
     agents::path_scope(repo, who, target_ref, tip).await
+}
+
+/// The ref half of [`land_gate`], which needs no store: a land check asks
+/// it before it reads the body's squash, so a token that may not land on
+/// the ref costs no tree and gets 403 whatever the body holds.
+fn land_ref_gate(who: Option<&auth::Principal>, target_ref: &str) -> Option<Response> {
+    agents::ref_scope(who, target_ref, "land on")
 }
 
 /// `POST /v1/land/check` (ADR 0060 section 3): what `POST /v1/land` would
@@ -2260,6 +2267,9 @@ async fn land_check(
 ) -> ApiResult<Response> {
     let req: leep_core::api::LandCheckRequest = parse_json(&body)?;
     let land = req.land;
+    if let Some(refused) = land_ref_gate(who.as_ref(), &land.target_ref) {
+        return Ok(refused);
+    }
     let repo = repo.with_land_policy_replaced(config.land_policy.clone());
     let check = repo.land_check();
     if let Some(squash) = req.squash {
@@ -2277,7 +2287,8 @@ async fn land_check(
             .await?;
     }
     // Read through the check, so a staged squash is judged as the stored
-    // one would be, with its creator.
+    // one would be, with its creator. The ref is asked again: cheap, and
+    // the land's gate stays one function.
     if let Some(refused) = land_gate(
         &check.repo(),
         who.as_ref(),

@@ -341,6 +341,23 @@ async fn a_squash_in_the_body_is_checked_unstored() {
     other["changeset"] = serde_json::json!(w.mine);
     let r = post(&w.app, "/v1/land/check", Some(WRITE), other).await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
+
+    // A token that may not land on the ref is refused before the body's
+    // squash is read: 403 for a false claim and for a body that names
+    // another changeset alike, as for a true one.
+    let mut other = body("main", &wrong, tip);
+    for b in [body("main", &wrong, tip), body("main", &squash, tip), {
+        other["changeset"] = serde_json::json!(w.mine);
+        other
+    }] {
+        let r = post(&w.app, "/v1/land/check", Some(SCOPED), b).await;
+        assert_eq!(
+            r.status,
+            StatusCode::FORBIDDEN,
+            "{}",
+            String::from_utf8_lossy(&r.body)
+        );
+    }
 }
 
 #[tokio::test]

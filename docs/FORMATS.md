@@ -1961,8 +1961,9 @@ one the land would make and is not stored, nor is the merged text a
 conflict's `clean` names. `moved` and `skipped` are as for a land;
 `notices` is always absent. Refusals have the land's statuses and codes
 (scopes, policy, tag, `green/`, missing ref, `land_id_reused`); a squash
-whose claim does not hold is 400 as `POST /v1/changesets?squash_of=` is. It
-needs a write token and is the `land_check` read class: 503 `unavailable`
+whose claim does not hold is 400 as `POST /v1/changesets?squash_of=` is,
+unless the token may not land on the ref: that 403 comes first, whatever the
+body holds. It needs a write token and is the `land_check` read class: 503 `unavailable`
 with `Retry-After` and `Leep-Refused: read-class` when the class is full.
 `GET /v1/ready` lists `land-check` in `features`. Nothing stored and no
 existing endpoint or field changed; a client checks only on a server that
