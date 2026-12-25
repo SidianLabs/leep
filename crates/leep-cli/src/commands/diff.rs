@@ -9,10 +9,12 @@ use leep_core::rename::RenameOptions;
 use leep_core::{ChangesetId, FileKind};
 use serde::Serialize;
 
+use super::diff_functions::{file_text, files_items, items_text, FileItems};
 use super::restore::{repo_spec, within};
 use super::{print_json, Ctx, Remote};
 use crate::error::{CliError, ErrorKind, Result};
 use crate::fmt::{file_stat, git_block, short, stat_text, stat_totals, FileStat};
+use crate::source_items;
 use crate::state::normalize_prefix;
 use crate::status::{read_content, status, working_renames, Change};
 use crate::term;
@@ -58,6 +60,12 @@ pub struct DiffArgs {
     /// file; for the working copy, `patch` is the text `diff` holds.
     #[arg(short = 'p', long, conflicts_with = "stat")]
     pub patch: bool,
+    /// List the items (functions, impl blocks, types) each file's changed
+    /// lines fall in, instead of the patch; with `--stat`, under each
+    /// file's line; with `--json`, as `functions`. Rust only: other files
+    /// say `unknown` (ADR 0143).
+    #[arg(long)]
+    pub functions: bool,
     /// Only this file or directory (relative to the current directory);
     /// repeat for more. Same as paths after `--`.
     #[arg(long = "path", value_name = "PATH")]
@@ -87,6 +95,8 @@ pub struct View {
     pub binary: bool,
     /// `--patch`: the text in the JSON too.
     pub patch: bool,
+    /// `--functions`: the items the changed lines fall in.
+    pub functions: bool,
     pub filter: PathFilter,
 }
 
@@ -163,6 +173,7 @@ impl View {
             stat: args.stat,
             binary: args.binary,
             patch: args.patch,
+            functions: args.functions,
             filter: PathFilter::from_args(ctx, &raw)?,
         })
     }
@@ -368,6 +379,16 @@ impl Item {
         .map_err(|e| CliError::user(format!("{}: {e}", crate::fmt::one_line(&self.path))))
     }
 
+    /// The old side's bytes: `None` for a file added.
+    pub fn old_bytes(&self) -> Option<&[u8]> {
+        side(&self.old).map(|(d, _)| d)
+    }
+
+    /// The new side's bytes: `None` for a file deleted.
+    pub fn new_bytes(&self) -> Option<&[u8]> {
+        side(&self.new).map(|(d, _)| d)
+    }
+
     pub fn stat(&self) -> FileStat {
         file_stat(
             &self.path,
@@ -405,18 +426,50 @@ fn print_items(json: bool, items: &[Item], view: &View) -> Result<i32> {
     // Everything is read: a pager may stay open for hours, and must not keep
     // commands in this working copy waiting.
     crate::wc_lock::release();
+    let functions = || -> Vec<FileItems> { files_items(items) };
     if view.stat {
         let stats: Vec<FileStat> = items.iter().map(Item::stat).collect();
         if json {
-            print_json(&StatOut::new(&stats))?;
+            let mut v = serde_json::to_value(StatOut::new(&stats))?;
+            if view.functions {
+                v["functions"] = serde_json::to_value(functions())?;
+            }
+            print_json(&v)?;
         } else if !stats.is_empty() {
-            term::page(&stat_text(&stats, STAT_WIDTH), false)?;
+            let text = stat_text(&stats, STAT_WIDTH);
+            let text = match view.functions {
+                true => stat_with_items(&text, &functions()),
+                false => text,
+            };
+            term::page(&text, false)?;
+        }
+        return Ok(0);
+    }
+    // Text only: `--json --functions` is printed by the caller.
+    if view.functions {
+        let text: String = functions().iter().map(file_text).collect();
+        if !text.is_empty() {
+            term::page(&text, false)?;
         }
         return Ok(0);
     }
     let text = patch_text(items, view.binary)?;
     term::page(&term::diff(&text), false)?;
     Ok(0)
+}
+
+/// git's stat with each file's items under its line ([`items_text`]); the
+/// stat has one line per file, in order, then the totals.
+fn stat_with_items(stat: &str, files: &[FileItems]) -> String {
+    let mut out = String::new();
+    for (k, line) in stat.lines().enumerate() {
+        out.push_str(line);
+        out.push('\n');
+        if let Some(f) = files.get(k) {
+            out.push_str(&items_text(f));
+        }
+    }
+    out
 }
 
 /// The patch of `items`, as `git diff` prints it.
@@ -434,6 +487,10 @@ fn working_copy(ctx: &Ctx, view: &View) -> Result<i32> {
         let mut v = serde_json::json!({ "diff": text, "renames": renames });
         if view.patch {
             v["patch"] = v["diff"].clone();
+        }
+        if view.functions {
+            let files: Vec<FileItems> = files_items(&items);
+            v["functions"] = serde_json::to_value(files)?;
         }
         if !not_utf8.is_empty() {
             v["not_utf8"] = serde_json::json!(not_utf8);
@@ -579,17 +636,30 @@ pub fn view_diff(
 
 fn print_diff(r: &Remote, resp: &DiffResponse, view: &View) -> Result<i32> {
     if r.json && !view.stat {
-        if view.patch {
-            let text = patch_text(&diff_items(r, resp)?, view.binary)?;
+        if view.patch || view.functions {
             let mut v = serde_json::to_value(resp)?;
-            v["patch"] = serde_json::Value::String(text);
+            let items = match view.patch {
+                true => diff_items(r, resp)?,
+                false => function_items(r, resp)?,
+            };
+            if view.patch {
+                v["patch"] = serde_json::Value::String(patch_text(&items, view.binary)?);
+            }
+            if view.functions {
+                let files: Vec<FileItems> = files_items(&items);
+                v["functions"] = serde_json::to_value(files)?;
+            }
             print_json(&v)?;
         } else {
             print_json(resp)?;
         }
         return Ok(0);
     }
-    print_items(r.json, &diff_items(r, resp)?, view)
+    let items = match (view.functions, view.stat) {
+        (true, false) => function_items(r, resp)?,
+        _ => diff_items(r, resp)?,
+    };
+    print_items(r.json, &items, view)
 }
 
 /// Ask the server for `FROM TO`; `None` threshold asks without renames.
@@ -614,6 +684,22 @@ pub fn diff_items(r: &Remote, resp: &DiffResponse) -> Result<Vec<Item>> {
     let fetch = |f: &Option<FileInfo>| -> Result<Content> {
         match f {
             Some(f) => Ok(Some((r.cache.fetch(r.client, &f.content)?, f.kind))),
+            None => Ok(None),
+        }
+    };
+    items(resp, fetch)
+}
+
+/// [`diff_items`] for `--functions` alone: only files it can read are
+/// downloaded; any other's sides are left empty, and it says `unknown`
+/// for them without looking.
+fn function_items(r: &Remote, resp: &DiffResponse) -> Result<Vec<Item>> {
+    let fetch = |f: &Option<FileInfo>| -> Result<Content> {
+        match f {
+            Some(f) if source_items::known_language(f.path.as_str()) => {
+                Ok(Some((r.cache.fetch(r.client, &f.content)?, f.kind)))
+            }
+            Some(f) => Ok(Some((Vec::new(), f.kind))),
             None => Ok(None),
         }
     };

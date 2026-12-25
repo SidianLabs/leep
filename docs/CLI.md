@@ -957,6 +957,52 @@ as the two diff algorithms differ. `--json --stat` prints
 `{files: [{path, added, removed, from?, bytes?}], files_changed,
 insertions, deletions}`, `added` and `removed` null for a binary file.
 
+To see which functions a change touches before reading it, `leep diff
+--functions` (with no revision, `REV`, `FROM TO` or `A...B`) prints, in
+place of the patch, each changed file and under it the items its changed
+lines fall in ([ADR 0143](adr/0143-diff-functions-read-rust-with-a-parser.md)):
+
+```
+src/client.rs
+    added    fn after_unanswered_attempt
+    deleted  fn expect_route_after_attempt
+    changed  impl Client > fn land_reply_resending
+    changed  mod tests > fn a_404_without_the_route_header
+    outside  (changed lines in no item)
+src/fresh.rs (new file)
+    added    fn fresh
+docs/CLI.md
+    unknown  (no finder for this kind of file)
+```
+
+An item is a function (free, in an impl or in a trait), an impl block, a
+trait, a module, a struct, enum or union, a const, static or type alias,
+or a macro, named by its path from the outermost item; an impl names its
+type without generics. Its lines include its doc comments and attributes.
+An item is listed when a changed line falls in it, the innermost item only:
+a removed line is looked up in the old file (under the old name of a
+renamed file), an added one in the new. It is `added` when the old file has
+no item of that path, `deleted` when the new one has none, and `changed`
+otherwise; a function that only moved shows as the diff shows it, a change
+at both places. Changed lines in no item (a `use` line, a module's doc) are
+`outside`. Two items of one path in a file, such as two `cfg` variants of
+one function, are not paired: each is listed once per side it changed on,
+with its lines. Only Rust (`.rs`) is read. Any other file, and a Rust file
+that is binary, over 1 MiB, too deeply nested to parse safely, or does not
+parse, says `unknown` and why; it never changes the exit code. Items made
+by a macro are not seen. Names are escaped for the terminal as paths are.
+With `--stat`, each file's items follow its stat line. `--json
+--functions` adds `functions`, beside the stat's fields, the patch or the
+working copy's `diff`: one object per file, `{path, from?, file
+("added", "deleted", "renamed", "changed"), unknown (null or the reason),
+items: [{item, kind, status, old: [A,B] | null, new: [A,B] | null,
+repeated}], hunks: [{old_start, old_lines, new_start, new_lines, items,
+outside}], outside}`, `items` and `hunks` null when `unknown` is set. A
+hunk's numbers are those of its `@@` line in the patch, and its `items`
+index the file's `items`, so a script reads both together; the patch text
+itself is unchanged. For revisions, `--functions` alone downloads only the
+Rust files.
+
 Paths after `--` limit the diff to those files or directories, as in
 `leep diff REV -- crates/leep-cli docs/CLI.md`; `--path PATH` (repeatable)
 does the same. The `--` can be left out: `leep diff src/main.rs` shows the
