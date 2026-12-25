@@ -531,6 +531,25 @@ Memory grows with the history and is not bounded: about 2-3 MiB more per
 10,000 changesets, the sets of rows and nodes compared. Peak RSS was not
 measured.
 
+**How it grows with the history** (2026-12-24). Two more soak stores, made
+for this by `leep-soak` (50 agents, `--think 2s`, Postgres, release build)
+and verified by its final step, on an 8 vCPU machine with 7 GB RAM,
+run alone:
+
+| Swarm | Changesets | `verify --full --rehash` | Per changeset |
+|---|---|---|---|
+| 3 minutes | 6,551 | 165 s | 25.2 ms |
+| 9 minutes | 19,532 | 588 s | 30.1 ms |
+
+Three times the changesets took 3.6 times as long: the time per changeset
+grows with the store, by about 0.38 ms for each 1,000 changesets in it.
+The soak's final-step limit is fitted to these two (`leep-soak`,
+`final_limit.rs`): 22.75 ms a changeset plus 0.377 ms for each 1,000 in
+the store, which gives 364 s for the 13,148 above, 10% over the 332 s
+measured there. The verify of the 6,551-changeset store restored into
+SQLite took 113 s; its final backup 12 s and restore 10 s; the last
+invariant check, in the harness, 2 s at 6,551 and 10 s at 19,532.
+
 ## Backup and restore
 
 `leep-server backup`, `backup-verify` and `restore` (ADR 0026,

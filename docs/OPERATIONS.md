@@ -222,6 +222,11 @@ measured until the response head is ready, not until the body is streamed.
 | `leep_duplicate_sessions_flagged_total` | counter | `by` = `task_key`, `similar`, `words` | `possible_duplicate` notices said: the same task key, a declared title and approach at least 60% alike, or sharing most of their telling words unless each names its own part of the tree (ADR 0096). |
 | `leep_notices_followed_total` | counter | `level` | Notices followed within 10 minutes: the session's declared scope and claims stopped covering the path the notice was about, or the session ended. Against `leep_overlap_notices_total` it is the share of notices agents act on; a level that is almost never followed is noise (design F.3). |
 | `leep_notices_omitted_total` | counter | `reason` = `timeout`, `error`, `full` | Parts of notices left out of an answer: the path, `landed` or duplicate part took over 150 ms (`timeout`; 2 s for an overlaps query) or failed (`error`), or the server's memory of said notices was full (`full`, 100,000 sessions, purged of expired entries at most once a minute). The other parts still came, and the answers themselves were unaffected; a steady `timeout` rate means the coordination store, or the history reads of `landed`, are slow. |
+| `leep_review_overlaps_omitted_total` | counter | `reason` = `timeout`, `error`, `busy`, `shutdown`, `queue_full` | Review overlap work left undone (ADR 0140): a land's `review_ref` notices took over 50 ms (`timeout`) or a ref's paths could not be read (`error`, once per head; that ref is left out for five minutes, then tried again), the background stopped because foreground reads held every `log_filtered` permit (`busy`) or the server was stopping (`shutdown`), or over 1,024 refs waited (`queue_full`). Answers are unaffected; a steady `timeout` rate means the landed refs' diffs are slow. |
+| `leep_review_overlaps_misses_total` | counter | none | Review refs a land or `GET /v1/refs/{name}/overlaps` could not compare because their paths were not held, and queued. High after a restart; steadily high means `--review-overlap-cache-bytes` is too small for the open refs. |
+| `leep_review_overlaps_computed_total` | counter | none | Review refs' changed paths worked out (one merge base and one diff each). |
+| `leep_review_overlaps_cache_bytes` | gauge | none | Bytes the review overlap cache holds, at most `--review-overlap-cache-bytes`. |
+| `leep_review_overlaps_cache_entries` | gauge | none | Review refs the overlap cache holds. |
 | `leep_notes_added_total` | counter | `trust` = `agent`, `human`; `kind` = `finding`, `gotcha`, `decision`, `howto` | Notes written (`POST /v1/notes`, ADR 0098). `trust` is the writing token's `kind`. |
 | `leep_notes_refused_total` | counter | `reason` = `too_many`, `rate`, `daily`, `invalid`, `supersede`, `lock`, `report_rate`, `endorse_forbidden`, `endorse_conflict`, `endorse_other` | Notes and reports refused (`report_rate`: a principal that hid 30 notes by reports in the last hour, 429): the principal had 200 open (`too_many`, 400) or wrote 30 in the last hour (`rate`, 429) or 100 in the last day (`daily`, 429), the text, anchor or kind was bad (`invalid`; also a path not at the revision), or the note it superseded was another's or no longer open (`supersede`). `lock` counts a note write (`POST /v1/notes`, a supersession included), a report or an endorsement refused with 503 `note-lock` after waiting 2 s: for a write, on another write of the same principal or on the note's row; for a report or an endorsement, on the note's row (safe to retry; a steady rate means writes are stuck behind one another). A steady `rate` or `too_many` from one token is a runaway or hostile writer: look at its notes (`leep note list --principal NAME`). |
 | `leep_notes_reported_total` | counter | `effect` = `hidden`, `counted` | Notes reported: an open agent note nobody endorsed is hidden at once (`hidden`), as is a human or endorsed one reported by a human owner of its path; any other report of those, or of one already closed, is only counted. Many `hidden` reports of one principal's notes are a reason to revoke them (`leep-server notes revoke`). The reporter is not a label (unbounded); each report is an INFO log line `note reported` with `note`, `reporter` and `effect`, and a hidden note records `reported_by`. |
@@ -611,7 +616,7 @@ to 30 s searches were CPU queueing.
 
 | Flag / env | Default | What it bounds |
 |---|---|---|
-| `--read-concurrency CLASS=N\|off` / `LEEP_READ_CONCURRENCY` (comma-separated) | `search` = half the cores, at least 1; `blame` = the cores, at least 2; `log_filtered` = twice `blame` (on two cores: 1, 2 and 4) | Requests of a class running at once. Repeatable; a later setting of a class wins. `search` is `GET /v1/search/{rev}` and `POST /v1/context` (ADR 0097: one permit covers the whole pack, its searches, path logs, last-change reads, ref checks and culprits, which then take no `log_filtered` permit; a pack scans at most 128 MiB of blobs, four 32 MiB searches, against a plain search's 256 MiB, and ends within 2 s; with `search=off` only the per-token rates bound packs); `blame` is `GET /v1/blame/{id}`; `log_filtered` is `GET /v1/log/{id}` with a non-empty `path`, an `author` or an `extra`, `GET /v1/last-change/{id}` (ADR 0074), and `GET /v1/refs/{name}/checks` and `.../culprits` (ADR 0091). `land_check` and `diff_large` accept only `off`, which is what the server does for them; a number for one of them stops startup. |
+| `--read-concurrency CLASS=N\|off` / `LEEP_READ_CONCURRENCY` (comma-separated) | `search` = half the cores, at least 1; `blame` = the cores, at least 2; `log_filtered` = twice `blame` (on two cores: 1, 2 and 4) | Requests of a class running at once. Repeatable; a later setting of a class wins. `search` is `GET /v1/search/{rev}` and `POST /v1/context` (ADR 0097: one permit covers the whole pack, its searches, path logs, last-change reads, ref checks and culprits, which then take no `log_filtered` permit; a pack scans at most 128 MiB of blobs, four 32 MiB searches, against a plain search's 256 MiB, and ends within 2 s; with `search=off` only the per-token rates bound packs); `blame` is `GET /v1/blame/{id}`; `log_filtered` is `GET /v1/log/{id}` with a non-empty `path`, an `author` or an `extra`, `GET /v1/last-change/{id}` (ADR 0074), `GET /v1/refs/{name}/checks` and `.../culprits` (ADR 0091), and `GET /v1/refs/{name}/overlaps` (ADR 0140). `land_check` and `diff_large` accept only `off`, which is what the server does for them; a number for one of them stops startup. |
 | `--search-pool-permits N\|off` / `LEEP_SEARCH_POOL_PERMITS` | a quarter of `--meta-pool-size`, at least 1 (4 for a pool of 16) | Directory opens of all searches that read the metadata store at once. Each holds up to two connections, so searches together hold at most half of the pool and lands and ref reads keep the rest. |
 
 - A search, blame or filtered log that finds every permit of its class in
@@ -4416,11 +4421,18 @@ can move a little between runs (a miss that cannot go on returns an
 error, and what follows depends on test order), so run it again before
 adding a line for a new site. The tests in `eager.txt`
 assume stored trees and run in a second pass without forced lazy
-creation; `skip.txt` lists the tests it does not run, each with why. A
+creation; `skip.txt` lists the tests it leaves out, each with why, and
+`#[ignore]` tests do not run either. A
 name in either that is not a test fails the run, as does a second pass
 that ran fewer tests than `eager.txt` lists. Memory stores only, about an
-hour on 8 cores; `LEEP_SWEEP_TIMEOUT` bounds each pass (default `2h`). It
-reports and is not a required check yet.
+hour on 8 cores; `LEEP_SWEEP_BUILD_TIMEOUT` bounds the listing, which
+builds the tests (default `1h`), and `LEEP_SWEEP_TIMEOUT` each pass
+(default `2h`).
+The Lazy-read sweep workflow (`.github/workflows/lazy-read-sweep.yml`)
+runs it every night, and by hand from the Actions tab, never on a push; it
+is not a required check. A failed night keeps the `--keep` directory as
+the artifact `lazy-read-sweep-<run>`: `unlisted` names the sites no line
+allows, `sites` every site logged, `lazy.log` and `eager.log` the tests.
 
 ```sh
 scripts/lazy-read-sweep.sh --keep /tmp/sweep   # sites.log, lazy.log, eager.log kept
@@ -4521,7 +4533,7 @@ history's depth.
 | `--max-blob-store-ratio`, `--auto-repack-max-age` | 0.9, 2m | Most `leep_blob_store_size_ratio` (blob store bytes over the bytes they hold) in the second half, after the server's first automatic delta repack (not judged if none ran): the repack keeps up (ADR 0101). The second is passed to the server so the repack runs within a short soak |
 | `--baseline`, `--max-regression` | none, 1.5 | Compare p99 and throughput with an earlier `report.json` |
 | `--no-fail-fast` | off | Keep running after the first violation: the agents go on, and so do the invariant rounds, each checking again |
-| `--final-step-timeout` | 20m | Longest each final step may run: the last check, verify, the final backup and its restore. Past it the step is killed, after `pg_stat_activity` (on Postgres) and two stack dumps a minute apart (`eu-stack` or `gdb`, when installed) go to `final-<step>-*`, in at most 5 minutes; the run fails with `final_step_timeout` |
+| `--final-step-timeout` | from the changesets | Longest each final step may run: the last check, verify, the final backup and its restore. Unset, it follows the changesets in the store when the swarm stops (below); given, it wins. Past it the step is killed, after `pg_stat_activity` (on Postgres) and two stack dumps a minute apart (`eu-stack` or `gdb`, when installed) go to `final-<step>-*`, in at most 5 minutes; the run fails with `final_step_timeout` |
 
 **Size `--think` to the machine.** Lands to one ref are replayed one after
 another in the server (in batches, ADR 0032), so a ref takes only as many lands
@@ -4571,6 +4583,29 @@ changing either limit.
 
 ### Reading the report
 
+**The final steps' limit follows the history.** `verify --full --rehash`
+reads every changeset in the store, so its time grows with the run, and a
+little faster than the count: on 8 vCPUs with the default blame budget,
+25.2 ms a changeset at 6,551 and 30.1 ms at 19,532 (`docs/PERFORMANCE.md`,
+"A soak store"). When the swarm stops, the soak counts the rows of the
+store's `changesets` table and gives each final step four times what that
+verify is expected to take (22.75 ms a changeset plus 0.377 ms for each
+1,000 changesets in the store, fitted to those two), and at least 10
+minutes: 11 minutes for 6,551 changesets, 24 for 13,148, 39 for 19,532,
+6 hours 43 minutes for 100,000. Four times leaves room for a runner half
+as fast and a busy disk; a verify that hangs, or has become four times
+slower than expected, still fails with `final_step_timeout`. Below about
+6,000 changesets the 10-minute floor decides. A store that cannot be
+counted (a run against `--server`, or a count that fails) gets 20
+minutes. `--final-step-timeout` overrides it all. Before the final steps
+the log has the count, each step's limit and the verifies' expected time,
+and a line as each step starts.
+
+**A run stopped by a violation says so** before the final steps, with the
+second it stopped at and the violation (`the run stopped early, at 41s of
+120s, on a violation: [...]`), since those steps can take long; the report
+has it under `stopped_early` and `summary.txt` in a `stopped` line.
+
 `summary.txt` and `report.json` are written twice: when the swarm stops,
 with `"result": "pending"` (or `fail`) and `"final_steps": "pending"`, and
 again after the final steps, with `"final_steps": "done"`. A job killed
@@ -4582,12 +4617,15 @@ the step and how long it has taken.
 
 The Soak workflow fits the hosted runners' six hours: a 355-minute job,
 the build bounded at 40 minutes, and a plan step that budgets five final
-steps of `--final-step-timeout` 20m plus up to 5 minutes each for the
-stack dumps and `pg_stat_activity` of one that runs out, evidence 10
-minutes, setup and a margin. That leaves the swarm at most 163 minutes; a
-longer `duration` is shortened to it with a warning, and one that is not
-of the form `2h`, `45m`, `90s` or `1h30m` (up to four digits a unit) is
-refused.
+steps of 20 minutes plus up to 5 minutes each for the stack dumps and
+`pg_stat_activity` of one that runs out, evidence 10 minutes, setup and a
+margin. That leaves the swarm at most 163 minutes; a longer `duration` is
+shortened to it with a warning, and one that is not of the form `2h`,
+`45m`, `90s` or `1h30m` (up to four digits a unit) is refused. The
+workflow does not pass `--final-step-timeout`: each step's limit follows
+the changesets, and a run whose final steps outgrow the budget is cut by
+the job's timeout, leaving the `pending` report and a log that names the
+step it was in and that step's limit.
 
 `summary.txt` is printed at the end and has the lines to read first:
 throughput (lands per second), client land latency (p50, p95, p99, max),
@@ -4618,7 +4656,7 @@ What fails a run, and what to do:
 | `policy`, `land_rejected`, `release` | Signing and review did not behave: an unsigned or unreviewed land was accepted, or a good one refused |
 | `verify` | `leep-server verify --full --rehash` over the stores after the swarm stopped found a problem: the message names the first ones. Run it by hand on the kept data (see Verify and repair) |
 | `final_check` | The final check, with the swarm stopped, ended without completing and without a violation of its own: the end state is unchecked, so the run does not pass |
-| `final_step_timeout` | A final step ran past `--final-step-timeout` and was killed. Read the `final-*` stack dumps for where it waited (for the final check, which runs in the harness, they are of the server), and `final-*-pg_stat_activity.json` for what the database was doing |
+| `final_step_timeout` | A final step ran past its limit (four times the expected verify for the changesets in the store, at least 10 minutes, or `--final-step-timeout`) and was killed: it hung, or became much slower. The `final steps` line of `summary.txt` has the limit, the count and what each step took. Read the `final-*` stack dumps for where it waited (for the final check, which runs in the harness, they are of the server), and `final-*-pg_stat_activity.json` for what the database was doing |
 
 **A missing tree.** When a violation names `tree <hash>` (an answer the
 harness did not expect, a gc that failed), or is a 500 while `server.log`

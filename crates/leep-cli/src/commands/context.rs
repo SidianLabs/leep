@@ -443,6 +443,7 @@ mod tests {
                         path: Some(evil.into()),
                         other_path: Some(evil.into()),
                         task_key: None,
+                        paths: Vec::new(),
                     },
                 },
             }],

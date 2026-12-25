@@ -1159,4 +1159,107 @@ mod tests {
             .unwrap();
         assert!(check_reach_rows(&r).await.is_err());
     }
+
+    /// A ref move's rescue window ([`Repo::scan_window`]) and the mark's
+    /// (`window_originals`) follow one rule, by parent hops: on random
+    /// histories deeper than `LANDED_COPY_SCAN`, with side branches merged
+    /// in, the chains the move rescues are those the mark keeps.
+    #[tokio::test]
+    async fn a_ref_moves_window_is_the_marks() {
+        for seed in 1..=6u64 {
+            let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+            let mut below = |n: usize| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x % n as u64) as usize
+            };
+            let r = repo();
+            let mut made = 0u32;
+            let mut add = |r: Repo, parents: Vec<ChangesetId>| {
+                made += 1;
+                let message = format!("{seed} {made}");
+                async move {
+                    r.create_changeset(leep_core::Changeset {
+                        parents,
+                        author: "t".into(),
+                        timestamp: 1_700_000_000,
+                        message,
+                        changes: Default::default(),
+                        extra: Default::default(),
+                    })
+                    .await
+                    .unwrap()
+                }
+            };
+            let mut ids = vec![add(r.clone(), vec![]).await];
+            let mut tip = ids[0];
+            let mut rows = Vec::new();
+            for _ in 0..1_600 {
+                let new = if below(15) == 0 {
+                    let mut side = ids[ids.len() - 1 - below(ids.len().min(60))];
+                    for _ in 0..5 + below(35) {
+                        side = add(r.clone(), vec![side]).await;
+                        ids.push(side);
+                    }
+                    add(r.clone(), vec![tip, side]).await
+                } else {
+                    add(r.clone(), vec![tip]).await
+                };
+                ids.push(new);
+                tip = new;
+                // A copy of a changeset outside the history, now and then
+                // a copy of a copy, or of one in the history.
+                if below(8) == 0 {
+                    let from = ids[below(ids.len())];
+                    let to = add(r.clone(), vec![]).await;
+                    rows.push((from, to));
+                    if below(3) == 0 {
+                        let further = if below(2) == 0 {
+                            add(r.clone(), vec![]).await
+                        } else {
+                            ids[below(ids.len())]
+                        };
+                        rows.push((to, further));
+                    }
+                }
+            }
+            for (from, to) in rows {
+                r.meta()
+                    .put_derived(
+                        REBASED_ORIGIN_KIND,
+                        &from.0,
+                        Bytes::copy_from_slice(&to.0 .0),
+                    )
+                    .await
+                    .unwrap();
+            }
+            r.meta().cas_ref("main", None, Some(tip)).await.unwrap();
+            let (kept, bad) = window_originals(&r).await.unwrap();
+            assert_eq!(bad, 0);
+            let window = r.scan_window(tip).await.unwrap();
+            let in_window: HashSet<ChangesetId> = window.iter().copied().collect();
+            let rescued: HashSet<ChangesetId> = r
+                .rebase_chains(&window)
+                .await
+                .unwrap()
+                .into_iter()
+                .collect();
+            let kept: HashSet<ChangesetId> = kept
+                .into_iter()
+                .filter(|o| !in_window.contains(o))
+                .collect();
+            assert!(!kept.is_empty(), "seed {seed}");
+            assert!(
+                window.len() < ids.len(),
+                "seed {seed}: the window is not all"
+            );
+            assert!(
+                window.len() > crate::land::LANDED_COPY_SCAN,
+                "seed {seed}: a window of {} does not go past the old count",
+                window.len()
+            );
+            assert_eq!(rescued, kept, "seed {seed}");
+        }
+    }
 }

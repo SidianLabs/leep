@@ -1340,11 +1340,12 @@ impl Repo {
 
     /// Before an attempt replays a land, while a changeset sweep may have
     /// condemned something (ADR 0059): rescue the land's changeset and its
-    /// unlanded stack, which the move will make reachable. The fence state
-    /// of `cs` is read before anything else of it.
+    /// unlanded stack, which the move will make reachable, and their rebase
+    /// chains, which its copies are found through. The fence state of `cs`
+    /// is read before anything else of it.
     ///
-    /// Two rescues, each of which may wait up to `DOOM_WAIT` (30 s) for a
-    /// delete in progress, so one attempt can wait 60 s, past
+    /// Three rescues, each of which may wait up to `DOOM_WAIT` (30 s) for a
+    /// delete in progress, so one attempt can wait 90 s, past
     /// [`MAX_BATCH_LIFETIME`]. That is safe: the deadline is checked again
     /// after the flush, just before the swap, so a late attempt moves nothing
     /// and answers a retryable error, and a keyed land is then answered from
@@ -1352,7 +1353,15 @@ impl Repo {
     async fn rescue_land(&self, cs: ChangesetId, head: Option<ChangesetId>) -> Result<()> {
         self.rescue_condemned(&[cs], RescueBy::Land).await?;
         let stack = self.new_history(cs, head).await?;
-        self.rescue_condemned(&stack, RescueBy::Land).await
+        self.rescue_condemned(&stack, RescueBy::Land).await?;
+        // The copies this land makes are found from later lands through the
+        // rows of what they were copied from, to the first original (ADR
+        // 0059 root 3). A collect whose mark ran before this land did not
+        // see them as roots.
+        let mut members = stack;
+        members.push(cs);
+        let chains = self.rebase_chains(&members).await?;
+        self.rescue_condemned(&chains, RescueBy::Land).await
     }
 
     /// Land a batch: replay each land onto the head the previous one left,
@@ -2123,6 +2132,8 @@ impl Repo {
         deadline: tokio::time::Instant,
         skips: &mut Option<Vec<LandSkip>>,
     ) -> Result<Step> {
+        #[cfg(test)]
+        crate::changeset_gc::fence_log::push([crate::changeset_gc::fence_log::Event::Replayed(cs)]);
         *skips = Some(Vec::new());
         if head.is_none() && !create {
             return Err(Error::NotFound(format!(
@@ -2612,7 +2623,11 @@ impl Repo {
             }
             // Fence before existence (ADR 0059): once rescued, a changeset
             // that is still here stays, and one already deleted fails here.
-            self.rescue_changesets(&[new], RescueBy::Ref).await?;
+            self.rescue_ref_target(new, RescueBy::Ref).await?;
+            #[cfg(test)]
+            crate::changeset_gc::fence_log::push([crate::changeset_gc::fence_log::Event::Moving(
+                new,
+            )]);
             if self.meta().get_changeset(&new).await?.is_none() {
                 return Err(ref_target_missing(name, new));
             }
