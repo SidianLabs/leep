@@ -1168,6 +1168,100 @@ async fn export_follows_the_recorded_style() {
 /// The git-to-leep row of an imported commit, without its leep-to-git one:
 /// what an import killed between the two left, before both went in the
 /// changeset's own write. Only the second row makes the changeset a GC root.
+/// An import that moves a ref while a sweep runs rescues the rebase chains
+/// of the new head's landed-copy window, as any ref move does (ADR 0059
+/// root 3): `x`, a copy of the copy `m` of `o`, comes into `main`'s window
+/// through a git commit on it, so `m` and `o`, condemned while no head's
+/// window held `x`, must be rescued, though neither is an ancestor of the
+/// head.
+#[tokio::test]
+async fn an_import_rescues_the_chains_its_ref_move_brings_in() {
+    use leep_core::api::RebaseResponse;
+    use leep_core::MetaStore;
+    use leep_derive::changeset_gc::{fence_flag_key, CS_CONDEMNED, CS_RESCUE, GC_FENCE_ACTIVE};
+
+    let blobs = Arc::new(MemoryBlobStore::new());
+    let meta = Arc::new(MemoryMetaStore::new());
+    let repo = Repo::new(blobs.clone(), meta.clone());
+    let make = |parent: Option<ChangesetId>, name: &'static str, t: i64| {
+        let repo = repo.clone();
+        async move {
+            let data = Bytes::from(format!("{name}\n"));
+            let content = repo.put_blob(data.clone()).await.unwrap();
+            repo.create_changeset(Changeset {
+                parents: parent.into_iter().collect(),
+                author: "agent".into(),
+                timestamp: t,
+                message: name.into(),
+                changes: BTreeMap::from([(
+                    RepoPath::new(format!("{name}.txt")).unwrap(),
+                    FileChange::Modify {
+                        content,
+                        kind: FileKind::Regular,
+                        size: data.len() as u64,
+                    },
+                )]),
+                extra: BTreeMap::new(),
+            })
+            .await
+            .unwrap()
+        }
+    };
+    let base = make(None, "base", 0).await;
+    let a = make(Some(base), "a", 1).await;
+    let b = make(Some(a), "b", 2).await;
+    let o = make(Some(base), "o", 3).await;
+    let copy = |cs: ChangesetId, onto: ChangesetId| {
+        let repo = repo.clone();
+        async move {
+            match repo.rebase(cs, onto).await.unwrap() {
+                RebaseResponse::Rebased { id } => id,
+                other => panic!("{other:?}"),
+            }
+        }
+    };
+    let m = copy(o, a).await;
+    let x = copy(m, b).await;
+    assert!(meta.cas_ref("main", None, Some(b)).await.unwrap());
+
+    let out = tempfile::tempdir().unwrap();
+    let bare = out.path().join("out.git");
+    export(&repo, x, &bare, "main", &ExportOptions::default())
+        .await
+        .unwrap();
+    let work = out.path().join("work");
+    git(out.path(), &["clone", "-q", "out.git", "work"]);
+    write(&work, "y.txt", "y");
+    commit(&work, "y");
+
+    // Condemn the chain and raise the flag, as a sweep's condemn would.
+    let at = Bytes::copy_from_slice(&1_000i64.to_be_bytes());
+    for id in [m, o] {
+        meta.put_derived(CS_CONDEMNED, &id.0, at.clone())
+            .await
+            .unwrap();
+    }
+    meta.put_derived(GC_FENCE_ACTIVE, &fence_flag_key(), at.clone())
+        .await
+        .unwrap();
+
+    let repo = Repo::new(blobs, meta.clone());
+    let opts = ImportOptions {
+        set_ref: Some("main".into()),
+        ..Default::default()
+    };
+    let r = import(&repo, &work, "main", &opts).await.unwrap();
+    assert_eq!(r.commits_imported, 1, "{r:?}");
+    assert_eq!(meta.get_ref("main").await.unwrap(), r.head);
+    for id in [m, o] {
+        assert_eq!(
+            meta.get_derived(CS_RESCUE, &id.0).await.unwrap(),
+            Some(at.clone()),
+            "{id} rescued"
+        );
+    }
+}
+
 async fn halve_map(repo: &Repo, id: ChangesetId) {
     let n = repo
         .meta()

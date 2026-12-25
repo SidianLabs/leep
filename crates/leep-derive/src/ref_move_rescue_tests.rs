@@ -192,3 +192,34 @@ async fn a_move_rescues_a_copy_past_an_old_branch_it_merges() {
         .unwrap());
     assert!(!is_condemned_for_test(&r, o).await, "{o} rescued");
 }
+
+/// A copy made inside the fence by `/v1/rebase`, then put on a ref, as
+/// `leep restack` does. The rebase rescues what it names, `m` and `b`; a
+/// mark run then would not keep `o` either, as no head's window holds the
+/// new copy `x`. The ref move to `x` brings it into a window and rescues
+/// `o`.
+#[tokio::test]
+async fn a_restack_rescues_the_chain_of_a_copy_made_inside_the_fence() {
+    let r = repo();
+    let base = commit(&r, &[], &[("base", Some("0\n"))], "base").await;
+    let a = commit(&r, &[base], &[("a", Some("a\n"))], "a").await;
+    let b = commit(&r, &[a], &[("b", Some("b\n"))], "b").await;
+    let o = commit(&r, &[base], &[("o", Some("o\n"))], "o").await;
+    let m = copy(&r, o, a).await;
+    assert!(r.meta().cas_ref("main", None, Some(b)).await.unwrap());
+    condemn_for_test(&r, &[m, o], AT).await;
+
+    let r = fresh(&r);
+    let x = copy(&r, m, b).await;
+    assert_eq!(r.rebased_origin(x).await.unwrap(), Some(m));
+    assert!(
+        !is_condemned_for_test(&r, m).await,
+        "the rebase rescues {m}"
+    );
+    assert!(is_condemned_for_test(&r, o).await, "{o} waits for the move");
+    assert!(r
+        .cas_ref_checked("review/x", None, Some(x), &ctx())
+        .await
+        .unwrap());
+    assert!(!is_condemned_for_test(&r, o).await, "{o} rescued");
+}
