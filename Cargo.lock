@@ -2606,7 +2606,6 @@ dependencies = [
  "leep-server",
  "serde",
  "serde_json",
- "similar",
  "tempfile",
  "tokio",
 ]
