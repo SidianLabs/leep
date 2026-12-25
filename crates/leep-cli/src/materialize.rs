@@ -316,8 +316,10 @@ fn run(
     .map(str::to_string)
     .collect();
     let going: HashSet<&str> = stale.iter().map(String::as_str).collect();
+    let mut folders = HashSet::new();
     for (path, info) in &todo {
         let abs = ctx.wc.abs_for_write_past(path, &removed)?;
+        file_in_the_way(&ctx.wc.root, path, &going, &mut folders, target, resuming)?;
         // Below a link removed first, nothing is there to be in the way.
         let past_link = crate::state::linked_parent(&ctx.wc.root, path);
         if past_link {
@@ -404,7 +406,9 @@ fn run(
     // A folder may have been made, or filled, where a file goes while the
     // files downloaded: look again before the first write. One lstat a
     // path; the rest only for a folder.
+    let mut folders = HashSet::new();
     for (path, _) in &todo {
+        file_in_the_way(&ctx.wc.root, path, &going, &mut folders, target, resuming)?;
         let folder =
             fs::symlink_metadata(ctx.wc.root.join(path.as_str())).is_ok_and(|m| m.is_dir());
         if folder && !crate::state::linked_parent(&ctx.wc.root, path) {
@@ -1323,12 +1327,71 @@ fn folder_in_the_way(
     })
 }
 
+/// A file or link where `target` needs a folder above `path` is in the way
+/// of `--force` too: only a tracked one this checkout removes (`going`) may
+/// stand there, as it goes before the first write. Anything else, an
+/// ignored file say, is never removed: refuses before the first write,
+/// naming it. A link is not followed. `folders` holds the parents already
+/// found to be folders, so a checkout looks at each one once.
+fn file_in_the_way<'a>(
+    root: &Path,
+    path: &'a str,
+    going: &HashSet<&str>,
+    folders: &mut HashSet<&'a str>,
+    target: ChangesetId,
+    resuming: bool,
+) -> Result<()> {
+    let mut at = 0;
+    while let Some(i) = path[at..].find('/') {
+        let q = &path[..at + i];
+        at += i + 1;
+        if folders.contains(q) {
+            continue;
+        }
+        let md = match fs::symlink_metadata(root.join(q)) {
+            Ok(md) if md.is_dir() => {
+                folders.insert(q);
+                continue;
+            }
+            Ok(md) => md,
+            // Nothing there: the write makes the folders from here down.
+            Err(_) => return Ok(()),
+        };
+        if going.contains(q) {
+            return Ok(());
+        }
+        let what = if md.file_type().is_symlink() {
+            "a symbolic link"
+        } else {
+            "a file"
+        };
+        let q = crate::fmt::one_line(q);
+        let held = format!(
+            "{q} is {what} here, where {} needs a folder for {}, and this checkout does not \
+             remove it",
+            short(target),
+            crate::fmt::one_line(path)
+        );
+        let move_it = format!("move {q} away, then run the command again");
+        return Err(if resuming {
+            CliError::user(format!(
+                "{held}; nothing more was written, and the checkout of {} is still part way",
+                short(target)
+            ))
+            .with_hint(format!("{move_it}; {}", part_way_hint(target, None)))
+        } else {
+            CliError::user(format!("{held}; nothing was written")).with_hint(move_it)
+        });
+    }
+    Ok(())
+}
+
 /// Remove the folder `abs` (the working copy's `path`) and the empty
 /// folders below it, deepest first,
 /// with `remove_dir` only: a link is not followed, a file is not removed,
 /// and anything but an empty folder (a file, a link, a mount point) stops
 /// it with an error.
-fn remove_empty_folders(abs: &Path, path: &str) -> std::io::Result<()> {
+pub(crate) fn remove_empty_folders(abs: &Path, path: &str) -> std::io::Result<()> {
     // Each folder after the one holding it: removed in reverse order.
     let mut folders = vec![abs.to_path_buf()];
     let mut i = 0;
