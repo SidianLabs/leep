@@ -2,12 +2,13 @@
 //! and collect never delete what a root reaches, never leave a stored
 //! changeset without its parent, and finish what a killed run left.
 
-use leep_core::api::LandResponse;
+use leep_core::api::{LandResponse, RebaseResponse};
 use leep_core::Hash;
 
 use super::*;
 use crate::changeset_gc::{
-    condemn_for_test, is_condemned_for_test, CS_CONDEMNED, CS_DOOM, CS_RESCUE, GC_FENCE_ACTIVE,
+    condemn_for_test, fence_log, is_condemned_for_test, CS_CONDEMNED, CS_DOOM, CS_RESCUE,
+    GC_FENCE_ACTIVE,
 };
 use crate::changeset_sweep::{self, SweepOptions, CS_TOMBSTONE};
 
@@ -1594,4 +1595,224 @@ async fn a_copy_left_by_an_earlier_attempt_is_kept_when_the_ref_moves_to_it() {
             );
         }
     }
+}
+
+/// `o`, its copy `m` from `/v1/rebase`, which no ref holds, and `x` the
+/// copy of `m` a land made on `review/r`, which then moved on, so only its
+/// log keeps `x`; `main` moved too. Condemned: `m`, not `x`.
+struct Chain {
+    o: ChangesetId,
+    o_body: Changeset,
+    m: ChangesetId,
+    x: ChangesetId,
+    head: ChangesetId,
+}
+
+async fn condemned_chain(seed: u64, w: &World, t: i64) -> Chain {
+    let cl = &w.clean;
+    let base = commit_file(seed, cl, None, "base.txt", "b\n", "base").await;
+    cl.land(base, "main").await.unwrap();
+    cl.land(base, "review/r").await.unwrap();
+    let r1 = commit_file(seed, cl, Some(base), "r1.txt", "r1\n", "r1").await;
+    cl.land(r1, "review/r").await.unwrap();
+    let o = commit_file(seed, cl, Some(base), "o.txt", "o\n", "o").await;
+    let o_body = w.meta.get_changeset(&o).await.unwrap().unwrap();
+    let RebaseResponse::Rebased { id: m } = cl.rebase(o, r1).await.unwrap() else {
+        panic!("seed {seed}: rebase");
+    };
+    let r2 = commit_file(seed, cl, Some(r1), "r2.txt", "r2\n", "r2").await;
+    cl.land(r2, "review/r").await.unwrap();
+    let LandResponse::Landed { landed: x, .. } = cl.land(m, "review/r").await.unwrap() else {
+        panic!("seed {seed}: land m");
+    };
+    assert_eq!(cl.rebased_origin(x).await.unwrap(), Some(m));
+    assert_eq!(cl.rebased_origin(m).await.unwrap(), Some(o));
+    w.meta.cas_ref("review/r", Some(x), Some(r2)).await.unwrap();
+    let m1 = commit_file(seed, cl, Some(base), "m1.txt", "m1\n", "m1").await;
+    cl.land(m1, "main").await.unwrap();
+    changeset_sweep::condemn(cl, &opts(), &TestClock::at(t))
+        .await
+        .unwrap();
+    assert!(
+        is_condemned_for_test(cl, m).await,
+        "seed {seed}: m is unreachable"
+    );
+    assert!(
+        !is_condemned_for_test(cl, x).await,
+        "seed {seed}: the log keeps x"
+    );
+    fence_log::take();
+    Chain {
+        o,
+        o_body,
+        m,
+        x,
+        head: m1,
+    }
+}
+
+/// A collect at once eligible, spawned on `w`'s faults with jitter, after
+/// fewer than `yields` yields of the caller's.
+async fn racing_collect(
+    seed: u64,
+    w: &World,
+    t: i64,
+    salt: u64,
+    yields: usize,
+) -> tokio::task::JoinHandle<Result<changeset_sweep::SweepCollectReport>> {
+    let o = opts();
+    w.plan.jitter(3);
+    let gc = w.server();
+    let at = TestClock::at(t + o.fence.as_secs() as i64 + 1);
+    let collect = tokio::spawn(async move { changeset_sweep::collect(&gc, &o, &at).await });
+    let mut rng = Rng::new(seed ^ salt);
+    for _ in 0..rng.below(yields) {
+        tokio::task::yield_now().await;
+    }
+    collect
+}
+
+/// Whether collect deleted `m`, from the fence log. Collect announces a
+/// delete, then reads the fence rows (its look) and deletes only what no
+/// rescue reached by then; a writer rescues, then looks for an
+/// announcement and waits it out. So a rescue of `m`, or the writer's use
+/// of the chain (`began`, which a correct writer rescues before), that came
+/// before collect's look must keep `m`: a delete then is the loss this
+/// guards against and fails the test. A look first overtook the writer,
+/// which then did what it does after the deletes.
+fn overtaken(seed: u64, m: ChangesetId, began: Option<fence_log::Event>) -> bool {
+    let events = fence_log::take();
+    let at = |want: &dyn Fn(&fence_log::Event) -> bool| events.iter().position(want);
+    if at(&|e| *e == fence_log::Event::Deleted(m)).is_none() {
+        return false;
+    }
+    let looked = at(&|e| *e == fence_log::Event::Looked(m))
+        .unwrap_or_else(|| panic!("seed {seed}: {m} deleted without a look: {events:?}"));
+    if let Some(g) = at(&|e| *e == fence_log::Event::Rescued(m) || Some(*e) == began) {
+        assert!(
+            looked < g,
+            "seed {seed}: {m} was deleted after the writer rescued or used it: {events:?}"
+        );
+    }
+    true
+}
+
+/// `o` sent again, as a client that kept its body would, is answered
+/// `copy`, through the chain: it does not land a second time.
+async fn o_lands_once(seed: u64, w: &World, chain: &Chain, copy: ChangesetId) {
+    assert!(
+        stored(w, chain.m).await,
+        "seed {seed}: the middle copy was deleted"
+    );
+    let server = w.server_with(&FaultPlan::new(seed));
+    server.create_changeset(chain.o_body.clone()).await.unwrap();
+    let again = server.land(chain.o, "main").await.unwrap();
+    assert!(
+        matches!(again, LandResponse::Landed { landed, .. } if landed == copy),
+        "seed {seed}: o landed again: {again:?}"
+    );
+    assert_eq!(
+        w.meta.get_ref("main").await.unwrap(),
+        Some(copy),
+        "seed {seed}"
+    );
+    assert_roots_kept(seed, w).await;
+}
+
+/// Most seeds must exercise the guarded case; the rest may not hide it.
+fn mostly_kept(what: &str, kept: u32, overtook: u32, conflicts: u32) {
+    eprintln!("{what}: kept {kept}, overtaken {overtook}, conflicts {conflicts}");
+    if seeds().count() >= 20 {
+        assert!(kept > 0, "{what}: no seed kept the chain");
+        assert!(
+            overtook + conflicts < kept,
+            "{what}: kept {kept}, overtaken {overtook}, conflicts {conflicts}"
+        );
+    }
+}
+
+/// A land racing collect keeps its subject's chain of originals (ADR 0059
+/// root 3). Landing `x` makes `c` on main, found from `o` only through
+/// `x`'s row and then `m`'s. A collect whose own mark ran before the land
+/// must not then delete `m`, or `o` lands a second time. The land and the
+/// collect are interleaved at random.
+#[tokio::test(start_paused = true)]
+async fn a_land_racing_collect_keeps_the_chain_of_its_copy() {
+    let (mut kept, mut overtook, mut conflicts) = (0, 0, 0);
+    for seed in seeds() {
+        let w = World::new(seed);
+        let t = later();
+        let chain = condemned_chain(seed, &w, t).await;
+        let collect = racing_collect(seed, &w, t, 0x51c, 4).await;
+        let server = w.server();
+        let mut landed = Err(Error::Other("never tried".into()));
+        for _ in 0..10 {
+            landed = server.land(chain.x, "main").await;
+            if !matches!(landed, Err(Error::Conflict(_))) {
+                break;
+            }
+        }
+        collect.await.unwrap().unwrap();
+        let c = match landed {
+            Ok(LandResponse::Landed { landed: c, .. }) => c,
+            // Nothing landed; a 404 (for `x` or its chain) is a failure.
+            Err(Error::Conflict(_)) => {
+                conflicts += 1;
+                fence_log::take();
+                continue;
+            }
+            other => panic!("seed {seed}: {other:?}"),
+        };
+        if overtaken(seed, chain.m, Some(fence_log::Event::Replayed(chain.x))) {
+            overtook += 1;
+            continue;
+        }
+        kept += 1;
+        o_lands_once(seed, &w, &chain, c).await;
+    }
+    mostly_kept("land", kept, overtook, conflicts);
+}
+
+const REF_MOVE_YIELDS: usize = 40;
+
+/// A ref move onto `x` racing collect keeps its chain the same way: the
+/// move brings `x` into main's scan window, and `o` landed later is found
+/// through it.
+#[tokio::test(start_paused = true)]
+async fn a_ref_move_racing_collect_keeps_the_chain_of_its_target() {
+    let (mut kept, mut overtook, mut conflicts) = (0, 0, 0);
+    for seed in seeds() {
+        let w = World::new(seed);
+        let t = later();
+        let chain = condemned_chain(seed, &w, t).await;
+        let collect = racing_collect(seed, &w, t, 0x2e5, REF_MOVE_YIELDS).await;
+        let mover = w.server();
+        let ctx = leep_core::RefUpdateContext::new("undo");
+        let mut moved = Err(Error::Other("never tried".into()));
+        for _ in 0..10 {
+            moved = mover
+                .cas_ref_checked("main", Some(chain.head), Some(chain.x), &ctx)
+                .await;
+            if !matches!(moved, Err(Error::Conflict(_))) {
+                break;
+            }
+        }
+        collect.await.unwrap().unwrap();
+        match moved {
+            Ok(true) => {}
+            Err(Error::Conflict(_)) => {
+                conflicts += 1;
+                fence_log::take();
+                continue;
+            }
+            other => panic!("seed {seed}: {other:?}"),
+        }
+        if overtaken(seed, chain.m, Some(fence_log::Event::Moving(chain.x))) {
+            overtook += 1;
+            continue;
+        }
+        kept += 1;
+        o_lands_once(seed, &w, &chain, chain.x).await;
+    }
+    mostly_kept("ref move", kept, overtook, conflicts);
 }

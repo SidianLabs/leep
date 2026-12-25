@@ -156,6 +156,8 @@ mod reapplied_tests;
 #[cfg(test)]
 mod rebase_onto_tests;
 #[cfg(test)]
+mod ref_move_rescue_tests;
+#[cfg(test)]
 mod review_overlaps_tests;
 #[cfg(test)]
 mod scope_maint_tests;
