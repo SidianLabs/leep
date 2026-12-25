@@ -376,6 +376,10 @@ sed 's#https://git.example.com/leep/blob/main/docs/#https://docs.internal/leep/#
 promtool check rules /etc/prometheus/rules/leep-alerts.yml
 ```
 
+`deploy/prometheus/leep-alerts.test.yml` holds rule tests for the land
+alerts (`promtool test rules deploy/prometheus/leep-alerts.test.yml`, run
+against the file as shipped, before the `sed`).
+
 Thresholds that depend on your agents and schedules, such as `LeepLandSlow`'s
 15 s or `LeepBackupStale`'s interval, are comments in the file next to the rule.
 

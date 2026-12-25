@@ -46,17 +46,24 @@ groups:
     # twice (the leader's 503 and the follower's relay), and so are lands
     # with `expect` refused while the lease holder is not upgraded (503 with
     # Leep-Refused: land-expect), once: only the server that took them
-    # answers 503. While any have been refused, the first-5xx branch stays
-    # quiet, since their 503s create the series too.
+    # answers 503. The first branch cannot see a series' first sample, so
+    # the other two page on a 5xx series that is new in the last 10
+    # minutes: one with any status but 503 always (every subtracted
+    # refusal is a 503); a new 503 series only if no land was refused in
+    # the last 15 minutes, as a refusal's 503 creates that series too. So a
+    # first 503 that is a real failure stays quiet only while refusals
+    # were counted within 15 minutes of it. Both refusal counters exist
+    # from startup at 0, so increase() sees their first refusal.
     expr: |
       (sum(increase(leep_http_requests_total{route=~"/v1/land|/v1/land/expect",status=~"5.."}[10m]))
         - (sum(increase(leep_land_admission_refused_total[10m])) or vector(0))
         - (sum(increase(leep_land_admission_refused_total{route="forwarded"}[10m])) or vector(0))
         - (sum(increase(leep_land_expect_refused_total[10m])) or vector(0))) > 0.5
       or
-      (sum(leep_http_requests_total{route=~"/v1/land|/v1/land/expect",status=~"5.."} unless leep_http_requests_total{route=~"/v1/land|/v1/land/expect",status=~"5.."} offset 10m) > 0
-        unless on() (sum(leep_land_admission_refused_total) > 0)
-        unless on() (sum(leep_land_expect_refused_total) > 0))
+      (sum(leep_http_requests_total{route=~"/v1/land|/v1/land/expect",status=~"5..",status!="503"} unless leep_http_requests_total{route=~"/v1/land|/v1/land/expect",status=~"5..",status!="503"} offset 10m) > 0)
+      or
+      (sum(leep_http_requests_total{route=~"/v1/land|/v1/land/expect",status="503"} unless leep_http_requests_total{route=~"/v1/land|/v1/land/expect",status="503"} offset 10m) > 0
+        unless on() (((sum(increase(leep_land_admission_refused_total[15m])) or vector(0)) + (sum(increase(leep_land_expect_refused_total[15m])) or vector(0))) > 0))
     labels: {severity: page}
     annotations:
       summary: "A land failed with a server error (5xx): a store failed while landing. Refused lands do not count."

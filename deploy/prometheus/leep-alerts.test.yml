@@ -1,0 +1,88 @@
+# Rule tests for leep-alerts.yml: `promtool test rules deploy/prometheus/leep-alerts.test.yml`.
+# LeepLandErrors and the refusals it subtracts (ADR 0060, ADR 0141).
+rule_files:
+  - leep-alerts.yml
+
+evaluation_interval: 1m
+
+tests:
+  # A refusal alone: its 503 creates the series, and the refusal counter
+  # (registered at 0) grows with it. Nothing pages.
+  - interval: 1m
+    input_series:
+      - series: 'leep_http_requests_total{route="/v1/land",method="POST",status="200"}'
+        values: '0+1x120'
+      - series: 'leep_http_requests_total{route="/v1/land",method="POST",status="503"}'
+        values: '_x59 1x60'
+      - series: 'leep_land_expect_refused_total{reason="lease"}'
+        values: '0x58 1x61'
+      - series: 'leep_land_admission_refused_total{route="direct"}'
+        values: '0x120'
+    alert_rule_test:
+      - eval_time: 61m
+        alertname: LeepLandErrors
+        exp_alerts: []
+      - eval_time: 65m
+        alertname: LeepLandErrors
+        exp_alerts: []
+
+  # A first 500 long after a refusal pages, though the refusal counter
+  # stays above 0 for good.
+  - interval: 1m
+    input_series:
+      - series: 'leep_http_requests_total{route="/v1/land",method="POST",status="503"}'
+        values: '_x9 1x290'
+      - series: 'leep_land_admission_refused_total{route="direct"}'
+        values: '0x8 1x291'
+      - series: 'leep_land_expect_refused_total{reason="lease"}'
+        values: '0x300'
+      - series: 'leep_http_requests_total{route="/v1/land",method="POST",status="500"}'
+        values: '_x199 1x100'
+    alert_rule_test:
+      - eval_time: 201m
+        alertname: LeepLandErrors
+        exp_alerts:
+          - exp_labels: {severity: page}
+            exp_annotations:
+              summary: "A land failed with a server error (5xx): a store failed while landing. Refused lands do not count."
+              runbook_url: https://git.example.com/leep/blob/main/docs/RUNBOOKS.md#leeplanderrors
+
+  # A first 500 beside refusals pages: only a new 503 series is left out
+  # while lands are being refused.
+  - interval: 1m
+    input_series:
+      - series: 'leep_http_requests_total{route="/v1/land/expect",method="POST",status="503"}'
+        values: '_x59 1x60'
+      - series: 'leep_land_expect_refused_total{reason="holder"}'
+        values: '0x58 1x61'
+      - series: 'leep_land_admission_refused_total{route="direct"}'
+        values: '0x120'
+      - series: 'leep_http_requests_total{route="/v1/land/expect",method="POST",status="500"}'
+        values: '_x59 1x60'
+    alert_rule_test:
+      - eval_time: 61m
+        alertname: LeepLandErrors
+        exp_alerts:
+          - exp_labels: {severity: page}
+            exp_annotations:
+              summary: "A land failed with a server error (5xx): a store failed while landing. Refused lands do not count."
+              runbook_url: https://git.example.com/leep/blob/main/docs/RUNBOOKS.md#leeplanderrors
+
+  # A first 503 that is a failure, with no refusal in the last 15 minutes,
+  # pages.
+  - interval: 1m
+    input_series:
+      - series: 'leep_http_requests_total{route="/v1/land",method="POST",status="503"}'
+        values: '_x199 1x100'
+      - series: 'leep_land_admission_refused_total{route="direct"}'
+        values: '0x8 1x291'
+      - series: 'leep_land_expect_refused_total{reason="lease"}'
+        values: '0x300'
+    alert_rule_test:
+      - eval_time: 201m
+        alertname: LeepLandErrors
+        exp_alerts:
+          - exp_labels: {severity: page}
+            exp_annotations:
+              summary: "A land failed with a server error (5xx): a store failed while landing. Refused lands do not count."
+              runbook_url: https://git.example.com/leep/blob/main/docs/RUNBOOKS.md#leeplanderrors

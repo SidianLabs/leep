@@ -430,6 +430,13 @@ with an expected head refused during a rolling upgrade because the server
 batching the ref does not compare it yet (503 with `Leep-Refused:
 land-expect`, `leep_land_expect_refused_total`): nothing was sent or
 landed, and they go through once that server is upgraded.
+A 5xx series that is new (its first sample, which the rate cannot see)
+pages at once, unless it is a 503 and some land was refused in the last
+15 minutes: a refusal's 503 makes that series too. So a first 503 that is
+a real failure stays quiet only while refusals were counted within 15
+minutes of it, and pages through the rate from its second one; any other
+first 5xx always pages. `promtool test rules
+deploy/prometheus/leep-alerts.test.yml` checks these cases.
 
 **Impact.** The agent's land fails (CLI exit 3). `land` already retries a failed
 commit from a fresh read up to three times in a row before it gives up, and the
