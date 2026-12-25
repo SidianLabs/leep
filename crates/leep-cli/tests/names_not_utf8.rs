@@ -445,3 +445,72 @@ fn a_file_put_in_the_folder_during_the_download_stops_it_before_any_write() {
         ok(wc.run(&["status"]));
     }
 }
+
+/// `d/sub/deep/t.txt` tracked, the user removed `d/sub/deep` whole: the
+/// pruning stops at the missing folder, and the checkout removes the empty
+/// `d/sub` with `d` itself.
+#[test]
+fn empty_folders_the_pruning_cannot_reach_go_with_the_folder() {
+    let wc = folder_then_file(
+        &[("d/sub/deep/t.txt", "t\n", FileKind::Regular)],
+        &["d/sub/deep/t.txt"],
+    );
+    fs::remove_dir_all(wc.path("d/sub/deep")).unwrap();
+    ok(wc.run(&["checkout", "--force", "other"]));
+    is_the_file(&wc);
+}
+
+/// A file put in `d` after the checkout began writing (here, just before
+/// it writes `d`): kept, and the checkout stops part way, saying so.
+#[cfg(debug_assertions)]
+#[test]
+fn a_file_put_in_the_folder_while_writing_is_kept_and_stops_it_part_way() {
+    use std::io::{BufRead, BufReader, Write};
+    let wc = folder_then_file(
+        &[
+            ("a.txt", "a\n", FileKind::Regular),
+            ("d/t.txt", "t\n", FileKind::Regular),
+        ],
+        &["d/t.txt"],
+    );
+    let mut c = Command::new(env!("CARGO_BIN_EXE_leep"));
+    for (k, _) in std::env::vars() {
+        if k.starts_with("LEEP_") {
+            c.env_remove(k);
+        }
+    }
+    let mut child = c
+        .current_dir(wc.dir.path())
+        .env("LEEP_CACHE_DIR", wc.cache.path())
+        .env("LEEP_AUTHOR", "tester")
+        .env("LEEP_DEBUG_WAIT_BEFORE_WRITE", "d")
+        .args(["checkout", "--force", "other"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut err = BufReader::new(child.stderr.take().unwrap());
+    let mut line = String::new();
+    while !line.contains("waiting before writing d") {
+        line.clear();
+        assert!(err.read_line(&mut line).unwrap() > 0, "it never got to d");
+    }
+    fs::create_dir_all(wc.path("d")).unwrap();
+    fs::write(wc.path("d/late.txt"), "late\n").unwrap();
+    writeln!(child.stdin.take().unwrap()).unwrap();
+    let mut rest = String::new();
+    std::io::Read::read_to_string(&mut err, &mut rest).unwrap();
+    assert!(!child.wait().unwrap().success());
+    assert!(
+        rest.contains("it holds d/late.txt")
+            && rest.contains("what is in it is kept")
+            && rest.contains("part way to"),
+        "{rest}"
+    );
+    assert!(
+        rest.contains("leep checkout --force"),
+        "the part-way hint: {rest}"
+    );
+    assert_eq!(fs::read_to_string(wc.path("d/late.txt")).unwrap(), "late\n");
+}

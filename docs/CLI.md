@@ -2385,7 +2385,8 @@ name is not UTF-8), the checkout refuses before writing anything,
 `--force` too, and names what is there: `d is a folder here, where ID has
 a file, and it holds files this checkout does not remove: ...; nothing was
 written`. It looks again after the downloads, so a file put there
-meanwhile stops it the same way. A checkout run again to finish one
+meanwhile stops it the same way. A file put there after it began writing
+is kept too, but stops the checkout part way, as an edit made then does. A checkout run again to finish one
 stopped part way says instead that nothing more was written and that the
 checkout is still part way. Move those files out of the folder and run it
 again. Before, such a checkout was refused even with only tracked files in

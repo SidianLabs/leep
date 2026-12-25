@@ -402,9 +402,12 @@ fn run(
         return Err(edited_while_downloading(&edited));
     }
     // A folder may have been made, or filled, where a file goes while the
-    // files downloaded: look again before the first write.
+    // files downloaded: look again before the first write. One lstat a
+    // path; the rest only for a folder.
     for (path, _) in &todo {
-        if !crate::state::linked_parent(&ctx.wc.root, path) {
+        let folder =
+            fs::symlink_metadata(ctx.wc.root.join(path.as_str())).is_ok_and(|m| m.is_dir());
+        if folder && !crate::state::linked_parent(&ctx.wc.root, path) {
             let abs = ctx.wc.abs_for_write_past(path, &removed)?;
             folder_in_the_way(&abs, path, &going, target, resuming)?;
         }
@@ -453,17 +456,24 @@ fn run(
             return Err(edited_while_writing(path, target, &stats, total, edits));
         }
         // A folder where the file goes was found empty but for what this
-        // checkout removed ([`left_in_folder`]); `remove_dir` fails on one
-        // that is not, so nothing put there since is lost.
+        // checkout removed ([`left_in_folder`]): it goes with the empty
+        // folders below it, which removing those files may have left (a
+        // folder already gone stops the pruning). Anything else in it stops
+        // the checkout, part way, and is kept.
         if fs::symlink_metadata(&abs).is_ok_and(|m| m.is_dir()) {
-            fs::remove_dir(&abs).map_err(|e| {
-                CliError::user(format!(
-                    "{} is a folder where {} has a file, and it could not be removed ({e})",
+            if let Err(e) = remove_empty_folders(&abs, path) {
+                let edits = edits_at_stop(ctx, &listing, &expect, &own);
+                return Err(CliError::user(format!(
+                    "{} is a folder where {} has a file, and it could not be removed ({e}); \
+                     what is in it is kept, and the checkout stopped after {} of {total} files, \
+                     part way to {}",
                     crate::fmt::one_line(path),
-                    short(target)
+                    short(target),
+                    stats.written + stats.removed,
+                    short(target),
                 ))
-                .with_hint("move what is in it elsewhere, then run the command again")
-            })?;
+                .with_hint(part_way_hint(target, edits.as_deref())));
+            }
         }
         write_file(&tmp, &abs, &data, info.kind)?;
         own.wrote(path, Some((info.content, info.kind)));
@@ -1311,6 +1321,41 @@ fn folder_in_the_way(
     } else {
         CliError::user(format!("{held}; nothing was written")).with_hint(move_them)
     })
+}
+
+/// Remove the folder `abs` (the working copy's `path`) and the empty
+/// folders below it, deepest first,
+/// with `remove_dir` only: a link is not followed, a file is not removed,
+/// and anything but an empty folder (a file, a link, a mount point) stops
+/// it with an error.
+fn remove_empty_folders(abs: &Path, path: &str) -> std::io::Result<()> {
+    // Each folder after the one holding it: removed in reverse order.
+    let mut folders = vec![abs.to_path_buf()];
+    let mut i = 0;
+    while i < folders.len() {
+        for e in fs::read_dir(&folders[i])? {
+            let e = e?;
+            if !e.file_type()?.is_dir() {
+                let below = e.path();
+                let below = below.strip_prefix(abs).unwrap_or(&below);
+                let shown: Vec<String> = below
+                    .components()
+                    .map(|c| crate::fmt::os_name(c.as_os_str()))
+                    .collect();
+                return Err(std::io::Error::other(format!(
+                    "it holds {}/{}",
+                    crate::fmt::one_line(path),
+                    shown.join("/")
+                )));
+            }
+            folders.push(e.path());
+        }
+        i += 1;
+    }
+    for f in folders.iter().rev() {
+        fs::remove_dir(f)?;
+    }
+    Ok(())
 }
 
 /// How many of the files left in a folder in the way a refusal names.
