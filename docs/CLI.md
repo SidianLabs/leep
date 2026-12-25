@@ -692,7 +692,7 @@ each:
 notice: [same_file] session #12 of "bo" "auth: parse tokens" at "src/auth/token.rs" (your "src/auth/token.rs")
 notice: [possible_duplicate] session #9 of "ada" "Split the auth module" by task_key "L-12": maybe the same task; agree with "ada" who does it before you go on
 notice: [landed] 3f2a9c1d0b7e landed "auth: faster parser" at "src/auth/token.rs" (your "src/auth")
-notice: [review_ref] "review/auth-split", last moved by "bo" also changes your "src/auth/token.rs", "src/auth/mod.rs"
+notice: [review_ref] "review/auth-split", last moved by "bo", also changes your "src/auth/token.rs", "src/auth/mod.rs"
 ```
 
 A land on a `review/` ref also hears of other open review refs that change
@@ -1583,7 +1583,13 @@ files yours changes (ADR 0140), as `[review_ref]` notice lines after the
 lines above, and `--json` has them in `review_overlaps`. It asks only when an
 answer it already had in the same command named the server feature
 `review-overlaps`. So offline, against an older server, or on any other
-ref it sends no extra request, and `review_overlaps` is absent.
+ref it sends no extra request, and `review_overlaps` is absent. It asks
+once and waits at most 2 seconds, as for notes; a server that fails or is
+slower leaves `review_overlaps` absent and the rest of `status` as it is.
+While the server is still comparing some refs, `--json` adds
+`review_overlaps_pending: true` (left out otherwise), so an empty list
+then means "none found yet", not "none"; the text output says nothing
+about it.
 
 The counts are generation differences from the merge base, exact for a
 linear history. `leep sync` moves the local commits onto the head in the

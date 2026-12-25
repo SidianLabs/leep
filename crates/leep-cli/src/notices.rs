@@ -165,10 +165,13 @@ fn related(a: &str, b: &str) -> bool {
 /// Whether `n` is about one of `paths`: the other side's path (else, for
 /// a crowd, mine) equals, holds or lies below one. Not my path the server
 /// paired it with: that is often my scope directory, which holds them all.
-/// A notice naming no path (a duplicate by wording) is about every command.
+/// A notice naming no path (a duplicate by wording) is about every command,
+/// and so is a `review_ref` one: it is about the whole target ref, and its
+/// `path` is only the first file of several.
 pub fn is_about(n: &Notice, paths: &[String]) -> bool {
-    if n.is_addressed() {
-        // Addressed to the reader, whatever the command is about.
+    if n.is_addressed() || n.level == REVIEW_REF_NOTICE {
+        // Addressed to the reader, or about the ref, whatever the command
+        // is about.
         return true;
     }
     let t = &n.untrusted;
@@ -475,6 +478,23 @@ mod tests {
         assert!(m.select(vec![one], &all(), 101).is_empty());
         let more = review_ref("review/one", &["a.txt", "b.txt"]);
         assert_eq!(m.select(vec![more.clone()], &all(), 102), vec![more]);
+    }
+
+    /// A `review_ref` notice is about the whole target ref: never held for
+    /// the command's paths, though its `path` is only the first shared
+    /// file.
+    #[test]
+    fn a_review_ref_notice_is_about_every_command() {
+        let n = review_ref("review/one", &["a.txt", "b.txt"]);
+        for paths in [
+            vec!["b.txt".to_string()],
+            vec!["c/d.rs".to_string()],
+            vec![],
+        ] {
+            assert!(is_about(&n, &paths), "{paths:?}");
+        }
+        let same_file = notice("same_file", 0, "a.txt", "a.txt");
+        assert!(!is_about(&same_file, &["b.txt".to_string()]));
     }
 
     #[test]

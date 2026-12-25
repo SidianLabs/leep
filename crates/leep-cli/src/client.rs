@@ -1467,14 +1467,19 @@ impl Client {
     }
 
     /// `GET /v1/refs/{name}/overlaps` (ADR 0140): the open review refs that
-    /// change files `name` changes. Only for a server whose features name
+    /// change files `name` changes, sent once within `timeout` like
+    /// [`Client::diff_page_once`]. Only for a server whose features name
     /// [`leep_core::api::FEATURE_REVIEW_OVERLAPS`]: an older one answers
     /// it as a missing ref of that whole name.
-    pub fn review_overlaps(&self, name: &str) -> Result<leep_core::api::ReviewOverlapsResponse> {
-        self.json(
-            self.http
-                .get(self.url(&format!("/v1/refs/{}/overlaps", enc(name)))),
-        )
+    pub fn review_overlaps_once(
+        &self,
+        name: &str,
+        timeout: Duration,
+    ) -> Result<leep_core::api::ReviewOverlapsResponse> {
+        let req = self
+            .http
+            .get(self.url(&format!("/v1/refs/{}/overlaps", enc(name))));
+        self.json_once(req, timeout)
     }
 
     /// `GET /v1/refs/{name}/culprits`: the suspects, the lands in the range

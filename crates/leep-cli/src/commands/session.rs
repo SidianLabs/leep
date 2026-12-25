@@ -904,7 +904,7 @@ fn review_ref_line(n: &leep_core::api::Notice) -> Option<String> {
     let who = n
         .principal
         .as_deref()
-        .map_or_else(String::new, |p| format!(", last moved by {p:?}"));
+        .map_or_else(String::new, |p| format!(", last moved by {p:?},"));
     let paths: Vec<String> = if t.paths.is_empty() {
         t.path.iter().map(|p| format!("{p:?}")).collect()
     } else {

@@ -72,6 +72,11 @@ pub struct Data {
     /// with these notices (ADR 0140). `None`: an older server, which
     /// answers that path as a missing ref.
     pub review_overlaps: Option<Vec<Notice>>,
+    /// `pending` in that answer: the server is still comparing some refs.
+    pub overlaps_pending: bool,
+    /// Hold only the overlaps answer this long, like a server that accepts
+    /// the request and is slow to answer it.
+    pub overlaps_delay: Option<std::time::Duration>,
     /// Blob downloads being answered now, and the most there have been.
     pub blob_gets_in_flight: usize,
     pub max_blob_gets_in_flight: usize,
@@ -910,8 +915,14 @@ async fn list_signatures(
 
 async fn get_ref(State(s): State<Shared>, Path(name): Path<String>) -> axum::response::Response {
     use axum::response::IntoResponse;
-    let delay = s.lock().unwrap().ref_delay;
+    let (delay, overlaps_delay) = {
+        let d = s.lock().unwrap();
+        (d.ref_delay, d.overlaps_delay)
+    };
     if let Some(d) = delay {
+        tokio::time::sleep(d).await;
+    }
+    if let (Some(d), true) = (overlaps_delay, name.ends_with("/overlaps")) {
         tokio::time::sleep(d).await;
     }
     let d = s.lock().unwrap();
@@ -920,7 +931,7 @@ async fn get_ref(State(s): State<Shared>, Path(name): Path<String>) -> axum::res
             return Json(ReviewOverlapsResponse {
                 head: Some(head),
                 notices: notices.clone(),
-                pending: false,
+                pending: d.overlaps_pending,
             })
             .into_response();
         }
