@@ -89,8 +89,8 @@ pub struct Memory {
 }
 
 /// How many of the reader's files the other ref of a `review_ref` notice
-/// changes, and those it names. A server sets `count` to all of them; one
-/// from before that names up to [`REVIEW_REF_PATHS`] and no total, so a
+/// changes, and those it names. A server sets `count` to all of them
+/// within each ref's first 2,000 changed paths; one from before that names up to [`REVIEW_REF_PATHS`] and no total, so a
 /// full list from it may be cut.
 pub fn review_ref_files(n: &Notice) -> (SharedFiles, Vec<&String>) {
     let t = &n.untrusted;
