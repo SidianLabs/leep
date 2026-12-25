@@ -1,5 +1,5 @@
 //! Opaque page cursors for the list endpoints: log, code search, the ref
-//! log, file listings and diffs. A page that stops short of the end carries a `next` cursor; sending it
+//! log, file listings, diffs and line logs. A page that stops short of the end carries a `next` cursor; sending it
 //! back as `after` with the same query resumes exactly where the page ended.
 //!
 //! The text is `base64url(version | kind | fingerprint | postcard(body))`.
@@ -39,6 +39,7 @@ pub(crate) enum CursorKind {
     RefLog = 3,
     Files = 4,
     Diff = 5,
+    LineLog = 6,
 }
 
 /// Digest of the query that made a cursor. A cursor sent with different

@@ -31,6 +31,7 @@ Blobs, changesets, and reads of the history they make.
 | GET  | `/v1/last-change/{id}?path=p` | – | [`LastChangeResponse`](#lastchangeresponse) (the newest changeset reachable from `id` that changed file or directory `p`, answered from the path-history index; a deleted path answers with the deleting changeset; 404 if `p` never existed) |
 | GET  | `/v1/diff?from=a&to=b&prefix=dir&renames=bool&rename_threshold=n&limit=n&after=cursor` | – | [`DiffResponse`](#diffresponse) (`from` omitted = empty tree; `renames=true` adds detected renames, `rename_threshold` is 0 to 100 and defaults to 50, anything else is 400; ADR 0016. `limit` and `after` page `entries` as for `/v1/files`; each rename rides on the page holding its `to` entry) |
 | GET  | `/v1/blame/{id}?path=p` | – | [`BlameResponse`](#blameresponse) (with per-changeset [`ChangesetSummary`](#changesetsummary)) |
+| GET  | `/v1/log/{id}/lines?path=p&start=s&end=e&limit=n&after=cursor` | – | [`LineLogResponse`](#linelogresponse) (the changesets that changed lines `s` to `e` of file `p`, newest first, through renames and merges, each with the range's text before and after; `limit` defaults to 100, capped at 1000; a page also ends at 64 MiB read, 5 s or 4 MiB of text as sent, after at least one version's step, which can pass the bytes and time by what ADR 0144 says; a range past the end, a file at `id` that is not text, over 16 MiB or over 1,000,000 lines, or a bad `after` is 400; a blame-class read; servers that list `line-log` in `features`; ADR 0144) |
 | GET  | `/v1/provenance/{id}?path=prefix&limit=n` | – | [`ProvenanceResponse`](#provenanceresponse) (who and what made the changesets reachable from `id`; `limit` defaults to 10000, capped at 10000) |
 | GET  | `/v1/search/{rev}?q=text&regex=bool&i=bool&path=dir&glob=g&limit=n&after=cursor` | – | [`SearchResponse`](#searchresponse) (`rev` = ref name or full id; `limit` defaults to 100, capped at 1000; booleans are `true` or `false`; a bad regex is 400, an unknown `rev` 404; `after` is a page cursor) |
 | GET  | `/v1/merge-base?a=x&b=y[&squashes=1]` | – | [`MergeBaseResponse`](#mergebaseresponse) (`base` counts no squash; with `squashes=1`, `bases`, `squash` and `squashes_counted` say what `leep merge` counts, ADR 0129) |
@@ -1848,6 +1849,106 @@ pub struct LastChangeResponse {
     pub answered_at: Option<ChangesetId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub behind: Option<u64>,
+}
+```
+
+### LineLogEntry
+
+One changeset that changed the range.
+
+```rust
+pub struct LineLogEntry {
+    pub changeset: ChangesetInfo,
+    /// The file's name in this changeset.
+    pub path: RepoPath,
+    /// Its name in the parent the change is shown against, where that
+    /// differs (a rename).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<RepoPath>,
+    /// This changeset created the file: no parent has it (under this name
+    /// or a rename's source). An entry whose parents' versions could not be
+    /// read (see [`LineLogResponse::stops`]) also shows its lines whole,
+    /// but is not `created`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub created: bool,
+    /// The ranges' text is left out: with it the entry would carry over
+    /// 10,000 lines or 1 MiB as sent. Their numbers are still there; `leep
+    /// diff` of the changeset shows the change.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub text_omitted: bool,
+    /// The parts of the range that changed, in order, against the first
+    /// parent whose version could be read.
+    pub ranges: Vec<LineRange>,
+}
+```
+
+### LineLogResponse
+
+The history of a range of lines: `GET /v1/log/{id}/lines?path=P&start=S
+&end=E[&limit=N][&after=CURSOR]` (ADR 0144). Each changeset that changed
+a line of the range, newest first by generation, followed back through
+edits, renames and merges as blame follows a file (ADR 0065). A merge
+that took the range unchanged from a parent is not an entry. Lines count
+from 1 and `end` is inclusive. A range past the file's end, a file at
+`id` that is not text, over 16 MiB or over 1,000,000 lines, or a bad
+cursor is 400. A page ends at `limit` entries (default 100, at most
+1000), 64 MiB of versions read, 5 s, or 4 MiB of range text as sent,
+whichever comes first, and always holds at least one version's step, so
+each `next` moves on; ADR 0144 says by how much that first step can pass
+the bounds. Never answered at an older changeset, whose line numbers
+would differ.
+
+```rust
+pub struct LineLogResponse {
+    pub entries: Vec<LineLogEntry>,
+    /// Lines of history this page ended before the file's creation, and
+    /// why.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stops: Vec<LineLogStop>,
+    /// Send as `after`, with the same query, for the next page; absent when
+    /// the walk is done.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
+}
+```
+
+### LineLogStop
+
+A line of history the walk did not follow to the file's creation.
+
+```rust
+pub struct LineLogStop {
+    /// The changeset whose version it did not go into, or past.
+    pub changeset: ChangesetId,
+    /// `not_text` (the version is not UTF-8), `too_large` (over 16 MiB or
+    /// 1,000,000 lines), `walk_limit` (blame's bound on followed merges and
+    /// renames cut it), `too_many_lines` (over 64 versions, or 16 separate
+    /// ranges in one, were open at once), or `too_many_parents` (a merge's
+    /// parents past its fourth, when none of the four explains the range).
+    /// Clients print a reason they do not know as it is.
+    pub reason: String,
+}
+```
+
+### LineRange
+
+A part of the range on both sides of one change: `old_lines` lines of
+the parent's version from line `old_start`, and `new_lines` of this
+changeset's from `new_start`, with their text in `old` and `new` (each
+line with its line ending; empty when `text_omitted`).
+No old lines means the lines were inserted after parent line
+`old_start`, as in a unified diff's `-N,0`.
+
+```rust
+pub struct LineRange {
+    pub old_start: u32,
+    pub old_lines: u32,
+    pub new_start: u32,
+    pub new_lines: u32,
+    #[serde(default)]
+    pub old: Vec<String>,
+    #[serde(default)]
+    pub new: Vec<String>,
 }
 ```
 

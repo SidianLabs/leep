@@ -1187,7 +1187,7 @@ take over 30 s each, are answered with errors, or a permit is never given
 back.
 
 The steps below are written for searches, the first class built. For
-`blame` (`GET /v1/blame`) and `log_filtered` (`GET /v1/log` with a path,
+`blame` (`GET /v1/blame` and `GET /v1/log/{id}/lines`) and `log_filtered` (`GET /v1/log` with a path,
 `author` or `extra`, and `GET /v1/last-change`), read the same metrics with
 that `class` label, the routes' `leep_http_request_duration_seconds`, and
 `leep_query_unindexed_scanned_total{route}`, `leep_query_indexing_answers_total{route}`
