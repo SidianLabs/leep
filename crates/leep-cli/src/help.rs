@@ -119,6 +119,8 @@ Examples:
   leep log -v -n 5                      # every metadata key and the whole message
   leep log main --path src/parser.rs
   leep log --follow src/new_name.rs     # across renames
+  leep log -L 10,40:src/lib.rs         # who changed these lines, with each change
+  leep log -L :land:src/land.rs         # the same for a Rust item, by name
   leep log --oneline --graph -n 50      # with the commit graph
   leep log --agent-model M --author alice
   leep --json log -n 1                  # full ids and changesets";

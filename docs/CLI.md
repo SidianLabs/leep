@@ -917,6 +917,50 @@ continues. With `--path`, `--follow`, `--author`, `--agent`,
 CLI does not rewrite parents as git does. With `--json` it is ignored and
 the raw response is printed.
 
+### The history of a range of lines
+
+`leep log -L START,END:FILE [REV]` lists the changesets that changed lines
+`START` to `END` of `FILE` (repository-relative, as for `leep blame`) at
+`REV`, newest first, as `git log -L` does ([ADR
+0144](adr/0144-history-of-a-range-of-lines.md)). `START,+N:FILE` is the `N`
+lines from `START`. `:NAME:FILE` takes the lines of an item of a Rust file,
+its doc comments and attributes included, found as `leep diff --functions`
+finds items: by its full path (`:impl Repo > fn land:`), by `kind name`
+(`:fn land:`) or by its bare name (`:land:`). A name that matches more than
+one item is refused with each one's full path and lines (exit 2); the name
+is what follows the first colon up to the last one, so a name may hold
+`::` but the file may not hold a colon. Any other file is refused with "-L
+:NAME: reads the items of Rust (.rs) files only". The name is looked up
+once, at `REV`; from there the lines are followed.
+
+The server follows the range (`GET /v1/log/{id}/lines`): across renames and
+into merged branches as `leep blame` does, listing a merge only when no
+parent had the range as the merge has it, and each changeset once. Each
+entry is `leep log`'s header and then the range's part of the changeset's
+diff in the format of `leep diff` ("The diff format"): `diff --git`, the
+`---` and `+++` lines (`/dev/null` where the file was created, the old name
+across a rename), and a hunk per changed part of the range that holds the
+whole part, its unchanged lines as context. An entry too large to send
+whole (over 10,000 lines or 1 MiB) prints its line numbers and the `leep
+show -p` that shows it. Where the server stopped following a line of
+history early (a version that is not text, over 16 MiB or 1,000,000
+lines, or too many merges and lines at once), a note on stderr names the
+changeset and why.
+
+`-n` counts entries and the server stops walking once it has them; the
+CLI asks page after page until then and stops with an error if the server
+answers a page with the cursor it was sent. With `--json` the answer is
+`{"entries": [...], "stops"?: [...], "next"?: CURSOR}`, each entry the fields
+`leep log --json` gives a changeset plus `path`, `from` (the old name
+across a rename), `created`, `ranges` (`old_start`, `old_lines`,
+`new_start`, `new_lines`, `old`, `new`), and `patch`, the printed block
+(`text_omitted` instead when the text was left out). `--after NEXT`
+continues. `-L` takes one range, and is refused with `--path`, `--follow`,
+`--author`, the agent filters, `--extra`, `--graph`, `--oneline` and
+`--stale-ok`. A server that does not list `line-log` in its features is
+refused: `leep log -L` needs a newer leep-server, and the CLI does not
+fetch the versions itself.
+
 ## Reading one change
 
 `leep diff REV` shows what changeset REV changed: its diff against its first

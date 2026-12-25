@@ -88,6 +88,10 @@ pub struct Data {
     /// with these notices (ADR 0140). `None`: an older server, which
     /// answers that path as a missing ref.
     pub review_overlaps: Option<Vec<Notice>>,
+    /// Advertise `line-log` and answer `GET /v1/log/{id}/lines` (ADR 0144)
+    /// with these pages: the first without `after`, page `k` for
+    /// `after=p{k}`, any other cursor 400. `None`: an older server.
+    pub line_log: Option<Vec<LineLogResponse>>,
     /// `pending` in that answer: the server is still comparing some refs.
     pub overlaps_pending: bool,
     /// Hold only the overlaps answer this long, like a server that accepts
@@ -495,6 +499,7 @@ impl Mock {
             .route("/v1/notices", get(notices_now))
             .route("/v1/files/{id}", get(files))
             .route("/v1/log/{id}", get(log))
+            .route("/v1/log/{id}/lines", get(log_lines))
             .route("/v1/diff", get(diff))
             .route("/v1/last-change/{id}", get(last_change))
             .route("/v1/blame/{id}", get(blame))
@@ -2655,7 +2660,35 @@ fn features_of(d: &Data) -> Vec<String> {
     if d.land_check {
         features.push(FEATURE_LAND_CHECK.to_string());
     }
+    if d.line_log.is_some() {
+        features.push(FEATURE_LINE_LOG.to_string());
+    }
     features
+}
+
+/// `GET /v1/log/{id}/lines`: the canned page the cursor names.
+async fn log_lines(State(s): State<Shared>, RawQuery(raw): RawQuery) -> Resp<LineLogResponse> {
+    let mut d = s.lock().unwrap();
+    record(&mut d, "log_lines", &raw);
+    let Some(pages) = d.line_log.clone() else {
+        return Err(err(StatusCode::NOT_FOUND, "no such route"));
+    };
+    let after = raw
+        .unwrap_or_default()
+        .split('&')
+        .find_map(|kv| kv.strip_prefix("after=").map(String::from));
+    let k = match after {
+        None => 0,
+        Some(a) => a
+            .strip_prefix('p')
+            .and_then(|n| n.parse::<usize>().ok())
+            .ok_or_else(|| err(StatusCode::BAD_REQUEST, "bad cursor"))?,
+    };
+    pages
+        .get(k)
+        .cloned()
+        .map(Json)
+        .ok_or_else(|| err(StatusCode::BAD_REQUEST, "bad cursor"))
 }
 
 /// `POST /v1/blobs/batch`: corrupt blobs get garbage, `fail_blobs` are

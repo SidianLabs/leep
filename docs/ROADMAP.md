@@ -251,7 +251,7 @@ upgrade it from the docs alone.
   - [x] One documented `leep diff` format, the one git prints (docs/CLI.md,
     "The diff format"; [ADR 0142](adr/0142-diffs-print-as-git-does.md))
   - [x] `leep diff --functions` ([ADR 0143](adr/0143-diff-functions-read-rust-with-a-parser.md))
-  - [ ] `leep log -L`
+  - [x] `leep log -L` ([ADR 0144](adr/0144-history-of-a-range-of-lines.md))
 - [x] Several working copies of one checkout (`leep workspace add`, `list`
   and `remove`; [ADR 0133](adr/0133-workspaces.md))
 - Landing without a working copy:
