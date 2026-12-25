@@ -20,6 +20,13 @@ async fn put_ref(r: &Repo, name: &str, to: ChangesetId, who: &str) {
         .unwrap());
 }
 
+/// A repository whose lands may compare for 8 s (four fifths of a 10 s
+/// budget), so a loaded machine cannot cut short what a test checks; the
+/// tests of the limit itself set their own.
+fn roomy() -> Repo {
+    repo().with_review_overlap_budget(Duration::from_secs(10))
+}
+
 /// `main` at a base with `a`, `b` and `c`.
 async fn base(r: &Repo) -> ChangesetId {
     let b = commit(
@@ -569,4 +576,420 @@ async fn without_a_default_ref_nothing_is_kept() {
     let listed = r.review_overlaps_for("review/one", None).await.unwrap();
     assert!(listed.notices.is_empty());
     assert_eq!(r.review_overlaps().held(), (0, 0));
+}
+
+/// A ref whose files main already has as the ref has them (its work landed
+/// some other way, as `leep_resolve_and_land` lands it: a new changeset,
+/// neither its history nor a squash) is not named.
+#[tokio::test]
+async fn a_ref_whose_files_main_already_has_is_not_named() {
+    let r = roomy();
+    let m = base(&r).await;
+    review(&r, "review/one", m, &["a", "b"], "bea").await;
+    r.review_overlaps_for("review/one", None).await.unwrap();
+    // The same edits, made again on main as a new changeset.
+    let again = commit(&r, &[m], &[("a", Some("x\n")), ("b", Some("x\n"))], "again").await;
+    put_ref(&r, "main", again, "ada").await;
+    let two = review(&r, "review/two", m, &["a", "b"], "dan").await;
+    assert!(r
+        .review_overlaps_for("review/two", None)
+        .await
+        .unwrap()
+        .notices
+        .is_empty());
+    assert!(r
+        .review_overlap_notices("review/two", two, Some("dan"))
+        .await
+        .is_empty());
+}
+
+/// Of two shared files, the one main already has is left out: only the
+/// other is named and counted.
+#[tokio::test]
+async fn only_the_files_main_lacks_are_named() {
+    let r = roomy();
+    let m = base(&r).await;
+    review(&r, "review/one", m, &["a", "b"], "bea").await;
+    r.review_overlaps_for("review/one", None).await.unwrap();
+    let a_only = commit(&r, &[m], &[("a", Some("x\n"))], "a only").await;
+    put_ref(&r, "main", a_only, "ada").await;
+    let two = review(&r, "review/two", m, &["a", "b"], "dan").await;
+    let found = r
+        .review_overlap_notices("review/two", two, Some("dan"))
+        .await;
+    assert_eq!(names(&found), vec![("review/one".into(), vec!["b".into()])]);
+    assert_eq!(found[0].count, Some(1));
+}
+
+/// The kind counts as the content does, and a file both deleted is the
+/// same on both.
+#[tokio::test]
+async fn kind_counts_and_a_file_gone_from_both_is_the_same() {
+    use std::collections::BTreeMap;
+
+    use leep_core::{FileChange, FileKind};
+
+    use crate::tests::{changeset, rp};
+
+    let r = roomy();
+    let m = base(&r).await;
+    // review/one deletes c and sets a to x.
+    let one = commit(&r, &[m], &[("a", Some("x\n")), ("c", None)], "one").await;
+    put_ref(&r, "review/one", one, "bea").await;
+    r.review_overlaps_for("review/one", None).await.unwrap();
+    // main deletes c too, and has a's content, but executable.
+    let x = r
+        .blobs()
+        .put(bytes::Bytes::from_static(b"x\n"))
+        .await
+        .unwrap();
+    let mut changes = BTreeMap::new();
+    changes.insert(
+        rp("a"),
+        FileChange::Modify {
+            content: x,
+            kind: FileKind::Executable,
+            size: 2,
+        },
+    );
+    changes.insert(rp("c"), FileChange::Delete);
+    let on_main = r
+        .create_changeset(changeset(&[m], changes, "main"))
+        .await
+        .unwrap();
+    put_ref(&r, "main", on_main, "ada").await;
+    let two = commit(&r, &[m], &[("a", Some("y\n")), ("c", None)], "two").await;
+    put_ref(&r, "review/two", two, "dan").await;
+    let found = r
+        .review_overlap_notices("review/two", two, Some("dan"))
+        .await;
+    assert_eq!(names(&found), vec![("review/one".into(), vec!["a".into()])]);
+}
+
+/// A ref left out because main has its files gives its place to the next
+/// open ref: of four on `a`, main has the first one's, so the other three
+/// are named, in order. With main lacking it, only the first three are.
+#[tokio::test]
+async fn a_ref_main_already_has_gives_its_place_to_the_next() {
+    use crate::review_overlaps::MAX_NOTICES;
+
+    for main_has_first in [true, false] {
+        let r = roomy();
+        let m = base(&r).await;
+        // Made from the last to the first, so the newest-first order and
+        // the name order agree whatever second each lands in.
+        for i in (1..=4).rev() {
+            let name = format!("review/r{i}");
+            let body = format!("r{i}\n");
+            let id = commit(&r, &[m], &[("a", Some(body.as_str()))], &name).await;
+            put_ref(&r, &name, id, "bea").await;
+            r.review_overlaps_for(&name, None).await.unwrap();
+        }
+        if main_has_first {
+            let again = commit(&r, &[m], &[("a", Some("r1\n"))], "r1 again").await;
+            put_ref(&r, "main", again, "ada").await;
+        }
+        let me = commit(&r, &[m], &[("a", Some("me\n"))], "me").await;
+        put_ref(&r, "review/me", me, "dan").await;
+        let found = r.review_overlap_notices("review/me", me, Some("dan")).await;
+        let want: Vec<(String, Vec<String>)> = if main_has_first { 2..=4 } else { 1..=3 }
+            .map(|i| (format!("review/r{i}"), vec!["a".to_string()]))
+            .collect();
+        assert_eq!(names(&found), want, "main has r1: {main_has_first}");
+        assert_eq!(found.len(), MAX_NOTICES);
+    }
+}
+
+/// At most `MAX_COMPARED` shared files are compared in one call; the rest
+/// count as not on main, so the notice stays.
+#[tokio::test]
+async fn comparisons_stop_at_their_bound() {
+    use crate::review_overlaps::MAX_COMPARED;
+
+    let r = roomy();
+    let m = base(&r).await;
+    let files: Vec<String> = (0..MAX_COMPARED + 6).map(|i| format!("f{i:03}")).collect();
+    let names_: Vec<&str> = files.iter().map(String::as_str).collect();
+    review(&r, "review/one", m, &names_, "bea").await;
+    r.review_overlaps_for("review/one", None).await.unwrap();
+    let edits: Vec<(&str, Option<&str>)> = names_.iter().map(|f| (*f, Some("x\n"))).collect();
+    let again = commit(&r, &[m], &edits, "all again").await;
+    put_ref(&r, "main", again, "ada").await;
+    let two = review(&r, "review/two", m, &names_, "dan").await;
+    let found = r
+        .review_overlap_notices("review/two", two, Some("dan"))
+        .await;
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].count, Some(6));
+    assert_eq!(found[0].untrusted.paths[0], files[MAX_COMPARED]);
+}
+
+/// Reads of one object, `target`, that wait for `delay` or fail while
+/// `on`: what a cold cache on a slow or broken object store does to the
+/// comparisons, and to nothing else.
+#[derive(Default)]
+struct SlowTrees {
+    inner: leep_core::memory::MemoryBlobStore,
+    target: std::sync::Mutex<Option<Hash>>,
+    /// How long a read of `target` waits.
+    delay: std::sync::Mutex<Duration>,
+    on: AtomicBool,
+    fail: AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl leep_core::BlobStore for SlowTrees {
+    async fn put_with_hash(&self, hash: Hash, data: bytes::Bytes) -> leep_core::Result<()> {
+        self.inner.put_with_hash(hash, data).await
+    }
+    async fn get(&self, hash: &Hash) -> leep_core::Result<Option<bytes::Bytes>> {
+        let hit = *self.target.lock().unwrap() == Some(*hash);
+        if hit && self.on.load(Ordering::SeqCst) {
+            if self.fail.load(Ordering::SeqCst) {
+                return Err(leep_core::Error::Storage("injected".into()));
+            }
+            let delay = *self.delay.lock().unwrap();
+            tokio::time::sleep(delay).await;
+        }
+        self.inner.get(hash).await
+    }
+    async fn list_page(
+        &self,
+        after: Option<Hash>,
+        limit: usize,
+    ) -> leep_core::Result<Vec<leep_core::BlobMeta>> {
+        self.inner.list_page(after, limit).await
+    }
+    async fn delete(&self, hash: &Hash) -> leep_core::Result<()> {
+        self.inner.delete(hash).await
+    }
+}
+
+/// Two review refs on `a`, worked out by a second repository over the same
+/// stores (its caches cold for what comes after), and then main moved to a
+/// changeset with ref one's `a`: a comparison would leave ref one out, if
+/// main's root tree, the store's target, could be read. Returns (writer, reader, ref two's head).
+async fn compared_on_a_cold_store(budget: Duration) -> (Repo, Repo, Arc<SlowTrees>, ChangesetId) {
+    let blobs = Arc::new(SlowTrees::default());
+    let meta = Arc::new(leep_core::memory::MemoryMetaStore::new());
+    let w = Repo::new(blobs.clone(), meta.clone());
+    let reader = Repo::new(blobs.clone(), meta).with_review_overlap_budget(budget);
+    let m = base(&w).await;
+    review(&w, "review/one", m, &["a"], "bea").await;
+    let two = review(&w, "review/two", m, &["a"], "dan").await;
+    for _ in 0..2 {
+        reader
+            .review_overlaps_for("review/two", None)
+            .await
+            .unwrap();
+        settle(&reader).await;
+    }
+    let before = reader
+        .review_overlaps_for("review/two", None)
+        .await
+        .unwrap();
+    assert_eq!(
+        names(&before.notices),
+        vec![("review/one".into(), vec!["a".into()])],
+        "{before:?}"
+    );
+    let again = commit(
+        &w,
+        &[m],
+        &[("a", Some("x\n")), ("c", Some("main\n"))],
+        "again",
+    )
+    .await;
+    put_ref(&w, "main", again, "ada").await;
+    *blobs.target.lock().unwrap() = Some(w.root_tree(again).await.unwrap());
+    *blobs.delay.lock().unwrap() = Duration::from_secs(60);
+    blobs.on.store(true, Ordering::SeqCst);
+    (w, reader, blobs, two)
+}
+
+/// Main's tree takes a minute to read: the comparisons stop at their own
+/// limit, four fifths of the land's budget, and the notice goes out within the
+/// budget with the file counted as before. The GET stops at its own limit
+/// too. The budget here is 2 s so that only the store's delay, not the
+/// machine's speed, decides.
+#[tokio::test]
+async fn a_slow_store_keeps_the_notice_within_the_budget() {
+    use crate::review_overlaps::GET_COMPARE_WINDOW;
+
+    let budget = Duration::from_secs(2);
+    let (_w, r, _blobs, two) = compared_on_a_cold_store(budget).await;
+    let started = std::time::Instant::now();
+    let found = r
+        .review_overlap_notices("review/two", two, Some("dan"))
+        .await;
+    let took = started.elapsed();
+    assert_eq!(names(&found), vec![("review/one".into(), vec!["a".into()])]);
+    assert!(took < budget, "{took:?}");
+    let started = std::time::Instant::now();
+    let listed = r.review_overlaps_for("review/two", None).await.unwrap();
+    assert_eq!(names(&listed.notices), names(&found));
+    assert!(
+        started.elapsed() < GET_COMPARE_WINDOW * 4,
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+/// A read of main's tree fails: the notice stays.
+#[tokio::test]
+async fn a_failed_lookup_keeps_the_notice() {
+    let (_w, r, blobs, two) = compared_on_a_cold_store(Duration::from_secs(30)).await;
+    blobs.fail.store(true, Ordering::SeqCst);
+    let found = r
+        .review_overlap_notices("review/two", two, Some("dan"))
+        .await;
+    assert_eq!(names(&found), vec![("review/one".into(), vec!["a".into()])]);
+}
+
+/// The control for the two above: with the store fast again, the same
+/// setup leaves ref one out.
+#[tokio::test]
+async fn a_cold_store_that_answers_leaves_the_ref_out() {
+    let (_w, r, blobs, two) = compared_on_a_cold_store(Duration::from_secs(30)).await;
+    blobs.on.store(false, Ordering::SeqCst);
+    assert!(r
+        .review_overlap_notices("review/two", two, Some("dan"))
+        .await
+        .is_empty());
+}
+
+/// A metadata store whose `get_ref` of one name waits, while set: the last
+/// step of `still_open` for that ref, slow as on a busy database.
+#[derive(Default)]
+struct SlowRef {
+    inner: leep_core::memory::MemoryMetaStore,
+    slow: std::sync::Mutex<Option<(String, Duration)>>,
+}
+
+#[async_trait::async_trait]
+impl leep_core::MetaStore for SlowRef {
+    async fn put_changeset(&self, cs: &leep_core::Changeset) -> leep_core::Result<ChangesetId> {
+        self.inner.put_changeset(cs).await
+    }
+    async fn get_changeset(
+        &self,
+        id: &ChangesetId,
+    ) -> leep_core::Result<Option<leep_core::Changeset>> {
+        self.inner.get_changeset(id).await
+    }
+    async fn list_changesets(
+        &self,
+        after: Option<ChangesetId>,
+        limit: usize,
+    ) -> leep_core::Result<Vec<ChangesetId>> {
+        self.inner.list_changesets(after, limit).await
+    }
+    async fn get_ref(&self, name: &str) -> leep_core::Result<Option<ChangesetId>> {
+        let wait = self
+            .slow
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|(n, _)| n == name)
+            .map(|(_, d)| *d);
+        if let Some(d) = wait {
+            tokio::time::sleep(d).await;
+        }
+        self.inner.get_ref(name).await
+    }
+    async fn cas_ref_logged(
+        &self,
+        name: &str,
+        expected: Option<ChangesetId>,
+        new: Option<ChangesetId>,
+        ctx: &RefUpdateContext,
+    ) -> leep_core::Result<bool> {
+        self.inner.cas_ref_logged(name, expected, new, ctx).await
+    }
+    async fn ref_log(
+        &self,
+        name: Option<&str>,
+        before_seq: Option<u64>,
+        limit: usize,
+    ) -> leep_core::Result<Vec<leep_core::RefLogEntry>> {
+        self.inner.ref_log(name, before_seq, limit).await
+    }
+    async fn list_refs(
+        &self,
+    ) -> leep_core::Result<std::collections::BTreeMap<String, ChangesetId>> {
+        self.inner.list_refs().await
+    }
+    async fn get_derived(&self, kind: &str, key: &Hash) -> leep_core::Result<Option<bytes::Bytes>> {
+        self.inner.get_derived(kind, key).await
+    }
+    async fn put_derived(
+        &self,
+        kind: &str,
+        key: &Hash,
+        value: bytes::Bytes,
+    ) -> leep_core::Result<()> {
+        self.inner.put_derived(kind, key, value).await
+    }
+    async fn cas_derived(
+        &self,
+        kind: &str,
+        key: &Hash,
+        expected: Option<&[u8]>,
+        new: bytes::Bytes,
+    ) -> leep_core::Result<bool> {
+        self.inner.cas_derived(kind, key, expected, new).await
+    }
+}
+
+/// The notices are worked out first, as without comparisons; the
+/// comparisons come after, only in the time left before their limit. Here
+/// the second ref's `still_open` takes 90% of the budget and the first
+/// ref's comparison would succeed, slowly: run in between, as they once
+/// were, the two would pass the budget and lose both notices. Both still go
+/// out, in time, uncompared. Budget 4 s, so that only the delays decide.
+#[tokio::test]
+async fn slow_checks_and_a_slow_comparison_keep_the_notices_in_time() {
+    let budget = Duration::from_secs(4);
+    let blobs = Arc::new(SlowTrees::default());
+    let meta = Arc::new(SlowRef::default());
+    let w = Repo::new(blobs.clone(), meta.clone());
+    let r = Repo::new(blobs.clone(), meta.clone()).with_review_overlap_budget(budget);
+    let m = base(&w).await;
+    // Made first, so named second however the clock falls.
+    review(&w, "review/three", m, &["a"], "cy").await;
+    review(&w, "review/one", m, &["a"], "bea").await;
+    let two = review(&w, "review/two", m, &["a"], "dan").await;
+    for _ in 0..2 {
+        r.review_overlaps_for("review/two", None).await.unwrap();
+        settle(&r).await;
+    }
+    let both = || {
+        vec![
+            ("review/one".to_string(), vec!["a".to_string()]),
+            ("review/three".to_string(), vec!["a".to_string()]),
+        ]
+    };
+    let before = r.review_overlaps_for("review/two", None).await.unwrap();
+    assert_eq!(names(&before.notices), both());
+    // Main gets both refs' a.txt: a comparison that finished would leave
+    // both out.
+    let again = commit(
+        &w,
+        &[m],
+        &[("a", Some("x\n")), ("c", Some("main\n"))],
+        "again",
+    )
+    .await;
+    put_ref(&w, "main", again, "ada").await;
+    *blobs.target.lock().unwrap() = Some(w.root_tree(again).await.unwrap());
+    *blobs.delay.lock().unwrap() = budget * 15 / 100;
+    blobs.on.store(true, Ordering::SeqCst);
+    *meta.slow.lock().unwrap() = Some(("review/three".into(), budget * 90 / 100));
+    let started = std::time::Instant::now();
+    let found = r
+        .review_overlap_notices("review/two", two, Some("dan"))
+        .await;
+    let took = started.elapsed();
+    assert_eq!(names(&found), both(), "{took:?}");
+    assert!(took < budget, "{took:?}");
 }
