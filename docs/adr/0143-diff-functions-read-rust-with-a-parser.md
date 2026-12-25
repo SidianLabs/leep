@@ -52,20 +52,27 @@ function the parser finds there.
 - **Hostile files.** A file over 1 MiB is `too large`. Before the parse,
   a bound on the tree's depth is read from the tokens without recursion
   (`source_items::depth_bound`: per bracket, the longest run of tokens
-  between separators plus the deepest bracket in it). A comma ends a run
-  but not what `<` (generics) and `|` (closure parameters) open, as they
-  are not brackets, so those are counted from the statement's start and
-  added, `<` twice; a long list of comparisons in one bracket may then be
-  refused, which is safe. A file over 2,000 is `too deeply nested`. A test
-  compares the bound with the real depth of generated trees mixing every
-  piece that nests, with and without commas, attributes and braces: the
-  tree reached at most 0.54 of the bound. The parse, the walk and the drop
+  plus the deepest bracket in it). A run ends where a statement, an item
+  or a match arm's pattern ends (`;`, `=>`, a word after a `}`), and at a
+  comma only where no generics are open and no `|` came since the
+  statement began: generics and closure parameters are not brackets, and
+  nesting goes on across their commas. What `<` and `|` open is also
+  counted from the statement's start and added, `<` twice. An attribute
+  neither counts nor ends a run, as attributes are read in a loop; its
+  bracket counts as a group. A long list of comparisons in one bracket may
+  then be refused, which is safe. A file over 2,000 is `too deeply
+  nested`. Two tests compare the bound with the tree's real depth: trees
+  generated from every piece that nests reached at most 0.54 of it, and a
+  search over random shapes (one to six of about 50 pieces, punctuation,
+  names, attributes, closures, generics, groups and keywords, repeated 20
+  and 60 times in an expression, a type and a pattern) found none deeper
+  than the bound in 1,000,000 shapes. The parse, the walk and the drop
   of the tree run on a thread with a 256 MiB stack, reserved, not
   committed. A unit of the bound costs at most about 31 KB of stack in a
   debug build (the largest n of each hostile shape that parses on an
   8 MiB stack, divided into it: a reference type `&&&…u8` is the deepest
   per unit, generics with commas about 25 KB), so 2,000 needs about 62 MB.
-  Leep's own files reach 319. proc-macro2's lexer and its drop of a token
+  Leep's own files reach 314. proc-macro2's lexer and its drop of a token
   stream do not recurse. A thread that cannot be started leaves the file
   `unknown` (`no thread to read it`); at most 8 files are read at once.
 - **Text.** In place of the patch, each file (` (new file)`,

@@ -10,7 +10,7 @@
 
 use std::str::FromStr;
 
-use proc_macro2::{Delimiter, TokenStream, TokenTree};
+use proc_macro2::{Delimiter, Spacing, TokenStream, TokenTree};
 use syn::spanned::Spanned;
 use syn::visit::Visit;
 
@@ -22,7 +22,7 @@ pub const MAX_BYTES: usize = 1 << 20;
 /// parse, walk and drop at most about 31 KB of stack in a debug build
 /// (measured on an 8 MiB stack: a reference type `&&&…u8` is the deepest
 /// per unit, generics with commas about 25 KB), so this needs about 62 MB
-/// of the [`STACK`]. Leep's own files reach 319.
+/// of the [`STACK`]. Leep's own files reach 314.
 pub const MAX_DEPTH: usize = 2000;
 
 /// The parse thread's stack: reserved, not committed, on every platform.
@@ -157,31 +157,44 @@ fn rust(src: &str) -> Result<Vec<SourceItem>, Unknown> {
 /// recursion. Within a group, the tree nests at most one level per token
 /// tree of a run (a chain of operators, method calls, `else if`, unary
 /// operators, closures), plus the bound of the deepest group in that run.
-/// A run ends at `,`, and where a statement or item ends: at `;`, after a
-/// `}` where a new one starts (a word or a literal but `else` and `as`),
-/// and after a `]` or `}` at the `#` of an attribute. A comma does not end
-/// what `<` (generics) and `|` (closure parameters) open, as those are not
-/// groups, so they are also counted from the statement's start and added,
-/// `<` twice.
-/// A long list of comparisons may then count as too deep, which is safe.
-/// Leep's own files reach 319.
+/// A run ends where a statement, an item or a match arm's pattern ends: at
+/// `;` and `=>`, and after a `}` where a new one starts (a word or a
+/// literal but `else` and `as`). A comma ends it too, but not inside
+/// generics or closure parameters, which are not groups: a comma ends a
+/// run only where no `<` is open (`<` less `>`, not counting `->`) and no
+/// `|` came since the statement began, as where a closure's parameters end
+/// cannot be told safely (`x | |a, b| …`). What `<` and `|` open is also
+/// counted from the statement's start and added, `<` twice. An attribute
+/// neither counts nor ends a run: the parser reads attributes in a loop,
+/// and its bracket's depth is added like any group's, so `} #[x] fn` is
+/// still a new item at `fn`. A long list of comparisons may count as too
+/// deep, which is safe. Leep's own files reach 314.
 pub fn depth_bound(tokens: TokenStream) -> usize {
     struct Frame {
         it: proc_macro2::token_stream::IntoIter,
         run: usize,
         /// What `<` and `|` opened since the statement began.
         open: usize,
+        /// Generics open now, and `|` since the statement began.
+        angle: usize,
+        pipes: usize,
         best: usize,
         after_brace: bool,
-        after_group: bool,
+        /// Inside an attribute: after its `#` (1) or `#!` (2).
+        attr: u8,
+        /// The last token: a `-` or `=` joined to the next one.
+        joined: Option<char>,
     }
     let frame = |t: TokenStream| Frame {
         it: t.into_iter(),
         run: 0,
         open: 0,
+        angle: 0,
+        pipes: 0,
         best: 0,
         after_brace: false,
-        after_group: false,
+        attr: 0,
+        joined: None,
     };
     let mut stack = vec![frame(tokens)];
     loop {
@@ -195,34 +208,70 @@ pub fn depth_bound(tokens: TokenStream) -> usize {
             }
             continue;
         };
+        let punct = match &tt {
+            TokenTree::Punct(p) => Some(p.as_char()),
+            _ => None,
+        };
+        let joined = top.joined.take();
+        // An attribute (`#`, an optional `!`, its bracket) neither counts
+        // nor ends a run, and what came before it holds after it.
+        let in_attribute = match &tt {
+            TokenTree::Punct(p) if p.as_char() == '#' => Some(1),
+            TokenTree::Punct(p) if p.as_char() == '!' && top.attr == 1 => Some(2),
+            TokenTree::Group(g) if g.delimiter() == Delimiter::Bracket && top.attr != 0 => Some(0),
+            _ => None,
+        };
+        top.attr = in_attribute.unwrap_or(0);
+        if in_attribute.is_some() {
+            if let TokenTree::Group(g) = tt {
+                stack.push(frame(g.stream()));
+            }
+            continue;
+        }
+        if let TokenTree::Punct(p) = &tt {
+            if matches!(p.as_char(), '-' | '=') && p.spacing() == Spacing::Joint {
+                top.joined = Some(p.as_char());
+            }
+        }
         let ends_statement = match &tt {
-            TokenTree::Punct(p) => p.as_char() == ';' || (top.after_group && p.as_char() == '#'),
+            TokenTree::Punct(_) => {
+                punct == Some(';') || (punct == Some('>') && joined == Some('='))
+            }
             TokenTree::Ident(i) => top.after_brace && i != "else" && i != "as",
             TokenTree::Literal(_) => top.after_brace,
             TokenTree::Group(_) => false,
         };
-        let comma = matches!(&tt, TokenTree::Punct(p) if p.as_char() == ',');
         if ends_statement {
             top.open = 0;
+            top.angle = 0;
+            top.pipes = 0;
         }
+        let comma = punct == Some(',') && top.angle == 0 && top.pipes == 0;
         if ends_statement || comma {
             top.run = 0;
         }
         top.run += 1;
-        // A level of generics costs about twice a unit of stack, so `<`
-        // counts two.
-        top.open += match &tt {
-            TokenTree::Punct(p) if p.as_char() == '<' => 2,
-            TokenTree::Punct(p) if p.as_char() == '|' => 1,
-            _ => 0,
-        };
+        match punct {
+            // A level of generics costs about twice a unit of stack.
+            Some('<') => {
+                top.open += 2;
+                top.angle += 1;
+            }
+            Some('>') if joined != Some('-') && !ends_statement => {
+                top.angle = top.angle.saturating_sub(1)
+            }
+            Some('|') => {
+                top.open += 1;
+                top.pipes += 1;
+            }
+            _ => {}
+        }
         top.best = top.best.max(top.run + top.open);
         let delimiter = match &tt {
             TokenTree::Group(g) => Some(g.delimiter()),
             _ => None,
         };
         top.after_brace = delimiter == Some(Delimiter::Brace);
-        top.after_group = matches!(delimiter, Some(Delimiter::Brace | Delimiter::Bracket));
         if let TokenTree::Group(g) = tt {
             stack.push(frame(g.stream()));
         }
@@ -555,7 +604,21 @@ mod tests {
                 "|a, #[c] b: A<u8, u8>| ".repeat(n)
             ),
         ];
-        for src in &cases {
+        // Attributes in a row once hid the nesting around them.
+        let attributes = [
+            "|a,b|#[a]#[b]",
+            "return #[a]#[b]",
+            "a=#[a]#[b]",
+            "|#[a]#[b] c| ",
+            "-#[a]#[b]",
+            "&#[a]#[b]",
+        ];
+        let cases = cases.into_iter().chain(
+            attributes
+                .iter()
+                .map(|a| format!("fn f() {{ let z = {}x; }}", a.repeat(60_000))),
+        );
+        for src in cases {
             assert_eq!(
                 find("x.rs", src.as_bytes()),
                 Err(Unknown::TooDeep),
@@ -563,6 +626,12 @@ mod tests {
                 &src[..60]
             );
         }
+        // Long module docs (`//!`, attributes in a row) are not nesting.
+        let docs = format!(
+            "{}fn f() {{}}\n",
+            "//! A line of the module's doc.\n".repeat(5000)
+        );
+        assert!(depth_bound(TokenStream::from_str(&docs).unwrap()) < 10);
         // Real code with long chains still parses.
         let ok = format!(
             "fn f() {{ let x = a{}; if a {{}}{} let y = 1{}; }}",
@@ -747,5 +816,95 @@ mod tests {
             }
         }
         assert!(worst > 0.0);
+    }
+
+    /// Pieces of Rust that open, join or close what nests: punctuation,
+    /// a name, a literal, attributes, closures, generics, groups, and the
+    /// keywords that start or join expressions, types and patterns.
+    const PIECES: &[&str] = &[
+        "+", "-", "*", "!", "&", "&&", "=", ".", ",", ";", ":", "::", "?", "..", "->", "=>", "<",
+        "|", "'a", "a", "1", "#[a]", "#![a]", "|a|", "|a, b|", "A<", ">", "{}", "S{}", "()", "[0]",
+        "return", "break", "move", "if", "else", "match", "for", "in", "while", "let", "as", "dyn",
+        "impl", "fn", "unsafe", "where", "mut", "const", "async", "await",
+    ];
+
+    /// The shape `open` repeated `n` times, then `close` as often, in an
+    /// expression, a type and a pattern.
+    fn shape_files(open: &str, close: &str, n: usize) -> [String; 3] {
+        let body = format!("{}{}", open.repeat(n), close.repeat(n));
+        [
+            format!("fn f() {{ let z = {body} x; }}"),
+            format!("type T = {body} u8;"),
+            format!("fn f() {{ let {body} x = 1; }}"),
+        ]
+    }
+
+    /// The bound and the tree's depth, where the file parses.
+    fn bound_and_depth(src: &str) -> Option<(usize, usize)> {
+        let tokens = TokenStream::from_str(src).ok()?;
+        let bound = depth_bound(tokens.clone());
+        let file: syn::File = syn::parse2(tokens).ok()?;
+        let mut depth = Depth::default();
+        depth.visit_file(&file);
+        Some((bound, depth.max))
+    }
+
+    /// Random shapes from [`PIECES`], not only the ones someone thought
+    /// of: wherever a shape parses at 20 and 60 repeats and the tree grows
+    /// with them, the bound holds the depth at both. Returns how many
+    /// files grew, and the shapes the bound missed.
+    fn search_shapes(seed: u64, shapes: usize) -> (usize, Vec<String>) {
+        let mut r = Rng(seed);
+        let (mut grew, mut missed) = (0, Vec::new());
+        for _ in 0..shapes {
+            let open: String = (0..1 + r.pick(6))
+                .map(|_| format!("{} ", PIECES[r.pick(PIECES.len())]))
+                .collect();
+            let close = match r.pick(2) {
+                0 => String::new(),
+                _ => format!("{} ", PIECES[r.pick(PIECES.len())]),
+            };
+            let small = shape_files(&open, &close, 20);
+            let large = shape_files(&open, &close, 60);
+            for (s, l) in small.iter().zip(&large) {
+                let (Some((bs, ds)), Some((bl, dl))) = (bound_and_depth(s), bound_and_depth(l))
+                else {
+                    continue;
+                };
+                if dl <= ds {
+                    continue;
+                }
+                grew += 1;
+                if bs < ds || bl < dl {
+                    missed.push(format!(
+                        "{open:?} {close:?}: depth {ds}/{dl} bound {bs}/{bl}"
+                    ));
+                }
+            }
+        }
+        (grew, missed)
+    }
+
+    /// A few seconds of the search; `LEEP_TEST_NEST_SHAPES` runs more.
+    #[test]
+    fn random_shapes_stay_within_the_bound() {
+        let shapes = std::env::var("LEEP_TEST_NEST_SHAPES")
+            .ok()
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(1500);
+        let (grew, missed) = std::thread::Builder::new()
+            .stack_size(STACK)
+            .spawn(move || search_shapes(0x2545_f491_4f6c_dd1d, shapes))
+            .unwrap()
+            .join()
+            .unwrap();
+        if std::env::var_os("LEEP_TEST_SHOW_RATIO").is_some() {
+            eprintln!(
+                "{shapes} shapes, {grew} files grew, {} missed",
+                missed.len()
+            );
+        }
+        assert!(grew > 0);
+        assert!(missed.is_empty(), "{}", missed.join("\n"));
     }
 }
