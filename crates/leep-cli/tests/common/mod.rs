@@ -267,6 +267,14 @@ pub struct Data {
     pub ready_calls: usize,
     /// A gateway in front of the server, answering in its place.
     pub gateway: Option<Gateway>,
+    /// How blob downloads (`GET /v1/blobs/{hash}`, `POST /v1/blobs/batch`)
+    /// fail, like a server that is down, frozen or slow.
+    pub blob_fault: Option<BlobFault>,
+    /// Faults for one blob's `GET`, one per request in order; once they
+    /// are used up, [`Data::blob_fault`] applies.
+    pub blob_faults: HashMap<Hash, std::collections::VecDeque<BlobFault>>,
+    /// Pauses of [`BlobFault::StallOnce`] answers that are over.
+    pub stalls_ended: usize,
     /// Advertise `land-id`, and answer a land whose id was seen with that
     /// land's result (ADR 0057).
     pub land_ids: bool,
@@ -436,6 +444,120 @@ pub struct Tokens {
 /// The header name the tests give `LEEP_EXTRA_HEADERS`, with a made-up value.
 pub const GATE_HEADER: &str = "x-made-up-gate";
 
+/// How [`Data::blob_fault`] answers blob downloads.
+#[derive(Clone, Debug)]
+pub enum BlobFault {
+    /// A 502 from the proxy for this many more downloads, then answers.
+    Down(usize),
+    /// A 502 after this long.
+    LateDown(std::time::Duration),
+    /// Never answers.
+    Frozen,
+    /// The answer in pieces of this many bytes, one each `every`.
+    Trickle {
+        piece: usize,
+        every: std::time::Duration,
+    },
+    /// The next answer stops halfway for `pause`, then ends; the others
+    /// are whole. [`Data::stalls_ended`] counts the pauses over, whether
+    /// or not the client still reads.
+    StallOnce { pause: std::time::Duration },
+    /// Every answer sends this many bytes, then nothing more.
+    StallAfter(usize),
+}
+
+/// Applies [`Data::blob_faults`] for the blob asked, else
+/// [`Data::blob_fault`], to blob downloads.
+async fn blob_faults(
+    State(s): State<Shared>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    use std::time::Duration;
+    let path = req.uri().path().to_string();
+    let get = req.method() == axum::http::Method::GET && path.starts_with("/v1/blobs/");
+    let download = get || (req.method() == axum::http::Method::POST && path == "/v1/blobs/batch");
+    let fault = {
+        let mut d = s.lock().unwrap();
+        let own = path
+            .strip_prefix("/v1/blobs/")
+            .and_then(|h| h.parse::<Hash>().ok())
+            .filter(|_| get)
+            .and_then(|h| d.blob_faults.get_mut(&h).and_then(|q| q.pop_front()));
+        match own {
+            Some(f) => Some(f),
+            None => {
+                let f = d.blob_fault.clone().filter(|_| download);
+                match &f {
+                    Some(BlobFault::Down(n)) => {
+                        d.blob_fault = n.checked_sub(1).filter(|&n| n > 0).map(BlobFault::Down);
+                    }
+                    Some(BlobFault::StallOnce { .. }) => d.blob_fault = None,
+                    _ => {}
+                }
+                f
+            }
+        }
+    };
+    let hour = Duration::from_secs(3600);
+    // How the answer is cut: the sizes of its pieces (the last one takes
+    // the rest), the pause before each later piece, and whether its end
+    // is counted in `stalls_ended`.
+    let (cut, every, counted): (Vec<usize>, Duration, bool) = match fault {
+        None => return next.run(req).await,
+        Some(BlobFault::Down(_)) => {
+            return (StatusCode::BAD_GATEWAY, "502 Bad Gateway").into_response();
+        }
+        Some(BlobFault::LateDown(after)) => {
+            tokio::time::sleep(after).await;
+            return (StatusCode::BAD_GATEWAY, "502 Bad Gateway").into_response();
+        }
+        Some(BlobFault::Frozen) => {
+            tokio::time::sleep(hour).await;
+            return StatusCode::GATEWAY_TIMEOUT.into_response();
+        }
+        Some(BlobFault::Trickle { piece, every }) => (vec![piece], every, false),
+        Some(BlobFault::StallOnce { pause }) => (vec![], pause, true),
+        Some(BlobFault::StallAfter(n)) => (vec![n.max(1), usize::MAX], hour, false),
+    };
+    let resp = next.run(req).await;
+    let (mut parts, body) = resp.into_parts();
+    let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+    let chunks: Vec<Bytes> = match cut.as_slice() {
+        [] => {
+            let half = bytes.len() / 2;
+            vec![bytes.slice(..half), bytes.slice(half..)]
+        }
+        [piece] => bytes.chunks(*piece).map(Bytes::copy_from_slice).collect(),
+        [first, _] => {
+            let at = (*first).min(bytes.len().saturating_sub(1));
+            vec![bytes.slice(..at), bytes.slice(at..)]
+        }
+        _ => unreachable!(),
+    };
+    if counted {
+        // A client gone drops the body unread, so the pause is timed apart.
+        let state = s.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(every).await;
+            state.lock().unwrap().stalls_ended += 1;
+        });
+    }
+    let stream = futures_util::stream::unfold(
+        (chunks.into_iter(), true),
+        move |(mut c, first)| async move {
+            let next = c.next()?;
+            if !first {
+                tokio::time::sleep(every).await;
+            }
+            Some((Ok::<_, std::convert::Infallible>(next), (c, false)))
+        },
+    );
+    parts.headers.remove(axum::http::header::CONTENT_LENGTH);
+    axum::response::Response::from_parts(parts, axum::body::Body::from_stream(stream))
+}
+
 /// Records every request in `Data::requests`, auth refusals included.
 async fn log_request(
     State(s): State<Shared>,
@@ -544,10 +666,15 @@ impl Mock {
             .route("/v1/whoami", get(whoami))
             .route("/v1/blobs/batch", post(blob_batch))
             .route("/v1/blobs/upload", post(blob_upload));
-        let router = router.layer(axum::middleware::from_fn_with_state(
-            data.clone(),
-            feature_headers,
-        ));
+        let router = router
+            .layer(axum::middleware::from_fn_with_state(
+                data.clone(),
+                feature_headers,
+            ))
+            .layer(axum::middleware::from_fn_with_state(
+                data.clone(),
+                blob_faults,
+            ));
         let app = match tokens {
             Some(t) => router.layer(axum::middleware::from_fn_with_state(t, gate)),
             None => router,

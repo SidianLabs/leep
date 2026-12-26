@@ -14,7 +14,7 @@ use clap::Args;
 
 use super::restore::{repo_spec, within};
 use super::{print_json, Ctx};
-use crate::error::{CliError, Result};
+use crate::error::{naming_discarded, CliError, Result};
 use crate::fmt::plural;
 use crate::materialize::write_file;
 use crate::state::{ConflictSide, RACY_MTIME_NS};
@@ -132,27 +132,63 @@ fn take_side(ctx: &mut Ctx, picked: &[String], ours: bool) -> Result<i32> {
             None => None,
         });
     }
-    for ((path, side), bytes) in chosen.iter().zip(&data) {
-        let abs = ctx.wc.abs_for_write(path)?;
-        match (&side.file, bytes) {
-            (Some(f), Some(b)) => {
-                write_file(&crate::materialize::tmp_dir(&ctx.wc.root), &abs, b, f.kind)?
-            }
-            _ => match fs::remove_file(&abs) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e.into()),
+    // What is on disk now and not the side taken goes: the markers, and
+    // whatever was edited there since. Looked at before any write.
+    let mut discarded = Vec::new();
+    for (path, side) in &chosen {
+        let Some(abs) = ctx.wc.abs_for_read(path) else {
+            continue;
+        };
+        let differs = match fs::symlink_metadata(&abs) {
+            // Never read a FIFO or a device: the read could block.
+            Ok(md) if !(md.is_file() || md.file_type().is_symlink()) => true,
+            // The kind too, as checkout compares it: an executable bit or a
+            // link the side does not have is lost as well.
+            Ok(md) => match &side.file {
+                Some(f) => crate::status::scan_file(&abs, &md, None).map_or(true, |s| {
+                    s.content != f.content || !crate::materialize::same_kind(s.kind, f.kind)
+                }),
+                None => true,
             },
+            Err(_) => false,
+        };
+        if differs {
+            discarded.push((*path).clone());
         }
-        // The file's size and mtime may match what the state recorded:
-        // make status hash it again.
-        if let Some(f) = ctx.wc.state.files.get_mut(path.as_str()) {
-            f.mtime_ns = RACY_MTIME_NS;
+    }
+    // On a failure part way, what was already thrown away is named with
+    // the error: the next run cannot see it.
+    let mut thrown: Vec<String> = Vec::new();
+    let wrote = (|| -> Result<()> {
+        for ((path, side), bytes) in chosen.iter().zip(&data) {
+            let abs = ctx.wc.abs_for_write(path)?;
+            match (&side.file, bytes) {
+                (Some(f), Some(b)) => {
+                    write_file(&crate::materialize::tmp_dir(&ctx.wc.root), &abs, b, f.kind)?
+                }
+                _ => match fs::remove_file(&abs) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.into()),
+                },
+            }
+            if discarded.contains(*path) {
+                thrown.push((*path).clone());
+            }
+            // The file's size and mtime may match what the state recorded:
+            // make status hash it again.
+            if let Some(f) = ctx.wc.state.files.get_mut(path.as_str()) {
+                f.mtime_ns = RACY_MTIME_NS;
+            }
         }
+        Ok(())
+    })();
+    if let Err(e) = wrote {
+        return Err(e.with_discarded(thrown));
     }
     ctx.wc.state.conflicts.retain(|p| !picked.contains(p));
     ctx.wc.state.unresolved.retain(|p| !picked.contains(p));
-    ctx.wc.save_state()?;
+    naming_discarded(ctx.wc.save_state(), &thrown)?;
     if ctx.json {
         let took: Vec<_> = chosen
             .iter()
@@ -165,7 +201,13 @@ fn take_side(ctx: &mut Ctx, picked: &[String], ours: bool) -> Result<i32> {
                 })
             })
             .collect();
-        return print_json(&serde_json::json!({ "resolved": picked, "took": took })).map(|()| 0);
+        return print_json(&serde_json::json!({
+            "resolved": picked, "took": took, "discarded": discarded,
+        }))
+        .map(|()| 0);
+    }
+    for line in crate::fmt::discarded_lines(&discarded) {
+        outln!("{line}");
     }
     for (p, s) in &chosen {
         if s.file.is_some() {

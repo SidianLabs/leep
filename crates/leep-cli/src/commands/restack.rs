@@ -1506,8 +1506,7 @@ fn abort(ctx: &mut Ctx) -> Result<i32> {
     {
         let _pause = pause_at_write("abort-materialize");
         materialize_listed(ctx, j.branch_tip, listing, false).map_err(|e| {
-            e.map_message(|m| m.replace(" (use --force)", ""))
-                .with_hint(format!(
+            e.with_hint(format!(
                 "nothing of yours was written over; put the file back as it was or move it out, \
                  then `leep restack --abort` again to go back to {}",
                 one_line(&j.branch)
