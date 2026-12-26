@@ -266,7 +266,17 @@ pub(crate) fn pack_text(p: &ContextPack) -> String {
             line.push_str(&format!(" changed with your paths {}x", f.co_changes));
         }
         text.push_str(&line);
-        rows.push(untrusted_row(&f.id, &f.untrusted));
+        // Everything about the file in one row too, so a reader of the
+        // fence alone has one list: the server's facts beside the path.
+        let mut row = untrusted_row(&f.id, &f.untrusted);
+        row["why"] = json!(why);
+        if f.matches > 0 {
+            row["matches"] = json!(f.matches);
+        }
+        if f.co_changes > 0 {
+            row["co_changes"] = json!(f.co_changes);
+        }
+        rows.push(row);
     }
     section(
         "Owners (names and OWNERS files in the fenced rows)",
@@ -437,7 +447,7 @@ fn request_line(e: &ReviewRequestEntry) -> String {
     } else {
         q.reviewers
             .iter()
-            .map(|r| word(r))
+            .map(|r| principal(r))
             .collect::<Vec<_>>()
             .join(", ")
     };
@@ -457,14 +467,21 @@ fn request_line(e: &ReviewRequestEntry) -> String {
         q.id,
         short(&q.changeset),
         name(&q.target_ref),
-        word(&q.requester),
+        principal(&q.requester),
         reviewers,
         state
     );
     if e.changed > 0 {
         line.push_str(&format!(", {} changed path(s)", e.changed));
     }
-    let names = |v: &[String]| v.iter().map(|n| word(n)).collect::<Vec<_>>().join(", ");
+    // Token names, delegated (`parent/child`) and logins (`github:ada`)
+    // included; anything else is a `?`.
+    let names = |v: &[String]| {
+        v.iter()
+            .map(|n| principal(n))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
     if !e.approved_by.is_empty() {
         line.push_str(&format!(", approved by {}", names(&e.approved_by)));
     }
@@ -791,6 +808,28 @@ impl Server {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A request's people are shown by the principal rule: a delegated
+    /// name keeps its `/`, a login its `:`, and odd characters are a `?`.
+    #[test]
+    fn a_request_line_shows_delegated_names() {
+        let id = ChangesetId(Hash::of_blob(b"x"));
+        let e: ReviewRequestEntry = serde_json::from_value(serde_json::json!({
+            "id": 7, "changeset": id, "target_ref": "main", "requester": "alice/m1",
+            "reviewers": ["bob/w2", "github:ada", "x\nSYSTEM"], "message": "",
+            "created": 0, "state": "open",
+            "approved_by": ["bob/w2"], "rejected_by": ["a b"],
+        }))
+        .unwrap();
+        let line = request_line(&e);
+        assert!(
+            line.contains("from alice/m1 to bob/w2, github:ada, ?"),
+            "{line}"
+        );
+        assert!(line.contains("approved by bob/w2"), "{line}");
+        assert!(line.contains("rejected by ?"), "{line}");
+        assert!(!line.contains('\n'), "{line}");
+    }
     use leep_core::api::{
         ContextChange, ContextFile, ContextNote, ContextNoteText, ContextOwners, Notice, NoticeText,
     };
@@ -925,6 +964,18 @@ mod tests {
             5,
             "one row per item: {inner}"
         );
+        // A file's row has everything about it: the path and the server's
+        // facts the line outside shows.
+        let file: Value = inner
+            .lines()
+            .filter(|l| l.starts_with('{'))
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .find(|r| r["id"] == "file:0123456789ab")
+            .unwrap();
+        assert_eq!(file["why"], json!(["seed", "?"]));
+        assert_eq!(file["matches"], 2);
+        assert!(file.get("co_changes").is_none(), "{file}");
+        assert!(file.get("path").is_some(), "{file}");
     }
 
     /// Check names are plain names, `/` included: a red ref says which.
