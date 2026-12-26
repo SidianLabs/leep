@@ -715,35 +715,6 @@ fn a_squash_claims_its_tip_and_lands_whatever_the_server_does_with_it() {
     }
 }
 
-/// A one-commit branch landed with its own message, in the second it was
-/// made, squashes into that very commit: nothing was squashed, so there
-/// is no claim and no note. The other cases keep the note (above).
-#[test]
-fn a_squash_that_is_its_only_commit_claims_nothing_and_says_nothing() {
-    let mut seen = false;
-    for _ in 0..5 {
-        let env = Env::new();
-        env.mock.data.lock().unwrap().squash_claims = None;
-        env.write("new.txt", "n\n");
-        let tip = env.commit("x: all of it");
-        let out = env.run(&SQUASH);
-        let err = text(&out.stderr);
-        assert!(out.status.success(), "{err}");
-        let landed = env.head("main");
-        assert_eq!(env.files(landed), env.files(tip));
-        if landed != tip {
-            // The second turned between the commit and the squash.
-            assert!(err.contains("does not record what a squash holds"), "{err}");
-            continue;
-        }
-        assert!(!err.contains("note:"), "{err}");
-        assert!(env.mock.data.lock().unwrap().claims.is_empty());
-        seen = true;
-        break;
-    }
-    assert!(seen, "five runs each crossed a second");
-}
-
 fn short(id: ChangesetId) -> String {
     id.to_string()[..12].to_string()
 }

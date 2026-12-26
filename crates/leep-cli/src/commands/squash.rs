@@ -1417,7 +1417,57 @@ fn follow(ctx: &mut Ctx, branch: &str, target: &str, landed: ChangesetId) -> Res
 #[cfg(test)]
 mod tests {
     use super::{co_author_lines, Shown};
-    use leep_core::{ChangesetId, Hash};
+    use leep_core::{Changeset, ChangesetId, Hash};
+
+    /// A squash that is the branch's one commit (same parent, author,
+    /// second and message, so the same id) is that commit: nothing is sent,
+    /// claimed or said. One second later it is a squash of its own, and the
+    /// claim is sent (here, to a server that is not there).
+    #[test]
+    fn a_squash_that_is_its_only_commit_is_not_sent() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = "http://127.0.0.1:1";
+        let wc = crate::state::WorkCopy::init(
+            &dir.path().join("wc"),
+            crate::state::Config {
+                server: server.into(),
+                target_ref: "review/x".into(),
+                prefixes: Vec::new(),
+                token: None,
+                author: None,
+                commit: Default::default(),
+                land: Default::default(),
+                profile: None,
+                extra: Vec::new(),
+            },
+        )
+        .unwrap();
+        let ctx = crate::commands::Ctx {
+            wc,
+            client: crate::client::Client::new(server),
+            cache: crate::cache::Cache::new(dir.path().join("cache")),
+            json: false,
+        };
+        let commit = Changeset {
+            parents: vec![id(1)],
+            author: "ada".into(),
+            timestamp: 1_700_000_000,
+            message: "x: all of it".into(),
+            changes: Default::default(),
+            extra: Default::default(),
+        };
+        let tip = commit.id();
+        let squash = commit.clone();
+        assert_eq!(
+            super::create_claiming(&ctx, &squash, tip, "review/x", "main").unwrap(),
+            tip
+        );
+        let later = Changeset {
+            timestamp: commit.timestamp + 1,
+            ..commit
+        };
+        assert!(super::create_claiming(&ctx, &later, tip, "review/x", "main").is_err());
+    }
 
     fn id(n: u8) -> ChangesetId {
         ChangesetId(Hash::of_blob(&[n]))
