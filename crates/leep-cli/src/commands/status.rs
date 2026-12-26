@@ -78,7 +78,7 @@ struct Report<'a> {
     /// Commits the target gained since the base left its history, when the
     /// two have diverged; or, with `on_target` true, commits its head is
     /// ahead of the base (absent if the server could not say within
-    /// [`BEHIND_WITHIN`]).
+    /// [`behind_within`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     behind: Option<u64>,
     /// Deleted and added files that look like one moved file. `changes` still
@@ -292,7 +292,7 @@ enum Relation {
     /// The target's head is in the base's history.
     Ahead(u64),
     /// The base is in the target's history, below its head: the
-    /// generations between, if the server said within [`BEHIND_WITHIN`].
+    /// generations between, if the server said within [`behind_within`].
     Behind(Option<u64>),
     /// Each side has commits the other lacks.
     Diverged {
@@ -353,16 +353,31 @@ fn second_page(floor: u64, low: u64) -> Option<usize> {
 }
 
 /// How long [`behind_by`] waits. Past it, the line says behind without a
-/// count: a slow server costs a status on a base left behind at most this.
-const BEHIND_WITHIN: Duration = Duration::from_millis(300);
+/// count: on a slow server the count costs a status on a base left behind
+/// at most this, on top of the fork request before it.
+/// `LEEP_DEBUG_BEHIND_WITHIN_MS` sets it, in debug builds only, for tests
+/// on loaded runners.
+fn behind_within() -> Duration {
+    const BEHIND_WITHIN: Duration = Duration::from_millis(300);
+    if cfg!(debug_assertions) {
+        if let Some(ms) = std::env::var("LEEP_DEBUG_BEHIND_WITHIN_MS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+        {
+            return Duration::from_millis(ms);
+        }
+    }
+    BEHIND_WITHIN
+}
 
 /// How many generations `head` is above `base`, its ancestor: one log
 /// entry of each, asked for at once, each sent once within
-/// [`BEHIND_WITHIN`].
+/// [`behind_within`].
 fn behind_by(ctx: &Ctx, base: ChangesetId, head: ChangesetId) -> Option<u64> {
+    let within = behind_within();
     let generation = |id: ChangesetId| {
         ctx.client
-            .log_summary_once(&id, 1, None, BEHIND_WITHIN)
+            .log_summary_once(&id, 1, None, within)
             .ok()?
             .entries
             .first()
@@ -694,7 +709,13 @@ pub fn run(ctx: &Ctx) -> Result<i32> {
             let by = n.map_or(String::new(), |n| {
                 format!("{} ", plural(n as usize, "commit"))
             });
-            outln!("base is {by}behind {target}; `leep sync` moves it to the head")
+            // Unfinished work: sync refuses it, or (in a bisect) would move
+            // the copy off the revision under test.
+            if bisect.is_some() || ctx.refuse_in_progress().is_err() {
+                outln!("base is {by}behind {target}")
+            } else {
+                outln!("base is {by}behind {target}; `leep sync` moves it to the head")
+            }
         }
         Some(Relation::Unrelated) => outln!("base shares no history with {target}"),
         _ => {}

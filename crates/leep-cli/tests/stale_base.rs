@@ -14,12 +14,22 @@ use leep_core::{ChangesetId, FileKind};
 /// `LEEP_*` settings.
 struct Leep {
     cache: tempfile::TempDir,
+    env: Vec<(&'static str, &'static str)>,
 }
 
 impl Leep {
     fn new() -> Leep {
         Leep {
             cache: tempfile::tempdir().unwrap(),
+            env: Vec::new(),
+        }
+    }
+
+    /// Gives the count as long as a loaded runner needs.
+    fn patient() -> Leep {
+        Leep {
+            env: vec![("LEEP_DEBUG_BEHIND_WITHIN_MS", "30000")],
+            ..Leep::new()
         }
     }
 
@@ -34,6 +44,7 @@ impl Leep {
             .env("LEEP_CACHE_DIR", self.cache.path())
             .env("LEEP_AUTHOR", "tester")
             .env("NO_COLOR", "1")
+            .envs(self.env.iter().copied())
             .args(args)
             .output()
             .unwrap()
@@ -336,7 +347,7 @@ fn a_conflict_the_working_copy_cannot_take_is_one_error() {
 /// with what to run.
 #[test]
 fn status_of_a_base_behind_its_target_says_so() {
-    let leep = Leep::new();
+    let leep = Leep::patient();
     let mock = Mock::start();
     let m1 = mock.seed(None, &file("1\n"), &[]);
     let wc = tempfile::tempdir().unwrap();
@@ -383,4 +394,51 @@ fn status_behind_a_slow_server_says_behind_without_a_count() {
     let st = leep.json(wc.path(), &["status"]);
     assert_eq!(st["on_target"], true, "{st}");
     assert!(st.get("behind").is_none(), "{st}");
+}
+
+/// Where `leep sync` refuses (a merge left to finish) or would move the
+/// copy off what is being tested (a bisect), the line says only how far
+/// behind the base is.
+#[test]
+fn status_behind_with_work_unfinished_does_not_advise_sync() {
+    // A merge stopped at a conflict, its base behind main.
+    let leep = Leep::patient();
+    let mock = Mock::start();
+    let m0 = mock.seed(None, &file("0\n"), &[]);
+    let m1 = mock.seed(Some(m0), &file("1\n"), &[]);
+    mock.seed_on("side", Some(m0), &file("side\n"), &[]);
+    let wc = tempfile::tempdir().unwrap();
+    leep.ok(wc.path(), &["--server", &mock.url, "init", "."]);
+    let m2 = mock.seed(Some(m1), &file("2\n"), &[]);
+    mock.seed(Some(m2), &file("3\n"), &[]);
+    let merged = leep.run(wc.path(), &["merge", "side"]);
+    assert!(!merged.status.success(), "{}", text(&merged.stdout));
+    let st = leep.json(wc.path(), &["status"]);
+    assert!(!st["merging"].is_null(), "{st}");
+    assert_eq!(st["behind"], 2, "{st}");
+    let out = leep.ok(wc.path(), &["status"]);
+    assert!(out.contains("base is 2 commits behind main\n"), "{out}");
+    assert!(!out.contains("leep sync"), "{out}");
+
+    // A bisect testing a revision below main's head.
+    let leep = Leep::patient();
+    let mock = Mock::start();
+    let m1 = mock.seed(None, &file("1\n"), &[]);
+    let m2 = mock.seed(Some(m1), &file("2\n"), &[]);
+    let m3 = mock.seed(Some(m2), &file("3\n"), &[]);
+    let m4 = mock.seed(Some(m3), &file("4\n"), &[]);
+    let wc = tempfile::tempdir().unwrap();
+    leep.ok(wc.path(), &["--server", &mock.url, "init", "."]);
+    leep.ok(
+        wc.path(),
+        &["bisect", "start", &m4.to_string(), &m1.to_string()],
+    );
+    let st = leep.json(wc.path(), &["status"]);
+    assert!(st["behind"].as_u64().is_some_and(|n| n >= 1), "{st}");
+    let out = leep.ok(wc.path(), &["status"]);
+    assert!(out.contains("behind main\n"), "{out}");
+    assert!(!out.contains("leep sync"), "{out}");
+    leep.ok(wc.path(), &["bisect", "reset"]);
+    let out = leep.ok(wc.path(), &["status"]);
+    assert!(!out.contains("behind"), "{out}");
 }
