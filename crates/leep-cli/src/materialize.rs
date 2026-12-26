@@ -14,7 +14,7 @@ use leep_core::{ChangesetId, FileKind, Hash};
 
 use crate::client::jittered;
 use crate::commands::Ctx;
-use crate::error::{CliError, ErrorKind, Result};
+use crate::error::{naming_discarded, CliError, ErrorKind, Result};
 use crate::fmt::short;
 use crate::snapshot::{for_each_parallel_stoppable, jobs_from_env};
 use crate::state::FileState;
@@ -241,17 +241,20 @@ pub fn materialize_from(
     };
     let result = run(ctx, target, listing, force, &notes);
     let saved = ctx.wc.save_state();
+    let mut config = Ok(());
     if let Some(f) = followed.filter(|_| !mine) {
         // As `checkout --prefix`: a run stopped part way needs the new
         // list to finish; one refused before writing keeps the old.
         if result.is_ok() || ctx.wc.state.materializing == Some(target) {
-            ctx.wc.save_config()?;
+            config = ctx.wc.save_config();
         } else {
             ctx.wc.config.prefixes = f.before;
         }
     }
+    // The run's own error first: it names what was thrown away.
     let stats = result?;
-    saved?;
+    naming_discarded(saved, &stats.discarded)?;
+    naming_discarded(config, &stats.discarded)?;
     Ok(stats)
 }
 
@@ -307,7 +310,7 @@ pub fn materialize_listed(
     let result = run(ctx, target, listing, force, &[]);
     let saved = ctx.wc.save_state();
     let stats = result?;
-    saved?;
+    naming_discarded(saved, &stats.discarded)?;
     Ok(stats)
 }
 
@@ -631,6 +634,12 @@ fn run(
     // On a failure part way, what was already thrown away is named with
     // the error: the next run cannot see it.
     let mut thrown: Vec<String> = Vec::new();
+    // A respelled path's old spelling, whose content the write of the new
+    // one replaces where case folds.
+    let old_spelling: HashMap<&str, &str> = gone
+        .iter()
+        .map(|(old, new)| (new.as_str(), old.as_str()))
+        .collect();
     let wrote = (|| -> Result<()> {
         for path in stale {
             if gone.contains_key(&path) {
@@ -686,8 +695,16 @@ fn run(
             }
             write_file(&tmp, &abs, &data, info.kind)?;
             own.wrote(path, Some((info.content, info.kind)));
-            if stats.discarded.contains(path) {
-                thrown.push(path.clone());
+            for p in [
+                Some(path.as_str()),
+                old_spelling.get(path.as_str()).copied(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if stats.discarded.iter().any(|d| d == p) {
+                    thrown.push(p.to_string());
+                }
             }
             let md = fs::symlink_metadata(&abs)?;
             let fs_state = scan_file(&abs, &md, None)?;

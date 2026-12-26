@@ -8,7 +8,7 @@ use leep_core::outln;
 use leep_core::ChangesetId;
 
 use super::{print_json, Ctx};
-use crate::error::{CliError, Result};
+use crate::error::{naming_discarded, CliError, Result};
 use crate::fmt::{one_line, plural, short};
 use crate::materialize::{materialize, target_files};
 use crate::state::FileState;
@@ -114,15 +114,19 @@ pub fn run(ctx: &mut Ctx, args: &ResetArgs) -> Result<i32> {
         (Vec::new(), Vec::new())
     };
 
-    let after = status(&ctx.wc)?;
-    report(
-        ctx,
-        old,
-        target,
-        args.hard.then_some(&left),
+    // The files are written: a failure from here on still names what went.
+    let after = naming_discarded(status(&ctx.wc), &discarded)?;
+    naming_discarded(
+        report(
+            ctx,
+            old,
+            target,
+            args.hard.then_some(&left),
+            &discarded,
+            &kept,
+            after.entries.len(),
+        ),
         &discarded,
-        &kept,
-        after.entries.len(),
     )?;
     Ok(0)
 }

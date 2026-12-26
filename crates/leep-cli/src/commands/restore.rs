@@ -13,7 +13,7 @@ use leep_core::api::FileInfo;
 use leep_core::{outln, FileKind, Hash};
 
 use super::{print_json, Ctx};
-use crate::error::{CliError, Result};
+use crate::error::{naming_discarded, CliError, Result};
 use crate::fmt::plural;
 use crate::materialize::{clear_tmp, remove_file, tmp_dir, write_file};
 use crate::state::normalize_prefix;
@@ -251,7 +251,7 @@ pub fn discard(
     // Named with the error: the next run cannot see what already went. A
     // stash, which saved it first, says so instead.
     result.map_err(|e| e.with_discarded(done.discarded.clone()))?;
-    saved?;
+    naming_discarded(saved, &done.discarded)?;
     done.discarded.sort();
     Ok(done)
 }
@@ -502,7 +502,7 @@ fn from_source(
     })();
     let saved = ctx.wc.save_state();
     result.map_err(|e| e.with_discarded(done.discarded.clone()))?;
-    saved?;
+    naming_discarded(saved, &done.discarded)?;
     done.discarded.sort();
     Ok(done)
 }

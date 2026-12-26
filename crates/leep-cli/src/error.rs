@@ -196,6 +196,13 @@ struct Origin {
 
 pub type Result<T, E = CliError> = std::result::Result<T, E>;
 
+/// `r` with `paths` named as discarded on its error: for a step after the
+/// writes (saving the state or config), whose failure would otherwise hide
+/// what the writes threw away.
+pub fn naming_discarded<T>(r: Result<T>, paths: &[String]) -> Result<T> {
+    r.map_err(|e| e.with_discarded(paths.to_vec()))
+}
+
 impl CliError {
     pub fn new(kind: ErrorKind, msg: impl Into<String>) -> Self {
         CliError {
@@ -340,6 +347,7 @@ impl CliError {
     /// Name `paths`, whose uncommitted content the command threw away before
     /// it failed, with the error (on stderr and in `--json`).
     pub fn with_discarded(mut self, mut paths: Vec<String>) -> Self {
+        paths.extend(self.discarded.take().map(|b| *b).unwrap_or_default());
         paths.sort();
         paths.dedup();
         self.discarded = (!paths.is_empty()).then(|| Box::new(paths));

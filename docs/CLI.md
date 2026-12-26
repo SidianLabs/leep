@@ -2685,9 +2685,12 @@ away (on a system that keeps them). A file brought back as committed after
 you deleted it, or already holding what is written, is not named. Past 20
 paths one line says how many more; `--json` adds `discarded`, every path,
 sorted. Nothing keeps a copy of what is named. When the command fails part
-way (a download, a file changed meanwhile, a full disk), the error names,
-the same way on stderr and as `discarded` in the `--json` error, what it
-had already thrown away, and only that: the next run cannot see it.
+way (a download, a file changed meanwhile, a full disk), or after its
+writes (the working copy's state or settings cannot be saved), the error
+names, the same way on stderr and as `discarded` in the `--json` error,
+what it had already thrown away, and only that: the next run cannot see
+it. When the writes and the save after them both fail, the error of the
+writes is the one said.
 
 A refusal names `--force` only where the command has one: `checkout` and
 `reset --hard` do; `switch`, `sync`, `merge`, `rebase`, `bisect`, `init`

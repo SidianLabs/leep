@@ -4,8 +4,9 @@
   for each path whose uncommitted content they throw away (20 at most, then
   a count), and `--json` adds `discarded` with every path. A file whose
   executable bit or link is taken away counts too. When one of them fails
-  part way, the error names what it had already thrown away (also as
-  `discarded` in the `--json` error). Before, `checkout --force` named
+  part way, or cannot save the working copy's state after its writes, the
+  error names what it had already thrown away (also as `discarded` in the
+  `--json` error). Before, `checkout --force` named
   none, `restore` said only "restored", and `resolve` replaced a hand edit
   without a word.
 - **Fixed.** The refusal on a dirty working copy no longer tells `switch`,

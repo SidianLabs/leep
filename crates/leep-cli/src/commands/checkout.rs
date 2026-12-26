@@ -3,7 +3,7 @@
 use clap::Args;
 
 use super::{print_json, Ctx};
-use crate::error::{exit, CliError, Result};
+use crate::error::{exit, naming_discarded, CliError, Result};
 use crate::fmt::{one_line, plural, short};
 use crate::materialize::{materialize, materialize_from};
 use crate::overlay::{self, rebase_stack};
@@ -124,11 +124,12 @@ pub fn checkout(ctx: &mut Ctx, args: &CheckoutArgs) -> Result<i32> {
             eprintln!("{w}");
         }
     }
+    let mut config = Ok(());
     if sparse_of(ctx) != before {
         // Stopped part way, the files of the new prefixes may be on disk
         // and recorded: the run that finishes it needs them.
         if done.is_ok() || ctx.wc.state.materializing == Some(id) {
-            ctx.wc.save_config()?;
+            config = ctx.wc.save_config();
         } else {
             (
                 ctx.wc.config.prefixes,
@@ -137,7 +138,9 @@ pub fn checkout(ctx: &mut Ctx, args: &CheckoutArgs) -> Result<i32> {
             ) = before;
         }
     }
+    // The run's own error first: it names what was thrown away.
     let stats = done?;
+    naming_discarded(config, &stats.discarded)?;
     report(ctx, "Checked out", id, &stats)?;
     let target = ctx.wc.config.target_ref.clone();
     if let Some(note) = left.and_then(|l| super::branch::leave_behind(ctx, l, id, &target, &target))

@@ -428,3 +428,169 @@ fn a_file_in_the_way_of_init_is_only_to_be_moved() {
     );
     assert!(!err.contains("commit"), "{err}");
 }
+
+/// `leep ARGS` in `dir`, stopped just before it writes `at` (a debug
+/// build's wait) while `between` runs: its exit, stdout and stderr.
+#[cfg(debug_assertions)]
+fn run_waiting(
+    leep: &Leep,
+    dir: &Path,
+    args: &[&str],
+    at: &str,
+    between: impl FnOnce(),
+) -> (bool, String, String) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let mut c = Command::new(env!("CARGO_BIN_EXE_leep"));
+    for (k, _) in std::env::vars() {
+        if k.starts_with("LEEP_") {
+            c.env_remove(k);
+        }
+    }
+    let mut child = c
+        .current_dir(dir)
+        .env("LEEP_CACHE_DIR", leep.cache.path())
+        .env("LEEP_AUTHOR", "tester")
+        .env("NO_COLOR", "1")
+        .env("LEEP_DEBUG_WAIT_BEFORE_WRITE", at)
+        .args(args)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut err = BufReader::new(child.stderr.take().unwrap());
+    let mut line = String::new();
+    while !line.contains(&format!("waiting before writing {at}")) {
+        line.clear();
+        assert!(
+            err.read_line(&mut line).unwrap() > 0,
+            "it never got to {at}"
+        );
+    }
+    between();
+    writeln!(child.stdin.take().unwrap()).unwrap();
+    let mut rest = String::new();
+    err.read_to_string(&mut rest).unwrap();
+    let mut out = String::new();
+    child
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_string(&mut out)
+        .unwrap();
+    (child.wait().unwrap().success(), out, rest)
+}
+
+/// Every file is written, then the state cannot be saved (`.leep` takes
+/// no new file): the error still names what the writes threw away.
+#[cfg(all(unix, debug_assertions))]
+#[test]
+fn a_forced_checkout_whose_state_cannot_be_saved_names_what_went() {
+    use std::os::unix::fs::PermissionsExt;
+    let leep = Leep::new();
+    let mock = Mock::start();
+    let base = mock.seed(None, &[("a.txt", "a\n", REG), ("b.txt", "b\n", REG)], &[]);
+    mock.seed_on(
+        "other",
+        Some(base),
+        &[("a.txt", "a-other\n", REG), ("b.txt", "b-other\n", REG)],
+        &[],
+    );
+    let wc = tempfile::tempdir().unwrap();
+    leep.ok(wc.path(), &["--server", &mock.url, "init", "."]);
+    write(wc.path(), "a.txt", "mine\n");
+    let dot = wc.path().join(".leep");
+    let mode = |m| std::fs::set_permissions(&dot, std::fs::Permissions::from_mode(m)).unwrap();
+    let (ok, out, err) = run_waiting(
+        &leep,
+        wc.path(),
+        &["--json", "checkout", "--force", "other"],
+        "b.txt",
+        || mode(0o555),
+    );
+    let writable = std::fs::write(dot.join("probe"), "").is_ok();
+    mode(0o755);
+    if writable {
+        eprintln!("skipped: .leep is still writable (running as root?)");
+        return;
+    }
+    assert!(!ok, "{out}");
+    assert!(err.contains("discarded uncommitted a.txt\n"), "{err}");
+    let doc: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(
+        doc["error"]["discarded"],
+        serde_json::json!(["a.txt"]),
+        "{doc}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(wc.path().join("b.txt")).unwrap(),
+        "b-other\n"
+    );
+}
+
+/// A `--prefix` checkout stops part way (a folder takes no new file) and
+/// its config cannot be saved either (a folder stands in its place): the
+/// run's own error is the one said, with what it threw away.
+#[cfg(all(unix, debug_assertions))]
+#[test]
+fn a_run_that_fails_is_said_before_the_config_that_could_not_be_saved() {
+    use std::os::unix::fs::PermissionsExt;
+    let leep = Leep::new();
+    let mock = Mock::start();
+    let base = mock.seed(
+        None,
+        &[
+            ("p/a.txt", "a\n", REG),
+            ("p/d/x.txt", "x\n", REG),
+            ("q/z.txt", "z\n", REG),
+        ],
+        &[],
+    );
+    mock.seed_on(
+        "other",
+        Some(base),
+        &[
+            ("p/a.txt", "a-other\n", REG),
+            ("p/d/x.txt", "x-other\n", REG),
+        ],
+        &[],
+    );
+    let wc = tempfile::tempdir().unwrap();
+    leep.ok(wc.path(), &["--server", &mock.url, "init", "."]);
+    write(wc.path(), "p/a.txt", "mine\n");
+    let d = wc.path().join("p/d");
+    let config = wc.path().join(".leep/config.json");
+    let aside = wc.path().join("config.aside");
+    let (ok, out, err) = run_waiting(
+        &leep,
+        wc.path(),
+        &["--json", "checkout", "--force", "--prefix", "p", "other"],
+        "p/d/x.txt",
+        || {
+            std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o555)).unwrap();
+            std::fs::rename(&config, &aside).unwrap();
+            std::fs::create_dir(&config).unwrap();
+        },
+    );
+    let writable = std::fs::write(d.join("probe"), "").is_ok();
+    std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::remove_dir(&config).unwrap();
+    std::fs::rename(&aside, &config).unwrap();
+    if writable {
+        eprintln!("skipped: p/d is still writable (running as root?)");
+        return;
+    }
+    assert!(!ok, "{out}");
+    let doc: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let message = doc["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        !message.contains("Is a directory"),
+        "the config error: {doc}"
+    );
+    assert_eq!(
+        doc["error"]["discarded"],
+        serde_json::json!(["p/a.txt"]),
+        "{doc}"
+    );
+    assert!(err.contains("discarded uncommitted p/a.txt\n"), "{err}");
+}

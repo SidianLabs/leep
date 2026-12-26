@@ -14,7 +14,7 @@ use clap::Args;
 
 use super::restore::{repo_spec, within};
 use super::{print_json, Ctx};
-use crate::error::{CliError, Result};
+use crate::error::{naming_discarded, CliError, Result};
 use crate::fmt::plural;
 use crate::materialize::write_file;
 use crate::state::{ConflictSide, RACY_MTIME_NS};
@@ -188,7 +188,7 @@ fn take_side(ctx: &mut Ctx, picked: &[String], ours: bool) -> Result<i32> {
     }
     ctx.wc.state.conflicts.retain(|p| !picked.contains(p));
     ctx.wc.state.unresolved.retain(|p| !picked.contains(p));
-    ctx.wc.save_state()?;
+    naming_discarded(ctx.wc.save_state(), &thrown)?;
     if ctx.json {
         let took: Vec<_> = chosen
             .iter()
