@@ -62,7 +62,7 @@ pub struct TagArgs {
     pub delete: bool,
 }
 
-pub fn branch(ctx: &Ctx, args: &BranchArgs) -> Result<i32> {
+pub fn branch(ctx: &mut Ctx, args: &BranchArgs) -> Result<i32> {
     if args.left {
         return list_left(ctx);
     }
@@ -80,6 +80,7 @@ pub fn branch(ctx: &Ctx, args: &BranchArgs) -> Result<i32> {
     }
     let id = target_rev(ctx, args.rev.as_deref())?;
     create_branch(ctx, name, id)?;
+    forget_restack(ctx, name);
     if ctx.json {
         print_json(&serde_json::json!({ "name": name, "target": id }))?;
     } else {
@@ -126,7 +127,9 @@ fn switch_to(ctx: &mut Ctx, args: &SwitchArgs) -> Result<i32> {
         } else {
             ctx.require_clean()?;
         }
-        create_branch(ctx, name, at)?
+        let id = create_branch(ctx, name, at)?;
+        forget_restack(ctx, name);
+        id
     } else {
         if is_tag(name) {
             return Err(CliError::user(format!(
@@ -386,6 +389,22 @@ pub fn tag(ctx: &Ctx, args: &TagArgs) -> Result<i32> {
     Ok(0)
 }
 
+/// A branch `name` was made or deleted: a restack's record that names it
+/// no longer says two refs hold the same work. Best effort, as the ref
+/// change is done.
+fn forget_restack(ctx: &mut Ctx, name: &str) {
+    if ctx
+        .wc
+        .state
+        .restacked_from
+        .as_ref()
+        .is_some_and(|r| r.names(name))
+    {
+        ctx.wc.state.restacked_from = None;
+        let _ = ctx.wc.save_state();
+    }
+}
+
 /// Create branch `name` at `id` and return it.
 fn create_branch(ctx: &Ctx, name: &str, id: ChangesetId) -> Result<ChangesetId> {
     if is_tag(name) {
@@ -400,14 +419,15 @@ fn create_branch(ctx: &Ctx, name: &str, id: ChangesetId) -> Result<ChangesetId> 
     Ok(id)
 }
 
-fn delete_branch(ctx: &Ctx, name: &str, force: bool) -> Result<i32> {
+fn delete_branch(ctx: &mut Ctx, name: &str, force: bool) -> Result<i32> {
     if is_tag(name) {
         return Err(CliError::user(format!(
             "{name} is a tag; delete it with `leep tag -d {}`",
             &name[TAGS_PREFIX.len()..]
         )));
     }
-    let target = ctx.wc.config.target_ref.as_str();
+    let target = ctx.wc.config.target_ref.clone();
+    let target = target.as_str();
     if name == target {
         return Err(CliError::user(format!(
             "cannot delete branch {name}: it is this working copy's target; \
@@ -445,6 +465,7 @@ fn delete_branch(ctx: &Ctx, name: &str, force: bool) -> Result<i32> {
     swap(ctx, name, Some(head), None, || {
         format!("branch {name} moved while deleting it (409 conflict); run `leep branch` and retry")
     })?;
+    forget_restack(ctx, name);
     if ctx.json {
         let mut v = serde_json::json!({ "name": name, "deleted": head });
         if let Some(s) = squash {
