@@ -87,6 +87,10 @@ records nothing; a retry of it is found the same way).
   run, `Client::land_resending` sends a keyed land again, with the same id,
   after a timeout, a lost connection, a 5xx or a lost race (three more times,
   0.5 to 2 s apart). A land without an id is still never resent.
+- `leep land REV --ref REF`, which has no working copy to keep an id in,
+  takes one from its caller (`--land-id`), names the one it made when an
+  answer is lost, and never derives one (ADR 0141, amendment of
+  2026-12-26).
 - The MCP server keeps the id per (changeset, ref) until the land is answered,
   so the call that its own error message asks for (the same changeset, or the
   same `request_id`) reuses it. Amended 2026-10-21: a land that carries a

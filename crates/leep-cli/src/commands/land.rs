@@ -946,7 +946,7 @@ pub(super) fn land_creating(
 /// own answer (a gateway's login page, a refused connection): only the
 /// server can say what came of that run's land. A new id may go on such
 /// an error, as this run's land did not reach the server.
-fn outcome_unknown(e: &CliError, kept: bool) -> bool {
+pub(super) fn outcome_unknown(e: &CliError, kept: bool) -> bool {
     match e.delivery() {
         Delivery::Unreadable | Delivery::Lost => true,
         Delivery::Leep => e.is_retryable(),
@@ -1161,7 +1161,7 @@ fn landed(resp: &LandResponse) -> bool {
 }
 
 /// A land refused because the ref does not exist and may not be created.
-fn missing_ref(e: &CliError) -> bool {
+pub(super) fn missing_ref(e: &CliError) -> bool {
     e.kind() == ErrorKind::NotFound && e.is_server(error_code::REF_MISSING, MISSING_REF_MARKER)
 }
 

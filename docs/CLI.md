@@ -1307,6 +1307,64 @@ merges, the server makes each one again, as the land does. A clean one is the
 changeset already stored. For an edited one the server's clean merge is
 stored, unreferenced, before the check refuses, as before the land refuses.
 
+### Landing a revision without a working copy
+
+```sh
+leep land 1a2b3c4d --ref main                  # any revision: an id, a prefix, a ref
+leep land 1a2b3c4d --ref main --land-id "$ID"  # the same land, sent again after a lost answer
+leep land review/x --ref main --check          # what it would do; nothing lands
+```
+
+lands a revision the server already has on `REF`, as `leep land` lands a
+working copy's base: the server replays it onto the head if the head
+moved, and a conflict lands nothing (exit 5). It is for a CI job or an
+agent on another machine that holds only an id. It works outside a working
+copy (the server from `--server` or `LEEP_SERVER`, the token from `--token`,
+`LEEP_TOKEN` or the login stored for that server), and inside one never
+touches it.
+
+- `--ref` is required: no working copy says where it goes. A ref that does
+  not exist is exit 4 unless `--create` is given, also for `main` of an
+  empty repository.
+- `REV` is read once; a name is said beside the id it was read as
+  (`landing 1a2b3c4d5e6f (review/x) on main`), and only that id is sent. To
+  land exactly what was checked, use `--expect-parent` (below).
+- Before anything is sent, also with `--check`, it says on stderr what
+  lands with `REV`: its first-parent chain down to where that joins `REF`'s
+  history, which may be other people's unlanded work. More than one is
+  listed, newest first, each with its author and subject, at most 20, then
+  a count. If that cannot be read, nothing is sent. A revision that shares
+  no history with `REF` is refused (exit 1); one `REF` already holds lands
+  nothing: `REF already holds ID; it did not move`, exit 0.
+- Each run sends a new land id unless `--land-id ID` gives one (32 to 64
+  lowercase hex digits). A land id belongs to one revision and one ref:
+  make it once per job, give it to every retry of that job's land, and
+  never use it for another land (the server refuses that, exit 1,
+  `land_id_reused`). Sent again, it gets the land's recorded answer and
+  lands once. When an answer is lost (a timeout, a dropped connection, a
+  5xx after the resends of the run), the error names the run's land id in
+  its hint and as `land_id` in `--json`: run the same command with it.
+  `--json` has `land_id` on success too, with `stack`, the ids listed.
+- A rerun without the id has only the server's own check: if `REF`
+  already holds the revision, the answer is `REF already holds ID`, exit 0,
+  as above. A copy the server rebased is found only while it is near the
+  head, so after a lost answer a rerun without the id can land the change
+  a second time.
+- A refusal by the server is said as for any land: a token without write
+  access, a review or a signature `REF` needs (exit 1, with what to do).
+
+```sh
+# A CI job: one land id per job, kept for its retries.
+ID=$(openssl rand -hex 16)
+for try in 1 2 3; do
+  leep land "$REV" --ref main --land-id "$ID" && exit 0
+  rc=$?
+  [ "$rc" -eq 3 ] || exit "$rc"   # 3: no answer or a server error; the rest is the answer
+  sleep 10
+done
+exit 3
+```
+
 ### Landing only on the head you checked
 
 ```sh
@@ -1329,11 +1387,10 @@ on `REF` since X, nothing is done.
 - `--expect-parent` expects `REV`'s first parent (with `--squash`, the
   squash's own parent): the land is then a fast-forward of exactly the tree
   that was checked, or it is refused.
-- `leep land REV` needs `--ref` and one of the two, works outside a working
-  copy (the server from `--server` or `LEEP_SERVER`, the token from
-  `--token`, `LEEP_TOKEN` or the login stored for that server), and inside
-  one never touches it: no files, no state, no pending land id. A new land
-  id is made each run, and kept for the resends of that run.
+- `leep land REV` takes them as it is described above: outside a working
+  copy, or inside one without touching it (no files, no state, no pending
+  land id), with the stack said first and a new land id each run unless
+  `--land-id` gives one.
 - `--squash` takes them too: with `--expect-head` the target must be at that
   head before anything is made or moved (else exit 5, nothing made), and
   the server compares it again; with `--expect-parent` a squash on an older
@@ -1372,8 +1429,9 @@ with the hint above), while a conflict prints the land's answer with
 which comes from a server that ignored the field.
 
 A land that went through before its process died is refused when run
-again (a new land id, and the head is now the landed changeset), which is
-why the hint says to look at the head.
+again with a new land id (the head is now the landed changeset), which is
+why the hint says to look at the head; run with the same `--land-id`, it
+gets the land's recorded answer instead.
 
 ### Restacking a branch
 

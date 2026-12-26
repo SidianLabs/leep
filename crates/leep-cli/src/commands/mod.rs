@@ -25,6 +25,7 @@ pub mod keygen;
 pub mod land;
 pub mod land_check;
 pub mod land_expect;
+pub mod land_rev;
 pub mod merge;
 pub mod note;
 pub mod pick;

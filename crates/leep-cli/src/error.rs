@@ -184,6 +184,9 @@ struct Origin {
     /// The kinds of credentials held back from this server
     /// ([`crate::credentials`]), for `--json`.
     held_back: Vec<String>,
+    /// The land id of a `leep land REV` whose outcome is unknown: sending
+    /// it again gets the land's answer (`land_id` in `--json`).
+    land_id: Option<String>,
 }
 
 pub type Result<T, E = CliError> = std::result::Result<T, E>;
@@ -344,6 +347,16 @@ impl CliError {
     }
 
     /// Name the kinds of credentials held back (`held_back` in `--json`).
+    /// Name the land id that sending the land again needs.
+    pub fn with_land_id(mut self, id: impl ToString) -> Self {
+        self.origin_mut().land_id = Some(id.to_string());
+        self
+    }
+
+    pub fn land_id(&self) -> Option<&str> {
+        self.origin.as_ref()?.land_id.as_deref()
+    }
+
     pub fn with_held_back(mut self, kinds: Vec<String>) -> Self {
         self.origin_mut().held_back = kinds;
         self
@@ -424,6 +437,9 @@ impl CliError {
         }
         if let Some(r) = self.refused() {
             e["refused"] = serde_json::json!(r);
+        }
+        if let Some(id) = self.land_id() {
+            e["land_id"] = serde_json::json!(id);
         }
         if let Some(h) = self.origin.as_ref().filter(|o| !o.held_back.is_empty()) {
             e["held_back"] = serde_json::json!(h.held_back);

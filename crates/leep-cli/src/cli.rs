@@ -14,8 +14,8 @@ use crate::client::Client;
 use crate::commands::{
     agent, amend, apply, auth, bisect, branch, cache as cache_cmd, checkout, checks, clone, commit,
     completions, config, context, diff, env, files, history, init, keygen, land, land_check,
-    land_expect, merge, note, pick, rebase, reflog, reset, resolve, restack, restore, review,
-    search, session, squash, stash, status, upgrade, watch, Ctx, Remote,
+    land_expect, land_rev, merge, note, pick, rebase, reflog, reset, resolve, restack, restore,
+    review, search, session, squash, stash, status, upgrade, watch, Ctx, Remote,
 };
 use crate::error::{CliError, ErrorKind, Result};
 use crate::help;
@@ -64,15 +64,18 @@ pub struct Cli {
 #[derive(clap::Args, Debug)]
 pub struct LandCmd {
     /// Land this revision instead of the working copy's base, leaving the
-    /// working copy alone: needs --ref and --expect-head or --expect-parent,
-    /// and works outside a working copy (ADR 0141).
-    #[arg(
-        value_name = "REV",
-        requires = "expect",
-        requires = "target_ref",
-        conflicts_with = "squash"
-    )]
+    /// working copy alone: needs --ref, works outside a working copy, and
+    /// takes --expect-head or --expect-parent (ADR 0141). What lands with
+    /// it is listed first.
+    #[arg(value_name = "REV", requires = "target_ref", conflicts_with = "squash")]
     pub rev: Option<String>,
+    /// With REV: the land id to send, 32 to 64 lowercase hex digits. It
+    /// belongs to one revision and one ref: make it once per job, give it
+    /// to every retry of that job's land, and never use it for another
+    /// land. A land whose answer was lost, sent again with it, gets that
+    /// answer and lands once.
+    #[arg(long, value_name = "ID", requires = "rev")]
+    pub land_id: Option<String>,
     #[command(flatten)]
     pub land: land::LandArgs,
     #[command(flatten)]
@@ -840,9 +843,9 @@ fn run_with(
         };
     }
 
-    // `leep land REV --ref REF --expect-*` (ADR 0141) lands a revision on
-    // the server and never touches a working copy; one only names the
-    // server and the token, as for any command.
+    // `leep land REV --ref REF` (ADR 0141) lands a revision on the server
+    // and never touches a working copy; one only names the server and the
+    // token, as for any command.
     if let Command::Land(a) = &cli.command {
         if let Some(rev) = &a.rev {
             let wc = wc.as_ref().ok();
@@ -861,7 +864,7 @@ fn run_with(
                 target_ref: a.land.target_ref.as_deref().unwrap_or("main"),
                 json: cli.json,
             };
-            return land_expect::run(&remote, rev, &a.land, &a.expect);
+            return land_rev::run(&remote, rev, &a.land, &a.expect, a.land_id.as_deref());
         }
     }
 

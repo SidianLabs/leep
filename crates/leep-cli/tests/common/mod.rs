@@ -249,6 +249,9 @@ pub struct Data {
     /// land's result (ADR 0057).
     pub land_ids: bool,
     pub land_answers: HashMap<String, LandResponse>,
+    /// The changeset each recorded land id was sent with: the same id with
+    /// another changeset is 400 `land_id_reused`, as the server answers.
+    pub land_id_changesets: HashMap<String, ChangesetId>,
     /// Advertise `land-check` and answer `POST /v1/land/check` (ADR 0060
     /// section 3) as the land would, moving and storing nothing.
     pub land_check: bool,
@@ -1631,15 +1634,38 @@ async fn land(State(s): State<Shared>, Json(r): Json<LandRequest>) -> Resp<serde
     let key = serde_json::to_string(&(&r.target_ref, &r.land_id)).unwrap();
     let known = {
         let d = s.lock().unwrap();
+        if let Some(was) = d
+            .land_id_changesets
+            .get(&key)
+            .filter(|c| **c != r.changeset)
+        {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(
+                    ErrorResponse::new(format!(
+                        "invalid input: land id {} already landed {was}; use a new land id to \
+                         land {}",
+                        r.land_id
+                            .as_ref()
+                            .map(|i| i.to_string())
+                            .unwrap_or_default(),
+                        r.changeset
+                    ))
+                    .with_code("land_id_reused"),
+                ),
+            ));
+        }
         d.land_answers.get(&key).cloned()
     };
+    let changeset = r.changeset;
     let resp = match known {
         Some(resp) => Json(resp),
         None => land_once(State(s.clone()), Json(r)).await?,
     };
     let mut d = s.lock().unwrap();
     if d.land_ids {
-        d.land_answers.insert(key, resp.0.clone());
+        d.land_answers.insert(key.clone(), resp.0.clone());
+        d.land_id_changesets.insert(key, changeset);
     }
     if d.lose_land_answers > 0 {
         d.lose_land_answers -= 1;

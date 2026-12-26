@@ -361,7 +361,14 @@ fn the_command_line_needs_ref_and_refuses_squash_with_a_revision() {
     let base = short(env.base);
     for args in [
         vec!["land", &mine, "--expect-head", &base],
-        vec!["land", &mine, "--ref", "main"],
+        // A land id is for a named revision only.
+        vec![
+            "land",
+            "--ref",
+            "main",
+            "--land-id",
+            "00112233445566778899aabbccddeeff",
+        ],
         vec![
             "land",
             &mine,

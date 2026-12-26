@@ -4133,3 +4133,64 @@ fn merge_and_revert_record_the_agent_and_hint_the_other_side() {
     assert_eq!(model("@"), None);
     drop(server);
 }
+
+/// A CI job with only an id lands it from an empty folder, and sends the
+/// same land again under its land id: the server answers from its record
+/// and moves nothing (ADR 0141, amendment of 2026-12-26).
+#[test]
+fn a_revision_lands_from_an_empty_folder_and_its_land_id_answers_again() {
+    let tmp = tempfile::tempdir().unwrap();
+    let stores = Stores::sqlite(tmp.path());
+    let server = Server::start(&stores, tmp.path());
+    let c = Client::new(&server.url, &tmp.path().join("cache"));
+    let a = tmp.path().join("a");
+    std::fs::create_dir(&a).unwrap();
+    c.ok(&a, &["init"]);
+    write(&a, "g.txt", "1\n");
+    c.ok(&a, &["commit", "-m", "base"]);
+    c.ok(&a, &["land", "--ref", "main"]);
+    c.ok(&a, &["switch", "-c", "review/x"]);
+    write(&a, "g.txt", "2\n");
+    c.ok(&a, &["commit", "-m", "x: two"]);
+    write(&a, "h.txt", "3\n");
+    c.ok(&a, &["commit", "-m", "x: three"]);
+    c.ok(&a, &["land", "--ref", "review/x"]);
+    let tip = c.json(&a, &["log", "-n", "1", "review/x"])["entries"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let ci = tmp.path().join("ci");
+    std::fs::create_dir(&ci).unwrap();
+    let id = "0123456789abcdef0123456789abcdef";
+    let out = c.run(&ci, &["land", &tip, "--ref", "main", "--land-id", id]);
+    assert_ok(&out, "the first land");
+    let err = stderr(&out);
+    assert!(
+        err.contains("this lands 2 changesets that main does not have"),
+        "{err}"
+    );
+    assert!(err.contains("x: two") && err.contains("x: three"), "{err}");
+    let head = || {
+        c.json(&ci, &["log", "-n", "1", "main"])["entries"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    assert_eq!(head(), tip);
+    assert!(!ci.join(".leep").exists());
+
+    let v = c.json(&ci, &["land", &tip, "--ref", "main", "--land-id", id]);
+    assert_eq!(v["status"], "landed", "{v}");
+    assert_eq!(v["landed"], tip.as_str(), "{v}");
+    assert_eq!(v["land_id"], id, "{v}");
+    assert_eq!(head(), tip, "nothing moved");
+    let log = c.json(&ci, &["reflog", "main"]);
+    let lands = log["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["land_id"] == id)
+        .count();
+    assert_eq!(lands, 1, "{log}");
+}

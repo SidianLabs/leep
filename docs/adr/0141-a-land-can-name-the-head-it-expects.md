@@ -1,5 +1,7 @@
 # 0141. A land can name the head it expects
-Status: Accepted. Amended 2026-12-25: the CLI ("The CLI").
+Status: Accepted. Amended 2026-12-25: the CLI ("The CLI"). Amended
+2026-12-26: `leep land REV` without `--expect-*` ("A named revision
+without an expected head").
 Date: 2026-12-25
 
 ## Context
@@ -172,9 +174,9 @@ working copy kept, says the outcome is unknown and keeps the id: the
 earlier attempt may have landed on an upgraded server before the resend
 reached an older one. A redirect the client refuses and a 503 refusal
 after such an attempt say the same: this try landed nothing, the earlier
-one is unknown. `leep land REV` keeps no id, so there the hint points
-only to `leep reflog REF`. A redirect of `POST /v1/land/expect` is
-followed only to a path that also ends in `/v1/land/expect`, so nothing
+one is unknown. `leep land REV` keeps no id in a working copy, so there
+the hint points to `leep reflog REF`, and names the run's land id for
+`--land-id`. A redirect of `POST /v1/land/expect` is followed only to a path that also ends in `/v1/land/expect`, so nothing
 in front can turn it into an uncompared `POST /v1/land`.
 A squash's land answered "landed" with `moved: false` was compared now
 (it names the head or a changeset the head holds), so it is never taken
@@ -196,7 +198,44 @@ and leaves one alone. Each `leep land` flag with `--expect-*`:
 | `-m`, `-F`, `--trailer`, `--author` | refused (need `--squash`) | allowed | |
 | `--sign`, `--agent-model`, `--agent-session`, `--agent-prompt`, `--agent-tests` | ignored, as by a plain land | allowed | they also come from the environment (`LEEP_SIGNING_KEY`, `LEEP_AGENT_*`), where refusing them would refuse every land of an agent; nothing is made |
 | global `--json`, `--server`, `--token` | allowed | allowed | |
+| `--land-id ID` | allowed | refused (needs REV) | the id the caller keeps for the retries of one land (below) |
 | none of REV and `--squash` (a plain land) | | | `--expect-*` refused: a plain land moves and carries the working copy |
+
+### A named revision without an expected head (amendment of 2026-12-26)
+`leep land REV --ref REF` no longer needs `--expect-*`: without them it
+sends `POST /v1/land`, as any land, and the server replays REV onto the
+head if the head moved. This is the ROADMAP item "`leep land` of a named
+revision, with no working copy": a CI job or an agent elsewhere holds only
+an id. Everything else in the table above holds; `--expect-*` stay the
+way to land only on a head that was checked.
+- `--ref` is always required and nothing is guessed: a missing ref is
+  exit 4 without `--create`, even `main` of an empty repository.
+- Before anything is sent (and with `--check`), the CLI reads what lands
+  with REV, its first-parent chain down to where that joins REF's history,
+  as `land_stack.rs` walks it: one log page of REV (1000 entries, a small
+  read), the merge base of REV and the head, and, when the chain does not
+  hold that base (the branch merged REF), the first member the head holds,
+  found by halving with merge-base requests. More than REV alone is listed
+  on stderr, at most 20 with author and subject, then a count; `--json`
+  has `stack`. If any of those reads fails, nothing is sent. A REV that
+  shares no history with REF is refused: it would replay all of its
+  history onto REF.
+- Land ids: each run makes one, unless `--land-id` gives it (32 to 64
+  lowercase hex digits, checked before any request). It belongs to one
+  revision and one ref, and a caller keeps it for the retries of that land
+  only. When the outcome is unknown (`outcome_unknown` in `land.rs`, with
+  a given id counted as kept), the error names the id in its hint and as
+  `land_id` in `--json`; `--json` names it on success too. Run again with
+  it, the land is answered from the record (ADR 0057) and lands once. A
+  derived id (as the MCP server makes one from `request_id`) is not made:
+  the same REV landed again on the same ref after a revert would be
+  answered from the old record and move nothing.
+- Without the id, a rerun has only the server's landed-copy scan: a REV
+  the ref holds is answered `REF already holds ID`, exit 0, but a rebased
+  copy is found only near the head.
+- Left out: `--squash` without a working copy (a lost answer needs the
+  squash's id kept, and `land_merges` moves the branch), a derived land id,
+  and an MCP tool that lands an existing changeset.
 
 ## Consequences
 - "Land it for this tip, on main at X" can be checked by the server, and

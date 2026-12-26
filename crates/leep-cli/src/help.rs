@@ -63,6 +63,7 @@ Examples:
   leep land --ref feature/x --create    # the ref does not exist yet
   leep land --squash --ref main -m \"cli: x\" -m \"Why.\"   # the branch as one changeset
   leep land --check --ref main          # what the land would answer; lands nothing
+  leep land ID --ref main --land-id L   # a revision, with no working copy (CI)
 After a `leep switch` that failed, or a `land --squash` that moved the copy
 to its target, a land must name its ref. With
 LEEP_LAND_REQUIRE_REF=1 or `leep config land.require-ref true`, always.
