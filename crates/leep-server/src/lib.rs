@@ -1414,6 +1414,7 @@ async fn get_reviews(
 async fn review_status(
     State(repo): S,
     Extension(config): Cfg,
+    auth::MaybePrincipal(who): auth::MaybePrincipal,
     Path(id): Path<String>,
     Query(q): Query<StatusQuery>,
 ) -> ApiResult<Json<ReviewStatusResponse>> {
@@ -1429,9 +1430,20 @@ async fn review_status(
         .land_policy
         .as_ref()
         .is_some_and(|p| p.requires_review(&target));
-    Ok(Json(
-        service.status(&repo, id, &target, required, &refs).await?,
-    ))
+    let mut st = service.status(&repo, id, &target, required, &refs).await?;
+    // Only a write token learns whether an owner may approve: it can learn
+    // as much by naming the owners in `POST /v1/review-requests`.
+    if let (Some(who), Some(tokens)) = (&who, config.auth.as_ref()) {
+        if who.role == auth::Role::Write {
+            let may_review: std::collections::HashSet<String> =
+                tokens.reviewers().into_iter().collect();
+            let siblings = review_lineage::siblings(&config);
+            service
+                .mark_approvable(&repo, &mut st, &may_review, siblings)
+                .await?;
+        }
+    }
+    Ok(Json(st))
 }
 
 async fn list_refs(State(repo): S) -> ApiResult<Json<RefsResponse>> {

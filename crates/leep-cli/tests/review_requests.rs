@@ -23,6 +23,16 @@ struct Data {
     queries: Vec<Vec<(String, String)>>,
     /// Who has approved each request's changeset, by request id.
     approved: std::collections::HashMap<u64, Vec<String>>,
+    /// Takes `requester=me` as the caller, `ada`, as a current server does,
+    /// and lists the feature in `/v1/ready`.
+    takes_me: bool,
+    /// `GET /v1/whoami` calls.
+    whoami: usize,
+    /// Plays a ref that requires no review: rhea's verdict comes at this
+    /// many review-status asks (`usize::MAX`: never). `None`: approved.
+    verdict_at: Option<usize>,
+    /// `GET .../review-status` calls.
+    status_asks: usize,
 }
 
 type Shared = Arc<Mutex<Data>>;
@@ -44,19 +54,32 @@ async fn echo_request_id(
 /// Plays a server where the token is `ada`, and `rhea` owns everything.
 fn start(with_endpoints: bool) -> (String, Shared) {
     let data: Shared = Arc::default();
-    let mut app = Router::new().route(
-        "/v1/whoami",
-        get(|| async {
-            Json(WhoAmIResponse {
-                name: Some("ada".into()),
-                role: Some("write".into()),
-                author: None,
-                kind: None,
-                checks: vec![],
-                ..Default::default()
-            })
-        }),
-    );
+    let mut app = Router::new()
+        .route(
+            "/v1/whoami",
+            get(|State(d): State<Shared>| async move {
+                d.lock().unwrap().whoami += 1;
+                Json(WhoAmIResponse {
+                    name: Some("ada".into()),
+                    role: Some("write".into()),
+                    author: None,
+                    kind: None,
+                    checks: vec![],
+                    ..Default::default()
+                })
+            }),
+        )
+        .route(
+            "/v1/ready",
+            get(|State(d): State<Shared>| async move {
+                let features: Vec<&str> = if d.lock().unwrap().takes_me {
+                    vec![FEATURE_REVIEW_REQUESTS_ME]
+                } else {
+                    vec![]
+                };
+                Json(serde_json::json!({ "status": "ready", "features": features }))
+            }),
+        );
     if with_endpoints {
         app = app
             .route("/v1/review-requests", get(list).post(create))
@@ -150,6 +173,18 @@ async fn list(
 ) -> Json<ReviewRequestsResponse> {
     let mut d = d.lock().unwrap();
     d.queries.push(q.clone());
+    let mut me = None;
+    let q: Vec<(String, String)> = q
+        .into_iter()
+        .map(|(k, v)| {
+            if d.takes_me && v == "me" && (k == "requester" || k == "reviewer") {
+                me = Some("ada".to_string());
+                (k, "ada".to_string())
+            } else {
+                (k, v)
+            }
+        })
+        .collect();
     let get = |k: &str| q.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
     let requests = d
         .requests
@@ -164,18 +199,51 @@ async fn list(
         })
         .collect();
     Json(ReviewRequestsResponse {
+        me,
         requests,
         next: None,
     })
 }
 
-/// Every changeset is approved here.
-async fn approved(Path(id): Path<ChangesetId>) -> Json<ReviewStatusResponse> {
+/// Every changeset is approved here, unless `verdict_at` plays a ref that
+/// requires no review, where rhea answers late.
+async fn approved(
+    State(d): State<Shared>,
+    Path(id): Path<ChangesetId>,
+) -> Json<ReviewStatusResponse> {
+    let mut d = d.lock().unwrap();
+    d.status_asks += 1;
+    let (approved, paths, review_required) = match d.verdict_at {
+        None => (true, vec![], None),
+        Some(at) => {
+            let approved = d.status_asks >= at;
+            let path = PathReview {
+                path: leep_core::RepoPath::new("README.md").unwrap(),
+                rule: if approved { "owner" } else { "pending" }.into(),
+                owners: vec!["rhea".into()],
+                approved_by: if approved {
+                    vec!["rhea".into()]
+                } else {
+                    vec![]
+                },
+                rejected_by: vec![],
+                carried_from: None,
+                carried_rule: None,
+                carry: None,
+                owners_files: vec![],
+                carry_source: None,
+                unreadable_by: vec![],
+                approvable: Some(true),
+            };
+            (approved, vec![path], Some(false))
+        }
+    };
     Json(ReviewStatusResponse {
+        review_required,
         changeset: id,
         target_ref: "main".into(),
-        approved: true,
-        paths: vec![],
+        approved,
+        paths,
         on_refs: vec![],
         refused: None,
         origins: vec![],
@@ -345,14 +413,28 @@ fn mine_lists_recent_requests() {
     // The newer request was made just now, the first long ago.
     data.lock().unwrap().requests[0].created = 1_760_000_000;
     let day = Some(now - 86_400);
-    let (resp, _, older) =
-        review_request::recent_requests(&env.client, "ada", true, false, 50, day).unwrap();
+    let (resp, _, older) = review_request::recent_requests(
+        &env.client,
+        &mut review_request::Me::Named("ada".into()),
+        true,
+        false,
+        50,
+        day,
+    )
+    .unwrap();
     let ids: Vec<u64> = resp.requests.iter().map(|e| e.request.id).collect();
     assert_eq!(ids, [2]);
     assert!(older);
     assert_eq!(resp.next, None);
-    let (resp, _, older) =
-        review_request::recent_requests(&env.client, "ada", true, false, 50, None).unwrap();
+    let (resp, _, older) = review_request::recent_requests(
+        &env.client,
+        &mut review_request::Me::Named("ada".into()),
+        true,
+        false,
+        50,
+        None,
+    )
+    .unwrap();
     assert_eq!(resp.requests.len(), 2);
     assert!(!older);
     // The command itself, with its default window.
@@ -531,4 +613,108 @@ fn inbox_wait_long_polls_the_server() {
         !q.iter().any(|(k, _)| k == "wait" || k == "unanswered"),
         "{q:?}"
     );
+}
+
+/// Listing as the caller (`requester=me`): a server that takes it names the
+/// caller and is asked once; one that read `me` as a name (no `me` in the
+/// answer) is asked who this is, and the listing is made again by name.
+#[test]
+fn me_is_named_by_the_server_or_by_whoami() {
+    for takes_me in [true, false] {
+        let (url, data) = start(true);
+        data.lock().unwrap().takes_me = takes_me;
+        let env = Env::new(&url);
+        let r = env.remote(false);
+        review_request::request(&r, &ask("@", &[], None)).unwrap();
+        data.lock().unwrap().queries.clear();
+        let mut me = review_request::Me::Caller;
+        let (resp, _, _) =
+            review_request::recent_requests(&env.client, &mut me, true, false, 50, None).unwrap();
+        assert_eq!(resp.requests.len(), 1, "takes_me {takes_me}");
+        assert_eq!(me, review_request::Me::Named("ada".into()));
+        let asked: Vec<String> = data
+            .lock()
+            .unwrap()
+            .queries
+            .iter()
+            .map(|q| {
+                q.iter()
+                    .find(|(k, _)| k == "requester")
+                    .map(|(_, v)| v.clone())
+                    .unwrap()
+            })
+            .collect();
+        let want: &[&str] = if takes_me { &["me"] } else { &["me", "ada"] };
+        assert_eq!(asked, want, "takes_me {takes_me}");
+    }
+}
+
+/// `Me::of` asks for the caller by `me` only where the server lists the
+/// feature, without `whoami`; elsewhere it asks `whoami` for the name.
+#[test]
+fn me_of_follows_the_servers_features() {
+    for takes_me in [true, false] {
+        let (url, data) = start(true);
+        data.lock().unwrap().takes_me = takes_me;
+        let env = Env::new(&url);
+        let r = env.remote(false);
+        review_request::request(&r, &ask("@", &[], None)).unwrap();
+        {
+            let mut d = data.lock().unwrap();
+            d.queries.clear();
+            d.whoami = 0;
+        }
+        let mut me = review_request::Me::of(&env.client).unwrap().unwrap();
+        let want = if takes_me {
+            review_request::Me::Caller
+        } else {
+            review_request::Me::Named("ada".into())
+        };
+        assert_eq!(me, want, "takes_me {takes_me}");
+        let (resp, _, _) =
+            review_request::recent_requests(&env.client, &mut me, true, false, 50, None).unwrap();
+        assert_eq!(resp.requests.len(), 1);
+        let d = data.lock().unwrap();
+        assert_eq!(d.whoami, usize::from(!takes_me), "takes_me {takes_me}");
+        let asked: Vec<&str> = d
+            .queries
+            .iter()
+            .filter_map(|q| q.iter().find(|(k, _)| k == "requester"))
+            .map(|(_, v)| v.as_str())
+            .collect();
+        let want: &[&str] = if takes_me { &["me"] } else { &["ada"] };
+        assert_eq!(asked, want, "takes_me {takes_me}");
+    }
+}
+
+/// On a ref that requires no review, `review request --wait` still waits
+/// for the reviewers' verdict: a script reads its exit 0 as approved.
+#[test]
+fn request_wait_on_a_ref_that_requires_no_review_waits_for_the_verdict() {
+    let (url, data) = start(true);
+    let env = Env::new(&url);
+    let r = env.remote(true);
+    let waiting = |secs| RequestArgs {
+        wait: Some(secs),
+        ..ask("@", &[], None)
+    };
+
+    // No verdict: it does not end before the limit, and says nothing yet.
+    data.lock().unwrap().verdict_at = Some(usize::MAX);
+    let start = std::time::Instant::now();
+    assert_eq!(
+        review_request::request(&r, &waiting(3)).unwrap(),
+        leep_cli::error::exit::NOTHING_YET
+    );
+    assert!(start.elapsed() >= std::time::Duration::from_secs(3));
+    assert!(data.lock().unwrap().status_asks >= 2);
+
+    // The verdict comes at the second ask: it waits for it, and ends with it.
+    {
+        let mut d = data.lock().unwrap();
+        d.status_asks = 0;
+        d.verdict_at = Some(2);
+    }
+    assert_eq!(review_request::request(&r, &waiting(60)).unwrap(), 0);
+    assert_eq!(data.lock().unwrap().status_asks, 2);
 }
