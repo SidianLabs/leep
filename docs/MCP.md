@@ -290,12 +290,21 @@ result has a second content item after the text. It is a note, never part
 of the text, and the text itself is unchanged; a truncation note that is
 inside the text today stays there. Words like the note's inside the text
 belong to the file. The note names each line in the file's own numbering
-(`line 12`; in a patch `src/a.rs:12`, `src/a.rs:12 (old)`, or `patch line
-3` for a header; in a conflict `a.txt (theirs) line 2`) and the kinds it
-holds, with counts. It lists at most 5 kinds on a line, then `and N more
-kinds`, and at most 10 lines, then `and N more lines`; a place longer than
-80 bytes is cut at the front. So the note is at most 3,300 bytes, tested
-against the longest one.
+(`line 12`; in a patch `src/a.rs:12`, `src/a.rs:12 (old)` for a removed
+line, a deleted file by its old path and a new one by its new path, or
+`patch line 3` for a header; in a conflict `a.txt (theirs) line 2`) and
+the kinds it holds, with counts. A place is escaped as names are on the
+command line, path and all, so a path with a line break stays on one line
+of the note, and one longer than 80 bytes is cut at the front, so its side
+and line number stay. The note lists at most 5 kinds on a line, then `and
+N more kinds`, and at most 10 lines, then `and N more lines`. So it is at
+most 3,300 bytes, tested against the longest one.
+
+A conflict report also gives the note's lines, without its heading, as
+`hidden` in `structuredContent`, for clients that read only that; the
+field is absent when there is nothing. The report's text is unchanged.
+`leep_context` and `leep_task_start` return no file text (a pack's files
+carry a count of matching lines, not the lines), so they have no note.
 
 `leep_search` returns matches in its structured result, so a match whose
 line holds any of them has `hidden`, the list of kinds (capped the same

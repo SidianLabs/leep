@@ -854,6 +854,11 @@ impl Server {
             v["sides"] = json!(sides);
         }
         let mut out = ToolOutput::json(v).with_item(super::hidden::notice(&found));
+        // For clients that read only `structuredContent`; not in the text,
+        // which stays the report as it was.
+        if let (Some(s), false) = (out.structured.as_mut(), found.is_empty()) {
+            s["hidden"] = json!(super::hidden::notice_lines(&found));
+        }
         out.is_error = true;
         out.text = if conflicts.is_empty() {
             format!("NOT LANDED: conflicts with {target_ref}.\n{}", out.text)

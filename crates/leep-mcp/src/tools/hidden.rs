@@ -105,15 +105,14 @@ pub fn scan_text(text: &str) -> Vec<Found> {
 }
 
 /// `scan_text` for one of several texts (a conflict's sides), its places
-/// starting with `label` (`a.rs (ours)`).
+/// starting with `label` (`a.rs (ours) line 3`). The whole place is
+/// escaped and cut at the front, so the side and the line survive a long
+/// or odd path.
 pub fn scan_labelled(label: &str, text: &str) -> Vec<Found> {
-    scan_text(text)
-        .into_iter()
-        .map(|f| Found {
-            place: format!("{label} {}", f.place),
-            ..f
-        })
-        .collect()
+    scan_lines(text.split('\n').enumerate().map(|(i, l)| {
+        let n = i as u64 + 1;
+        (format!("{label} line {n}"), l, n == 1)
+    }))
 }
 
 /// A patch as `leep diff` prints it: lines in a hunk are named by the
@@ -122,16 +121,26 @@ pub fn scan_labelled(label: &str, text: &str) -> Vec<Found> {
 /// patch.
 pub fn scan_patch(text: &str) -> Vec<Found> {
     let mut found = Vec::new();
-    let mut path = String::new();
+    let (mut old_path, mut new_path): (Option<String>, Option<String>) = (None, None);
     let (mut old, mut new, mut old_left, mut new_left) = (0u64, 0u64, 0u64, 0u64);
     for (i, line) in text.split('\n').enumerate() {
         let in_hunk = old_left > 0 || new_left > 0;
         let mut chars = line.chars();
         let (place, body, first) = match (in_hunk, chars.next()) {
             (true, Some(p @ (' ' | '-' | '+'))) => {
+                // A deleted file's new side and a new file's old side are
+                // `/dev/null`: name the line by the side the file has.
                 let (place, first) = match p {
-                    '-' => (format!("{path}:{old} (old)"), old == 1),
-                    _ => (format!("{path}:{new}"), new == 1 || (p == ' ' && old == 1)),
+                    '-' => {
+                        let path = old_path.as_ref().or(new_path.as_ref());
+                        let path = path.map_or("", |p| p.as_str());
+                        (format!("{path}:{old} (old)"), old == 1)
+                    }
+                    _ => {
+                        let path = new_path.as_ref().or(old_path.as_ref());
+                        let path = path.map_or("", |p| p.as_str());
+                        (format!("{path}:{new}"), new == 1 || (p == ' ' && old == 1))
+                    }
                 };
                 if p != '+' {
                     old += 1;
@@ -144,10 +153,12 @@ pub fn scan_patch(text: &str) -> Vec<Found> {
                 (place, chars.as_str(), first)
             }
             _ => {
-                if let Some(p) = line.strip_prefix("+++ ") {
-                    path = p.strip_prefix("b/").unwrap_or(p).to_string();
+                if line.starts_with("diff --git ") {
+                    (old_path, new_path) = (None, None);
+                } else if let Some(p) = line.strip_prefix("+++ ") {
+                    new_path = header_path(p, "b/");
                 } else if let Some(p) = line.strip_prefix("--- ") {
-                    path = p.strip_prefix("a/").unwrap_or(p).to_string();
+                    old_path = header_path(p, "a/");
                 } else if let Some((o, ol, n, nl)) = hunk_numbers(line) {
                     (old, old_left, new, new_left) = (o, ol, n, nl);
                 }
@@ -180,6 +191,13 @@ pub fn found(place: &str, line: &str, first: bool) -> Option<Found> {
     })
 }
 
+/// A `---`/`+++` path as other places name it: unquoted, without its
+/// `a/` or `b/`; `None` for `/dev/null`. A header leep would not write is
+/// named as it stands.
+fn header_path(raw: &str, prefix: &str) -> Option<String> {
+    leep_cli::patch::header_path(raw, prefix).unwrap_or_else(|_| Some(raw.to_string()))
+}
+
 /// `@@ -A[,B] +C[,D] @@...`: `(A, B, C, D)`, a missing count being 1.
 fn hunk_numbers(line: &str) -> Option<(u64, u64, u64, u64)> {
     let rest = line.strip_prefix("@@ -")?;
@@ -210,21 +228,29 @@ fn cut_place(place: &str) -> String {
     format!("...{}", &shown[start..])
 }
 
+/// The notice's lines, without its heading: at most [`MAX_LINES`], then
+/// how many more. The conflict report also gives them as `hidden`.
+pub fn notice_lines(found: &[Found]) -> Vec<String> {
+    let mut out: Vec<String> = found
+        .iter()
+        .take(MAX_LINES)
+        .map(|f| format!("{}: {}", f.place, kinds_listed(&f.kinds).join(", ")))
+        .collect();
+    if found.len() > MAX_LINES {
+        out.push(format!("and {} more lines", found.len() - MAX_LINES));
+    }
+    out
+}
+
 /// The notice for what was found, or `None` when nothing was.
 pub fn notice(found: &[Found]) -> Option<String> {
     if found.is_empty() {
         return None;
     }
     let mut out = String::from(HEADING);
-    for f in found.iter().take(MAX_LINES) {
-        out.push_str(&format!(
-            "\n- {}: {}",
-            f.place,
-            kinds_listed(&f.kinds).join(", ")
-        ));
-    }
-    if found.len() > MAX_LINES {
-        out.push_str(&format!("\n- and {} more lines", found.len() - MAX_LINES));
+    for l in notice_lines(found) {
+        out.push_str("\n- ");
+        out.push_str(&l);
     }
     Some(out)
 }
@@ -290,6 +316,68 @@ mod tests {
             "- line 1: U+001B ESC, U+0007 BEL, U+200B zero width space, U+2060 word joiner, \
              U+FEFF byte order mark, and 2 more kinds"
         ));
+    }
+
+    /// A conflict's label is escaped and cut with its line, keeping the
+    /// end, so an odd path adds no line of its own and the side and the
+    /// line number survive.
+    #[test]
+    fn a_labelled_place_is_escaped_and_cut_whole() {
+        let places = |label: &str| -> Vec<String> {
+            scan_labelled(label, "ok\nx\u{200b}\n")
+                .into_iter()
+                .map(|f| f.place)
+                .collect()
+        };
+        assert_eq!(places("a\nb.txt (theirs)"), ["a\\nb.txt (theirs) line 2"]);
+        assert_eq!(
+            places("z\u{200b}.txt (ours)"),
+            ["z\\u{200b}.txt (ours) line 2"]
+        );
+        let long = format!("{}.rs (merged)", "d/".repeat(60));
+        let p = &places(&long)[0];
+        assert_eq!(p.len(), MAX_PLACE, "{p}");
+        assert!(
+            p.starts_with("...d/") && p.ends_with("d/.rs (merged) line 2"),
+            "{p}"
+        );
+        let n = notice(&scan_labelled("a\nb (theirs)", "x\u{1b}\n")).unwrap();
+        assert_eq!(n.lines().count(), 2, "{n}");
+    }
+
+    /// Conflict labels stay within the bound too: long paths, many lines,
+    /// every kind on each.
+    #[test]
+    fn a_notice_of_conflict_labels_is_bounded() {
+        let every = "\u{1b}\u{7}\u{8}\u{7f}\u{9b}\u{1}\u{85}\u{200b}\u{2060}\u{2061}\u{feff}\
+                     \u{2028}\u{2029}\u{202e}\u{e0041}x\ry";
+        let text: String = (0..50).map(|_| format!("{every}{every}\n")).collect();
+        let mut found = Vec::new();
+        for side in ["base", "ours", "theirs", "merged"] {
+            let label = format!("{}\u{202e}\n.rs ({side})", "\u{200b}/".repeat(80));
+            found.extend(scan_labelled(&label, &text));
+        }
+        let n = notice(&found).unwrap();
+        assert!(n.len() <= MAX_NOTICE_BYTES, "{}", n.len());
+        assert!(n.ends_with("\n- and 190 more lines"), "{n}");
+        for l in notice_lines(&found).iter().take(MAX_LINES) {
+            assert!(l.contains(".rs (base) line "), "{l}");
+            assert!(l.ends_with(", and 11 more kinds"), "{l}");
+        }
+    }
+
+    /// A deleted file is named by its old path and a new one by its new
+    /// path, never `/dev/null`; a quoted path is named as elsewhere.
+    #[test]
+    fn a_patch_names_deleted_new_and_quoted_files() {
+        let patch = "diff --git a/gone.rs b/gone.rs\ndeleted file mode 100644\n\
+                     --- a/gone.rs\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-a\n-b\u{200b}\n\
+                     diff --git a/new.rs b/new.rs\nnew file mode 100644\n\
+                     --- /dev/null\n+++ b/new.rs\n@@ -0,0 +1,2 @@\n+a\u{1b}\n+b\n\
+                     diff --git \"a/t\\tq.rs\" \"b/t\\tq.rs\"\n\
+                     --- \"a/t\\tq.rs\"\n+++ \"b/t\\tq.rs\"\n@@ -1 +1 @@\n-x\n+\u{202e}\n";
+        let places: Vec<String> = scan_patch(patch).into_iter().map(|f| f.place).collect();
+        assert_eq!(places, ["gone.rs:2 (old)", "new.rs:1", "t\\tq.rs:1"]);
     }
 
     /// The longest notice there can be stays within [`MAX_NOTICE_BYTES`]:
