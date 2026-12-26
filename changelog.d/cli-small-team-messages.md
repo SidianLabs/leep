@@ -20,6 +20,7 @@
   the target requires them.
 - **Fixed.** `leep-server index-reviews` and `index-squash-holds` read
   only the metadata store and no longer ask for `LEEP_BLOBS`; were one to
-  ask for a blob, its error names both `--meta` and `--blobs`.
+  ask for a blob, its error says that this is a bug in leep-server to
+  report, and that the step that failed marked nothing complete.
 - **Added.** `leep clone --profile NAME` holds and follows a sparse
   profile, as `leep init --profile` does.

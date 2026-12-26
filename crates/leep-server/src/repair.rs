@@ -247,8 +247,10 @@ pub(crate) async fn open(meta: &str, blobs: &str) -> anyhow::Result<Repo> {
 
 /// A repo on the metadata store alone, for a command that reads no blobs
 /// (`index-reviews`, `index-squash-holds`), so it asks for no `LEEP_BLOBS`.
-/// Its blob store refuses every call and names both settings: a read no
-/// one foresaw fails plainly instead of going somewhere unexpected.
+/// Its blob store refuses every call: a read no one foresaw fails plainly,
+/// as the bug it is, instead of going somewhere unexpected. These commands
+/// set each marker only after the step it covers ends, so a step that
+/// fails this way has marked nothing complete.
 pub(crate) async fn open_meta_only(meta: &str, command: &'static str) -> anyhow::Result<Repo> {
     check_exists(meta, None)?;
     let meta = crate::open_meta(meta).await.context("opening meta store")?;
@@ -268,8 +270,9 @@ struct NoBlobs {
 impl NoBlobs {
     fn refuse(&self) -> leep_core::Error {
         leep_core::Error::Storage(format!(
-            "{} reads only the metadata store, yet it asked for a blob; run it with both \
-             --meta (LEEP_META) and --blobs (LEEP_BLOBS)",
+            "{} reads only the metadata store, yet it asked for a blob: this is a bug in \
+             leep-server, please report it with this message. The step that failed marked \
+             nothing complete",
             self.command
         ))
     }

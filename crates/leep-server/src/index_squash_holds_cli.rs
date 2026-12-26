@@ -143,11 +143,18 @@ mod tests {
         assert_eq!((looks.written, looks.held_swept, looks.removed), (1, 0, 0));
         run(&repo, false).await.unwrap();
         assert!(repo.squash_held_complete().await.unwrap());
-        // And it would say so, naming both settings, had it asked for one.
+        // Had it asked for one, it would say that this is a bug, and not
+        // send the operator to a setting the command never opens.
         let e = repo.blobs().get(&squash.0).await.unwrap_err().to_string();
         assert!(
-            e.contains("--meta (LEEP_META) and --blobs (LEEP_BLOBS)"),
+            e.contains("index-squash-holds reads only the metadata store"),
             "{e}"
         );
+        assert!(
+            e.contains("this is a bug in leep-server, please report it"),
+            "{e}"
+        );
+        assert!(e.contains("marked nothing complete"), "{e}");
+        assert!(!e.contains("--blobs"), "{e}");
     }
 }
