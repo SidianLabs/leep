@@ -64,8 +64,10 @@ Step 1 (built):
   carries `renamed`, and the guidance says the change belongs in
   `renamed.to`, that the old path is resolved in the same call (normally
   deleted), and that a resolution replaces the whole file. A delete of a
-  conflicting path the ref no longer has is left out, and a resolution
-  that leaves every path as the ref has it lands nothing (`unchanged`).
+  conflicting path the ref no longer has is left out. When that leaves
+  nothing to land (every resolution was such a delete and no clean change
+  remains), nothing lands and the answer is `unchanged`; any other
+  resolution lands, even one whose content equals the ref's.
 - A working copy whose conflict an older leep recorded has no
   `sides.deleted`, and plain resolve works as before there; an older leep
   ignores the field.

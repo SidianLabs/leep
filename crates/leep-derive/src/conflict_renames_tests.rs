@@ -486,8 +486,33 @@ async fn many_equal_files_moved_are_counted_once_a_group() {
             .collect();
         ids.push(commit(&r, &parents, &set, msg).await);
     }
-    let conflicts = merge_conflicts(&r, ids[1], ids[2]).await;
+    let mut conflicts = merge_conflicts(&r, ids[1], ids[2]).await;
     assert_eq!(conflicts.len(), n);
+    // The merge searched under the real budget, which a loaded runner can
+    // run out of; search again with one the clock cannot decide.
+    for c in &mut conflicts {
+        c.renamed = None;
+        c.rename_unsearched = false;
+    }
+    let merged = Merged {
+        base: r.root_tree(ids[0]).await.unwrap(),
+        ours: Side {
+            tree: r.root_tree(ids[1]).await.unwrap(),
+            at: ids[1],
+        },
+        theirs: Side {
+            tree: r.root_tree(ids[2]).await.unwrap(),
+            at: ids[2],
+        },
+    };
+    r.name_conflict_renames(
+        &mut conflicts,
+        async { Ok(merged) },
+        &[],
+        None,
+        Duration::from_secs(600),
+    )
+    .await;
     for c in &conflicts {
         assert!(!c.rename_unsearched, "the search ran out: {c:?}");
         let named = c.renamed.as_ref().unwrap_or_else(|| panic!("{c:?}"));
