@@ -266,7 +266,17 @@ pub(crate) fn pack_text(p: &ContextPack) -> String {
             line.push_str(&format!(" changed with your paths {}x", f.co_changes));
         }
         text.push_str(&line);
-        rows.push(untrusted_row(&f.id, &f.untrusted));
+        // Everything about the file in one row too, so a reader of the
+        // fence alone has one list: the server's facts beside the path.
+        let mut row = untrusted_row(&f.id, &f.untrusted);
+        row["why"] = json!(why);
+        if f.matches > 0 {
+            row["matches"] = json!(f.matches);
+        }
+        if f.co_changes > 0 {
+            row["co_changes"] = json!(f.co_changes);
+        }
+        rows.push(row);
     }
     section(
         "Owners (names and OWNERS files in the fenced rows)",
@@ -925,6 +935,18 @@ mod tests {
             5,
             "one row per item: {inner}"
         );
+        // A file's row has everything about it: the path and the server's
+        // facts the line outside shows.
+        let file: Value = inner
+            .lines()
+            .filter(|l| l.starts_with('{'))
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .find(|r| r["id"] == "file:0123456789ab")
+            .unwrap();
+        assert_eq!(file["why"], json!(["seed", "?"]));
+        assert_eq!(file["matches"], 2);
+        assert!(file.get("co_changes").is_none(), "{file}");
+        assert!(file.get("path").is_some(), "{file}");
     }
 
     /// Check names are plain names, `/` included: a red ref says which.
