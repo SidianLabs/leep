@@ -1434,6 +1434,21 @@ impl Client {
         )
     }
 
+    /// [`Client::review_status`] asked once, within `timeout`, without the
+    /// retries: for wording around a result already reached.
+    pub fn review_status_once(
+        &self,
+        id: &ChangesetId,
+        target_ref: &str,
+        timeout: Duration,
+    ) -> Result<ReviewStatusResponse> {
+        let req = self
+            .http
+            .get(self.url(&format!("/v1/changesets/{id}/review-status")))
+            .query(&[("ref", target_ref)]);
+        self.json_once(req, timeout)
+    }
+
     /// `POST /v1/changesets/{id}/checks` (ADR 0091): the poster is the token.
     pub fn post_check(
         &self,
@@ -1750,6 +1765,13 @@ impl Client {
 
     pub fn get_ref(&self, name: &str) -> Result<RefResponse> {
         self.json(self.http.get(self.url(&format!("/v1/refs/{}", enc(name)))))
+    }
+
+    /// [`Client::get_ref`] asked once, within `timeout`: for a check that
+    /// only filters what is printed and must not hold a command up.
+    pub fn get_ref_once(&self, name: &str, timeout: Duration) -> Result<RefResponse> {
+        let req = self.http.get(self.url(&format!("/v1/refs/{}", enc(name))));
+        self.json_once(req, timeout)
     }
 
     /// Ref log entries, newest first; `name = None` covers every ref and

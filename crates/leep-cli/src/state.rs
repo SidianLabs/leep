@@ -307,9 +307,11 @@ pub struct State {
     /// land that names the target; a bisect reset keeps it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub squashed_from: Option<String>,
-    /// The ref the last `leep restack` copied from, and the ref it made.
-    /// The two hold the same work, so while the copy is on the new ref an
-    /// overlap notice about the old one says nothing and is left out.
+    /// The ref the last `leep restack` copied from, its tip then, and the
+    /// ref it made. While the copy is on the new ref and the old one has
+    /// not moved, the two hold the same work, so an overlap notice about
+    /// the old one says nothing and is left out of what is shown. Cleared
+    /// when either ref is deleted or a branch of either name is made.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restacked_from: Option<RestackedFrom>,
     /// Newest first, for `leep branch --left`; at most [`MAX_LEFT_BEHIND`].
@@ -439,6 +441,17 @@ pub struct RestackedFrom {
     pub branch: String,
     /// The stacked ref it copied the commits of.
     pub from: String,
+    /// `from`'s tip when it was copied; `None` from a leep that did not
+    /// record it, and then nothing is left out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tip: Option<ChangesetId>,
+}
+
+impl RestackedFrom {
+    /// Whether the record is about the ref `name`, either side.
+    pub fn names(&self, name: &str) -> bool {
+        self.branch == name || self.from == name
+    }
 }
 
 /// See [`State::restack`]. An older leep that rewrites `state.json` drops

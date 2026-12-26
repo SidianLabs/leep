@@ -1287,6 +1287,7 @@ fn publish(ctx: &mut Ctx, mut j: RestackState) -> Result<i32> {
     ctx.wc.state.restacked_from = Some(crate::state::RestackedFrom {
         branch: j.name.clone(),
         from: j.branch.clone(),
+        tip: Some(j.branch_tip),
     });
     ctx.wc.save_state()?;
     follow_profile(ctx, tip);

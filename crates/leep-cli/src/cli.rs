@@ -613,17 +613,35 @@ pub fn run(cli: Cli) -> Result<i32> {
         let held = memory.drop_held(|n| stale.is_stale(n));
         stale_landed = held > 0 || notices.len() != fresh;
     }
-    // After a restack, the ref it copied from holds the same work as the
-    // one the copy is on: a notice that it shares files says nothing.
-    let copied_from = wc.as_ref().and_then(|w| {
+    // After a restack, while the ref it copied from is still at the tip
+    // that was copied, it holds the same work as the one the copy is on: a
+    // notice that it shares files says nothing. Held ones are only left
+    // out of this command, and kept.
+    let copied = wc.as_ref().and_then(|w| {
         let r = w.state.restacked_from.as_ref()?;
-        (r.branch == w.config.target_ref).then(|| r.from.clone())
+        (r.branch == w.config.target_ref).then(|| r.clone())
     });
-    if let Some(from) = &copied_from {
-        let about_it =
-            |n: &Notice| n.level == leep_core::api::REVIEW_REF_NOTICE && n.untrusted.title == *from;
-        notices.retain(|n| !about_it(n));
-        memory.drop_held(about_it);
+    let mut aside = Vec::new();
+    if let Some(r) = &copied {
+        let about_it = |n: &Notice| {
+            n.level == leep_core::api::REVIEW_REF_NOTICE && n.untrusted.title == r.from
+        };
+        aside = memory.set_aside(about_it);
+        let judged = !aside.is_empty() || notices.iter().any(about_it);
+        // One brief ask, and only when there is a notice to judge; no
+        // answer shows it.
+        let unmoved = judged
+            && match (&client, r.tip) {
+                (Some(c), Some(tip)) if !c.refused_lately() => c
+                    .get_ref_once(&r.from, crate::client::NOTICE_TIMEOUT)
+                    .is_ok_and(|x| x.target == Some(tip)),
+                _ => false,
+            };
+        if unmoved {
+            notices.retain(|n| !about_it(n));
+        } else {
+            memory.put_back(std::mem::take(&mut aside));
+        }
     }
     let focus = std::mem::take(&mut *focus.lock().unwrap());
     let changes = polled
@@ -633,6 +651,7 @@ pub fn run(cli: Cli) -> Result<i32> {
         || !focus.items.is_empty()
         || memory.holds();
     let shown = memory.select(notices, &focus, now);
+    memory.put_back(aside);
     if let Some(dir) = dir.filter(|_| changes) {
         memory.save(&dir);
     }
@@ -986,7 +1005,7 @@ fn run_with(
         }
         Command::Sync(a) => checkout::sync(&mut ctx, a),
         Command::Workspace(c) => crate::commands::workspace::run(&mut ctx, c),
-        Command::Branch(a) => branch::branch(&ctx, a),
+        Command::Branch(a) => branch::branch(&mut ctx, a),
         Command::Switch(a) => branch::switch(&mut ctx, a),
         Command::Tag(a) => branch::tag(&ctx, a),
         other => read_only_cmd(other, &ctx.remote()),

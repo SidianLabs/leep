@@ -264,7 +264,7 @@ fn a_restack_keeps_the_branchs_undo_and_leaves_the_branch_as_it_was() {
         serde_json::from_slice(&fs::read(b.join(".leep/state.json")).unwrap()).unwrap();
     assert_eq!(
         state["restacked_from"],
-        serde_json::json!({"branch": "review/b-2", "from": "review/b"})
+        serde_json::json!({"branch": "review/b-2", "from": "review/b", "tip": tip})
     );
     assert_eq!(w.head(&b, "review/b"), tip, "the old ref is unchanged");
     assert_eq!(w.head(&b, "review/b-2"), w.head(&b, "@"));

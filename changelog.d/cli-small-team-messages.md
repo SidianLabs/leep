@@ -13,8 +13,9 @@
   live session that the request waits until whoever uses that token runs
   `leep review inbox`, words that fit a person as well as an agent.
 - **Fixed.** After `leep restack`, the overlap notice no longer names the
-  ref the copy was restacked from while the copy is on the new ref; other
-  refs are still named.
+  ref the copy was restacked from while the copy is on the new ref and
+  the old ref has not moved since; other refs are still named, and so is
+  the old one once more lands on it.
 - **Fixed.** A land that stops on conflicts speaks of reviews only when
   the target requires them.
 - **Fixed.** `leep-server index-reviews` and `index-squash-holds` read
