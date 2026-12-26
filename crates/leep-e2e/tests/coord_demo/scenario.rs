@@ -6,15 +6,16 @@
 //! answers a [`Report`] of what each agent was told. The test asserts the
 //! report's claims; the `coord_demo` example prints the transcript. Nothing
 //! here measures time: waits are bounded retries of a command, never a
-//! bound on how long something took.
+//! bound on how long something took. The one exception is [`LIMIT`], which
+//! only ends a run that stopped, saying where each agent was.
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::{Barrier, Mutex};
-use std::time::Duration;
+use std::sync::{mpsc, Arc, Barrier, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
@@ -27,6 +28,13 @@ const TRIES: usize = 120;
 const PAUSE: Duration = Duration::from_millis(250);
 /// Lines of a command's output kept in the transcript.
 const SHOWN_LINES: usize = 48;
+/// How long the whole scenario may run (a few seconds is usual) before it
+/// fails on its own: each wait on a process (a `leep` command, a leep-mcp
+/// answer) has no bound of its own, and a run stuck in one would otherwise
+/// say nothing until the CI job is cut off.
+const LIMIT: Duration = Duration::from_secs(300);
+/// Lines of the server's log the failure at [`LIMIT`] prints.
+const LOG_LINES: usize = 200;
 
 /// Where the transcript goes: kept, and echoed to stdout as it is written
 /// when `echo` is set.
@@ -113,6 +121,9 @@ pub struct Agent {
     /// Every command's stdout and tool call's text, as (what, output).
     pub said: Mutex<Vec<(String, String)>>,
     mcp: Mutex<Option<Mcp>>,
+    /// What the agent did last, or is doing: what the failure at [`LIMIT`]
+    /// says of it.
+    last: Arc<Mutex<String>>,
 }
 
 /// Everything an agent needs from the demo.
@@ -122,7 +133,123 @@ struct World<'a> {
     /// rex and sol, in one directory, take turns: sol starts, then rex
     /// (its pack sees sol), then sol lands. So one pack names the other,
     /// whatever the scheduling (claim 7).
-    api_turns: [Barrier; 2],
+    api_turns: Turns,
+    started: Instant,
+    /// The leep-mcp processes started, to kill at [`LIMIT`].
+    children: Arc<Mutex<Vec<u32>>>,
+}
+
+/// rex and sol's two meeting points. Unlike a [`Barrier`], a meeting the
+/// other side will never reach (it panicked) ends the wait: a barrier
+/// there left the run waiting for ever, with nothing said.
+struct Turns {
+    /// How many have arrived at each meeting, and whether one side gave up.
+    state: Mutex<([u8; 2], bool)>,
+    cv: Condvar,
+}
+
+impl Turns {
+    fn new() -> Turns {
+        Turns {
+            state: Mutex::new(([0, 0], false)),
+            cv: Condvar::new(),
+        }
+    }
+
+    /// Arrive at meeting `i` and wait for the other side: false when it
+    /// gave up instead.
+    fn meet(&self, i: usize) -> bool {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.0[i] += 1;
+        self.cv.notify_all();
+        while st.0[i] < 2 && !st.1 {
+            st = self.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+        st.0[i] >= 2
+    }
+
+    /// One side stopped: the other's waits end.
+    fn give_up(&self) {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).1 = true;
+        self.cv.notify_all();
+    }
+}
+
+/// Ends the run at [`LIMIT`] if it has not ended by then: prints what each
+/// agent did last and the end of the server's log on the process's own
+/// stderr (the test harness keeps a test's output until it ends, which a
+/// stuck test never does), kills the processes the run started, and exits.
+/// Dropped when the run ends, as it does on a panic.
+struct Watchdog {
+    done: Option<mpsc::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Watchdog {
+    fn start(
+        agents: Vec<(&'static str, Arc<Mutex<String>>)>,
+        server_log: PathBuf,
+        server_pid: Option<u32>,
+        children: Arc<Mutex<Vec<u32>>>,
+    ) -> Watchdog {
+        let (done, rx) = mpsc::channel::<()>();
+        let thread = std::thread::spawn(move || {
+            if rx.recv_timeout(LIMIT) != Err(mpsc::RecvTimeoutError::Timeout) {
+                return;
+            }
+            let mut text = format!(
+                "coord_demo: the scenario did not end within {} s; what each agent did last:\n",
+                LIMIT.as_secs()
+            );
+            for (name, last) in &agents {
+                let last = last.lock().unwrap_or_else(|e| e.into_inner());
+                text.push_str(&format!("  {name}: {last}\n"));
+            }
+            let log = fs::read_to_string(&server_log).unwrap_or_default();
+            let lines: Vec<&str> = log.lines().collect();
+            let from = lines.len().saturating_sub(LOG_LINES);
+            text.push_str(&format!(
+                "the server's log ({}), its last {} lines:\n{}\n",
+                server_log.display(),
+                lines.len() - from,
+                lines[from..].join("\n")
+            ));
+            // Not eprintln!: the harness would keep that until the test
+            // ends.
+            let _ = std::io::stderr().write_all(text.as_bytes());
+            let mut pids = children.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            pids.extend(server_pid);
+            for pid in pids {
+                kill(pid);
+            }
+            std::process::exit(101);
+        });
+        Watchdog {
+            done: Some(done),
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for Watchdog {
+    fn drop(&mut self) {
+        drop(self.done.take());
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+fn kill(pid: u32) {
+    #[cfg(unix)]
+    let mut c = Command::new("kill");
+    #[cfg(unix)]
+    c.args(["-9", &pid.to_string()]);
+    #[cfg(not(unix))]
+    let mut c = Command::new("taskkill");
+    #[cfg(not(unix))]
+    c.args(["/F", "/PID", &pid.to_string()]);
+    let _ = c.stdout(Stdio::null()).stderr(Stdio::null()).status();
 }
 
 fn quote_arg(a: &str) -> String {
@@ -199,7 +326,14 @@ impl Agent {
             heard: Mutex::new(Vec::new()),
             said: Mutex::new(Vec::new()),
             mcp: Mutex::new(None),
+            last: Arc::new(Mutex::new("nothing yet".to_string())),
         }
+    }
+
+    /// Note what the agent does now, with the time into the run.
+    fn step(&self, w: &World, what: &str) {
+        let at = w.started.elapsed().as_secs_f32();
+        *self.last.lock().unwrap_or_else(|e| e.into_inner()) = format!("{at:.1} s: {what}");
     }
 
     fn note(&self, during: &str, found: Vec<(String, String)>) {
@@ -240,6 +374,8 @@ impl Agent {
         if let Some(l) = self.level {
             c.env("LEEP_NOTICE_LEVEL", l);
         }
+        let cmdline = args.iter().map(|a| quote_arg(a)).collect::<Vec<_>>();
+        self.step(w, &format!("running `leep {}`", cmdline.join(" ")));
         let out = c
             .output()
             .unwrap_or_else(|e| panic!("spawn leep {args:?}: {e}"));
@@ -248,7 +384,10 @@ impl Agent {
             stdout: stdout(&out),
             stderr: stderr(&out),
         };
-        let cmdline = args.iter().map(|a| quote_arg(a)).collect::<Vec<_>>();
+        self.step(
+            w,
+            &format!("`leep {}` exited {:?}", cmdline.join(" "), o.code),
+        );
         self.said.lock().unwrap().push((
             format!("leep {}", cmdline.join(" ")),
             format!("{}{}", o.stdout, o.stderr),
@@ -316,7 +455,12 @@ impl Agent {
         if let Some(l) = self.level {
             c.env("LEEP_NOTICE_LEVEL", l);
         }
+        self.step(w, "starting leep-mcp");
         let mut child = c.spawn().expect("spawn leep-mcp");
+        w.children
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(child.id());
         let mut m = Mcp {
             stdin: child.stdin.take().unwrap(),
             stdout: BufReader::new(child.stdout.take().unwrap()),
@@ -346,8 +490,10 @@ impl Agent {
             *guard = Some(self.mcp_start(w));
         }
         let m = guard.as_mut().unwrap();
+        self.step(w, &format!("waiting for leep-mcp to answer {tool}"));
         let reply = m.request("tools/call", json!({ "name": tool, "arguments": args }));
         drop(guard);
+        self.step(w, &format!("{tool} answered"));
         let r = &reply["result"];
         assert!(r.is_object(), "{} {tool}: {reply}", self.name);
         let text = r["content"][0]["text"].as_str().unwrap_or("").to_string();
@@ -687,7 +833,8 @@ pub fn run(stores: &Stores, root: &Path, n: &Narrator) -> Report {
         r#"{ "refs": { "main": { "required": ["test"] } } }"#,
     )
     .unwrap();
-    let server = Server::start_with(
+    // Each request in the log, for the failure at LIMIT to show.
+    let server = Server::start_logged(
         0,
         stores,
         root,
@@ -697,11 +844,14 @@ pub fn run(stores: &Stores, root: &Path, n: &Narrator) -> Report {
             "--checks-policy-file",
             policy.to_str().unwrap(),
         ],
+        "warn,leep_server::observe=info",
     );
     let w = World {
         client: Client::new(&server.url, &root.join("cache")),
         n,
-        api_turns: [Barrier::new(2), Barrier::new(2)],
+        api_turns: Turns::new(),
+        started: Instant::now(),
+        children: Arc::new(Mutex::new(Vec::new())),
     };
     let model = |i: usize| ["demo-model-a", "demo-model-b", "demo-model-c"][i % 3];
     let mut agents: BTreeMap<&str, Agent> = BTreeMap::new();
@@ -736,6 +886,17 @@ pub fn run(stores: &Stores, root: &Path, n: &Narrator) -> Report {
     let ci_agent = Agent::new("ci", Via::Cli, "", ci_t, seed_wc.clone(), None);
     let rhea = Agent::new("rhea", Via::Cli, "", rhea_t, seed_wc.clone(), None);
     let a = |name: &str| &agents[name];
+    // Declared after everything it reports on, so dropped first.
+    let _watchdog = Watchdog::start(
+        agents
+            .values()
+            .chain([&maint, &ci_agent, &rhea])
+            .map(|a| (a.name, a.last.clone()))
+            .collect(),
+        server.log_path().to_path_buf(),
+        server.pid(),
+        w.children.clone(),
+    );
 
     n.say(
         "# Leep coordination demo (phase 1)\n\n\
@@ -810,7 +971,24 @@ pub fn run(stores: &Stores, root: &Path, n: &Narrator) -> Report {
             scope.spawn(move || {
                 barrier.wait();
                 let mut log = String::new();
-                let landed = run_solo(w, agent, s, &mut log);
+                let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    run_solo(w, agent, s, &mut log)
+                }));
+                let landed = match run {
+                    Ok(landed) => landed,
+                    Err(e) => {
+                        // Said where the run stops, and rex or sol no
+                        // longer waits for this one.
+                        let why = e
+                            .downcast_ref::<String>()
+                            .map(String::as_str)
+                            .or_else(|| e.downcast_ref::<&str>().copied())
+                            .unwrap_or("a panic");
+                        agent.step(w, &format!("panicked: {why}"));
+                        w.api_turns.give_up();
+                        std::panic::resume_unwind(e);
+                    }
+                };
                 solo_logs.lock().unwrap().push((i, log, landed));
             });
         }
@@ -1530,11 +1708,17 @@ fn run_solo(w: &World, agent: &Agent, s: &Solo, log: &mut String) -> bool {
                 "work", "start", "-t", s.title, "--scope", s.path, "--task", s.key,
             ];
             if s.name == "rex" {
-                w.api_turns[0].wait();
+                agent.step(w, "waiting for sol to start its task");
+                if !w.api_turns.meet(0) {
+                    return false;
+                }
             }
             let o = agent.leep_logged(w, log, &args);
             if s.name == "rex" {
-                w.api_turns[1].wait();
+                agent.step(w, "waiting for sol to see this start");
+                if !w.api_turns.meet(1) {
+                    return false;
+                }
             }
             if o.code != Some(0) {
                 return false;
@@ -1560,8 +1744,10 @@ fn run_solo(w: &World, agent: &Agent, s: &Solo, log: &mut String) -> bool {
                 json!({ "task": s.title, "task_key": s.key, "paths": [s.path] }),
             );
             if s.name == "sol" {
-                w.api_turns[0].wait();
-                w.api_turns[1].wait();
+                agent.step(w, "waiting for rex to start its task");
+                if !(w.api_turns.meet(0) && w.api_turns.meet(1)) {
+                    return false;
+                }
             }
             if o.is_error {
                 return false;
