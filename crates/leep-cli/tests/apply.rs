@@ -230,6 +230,9 @@ fn a_hunk_that_does_not_fit_leaves_markers_and_blocks_the_commit() {
     assert_eq!(out.status.code(), Some(5), "{out:?}");
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["conflicts"], serde_json::json!(["a.txt"]));
+    // Its own list of paths left as they were, and the working copy's count.
+    assert_eq!(v["unresolved"], serde_json::json!([]), "{v}");
+    assert_eq!(v["conflicted_count"], 1, "{v}");
     let text = fs::read_to_string(b.path("a.txt")).unwrap();
     assert!(
         text.starts_with("x\ny\n<<<<<<< working copy\none\ntwo\nthree\n"),

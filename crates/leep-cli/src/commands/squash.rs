@@ -20,7 +20,7 @@ use leep_core::{outln, Changeset, ChangesetId, FileChange, RepoPath};
 use super::commit::{self, with_trailers, CommitArgs};
 use super::land::{land_creating, land_json, review_guidance, session_line};
 use super::review_range::{landing_range, Range, RANGE_CAP};
-use super::{land_check, print_json, Ctx};
+use super::{land_check, print_answer, print_json, Ctx};
 use crate::client::LogQuery;
 use crate::error::{CliError, ErrorKind, Result};
 use crate::fmt::{one_line, plural, short};
@@ -846,7 +846,7 @@ pub fn check(ctx: &mut Ctx, target: Option<&str>, args: &SquashArgs) -> Result<i
             "ref": branch, "head": tip, "changeset": id, "stored": stored
         });
         add_would_move(&mut v, moved);
-        print_json(&v)?;
+        print_answer(&v, land_check::squash_exit(&reply), &ctx.wc)?;
     } else {
         land_check::squash_text(ctx, &reply, &branch, target, id, tip, head);
     }

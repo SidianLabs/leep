@@ -906,6 +906,28 @@ pub fn linked_parent(root: &Path, path: &str) -> bool {
 }
 
 impl WorkCopy {
+    /// The paths `leep status` marks conflicted: every unresolved one, and
+    /// each with markers recorded that still has a marker line. A file
+    /// whose markers were removed by hand, or that was deleted, is not one.
+    pub fn conflicted_paths(&self) -> std::collections::BTreeSet<&str> {
+        let s = &self.state;
+        s.unresolved
+            .iter()
+            .chain(
+                s.conflicts
+                    .iter()
+                    .filter(|p| crate::status::still_conflicted(self, p)),
+            )
+            .map(String::as_str)
+            .collect()
+    }
+
+    /// `conflicted_count` in an exit 5 answer: how many paths
+    /// [`conflicted_paths`](Self::conflicted_paths) holds.
+    pub fn conflicted_count(&self) -> usize {
+        self.conflicted_paths().len()
+    }
+
     pub fn init(root: &Path, config: Config) -> Result<Self> {
         let dir = root.join(DIR);
         if dir.exists() {

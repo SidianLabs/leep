@@ -17,7 +17,7 @@ use leep_core::api::FileInfo;
 use leep_core::{FileKind, Hash, RepoPath};
 use serde::Serialize;
 
-use super::{print_json, Ctx};
+use super::{print_answer, Ctx};
 use crate::error::{exit, CliError, Result};
 use crate::overlay::{self, Plan, Want};
 use crate::patch::{self, apply_delta, apply_text, BinaryHunk, Budget, Compares, FilePatch, Fit};
@@ -292,13 +292,17 @@ pub fn run(ctx: &mut Ctx, args: &ApplyArgs) -> Result<i32> {
         exit::CONFLICT
     };
     if ctx.json {
-        print_json(&Report {
-            patch: &args.file,
-            checked_only: args.check,
-            files: &outcomes,
-            conflicts: &conflicts,
-            unresolved: &unresolved,
-        })?;
+        print_answer(
+            &Report {
+                patch: &args.file,
+                checked_only: args.check,
+                files: &outcomes,
+                conflicts: &conflicts,
+                unresolved: &unresolved,
+            },
+            code,
+            &ctx.wc,
+        )?;
         return Ok(code);
     }
     let verb = if args.check { "Would apply" } else { "Applied" };

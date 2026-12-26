@@ -14,7 +14,7 @@ use leep_core::outln;
 use leep_core::{ChangesetId, FileChange, RepoPath};
 
 use super::integrate::{abort, added_paths, load_key, print_conflicts, sign};
-use super::{print_json, Ctx};
+use super::{print_answer, print_json, Ctx};
 use crate::error::{exit, CliError, Result};
 use crate::fmt::short;
 use crate::markers::Labels;
@@ -260,7 +260,7 @@ pub fn run(ctx: &mut Ctx, args: &MergeArgs) -> Result<i32> {
                 if not_counted.is_some() {
                     v["squashes_counted"] = false.into();
                 }
-                print_json(&v)?;
+                print_answer(&v, exit::CONFLICT, &ctx.wc)?;
             } else {
                 outln!(
                     "Cannot merge {} cleanly: {} conflicting",

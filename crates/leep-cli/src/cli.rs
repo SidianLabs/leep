@@ -695,7 +695,38 @@ fn run_with(
     }
     // Before anything reads the working copy's state, and before the cache
     // lock (the order `wc_lock` documents); held until this returns.
+    crate::answer::set_for_error(None);
     let _wc_lock = crate::wc_lock::for_command(&cli.command)?;
+    let json = cli.json;
+    crate::answer::stop_printed(false);
+    let out = run_locked(cli, sink, focus, used);
+    let conflict = crate::error::exit::CONFLICT;
+    if json {
+        if let Err(e) = &out {
+            // Under the lock still: the state the command left.
+            crate::answer::set_for_error(
+                (e.exit_code() == conflict)
+                    .then(crate::answer::conflicted_here)
+                    .flatten(),
+            );
+        }
+    }
+    // A stop that printed its answer some other way would leave
+    // `conflicted_count` out: every one goes through `print_answer`.
+    debug_assert!(
+        !json || out.as_ref().ok() != Some(&conflict) || crate::answer::take_stop_printed(),
+        "an exit 5 answer was printed without `conflicted_count`"
+    );
+    out
+}
+
+/// [`run_with`] once the working copy's lock is held.
+fn run_locked(
+    cli: Cli,
+    sink: &Arc<Mutex<Vec<Notice>>>,
+    focus: &Arc<Mutex<NoticeFocus>>,
+    used: &Arc<Mutex<Option<Client>>>,
+) -> Result<i32> {
     if let Command::Private(args) = &cli.command {
         return crate::private::run(&std::env::current_dir()?, args, cli.json);
     }

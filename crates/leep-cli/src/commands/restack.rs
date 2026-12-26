@@ -22,7 +22,7 @@ use leep_core::{ChangesetId, FileChange, RepoPath};
 use super::commit::CommitArgs;
 use super::integrate::{added_paths, print_conflicts};
 use super::restore::{holds, on_disk, Seen};
-use super::{print_json, Ctx};
+use super::{print_answer, print_json, Ctx};
 use crate::client::LogQuery;
 use crate::error::{exit, CliError, ErrorKind, Result};
 use crate::fmt::{one_line, plural, prose_line, short};
@@ -966,7 +966,7 @@ fn stop(
         });
         taken_fields(j.taken.as_ref(), &mut doc);
         ignored_field(&j, &mut doc);
-        print_json(&doc)?;
+        print_answer(&doc, exit::CONFLICT, &ctx.wc)?;
     } else {
         outln!(
             "Restack of {} stopped at {} (\"{}\"), {} of {}: {} conflicting",
