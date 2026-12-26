@@ -151,7 +151,7 @@ fn switch_to(ctx: &mut Ctx, args: &SwitchArgs) -> Result<i32> {
         materialize(ctx, head, false)?
     };
     ctx.wc.config.target_ref = name.to_string();
-    ctx.wc.save_config()?;
+    crate::error::naming_discarded(ctx.wc.save_config(), &stats.discarded)?;
     let note = left.and_then(|l| leave_behind(ctx, l, head, name, &old_target));
     if ctx.json {
         return print_json(&serde_json::json!({

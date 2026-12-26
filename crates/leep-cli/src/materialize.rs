@@ -12,9 +12,9 @@ use std::time::{Duration, Instant};
 use leep_core::api::FileInfo;
 use leep_core::{ChangesetId, FileKind, Hash};
 
-use crate::client::jittered;
+use crate::client::{jittered, seconds};
 use crate::commands::Ctx;
-use crate::error::{CliError, ErrorKind, Result};
+use crate::error::{naming_discarded, CliError, ErrorKind, Result, WriteTo};
 use crate::fmt::short;
 use crate::snapshot::{for_each_parallel_stoppable, jobs_from_env};
 use crate::state::FileState;
@@ -24,6 +24,10 @@ use crate::status::{self, scan_file, Change};
 pub struct Stats {
     pub written: usize,
     pub removed: usize,
+    /// With `force`: the paths whose uncommitted content (an edit, a new
+    /// file, an ignored file in the way) this run writes over or removes,
+    /// sorted. Nothing else holds those bytes.
+    pub discarded: Vec<String>,
     /// Files a checkout cut off part-way left, which a forced one removed
     /// (counted in `removed`), and those it kept as edits.
     pub left_removed: Vec<String>,
@@ -237,17 +241,20 @@ pub fn materialize_from(
     };
     let result = run(ctx, target, listing, force, &notes);
     let saved = ctx.wc.save_state();
+    let mut config = Ok(());
     if let Some(f) = followed.filter(|_| !mine) {
         // As `checkout --prefix`: a run stopped part way needs the new
         // list to finish; one refused before writing keeps the old.
         if result.is_ok() || ctx.wc.state.materializing == Some(target) {
-            ctx.wc.save_config()?;
+            config = ctx.wc.save_config();
         } else {
             ctx.wc.config.prefixes = f.before;
         }
     }
+    // The run's own error first: it names what was thrown away.
     let stats = result?;
-    saved?;
+    naming_discarded(saved, &stats.discarded)?;
+    naming_discarded(config, &stats.discarded)?;
     Ok(stats)
 }
 
@@ -303,7 +310,7 @@ pub fn materialize_listed(
     let result = run(ctx, target, listing, force, &[]);
     let saved = ctx.wc.save_state();
     let stats = result?;
-    saved?;
+    naming_discarded(saved, &stats.discarded)?;
     Ok(stats)
 }
 
@@ -477,7 +484,15 @@ fn run(
             continue;
         }
         if !force && !ctx.wc.state.files.contains_key(*path) && !renamed.contains(*path) {
-            check_not_in_the_way(&abs, path, &info.content)?;
+            // A first checkout (`init`, `clone`) has no working copy to
+            // commit the file in yet.
+            check_not_in_the_way(&abs, path, &info.content).map_err(|e| {
+                if ctx.wc.state.base.is_none() {
+                    e.with_hint("move it out of the way, then run the command again")
+                } else {
+                    e
+                }
+            })?;
         }
     }
     if !todo.is_empty() && status::folds_case(&ctx.wc.root) {
@@ -578,6 +593,24 @@ fn run(
             folder_in_the_way(&abs, path, &mut going, target, resuming)?;
         }
     }
+    // The files of a cut-off checkout that go are in a changeset: not
+    // discarded work.
+    let discarded = if force {
+        let folds = status::folds_case(&ctx.wc.root);
+        let mut d = discarded_by(
+            &ctx.wc,
+            &seen_dirty,
+            &listing,
+            &stale,
+            &todo,
+            &respelled_as,
+            folds,
+        );
+        d.retain(|p| !cut_off.removed.contains(p));
+        d
+    } else {
+        Vec::new()
+    };
     for line in notes {
         eprintln!("{line}");
     }
@@ -593,6 +626,7 @@ fn run(
     }
 
     let mut stats = Stats {
+        discarded,
         removed: cut_removed,
         left_removed: cut_off.removed.clone(),
         left_kept: cut_off.edited.clone(),
@@ -606,72 +640,104 @@ fn run(
             .get(path)
             .is_some_and(|e| !e.holds(&ctx.wc, path) && !own.explains(&ctx.wc, path))
     };
-    for path in stale {
-        if gone.contains_key(&path) {
-            ctx.wc.state.files.remove(&path);
-            continue;
-        }
-        let abs = ctx.wc.abs_for_write(&path)?;
-        if changed(ctx, &own, &path) {
-            let edits = edits_at_stop(ctx, &listing, &expect, &own);
-            return Err(edited_while_writing(&path, target, &stats, total, edits));
-        }
-        match fs::remove_file(&abs) {
-            Ok(()) => stats.removed += 1,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
-        }
-        prune_empty_dirs(&ctx.wc.root, &abs);
-        ctx.wc.state.files.remove(&path);
-        own.wrote(&path, None);
-    }
-
-    let progress = Progress::new("checking out", todo.len(), std::io::stderr().is_terminal());
-    for (path, info) in todo {
-        let abs = ctx.wc.abs_for_write(path)?;
-        let data = ctx.cache.fetch(&ctx.client, &info.content)?;
-        test_hook::before_write(path);
-        if changed(ctx, &own, path) {
-            let edits = edits_at_stop(ctx, &listing, &expect, &own);
-            return Err(edited_while_writing(path, target, &stats, total, edits));
-        }
-        // A folder where the file goes was found empty but for what this
-        // checkout removed ([`left_in_folder`]): it goes with the empty
-        // folders below it, which removing those files may have left (a
-        // folder already gone stops the pruning). Anything else in it stops
-        // the checkout, part way, and is kept.
-        if fs::symlink_metadata(&abs).is_ok_and(|m| m.is_dir()) {
-            if let Err(e) = remove_empty_folders(&abs, path) {
+    // On a failure part way, what was already thrown away is named with
+    // the error: the next run cannot see it.
+    let mut thrown: Vec<String> = Vec::new();
+    // A respelled path's old spelling, whose content the write of the new
+    // one replaces where case folds.
+    let old_spelling: HashMap<&str, &str> = gone
+        .iter()
+        .map(|(old, new)| (new.as_str(), old.as_str()))
+        .collect();
+    let wrote = (|| -> Result<()> {
+        for path in stale {
+            if gone.contains_key(&path) {
+                ctx.wc.state.files.remove(&path);
+                continue;
+            }
+            let abs = ctx.wc.abs_for_write(&path)?;
+            if changed(ctx, &own, &path) {
                 let edits = edits_at_stop(ctx, &listing, &expect, &own);
-                return Err(CliError::user(format!(
-                    "{} is a folder where {} has a file, and it could not be removed ({e}); \
-                     what is in it is kept, and the checkout stopped after {} of {total} files, \
-                     part way to {}",
-                    crate::fmt::one_line(path),
-                    short(target),
-                    stats.written + stats.removed,
-                    short(target),
-                ))
-                .with_hint(part_way_hint(target, edits.as_deref())));
+                return Err(edited_while_writing(&path, target, &stats, total, edits));
+            }
+            match fs::remove_file(&abs) {
+                Ok(()) => stats.removed += 1,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+            prune_empty_dirs(&ctx.wc.root, &abs);
+            ctx.wc.state.files.remove(&path);
+            own.wrote(&path, None);
+            if stats.discarded.contains(&path) {
+                thrown.push(path.clone());
             }
         }
-        write_file(&tmp, &abs, &data, info.kind)?;
-        own.wrote(path, Some((info.content, info.kind)));
-        let md = fs::symlink_metadata(&abs)?;
-        let fs_state = scan_file(&abs, &md, None)?;
-        ctx.wc.state.files.insert(
-            path.clone(),
-            FileState {
-                content: info.content,
-                kind: info.kind,
-                size: info.size,
-                mtime_ns: fs_state.mtime_ns,
-            },
-        );
-        stats.written += 1;
-        progress.tick(stats.written);
+
+        let progress = Progress::new("checking out", todo.len(), std::io::stderr().is_terminal());
+        for (path, info) in todo {
+            let abs = ctx.wc.abs_for_write(path)?;
+            let data = ctx.cache.fetch(&ctx.client, &info.content)?;
+            test_hook::before_write(path);
+            if changed(ctx, &own, path) {
+                let edits = edits_at_stop(ctx, &listing, &expect, &own);
+                return Err(edited_while_writing(path, target, &stats, total, edits));
+            }
+            // A folder where the file goes was found empty but for what this
+            // checkout removed ([`left_in_folder`]): it goes with the empty
+            // folders below it, which removing those files may have left (a
+            // folder already gone stops the pruning). Anything else in it stops
+            // the checkout, part way, and is kept.
+            if fs::symlink_metadata(&abs).is_ok_and(|m| m.is_dir()) {
+                if let Err(e) = remove_empty_folders(&abs, path) {
+                    let edits = edits_at_stop(ctx, &listing, &expect, &own);
+                    return Err(CliError::user(format!(
+                        "{} is a folder where {} has a file, and it could not be removed ({e}); \
+                         what is in it is kept, and the checkout stopped after {} of {total} files, \
+                         part way to {}",
+                        crate::fmt::one_line(path),
+                        short(target),
+                        stats.written + stats.removed,
+                        short(target),
+                    ))
+                    .with_hint(part_way_hint(target, edits.as_deref())));
+                }
+            }
+            write_file(&tmp, &abs, &data, info.kind)?;
+            // Not held while the scan reads the file back: a large file
+            // would be in memory twice.
+            drop(data);
+            own.wrote(path, Some((info.content, info.kind)));
+            for p in [
+                Some(path.as_str()),
+                old_spelling.get(path.as_str()).copied(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if stats.discarded.iter().any(|d| d == p) {
+                    thrown.push(p.to_string());
+                }
+            }
+            let md = fs::symlink_metadata(&abs)?;
+            let fs_state = scan_file(&abs, &md, None)?;
+            ctx.wc.state.files.insert(
+                path.clone(),
+                FileState {
+                    content: info.content,
+                    kind: info.kind,
+                    size: info.size,
+                    mtime_ns: fs_state.mtime_ns,
+                },
+            );
+            stats.written += 1;
+            progress.tick(stats.written);
+        }
+        drop(progress);
+        Ok(())
+    })();
+    if let Err(e) = wrote {
+        return Err(e.with_discarded(thrown));
     }
-    drop(progress);
 
     ctx.wc.state.conflicts.clear();
     ctx.wc.state.unresolved.clear();
@@ -1058,16 +1124,14 @@ fn edited_while_downloading(paths: &[&str]) -> CliError {
     } else {
         String::new()
     };
-    CliError::user(format!(
-        "{}{more} changed while leep was downloading the files to write; nothing was \
-         written, and your edits are kept",
-        shown.join(", ")
-    ))
-    .with_hint(
-        "the working copy is as it was before this command, with your edits: commit or stash \
-         them (or add --force to discard them), then run the command again",
-    )
+    CliError::user(format!("{}{more}{DOWNLOADING_SUFFIX}", shown.join(", ")))
+        .with_hint(format!("{DOWNLOADING_HINT}, then run the command again"))
 }
+
+const DOWNLOADING_SUFFIX: &str = " changed while leep was downloading the files to write; \
+                                  nothing was written, and your edits are kept";
+const DOWNLOADING_HINT: &str =
+    "the working copy is as it was before this command, with your edits: commit or stash them";
 
 /// The error for a file changed after a checkout began writing: it is
 /// kept, and the working copy is part way to `target`. `edits` are the
@@ -1615,31 +1679,103 @@ impl Drop for Progress {
 /// docs/PERFORMANCE.md.
 pub(crate) const DOWNLOAD_JOBS: usize = 32;
 
-/// Tries per blob before a transient failure fails the checkout. One lost
-/// connection among thousands of downloads should not throw away the rest.
+/// Tries per blob before a server error that is not an outage
+/// ([`CliError::is_outage`]) fails the checkout: a 500 is likely the blob's own,
+/// and one among thousands should not throw away the rest.
 const DOWNLOAD_ATTEMPTS: u32 = 4;
 /// Pause before the first retry of a blob; it doubles for each later one.
-const DOWNLOAD_BACKOFF: Duration = Duration::from_millis(250);
-/// Longest pause between tries before jitter. A server that asks for a
-/// longer one (`Retry-After`) wants the caller gone for a while, so the
-/// download fails with that advice instead of coming back early.
-const MAX_DOWNLOAD_BACKOFF: Duration = Duration::from_secs(10);
+const DOWNLOAD_BACKOFF: Duration = Duration::from_millis(500);
+/// Longest pause between tries before jitter, so a download comes back
+/// within seconds of the server.
+const MAX_DOWNLOAD_BACKOFF: Duration = Duration::from_secs(4);
+/// Longest `Retry-After` waited for. A server that asks for more wants
+/// the caller gone for a while, so the download fails with that advice
+/// instead of coming back early.
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(10);
+/// How long downloads wait out a server that does not answer (no
+/// connection, a timeout or stall, a 502, 503 or 504) before the command
+/// gives up. Bytes coming in for any download start it again, so a restart
+/// or a failover is ridden out, and a server that stays down is reported,
+/// not left to hang: a frozen one in about two minutes (a minute for the
+/// first try to fail, then this), three when a batch waited first.
+const OUTAGE_LIMIT: Duration = Duration::from_secs(60);
 /// How often a pause between tries checks whether the checkout has
 /// already failed.
 const NAP_SLICE: Duration = Duration::from_millis(50);
 
-/// One try of a blob download may take [`BLOB_TIMEOUT_BASE`] plus its size
-/// at [`BLOB_MIN_RATE`] bytes a second before it counts as stalled, and
-/// never more than the client's own 300 s. Without it a hung GET took the
-/// full 300 s per try, so four tries could hold a checkout for 20 minutes.
-///
-/// The rate is per download, and up to `LEEP_DOWNLOAD_JOBS` (16) share the
-/// link: 32 KiB/s each is a 4 Mbit/s link shared 16 ways. A file of 9 MiB
-/// or more gets the full 300 s, as before, so a slow link that used to
-/// finish a checkout still does; only small blobs fail sooner.
-const BLOB_TIMEOUT_BASE: Duration = Duration::from_secs(30);
-const BLOB_MIN_RATE: u64 = 32 * 1024;
-const MAX_BLOB_TIMEOUT: Duration = Duration::from_secs(300);
+/// A debug build's override of a limit, in milliseconds, for tests that
+/// must not wait seconds; a release build reads no such variable.
+fn debug_ms(name: &str) -> Option<Duration> {
+    cfg!(debug_assertions)
+        .then(|| std::env::var(name).ok())
+        .flatten()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(Duration::from_millis)
+}
+
+/// The one clock all the downloads of a command share for an outage: it
+/// starts at the first failure that says the server is not answering and
+/// stops when bytes come for any download. Past [`OUTAGE_LIMIT`] the
+/// downloads give up.
+pub(crate) struct Outage {
+    /// When the clock started, and when the line on stderr was last said.
+    clock: std::sync::Mutex<(Option<Instant>, Option<Instant>)>,
+    limit: Duration,
+    gave_up: std::sync::atomic::AtomicBool,
+    /// How many times the line was said, for tests.
+    said: AtomicUsize,
+}
+
+impl Outage {
+    pub(crate) fn new() -> Self {
+        Self {
+            clock: std::sync::Mutex::new((None, None)),
+            limit: debug_ms("LEEP_DEBUG_OUTAGE_MS").unwrap_or(OUTAGE_LIMIT),
+            gave_up: Default::default(),
+            said: AtomicUsize::new(0),
+        }
+    }
+
+    fn ok(&self) {
+        self.clock.lock().unwrap_or_else(|e| e.into_inner()).0 = None;
+    }
+
+    /// Note a failure that is an outage; `false` once the outage has
+    /// lasted past the limit. A failure that starts the clock says so on
+    /// stderr, whether or not it is a terminal (a command that waits a
+    /// minute should say why), but at most once per limit: with one
+    /// download streaming and the others failing, the clock starts again
+    /// and again.
+    fn failed(&self, e: &CliError) -> bool {
+        let mut clock = self.clock.lock().unwrap_or_else(|e| e.into_inner());
+        let (since, said) = &mut *clock;
+        match *since {
+            None => {
+                let now = Instant::now();
+                *since = Some(now);
+                if said.is_none_or(|t| now.duration_since(t) >= self.limit) {
+                    *said = Some(now);
+                    self.said.fetch_add(1, Ordering::Relaxed);
+                    eprintln!(
+                        "the server is not answering ({}); downloads wait up to {} for it",
+                        e.message(),
+                        seconds(self.limit)
+                    );
+                }
+                true
+            }
+            Some(t) if t.elapsed() < self.limit => true,
+            Some(_) => {
+                self.gave_up.store(true, Ordering::Relaxed);
+                false
+            }
+        }
+    }
+
+    fn gave_up(&self) -> bool {
+        self.gave_up.load(Ordering::Relaxed)
+    }
+}
 
 /// Download every blob of `blobs` the cache lacks before anything is
 /// written: in batches where the server can (ADR 0111), the rest one by one
@@ -1679,18 +1815,21 @@ pub(crate) fn fetch_all(
 ) -> Result<()> {
     let (cache, client) = (&ctx.cache, &ctx.client);
     let mut seen = HashSet::new();
-    let unique: Vec<(Hash, u64)> = blobs
+    let all: Vec<Hash> = blobs
         .into_iter()
-        .filter(|(h, _)| seen.insert(*h) && !cache.has(h))
+        .map(|(h, _)| h)
+        .filter(|h| seen.insert(*h))
         .collect();
+    let unique: Vec<Hash> = all.iter().copied().filter(|h| !cache.has(h)).collect();
     let jobs = jobs_from_env("LEEP_DOWNLOAD_JOBS", DOWNLOAD_JOBS);
-    for_each_parallel_stoppable(&unique, jobs, |(h, size), stop| {
+    let outage = Outage::new();
+    let r = for_each_parallel_stoppable(&unique, jobs, |h, stop| {
         let stopped = || stop.load(Ordering::Relaxed);
-        let timeout = blob_timeout(*size);
         let r = fetch_retrying(
             h,
+            &outage,
             &stopped,
-            || cache.fetch_within(client, h, timeout).map(drop),
+            |heard| cache.download(client, h, heard),
             |d| nap(d, &stopped),
         );
         if r.is_ok() {
@@ -1702,65 +1841,92 @@ pub(crate) fn fetch_all(
             Err(_) if stopped() => Ok(()),
             r => r,
         }
+    });
+    r.map_err(|e| match outage.gave_up() {
+        true => {
+            let kept = all.iter().filter(|h| cache.has(h)).count();
+            e.with_hint(format!(
+                "the server did not answer for {}; run the same command again once it \
+                 answers: {kept} of the {} files to download are in the cache and are not \
+                 downloaded again",
+                seconds(outage.limit),
+                all.len()
+            ))
+        }
+        false => e,
     })
 }
 
-/// The time one try of downloading a blob of `size` bytes may take.
-fn blob_timeout(size: u64) -> Duration {
-    BLOB_TIMEOUT_BASE
-        .saturating_add(Duration::from_secs(size / BLOB_MIN_RATE))
-        .min(MAX_BLOB_TIMEOUT)
-}
-
-/// Run `fetch` for blob `h` up to [`DOWNLOAD_ATTEMPTS`] times while it
-/// fails [`transient`]ly, sleeping [`backoff`] between tries, and no more
-/// once `stopped` (the checkout has failed anyway). A blob is
-/// content-addressed and only read, so asking again cannot do anything
-/// twice; nothing is written to the working copy until every blob is in.
+/// Run `fetch` until it succeeds, sleeping [`backoff`] between tries,
+/// while it fails [`transient`]ly: through an outage ([`CliError::is_outage`])
+/// until the shared clock runs out, otherwise up to [`DOWNLOAD_ATTEMPTS`]
+/// tries; and no more once `stopped` (the checkout has failed anyway). A
+/// blob is content-addressed and only read, so asking again cannot do
+/// anything twice; nothing is written to the working copy until every
+/// blob is in.
 fn fetch_retrying(
     h: &Hash,
+    outage: &Outage,
     stopped: &impl Fn() -> bool,
-    mut fetch: impl FnMut() -> Result<()>,
+    mut fetch: impl FnMut(&dyn Fn()) -> Result<()>,
     mut sleep: impl FnMut(Duration),
 ) -> Result<()> {
     let mut attempt = 1;
+    let mut pauses = 1;
     loop {
-        let e = match fetch() {
-            Ok(()) => return Ok(()),
+        // Bytes of the blob coming in: the server answers, so the outage
+        // clock stops, for every download.
+        let came = std::cell::Cell::new(false);
+        let heard = || {
+            came.set(true);
+            outage.ok();
+        };
+        let e = match fetch(&heard) {
+            Ok(()) => {
+                outage.ok();
+                return Ok(());
+            }
             Err(e) => e,
         };
-        let wait = match retry_wait(&e, attempt) {
-            Some(w) if !stopped() => w,
-            _ => return Err(e),
+        if stopped() || !transient(&e) {
+            return Err(e);
+        }
+        // A try that got some of the blob and then failed is the blob's
+        // own failure, counted in its tries: a server that always sends a
+        // little and then stalls must not keep the command going for ever.
+        let down = e.is_outage() && !came.get();
+        let more = match down {
+            true => outage.failed(&e),
+            false => attempt < DOWNLOAD_ATTEMPTS,
         };
-        eprintln!(
-            "download of blob {} failed ({}); trying again in {:.1}s ({} of {})",
-            &h.to_hex()[..12],
-            e.message(),
-            wait.as_secs_f64(),
-            attempt + 1,
-            DOWNLOAD_ATTEMPTS
-        );
+        let Some(wait) = backoff(pauses, e.retry_after_ms()).filter(|_| more) else {
+            return Err(match down {
+                true => e,
+                // The blob's own failure: say which blob.
+                false => e.map_message(|m| format!("{m} (downloading blob {h})")),
+            });
+        };
+        if !down {
+            eprintln!(
+                "download of blob {} failed ({}); trying again in {:.1}s ({} of {})",
+                &h.to_hex()[..12],
+                e.message(),
+                wait.as_secs_f64(),
+                attempt + 1,
+                DOWNLOAD_ATTEMPTS
+            );
+        }
         sleep(wait);
         if stopped() {
             return Err(e);
         }
-        attempt += 1;
+        attempt += u32::from(!down);
+        pauses += 1;
     }
-}
-
-/// The pause before try `attempt + 1` after `e`, or `None` if `e` is not
-/// worth another try: the tries are spent, it is not [`transient`], or the
-/// server asked for a pause longer than [`MAX_DOWNLOAD_BACKOFF`].
-fn retry_wait(e: &CliError, attempt: u32) -> Option<Duration> {
-    if attempt >= DOWNLOAD_ATTEMPTS || !transient(e) {
-        return None;
-    }
-    backoff(attempt, e.retry_after_ms())
 }
 
 /// A failure another try may not repeat: no answer, a timeout (including
-/// a stalled download, [`blob_timeout`]) or a 5xx. Never a 4xx (a missing
+/// a stalled download) or a 5xx. Never a 4xx (a missing
 /// blob or a refused token stays so), never bad content, which
 /// [`CliError::retryable`] marks as final, and never a 429 or a 503 with
 /// `Leep-Refused`: `Client::send` has already retried those after the
@@ -1775,18 +1941,19 @@ fn transient(e: &CliError) -> bool {
         )
 }
 
-/// The pause before try `attempt + 1`: [`DOWNLOAD_BACKOFF`] doubled per
-/// try and capped at [`MAX_DOWNLOAD_BACKOFF`], or the server's
+/// The pause after the `pause`th failure: [`DOWNLOAD_BACKOFF`] doubled
+/// per pause and capped at [`MAX_DOWNLOAD_BACKOFF`], or the server's
 /// `Retry-After` if that is longer, plus up to half again at random so
 /// parallel downloads that failed together do not all come back together.
 /// Never shorter than the server asked; `None` when it asked for more than
-/// [`MAX_DOWNLOAD_BACKOFF`].
-fn backoff(attempt: u32, retry_after_ms: Option<u64>) -> Option<Duration> {
-    let doubled = DOWNLOAD_BACKOFF
-        .saturating_mul(1 << (attempt - 1).min(16))
+/// [`MAX_RETRY_AFTER`].
+fn backoff(pause: u32, retry_after_ms: Option<u64>) -> Option<Duration> {
+    let first = debug_ms("LEEP_DEBUG_DOWNLOAD_BACKOFF_MS").unwrap_or(DOWNLOAD_BACKOFF);
+    let doubled = first
+        .saturating_mul(1 << (pause - 1).min(16))
         .min(MAX_DOWNLOAD_BACKOFF);
     match retry_after_ms.map(Duration::from_millis) {
-        Some(asked) if asked > MAX_DOWNLOAD_BACKOFF => None,
+        Some(asked) if asked > MAX_RETRY_AFTER => None,
         Some(asked) => Some(jittered(asked.max(doubled))),
         None => Some(jittered(doubled)),
     }
@@ -1997,6 +2164,98 @@ fn left_in_folder(abs: &Path, path: &str, going: &mut Going) -> Result<Option<Ve
     Ok(Some(left))
 }
 
+/// The paths of `todo` where a file found is not an untracked file of its
+/// own: tracked ones, ones status saw, and, where case folds (`folds`), a
+/// new spelling of a tracked file, which the look there finds. That is
+/// either a file this run removes under its old spelling while the folder
+/// still spells it so ([`case_renames`]), or one a cut-off run already
+/// wrote under the new one (`respelled_as`). Where both spellings are in
+/// the folder, as on a file system that keeps case, the file is its own.
+fn not_untracked<'a>(
+    wc: &crate::state::WorkCopy,
+    seen_dirty: &BTreeMap<String, Option<(Hash, FileKind)>>,
+    stale: &'a [String],
+    todo: &[(&'a String, &FileInfo)],
+    respelled_as: &HashSet<&str>,
+    folds: bool,
+) -> HashSet<&'a str> {
+    let untracked = || {
+        todo.iter()
+            .map(|(p, _)| p.as_str())
+            .filter(|p| !wc.state.files.contains_key(*p))
+    };
+    let mut out: HashSet<&str> = match folds {
+        true => pair_spellings(
+            untracked(),
+            stale.iter().map(String::as_str).collect(),
+            &mut Listings::new(&wc.root),
+        )
+        .into_keys()
+        .collect(),
+        false => HashSet::new(),
+    };
+    out.extend(todo.iter().map(|(p, _)| p.as_str()).filter(|p| {
+        wc.state.files.contains_key(*p) || seen_dirty.contains_key(*p) || respelled_as.contains(p)
+    }));
+    out
+}
+
+/// What a forced run throws away: a path status saw changed that it writes
+/// over with other content or removes, and a file status does not see (an
+/// ignored one) where it writes a file the working copy did not track. A
+/// new file the target lacks is left alone, so it is not listed.
+fn discarded_by(
+    wc: &crate::state::WorkCopy,
+    seen_dirty: &BTreeMap<String, Option<(Hash, FileKind)>>,
+    listing: &BTreeMap<String, FileInfo>,
+    stale: &[String],
+    todo: &[(&String, &FileInfo)],
+    respelled_as: &HashSet<&str>,
+    folds: bool,
+) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for (path, now) in seen_dirty {
+        let Some(now) = now else { continue };
+        let lost = match listing.get(path) {
+            Some(info) => info.content != now.0 || !same_kind(now.1, info.kind),
+            None => stale.contains(path),
+        };
+        if lost {
+            out.push(path.clone());
+        }
+    }
+    // A new spelling of a tracked file: where case folds, the look there
+    // finds that file, whose edit, if any, is named under its old spelling
+    // above.
+    let skip = not_untracked(wc, seen_dirty, stale, todo, respelled_as, folds);
+    for (path, info) in todo {
+        if skip.contains(path.as_str()) {
+            continue;
+        }
+        let Some(abs) = wc.abs_for_read(path) else {
+            continue;
+        };
+        // A folder there is handled by the checks for folders in the way.
+        // The kind too, as the checkout compares it: an executable bit or a
+        // link the write replaces is lost as well.
+        let differs = match fs::symlink_metadata(&abs) {
+            // Never read a FIFO or a device: the read could block.
+            Ok(md) if md.is_file() || md.file_type().is_symlink() => scan_file(&abs, &md, None)
+                .map_or(true, |s| {
+                    s.content != info.content || !same_kind(s.kind, info.kind)
+                }),
+            Ok(md) => !md.is_dir(),
+            Err(_) => false,
+        };
+        if differs {
+            out.push((*path).clone());
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
 pub(crate) fn check_not_in_the_way(abs: &Path, path: &str, content: &Hash) -> Result<()> {
     let md = match fs::symlink_metadata(abs) {
         Ok(md) => md,
@@ -2006,9 +2265,32 @@ pub(crate) fn check_not_in_the_way(abs: &Path, path: &str, content: &Hash) -> Re
     if md.is_file() && Hash::of_blob(&fs::read(abs)?) == *content {
         return Ok(());
     }
-    Err(CliError::user(format!(
-        "untracked file {path} would be overwritten (use --force)"
-    )))
+    Err(
+        CliError::user(format!("{IN_THE_WAY_PREFIX}{path}{IN_THE_WAY_SUFFIX}"))
+            .with_hint("move it out of the way, or commit it, then run the command again"),
+    )
+}
+
+const IN_THE_WAY_PREFIX: &str = "untracked file ";
+const IN_THE_WAY_SUFFIX: &str = " would be overwritten";
+
+/// For a command that has `--force` (`checkout`, `reset --hard`): an
+/// untracked file in the way, or files edited while it downloaded, say
+/// that flag throws them away, for good.
+pub(crate) fn in_the_way_or_force(e: CliError, forced: &str) -> CliError {
+    let m = e.message();
+    if m.ends_with(DOWNLOADING_SUFFIX) {
+        return e.with_hint(format!(
+            "{DOWNLOADING_HINT}, then run the command again; `{forced}` drops them for good"
+        ));
+    }
+    if !(m.starts_with(IN_THE_WAY_PREFIX) && m.ends_with(IN_THE_WAY_SUFFIX)) {
+        return e;
+    }
+    e.with_hint(format!(
+        "move it out of the way, or commit it, then run the command again; \
+         `{forced}` overwrites it for good"
+    ))
 }
 
 pub(crate) fn prune_empty_dirs(root: &Path, file: &Path) {
@@ -2052,6 +2334,7 @@ const BESIDE: &str = "beside-";
 /// exactly the temp files leep made and never a user's file of that shape.
 pub fn write_file(tmp: &Path, abs: &Path, data: &[u8], kind: FileKind) -> Result<()> {
     write_file_with(tmp, abs, data, kind, &|a, b| fs::rename(a, b))
+        .map_err(|e| e.writing(abs, WriteTo::WorkingCopy))
 }
 
 type Rename<'a> = &'a dyn Fn(&Path, &Path) -> std::io::Result<()>;
@@ -2279,6 +2562,28 @@ mod tests {
     }
 
     use super::*;
+
+    /// Files edited while a checkout downloaded: only a command that has
+    /// `--force` names it, as for a file in the way.
+    #[test]
+    fn edits_while_downloading_name_force_only_where_the_command_has_it() {
+        let e = edited_while_downloading(&["a.txt"]);
+        let plain = e.hint().unwrap_or_default().to_string();
+        assert!(
+            plain.ends_with("commit or stash them, then run the command again"),
+            "{plain}"
+        );
+        assert!(!plain.contains("--force"), "{plain}");
+        let forced = in_the_way_or_force(e, "leep checkout --force REV");
+        let hint = forced.hint().unwrap_or_default();
+        assert!(
+            hint.contains("`leep checkout --force REV` drops them for good"),
+            "{hint}"
+        );
+        assert!(forced
+            .message()
+            .starts_with("a.txt changed while leep was downloading"));
+    }
 
     /// Where case folds, a path goes when the disk holds a going path's
     /// spelling and not its own (or the other way round), or it is one;
@@ -2580,8 +2885,9 @@ mod tests {
         let mut pauses = Vec::new();
         let r = fetch_retrying(
             &Hash::of_blob(b"x"),
+            &Outage::new(),
             &|| false,
-            || {
+            |_| {
                 tries += 1;
                 answers.next().expect("no more tries than answers")
             },
@@ -2609,12 +2915,151 @@ mod tests {
 
     #[test]
     fn a_lasting_failure_gives_up_after_the_last_try() {
-        let answers = (0..DOWNLOAD_ATTEMPTS).map(|_| err(ErrorKind::Unreachable));
+        let answers = (0..DOWNLOAD_ATTEMPTS).map(|_| err(ErrorKind::Server));
         let (r, tries, pauses) = retried(answers.collect());
-        assert_eq!(r.unwrap_err().kind(), ErrorKind::Unreachable);
+        let e = r.unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Server);
+        assert!(e.message().contains("downloading blob "), "{e}");
         assert_eq!(tries, DOWNLOAD_ATTEMPTS as usize);
         assert_eq!(pauses.len(), DOWNLOAD_ATTEMPTS as usize - 1);
         assert!(pauses.windows(2).all(|w| w[0] < w[1]), "{pauses:?}");
+    }
+
+    #[test]
+    fn an_outage_is_waited_out_past_the_tries_of_a_failing_blob() {
+        let mut answers: Vec<Result<()>> = (0..3 * DOWNLOAD_ATTEMPTS)
+            .map(|i| match i % 3 {
+                0 => err(ErrorKind::Unreachable),
+                1 => err(ErrorKind::Timeout),
+                _ => Err(CliError::server("bad gateway").with_http_status(502)),
+            })
+            .collect();
+        answers.push(Ok(()));
+        let (r, tries, _) = retried(answers);
+        assert!(r.is_ok());
+        assert_eq!(tries, 3 * DOWNLOAD_ATTEMPTS as usize + 1);
+    }
+
+    /// Point 1 of the review: bytes coming in stop the clock, and a try
+    /// that failed after some came counts against its blob, not the clock.
+    #[test]
+    fn a_try_that_got_bytes_is_the_blobs_own_failure_and_stops_the_clock() {
+        let o = Outage {
+            limit: Duration::ZERO,
+            ..Outage::new()
+        };
+        let mut tries = 0;
+        let r = fetch_retrying(
+            &Hash::of_blob(b"x"),
+            &o,
+            &|| false,
+            |heard| {
+                tries += 1;
+                heard();
+                Err(CliError::new(ErrorKind::Timeout, "no data for 30s"))
+            },
+            |_| {},
+        );
+        let e = r.unwrap_err();
+        assert_eq!(
+            tries, DOWNLOAD_ATTEMPTS as usize,
+            "its own tries, not the clock"
+        );
+        assert!(e.message().contains("downloading blob"), "{e}");
+        assert!(!o.gave_up());
+
+        // Another download's bytes stop an outage another one started.
+        let e = CliError::new(ErrorKind::Unreachable, "down");
+        assert!(o.failed(&e));
+        let mut other = 0;
+        let r = fetch_retrying(
+            &Hash::of_blob(b"y"),
+            &o,
+            &|| false,
+            |heard| {
+                other += 1;
+                heard();
+                // Not finished: bytes alone stop the clock.
+                Err(CliError::new(ErrorKind::NotFound, "gone"))
+            },
+            |_| {},
+        );
+        assert!(r.is_err() && other == 1);
+        assert!(o.failed(&e), "a fresh clock, not past the limit");
+    }
+
+    /// The clock starts again after each piece any download gets, so the
+    /// line is said at most once per limit, not each time it starts.
+    #[test]
+    fn the_outage_line_is_said_at_most_once_per_limit() {
+        let e = CliError::new(ErrorKind::Unreachable, "down");
+        let o = Outage {
+            limit: Duration::from_secs(3600),
+            ..Outage::new()
+        };
+        for _ in 0..5 {
+            assert!(o.failed(&e));
+            o.ok();
+        }
+        assert!(o.failed(&e));
+        assert_eq!(o.said.load(Ordering::Relaxed), 1);
+        // Past the limit since it was said, a new outage says it again.
+        let o = Outage {
+            limit: Duration::ZERO,
+            ..Outage::new()
+        };
+        assert!(o.failed(&e));
+        o.ok();
+        assert!(o.failed(&e));
+        assert_eq!(o.said.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn only_no_answer_and_502_to_504_are_an_outage() {
+        let status = |s| CliError::server("x").with_http_status(s);
+        for s in [502, 503, 504] {
+            assert!(status(s).is_outage(), "{s}");
+        }
+        for s in [500, 501, 505] {
+            assert!(!status(s).is_outage(), "{s}");
+        }
+        assert!(CliError::new(ErrorKind::Unreachable, "x").is_outage());
+        assert!(CliError::new(ErrorKind::Timeout, "x").is_outage());
+        assert!(!CliError::new(ErrorKind::NotFound, "x").is_outage());
+    }
+
+    #[test]
+    fn an_outage_past_the_limit_gives_up_and_a_success_starts_the_clock_again() {
+        let e = CliError::new(ErrorKind::Unreachable, "down");
+        let o = Outage {
+            limit: Duration::ZERO,
+            ..Outage::new()
+        };
+        assert!(o.failed(&e), "the first failure starts the clock");
+        o.ok();
+        assert!(o.failed(&e), "a success stopped it");
+        assert!(!o.gave_up());
+        assert!(!o.failed(&e), "past the limit");
+        assert!(o.gave_up());
+
+        let o = Outage {
+            limit: Duration::ZERO,
+            ..Outage::new()
+        };
+        let mut tries = 0;
+        let r = fetch_retrying(
+            &Hash::of_blob(b"x"),
+            &o,
+            &|| false,
+            |_| {
+                tries += 1;
+                Err(CliError::new(ErrorKind::Unreachable, "down"))
+            },
+            |_| {},
+        );
+        assert_eq!(r.unwrap_err().kind(), ErrorKind::Unreachable);
+        assert_eq!(tries, 2);
+        assert!(o.gave_up());
     }
 
     #[test]
@@ -2669,8 +3114,9 @@ mod tests {
         let mut tries = 0;
         let r = fetch_retrying(
             &Hash::of_blob(b"x"),
+            &Outage::new(),
             &|| true,
-            || {
+            |_| {
                 tries += 1;
                 err(ErrorKind::Unreachable)
             },
@@ -2684,8 +3130,9 @@ mod tests {
         let mut tries = 0;
         let r = fetch_retrying(
             &Hash::of_blob(b"x"),
+            &Outage::new(),
             &|| stop.get(),
-            || {
+            |_| {
                 tries += 1;
                 err(ErrorKind::Timeout)
             },
@@ -2734,25 +3181,6 @@ mod tests {
         // Downloads that failed together spread out.
         let waits: HashSet<Duration> = (0..50).map(|_| backoff(1, None).unwrap()).collect();
         assert!(waits.len() > 1, "the pauses vary");
-    }
-
-    #[test]
-    fn a_blob_download_try_is_bounded_by_its_size() {
-        assert_eq!(blob_timeout(0), BLOB_TIMEOUT_BASE);
-        assert_eq!(blob_timeout(1024), BLOB_TIMEOUT_BASE);
-        assert_eq!(
-            blob_timeout(10 * BLOB_MIN_RATE),
-            BLOB_TIMEOUT_BASE + Duration::from_secs(10)
-        );
-        assert_eq!(blob_timeout(u64::MAX), MAX_BLOB_TIMEOUT);
-        // 16 downloads sharing a 10 Mbit/s link get ~78 KB/s each; a 10 MiB
-        // blob needs ~135 s, so it keeps the old 300 s (helium-1's review).
-        assert_eq!(blob_timeout(10 * 1024 * 1024), MAX_BLOB_TIMEOUT);
-        let one_mib = blob_timeout(1024 * 1024);
-        assert!(one_mib >= Duration::from_secs(60), "{one_mib:?}");
-        // The worst a small blob can now cost before the checkout fails.
-        let worst = blob_timeout(4096) * DOWNLOAD_ATTEMPTS;
-        assert!(worst <= Duration::from_secs(150), "{worst:?}");
     }
 
     /// Every name in `dir` but `.leep`.
@@ -2872,6 +3300,103 @@ mod tests {
         for kind in [FileKind::Regular, FileKind::Executable, FileKind::Symlink] {
             assert!(stage(&taken, b"x", kind).is_err(), "{kind:?}");
             assert_eq!(fs::read(&taken).unwrap(), b"keep");
+        }
+    }
+
+    /// Where case folds, the target's `read.txt` is the tracked `Read.txt`
+    /// respelled, and the look at `read.txt` finds that file: it is no
+    /// untracked file of its own, whether the folder still spells it
+    /// `Read.txt` (a plain checkout) or a cut-off run already wrote
+    /// `read.txt`. Where the folder holds both, it is. The sets come from
+    /// the code the checkout runs; only the fold itself is given, as a file
+    /// system that keeps case cannot show it. An edit to the file is named
+    /// once, under the old spelling, and an unedited one is not named.
+    #[test]
+    fn a_respelled_file_is_named_once_under_its_old_spelling_and_only_if_edited() {
+        let d = tempfile::tempdir().unwrap();
+        let mut wc = crate::state::WorkCopy::init(
+            d.path(),
+            serde_json::from_str(r#"{"server":"http://127.0.0.1:1"}"#).unwrap(),
+        )
+        .unwrap();
+        wc.state.files.insert(
+            "Read.txt".into(),
+            FileState {
+                content: Hash::of_blob(b"one\n"),
+                kind: FileKind::Regular,
+                size: 4,
+                mtime_ns: 1,
+            },
+        );
+        let info = FileInfo {
+            path: leep_core::RepoPath::new("read.txt").unwrap(),
+            content: Hash::of_blob(b"two\n"),
+            kind: FileKind::Regular,
+            size: 4,
+        };
+        let listing: BTreeMap<String, FileInfo> = [("read.txt".to_string(), info.clone())].into();
+        let stale = vec!["Read.txt".to_string()];
+        let read = "read.txt".to_string();
+        let todo = vec![(&read, &info)];
+        let (old, new) = (d.path().join("Read.txt"), d.path().join("read.txt"));
+        // The checkout's own sets, as it computes them where case folds.
+        let sets = |wc: &crate::state::WorkCopy, resuming: bool| {
+            let gone = pair_respelled(
+                &stale,
+                &listing,
+                &wc.state.files,
+                resuming,
+                &mut Listings::new(d.path()),
+            );
+            let respelled_as: HashSet<String> = gone.into_values().collect();
+            let as_refs: HashSet<&str> = respelled_as.iter().map(String::as_str).collect();
+            let none = BTreeMap::new();
+            not_untracked(wc, &none, &stale, &todo, &as_refs, true).contains("read.txt")
+        };
+
+        // A plain checkout: the folder still says `Read.txt`.
+        fs::write(&old, "one\n").unwrap();
+        assert!(sets(&wc, false), "the old spelling is removed and found");
+        for (body, edited) in [("mine\n", true), ("one\n", false)] {
+            fs::write(&old, body).unwrap();
+            let seen: BTreeMap<String, Option<(Hash, FileKind)>> = match edited {
+                true => [(
+                    "Read.txt".to_string(),
+                    Some((Hash::of_blob(body.as_bytes()), FileKind::Regular)),
+                )]
+                .into(),
+                false => BTreeMap::new(),
+            };
+            let named = discarded_by(&wc, &seen, &listing, &stale, &todo, &HashSet::new(), true);
+            let want: Vec<String> = match edited {
+                true => vec!["Read.txt".into()],
+                false => Vec::new(),
+            };
+            assert_eq!(named, want, "edited: {edited}");
+        }
+
+        // A cut-off run wrote `read.txt` with what the target has.
+        fs::remove_file(&old).unwrap();
+        fs::write(&new, "two\n").unwrap();
+        assert!(sets(&wc, true), "the new spelling was already written");
+
+        // Both spellings in the folder, which only a disk that keeps case
+        // can hold: `read.txt` is a file of its own, and the forced write
+        // over it is named.
+        if !status::folds_case(d.path()) {
+            fs::write(&old, "one\n").unwrap();
+            fs::write(&new, "mine\n").unwrap();
+            assert!(!sets(&wc, false), "both spellings: its own file");
+            let named = discarded_by(
+                &wc,
+                &BTreeMap::new(),
+                &listing,
+                &stale,
+                &todo,
+                &HashSet::new(),
+                true,
+            );
+            assert_eq!(named, vec!["read.txt".to_string()]);
         }
     }
 

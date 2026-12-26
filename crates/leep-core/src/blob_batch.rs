@@ -149,6 +149,113 @@ pub fn decode(bytes: &[u8]) -> Result<Vec<Entry<'_>>> {
     }
 }
 
+/// [`decode`] for an answer that arrives in pieces: each record is handed
+/// on once it is whole, so an answer cut short keeps the records before
+/// the cut. The faults [`decode`] refuses are refused here too, at the
+/// piece where they show; a missing end shows only at [`Decoder::finish`].
+/// Nothing is allocated ahead of the bytes that came.
+#[derive(Debug, Default)]
+pub struct Decoder {
+    buf: Vec<u8>,
+    began: bool,
+    ended: bool,
+    records: u32,
+    seen: std::collections::HashSet<Hash>,
+}
+
+impl Decoder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Take the next piece of the answer, and call `on` with each record
+    /// it completes, in order.
+    pub fn feed(
+        &mut self,
+        piece: &[u8],
+        on: &mut dyn FnMut(Entry<'_>) -> Result<()>,
+    ) -> Result<()> {
+        let bad = |what: &str| Error::Invalid(format!("blob batch answer: {what}"));
+        if self.ended {
+            return match piece.is_empty() {
+                true => Ok(()),
+                false => Err(bad("bytes after the end record")),
+            };
+        }
+        self.buf.extend_from_slice(piece);
+        let mut at = 0;
+        loop {
+            let rest = &self.buf[at..];
+            if !self.began {
+                let Some(&version) = rest.first() else { break };
+                if version != VERSION {
+                    return Err(bad(&format!("unknown version {version}")));
+                }
+                self.began = true;
+                at += 1;
+                continue;
+            }
+            let Some(&tag) = rest.first() else { break };
+            let (entry, used) = match tag {
+                TAG_END => {
+                    let Some((count, after)) = take::<4>(&rest[1..]) else {
+                        break;
+                    };
+                    if !after.is_empty() {
+                        return Err(bad("bytes after the end record"));
+                    }
+                    if u32::from_be_bytes(count) != self.records {
+                        return Err(bad("record count does not match"));
+                    }
+                    self.ended = true;
+                    self.buf = Vec::new();
+                    return Ok(());
+                }
+                TAG_BLOB => {
+                    let Some((h, after)) = take::<32>(&rest[1..]) else {
+                        break;
+                    };
+                    let Some((len, after)) = take::<8>(after) else {
+                        break;
+                    };
+                    let Some(len) = usize::try_from(u64::from_be_bytes(len))
+                        .ok()
+                        .filter(|&n| n <= after.len())
+                    else {
+                        break;
+                    };
+                    (Entry::Blob(Hash(h), &after[..len]), 1 + 32 + 8 + len)
+                }
+                TAG_MISSING => {
+                    let Some((h, _)) = take::<32>(&rest[1..]) else {
+                        break;
+                    };
+                    (Entry::Missing(Hash(h)), 1 + 32)
+                }
+                t => return Err(bad(&format!("unknown record tag {t}"))),
+            };
+            if !self.seen.insert(*entry.hash()) {
+                return Err(bad(&format!("{} answered twice", entry.hash())));
+            }
+            self.records += 1;
+            on(entry)?;
+            at += used;
+        }
+        self.buf.drain(..at);
+        Ok(())
+    }
+
+    /// The answer has ended: anything short of the end record is a fault.
+    pub fn finish(&self) -> Result<()> {
+        match self.ended {
+            true => Ok(()),
+            false => Err(Error::Invalid(
+                "blob batch answer: no end record".to_string(),
+            )),
+        }
+    }
+}
+
 /// The blobs of a `POST /v1/blobs/upload` body (ADR 0134), in order. The
 /// framing is [`decode`]'s, and every fault it refuses is refused here; a
 /// `missing` record is refused too, and so is a body of more than
@@ -211,6 +318,101 @@ fn take<const N: usize>(b: &[u8]) -> Option<([u8; N], &[u8])> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A record as a [`Decoder`] hands it on, owned: `None` for missing.
+    type Owned = (Hash, Option<Vec<u8>>);
+
+    /// What a [`Decoder`] hands on, owned.
+    fn streamed(bytes: &[u8], piece: usize) -> (Vec<Owned>, Result<()>) {
+        let mut d = Decoder::new();
+        let mut got = Vec::new();
+        for p in bytes.chunks(piece.max(1)) {
+            let r = d.feed(p, &mut |e| {
+                got.push(match e {
+                    Entry::Blob(h, b) => (h, Some(b.to_vec())),
+                    Entry::Missing(h) => (h, None),
+                });
+                Ok(())
+            });
+            if r.is_err() {
+                return (got, r);
+            }
+        }
+        let r = d.finish();
+        (got, r)
+    }
+
+    #[test]
+    fn a_streamed_answer_gives_what_decode_gives_in_any_pieces() {
+        let (a, b) = (Hash::of_blob(b"a"), Hash::of_blob(b""));
+        let big = vec![7u8; 100_000];
+        let c = Hash::of_blob(&big);
+        let gone = Hash::of_blob(b"gone");
+        let mut e = Encoder::new();
+        e.blob(&a, b"a");
+        e.missing(&gone);
+        e.blob(&b, b"");
+        e.blob(&c, &big);
+        let bytes = e.finish();
+        let whole: Vec<(Hash, Option<Vec<u8>>)> = decode(&bytes)
+            .unwrap()
+            .into_iter()
+            .map(|e| match e {
+                Entry::Blob(h, d) => (h, Some(d.to_vec())),
+                Entry::Missing(h) => (h, None),
+            })
+            .collect();
+        for piece in [1, 2, 7, 41, 4096, bytes.len()] {
+            let (got, r) = streamed(&bytes, piece);
+            r.unwrap();
+            assert_eq!(got, whole, "pieces of {piece}");
+        }
+    }
+
+    #[test]
+    fn a_cut_answer_keeps_the_records_before_the_cut() {
+        let (a, b) = (Hash::of_blob(b"a"), Hash::of_blob(b"bb"));
+        let mut e = Encoder::new();
+        e.blob(&a, b"a");
+        e.blob(&b, b"bb");
+        let bytes = e.finish();
+        // Cut inside the second blob's bytes.
+        let cut = 1 + BLOB_OVERHEAD + 1 + BLOB_OVERHEAD + 1;
+        let (got, r) = streamed(&bytes[..cut], 3);
+        assert_eq!(got, vec![(a, Some(b"a".to_vec()))]);
+        assert!(r.unwrap_err().to_string().contains("no end record"));
+    }
+
+    #[test]
+    fn a_streamed_answer_refuses_what_decode_refuses() {
+        let a = Hash::of_blob(b"a");
+        let mut e = Encoder::new();
+        e.blob(&a, b"a");
+        let good = e.finish();
+        let mut after = good.clone();
+        after.push(0);
+        let mut twice = Encoder::new();
+        twice.blob(&a, b"a");
+        twice.blob(&a, b"a");
+        let mut miscount = good.clone();
+        let n = miscount.len();
+        miscount[n - 1] = 9;
+        let mut tag = vec![VERSION, 9];
+        tag.extend_from_slice(&[0; 40]);
+        for (bytes, what) in [
+            (vec![2u8], "unknown version"),
+            (after, "bytes after the end record"),
+            (twice.finish(), "answered twice"),
+            (miscount, "record count does not match"),
+            (tag, "unknown record tag"),
+        ] {
+            for piece in [1, 5, bytes.len()] {
+                let (_, r) = streamed(&bytes, piece);
+                let e = r.unwrap_err().to_string();
+                assert!(e.contains(what), "{what}, pieces of {piece}: {e}");
+            }
+        }
+    }
 
     #[test]
     fn round_trip() {

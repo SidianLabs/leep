@@ -805,3 +805,78 @@ fn restore_and_stash_take_a_file_spelled_otherwise_for_going() {
     assert_eq!(names(dir.path()), ["Foo", "x.txt"]);
     assert_eq!(read(dir.path(), "Foo"), "mine\n");
 }
+
+/// `checkout --force` over an edit to `Read.txt`: the write of `read.txt`
+/// replaces it, and the checkout stops after that (a folder is made
+/// where `z.txt` goes). The error names `Read.txt` as discarded, as success would.
+#[test]
+fn a_forced_checkout_that_fails_after_a_respelled_write_names_the_old_spelling() {
+    let mock = Mock::start();
+    let one = mock.seed(
+        None,
+        &[
+            ("Read.txt", "one\n", FileKind::Regular),
+            ("z.txt", "z\n", FileKind::Regular),
+        ],
+        &[],
+    );
+    let two = mock.seed_on(
+        "b",
+        Some(one),
+        &[
+            ("read.txt", "two\n", FileKind::Regular),
+            ("z.txt", "z two\n", FileKind::Regular),
+        ],
+        &["Read.txt"],
+    );
+    let (dir, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let Some(mut ctx) = init_wc(&mock, dir.path(), cache.path()) else {
+        return;
+    };
+    fs::write(dir.path().join("Read.txt"), "mine\n").unwrap();
+    // A folder with a file in it where z.txt goes stops the run there.
+    let z = dir.path().join("z.txt");
+    let _hook = test_hook::set(move |path| {
+        if path == "z.txt" {
+            fs::remove_file(&z).unwrap();
+            fs::create_dir(&z).unwrap();
+            fs::write(z.join("kept.txt"), "kept\n").unwrap();
+        }
+    });
+    let args = CheckoutArgs {
+        rev: two.to_string(),
+        prefixes: Vec::new(),
+        add_prefixes: Vec::new(),
+        profile: None,
+        full: false,
+        force: true,
+    };
+    let e = checkout(&mut ctx, &args).unwrap_err();
+    assert_eq!(read(dir.path(), "read.txt"), "two\n", "{}", e.message());
+    assert_eq!(e.discarded(), ["Read.txt"], "{}", e.message());
+}
+
+/// A forced checkout over `Read.txt` respelled as `read.txt`: an edit to
+/// it is named once, under the old spelling, and an unedited one, whose
+/// committed content the write replaces, is not named at all.
+#[test]
+fn a_respelled_file_is_named_once_and_only_when_edited() {
+    for edited in [true, false] {
+        let mock = Mock::start();
+        let (_, two) = seed(&mock, "b");
+        let (dir, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let Some(mut ctx) = init_wc(&mock, dir.path(), cache.path()) else {
+            return;
+        };
+        if edited {
+            fs::write(dir.path().join("Read.txt"), "mine\n").unwrap();
+        }
+        let stats = leep_cli::materialize::materialize(&mut ctx, two, true).unwrap();
+        let want: Vec<String> = match edited {
+            true => vec!["Read.txt".into()],
+            false => Vec::new(),
+        };
+        assert_eq!(stats.discarded, want, "edited: {edited}");
+        assert_eq!(read(dir.path(), "read.txt"), "two\n");
+    }
+}

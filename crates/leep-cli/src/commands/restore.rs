@@ -13,7 +13,7 @@ use leep_core::api::FileInfo;
 use leep_core::{outln, FileKind, Hash};
 
 use super::{print_json, Ctx};
-use crate::error::{CliError, Result};
+use crate::error::{naming_discarded, CliError, Result};
 use crate::fmt::plural;
 use crate::materialize::{clear_tmp, remove_file, tmp_dir, write_file};
 use crate::state::normalize_prefix;
@@ -41,6 +41,9 @@ pub struct Discarded {
     pub removed: Vec<String>,
     /// New files left alone because `--force` was not given.
     pub kept: Vec<String>,
+    /// The paths of `restored` and `removed` whose uncommitted content (an
+    /// edit, a new file) went: nothing else holds it.
+    pub discarded: Vec<String>,
     /// How many of `restored` had been deleted: only their committed
     /// content comes back, which the summary says.
     #[serde(skip)]
@@ -227,12 +230,16 @@ pub fn discard(
                     }
                     ctx.wc.state.conflicts.retain(|c| c != &e.path);
                     ctx.wc.state.unresolved.retain(|c| c != &e.path);
+                    if e.change != Change::Deleted {
+                        done.discarded.push(e.path.clone());
+                    }
                     done.restored.push(e.path.clone());
                 }
                 None if remove_new => {
                     remove_file(&ctx.wc.root, &abs)?;
                     ctx.wc.state.conflicts.retain(|c| c != &e.path);
                     ctx.wc.state.unresolved.retain(|c| c != &e.path);
+                    done.discarded.push(e.path.clone());
                     done.removed.push(e.path.clone());
                 }
                 None => done.kept.push(e.path.clone()),
@@ -241,8 +248,11 @@ pub fn discard(
         Ok(())
     })();
     let saved = ctx.wc.save_state();
-    result?;
-    saved?;
+    // Named with the error: the next run cannot see what already went. A
+    // stash, which saved it first, says so instead.
+    result.map_err(|e| e.with_discarded(done.discarded.clone()))?;
+    naming_discarded(saved, &done.discarded)?;
+    done.discarded.sort();
     Ok(done)
 }
 
@@ -462,6 +472,9 @@ fn from_source(
     plan.sort_by_key(|(_, w)| w.is_some());
 
     let mut done = Discarded::default();
+    // A path status saw changed, whose content is on disk, holds work this
+    // write or removal throws away.
+    let lost = |p: &str| entry_of.get(p).is_some_and(|e| e.change != Change::Deleted);
     let result = (|| -> Result<()> {
         for (p, want) in &plan {
             let abs = ctx.wc.abs_for_write(p)?;
@@ -479,14 +492,18 @@ fn from_source(
                     done.removed.push(p.clone());
                 }
             }
+            if lost(p) {
+                done.discarded.push(p.clone());
+            }
             ctx.wc.state.conflicts.retain(|c| c != p);
             ctx.wc.state.unresolved.retain(|c| c != p);
         }
         Ok(())
     })();
     let saved = ctx.wc.save_state();
-    result?;
-    saved?;
+    result.map_err(|e| e.with_discarded(done.discarded.clone()))?;
+    naming_discarded(saved, &done.discarded)?;
+    done.discarded.sort();
     Ok(done)
 }
 
@@ -623,10 +640,15 @@ fn report(ctx: &Ctx, d: &Discarded, source: Option<&str>) -> Result<()> {
     if ctx.json {
         return print_json(d);
     }
-    for p in &d.restored {
+    for line in crate::fmt::discarded_lines(&d.discarded) {
+        outln!("{line}");
+    }
+    let said_set: HashSet<&String> = d.discarded.iter().collect();
+    let said = |p: &&String| said_set.contains(*p);
+    for p in d.restored.iter().filter(|p| !said(p)) {
         outln!("restored {}", crate::fmt::one_line(p));
     }
-    for p in &d.removed {
+    for p in d.removed.iter().filter(|p| !said(p)) {
         outln!("removed {}", crate::fmt::one_line(p));
     }
     for p in &d.kept {
