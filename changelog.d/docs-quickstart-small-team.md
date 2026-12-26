@@ -3,6 +3,10 @@
   lineage rule of ADR 0113: not its creator's line; another person, or a
   sibling reviewer agent where the policy allows), how a second agent gets
   its own folder with `leep workspace add` and keeps that folder's session
-  key, and that a squash of a branch approved for `main` lands on those
-  approvals. "Try it on your own machine" shows the tokens file's `signed`
-  section for `leep auth agent`, and how to import a git repository first.
+  key, and how a whole branch is approved for `main` and then lands as one
+  squash, within the limits of ADR 0129. "Try it on your own machine" says
+  how to install `leep-server` and `leep-git`, builds the tokens file with
+  the signing key and `"spawn": true` for `leep auth agent` without
+  printing a token, and says that `leep-git import` is an operator's tool
+  that review and protected refs do not apply to. DEPLOY.md cites ADR 0113
+  for `"lineage": {"siblings": true}`.
