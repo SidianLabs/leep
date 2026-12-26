@@ -168,7 +168,10 @@ principal, state and counts.
 server vouches for (item id, `why`, level, principal, changeset, counts,
 `carry`, check names), and every path, title, author, model, owner name
 and agent session key in the fenced `untrusted` block, one JSON row per
-item keyed by the same id. Sections the server could not make in time are
+item keyed by the same id, in the order of the lines. A file's row also
+repeats its `why`, and its `matches` and `co_changes` when they are above
+zero, so the fenced rows alone are one list with everything about each
+file. Sections the server could not make in time are
 listed as omitted; the rest still comes. A pack marks no notice as said.
 Files with the same owners, or the same last change, are one item listing
 them all; a `carry` rule is explained once. `leep_task_start` leaves out
