@@ -554,6 +554,9 @@ pub fn blame(r: &Remote, args: &BlameArgs) -> Result<i32> {
         .blame(&id, path)
         .map_err(|e| missing_blame_path(e, &id))?;
     note_stale(resp.answered_at, resp.behind);
+    if let Some(cut) = &resp.cut {
+        eprintln!("({})", cut.note());
+    }
     if r.json {
         print_json(&resp)?;
         return Ok(0);
@@ -1074,6 +1077,7 @@ mod tests {
         let resp = BlameResponse {
             answered_at: None,
             behind: None,
+            cut: None,
             path: RepoPath::new("f").unwrap(),
             lines: vec![line(human, "a"), line(bot, "b")],
             changesets: BTreeMap::from([

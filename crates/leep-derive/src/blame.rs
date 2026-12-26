@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use futures_util::StreamExt;
-use leep_core::api::{BlameLine, BlameResponse, ChangesetSummary, FileInfo};
+use leep_core::api::{BlameCut, BlameLine, BlameResponse, ChangesetSummary, FileInfo};
 use leep_core::{ChangesetId, Error, Hash, RepoPath, Result, TreeEntry};
 use similar::{Algorithm, DiffTag};
 
@@ -84,6 +84,51 @@ const STRETCHES_IN_FLIGHT: usize = 64;
 /// A tuple, because postcard encodes it identically to the old struct and
 /// this crate has no serde dependency of its own.
 pub(crate) type CachedBlame = (RepoPath, Vec<BlameLine>);
+
+/// A blame, and where it stopped following the file's history, if it did.
+/// Only a blame without a cut is cached.
+pub(crate) type Blamed = (CachedBlame, Option<BlameCut>);
+
+/// The largest version of a file a blame compares, by bytes and by lines,
+/// inclusive (ADR 0065), so the work one blame does on one version is
+/// bounded by these rather than by the largest version ever committed.
+#[derive(Clone, Copy, Debug)]
+pub struct BlameLimits {
+    pub bytes: u64,
+    pub lines: usize,
+}
+
+impl BlameLimits {
+    /// The server's defaults (`--blame-max-bytes`, `--blame-max-lines`).
+    pub const BYTES: u64 = 64 << 20;
+    pub const LINES: usize = 1 << 20;
+
+    /// Past the byte limit, known from the file info before any read.
+    pub(crate) fn too_many_bytes(&self, size: u64) -> bool {
+        size > self.bytes
+    }
+
+    /// Whether a version of `size` bytes may be past the line limit: a line
+    /// has at least one byte, so only a larger file needs counting.
+    pub(crate) fn needs_count(&self, size: u64) -> bool {
+        size > self.lines as u64
+    }
+
+    /// Past the line limit.
+    pub(crate) fn too_many_lines(&self, text: &str) -> Option<usize> {
+        let n = split_lines(text).count();
+        (n > self.lines).then_some(n)
+    }
+}
+
+impl Default for BlameLimits {
+    fn default() -> Self {
+        BlameLimits {
+            bytes: Self::BYTES,
+            lines: Self::LINES,
+        }
+    }
+}
 
 /// The kind cached blames are stored under. `blame` credited
 /// lines over first parents only; `blame-v2` (ADR 0065) follows renames and
@@ -182,7 +227,7 @@ impl Repo {
         path: &RepoPath,
         hold: Option<crate::BlameHold>,
     ) -> Result<BlameResponse> {
-        let (path, lines) = self.blame_shared(id, path, hold).await?;
+        let ((path, lines), cut) = self.blame_shared(id, path, hold).await?;
         self.blame_tracker.track(&path);
         let mut ids: Vec<ChangesetId> = lines.iter().map(|l| l.changeset).collect();
         ids.sort_unstable();
@@ -216,15 +261,46 @@ impl Repo {
             changesets,
             answered_at: None,
             behind: None,
+            cut,
         })
     }
 
-    pub(crate) async fn blame_lines(
-        &self,
-        id: ChangesetId,
-        path: &RepoPath,
-    ) -> Result<CachedBlame> {
-        Ok(self.blame_walk(id, path, true, true).await?.0)
+    pub(crate) async fn blame_lines(&self, id: ChangesetId, path: &RepoPath) -> Result<Blamed> {
+        let skip = Some(Cuts {
+            head: HEAD_STEPS,
+            min_span: MIN_STRETCH_SPAN,
+            linear_jumps: true,
+        });
+        let run = self
+            .blame_run(id, path, skip, true, crate::blame_follow::FOLLOW_WALKS)
+            .await?;
+        Ok((run.blame, run.cut))
+    }
+
+    /// Why the version `info` at `id` is past [`Repo::blame_limits`], if
+    /// it is: by its size, or, read, by its lines.
+    async fn past_limits(&self, id: ChangesetId, info: &FileInfo) -> Result<Option<String>> {
+        let limits = self.blame_limits;
+        let path = &info.path;
+        if limits.too_many_bytes(info.size) {
+            return Ok(Some(format!(
+                "{path} at {id} is {} bytes, past the blame limit of {} bytes",
+                info.size, limits.bytes
+            )));
+        }
+        if !limits.needs_count(info.size) {
+            return Ok(None);
+        }
+        let Some(Some(text)) = self.texts_of(&[info]).await?.pop() else {
+            // Not UTF-8: the replay says so.
+            return Ok(None);
+        };
+        Ok(limits.too_many_lines(&text).map(|n| {
+            format!(
+                "{path} at {id} has {n} lines, past the blame limit of {} lines",
+                limits.lines
+            )
+        }))
     }
 
     /// Where blame goes next from `cur`, given `entry`, the path-history
@@ -879,19 +955,40 @@ impl Repo {
                     replayed: 0,
                     checkpoints: 0,
                     most_held: 0,
+                    cut: None,
                 });
             }
+        }
+        if let Some(why) = self.past_limits(id, &tip).await? {
+            // A complete blame cached before the limits (or under larger
+            // ones) is still the answer.
+            if cache {
+                if let Some((_, blame)) = self.newest_changer_blame(id, path).await? {
+                    return Ok(BlameRun {
+                        blame,
+                        examined: 0,
+                        walks: 0,
+                        complete: true,
+                        replayed: 0,
+                        checkpoints: 0,
+                        most_held: 0,
+                        cut: None,
+                    });
+                }
+            }
+            return Err(Error::Invalid(why));
         }
         let graph = self
             .blame_graph(id, tip, path, cuts, cache, most_walks)
             .await?;
         let (examined, walks, latest) = (graph.examined, graph.walks, graph.latest);
         let (resp, stats) = self.replay_graph(graph, path).await?;
-        let (complete, replayed, checkpoints, most_held) = (
+        let (complete, replayed, checkpoints, most_held, cut) = (
             stats.complete,
             stats.replayed,
             stats.checkpoints,
             stats.most_held,
+            stats.cut,
         );
         let resp = match resp {
             Replayed::Cached(blame) => {
@@ -913,6 +1010,7 @@ impl Repo {
                     replayed,
                     checkpoints,
                     most_held,
+                    cut: None,
                 });
             }
             Replayed::Fresh(resp) => resp,
@@ -935,6 +1033,7 @@ impl Repo {
             replayed,
             checkpoints,
             most_held,
+            cut,
         })
     }
 
@@ -1003,6 +1102,9 @@ pub(crate) struct BlameRun {
     /// [`crate::blame_follow::ReplayStats::most_held`].
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) most_held: usize,
+    /// Where it stopped following the file's history; `None` when
+    /// `complete`.
+    pub(crate) cut: Option<BlameCut>,
 }
 
 /// One diff of consecutive versions, as `(tag, old lines, new lines)`.

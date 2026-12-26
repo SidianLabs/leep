@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 use leep_core::{ChangesetId, Error, RepoPath, Result};
 use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 
-use crate::blame::CachedBlame;
+use crate::blame::Blamed;
 use crate::Repo;
 
 /// Something a detached blame keeps until it ends, such as the request's
@@ -24,7 +24,7 @@ use crate::Repo;
 pub type BlameHold = Box<dyn Any + Send + Sync>;
 
 /// A blame's answer, shared by everyone waiting for it.
-type Outcome = std::result::Result<Arc<CachedBlame>, Arc<Error>>;
+type Outcome = std::result::Result<Arc<Blamed>, Arc<Error>>;
 
 /// One blame: its changeset, its path, and whether it is bounded (ADR
 /// 0058), whose answer may be incomplete where an unbounded one is not.
@@ -135,7 +135,7 @@ impl Repo {
         id: ChangesetId,
         path: &RepoPath,
         hold: Option<BlameHold>,
-    ) -> Result<CachedBlame> {
+    ) -> Result<Blamed> {
         let key: Key = (id, path.clone(), self.bounded.is_some());
         let rx = {
             let mut running = self.blame_flights.lock();
@@ -169,7 +169,7 @@ impl Repo {
             .await
             .map_err(|_| Error::Other(format!("blame of {path} at {id} failed")))?;
         match done.as_ref().expect("waited for an outcome") {
-            Ok(blame) => Ok(CachedBlame::clone(blame)),
+            Ok(blame) => Ok(Blamed::clone(blame)),
             Err(e) => Err(again(e)),
         }
     }

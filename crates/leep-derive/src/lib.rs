@@ -183,6 +183,7 @@ mod verify_lazy_tests;
 #[cfg(test)]
 mod write_batch_tests;
 
+pub use blame::BlameLimits;
 pub use blame_flight::BlameHold;
 /// The comment lexer, public only so the fuzz harness can check it directly.
 #[doc(hidden)]

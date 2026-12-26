@@ -1013,6 +1013,36 @@ async fn blame_of_a_file_with_lone_crs() {
     assert_eq!(got, [("a\r\rb", a), ("c", b)]);
 }
 
+/// Past the blame limits (ADR 0065): the file blamed is refused with 400,
+/// naming it and the limit; one further down is not followed, and the
+/// answer says so in `cut`.
+#[tokio::test]
+async fn blame_past_the_limits() {
+    let repo = Repo::new(
+        Arc::new(MemoryBlobStore::new()),
+        Arc::new(MemoryMetaStore::new()),
+    )
+    .with_blame_limits(1 << 20, 3);
+    let c = Client(leep_server::router(repo));
+    let a = c.commit(&[], &[("f", Some("a\n"))], "a").await;
+    let b = c.commit(&[a], &[("f", Some("a\nb\nc\nd\n"))], "b").await;
+    let d = c.commit(&[b], &[("f", Some("a\nb\nc\n"))], "d").await;
+    let r = c.get(&format!("/v1/blame/{b}?path=f")).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    let body = String::from_utf8_lossy(&r.body).into_owned();
+    assert!(
+        body.contains("has 4 lines, past the blame limit of 3 lines"),
+        "{body}"
+    );
+    let bl: BlameResponse = c.get(&format!("/v1/blame/{d}?path=f")).await.json();
+    let got: Vec<_> = bl.lines.iter().map(|l| l.changeset).collect();
+    assert_eq!(got, [d, d, d]);
+    let cut = bl.cut.unwrap();
+    assert_eq!((cut.reason.as_str(), cut.at), ("too_large", vec![b]));
+    let complete: BlameResponse = c.get(&format!("/v1/blame/{a}?path=f")).await.json();
+    assert_eq!(complete.cut, None);
+}
+
 /// `GET /v1/log/{id}/lines` (ADR 0144): the changesets that changed a range,
 /// paged by `after`, with bad ranges and cursors refused.
 #[tokio::test]

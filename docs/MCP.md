@@ -259,6 +259,11 @@ lag) to the result: a slightly older answer now. With `fresh: true` they ask
 for the requested revision, retry once within 5 s, and otherwise return an
 error naming the index, its lag and when to retry.
 
+When the server did not follow part of a file's history (ADR 0065: a version
+past its blame limits, or as many merges and renames as one request may),
+`leep_blame` still answers, with a `note: blame is incomplete (REASON)` line
+above the lines naming where it stopped and whether asking again helps.
+
 `leep_search` greps a revision on the server, so an agent need not list and read
 every file. `query` is a literal by default; `regex: true` uses Rust regex syntax
 and `case_insensitive: true` ignores case. `path` limits it to a directory or
