@@ -727,6 +727,15 @@ fn rejections(
             if out.iter().any(|r| &r.reviewer == who) {
                 continue;
             }
+            // The server says so itself; older servers only through the
+            // review's comment, below.
+            if p.unreadable_by.contains(who) {
+                out.push(Rejected {
+                    reviewer: who.clone(),
+                    state: Rejection::Damaged,
+                });
+                continue;
+            }
             // Reviews listed `via` another changeset do not count here.
             let state = match reviews.filter(|r| r.via.is_none()) {
                 None => Rejection::Unknown,
@@ -775,6 +784,16 @@ fn review_next_step(
             "It has landed on {target}: reviews decide nothing more there."
         ));
     }
+    // Two facts: the policy, and the verdict, which is still the
+    // reviewers' answer to whoever asked for it. A rejection is said on
+    // any ref; where the policy does not block the land, landing over it
+    // is the requester's decision, never the agent's.
+    let free = status.review_required == Some(false);
+    let over = format!(
+        "{target}'s policy does not require review for this changeset, so a land there is not \
+         blocked by it (other land rules still apply), but landing over it is a decision for \
+         whoever asked for the review, not for you."
+    );
     let names = |which: &dyn Fn(&Rejection) -> bool| -> Vec<String> {
         rejections
             .iter()
@@ -797,12 +816,18 @@ fn review_next_step(
             } else {
                 " (`rejections` says whether a reason was given or could not be read)"
             };
+            let stands = if free {
+                over.clone()
+            } else {
+                format!(
+                    "It will not land on {target} while that stands; other reviewers' approvals \
+                     do not change it."
+                )
+            };
             parts.push(format!(
-                "Rejected by {}{why}. It will not land on {target} while that stands; other \
-                 reviewers' approvals do not change it. Change the code as the rejection asks, \
-                 land the change with leep_commit_and_land, then ask for a review of the new \
-                 changeset with leep_review_request; or ask the reviewer to withdraw the \
-                 rejection.",
+                "Rejected by {}{why}. {stands} Change the code as the rejection asks, land the \
+                 change with leep_commit_and_land, then ask for a review of the new changeset \
+                 with leep_review_request; or ask the reviewer to withdraw the rejection.",
                 written.join(", ")
             ));
         }
@@ -810,8 +835,13 @@ fn review_next_step(
             parts.push(format!(
                 "The server cannot read the stored review of {} (its row is damaged), and counts \
                  it as a rejection until that reviewer gives a verdict again: ask them to review \
-                 {id} again. The code need not change for this.",
-                damaged.join(", ")
+                 {id} again. The code need not change for this.{}",
+                damaged.join(", "),
+                if free && written.is_empty() {
+                    format!(" {over}")
+                } else {
+                    String::new()
+                }
             ));
         }
         return Some(parts.join(" "));
@@ -837,6 +867,40 @@ fn review_next_step(
             "It cannot land on {target}, whatever its reviews say: `refused` gives the \
              server's reason."
         ));
+    }
+    let stuck: Vec<String> = status
+        .paths
+        .iter()
+        .filter(|p| p.rule == "pending" && p.approvable == Some(false))
+        .map(|p| one_line(p.path.as_str()))
+        .collect();
+    if !stuck.is_empty() && !status.approved {
+        return Some(format!(
+            "Nobody can approve {} now: none of the owners each path lists may review it (no \
+             reviewing token or grant, or of the author's lineage). Waiting will not help; tell \
+             a maintainer, who can change the owners or who may review.{}",
+            stuck.join(", "),
+            if free {
+                format!(
+                    " {target}'s policy does not require review for this changeset, so a land \
+                     there is not blocked by it; if a review was asked for, landing without it \
+                     is a decision for whoever asked, not for you."
+                )
+            } else {
+                String::new()
+            }
+        ));
+    }
+    if free {
+        return (!status.approved).then(|| {
+            format!(
+                "{target} requires no review for this changeset: its reviews do not block a \
+                 land there (other land rules still apply), so without a review request there \
+                 is nothing to wait for. If a review was asked for, its verdict is still what \
+                 the requester wants: it is not approved yet, and the request's outcome \
+                 (leep_review_inbox with `mine`) tells when the reviewers answer."
+            )
+        });
     }
     (!status.approved).then(|| {
         format!(
@@ -881,6 +945,103 @@ mod tests {
 
     fn step(st: &ReviewStatusResponse, r: Option<&ReviewsResponse>) -> String {
         review_next_step(st, &rejections(st, r), "c0ffee").unwrap()
+    }
+
+    #[test]
+    fn a_ref_requiring_no_review_says_both_facts() {
+        let mut st = status("pending", &[]);
+        st.review_required = Some(false);
+        let s = step(&st, None);
+        assert!(s.contains("requires no review"), "{s}");
+        assert!(s.contains("its reviews do not block a land there"), "{s}");
+        assert!(s.contains("nothing to wait for"), "{s}");
+        assert!(
+            s.contains("its verdict is still what the requester wants"),
+            "{s}"
+        );
+        assert!(s.contains("leep_review_inbox"), "{s}");
+        st.approved = true;
+        assert_eq!(review_next_step(&st, &[], "c0ffee"), None);
+    }
+
+    #[test]
+    fn a_rejection_is_said_where_no_review_is_required() {
+        let mut st = status("rejected", &["bo"]);
+        st.review_required = Some(false);
+        let s = step(&st, Some(&reviews("wrong approach", 5)));
+        assert!(s.starts_with("Rejected by bo"), "{s}");
+        assert!(s.contains("Change the code as the rejection asks"), "{s}");
+        assert!(!s.contains("will not land"), "{s}");
+        assert!(s.contains("a land there is not blocked by it"), "{s}");
+        assert!(
+            s.contains(
+                "landing over it is a decision for whoever asked for the review, not for you"
+            ),
+            "{s}"
+        );
+        assert!(!s.contains("nothing to wait for"), "{s}");
+        // Where review is required, the land is blocked, as before.
+        st.review_required = Some(true);
+        let s = step(&st, Some(&reviews("wrong approach", 5)));
+        assert!(
+            s.contains("It will not land on main while that stands"),
+            "{s}"
+        );
+        assert!(!s.contains("not for you"), "{s}");
+    }
+
+    #[test]
+    fn an_unreadable_review_is_said_where_no_review_is_required() {
+        let mut st = status("rejected", &["bo"]);
+        st.paths[0].unreadable_by = vec!["bo".into()];
+        st.review_required = Some(false);
+        let s = step(&st, None);
+        assert!(
+            s.starts_with("The server cannot read the stored review of bo"),
+            "{s}"
+        );
+        assert!(s.contains("ask them to review c0ffee again"), "{s}");
+        assert!(
+            s.contains(
+                "landing over it is a decision for whoever asked for the review, not for you"
+            ),
+            "{s}"
+        );
+        assert!(!s.contains("nothing to wait for"), "{s}");
+    }
+
+    #[test]
+    fn a_path_nobody_can_approve_is_said_where_no_review_is_required() {
+        let mut st = status("pending", &[]);
+        st.paths[0].owners = vec!["ghost".into()];
+        st.paths[0].approvable = Some(false);
+        st.review_required = Some(false);
+        let s = step(&st, None);
+        assert!(s.starts_with("Nobody can approve a.rs now"), "{s}");
+        assert!(
+            s.contains("a decision for whoever asked, not for you"),
+            "{s}"
+        );
+    }
+
+    #[test]
+    fn a_path_nobody_can_approve_is_said_at_once() {
+        let mut st = status("pending", &[]);
+        st.paths[0].owners = vec!["ghost".into()];
+        st.paths[0].approvable = Some(false);
+        let s = step(&st, None);
+        assert!(s.starts_with("Nobody can approve a.rs now"), "{s}");
+        st.paths[0].approvable = Some(true);
+        assert!(step(&st, None).contains("leep_review_request"));
+    }
+
+    #[test]
+    fn the_server_naming_an_unreadable_review_needs_no_review_list() {
+        let mut st = status("rejected", &["bo"]);
+        st.paths[0].unreadable_by = vec!["bo".into()];
+        let got = rejections(&st, None);
+        assert_eq!(got[0].state, Rejection::Damaged);
+        assert!(step(&st, None).contains("cannot read the stored review of bo"));
     }
 
     #[test]

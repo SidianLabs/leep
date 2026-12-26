@@ -721,11 +721,8 @@ impl Server {
     /// with `mine`, the ones it made), as `leep review inbox` lists them.
     pub(super) fn review_inbox(&self, args: Value) -> ToolResult {
         let a: InboxArgs = parse_args(args)?;
-        let me = self
-            .client
-            .whoami()
+        let mut me = leep_cli::commands::review_request::Me::of(&self.client)
             .map_err(|e| ToolError(describe(&e)))?
-            .name
             .ok_or_else(|| {
                 ToolError::new("review requests need a token: configure LEEP_TOKEN for this server")
             })?;
@@ -733,7 +730,7 @@ impl Server {
         // hide older ones still waiting.
         let (resp, hidden) = leep_cli::commands::review_request::waiting_requests(
             &self.client,
-            &me,
+            &mut me,
             a.mine,
             a.all,
             a.limit.unwrap_or(20).clamp(1, 100),

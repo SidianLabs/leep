@@ -2203,3 +2203,306 @@ fn the_tracked_files_are_bounded_and_expire() {
     assert!(!brief.any_for_tests());
     assert_eq!(brief.len(), 0);
 }
+
+/// Limits that cut a replay into windows of a few versions and keep no
+/// merge's version between them, so every fold reads its merge again; and
+/// limits in between. The answers must not depend on them.
+fn replay_limits() -> [crate::blame_follow::ReplayLimits; 3] {
+    use crate::blame_follow::ReplayLimits;
+    [
+        ReplayLimits::default(),
+        ReplayLimits {
+            versions: 3,
+            bytes: 64,
+            texts: 0,
+        },
+        ReplayLimits {
+            versions: 5,
+            bytes: 1 << 20,
+            texts: 200,
+        },
+    ]
+}
+
+async fn text_at(r: &Repo, c: ChangesetId, p: &str) -> Option<String> {
+    r.read_file(c, &rp(p))
+        .await
+        .unwrap()
+        .map(|(_, d)| String::from_utf8(d.to_vec()).unwrap())
+}
+
+/// `a`, then each of `more`'s lines that `a` lacks, in order.
+fn union(a: &str, more: &[&str]) -> String {
+    let mut t = a.to_string();
+    for b in more {
+        for l in b.split_inclusive('\n') {
+            if !t.split_inclusive('\n').any(|x| x == l) {
+                t.push_str(l);
+            }
+        }
+    }
+    t
+}
+
+/// Merges of 2 to 64 other parents, whose branches have random lengths so
+/// they are replayed out of parent order, several of which add the same
+/// line in changesets of their own (the lowest-numbered parent keeping a
+/// line must win), some with the same version as another, some renamed
+/// on the way; and 10 branches merged one at a time. Blame of every
+/// version is the definition's (`reference_blames`), with every replay
+/// limit, walked fresh and with the sides' blames cached.
+#[tokio::test]
+async fn many_sided_merges_match_the_definition() {
+    for seed in 1..=6u64 {
+        let r = Repo::new(
+            Arc::new(MemoryBlobStore::new()),
+            Arc::new(MemoryMetaStore::new()),
+        );
+        let mut rng = Lcg(seed * 97 + 3);
+        let mut tag = 0usize;
+        let mut fresh = |n: usize| -> String {
+            (0..n)
+                .map(|_| {
+                    tag += 1;
+                    format!("l{tag}\n")
+                })
+                .collect()
+        };
+        let root = commit(&r, &[], &[("f", Some(&fresh(6)))]).await;
+        let mut all = vec![root];
+        // Changesets that have `f`, to branch from.
+        let mut with_f = vec![root];
+        let mut main = root;
+        let mut side_tips = Vec::new();
+        for round in 0..3 {
+            let k = 2 + rng.below(if seed % 2 == 0 { 63 } else { 12 });
+            let mut sides: Vec<(ChangesetId, String)> = Vec::new();
+            for s in 0..k {
+                let from = match rng.below(3) {
+                    0 => root,
+                    1 => main,
+                    _ => with_f[rng.below(with_f.len())],
+                };
+                let mut at = from;
+                let mut t = text_at(&r, at, "f").await.unwrap();
+                for step in 0..1 + rng.below(5) {
+                    let mut lines: Vec<String> =
+                        t.split_inclusive('\n').map(str::to_string).collect();
+                    if step == 0 && rng.below(3) == 0 {
+                        // The same line, added by several sides.
+                        lines.insert(0, format!("dup{round}\n"));
+                    } else {
+                        let i = rng.below(lines.len() + 1);
+                        lines.insert(i, fresh(1));
+                    }
+                    t = lines.concat();
+                    at = if rng.below(8) == 0 {
+                        // Away and back under another name.
+                        let away = commit(&r, &[at], &[("f", None), ("g", Some(&t))]).await;
+                        all.push(away);
+                        t.push_str(&fresh(1));
+                        commit(&r, &[away], &[("g", None), ("f", Some(&t))]).await
+                    } else {
+                        commit(&r, &[at], &[("f", Some(&t))]).await
+                    };
+                    all.push(at);
+                    with_f.push(at);
+                }
+                if s > 0 && rng.below(6) == 0 {
+                    // The same version as an earlier side.
+                    t = sides[rng.below(s)].1.clone();
+                    at = commit(&r, &[at], &[("f", Some(&t))]).await;
+                    all.push(at);
+                    with_f.push(at);
+                }
+                sides.push((at, t));
+            }
+            // Parent order unrelated to the branches' lengths.
+            for i in (1..sides.len()).rev() {
+                sides.swap(i, rng.below(i + 1));
+            }
+            let ours = text_at(&r, main, "f").await.unwrap();
+            let theirs: Vec<&str> = sides.iter().map(|(_, t)| t.as_str()).collect();
+            let mut merged = union(&ours, &theirs);
+            if rng.below(2) == 0 {
+                merged.insert_str(0, &fresh(1));
+            }
+            let mut parents = vec![main];
+            parents.extend(sides.iter().map(|(c, _)| *c));
+            main = commit(&r, &parents, &[("f", Some(&merged))]).await;
+            all.push(main);
+            side_tips.extend(sides.iter().map(|(c, _)| *c));
+            let t = format!("{}{merged}", fresh(1));
+            main = commit(&r, &[main], &[("f", Some(&t))]).await;
+            all.push(main);
+        }
+        // Branches forked together and merged one at a time.
+        let fork = main;
+        let mut tips = Vec::new();
+        for _ in 0..10 {
+            let mut at = fork;
+            let mut t = text_at(&r, at, "f").await.unwrap();
+            for _ in 0..1 + rng.below(3) {
+                t = format!("{t}{}", fresh(1));
+                at = commit(&r, &[at], &[("f", Some(&t))]).await;
+                all.push(at);
+            }
+            tips.push((at, t));
+        }
+        for (tip, t) in &tips {
+            let ours = text_at(&r, main, "f").await.unwrap();
+            let merged = union(&ours, &[t]);
+            main = commit(&r, &[main, *tip], &[("f", Some(&merged))]).await;
+            all.push(main);
+        }
+        let want = reference_blames(&r, &all).await;
+        let p = rp("f");
+        let mut asked: Vec<ChangesetId> = Vec::new();
+        for &c in &all {
+            if r.get_changeset(c).await.unwrap().parents.len() > 1 || c == main {
+                asked.push(c);
+            }
+        }
+        for limits in replay_limits() {
+            let mut lr = r.clone();
+            lr.blame_replay = limits;
+            for &c in &asked {
+                let (got, _) = lr.blame_walk_in(c, &p, None, false).await.unwrap();
+                let lines: Vec<(ChangesetId, u32)> =
+                    got.1.iter().map(|l| (l.changeset, l.origin_line)).collect();
+                assert_eq!(
+                    lines,
+                    want[&(c, "f".to_string())],
+                    "seed {seed}, {limits:?}, at {c}"
+                );
+            }
+            // With the sides' blames cached, they are replayed as cached
+            // versions and folded the same way.
+            lr.meta()
+                .delete_derived_kind(crate::blame::KIND)
+                .await
+                .unwrap();
+            for &s in side_tips.iter().step_by(2) {
+                let _ = lr.blame(s, &p).await.unwrap();
+            }
+            for &c in &asked {
+                let (got, _) = lr.blame_walk(c, &p, true, true).await.unwrap();
+                let lines: Vec<(ChangesetId, u32)> =
+                    got.1.iter().map(|l| (l.changeset, l.origin_line)).collect();
+                assert_eq!(
+                    lines,
+                    want[&(c, "f".to_string())],
+                    "seed {seed}, {limits:?}, cached, at {c}"
+                );
+            }
+            lr.meta()
+                .delete_derived_kind(crate::blame::KIND)
+                .await
+                .unwrap();
+        }
+    }
+}
+
+/// Two other parents keep the same line, each from a changeset of its own:
+/// the lower-numbered one's credit wins, whichever is replayed first.
+#[tokio::test]
+async fn the_lowest_numbered_parent_wins_whatever_the_replay_order() {
+    let r = repo_in_memory();
+    let base = commit(&r, &[], &[("f", Some("a\n"))]).await;
+    // `long` adds x at its third changeset, `short` at its first, so
+    // `short` is replayed first.
+    let l1 = commit(&r, &[base], &[("f", Some("a\nl1\n"))]).await;
+    let l2 = commit(&r, &[l1], &[("f", Some("a\nl1\nl2\n"))]).await;
+    let long = commit(&r, &[l2], &[("f", Some("a\nl1\nl2\nx\n"))]).await;
+    let short = commit(&r, &[base], &[("f", Some("a\nx\n"))]).await;
+    for (parents, x_from) in [([base, long, short], long), ([base, short, long], short)] {
+        let m = commit(&r, &parents, &[("f", Some("a\nx\n"))]).await;
+        for limits in replay_limits() {
+            let mut lr = r.clone();
+            lr.blame_replay = limits;
+            let (got, _) = lr.blame_walk_in(m, &rp("f"), None, false).await.unwrap();
+            let lines: Vec<(ChangesetId, u32)> =
+                got.1.iter().map(|l| (l.changeset, l.origin_line)).collect();
+            let x_line = if x_from == long { 4 } else { 2 };
+            assert_eq!(lines, [(base, 1), (x_from, x_line)], "{limits:?}");
+        }
+    }
+}
+
+/// A side that is not UTF-8 is not followed: the merge keeps its lines,
+/// and the other sides are folded in as before.
+#[tokio::test]
+async fn a_side_that_is_not_text_is_not_followed() {
+    let r = repo_in_memory();
+    let base = commit(&r, &[], &[("f", Some("a\nb\n"))]).await;
+    let binary = commit_bytes(&r, &[base], &[("f", Some(&b"a\n\xff\xfe\n"[..]))]).await;
+    let text = commit(&r, &[base], &[("f", Some("a\nb\nc\n"))]).await;
+    let m = commit(&r, &[base, binary, text], &[("f", Some("a\nb\nc\nd\n"))]).await;
+    for limits in replay_limits() {
+        let mut lr = r.clone();
+        lr.blame_replay = limits;
+        let (got, _) = lr.blame_walk_in(m, &rp("f"), None, false).await.unwrap();
+        let lines: Vec<(ChangesetId, u32)> =
+            got.1.iter().map(|l| (l.changeset, l.origin_line)).collect();
+        assert_eq!(
+            lines,
+            [(base, 1), (base, 2), (text, 3), (m, 4)],
+            "{limits:?}"
+        );
+    }
+}
+
+/// A merge of 200 other parents, replayed in windows of 8 in an order
+/// unlike their parent order: each is folded in its own window, so few
+/// versions are kept from one window to the next, and each parent's line
+/// is credited to it.
+#[tokio::test]
+async fn sides_are_folded_as_they_are_replayed() {
+    let r = repo_in_memory();
+    let body: String = (0..50).map(|i| format!("base {i}\n")).collect();
+    let base = commit(&r, &[], &[("f", Some(&body))]).await;
+    // Changesets that leave `f` alone, so sides made on them have the same
+    // first parent's version and different generations.
+    let mut chain = vec![base];
+    for i in 0..3 {
+        let next = commit(&r, &[chain[i]], &[("g", Some(&format!("{i}\n")))]).await;
+        chain.push(next);
+    }
+    let mut parents = vec![chain[3]];
+    let mut merged = body.clone();
+    for s in 0..200 {
+        let line = format!("side {s}\n");
+        let from = chain[3 - s % 4];
+        let side = commit(&r, &[from], &[("f", Some(&format!("{body}{line}")))]).await;
+        parents.push(side);
+        merged.push_str(&line);
+    }
+    let m = commit(&r, &parents, &[("f", Some(&merged))]).await;
+    for (versions, texts) in [(8, crate::blame_follow::HELD_TEXTS), (8, 0)] {
+        let mut lr = r.clone();
+        lr.blame_replay.versions = versions;
+        lr.blame_replay.texts = texts;
+        let run = lr
+            .blame_run(m, &rp("f"), None, false, crate::blame_follow::FOLLOW_WALKS)
+            .await
+            .unwrap();
+        assert!(run.complete);
+        // The first parent's credits and text, the merge's text and its
+        // accumulator.
+        assert!(
+            run.most_held <= 4,
+            "held {} versions at once",
+            run.most_held
+        );
+        for (s, l) in run.blame.1[50..].iter().enumerate() {
+            assert_eq!(l.changeset, parents[s + 1], "line of side {s}");
+        }
+    }
+}
+
+fn repo_in_memory() -> Repo {
+    Repo::new(
+        Arc::new(MemoryBlobStore::new()),
+        Arc::new(MemoryMetaStore::new()),
+    )
+}

@@ -124,10 +124,8 @@ operator action, and their benchmarks are in `docs/PERFORMANCE.md`.
 - [x] Security review of auth, signing, review policies and GC, with findings
   fixed or written down in the relevant ADR (`docs/SECURITY-REVIEW.md`)
 - [x] Request size, rate and concurrency limits per token (ADR 0020)
-- [ ] Bound blame at a merge: every side's version is held in memory until
-  the merge is replayed, with no size or line bound on a version, so a
-  merge of 200 parents of 8 MiB holds 1.6 GB; only the 1,024 walks bound
-  it (found 2026-12-25 while bounding the line log, ADR 0144)
+- [x] Blame folds each other parent of a merge into it when that parent is
+  replayed (ADR 0065)
 
 ### Found by self-hosting
 These keep the exit clock from starting. Each one was found by the soak, the
@@ -255,7 +253,7 @@ upgrade it from the docs alone.
   - [x] One documented `leep diff` format, the one git prints (docs/CLI.md,
     "The diff format"; [ADR 0142](adr/0142-diffs-print-as-git-does.md))
   - [x] `leep diff --functions` ([ADR 0143](adr/0143-diff-functions-read-rust-with-a-parser.md))
-  - [ ] `leep log -L`
+  - [x] `leep log -L` ([ADR 0144](adr/0144-history-of-a-range-of-lines.md))
 - [x] Several working copies of one checkout (`leep workspace add`, `list`
   and `remove`; [ADR 0133](adr/0133-workspaces.md))
 - Landing without a working copy:
