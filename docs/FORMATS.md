@@ -2672,6 +2672,29 @@ target). While it is set, a plain
 that rewrites the file drops it, which only lifts the refusal. Nothing is
 sent to the server.
 
+## Open sparse operations (optional client state fields, no server change)
+
+`.leep/state.json`'s `overlaying` gains the optional `sparse`, written by a
+merge, cherry-pick, revert or land resolution in a sparse working copy that
+stops on a conflict while the other side changes paths outside the prefixes
+([ADR 0145](adr/0145-sparse-merges-carry-changes-outside.md)):
+`{prefixes: [...], outside: {path: "M" | "D"}}`, the prefixes when the
+operation started and its clean changes outside them. `overlaying` is then
+`{base, paths, sparse}` with `paths` the paths the operation wrote. It is
+saved only after the last file is written, so a state cut off while
+writing has no `sparse` and reads as a cut-off. The list is for display
+only: the commit asks the server again.
+
+`overlaying` was chosen because every older leep reads it as a write cut
+off, refuses every command except `--abort` and `checkout --force`, and so
+never commits the operation without the changes outside. This leep reads
+`overlaying` with `sparse` as the open operation, not a cut-off.
+
+`pick_in_progress` gains the optional `temp`: the id of the inverse a
+revert stored, so the commit asks the server with the same changeset.
+Absent (an older leep, or a cherry-pick), the commit uses `from`, and for
+a revert makes an equal inverse again.
+
 ## Review overlap notices (new notice level, field and sub-path, ADR 0140)
 
 A landed `POST /v1/land` answer on a `review/` ref may carry notices of the

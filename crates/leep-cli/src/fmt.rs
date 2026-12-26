@@ -307,6 +307,57 @@ fn hunks(out: &mut String, a: &str, b: &str, o: &str, n: &str) {
     }
 }
 
+/// One entry of `leep log -L` as a patch block (ADR 0144) in ADR 0142's
+/// format: `diff --git`, the `---` and `+++` lines (`/dev/null` where the
+/// file was created), and a hunk per changed part of the range holding the
+/// whole part on both sides, unchanged lines as context, as `git log -L`
+/// prints it.
+pub fn range_block(
+    from: &str,
+    to: &str,
+    created: bool,
+    ranges: &[leep_core::api::LineRange],
+) -> String {
+    let split = from != to && (from.contains(" b/") || to.contains(" b/"));
+    let mut out = format!(
+        "diff --git {} {}\n",
+        quote_if("a/", from, split),
+        quote_if("b/", to, split)
+    );
+    let a = if created {
+        "/dev/null".to_string()
+    } else {
+        quote_path("a/", from)
+    };
+    let b = quote_path("b/", to);
+    let tab = |n: &str| if n.contains(' ') { "\t" } else { "" };
+    out.push_str(&format!("--- {a}{}\n+++ {b}{}\n", tab(&a), tab(&b)));
+    for r in ranges {
+        out.push_str(&format!(
+            "@@ -{},{} +{},{} @@\n",
+            r.old_start, r.old_lines, r.new_start, r.new_lines
+        ));
+        let o: Vec<&str> = r.old.iter().map(String::as_str).collect();
+        let n: Vec<&str> = r.new.iter().map(String::as_str).collect();
+        let diff = TextDiff::configure()
+            .newline_terminated(true)
+            .diff_slices(&o, &n);
+        for change in diff.iter_all_changes() {
+            out.push(match change.tag() {
+                similar::ChangeTag::Delete => '-',
+                similar::ChangeTag::Insert => '+',
+                similar::ChangeTag::Equal => ' ',
+            });
+            let line = change.value();
+            out.push_str(line);
+            if !line.ends_with('\n') {
+                out.push_str("\n\\ No newline at end of file\n");
+            }
+        }
+    }
+    out
+}
+
 /// One hunk of [`hunks`]' patch: its header's numbers, and the lines it
 /// changes, 1-based.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

@@ -43,6 +43,12 @@ struct Report<'a> {
     /// to land, and where. The next `leep land` that lands ends it.
     #[serde(skip_serializing_if = "Option::is_none")]
     resolving: Option<&'a crate::state::ResolvingLand>,
+    /// The clean changes outside a sparse working copy's prefixes that the
+    /// open merge, pick, revert or land resolution carries, letter by path
+    /// (`M` written, `D` removed), as recorded when it started; its commit
+    /// asks the server for them again (ADR 0145).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    outside: Option<&'a std::collections::BTreeMap<String, String>>,
     /// A bisect in progress (`.leep/bisect.json`).
     #[serde(skip_serializing_if = "Option::is_none")]
     bisecting: Option<Bisecting>,
@@ -579,6 +585,7 @@ pub fn run(ctx: &Ctx) -> Result<i32> {
                 operation: if p.revert { "revert" } else { "cherry-pick" },
             }),
             resolving: ctx.wc.state.resolving.as_ref(),
+            outside: open_outside(&ctx.wc.state),
             restacking: ctx.wc.state.restack.as_ref(),
             bisecting: bisect.map(|b| Bisecting {
                 bad: b.bad,
@@ -685,6 +692,9 @@ pub fn run(ctx: &Ctx) -> Result<i32> {
                 "`leep land` to finish"
             }
         );
+    }
+    for line in outside_lines(&ctx.wc.state) {
+        outln!("{line}");
     }
     if let Some(b) = &bisect {
         outln!(
@@ -841,6 +851,38 @@ fn paint_letter(line: &str) -> String {
     }
 }
 
+/// The outside changes of an open operation in a sparse working copy.
+fn open_outside(
+    state: &crate::state::State,
+) -> Option<&std::collections::BTreeMap<String, String>> {
+    state
+        .sparse_open
+        .as_ref()
+        .filter(|_| state.open_op())
+        .map(|o| &o.outside)
+        .filter(|o| !o.is_empty())
+}
+
+/// What `status` and `diff` say about the changes an open operation
+/// carries outside a sparse working copy's prefixes: they are part of it,
+/// though not on disk.
+pub(crate) fn outside_lines(state: &crate::state::State) -> Vec<String> {
+    let Some(outside) = open_outside(state) else {
+        return Vec::new();
+    };
+    let mut lines = vec![format!(
+        "outside this sparse checkout, not on disk, and recorded by the commit that ends \
+         it ({}):",
+        crate::fmt::plural(outside.len(), "change")
+    )];
+    lines.extend(
+        outside
+            .iter()
+            .map(|(p, l)| format!("  {l} {}", one_line(p))),
+    );
+    lines
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -882,6 +924,7 @@ mod tests {
                 added: vec![],
                 wrote: None,
                 wrote_kinds: Default::default(),
+                temp: None,
             }),
             ..State::default()
         };

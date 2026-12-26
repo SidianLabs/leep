@@ -24,7 +24,7 @@ use crate::materialize::{
     Stats,
 };
 use crate::state::{
-    ConflictSide, ConflictSides, FileState, MergeState, Overlaying, PickState, SideFile,
+    ConflictSide, ConflictSides, FileState, MergeState, Overlaying, PickState, SideFile, SparseOpen,
 };
 use crate::status::{self, mtime_ns, read_content, scan_file, Change, Status};
 
@@ -167,6 +167,13 @@ pub struct Plan {
     /// command again would be refused (a restack's stop, whose journal is
     /// saved first); `None`: the command again, as nothing was written.
     pub again: Option<&'static str>,
+    /// A merge, pick, revert or land resolution in a sparse working copy:
+    /// its prefixes and the clean changes outside them, which are not
+    /// written. Recorded with the pending operation at the last save.
+    pub sparse: Option<SparseOpen>,
+    /// A land resolution: recorded in the same save as `sparse` and the
+    /// files, so the record never stands without its operation.
+    pub land: Option<crate::state::ResolvingLand>,
 }
 
 /// The way past a file in the way of `plan` at `p`.
@@ -220,12 +227,23 @@ pub fn plan(ctx: &Ctx, change: ChangesetId, onto: ChangesetId, labels: &Labels) 
                 pending: None,
                 sides: BTreeMap::new(),
                 again: None,
+                sparse: None,
+                land: None,
             })
         }
         RebaseResponse::Conflicts {
             conflicts: found,
             clean,
-        } => plan_conflicts(ctx, onto, base_files, found, clean, Keep::Theirs, labels),
+        } => plan_conflicts(
+            ctx,
+            onto,
+            base_files,
+            found,
+            clean,
+            Keep::Theirs,
+            labels,
+            Outside::Refuse,
+        ),
     }
 }
 
@@ -240,6 +258,7 @@ pub(crate) fn marker_kind(mine: Option<&FileInfo>, other: Option<&FileInfo>) -> 
 /// with no text merge the side `keep` names. `sync` and `stash apply` use it,
 /// and so do `merge`, `cherry-pick` and `revert`; they differ only in whose
 /// edits are on disk.
+#[allow(clippy::too_many_arguments)]
 pub fn plan_conflicts(
     ctx: &Ctx,
     onto: ChangesetId,
@@ -248,12 +267,28 @@ pub fn plan_conflicts(
     clean: BTreeMap<RepoPath, FileChange>,
     keep: Keep,
     labels: &Labels,
+    carry: Outside,
 ) -> Result<Plan> {
+    let mut clean = clean;
+    // A conflict outside needs its file on disk to be resolved; a clean
+    // change outside only needs a commit to carry it.
+    let conflicted: Vec<String> = found
+        .iter()
+        .map(|c| c.path.to_string())
+        .filter(|p| !ctx.wc.in_scope(p))
+        .collect();
+    let (carried, kept): (
+        BTreeMap<RepoPath, FileChange>,
+        BTreeMap<RepoPath, FileChange>,
+    ) = clean
+        .into_iter()
+        .partition(|(p, _)| carry == Outside::Carry && !ctx.wc.in_scope(p.as_str()));
+    clean = kept;
     let outside: Vec<String> = clean
         .keys()
-        .chain(found.iter().map(|c| &c.path))
         .map(|p| p.to_string())
         .filter(|p| !ctx.wc.in_scope(p))
+        .chain(conflicted)
         .collect();
     if !outside.is_empty() {
         return Err(CliError::user(format!(
@@ -262,6 +297,11 @@ pub fn plan_conflicts(
             outside.join(", ")
         )));
     }
+    let sparse =
+        (carry == Outside::Carry && !ctx.wc.config.prefixes.is_empty()).then(|| SparseOpen {
+            prefixes: ctx.wc.config.prefixes.clone(),
+            outside: outside_letters(&carried),
+        });
     let mut want: BTreeMap<String, Want> = base_files
         .iter()
         .map(|(p, f)| (p.clone(), Want::from_info(f)))
@@ -324,7 +364,36 @@ pub fn plan_conflicts(
         pending: None,
         sides,
         again: None,
+        sparse,
+        land: None,
     })
+}
+
+/// What [`plan_conflicts`] does with clean changes outside a sparse
+/// working copy's prefixes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outside {
+    /// Refuse: there is no commit to carry them (`sync`, `stash`, a
+    /// restack's copies).
+    Refuse,
+    /// Leave them off the disk: the commit that ends the merge, pick,
+    /// revert or land resolution asks the server for them again.
+    Carry,
+}
+
+/// The clean changes of an operation outside the prefixes, as status
+/// shows them: `D` removed, `M` written (added or changed).
+pub fn outside_letters(outside: &BTreeMap<RepoPath, FileChange>) -> BTreeMap<String, String> {
+    outside
+        .iter()
+        .map(|(p, c)| {
+            let letter = match c {
+                FileChange::Delete => "D",
+                _ => "M",
+            };
+            (p.to_string(), letter.to_string())
+        })
+        .collect()
 }
 
 /// What a file undone by the journal looked like before it was changed
@@ -630,6 +699,7 @@ pub fn apply_with(
             aborting: false,
             discarded: Vec::new(),
             unsure: false,
+            sparse: None,
         });
         if let Some(p) = &pending {
             p.record(&mut ctx.wc.state);
@@ -755,6 +825,12 @@ pub fn apply_with(
         if let Some(p) = &pending {
             p.record(&mut ctx.wc.state);
         }
+        // Only now, with every file written: a write cut off before this
+        // must read as one ([`Overlaying::sparse`]).
+        if let Some(r) = &plan.land {
+            ctx.wc.state.resolving = Some(r.clone());
+        }
+        ctx.wc.state.sparse_open = plan.sparse.clone();
         ctx.wc.save_state()
     });
     if let Err(e) = outcome {
@@ -773,6 +849,7 @@ pub fn apply_with(
                     aborting: false,
                     discarded: Vec::new(),
                     unsure: false,
+                    sparse: None,
                 });
                 if let Some(p) = &pending {
                     p.record(&mut ctx.wc.state);
@@ -1453,6 +1530,8 @@ pub fn move_to_then(ctx: &mut Ctx, id: ChangesetId, again: Option<&'static str>)
             pending: None,
             sides: BTreeMap::new(),
             again,
+            sparse: None,
+            land: None,
         },
         None,
     )
