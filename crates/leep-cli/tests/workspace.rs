@@ -396,6 +396,36 @@ fn remove_names_untracked_files_outside_a_sparse_copys_prefixes() {
     );
 }
 
+/// The same where the disk ignores case and the prefix's folder is spelled
+/// otherwise: its tracked files are not named as outside, and remove still
+/// refuses for the one that is. Does its work only where the disk folds
+/// case (macOS, Windows).
+#[test]
+fn remove_on_a_disk_that_folds_case_names_only_what_is_outside() {
+    let env = Env::new();
+    env.init(&[]);
+    env.ok(
+        &env.repo(),
+        &["workspace", "add", "-c", "work", "--prefix", "a"],
+    );
+    let ws = env.at("repo-work");
+    if !leep_cli::status::folds_case(&ws) {
+        return;
+    }
+    std::fs::rename(ws.join("a"), ws.join("A-tmp")).unwrap();
+    std::fs::rename(ws.join("A-tmp"), ws.join("A")).unwrap();
+    std::fs::create_dir_all(ws.join("notes")).unwrap();
+    std::fs::write(ws.join("notes/plan.md"), "plan\n").unwrap();
+    let out = env.run(&env.repo(), &["workspace", "remove", ws.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1));
+    let err = text(&out.stderr);
+    assert!(
+        err.contains("outside its prefixes, which no commit there could record: notes/plan.md"),
+        "{err}"
+    );
+    assert!(!err.to_lowercase().contains("a/one.txt"), "{err}");
+}
+
 #[test]
 fn remove_with_force_drops_work_but_never_touches_an_unlinked_folder() {
     let env = Env::new();

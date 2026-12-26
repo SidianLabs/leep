@@ -298,15 +298,103 @@ pub enum Fetched {
     Text(Vec<u8>),
     /// The base has no such file.
     Missing,
-    /// It could not be read: offline, slow, failing, or too large.
+    /// The server did not answer in time, or failed: the next file is
+    /// not asked for either.
     Failed,
+    /// It was answered, but cannot be read as rules: too large, or a link.
+    NotRules,
 }
 
-/// Whether `path` is one a sparse working copy does not see: outside its
-/// prefixes and not tracked. `leep status` lists such files (unless
-/// ignored), and `leep workspace remove` says they would be lost.
-pub fn untracked_outside_path(wc: &WorkCopy, path: &str) -> bool {
-    !wc.config.prefixes.is_empty() && !wc.in_scope(path) && !wc.state.files.contains_key(path)
+/// What a sparse working copy does not see, looked up in sets, so a
+/// profile of thousands of paths costs no more per entry than one.
+pub struct OutsideScope<'a> {
+    wc: &'a WorkCopy,
+    /// On a disk that ignores case, every key below is in lower case, and
+    /// so is each path looked up.
+    fold: bool,
+    prefixes: HashSet<String>,
+    /// Every folder above a prefix.
+    above: HashSet<String>,
+    /// The tracked paths, in lower case, when `fold`.
+    tracked: HashSet<String>,
+}
+
+impl<'a> OutsideScope<'a> {
+    /// `None` for a full working copy, which has no outside.
+    pub fn new(wc: &'a WorkCopy) -> Option<OutsideScope<'a>> {
+        if wc.config.prefixes.is_empty() {
+            return None;
+        }
+        let fold = folds_case(&wc.root);
+        let key = |p: &str| {
+            if fold {
+                p.to_lowercase()
+            } else {
+                p.to_string()
+            }
+        };
+        let mut above = HashSet::new();
+        for p in &wc.config.prefixes {
+            let mut at = p.as_str();
+            while let Some((up, _)) = at.rsplit_once('/') {
+                above.insert(key(up));
+                at = up;
+            }
+        }
+        Some(OutsideScope {
+            wc,
+            fold,
+            prefixes: wc.config.prefixes.iter().map(|p| key(p)).collect(),
+            above,
+            tracked: if fold {
+                wc.state.files.keys().map(|p| p.to_lowercase()).collect()
+            } else {
+                HashSet::new()
+            },
+        })
+    }
+
+    fn key<'p>(&self, p: &'p str) -> std::borrow::Cow<'p, str> {
+        if self.fold {
+            p.to_lowercase().into()
+        } else {
+            p.into()
+        }
+    }
+
+    /// Whether `path` or a folder above it is a prefix, in as many lookups
+    /// as it has parts.
+    fn within(&self, path: &str) -> bool {
+        let path = self.key(path);
+        let mut end = 0;
+        for part in path.split('/') {
+            end += part.len();
+            if self.prefixes.contains(&path[..end]) {
+                return true;
+            }
+            end += 1;
+        }
+        false
+    }
+
+    /// Whether folder `dir` holds a prefix below it.
+    fn above(&self, dir: &str) -> bool {
+        self.above.contains(self.key(dir).as_ref())
+    }
+
+    /// Whether `path` is one the working copy does not see: outside its
+    /// prefixes and not tracked. `leep status` lists such files (unless
+    /// ignored), and `leep workspace remove` says they would be lost.
+    pub fn untracked(&self, path: &str) -> bool {
+        !self.within(path) && !self.tracked(path)
+    }
+
+    /// Whether `path` is tracked, spelled as on disk: where the disk
+    /// ignores case, in any case.
+    pub fn tracked(&self, path: &str) -> bool {
+        self.wc.state.files.contains_key(path)
+            || (self.fold && self.tracked.contains(self.key(path).as_ref()))
+    }
 }
 
 /// The root ignore files, as [`walk`] reads them, with those not on disk
@@ -325,17 +413,22 @@ fn outside_ignore(
             let _ = b.add(f);
             continue;
         }
-        let Some(fetch) = fetch.as_mut().filter(|_| !wc.in_scope(name)) else {
+        let Some(f) = fetch.as_mut().filter(|_| !wc.in_scope(name)) else {
             continue;
         };
-        match fetch(name) {
+        match f(name) {
             Fetched::Text(bytes) => {
                 for line in String::from_utf8_lossy(&bytes).lines() {
                     let _ = b.add_line(None, line);
                 }
             }
             Fetched::Missing => {}
-            Fetched::Failed => unread = true,
+            Fetched::NotRules => unread = true,
+            // A slow server would make each file wait as long: none more.
+            Fetched::Failed => {
+                unread = true;
+                fetch = None;
+            }
         }
     }
     (b.build().unwrap_or_else(|_| Gitignore::empty()), unread)
@@ -367,19 +460,8 @@ pub fn untracked_outside(
     list: usize,
 ) -> Outside {
     let mut out = Outside::default();
-    let prefixes = &wc.config.prefixes;
-    if prefixes.is_empty() {
+    let Some(scope) = OutsideScope::new(wc) else {
         return out;
-    }
-    let within = |p: &str| {
-        prefixes
-            .iter()
-            .any(|x| RepoPath::new(p).is_ok_and(|r| r.is_within(x)))
-    };
-    let above = |d: &str| {
-        prefixes
-            .iter()
-            .any(|x| x.starts_with(d) && x.as_bytes().get(d.len()) == Some(&b'/'))
     };
     let (mut ignore, _) = outside_ignore(wc, None);
     let mut asked = false;
@@ -423,11 +505,11 @@ pub fn untracked_outside(
             } else {
                 format!("{dir}/{name}")
             };
-            if within(&rel) {
+            if scope.within(&rel) {
                 continue;
             }
             let Ok(md) = entry.metadata() else { continue };
-            let up = md.is_dir() && above(&rel);
+            let up = md.is_dir() && scope.above(&rel);
             if !up && !asked {
                 asked = true;
                 let (rules, unread) = outside_ignore(wc, Some(fetch));
@@ -447,7 +529,7 @@ pub fn untracked_outside(
             } else if is_recordable(&md)
                 && !dir_ignored
                 && !ignore.matched(&rel, false).is_ignore()
-                && untracked_outside_path(wc, &rel)
+                && scope.untracked(&rel)
             {
                 out.count += 1;
                 match &top {

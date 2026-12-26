@@ -370,9 +370,12 @@ checkout's narrower prefixes left on disk show there too.
 Ignored files are left out. Like everywhere else, only the root
 `.gitignore` and `.leepignore` count. One on disk wins; one outside the
 prefixes, and so not on disk, is read from the server at the base, at most
-256 KiB and 2 seconds each, only once the walk meets something outside, and
-kept in `.leep/outside-ignore.json` for that base and the commits made on
-it. When it cannot be read, the section says so and ignored files may show.
+256 KiB, only once the walk meets something outside, and kept in
+`.leep/outside-ignore.json` for that base and the commits made on it. A
+read that fails or takes 2 seconds stops the other, so a slow server costs
+2 seconds at most. When one cannot be read (or is a link in the base), the
+section says so and ignored files may show. Where the disk ignores case, a
+prefix and its folder match in any case.
 The walk skips `.leep`, `.git`, ignored folders, nested working copies and
 other file systems, follows no link, and stops after 50000 entries, saying
 so. A full working copy does none of this. `leep workspace remove` names

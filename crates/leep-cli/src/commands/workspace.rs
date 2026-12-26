@@ -857,13 +857,17 @@ fn what_would_be_lost(
             named(changed.iter().map(String::as_str))
         ));
     }
-    let untracked = on_disk
-        .files
-        .keys()
-        .filter(|p| !wc.state.files.contains_key(*p) && !changed.contains(*p));
     // The rule `leep status` lists by, ignored files included here.
+    let scope = crate::status::OutsideScope::new(wc);
+    let untracked = on_disk.files.keys().filter(|p| {
+        !changed.contains(*p)
+            && !match &scope {
+                Some(s) => s.tracked(p),
+                None => wc.state.files.contains_key(*p),
+            }
+    });
     let (outside, other): (Vec<&String>, Vec<&String>) =
-        untracked.partition(|p| crate::status::untracked_outside_path(wc, p));
+        untracked.partition(|p| scope.as_ref().is_some_and(|s| s.untracked(p)));
     if !outside.is_empty() {
         why.push(format!(
             "it has untracked files outside its prefixes, which no commit there could record: {}",

@@ -932,10 +932,14 @@ pub(crate) fn untracked_outside(ctx: &Ctx, list: usize) -> Outside {
                 .client
                 .file_quick(&base, name, MAX_IGNORE_FILE, Some(IGNORE_WITHIN))
             {
-                Ok(Some(bytes)) => Some(String::from_utf8_lossy(&bytes).into_owned()),
+                // A link's text is no rules.
+                Ok(Some((_, Some(leep_core::FileKind::Symlink)))) | Ok(None) => {
+                    return Fetched::NotRules
+                }
+                Ok(Some((bytes, _))) => Some(String::from_utf8_lossy(&bytes).into_owned()),
                 Err(e) if e.kind() == ErrorKind::NotFound => None,
-                // Too large, offline, slow or failing: not kept.
-                Ok(None) | Err(_) => return Fetched::Failed,
+                // Offline, slow or failing: not kept.
+                Err(_) => return Fetched::Failed,
             };
             fetched.push((name.to_string(), got.clone()));
             got.map_or(Fetched::Missing, |t| Fetched::Text(t.into_bytes()))

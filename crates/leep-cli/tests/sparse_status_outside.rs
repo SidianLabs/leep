@@ -186,6 +186,9 @@ fn an_unread_ignore_file_is_said_and_not_kept() {
         "{v}"
     );
     assert!(kept(root).is_none());
+    // A failed read is not followed by the second: a slow server costs
+    // one wait, not two.
+    assert_eq!(file_reads(&mock), 1);
     let text = String::from_utf8_lossy(&leep(root, cache.path(), &["status"]).stdout).into_owned();
     assert!(
         text.contains(
@@ -316,6 +319,53 @@ fn a_prefix_a_checkout_dropped_leaves_its_untracked_files_listed() {
     assert_eq!(
         v["untracked_outside"]["paths"],
         serde_json::json!(["out/"]),
+        "{v}"
+    );
+}
+
+#[test]
+fn a_linked_ignore_file_is_not_read_as_rules() {
+    let mock = Mock::start();
+    mock.seed(
+        None,
+        &[
+            ("in/a.txt", "a\n", REG),
+            (".gitignore", "target", FileKind::Symlink),
+        ],
+        &[],
+    );
+    let (dir, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let ctx = wc(&mock, dir.path(), cache.path(), &["in"]);
+    put(&ctx.wc.root, "target/big");
+    let v = json(&leep(&ctx.wc.root, cache.path(), &["--json", "status"]));
+    assert_eq!(
+        v["untracked_outside"],
+        serde_json::json!({"paths": ["target/"], "count": 1, "ignore_unread": true}),
+        "{v}"
+    );
+    // `.leepignore` was asked for all the same.
+    assert_eq!(file_reads(&mock), 2);
+}
+
+/// On a disk that ignores case, a prefix spelled `in` holds the folder
+/// `IN` on disk: its files are inside, not untracked outside. Does its
+/// work only where the disk folds case (macOS, Windows).
+#[test]
+fn a_prefix_spelled_in_another_case_on_disk_is_inside() {
+    let mock = seeded();
+    let (dir, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let ctx = wc(&mock, dir.path(), cache.path(), &["in"]);
+    let root = &ctx.wc.root;
+    if !leep_cli::status::folds_case(root) {
+        return;
+    }
+    fs::rename(root.join("in"), root.join("IN-tmp")).unwrap();
+    fs::rename(root.join("IN-tmp"), root.join("IN")).unwrap();
+    put(root, "top.txt");
+    let v = json(&leep(root, cache.path(), &["--json", "status"]));
+    assert_eq!(
+        v["untracked_outside"]["paths"],
+        serde_json::json!(["top.txt"]),
         "{v}"
     );
 }

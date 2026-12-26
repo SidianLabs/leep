@@ -1927,18 +1927,21 @@ impl Client {
     /// the server says it is larger than `max` bytes and cut off past `max`
     /// when it does not say: `None` for such a file.
     pub fn file_within(&self, id: &ChangesetId, path: &str, max: usize) -> Result<Option<Vec<u8>>> {
-        self.file_quick(id, path, max, None)
+        Ok(self
+            .file_quick(id, path, max, None)?
+            .map(|(bytes, _)| bytes))
     }
 
-    /// [`Client::file_within`]; with `within`, asked once, as
-    /// [`Client::notes_on`] is, and given up after that long.
+    /// [`Client::file_within`], with the kind the server names; with
+    /// `within`, asked once, as [`Client::notes_on`] is, and given up after
+    /// that long.
     pub fn file_quick(
         &self,
         id: &ChangesetId,
         path: &str,
         max: usize,
         within: Option<Duration>,
-    ) -> Result<Option<Vec<u8>>> {
+    ) -> Result<Option<(Vec<u8>, Option<FileKind>)>> {
         use std::io::Read;
         let req = self
             .http
@@ -1958,6 +1961,11 @@ impl Client {
         if resp.content_length().is_some_and(|n| n > max as u64) {
             return Ok(None);
         }
+        let kind = resp
+            .headers()
+            .get("x-leep-kind")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| serde_json::from_value(serde_json::Value::String(s.to_string())).ok());
         let mut bytes = Vec::new();
         resp.take(max as u64 + 1)
             .read_to_end(&mut bytes)
@@ -1967,7 +1975,7 @@ impl Client {
                     leep_core::redact::text(&e.to_string())
                 ))
             })?;
-        Ok((bytes.len() <= max).then_some(bytes))
+        Ok((bytes.len() <= max).then_some((bytes, kind)))
     }
 
     pub fn log(&self, id: &ChangesetId, q: &LogQuery) -> Result<LogResponse> {
