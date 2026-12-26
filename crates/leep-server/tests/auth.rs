@@ -165,6 +165,7 @@ async fn blob_batch_is_refused_without_a_token_like_a_single_get() {
     let q = BlobBatchRequest {
         hashes: vec![h],
         max_bytes: None,
+        encodings: vec![],
     };
     for t in [None, Some("nope"), Some("")] {
         let single = call(&app, Method::GET, &format!("/v1/blobs/{h}"), t, vec![]).await;
@@ -201,6 +202,7 @@ async fn read_token_reads_but_cannot_mutate() {
     let q = BlobBatchRequest {
         hashes: vec![h],
         max_bytes: None,
+        encodings: vec![],
     };
     let r = call(&app, Method::POST, "/v1/blobs/batch", t, json(&q)).await;
     assert_eq!(r.status, StatusCode::OK, "blobs/batch is a query");

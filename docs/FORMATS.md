@@ -1934,6 +1934,28 @@ version byte; servers answer version 1 only. `GET /v1/ready` lists
 changed; older clients never call it and the CLI asks only servers listing
 the feature.
 
+### Version 2: zstd records (ADR 0148)
+
+`BlobBatchRequest` has an optional `encodings` (a list of names, omitted
+when empty; a server ignores names it does not know). A server that lists
+`blob-batch-zstd` in `features` answers a request naming `zstd` in version 2:
+
+| Part | Bytes |
+|---|---|
+| version | `0x02` |
+| blob, missing and end records | as in version 1 |
+| zstd record | `0x03`, hash (32), blob length (`u64` big-endian), frame length (`u64` big-endian), one zstd frame |
+
+A `0x03` record in a version 1 answer is an unknown tag. The frame must be
+exactly one zstd frame that unpacks to exactly the blob length, with
+nothing after it (`blob_batch::unpack`). A client drops a record that
+fails this, and only that record, and fetches its blob with
+`GET /v1/blobs/{hash}`, which is unchanged and always raw. The server packs
+blobs of 128 bytes or more at level 1, and sends raw what would not save
+a twentieth. The byte budget counts raw bytes. Golden bytes are asserted
+in `blob_batch::tests::golden_bytes_of_version_2`. Uploads stay version 1.
+Nothing stored changes; an old client never names `zstd` and gets version 1.
+
 ## Batched blob upload (new endpoint, ADR 0134)
 
 `POST /v1/blobs/upload` takes a body declared `application/octet-stream`

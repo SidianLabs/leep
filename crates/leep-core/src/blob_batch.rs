@@ -10,6 +10,13 @@
 //! - `0x02` missing: the 32-byte hash of a blob the server does not have;
 //! - `0x00` end: the number of records before it, as a big-endian `u32`.
 //!
+//! Version 2 (ADR 0148) is version 1 plus one record, sent only to a client
+//! that asked for `zstd` in [`crate::api::BlobBatchRequest::encodings`]:
+//!
+//! - `0x03` zstd: the 32-byte hash, the blob's length as a big-endian `u64`,
+//!   the frame's length as a big-endian `u64`, then that one zstd frame,
+//!   which unpacks to exactly the blob ([`unpack`]).
+//!
 //! Nothing may follow the end record. Records come in the order the hashes
 //! were asked for, each hash at most once; a hash the answer leaves out was
 //! not reached within the answer's byte budget and may be asked for again.
@@ -19,15 +26,29 @@
 
 use crate::{Error, Hash, Result};
 
-/// The format this module reads and writes.
+/// The format of uploads and of answers without zstd records.
 pub const VERSION: u8 = 1;
+
+/// The format of answers that may hold zstd records (ADR 0148).
+pub const VERSION_ZSTD: u8 = 2;
 
 const TAG_END: u8 = 0;
 const TAG_BLOB: u8 = 1;
 const TAG_MISSING: u8 = 2;
+const TAG_ZSTD: u8 = 3;
 
 /// Bytes a blob record adds to an answer besides the blob itself.
 pub const BLOB_OVERHEAD: usize = 1 + 32 + 8;
+
+/// Bytes a zstd record adds to an answer besides its frame.
+pub const ZSTD_OVERHEAD: usize = 1 + 32 + 8 + 8;
+
+/// The zstd level [`pack`] uses: the fastest, since it runs per answer.
+pub const ZSTD_LEVEL: i32 = 1;
+
+/// Blobs shorter than this are sent as they are: a frame and its record
+/// would save next to nothing.
+pub const ZSTD_MIN_LEN: usize = 128;
 
 /// One record of an answer.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -36,12 +57,15 @@ pub enum Entry<'a> {
     Blob(Hash, &'a [u8]),
     /// The server does not have this blob.
     Missing(Hash),
+    /// A blob as one zstd frame, with the length it says it unpacks to;
+    /// neither checked yet ([`unpack`]).
+    Zstd(Hash, u64, &'a [u8]),
 }
 
 impl Entry<'_> {
     pub fn hash(&self) -> &Hash {
         match self {
-            Entry::Blob(h, _) | Entry::Missing(h) => h,
+            Entry::Blob(h, _) | Entry::Missing(h) | Entry::Zstd(h, _, _) => h,
         }
     }
 }
@@ -63,6 +87,15 @@ impl Encoder {
     pub fn new() -> Self {
         Encoder {
             buf: vec![VERSION],
+            records: 0,
+        }
+    }
+
+    /// An answer in [`VERSION_ZSTD`], which may hold [`Encoder::zstd`]
+    /// records: only for a client that asked for them.
+    pub fn with_zstd() -> Self {
+        Encoder {
+            buf: vec![VERSION_ZSTD],
             records: 0,
         }
     }
@@ -92,6 +125,23 @@ impl Encoder {
         self.records += 1;
     }
 
+    /// A blob of `len` bytes as `frame`, from [`pack`]. Only in an answer
+    /// begun with [`Encoder::with_zstd`].
+    pub fn zstd(&mut self, hash: &Hash, len: u64, frame: &[u8]) {
+        assert_eq!(
+            self.buf[0], VERSION_ZSTD,
+            "a zstd record in a version 1 answer"
+        );
+        self.buf.reserve(ZSTD_OVERHEAD + frame.len());
+        self.buf.push(TAG_ZSTD);
+        self.buf.extend_from_slice(hash.as_bytes());
+        self.buf.extend_from_slice(&len.to_be_bytes());
+        self.buf
+            .extend_from_slice(&(frame.len() as u64).to_be_bytes());
+        self.buf.extend_from_slice(frame);
+        self.records += 1;
+    }
+
     pub fn finish(mut self) -> Vec<u8> {
         self.buf.push(TAG_END);
         self.buf.extend_from_slice(&self.records.to_be_bytes());
@@ -105,7 +155,7 @@ impl Encoder {
 pub fn decode(bytes: &[u8]) -> Result<Vec<Entry<'_>>> {
     let bad = |what: &str| Error::Invalid(format!("blob batch answer: {what}"));
     let (&version, mut rest) = bytes.split_first().ok_or_else(|| bad("empty"))?;
-    if version != VERSION {
+    if version != VERSION && version != VERSION_ZSTD {
         return Err(bad(&format!("unknown version {version}")));
     }
     let mut out = Vec::new();
@@ -114,6 +164,18 @@ pub fn decode(bytes: &[u8]) -> Result<Vec<Entry<'_>>> {
         let (&tag, after) = rest.split_first().ok_or_else(|| bad("no end record"))?;
         rest = after;
         let entry = match tag {
+            TAG_ZSTD if version == VERSION_ZSTD => {
+                let (h, after) = take::<32>(rest).ok_or_else(|| bad("cut zstd record"))?;
+                let (len, after) = take::<8>(after).ok_or_else(|| bad("cut zstd record"))?;
+                let (n, after) = take::<8>(after).ok_or_else(|| bad("cut zstd record"))?;
+                let n = usize::try_from(u64::from_be_bytes(n))
+                    .ok()
+                    .filter(|&n| n <= after.len())
+                    .ok_or_else(|| bad("cut zstd record"))?;
+                let (frame, after) = after.split_at(n);
+                rest = after;
+                Entry::Zstd(Hash(h), u64::from_be_bytes(len), frame)
+            }
             TAG_END => {
                 let (count, after) = take::<4>(rest).ok_or_else(|| bad("cut end record"))?;
                 if !after.is_empty() {
@@ -157,6 +219,8 @@ pub fn decode(bytes: &[u8]) -> Result<Vec<Entry<'_>>> {
 #[derive(Debug, Default)]
 pub struct Decoder {
     buf: Vec<u8>,
+    /// The answer's version byte, once it came; 0 before.
+    version: u8,
     began: bool,
     ended: bool,
     records: u32,
@@ -188,9 +252,10 @@ impl Decoder {
             let rest = &self.buf[at..];
             if !self.began {
                 let Some(&version) = rest.first() else { break };
-                if version != VERSION {
+                if version != VERSION && version != VERSION_ZSTD {
                     return Err(bad(&format!("unknown version {version}")));
                 }
+                self.version = version;
                 self.began = true;
                 at += 1;
                 continue;
@@ -231,6 +296,27 @@ impl Decoder {
                         break;
                     };
                     (Entry::Missing(Hash(h)), 1 + 32)
+                }
+                TAG_ZSTD if self.version == VERSION_ZSTD => {
+                    let Some((h, after)) = take::<32>(&rest[1..]) else {
+                        break;
+                    };
+                    let Some((len, after)) = take::<8>(after) else {
+                        break;
+                    };
+                    let Some((n, after)) = take::<8>(after) else {
+                        break;
+                    };
+                    let Some(n) = usize::try_from(u64::from_be_bytes(n))
+                        .ok()
+                        .filter(|&n| n <= after.len())
+                    else {
+                        break;
+                    };
+                    (
+                        Entry::Zstd(Hash(h), u64::from_be_bytes(len), &after[..n]),
+                        ZSTD_OVERHEAD + n,
+                    )
                 }
                 t => return Err(bad(&format!("unknown record tag {t}"))),
             };
@@ -310,6 +396,45 @@ pub fn decode_upload(bytes: &[u8], max_records: usize) -> Result<Vec<(Hash, &[u8
     }
 }
 
+/// `data` as one zstd frame at [`ZSTD_LEVEL`], or `None` when it should go
+/// as it is: shorter than [`ZSTD_MIN_LEN`], or a frame that saves less than
+/// a twentieth (already compressed data, mostly).
+pub fn pack(data: &[u8]) -> Option<Vec<u8>> {
+    if data.len() < ZSTD_MIN_LEN {
+        return None;
+    }
+    let frame = zstd::bulk::compress(data, ZSTD_LEVEL).ok()?;
+    (frame.len() < data.len() - data.len() / 20).then_some(frame)
+}
+
+/// The blob in a zstd record: `frame` must be exactly one zstd frame that
+/// unpacks to exactly `len` bytes. Memory grows with what the frame gives,
+/// never with `len` alone, and stops one byte past `len`. Any fault is
+/// [`Error::Invalid`]; the caller drops that blob and fetches it raw, as it
+/// would a blob that does not hash to its hash.
+pub fn unpack(frame: &[u8], len: u64) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let bad = |what: &str| Error::Invalid(format!("blob batch answer: zstd record: {what}"));
+    match zstd::zstd_safe::find_frame_compressed_size(frame) {
+        Ok(n) if n == frame.len() => {}
+        Ok(_) => return Err(bad("bytes after the frame")),
+        Err(_) => return Err(bad("not a whole zstd frame")),
+    }
+    let decoder = zstd::stream::read::Decoder::with_buffer(frame)
+        .map_err(|e| bad(&e.to_string()))?
+        .single_frame();
+    let mut out = Vec::new();
+    decoder
+        .take(len.saturating_add(1))
+        .read_to_end(&mut out)
+        .map_err(|e| bad(&format!("damaged frame: {e}")))?;
+    match (out.len() as u64).cmp(&len) {
+        std::cmp::Ordering::Equal => Ok(out),
+        std::cmp::Ordering::Greater => Err(bad(&format!("unpacks past its length {len}"))),
+        std::cmp::Ordering::Less => Err(bad(&format!("unpacks to {} bytes, not {len}", out.len()))),
+    }
+}
+
 fn take<const N: usize>(b: &[u8]) -> Option<([u8; N], &[u8])> {
     let head = b.get(..N)?;
     Some((head.try_into().ok()?, &b[N..]))
@@ -331,6 +456,7 @@ mod tests {
                 got.push(match e {
                     Entry::Blob(h, b) => (h, Some(b.to_vec())),
                     Entry::Missing(h) => (h, None),
+                    Entry::Zstd(h, n, f) => (h, Some(unpack(f, n).unwrap())),
                 });
                 Ok(())
             });
@@ -360,6 +486,7 @@ mod tests {
             .map(|e| match e {
                 Entry::Blob(h, d) => (h, Some(d.to_vec())),
                 Entry::Missing(h) => (h, None),
+                Entry::Zstd(h, n, f) => (h, Some(unpack(f, n).unwrap())),
             })
             .collect();
         for piece in [1, 2, 7, 41, 4096, bytes.len()] {
@@ -400,7 +527,7 @@ mod tests {
         let mut tag = vec![VERSION, 9];
         tag.extend_from_slice(&[0; 40]);
         for (bytes, what) in [
-            (vec![2u8], "unknown version"),
+            (vec![3u8], "unknown version"),
             (after, "bytes after the end record"),
             (twice.finish(), "answered twice"),
             (miscount, "record count does not match"),
@@ -502,7 +629,7 @@ mod tests {
         trailing.push(0);
         assert!(decode(&trailing).is_err());
         let mut version = good.clone();
-        version[0] = 2;
+        version[0] = 3;
         assert!(decode(&version).is_err());
         let mut tag = good.clone();
         tag[1] = 9;
@@ -519,5 +646,158 @@ mod tests {
         huge.extend([0; 32]);
         huge.extend(u64::MAX.to_be_bytes());
         assert!(decode(&huge).is_err());
+    }
+
+    /// Bytes that do not compress: a hash chain.
+    fn noise(n: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut h = Hash::of_blob(b"seed");
+        while out.len() < n {
+            out.extend_from_slice(h.as_bytes());
+            h = Hash::of_blob(h.as_bytes());
+        }
+        out.truncate(n);
+        out
+    }
+
+    fn text(n: usize) -> Vec<u8> {
+        b"fn main() { println!(\"hello\"); }\n"
+            .iter()
+            .copied()
+            .cycle()
+            .take(n)
+            .collect()
+    }
+
+    #[test]
+    fn pack_leaves_tiny_empty_and_incompressible_blobs_raw() {
+        assert_eq!(pack(b""), None);
+        assert_eq!(pack(&text(ZSTD_MIN_LEN - 1)), None);
+        assert_eq!(pack(&noise(100_000)), None);
+        let t = text(10_000);
+        let f = pack(&t).unwrap();
+        assert!(f.len() < t.len() / 10);
+        assert_eq!(unpack(&f, t.len() as u64).unwrap(), t);
+    }
+
+    #[test]
+    fn a_zstd_answer_round_trips_whole_and_in_pieces() {
+        let t = text(50_000);
+        let (a, b, c) = (Hash::of_blob(&t), Hash::of_blob(b"x"), Hash::of_blob(b""));
+        let gone = Hash::of_blob(b"gone");
+        let mut e = Encoder::with_zstd();
+        e.zstd(&a, t.len() as u64, &pack(&t).unwrap());
+        e.blob(&b, b"x");
+        e.missing(&gone);
+        e.blob(&c, b"");
+        let bytes = e.finish();
+        assert_eq!(bytes[0], VERSION_ZSTD);
+        let whole = decode(&bytes).unwrap();
+        assert!(matches!(whole[0], Entry::Zstd(h, n, _) if h == a && n == t.len() as u64));
+        assert_eq!(
+            &whole[1..],
+            [
+                Entry::Blob(b, b"x"),
+                Entry::Missing(gone),
+                Entry::Blob(c, b"")
+            ]
+        );
+        for piece in [1, 3, 49, 4096, bytes.len()] {
+            let (got, r) = streamed(&bytes, piece);
+            r.unwrap();
+            assert_eq!(
+                got,
+                vec![
+                    (a, Some(t.clone())),
+                    (b, Some(b"x".to_vec())),
+                    (gone, None),
+                    (c, Some(Vec::new()))
+                ],
+                "pieces of {piece}"
+            );
+        }
+        // Cut in the middle of the frame: nothing whole is lost, the cut
+        // record is not handed on, and the answer is not taken as whole.
+        let mut first = Encoder::with_zstd();
+        first.blob(&b, b"x");
+        first.zstd(&a, t.len() as u64, &pack(&t).unwrap());
+        let bytes = first.finish();
+        let cut = 1 + BLOB_OVERHEAD + 1 + ZSTD_OVERHEAD + 5;
+        for piece in [1, 7, cut] {
+            let (got, r) = streamed(&bytes[..cut], piece);
+            assert_eq!(got, vec![(b, Some(b"x".to_vec()))]);
+            assert!(r.unwrap_err().to_string().contains("no end record"));
+        }
+        for n in 0..bytes.len() {
+            assert!(decode(&bytes[..n]).is_err(), "cut at {n}");
+        }
+    }
+
+    #[test]
+    fn a_zstd_record_belongs_to_version_2_answers_only() {
+        let mut v2 = Encoder::with_zstd();
+        v2.zstd(&Hash([1; 32]), 3, b"abc");
+        let mut v1 = v2.finish();
+        v1[0] = VERSION;
+        let e = decode(&v1).unwrap_err().to_string();
+        assert!(e.contains("unknown record tag 3"), "{e}");
+        let (_, r) = streamed(&v1, 1);
+        assert!(r.unwrap_err().to_string().contains("unknown record tag 3"));
+        // Uploads stay version 1, whatever they hold.
+        let mut up = Encoder::with_zstd();
+        up.blob(&Hash::of_blob(b"a"), b"a");
+        let e = decode_upload(&up.finish(), 9).unwrap_err().to_string();
+        assert!(e.contains("unknown version 2"), "{e}");
+    }
+
+    #[test]
+    fn unpack_refuses_any_frame_that_is_not_exactly_the_blob() {
+        let t = text(10_000);
+        let f = pack(&t).unwrap();
+        let n = t.len() as u64;
+        let refuse = |frame: &[u8], len: u64, what: &str| {
+            let e = unpack(frame, len).unwrap_err().to_string();
+            assert!(e.contains(what), "{what}: {e}");
+        };
+        // Longer than it says: stops one byte past, never unpacks it all.
+        refuse(&f, 10, "past its length 10");
+        refuse(&f, n - 1, "past its length");
+        refuse(&f, n + 1, "not 10001");
+        let mut trailing = f.clone();
+        trailing.push(0);
+        refuse(&trailing, n, "bytes after the frame");
+        let mut two = f.clone();
+        two.extend_from_slice(&f);
+        refuse(&two, 2 * n, "bytes after the frame");
+        refuse(&f[..f.len() - 1], n, "not a whole zstd frame");
+        refuse(b"", 0, "not a whole zstd frame");
+        refuse(&noise(64), 64, "not a whole zstd frame");
+        // A frame damaged inside: framing intact, contents wrong.
+        let mut damaged = f.clone();
+        let mid = damaged.len() / 2;
+        damaged[mid] ^= 0xff;
+        let r = unpack(&damaged, n);
+        assert!(r.is_err() || r.unwrap() != t);
+        // A huge declared length allocates only what the frame gives.
+        assert!(unpack(&f, u64::MAX).is_err());
+    }
+
+    /// Version 2 framing is a wire format too.
+    #[test]
+    fn golden_bytes_of_version_2() {
+        let h = Hash([7; 32]);
+        let mut e = Encoder::with_zstd();
+        e.zstd(&h, 5, b"FRAME");
+        e.blob(&h, b"");
+        let mut want = vec![2, 3];
+        want.extend([7; 32]);
+        want.extend([0, 0, 0, 0, 0, 0, 0, 5]);
+        want.extend([0, 0, 0, 0, 0, 0, 0, 5]);
+        want.extend(b"FRAME");
+        want.extend([1]);
+        want.extend([7; 32]);
+        want.extend([0; 8]);
+        want.extend([0, 0, 0, 0, 2]);
+        assert_eq!(e.finish(), want);
     }
 }
