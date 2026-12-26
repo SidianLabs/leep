@@ -251,10 +251,13 @@ fn a_forced_checkout_decides_by_content_and_kind() {
         }
         let (_, err) = ok(wc.run(&["checkout", "main", "--force"]));
         assert_eq!(wc.disk(), main_tree(sparse, &also), "{case}");
-        let gone = if sparse {
-            "): src/g/two.txt\n"
-        } else {
-            "): out/g.txt, src/g/two.txt\n"
+        // Without an exec bit (Windows), four.txt holds what the cut-off
+        // target has, so it goes too.
+        let gone = match (sparse, cfg!(unix)) {
+            (true, true) => "): src/g/two.txt\n",
+            (false, true) => "): out/g.txt, src/g/two.txt\n",
+            (true, false) => "): src/g/four.txt, src/g/two.txt\n",
+            (false, false) => "): out/g.txt, src/g/four.txt, src/g/two.txt\n",
         };
         assert!(
             err.contains(&format!("the cut-off checkout of {cut} left")) && err.contains(gone),
@@ -269,42 +272,106 @@ fn a_forced_checkout_decides_by_content_and_kind() {
     }
 }
 
-/// On a disk that folds case, a file of the killed checkout's target
-/// spelled as one of the new target's is that file: it stays.
+/// On a disk that folds case, a file the killed checkout wrote under
+/// another spelling of one of the new target's files (its name or its
+/// folder's) goes like the rest it left, and the new target's file is
+/// written under its own spelling, whatever it held; one edited since
+/// stops the run before anything of the new target is written.
 #[test]
-fn a_spelling_of_the_new_targets_file_stays_where_case_folds() {
-    let mock = Mock::start();
-    let main = mock.seed(None, &[("src/foo.txt", "same\n", R)], &[]);
-    mock.seed_on(
-        "other",
-        Some(main),
-        &[
-            ("src/Foo.txt", "same\n", R),
-            ("src/g/one.txt", "one\n", R),
-            ("src/g/two.txt", "two\n", R),
-        ],
-        &["src/foo.txt"],
-    );
-    let (cache, dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-    let url = mock.url.clone();
-    ok(leep(cache.path(), dir.path())
-        .args(["--server", url.as_str(), "init", "."])
-        .output()
-        .unwrap());
-    let wc = Wc { mock, cache, dir };
-    if !wc.path(".LEEP").exists() {
-        eprintln!("skipped: this file system keeps case apart");
-        return;
+fn a_spelling_of_the_new_targets_file_goes_where_case_folds() {
+    let names = |dir: &std::path::Path| -> Vec<String> {
+        let mut v: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n != ".leep")
+            .collect();
+        v.sort();
+        v
+    };
+    // (the other target's spelling, what it holds there, edited after the kill)
+    for (spelled, body, edit) in [
+        ("src/Foo.txt", "same\n", false),
+        ("src/Foo.txt", "other\n", false),
+        ("Src/foo.txt", "same\n", false),
+        ("src/Foo.txt", "same\n", true),
+    ] {
+        let case = format!("{spelled} holding {body:?}, edited {edit}");
+        let mock = Mock::start();
+        let main = mock.seed(None, &[("src/foo.txt", "same\n", R)], &[]);
+        mock.seed_on(
+            "other",
+            Some(main),
+            &[
+                (spelled, body, R),
+                ("src/g/one.txt", "one\n", R),
+                ("src/g/two.txt", "two\n", R),
+            ],
+            &["src/foo.txt"],
+        );
+        let (cache, dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let url = mock.url.clone();
+        ok(leep(cache.path(), dir.path())
+            .args(["--server", url.as_str(), "init", "."])
+            .output()
+            .unwrap());
+        let wc = Wc { mock, cache, dir };
+        if !wc.path(".LEEP").exists() {
+            eprintln!("skipped: this file system keeps case apart");
+            return;
+        }
+        wc.killed_before_writing("other", &[], "src/g/two.txt");
+        let (top, name) = spelled.split_once('/').unwrap();
+        assert!(names(wc.dir.path()).contains(&top.to_string()), "{case}");
+        assert!(names(&wc.path(top)).contains(&name.to_string()), "{case}");
+        if edit {
+            fs::write(wc.path(spelled), "mine\n").unwrap();
+            let out = wc.run(&["checkout", "main", "--force"]);
+            assert!(!out.status.success(), "{case}");
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                err.contains(&format!("{spelled} is, on this disk")),
+                "{case}: {err}"
+            );
+            assert_eq!(
+                fs::read_to_string(wc.path(spelled)).unwrap(),
+                "mine\n",
+                "{case}"
+            );
+            assert!(names(&wc.path(top)).contains(&name.to_string()), "{case}");
+            continue;
+        }
+        let (_, err) = ok(wc.run(&["checkout", "main", "--force"]));
+        assert!(
+            err.contains(&format!("{spelled}, src/g/one.txt\n")),
+            "{case}: {err}"
+        );
+        assert_eq!(names(wc.dir.path()), ["src"], "{case}");
+        assert_eq!(names(&wc.path("src")), ["foo.txt"], "{case}");
+        assert_eq!(
+            fs::read_to_string(wc.path("src/foo.txt")).unwrap(),
+            "same\n",
+            "{case}"
+        );
+        let (out, _) = ok(wc.run(&["status"]));
+        assert!(out.contains("working copy clean"), "{case}: {out}");
     }
-    wc.killed_before_writing("other", &[], "src/g/two.txt");
-    let (_, err) = ok(wc.run(&["checkout", "main", "--force"]));
-    assert_eq!(
-        fs::read_to_string(wc.path("src/foo.txt")).unwrap(),
-        "same\n"
-    );
-    assert!(!err.contains("src/Foo.txt"), "{err}");
-    let (out, _) = ok(wc.run(&["status"]));
-    assert!(out.contains("working copy clean"), "{out}");
+}
+
+/// A forced checkout that also narrows the copy looks only inside the
+/// prefixes it leaves: a file the cut-off checkout wrote outside them stays
+/// and is not named among those it took away.
+#[test]
+fn a_narrowing_forced_checkout_looks_only_inside_its_prefixes() {
+    let (wc, cut) = repo(false, false);
+    let cut = cut.to_string();
+    wc.killed_before_writing(&cut, &[], "src/g/three.txt");
+    assert_eq!(wc.disk()["out/g.txt"], "outside\n");
+    let (_, err) = ok(wc.run(&["checkout", "main", "--force", "--prefix", "src"]));
+    assert!(err.contains("): src/g/four.txt, src/g/one.txt\n"), "{err}");
+    let named: Vec<&str> = err.lines().filter(|l| l.contains("cut-off")).collect();
+    assert!(named.iter().all(|l| !l.contains("out/g.txt")), "{err}");
+    assert_eq!(wc.disk()["out/g.txt"], "outside\n");
+    assert!(!wc.disk().contains_key("src/g/four.txt"));
 }
 
 /// Finishing the killed checkout, forced or not, is as before: its target's

@@ -8,3 +8,7 @@
   kept and named (twenty in the text; `--json` lists every one in
   `cut_off_removed` and `cut_off_kept`). If that target cannot be listed
   any more, a warning says its files may still be there.
+  On a disk that ignores case (macOS, Windows), a file it wrote under
+  another spelling of one of the new target's files goes too, and the new
+  target's file is written under its own spelling, so the next commit
+  records no rename.

@@ -3145,7 +3145,13 @@ server), and once more just before it is written:
   checkout of ID left, as it has them (`leep cat ID PATH` reads one back):
   ...`); one that differs, or cannot be read, is kept and named. Each line
   names twenty; `--json` lists every one in `cut_off_removed` and
-  `cut_off_kept`. They go before anything else is written, so one killed
+  `cut_off_kept`, each key only when there is something to list. Only
+  files inside the profile the command leaves are looked at. On a disk
+  that ignores case, a file of `ID` that is a file of the new target
+  spelled otherwise goes the same way, and the new target's file is then
+  written under its own spelling; if it holds anything else, the checkout
+  stops before it writes anything of the new target. They go before
+  anything else is written, so one killed
   among them is finished by the next run. If `ID`
   cannot be listed any more, a warning says its files may still be there,
   and the checkout goes on. Before, all of them stayed for the next commit
