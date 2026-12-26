@@ -422,7 +422,7 @@ fn the_stack_below_the_revision_is_named_before_anything_is_sent() {
         assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
         let err = text(&out.stderr);
         assert!(
-            err.contains("this lands 3 changesets that main does not have, newest first:"),
+            err.contains("3 changesets are not in main's history; this lands them, newest first,"),
             "{err}"
         );
         for (id, subject) in [(two, "x: two"), (one, "x: one"), (env.mine, "x: mine")] {
@@ -445,7 +445,10 @@ fn a_long_stack_names_twenty_then_counts_the_rest() {
     let out = env.run(&["--json", "land", &top.to_string(), "--ref", "main"]);
     assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
     let err = text(&out.stderr);
-    assert!(err.contains("this lands 25 changesets"), "{err}");
+    assert!(
+        err.contains("25 changesets are not in main's history"),
+        "{err}"
+    );
     assert!(err.contains("  and 5 more\n"), "{err}");
     assert_eq!(err.matches(" seed: x: ").count(), 20, "{err}");
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
@@ -524,7 +527,7 @@ fn a_revision_the_ref_already_holds_is_said_so() {
         text(&out.stderr)
     );
     assert!(
-        !text(&out.stderr).contains("this lands"),
+        !text(&out.stderr).contains("are not in main's history"),
         "{}",
         text(&out.stderr)
     );

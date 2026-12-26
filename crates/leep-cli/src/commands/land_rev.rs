@@ -105,12 +105,34 @@ pub fn run(
             )),
             false => e,
         };
+        let e = merge_refused(e, &stack, target);
         match land::outcome_unknown(&e, kept) {
             true => unknown_outcome(e, &land_id, id, target),
             false => e,
         }
     })?;
     answer(remote, &reply, id, want, target, &land_id, &stack)
+}
+
+/// A refused land whose listed stack holds a merge: the server replays a
+/// stack onto a moved head only without merges, so the way on is a new
+/// merge of the target into the branch, made where the branch is worked on.
+fn merge_refused(e: CliError, stack: &Stack, target: &str) -> CliError {
+    let merge = stack.members.iter().find(|m| m.parents.len() > 1);
+    let (Some(m), Some(400)) = (merge, e.http_status()) else {
+        return e;
+    };
+    let way = format!(
+        "{} in the list above is a merge, and {target} has moved past what it merged: in a \
+         working copy of the branch, `leep merge {target}`, land that on the branch's ref, \
+         and land its new tip",
+        short(m.id)
+    );
+    let hint = match e.hint() {
+        Some(h) => format!("{h}. {way}"),
+        None => way,
+    };
+    e.with_hint(hint)
 }
 
 /// `--land-id` as the server takes it: 32 to 64 lowercase hex digits.
@@ -145,9 +167,11 @@ fn unknown_outcome(e: CliError, land_id: &LandId, id: ChangesetId, target: &str)
     e.with_hint(hint).with_land_id(land_id)
 }
 
-/// The changesets a land of a revision takes with it, newest first: its
-/// first-parent chain down to where that joins the target's history, as
-/// the server walks it (`land_stack.rs`).
+/// The changesets of a revision's first-parent chain that are not in the
+/// target's history, newest first, down to where the chain joins it. The
+/// server (`land_stack.rs`) stops sooner at one the target already has as
+/// a copy (landed rebased) and lands only those above it; finding that
+/// would cost a request per changeset, so the list says it instead.
 struct Stack {
     members: Vec<LogSummaryEntry>,
     /// The chain went on past the log page: there are more than `members`.
@@ -166,7 +190,10 @@ impl Stack {
             true => format!("more than {n} changesets"),
             false => format!("{n} changesets"),
         };
-        eprintln!("this lands {count} that {target} does not have, newest first:");
+        eprintln!(
+            "{count} are not in {target}'s history; this lands them, newest first, except \
+             one {target} already has as a copy and those below it:"
+        );
         for e in self.members.iter().take(NAMED) {
             eprintln!(
                 "  {} {}: {}",

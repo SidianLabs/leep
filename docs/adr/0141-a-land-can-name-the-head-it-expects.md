@@ -210,14 +210,17 @@ an id. Everything else in the table above holds; `--expect-*` stay the
 way to land only on a head that was checked.
 - `--ref` is always required and nothing is guessed: a missing ref is
   exit 4 without `--create`, even `main` of an empty repository.
-- Before anything is sent (and with `--check`), the CLI reads what lands
-  with REV, its first-parent chain down to where that joins REF's history,
-  as `land_stack.rs` walks it: one log page of REV (1000 entries, a small
+- Before anything is sent (and with `--check`), the CLI reads the
+  changesets of REV's first-parent chain that are not in REF's history,
+  down to where the chain joins it: one log page of REV (1000 entries, a small
   read), the merge base of REV and the head, and, when the chain does not
   hold that base (the branch merged REF), the first member the head holds,
   found by halving with merge-base requests. More than REV alone is listed
   on stderr, at most 20 with author and subject, then a count; `--json`
-  has `stack`. If any of those reads fails, nothing is sent. A REV that
+  has `stack`. `land_stack.rs` stops sooner, at a member REF already has
+  as a copy (a rebased land), and lands only those above it; finding that
+  here would cost a request per member, so the list says what is true of
+  it (not in REF's history) and that a copy is not landed again. If any of those reads fails, nothing is sent. A REV that
   shares no history with REF is refused: it would replay all of its
   history onto REF.
 - Land ids: each run makes one, unless `--land-id` gives it (32 to 64

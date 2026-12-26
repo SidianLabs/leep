@@ -1329,11 +1329,16 @@ touches it.
 - `REV` is read once; a name is said beside the id it was read as
   (`landing 1a2b3c4d5e6f (review/x) on main`), and only that id is sent. To
   land exactly what was checked, use `--expect-parent` (below).
-- Before anything is sent, also with `--check`, it says on stderr what
-  lands with `REV`: its first-parent chain down to where that joins `REF`'s
-  history, which may be other people's unlanded work. More than one is
-  listed, newest first, each with its author and subject, at most 20, then
-  a count. If that cannot be read, nothing is sent. A revision that shares
+- Before anything is sent, also with `--check`, it says on stderr which
+  changesets of `REV`'s first-parent chain are not in `REF`'s history,
+  down to where the chain joins it: they may be other people's unlanded
+  work. More than one is listed, newest first, each with its author and
+  subject, at most 20, then a count. The land takes them all except one
+  `REF` already has as a copy (landed rebased) and those below it, where
+  the server stops; the list does not look for copies, so it may name
+  more than lands. A list holding a merge lands only on the head it
+  merged: once `REF` moved past that, the server refuses (exit 1) and the
+  hint names the merge and says to merge `REF` into the branch again. If that cannot be read, nothing is sent. A revision that shares
   no history with `REF` is refused (exit 1); one `REF` already holds lands
   nothing: `REF already holds ID; it did not move`, exit 0.
 - Each run sends a new land id unless `--land-id ID` gives one (32 to 64
@@ -1344,7 +1349,8 @@ touches it.
   lands once. When an answer is lost (a timeout, a dropped connection, a
   5xx after the resends of the run), the error names the run's land id in
   its hint and as `land_id` in `--json`: run the same command with it.
-  `--json` has `land_id` on success too, with `stack`, the ids listed.
+  `--json` has `land_id` on success too, with `stack`, the ids listed (as
+  above, those not in `REF`'s history).
 - A rerun without the id has only the server's own check: if `REF`
   already holds the revision, the answer is `REF already holds ID`, exit 0,
   as above. A copy the server rebased is found only while it is near the

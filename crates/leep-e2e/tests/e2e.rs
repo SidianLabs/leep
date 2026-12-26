@@ -4167,7 +4167,7 @@ fn a_revision_lands_from_an_empty_folder_and_its_land_id_answers_again() {
     assert_ok(&out, "the first land");
     let err = stderr(&out);
     assert!(
-        err.contains("this lands 2 changesets that main does not have"),
+        err.contains("2 changesets are not in main's history"),
         "{err}"
     );
     assert!(err.contains("x: two") && err.contains("x: three"), "{err}");
@@ -4193,4 +4193,170 @@ fn a_revision_lands_from_an_empty_folder_and_its_land_id_answers_again() {
         .filter(|e| e["land_id"] == id)
         .count();
     assert_eq!(lands, 1, "{log}");
+}
+
+/// The ids `leep land REV` lists are the ones the real server lands, on a
+/// main that moved meanwhile; and when one of them already landed as a
+/// rebased copy, the server lands only those above it, which the list
+/// says it may (ADR 0141, amendment of 2026-12-26).
+#[test]
+fn a_revisions_listed_stack_is_what_lands_and_a_landed_copy_is_left_out() {
+    let tmp = tempfile::tempdir().unwrap();
+    let stores = Stores::sqlite(tmp.path());
+    let server = Server::start(&stores, tmp.path());
+    let c = Client::new(&server.url, &tmp.path().join("cache"));
+    let (a, m, ci) = (
+        tmp.path().join("a"),
+        tmp.path().join("m"),
+        tmp.path().join("ci"),
+    );
+    for d in [&a, &m, &ci] {
+        std::fs::create_dir(d).unwrap();
+    }
+    c.ok(&a, &["init"]);
+    write(&a, "g.txt", "1\n");
+    c.ok(&a, &["commit", "-m", "base"]);
+    c.ok(&a, &["land", "--ref", "main"]);
+    c.ok(&m, &["init"]);
+    let head = |r: &str| {
+        c.json(&ci, &["log", "-n", "1", r])["entries"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    // Subjects on main above `from`, newest first.
+    let above = |from: &str| -> Vec<String> {
+        let log = c.json(&ci, &["log", "-n", "50", "main"]);
+        log["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .take_while(|e| e["id"] != from)
+            .map(|e| {
+                e["changeset"]["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string()
+            })
+            .collect()
+    };
+    let move_main = |name: &str| {
+        c.ok(&m, &["sync"]);
+        write(&m, name, "m\n");
+        c.ok(&m, &["commit", "-m", &format!("m: {name}")]);
+        c.ok(&m, &["land", "--ref", "main"]);
+    };
+
+    // A stack of three on a main that moved: the listed three land.
+    c.ok(&a, &["switch", "-c", "review/s"]);
+    for i in 1..=3 {
+        write(&a, &format!("s{i}.txt"), "s\n");
+        c.ok(&a, &["commit", "-m", &format!("s{i}")]);
+    }
+    c.ok(&a, &["land", "--ref", "review/s"]);
+    let tip = head("review/s");
+    move_main("m1.txt");
+    let before = head("main");
+    let v = c.json(&ci, &["land", &tip, "--ref", "main"]);
+    assert_eq!(v["status"], "landed", "{v}");
+    let listed: Vec<String> = v["stack"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|id| {
+            let s = id.as_str().unwrap();
+            c.json(&ci, &["log", "-n", "1", s])["entries"][0]["changeset"]["message"]
+                .as_str()
+                .unwrap()
+                .trim()
+                .to_string()
+        })
+        .collect();
+    assert_eq!(listed, ["s3", "s2", "s1"], "{v}");
+    assert_eq!(above(&before), listed, "the listed changesets landed");
+
+    // D-B-C-A with B landed alone as a rebased copy B': the list names
+    // A, C and B; the server lands C and A only.
+    c.ok(&a, &["switch", "main"]);
+    c.ok(&a, &["switch", "-c", "review/p"]);
+    for s in ["b", "c", "x"] {
+        write(&a, &format!("{s}.txt"), "p\n");
+        c.ok(&a, &["commit", "-m", &format!("p: {s}")]);
+    }
+    c.ok(&a, &["land", "--ref", "review/p"]);
+    let tip = head("review/p");
+    let b = c.json(&ci, &["log", "-n", "3", &tip])["entries"][2]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    move_main("m2.txt");
+    let out = c.run(&ci, &["land", &b, "--ref", "main"]);
+    assert_ok(&out, "B alone, rebased");
+    move_main("m3.txt");
+    let before = head("main");
+    let out = c.run(&ci, &["land", &tip, "--ref", "main"]);
+    assert_ok(&out, "the rest");
+    let err = stderr(&out);
+    assert!(
+        err.contains("3 changesets are not in main's history")
+            && err.contains("except one main already has as a copy"),
+        "{err}"
+    );
+    assert_eq!(above(&before), ["p: x", "p: c"], "B' is not landed again");
+}
+
+/// A branch that merged main lands its own chain; once main moved past
+/// the merged head, the real server refuses a stack holding a merge, and
+/// the refusal reads well after the list.
+#[test]
+fn a_revision_whose_stack_holds_a_merge_is_refused_on_a_moved_main() {
+    let tmp = tempfile::tempdir().unwrap();
+    let stores = Stores::sqlite(tmp.path());
+    let server = Server::start(&stores, tmp.path());
+    let c = Client::new(&server.url, &tmp.path().join("cache"));
+    let (a, m, ci) = (
+        tmp.path().join("a"),
+        tmp.path().join("m"),
+        tmp.path().join("ci"),
+    );
+    for d in [&a, &m, &ci] {
+        std::fs::create_dir(d).unwrap();
+    }
+    c.ok(&a, &["init"]);
+    write(&a, "g.txt", "1\n");
+    c.ok(&a, &["commit", "-m", "base"]);
+    c.ok(&a, &["land", "--ref", "main"]);
+    c.ok(&m, &["init"]);
+    c.ok(&a, &["switch", "-c", "review/m"]);
+    write(&a, "x.txt", "x\n");
+    c.ok(&a, &["commit", "-m", "x: own"]);
+    write(&m, "m1.txt", "m\n");
+    c.ok(&m, &["commit", "-m", "m: one"]);
+    c.ok(&m, &["land", "--ref", "main"]);
+    c.ok(&a, &["merge", "main"]);
+    c.ok(&a, &["land", "--ref", "review/m"]);
+    write(&m, "m2.txt", "m\n");
+    c.ok(&m, &["commit", "-m", "m: two"]);
+    c.ok(&m, &["land", "--ref", "main"]);
+    let tip = c.json(&ci, &["log", "-n", "1", "review/m"])["entries"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let before = c.json(&ci, &["log", "-n", "1", "main"])["entries"][0]["id"].clone();
+    let out = c.run(&ci, &["land", &tip, "--ref", "main"]);
+    let err = stderr(&out);
+    assert_ne!(out.status.code(), Some(0), "{err}");
+    assert!(
+        err.contains("2 changesets are not in main's history"),
+        "{err}"
+    );
+    // After the list, the refusal says which one is the merge and the way on.
+    assert!(
+        err.contains("in the list above is a merge") && err.contains("`leep merge main`"),
+        "{err}"
+    );
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    let after = c.json(&ci, &["log", "-n", "1", "main"])["entries"][0]["id"].clone();
+    assert_eq!(before, after, "nothing landed");
 }

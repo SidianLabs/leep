@@ -346,7 +346,6 @@ impl CliError {
         self.left_partly
     }
 
-    /// Name the kinds of credentials held back (`held_back` in `--json`).
     /// Name the land id that sending the land again needs.
     pub fn with_land_id(mut self, id: impl ToString) -> Self {
         self.origin_mut().land_id = Some(id.to_string());
@@ -357,6 +356,7 @@ impl CliError {
         self.origin.as_ref()?.land_id.as_deref()
     }
 
+    /// Name the kinds of credentials held back (`held_back` in `--json`).
     pub fn with_held_back(mut self, kinds: Vec<String>) -> Self {
         self.origin_mut().held_back = kinds;
         self
