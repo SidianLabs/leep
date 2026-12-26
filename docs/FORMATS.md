@@ -2687,6 +2687,19 @@ target). While it is set, a plain
 that rewrites the file drops it, which only lifts the refusal. Nothing is
 sent to the server.
 
+## Restack origin (optional client state field, no server change)
+
+`.leep/state.json` gains the optional `restacked_from`: `{branch, from,
+tip}`, the ref the last `leep restack` made, the ref it copied the
+commits of, and `from`'s tip then, set when the new ref is made. While the
+working copy's target is `branch` and the server says `from` is still at
+`tip`, a `review_ref` notice about `from` is left out of what is shown (a
+held one stays held). `tip` is optional; without it nothing is left out.
+`leep branch -d`/`-D` of either ref, and `leep branch` or `leep switch -c`
+making a branch of either name, clear the field. Absent means none; an
+older leep ignores it, and one that rewrites the file drops it, which only
+lets that notice through again. Nothing is sent to the server.
+
 ## Open sparse operations (optional client state fields, no server change)
 
 `.leep/state.json`'s `overlaying` gains the optional `sparse`, written by a

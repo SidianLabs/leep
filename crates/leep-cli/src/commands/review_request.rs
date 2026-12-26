@@ -633,8 +633,9 @@ pub fn reviewer_line(name: &str, live: &[leep_core::api::SessionEntry]) -> Strin
         .collect();
     if live.is_empty() {
         return format!(
-            "  principal {name:?} has no live session: the request waits in its inbox until an \
-             agent with that token looks (`leep who --principal {} --all`)",
+            "  principal {name:?} has nothing open in Leep now: the request waits until whoever \
+             uses that token runs `leep review inbox` (`leep who --principal {} --all` lists its \
+             sessions)",
             one_line(name)
         );
     }
@@ -1223,7 +1224,9 @@ mod tests {
         };
         let line = reviewer_line("chrome-1", &[]);
         assert!(
-            line.contains("principal \"chrome-1\" has no live session"),
+            line.contains("principal \"chrome-1\" has nothing open in Leep now")
+                && line.contains("whoever uses that token runs `leep review inbox`")
+                && !line.contains("agent"),
             "{line}"
         );
         let line = reviewer_line(

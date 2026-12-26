@@ -226,7 +226,7 @@ fn relative_to(here: &[String], path: &str) -> String {
 
 /// `word` as one word for a POSIX shell: as it is when it holds only
 /// characters no shell treats specially, else in single quotes.
-fn shell_word(word: &str) -> String {
+pub(crate) fn shell_word(word: &str) -> String {
     let plain = !word.is_empty()
         && word
             .bytes()
