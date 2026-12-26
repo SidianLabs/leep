@@ -113,11 +113,10 @@ pub fn run(ctx: &mut Ctx, args: &ResetArgs) -> Result<i32> {
         ctx,
         old,
         target,
-        args.hard,
+        args.hard.then_some(&left),
         &discarded,
         &kept,
         after.entries.len(),
-        &left,
     )?;
     Ok(0)
 }
@@ -194,18 +193,21 @@ fn report(
     ctx: &Ctx,
     old: ChangesetId,
     new: ChangesetId,
-    hard: bool,
+    // With `--hard`, what moving the files did.
+    moved: Option<&crate::materialize::Stats>,
     discarded: &[String],
     kept: &[String],
     pending: usize,
-    left: &crate::materialize::Stats,
 ) -> Result<()> {
+    let hard = moved.is_some();
     if ctx.json {
         let mut out = serde_json::json!({
             "base": new, "previous": old, "hard": hard,
             "discarded": discarded, "kept": kept, "uncommitted": pending,
         });
-        super::checkout::left_fields(&mut out, left);
+        if let Some(m) = moved {
+            super::checkout::left_fields(&mut out, m);
+        }
         return print_json(&out);
     }
     for p in discarded {

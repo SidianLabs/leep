@@ -505,7 +505,7 @@ fn the_text_names_twenty_and_json_lists_every_left_file() {
         let (_, err) = ok(wc.run(&args));
         let shown = names[..20].join(", ");
         assert!(
-            err.contains(&format!("removed 24 files that the cut-off checkout of"))
+            err.contains("removed 24 files that the cut-off checkout of")
                 && err.contains(&format!("): {shown} and 4 more\n")),
             "reset {reset}: {err}"
         );
