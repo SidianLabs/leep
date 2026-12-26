@@ -4,7 +4,7 @@
 //! Every file is replaced through a temp file and rename, so a path is either
 //! untouched or fully restored. Only the paths printed are changed.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
@@ -406,6 +406,24 @@ pub(crate) fn holds(disk: Option<Seen>, want: Option<(Hash, Option<FileKind>)>) 
     }
 }
 
+/// Whether a file read from disk as `disk` holds `want`, on a system that
+/// keeps file kinds or not ([`crate::materialize::same_kind_where`]).
+fn holds_where(disk: Seen, want: &FileInfo, keeps_kinds: bool) -> bool {
+    disk.content == want.content
+        && crate::materialize::same_kind_where(disk.kind, want.kind, keeps_kinds)
+}
+
+/// Whether `q`, a tracked path, is among a `--source` restore's paths:
+/// in the revision's files, or tracked within `specs`.
+fn candidates_has(
+    target: &BTreeMap<String, FileInfo>,
+    tracked: &BTreeMap<String, crate::state::FileState>,
+    specs: &[String],
+    q: &str,
+) -> bool {
+    target.contains_key(q) || (tracked.contains_key(q) && specs.iter().any(|s| within(q, s)))
+}
+
 /// Whether the disk (`now`, as [`on_disk`] gives it) still holds what a
 /// plan saw there (`seen`): a folder where nothing was seen passes, as
 /// `in_the_way` vetted it and only an empty one is removed.
@@ -508,25 +526,74 @@ fn from_source(
         )
         .collect();
 
+    // Where the disk ignores case, a tracked file by its folded name: a
+    // path found on disk under another spelling of a tracked file is that
+    // file, not an ignored one.
+    let folded: HashMap<String, &str> = if crate::status::folds_case(&ctx.wc.root) {
+        ctx.wc
+            .state
+            .files
+            .keys()
+            .map(|q| (q.to_lowercase(), q.as_str()))
+            .collect()
+    } else {
+        HashMap::new()
+    };
     // Each path with what the plan saw on disk, looked at again just
-    // before its write.
-    let mut plan: Vec<(String, Option<FileInfo>, Option<Seen>)> = Vec::new();
+    // before its write, and whether that holds work nothing else has.
+    let mut plan: Vec<(String, Option<FileInfo>, Option<Seen>, bool)> = Vec::new();
     let mut blocked = Vec::new();
-    // Files status does not list and leep does not track (ignored ones),
-    // which this restore writes over: the user's only copy, like a new file.
-    let mut unlisted: HashSet<String> = HashSet::new();
+    // A folder there is checked by `in_the_way` below.
+    let look =
+        |p: &str| -> Result<Option<Seen>> { Ok(on_disk(&ctx.wc, p)?.filter(|d| *d != Seen::DIR)) };
     for p in candidates {
         let want = target.get(&p).cloned();
         let tracked = ctx.wc.state.files.get(&p);
         let entry = entry_of.get(p.as_str());
-        let now: Option<Seen> = match (entry, tracked) {
-            (Some(e), _) if e.change == Change::Deleted => None,
-            (Some(e), _) => e.now.as_ref().or(tracked).map(Seen::of),
-            (None, Some(t)) => Some(Seen::of(t)),
-            // A folder there is checked by `in_the_way` below.
-            (None, None) => on_disk(&ctx.wc, &p)?.filter(|d| *d != Seen::DIR),
+        let other_spelling = folded
+            .get(&p.to_lowercase())
+            .copied()
+            .filter(|q| *q != p && tracked.is_none() && entry.is_none());
+        // What is there; whether writing over it loses work; whether that
+        // work is a new file (the user's only copy, refused without
+        // `--force`); and whether it was read from disk, not from status.
+        let (now, lost, new, from_disk) = match (entry, tracked, other_spelling) {
+            (Some(e), _, _) if e.change == Change::Deleted => (None, false, false, false),
+            // A conflicted path with nothing on disk: status has no `now`.
+            (Some(e), _, _) if e.now.is_none() => {
+                let d = look(&p)?;
+                (d, d.is_some(), d.is_some() && tracked.is_none(), true)
+            }
+            (Some(e), _, _) => (e.now.as_ref().map(Seen::of), true, tracked.is_none(), false),
+            (None, Some(t), _) => (Some(Seen::of(t)), false, false, false),
+            // That tracked file goes first in this restore, so nothing is
+            // there once it is gone.
+            (None, None, Some(q)) if candidates_has(&target, &ctx.wc.state.files, specs, q) => {
+                (None, false, false, false)
+            }
+            // Otherwise this write goes over that file, as status saw it.
+            (None, None, Some(q)) => match entry_of.get(q) {
+                Some(e) if e.change == Change::Deleted => {
+                    let d = look(&p)?;
+                    (d, d.is_some(), d.is_some(), true)
+                }
+                Some(e) => match &e.now {
+                    Some(n) => (Some(Seen::of(n)), true, false, false),
+                    None => {
+                        let d = look(&p)?;
+                        (d, d.is_some(), false, true)
+                    }
+                },
+                None => (ctx.wc.state.files.get(q).map(Seen::of), false, false, false),
+            },
+            // Neither tracked nor listed: an ignored file, if anything.
+            (None, None, None) => {
+                let d = look(&p)?;
+                (d, d.is_some(), d.is_some(), true)
+            }
         };
         let same = match (&want, now) {
+            (Some(w), Some(n)) if from_disk => holds_where(n, w, cfg!(unix)),
             (Some(w), Some(n)) => w.content == n.content && w.kind == n.kind,
             (None, None) => true,
             _ => false,
@@ -534,8 +601,7 @@ fn from_source(
         if same {
             continue;
         }
-        // A new file that `--source` would replace is the user's only copy.
-        if tracked.is_none() && now.is_some() {
+        if new {
             if want.is_none() {
                 continue;
             }
@@ -543,11 +609,8 @@ fn from_source(
                 blocked.push(p.clone());
                 continue;
             }
-            if entry.is_none() {
-                unlisted.insert(p.clone());
-            }
         }
-        plan.push((p, want, now));
+        plan.push((p, want, now, lost));
     }
     if !blocked.is_empty() {
         return Err(CliError::user(format!(
@@ -561,36 +624,33 @@ fn from_source(
     // files this restore removes, unchanged since the base.
     let going: HashSet<&str> = plan
         .iter()
-        .filter(|(p, w, _)| {
+        .filter(|(p, w, _, _)| {
             w.is_none() && ctx.wc.state.files.contains_key(p) && !entry_of.contains_key(p.as_str())
         })
-        .map(|(p, _, _)| p.as_str())
+        .map(|(p, _, _, _)| p.as_str())
         .collect();
     let writes: Vec<&str> = plan
         .iter()
-        .filter(|(_, w, _)| w.is_some())
-        .map(|(p, _, _)| p.as_str())
+        .filter(|(_, w, _, _)| w.is_some())
+        .map(|(p, _, _, _)| p.as_str())
         .collect();
     in_the_way(&ctx.wc, &writes, &going, AGAIN)?;
-    for (_, w, _) in &plan {
+    for (_, w, _, _) in &plan {
         if let Some(w) = w {
             ctx.cache.fetch(&ctx.client, &w.content)?;
         }
     }
     // Removals first, so a folder they empty is gone before a file is
     // written where it stood.
-    plan.sort_by_key(|(_, w, _)| w.is_some());
+    plan.sort_by_key(|(_, w, _, _)| w.is_some());
 
     let mut done = Discarded::default();
     // A path status saw changed, whose content is on disk, holds work this
     // write or removal throws away.
-    let lost = |p: &str| {
-        entry_of.get(p).is_some_and(|e| e.change != Change::Deleted) || unlisted.contains(p)
-    };
     let throws: Vec<(&str, crate::saved::Did)> = plan
         .iter()
-        .filter(|(p, _, _)| lost(p))
-        .map(|(p, w, _)| {
+        .filter(|(_, _, _, lost)| *lost)
+        .map(|(p, w, _, _)| {
             let did = match w {
                 Some(_) => crate::saved::Did::Overwrote,
                 None => crate::saved::Did::Deleted,
@@ -601,7 +661,7 @@ fn from_source(
     let kept = keep_for(ctx, "restore", throws, KeepFirst::Yes { discard_unkept })?;
     done.note_kept(&kept);
     let result = (|| -> Result<()> {
-        for (p, want, seen) in &plan {
+        for (p, want, seen, lost) in &plan {
             let abs = ctx.wc.abs_for_write(p)?;
             crate::materialize::test_hook::before_write(p);
             kept.check(&ctx.wc.root, p)?;
@@ -626,7 +686,7 @@ fn from_source(
                     done.removed.push(p.clone());
                 }
             }
-            if lost(p) {
+            if *lost {
                 done.discarded.push(p.clone());
             }
             ctx.wc.state.conflicts.retain(|c| c != p);
@@ -829,6 +889,49 @@ fn deleted_line(n: usize) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An ignored file holding what `--source` would write is left alone
+    /// where the system keeps no executable bit, though the revision has
+    /// the file executable; where it keeps one, the bit is a difference.
+    /// A link found on disk matches only a link.
+    #[test]
+    fn a_file_read_from_disk_matches_by_content_and_same_kind() {
+        let h = Hash::of_blob(b"x\n");
+        let want = |kind| FileInfo {
+            path: leep_core::RepoPath::new("a").unwrap(),
+            content: h,
+            kind,
+            size: 2,
+        };
+        let seen = |kind| Seen { content: h, kind };
+        assert!(holds_where(
+            seen(FileKind::Regular),
+            &want(FileKind::Executable),
+            false
+        ));
+        assert!(!holds_where(
+            seen(FileKind::Regular),
+            &want(FileKind::Executable),
+            true
+        ));
+        // A link found there is a link; a plain file may hold a link's
+        // target where links are written as files.
+        assert!(!holds_where(
+            seen(FileKind::Symlink),
+            &want(FileKind::Regular),
+            false
+        ));
+        assert!(holds_where(
+            seen(FileKind::Executable),
+            &want(FileKind::Executable),
+            true
+        ));
+        let other = Seen {
+            content: Hash::of_blob(b"y\n"),
+            kind: FileKind::Regular,
+        };
+        assert!(!holds_where(other, &want(FileKind::Regular), false));
+    }
 
     /// A link to a folder found in a folder being cleared is not entered:
     /// clearing stops, and the link and what it points at are kept.

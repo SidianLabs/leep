@@ -257,15 +257,12 @@ fn now_at(ctx: &Ctx, e: &saved::Entry, dirty: &HashMap<&str, status::Change>) ->
         Ok(md) if md.is_dir() => Now::Folder,
         Ok(md) => {
             let f = status::scan_file(&abs, &md, None)?;
+            // Where the disk ignores case, the file found may be a tracked
+            // one spelled otherwise: it is that file.
+            let tracked = tracked_as(ctx, &e.path);
             if f.content == e.hash && crate::materialize::same_kind(f.kind, e.kind.file_kind()) {
                 Now::Same
-            } else if ctx
-                .wc
-                .state
-                .files
-                .get(&e.path)
-                .is_some_and(|b| b.content == f.content)
-                && !dirty.contains_key(e.path.as_str())
+            } else if tracked.is_some_and(|(q, b)| b.content == f.content && !dirty.contains_key(q))
             {
                 Now::Clean
             } else {
@@ -273,6 +270,24 @@ fn now_at(ctx: &Ctx, e: &saved::Entry, dirty: &HashMap<&str, status::Change>) ->
             }
         }
     })
+}
+
+/// The tracked file at `path`: by that name, or, where the disk ignores
+/// case, by another spelling of it.
+fn tracked_as<'a>(ctx: &'a Ctx, path: &'a str) -> Option<(&'a str, &'a crate::state::FileState)> {
+    if let Some(b) = ctx.wc.state.files.get(path) {
+        return Some((path, b));
+    }
+    if !status::folds_case(&ctx.wc.root) {
+        return None;
+    }
+    let low = path.to_lowercase();
+    ctx.wc
+        .state
+        .files
+        .iter()
+        .find(|(q, _)| q.to_lowercase() == low)
+        .map(|(q, b)| (q.as_str(), b))
 }
 
 fn restore(ctx: &mut Ctx, a: &RestoreArgs) -> Result<i32> {

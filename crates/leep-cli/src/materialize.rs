@@ -1580,7 +1580,7 @@ pub(crate) fn same_kind(found: FileKind, left: FileKind) -> bool {
 /// [`same_kind`] on a system that keeps file kinds or not. One that does
 /// not (Windows) keeps no exec bit and writes a link as a plain file
 /// holding its target, so a plain file found there matches any kind.
-fn same_kind_where(found: FileKind, left: FileKind, keeps_kinds: bool) -> bool {
+pub(crate) fn same_kind_where(found: FileKind, left: FileKind, keeps_kinds: bool) -> bool {
     found == left || (!keeps_kinds && found != FileKind::Symlink)
 }
 

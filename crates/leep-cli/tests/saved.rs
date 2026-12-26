@@ -49,6 +49,11 @@ impl Leep {
             );
             mock.seed(Some(base), &[("a.txt", "ours\n", FileKind::Regular)], &[]);
         }
+        Leep::cloned(mock)
+    }
+
+    /// A working copy cloned from `mock`'s `main`.
+    fn cloned(mock: Mock) -> Leep {
         let here = tempfile::tempdir().unwrap();
         let wc = here.path().join("wc");
         let l = Leep {
@@ -860,4 +865,38 @@ fn restore_from_a_revision_stops_at_a_clean_file_changed_meanwhile() {
     let out = child.wait_with_output().unwrap();
     assert_eq!(out.status.code(), Some(1));
     assert_eq!(l.read("a.txt"), "edited meanwhile\n");
+}
+
+/// A conflicted path whose file is gone (removed by hand, or a merge that
+/// kept the deletion): status has nothing on disk for it, and a restore
+/// from a revision writes it without stopping on a change it imagined.
+#[test]
+fn restore_from_a_revision_writes_a_conflicted_path_with_nothing_on_disk() {
+    let l = Leep::seeded(true);
+    let out = l.here(&["merge", "other"]);
+    assert_ne!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    fs::remove_file(l.wc.join("a.txt")).unwrap();
+    l.ok(&l.wc, &["restore", "--source", "other", "a.txt"]);
+    assert_eq!(l.read("a.txt"), "theirs\n");
+
+    // A path left unresolved with the deletion kept, as a sync or land
+    // that kept one side leaves it: tracked, listed unresolved, and gone.
+    let l = Leep::new();
+    fs::remove_file(l.wc.join("a.txt")).unwrap();
+    let at = l.wc.join(".leep/state.json");
+    let mut st: serde_json::Value = serde_json::from_slice(&fs::read(&at).unwrap()).unwrap();
+    st["unresolved"] = serde_json::json!(["a.txt"]);
+    fs::write(&at, serde_json::to_vec(&st).unwrap()).unwrap();
+    let v = l.json(&["status"]);
+    assert!(
+        v["changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["path"] == "a.txt" && c["status"] == "conflicted"),
+        "{v}"
+    );
+    let v = l.json(&["restore", "--source", "main", "a.txt"]);
+    assert_eq!(l.read("a.txt"), "committed\n");
+    assert_eq!(v["discarded"], serde_json::json!([]), "{v}");
 }
