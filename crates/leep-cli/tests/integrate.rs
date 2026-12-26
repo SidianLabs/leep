@@ -24,6 +24,7 @@ use leep_cli::error::CliError;
 use leep_cli::state::WorkCopy;
 use leep_cli::status::{status, Change};
 use leep_core::changeset::{EXTRA_REBASED_FROM, EXTRA_REVERT_OF};
+use leep_core::stdout::capture;
 use leep_core::{Changeset, ChangesetId, FileChange, FileKind, Hash, RepoPath};
 
 struct Env {
@@ -623,6 +624,33 @@ fn merge_abort_puts_back_what_the_merge_wrote_and_keeps_other_edits() {
     write(&ctx, "b.txt", "b\n");
     // And the same merge can be started again.
     assert_eq!(merge::run(&mut ctx, &merge_args("feature")).unwrap(), 5);
+}
+
+/// A folder made where the merge wrote a conflicted file the base has: the
+/// abort keeps it, and says the file was not put back.
+#[test]
+fn merge_abort_names_a_folder_over_a_file_of_the_base() {
+    let mut env = Env::new();
+    let (mut ctx, _, _) = text_conflict(&mut env);
+    assert_eq!(merge::run(&mut ctx, &merge_args("feature")).unwrap(), 5);
+    fs::remove_file(ctx.wc.root.join("a.txt")).unwrap();
+    fs::create_dir(ctx.wc.root.join("a.txt")).unwrap();
+    write(&ctx, "a.txt/inner.txt", "mine\n");
+    let abort = MergeArgs {
+        abort: true,
+        ..Default::default()
+    };
+    let (r, out) = capture::output(|| merge::run(&mut ctx, &abort));
+    assert_eq!(r.unwrap(), 0);
+    assert!(
+        out.contains(
+            "A folder is there now where the base has a file, so the file was not put back: a.txt"
+        ),
+        "{out}"
+    );
+    assert!(!out.contains("did not write them"), "{out}");
+    assert_eq!(read(&ctx, "a.txt/inner.txt"), "mine\n");
+    assert!(ctx.wc.state.unresolved.is_empty() && ctx.wc.state.conflicts.is_empty());
 }
 
 #[test]
