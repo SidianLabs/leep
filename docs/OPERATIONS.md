@@ -2877,8 +2877,11 @@ credits and merge accumulators a replay holds can still pass its estimate
 for such versions, by at most 8 and 12 bytes a line (ADR 0065). A detached blame with no
 room waits, giving its `blame` read permit back while it does; an inline
 one, a line-log page and the warmer do not wait: the first two are refused
-with the class's 503, the warmer skips. A wait ends with 503 when nobody
-waits for the blame any more or the server stops. Watch
+with the class's 503, the warmer skips, asking before it reads either
+text. A wait ends with 503 when nobody waits for the blame any more or the
+server stops. A `verify` run in the server's process recomputes blames
+within the same budget, behind every blame; `leep-server verify`
+and the backup checks run in a process of their own without one. Watch
 `leep_blame_memory_reserved_bytes` against `leep_blame_memory_budget_bytes`
 and `leep_blame_memory_waits_total`; refusals count in
 `leep_read_class_shed_total{class="blame"}`. Raise the budget on a host

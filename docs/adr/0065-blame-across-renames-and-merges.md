@@ -175,7 +175,12 @@ answers computed the old way must not be served for the new semantics.
     estimate (one version per `blame` permit, dropped once counted), and
     a line-log page's top text, read to check the range before the page
     reserves, and counted in what it reserves (one version per request,
-    under its `blame` permit).
+    under its `blame` permit). The blame warmer reads nothing before it
+    has room: it estimates each pair from the two sizes, the old
+    version's lines (its cached blame has one per line) and the new
+    one's as its size over the old one's bytes per line, and reserves
+    that before it reads the two texts; once read, a pair past the
+    estimate takes the rest, if free, or is skipped.
   - **Small replays take nothing.** A replay estimated at 16 MiB or less
     reserves nothing, so a small blame never queues behind a large one.
     Its diffs run in groups that fit 16 MiB less its window's texts, or
@@ -214,6 +219,16 @@ answers computed the old way must not be served for the new semantics.
     no room at once. A line-log page (ADR 0144) reserves its estimate once,
     after its graph, and is refused with the class's `503` when there is
     no room, so it never holds weight while waiting for more.
+  - **verify waits behind every blame.** `verify` recomputes blame rows
+    in a repository of its own, which takes the caller's budget: the
+    server's, where both run in one process. Its replays wait outside the
+    semaphore's queue, as a queued waiter takes the memory given back
+    before anyone else may: each time a reservation is given back it
+    tries again, so it takes room only when it is free and no blame is
+    queued. While it waits it holds no reservation, no place in the
+    queue, no `blame` read permit and no flight slot (it is not a
+    request); the server stopping ends the wait. A steady stream of
+    blames can keep it waiting, which a background check may.
   - Refusals count in `leep_read_class_shed_total{class="blame"}`; waits
     in `leep_blame_memory_waits_total`; the budget and what is reserved
     are the gauges `leep_blame_memory_budget_bytes` and

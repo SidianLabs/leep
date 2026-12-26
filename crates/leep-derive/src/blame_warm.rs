@@ -219,6 +219,28 @@ impl Repo {
         let Some((_, (_, lines))) = self.newest_changer_blame(parent, path).await? else {
             return Ok(Extended::Missed);
         };
+        let old_lines = lines.len() as u64;
+        if old_lines > limits.lines as u64 {
+            return Ok(Extended::Skipped);
+        }
+        // Room is asked for before the texts are read, from the sizes, the
+        // old version's lines (its cached blame has one per line) and the
+        // new one's as its size over the old one's bytes per line: past
+        // what a small replay holds, it takes memory only if it is free
+        // now, as the warmer never queues in front of a request.
+        let estimate = |new_lines: u64| {
+            crate::blame_follow::pair_estimate(old.size + size, old_lines + new_lines, new_lines)
+        };
+        let bpl = (old.size / old_lines.max(1)).max(1);
+        let guess = size.div_ceil(bpl).min(limits.lines as u64).min(size);
+        let mut held = Vec::new();
+        let room = |need: u64, held: &mut Vec<_>| match &self.blame_memory {
+            Some(mem) => mem.top_up(need, held),
+            None => true,
+        };
+        if !room(estimate(guess), &mut held) {
+            return Ok(Extended::Skipped);
+        }
         let mut texts = self
             .read_contents(&[old.content, content])
             .await?
@@ -234,20 +256,11 @@ impl Repo {
         if past(old.size, &old_text) || past(size, &new_text) {
             return Ok(Extended::Skipped);
         }
-        // Past what a small replay holds, it takes memory only if it is
-        // free now: the warmer never queues in front of a request.
-        let need = crate::blame_follow::pair_estimate(
-            old.size + size,
-            (split_lines(&old_text).count() + split_lines(&new_text).count()) as u64,
-            split_lines(&new_text).count() as u64,
-        );
-        let _weight = match &self.blame_memory {
-            Some(mem) if need > crate::blame_follow::SMALL_REPLAY => match mem.try_reserve(need) {
-                Some(w) => Some(w),
-                None => return Ok(Extended::Skipped),
-            },
-            _ => None,
-        };
+        // The new version's lines were a guess: more than that take more,
+        // again only if it is free now.
+        if !room(estimate(split_lines(&new_text).count() as u64), &mut held) {
+            return Ok(Extended::Skipped);
+        }
         if split_lines(&old_text).count() != lines.len() {
             return Err(leep_core::Error::Storage(format!(
                 "cached blame of {path} at the newest changer below {parent} does not match its file"

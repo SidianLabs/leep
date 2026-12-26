@@ -1689,7 +1689,7 @@ async fn an_interrupted_blame_resumes_from_its_checkpoints() {
     assert_eq!(meta.blame_puts.load(Ordering::Relaxed), puts + 2);
 }
 
-/// Waits up to ten seconds for `cond`.
+/// Waits up to a minute for `cond`.
 async fn until(what: &str, cond: impl Fn() -> bool) {
     let deadline = std::time::Instant::now() + Duration::from_secs(60);
     while !cond() {
@@ -3182,5 +3182,176 @@ async fn a_queued_replay_is_not_passed_by_a_smaller_one() {
     assert_eq!(memory(&r).reserved(), 100 << 20);
     let later = memory(&r).try_reserve(50 << 20).expect("room once served");
     drop((weight, later));
+    assert_eq!(memory(&r).reserved(), 0);
+}
+
+/// Records which blobs a repo asks for.
+#[derive(Default)]
+struct AskedBlobs {
+    inner: MemoryBlobStore,
+    asked: std::sync::Mutex<std::collections::HashSet<leep_core::Hash>>,
+}
+
+#[async_trait::async_trait]
+impl leep_core::BlobStore for AskedBlobs {
+    async fn put_with_hash(&self, hash: leep_core::Hash, data: Bytes) -> leep_core::Result<()> {
+        self.inner.put_with_hash(hash, data).await
+    }
+    async fn get(&self, hash: &leep_core::Hash) -> leep_core::Result<Option<Bytes>> {
+        self.asked.lock().unwrap().insert(*hash);
+        self.inner.get(hash).await
+    }
+    async fn get_many(&self, hashes: &[leep_core::Hash]) -> leep_core::Result<Vec<Option<Bytes>>> {
+        self.asked.lock().unwrap().extend(hashes.iter().copied());
+        self.inner.get_many(hashes).await
+    }
+    async fn list_page(
+        &self,
+        after: Option<leep_core::Hash>,
+        limit: usize,
+    ) -> leep_core::Result<Vec<leep_core::BlobMeta>> {
+        self.inner.list_page(after, limit).await
+    }
+    async fn delete(&self, hash: &leep_core::Hash) -> leep_core::Result<()> {
+        self.inner.delete(hash).await
+    }
+}
+
+/// The warmer asks for room from the file sizes and the cached blame's
+/// lines before it reads the texts: with no room, a pass skips the file
+/// without reading either version. A pair estimated small but larger once
+/// read takes the rest only if it is free.
+#[tokio::test]
+async fn the_warmer_reads_no_text_without_room() {
+    let blobs = Arc::new(AskedBlobs::default());
+    let r = Repo::new(blobs.clone(), Arc::new(MemoryMetaStore::new())).with_blame_memory(256 << 20);
+    let old = short_lines("a", 200_000);
+    let root = commit(&r, &[], &[("f", Some(&old)), ("g", Some("g\n"))]).await;
+    r.meta().cas_ref("main", None, Some(root)).await.unwrap();
+    let (mut w, mut b) = warmers(&r);
+    warm_pass(&mut w, &mut b).await;
+    r.blame(root, &rp("f")).await.unwrap();
+    let all = memory(&r).try_reserve(256 << 20).unwrap();
+    let new = short_lines("b", 200_000);
+    let next = commit(&r, &[root], &[("f", Some(&new))]).await;
+    r.meta()
+        .cas_ref("main", Some(root), Some(next))
+        .await
+        .unwrap();
+    blobs.asked.lock().unwrap().clear();
+    let report = warm_pass(&mut w, &mut b).await;
+    assert_eq!((report.written, report.skipped), (0, 1));
+    let asked = blobs.asked.lock().unwrap().clone();
+    for text in [&old, &new] {
+        let h = leep_core::Hash::of_blob(text.as_bytes());
+        assert!(!asked.contains(&h), "a text was read without room");
+    }
+    drop(all);
+
+    // Room for the estimate, then the new version's lines are past it.
+    let mem = memory(&r);
+    let mut held = Vec::new();
+    assert!(mem.top_up(1 << 20, &mut held), "small: nothing taken");
+    assert!(held.is_empty());
+    assert!(mem.top_up(64 << 20, &mut held));
+    assert_eq!(mem.reserved(), 64 << 20);
+    assert!(mem.top_up(64 << 20, &mut held), "covered");
+    assert!(mem.top_up(100 << 20, &mut held));
+    assert_eq!(mem.reserved(), 100 << 20);
+    let rest = mem.try_reserve(156 << 20).unwrap();
+    assert!(!mem.top_up(101 << 20, &mut held), "nothing free");
+    assert_eq!(mem.reserved(), 256 << 20);
+    drop((held, rest));
+    let mut whole = Vec::new();
+    assert!(
+        mem.top_up(1 << 40, &mut whole),
+        "past the budget: all of it"
+    );
+    assert!(
+        mem.top_up(u64::MAX, &mut whole),
+        "the whole budget covers all"
+    );
+    assert_eq!(mem.reserved(), 256 << 20);
+}
+
+/// A background wait (verify's) holds no place in the semaphore's queue:
+/// memory free while it waits stays free to others, a replay queued after
+/// it is served first, and it takes room only when it is free. The server
+/// stopping ends it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_background_wait_takes_nothing_a_blame_needs() {
+    let r = repo_in_memory().with_blame_memory(256 << 20);
+    let mut bg = r.clone();
+    bg.blame_wait = Some(Arc::new(crate::blame_flight::Waiting::Background));
+    let most = memory(&r).try_reserve(200 << 20).unwrap();
+    let waiting = tokio::spawn({
+        let bg = bg.clone();
+        async move { bg.reserve_replay(120 << 20).await }
+    });
+    until("the background replay waits", || {
+        r.blame_memory_queued() == 1
+    })
+    .await;
+    let free = memory(&r)
+        .try_reserve(50 << 20)
+        .expect("what is free stays free to others");
+    drop(free);
+    let queued = tokio::spawn({
+        let r = r.clone();
+        async move { r.reserve_replay(150 << 20).await }
+    });
+    until("a replay queues behind it", || r.blame_memory_queued() == 2).await;
+    drop(most);
+    let first = queued.await.unwrap().unwrap().unwrap();
+    assert_eq!(memory(&r).reserved(), 150 << 20);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!waiting.is_finished(), "106 MiB free is not 120");
+    drop(first);
+    let got = waiting.await.unwrap().unwrap().unwrap();
+    assert_eq!(memory(&r).reserved(), 120 << 20);
+    assert_eq!(r.blame_memory_queued(), 0);
+
+    let stopped = tokio::spawn({
+        let bg = bg.clone();
+        async move { bg.reserve_replay(200 << 20).await }
+    });
+    until("it waits again", || r.blame_memory_queued() == 1).await;
+    r.stop_blame_waits();
+    let e = stopped
+        .await
+        .unwrap()
+        .err()
+        .expect("stopping ends the wait");
+    assert!(matches!(e, Error::Refused { .. }), "{e:?}");
+    assert_eq!(r.blame_memory_queued(), 0);
+    drop(got);
+}
+
+/// verify recomputes blame rows within the caller's budget, shared with
+/// it: with no room it waits, and runs once the memory is given back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn verify_recomputes_blames_within_the_shared_budget() {
+    let (r, top) = budget_repo().await;
+    r.meta().cas_ref("main", None, Some(top)).await.unwrap();
+    r.blame(top, &rp("big")).await.unwrap();
+    let all = memory(&r).try_reserve(256 << 20).unwrap();
+    let opts = crate::integrity::VerifyOptions {
+        full: true,
+        blame_recompute: crate::integrity::BlameRecompute::All,
+        ..Default::default()
+    };
+    let run = tokio::spawn({
+        let r = r.clone();
+        async move { crate::integrity::verify(&r, &opts, &crate::integrity::Quiet).await }
+    });
+    until("verify waits for room", || r.blame_memory_queued() == 1).await;
+    assert!(!run.is_finished());
+    drop(all);
+    let report = run.await.unwrap().unwrap();
+    assert!(
+        report.stats.blame_rows_recomputed >= 1,
+        "{:?}",
+        report.stats
+    );
     assert_eq!(memory(&r).reserved(), 0);
 }
