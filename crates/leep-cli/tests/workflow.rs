@@ -2076,6 +2076,7 @@ fn commit_refuses_to_split_a_merge_pick_or_land_resolution() {
         added: vec![],
         wrote: None,
         wrote_kinds: Default::default(),
+        temp: None,
     };
     ctx.wc.state.pick_in_progress = Some(pick);
     let e = commit_paths(&mut ctx, &["a.txt"], "m").unwrap_err();

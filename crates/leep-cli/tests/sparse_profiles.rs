@@ -593,3 +593,61 @@ fn a_plain_checkout_follows_the_profile_to_its_revision() {
     assert!(on_disk(&ctx, "docs/OTHER.md"));
     assert_eq!(ctx.wc.config.extra, ["docs/OTHER.md"]);
 }
+
+#[test]
+fn a_merge_stopped_on_a_conflict_commits_when_the_other_side_changed_the_profiles() {
+    use leep_cli::commands::commit::{self, CommitArgs};
+    use leep_cli::commands::merge::{self, MergeArgs};
+    let (mut env, b0) = Env::new(PROFILES);
+    let mut ctx = env.init(Some("cli"), &[]).unwrap();
+    let lib = "crates/cli/src/lib.rs";
+    fs::write(ctx.wc.abs(lib), "// mine\n").unwrap();
+    let mine = CommitArgs {
+        message: vec!["mine".into()],
+        author: Some("tester".into()),
+        ..Default::default()
+    };
+    commit::run(&mut ctx, &mine).unwrap();
+    // The other side: the same file, the profile grown, and a file outside.
+    let theirs = env.mock.seed(
+        Some(b0),
+        &[
+            (lib, "// theirs\n", REG),
+            (".leepprofiles", GROWN, REG),
+            ("docs/OTHER.md", "other, changed\n", REG),
+        ],
+        &[],
+    );
+    let args = MergeArgs {
+        rev: Some(theirs.to_string()),
+        author: Some("tester".into()),
+        ..Default::default()
+    };
+    assert_eq!(merge::run(&mut ctx, &args).unwrap(), 5);
+    // Not followed in the middle of the merge.
+    assert!(!ctx.wc.config.prefixes.contains(&"crates/store".to_string()));
+    assert_eq!(
+        fs::read_to_string(ctx.wc.abs(".leepprofiles")).unwrap(),
+        GROWN
+    );
+    fs::write(ctx.wc.abs(lib), "// both\n").unwrap();
+    let end = CommitArgs {
+        author: Some("tester".into()),
+        ..Default::default()
+    };
+    commit::run(&mut ctx, &end).unwrap();
+    let merged = ctx.wc.state.base.unwrap();
+    let text = |p: &str| {
+        let d = env.mock.data.lock().unwrap();
+        let f = d.files[&merged].get(p).cloned().unwrap();
+        String::from_utf8(d.blobs[&f.content].clone()).unwrap()
+    };
+    assert_eq!(text(lib), "// both\n");
+    assert_eq!(text(".leepprofiles"), GROWN);
+    assert_eq!(text("docs/OTHER.md"), "other, changed\n");
+    // The next move takes the grown profile.
+    checkout(&mut ctx, &checkout_args(None, false, &[], &[])).unwrap();
+    assert!(ctx.wc.config.prefixes.contains(&"crates/store".to_string()));
+    assert!(on_disk(&ctx, "crates/store/src/lib.rs"));
+    assert!(!on_disk(&ctx, "docs/OTHER.md"));
+}

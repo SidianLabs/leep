@@ -619,6 +619,7 @@ fn run(
     ctx.wc.state.merge_in_progress = None;
     ctx.wc.state.pick_in_progress = None;
     ctx.wc.state.resolving = None;
+    ctx.wc.state.sparse_open = None;
     ctx.wc.state.materializing = None;
     ctx.wc.state.overlaying = None;
     ctx.wc.state.base = Some(target);

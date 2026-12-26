@@ -658,6 +658,7 @@ fn provenance_queries_reach_the_server_and_decode() {
             oneline: false,
             verbose: false,
             graph: false,
+            lines: None,
         };
         f(&mut a);
         a
@@ -1365,6 +1366,7 @@ fn log_follow_sends_the_flag_and_decodes_path_at() {
         oneline: false,
         verbose: false,
         graph: false,
+        lines: None,
     };
     let resp = r.client.log(&id, &args.query().unwrap()).unwrap();
     let q = queries(&mock, "log").pop().unwrap();

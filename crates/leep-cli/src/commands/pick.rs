@@ -337,6 +337,7 @@ fn finish(
                 clean,
                 Keep::Ours,
                 &Labels::new("yours", format!("{} ({verb})", short(pick.from))),
+                overlay::Outside::Carry,
             )?;
             plan.pending = Some(Pending::Pick(PickState {
                 from: pick.from,
@@ -345,6 +346,7 @@ fn finish(
                 added: added_paths(&plan),
                 wrote: None,
                 wrote_kinds: Default::default(),
+                temp: pick.temp,
             }));
             let stats = overlay::apply(ctx, &plan, None)?;
             // For a revert the other side is the inverse change.

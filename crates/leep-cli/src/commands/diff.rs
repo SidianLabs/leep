@@ -202,6 +202,12 @@ pub fn run(ctx: &Ctx, args: &DiffArgs) -> Result<i32> {
                      current directory)"
                 );
             }
+            if !ctx.json {
+                // Part of the open merge or pick, though not on disk.
+                for line in super::status::outside_lines(&ctx.wc.state) {
+                    eprintln!("{line}");
+                }
+            }
             working_copy(ctx, &view)
         }
         [rev] => {

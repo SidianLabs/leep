@@ -1867,6 +1867,33 @@ fn renames_in_diff_status_and_log_follow() {
     let out = client.run(&wc, &["log", "--follow", "lib"]);
     assert_eq!(out.status.code(), Some(1));
     assert!(stderr(&out).contains("directory"), "{}", stderr(&out));
+
+    // The history of lines 13 and 14 (ADR 0144): the rename that added 14,
+    // then the change that added 13 under the old name; the edit that added
+    // line 15 is not listed.
+    let lines = client.json(&wc, &["log", "-L", "13,14:lib/new_name.rs"]);
+    let msgs: Vec<_> = lines["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["changeset"]["message"].as_str().unwrap())
+        .collect();
+    assert_eq!(msgs, ["rename to new_name", "extend old_name"], "{lines}");
+    assert_eq!(lines["entries"][0]["from"], "src/old_name.rs");
+    let text = client.ok(&wc, &["log", "-L", "13,+2:lib/new_name.rs"]);
+    assert!(
+        text.contains(
+            "diff --git a/src/old_name.rs b/lib/new_name.rs\n--- a/src/old_name.rs\n\
+             +++ b/lib/new_name.rs\n@@ -13,1 +13,2 @@\n fn step_13() {}\n+fn step_14() {}\n"
+        ),
+        "{text}"
+    );
+    let item = client.json(&wc, &["log", "-L", ":step_13:lib/new_name.rs"]);
+    assert_eq!(item["entries"].as_array().unwrap().len(), 1, "{item}");
+    assert_eq!(
+        item["entries"][0]["changeset"]["message"],
+        "extend old_name"
+    );
 }
 
 fn run_branch_and_tag_workflow(stores: &Stores, work: &Path) {

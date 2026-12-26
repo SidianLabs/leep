@@ -1078,6 +1078,77 @@ fn check_published(r: &Run, d: &serde_json::Value) {
 /// `--continue` cannot go on; and `--abort` keeps an edit made since at a
 /// path the stop had not reached, offering to move or delete it (restore
 /// and commit refuse there), then goes back to B's tip.
+/// A sparse copy's restack stops on a conflict and goes on as a full
+/// copy's does: its picks carry nothing outside the prefixes, so the commit
+/// that `--continue` makes asks for nothing (ADR 0145). The stop is at the
+/// lower commit once and at the tip once; the other commit changes a path
+/// outside the prefixes, which the server copies.
+#[test]
+fn a_sparse_restack_stops_and_goes_on_as_a_full_one() {
+    for carrier in [1u8, 2] {
+        let mut trees = Vec::new();
+        for sparse in [true, false] {
+            let c = Case {
+                vals: [None; 4],
+                carrier,
+                ignored: false,
+                b_exec: false,
+            };
+            let w = world(c);
+            let dir = w.tmp.path().join("wc");
+            let inside = if carrier == 1 { "h.txt" } else { "g.txt" };
+            let init = InitArgs {
+                target_ref: "review/b".into(),
+                prefixes: if sparse {
+                    vec!["f.txt".into(), inside.into()]
+                } else {
+                    vec![]
+                },
+                profile: None,
+                dir: Some(dir.clone()),
+            };
+            let cache = Cache::new(w.cache.path());
+            let (mut ctx, _) =
+                capture::output(|| init::run(&init, &w.mock.url, None, false, cache, false))
+                    .0
+                    .unwrap();
+            ctx.json = true;
+            match run(&mut ctx, &args(false, false), None) {
+                Ran::Done(5, _) => {}
+                Ran::Done(code, d) => panic!("carrier {carrier}: restack ended {code}: {d}"),
+                Ran::Refused(e) => panic!("carrier {carrier}: {e} ({:?})", e.hint()),
+                Ran::Killed => unreachable!(),
+            }
+            assert!(ctx.wc.state.pick_in_progress.is_some());
+            assert!(ctx.wc.state.sparse_open.is_none());
+            fs::write(dir.join("f.txt"), f_txt("a1", "both")).unwrap();
+            match run(&mut ctx, &args(false, true), None) {
+                Ran::Done(0, _) => {}
+                Ran::Done(code, d) => panic!("carrier {carrier}: --continue ended {code}: {d}"),
+                Ran::Refused(e) => panic!("carrier {carrier}: {e} ({:?})", e.hint()),
+                Ran::Killed => unreachable!(),
+            }
+            let tip = ctx.wc.state.base.unwrap();
+            let mut files: Vec<(String, String)> = ctx
+                .client
+                .diff(None, &tip, None)
+                .unwrap()
+                .entries
+                .into_iter()
+                .map(|e| (e.path.to_string(), e.new.unwrap().content.to_string()))
+                .collect();
+            files.sort();
+            trees.push(files);
+        }
+        let full = trees.pop().unwrap();
+        assert!(
+            full.iter().any(|(p, _)| p == "g.txt") && full.iter().any(|(p, _)| p == "h.txt"),
+            "{full:?}"
+        );
+        assert_eq!(trees.pop().unwrap(), full, "carrier {carrier}");
+    }
+}
+
 #[test]
 fn a_stop_cut_off_before_its_first_write_names_only_the_restack_abort() {
     use leep_cli::commands::merge::{self, MergeArgs};
