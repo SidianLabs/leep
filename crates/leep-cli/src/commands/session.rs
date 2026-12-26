@@ -8,7 +8,9 @@
 //! start` made and kept in `.leep/state.json`.
 
 use clap::{Args, Subcommand};
-use leep_core::api::{DeclareSessionRequest, SessionEntry};
+use leep_core::api::{
+    DeclareSessionRequest, ReviewRefEntry, ReviewRefsResponse, SessionEntry, FEATURE_REVIEW_REFS,
+};
 use leep_core::outln;
 
 use super::{print_json, Remote};
@@ -614,15 +616,31 @@ pub fn who(r: &Remote, a: &WhoArgs, wc: Option<&WorkCopy>) -> Result<i32> {
         resp.sessions.truncate(shown);
         resp.next = None;
     }
+    let refs = review_refs(r, a);
     if r.json {
-        print_json(&resp)?;
+        match &refs {
+            Some(refs) => print_json(&WhoJson {
+                sessions: &resp,
+                review_refs: refs,
+            })?,
+            None => print_json(&resp)?,
+        }
         return Ok(0);
     }
-    if resp.sessions.is_empty() {
+    let refs = refs.filter(|f| !f.refs.is_empty() || f.cut > 0 || f.more > 0 || f.pending);
+    let path = a.path.as_deref().unwrap_or_default();
+    let mine = wc.map(|w| w.config.target_ref.as_str());
+    let named = refs.as_ref().is_some_and(|f| !f.refs.is_empty());
+    if resp.sessions.is_empty() && !named {
         if a.quiet {
             outln!("nobody went quiet there (no live session unheard from for 10 minutes)");
         } else {
             outln!("nobody is working there");
+        }
+        if let Some(refs) = refs {
+            for line in review_ref_lines(&refs, path, mine, None, now_secs()) {
+                outln!("{line}");
+            }
         }
         return Ok(0);
     }
@@ -665,7 +683,164 @@ pub fn who(r: &Remote, a: &WhoArgs, wc: Option<&WorkCopy>) -> Result<i32> {
     } else if let Some(n) = resp.next {
         outln!("(more: run again with -n larger, or use --json and `before={n}`)");
     }
+    if let Some(refs) = refs {
+        for line in review_ref_lines(&refs, path, mine, my_principal.as_deref(), now) {
+            outln!("{line}");
+        }
+    }
     Ok(0)
+}
+
+/// `leep --json who <path>`: the sessions answer as before, with
+/// `review_refs` beside it when the server answered.
+#[derive(serde::Serialize)]
+struct WhoJson<'a> {
+    #[serde(flatten)]
+    sessions: &'a leep_core::api::SessionsResponse,
+    review_refs: &'a ReviewRefsResponse,
+}
+
+/// Review refs `leep who <path>` asks for: a few, the newest.
+const REVIEW_REFS_SHOWN: usize = 10;
+/// How long `leep who <path>` waits for them; past it, it prints what it
+/// printed before the server could answer (as `status` does its notes).
+const REVIEW_REFS_WITHIN: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The open review refs that change the asked path (ADR 0140), asked only
+/// for a plain `who <path>` of a server that names the feature. While the
+/// server is still working refs out (after a restart), it is asked once
+/// more within the same 2 s. Any failure is `None`, and the command prints
+/// what it printed before.
+fn review_refs(r: &Remote, a: &WhoArgs) -> Option<ReviewRefsResponse> {
+    let path = a
+        .path
+        .as_deref()
+        .map(|p| p.trim().trim_matches('/'))
+        .filter(|p| !p.is_empty() && *p != ".")?;
+    if a.quiet || a.task_key.is_some() || a.principal.is_some() || a.mine {
+        return None;
+    }
+    let seen = crate::skew::seen()?;
+    if !seen.features.iter().any(|f| f == FEATURE_REVIEW_REFS) {
+        return None;
+    }
+    let start = std::time::Instant::now();
+    let first = r
+        .client
+        .review_refs_once(path, REVIEW_REFS_SHOWN, REVIEW_REFS_WITHIN)
+        .ok()?;
+    let left = REVIEW_REFS_WITHIN.saturating_sub(start.elapsed() + REVIEW_REFS_AGAIN_AFTER);
+    if !first.pending || left < REVIEW_REFS_AGAIN_AFTER {
+        return Some(first);
+    }
+    std::thread::sleep(REVIEW_REFS_AGAIN_AFTER);
+    match r.client.review_refs_once(path, REVIEW_REFS_SHOWN, left) {
+        Ok(again) => Some(again),
+        Err(_) => Some(first),
+    }
+}
+
+/// How long `who` waits before asking again while the server works refs
+/// out: about what working out a few refs in the background takes.
+const REVIEW_REFS_AGAIN_AFTER: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// The lines for the review refs found: each ref with who moved it and
+/// when, the working copy's own ref and refs of my principal marked, and
+/// the files when `path` is a directory. Names and paths are untrusted
+/// text, printed escaped.
+pub fn review_ref_lines(
+    refs: &ReviewRefsResponse,
+    path: &str,
+    mine: Option<&str>,
+    my_principal: Option<&str>,
+    now: i64,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    if !refs.refs.is_empty() {
+        out.push(format!(
+            "open review refs that change {}:",
+            one_line(path.trim().trim_matches('/'))
+        ));
+    }
+    for e in &refs.refs {
+        out.push(found_ref_line(e, mine, my_principal, now));
+        let only_itself = e.count == 1
+            && e.uncompared == 0
+            && e.paths.first().map(String::as_str) == Some(path.trim().trim_matches('/'));
+        if !only_itself && !e.paths.is_empty() {
+            let mut files = e
+                .paths
+                .iter()
+                .map(|p| one_line(p))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let shown = e.paths.len() as u64;
+            if e.count > shown {
+                files.push_str(&format!(" and {} more", e.count - shown));
+            }
+            if e.uncompared > 0 {
+                // Some may be on main already: the count is an upper bound.
+                files = format!(
+                    "up to {}, {} not compared with main: {files}",
+                    plural(e.count as usize, "file"),
+                    e.uncompared
+                );
+            }
+            out.push(format!("    {files}"));
+        }
+    }
+    let were = |n: u64, one: &str, many: &str| match n {
+        1 => format!("1 {one} was"),
+        n => format!("{n} {many} were"),
+    };
+    if refs.more > 0 {
+        let more = match refs.more {
+            1 => "1 more review ref".to_string(),
+            n => format!("{n} more review refs"),
+        };
+        out.push(format!(
+            "{more} may change it (past the limit, or not checked in time)"
+        ));
+    }
+    if refs.cut > 0 {
+        out.push(format!(
+            "{} not looked at in full",
+            were(refs.cut, "large review ref", "large review refs")
+        ));
+    }
+    if refs.pending {
+        out.push(
+            "(the server is still working out some open review refs: asking again may show more)"
+                .to_string(),
+        );
+    }
+    out
+}
+
+fn found_ref_line(
+    e: &ReviewRefEntry,
+    mine: Option<&str>,
+    my_principal: Option<&str>,
+    now: i64,
+) -> String {
+    let by = e.actor.as_deref().map_or_else(
+        || "by an unknown principal".to_string(),
+        |a| format!("by {}", one_line(a)),
+    );
+    let mut line = format!(
+        "  {}  {by}, moved {}",
+        one_line(&e.name),
+        ago(now, e.moved_at)
+    );
+    if mine == Some(e.name.as_str()) {
+        line.push_str("  (this ref)");
+    } else if my_principal.is_some_and(|p| p != ANONYMOUS && Some(p) == e.actor.as_deref()) {
+        line.push_str("  (moved by your principal)");
+    }
+    if e.cut {
+        line.push_str("  (large: not looked at in full)");
+    }
+    line
 }
 
 /// How many live sessions `who --quiet` looks at: the most one page of
@@ -1064,6 +1239,119 @@ mod tests {
     use super::*;
     use clap::Parser;
     use leep_core::api::SessionText;
+
+    fn found(name: &str, actor: Option<&str>, paths: &[&str], count: u64) -> ReviewRefEntry {
+        ReviewRefEntry {
+            name: name.into(),
+            head: leep_core::ChangesetId(leep_core::Hash::of_blob(b"h")),
+            actor: actor.map(str::to_string),
+            moved_at: 1_000,
+            paths: paths.iter().map(|p| p.to_string()).collect(),
+            count,
+            uncompared: 0,
+            cut: false,
+        }
+    }
+
+    /// Each ref with who moved it and when; my ref and my principal's
+    /// marked; a directory's files listed with how many went unnamed;
+    /// names escaped; refs not checked and refs not looked at in full
+    /// counted, never dropped.
+    #[test]
+    fn review_ref_lines_name_mark_and_count() {
+        let refs = ReviewRefsResponse {
+            refs: vec![
+                found("review/mine", Some("zed"), &["src/a.rs"], 1),
+                found("review/zeds", Some("zed"), &["src/a.rs"], 1),
+                found("review/x\u{1b}[2J", None, &["src/a.rs", "src/b.rs"], 7),
+            ],
+            pending: false,
+            cut: 2,
+            more: 1,
+        };
+        let lines = review_ref_lines(&refs, "src/a.rs", Some("review/mine"), Some("zed"), 1_120);
+        assert_eq!(lines[0], "open review refs that change src/a.rs:");
+        assert_eq!(lines[1], "  review/mine  by zed, moved 2m ago  (this ref)");
+        assert_eq!(
+            lines[2],
+            "  review/zeds  by zed, moved 2m ago  (moved by your principal)"
+        );
+        assert!(lines[3].starts_with("  review/x\\u{1b}[2J  by an unknown principal"));
+        assert_eq!(lines[4], "    src/a.rs, src/b.rs and 5 more");
+        assert_eq!(
+            lines[5],
+            "1 more review ref may change it (past the limit, or not checked in time)"
+        );
+        assert_eq!(lines[6], "2 large review refs were not looked at in full");
+        assert_eq!(lines.len(), 7);
+        let many = ReviewRefsResponse {
+            more: 3,
+            ..Default::default()
+        };
+        assert_eq!(
+            review_ref_lines(&many, "src", None, None, 0),
+            ["3 more review refs may change it (past the limit, or not checked in time)"]
+        );
+        // Nothing found but large refs: only the count.
+        let only_cut = ReviewRefsResponse {
+            cut: 1,
+            ..Default::default()
+        };
+        assert_eq!(
+            review_ref_lines(&only_cut, "src", None, None, 0),
+            ["1 large review ref was not looked at in full"]
+        );
+    }
+
+    /// A server still working refs out says so on one line, found refs or
+    /// not, so an empty answer after a restart never reads as "nobody".
+    #[test]
+    fn a_pending_answer_says_more_may_come() {
+        let pending = ReviewRefsResponse {
+            pending: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            review_ref_lines(&pending, "src", None, None, 0),
+            ["(the server is still working out some open review refs: asking again may show more)"]
+        );
+        let found_too = ReviewRefsResponse {
+            refs: vec![found("review/a", Some("bo"), &["src/a.rs"], 1)],
+            pending: true,
+            ..Default::default()
+        };
+        let lines = review_ref_lines(&found_too, "src/a.rs", None, None, 1_000);
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert!(lines[2].starts_with("(the server is still working out"));
+    }
+
+    /// Files not compared with main make the count an upper bound, said
+    /// even for a single file; a ref whose cut may hide more files there
+    /// is marked.
+    #[test]
+    fn uncompared_files_and_a_cut_are_said() {
+        let mut one = found("review/a", Some("bo"), &["src/a.rs"], 1);
+        one.uncompared = 1;
+        let mut big = found("review/b", Some("bo"), &["src/a.rs", "src/b.rs"], 2);
+        big.cut = true;
+        let refs = ReviewRefsResponse {
+            refs: vec![one, big],
+            cut: 1,
+            ..Default::default()
+        };
+        let lines = review_ref_lines(&refs, "src/a.rs", None, None, 1_000);
+        assert_eq!(lines[1], "  review/a  by bo, moved just now");
+        assert_eq!(
+            lines[2],
+            "    up to 1 file, 1 not compared with main: src/a.rs"
+        );
+        assert_eq!(
+            lines[3],
+            "  review/b  by bo, moved just now  (large: not looked at in full)"
+        );
+        assert_eq!(lines[4], "    src/a.rs, src/b.rs");
+        assert_eq!(lines[5], "1 large review ref was not looked at in full");
+    }
 
     fn review_ref(paths: &[&str], count: Option<u64>) -> leep_core::api::Notice {
         leep_core::api::Notice {
