@@ -1338,7 +1338,9 @@ fn blocked(w: &World, c: Case, n: &mut Count) {
             r.reopen();
             let st = &r.ctx.wc.state;
             assert!(
-                st.pick_in_progress.is_some() && !st.conflicts.is_empty(),
+                // A delete against a change has no markers: `unresolved`.
+                st.pick_in_progress.is_some()
+                    && !(st.conflicts.is_empty() && st.unresolved.is_empty()),
                 "{what}: the command the hint names did not stop at the conflict"
             );
         }

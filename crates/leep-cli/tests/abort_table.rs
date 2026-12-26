@@ -777,6 +777,10 @@ fn check(r: &Run, d: &serde_json::Value, n: &mut Count) {
         "{what}: still in progress"
     );
     assert!(st.overlaying.is_none() && st.conflicts.is_empty(), "{what}");
+    assert!(
+        st.unresolved.is_empty() && st.sides.is_empty(),
+        "{what}: a conflict is still recorded"
+    );
     assert_eq!(st.base, Some(r.w.base), "{what}");
     let gone = strings(&d["discarded_paths"]);
     let kept = strings(&d["kept_paths"]);

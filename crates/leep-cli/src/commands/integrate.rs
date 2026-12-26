@@ -139,7 +139,28 @@ pub fn abort(ctx: &mut Ctx, what: &str) -> Result<i32> {
     if let Some(o) = &state.overlaying {
         ours.extend(o.paths.iter().cloned());
     }
-    let entries = status(&ctx.wc)?.entries;
+    // Status lists a conflicted path whatever its disk holds. Here only a
+    // difference from the base counts: a rerun after the last write must
+    // not take a path it already put back as changed (it would be named
+    // discarded, kept and not reached at once), nor a folder written where
+    // a conflicted file was.
+    let mut entries = Vec::new();
+    for e in status(&ctx.wc)?.entries {
+        if e.change == crate::status::Change::Conflicted {
+            let base = ctx
+                .wc
+                .state
+                .files
+                .get(&e.path)
+                .map(|f| (f.content, Some(f.kind)));
+            // A folder there is no file: what it holds is listed apart.
+            let disk = on_disk(&ctx.wc, &e.path)?.filter(|d| *d != Seen::DIR);
+            if holds(disk, base) {
+                continue;
+            }
+        }
+        entries.push(e);
+    }
     let dirty: HashSet<&str> = entries.iter().map(|e| e.path.as_str()).collect();
     let mut back: Vec<(String, Option<Seen>)> = Vec::new();
     let mut not_reached: Vec<String> = Vec::new();
@@ -241,13 +262,15 @@ pub fn abort(ctx: &mut Ctx, what: &str) -> Result<i32> {
     progress.remove();
     let discarded: Vec<&str> = gone.iter().map(String::as_str).collect();
     // Every path that still differs from the base: what status saw, but
-    // what this run put back, and the paths edited since an earlier run
-    // put them back (an ignored one too).
+    // what this run put back, the paths edited since an earlier run put
+    // them back (an ignored one too), and those not reached.
     let kept: Vec<&str> = entries
         .iter()
         .map(|e| e.path.as_str())
         .filter(|p| !this_run.contains(p))
         .chain(replaced.iter().map(String::as_str))
+        // Not reached is kept, an ignored file status does not list too.
+        .chain(not_reached.iter().map(String::as_str))
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();

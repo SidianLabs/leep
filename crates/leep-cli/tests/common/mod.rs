@@ -168,6 +168,9 @@ pub struct Data {
     /// Write land conflicts diff3 style, with the base between the sides as
     /// `||||||| original`, as the real server does.
     pub diff3: bool,
+    /// Answer a delete against a change with no text merge, as the real
+    /// server does, instead of markers around one empty side.
+    pub plain_delete_conflicts: bool,
     /// Answer 500 to every files request, like a server going down between
     /// two of a command's calls.
     pub fail_files: bool,
@@ -358,8 +361,12 @@ impl Data {
         id
     }
 
-    /// Conflict markers for text, `None` (no text merge) if a side has a NUL.
+    /// Conflict markers for text, `None` (no text merge) if a side has a NUL
+    /// or, with [`Data::plain_delete_conflicts`], deleted the file.
     pub fn markers(&self, ours: &Option<FileInfo>, theirs: &Option<FileInfo>) -> Option<String> {
+        if self.plain_delete_conflicts && (ours.is_none() || theirs.is_none()) {
+            return None;
+        }
         let binary = |f: &Option<FileInfo>| {
             f.as_ref()
                 .is_some_and(|f| self.blobs[&f.content].contains(&0))
@@ -502,6 +509,9 @@ impl Mock {
 
     fn start_with(tokens: Option<Tokens>) -> Mock {
         let data: Shared = Arc::default();
+        // Every test sees the real server's answer to a delete against a
+        // change.
+        data.lock().unwrap().plain_delete_conflicts = true;
         let router = Router::new()
             .route("/v1/blobs/missing", post(missing))
             .route("/v1/blobs/{hash}", put(put_blob).get(get_blob))
