@@ -51,6 +51,12 @@ pub struct BisectState {
     /// Every mark, oldest first, for `bisect log`.
     #[serde(default)]
     pub log: Vec<LogEntry>,
+    /// The candidate the last step checked out, set once its checkout
+    /// worked and cleared when there is none to test: a mark without a
+    /// revision that is not of it says so. Left out when empty, so an
+    /// older leep reads the file, and absent from one it wrote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current: Option<ChangesetId>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -607,6 +613,42 @@ mod tests {
         assert_eq!(got, vec![0, 0, 1, 1, 1, 2, 2, 2, 3, 6, 9]);
     }
 
+    /// `current` is new: a file an older leep wrote has none, and an older
+    /// leep (the fields before it, unknown ones ignored) reads a new file.
+    #[test]
+    fn the_candidate_field_reads_both_ways() {
+        let old = format!(
+            "{{\"original_base\":\"{}\",\"original_ref\":\"main\",\"good\":[],\"skip\":[],\"log\":[]}}",
+            id(1)
+        );
+        let s: BisectState = serde_json::from_str(&old).unwrap();
+        assert_eq!(s.current, None);
+        assert!(!serde_json::to_string(&s).unwrap().contains("current"));
+
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        struct Older {
+            original_base: ChangesetId,
+            original_ref: String,
+            #[serde(default)]
+            bad: Option<ChangesetId>,
+            #[serde(default)]
+            good: Vec<ChangesetId>,
+            #[serde(default)]
+            skip: Vec<ChangesetId>,
+            #[serde(default)]
+            log: Vec<LogEntry>,
+        }
+        let new = BisectState {
+            current: Some(id(4)),
+            ..s
+        };
+        let text = serde_json::to_string(&new).unwrap();
+        assert!(text.contains("current"), "{text}");
+        let read: Older = serde_json::from_str(&text).unwrap();
+        assert_eq!(read.original_base, id(1));
+    }
+
     #[test]
     fn marks_replace_each_other() {
         let mut s = BisectState {
@@ -616,6 +658,7 @@ mod tests {
             good: vec![],
             skip: vec![],
             log: vec![],
+            current: None,
         };
         s.mark(Mark::Skip, id(3), String::new()).unwrap();
         s.mark(Mark::Good, id(3), String::new()).unwrap();

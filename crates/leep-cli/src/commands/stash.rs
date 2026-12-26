@@ -95,6 +95,7 @@ fn push(ctx: &mut Ctx, args: &PushArgs) -> Result<i32> {
     ctx.refuse_in_progress()?;
     let st = status(&ctx.wc)?;
     st.refuse_conflicts()?;
+    crate::status::refuse_unreadable_files(&st, "stash")?;
     if st.is_clean() {
         return Err(CliError::nothing_to_do("no local changes to stash"));
     }

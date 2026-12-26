@@ -274,6 +274,28 @@ where a rule matches it. That commit says so in one line on stderr,
 added it`, and with `--json` lists such paths in `ignored_paths` (absent
 when there are none).
 
+A path the scan cannot look at (no permission, say) is never taken as
+deleted; only one that is not there is. A tracked file that cannot be
+read, or a folder holding tracked files that cannot be listed, stops every
+command that scans the working copy, which names up to twenty such paths.
+The way out is to make them readable by you, or to rename each aside in
+its own folder and bring back the committed version with `leep restore
+PATH`. macOS renames a folder only with write permission on it, so there
+the hint for a folder offers no rename: make it readable, and give the
+terminal access in System Settings, Privacy & Security if macOS protects
+the folder. A root `.gitignore` or `.leepignore` that is there but cannot be
+read stops them too, since the files it keeps out would otherwise count as
+new; a line in it that is not a pattern is left out with a warning. An
+untracked folder that cannot be listed only gets a warning naming it,
+since new files in it are not seen (`unreadable_folders` in `status
+--json`), and `status` then says `nothing to commit among the files leep
+could look at` rather than clean; an ignored one is not mentioned. A
+forced checkout that would write into such a folder stops before its
+first write, since it cannot see what the write would replace. An
+untracked file that cannot be read is listed by `status` (`? PATH (cannot
+be read)`, `unreadable_files` in `--json`), and `commit`, `amend` and
+`stash` refuse until it is readable, moved out or ignored.
+
 ## Sparse profiles
 
 A sparse working copy holds only its prefixes (`leep init --prefix PATH`).
@@ -2293,7 +2315,8 @@ its target ref. `leep --json status` carries the same in `on_target`,
 
 | Case | Text | `on_target` | `ahead` | `behind` |
 |---|---|---|---|---|
-| The base is in the target's history | (nothing) | `true` | `null` | absent |
+| The base is the target's head | (nothing) | `true` | `null` | absent |
+| The base is in the target's history, below its head | ``base is M commits behind main; `leep sync` moves it to the head`` (without `M commits` when the count is late, and without the advice while work is unfinished: below) | `true` | `null` | M |
 | The target's head is in the base's history | `base is N commits ahead of main` | `false` | N | absent |
 | Each side has commits the other lacks | `base is N commits ahead, M commits behind main` | `false` | N | M |
 | No common ancestor | `base shares no history with main` | `false` | `null` | absent |
@@ -2351,7 +2374,13 @@ about it.
 
 `ahead` and `behind` are generation differences from the merge base, exact for
 a linear history. `leep sync` moves the local commits onto the head in the
-last two cases.
+last two cases. Behind the head, the count is asked for with one log entry
+of each end, sent together, each once and given 0.3 s; past that the line
+says ``base is behind main; `leep sync` moves it to the head`` and `behind`
+is absent. While a merge, cherry-pick, revert, restack or bisect is
+unfinished, the line stops after `main`, since `leep sync` refuses in all
+five. Before,
+that case said nothing, as if the base were the head.
 
 `leep sync` and `leep rebase` leave out a local commit that landed on the
 target as a server copy (a land whose working copy could not follow it),
@@ -2931,7 +2960,10 @@ While a bisect is in progress, `status` says so (`--json`: `bisecting`, with
 `bad`, `good`, `skip`, `original_base` and `original_ref`), and `commit`,
 `amend`, `land`, `merge`, `rebase`, `cherry-pick`, `revert` and `sync`
 refuse with a pointer to `leep bisect reset`. `checkout` and `switch` still
-work; `reset` returns to where the bisect started either way. A step refuses
+work; `reset` returns to where the bisect started either way. After such a
+checkout, `bisect good`, `bad` or `skip` without a revision marks what is
+checked out, and says so on stderr: `note: marking ID good (checked out
+here), not ID, the candidate the bisect checked out`. A step refuses
 edits to tracked files, which the next checkout would overwrite; untracked
 files (build output) may stay.
 
