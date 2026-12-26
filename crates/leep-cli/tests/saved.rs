@@ -964,8 +964,8 @@ fn a_delete_that_stops_names_what_it_deleted() {
 }
 
 /// A manifest naming a file below another path of the same copy (a link
-/// `x` and a file `x/y`, or `X/y`) is refused before the first write, by
-/// `--to` and by a plain restore alike: the file would go through the link.
+/// `x` and a file `x/y`) is refused before the first write, by `--to` and
+/// by a plain restore alike: the file would go through the link.
 #[cfg(unix)]
 #[test]
 fn a_manifest_with_a_path_below_another_is_refused() {
@@ -976,7 +976,7 @@ fn a_manifest_with_a_path_below_another_is_refused() {
     let n = l.keep(&["x", "y"]);
     let at = saved::dir(&l.wc).join(n.to_string()).join("manifest.json");
     let mut m: serde_json::Value = serde_json::from_slice(&fs::read(&at).unwrap()).unwrap();
-    for below in ["x/y", "X/y"] {
+    for below in ["x/y"] {
         for f in m["files"].as_array_mut().unwrap() {
             if f["kind"] != "symlink" {
                 f["path"] = below.into();
@@ -1003,4 +1003,71 @@ fn a_manifest_with_a_path_below_another_is_refused() {
         assert!(!back.exists());
         assert!(fs::read_dir(outside.path()).unwrap().next().is_none());
     }
+}
+
+/// Names that differ only in case are an honest copy where the disk keeps
+/// case: a file `Build` beside a folder `build/` is kept, listed as
+/// readable, and comes back with `--to` and in place.
+#[test]
+fn a_file_and_a_folder_named_alike_but_for_case_come_back() {
+    let l = Leep::new();
+    if leep_cli::status::folds_case(&l.wc) {
+        return;
+    }
+    fs::create_dir(l.wc.join("build")).unwrap();
+    l.write("Build", "script\n");
+    l.write("build/x", "output\n");
+    let n = l.keep(&["Build", "build/x"]).to_string();
+    let v = l.json(&["saved"]);
+    assert_eq!(v["entries"][0]["files"], 2, "{v}");
+    let back = l._here.path().join("back");
+    l.ok(
+        &l.wc,
+        &["saved", "restore", &n, "--to", back.to_str().unwrap()],
+    );
+    assert_eq!(fs::read_to_string(back.join("Build")).unwrap(), "script\n");
+    assert_eq!(
+        fs::read_to_string(back.join("build/x")).unwrap(),
+        "output\n"
+    );
+    fs::remove_file(l.wc.join("Build")).unwrap();
+    fs::remove_dir_all(l.wc.join("build")).unwrap();
+    l.ok(&l.wc, &["saved", "restore", &n]);
+    assert_eq!(l.read("Build"), "script\n");
+    assert_eq!(l.read("build/x"), "output\n");
+}
+
+/// Where the disk ignores case, a link `X` and a file `x/y` of one copy:
+/// `--to` writes the file first, then the link fails as already there, so
+/// nothing is written outside DIR.
+#[cfg(unix)]
+#[test]
+fn a_link_named_like_a_folder_but_for_case_never_leads_out_of_dir() {
+    let l = Leep::new();
+    if !leep_cli::status::folds_case(&l.wc) {
+        return;
+    }
+    let outside = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(outside.path(), l.wc.join("X")).unwrap();
+    l.write("y", "inside\n");
+    let n = l.keep(&["X", "y"]);
+    let at = saved::dir(&l.wc).join(n.to_string()).join("manifest.json");
+    let mut m: serde_json::Value = serde_json::from_slice(&fs::read(&at).unwrap()).unwrap();
+    for f in m["files"].as_array_mut().unwrap() {
+        if f["kind"] != "symlink" {
+            f["path"] = "x/y".into();
+        }
+    }
+    fs::write(&at, serde_json::to_vec(&m).unwrap()).unwrap();
+    let back = l._here.path().join("back");
+    let out = l.here(&[
+        "saved",
+        "restore",
+        &n.to_string(),
+        "--to",
+        back.to_str().unwrap(),
+    ]);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+    assert_eq!(fs::read_to_string(back.join("x/y")).unwrap(), "inside\n");
+    assert!(fs::read_dir(outside.path()).unwrap().next().is_none());
 }

@@ -2758,8 +2758,10 @@ ever committed, uploaded or cached
   Each file is created new, links after files, and nothing is written
   over; a DIR inside the working copy holds new files there, which a
   commit would take in. A copy kept by `workspace remove` comes back only
-  this way. A manifest naming one path below another of the same copy
-  (also without case) is refused by every restore.
+  this way. A manifest naming one path below another of the same copy is
+  refused by every restore; names that differ only in case are fine
+  (`Build` beside `build/x`), and where the disk ignores case `--to`
+  reports the second of two such names as already there.
 - `leep saved delete N...` removes the entries named, each looked up
   before any is deleted, and `--all` every entry; one it cannot delete
   stops it, naming those it already deleted. On a copy-on-write file system or an SSD, as with any `rm`,

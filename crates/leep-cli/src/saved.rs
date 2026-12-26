@@ -1125,22 +1125,24 @@ pub fn read_manifest(saved: &Path, n: u64) -> Result<Manifest> {
     Ok(m)
 }
 
-/// No kept path lies below another, also compared without case: a link
-/// kept as `x` and a file as `x/y` would write the file through the link.
+/// No kept path lies below another: a link kept as `x` and a file as
+/// `x/y` would write the file through the link. Names are compared
+/// exactly: a file `Build` beside a folder `build/` is an honest copy on a
+/// disk that keeps case. Where the disk ignores case, `--to` makes links
+/// after files, so such a link fails as already there, and a restore in
+/// place never writes through a link.
 fn check_no_nesting(name: &str, files: &[Entry]) -> Result<()> {
-    let all: std::collections::HashSet<String> =
-        files.iter().map(|e| e.path.to_lowercase()).collect();
+    let all: std::collections::HashSet<&str> = files.iter().map(|e| e.path.as_str()).collect();
     for e in files {
-        let low = e.path.to_lowercase();
-        for (i, _) in low.match_indices('/') {
-            if all.contains(&low[..i]) {
+        for (i, _) in e.path.match_indices('/') {
+            if all.contains(&e.path[..i]) {
                 return Err(crate::records::refused(
                     name,
                     "files.path",
                     &format!(
                         "names {} below {}, another path of the same copy",
                         one_line(&format!("{:?}", e.path)),
-                        one_line(&format!("{:?}", &low[..i]))
+                        one_line(&format!("{:?}", &e.path[..i]))
                     ),
                 ));
             }

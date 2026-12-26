@@ -115,8 +115,10 @@ removed, and the entry lists up to 1,000 of them. The manifest records the
 folder (FORMATS.md, `folder`), and `leep saved restore N --to DIR` writes
 the files into DIR, a new or empty folder outside `.leep` (inside a
 working copy they are new files there), never over a file. A manifest
-naming one path below another of the copy (a link `x` and a file `x/y`,
-also without case) is refused, and links are made after files.
+naming one path below another of the copy (a link `x` and a file `x/y`)
+is refused. Names are compared exactly, since `Build` beside `build/` is
+an honest copy where the disk keeps case; where it ignores case, `--to`
+makes links after files, so such a link fails as already there.
 - After the copy, the folder is moved out of sight and looked at again,
   as without `--force`: a file changed since it was looked at puts the
   folder back, naming the file and the entry already kept; run it again.
