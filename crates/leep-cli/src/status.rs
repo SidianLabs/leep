@@ -358,11 +358,16 @@ fn readable_hint_on(example: &str, tracked: bool, mac_folder: bool, unix: bool) 
     } else {
         ""
     };
-    if mac_folder {
-        format!(
-            "make each readable by you{chmod}; a folder macOS protects needs access for your \
-             terminal in System Settings, Privacy & Security; then run the command again"
-        )
+    let mac = if mac_folder {
+        "; a folder macOS protects needs access for your terminal in System Settings, \
+         Privacy & Security"
+    } else {
+        ""
+    };
+    // The working copy's own folder (`./`) cannot be renamed aside from
+    // within it, and restoring `.` would bring nothing back.
+    if mac_folder || example == "." {
+        format!("make each readable by you{chmod}{mac}; then run the command again")
     } else if tracked {
         format!(
             "make each readable by you{chmod}, or rename it aside and run `leep restore {}` to \
@@ -1228,6 +1233,15 @@ mod tests {
             other.contains("rename it aside and run `leep restore sub`"),
             "{other}"
         );
+        for mac_folder in [false, true] {
+            let root = readable_hint_on(".", true, mac_folder, true);
+            assert!(
+                !root.contains("rename") && !root.contains("leep restore"),
+                "{root}"
+            );
+            assert!(root.contains("chmod u+rx"), "{root}");
+            assert_eq!(root.contains("Privacy & Security"), mac_folder, "{root}");
+        }
         let untracked = readable_hint_on("new", false, false, false);
         assert!(
             !untracked.contains("leep restore") && !untracked.contains("chmod"),
