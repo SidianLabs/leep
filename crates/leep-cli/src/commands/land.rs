@@ -319,6 +319,12 @@ pub fn run(ctx: &mut Ctx, args: &LandArgs) -> Result<i32> {
                 return Ok(exit::CONFLICT);
             }
             if !ctx.json {
+                // Reviews come up only where the target asks for them; a
+                // server that does not say is taken to.
+                let reviewed = ctx
+                    .client
+                    .review_status(&base, &target_ref)
+                    .map_or(true, |st| st.review_required != Some(false));
                 outln!(
                     "Cannot land cleanly: {} conflict{} against {} on {target_ref}",
                     conflicts.len(),
@@ -335,9 +341,15 @@ pub fn run(ctx: &mut Ctx, args: &LandArgs) -> Result<i32> {
                     {
                         // ADR 0089's union: say so, or the author reads
                         // both sides to find out keeping both is right.
-                        "markers written; both sides added lines here; keeping both \
-                         (one side's lines first) carries the review"
-                            .to_string()
+                        format!(
+                            "markers written; both sides added lines here; keeping both \
+                             (one side's lines first){}",
+                            if reviewed {
+                                " carries the review"
+                            } else {
+                                " is the usual answer"
+                            }
+                        )
                     } else {
                         "markers written".to_string()
                     };
@@ -365,12 +377,16 @@ pub fn run(ctx: &mut Ctx, args: &LandArgs) -> Result<i32> {
                 outln!(
                     "Your working copy is now on {} with your changes applied.\n\
                      Resolve the conflicts (`leep resolve PATH` once chosen, or `leep resolve --ours|--theirs PATH` to take one side whole), then run {commit} and `leep land`.\n\
-                     The commit records that it replaces {replaced} (`leep.rebased_from`).\n\
-                     Reviews of {replaced} carry only where your resolution is its change rebased onto {} \
-                     (ADR 0089); other paths need review again.",
-                    short(onto),
+                     The commit records that it replaces {replaced} (`leep.rebased_from`).",
                     short(onto),
                 );
+                if reviewed {
+                    outln!(
+                        "Reviews of {replaced} carry only where your resolution is its change \
+                         rebased onto {} (ADR 0089); other paths need review again.",
+                        short(onto),
+                    );
+                }
             }
             Ok(exit::CONFLICT)
         }

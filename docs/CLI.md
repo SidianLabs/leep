@@ -788,6 +788,8 @@ ref, who last moved it, and up to five of the files both change. When
 they share more, the line says how many: `also changes 7 files of yours,
 5 named: ...`, or `at least 5` from a server that does not count them.
 Each ref is said once per working copy until its set of files changes.
+After `leep restack`, the ref it copied from is left out while the working
+copy is on the ref the restack made: the two hold the same work.
 
 Levels, lowest first: `near` (same directory), `in_scope` (one path only
 lies in a directory the other scoped, such as a session scoped to all of

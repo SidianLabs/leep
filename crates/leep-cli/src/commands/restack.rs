@@ -1284,6 +1284,10 @@ fn publish(ctx: &mut Ctx, mut j: RestackState) -> Result<i32> {
         )?;
     }
     ctx.wc.state.restack = None;
+    ctx.wc.state.restacked_from = Some(crate::state::RestackedFrom {
+        branch: j.name.clone(),
+        from: j.branch.clone(),
+    });
     ctx.wc.save_state()?;
     if ctx.json {
         let mut doc = serde_json::json!({

@@ -555,6 +555,28 @@ fn conflict_markers_drop_an_empty_base_and_explain_the_sections() {
         "{}",
         text(&out.stdout)
     );
+    assert!(
+        text(&out.stdout).contains("\nReviews of "),
+        "{}",
+        text(&out.stdout)
+    );
+
+    // A target that requires no review: nothing about reviews.
+    let mock = Mock::start();
+    {
+        let mut d = mock.data.lock().unwrap();
+        d.diff3 = true;
+        d.review_required = Some(false);
+    }
+    let b = conflict(&leep, &mock, "");
+    let out = leep.run(b.path(), &["land"]);
+    assert_eq!(out.status.code(), Some(5));
+    let report = text(&out.stdout);
+    assert!(
+        report.contains("keeping both (one side's lines first) is the usual answer)"),
+        "{report}"
+    );
+    assert!(!report.to_lowercase().contains("review"), "{report}");
 }
 
 /// `leep commit` warns about a file holding a whole conflict, as a

@@ -300,6 +300,11 @@ pub struct State {
     /// land that names the target; a bisect reset keeps it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub squashed_from: Option<String>,
+    /// The ref the last `leep restack` copied from, and the ref it made.
+    /// The two hold the same work, so while the copy is on the new ref an
+    /// overlap notice about the old one says nothing and is left out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restacked_from: Option<RestackedFrom>,
     /// Newest first, for `leep branch --left`; at most [`MAX_LEFT_BEHIND`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub left_behind: Vec<LeftBehind>,
@@ -418,6 +423,15 @@ impl State {
             (None, None, None) => None,
         }
     }
+}
+
+/// What [`State::restacked_from`] records.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestackedFrom {
+    /// The ref the restack made.
+    pub branch: String,
+    /// The stacked ref it copied the commits of.
+    pub from: String,
 }
 
 /// See [`State::restack`]. An older leep that rewrites `state.json` drops

@@ -12,3 +12,8 @@
 - **Changed.** `leep review request --to NAME` says of a reviewer with no
   live session that the request waits until whoever uses that token runs
   `leep review inbox`, words that fit a person as well as an agent.
+- **Fixed.** After `leep restack`, the overlap notice no longer names the
+  ref the copy was restacked from while the copy is on the new ref; other
+  refs are still named.
+- **Fixed.** A land that stops on conflicts speaks of reviews only when
+  the target requires them.

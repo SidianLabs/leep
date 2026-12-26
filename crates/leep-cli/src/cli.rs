@@ -613,6 +613,18 @@ pub fn run(cli: Cli) -> Result<i32> {
         let held = memory.drop_held(|n| stale.is_stale(n));
         stale_landed = held > 0 || notices.len() != fresh;
     }
+    // After a restack, the ref it copied from holds the same work as the
+    // one the copy is on: a notice that it shares files says nothing.
+    let copied_from = wc.as_ref().and_then(|w| {
+        let r = w.state.restacked_from.as_ref()?;
+        (r.branch == w.config.target_ref).then(|| r.from.clone())
+    });
+    if let Some(from) = &copied_from {
+        let about_it =
+            |n: &Notice| n.level == leep_core::api::REVIEW_REF_NOTICE && n.untrusted.title == *from;
+        notices.retain(|n| !about_it(n));
+        memory.drop_held(about_it);
+    }
     let focus = std::mem::take(&mut *focus.lock().unwrap());
     let changes = polled
         || stale_landed

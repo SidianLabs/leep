@@ -311,3 +311,32 @@ fn status_says_how_many_files_a_ref_shares_when_some_are_unnamed() {
         "{out}"
     );
 }
+
+/// After a restack, the ref it copied from holds the same work as the one
+/// the copy is on: its notice is left out while the copy is there, and
+/// only its. On another ref it is said again.
+#[test]
+fn a_restacked_copy_hears_nothing_about_the_ref_it_was_copied_from() {
+    let leep = Leep::new();
+    let mock = Mock::start();
+    let wc = on(&leep, &mock, "review/b-2");
+    let path = wc.path().join(".leep/state.json");
+    let mut state: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    state["restacked_from"] = serde_json::json!({"branch": "review/b-2", "from": "review/b"});
+    std::fs::write(&path, serde_json::to_vec(&state).unwrap()).unwrap();
+    let notices = vec![
+        overlap("review/b", "ada", &["a.txt"]),
+        overlap("review/c", "bo", &["a.txt"]),
+    ];
+    mock.data.lock().unwrap().land_extra = Some(serde_json::json!({ "notices": notices }));
+    let err = stderr(&leep.ok(wc.path(), &["land"]));
+    assert!(err.contains("[review_ref] \"review/c\""), "{err}");
+    assert!(!err.contains("\"review/b\""), "{err}");
+    // On another ref, the old one's notice is about other work again.
+    leep.ok(wc.path(), &["switch", "-c", "review/d"]);
+    std::fs::write(wc.path().join("a.txt"), "more\n").unwrap();
+    leep.ok(wc.path(), &["commit", "-m", "more"]);
+    let err = stderr(&leep.ok(wc.path(), &["land"]));
+    assert!(err.contains("[review_ref] \"review/b\""), "{err}");
+}
