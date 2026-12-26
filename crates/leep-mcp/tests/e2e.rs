@@ -4779,3 +4779,64 @@ fn a_resolution_into_the_named_target_lands_with_both() {
         "one\ntwo\nthree\nfour\n"
     );
 }
+
+/// After main moved the file the agent changed: deleting a path that is
+/// neither conflicting nor in the clean part, and absent at `onto`, is
+/// refused by name; resolving the only conflict as deleted, with no clean
+/// part, lands nothing and says the ref already holds the result.
+#[test]
+fn deletes_of_absent_paths_are_named_or_leave_the_ref_as_it_is() {
+    let s = Server::new(config(&start_server()));
+    let body = "one\ntwo\n";
+    let base = data(&commit(
+        &s,
+        json!({ "message": "base", "changes": [{ "path": "a.txt", "content": body }] }),
+    ))["landed"]
+        .clone();
+    let moved = data(&commit(
+        &s,
+        json!({ "base": base, "message": "move a", "changes": [
+            { "path": "a.txt", "delete": true },
+            { "path": "b.txt", "content": body } ] }),
+    ))["landed"]
+        .clone();
+    let r = commit(
+        &s,
+        json!({ "base": base, "message": "edit a", "changes": [
+            { "path": "a.txt", "content": "one\ntwo\nthree\n" } ] }),
+    );
+    let v = r["structuredContent"].clone();
+    assert_eq!(v["status"], "conflict", "{}", text(&r));
+
+    let typo = call(
+        &s,
+        "leep_resolve_and_land",
+        json!({ "conflict_id": v["conflict_id"], "resolutions": [
+            { "path": "a.txt", "delete": true },
+            { "path": "src/fo.rs", "delete": true } ] }),
+    );
+    assert_eq!(typo["isError"], true, "{}", text(&typo));
+    assert!(
+        text(&typo).contains("src/fo.rs is not a file"),
+        "{}",
+        text(&typo)
+    );
+
+    let done = data(&call(
+        &s,
+        "leep_resolve_and_land",
+        json!({ "conflict_id": v["conflict_id"], "resolutions": [
+            { "path": "a.txt", "delete": true } ] }),
+    ));
+    assert_eq!(done["status"], "unchanged", "{done}");
+    assert_eq!(done["onto"], moved);
+    assert!(
+        done["note"]
+            .as_str()
+            .unwrap()
+            .contains("already holds the result"),
+        "{done}"
+    );
+    let head = data(&call(&s, "leep_show", json!({ "rev": "main" })));
+    assert_eq!(head["id"], moved, "nothing landed");
+}

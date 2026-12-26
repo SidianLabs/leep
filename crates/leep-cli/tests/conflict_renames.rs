@@ -137,6 +137,11 @@ fn a_merge_names_your_move_and_plain_resolve_keeps_the_change() {
         "{st}"
     );
 
+    let forced = conflicted(&wc.run(&["resolve", "--force", "a.txt"]));
+    assert!(
+        forced.contains("`--force` does not get past this"),
+        "{forced}"
+    );
     let refused = conflicted(&wc.run(&["resolve", "a.txt"]));
     assert!(refused.contains("nothing was marked resolved"), "{refused}");
     assert!(

@@ -149,7 +149,8 @@ fn refuse_dropped_changes(ctx: &Ctx, picked: &[String]) -> Result<()> {
     ))
     .with_hint(
         "put each change where it belongs, then take a side with `--ours` or `--theirs` as \
-         shown; or write what you want at the path (or delete it) and run `leep resolve PATH`",
+         shown; or write what you want at the path (or delete it) and run `leep resolve PATH`. \
+         `--force` does not get past this: it is about markers",
     ))
 }
 

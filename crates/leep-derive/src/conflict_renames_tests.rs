@@ -456,3 +456,43 @@ async fn a_target_the_caller_may_not_read_is_not_named() {
         "d/b.txt"
     );
 }
+
+/// Thousands of equal files moved and each changed on the other side: every
+/// conflict counts the others once, and the search finishes in its budget.
+#[tokio::test]
+async fn many_equal_files_moved_are_counted_once_a_group() {
+    let r = repo();
+    let n = 3000;
+    let path = |dir: &str, i: usize| format!("{dir}/{i:04}/__init__.py");
+    let base_files: Vec<(String, Option<String>)> = (0..n)
+        .map(|i| (path("old", i), Some(String::new())))
+        .collect();
+    let mut moved: Vec<(String, Option<String>)> = (0..n).map(|i| (path("old", i), None)).collect();
+    moved.extend((0..n).map(|i| (path("new", i), Some(String::new()))));
+    let edits: Vec<(String, Option<String>)> = (0..n)
+        .map(|i| (path("old", i), Some(format!("x = {i}\n"))))
+        .collect();
+    let view = |v: &[(String, Option<String>)]| -> Vec<(String, Option<String>)> { v.to_vec() };
+    let mut ids: Vec<ChangesetId> = Vec::new();
+    for (parent, set, msg) in [
+        (None, view(&base_files), "base"),
+        (Some(0), view(&moved), "move"),
+        (Some(0), view(&edits), "edit"),
+    ] {
+        let parents: Vec<ChangesetId> = parent.iter().map(|&i: &usize| ids[i]).collect();
+        let set: Vec<(&str, Option<&str>)> = set
+            .iter()
+            .map(|(p, t)| (p.as_str(), t.as_deref()))
+            .collect();
+        ids.push(commit(&r, &parents, &set, msg).await);
+    }
+    let conflicts = merge_conflicts(&r, ids[1], ids[2]).await;
+    assert_eq!(conflicts.len(), n);
+    for c in &conflicts {
+        assert!(!c.rename_unsearched, "the search ran out: {c:?}");
+        let named = c.renamed.as_ref().unwrap_or_else(|| panic!("{c:?}"));
+        assert!(named.to.as_str().starts_with("new/"), "{c:?}");
+        assert!(named.exact);
+        assert_eq!(named.also as usize, n - 1, "{c:?}");
+    }
+}

@@ -15,4 +15,6 @@
   marks none of the paths named.
 - **Fixed.** `leep_resolve_and_land` takes `delete: true` for a
   conflicting path the ref has already deleted or moved, instead of
-  failing with "delete of absent path".
+  failing with "delete of absent path"; a delete of any other path `onto`
+  lacks is refused by name. When the resolutions leave every path as the
+  ref has it, nothing lands and the answer is `status: "unchanged"`.

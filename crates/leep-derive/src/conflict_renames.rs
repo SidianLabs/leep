@@ -11,16 +11,18 @@
 //!
 //! It runs once per answer, after the merge has decided to answer
 //! conflicts: one diff and one detection per deleting side for all such
-//! conflicts, under [`RENAME_BUDGET`], which covers every read. A search
+//! conflicts, under [`RENAME_BUDGET`], which covers every read. The budget
+//! cuts at await points only: the pairing and fingerprint steps are
+//! synchronous and, once started, finish within the rename limits. A search
 //! that fails or runs out names nothing and marks the conflicts
 //! `rename_unsearched`; it never turns the answer into an error.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 
-use leep_core::api::{Conflict, ConflictRename, DiffEntry, FileInfo};
+use leep_core::api::{Conflict, ConflictRename, DiffEntry};
 use leep_core::rename::RenameOptions;
-use leep_core::{ChangesetId, Hash, RepoPath, Result};
+use leep_core::{ChangesetId, FileKind, Hash, RepoPath, Result};
 
 use crate::reads::{may_read, ReadAt};
 use crate::Repo;
@@ -50,8 +52,20 @@ struct Found {
     to: RepoPath,
     similarity: u8,
     exact: bool,
-    /// Other files that side added with the same content and kind.
-    also: Vec<RepoPath>,
+    /// For an exact match, the content and kind whose added files `also`
+    /// counts (see [`Searched::same`]).
+    same: Option<(Hash, FileKind)>,
+}
+
+/// One side's search.
+struct Searched {
+    found: BTreeMap<RepoPath, Found>,
+    /// The files that side added, by content and kind, for the keys an
+    /// exact match needs: grouped once, so many conflicts over many equal
+    /// files cost one pass.
+    same: HashMap<(Hash, FileKind), Vec<RepoPath>>,
+    /// Similarity was skipped over the rename limits.
+    truncated: bool,
 }
 
 impl Repo {
@@ -86,7 +100,11 @@ impl Repo {
             Ok::<_, leep_core::Error>(out)
         };
         let search = Repo::reading_under(holders, search);
-        let sides = match tokio::time::timeout(budget, search).await {
+        let started = std::time::Instant::now();
+        let searched = tokio::time::timeout(budget, search).await;
+        metrics::histogram!("leep_conflict_rename_search_seconds")
+            .record(started.elapsed().as_secs_f64());
+        let sides = match searched {
             Ok(Ok(sides)) => sides,
             Ok(Err(e)) => {
                 tracing::debug!(error = %e, "conflict rename search failed");
@@ -100,28 +118,40 @@ impl Repo {
                 return;
             }
         };
-        for (theirs_deleted, at, (found, truncated)) in sides {
+        for (theirs_deleted, at, searched) in sides {
+            // Readable files per group, counted once a group.
+            let mut readable: HashMap<(Hash, FileKind), u32> = HashMap::new();
             for c in conflicts
                 .iter_mut()
                 .filter(|c| c.deletes_against_change() && c.theirs.is_none() == theirs_deleted)
             {
-                match found.get(&c.path) {
+                match searched.found.get(&c.path) {
                     Some(f) if may_read(principal, ReadAt::Changeset(at), f.to.as_str()) => {
+                        let also = f.same.map_or(0, |key| {
+                            let n = *readable.entry(key).or_insert_with(|| {
+                                searched.same.get(&key).map_or(0, |paths| {
+                                    paths
+                                        .iter()
+                                        .filter(|p| {
+                                            may_read(principal, ReadAt::Changeset(at), p.as_str())
+                                        })
+                                        .count() as u32
+                                })
+                            });
+                            // `to` is one of them.
+                            n.saturating_sub(1)
+                        });
                         c.renamed = Some(ConflictRename {
                             to: f.to.clone(),
                             similarity: f.similarity,
                             exact: f.exact,
-                            also: f
-                                .also
-                                .iter()
-                                .filter(|p| may_read(principal, ReadAt::Changeset(at), p.as_str()))
-                                .count() as u32,
+                            also,
                         });
                     }
                     // A target the caller may not read is not named, and
                     // nothing says there was one.
                     Some(_) => {}
-                    None => c.rename_unsearched = truncated,
+                    None => c.rename_unsearched = searched.truncated,
                 }
             }
         }
@@ -129,22 +159,12 @@ impl Repo {
     }
 
     /// The renames of the diff from `base` to `side` whose `from` is the
-    /// path of one of `wanted`, and whether similarity was skipped.
-    async fn renames_on(
-        &self,
-        base: Hash,
-        side: Hash,
-        wanted: &[&Conflict],
-    ) -> Result<(BTreeMap<RepoPath, Found>, bool)> {
+    /// path of one of `wanted`, with the added files grouped for `also`.
+    async fn renames_on(&self, base: Hash, side: Hash, wanted: &[&Conflict]) -> Result<Searched> {
         let entries = self.diff_trees(base, side, "").await?;
         let detected = self
             .detect_renames(&entries, &RenameOptions::default())
             .await?;
-        let added: Vec<&FileInfo> = entries
-            .iter()
-            .filter(|e| e.old.is_none())
-            .filter_map(|e: &DiffEntry| e.new.as_ref())
-            .collect();
         let by_from: HashMap<&RepoPath, &leep_core::api::RenameEntry> =
             detected.renames.iter().map(|r| (&r.from, r)).collect();
         let mut found = BTreeMap::new();
@@ -152,13 +172,9 @@ impl Repo {
             let Some(r) = by_from.get(&c.path) else {
                 continue;
             };
-            let also = match (&c.base, r.exact) {
-                (Some(b), true) => added
-                    .iter()
-                    .filter(|a| a.path != r.to && a.content == b.content && a.kind == b.kind)
-                    .map(|a| a.path.clone())
-                    .collect(),
-                _ => Vec::new(),
+            let same = match (&c.base, r.exact) {
+                (Some(b), true) => Some((b.content, b.kind)),
+                _ => None,
             };
             found.insert(
                 c.path.clone(),
@@ -166,11 +182,29 @@ impl Repo {
                     to: r.to.clone(),
                     similarity: r.similarity,
                     exact: r.exact,
-                    also,
+                    same,
                 },
             );
         }
-        Ok((found, detected.truncated))
+        let keys: HashSet<(Hash, FileKind)> = found.values().filter_map(|f| f.same).collect();
+        let mut same: HashMap<(Hash, FileKind), Vec<RepoPath>> = HashMap::new();
+        if !keys.is_empty() {
+            let added = entries
+                .iter()
+                .filter(|e| e.old.is_none())
+                .filter_map(|e: &DiffEntry| e.new.as_ref());
+            for a in added {
+                let key = (a.content, a.kind);
+                if keys.contains(&key) {
+                    same.entry(key).or_default().push(a.path.clone());
+                }
+            }
+        }
+        Ok(Searched {
+            found,
+            same,
+            truncated: detected.truncated,
+        })
     }
 }
 

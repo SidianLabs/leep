@@ -1106,9 +1106,11 @@ impl Repo {
             // Not admitted: counted by the admission metric alone.
             Settled::Answered(result @ Err(Error::Refused { .. })) => Some((result, stats.facts)),
             Settled::Answered(result) => {
+                // The land's own time, without the search, which records
+                // its own.
+                stats.record(&result, started.elapsed());
                 // Boxed: the search must not grow every land's future.
                 let result = Box::pin(self.name_land_renames(cs, target_ref, actor, result)).await;
-                stats.record(&result, started.elapsed());
                 Some((result, stats.facts))
             }
             Settled::Rerouted => None,

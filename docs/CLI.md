@@ -2686,7 +2686,8 @@ no file, since that drops one side's change: move the change where it
 belongs and take a side with `--ours` or `--theirs`, as the message
 shows. Once you have written something else at the path, deleted it or
 brought it back, plain `leep resolve PATH` takes it. A refusal marks none
-of the paths named in that call.
+of the paths named in that call. `--force` does not get past it: it only
+lets markers through.
 
 A path is a conflict only where the two sides really disagree. A file one
 side left as the base has it takes the other side's version; a change both

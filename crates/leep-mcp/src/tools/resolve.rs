@@ -278,9 +278,18 @@ impl Server {
                         size,
                     }
                 }
-                // Already gone at `onto` (the ref deleted or moved it): the
-                // delete asks for what is there, so the path is left out.
+                // Absent at `onto`: for a conflicting path (the ref deleted
+                // or moved it) the delete asks for what is there, and for a
+                // path of the clean part it takes back the addition; so the
+                // path is left out. Any other path is a mistake, named.
                 FileChange::Delete if self.existing_kind(Some(pending.onto), &path)?.is_none() => {
+                    if !pending.conflicts.contains_key(&path) && !changes.contains_key(&path) {
+                        return Err(ToolError(format!(
+                            "nothing was landed: {} is not a file at `onto` {}, so it cannot be \
+                             deleted; check the path",
+                            e.path, pending.onto
+                        )));
+                    }
                     changes.remove(&path);
                     continue;
                 }
@@ -299,6 +308,24 @@ impl Server {
                 "nothing was landed: resolutions must cover every conflicting path; missing: {}",
                 missing.join(", ")
             )));
+        }
+        // Every path is as `onto` has it: the ref already holds this
+        // resolution, and an empty changeset would land nothing.
+        if changes.is_empty() {
+            self.conflicts.lock().unwrap().forget(&pending.id);
+            let note = format!(
+                "Nothing was landed, and nothing needs to be: with these resolutions every \
+                 path is as {target} has it at {onto}, so {target} already holds the result. The \
+                 conflict is finished; your change is not in {target}, as you resolved it away.",
+                target = pending.target_ref,
+                onto = pending.onto,
+            );
+            return Ok(ToolOutput::json(json!({
+                "status": "unchanged",
+                "onto": pending.onto.to_string(),
+                "target_ref": pending.target_ref,
+                "note": note,
+            })));
         }
         self.upload(blobs)?;
         self.ensure_clean_blobs(&pending)?;

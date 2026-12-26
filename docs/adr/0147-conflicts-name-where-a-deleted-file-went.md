@@ -21,17 +21,24 @@ Step 1 (built):
 - A conflict where one side deleted the path and the other changed it
   names where the deleting side moved the file: `Conflict::renamed`
   (`to`, `similarity`, `exact`, and `also`, how many other files that side
-  added with the same content and kind; `to` is the first in path order).
+  added with the same content and kind, counted once per content and
+  kind; `to` is the first in path order).
   The server finds it with the detection `GET /v1/diff?renames` uses, on
   the diff from the merge base to the deleting side, so the conflict and
-  `leep diff --renames` always agree.
+  `leep diff --renames` always agree. With several merge bases (ADR 0071)
+  it uses the first, the one the tree merge runs against; a rename made
+  relative to another base may then go unnamed. Only the name is
+  affected.
 - The search runs once per answer, only when such a conflict exists, for
   every such path at once (a folder moved against edits in it costs one
   search per deleting side). A land runs it after it has decided to answer
   a conflict, not per replay attempt, and outside its land slot and any
-  database connection. One budget covers all of it, reads included; a
-  search that fails or runs out answers the conflict without a name and
-  sets `rename_unsearched`, never an error. `POST /v1/land/check` names
+  database connection; the land's latency metric leaves it out, and the
+  search records its own time. A budget of 500 ms covers it, reads
+  included, but cuts only at await points: the pairing and fingerprint
+  steps are synchronous and, once started, finish within the rename
+  limits. A search that fails or runs out answers the conflict without a
+  name and sets `rename_unsearched`, never an error. `POST /v1/land/check` names
   them the same way, since its answer must be the land's. The target, and
   each file `also` counts, is checked with the caller's read access like
   any path in the answer.
@@ -50,9 +57,15 @@ Step 1 (built):
   misses renames below the threshold, over its limits, and binaries. What
   the person wrote there, deleted or brought back since is their choice
   and goes through as before. A refusal marks none of the paths named in
-  that call and says so. `--ours` and `--theirs` work as before.
-- `leep_resolve_and_land` (MCP) accepts a resolution at a named target as
-  well as at the conflicting paths, and nothing else.
+  that call and says so. `--ours` and `--theirs` work as before;
+  `--force`, which speaks of markers, does not get past it.
+- `leep_resolve_and_land` (MCP) accepts any path besides the conflicting
+  ones, as before, so a named target needs no change there. The report
+  carries `renamed`, and the guidance says the change belongs in
+  `renamed.to`, that the old path is resolved in the same call (normally
+  deleted), and that a resolution replaces the whole file. A delete of a
+  conflicting path the ref no longer has is left out, and a resolution
+  that leaves every path as the ref has it lands nothing (`unchanged`).
 - A working copy whose conflict an older leep recorded has no
   `sides.deleted`, and plain resolve works as before there; an older leep
   ignores the field.
