@@ -235,9 +235,10 @@ Examples:
   leep saved show 7                     # the files of copy 7
   leep saved restore 7                  # write them back where they were
   leep saved restore 7 src/a.rs         # only that file
+  leep saved restore 7 --to ../back     # into a new folder instead
   leep saved delete 7 9                 # remove them (`--all`: every copy)
-restore, resolve --ours/--theirs, the aborts, checkout --force and reset --hard
-keep a copy of the uncommitted work they discard in .leep/saved (on Unix readable
+restore, resolve --ours/--theirs, the aborts, checkout --force, reset --hard
+and workspace remove --force (its copy comes back with --to) keep a copy of the uncommitted work they discard in .leep/saved (on Unix readable
 only by you), never sent to the server. At most 50 copies and 512 MiB are kept,
 none older than 30 days. A file over 64 MiB is not kept: restore, resolve and the
 aborts stop unless --discard-unkept; checkout --force and reset --hard name it.";
@@ -396,7 +397,9 @@ Each workspace has its own folder, branch and agent session key (kept in its
 object cache. It takes the server, sparse paths, author and private mark from
 this working copy, never a token. remove refuses while the folder holds work
 that exists nowhere else (changes, untracked or ignored files, stashes,
-commits not landed), and never deletes a folder `workspace add` did not make.";
+commits not landed), and never deletes a folder `workspace add` did not make.
+remove --force first keeps a copy of the work only there (`leep saved`);
+--no-keep keeps none.";
 
 pub const UPGRADE: &str = "\
 Examples:

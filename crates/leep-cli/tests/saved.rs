@@ -900,3 +900,65 @@ fn restore_from_a_revision_writes_a_conflicted_path_with_nothing_on_disk() {
     assert_eq!(l.read("a.txt"), "committed\n");
     assert_eq!(v["discarded"], serde_json::json!([]), "{v}");
 }
+
+/// A conflicted path gone from disk and not in the revision: the restore
+/// settles it, as it did before it looked at the disk.
+#[test]
+fn restore_from_a_revision_without_a_conflicted_gone_path_settles_it() {
+    let l = Leep::seeded(true);
+    l.mock
+        .seed_on("bare", None, &[("b.txt", "b\n", FileKind::Regular)], &[]);
+    let out = l.here(&["merge", "other"]);
+    assert_ne!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    fs::remove_file(l.wc.join("a.txt")).unwrap();
+    let conflicts = || {
+        let st: serde_json::Value =
+            serde_json::from_slice(&fs::read(l.wc.join(".leep/state.json")).unwrap()).unwrap();
+        st["conflicts"].clone()
+    };
+    assert_eq!(conflicts(), serde_json::json!(["a.txt"]));
+    l.ok(&l.wc, &["restore", "--source", "bare", "a.txt"]);
+    assert!(!l.wc.join("a.txt").exists());
+    assert_eq!(conflicts(), serde_json::json!([]));
+}
+
+/// `saved delete A B` that stops at a copy it cannot delete names the ones
+/// it already deleted.
+#[cfg(unix)]
+#[test]
+fn a_delete_that_stops_names_what_it_deleted() {
+    use std::os::unix::fs::PermissionsExt;
+    let l = Leep::new();
+    l.write("a.txt", "x\n");
+    let (one, two, three) = (l.keep(&["a.txt"]), l.keep(&["a.txt"]), l.keep(&["a.txt"]));
+    let stuck = saved::dir(&l.wc).join(two.to_string()).join("files");
+    fs::set_permissions(&stuck, fs::Permissions::from_mode(0o555)).unwrap();
+    if fs::write(stuck.join("probe"), "").is_ok() {
+        return;
+    }
+    let out = l.here(&[
+        "--json",
+        "saved",
+        "delete",
+        &one.to_string(),
+        &two.to_string(),
+        &three.to_string(),
+    ]);
+    fs::set_permissions(&stuck, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+    let err = text(&out.stderr);
+    assert!(
+        err.contains(&format!("saved copy {two} could not be deleted")),
+        "{err}"
+    );
+    assert!(err.contains(&format!("deleted before it: {one}")), "{err}");
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("deleted before it: {one}")),
+        "{v}"
+    );
+    assert!(saved::dir(&l.wc).join(three.to_string()).exists());
+}

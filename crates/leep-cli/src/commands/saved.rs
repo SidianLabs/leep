@@ -52,6 +52,11 @@ pub struct RestoreArgs {
     /// 64 MiB) without one.
     #[arg(long, requires = "force")]
     pub discard_unkept: bool,
+    /// Write the files into DIR instead, a new or empty folder whose parent
+    /// exists, outside `.leep`: for the copy of a removed workspace, or to
+    /// look at a copy beside your work. Nothing in the working copy changes.
+    #[arg(long, value_name = "DIR", conflicts_with = "force")]
+    pub to: Option<std::path::PathBuf>,
 }
 
 #[derive(Args, Debug)]
@@ -294,12 +299,17 @@ fn restore(ctx: &mut Ctx, a: &RestoreArgs) -> Result<i32> {
     let root = ctx.wc.root.clone();
     let (dir, n) = number(&root, &a.which)?;
     let m = saved::check_entry(&dir, n)?;
+    if let Some(to) = &a.to {
+        return restore_to(ctx, a, to, &dir, n, &m);
+    }
     if let Some(f) = &m.folder {
         return Err(CliError::user(format!(
             "saved copy {n} holds files of the folder {}, not of this working copy",
             one_line(f)
         ))
-        .with_hint(format!("`leep saved show {n}` lists them")));
+        .with_hint(format!(
+            "`leep saved restore {n} --to DIR` writes them into DIR, a new or empty folder"
+        )));
     }
     let specs: Vec<String> = a
         .paths
@@ -450,6 +460,161 @@ fn part_way(m: String, restored: &[String]) -> String {
 }
 
 /// The kept permission bits, where the file system has them.
+/// `saved restore N --to DIR`: the entry's files (or those at or below
+/// `a.paths`, taken as the entry names them) written into `to`, a new or
+/// empty folder outside `.leep`. Every copy is checked before the first
+/// write, and nothing is written over: each file is created new.
+fn restore_to(
+    ctx: &Ctx,
+    a: &RestoreArgs,
+    to: &std::path::Path,
+    dir: &std::path::Path,
+    n: u64,
+    m: &saved::Manifest,
+) -> Result<i32> {
+    let specs: Vec<String> = a
+        .paths
+        .iter()
+        .map(|p| {
+            let p = p.replace('\\', "/");
+            let p = p.trim_start_matches("./").trim_end_matches('/');
+            if p == "." {
+                String::new()
+            } else {
+                p.to_string()
+            }
+        })
+        .collect();
+    let picked: Vec<(usize, &saved::Entry)> = m
+        .files
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| {
+            specs.is_empty() || specs.iter().any(|s| super::restore::within(&e.path, s))
+        })
+        .collect();
+    if picked.is_empty() {
+        return Err(CliError::not_found(format!(
+            "saved copy {n} holds none of {}",
+            specs
+                .iter()
+                .map(|s| one_line(s))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ))
+        .with_hint(format!("`leep saved show {n}` lists its files")));
+    }
+    let abs = std::env::current_dir()?.join(to);
+    let shown = abs.display().to_string();
+    let (Some(parent), Some(name)) = (abs.parent(), abs.file_name()) else {
+        return Err(CliError::user(format!("{shown} cannot hold the copy")));
+    };
+    let parent = crate::paths::canonical(parent).map_err(|_| {
+        CliError::user(format!(
+            "the folder {} does not exist; nothing was written",
+            parent.display()
+        ))
+        .with_hint("make it first, or name a folder in one that exists")
+    })?;
+    let leep_dir = crate::paths::canonical(&ctx.wc.root.join(crate::state::DIR))
+        .unwrap_or_else(|_| ctx.wc.root.join(crate::state::DIR));
+    let abs = parent.join(name);
+    if abs.starts_with(&leep_dir) {
+        return Err(CliError::user(format!(
+            "{shown} is inside .leep, which leep keeps to itself; nothing was written"
+        ))
+        .with_hint("name a folder outside .leep"));
+    }
+    match fs::symlink_metadata(&abs) {
+        Ok(md) if md.file_type().is_symlink() => {
+            return Err(CliError::user(format!(
+                "{shown} is a symbolic link; nothing was written"
+            )))
+        }
+        Ok(md) if md.is_dir() => {
+            if fs::read_dir(&abs)?.next().is_some() {
+                return Err(
+                    CliError::user(format!("{shown} is not empty; nothing was written"))
+                        .with_hint("name a new folder, or an empty one"),
+                );
+            }
+        }
+        Ok(_) => {
+            return Err(CliError::user(format!(
+                "{shown} is a file; nothing was written"
+            )))
+        }
+        Err(e) if status::is_absent(&e) => {}
+        Err(e) => return Err(e.into()),
+    }
+    for (i, e) in &picked {
+        saved::verify_file(dir, n, *i, e)?;
+    }
+    if !abs.exists() {
+        fs::create_dir(&abs)?;
+    }
+    let mut wrote: Vec<String> = Vec::new();
+    for (i, e) in &picked {
+        let written = (|| -> Result<()> {
+            let data = saved::read_file(dir, n, *i, e)?;
+            let dest = abs.join(&e.path);
+            if let Some(p) = dest.parent() {
+                fs::create_dir_all(p)?;
+            }
+            if e.kind == Kind::Symlink {
+                write_link(&dest, &data)?;
+            } else {
+                use std::io::Write;
+                let mut f = fs::File::options()
+                    .write(true)
+                    .create_new(true)
+                    .open(&dest)?;
+                f.write_all(&data)?;
+                f.sync_all()?;
+                set_mode(&dest, e);
+            }
+            Ok(())
+        })();
+        if let Err(err) = written {
+            return Err(err.map_message(|msg| {
+                format!(
+                    "{msg}; {} of {} files of saved copy {n} were written to {shown}",
+                    wrote.len(),
+                    picked.len()
+                )
+            }));
+        }
+        wrote.push(e.path.clone());
+    }
+    if ctx.json {
+        super::print_json(&json!({ "entry": n, "to": abs, "restored": wrote }))?;
+    } else {
+        outln!(
+            "wrote {} of saved copy {n} to {shown}",
+            files_word(wrote.len())
+        );
+    }
+    Ok(0)
+}
+
+/// A link holding `target`'s bytes; where links are not made, a file.
+fn write_link(dest: &std::path::Path, target: &[u8]) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        std::os::unix::fs::symlink(std::ffi::OsStr::from_bytes(target), dest)
+    }
+    #[cfg(not(unix))]
+    {
+        use std::io::Write;
+        fs::File::options()
+            .write(true)
+            .create_new(true)
+            .open(dest)?
+            .write_all(target)
+    }
+}
+
 fn set_mode(abs: &std::path::Path, e: &saved::Entry) {
     #[cfg(unix)]
     if let (Some(mode), false) = (e.write_mode(), e.kind == Kind::Symlink) {
@@ -482,9 +647,26 @@ fn delete(ctx: &Ctx, a: &DeleteArgs) -> Result<i32> {
         .iter()
         .map(|n| saved::deletable(root, n).map(|at| (n, at)))
         .collect::<Result<Vec<_>>>()?;
-    let mut done = Vec::new();
+    let mut done: Vec<String> = Vec::new();
     for (name, at) in found {
-        std::fs::remove_dir_all(&at)?;
+        if let Err(e) = std::fs::remove_dir_all(&at) {
+            let gone = match done.len() {
+                0 => "none was deleted".to_string(),
+                _ => format!(
+                    "deleted before it: {}",
+                    done.iter()
+                        .map(|d| one_line(d))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            };
+            return Err(CliError::from(e).map_message(|m| {
+                format!(
+                    "saved copy {} could not be deleted ({m}); {gone}",
+                    one_line(name)
+                )
+            }));
+        }
         done.push(name.clone());
     }
     if ctx.json {

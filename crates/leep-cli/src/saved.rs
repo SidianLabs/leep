@@ -199,6 +199,9 @@ pub struct Kept {
     pub not_kept: Vec<NotKept>,
     /// Older entries the new one pushed out.
     pub aged_out: Vec<u64>,
+    /// The folder the files were read from when it is not this working
+    /// copy (a removed workspace): they come back with `--to`.
+    pub folder: Option<String>,
     was: BTreeMap<String, Was>,
 }
 
@@ -304,10 +307,14 @@ impl Kept {
     pub fn line(&self) -> Option<String> {
         let n = self.entry?;
         let count = self.files.len();
-        let kept = format!(
-            "kept a copy of {count} discarded file{}: leep saved restore {n}",
-            if count == 1 { "" } else { "s" }
-        );
+        let s = if count == 1 { "" } else { "s" };
+        let kept = match &self.folder {
+            Some(f) => format!(
+                "kept a copy of {count} file{s} of {}: leep saved restore {n} --to DIR",
+                one_line(f)
+            ),
+            None => format!("kept a copy of {count} discarded file{s}: leep saved restore {n}"),
+        };
         Some(match aged_out_line(&self.aged_out) {
             Some(gone) => format!("{kept}\n{gone}"),
             None => kept,
@@ -326,6 +333,7 @@ impl Kept {
             "files": self.files.iter().map(|f| &f.path).collect::<Vec<_>>(),
             "not_kept": self.not_kept,
             "aged_out": self.aged_out,
+            "folder": self.folder,
         })
     }
 }
@@ -566,7 +574,7 @@ pub fn keep(root: &Path, k: &Keeping, max_file: u64) -> Result<Kept> {
 }
 
 fn keep_within(root: &Path, k: &Keeping, max_file: u64, max_bytes: u64) -> Result<Kept> {
-    plan(root, k, max_file, max_bytes)?.write(root, k)
+    plan(root, k, max_file, max_bytes)?.write(root, root, k, None)
 }
 
 /// What a command does when files are too large to keep.
@@ -595,7 +603,29 @@ pub fn keep_first(root: &Path, k: &Keeping, unkept: Unkept, discard_unkept: bool
     for n in &plan.not_kept {
         eprintln!("{}", not_kept_line(n));
     }
-    plan.write(root, k)
+    plan.write(root, root, k, None)
+}
+
+/// A copy of what is about to go with a whole folder (`workspace remove`):
+/// the files of `k`, read below `from`, kept in the entries of the working
+/// copy at `root` with `folder` recorded, so they come back with
+/// `leep saved restore N --to DIR`. Files too large are named on stderr
+/// and the command goes on (it was forced). `also` are files the caller
+/// chose not to keep and names itself; the manifest records them too.
+pub fn keep_folder(
+    from: &Path,
+    root: &Path,
+    folder: String,
+    k: &Keeping,
+    also: Vec<NotKept>,
+) -> Result<Kept> {
+    let mut plan = plan(from, k, MAX_FILE, MAX_BYTES)?;
+    for n in &plan.not_kept {
+        eprintln!("{}", not_kept_line(n));
+    }
+    plan.not_kept.extend(also);
+    plan.not_kept.sort_by(|a, b| a.path.cmp(&b.path));
+    plan.write(from, root, k, Some(folder))
 }
 
 fn too_large(not_kept: &[NotKept], flag: &str) -> CliError {
@@ -767,7 +797,7 @@ fn plan(root: &Path, k: &Keeping, max_file: u64, max_bytes: u64) -> Result<Plan>
 impl Plan {
     /// Copy the planned files into a new entry, then push out old ones;
     /// see [`keep`].
-    fn write(self, root: &Path, k: &Keeping) -> Result<Kept> {
+    fn write(self, from: &Path, root: &Path, k: &Keeping, folder: Option<String>) -> Result<Kept> {
         let Plan {
             copy,
             max_file,
@@ -780,6 +810,7 @@ impl Plan {
                 files: Vec::new(),
                 not_kept,
                 aged_out: Vec::new(),
+                folder,
                 was,
             });
         }
@@ -790,13 +821,14 @@ impl Plan {
             std::process::id(),
             TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
-        let written = write_entry(root, &tmp, k, &copy, max_file, &not_kept).and_then(|entries| {
-            let n = next_number(&saved)?;
-            fs::rename(&tmp, saved.join(n.to_string()))?;
-            sync_dir(&saved);
-            write_last(&saved, n);
-            Ok((n, entries))
-        });
+        let written = write_entry(from, &tmp, k, folder.as_deref(), &copy, max_file, &not_kept)
+            .and_then(|entries| {
+                let n = next_number(&saved)?;
+                fs::rename(&tmp, saved.join(n.to_string()))?;
+                sync_dir(&saved);
+                write_last(&saved, n);
+                Ok((n, entries))
+            });
         let (n, entries) = match written {
             Ok(w) => w,
             Err(e) => {
@@ -829,6 +861,7 @@ impl Plan {
             files,
             not_kept,
             aged_out,
+            folder,
             was,
         };
         if let (Ok(mut last), Some(line)) = (KEPT_THIS_RUN.lock(), kept.line()) {
@@ -847,6 +880,7 @@ fn write_entry(
     root: &Path,
     tmp: &Path,
     k: &Keeping,
+    folder: Option<&str>,
     copy: &[Planned],
     max_file: u64,
     not_kept: &[NotKept],
@@ -915,7 +949,7 @@ fn write_entry(
         command: k.command.to_string(),
         base: k.base,
         target: k.target,
-        folder: None,
+        folder: folder.map(str::to_string),
         files: entries.iter().map(|(e, _)| e.clone()).collect(),
         not_kept: not_kept.to_vec(),
     };
@@ -1040,17 +1074,18 @@ pub fn prune(saved: &Path, keep: &[u64]) -> Vec<u64> {
         .collect();
     all.sort();
     let mut gone = Vec::new();
-    let remove = |n: u64, gone: &mut Vec<u64>| {
-        if fs::remove_dir_all(saved.join(n.to_string())).is_ok() {
+    // Only what went counts: a folder that would not go still holds its
+    // bytes, so the limits are not met by it.
+    let remove = |n: u64, gone: &mut Vec<u64>| -> bool {
+        let went = fs::remove_dir_all(saved.join(n.to_string())).is_ok();
+        if went {
             gone.push(n);
         }
+        went
     };
     all.retain(|&(n, time, _)| {
         let old = !keep.contains(&n) && now.saturating_sub(time) > MAX_AGE.as_secs();
-        if old {
-            remove(n, &mut gone);
-        }
-        !old
+        !(old && remove(n, &mut gone))
     });
     let mut bytes = all.iter().fold(0u64, |t, e| t.saturating_add(e.2));
     let mut count = all.len();
@@ -1058,10 +1093,9 @@ pub fn prune(saved: &Path, keep: &[u64]) -> Vec<u64> {
         if count <= MAX_ENTRIES && bytes <= MAX_BYTES {
             break;
         }
-        if keep.contains(&n) {
+        if keep.contains(&n) || !remove(n, &mut gone) {
             continue;
         }
-        remove(n, &mut gone);
         count -= 1;
         bytes = bytes.saturating_sub(b);
     }
@@ -1471,6 +1505,33 @@ mod tests {
         assert!(prune(&saved, &[5]).is_empty());
     }
 
+    /// An entry that will not go is not counted as gone: the next ones go
+    /// in its place, so the limit holds.
+    #[cfg(unix)]
+    #[test]
+    fn an_entry_that_will_not_go_still_counts() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = wc();
+        let root = d.path();
+        fs::write(root.join("a.txt"), "x").unwrap();
+        for _ in 0..MAX_ENTRIES {
+            keep(root, &keeping(&["a.txt"]), MAX_FILE).unwrap();
+        }
+        let saved = dir(root);
+        let stuck = saved.join("1/files");
+        fs::set_permissions(&stuck, fs::Permissions::from_mode(0o555)).unwrap();
+        if fs::write(stuck.join("probe"), "").is_ok() {
+            // Permissions do not hold (root): nothing to show.
+            return;
+        }
+        keep(root, &keeping(&["a.txt"]), MAX_FILE).unwrap();
+        keep(root, &keeping(&["a.txt"]), MAX_FILE).unwrap();
+        let left = list_numbers(&saved);
+        fs::set_permissions(&stuck, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(left.len(), MAX_ENTRIES, "{left:?}");
+        assert!(left.contains(&1) && !left.contains(&2) && !left.contains(&3));
+    }
+
     #[test]
     fn a_number_once_given_never_names_another_entry() {
         let d = wc();
@@ -1617,7 +1678,7 @@ mod tests {
         let plan = plan(root, &k, 10, MAX_BYTES).unwrap();
         assert_eq!(plan.copy.len(), 1);
         fs::write(root.join("a.txt"), "now well past ten bytes").unwrap();
-        let err = plan.write(root, &k).unwrap_err();
+        let err = plan.write(root, root, &k, None).unwrap_err();
         assert!(err.message().contains("grew past"), "{}", err.message());
         assert!(
             err.message().contains("nothing was changed"),

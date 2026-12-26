@@ -598,7 +598,10 @@ fn from_source(
             (None, None) => true,
             _ => false,
         };
-        if same {
+        // A conflicted path is still planned, so the restore settles it.
+        let conflicted =
+            ctx.wc.state.conflicts.contains(&p) || ctx.wc.state.unresolved.contains(&p);
+        if same && !conflicted {
             continue;
         }
         if new {

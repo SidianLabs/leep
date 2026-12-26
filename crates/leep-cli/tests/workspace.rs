@@ -671,3 +671,156 @@ fn links_are_checked_again_after_the_lock() {
     );
     assert!(ws.join("a/one.txt").exists());
 }
+
+/// `workspace remove --force` keeps a copy of the work that exists only
+/// there, in the working copy it runs in, before anything goes: edits, new
+/// files and small ignored files. What it leaves out is named first. The
+/// copy comes back with `leep saved restore N --to DIR`.
+#[test]
+fn a_forced_remove_keeps_a_copy_that_comes_back_with_to() {
+    let env = Env::new();
+    env.init(&[]);
+    env.ok(&env.repo(), &["workspace", "add", "-c", "w"]);
+    let ws = env.at("repo-w");
+    std::fs::write(ws.join(".gitignore"), ".env\nlogs/\n").unwrap();
+    env.ok(&ws, &["commit", "-m", "ignore", ".gitignore"]);
+    env.ok(&ws, &["land", "--ref", "w"]);
+    std::fs::write(ws.join("a/one.txt"), "changed\n").unwrap();
+    std::fs::write(ws.join("new.txt"), "new\n").unwrap();
+    std::fs::write(ws.join(".env"), "KEY=1\n").unwrap();
+    std::fs::create_dir(ws.join("logs")).unwrap();
+    std::fs::write(ws.join("logs/big.log"), vec![b'x'; 70 * 1024]).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let odd = std::ffi::OsStr::from_bytes(b"odd-\xff.txt");
+        std::fs::write(ws.join(odd), "odd\n").unwrap();
+    }
+    let out = env.run(
+        &env.repo(),
+        &[
+            "--json",
+            "workspace",
+            "remove",
+            "--force",
+            ws.to_str().unwrap(),
+        ],
+    );
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(!ws.exists());
+    let err = text(&out.stderr);
+    assert!(err.contains("not kept: logs/big.log"), "{err}");
+    #[cfg(unix)]
+    assert!(err.contains("not UTF-8"), "{err}");
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let n = v["saved"]["entry"].as_u64().unwrap();
+    let mut files: Vec<&str> = v["saved"]["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f.as_str().unwrap())
+        .collect();
+    files.sort();
+    assert_eq!(files, [".env", "a/one.txt", "new.txt"], "{v}");
+    assert!(v["saved"]["folder"].is_string(), "{v}");
+    assert_eq!(v["own_saved"], 0, "{v}");
+
+    // Not into the working copy: the files belong to another folder.
+    let n = n.to_string();
+    let out = env.run(&env.repo(), &["saved", "restore", &n]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        text(&out.stderr).contains("--to DIR"),
+        "{}",
+        text(&out.stderr)
+    );
+    // Not into .leep, a folder that is not empty, or one with no parent.
+    for (to, says) in [
+        (".leep/back", "inside .leep"),
+        ("a", "not empty"),
+        ("no/such/dir", "does not exist"),
+    ] {
+        let out = env.run(&env.repo(), &["saved", "restore", &n, "--to", to]);
+        assert_eq!(out.status.code(), Some(1), "{to}");
+        assert!(
+            text(&out.stderr).contains(says),
+            "{to}: {}",
+            text(&out.stderr)
+        );
+    }
+    let back = env.at("back");
+    let v = env.json(
+        &env.repo(),
+        &["saved", "restore", &n, "--to", back.to_str().unwrap()],
+    );
+    assert_eq!(v["restored"].as_array().unwrap().len(), 3, "{v}");
+    assert_eq!(read(&back.join("a/one.txt")), "changed\n");
+    assert_eq!(read(&back.join("new.txt")), "new\n");
+    assert_eq!(read(&back.join(".env")), "KEY=1\n");
+    // Only some paths, into a new folder.
+    let some = env.at("some");
+    env.ok(
+        &env.repo(),
+        &["saved", "restore", &n, "a", "--to", some.to_str().unwrap()],
+    );
+    assert_eq!(read(&some.join("a/one.txt")), "changed\n");
+    assert!(!some.join("new.txt").exists());
+}
+
+/// `--no-keep` removes without a copy, and goes only with `--force`; the
+/// copies a workspace kept of its own work are counted as they go.
+#[test]
+fn no_keep_keeps_nothing_and_a_workspaces_own_copies_are_counted() {
+    let env = Env::new();
+    env.init(&[]);
+    let out = env.run(&env.repo(), &["workspace", "remove", "--no-keep", "x"]);
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out.stderr));
+
+    env.ok(&env.repo(), &["workspace", "add", "-c", "w"]);
+    let ws = env.at("repo-w");
+    std::fs::write(ws.join("a/one.txt"), "changed\n").unwrap();
+    let v = env.json(
+        &env.repo(),
+        &[
+            "workspace",
+            "remove",
+            "--force",
+            "--no-keep",
+            ws.to_str().unwrap(),
+        ],
+    );
+    assert!(v.get("saved").is_none(), "{v}");
+    assert!(!env.repo().join(".leep/saved").exists());
+
+    env.ok(&env.repo(), &["workspace", "add", "-c", "v"]);
+    let ws = env.at("repo-v");
+    std::fs::write(ws.join("a/one.txt"), "changed\n").unwrap();
+    // The restore keeps a copy in the workspace itself.
+    env.ok(&ws, &["restore", "a/one.txt"]);
+    let out = env.ok(&env.repo(), &["workspace", "remove", ws.to_str().unwrap()]);
+    assert!(
+        out.contains("the 1 saved copy it had kept of its own work went with it"),
+        "{out}"
+    );
+}
+
+/// A copy that cannot be written stops the remove before anything goes,
+/// and the hint names `--no-keep`.
+#[test]
+fn a_copy_that_cannot_be_written_stops_the_remove() {
+    let env = Env::new();
+    env.init(&[]);
+    env.ok(&env.repo(), &["workspace", "add", "-c", "w"]);
+    let ws = env.at("repo-w");
+    std::fs::write(ws.join("a/one.txt"), "changed\n").unwrap();
+    std::fs::write(env.repo().join(".leep/saved"), "in the way").unwrap();
+    let out = env.run(
+        &env.repo(),
+        &["workspace", "remove", "--force", ws.to_str().unwrap()],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    let err = text(&out.stderr);
+    assert!(err.contains("could not keep a copy"), "{err}");
+    assert!(err.contains("--no-keep"), "{err}");
+    assert_eq!(read(&ws.join("a/one.txt")), "changed\n");
+}
