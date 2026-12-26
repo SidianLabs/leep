@@ -1543,6 +1543,22 @@ impl Client {
         self.json_once(req, timeout)
     }
 
+    /// `GET /v1/review-refs?path=p` (ADR 0140): the open review refs that
+    /// change `path`, at most `limit`, sent once within `timeout`. Only for a
+    /// server whose features name [`leep_core::api::FEATURE_REVIEW_REFS`].
+    pub fn review_refs_once(
+        &self,
+        path: &str,
+        limit: usize,
+        timeout: Duration,
+    ) -> Result<leep_core::api::ReviewRefsResponse> {
+        let req = self
+            .http
+            .get(self.url("/v1/review-refs"))
+            .query(&[("path", path.to_string()), ("limit", limit.to_string())]);
+        self.json_once(req, timeout)
+    }
+
     /// `GET /v1/refs/{name}/culprits`: the suspects, the lands in the range
     /// from `good` (default: the known-good ref) to `bad` (default: the head).
     pub fn culprits(

@@ -10,7 +10,7 @@ use leep_core::{ChangesetId, Hash, RefUpdateContext};
 use crate::tests::{commit, repo};
 use crate::Repo;
 
-async fn put_ref(r: &Repo, name: &str, to: ChangesetId, who: &str) {
+pub(crate) async fn put_ref(r: &Repo, name: &str, to: ChangesetId, who: &str) {
     let old = r.meta().get_ref(name).await.unwrap();
     let ctx = RefUpdateContext::new("land").actor(Some(who));
     assert!(r
@@ -23,12 +23,12 @@ async fn put_ref(r: &Repo, name: &str, to: ChangesetId, who: &str) {
 /// A repository whose lands may compare for 8 s (four fifths of a 10 s
 /// budget), so a loaded machine cannot cut short what a test checks; the
 /// tests of the limit itself set their own.
-fn roomy() -> Repo {
+pub(crate) fn roomy() -> Repo {
     repo().with_review_overlap_budget(Duration::from_secs(10))
 }
 
 /// `main` at a base with `a`, `b` and `c`.
-async fn base(r: &Repo) -> ChangesetId {
+pub(crate) async fn base(r: &Repo) -> ChangesetId {
     let b = commit(
         r,
         &[],
@@ -41,7 +41,7 @@ async fn base(r: &Repo) -> ChangesetId {
 }
 
 /// A review ref `name` one commit on `parent`, changing `files`.
-async fn review(
+pub(crate) async fn review(
     r: &Repo,
     name: &str,
     parent: ChangesetId,
@@ -55,7 +55,7 @@ async fn review(
 }
 
 /// Wait until no background worker runs.
-async fn settle(r: &Repo) {
+pub(crate) async fn settle(r: &Repo) {
     for _ in 0..500 {
         // A worker ends with the queue empty, or stopped (busy, shutdown)
         // leaving it for a later command.

@@ -8,7 +8,9 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use bytes::Bytes;
-use leep_core::api::{LandAnswer, LandRequest, ReviewOverlapsResponse, REVIEW_REF_NOTICE};
+use leep_core::api::{
+    LandAnswer, LandRequest, ReviewOverlapsResponse, ReviewRefsResponse, REVIEW_REF_NOTICE,
+};
 use leep_core::memory::{MemoryBlobStore, MemoryMetaStore};
 use leep_core::{Changeset, ChangesetId, FileChange, FileKind, RepoPath};
 use leep_derive::Repo;
@@ -128,4 +130,47 @@ async fn lands_on_review_refs_hear_of_each_other() {
     let (status, main) = overlaps(addr, "main").await;
     assert_eq!(status, 200);
     assert!(main.unwrap().notices.is_empty());
+}
+
+/// `GET /v1/review-refs?path=p` names the open review refs that change
+/// `p`, once the background has worked them out; a bad path is 400.
+#[tokio::test]
+async fn a_path_names_the_review_refs_that_change_it() {
+    let repo = Repo::new(
+        Arc::new(MemoryBlobStore::new()),
+        Arc::new(MemoryMetaStore::new()),
+    );
+    let base = commit(&repo, &[], "d/a", "0\n").await;
+    let addr = serve(repo.clone()).await;
+    land(addr, base, "main", false).await;
+    let one = commit(&repo, &[base], "d/a", "1\n").await;
+    land(addr, one, "review/one", false).await;
+    let other = commit(&repo, &[base], "e", "1\n").await;
+    land(addr, other, "review/other", false).await;
+    let ask = |q: &'static str| async move {
+        let resp = reqwest::get(format!("http://{addr}/v1/review-refs?{q}"))
+            .await
+            .unwrap();
+        let status = resp.status().as_u16();
+        (status, resp.bytes().await.unwrap())
+    };
+    let mut got = None;
+    for _ in 0..500 {
+        let (status, body) = ask("path=d").await;
+        assert_eq!(status, 200);
+        let r: ReviewRefsResponse = serde_json::from_slice(&body).unwrap();
+        if !r.pending && !r.refs.is_empty() {
+            got = Some(r);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let got = got.expect("still pending");
+    assert_eq!(got.refs.len(), 1, "{got:?}");
+    assert_eq!(got.refs[0].name, "review/one");
+    assert_eq!(got.refs[0].head, one);
+    assert_eq!(got.refs[0].paths, vec!["d/a".to_string()]);
+    for bad in ["", "path=", "path=a/../b"] {
+        assert_eq!(ask(bad).await.0, 400, "{bad}");
+    }
 }

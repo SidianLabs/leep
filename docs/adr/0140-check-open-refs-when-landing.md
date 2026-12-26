@@ -1,6 +1,7 @@
 # 0140. Check open review refs when landing
 Status: Accepted. Amended 2026-12-25: `count` holds how many files the
-refs share ("Decision").
+refs share ("Decision"). Amended 2026-12-26: `GET /v1/review-refs` names
+the open refs that change a path ("Which refs change a path").
 Date: 2026-12-24
 
 ## Context
@@ -128,3 +129,44 @@ A file the default ref has exactly as the other ref has it is left out
 even while the asker changes it too: the asker's land then meets that
 content on the default ref, as a conflict or a merge, so the overlap is
 no longer with work in flight.
+
+## Which refs change a path (amendment of 2026-12-26)
+`leep who <path>` names the sessions working on a path, but not the review
+refs that change it, though the overlap cache already holds each ref's
+changed paths. `GET /v1/review-refs?path=p&limit=n` answers them from the
+same cache, by the same rules:
+
+- **Named.** Every `review/` ref the cache holds at its current head,
+  moved in the last 14 days, whose changed paths hold `p` or a path below
+  it (`p/...`; a neighbour that only starts with `p` is not below it), the
+  most recently moved first, at most `limit` (20 by default, at most 200).
+  Each with its head, who last moved it (`actor`), when (`moved_at`), up to
+  five of its files there (`paths`) and how many (`count`). A ref not held
+  yet is queued as for the notices, and the answer says `pending`.
+- **Left out.** As for the notices: a ref the default ref holds (found by
+  `Repo::merge_bases`, and then remembered as such until it moves), a ref
+  that moved since it was worked out, a ref whose history cannot be read,
+  and a ref whose every file there the default ref's head already has as
+  the ref has it (compared as above, at most 64 files per answer). A ref
+  or file `may_read` refuses is left out without a word, and not counted in `more` or `cut` either. A ref landed on
+  the default ref only as a squash is held only once
+  `squash-held-complete-v1` is set; until `leep-server index-squash-holds`
+  has run (OPERATIONS.md), such a ref is left out while the default ref's
+  file is the ref's, and named again once the default ref changes that file
+  afterwards.
+- **Never left out silently.** The checks stop 500 ms after the answer
+  began, like `GET /v1/refs/{name}/overlaps`, and stop at `limit`; the
+  refs that change `p` and were not checked are counted in `more`, never
+  named unchecked. A ref whose paths were cut at 2,000 and whose last kept
+  path sorts before every path at or below `p` may change `p` without
+  the cache knowing: it is counted in `cut`, apart from `pending`, since
+  asking again does not change it. Refs past the 14 days, or not yet
+  worked out, are not counted there; the second shows as `pending`.
+- **Cached by the heads.** Each answer per (path, ref head, default ref
+  head) is kept once every file was compared, at most 4,096, all dropped
+  past that; a ref's held answer stays until it moves.
+- It counts against the `log_filtered` read class, and the server lists
+  `review-refs` in its features. The caller is not told apart: the CLI
+  marks the working copy's own ref `(this ref)` and a ref last moved by
+  its own principal, and hides nothing. An older server, an error or no
+  answer in 2 s leaves `leep who` as it was.

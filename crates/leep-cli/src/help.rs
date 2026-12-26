@@ -284,7 +284,7 @@ the server keeps only a digest (ADR 0112).";
 
 pub const WHO: &str = "\
 Examples:
-  leep who src/auth                     # sessions on, above or below src/auth
+  leep who src/auth                     # sessions on, above or below src/auth, and review refs changing it
   leep who --task L-12                  # who else has this task
   leep who --mine --all
   leep who --overlaps                   # sessions and lands overlapping yours

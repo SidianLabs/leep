@@ -46,6 +46,7 @@
 //! | GET  | `/v1/refs/{name}/checks` | – | [`RefChecksResponse`] (the ref's head, its known-good `green/<name>`, how far green is behind, and whether the head is red; 404 if the ref does not exist; a ref literally named `{name}/checks` is answered as that ref only when `name` does not exist; ADR 0091) |
 //! | GET  | `/v1/refs/{name}/culprits?bad=rev&good=rev&limit=n&before=seq` | – | [`CulpritsResponse`] (suspects: the lands in the range, the ref log entries of `name` above `good` up to the one that brought `bad`, newest first; `limit` defaults to 100, capped at 500, and `before` pages by the previous page's `next`; finding `bad`'s entry reads at most 1024 entries (`truncated`); `good` defaults to `green/<name>` and `bad` to the head; never a verdict: a land whose test fails only together with a later one shows that later one as a suspect too; 400 if `bad` is at or below green (without `good`), `good` is not below `bad`, or `bad` is not on the ref; a ref literally named `{name}/culprits` is answered as that ref only when `name` does not exist; ADR 0091) |
 //! | GET  | `/v1/refs/{name}/overlaps` | – | [`ReviewOverlapsResponse`] (the open `review/` refs moved in the last 14 days that change files `name` changes against its fork from the default ref, as the `review_ref` notices a land on it carries: at most three, most recently moved first, leaving out refs below or above it in one stack and refs the default ref holds (a ref found held stays out until it moves, even if the default ref moves back below it); a shared file counts only when the default ref's head has it otherwise (content or kind; absent from both is the same), compared after the notices are worked out, at most 64 files per answer, within 500 ms of the request here and within 40 ms of the 50 ms a land waits, a file past them, whose lookup fails or not compared in time counting; only each ref's first 2,000 changed paths, in path order, are compared; `pending` while some refs are still being worked out in the background, which can last as long as the server is busy or the default ref does not exist, so a client limits how long it asks; empty for the default ref and refs outside `review/`; 404 if the ref does not exist; counts against the `log_filtered` read class; a ref literally named `{name}/overlaps` is answered as that ref only when `name` does not exist; ADR 0140) |
+//! | GET  | `/v1/review-refs?path=p&limit=n` | – | [`ReviewRefsResponse`] (the open `review/` refs that change `p`, or a path below it, against their fork from the default ref, with the same rules as `/v1/refs/{name}/overlaps`: moved in the last 14 days, not held by the default ref, the most recently moved first; a ref whose files under `p` are all as the default ref's head has them is left out; `limit` defaults to 20, capped at 200; only each ref's first 2,000 changed paths, in path order, are looked at, and a ref cut before `p` is counted in `cut`; refs not checked within 500 ms or past `limit` are counted in `more`; `pending` while some refs are still being worked out in the background; 400 for an empty or invalid `p`; counts against the `log_filtered` read class; advertised as [`FEATURE_REVIEW_REFS`]; ADR 0140) |
 //! | POST | `/v1/merge` | [`MergeRequest`] | [`MergeResponse`] |
 //! | POST | `/v1/rebase` | [`RebaseRequest`] | [`RebaseResponse`] |
 //! | POST | `/v1/landed-copies` | [`LandedCopiesRequest`] | [`LandedCopiesResponse`] (for each changeset, the server's rebased copy of it that `onto`'s history already holds, found as a land finds one; needs a write token, like `/v1/rebase`; at most [`MAX_LANDED_COPIES`] changesets, else 400; 404 if `onto` or an asked changeset is unknown; 400 when a copy's chain of copies is too long to follow and 500 when a row on it is damaged, as for a land; advertised as [`FEATURE_LANDED_COPIES`]; ADR 0135) |
@@ -900,6 +901,10 @@ pub const FEATURE_LANDED_COPIES: &str = "landed-copies";
 /// `review_ref` notices, and `GET /v1/refs/{name}/overlaps` answers
 /// (ADR 0140).
 pub const FEATURE_REVIEW_OVERLAPS: &str = "review-overlaps";
+
+/// In [`crate::version::FEATURES`]: `GET /v1/review-refs` answers which
+/// open review refs change a path (ADR 0140, amendment of 2026-12-26).
+pub const FEATURE_REVIEW_REFS: &str = "review-refs";
 
 /// In [`ReadyResponse::features`]: the server answers `POST
 /// /v1/land/check` (ADR 0060 section 3). A client checks a land only on a
@@ -1854,6 +1859,47 @@ pub struct ReviewOverlapsResponse {
     /// exist, so a client limits how long it asks.
     #[serde(default)]
     pub pending: bool,
+}
+
+/// `GET /v1/review-refs?path=p` (ADR 0140): the open review refs that
+/// change a path, for `leep who <path>`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewRefsResponse {
+    /// The most recently moved first.
+    #[serde(default)]
+    pub refs: Vec<ReviewRefEntry>,
+    /// Some open review refs were not worked out yet (the server does so
+    /// in the background); asking again later may find more.
+    #[serde(default)]
+    pub pending: bool,
+    /// Refs whose list of changed paths was cut before `path`, so they
+    /// were not looked at in full; asking again does not change it.
+    #[serde(default)]
+    pub cut: u64,
+    /// Refs that change `path` but were not checked (past `limit`, or
+    /// past the time an answer may take), so may or may not be open.
+    #[serde(default)]
+    pub more: u64,
+}
+
+/// One review ref in a [`ReviewRefsResponse`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewRefEntry {
+    /// The ref's name, as its creator wrote it: untrusted text.
+    pub name: String,
+    pub head: ChangesetId,
+    /// Who made the move to `head`, from the ref log.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
+    /// When, in unix seconds.
+    pub moved_at: i64,
+    /// The first few of its changed files at or below the asked path that
+    /// the default ref does not have so.
+    #[serde(default)]
+    pub paths: Vec<String>,
+    /// How many there are.
+    #[serde(default)]
+    pub count: u64,
 }
 
 /// Asks `GET /v1/notices` to add the notices addressed to the caller
@@ -3578,6 +3624,37 @@ mod tests {
             .unwrap(),
             serde_json::json!({"copies": [a.to_string(), null]})
         );
+    }
+
+    #[test]
+    fn review_refs_shape_is_stable() {
+        let a = ChangesetId(Hash::of_blob(b"a"));
+        let r = ReviewRefsResponse {
+            refs: vec![ReviewRefEntry {
+                name: "review/x".into(),
+                head: a,
+                actor: None,
+                moved_at: 7,
+                paths: vec!["d/f".into()],
+                count: 1,
+            }],
+            pending: true,
+            cut: 2,
+            more: 3,
+        };
+        let v = serde_json::to_value(&r).unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({
+                "refs": [{"name": "review/x", "head": a.to_string(), "moved_at": 7,
+                          "paths": ["d/f"], "count": 1}],
+                "pending": true, "cut": 2, "more": 3
+            })
+        );
+        assert_eq!(serde_json::from_value::<ReviewRefsResponse>(v).unwrap(), r);
+        // An answer with nothing found may leave every field out.
+        let empty: ReviewRefsResponse = serde_json::from_str("{}").unwrap();
+        assert_eq!(empty, ReviewRefsResponse::default());
     }
 
     #[test]

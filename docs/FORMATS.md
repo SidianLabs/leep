@@ -2763,6 +2763,15 @@ with `target: null`), so a client asks only servers that list
 header). Nothing is stored (the paths are kept in memory only), and no
 existing endpoint or field changed.
 
+`GET /v1/review-refs?path=P[&limit=N]` (ADR 0140, amendment of 2026-12-26)
+is new and answers `ReviewRefsResponse { refs, pending, cut, more }`, each
+ref a `ReviewRefEntry { name, head, actor?, moved_at, paths, count }`;
+every field but `name`, `head` and `moved_at` may be left out. Servers that
+answer it list `review-refs` in `features`, last; an older server answers
+404 without Leep's route header. The CLI adds `review_refs` beside the
+sessions in `leep --json who PATH` only when the server answered. Nothing
+is stored, and no existing endpoint or field changed.
+
 ## Line log (new endpoint, ADR 0144)
 
 `GET /v1/log/{id}/lines?path=P&start=S&end=E[&limit=N][&after=CURSOR]` is
