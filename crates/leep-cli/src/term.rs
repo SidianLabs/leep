@@ -22,6 +22,7 @@ pub enum ColorChoice {
 
 static COLOR: OnceLock<bool> = OnceLock::new();
 static FOR_EYES: OnceLock<bool> = OnceLock::new();
+static TTY: OnceLock<bool> = OnceLock::new();
 /// Set when a file's line was shown escaped, for the note after the output.
 static ESCAPED: AtomicBool = AtomicBool::new(false);
 
@@ -61,6 +62,18 @@ pub fn init(choice: ColorChoice) {
     let on = decide_color(choice, tty, |k| std::env::var(k).ok());
     let _ = COLOR.set(on);
     let _ = FOR_EYES.set(tty || on);
+    let _ = TTY.set(tty);
+}
+
+/// Whether stdout is a terminal, as `init` found it; `false` for library
+/// callers.
+pub fn stdout_tty() -> bool {
+    TTY.get().copied().unwrap_or(false)
+}
+
+/// Record that a file's line was shown escaped, for [`escaped_note`].
+pub fn mark_escaped() {
+    ESCAPED.store(true, Ordering::Relaxed);
 }
 
 /// Whether the output is for a person to read: stdout is a terminal (the
@@ -96,23 +109,9 @@ pub fn shown_line(line: &str, first: bool) -> Cow<'_, str> {
     }
 }
 
-/// A whole file as [`for_eyes`] output shows it.
-pub fn shown_text(text: &str) -> Cow<'_, str> {
-    if !for_eyes() {
-        return Cow::Borrowed(text);
-    }
-    let (out, escaped) = escape_text(text);
-    if escaped {
-        ESCAPED.store(true, Ordering::Relaxed);
-        Cow::Owned(out)
-    } else {
-        Cow::Borrowed(text)
-    }
-}
-
 /// Each line of `text` through [`crate::fmt::push_content_line`], its
-/// first line the file's first.
-fn escape_text(text: &str) -> (String, bool) {
+/// first line the file's first; whether any character was escaped.
+pub fn escape_text(text: &str) -> (String, bool) {
     let mut out = String::with_capacity(text.len());
     let mut escaped = false;
     for (i, line) in text.split_inclusive('\n').enumerate() {

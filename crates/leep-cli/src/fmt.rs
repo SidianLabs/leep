@@ -9,14 +9,34 @@ pub fn short(id: impl std::fmt::Display) -> String {
 }
 
 /// Text someone else wrote (a CI summary, a changeset title), made safe to
-/// print on one line: control characters and the bidirectional and line
-/// separator controls are shown escaped (`\n`, `\u{1b}`, `\u{202e}`), so
-/// the text cannot start a line of its own, reorder what follows or drive
-/// the terminal. Everything else prints as written, accents and emoji
+/// print on one line: control characters, the bidirectional and line
+/// separator controls and the invisible characters ([`is_invisible`]) are
+/// shown escaped (`\n`, `\u{1b}`, `\u{202e}`, `\u{200b}`), so the text
+/// cannot start a line of its own, reorder what follows, drive the
+/// terminal or pass for another name. Everything else prints as written, accents and emoji
 /// included. A backslash is kept too, so a literal `\n` typed in the text
 /// reads the same as an escaped newline: harmless, as neither breaks the line.
 pub fn one_line(s: &str) -> String {
-    escape_but(s, |_| false)
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if c.is_control() || is_bidi_or_separator(c) || is_invisible(c) {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Characters with no visible form of their own, which would let a name or
+/// a line look like another: the zero width space, the word joiner and
+/// invisible operators, the byte order mark and the tag characters. ZWNJ
+/// and ZWJ are not among them; scripts and emoji need them.
+fn is_invisible(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200b}' | '\u{2060}'..='\u{2064}' | '\u{feff}' | '\u{e0000}'..='\u{e007f}'
+    )
 }
 
 /// A file name read from disk, made safe to print on one line as
@@ -111,13 +131,7 @@ pub fn push_content_line(out: &mut String, s: &str, first: bool) -> bool {
 ///
 /// The invisible ones have no visible form of their own.
 pub fn content_hidden(c: char) -> bool {
-    (c.is_control() && c != '\t')
-        || is_override(c)
-        || is_separator(c)
-        || matches!(
-            c,
-            '\u{200b}' | '\u{2060}'..='\u{2064}' | '\u{feff}' | '\u{e0000}'..='\u{e007f}'
-        )
+    (c.is_control() && c != '\t') || is_override(c) || is_separator(c) || is_invisible(c)
 }
 
 /// A paragraph someone wrote (a review comment, a request's message), or
@@ -852,6 +866,20 @@ mod tests {
         );
         assert_eq!(prose_line("a\u{202e}b\u{2067}c"), "a\\u{202e}b\\u{2067}c");
         assert_eq!(one_line("a\u{200f}b"), "a\\u{200f}b");
+    }
+
+    #[test]
+    fn a_name_shows_invisible_characters_and_keeps_joiners() {
+        assert_eq!(
+            one_line("fn a\u{200b}b\u{2060}\u{feff}\u{e0041}"),
+            "fn a\\u{200b}b\\u{2060}\\u{feff}\\u{e0041}"
+        );
+        for kept in ["می\u{200c}خواهم", "👩\u{200d}💻", "é 名前"] {
+            assert_eq!(one_line(kept), kept);
+        }
+        // Prose and blocks are as before.
+        assert_eq!(prose_line("a\u{200b}b"), "a\u{200b}b");
+        assert_eq!(block("a\u{200b}b"), "a\u{200b}b");
     }
 
     #[test]

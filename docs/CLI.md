@@ -142,10 +142,11 @@ pipe or a file, and `--json`, is never paged.
 
 ### File content shown to a person
 
-`diff`, `show -p`, `review show --diff`, `log -L`, `blame` and `cat` show
-the control, bidirectional and invisible characters of a file's lines
-escaped, as `\u{1b}` or `\r`, when the output is for a person: stdout is a
-terminal, or colour is on (`--color always`, `CLICOLOR_FORCE`). Into a
+`diff`, `show -p`, `review show --diff`, `log -L` and `blame` show the
+control, bidirectional and invisible characters of a file's lines escaped,
+as `\u{1b}` or `\r`, when the output is for a person: stdout is a
+terminal, or colour is on (`--color always`, `CLICOLOR_FORCE`); `cat`
+only on a terminal (below). Into a
 file or a pipe without colour, and in `--json`, the bytes stay as stored,
 so `leep diff > fix.patch` still applies with `leep apply` or `git apply`.
 When anything was escaped, one note says so on stderr once the output and
@@ -168,10 +169,16 @@ table decides, for all of them:
 
 A backslash in the file is not doubled, so a file that holds the text
 `\u{1b}` reads the same as an escaped ESC; the note, and the bytes in a
-file, tell them apart. `leep cat` to a terminal writes a text file with
-the same escapes, unpaged, and refuses a binary file (a NUL byte or not
-UTF-8; exit 1); `--raw` writes the bytes anyway, and so does any
-redirect. git prints file lines as they are: its pager, `less -R`, shows
+file, tell them apart. `leep cat` looks only at whether stdout is a
+terminal, since it prints no colour: there it writes a text file with the
+same escapes, unpaged, and refuses a binary file (a NUL byte or not
+UTF-8; exit 1). Anywhere else, whatever `--color` or `CLICOLOR_FORCE`
+say, with `--json`, and with `--raw`, it writes the stored bytes.
+
+Names are shown the same way wherever leep prints them on one line (paths,
+refs, item names of `leep diff --functions`, authors): their control,
+bidirectional and invisible characters escaped, on a pipe too, so that no
+name can look like another; ZWNJ and ZWJ are kept. git prints file lines as they are: its pager, `less -R`, shows
 most controls as `^[` and passes colour sequences, and without a pager
 the bytes go to the terminal.
 

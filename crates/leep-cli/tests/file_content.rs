@@ -1,10 +1,10 @@
 //! A file's lines as a person is shown them: on a terminal or with colour
 //! on (`--color=always` stands in for a terminal here), `diff`, `show -p`,
-//! `review show --diff`, `blame` and `cat` (and `log -L`, in
-//! tests/log_lines.rs) show control and invisible characters escaped by
-//! the table search uses
-//! (`fmt::content_hidden`), and say so once on stderr. Into a pipe, and in
-//! `--json`, the bytes stay as stored, so a patch still applies.
+//! `review show --diff`, `blame` (and `log -L`, in tests/log_lines.rs)
+//! show control and invisible characters escaped by the table search uses
+//! (`fmt::content_hidden`), and say so once on stderr. `cat` does so only
+//! on a terminal. Into a pipe, and in `--json`, the bytes stay as stored,
+//! so a patch still applies.
 
 mod common;
 
@@ -34,13 +34,35 @@ fn body() -> String {
     LINES.iter().map(|l| format!("{l}\n")).collect()
 }
 
+/// Every string in `v`, depth first.
+fn strings_of(v: &serde_json::Value) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut stack = vec![v];
+    while let Some(v) = stack.pop() {
+        match v {
+            serde_json::Value::String(s) => out.push(s.clone()),
+            serde_json::Value::Array(a) => stack.extend(a),
+            serde_json::Value::Object(o) => stack.extend(o.values()),
+            _ => {}
+        }
+    }
+    out
+}
+
 struct Leep {
     cache: tempfile::TempDir,
 }
 
 impl Leep {
     fn run(&self, dir: &Path, args: &[&str]) -> Output {
+        self.run_env(dir, args, &[])
+    }
+
+    fn run_env(&self, dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
         let mut c = Command::new(env!("CARGO_BIN_EXE_leep"));
+        for (k, v) in env {
+            c.env(k, v);
+        }
         for (k, _) in std::env::vars() {
             if k.starts_with("LEEP_") {
                 c.env_remove(k);
@@ -197,32 +219,33 @@ fn file_lines_are_shown_escaped_to_a_person_and_stored_bytes_elsewhere() {
         }
         assert!(!text(&piped.stderr).contains(NOTE), "{args:?}");
         // --json: as stored, and no note even with colour asked for.
+        // `diff --json` carries the text with `--patch`.
+        let patch: &[&str] = if args[0] == "diff" { &["--patch"] } else { &[] };
         let json = leep.run(
             wc.path(),
-            &[&["--json", "--color=always"][..], args].concat(),
+            &[&["--json", "--color=always"][..], args, patch].concat(),
         );
         assert!(json.status.success(), "{args:?}: {}", text(&json.stderr));
         assert!(!text(&json.stderr).contains(NOTE), "{args:?}");
+        let v: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+        let strings = strings_of(&v).join("\n");
+        for line in LINES {
+            assert!(strings.contains(line), "{args:?}: {line:?} in {v}");
+        }
     }
 }
 
-/// `cat` for a person shows a text file escaped, unpaged, and refuses a
-/// binary one unless `--raw`; into a pipe it writes the bytes.
+/// Flags and environment for one run.
+type Run<'a> = (&'a [&'a str], &'a [(&'a str, &'a str)]);
+
+/// `cat` looks only at whether stdout is a terminal: into a pipe it writes
+/// the stored bytes, text or binary, with colour forced (`--color=always`,
+/// `CLICOLOR_FORCE=1`) and with `--json`, and says nothing. The terminal
+/// case is `cat_bytes`' unit test.
 #[test]
-fn cat_shows_text_escaped_and_refuses_binary_on_a_terminal() {
+fn cat_writes_the_bytes_into_a_pipe_whatever_the_colour() {
     let (leep, mock, wc, _root, id) = setup();
     let id = id.to_string();
-    let shown = leep.run(wc.path(), &["--color=always", "cat", &id, "x.rs"]);
-    assert!(shown.status.success(), "{}", text(&shown.stderr));
-    let out = text(&shown.stdout);
-    assert_eq!(unescaped(&out), Vec::<char>::new(), "{out:?}");
-    assert!(out.starts_with("\u{feff}fn main() {}\n"), "{out:?}");
-    assert!(out.contains("c\\u{1b}[2Jd\n") && out.contains("before\\rafter\r\n"));
-    assert_eq!(text(&shown.stderr).matches(NOTE).count(), 1);
-    let piped = leep.run(wc.path(), &["cat", &id, "x.rs"]);
-    assert_eq!(piped.stdout, body().as_bytes());
-    assert!(!text(&piped.stderr).contains(NOTE));
-    // A binary file.
     let bin: &[u8] = b"\x7fELF\0\x1b[2J";
     let bin_id = {
         let mut d = mock.data.lock().unwrap();
@@ -247,22 +270,27 @@ fn cat_shows_text_escaped_and_refuses_binary_on_a_terminal() {
         })
         .to_string()
     };
-    let refused = leep.run(wc.path(), &["--color=always", "cat", &bin_id, "b.bin"]);
-    assert_eq!(refused.status.code(), Some(1), "{}", text(&refused.stderr));
-    assert!(refused.stdout.is_empty());
-    let err = text(&refused.stderr);
-    assert!(
-        err.contains("binary file") && err.contains("--raw"),
-        "{err}"
-    );
-    let raw = leep.run(
-        wc.path(),
-        &["--color=always", "cat", "--raw", &bin_id, "b.bin"],
-    );
-    assert!(raw.status.success());
-    assert_eq!(raw.stdout, bin);
-    let piped = leep.run(wc.path(), &["cat", &bin_id, "b.bin"]);
-    assert_eq!(piped.stdout, bin);
+    let body = body();
+    for (rev, path, want) in [(&id, "x.rs", body.as_bytes()), (&bin_id, "b.bin", bin)] {
+        let runs: [Run; 5] = [
+            (&[], &[]),
+            (&["--color=always"], &[]),
+            (&[], &[("CLICOLOR_FORCE", "1")]),
+            (&["--json"], &[]),
+            (&["--json", "--color=always"], &[("CLICOLOR_FORCE", "1")]),
+        ];
+        for (flags, env) in runs {
+            let args = [flags, &["cat", rev.as_str(), path][..]].concat();
+            let out = leep.run_env(wc.path(), &args, env);
+            assert!(
+                out.status.success(),
+                "{args:?} {env:?}: {}",
+                text(&out.stderr)
+            );
+            assert_eq!(out.stdout, want, "{args:?} {env:?}");
+            assert!(!text(&out.stderr).contains(NOTE), "{args:?} {env:?}");
+        }
+    }
 }
 
 /// A patch written to a pipe applies and rebuilds the file byte for byte.
