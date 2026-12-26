@@ -9,10 +9,10 @@ use leep_core::api::{Authorship, Conflict, MergeRequest, MAX_MISSING_BLOBS};
 use leep_core::changeset::{EXTRA_AGENT_REQUEST_ID, EXTRA_REBASED_FROM};
 use leep_core::{Changeset, ChangesetId, FileChange, FileKind, Hash, RepoPath};
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use super::commit::{non_empty, Edit, Lander};
-use super::{parse_args, ToolError, ToolResult};
+use super::{parse_args, ToolError, ToolOutput, ToolResult};
 use crate::Server;
 
 use leep_core::api::FEATURE_LAND_CLEAN_BLOBS;
@@ -339,6 +339,9 @@ impl Server {
                 .unwrap()
                 .insert(request.to_string(), (created, pending.target_ref.clone()));
         }
+        // The changeset that lands is not the one that conflicted, which
+        // may be the one reviewed: every answer says so.
+        let replaced = replaced_note(created, &pending);
         // Stopped, the conflict stays remembered: the same call with
         // `force` lands the changeset just made.
         if let Some(stop) = self.preflight(
@@ -350,15 +353,17 @@ impl Server {
             pending.create,
             Lander::Resolve,
         )? {
-            return Ok(stop);
+            return Ok(with_replaced(stop, &pending, &replaced));
         }
-        let out = self.land_and_report(
-            created,
-            &pending.target_ref,
-            pending.create,
-            cs.changes.len(),
-            Some(request),
-        )?;
+        let out = self
+            .land_and_report(
+                created,
+                &pending.target_ref,
+                pending.create,
+                cs.changes.len(),
+                Some(request),
+            )
+            .map_err(|e| ToolError(format!("{}\n\n{replaced}", e.0)))?;
         // Landed (now or before): nothing is left to resolve. A new
         // conflict replaced this one when it was reported.
         let landed = out
@@ -368,7 +373,39 @@ impl Server {
             .is_some_and(|s| s == "landed" || s == "already_landed");
         if landed {
             self.conflicts.lock().unwrap().forget(&pending.id);
+            return Ok(with_replaced(out, &pending, &replaced));
         }
         Ok(out)
     }
+}
+
+/// What a resolution's answer says of the changeset it made: a new one on
+/// `onto`, not the one that conflicted, which reviews may have approved.
+fn replaced_note(created: ChangesetId, p: &PendingConflict) -> String {
+    format!(
+        "This resolution made changeset {created} on {onto}, a new changeset in place of {old}, \
+         which conflicted. Reviews of {old} count for {created} only where it reproduces \
+         {old}'s change (ADR 0085, 0089): where {target} requires review, the paths resolved \
+         here need a review of {created} (leep_review_status, rev \"{created}\", ref \
+         \"{target}\").",
+        onto = p.onto,
+        old = p.changeset,
+        target = p.target_ref,
+    )
+}
+
+/// `out` with `replaces` (the changeset that conflicted) and `review_note`;
+/// a JSON answer's text is that JSON again, a worded one gets the note.
+fn with_replaced(mut out: ToolOutput, p: &PendingConflict, note: &str) -> ToolOutput {
+    let json_text = out.text.starts_with('{');
+    if let Some(v) = out.structured.as_mut() {
+        v["replaces"] = json!(p.changeset.to_string());
+        v["review_note"] = json!(note);
+        if json_text {
+            out.text = serde_json::to_string_pretty(v).unwrap_or_default();
+            return out;
+        }
+    }
+    out.text = format!("{}\n\n{note}", out.text);
+    out
 }
