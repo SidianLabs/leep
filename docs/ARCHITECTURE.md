@@ -1351,8 +1351,9 @@ after deciding to answer, outside its slot). It never moves the change
 itself. The client follows an exact, unambiguous move in
 `overlay::plan_conflicts` (the change is written at the new path, the old
 one removed, through the stop's own journal), keeps the shape of the
-others in `sides.deleted`, and refuses a plain `leep resolve` while the
-path still holds what the merge left
+others in `sides.deleted` (with the base, for `leep resolve --into TARGET
+PATH`, which merges the change into the file it was moved to), and refuses
+a plain `leep resolve` while the path still holds what the merge left
 ([ADR 0147](adr/0147-conflicts-name-where-a-deleted-file-went.md)). If the
 base is not in the target's history, `sync` first rebases the unlanded
 first-parent stack onto the head, one changeset at a time; a conflict there

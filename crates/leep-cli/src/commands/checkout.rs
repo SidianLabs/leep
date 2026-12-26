@@ -409,7 +409,7 @@ pub(crate) fn other_side_note(onto: &str, path: &str) -> String {
 /// moved it if the server found it, and that the other side's change is
 /// not there. `None` for other conflicts, and for one an older leep
 /// recorded.
-pub(crate) fn deleted_words(sides: Option<&ConflictSides>) -> Option<String> {
+pub(crate) fn deleted_words(sides: Option<&ConflictSides>, path: &str) -> Option<String> {
     let sides = sides?;
     let d = sides.deleted.as_ref()?;
     let (gone, changed) = if sides.ours.file.is_none() {
@@ -440,8 +440,16 @@ pub(crate) fn deleted_words(sides: Option<&ConflictSides>) -> Option<String> {
                 1 => ", as is 1 more file with the same content".to_string(),
                 n => format!(", as are {n} more files with the same content"),
             };
+            // The command that puts the change there, when both names
+            // can be typed as they are.
+            let into = if one_line(path) == path && to == r.to.as_str() {
+                format!(" (`leep resolve --into {to} {path}` merges it there)")
+            } else {
+                String::new()
+            };
             format!(
-                "renamed to {to} on {by}{how}{also}; {other} changed it, and that change is not in {to}"
+                "renamed to {to} on {by}{how}{also}; {other} changed it, and that change is not \
+                 in {to}{into}"
             )
         }
         (None, true) => format!(
@@ -513,8 +521,12 @@ pub(crate) fn nothing_left(followed: &[crate::overlay::Followed], then: &str) ->
 }
 
 /// `note` after what [`deleted_words`] says about the conflict, if anything.
-pub(crate) fn with_deleted_words(sides: Option<&ConflictSides>, note: String) -> String {
-    match deleted_words(sides) {
+pub(crate) fn with_deleted_words(
+    sides: Option<&ConflictSides>,
+    path: &str,
+    note: String,
+) -> String {
+    match deleted_words(sides, path) {
         Some(w) => format!("{w}; {note}"),
         None => note,
     }
@@ -540,7 +552,7 @@ pub fn report_conflicts(
         outln!("{}", crate::markers::explain(&labels));
     }
     for p in unmerged {
-        let note = with_deleted_words(sides.get(p), other_side_note(&short(new_base), p));
+        let note = with_deleted_words(sides.get(p), p, other_side_note(&short(new_base), p));
         outln!("{}", conflict_line(p, &note));
     }
     outln!(

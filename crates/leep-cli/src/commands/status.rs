@@ -838,6 +838,7 @@ pub fn run(ctx: &Ctx) -> Result<i32> {
                     " ({})",
                     super::checkout::with_deleted_words(
                         ctx.wc.state.sides.get(u),
+                        u,
                         "no text merge: kept your version".to_string()
                     )
                 ),

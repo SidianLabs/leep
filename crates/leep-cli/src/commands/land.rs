@@ -358,6 +358,7 @@ pub fn run(ctx: &mut Ctx, args: &LandArgs) -> Result<i32> {
                     let note = if unmerged.contains(&c.path.to_string()) {
                         super::checkout::with_deleted_words(
                             ctx.wc.state.sides.get(c.path.as_str()),
+                            c.path.as_str(),
                             super::checkout::other_side_note(&short(onto), c.path.as_str()),
                         )
                     } else if c

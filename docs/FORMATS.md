@@ -2841,3 +2841,10 @@ reads it to refuse while the path still holds that. It is written from the
 conflict's shape, so it is there with any server. An older leep ignores
 it, and one that rewrites the file drops it, which lets a plain resolve
 through as before.
+
+`deleted` gains the optional `base` (`{content, kind, size}`, as a side's
+`file`): the file both sides started from, which `leep resolve --into
+TARGET PATH` merges with. A conflict recorded without it (by a leep
+before this field) is refused by `--into`, which names the hand way; an
+older leep ignores the field. Nothing changes on the server or in `/v1`
+(ADR 0147).

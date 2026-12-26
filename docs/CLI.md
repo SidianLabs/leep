@@ -2716,6 +2716,24 @@ brought it back, plain `leep resolve PATH` takes it. A refusal marks none
 of the paths named in that call. `--force` does not get past it: it only
 lets markers through.
 
+`leep resolve --into TARGET PATH` puts such a change where the file went:
+it merges the file both sides started from, TARGET as it is on disk and
+the changed version (PATH as it is on disk, if anything is there) into
+TARGET, removes PATH and marks it resolved. The conflict line names the
+command when the server found where the file went (`leep resolve --into
+b.txt a.txt` merges it there), but TARGET may be any other file. Where
+TARGET still holds the file both started from, it takes the change whole;
+a clash leaves markers in TARGET, which is then a conflict of its own
+(`leep resolve TARGET` once they are gone, or `--ours`/`--theirs`). A
+file that is not text is refused, as are TARGET being PATH itself (also
+spelled otherwise, on a disk that ignores case), a missing file, a file
+outside a sparse checkout's prefixes, a conflicted one, and a conflict an
+older leep recorded (it kept no base): write TARGET by hand, delete PATH
+and run `leep resolve PATH` instead. A copy of what TARGET and PATH held
+is kept first (`leep saved`, as for `--ours`/`--theirs`), and
+`--discard-unkept` works as there. `--json` gives `{"resolved": [PATH],
+"into", "merged": "taken" | "clean" | "markers", "removed", "saved"?}`.
+
 Where one side moved the file unchanged and the other changed it, the
 change is followed: it is written at the new path and the old one is
 removed, so the move and the change both stand, and the path is no longer

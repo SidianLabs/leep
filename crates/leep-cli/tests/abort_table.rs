@@ -668,6 +668,7 @@ fn one_run(
                     ours: false,
                     theirs: false,
                     discard_unkept: false,
+                    into: None,
                 };
                 capture::output(|| resolve::run(&mut r.ctx, &a))
                     .0

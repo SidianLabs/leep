@@ -89,6 +89,7 @@ Examples:
   leep resolve src/a.rs                 # markers fixed by hand
   leep resolve --theirs src/a.rs        # after land/sync: keep yours whole
   leep resolve --ours src/a.rs docs/    # after land/sync: take the landed version
+  leep resolve --into src/b.rs src/a.rs  # a.rs was moved to b.rs: merge its change there
 --ours is the <<<<<<< side of the markers, --theirs the >>>>>>> side: after
 land or sync, the target ref (landed) and yours; after merge, cherry-pick or
 revert, yours and the other revision; after stash apply, the working copy and
