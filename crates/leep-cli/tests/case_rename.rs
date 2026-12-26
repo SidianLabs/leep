@@ -855,3 +855,28 @@ fn a_forced_checkout_that_fails_after_a_respelled_write_names_the_old_spelling()
     assert_eq!(read(dir.path(), "read.txt"), "two\n", "{}", e.message());
     assert_eq!(e.discarded(), ["Read.txt"], "{}", e.message());
 }
+
+/// A forced checkout over `Read.txt` respelled as `read.txt`: an edit to
+/// it is named once, under the old spelling, and an unedited one, whose
+/// committed content the write replaces, is not named at all.
+#[test]
+fn a_respelled_file_is_named_once_and_only_when_edited() {
+    for edited in [true, false] {
+        let mock = Mock::start();
+        let (_, two) = seed(&mock, "b");
+        let (dir, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let Some(mut ctx) = init_wc(&mock, dir.path(), cache.path()) else {
+            return;
+        };
+        if edited {
+            fs::write(dir.path().join("Read.txt"), "mine\n").unwrap();
+        }
+        let stats = leep_cli::materialize::materialize(&mut ctx, two, true).unwrap();
+        let want: Vec<String> = match edited {
+            true => vec!["Read.txt".into()],
+            false => Vec::new(),
+        };
+        assert_eq!(stats.discarded, want, "edited: {edited}");
+        assert_eq!(read(dir.path(), "read.txt"), "two\n");
+    }
+}

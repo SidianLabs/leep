@@ -596,7 +596,7 @@ fn run(
     // The files of a cut-off checkout that go are in a changeset: not
     // discarded work.
     let discarded = if force {
-        let mut d = discarded_by(ctx, &seen_dirty, &listing, &stale, &todo);
+        let mut d = discarded_by(&ctx.wc, &seen_dirty, &listing, &stale, &todo, &respelled_as);
         d.retain(|p| !cut_off.removed.contains(p));
         d
     } else {
@@ -2054,11 +2054,12 @@ fn left_in_folder(abs: &Path, path: &str, going: &mut Going) -> Result<Option<Ve
 /// ignored one) where it writes a file the working copy did not track. A
 /// new file the target lacks is left alone, so it is not listed.
 fn discarded_by(
-    ctx: &Ctx,
+    wc: &crate::state::WorkCopy,
     seen_dirty: &BTreeMap<String, Option<(Hash, FileKind)>>,
     listing: &BTreeMap<String, FileInfo>,
     stale: &[String],
     todo: &[(&String, &FileInfo)],
+    respelled_as: &HashSet<&str>,
 ) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for (path, now) in seen_dirty {
@@ -2072,10 +2073,16 @@ fn discarded_by(
         }
     }
     for (path, info) in todo {
-        if ctx.wc.state.files.contains_key(*path) || seen_dirty.contains_key(*path) {
+        // A new spelling of a tracked file: where case folds, the look
+        // there finds that file, whose edit, if any, is named under its
+        // old spelling above; it is no untracked file of its own.
+        if wc.state.files.contains_key(*path)
+            || seen_dirty.contains_key(*path)
+            || respelled_as.contains(path.as_str())
+        {
             continue;
         }
-        let Some(abs) = ctx.wc.abs_for_read(path) else {
+        let Some(abs) = wc.abs_for_read(path) else {
             continue;
         };
         // A folder there is handled by the checks for folders in the way.
@@ -3019,6 +3026,65 @@ mod tests {
         for kind in [FileKind::Regular, FileKind::Executable, FileKind::Symlink] {
             assert!(stage(&taken, b"x", kind).is_err(), "{kind:?}");
             assert_eq!(fs::read(&taken).unwrap(), b"keep");
+        }
+    }
+
+    /// Where case folds, the target's `read.txt` is the tracked
+    /// `Read.txt` respelled: the look at `read.txt` finds that file. An
+    /// edit to it is named once, under the old spelling; an unedited one,
+    /// whose committed content the write replaces, is not named. Here the
+    /// fold is played by a file at `read.txt` holding what `Read.txt`
+    /// holds, so it runs where case is kept too.
+    #[test]
+    fn a_respelled_file_is_named_once_under_its_old_spelling_and_only_if_edited() {
+        let d = tempfile::tempdir().unwrap();
+        let mut wc = crate::state::WorkCopy::init(
+            d.path(),
+            serde_json::from_str(r#"{"server":"http://127.0.0.1:1"}"#).unwrap(),
+        )
+        .unwrap();
+        let committed = Hash::of_blob(b"one\n");
+        wc.state.files.insert(
+            "Read.txt".into(),
+            FileState {
+                content: committed,
+                kind: FileKind::Regular,
+                size: 4,
+                mtime_ns: 1,
+            },
+        );
+        let info = FileInfo {
+            path: leep_core::RepoPath::new("read.txt").unwrap(),
+            content: Hash::of_blob(b"two\n"),
+            kind: FileKind::Regular,
+            size: 4,
+        };
+        let listing: BTreeMap<String, FileInfo> = [("read.txt".to_string(), info.clone())].into();
+        let stale = vec!["Read.txt".to_string()];
+        let read = "read.txt".to_string();
+        let todo = vec![(&read, &info)];
+        let respelled: HashSet<&str> = ["read.txt"].into();
+        for (body, edited) in [("mine\n", true), ("one\n", false)] {
+            fs::write(d.path().join("read.txt"), body).unwrap();
+            let seen: BTreeMap<String, Option<(Hash, FileKind)>> = match edited {
+                true => [(
+                    "Read.txt".to_string(),
+                    Some((Hash::of_blob(body.as_bytes()), FileKind::Regular)),
+                )]
+                .into(),
+                false => BTreeMap::new(),
+            };
+            let named = discarded_by(&wc, &seen, &listing, &stale, &todo, &respelled);
+            let want: Vec<String> = match edited {
+                true => vec!["Read.txt".into()],
+                false => Vec::new(),
+            };
+            assert_eq!(named, want, "edited: {edited}");
+            // Without knowing the respelling, the look took it for an
+            // untracked file of its own.
+            let none = HashSet::new();
+            let before = discarded_by(&wc, &seen, &listing, &stale, &todo, &none);
+            assert!(before.contains(&read), "{before:?}");
         }
     }
 
