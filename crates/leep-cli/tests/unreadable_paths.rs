@@ -405,3 +405,38 @@ fn every_rule_of_an_ignore_file_counts_whatever_its_other_lines() {
     let (out, _) = ok(wc.run(&["status"]));
     assert!(!out.contains(".env") && !out.contains("build/"), "{out}");
 }
+
+/// A forced checkout that would write into an untracked folder that cannot
+/// be listed stops before its first write, naming the folder: what the
+/// write would replace there cannot be seen.
+#[test]
+fn a_forced_checkout_stops_at_an_unlistable_folder_it_writes_into() {
+    let mock = Mock::start();
+    let main = mock.seed(None, &[("a.txt", "a\n", R)], &[]);
+    let other = mock.seed_on(
+        "other",
+        Some(main),
+        &[("a.txt", "a, other\n", R), ("new/x.txt", "x\n", R)],
+        &[],
+    );
+    let (cache, dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let url = mock.url.clone();
+    ok(leep(cache.path(), dir.path())
+        .args(["--server", url.as_str(), "init", "."])
+        .output()
+        .unwrap());
+    let wc = Wc { mock, cache, dir };
+    fs::create_dir_all(wc.path("new")).unwrap();
+    fs::write(wc.path("new/x.txt"), "mine\n").unwrap();
+    if !lock(&wc.path("new")) {
+        return;
+    }
+    let other = other.to_string();
+    let err = fails(wc.run(&["checkout", &other, "--force"]));
+    assert!(err.contains("new/ cannot be listed, and"), "{err}");
+    assert!(err.contains("has new/x.txt in it"), "{err}");
+    assert!(err.contains("nothing was written"), "{err}");
+    assert_eq!(fs::read_to_string(wc.path("a.txt")).unwrap(), "a\n");
+    unlock(&wc.path("new"));
+    assert_eq!(fs::read_to_string(wc.path("new/x.txt")).unwrap(), "mine\n");
+}

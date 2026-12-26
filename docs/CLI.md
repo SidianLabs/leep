@@ -279,7 +279,9 @@ new; a line in it that is not a pattern is left out with a warning. An
 untracked folder that cannot be listed only gets a warning naming it,
 since new files in it are not seen (`unreadable_folders` in `status
 --json`), and `status` then says `nothing to commit among the files leep
-could look at` rather than clean; an ignored one is not mentioned. An
+could look at` rather than clean; an ignored one is not mentioned. A
+forced checkout that would write into such a folder stops before its
+first write, since it cannot see what the write would replace. An
 untracked file that cannot be read is listed by `status` (`? PATH (cannot
 be read)`, `unreadable_files` in `--json`), and `commit`, `amend` and
 `stash` refuse until it is readable, moved out or ignored.
