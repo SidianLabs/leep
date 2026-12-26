@@ -155,6 +155,7 @@ fn start(ctx: &mut Ctx, args: &StartArgs) -> Result<i32> {
         good: vec![],
         skip: vec![],
         log: vec![],
+        current: None,
     };
     if let Some(b) = &args.bad {
         record(ctx, &mut bs, Mark::Bad, b)?;
@@ -169,6 +170,9 @@ fn start(ctx: &mut Ctx, args: &StartArgs) -> Result<i32> {
 fn mark(ctx: &mut Ctx, op: Mark, revs: &[String]) -> Result<i32> {
     let mut bs = load(ctx)?;
     require_tracked_clean(ctx)?;
+    if revs.is_empty() {
+        say_marked_is_not_chosen(ctx, &bs, op);
+    }
     let at = ["@".to_string()];
     let revs = if revs.is_empty() { &at[..] } else { revs };
     for r in revs {
@@ -176,6 +180,24 @@ fn mark(ctx: &mut Ctx, op: Mark, revs: &[String]) -> Result<i32> {
     }
     let out = advance(ctx, &mut bs)?;
     report(ctx, &bs, &out)
+}
+
+/// A mark without a revision is of what is checked out. After a `leep
+/// checkout` elsewhere that is not the candidate the bisect checked out,
+/// so the mark says which revision it is about.
+fn say_marked_is_not_chosen(ctx: &Ctx, bs: &BisectState, op: Mark) {
+    let (Some(base), Some(cand)) = (ctx.wc.state.base, bs.current) else {
+        return;
+    };
+    if base != cand {
+        eprintln!(
+            "note: marking {} {} (checked out here), not {}, the candidate the bisect \
+             checked out",
+            short(base),
+            op.name(),
+            short(cand)
+        );
+    }
 }
 
 /// The result of a step.
@@ -195,6 +217,8 @@ enum Outcome {
 /// Work out the next step from the marks, save them, and check out the
 /// next candidate. Nothing is saved if the marks make no sense.
 fn advance(ctx: &mut Ctx, bs: &mut BisectState) -> Result<Outcome> {
+    // Set again only once a checkout of a candidate has worked.
+    bs.current = None;
     let Some(bad) = bs.bad.filter(|_| !bs.good.is_empty()) else {
         bs.save(&ctx.wc.root)?;
         return Ok(Outcome::Waiting);
@@ -219,6 +243,8 @@ fn advance(ctx: &mut Ctx, bs: &mut BisectState) -> Result<Outcome> {
             if ctx.wc.state.base != Some(id) {
                 materialize(ctx, id, false)?;
             }
+            bs.current = Some(id);
+            bs.save(&ctx.wc.root)?;
             Ok(Outcome::Testing {
                 info: Box::new(info),
                 remaining,
