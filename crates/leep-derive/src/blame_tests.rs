@@ -1740,8 +1740,12 @@ async fn concurrent_blames_share_one_computation_that_outlives_its_callers() {
         let (s, p) = (server.clone(), other.clone());
         tokio::spawn(async move { s.blame(tip, &p).await })
     };
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert_eq!(server.blame_flights.running(), 1);
+    // It has started once it reads: the flight is held at the gate, so no
+    // other read can.
+    tokio::time::timeout(Duration::from_secs(60), meta.entered.notified())
+        .await
+        .expect("the inline blame reads");
+    until("one flight runs", || server.blame_flights.running() == 1).await;
     inline.abort();
     let _ = inline.await;
 
