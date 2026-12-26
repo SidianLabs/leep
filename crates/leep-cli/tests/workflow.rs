@@ -1354,7 +1354,13 @@ fn reset_hard_discards_only_with_force_and_keeps_new_files() {
     fs::remove_file(ctx.wc.abs("a.txt")).unwrap();
 
     let e = reset::run(&mut ctx, &reset_args(Some("main"), true, false)).unwrap_err();
-    assert!(user_err(e).contains("--force"));
+    assert!(
+        e.hint()
+            .is_some_and(|h| h.contains("`leep reset --hard --force REV`")),
+        "{:?}",
+        e.hint()
+    );
+    assert!(user_err(e).contains("--hard would discard them"));
     assert_eq!(ctx.wc.state.base, Some(c1));
     assert_eq!(read(&ctx, "b.txt"), "b edited\n");
 

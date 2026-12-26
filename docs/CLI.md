@@ -2664,12 +2664,40 @@ target ref's landed version; after `merge`, `cherry-pick` or `revert`,
 `--ours` keeps yours. Where that side deleted the file, the file is deleted.
 Each path prints `resolved PATH: took LABEL`, with the side's marker label;
 `--json` gives `{"resolved": [...], "took": [{"path", "side", "label",
-"deleted"}]}`. It works for conflicts with markers and for those without
+"deleted"}], "discarded": [...]}`, `discarded` naming the paths whose file
+held something other than the side taken (the markers, and any edits made
+there): see "Discarded work is named" below. It works for conflicts with markers and for those without
 a text merge (binary files, a delete against an edit), replaces whatever is
 on disk at those paths, and writes nothing if any path's side is unknown
 (a conflict recorded by an older `leep`). `--force` (mark resolved with
 markers still in the file) cannot be combined with either. A directory
 takes every conflicted file below it.
+
+### Discarded work is named
+
+`leep checkout --force`, `leep restore` and `leep resolve --ours|--theirs`
+name each path whose uncommitted content they throw away, one
+`discarded uncommitted PATH` line each, before their summary: an edited
+file written over or restored, a new file removed (`restore --force`) or
+written over, an ignored file in the way of a checkout, a conflicted file
+edited by hand, and a file whose executable bit or link the write takes
+away (on a system that keeps them). A file brought back as committed after
+you deleted it, or already holding what is written, is not named. Past 20
+paths one line says how many more; `--json` adds `discarded`, every path,
+sorted. Nothing keeps a copy of what is named. When the command fails part
+way (a download, a file changed meanwhile, a full disk), or after its
+writes (the working copy's state or settings cannot be saved), the error
+names, the same way on stderr and as `discarded` in the `--json` error,
+what it had already thrown away, and only that: the next run cannot see
+it. When the writes and the save after them both fail, the error of the
+writes is the one said.
+
+A refusal names `--force` only where the command has one: `checkout` and
+`reset --hard` do; `switch`, `sync`, `merge`, `rebase`, `bisect`, `init`
+and the others do not, and their hint says to commit or stash the changes,
+or to move the file in the way. That holds also for files edited while the
+command downloaded. A file in the way of `init` or `clone` is only to be
+moved: there is no working copy to commit it in yet.
 
 A path is a conflict only where the two sides really disagree. A file one
 side left as the base has it takes the other side's version; a change both
