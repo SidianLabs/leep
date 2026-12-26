@@ -708,6 +708,12 @@ fn create_claiming(
             target
         );
     };
+    // A one-commit branch whose squash is that commit (same parent,
+    // author, second and message): nothing was squashed, so there is
+    // nothing to claim or to warn about.
+    if cs.id() == tip {
+        return Ok(tip);
+    }
     match ctx.client.create_squash(cs, tip) {
         Ok((id, Some(_))) => Ok(id),
         Ok((id, None)) => {

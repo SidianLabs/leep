@@ -1633,7 +1633,9 @@ if no file differs.
   rebase makes of it. A server that refuses the claim, or does not know
   claims, still gets the squash, with a note on stderr (also under
   `--json`): a branch made on the squashed one may then conflict with the
-  squash when it merges the target.
+  squash when it merges the target. A branch of one commit landed with
+  that commit's message in the second it was made squashes into that very
+  commit: nothing is squashed, so nothing is claimed and there is no note.
 
 `--json` adds `squashed: {ref, head, changeset}` to the land's answer.
 
