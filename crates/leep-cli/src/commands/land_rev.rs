@@ -114,12 +114,15 @@ pub fn run(
     answer(remote, &reply, id, want, target, &land_id, &stack)
 }
 
-/// A refused land whose listed stack holds a merge: the server replays a
-/// stack onto a moved head only without merges, so the way on is a new
-/// merge of the target into the branch, made where the branch is worked on.
+/// A land refused as invalid whose listed stack holds a merge, on a head
+/// that moved past where the revision forked: the server replays a stack
+/// onto a moved head only without merges, so the way on is a new merge of
+/// the target into the branch, made where the branch is worked on. On a
+/// head that did not move, a refusal has another reason, and nothing is
+/// added.
 fn merge_refused(e: CliError, stack: &Stack, target: &str) -> CliError {
     let merge = stack.members.iter().find(|m| m.parents.len() > 1);
-    let (Some(m), Some(400)) = (merge, e.http_status()) else {
+    let (Some(m), Some(400), true) = (merge, e.http_status(), stack.moved) else {
         return e;
     };
     let way = format!(
@@ -176,6 +179,9 @@ struct Stack {
     members: Vec<LogSummaryEntry>,
     /// The chain went on past the log page: there are more than `members`.
     more: bool,
+    /// The target's head is past where the revision forked from it, so a
+    /// merge in the list merged an older head.
+    moved: bool,
 }
 
 impl Stack {
@@ -267,6 +273,7 @@ fn stack_of(client: &Client, id: ChangesetId, target: &str, create: bool) -> Res
         return Ok(Stack {
             members: chain,
             more,
+            moved: false,
         });
     };
     let in_head = |c: ChangesetId| -> Result<bool> {
@@ -308,6 +315,7 @@ fn stack_of(client: &Client, id: ChangesetId, target: &str, create: bool) -> Res
     Ok(Stack {
         members: chain,
         more,
+        moved: fork != head,
     })
 }
 

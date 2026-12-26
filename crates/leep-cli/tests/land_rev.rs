@@ -483,6 +483,55 @@ fn a_branch_that_merged_the_target_counts_only_its_own_chain() {
     );
 }
 
+/// The merge hint is for a head that moved past what the branch merged;
+/// a branch that merged the present head and is refused for another
+/// reason gets that reason's hint only.
+#[test]
+fn a_branch_that_merged_the_present_head_and_is_refused_gets_no_merge_hint() {
+    let env = Env::new();
+    let head = env.head("main").unwrap();
+    let merged = {
+        let mut d = env.mock.data.lock().unwrap();
+        d.insert(Changeset {
+            parents: vec![env.mine, head],
+            author: "seed".into(),
+            timestamp: 2,
+            message: "x: merge main".into(),
+            changes: BTreeMap::new(),
+            extra: BTreeMap::new(),
+        })
+    };
+    let rev = merged.to_string();
+    let land = ["land", rev.as_str(), "--ref", "main"];
+    // A review policy refuses it: its hint, not the merge one.
+    env.mock
+        .data
+        .lock()
+        .unwrap()
+        .require_review
+        .insert("main".into());
+    let out = env.run(&land);
+    let err = text(&out.stderr);
+    assert_ne!(out.status.code(), Some(0), "{err}");
+    assert!(err.contains("review"), "{err}");
+    assert!(!err.contains("in the list above is a merge"), "{err}");
+    // Refused as invalid for another reason, on a head that did not move.
+    {
+        let mut d = env.mock.data.lock().unwrap();
+        d.require_review.clear();
+        d.gateway = Some(common::Gateway::LandPage(common::GatewayPage::json(
+            400,
+            r#"{"error":"invalid input: refused for some other reason"}"#,
+        )));
+    }
+    let out = env.run(&land);
+    let err = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("some other reason"), "{err}");
+    assert!(!err.contains("in the list above is a merge"), "{err}");
+    assert_eq!(env.head("main"), Some(head));
+}
+
 #[test]
 fn a_revision_from_an_unrelated_history_is_refused() {
     let env = Env::new();
