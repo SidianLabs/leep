@@ -135,10 +135,35 @@ pub struct CliError {
     /// back as they were (some kept the user's later edits, or failed), so
     /// a caller must not say the working copy is unchanged.
     left_partly: bool,
+    /// An io error that said the disk (or the quota) is full, which
+    /// [`CliError::writing`] names a file and a place for.
+    disk_full: bool,
     /// Whether the request may have reached the server, for a write whose
     /// outcome then is unknown. Not part of `--json`.
     delivery: Delivery,
 }
+
+/// Where a write that failed was going.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WriteTo {
+    Cache,
+    WorkingCopy,
+}
+
+/// Whether `e` says the disk, or the user's quota on it, is full.
+pub fn disk_full(e: &std::io::Error) -> bool {
+    matches!(
+        e.kind(),
+        std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded
+    )
+}
+
+/// The way out of a full disk, for a command that downloads files.
+const DISK_FULL_HINT: &str = "the disk is full. A clone or checkout needs room for each file \
+     twice when the cache and the working copy are on one disk: once in the cache, once in \
+     the working copy. Free some space, empty the cache with `leep cache prune --all`, or set \
+     LEEP_CACHE_DIR to a cache on another disk; then run the same command again, which keeps \
+     what it already downloaded unless the cache was emptied";
 
 /// What a failed request says about whether the server got it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -200,6 +225,7 @@ impl CliError {
             origin: None,
             guidance: None,
             left_partly: false,
+            disk_full: false,
             delivery: Delivery::Unknown,
         }
     }
@@ -320,6 +346,24 @@ impl CliError {
 
     pub fn nothing_to_do(msg: impl Into<String>) -> Self {
         Self::new(ErrorKind::NothingToDo, msg)
+    }
+
+    /// Name the file a failed write was writing and where it was: a full
+    /// disk otherwise says nothing of either. Other errors pass as they are.
+    pub fn writing(self, path: &std::path::Path, to: WriteTo) -> Self {
+        if !self.disk_full {
+            return self;
+        }
+        let place = match to {
+            WriteTo::Cache => "the cache",
+            WriteTo::WorkingCopy => "the working copy",
+        };
+        self.map_message(|m| format!("{m}, writing {} in {place}", path.display()))
+    }
+
+    /// Whether the error is an io error that said the disk is full.
+    pub fn is_disk_full(&self) -> bool {
+        self.disk_full
     }
 
     /// Mark a write that stopped without putting everything back.
@@ -470,7 +514,13 @@ impl std::error::Error for CliError {}
 
 impl From<std::io::Error> for CliError {
     fn from(e: std::io::Error) -> Self {
-        CliError::user(format!("io error: {e}"))
+        let full = disk_full(&e);
+        let mut out = CliError::user(format!("io error: {e}"));
+        if full {
+            out.disk_full = true;
+            out = out.with_hint(DISK_FULL_HINT);
+        }
+        out
     }
 }
 
@@ -555,6 +605,39 @@ mod tests {
         assert!(e.to_json()["error"].get("request_id").is_none());
         let e = e.with_request_id(Some("r1".into()));
         assert_eq!(e.to_json()["error"]["request_id"], "r1");
+    }
+
+    #[test]
+    fn a_full_disk_names_the_file_the_place_and_the_way_out() {
+        let path = std::path::Path::new("/c/ab/cdef");
+        for kind in [
+            std::io::ErrorKind::StorageFull,
+            std::io::ErrorKind::QuotaExceeded,
+        ] {
+            let e = CliError::from(std::io::Error::from(kind)).writing(path, WriteTo::Cache);
+            assert!(e.is_disk_full());
+            assert!(
+                e.message().ends_with(", writing /c/ab/cdef in the cache"),
+                "{e}"
+            );
+            let hint = e.hint().unwrap();
+            for part in [
+                "twice",
+                "leep cache prune --all",
+                "LEEP_CACHE_DIR",
+                "same command",
+            ] {
+                assert!(hint.contains(part), "{part}: {hint}");
+            }
+        }
+        let e = CliError::from(std::io::Error::from(std::io::ErrorKind::StorageFull))
+            .writing(path, WriteTo::WorkingCopy);
+        assert!(e.message().ends_with("in the working copy"), "{e}");
+        // Any other error passes as it was.
+        let e = CliError::from(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+            .writing(path, WriteTo::Cache);
+        assert!(!e.message().contains("/c/ab"), "{e}");
+        assert!(e.hint().is_none());
     }
 
     #[test]

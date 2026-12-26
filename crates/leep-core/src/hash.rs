@@ -10,6 +10,19 @@ use crate::Error;
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Hash(pub [u8; 32]);
 
+/// [`Hash::blob_hasher`]: [`Hash::of_blob`] of every piece given, in order.
+pub struct BlobHasher(blake3::Hasher);
+
+impl BlobHasher {
+    pub fn update(&mut self, piece: &[u8]) {
+        self.0.update(piece);
+    }
+
+    pub fn finish(&self) -> Hash {
+        Hash(*self.0.finalize().as_bytes())
+    }
+}
+
 impl Hash {
     /// Hash of a file's raw bytes. This is the address of a blob.
     pub fn of_blob(data: &[u8]) -> Hash {
@@ -28,6 +41,12 @@ impl Hash {
         h.update(&[0]);
         h.update(encoded);
         Hash(*h.finalize().as_bytes())
+    }
+
+    /// [`Hash::of_blob`] of bytes that come in pieces, so a large blob is
+    /// checked without being held whole.
+    pub fn blob_hasher() -> BlobHasher {
+        BlobHasher(blake3::Hasher::new())
     }
 
     pub fn to_hex(&self) -> String {
@@ -102,6 +121,17 @@ impl<'de> Deserialize<'de> for Hash {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_blob_hashed_in_pieces_has_its_address() {
+        let data: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+        for piece in [1, 7, 4096, 65536, data.len()] {
+            let mut h = Hash::blob_hasher();
+            data.chunks(piece).for_each(|p| h.update(p));
+            assert_eq!(h.finish(), Hash::of_blob(&data), "{piece}");
+        }
+        assert_eq!(Hash::blob_hasher().finish(), Hash::of_blob(b""));
+    }
 
     #[test]
     fn hex_roundtrip_and_domain_separation() {

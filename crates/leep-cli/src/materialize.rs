@@ -12,9 +12,9 @@ use std::time::{Duration, Instant};
 use leep_core::api::FileInfo;
 use leep_core::{ChangesetId, FileKind, Hash};
 
-use crate::client::jittered;
+use crate::client::{jittered, seconds};
 use crate::commands::Ctx;
-use crate::error::{CliError, ErrorKind, Result};
+use crate::error::{CliError, ErrorKind, Result, WriteTo};
 use crate::fmt::short;
 use crate::snapshot::{for_each_parallel_stoppable, jobs_from_env};
 use crate::state::FileState;
@@ -656,6 +656,9 @@ fn run(
             }
         }
         write_file(&tmp, &abs, &data, info.kind)?;
+        // Not held while the scan reads the file back: a large file
+        // would be in memory twice.
+        drop(data);
         own.wrote(path, Some((info.content, info.kind)));
         let md = fs::symlink_metadata(&abs)?;
         let fs_state = scan_file(&abs, &md, None)?;
@@ -1615,31 +1618,101 @@ impl Drop for Progress {
 /// docs/PERFORMANCE.md.
 pub(crate) const DOWNLOAD_JOBS: usize = 32;
 
-/// Tries per blob before a transient failure fails the checkout. One lost
-/// connection among thousands of downloads should not throw away the rest.
+/// Tries per blob before a server error that is not an outage
+/// ([`outage_error`]) fails the checkout: a 500 is likely the blob's own,
+/// and one among thousands should not throw away the rest.
 const DOWNLOAD_ATTEMPTS: u32 = 4;
 /// Pause before the first retry of a blob; it doubles for each later one.
-const DOWNLOAD_BACKOFF: Duration = Duration::from_millis(250);
-/// Longest pause between tries before jitter. A server that asks for a
-/// longer one (`Retry-After`) wants the caller gone for a while, so the
-/// download fails with that advice instead of coming back early.
-const MAX_DOWNLOAD_BACKOFF: Duration = Duration::from_secs(10);
+const DOWNLOAD_BACKOFF: Duration = Duration::from_millis(500);
+/// Longest pause between tries before jitter, so a download comes back
+/// within seconds of the server.
+const MAX_DOWNLOAD_BACKOFF: Duration = Duration::from_secs(4);
+/// Longest `Retry-After` waited for. A server that asks for more wants
+/// the caller gone for a while, so the download fails with that advice
+/// instead of coming back early.
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(10);
+/// How long downloads wait out a server that does not answer (no
+/// connection, a timeout or stall, a 502, 503 or 504) before the command
+/// gives up. Any download that succeeds starts it again, so a restart or
+/// a failover is ridden out, and a server that stays down is reported in a
+/// minute, not left to hang.
+const OUTAGE_LIMIT: Duration = Duration::from_secs(60);
 /// How often a pause between tries checks whether the checkout has
 /// already failed.
 const NAP_SLICE: Duration = Duration::from_millis(50);
 
-/// One try of a blob download may take [`BLOB_TIMEOUT_BASE`] plus its size
-/// at [`BLOB_MIN_RATE`] bytes a second before it counts as stalled, and
-/// never more than the client's own 300 s. Without it a hung GET took the
-/// full 300 s per try, so four tries could hold a checkout for 20 minutes.
-///
-/// The rate is per download, and up to `LEEP_DOWNLOAD_JOBS` (16) share the
-/// link: 32 KiB/s each is a 4 Mbit/s link shared 16 ways. A file of 9 MiB
-/// or more gets the full 300 s, as before, so a slow link that used to
-/// finish a checkout still does; only small blobs fail sooner.
-const BLOB_TIMEOUT_BASE: Duration = Duration::from_secs(30);
-const BLOB_MIN_RATE: u64 = 32 * 1024;
-const MAX_BLOB_TIMEOUT: Duration = Duration::from_secs(300);
+/// A debug build's override of a limit, in milliseconds, for tests that
+/// must not wait seconds; a release build reads no such variable.
+fn debug_ms(name: &str) -> Option<Duration> {
+    cfg!(debug_assertions)
+        .then(|| std::env::var(name).ok())
+        .flatten()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(Duration::from_millis)
+}
+
+/// The one clock all the downloads of a command share for an outage: it
+/// starts at the first failure that says the server is not answering and
+/// stops at the next download that succeeds. Past [`OUTAGE_LIMIT`] the
+/// downloads give up.
+pub(crate) struct Outage {
+    since: std::sync::Mutex<Option<Instant>>,
+    limit: Duration,
+    gave_up: std::sync::atomic::AtomicBool,
+}
+
+impl Outage {
+    pub(crate) fn new() -> Self {
+        Self {
+            since: std::sync::Mutex::new(None),
+            limit: debug_ms("LEEP_DEBUG_OUTAGE_MS").unwrap_or(OUTAGE_LIMIT),
+            gave_up: Default::default(),
+        }
+    }
+
+    fn ok(&self) {
+        *self.since.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// Note a failure that is an outage; `false` once the outage has
+    /// lasted past the limit. The first failure of an outage says so on
+    /// stderr, once, whether or not it is a terminal: a command that waits
+    /// a minute should say why.
+    fn failed(&self, e: &CliError) -> bool {
+        let mut since = self.since.lock().unwrap_or_else(|e| e.into_inner());
+        match *since {
+            None => {
+                *since = Some(Instant::now());
+                eprintln!(
+                    "the server is not answering ({}); downloads wait up to {} for it",
+                    e.message(),
+                    seconds(self.limit)
+                );
+                true
+            }
+            Some(t) if t.elapsed() < self.limit => true,
+            Some(_) => {
+                self.gave_up.store(true, Ordering::Relaxed);
+                false
+            }
+        }
+    }
+
+    fn gave_up(&self) -> bool {
+        self.gave_up.load(Ordering::Relaxed)
+    }
+}
+
+/// A failure that says the server is not answering at all, rather than
+/// failing this one blob: no connection, a timeout or a stall, or a 502,
+/// 503 or 504 from it or a proxy in front of it.
+fn outage_error(e: &CliError) -> bool {
+    match e.kind() {
+        ErrorKind::Unreachable | ErrorKind::Timeout => true,
+        ErrorKind::Server => matches!(e.http_status(), Some(502..=504)),
+        _ => false,
+    }
+}
 
 /// Download every blob of `blobs` the cache lacks before anything is
 /// written: in batches where the server can (ADR 0111), the rest one by one
@@ -1679,18 +1752,21 @@ pub(crate) fn fetch_all(
 ) -> Result<()> {
     let (cache, client) = (&ctx.cache, &ctx.client);
     let mut seen = HashSet::new();
-    let unique: Vec<(Hash, u64)> = blobs
+    let all: Vec<Hash> = blobs
         .into_iter()
-        .filter(|(h, _)| seen.insert(*h) && !cache.has(h))
+        .map(|(h, _)| h)
+        .filter(|h| seen.insert(*h))
         .collect();
+    let unique: Vec<Hash> = all.iter().copied().filter(|h| !cache.has(h)).collect();
     let jobs = jobs_from_env("LEEP_DOWNLOAD_JOBS", DOWNLOAD_JOBS);
-    for_each_parallel_stoppable(&unique, jobs, |(h, size), stop| {
+    let outage = Outage::new();
+    let r = for_each_parallel_stoppable(&unique, jobs, |h, stop| {
         let stopped = || stop.load(Ordering::Relaxed);
-        let timeout = blob_timeout(*size);
         let r = fetch_retrying(
             h,
+            &outage,
             &stopped,
-            || cache.fetch_within(client, h, timeout).map(drop),
+            || cache.download(client, h),
             |d| nap(d, &stopped),
         );
         if r.is_ok() {
@@ -1702,65 +1778,82 @@ pub(crate) fn fetch_all(
             Err(_) if stopped() => Ok(()),
             r => r,
         }
+    });
+    r.map_err(|e| match outage.gave_up() {
+        true => {
+            let kept = all.iter().filter(|h| cache.has(h)).count();
+            e.with_hint(format!(
+                "the server did not answer for {}; run the same command again once it \
+                 answers: {kept} of the {} files to download are in the cache and are not \
+                 downloaded again",
+                seconds(outage.limit),
+                all.len()
+            ))
+        }
+        false => e,
     })
 }
 
-/// The time one try of downloading a blob of `size` bytes may take.
-fn blob_timeout(size: u64) -> Duration {
-    BLOB_TIMEOUT_BASE
-        .saturating_add(Duration::from_secs(size / BLOB_MIN_RATE))
-        .min(MAX_BLOB_TIMEOUT)
-}
-
-/// Run `fetch` for blob `h` up to [`DOWNLOAD_ATTEMPTS`] times while it
-/// fails [`transient`]ly, sleeping [`backoff`] between tries, and no more
-/// once `stopped` (the checkout has failed anyway). A blob is
-/// content-addressed and only read, so asking again cannot do anything
-/// twice; nothing is written to the working copy until every blob is in.
+/// Run `fetch` until it succeeds, sleeping [`backoff`] between tries,
+/// while it fails [`transient`]ly: through an outage ([`outage_error`])
+/// until the shared clock runs out, otherwise up to [`DOWNLOAD_ATTEMPTS`]
+/// tries; and no more once `stopped` (the checkout has failed anyway). A
+/// blob is content-addressed and only read, so asking again cannot do
+/// anything twice; nothing is written to the working copy until every
+/// blob is in.
 fn fetch_retrying(
     h: &Hash,
+    outage: &Outage,
     stopped: &impl Fn() -> bool,
     mut fetch: impl FnMut() -> Result<()>,
     mut sleep: impl FnMut(Duration),
 ) -> Result<()> {
     let mut attempt = 1;
+    let mut pauses = 1;
     loop {
         let e = match fetch() {
-            Ok(()) => return Ok(()),
+            Ok(()) => {
+                outage.ok();
+                return Ok(());
+            }
             Err(e) => e,
         };
-        let wait = match retry_wait(&e, attempt) {
-            Some(w) if !stopped() => w,
-            _ => return Err(e),
+        if stopped() || !transient(&e) {
+            return Err(e);
+        }
+        let down = outage_error(&e);
+        let more = match down {
+            true => outage.failed(&e),
+            false => attempt < DOWNLOAD_ATTEMPTS,
         };
-        eprintln!(
-            "download of blob {} failed ({}); trying again in {:.1}s ({} of {})",
-            &h.to_hex()[..12],
-            e.message(),
-            wait.as_secs_f64(),
-            attempt + 1,
-            DOWNLOAD_ATTEMPTS
-        );
+        let Some(wait) = backoff(pauses, e.retry_after_ms()).filter(|_| more) else {
+            return Err(match down {
+                true => e,
+                // The blob's own failure: say which blob.
+                false => e.map_message(|m| format!("{m} (downloading blob {h})")),
+            });
+        };
+        if !down {
+            eprintln!(
+                "download of blob {} failed ({}); trying again in {:.1}s ({} of {})",
+                &h.to_hex()[..12],
+                e.message(),
+                wait.as_secs_f64(),
+                attempt + 1,
+                DOWNLOAD_ATTEMPTS
+            );
+        }
         sleep(wait);
         if stopped() {
             return Err(e);
         }
-        attempt += 1;
+        attempt += u32::from(!down);
+        pauses += 1;
     }
-}
-
-/// The pause before try `attempt + 1` after `e`, or `None` if `e` is not
-/// worth another try: the tries are spent, it is not [`transient`], or the
-/// server asked for a pause longer than [`MAX_DOWNLOAD_BACKOFF`].
-fn retry_wait(e: &CliError, attempt: u32) -> Option<Duration> {
-    if attempt >= DOWNLOAD_ATTEMPTS || !transient(e) {
-        return None;
-    }
-    backoff(attempt, e.retry_after_ms())
 }
 
 /// A failure another try may not repeat: no answer, a timeout (including
-/// a stalled download, [`blob_timeout`]) or a 5xx. Never a 4xx (a missing
+/// a stalled download) or a 5xx. Never a 4xx (a missing
 /// blob or a refused token stays so), never bad content, which
 /// [`CliError::retryable`] marks as final, and never a 429 or a 503 with
 /// `Leep-Refused`: `Client::send` has already retried those after the
@@ -1775,18 +1868,19 @@ fn transient(e: &CliError) -> bool {
         )
 }
 
-/// The pause before try `attempt + 1`: [`DOWNLOAD_BACKOFF`] doubled per
-/// try and capped at [`MAX_DOWNLOAD_BACKOFF`], or the server's
+/// The pause after the `pause`th failure: [`DOWNLOAD_BACKOFF`] doubled
+/// per pause and capped at [`MAX_DOWNLOAD_BACKOFF`], or the server's
 /// `Retry-After` if that is longer, plus up to half again at random so
 /// parallel downloads that failed together do not all come back together.
 /// Never shorter than the server asked; `None` when it asked for more than
-/// [`MAX_DOWNLOAD_BACKOFF`].
-fn backoff(attempt: u32, retry_after_ms: Option<u64>) -> Option<Duration> {
-    let doubled = DOWNLOAD_BACKOFF
-        .saturating_mul(1 << (attempt - 1).min(16))
+/// [`MAX_RETRY_AFTER`].
+fn backoff(pause: u32, retry_after_ms: Option<u64>) -> Option<Duration> {
+    let first = debug_ms("LEEP_DEBUG_DOWNLOAD_BACKOFF_MS").unwrap_or(DOWNLOAD_BACKOFF);
+    let doubled = first
+        .saturating_mul(1 << (pause - 1).min(16))
         .min(MAX_DOWNLOAD_BACKOFF);
     match retry_after_ms.map(Duration::from_millis) {
-        Some(asked) if asked > MAX_DOWNLOAD_BACKOFF => None,
+        Some(asked) if asked > MAX_RETRY_AFTER => None,
         Some(asked) => Some(jittered(asked.max(doubled))),
         None => Some(jittered(doubled)),
     }
@@ -2052,6 +2146,7 @@ const BESIDE: &str = "beside-";
 /// exactly the temp files leep made and never a user's file of that shape.
 pub fn write_file(tmp: &Path, abs: &Path, data: &[u8], kind: FileKind) -> Result<()> {
     write_file_with(tmp, abs, data, kind, &|a, b| fs::rename(a, b))
+        .map_err(|e| e.writing(abs, WriteTo::WorkingCopy))
 }
 
 type Rename<'a> = &'a dyn Fn(&Path, &Path) -> std::io::Result<()>;
@@ -2580,6 +2675,7 @@ mod tests {
         let mut pauses = Vec::new();
         let r = fetch_retrying(
             &Hash::of_blob(b"x"),
+            &Outage::new(),
             &|| false,
             || {
                 tries += 1;
@@ -2609,12 +2705,77 @@ mod tests {
 
     #[test]
     fn a_lasting_failure_gives_up_after_the_last_try() {
-        let answers = (0..DOWNLOAD_ATTEMPTS).map(|_| err(ErrorKind::Unreachable));
+        let answers = (0..DOWNLOAD_ATTEMPTS).map(|_| err(ErrorKind::Server));
         let (r, tries, pauses) = retried(answers.collect());
-        assert_eq!(r.unwrap_err().kind(), ErrorKind::Unreachable);
+        let e = r.unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Server);
+        assert!(e.message().contains("downloading blob "), "{e}");
         assert_eq!(tries, DOWNLOAD_ATTEMPTS as usize);
         assert_eq!(pauses.len(), DOWNLOAD_ATTEMPTS as usize - 1);
         assert!(pauses.windows(2).all(|w| w[0] < w[1]), "{pauses:?}");
+    }
+
+    #[test]
+    fn an_outage_is_waited_out_past_the_tries_of_a_failing_blob() {
+        let mut answers: Vec<Result<()>> = (0..3 * DOWNLOAD_ATTEMPTS)
+            .map(|i| match i % 3 {
+                0 => err(ErrorKind::Unreachable),
+                1 => err(ErrorKind::Timeout),
+                _ => Err(CliError::server("bad gateway").with_http_status(502)),
+            })
+            .collect();
+        answers.push(Ok(()));
+        let (r, tries, _) = retried(answers);
+        assert!(r.is_ok());
+        assert_eq!(tries, 3 * DOWNLOAD_ATTEMPTS as usize + 1);
+    }
+
+    #[test]
+    fn only_no_answer_and_502_to_504_are_an_outage() {
+        let status = |s| CliError::server("x").with_http_status(s);
+        for s in [502, 503, 504] {
+            assert!(outage_error(&status(s)), "{s}");
+        }
+        for s in [500, 501, 505] {
+            assert!(!outage_error(&status(s)), "{s}");
+        }
+        assert!(outage_error(&CliError::new(ErrorKind::Unreachable, "x")));
+        assert!(outage_error(&CliError::new(ErrorKind::Timeout, "x")));
+        assert!(!outage_error(&CliError::new(ErrorKind::NotFound, "x")));
+    }
+
+    #[test]
+    fn an_outage_past_the_limit_gives_up_and_a_success_starts_the_clock_again() {
+        let e = CliError::new(ErrorKind::Unreachable, "down");
+        let o = Outage {
+            limit: Duration::ZERO,
+            ..Outage::new()
+        };
+        assert!(o.failed(&e), "the first failure starts the clock");
+        o.ok();
+        assert!(o.failed(&e), "a success stopped it");
+        assert!(!o.gave_up());
+        assert!(!o.failed(&e), "past the limit");
+        assert!(o.gave_up());
+
+        let o = Outage {
+            limit: Duration::ZERO,
+            ..Outage::new()
+        };
+        let mut tries = 0;
+        let r = fetch_retrying(
+            &Hash::of_blob(b"x"),
+            &o,
+            &|| false,
+            || {
+                tries += 1;
+                Err(CliError::new(ErrorKind::Unreachable, "down"))
+            },
+            |_| {},
+        );
+        assert_eq!(r.unwrap_err().kind(), ErrorKind::Unreachable);
+        assert_eq!(tries, 2);
+        assert!(o.gave_up());
     }
 
     #[test]
@@ -2669,6 +2830,7 @@ mod tests {
         let mut tries = 0;
         let r = fetch_retrying(
             &Hash::of_blob(b"x"),
+            &Outage::new(),
             &|| true,
             || {
                 tries += 1;
@@ -2684,6 +2846,7 @@ mod tests {
         let mut tries = 0;
         let r = fetch_retrying(
             &Hash::of_blob(b"x"),
+            &Outage::new(),
             &|| stop.get(),
             || {
                 tries += 1;
@@ -2734,25 +2897,6 @@ mod tests {
         // Downloads that failed together spread out.
         let waits: HashSet<Duration> = (0..50).map(|_| backoff(1, None).unwrap()).collect();
         assert!(waits.len() > 1, "the pauses vary");
-    }
-
-    #[test]
-    fn a_blob_download_try_is_bounded_by_its_size() {
-        assert_eq!(blob_timeout(0), BLOB_TIMEOUT_BASE);
-        assert_eq!(blob_timeout(1024), BLOB_TIMEOUT_BASE);
-        assert_eq!(
-            blob_timeout(10 * BLOB_MIN_RATE),
-            BLOB_TIMEOUT_BASE + Duration::from_secs(10)
-        );
-        assert_eq!(blob_timeout(u64::MAX), MAX_BLOB_TIMEOUT);
-        // 16 downloads sharing a 10 Mbit/s link get ~78 KB/s each; a 10 MiB
-        // blob needs ~135 s, so it keeps the old 300 s (helium-1's review).
-        assert_eq!(blob_timeout(10 * 1024 * 1024), MAX_BLOB_TIMEOUT);
-        let one_mib = blob_timeout(1024 * 1024);
-        assert!(one_mib >= Duration::from_secs(60), "{one_mib:?}");
-        // The worst a small blob can now cost before the checkout fails.
-        let worst = blob_timeout(4096) * DOWNLOAD_ATTEMPTS;
-        assert!(worst <= Duration::from_secs(150), "{worst:?}");
     }
 
     /// Every name in `dir` but `.leep`.

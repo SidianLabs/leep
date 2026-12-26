@@ -519,6 +519,123 @@ const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(20);
 /// read whose answer can be large keeps this one: a slow link still
 /// receiving must not be cut off.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
+/// How long a download ([`Client::download`]) waits for its answer to
+/// start: a cold server may take a while to put a large batch together,
+/// and dropping it starts that work again from zero.
+pub const DOWNLOAD_HEADERS_LIMIT: Duration = Duration::from_secs(60);
+/// How long a download waits for each next piece of its answer once it
+/// started: past this the connection has stopped sending. A slow link
+/// that still receives never meets it.
+pub const DOWNLOAD_STALL_LIMIT: Duration = Duration::from_secs(30);
+/// The whole-request limit of a download: not the way a stall is found
+/// (that is [`DOWNLOAD_STALL_LIMIT`]), only the end of a helper thread a
+/// dropped try left waiting on a connection that never closes.
+const DOWNLOAD_REQUEST_LIMIT: Duration = Duration::from_secs(3600);
+/// Bytes a download reads at a time.
+const DOWNLOAD_PIECE: usize = 64 * 1024;
+/// Pieces a download's channel holds: a slow disk holds the download
+/// back at 512 KiB a download instead of filling memory.
+const DOWNLOAD_QUEUE: usize = 8;
+/// Helper threads of dropped tries still waiting on their connections.
+const MAX_LEFT_BEHIND: usize = 64;
+static LEFT_BEHIND: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// TCP keepalive on every connection: a peer gone without a word is found
+/// in minutes, which ends a helper thread left waiting on it.
+const TCP_KEEPALIVE: Duration = Duration::from_secs(30);
+
+/// One message from a download's helper thread.
+enum Piece {
+    Started,
+    Bytes(Vec<u8>),
+    End,
+    Failed(CliError),
+}
+
+const RUNNING: u8 = 0;
+const FINISHED: u8 = 1;
+const DROPPED: u8 = 2;
+
+/// The waiting side's hold on a helper: dropped before the helper
+/// finished, the helper counts as left behind until it does.
+struct Helper(Arc<std::sync::atomic::AtomicU8>);
+
+impl Helper {
+    fn finish(&self) {
+        self.0.store(FINISHED, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl Drop for Helper {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering::SeqCst;
+        if self
+            .0
+            .compare_exchange(RUNNING, DROPPED, SeqCst, SeqCst)
+            .is_ok()
+        {
+            LEFT_BEHIND.fetch_add(1, SeqCst);
+        }
+    }
+}
+
+/// The helper's side: at its end, it is no longer left behind.
+struct Finished(Arc<std::sync::atomic::AtomicU8>);
+
+impl Drop for Finished {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering::SeqCst;
+        if self
+            .0
+            .compare_exchange(RUNNING, FINISHED, SeqCst, SeqCst)
+            .is_err()
+            && self.0.load(SeqCst) == DROPPED
+        {
+            LEFT_BEHIND.fetch_sub(1, SeqCst);
+        }
+    }
+}
+
+/// Helper threads of dropped downloads still running, for tests.
+pub fn downloads_left_behind() -> usize {
+    LEFT_BEHIND.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// [`DOWNLOAD_HEADERS_LIMIT`] and [`DOWNLOAD_STALL_LIMIT`]; a debug build
+/// takes the second from `LEEP_DEBUG_DOWNLOAD_STALL_MS`, and twice it for
+/// the first, so tests need not wait half a minute.
+fn download_limits() -> (Duration, Duration) {
+    let debug = cfg!(debug_assertions)
+        .then(|| std::env::var("LEEP_DEBUG_DOWNLOAD_STALL_MS").ok())
+        .flatten()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(Duration::from_millis);
+    match debug {
+        Some(d) => (d * 2, d),
+        None => (DOWNLOAD_HEADERS_LIMIT, DOWNLOAD_STALL_LIMIT),
+    }
+}
+
+/// A read of a download's body that failed.
+fn read_failed(what: &str, e: &std::io::Error) -> CliError {
+    let timeout = e.kind() == std::io::ErrorKind::TimedOut
+        || e.get_ref()
+            .and_then(|i| i.downcast_ref::<reqwest::Error>())
+            .is_some_and(reqwest::Error::is_timeout);
+    let kind = if timeout {
+        ErrorKind::Timeout
+    } else {
+        ErrorKind::Server
+    };
+    CliError::new(
+        kind,
+        format!(
+            "download of {what} failed: {}",
+            leep_core::redact::text(&e.to_string())
+        ),
+    )
+    .retryable(true)
+}
+
 /// How long a connection may take to open: a server that does not take it
 /// in this long is down or unreachable, and waiting longer only hides that.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -532,6 +649,7 @@ fn http_builder() -> reqwest::blocking::ClientBuilder {
     Http::builder()
         .timeout(REQUEST_TIMEOUT)
         .connect_timeout(CONNECT_TIMEOUT)
+        .tcp_keepalive(TCP_KEEPALIVE)
         .pool_idle_timeout(POOL_IDLE_TIMEOUT)
         .redirect(crate::redirect::same_address_only())
 }
@@ -1302,54 +1420,171 @@ impl Client {
         }
     }
 
+    /// A blob's bytes, not yet verified, read with the limits of
+    /// [`Client::download`]: a stalled one fails in seconds, a slow one
+    /// that still receives is never cut off.
     pub fn get_blob(&self, hash: &Hash) -> Result<Vec<u8>> {
-        self.download_blob(hash, None)
+        let mut data = Vec::new();
+        self.get_blob_with(hash, &mut |chunk| {
+            data.extend_from_slice(chunk);
+            Ok(())
+        })?;
+        Ok(data)
     }
 
-    /// [`get_blob`](Self::get_blob) that gives up after `timeout`, body
-    /// included, instead of the client's 300 s: a checkout that retries a
-    /// stalled download should find out it stalled in seconds.
-    pub fn get_blob_within(&self, hash: &Hash, timeout: Duration) -> Result<Vec<u8>> {
-        self.download_blob(hash, Some(timeout))
+    /// [`Client::get_blob`], handing the bytes to `chunk` as they come.
+    pub fn get_blob_with(
+        &self,
+        hash: &Hash,
+        chunk: &mut dyn FnMut(&[u8]) -> Result<()>,
+    ) -> Result<()> {
+        self.download(
+            self.http.get(self.url(&format!("/v1/blobs/{hash}"))),
+            &format!("blob {hash}"),
+            chunk,
+        )
     }
 
-    fn download_blob(&self, hash: &Hash, timeout: Option<Duration>) -> Result<Vec<u8>> {
-        let mut req = self.http.get(self.url(&format!("/v1/blobs/{hash}")));
-        if let Some(t) = timeout {
-            req = req.timeout(t);
-        }
-        let resp = self.send(req)?;
-        resp.bytes().map(|b| b.to_vec()).map_err(|e| {
-            let kind = if e.is_timeout() {
-                ErrorKind::Timeout
-            } else {
-                ErrorKind::Server
-            };
-            CliError::new(
-                kind,
-                format!(
-                    "download of blob {hash} failed: {}",
-                    leep_core::redact::text(&e.to_string())
-                ),
-            )
-        })
-    }
-
-    /// One `POST /v1/blobs/batch` (ADR 0111): the answer's bytes, framed as
-    /// [`leep_core::blob_batch`] says and not yet verified. Only for a
-    /// server whose features name [`FEATURE_BLOB_BATCH`].
-    pub fn get_blobs(&self, hashes: &[Hash], max_bytes: Option<u64>) -> Result<Vec<u8>> {
+    /// One `POST /v1/blobs/batch` (ADR 0111), its answer framed as
+    /// [`leep_core::blob_batch`] says and handed to `chunk` as it comes,
+    /// not yet verified. Only for a server whose features name
+    /// [`FEATURE_BLOB_BATCH`].
+    pub fn get_blobs(
+        &self,
+        hashes: &[Hash],
+        max_bytes: Option<u64>,
+        chunk: &mut dyn FnMut(&[u8]) -> Result<()>,
+    ) -> Result<()> {
         let req = BlobBatchRequest {
             hashes: hashes.to_vec(),
             max_bytes,
         };
-        let resp = self.send(self.http.post(self.url("/v1/blobs/batch")).json(&req))?;
-        resp.bytes().map(|b| b.to_vec()).map_err(|e| {
-            CliError::server(format!(
-                "download of a blob batch failed: {}",
-                leep_core::redact::text(&e.to_string())
-            ))
-        })
+        self.download(
+            self.http.post(self.url("/v1/blobs/batch")).json(&req),
+            "a blob batch",
+            chunk,
+        )
+    }
+
+    /// Send `req` and hand its answer's body to `chunk` piece by piece, on
+    /// this thread. The blocking client has no limit on the time between
+    /// bytes, only on the whole request, which a slow link must not meet;
+    /// so a helper thread sends and reads, and passes each piece over a
+    /// channel of [`DOWNLOAD_QUEUE`] pieces. This thread waits at most
+    /// [`DOWNLOAD_HEADERS_LIMIT`] for the answer to start and
+    /// [`DOWNLOAD_STALL_LIMIT`] for each next piece; then the try is
+    /// dropped as a [`ErrorKind::Timeout`]. Time spent in `chunk` (our own
+    /// disk) is not counted, and a full channel holds the helper back.
+    ///
+    /// A dropped try hands nothing more to anyone: the channel is gone, so
+    /// the helper stops at its next piece. One stuck in a read is left to
+    /// end with its connection (TCP keepalive) or its request
+    /// ([`DOWNLOAD_REQUEST_LIMIT`]); at most [`MAX_LEFT_BEHIND`] such
+    /// helpers wait at once, and past that a download fails at once.
+    pub fn download(
+        &self,
+        req: RequestBuilder,
+        what: &str,
+        chunk: &mut dyn FnMut(&[u8]) -> Result<()>,
+    ) -> Result<()> {
+        self.download_with(req, what, download_limits(), chunk)
+    }
+
+    /// [`Client::download`] waiting `first` for the answer to start and
+    /// `then` for each next piece.
+    fn download_with(
+        &self,
+        req: RequestBuilder,
+        what: &str,
+        (first, then): (Duration, Duration),
+        chunk: &mut dyn FnMut(&[u8]) -> Result<()>,
+    ) -> Result<()> {
+        use std::sync::atomic::Ordering;
+        use std::sync::mpsc::{sync_channel, RecvTimeoutError};
+        if LEFT_BEHIND.load(Ordering::Relaxed) >= MAX_LEFT_BEHIND {
+            return Err(CliError::new(
+                ErrorKind::Timeout,
+                format!(
+                    "download of {what} not started: {MAX_LEFT_BEHIND} earlier downloads are \
+                     still held by connections that stopped sending"
+                ),
+            )
+            .retryable(true));
+        }
+        let (tx, rx) = sync_channel::<Piece>(DOWNLOAD_QUEUE);
+        let state = Arc::new(std::sync::atomic::AtomicU8::new(RUNNING));
+        let helper = Helper(state.clone());
+        let client = self.clone();
+        let req = req.timeout(DOWNLOAD_REQUEST_LIMIT);
+        let label = what.to_string();
+        std::thread::Builder::new()
+            .name("leep-download".into())
+            .spawn(move || {
+                let _done = Finished(state);
+                let mut resp = match client.send(req) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        let _ = tx.send(Piece::Failed(e));
+                        return;
+                    }
+                };
+                if tx.send(Piece::Started).is_err() {
+                    return;
+                }
+                loop {
+                    let mut buf = vec![0u8; DOWNLOAD_PIECE];
+                    let piece = match std::io::Read::read(&mut resp, &mut buf) {
+                        Ok(0) => Piece::End,
+                        Ok(n) => {
+                            // A short read keeps only its bytes: the queue
+                            // holds pieces of every download in flight.
+                            buf.truncate(n);
+                            buf.shrink_to_fit();
+                            Piece::Bytes(buf)
+                        }
+                        Err(e) => Piece::Failed(read_failed(&label, &e)),
+                    };
+                    let last = !matches!(piece, Piece::Bytes(_));
+                    // Refused once the try was dropped: nothing more goes.
+                    if tx.send(piece).is_err() || last {
+                        return;
+                    }
+                }
+            })
+            .map_err(|e| CliError::server(format!("could not start a download: {e}")))?;
+        let mut started = false;
+        loop {
+            let limit = if started { then } else { first };
+            match rx.recv_timeout(limit) {
+                Ok(Piece::Started) => started = true,
+                Ok(Piece::Bytes(b)) => chunk(&b)?,
+                Ok(Piece::End) => {
+                    helper.finish();
+                    return Ok(());
+                }
+                Ok(Piece::Failed(e)) => {
+                    helper.finish();
+                    return Err(e);
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    let what_came = if started { "no data" } else { "no answer" };
+                    return Err(CliError::new(
+                        ErrorKind::Timeout,
+                        format!(
+                            "{what_came} from the server for {} while downloading {what}",
+                            seconds(limit)
+                        ),
+                    )
+                    .retryable(true));
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err(CliError::server(format!(
+                        "the download of {what} ended without an answer"
+                    ))
+                    .retryable(true));
+                }
+            }
+        }
     }
 
     /// Asks in requests of [`MISSING_BLOBS_CHUNK`] hashes, well under the
@@ -2956,7 +3191,7 @@ fn limit_of(req: &mut reqwest::blocking::Request) -> Duration {
 }
 
 /// A limit as the hints say it: whole seconds, or tenths below that.
-fn seconds(d: Duration) -> String {
+pub(crate) fn seconds(d: Duration) -> String {
     if d.subsec_millis() == 0 {
         format!("{}s", d.as_secs())
     } else {
@@ -4162,8 +4397,11 @@ mod tests {
         ] {
             let url = stalling_stub(head);
             let started = std::time::Instant::now();
-            let e = Client::new(&url)
-                .get_blob_within(&h, Duration::from_millis(300))
+            let c = Client::new(&url);
+            let req = c.http.get(c.url(&format!("/v1/blobs/{h}")));
+            let ms = Duration::from_millis(300);
+            let e = c
+                .download_with(req, "blob x", (ms, ms), &mut |_| Ok(()))
                 .unwrap_err();
             assert_eq!(e.kind(), ErrorKind::Timeout, "{head:?}: {e}");
             assert!(e.is_retryable());
