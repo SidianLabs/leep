@@ -770,7 +770,7 @@ docker run -d -p 127.0.0.1:7070:7070 -v leep-data:/var/lib/leep \
 `--review-policy-file` sets the auto-approval rules, optional
 `identical_only_globs` (paths whose verdicts carry only to identical
 changes, ADR 0092; an `OWNERS` line `carry identical` does the same per
-directory), optional `"lineage": {"siblings": true}` (ADR 0112: also refuse
+directory), optional `"lineage": {"siblings": true}` (ADR 0113: also refuse
 verdicts from siblings of a changeset's creator; the creator, its ancestors
 and its descendants are always refused), and lists `refs` that require review; `--require-review REF` (repeatable; the environment variable is
 comma-separated) adds more refs with the same rules. Both need the tokens file.
