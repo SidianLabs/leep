@@ -36,6 +36,10 @@ pub struct CherryPickArgs {
     /// wrote and keep every other change.
     #[arg(long)]
     pub abort: bool,
+    /// With `--abort`: discard files too large to keep a copy of (over
+    /// 64 MiB) without one; without it they stop the abort (ADR 0146).
+    #[arg(long, requires = "abort")]
+    pub discard_unkept: bool,
     /// Sign a clean result with this private key file. After a conflict, sign
     /// the commit with `leep commit --sign`.
     #[arg(long, env = "LEEP_SIGNING_KEY", value_name = "KEYFILE")]
@@ -51,6 +55,10 @@ pub struct RevertArgs {
     /// keep every other change.
     #[arg(long)]
     pub abort: bool,
+    /// With `--abort`: discard files too large to keep a copy of (over
+    /// 64 MiB) without one; without it they stop the abort (ADR 0146).
+    #[arg(long, requires = "abort")]
+    pub discard_unkept: bool,
     /// Author of the revert (default as for `commit --author`).
     #[arg(long)]
     pub author: Option<String>,
@@ -69,7 +77,7 @@ pub struct RevertArgs {
 
 pub fn cherry_pick(ctx: &mut Ctx, args: &CherryPickArgs) -> Result<i32> {
     if args.abort {
-        return abort_pick(ctx, false);
+        return abort_pick(ctx, false, args.discard_unkept);
     }
     let key = load_key(&args.sign)?;
     ctx.require_clean()?;
@@ -135,7 +143,7 @@ pub fn cherry_pick(ctx: &mut Ctx, args: &CherryPickArgs) -> Result<i32> {
 
 pub fn revert(ctx: &mut Ctx, args: &RevertArgs) -> Result<i32> {
     if args.abort {
-        return abort_pick(ctx, true);
+        return abort_pick(ctx, true, args.discard_unkept);
     }
     let key = load_key(&args.sign)?;
     ctx.require_clean()?;
@@ -403,12 +411,12 @@ fn picked_line(
     }
 }
 
-fn abort_pick(ctx: &mut Ctx, revert: bool) -> Result<i32> {
+fn abort_pick(ctx: &mut Ctx, revert: bool, discard_unkept: bool) -> Result<i32> {
     // A restack's stop is a pick too; giving it up is `leep restack --abort`.
     ctx.refuse_restacking()?;
     let what = if revert { "revert" } else { "cherry-pick" };
     match ctx.wc.state.pick_in_progress.clone() {
-        Some(p) if p.revert == revert => abort(ctx, what),
+        Some(p) if p.revert == revert => abort(ctx, what, discard_unkept),
         Some(p) => Err(CliError::user(format!(
             "the operation in progress is a {}; use `leep {} --abort`",
             if p.revert { "revert" } else { "cherry-pick" },

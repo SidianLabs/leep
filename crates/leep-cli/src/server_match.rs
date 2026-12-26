@@ -94,7 +94,8 @@ pub fn refuses(cmd: &Command) -> Option<&'static str> {
         // Writes the files from the server's blobs, as restore does.
         Command::Resolve(a) if a.ours || a.theirs => Some("resolve"),
         // Local state only, or reads.
-        Command::Resolve(_)
+        Command::Saved(_)
+        | Command::Resolve(_)
         | Command::Init(_)
         | Command::Clone(_)
         | Command::Status
