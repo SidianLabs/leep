@@ -8,7 +8,7 @@ use leep_core::ChangesetId;
 
 use super::{print_json, Ctx};
 use crate::error::{CliError, Result};
-use crate::fmt::{plural, short};
+use crate::fmt::{one_line, plural, short};
 use crate::materialize::{materialize, target_files};
 use crate::state::FileState;
 use crate::status::{status, Change};
@@ -64,6 +64,9 @@ pub fn run(ctx: &mut Ctx, args: &ResetArgs) -> Result<i32> {
             })?
         }
     };
+    if !args.hard {
+        refuse_outside(ctx, old, target)?;
+    }
     // Resolves the content before anything changes: an unknown or broken REV
     // fails here.
     let listing = target_files(ctx, &target)?;
@@ -112,6 +115,50 @@ pub fn run(ctx: &mut Ctx, args: &ResetArgs) -> Result<i32> {
         after.entries.len(),
     )?;
     Ok(0)
+}
+
+/// A reset that keeps the files compares them with REV from then on. In a
+/// sparse copy the paths outside its prefixes are on no disk, so whatever
+/// differs there between the old base and REV would never reach the next
+/// commit, which a full copy would make of them; that is refused.
+fn refuse_outside(ctx: &Ctx, old: ChangesetId, target: ChangesetId) -> Result<()> {
+    if ctx.wc.config.prefixes.is_empty() || old == target {
+        return Ok(());
+    }
+    let outside: Vec<String> = ctx
+        .client
+        .diff(Some(&old), &target, None)?
+        .entries
+        .iter()
+        .map(|e| e.path.to_string())
+        .filter(|p| !ctx.wc.in_scope(p))
+        .map(|p| one_line(&p))
+        .collect();
+    if outside.is_empty() {
+        return Ok(());
+    }
+    const SHOWN: usize = 10;
+    let mut names = outside
+        .iter()
+        .take(SHOWN)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(", ");
+    if outside.len() > SHOWN {
+        names.push_str(&format!(" and {} more", outside.len() - SHOWN));
+    }
+    Err(CliError::user(format!(
+        "cannot reset from {} to {} keeping the files: they differ outside this sparse \
+         checkout ({names}), where no file here holds either side, so the next commit \
+         would not record what a full working copy would; nothing was changed",
+        short(old),
+        short(target)
+    ))
+    .with_hint(
+        "widen this working copy over those paths first (`leep checkout @ --add-prefix \
+         PATH`), then reset; to squash a branch, `leep land --squash --ref REF` works on \
+         the server",
+    ))
 }
 
 /// `reset --hard` with no REV: in git that keeps the commit, here the
