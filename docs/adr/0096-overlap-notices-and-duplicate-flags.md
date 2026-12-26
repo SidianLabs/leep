@@ -355,9 +355,10 @@ read, a declaration) to the session's touched files, claims and scope:
   so one stop lists every reason, never one at a time.
 
 **A stopped land.** A stopped call has created its changeset but not
-landed it; the answer (`status: stopped`; like a conflict report, not an
-error result) names it and its ref, lists the notices that stopped it in
-the fence, and says how to go on: land it with `changeset`, `target_ref`
+landed it; the answer (`status: stopped`; not an error result, unlike a
+conflict report, which ADR 0009 makes one: *corrected 2026-12-26*, this
+said a conflict report was not one either) names it and its ref, lists
+the notices that stopped it in the fence, and says how to go on: land it with `changeset`, `target_ref`
 and `force: true`, or change the work. The MCP server remembers the
 changesets it stopped (64 per process, forgotten once landed): a call
 with the same changes, message, parents and metadata reuses the stopped

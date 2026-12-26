@@ -570,6 +570,141 @@ fn log_filters_by_agent_and_author() {
     assert_eq!(messages(json!({})).len(), 3);
 }
 
+/// On a ref that requires review, a resolution makes a new changeset in
+/// place of the approved one that conflicted: its answer says so, the
+/// approval does not carry to a path resolved by hand, so the land is
+/// refused until the new changeset is approved, and then it lands.
+#[test]
+fn a_resolution_on_a_reviewed_ref_needs_its_own_review() {
+    use leep_cli::client::Client;
+    use leep_core::api::AddReviewRequest;
+    use leep_core::review::Verdict;
+    use leep_server::review::{RequireReview, ReviewPolicy, ReviewService};
+
+    let tokens = json!({ "tokens": [
+        { "name": "agent", "role": "write", "hash": auth::hash_token("agent-t") },
+        { "name": "alice", "role": "write", "hash": auth::hash_token("alice-t") } ] });
+    let auth = Auth::parse(&tokens.to_string()).unwrap();
+    let policy = ReviewPolicy::parse(r#"{"refs":["main"]}"#).unwrap();
+    let service = std::sync::Arc::new(ReviewService::new(auth.reviewers(), policy.rules));
+    let repo = common::repo().with_land_policy(std::sync::Arc::new(RequireReview::new(
+        service.clone(),
+        policy.refs,
+    )));
+    let url = serve(leep_server::router_with_review(
+        repo,
+        leep_server::DEFAULT_MAX_BODY_BYTES,
+        Some(auth),
+        None,
+        Some(service),
+    ));
+    let mut c = config(&url);
+    c.token = Some("agent-t".to_string());
+    let agent = Server::new(c);
+    let alice = Client::with_token(&url, Some("alice-t"));
+    let approve = |id: &str| {
+        alice
+            .add_review(
+                &id.parse().unwrap(),
+                &AddReviewRequest {
+                    verdict: Verdict::Approve,
+                    comment: String::new(),
+                    reviewer: None,
+                    source: None,
+                },
+            )
+            .unwrap();
+    };
+    // A changeset refused for review, approved, then landed as it is.
+    let land_approved = |args: Value| -> (String, Value) {
+        let r = commit(&agent, args);
+        assert_eq!(r["isError"], true, "{}", text(&r));
+        let id = text(&r)
+            .split("Changeset ")
+            .nth(1)
+            .unwrap()
+            .split(' ')
+            .next()
+            .unwrap()
+            .to_string();
+        approve(&id);
+        let r = commit(
+            &agent,
+            json!({ "changeset": id, "target_ref": "main", "create_ref": true }),
+        );
+        (id, r)
+    };
+    let (_, r) = land_approved(json!({ "message": "seed", "create_ref": true,
+        "changes": [{ "path": "a.rs", "content": "fn a() {}\n" },
+                    { "path": "b.rs", "content": "fn b() {}\n" }] }));
+    let seed = data(&r)["landed"].as_str().unwrap().to_string();
+    let (_, r) = land_approved(json!({ "message": "theirs", "base": seed,
+        "changes": [{ "path": "a.rs", "content": "fn a() { 2 }\n" }] }));
+    assert_eq!(data(&r)["status"], "landed", "{}", text(&r));
+    // The agent's change on the seed is approved, then conflicts.
+    let r = commit(
+        &agent,
+        json!({ "message": "ours", "base": seed,
+                "changes": [{ "path": "a.rs", "content": "fn a() { 1 }\n" },
+                            { "path": "b.rs", "content": "fn b() { 1 }\n" }] }),
+    );
+    assert_eq!(r["isError"], true, "{}", text(&r));
+    let ours = text(&r)
+        .split("Changeset ")
+        .nth(1)
+        .unwrap()
+        .split(' ')
+        .next()
+        .unwrap()
+        .to_string();
+    approve(&ours);
+    let r = commit(&agent, json!({ "changeset": ours, "target_ref": "main" }));
+    assert_eq!(r["isError"], true);
+    let v = &r["structuredContent"];
+    assert_eq!(v["status"], "conflict", "{}", text(&r));
+    let conflict_id = v["conflict_id"].as_str().unwrap().to_string();
+
+    let r = call(
+        &agent,
+        "leep_resolve_and_land",
+        json!({ "conflict_id": conflict_id,
+                "resolutions": [{ "path": "a.rs", "content": "fn a() { 3 }\n" }] }),
+    );
+    assert_eq!(r["isError"], true, "{}", text(&r));
+    let t = text(&r);
+    assert!(t.contains("needs a review"), "{t}");
+    let new = t
+        .split("This resolution made changeset ")
+        .nth(1)
+        .unwrap_or_else(|| panic!("{t}"))
+        .split(' ')
+        .next()
+        .unwrap()
+        .to_string();
+    assert_ne!(new, ours);
+    assert!(
+        t.contains(&format!("a new changeset in place of {ours}")),
+        "{t}"
+    );
+    assert!(t.contains("need a review of"), "{t}");
+    // Approved, the resolution lands as it is.
+    approve(&new);
+    let r = call(
+        &agent,
+        "leep_resolve_and_land",
+        json!({ "conflict_id": conflict_id,
+                "resolutions": [{ "path": "a.rs", "content": "fn a() { 3 }\n" }] }),
+    );
+    let v = data(&r);
+    assert_eq!(v["status"], "landed", "{}", text(&r));
+    assert_eq!(v["changeset"], new);
+    assert_eq!(v["replaces"], ours);
+    assert!(v["review_note"].as_str().unwrap().contains(&new));
+    // The text is the same JSON, for clients that read only the text.
+    let again: Value = serde_json::from_str(&text(&r)).unwrap();
+    assert_eq!(again["replaces"], ours);
+}
+
 #[test]
 fn review_status_reports_owners_and_blocked_paths() {
     use leep_cli::client::Client;
@@ -1710,8 +1845,19 @@ fn resolve_and_land_by_onto_and_conflicting_again() {
     );
     let v = &again["structuredContent"];
     assert_eq!(v["status"], "conflict", "{}", text(&again));
+    // A conflict is an error result from either tool (ADR 0009), unlike a
+    // stop.
+    assert_eq!(again["isError"], true);
     assert_eq!(v["onto"], head2);
     assert_ne!(v["conflict_id"], first_id);
+    // The new conflict stands for the changeset this resolution made,
+    // which replaced the one that conflicted first.
+    let made = v["changeset"].as_str().unwrap().to_string();
+    assert_eq!(v["replaces"], r["structuredContent"]["changeset"]);
+    let note = v["review_note"].as_str().unwrap();
+    assert!(note.contains(&format!("made changeset {made}")), "{note}");
+    assert!(note.contains("did not land"), "{note}");
+    assert!(text(&again).contains(note), "{}", text(&again));
     // The first conflict was replaced.
     let stale = call(
         &s,
@@ -1747,6 +1893,63 @@ fn resolve_and_land_by_onto_and_conflicting_again() {
     assert_eq!(
         shown["agent"]["request_id"],
         format!("conflict:{}", first_id.as_str().unwrap())
+    );
+}
+
+/// A resolution whose request an earlier call already landed (its answer
+/// lost) is answered with that land, and the note names the changeset that
+/// landed, not the one this call made.
+#[test]
+fn a_resolution_answered_by_an_earlier_land_names_it() {
+    let s = Server::new(config(&start_server()));
+    let base = data(&commit(
+        &s,
+        json!({ "message": "base", "changes": [{ "path": "a.txt", "content": "1\n" }] }),
+    ))["landed"]
+        .clone();
+    data(&commit(
+        &s,
+        json!({ "base": base, "message": "x", "changes": [{ "path": "a.txt", "content": "x\n" }] }),
+    ));
+    let r = commit(
+        &s,
+        json!({ "base": base, "message": "y", "request_id": "req-r",
+                "changes": [{ "path": "a.txt", "content": "y\n" }] }),
+    );
+    let c = &r["structuredContent"];
+    assert_eq!(c["status"], "conflict");
+    let conflicted = c["changeset"].clone();
+    // The first resolution lands under the request's land id, and its
+    // answer never reaches the agent.
+    let earlier = data(&commit(
+        &s,
+        json!({ "base": c["onto"], "message": "y", "request_id": "req-r",
+                "changes": [{ "path": "a.txt", "content": "xy\n" }] }),
+    ));
+    assert_eq!(earlier["status"], "landed");
+    let landed = earlier["changeset"].as_str().unwrap().to_string();
+
+    let again = call(
+        &s,
+        "leep_resolve_and_land",
+        json!({ "conflict_id": c["conflict_id"],
+                "resolutions": [{ "path": "a.txt", "content": "yx\n" }] }),
+    );
+    let v = &again["structuredContent"];
+    assert_eq!(v["status"], "already_landed", "{}", text(&again));
+    assert_eq!(v["changeset"], landed.as_str());
+    assert_eq!(v["differing_paths"], json!(["a.txt"]));
+    assert_eq!(v["replaces"], conflicted);
+    let note = v["review_note"].as_str().unwrap();
+    assert!(
+        note.contains(&format!("landed changeset {landed}")),
+        "{note}"
+    );
+    assert!(note.contains("which did not land"), "{note}");
+    assert!(note.contains(&format!("a review of {landed}")), "{note}");
+    assert_eq!(
+        text(&call(&s, "leep_read_file", json!({ "path": "a.txt" }))),
+        "xy\n"
     );
 }
 

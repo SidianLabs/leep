@@ -1689,7 +1689,7 @@ async fn an_interrupted_blame_resumes_from_its_checkpoints() {
     assert_eq!(meta.blame_puts.load(Ordering::Relaxed), puts + 2);
 }
 
-/// Waits up to ten seconds for `cond`.
+/// Waits up to a minute for `cond`.
 async fn until(what: &str, cond: impl Fn() -> bool) {
     let deadline = std::time::Instant::now() + Duration::from_secs(60);
     while !cond() {
@@ -3183,4 +3183,116 @@ async fn a_queued_replay_is_not_passed_by_a_smaller_one() {
     let later = memory(&r).try_reserve(50 << 20).expect("room once served");
     drop((weight, later));
     assert_eq!(memory(&r).reserved(), 0);
+}
+
+/// Records which blobs a repo asks for.
+#[derive(Default)]
+struct AskedBlobs {
+    inner: MemoryBlobStore,
+    asked: std::sync::Mutex<std::collections::HashSet<leep_core::Hash>>,
+}
+
+#[async_trait::async_trait]
+impl leep_core::BlobStore for AskedBlobs {
+    async fn put_with_hash(&self, hash: leep_core::Hash, data: Bytes) -> leep_core::Result<()> {
+        self.inner.put_with_hash(hash, data).await
+    }
+    async fn get(&self, hash: &leep_core::Hash) -> leep_core::Result<Option<Bytes>> {
+        self.asked.lock().unwrap().insert(*hash);
+        self.inner.get(hash).await
+    }
+    async fn get_many(&self, hashes: &[leep_core::Hash]) -> leep_core::Result<Vec<Option<Bytes>>> {
+        self.asked.lock().unwrap().extend(hashes.iter().copied());
+        self.inner.get_many(hashes).await
+    }
+    async fn list_page(
+        &self,
+        after: Option<leep_core::Hash>,
+        limit: usize,
+    ) -> leep_core::Result<Vec<leep_core::BlobMeta>> {
+        self.inner.list_page(after, limit).await
+    }
+    async fn delete(&self, hash: &leep_core::Hash) -> leep_core::Result<()> {
+        self.inner.delete(hash).await
+    }
+}
+
+/// The warmer asks for room from the file sizes and the cached blame's
+/// lines before it reads the texts: with no room, a pass skips the file
+/// without reading either version. A pair estimated small but larger once
+/// read takes the rest only if it is free.
+#[tokio::test]
+async fn the_warmer_reads_no_text_without_room() {
+    let blobs = Arc::new(AskedBlobs::default());
+    let r = Repo::new(blobs.clone(), Arc::new(MemoryMetaStore::new())).with_blame_memory(256 << 20);
+    let old = short_lines("a", 200_000);
+    let root = commit(&r, &[], &[("f", Some(&old)), ("g", Some("g\n"))]).await;
+    r.meta().cas_ref("main", None, Some(root)).await.unwrap();
+    let (mut w, mut b) = warmers(&r);
+    warm_pass(&mut w, &mut b).await;
+    r.blame(root, &rp("f")).await.unwrap();
+    let all = memory(&r).try_reserve(256 << 20).unwrap();
+    let new = short_lines("b", 200_000);
+    let next = commit(&r, &[root], &[("f", Some(&new))]).await;
+    r.meta()
+        .cas_ref("main", Some(root), Some(next))
+        .await
+        .unwrap();
+    blobs.asked.lock().unwrap().clear();
+    let report = warm_pass(&mut w, &mut b).await;
+    assert_eq!((report.written, report.skipped), (0, 1));
+    let asked = blobs.asked.lock().unwrap().clone();
+    for text in [&old, &new] {
+        let h = leep_core::Hash::of_blob(text.as_bytes());
+        assert!(!asked.contains(&h), "a text was read without room");
+    }
+    drop(all);
+
+    // After an empty version the new one's lines are guessed at an
+    // ordinary length, not one per byte: a megabyte of ordinary lines is a
+    // small pair, extended with the whole budget taken.
+    let root = commit(&r, &[next], &[("e", Some(""))]).await;
+    r.meta()
+        .cas_ref("main", Some(next), Some(root))
+        .await
+        .unwrap();
+    warm_pass(&mut w, &mut b).await;
+    r.blame(root, &rp("e")).await.unwrap();
+    let all = memory(&r).try_reserve(256 << 20).unwrap();
+    let filled: String = (0..25_000).map(|i| format!("line {i:034}\n")).collect();
+    assert_eq!(filled.len(), 1_000_000);
+    let next = commit(&r, &[root], &[("e", Some(&filled))]).await;
+    r.meta()
+        .cas_ref("main", Some(root), Some(next))
+        .await
+        .unwrap();
+    let report = warm_pass(&mut w, &mut b).await;
+    assert_eq!((report.written, report.skipped), (1, 0));
+    drop(all);
+    assert_eq!(r.blame(next, &rp("e")).await.unwrap().lines.len(), 25_000);
+
+    // Room for the estimate, then the new version's lines are past it.
+    let mem = memory(&r);
+    let mut held = Vec::new();
+    assert!(mem.top_up(1 << 20, &mut held), "small: nothing taken");
+    assert!(held.is_empty());
+    assert!(mem.top_up(64 << 20, &mut held));
+    assert_eq!(mem.reserved(), 64 << 20);
+    assert!(mem.top_up(64 << 20, &mut held), "covered");
+    assert!(mem.top_up(100 << 20, &mut held));
+    assert_eq!(mem.reserved(), 100 << 20);
+    let rest = mem.try_reserve(156 << 20).unwrap();
+    assert!(!mem.top_up(101 << 20, &mut held), "nothing free");
+    assert_eq!(mem.reserved(), 256 << 20);
+    drop((held, rest));
+    let mut whole = Vec::new();
+    assert!(
+        mem.top_up(1 << 40, &mut whole),
+        "past the budget: all of it"
+    );
+    assert!(
+        mem.top_up(u64::MAX, &mut whole),
+        "the whole budget covers all"
+    );
+    assert_eq!(mem.reserved(), 256 << 20);
 }
