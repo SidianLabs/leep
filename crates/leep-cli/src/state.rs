@@ -160,6 +160,35 @@ pub struct SideFile {
 pub struct ConflictSides {
     pub ours: ConflictSide,
     pub theirs: ConflictSide,
+    /// Present when one side deleted the file and the other changed it
+    /// (ADR 0147). Absent for other conflicts, and for one an older leep
+    /// recorded; an older leep reading this ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deleted: Option<DeletedConflict>,
+}
+
+/// See [`ConflictSides::deleted`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeletedConflict {
+    /// The side whose version the operation left at the path (no file when
+    /// that side is the delete). `leep resolve` without a side refuses
+    /// while the path still holds it.
+    pub kept: MarkerSide,
+    /// Where the deleting side moved the file, as the server found it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renamed: Option<leep_core::api::ConflictRename>,
+    /// The server's search for `renamed` did not finish.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unsearched: bool,
+}
+
+/// A side of the conflict markers: `ours` is `<<<<<<<`, `theirs` is
+/// `>>>>>>>`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MarkerSide {
+    Ours,
+    Theirs,
 }
 
 /// A stash entry. The content lives on the server as an ordinary changeset
@@ -1478,5 +1507,80 @@ mod tests {
         assert_eq!(normalize_prefix("./a/b").unwrap(), "a/b");
         assert_eq!(normalize_prefix(".").unwrap(), "");
         assert!(normalize_prefix("a/../b").is_err());
+    }
+
+    /// The sides an older leep records and reads (ADR 0147: test both ways).
+    #[derive(Debug, Serialize, Deserialize)]
+    struct OlderSides {
+        ours: ConflictSide,
+        theirs: ConflictSide,
+    }
+
+    fn sides_with(deleted: Option<DeletedConflict>) -> ConflictSides {
+        let file = SideFile {
+            content: Hash::of_blob(b"x\n"),
+            kind: FileKind::Regular,
+            size: 2,
+        };
+        ConflictSides {
+            ours: ConflictSide {
+                label: "yours".into(),
+                file: None,
+            },
+            theirs: ConflictSide {
+                label: "0123abcd (merging)".into(),
+                file: Some(file),
+            },
+            deleted,
+        }
+    }
+
+    #[test]
+    fn deleted_sides_are_read_by_an_older_leep() {
+        let new = sides_with(Some(DeletedConflict {
+            kept: MarkerSide::Ours,
+            renamed: Some(leep_core::api::ConflictRename {
+                to: leep_core::RepoPath::new("b.txt").unwrap(),
+                similarity: 100,
+                exact: true,
+                also: 1,
+            }),
+            unsearched: false,
+        }));
+        let json = serde_json::to_string(&new).unwrap();
+        assert!(
+            json.contains(r#""deleted":{"kept":"ours","renamed":{"to":"b.txt""#),
+            "{json}"
+        );
+        assert!(!json.contains("unsearched"), "{json}");
+        let old: OlderSides = serde_json::from_str(&json).unwrap();
+        assert_eq!(old.ours, new.ours);
+        assert_eq!(old.theirs, new.theirs);
+        let back: ConflictSides = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, new);
+    }
+
+    #[test]
+    fn sides_an_older_leep_wrote_load_without_deleted() {
+        let new = sides_with(None);
+        let old = OlderSides {
+            ours: new.ours.clone(),
+            theirs: new.theirs.clone(),
+        };
+        let json = serde_json::to_string(&old).unwrap();
+        let read: ConflictSides = serde_json::from_str(&json).unwrap();
+        assert_eq!(read, new);
+        assert_eq!(
+            serde_json::to_string(&read).unwrap(),
+            json,
+            "nothing new is written"
+        );
+        let unsearched = DeletedConflict {
+            kept: MarkerSide::Theirs,
+            renamed: None,
+            unsearched: true,
+        };
+        let json = serde_json::to_string(&unsearched).unwrap();
+        assert_eq!(json, r#"{"kept":"theirs","unsearched":true}"#);
     }
 }

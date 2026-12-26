@@ -1738,9 +1738,13 @@ async fn rebase(State(s): State<Shared>, Json(r): Json<RebaseRequest>) -> Resp<R
             ours,
             theirs,
             merged_with_markers: merged,
+            renamed: None,
+            rename_unsearched: false,
         });
     }
     if !conflicts.is_empty() {
+        let theirs_files = d.files[&r.changeset].clone();
+        name_renames(&mut conflicts, &base_files, &ours_files, &theirs_files);
         return Ok(Json(RebaseResponse::Conflicts { conflicts, clean }));
     }
     let mut extra = orig.extra.clone();
@@ -1759,6 +1763,35 @@ async fn rebase(State(s): State<Shared>, Json(r): Json<RebaseRequest>) -> Resp<R
     }
     let id = d.insert(copy);
     Ok(Json(RebaseResponse::Rebased { id }))
+}
+
+/// Name where a deleted file went, as the real server does for an exact
+/// move (ADR 0147): the first file in path order that the deleting side
+/// added with the base's content and kind.
+fn name_renames(
+    conflicts: &mut [Conflict],
+    base: &BTreeMap<String, FileInfo>,
+    ours: &BTreeMap<String, FileInfo>,
+    theirs: &BTreeMap<String, FileInfo>,
+) {
+    for c in conflicts.iter_mut().filter(|c| c.deletes_against_change()) {
+        let side = if c.ours.is_none() { ours } else { theirs };
+        let Some(b) = c.base.as_ref() else {
+            continue;
+        };
+        let mut hits = side
+            .iter()
+            .filter(|(p, f)| !base.contains_key(*p) && f.content == b.content && f.kind == b.kind)
+            .map(|(p, _)| p);
+        if let Some(to) = hits.next() {
+            c.renamed = Some(leep_core::api::ConflictRename {
+                to: RepoPath::new(to.as_str()).unwrap(),
+                similarity: 100,
+                exact: true,
+                also: hits.count() as u32,
+            });
+        }
+    }
 }
 
 /// File-level three-way merge with the nearest common ancestor as the base:
@@ -1824,9 +1857,12 @@ async fn merge(State(s): State<Shared>, Json(r): Json<MergeRequest>) -> Resp<Mer
             ours,
             theirs,
             merged_with_markers: merged,
+            renamed: None,
+            rename_unsearched: false,
         });
     }
     if !conflicts.is_empty() {
+        name_renames(&mut conflicts, &base_files, &ours_files, &theirs_files);
         if d.omit_merge_clean {
             clean.clear();
         }
@@ -2056,9 +2092,13 @@ fn land_in(d: &mut Data, r: LandRequest, check: Option<Option<Changeset>>) -> Re
             ours,
             theirs,
             merged_with_markers: merged,
+            renamed: None,
+            rename_unsearched: false,
         });
     }
     if !conflicts.is_empty() {
+        let theirs_files = d.files[&r.changeset].clone();
+        name_renames(&mut conflicts, &base_files, &head_files, &theirs_files);
         return Ok(Json(LandResponse::Conflicts {
             onto: head,
             conflicts,

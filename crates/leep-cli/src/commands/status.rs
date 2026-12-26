@@ -833,10 +833,17 @@ pub fn run(ctx: &Ctx) -> Result<i32> {
     }
     for line in change_lines(&st, &renames) {
         let note = match line.strip_prefix("C ") {
-            Some(p) if ctx.wc.state.unresolved.iter().any(|u| one_line(u) == p) => {
-                " (no text merge: kept your version)"
-            }
-            _ => "",
+            Some(p) => match ctx.wc.state.unresolved.iter().find(|u| one_line(u) == p) {
+                Some(u) => format!(
+                    " ({})",
+                    super::checkout::with_deleted_words(
+                        ctx.wc.state.sides.get(u),
+                        "no text merge: kept your version".to_string()
+                    )
+                ),
+                None => String::new(),
+            },
+            None => String::new(),
         };
         outln!("{}{note}", paint_letter(&line));
     }

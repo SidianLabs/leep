@@ -129,12 +129,32 @@ impl LandCheck {
         create: bool,
         land_id: Option<LandId>,
     ) -> (Result<LandResponse>, LandFacts) {
+        self.facts_by(cs, target_ref, create, land_id, None).await
+    }
+
+    /// [`LandCheck::facts`] for `principal`, who reads the files a
+    /// conflict names as the land names them (ADR 0147).
+    pub async fn facts_by(
+        &self,
+        cs: ChangesetId,
+        target_ref: &str,
+        create: bool,
+        land_id: Option<LandId>,
+        principal: Option<&str>,
+    ) -> (Result<LandResponse>, LandFacts) {
         let mut facts = LandFacts::default();
         let result = CHECKING
-            .scope(
-                (),
-                self.land_check_inner(cs, target_ref, create, land_id, &mut facts),
-            )
+            .scope((), async {
+                let result = self
+                    .land_check_inner(cs, target_ref, create, land_id, &mut facts)
+                    .await;
+                // As the land does once it has answered (ADR 0147).
+                Box::pin(
+                    self.repo()
+                        .name_land_renames(cs, target_ref, principal, result),
+                )
+                .await
+            })
             .await;
         let outcome = match &result {
             Ok(LandResponse::Landed { .. }) if facts.moved == Some(false) => "nothing",

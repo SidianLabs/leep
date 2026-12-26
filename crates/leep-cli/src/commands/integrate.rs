@@ -78,6 +78,7 @@ pub fn print_conflicts(plan: &Plan, other: ChangesetId, labels: &Labels) {
             "no text merge: kept your version; `leep cat {other} {arg}` shows the other side, \
              `leep restore --source {other} {arg}` takes it{where_}"
         );
+        let note = super::checkout::with_deleted_words(plan.sides.get(p), note);
         outln!("{}", conflict_line(p, &note));
     }
 }
