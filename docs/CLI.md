@@ -541,7 +541,7 @@ names, as in `OWNERS` files.
 |---|---|
 | `leep review request REV [-m MSG]` | Ask for a review of `REV` before it lands on the target ref (`--ref` for another). With no `--to`, the server asks the owners of the paths still pending or rejected on that ref, or any reviewer when none is owned. Prints `Requested review of ID on REF from NAMES (#N)` and how to follow it up (`leep review status ID --ref REF --wait`, `leep review cancel N`); asking again for the same thing answers the open request (`Already requested ...`). `--wait[=SECS]` (or `--wait SECS`) then waits for the verdict as `leep review status --wait` does. A request is about everything a land of `REV` would add to the ref, not only `REV`: when that is more than one changeset (a stack, or a branch with merges), it prints `It covers the N changesets (M merges) a land would add to REF:` with each one and its review state, and with no `--to` it asks the owners of what still waits in any of them (the server alone would ask only `REV`'s; a name the server refuses falls back to its choice). `--json` then adds `range: {target_ref, entries: [{id, subject, merge}], base}`. |
 | `leep review request REV --to NAME [--to NAME]...` | Ask these reviewers instead. Each must be a token that may review, and not you; anything else is refused (exit 1). So is one of the changeset creator's own lineage (ADR 0112): its creator, an ancestor or descendant identity, or a sibling where the review policy says so, with ``... may not review a changeset created by its ancestor "orch" (review lineage rule: descendant)`` (`--json` `server_code: "review_lineage"`); such owners are also left out of the default reviewers. |
-| `leep review inbox` | Open requests that name you, or that any reviewer may take and someone else made, newest first: `#N STATE ID -> REF by REQUESTER (created by CREATOR), for REVIEWERS (TIME)` (`for any reviewer, no owner pending` when no pending path had an owner to ask), then the changeset's title, its files (`files: a.rs, b.rs (+3)`, from servers with ADR 0089) and the note. The header ends with who answered (`, approved by you, rhea`, `, rejected by bo`: verdicts on the changeset itself; carried ones are judged by `review status`). An open request's STATE word is its outcome once reviewers answered: `approved` (every reviewer asked approves, or anyone does for a request open to any reviewer, and nobody rejects), `rejected` (someone rejects; each reason follows as `rejected by bo: REASON`), else `open`; `landed`, `withdrawn`, `superseded` and `expired` always win. A verdict does not close a request (ADR 0121): `--json` keeps `"state": "open"` with `"outcome"` and `"verdicts"` beside it. Requests you already approved or rejected are left out, with a count of them at the end (also left out of `--json`); withdrawing your verdict brings one back. A request open to any reviewer leaves everyone's inbox once anyone answered it. Requests leave the inbox without landing too (ADR 0110): asking again about newer work on the same ref closes your older request as `superseded` (`, superseded by ID`), and one nobody answered within the server's `--review-request-expiry` (3 days by default) closes as `expired`; `--all` shows them with that word, older clients as `withdrawn`. `--mine` lists the open requests you made in the last day (`--since AGE` sets the window, `90m`, `24h`, `7d`, 0 for any age; without `--mine` it is any age unless given), ending with `(requests older than 1d not shown; ...)` when older ones were left out; `--all` lifts the default window and adds closed ones and the ones you answered, `-n N` caps the list (50, counted before your answered ones are left out). `--wait[=SECS]` blocks until something is listed (exit 0) or SECS pass (exit 7, nothing yet; default 3600, 0 for no limit): the server holds each ask until a request for you arrives, so it does not poll; against an older server it asks again with `review status --wait`'s backoff. |
+| `leep review inbox` | Open requests that name you, or that any reviewer may take and someone else made, newest first: `#N STATE ID -> REF by REQUESTER (created by CREATOR), for REVIEWERS (TIME)` (`for any reviewer, no owner pending` when no pending path had an owner to ask), then the changeset's title, its files (`files: a.rs, b.rs (+3)`, from servers with ADR 0089) and the note. The header ends with who answered (`, approved by you, rhea`, `, rejected by bo`: verdicts on the changeset itself; carried ones are judged by `review status`). An open request's STATE word is its outcome once reviewers answered: `approved` (every reviewer asked approves, or anyone does for a request open to any reviewer, and nobody rejects), `rejected` (someone rejects; each reason follows as `rejected by bo: REASON`), else `open`; `landed`, `withdrawn`, `superseded` and `expired` always win. A verdict does not close a request (ADR 0121): `--json` keeps `"state": "open"` with `"outcome"` and `"verdicts"` beside it. Requests you already approved or rejected are left out, with a count of them at the end (also left out of `--json`); withdrawing your verdict brings one back. A request open to any reviewer leaves everyone's inbox once anyone answered it. Requests leave the inbox without landing too (ADR 0110): asking again about newer work on the same ref closes your older request as `superseded` (`, superseded by ID`), and one nobody answered within the server's `--review-request-expiry` (3 days by default) closes as `expired`; `--all` shows them with that word, older clients as `withdrawn`. `--mine` lists the open requests you made in the last day (against a server that takes `requester=me` it asks for them by that word and skips `whoami`) (`--since AGE` sets the window, `90m`, `24h`, `7d`, 0 for any age; without `--mine` it is any age unless given), ending with `(requests older than 1d not shown; ...)` when older ones were left out; `--all` lifts the default window and adds closed ones and the ones you answered, `-n N` caps the list (50, counted before your answered ones are left out). `--wait[=SECS]` blocks until something is listed (exit 0) or SECS pass (exit 7, nothing yet; default 3600, 0 for no limit): the server holds each ask until a request for you arrives, so it does not poll; against an older server it asks again with `review status --wait`'s backoff. |
 | `leep review cancel N` | Withdraw request `N`, which you made. |
 | `leep review show ID [--diff]` | One page for a reviewer: `ID` is a request (`#N`, or `N` when such a request exists) or a changeset. Prints the changeset's author (`(created by NAME)` when the server recorded the token), date and message; every request for it, as the inbox shows them; then each changed path with its review state, diff stat (`+A -R`, or `binary`), what it still needs or what satisfied it, the `OWNERS` files naming its owners (`(from src/OWNERS, OWNERS)`), where a verdict carried from, and `identical-only (SOURCE)` where only an identical change carries one (ADR 0092); then the origins as `review status` shows them and a total (`N files changed, A insertions(+), R deletions(-)`). `--diff` appends the whole diff; `--ref` judges against another ref (default: the request's ref, else the target ref). When a land of the changeset would add more than it (stack entries, merges), the page ends with `A land adds N changesets to REF; the stat and diff cover them all (from BASE):` and each of them with `approved`, `needs review` or `rejected`, and the stat and `--diff` run from where the change leaves the ref (its merge base with the ref's head) to the changeset, so the reviewer sees all of what the land brings. `--json` prints `{changeset, requests, status, stat: [{path, added, removed}], diff?, checkout?, range?}`, `added` and `removed` null for a binary file. |
 | `leep review show ID --checkout DIR` | The same page, after checking the changeset out into `DIR` to build and test it: `DIR` must be new or empty and outside any working copy (exit 1 otherwise; a refused or failed checkout removes what it made). It becomes a working copy of its own, with the same checkout code and blob cache as `leep init`, based on the changeset and with the judged ref as its target ref, so `leep status` there shows what a test run changed. Your working copy, its base and every ref stay as they were. `--path` and `-- PATH...` narrow the page and the diff, never the checkout: `DIR` gets the whole tree, so the tests see the whole change. Prints `Checked out ID into DIR (N files); your working copy and its ref are unchanged.`, then `cd DIR` and a test command for each build file at the root (`cargo test --workspace` for `Cargo.toml`, `npm test`, `go test ./...`, `python -m pytest`, `make test`). A token stored in your `.leep/config.json` is not copied; pass `--token` or `LEEP_TOKEN` there. `--json` adds `checkout: {dir, base, target_ref, written, test}`. An option of `review show` rather than its own command because a reviewer reads the change and tests it in one step, from the same request number. |
@@ -917,6 +917,55 @@ continues. With `--path`, `--follow`, `--author`, `--agent`,
 CLI does not rewrite parents as git does. With `--json` it is ignored and
 the raw response is printed.
 
+### The history of a range of lines
+
+`leep log -L START,END:FILE [REV]` lists the changesets that changed lines
+`START` to `END` of `FILE` (repository-relative, as for `leep blame`) at
+`REV`, newest first, as `git log -L` does ([ADR
+0144](adr/0144-history-of-a-range-of-lines.md)). `START,+N:FILE` is the `N`
+lines from `START`. `:NAME:FILE` takes the lines of an item of a Rust file,
+its doc comments and attributes included, found as `leep diff --functions`
+finds items: by its full path (`:impl Repo > fn land:`), by `kind name`
+(`:fn land:`) or by its bare name (`:land:`). A name that matches more than
+one item is refused with each one's full path and lines (exit 2); the name
+is what follows the first colon up to the last one, so a name may hold
+`::` but the file may not hold a colon (when such a file is not found the
+error says to use `-L START,END:FILE`, which takes any file name). Any other file is refused with "-L
+:NAME: reads the items of Rust (.rs) files only". The name is looked up
+once, at `REV`; from there the lines are followed.
+
+The server follows the range (`GET /v1/log/{id}/lines`): across renames and
+into merged branches as `leep blame` does, listing a merge only when no
+parent had the range as the merge has it, and each changeset once. Each
+entry is `leep log`'s header and then the range's part of the changeset's
+diff in the format of `leep diff` ("The diff format"): `diff --git`, the
+`---` and `+++` lines (`/dev/null` where the file was created, the old name
+across a rename), and a hunk per changed part of the range that holds the
+whole part, its unchanged lines as context. An entry too large to send
+whole (over 10,000 lines or 1 MiB) prints its line numbers, says that
+its text is left out, and names the `leep diff ID -- PATH` that shows it,
+with PATH from the current directory and quoted where a shell needs it.
+Where the server stopped following a line of history early (a version
+that is not text, over 16 MiB or 1,000,000 lines, a merge's parents past
+its fourth, or too many merges and lines at once), a note on stderr names
+the changeset and why, once even when two pages report it.
+
+`-n` counts entries (20 by default) and the server stops walking once it
+has them; the CLI asks page after page until then and stops with an error
+if the server answers with a cursor it already gave. When the output ends
+at `-n` and the server has more, a note on stderr says so, with the
+`--after NEXT` that goes on. With `--json` the answer is
+`{"entries": [...], "stops"?: [...], "next"?: CURSOR}`, each entry the fields
+`leep log --json` gives a changeset plus `path`, `from` (the old name
+across a rename), `created`, `ranges` (`old_start`, `old_lines`,
+`new_start`, `new_lines`, `old`, `new`), and `patch`, the printed block
+(`text_omitted` instead when the text was left out). `--after NEXT`
+continues. `-L` takes one range, and is refused with `--path`, `--follow`,
+`--author`, the agent filters, `--extra`, `--graph`, `--oneline` and
+`--stale-ok`. A server that does not list `line-log` in its features is
+refused: `leep log -L` needs a newer leep-server, and the CLI does not
+fetch the versions itself.
+
 ## Reading one change
 
 `leep diff REV` shows what changeset REV changed: its diff against its first
@@ -1058,6 +1107,23 @@ landed there, a note on stderr gives the command for `main`. A path rejected wit
 `rejected by NAME: "REASON"` (in `review show` too), so the author need not
 ask `review list`.
 
+When the server says a land of the changeset on the ref is not judged by
+its reviews (`review_required` false: the ref requires no review), the
+status adds one line after the first, `REF requires no review: a land
+there does not wait for one`. The verdict, the paths and the exit status
+stay as on any ref: the verdict is still the reviewers' answer, and
+whoever asked for a review waits for it. Other land rules (signatures,
+checks, protected refs) still apply. It is about this one changeset: a
+land judges every changeset it adds to the ref, so for a stack ask about
+each. `review show` and the list of a stack's changesets add the same
+line. A review the server cannot read (its stored row is
+damaged) shows as the land counts it: `has a review by NAME that cannot be
+read; NAME must give it again`. With a write token, a pending or rejected
+path none of whose owners may approve it now (no reviewing token or grant,
+or of the author's lineage) ends `; none of its owners can approve it now`;
+a read token, a path with no owners and an older server say nothing about
+it.
+
 `leep review approve ID` and `leep review reject ID -m WHY` (and
 `withdraw`) take what `review show` takes: a request (`#N`, or `N` when
 such a request exists; digits that are also a different changeset's
@@ -1076,11 +1142,13 @@ a review that carries from the changeset's original with
 `(carried from ID)`; such reviews count for landing.
 
 `leep review status REV --wait[=SECS]` asks again until the changeset is
-approved for the ref or the ref holds it (exit 0), a path is rejected
+approved for the ref or the ref holds it (exit 0), a path is rejected or nobody can approve a pending path
 (exit 1 at once, since someone has to act first) or SECS pass (exit 1,
 default 3600; `--wait=0` waits without limit). It asks after 2 seconds,
 then twice as late each time, at most a minute apart, and prints the last
-status either way; what it is waiting for goes to stderr. A land refused
+status either way; what it is waiting for goes to stderr. On a ref that
+requires no review it says once on stderr that a land there would not wait
+for one, then waits for the verdict all the same. A land refused
 for review names both `leep review request ID --ref REF` (the refused
 changeset, from the server's message; `@` when it names none) and this.
 
@@ -2962,7 +3030,7 @@ Decided in [ADR 0034](adr/0034-cli-exit-codes-and-json-errors.md).
 | Code | Meaning |
 |---|---|
 | 0 | Success. |
-| 1 | Generic failure: bad input, a refused operation (dirty working copy, existing tag, a land that needs review), authentication. Also "no" from `search` (no match), `review status` (not approved, and not yet on the ref; with `--wait`, rejected) and `checks ref` (the ref is red). |
+| 1 | Generic failure: bad input, a refused operation (dirty working copy, existing tag, a land that needs review), authentication. Also "no" from `search` (no match), `review status` (not approved and not yet on the ref, whether or not a land there judges its reviews; with `--wait`, rejected or nobody can approve a path) and `checks ref` (the ref is red). |
 | 2 | The command line does not parse. |
 | 3 | The server or the network failed: unreachable, 5xx, a timeout, rate limited after retries. Running the command again may work. An HTTPS proxy that refuses to connect to the server's host (its `CONNECT` answered 403, 407 or any other non-200, as a sandbox's network allow-list does) is exit 1 instead, with a hint to allow the host: retrying does not help unless the proxy or its upstream was down. |
 | 4 | Not found: a revision, ref, branch, tag, file, stash or log entry; also `who --overlaps` with no live session of yours. |

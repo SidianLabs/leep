@@ -1641,6 +1641,8 @@ mod tests {
         assert_eq!(plain_server_text("x (4ü2 z)"), "x (4ü2 z)");
         assert_eq!(plain_server_text("x (500 Internal)"), "x");
         let p = |path: &str, rule: &str, files: &[&str]| leep_core::api::PathReview {
+            approvable: None,
+            unreadable_by: Vec::new(),
             path: RepoPath::new(path).unwrap(),
             rule: rule.into(),
             owners: vec!["rhea".into()],
@@ -1653,6 +1655,7 @@ mod tests {
             carry_source: None,
         };
         let st = ReviewStatusResponse {
+            review_required: None,
             changeset: id,
             target_ref: "main".into(),
             approved: false,
