@@ -98,6 +98,27 @@ impl Ctx {
                 crate::fmt::short(p.from)
             )));
         }
+        // A land resolution leaves no files to lose in a full copy, but in
+        // a sparse one its changes outside live only in the record, which
+        // a sync, stash or move would drop (ADR 0145).
+        if let (Some(r), Some(open)) = (&state.resolving, &state.sparse_open) {
+            if state.base == Some(r.onto) && !open.outside.is_empty() {
+                let tip = r.from.first().map(|t| crate::fmt::short(*t));
+                return Err(CliError::conflict(format!(
+                    "a land on {} is being resolved here, and {} outside this sparse \
+                     checkout belong to it, recorded only until its commit",
+                    crate::fmt::one_line(&r.target_ref),
+                    crate::fmt::plural(open.outside.len(), "change")
+                ))
+                .with_hint(match tip {
+                    Some(t) => format!(
+                        "resolve the conflicts and `leep commit`, or go back to the stack \
+                         with `leep reset --hard --force {t}`"
+                    ),
+                    None => "resolve the conflicts and `leep commit`".to_string(),
+                }));
+            }
+        }
         Ok(())
     }
 

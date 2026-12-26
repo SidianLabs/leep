@@ -130,12 +130,9 @@ memory by 301 MiB. That is the five texts, plus, for one diff at a time,
 the numbered lines, the table of 2 million distinct lines and Myers'
 arrays. Its one entry carried numbers only (1,123 bytes of JSON).
 
-Blame reads such merges without a bound of this kind (not changed here):
-each parent's version is a version of blame's graph, read in windows of
-64 versions or 32 MiB, but every side's text is held until the merge is
-replayed, so a 200-parent merge of 8 MiB versions reads and holds 1.6 GB,
-and no version size or line count is refused; only the 1,024 walks bound
-it.
+Blame reads such merges its own way: each parent's version is a version
+of blame's graph, read in windows of 64 versions or 32 MiB, and each other
+parent is folded into the merge when it is replayed (ADR 0065).
 
 ### The cursor
 The cursor is `cursor.rs`'s (kind `LineLog`), bound by fingerprint to

@@ -226,9 +226,20 @@ fn make(ctx: &mut Ctx, args: &CommitArgs, say: bool) -> Result<(ChangesetId, Vec
     let merge = ctx.wc.state.merge_in_progress.clone();
     let pick = ctx.wc.state.pick_in_progress.clone();
     let left = select(ctx, &args.paths, &mut st)?;
+    // In a sparse working copy, the clean changes outside its prefixes that
+    // the operation never wrote: asked for again, never read from a record.
+    let open = match (&merge, &pick) {
+        (Some(m), _) => Some(crate::outside::Open::Merge(m)),
+        (None, Some(p)) => Some(crate::outside::Open::Pick(p)),
+        (None, None) => resolving(ctx, true).map(crate::outside::Open::Land),
+    };
+    let outside = match (open, ctx.wc.state.base) {
+        (Some(op), Some(base)) => crate::outside::changes(ctx, base, &op)?,
+        _ => BTreeMap::new(),
+    };
     // A merge may resolve every conflict in favour of the base and still has
     // a second parent to record.
-    if st.is_clean() && merge.is_none() {
+    if st.is_clean() && merge.is_none() && outside.is_empty() {
         return Err(match &pick {
             // The pick is still waiting: the user has a decision to make.
             Some(p) => CliError::user(format!(
@@ -304,7 +315,8 @@ fn make(ctx: &mut Ctx, args: &CommitArgs, say: bool) -> Result<(ChangesetId, Vec
         );
     }
 
-    let changes = snapshot::upload_changes(ctx, &st)?;
+    let mut changes = snapshot::upload_changes(ctx, &st)?;
+    changes.extend(outside);
 
     let mut parents: Vec<_> = ctx.wc.state.base.into_iter().collect();
     parents.extend(merge.as_ref().map(|m| m.other));
@@ -362,6 +374,7 @@ fn make(ctx: &mut Ctx, args: &CommitArgs, say: bool) -> Result<(ChangesetId, Vec
     ctx.wc.state.unresolved.clear();
     ctx.wc.state.merge_in_progress = None;
     ctx.wc.state.pick_in_progress = None;
+    ctx.wc.state.sparse_open = None;
     ctx.wc.state.base = Some(id);
     ctx.wc.save_state()?;
 

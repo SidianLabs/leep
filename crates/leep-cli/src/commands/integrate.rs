@@ -201,6 +201,7 @@ pub fn abort(ctx: &mut Ctx, what: &str) -> Result<i32> {
             aborting: true,
             discarded: planned,
             unsure: !sure,
+            sparse: None,
         });
         let left: BTreeMap<String, Option<Hash>> = back
             .iter()
@@ -231,6 +232,7 @@ pub fn abort(ctx: &mut Ctx, what: &str) -> Result<i32> {
     let state = &mut ctx.wc.state;
     state.merge_in_progress = None;
     state.pick_in_progress = None;
+    state.sparse_open = None;
     state.conflicts.clear();
     state.unresolved.clear();
     state.sides.clear();
