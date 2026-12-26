@@ -29,6 +29,12 @@ struct Report<'a> {
     /// (`\xNN` for each byte that is not).
     #[serde(skip_serializing_if = "<[String]>::is_empty")]
     not_utf8: &'a [String],
+    /// Untracked files that could not be read: a commit refuses them.
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    unreadable_files: &'a [String],
+    /// Untracked folders that could not be listed, each ending in `/`.
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    unreadable_folders: &'a [String],
     stashes: usize,
     /// A merge waiting for its commit: the changeset being merged in.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -581,6 +587,8 @@ pub fn run(ctx: &Ctx) -> Result<i32> {
                 })
                 .collect(),
             not_utf8: &st.not_utf8,
+            unreadable_files: &st.unreadable_files,
+            unreadable_folders: &st.unreadable_folders,
             stashes,
             merging: ctx
                 .wc
@@ -725,7 +733,7 @@ pub fn run(ctx: &Ctx) -> Result<i32> {
             if stashes == 1 { "stash" } else { "stashes" }
         );
     }
-    if st.is_clean() && st.not_utf8.is_empty() {
+    if st.is_clean() && st.not_utf8.is_empty() && st.unreadable_files.is_empty() {
         outln!("nothing to commit, working copy clean");
         nothing_checked_out(ctx);
     } else if st.is_clean() {
@@ -735,6 +743,23 @@ pub fn run(ctx: &Ctx) -> Result<i32> {
     if let Some(line) = crate::status::not_utf8_line(&st.not_utf8, "status") {
         eprintln!("{line}");
     }
+    if !st.unreadable_files.is_empty() {
+        eprintln!(
+            "warning: {} untracked {} cannot be read; `leep commit` refuses until {} readable, \
+             moved out or ignored",
+            st.unreadable_files.len(),
+            if st.unreadable_files.len() == 1 {
+                "file"
+            } else {
+                "files"
+            },
+            if st.unreadable_files.len() == 1 {
+                "it is"
+            } else {
+                "they are"
+            },
+        );
+    }
     for line in change_lines(&st, &renames) {
         let note = match line.strip_prefix("C ") {
             Some(p) if ctx.wc.state.unresolved.iter().any(|u| one_line(u) == p) => {
@@ -743,6 +768,9 @@ pub fn run(ctx: &Ctx) -> Result<i32> {
             _ => "",
         };
         outln!("{}{note}", paint_letter(&line));
+    }
+    for path in &st.unreadable_files {
+        outln!("? {} (cannot be read)", one_line(path));
     }
     if let Some(o) = &outside {
         for line in outside_untracked_lines(o) {

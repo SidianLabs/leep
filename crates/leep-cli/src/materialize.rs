@@ -1668,8 +1668,10 @@ fn left_in_folder(abs: &Path, path: &str, going: &mut Going) -> Result<Option<Ve
 }
 
 pub(crate) fn check_not_in_the_way(abs: &Path, path: &str, content: &Hash) -> Result<()> {
-    let Ok(md) = fs::symlink_metadata(abs) else {
-        return Ok(());
+    let md = match fs::symlink_metadata(abs) {
+        Ok(md) => md,
+        Err(e) if status::is_absent(&e) => return Ok(()),
+        Err(e) => return Err(crate::commands::restore::looking_at(path, e)),
     };
     if md.is_file() && Hash::of_blob(&fs::read(abs)?) == *content {
         return Ok(());

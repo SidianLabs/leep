@@ -267,6 +267,16 @@ where a rule matches it. That commit says so in one line on stderr,
 added it`, and with `--json` lists such paths in `ignored_paths` (absent
 when there are none).
 
+A path the scan cannot look at (no permission, say) is never taken as
+deleted. A tracked file that cannot be read, or a folder holding tracked
+files that cannot be listed, stops the command, which names up to twenty
+such paths and how to make them readable. An untracked folder that cannot
+be listed only gets a warning naming it, since new files in it are not
+seen (`unreadable_folders` in `status --json`); an ignored one is not
+mentioned. An untracked file that cannot be read is listed by `status`
+(`? PATH (cannot be read)`, `unreadable_files` in `--json`), and `commit`,
+`amend` and `stash` refuse until it is readable, moved out or ignored.
+
 ## Sparse profiles
 
 A sparse working copy holds only its prefixes (`leep init --prefix PATH`).

@@ -66,6 +66,127 @@ pub struct Status {
     /// [`crate::fmt::os_name`], so each can be named but none stored.
     /// Ignored ones are not listed.
     pub not_utf8: Vec<String>,
+    /// Untracked files that could not be read, so their content is not
+    /// known: a commit cannot take them in.
+    pub unreadable_files: Vec<String>,
+    /// Untracked folders, not ignored, that could not be listed (with a
+    /// trailing `/`): new files in them are not seen.
+    pub unreadable_folders: Vec<String>,
+}
+
+/// Paths a walk could not look at. Only "not found" (or a parent that is
+/// no longer a folder) means a file is gone; any other error says nothing
+/// about what is there.
+#[derive(Debug, Default)]
+pub struct Unreadable {
+    /// Tracked files, and folders (with a trailing `/`) holding some, each
+    /// with the error: their files would otherwise count as deleted, so
+    /// they stop the command.
+    pub tracked: Vec<(String, String)>,
+    /// See [`Status::unreadable_files`].
+    pub files: Vec<String>,
+    /// See [`Status::unreadable_folders`].
+    pub folders: Vec<String>,
+}
+
+/// Whether an error looking at a path means nothing is there.
+pub(crate) fn is_absent(e: &std::io::Error) -> bool {
+    matches!(
+        e.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+    )
+}
+
+/// How many paths an error or a warning about unreadable paths names.
+pub const UNREADABLE_NAMED: usize = 20;
+
+/// `paths`, at most [`UNREADABLE_NAMED`], then how many more.
+fn name_some<'a>(paths: impl ExactSizeIterator<Item = &'a str>) -> String {
+    let n = paths.len();
+    let mut out: Vec<String> = paths
+        .take(UNREADABLE_NAMED)
+        .map(crate::fmt::one_line)
+        .collect();
+    if n > UNREADABLE_NAMED {
+        out.push(format!("and {} more", n - UNREADABLE_NAMED));
+    }
+    out.join(", ")
+}
+
+/// The error for tracked paths that could not be looked at: without them,
+/// leep cannot tell whether their files changed, and taking them as gone
+/// would record their deletion.
+pub fn unreadable_tracked_error(tracked: &[(String, String)]) -> crate::error::CliError {
+    let mut why: Vec<&str> = tracked.iter().map(|(_, e)| e.as_str()).collect();
+    why.sort_unstable();
+    why.dedup();
+    let reason = if why.len() == 1 {
+        format!(" ({})", why[0])
+    } else {
+        String::new()
+    };
+    crate::error::CliError::user(format!(
+        "cannot look at {} that {} tracked files, so leep cannot tell whether they changed: \
+         {}{reason}",
+        if tracked.len() == 1 {
+            "1 path".to_string()
+        } else {
+            format!("{} paths", tracked.len())
+        },
+        if tracked.len() == 1 {
+            "is or holds"
+        } else {
+            "are or hold"
+        },
+        name_some(tracked.iter().map(|(p, _)| p.as_str())),
+    ))
+    .with_hint(
+        "make each readable by you (`chmod u+rx FOLDER`, `chmod u+r FILE`) and run the \
+         command again",
+    )
+}
+
+/// The error of a command that records untracked files, for those it
+/// cannot read. `what` is the command: "commit", "amend".
+pub fn refuse_unreadable_files(st: &Status, what: &str) -> Result<()> {
+    if st.unreadable_files.is_empty() {
+        return Ok(());
+    }
+    let n = st.unreadable_files.len();
+    Err(crate::error::CliError::user(format!(
+        "cannot read {} untracked {}, so the {what} cannot take {} in: {}",
+        n,
+        if n == 1 { "file" } else { "files" },
+        if n == 1 { "it" } else { "them" },
+        name_some(st.unreadable_files.iter().map(String::as_str)),
+    ))
+    .with_hint(
+        "make each readable by you (`chmod u+r FILE`), move it out of the working copy, or \
+         ignore it in .leepignore, then run the command again",
+    ))
+}
+
+/// Says once per run which untracked folders could not be listed.
+fn warn_unreadable_folders(folders: &[String]) {
+    static SAID: std::sync::Mutex<Option<HashSet<String>>> = std::sync::Mutex::new(None);
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    let said = said.get_or_insert_with(HashSet::new);
+    let new: Vec<&str> = folders
+        .iter()
+        .filter(|f| said.insert((*f).clone()))
+        .map(String::as_str)
+        .collect();
+    if new.is_empty() {
+        return;
+    }
+    eprintln!(
+        "warning: cannot list {} {}, so files in {} are not seen and a commit leaves new ones \
+         out: {}",
+        new.len(),
+        if new.len() == 1 { "folder" } else { "folders" },
+        if new.len() == 1 { "it" } else { "them" },
+        name_some(new.iter().copied()),
+    );
 }
 
 /// Most names of [`Status::not_utf8`] a line names before it counts.
@@ -160,7 +281,13 @@ pub fn walk(
     prefixes: &[String],
     tracked: &BTreeMap<String, FileState>,
 ) -> Result<BTreeMap<String, Metadata>> {
-    walk_naming(root, prefixes, tracked, &mut Vec::new())
+    let mut unreadable = Unreadable::default();
+    let found = walk_naming(root, prefixes, tracked, &mut Vec::new(), &mut unreadable)?;
+    if !unreadable.tracked.is_empty() {
+        unreadable.tracked.sort();
+        return Err(unreadable_tracked_error(&unreadable.tracked));
+    }
+    Ok(found)
 }
 
 /// [`walk`], adding to `not_utf8` each file or folder it leaves out because
@@ -171,8 +298,24 @@ pub fn walk_naming(
     prefixes: &[String],
     tracked: &BTreeMap<String, FileState>,
     not_utf8: &mut Vec<String>,
+    unreadable: &mut Unreadable,
 ) -> Result<BTreeMap<String, Metadata>> {
     let ignore = load_ignore(root);
+    // A folder that could not be listed, or whose listing broke off: an
+    // error if it holds tracked files (the root always does, as far as
+    // leep can tell), a warning if it is neither that nor ignored.
+    let folder = |dir: &str, ignored: bool, e: &std::io::Error, u: &mut Unreadable| {
+        let shown = if dir.is_empty() {
+            "./".to_string()
+        } else {
+            format!("{dir}/")
+        };
+        if dir.is_empty() || has_tracked_under(tracked, dir) {
+            u.tracked.push((shown, e.to_string()));
+        } else if !ignored {
+            u.folders.push(shown);
+        }
+    };
     let mut out = BTreeMap::new();
     // Each directory carries whether it is ignored: one is still walked when
     // it holds tracked files, and then only those are listed, as in git.
@@ -186,8 +329,18 @@ pub fn walk_naming(
         if crate::state::linked_parent(root, p) {
             continue;
         }
-        let Ok(md) = fs::symlink_metadata(root.join(p)) else {
-            continue;
+        let md = match fs::symlink_metadata(root.join(p)) {
+            Ok(md) => md,
+            Err(e) if is_absent(&e) => continue,
+            Err(e) => {
+                if tracked.contains_key(p) {
+                    unreadable.tracked.push((p.clone(), e.to_string()));
+                } else {
+                    let ignored = ignore.matched_path_or_any_parents(p, true).is_ignore();
+                    folder(p, ignored, &e, unreadable);
+                }
+                continue;
+            }
         };
         if md.is_dir() {
             let ignored = ignore.matched_path_or_any_parents(p, true).is_ignore();
@@ -205,9 +358,22 @@ pub fn walk_naming(
         } else {
             root.join(&dir)
         };
-        let Ok(rd) = fs::read_dir(&abs) else { continue };
+        let rd = match fs::read_dir(&abs) {
+            Ok(rd) => rd,
+            Err(e) if is_absent(&e) => continue,
+            Err(e) => {
+                folder(&dir, dir_ignored, &e, unreadable);
+                continue;
+            }
+        };
         for entry in rd {
-            let entry = entry?;
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(e) => {
+                    folder(&dir, dir_ignored, &e, unreadable);
+                    break;
+                }
+            };
             let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
                 // Matched as the lossy name: a rule is UTF-8, and the bytes
                 // it cannot spell are none of its own.
@@ -218,7 +384,11 @@ pub fn walk_naming(
                 } else {
                     format!("{dir}/{lossy}")
                 };
-                let md = entry.metadata()?;
+                // Never tracked, and never stored: one that cannot be
+                // looked at is left out like the rest.
+                let Ok(md) = entry.metadata() else {
+                    continue;
+                };
                 let is_dir = md.is_dir();
                 if dir_ignored
                     || ignore.matched(&rel, is_dir).is_ignore()
@@ -243,7 +413,22 @@ pub fn walk_naming(
             } else {
                 format!("{dir}/{name}")
             };
-            let md = entry.metadata()?;
+            let md = match entry.metadata() {
+                Ok(md) => md,
+                Err(e) if is_absent(&e) => continue,
+                Err(e) => {
+                    let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
+                    if tracked.contains_key(&rel) {
+                        unreadable.tracked.push((rel, e.to_string()));
+                    } else if is_dir {
+                        let ignored = dir_ignored || ignore.matched(&rel, true).is_ignore();
+                        folder(&rel, ignored, &e, unreadable);
+                    } else if !(dir_ignored || ignore.matched(&rel, false).is_ignore()) {
+                        unreadable.files.push(rel);
+                    }
+                    continue;
+                }
+            };
             if md.is_dir() {
                 let ignored = dir_ignored || ignore.matched(&rel, true).is_ignore();
                 if ignored && !has_tracked_under(tracked, &rel) {
@@ -688,7 +873,14 @@ pub fn fold_dir_case<V>(
 pub fn status(wc: &WorkCopy) -> Result<Status> {
     let prefixes = wc.prefixes();
     let mut not_utf8 = Vec::new();
-    let mut found = walk_naming(&wc.root, &prefixes, &wc.state.files, &mut not_utf8)?;
+    let mut unreadable = Unreadable::default();
+    let mut found = walk_naming(
+        &wc.root,
+        &prefixes,
+        &wc.state.files,
+        &mut not_utf8,
+        &mut unreadable,
+    )?;
     not_utf8.sort();
     // Files a merge or cherry-pick in progress created are its own, listed
     // even where an ignore rule matches them, so that the commit that ends
@@ -700,11 +892,13 @@ pub fn status(wc: &WorkCopy) -> Result<Status> {
         if found.contains_key(p) || !wc.in_scope(p) {
             continue;
         }
-        if let Some(Ok(md)) = wc.abs_for_read(p).map(fs::symlink_metadata) {
-            if is_recordable(&md) {
+        match wc.abs_for_read(p).map(fs::symlink_metadata) {
+            Some(Ok(md)) if is_recordable(&md) => {
                 found.insert(p.clone(), md);
                 forced.insert(p.clone());
             }
+            Some(Err(e)) if !is_absent(&e) => unreadable.tracked.push((p.clone(), e.to_string())),
+            _ => {}
         }
     }
     if folds_case(&wc.root) {
@@ -716,7 +910,16 @@ pub fn status(wc: &WorkCopy) -> Result<Status> {
         // No path in `found` lies below a link: walk neither follows one nor
         // walks a prefix below one, and the loop above checks each path.
         let abs = wc.abs(path);
-        let now = scan_file(&abs, md, prev)?;
+        let now = match scan_file(&abs, md, prev) {
+            Ok(now) => now,
+            Err(e) => {
+                match prev {
+                    Some(_) => unreadable.tracked.push((path.clone(), e.to_string())),
+                    None => unreadable.files.push(path.clone()),
+                }
+                continue;
+            }
+        };
         let change = match prev {
             None => Change::Added,
             Some(p) if p.content != now.content || p.kind != now.kind => Change::Modified,
@@ -728,6 +931,14 @@ pub fn status(wc: &WorkCopy) -> Result<Status> {
             now: Some(now),
         });
     }
+    unreadable.tracked.sort();
+    unreadable.files.sort();
+    unreadable.folders.sort();
+    // Before any is taken as deleted: one not looked at may be there.
+    if !unreadable.tracked.is_empty() {
+        return Err(unreadable_tracked_error(&unreadable.tracked));
+    }
+    warn_unreadable_folders(&unreadable.folders);
     for path in wc.state.files.keys() {
         if !found.contains_key(path) && wc.in_scope(path) {
             entries.push(StatusEntry {
@@ -772,6 +983,8 @@ pub fn status(wc: &WorkCopy) -> Result<Status> {
         entries,
         ignored,
         not_utf8,
+        unreadable_files: unreadable.files,
+        unreadable_folders: unreadable.folders,
     })
 }
 

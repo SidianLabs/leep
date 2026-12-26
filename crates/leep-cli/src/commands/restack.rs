@@ -1436,8 +1436,10 @@ fn abort(ctx: &mut Ctx) -> Result<i32> {
         let Some(abs) = ctx.wc.abs_for_read(p) else {
             continue;
         };
-        let Ok(md) = std::fs::symlink_metadata(&abs) else {
-            continue;
+        let md = match std::fs::symlink_metadata(&abs) {
+            Ok(md) => md,
+            Err(e) if crate::status::is_absent(&e) => continue,
+            Err(e) => return Err(crate::commands::restore::looking_at(p, e)),
         };
         let mut now = crate::status::scan_file(&abs, &md, None)?;
         let seen = Seen {
