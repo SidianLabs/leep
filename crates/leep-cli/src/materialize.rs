@@ -424,7 +424,11 @@ fn run(
             short(target),
             crate::fmt::one_line(path),
         ))
-        .with_hint(status::readable_hint(folder.trim_end_matches('/'), false)));
+        .with_hint(status::readable_hint(
+            folder.trim_end_matches('/'),
+            false,
+            true,
+        )));
     }
 
     // Everything that can fail without touching the disk happens first.

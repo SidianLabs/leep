@@ -9,7 +9,8 @@
   Now a tracked path that cannot be looked at, or an ignore file that
   cannot be read, stops every command that scans the working copy, naming
   up to twenty such paths and the ways out: make them readable, or
-  rename them aside and run `leep restore PATH`. An untracked folder that cannot be
+  rename them aside and run `leep restore PATH` (on macOS, for a folder,
+  only the first: macOS does not rename a folder you cannot write to). An untracked folder that cannot be
   listed gets a warning naming it; an untracked file that cannot be read
   is listed by `status` and refused by `commit`, `amend` and `stash`;
   ignored ones are not mentioned. If you committed while a folder was

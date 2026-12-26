@@ -137,10 +137,16 @@ fn a_folder_that_cannot_be_listed_is_not_taken_as_deleted() {
     );
     assert!(err.contains(": sub/ (Permission denied"), "{err}");
     assert!(err.contains("chmod u+rx FOLDER"), "{err}");
-    assert!(
-        err.contains("`leep restore sub` to bring back the committed version"),
-        "{err}"
-    );
+    if cfg!(target_os = "macos") {
+        // macOS renames a folder only with write permission on it.
+        assert!(!err.contains("rename"), "{err}");
+        assert!(err.contains("Privacy & Security"), "{err}");
+    } else {
+        assert!(
+            err.contains("`leep restore sub` to bring back the committed version"),
+            "{err}"
+        );
+    }
     let err = fails(wc.run(&["commit", "-m", "edit a"]));
     assert!(err.contains("sub/"), "{err}");
     let err = fails(wc.run(&["land"]));
@@ -297,10 +303,12 @@ fn at_most_twenty_unreadable_paths_are_named() {
 
 /// The other way out the hint gives, where chmod does not help: rename the
 /// folder aside (in its own parent: moving a folder to another one needs
-/// write permission on it), and `leep restore` brings back the committed
+/// write permission on it, and macOS needs it for any rename, so the hint
+/// offers none there), and `leep restore` brings back the committed
 /// version; the renamed folder only gets a warning, and a forced checkout
 /// works after it.
 #[test]
+#[cfg(not(target_os = "macos"))]
 fn moving_an_unreadable_folder_out_and_restoring_it_works() {
     let wc = Wc::new(&[("sub/f.txt", "f\n", R), ("a.txt", "a\n", R)], &[]);
     if !lock(&wc.path("sub")) {
@@ -321,6 +329,33 @@ fn moving_an_unreadable_folder_out_and_restoring_it_works() {
         out.contains("? sub.unreadable/f.txt") || out.contains("A sub.unreadable/f.txt"),
         "{out}"
     );
+}
+
+/// A tracked file that cannot be read, renamed aside as the hint says (on
+/// every unix: a file needs no permission of its own to be renamed), and
+/// brought back by `leep restore`.
+#[test]
+fn renaming_an_unreadable_file_aside_and_restoring_it_works() {
+    let wc = Wc::new(&[("a.txt", "a\n", R), ("b.txt", "b\n", R)], &[]);
+    fs::write(wc.path("a.txt"), "a, edited\n").unwrap();
+    if !lock(&wc.path("a.txt")) {
+        return;
+    }
+    let err = fails(wc.run(&["status"]));
+    assert!(
+        err.contains("rename it aside and run `leep restore a.txt`"),
+        "{err}"
+    );
+    fs::rename(wc.path("a.txt"), wc.path("a.txt.unreadable")).unwrap();
+    ok(wc.run(&["restore", "a.txt"]));
+    assert_eq!(fs::read_to_string(wc.path("a.txt")).unwrap(), "a\n");
+    let (out, _) = ok(wc.run(&["status"]));
+    assert!(out.contains("? a.txt.unreadable (cannot be read)"), "{out}");
+    assert!(
+        !out.contains("D a.txt") && !out.contains("M a.txt"),
+        "{out}"
+    );
+    unlock(&wc.path("a.txt.unreadable"));
 }
 
 /// A root ignore file that is there but cannot be read stops status and
@@ -449,10 +484,14 @@ fn a_forced_checkout_stops_at_an_unlistable_folder_it_writes_into() {
     assert!(err.contains("has new/x.txt in it"), "{err}");
     assert!(err.contains("nothing was written"), "{err}");
     // new/ is not tracked: restore has nothing to bring back there.
-    assert!(
-        err.contains("rename it aside; then run the command again"),
-        "{err}"
-    );
+    if cfg!(target_os = "macos") {
+        assert!(!err.contains("rename"), "{err}");
+    } else {
+        assert!(
+            err.contains("rename it aside; then run the command again"),
+            "{err}"
+        );
+    }
     assert!(!err.contains("leep restore"), "{err}");
     assert_eq!(fs::read_to_string(wc.path("a.txt")).unwrap(), "a\n");
     unlock(&wc.path("new"));

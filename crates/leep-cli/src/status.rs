@@ -144,7 +144,11 @@ pub fn unreadable_tracked_error(tracked: &[(String, String)]) -> crate::error::C
         },
         name_some(tracked.iter().map(|(p, _)| p.as_str())),
     ))
-    .with_hint(readable_hint(tracked[0].0.trim_end_matches('/'), true))
+    .with_hint(readable_hint(
+        tracked[0].0.trim_end_matches('/'),
+        true,
+        tracked.iter().any(|(p, _)| p.ends_with('/')),
+    ))
 }
 
 /// The error of a command that records untracked files, for those it
@@ -292,7 +296,7 @@ fn unreadable_ignore(name: &str, why: &str, tracked: bool) -> crate::error::CliE
     crate::error::CliError::user(format!(
         "cannot read {name} ({why}), so leep cannot tell which files it keeps out"
     ))
-    .with_hint(readable_hint(name, tracked))
+    .with_hint(readable_hint(name, tracked, false))
 }
 
 /// Adds the rules of the ignore file `f` to `b`, read whole, so only a
@@ -336,14 +340,30 @@ fn warn_bad_patterns(name: &str, bad: &[String]) {
 /// The way out for paths leep cannot look at, `example` among them: make
 /// them readable (with chmod, on unix), or move them out of the working
 /// copy and, when `tracked`, have `leep restore` bring back the committed
-/// version (it has nothing to bring back for an untracked path).
-pub(crate) fn readable_hint(example: &str, tracked: bool) -> String {
-    let chmod = if cfg!(unix) {
+/// version (it has nothing to bring back for an untracked path). macOS
+/// renames a folder only with write permission on it, so where `folder`
+/// (some of them are folders) it offers no rename there.
+pub(crate) fn readable_hint(example: &str, tracked: bool, folder: bool) -> String {
+    readable_hint_on(
+        example,
+        tracked,
+        folder && cfg!(target_os = "macos"),
+        cfg!(unix),
+    )
+}
+
+fn readable_hint_on(example: &str, tracked: bool, mac_folder: bool, unix: bool) -> String {
+    let chmod = if unix {
         " (`chmod u+rx FOLDER`, `chmod u+r FILE`)"
     } else {
         ""
     };
-    if tracked {
+    if mac_folder {
+        format!(
+            "make each readable by you{chmod}; a folder macOS protects needs access for your \
+             terminal in System Settings, Privacy & Security; then run the command again"
+        )
+    } else if tracked {
         format!(
             "make each readable by you{chmod}, or rename it aside and run `leep restore {}` to \
              bring back the committed version; then run the command again",
@@ -1191,6 +1211,29 @@ pub fn still_conflicted(wc: &WorkCopy, path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_readable_hint_offers_no_folder_rename_on_macos() {
+        let mac = readable_hint_on("sub", true, true, true);
+        assert!(
+            !mac.contains("rename") && !mac.contains("leep restore"),
+            "{mac}"
+        );
+        assert!(
+            mac.contains("Privacy & Security") && mac.contains("chmod u+rx"),
+            "{mac}"
+        );
+        let other = readable_hint_on("sub", true, false, true);
+        assert!(
+            other.contains("rename it aside and run `leep restore sub`"),
+            "{other}"
+        );
+        let untracked = readable_hint_on("new", false, false, false);
+        assert!(
+            !untracked.contains("leep restore") && !untracked.contains("chmod"),
+            "{untracked}"
+        );
+    }
     use crate::state::Config;
 
     fn wc(dir: &Path) -> WorkCopy {
