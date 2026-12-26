@@ -2560,20 +2560,27 @@ the server records the token's principal as each move's actor, and undo
 compares that with its own (`leep whoami`). If one of the moves it would
 take back is someone else's, undo changes nothing, names the moves (actor,
 operation, time, entry and both ids) and says the ways on: `leep revert
-ID` and a land to take back one change, naming your own newest land below
-when there is one, or the same undo with `--force`. A move without an
+ID` and a land to take back one change, naming what your own newest land
+below put on the ref when it is still there (once per changeset, if it
+brought several), or the same undo with `--force`. A move without an
 actor (made before actors were recorded, by an import or by an operator
 command) counts as someone else's. An agent's token and its owner's are
 two principals; two sessions with one token are one. On a server without
 tokens no move has an actor and none can be told apart, so undo goes on
-and says so. `--to` reads at most 10000 entries to see whose they are,
-and refuses past that (`--force` does not look).
+and says so; a server too old to answer `whoami` is taken the same way.
+If the ref moved after undo read its log, it changes nothing. `--to`
+reads at most 10000 entries to see whose they are, and refuses past that.
+With `--force` it reads the same; past the bound, or when the ref moved
+meanwhile, it goes on and says it did not read them all.
 
 On success undo says which way the ref went (`back`, `forward` or
-`sideways`), which entries it took back and by whom, and, when the way back
+`sideways`, left out when the server cannot say), which entries it took
+back and by whom, and, when the way back
 is a straight line of up to 200 changesets, how many leave the ref.
 `--json` adds `direction`, `taken_back` (each `seq`, `actor`, `operation`,
-`old`, `new`, `yours`), `leaving` and `forced`. A protected ref only moves
+`old`, `new`, `yours`; null when not all were read), `leaving` and
+`forced` (true when `--force` was needed, or may have been). A protected
+ref only moves
 forward, so there undo of a land is refused and says to revert instead
 (ADR 0018).
 

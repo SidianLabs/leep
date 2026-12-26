@@ -107,18 +107,51 @@ pub fn reflog(r: &Remote, args: &ReflogArgs) -> Result<i32> {
     Ok(0)
 }
 
-/// Whose move an entry is, against the caller's principal `me` (`None` when
-/// the server has no tokens). A move with no actor is nobody's: made before
-/// actors were recorded, or by an import or an operator command.
+/// Who the caller is, as far as the server says.
+enum Caller {
+    /// The token's principal: what the server records as each move's actor.
+    Named(String),
+    /// The server has no tokens, so it names no one.
+    NoTokens,
+    /// The server is too old to answer `/v1/whoami` (404).
+    NotSaid,
+}
+
+impl Caller {
+    fn name(&self) -> Option<&str> {
+        match self {
+            Caller::Named(n) => Some(n),
+            _ => None,
+        }
+    }
+
+    /// The line that says undo cannot tell whose moves these are.
+    fn cannot_tell(&self) -> Option<&'static str> {
+        match self {
+            Caller::Named(_) => None,
+            Caller::NoTokens => Some("This server has no tokens"),
+            Caller::NotSaid => Some("This server does not say who you are (no /v1/whoami)"),
+        }
+    }
+}
+
+/// Whether an entry counts as someone else's move, against the caller's
+/// principal `me` (`None` when the server names no one). With a principal,
+/// a move with no actor counts as someone else's: made before actors were
+/// recorded, or by an import or an operator command, it cannot be shown to
+/// be the caller's.
 fn foreign(e: &RefLogEntry, me: Option<&str>) -> bool {
     match me {
         Some(me) => e.actor.as_deref() != Some(me),
-        // Without tokens no move has an actor, and none can be told apart.
+        // Nothing can be the caller's: a move with no actor goes through,
+        // as no move can be told apart, and one with an actor (recorded
+        // when the server named principals) counts as someone else's.
         None => e.actor.is_some(),
     }
 }
 
-/// `alice landed 82b071c160ea at TIME (entry 15, 87503b38af64 -> 82b071c160ea)`.
+/// `alice, land at TIME (entry 15, 87503b38af64 -> 82b071c160ea)`, or
+/// `no recorded principal, ...` for a move with no actor.
 fn move_said(e: &RefLogEntry) -> String {
     let who = e
         .actor
@@ -135,8 +168,8 @@ fn move_said(e: &RefLogEntry) -> String {
 }
 
 /// The entries of `name` from the newest down to `seq`, which must be among
-/// them: what `undo --to seq` takes back. Refused past [`MAX_TAKEN_BACK`].
-fn entries_down_to(r: &Remote, name: &str, seq: u64) -> Result<Vec<RefLogEntry>> {
+/// them: what `undo --to seq` takes back. `None` past [`MAX_TAKEN_BACK`].
+fn entries_down_to(r: &Remote, name: &str, seq: u64) -> Result<Option<Vec<RefLogEntry>>> {
     let mut out: Vec<RefLogEntry> = Vec::new();
     let (mut before, mut after): (Option<u64>, Option<String>) = (None, None);
     loop {
@@ -152,17 +185,10 @@ fn entries_down_to(r: &Remote, name: &str, seq: u64) -> Result<Vec<RefLogEntry>>
             let found = e.seq == seq;
             out.push(e);
             if found {
-                return Ok(out);
+                return Ok(Some(out));
             }
             if out.len() >= MAX_TAKEN_BACK {
-                return Err(CliError::user(format!(
-                    "{name} moved more than {MAX_TAKEN_BACK} times after entry {seq}; undo \
-                     does not read that far to see whose moves they are, and changed nothing"
-                ))
-                .with_hint(format!(
-                    "`leep reflog {name} -n 50` shows the newest; `leep undo {name} --to {seq} \
-                     --force` moves it back without looking"
-                )));
+                return Ok(None);
             }
         }
         match (page.next, last) {
@@ -173,20 +199,73 @@ fn entries_down_to(r: &Remote, name: &str, seq: u64) -> Result<Vec<RefLogEntry>>
     }
 }
 
+fn too_many(name: &str, seq: u64) -> CliError {
+    CliError::user(format!(
+        "{name} moved more than {MAX_TAKEN_BACK} times after entry {seq}; undo does not read \
+         that far to see whose moves they are, and changed nothing"
+    ))
+    .with_hint(format!(
+        "`leep reflog {name} -n 50` shows the newest; `leep undo {name} --to {seq} --force` \
+         moves it back without looking"
+    ))
+}
+
+/// Entry `seq` of `name` alone.
+fn entry_at(r: &Remote, name: &str, seq: u64) -> Result<RefLogEntry> {
+    r.client
+        .ref_log(Some(name), Some(seq.saturating_add(1)), 1)?
+        .entries
+        .into_iter()
+        .next()
+        .filter(|e| e.seq == seq)
+        .ok_or_else(|| not_logged(name, seq))
+}
+
+fn moved_while_undoing(
+    name: &str,
+    current: Option<ChangesetId>,
+    logged: Option<ChangesetId>,
+) -> CliError {
+    CliError::lost_race(format!(
+        "{name} moved while undoing it (now {}, log says {}); run `leep reflog {name}` and retry",
+        side(current),
+        side(logged)
+    ))
+}
+
 fn not_logged(name: &str, seq: u64) -> CliError {
     CliError::not_found(format!("{name} has no log entry {seq}"))
 }
 
 /// The newest land of `me` on `name` below entry `below`, among the next
-/// [`OWN_LAND_LOOK`] entries: the change the caller likely meant to undo.
-fn own_land_below(r: &Remote, name: &str, below: u64, me: &str) -> Option<RefLogEntry> {
+/// [`OWN_LAND_LOOK`] entries, when what it put on the ref is still in
+/// `current`'s history: the change the caller likely meant to undo. With
+/// whether it may have brought more than one changeset. `None` too when a
+/// lookup fails.
+fn own_land_below(
+    r: &Remote,
+    name: &str,
+    below: u64,
+    me: &str,
+    current: Option<ChangesetId>,
+) -> Option<(RefLogEntry, bool)> {
     let page = r
         .client
         .ref_log(Some(name), Some(below), OWN_LAND_LOOK)
         .ok()?;
-    page.entries
+    let e = page
+        .entries
         .into_iter()
-        .find(|e| e.actor.as_deref() == Some(me) && e.operation == "land")
+        .find(|e| e.actor.as_deref() == Some(me) && e.operation == "land")?;
+    // What landed: after a rebase, `land_changeset` (what was asked for)
+    // is not on the ref, and `new` is.
+    let new = e.new?;
+    let on = r.client.merge_base(&new, &current?).ok()?.base == Some(new);
+    if !on {
+        return None;
+    }
+    let many = e.old.is_none_or(|old| leaving(r, new, old) != Some(1));
+    Some((e, many))
 }
 
 /// The refusal when `theirs` (newest first) are moves of someone else.
@@ -194,14 +273,17 @@ fn refused(
     r: &Remote,
     name: &str,
     args: &UndoArgs,
-    me: Option<&str>,
+    caller: &Caller,
     theirs: &[&RefLogEntry],
     oldest: u64,
+    current: Option<ChangesetId>,
 ) -> CliError {
-    let mine = me.map_or_else(
-        || "(you have no principal on this server)".to_string(),
-        |m| format!("({})", one_line(m)),
-    );
+    let me = caller.name();
+    let mine = match caller {
+        Caller::Named(m) => format!("({})", one_line(m)),
+        Caller::NoTokens => "(you have no principal on this server)".to_string(),
+        Caller::NotSaid => "(this server does not say who you are)".to_string(),
+    };
     let mut msg = match (args.to, theirs) {
         (None, [e]) => format!(
             "the last move of {name} is not yours {mine}: {}; undo changed nothing",
@@ -223,22 +305,24 @@ fn refused(
             m
         }
     };
-    let own = me.and_then(|m| own_land_below(r, name, oldest, m));
+    let own = me.and_then(|m| own_land_below(r, name, oldest, m, current));
     let revert = match &own {
-        Some(e) => {
-            let id = e
-                .land_changeset
-                .or(e.new)
-                .map_or_else(|| "ID".into(), |id| id.to_string());
-            format!(
-                "to take back your own land (entry {}), `leep revert {id}` and `leep land`",
-                e.seq
-            )
-        }
+        Some((e, many)) => format!(
+            "to take back your own land (entry {}), `leep revert {}`{} and `leep land`",
+            e.seq,
+            side_full(e.new),
+            if *many {
+                " (once per changeset the move brought in)"
+            } else {
+                ""
+            }
+        ),
         None => "to take back one change, `leep revert ID` and `leep land`".to_string(),
     };
-    if me.is_none() {
-        msg.push_str("\nThis server has no tokens, so undo cannot tell whose moves these are.");
+    if let Some(line) = caller.cannot_tell() {
+        msg.push_str(&format!(
+            "\n{line}, so undo cannot tell whose moves these are."
+        ));
     }
     let again = match args.to {
         Some(seq) => format!("leep undo {name} --to {seq} --force"),
@@ -250,17 +334,26 @@ fn refused(
 }
 
 /// Which way the ref went: `back` to an ancestor, `forward` to a
-/// descendant, `sideways` to neither, or `deleted` / `recreated`.
-fn direction(r: &Remote, from: Option<ChangesetId>, to: Option<ChangesetId>) -> &'static str {
-    match (from, to) {
+/// descendant, `sideways` to neither, or `deleted` / `recreated`; `None`
+/// when the server could not say.
+fn direction(
+    r: &Remote,
+    from: Option<ChangesetId>,
+    to: Option<ChangesetId>,
+) -> Option<&'static str> {
+    Some(match (from, to) {
         (Some(_), None) => "deleted",
         (None, _) => "recreated",
-        (Some(f), Some(t)) => match r.client.merge_base(&f, &t).ok().and_then(|m| m.base) {
+        (Some(f), Some(t)) => match r.client.merge_base(&f, &t).ok()?.base {
             Some(b) if b == t => "back",
             Some(b) if b == f => "forward",
             _ => "sideways",
         },
-    }
+    })
+}
+
+fn side_full(id: Option<ChangesetId>) -> String {
+    id.map_or_else(|| "ID".into(), |id| id.to_string())
 }
 
 /// How many changesets leave the ref going back from `from` to its
@@ -287,40 +380,42 @@ fn leaving(r: &Remote, from: ChangesetId, to: ChangesetId) -> Option<u32> {
 
 pub fn undo(r: &Remote, args: &UndoArgs) -> Result<i32> {
     let name = args.refname.as_deref().unwrap_or(r.target_ref);
-    let taken: Vec<RefLogEntry> = match args.to {
-        // With --force nothing is looked at but the entry itself.
-        Some(seq) if args.force => vec![r
-            .client
-            .ref_log(Some(name), Some(seq.saturating_add(1)), 1)?
-            .entries
-            .into_iter()
-            .next()
-            .filter(|e| e.seq == seq)
-            .ok_or_else(|| not_logged(name, seq))?],
-        Some(seq) => entries_down_to(r, name, seq)?,
-        None => vec![r
-            .client
-            .ref_log(Some(name), None, 1)?
-            .entries
-            .into_iter()
-            .next()
-            .ok_or_else(|| {
-                CliError::user(format!(
-                    "{name} has no log entries; it has not moved since the server began \
-                     recording (see `leep reflog`)"
-                ))
-            })?],
+    // `taken`: newest first, down to the entry undone. `unread` says why
+    // they are not all of what the undo takes back (only with --force).
+    let (taken, mut unread): (Vec<RefLogEntry>, Option<String>) = match args.to {
+        Some(seq) => match entries_down_to(r, name, seq)? {
+            Some(all) => (all, None),
+            None if args.force => (
+                vec![entry_at(r, name, seq)?],
+                Some(format!("there are more than {MAX_TAKEN_BACK}")),
+            ),
+            None => return Err(too_many(name, seq)),
+        },
+        None => (
+            vec![r
+                .client
+                .ref_log(Some(name), None, 1)?
+                .entries
+                .into_iter()
+                .next()
+                .ok_or_else(|| {
+                    CliError::user(format!(
+                        "{name} has no log entries; it has not moved since the server began \
+                         recording (see `leep reflog`)"
+                    ))
+                })?],
+            None,
+        ),
     };
     let entry = taken.last().expect("at least the entry itself").clone();
     let current = r.client.get_ref(name)?.target;
-    if args.to.is_none() && current != entry.new {
-        // The log's newest entry should describe where the ref is now.
-        return Err(CliError::lost_race(format!(
-            "{name} moved while undoing it (now {}, log says {}); run `leep reflog {name}` \
-             and retry",
-            side(current),
-            side(entry.new)
-        )));
+    // The log's newest entry read should describe where the ref is now;
+    // else a move made since would be taken back unseen.
+    if unread.is_none() && current != taken[0].new {
+        if args.to.is_none() || !args.force {
+            return Err(moved_while_undoing(name, current, taken[0].new));
+        }
+        unread = Some(format!("{name} moved while undo read them"));
     }
     if current == entry.old {
         return Err(CliError::user(format!(
@@ -328,12 +423,15 @@ pub fn undo(r: &Remote, args: &UndoArgs) -> Result<i32> {
             side(entry.old)
         )));
     }
-    // Whose moves these are, as the server names principals: the token's
-    // name, which is what it records as each move's actor.
-    let me = r.client.whoami()?.name;
-    let theirs: Vec<&RefLogEntry> = taken.iter().filter(|e| foreign(e, me.as_deref())).collect();
+    let caller = match r.client.whoami() {
+        Ok(w) => w.name.map_or(Caller::NoTokens, Caller::Named),
+        Err(e) if e.http_status() == Some(404) => Caller::NotSaid,
+        Err(e) => return Err(e),
+    };
+    let me = caller.name();
+    let theirs: Vec<&RefLogEntry> = taken.iter().filter(|e| foreign(e, me)).collect();
     if !theirs.is_empty() && !args.force {
-        return Err(refused(r, name, args, me.as_deref(), &theirs, entry.seq));
+        return Err(refused(r, name, args, &caller, &theirs, entry.seq, current));
     }
     let resp = r
         .client
@@ -380,35 +478,51 @@ pub fn undo(r: &Remote, args: &UndoArgs) -> Result<i32> {
         .map(|e| e.seq);
     let way = direction(r, current, entry.old);
     let left = match (way, current, entry.old) {
-        ("back", Some(f), Some(t)) => leaving(r, f, t),
+        (Some("back"), Some(f), Some(t)) => leaving(r, f, t),
         _ => None,
     };
+    // Forced when it took back someone else's move, or may have.
+    let forced = args.force && (!theirs.is_empty() || unread.is_some());
     if r.json {
-        let moves: Vec<_> = taken
-            .iter()
-            .map(|e| {
-                serde_json::json!({
-                    "seq": e.seq, "actor": e.actor, "operation": e.operation,
-                    "old": e.old, "new": e.new, "yours": !foreign(e, me.as_deref()),
+        // Null when not all of them were read.
+        let moves = unread.is_none().then(|| {
+            taken
+                .iter()
+                .map(|e| {
+                    serde_json::json!({
+                        "seq": e.seq, "actor": e.actor, "operation": e.operation,
+                        "old": e.old, "new": e.new, "yours": !foreign(e, me),
+                    })
                 })
-            })
-            .collect();
+                .collect::<Vec<_>>()
+        });
         print_json(&serde_json::json!({
             "name": name, "from": current, "to": entry.old,
             "undone": entry.seq, "seq": undo_seq,
             "direction": way, "taken_back": moves, "leaving": left,
-            "forced": args.force && !theirs.is_empty(),
+            "forced": forced,
         }))?;
         return Ok(0);
     }
     match (current, entry.old) {
-        (Some(from), Some(to)) => outln!("Moved {name} {way}: {} -> {}", short(from), short(to)),
+        (Some(from), Some(to)) => outln!(
+            "Moved {name}{}: {} -> {}",
+            way.map(|w| format!(" {w}")).unwrap_or_default(),
+            short(from),
+            short(to)
+        ),
         (Some(from), None) => outln!("Deleted {name} (was {})", short(from)),
         (None, Some(to)) => outln!("Recreated {name} at {}", short(to)),
         (None, None) => unreachable!("current == old returned above"),
     }
     let n = taken.len();
     let what = match &taken[..] {
+        _ if unread.is_some() => format!(
+            "Took back entry {} and every move of {name} after it; undo did not read them \
+             all ({}), so whose they were is not known",
+            entry.seq,
+            unread.as_deref().unwrap_or_default()
+        ),
         [e] => format!(
             "Took back entry {}: {} by {}",
             e.seq,
@@ -436,8 +550,8 @@ pub fn undo(r: &Remote, args: &UndoArgs) -> Result<i32> {
         ),
         None => outln!("{what}."),
     }
-    if me.is_none() {
-        outln!("This server has no tokens, so undo cannot tell whose moves these were.");
+    if let Some(line) = caller.cannot_tell() {
+        outln!("{line}, so undo cannot tell whose moves these were.");
     }
     match undo_seq {
         Some(seq) => outln!("To redo: leep undo {name} --to {seq}"),

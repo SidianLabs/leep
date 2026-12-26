@@ -413,7 +413,7 @@ fn without_tokens_undo_cannot_tell_moves_apart_and_goes_on() {
 }
 
 #[test]
-fn a_move_without_an_actor_is_nobodys() {
+fn a_move_without_an_actor_counts_as_someone_elses() {
     let (mock, mut ctx, _wc, _cache) = setup();
     land_file(&mut ctx, "1\n");
     mock.data.lock().unwrap().reflog.last_mut().unwrap().actor = None;
@@ -488,4 +488,259 @@ fn undo_says_what_it_took_back_and_which_way() {
         .unwrap();
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(text.contains("Moved main forward:"), "{text}");
+}
+
+/// Run the `leep` binary in the working copy against the mock.
+fn leep_bin(ctx: &Ctx, cache: &Path, args: &[&str]) -> std::process::Output {
+    std::process::Command::new(env!("CARGO_BIN_EXE_leep"))
+        .current_dir(&ctx.wc.root)
+        .env("LEEP_CACHE_DIR", cache)
+        .env_remove("LEEP_TOKEN")
+        .env_remove("LEEP_SERVER")
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+#[track_caller]
+fn json_of(out: &std::process::Output) -> serde_json::Value {
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+/// Another client moves main back to its first value.
+fn move_main_to_first(d: &mut common::Data) {
+    let first = d.reflog[0].new;
+    d.set_ref("main", first, "cas", None);
+}
+
+#[test]
+fn undo_to_refuses_a_move_made_while_it_reads_the_log() {
+    let (mock, mut ctx, _wc, _cache) = setup();
+    as_principal(&mock, "bob");
+    let first = land_file(&mut ctx, "1\n");
+    land_file(&mut ctx, "2\n");
+    land_file(&mut ctx, "3\n");
+    mock.data.lock().unwrap().on_reflog = Some(move_main_to_first);
+    let e = undo(&ctx, None, Some(2)).unwrap_err();
+    assert!(e.is_retryable(), "{e}");
+    let m = exits(e.exit_code(), e);
+    assert!(m.contains("main moved while undoing it"), "{m}");
+    // The other client's move stands, and undo logged nothing.
+    assert_eq!(ref_of(&mock, "main"), Some(first));
+    assert_eq!(log(&mock).len(), 4);
+    assert_eq!(log(&mock).last().unwrap().operation, "cas");
+}
+
+#[test]
+fn undo_to_with_force_says_whose_moves_it_took_back() {
+    let (mock, mut ctx, _wc, cache) = setup();
+    as_principal(&mock, "bob");
+    let first = land_file(&mut ctx, "1\n");
+    land_file(&mut ctx, "2\n");
+    as_principal(&mock, "alice");
+    land_file(&mut ctx, "3\n");
+    as_principal(&mock, "bob");
+    let v = json_of(&leep_bin(
+        &ctx,
+        cache.path(),
+        &["--json", "undo", "--to", "2", "--force"],
+    ));
+    assert_eq!(v["forced"], true, "{v}");
+    let taken = v["taken_back"].as_array().unwrap();
+    assert_eq!(taken.len(), 2, "{v}");
+    assert_eq!(taken[0]["actor"], "alice", "{v}");
+    assert_eq!(taken[0]["yours"], false, "{v}");
+    assert_eq!(taken[1]["actor"], "bob", "{v}");
+    assert_eq!(ref_of(&mock, "main"), Some(first));
+    // Text: how many, and how many were someone else's.
+    let redo = v["seq"].as_u64().unwrap();
+    as_principal(&mock, "carol");
+    land_file_on(&mock, &mut ctx, "4\n");
+    as_principal(&mock, "bob");
+    let to = redo.to_string();
+    let out = leep_bin(&ctx, cache.path(), &["undo", "--to", &to, "--force"]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains(&format!(
+            "Took back 2 moves, entries {redo} to {}, 1 of them by someone else",
+            redo + 1
+        )),
+        "{text}"
+    );
+}
+
+/// [`land_file`] after taking main's head as the base, so it lands
+/// wherever main is now.
+fn land_file_on(mock: &Mock, ctx: &mut Ctx, body: &str) -> ChangesetId {
+    ctx.wc.state.base = ref_of(mock, "main");
+    ctx.wc.save_state().unwrap();
+    land_file(ctx, body)
+}
+
+#[test]
+fn undo_to_with_force_past_the_bound_or_a_moving_ref_says_it_did_not_read_all() {
+    let (mock, mut ctx, _wc, cache) = setup();
+    let a = land_file(&mut ctx, "a\n");
+    let b = land_file(&mut ctx, "b\n");
+    {
+        let mut d = mock.data.lock().unwrap();
+        for i in 0..10_001 {
+            d.set_ref("main", Some(if i % 2 == 0 { a } else { b }), "cas", None);
+        }
+    }
+    let v = json_of(&leep_bin(
+        &ctx,
+        cache.path(),
+        &["--json", "undo", "--to", "3", "--force"],
+    ));
+    assert_eq!(v["taken_back"], serde_json::Value::Null, "{v}");
+    assert_eq!(v["forced"], true, "{v}");
+    assert_eq!(ref_of(&mock, "main"), Some(b));
+    let out = leep_bin(&ctx, cache.path(), &["undo", "--to", "4", "--force"]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains(
+            "Took back entry 4 and every move of main after it; undo did not read \
+             them all (there are more than 10000), so whose they were is not known"
+        ),
+        "{text}"
+    );
+    assert_eq!(ref_of(&mock, "main"), Some(a));
+
+    // A move made while the log is read: --force goes on from where the
+    // ref is, and does not claim to know what it took back.
+    let (mock, mut ctx, _wc, cache) = setup();
+    land_file(&mut ctx, "1\n");
+    let second = land_file(&mut ctx, "2\n");
+    land_file(&mut ctx, "3\n");
+    mock.data.lock().unwrap().on_reflog = Some(move_main_to_first);
+    let v = json_of(&leep_bin(
+        &ctx,
+        cache.path(),
+        &["--json", "undo", "--to", "3", "--force"],
+    ));
+    assert_eq!(v["taken_back"], serde_json::Value::Null, "{v}");
+    assert_eq!(v["forced"], true, "{v}");
+    assert_eq!(ref_of(&mock, "main"), Some(second));
+}
+
+#[test]
+fn the_own_land_hint_names_what_landed_and_each_changeset() {
+    let (mock, mut ctx, _wc, _cache) = setup();
+    as_principal(&mock, "bob");
+    land_file(&mut ctx, "0\n");
+    // One land that brings two changesets.
+    for body in ["1\n", "2\n"] {
+        fs::write(ctx.wc.abs("f.txt"), body).unwrap();
+        let args = CommitArgs {
+            message: vec![body.trim().into()],
+            author: Some("tester".into()),
+            ..Default::default()
+        };
+        commit::run(&mut ctx, &args).unwrap();
+    }
+    let land_args = LandArgs {
+        target_ref: None,
+        create: false,
+        check: false,
+    };
+    land::run(&mut ctx, &land_args).unwrap();
+    let bobs = {
+        let mut d = mock.data.lock().unwrap();
+        // What the land asked for, unlike what it put on the ref after a
+        // rebase.
+        let asked = d.reflog[0].new;
+        let e = d.reflog.last_mut().unwrap();
+        e.land_changeset = asked;
+        e.clone()
+    };
+    as_principal(&mock, "alice");
+    land_file(&mut ctx, "3\n");
+    as_principal(&mock, "bob");
+    let e = undo(&ctx, None, None).unwrap_err();
+    let hint = e.hint().unwrap_or_default().to_string();
+    assert!(
+        hint.contains(&format!(
+            "to take back your own land (entry {}), `leep revert {}` (once per changeset the \
+             move brought in) and `leep land`",
+            bobs.seq,
+            bobs.new.unwrap()
+        )),
+        "{hint}"
+    );
+}
+
+#[test]
+fn the_own_land_hint_skips_a_land_undone_since() {
+    let (mock, mut ctx, _wc, _cache) = setup();
+    as_principal(&mock, "bob");
+    let zero = land_file(&mut ctx, "0\n");
+    land_file(&mut ctx, "1\n");
+    land_file(&mut ctx, "2\n");
+    assert_eq!(undo(&ctx, None, None).unwrap(), 0);
+    as_principal(&mock, "alice");
+    mock.data
+        .lock()
+        .unwrap()
+        .set_ref("main", Some(zero), "cas", None);
+    as_principal(&mock, "bob");
+    let e = undo(&ctx, None, None).unwrap_err();
+    let hint = e.hint().unwrap_or_default().to_string();
+    assert!(
+        hint.starts_with("to take back one change, `leep revert ID`"),
+        "{hint}"
+    );
+    // The same when the server cannot say what is on the ref.
+    mock.data.lock().unwrap().fail_merge_base = true;
+    let e = undo(&ctx, None, None).unwrap_err();
+    let hint = e.hint().unwrap_or_default().to_string();
+    assert!(
+        hint.starts_with("to take back one change, `leep revert ID`"),
+        "{hint}"
+    );
+}
+
+#[test]
+fn undo_leaves_the_direction_out_when_the_server_cannot_say() {
+    let (mock, mut ctx, _wc, cache) = setup();
+    let first = land_file(&mut ctx, "1\n");
+    let second = land_file(&mut ctx, "2\n");
+    mock.data.lock().unwrap().fail_merge_base = true;
+    let out = leep_bin(&ctx, cache.path(), &["undo"]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains(&format!(
+            "Moved main: {} -> {}",
+            short(second),
+            short(first)
+        )),
+        "{text}"
+    );
+    let v = json_of(&leep_bin(&ctx, cache.path(), &["--json", "undo"]));
+    assert_eq!(v["direction"], serde_json::Value::Null, "{v}");
+    assert_eq!(ref_of(&mock, "main"), Some(second));
+}
+
+#[test]
+fn a_server_without_whoami_cannot_tell_and_says_so() {
+    let (mock, mut ctx, _wc, _cache) = setup();
+    as_principal(&mock, "bob");
+    let first = land_file(&mut ctx, "1\n");
+    land_file(&mut ctx, "2\n");
+    mock.data.lock().unwrap().no_whoami = true;
+    let m = msg(undo(&ctx, None, None).unwrap_err());
+    assert!(
+        m.contains("not yours (this server does not say who you are): bob, land")
+            && m.contains(
+                "This server does not say who you are (no /v1/whoami), so undo cannot tell"
+            ),
+        "{m}"
+    );
+    assert_eq!(undo_as(&ctx, None, None, true).unwrap(), 0);
+    assert_eq!(ref_of(&mock, "main"), Some(first));
 }
