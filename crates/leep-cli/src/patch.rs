@@ -573,7 +573,7 @@ fn bad(line: usize, what: impl std::fmt::Display) -> CliError {
 /// A `---`/`+++` path: `None` for `/dev/null`, else without its `a/` or
 /// `b/` and anything after a tab (a timestamp); a quoted git path is
 /// unquoted.
-fn header_path(raw: &str, prefix: &str) -> std::result::Result<Option<String>, String> {
+pub fn header_path(raw: &str, prefix: &str) -> std::result::Result<Option<String>, String> {
     let raw = raw.split('\t').next().unwrap_or(raw).trim_end_matches('\r');
     if raw == "/dev/null" {
         return Ok(None);

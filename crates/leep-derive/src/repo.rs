@@ -216,6 +216,8 @@ pub struct Repo {
     pub(crate) blame_checkpoint_every: usize,
     /// What one blame replay reads and keeps at once; tests make it small.
     pub(crate) blame_replay: crate::blame_follow::ReplayLimits,
+    /// The largest version of a file a blame compares (ADR 0065).
+    pub(crate) blame_limits: crate::blame::BlameLimits,
     /// Files blamed lately, whose blames the blame warmer keeps current
     /// (ADR 0083); shared by clones.
     pub(crate) blame_tracker: Arc<crate::blame_warm::BlameTracker>,
@@ -840,6 +842,7 @@ impl Repo {
             blame_flights: Arc::default(),
             blame_checkpoint_every: crate::blame::CHECKPOINT_EVERY,
             blame_replay: Default::default(),
+            blame_limits: Default::default(),
             blame_tracker: Arc::default(),
             coord,
             beats: Arc::default(),
@@ -861,6 +864,14 @@ impl Repo {
             paths,
             crate::blame_warm::TRACK_FOR,
         ));
+        self
+    }
+
+    /// Compare versions of at most `bytes` and `lines` in a blame (ADR
+    /// 0065): a blame of a larger file is refused, and a blame meeting one
+    /// further down stops there.
+    pub fn with_blame_limits(mut self, bytes: u64, lines: usize) -> Self {
+        self.blame_limits = crate::blame::BlameLimits { bytes, lines };
         self
     }
 

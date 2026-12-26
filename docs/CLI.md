@@ -1269,6 +1269,16 @@ for one, then waits for the verdict all the same. A land refused
 for review names both `leep review request ID --ref REF` (the refused
 changeset, from the server's message; `@` when it names none) and this.
 
+`leep blame [REV] PATH` credits each line to the changeset that wrote it,
+across renames and merged branches (ADR 0065). When the server did not
+follow part of the file's history, it prints a note on stderr and still
+exits 0: `too_large` names versions past the server's blame limits
+(`--blame-max-bytes`, `--blame-max-lines`), whose lines are credited to
+the newer version made from them, and asking again does not change it;
+`walk_limit` means it followed as many merges and renames as one request
+may, and asking again goes further. `--json` has the same in `cut`. A file
+that is itself past the limits is refused, unless its blame is cached.
+
 ## The diff format
 
 `leep diff` (of the working copy, `REV`, `FROM TO` or `A...B`), `leep show

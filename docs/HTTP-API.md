@@ -543,6 +543,24 @@ pub struct Authorship {
 }
 ```
 
+### BlameCut
+
+Why a blame stopped following part of a file's history, and where.
+
+```rust
+pub struct BlameCut {
+    /// `walk_limit` (the blame followed as many merges and renames as one
+    /// request may; asking again goes further) or `too_large` (a version
+    /// is past the server's blame limits and is not compared; asking again
+    /// does not change it). With both, `too_large`.
+    pub reason: String,
+    /// The changesets where it stopped, for that reason, sorted: at most
+    /// [`BlameCut::MOST_AT`]. For `walk_limit`, the parents whose history
+    /// was not followed; for `too_large`, the versions past the limits.
+    pub at: Vec<ChangesetId>,
+}
+```
+
 ### BlameLine
 
 ```rust
@@ -573,6 +591,12 @@ pub struct BlameResponse {
     pub answered_at: Option<ChangesetId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub behind: Option<u64>,
+    /// Set when the blame did not follow some of the file's history, so
+    /// lines from there are credited to the version above it (ADR 0065).
+    /// Absent when the blame is complete, and from servers older than this
+    /// field, where it means not known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cut: Option<BlameCut>,
 }
 ```
 
