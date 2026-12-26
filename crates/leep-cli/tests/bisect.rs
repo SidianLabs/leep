@@ -506,3 +506,95 @@ fn bisect_run_stops_unmarked_when_its_command_writes_the_working_copy() {
     assert!(err.contains("was not marked"), "{err}");
     assert_eq!(marks(&wc), before, "no mark was recorded");
 }
+
+/// A mark without a revision after a checkout elsewhere is of what is
+/// checked out, not of the candidate, and says so; on the candidate it
+/// says nothing.
+#[test]
+fn a_mark_after_a_checkout_elsewhere_names_what_it_marks() {
+    let mock = Mock::start();
+    let c = linear(&mock, 20, 13, &[]);
+    let wc = Wc::new(mock);
+    ok(&wc.run(&["bisect", "start", "main", &c[1].to_string()]));
+    let cand: ChangesetId = wc.json(&["status"])["base"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_ne!(cand, c[5]);
+    ok(&wc.run(&["checkout", &c[5].to_string()]));
+    let out = wc.run(&["bisect", "good"]);
+    ok(&out);
+    let err = String::from_utf8_lossy(&out.stderr);
+    let short = |id: ChangesetId| id.to_string()[..12].to_string();
+    assert!(
+        err.contains(&format!(
+            "note: marking {} good (checked out here), not {}, the candidate",
+            short(c[5]),
+            short(cand)
+        )),
+        "{err}"
+    );
+    let log = wc.json(&["bisect", "log"]);
+    assert!(log.to_string().contains(&c[5].to_string()), "{log}");
+    // Now on the next candidate: no note.
+    let out = wc.run(&["bisect", "bad"]);
+    ok(&out);
+    assert!(
+        !String::from_utf8_lossy(&out.stderr).contains("note: marking"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// When the checkout of the next candidate fails, the bisect holds no
+/// candidate, so a mark without a revision says nothing about one; and a
+/// state an older leep wrote (no candidate in it) gives no note either.
+#[test]
+fn a_mark_after_a_failed_checkout_or_an_older_state_says_nothing_untrue() {
+    let mock = Mock::start();
+    let c = linear(&mock, 20, 13, &[]);
+    let wc = Wc::new(mock);
+    ok(&wc.run(&["bisect", "start", "main", &c[1].to_string()]));
+    let first = wc.json(&["status"])["base"].as_str().unwrap().to_string();
+    // Every other version of a.txt is gone from the server: the next
+    // checkout cannot fetch its file and fails before it writes.
+    {
+        let mut d = wc.mock.data.lock().unwrap();
+        for (i, id) in c.iter().enumerate().take(20).skip(2) {
+            if id.to_string() == first {
+                continue;
+            }
+            for body in [format!("ok {i}\n"), format!("bug {i}\n")] {
+                d.blobs.remove(&Hash::of_blob(body.as_bytes()));
+            }
+        }
+    }
+    let out = wc.run(&["bisect", "good"]);
+    assert!(!out.status.success(), "{}", stdout(&out));
+    assert_eq!(wc.json(&["status"])["base"].as_str().unwrap(), first);
+    let state = std::fs::read_to_string(wc.path().join(".leep/bisect.json")).unwrap();
+    assert!(!state.contains("\"current\""), "{state}");
+    let out = wc.run(&["bisect", "bad"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!err.contains("note: marking"), "{err}");
+
+    // An older leep's state: no candidate, no note after a checkout away.
+    let mock = Mock::start();
+    let c = linear(&mock, 20, 13, &[]);
+    let wc = Wc::new(mock);
+    ok(&wc.run(&["bisect", "start", "main", &c[1].to_string()]));
+    let path = wc.path().join(".leep/bisect.json");
+    let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert!(v.get("current").is_some(), "{v}");
+    v.as_object_mut().unwrap().remove("current");
+    std::fs::write(&path, serde_json::to_vec(&v).unwrap()).unwrap();
+    ok(&wc.run(&["checkout", &c[5].to_string()]));
+    let out = wc.run(&["bisect", "good"]);
+    ok(&out);
+    assert!(
+        !String::from_utf8_lossy(&out.stderr).contains("note: marking"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
