@@ -251,10 +251,26 @@ fn an_abort_undoes_a_follow() {
     mock.seed(Some(base), &[("a.txt", EDITED, REG)], &[]);
     let (code, _) = wc.json(&["merge", "main"]);
     assert_eq!(code, Some(5));
-    ok(&wc.run(&["merge", "--abort"]));
+    // The abort keeps a copy of what it puts back (ADR 0146), here what
+    // the follow wrote.
+    let out = wc.run(&["merge", "--abort"]);
+    ok(&out);
+    let out = text(&out);
+    assert!(out.contains("leep saved restore 1"), "{out}");
     assert_eq!(wc.read("b.txt"), TEXT);
     assert!(!wc.has("a.txt"));
     assert!(ok(&wc.run(&["status"])).contains("nothing to commit"));
+    // An edit made at the new path after the follow is kept (ADR 0146).
+    let (code, _) = wc.json(&["merge", "main"]);
+    assert_eq!(code, Some(5));
+    wc.write("b.txt", "checked and changed\n");
+    let out = wc.run(&["merge", "--abort"]);
+    ok(&out);
+    let out = text(&out);
+    assert!(out.contains("leep saved restore 2"), "{out}");
+    assert_eq!(wc.read("b.txt"), TEXT);
+    ok(&wc.run(&["saved", "restore", "2"]));
+    assert_eq!(wc.read("b.txt"), "checked and changed\n");
 }
 
 /// A land whose stack moved the file, onto a main that changed it: the
