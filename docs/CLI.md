@@ -227,24 +227,36 @@ docs/CLI.md
 ```
 
 A path is a folder or a file as `--prefix` takes it, without globs, `.` or
-`..` parts, a leading `/`, backslashes or `.leep`; a wrong line is refused
-naming its line. Groups may not take each other in in a circle. The file
-may be 64 KiB, with 128 groups, and a profile 2048 paths. Every profile
+`..` parts, a leading `/`, backslashes, `:`, a control folder's name
+(`.leep`, `.git`, in any case or short form) or a Windows device name; a
+wrong line is refused naming its line. Groups may not take each other in in a circle. The file
+may be 64 KiB (a larger one is refused before it is downloaded), with 128 groups, and a profile 2048 paths. Every profile
 also holds `.leepprofiles` and `.leepignore`.
 
 - `leep init --profile NAME` holds profile NAME as the ref has it, with any
   `--prefix` paths beside it. `leep checkout REV --profile NAME` switches
-  to it (`--add-prefix` adds paths beside it), `--full` holds the whole
-  repository again, and `--prefix` sets a plain list without a profile.
-  `leep workspace add` carries the profile, working it out again at the
-  new folder's base, and takes `--profile NAME` and `--full` too.
+  to it, keeping the paths added beside the profile before
+  (`--add-prefix` adds more); `--full` holds the whole repository again,
+  and `--prefix` sets a plain list without a profile. Both of those drop
+  the added paths. `leep workspace add` carries the profile and its added
+  paths, working it out again at the new folder's base; with `--profile
+  NAME` the new folder starts without added paths, and `--full` holds
+  everything.
 - The copy follows the profile: each move that checks out a changeset
-  (`switch`, `checkout`, `sync`, `reset --hard`, the checkout after a land)
-  reads `.leepprofiles` at the target and writes the paths it adds and
-  removes the files of those it drops, as `checkout --add-prefix` and
-  `--prefix` do. It says what it adds, in files and bytes, and what it
-  drops, on stderr; a large add is said, never asked. A sync that carries
-  uncommitted changes keeps the list until the next such move.
+  (`switch`, `checkout`, `sync`, `reset --hard`, the checkout after a land
+  or a squash's land, each `bisect` step and `bisect reset`, and the end
+  of a `restack`) reads `.leepprofiles` at the target and writes the paths
+  it adds and removes the files of those it drops, as `checkout
+  --add-prefix` and `--prefix` do. Once its checks pass, before the first
+  write, it says on stderr what it adds, in files and bytes, and what it
+  drops, with the untracked files (ignored ones too, such as build output)
+  left in the dropped paths, naming the first few; a large add is said,
+  never asked. A checkout that changes the list itself says the same. A
+  sync that carries uncommitted changes, and the steps of a `merge`,
+  `rebase`, `cherry-pick`, `revert` or `restack`, keep the list until the
+  next such move.
+- The new list is saved as the first file is about to be written, so a
+  move cut off part way is finished with the list it started.
 - When the target has no `.leepprofiles`, or the file is wrong there, or
   lacks the profile, the copy keeps its last list and a warning says how to
   choose again; the move goes on.

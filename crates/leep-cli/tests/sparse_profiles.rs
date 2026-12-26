@@ -254,3 +254,342 @@ fn checkout_chooses_a_profile_full_or_plain_prefixes() {
     assert_eq!(sync(&mut ctx, &SyncArgs::default()).unwrap(), 0);
     assert!(ctx.wc.config.prefixes.is_empty());
 }
+
+/// The config on disk when the first file is written (into the folder
+/// [`watch`] named), read by the checkout's hook.
+fn config_at_first_write(f: impl FnOnce()) -> serde_json::Value {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    let seen: Rc<RefCell<Option<serde_json::Value>>> = Rc::default();
+    let s = seen.clone();
+    let _hook = leep_cli::materialize::test_hook::set(move |_| {
+        if s.borrow().is_some() {
+            return;
+        }
+        let at = ROOT.with(|r| r.borrow().clone()).unwrap();
+        let text = fs::read_to_string(at.join(".leep/config.json")).unwrap();
+        *s.borrow_mut() = Some(serde_json::from_str(&text).unwrap());
+    });
+    f();
+    let got = seen.borrow_mut().take();
+    got.expect("nothing was written")
+}
+
+thread_local! {
+    static ROOT: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+fn watch(root: &std::path::Path) {
+    ROOT.with(|r| *r.borrow_mut() = Some(root.to_path_buf()));
+}
+
+#[test]
+fn the_new_list_is_saved_before_the_first_file_is_written() {
+    let (mut env, _) = Env::new(PROFILES);
+    let mut ctx = env.init(Some("cli"), &[]).unwrap();
+    watch(&ctx.wc.root);
+    // A move whose profile grew.
+    env.profiles_now(&PROFILES.replace("docs/CLI.md\n", "docs/CLI.md\ncrates/store\n"));
+    let saved = config_at_first_write(|| {
+        sync(&mut ctx, &SyncArgs::default()).unwrap();
+    });
+    assert!(
+        saved["prefixes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p == "crates/store"),
+        "{saved}"
+    );
+    // --prefix: a plain list.
+    let saved = config_at_first_write(|| {
+        checkout(&mut ctx, &checkout_args(None, false, &["docs"], &[])).unwrap();
+    });
+    assert_eq!(saved["prefixes"], serde_json::json!(["docs"]), "{saved}");
+    assert!(saved.get("profile").is_none(), "{saved}");
+    // checkout --profile.
+    let saved = config_at_first_write(|| {
+        checkout(&mut ctx, &checkout_args(Some("store"), false, &[], &[])).unwrap();
+    });
+    assert_eq!(saved["profile"], "store", "{saved}");
+    // --add-prefix while following it.
+    let saved = config_at_first_write(|| {
+        checkout(&mut ctx, &checkout_args(None, false, &[], &["crates/cli"])).unwrap();
+    });
+    assert_eq!(saved["extra"], serde_json::json!(["crates/cli"]), "{saved}");
+    // Only the sparse fields: the rest is as on disk.
+    assert_eq!(saved["target_ref"], "main", "{saved}");
+}
+
+#[test]
+fn init_saves_its_profile_before_the_first_file_is_written() {
+    let (mut env, _) = Env::new(PROFILES);
+    let dir = tempfile::tempdir().unwrap();
+    watch(dir.path());
+    let args = InitArgs {
+        target_ref: "main".into(),
+        prefixes: vec!["docs/OTHER.md".into()],
+        profile: Some("cli".into()),
+        dir: Some(dir.path().to_path_buf()),
+    };
+    let saved = config_at_first_write(|| {
+        init::run(
+            &args,
+            &env.mock.url,
+            None,
+            false,
+            Cache::new(env.cache.path()),
+            false,
+        )
+        .unwrap();
+    });
+    assert_eq!(saved["profile"], "cli", "{saved}");
+    assert_eq!(
+        saved["extra"],
+        serde_json::json!(["docs/OTHER.md"]),
+        "{saved}"
+    );
+    env.dirs.push(dir);
+}
+
+/// `leep ARGS` in `dir`, through the real binary: (exit code, stderr).
+fn leep(env: &Env, dir: &std::path::Path, args: &[&str]) -> (i32, String) {
+    let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_leep"));
+    for (k, _) in std::env::vars() {
+        if k.starts_with("LEEP_") {
+            c.env_remove(k);
+        }
+    }
+    let out = c
+        .current_dir(dir)
+        .env("LEEP_CACHE_DIR", env.cache.path())
+        .env("LEEP_AUTHOR", "tester")
+        .env("NO_COLOR", "1")
+        .args(args)
+        .output()
+        .unwrap();
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn a_new_profile_keeps_the_paths_added_beside_the_old_one() {
+    let (mut env, _) = Env::new(PROFILES);
+    let mut ctx = env.init(Some("cli"), &["docs/OTHER.md"]).unwrap();
+    checkout(
+        &mut ctx,
+        &checkout_args(Some("store"), false, &[], &["docs/CLI.md"]),
+    )
+    .unwrap();
+    assert_eq!(ctx.wc.config.extra, ["docs/OTHER.md", "docs/CLI.md"]);
+    assert!(on_disk(&ctx, "docs/OTHER.md") && on_disk(&ctx, "docs/CLI.md"));
+    assert!(on_disk(&ctx, "crates/store/src/lib.rs"));
+    assert!(!on_disk(&ctx, "crates/cli/src/lib.rs"));
+    // --prefix and --full let them go.
+    checkout(&mut ctx, &checkout_args(None, true, &[], &[])).unwrap();
+    assert!(ctx.wc.config.extra.is_empty());
+}
+
+#[test]
+fn a_drop_names_the_untracked_files_it_leaves_and_a_refusal_says_nothing() {
+    let (mut env, base) = Env::new(PROFILES);
+    // A tracked file in an ignored folder: an untracked copy of it is in
+    // the way without making the working copy unclean.
+    let kept = "crates/cli/target/keep.txt";
+    env.mock.seed(Some(base), &[(kept, "kept\n", REG)], &[]);
+    let ctx = env.init(Some("cli"), &[]).unwrap();
+    let root = ctx.wc.root.clone();
+    drop(ctx);
+    // Build output: ignored, so the checkout goes on, and left there.
+    fs::create_dir_all(root.join("crates/cli/target/debug")).unwrap();
+    for f in ["a.o", "b.o", "debug/c.o", "debug/d.o"] {
+        fs::write(root.join("crates/cli/target").join(f), "o\n").unwrap();
+    }
+    // The user's own drop is said, with what stays behind.
+    let (code, err) = leep(&env, &root, &["checkout", "@", "--profile", "store"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        err.contains(
+            "this checkout drops crates/cli, docs/CLI.md; 4 untracked files are left there: \
+             crates/cli/target/a.o, crates/cli/target/b.o, crates/cli/target/debug/c.o, …"
+        ),
+        "{err}"
+    );
+    assert!(
+        err.contains("this checkout adds crates/store: 1 file"),
+        "{err}"
+    );
+    // A checkout refused before writing says nothing of adds or drops.
+    fs::write(root.join(kept), "in the way\n").unwrap();
+    let (code, err) = leep(&env, &root, &["checkout", "@", "--profile", "cli"]);
+    assert_ne!(code, 0, "{err}");
+    assert!(err.contains("keep.txt"), "{err}");
+    assert!(!err.contains("adds") && !err.contains("drops"), "{err}");
+    // A followed profile's drop is said too.
+    fs::remove_file(root.join(kept)).unwrap();
+    let (code, err) = leep(&env, &root, &["checkout", "@", "--profile", "cli"]);
+    assert_eq!(code, 0, "{err}");
+    env.profiles_now(&PROFILES.replace("docs/CLI.md\n", ""));
+    let (code, err) = leep(&env, &root, &["sync"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        err.contains("] at ") && err.contains("drops docs/CLI.md"),
+        "{err}"
+    );
+    assert!(!err.contains("untracked"), "{err}");
+}
+
+#[test]
+fn a_profile_file_over_the_limit_is_refused_unread() {
+    let big = format!("{PROFILES}{}", "# padding\n".repeat(7 * 1024));
+    assert!(big.len() > leep_cli::profiles::MAX_BYTES);
+    let (mut env, _) = Env::new(&big);
+    let e = refused(env.init(Some("cli"), &[]));
+    assert!(e.to_string().contains("more than the 65536 bytes"), "{e}");
+    // A copy that follows it keeps its list at a move.
+    let (mut env, _) = Env::new(PROFILES);
+    let mut ctx = env.init(Some("cli"), &[]).unwrap();
+    let before = ctx.wc.config.prefixes.clone();
+    env.profiles_now(&big);
+    assert_eq!(sync(&mut ctx, &SyncArgs::default()).unwrap(), 0);
+    assert_eq!(ctx.wc.config.prefixes, before);
+}
+
+const GROWN: &str = "\
+[base]
+Cargo.toml
+crates/cli/Cargo.toml
+crates/store/Cargo.toml
+
+[cli]
+@base
+crates/cli
+crates/store
+docs/CLI.md
+
+[store]
+@base
+crates/store
+";
+
+fn prefixes(ctx: &Ctx) -> Vec<String> {
+    let text = fs::read_to_string(ctx.wc.root.join(".leep/config.json")).unwrap();
+    let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+    serde_json::from_value(v["prefixes"].clone()).unwrap()
+}
+
+#[test]
+fn bisect_follows_the_profile_at_each_step_and_back() {
+    use leep_cli::commands::bisect::{self, BadArgs, BisectCmd, StartArgs};
+    let (mut env, b0) = Env::new(PROFILES);
+    let c1 = env
+        .mock
+        .seed(Some(b0), &[("crates/cli/src/lib.rs", "// 1\n", REG)], &[]);
+    let c2 = env
+        .mock
+        .seed(Some(c1), &[(".leepprofiles", GROWN, REG)], &[]);
+    let c3 = env
+        .mock
+        .seed(Some(c2), &[("crates/cli/src/lib.rs", "// 3\n", REG)], &[]);
+    let mut ctx = env.init(Some("cli"), &[]).unwrap();
+    assert_eq!(ctx.wc.state.base, Some(c3));
+    assert!(on_disk(&ctx, "crates/store/src/lib.rs"));
+    let start = StartArgs {
+        bad: Some(c3.to_string()),
+        good: vec![b0.to_string()],
+    };
+    bisect::run(&mut ctx, &BisectCmd::Start(start)).unwrap();
+    // Marked bad until it stands on c1, before the profile grew.
+    for _ in 0..2 {
+        if ctx.wc.state.base == Some(c1) {
+            break;
+        }
+        bisect::run(&mut ctx, &BisectCmd::Bad(BadArgs { rev: None })).unwrap();
+    }
+    assert_eq!(ctx.wc.state.base, Some(c1));
+    assert!(!prefixes(&ctx).contains(&"crates/store".to_string()));
+    assert!(!on_disk(&ctx, "crates/store/src/lib.rs"));
+    assert!(on_disk(&ctx, "crates/cli/src/lib.rs"));
+    bisect::run(&mut ctx, &BisectCmd::Reset).unwrap();
+    assert_eq!(ctx.wc.state.base, Some(c3));
+    assert!(prefixes(&ctx).contains(&"crates/store".to_string()));
+    assert!(on_disk(&ctx, "crates/store/src/lib.rs"));
+}
+
+#[test]
+fn restack_takes_the_profile_as_its_new_tip_has_it() {
+    use leep_cli::commands::restack::{self, RestackArgs};
+    let (mut env, o) = Env::new(PROFILES);
+    env.mock.data.lock().unwrap().land_ids = true;
+    let lib = "crates/cli/src/lib.rs";
+    let a1 = env
+        .mock
+        .seed_as("review/a", "A1", Some(o), &[(lib, "// a\n", REG)], &[]);
+    let s = env
+        .mock
+        .seed_as("main", "A squash", Some(o), &[(lib, "// a\n", REG)], &[]);
+    env.mock
+        .seed_as("main", "M", Some(s), &[(".leepprofiles", GROWN, REG)], &[]);
+    env.mock.seed_as(
+        "review/b",
+        "B1",
+        Some(a1),
+        &[("crates/cli/src/b.rs", "// b\n", REG)],
+        &[],
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let args = InitArgs {
+        target_ref: "review/b".into(),
+        prefixes: Vec::new(),
+        profile: Some("cli".into()),
+        dir: Some(dir.path().to_path_buf()),
+    };
+    let (mut ctx, _) = init::run(
+        &args,
+        &env.mock.url,
+        None,
+        false,
+        Cache::new(env.cache.path()),
+        false,
+    )
+    .unwrap();
+    assert!(!on_disk(&ctx, "crates/store/src/lib.rs"));
+    let r = RestackArgs {
+        onto: None,
+        name: None,
+        after: None,
+        force: false,
+        dry_run: false,
+        go_on: false,
+        abort: false,
+    };
+    assert_eq!(restack::run(&mut ctx, &r).unwrap(), 0);
+    assert_eq!(ctx.wc.config.target_ref, "review/b-2");
+    assert!(prefixes(&ctx).contains(&"crates/store".to_string()));
+    assert!(on_disk(&ctx, "crates/store/src/lib.rs"));
+    assert!(on_disk(&ctx, "crates/cli/src/b.rs"));
+    assert!(ctx.wc.state.materializing.is_none());
+    env.dirs.push(dir);
+}
+
+#[test]
+fn a_plain_checkout_follows_the_profile_to_its_revision() {
+    let (mut env, b0) = Env::new(PROFILES);
+    let c1 = env.profiles_now(GROWN);
+    let mut ctx = env.init(Some("cli"), &[]).unwrap();
+    assert!(on_disk(&ctx, "crates/store/src/lib.rs"));
+    let mut back = checkout_args(None, false, &[], &[]);
+    back.rev = b0.to_string();
+    checkout(&mut ctx, &back).unwrap();
+    assert!(!ctx.wc.config.prefixes.contains(&"crates/store".to_string()));
+    assert!(!on_disk(&ctx, "crates/store/src/lib.rs"));
+    // --add-prefix at another revision takes the profile as it has it.
+    let mut add = checkout_args(None, false, &[], &["docs/OTHER.md"]);
+    add.rev = c1.to_string();
+    checkout(&mut ctx, &add).unwrap();
+    assert!(on_disk(&ctx, "crates/store/src/lib.rs"));
+    assert!(on_disk(&ctx, "docs/OTHER.md"));
+    assert_eq!(ctx.wc.config.extra, ["docs/OTHER.md"]);
+}

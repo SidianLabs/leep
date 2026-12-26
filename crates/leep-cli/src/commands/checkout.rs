@@ -5,7 +5,7 @@ use clap::Args;
 use super::{print_json, Ctx};
 use crate::error::{exit, CliError, Result};
 use crate::fmt::{one_line, plural, short};
-use crate::materialize::materialize;
+use crate::materialize::{materialize, materialize_from};
 use crate::overlay::{self, rebase_stack};
 use crate::snapshot;
 use crate::state::normalize_prefix;
@@ -24,7 +24,8 @@ pub struct CheckoutArgs {
     /// profile's paths.
     #[arg(long = "add-prefix", value_name = "PREFIX")]
     pub add_prefixes: Vec<String>,
-    /// Hold and follow profile NAME of `.leepprofiles` as REV has it.
+    /// Hold and follow profile NAME of `.leepprofiles` as REV has it,
+    /// keeping the paths added beside the profile followed until now.
     #[arg(long, value_name = "NAME", conflicts_with = "full")]
     pub profile: Option<String>,
     /// Hold the whole repository: no prefixes, no profile.
@@ -48,11 +49,14 @@ pub fn checkout(ctx: &mut Ctx, args: &CheckoutArgs) -> Result<i32> {
     // refused before its first write keeps the old ones, on disk and here.
     let before = sparse_of(ctx);
     if let Some(name) = &args.profile {
-        let extra = args
-            .add_prefixes
-            .iter()
-            .map(|p| normalize_prefix(p))
-            .collect::<Result<Vec<_>>>()?;
+        // The paths kept beside a profile stay beside the new one.
+        let mut extra = ctx.wc.config.extra.clone();
+        for p in &args.add_prefixes {
+            let p = normalize_prefix(p)?;
+            if !extra.contains(&p) {
+                extra.push(p);
+            }
+        }
         ctx.wc.config.prefixes = crate::profiles::prefixes_at(&ctx.client, &id, name, &extra)?;
         ctx.wc.config.profile = Some(name.clone());
         ctx.wc.config.extra = extra;
@@ -76,19 +80,39 @@ pub fn checkout(ctx: &mut Ctx, args: &CheckoutArgs) -> Result<i32> {
                 "this working copy is not sparse: it already holds the whole repository",
             ));
         }
-        let following = ctx.wc.config.profile.is_some();
+        let following = ctx.wc.config.profile.clone();
         for p in &args.add_prefixes {
             let p = normalize_prefix(p)?;
-            if following && !ctx.wc.config.extra.contains(&p) {
+            if following.is_some() && !ctx.wc.config.extra.contains(&p) {
                 ctx.wc.config.extra.push(p.clone());
             }
             if !ctx.wc.config.prefixes.contains(&p) {
                 ctx.wc.config.prefixes.push(p);
             }
         }
+        // The profile as `id` has it, with the paths beside it; when it is
+        // wrong there, the list as it was with the new paths.
+        if let Some(name) = following {
+            let extra = ctx.wc.config.extra.clone();
+            match crate::profiles::prefixes_at(&ctx.client, &id, &name, &extra) {
+                Ok(paths) => ctx.wc.config.prefixes = paths,
+                Err(e) if e.kind() == crate::error::ErrorKind::User => {}
+                Err(e) => {
+                    (
+                        ctx.wc.config.prefixes,
+                        ctx.wc.config.profile,
+                        ctx.wc.config.extra,
+                    ) = before;
+                    return Err(e);
+                }
+            }
+        }
     }
     let left = ctx.wc.state.base;
-    let done = materialize(ctx, id, args.force);
+    // A list changed here is the user's own; otherwise a profile copy
+    // follows its profile to `id`, as any move does.
+    let mine = (sparse_of(ctx) != before).then(|| before.0.clone());
+    let done = materialize_from(ctx, id, args.force, mine);
     if sparse_of(ctx) != before {
         // Stopped part way, the files of the new prefixes may be on disk
         // and recorded: the run that finishes it needs them.

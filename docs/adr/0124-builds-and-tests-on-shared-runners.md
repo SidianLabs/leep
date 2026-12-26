@@ -267,13 +267,17 @@ Decided, for the first point of section 1:
   `--prefix` leave it. `.leep/config.json` keeps the name and the paths
   added beside it; `prefixes` keeps the resolved list, so a copy always has
   one on disk.
-- Each move that checks out a changeset reads the file at the target and
-  takes the profile as it is there, announcing what it adds in files and
-  bytes, and what it drops; it never asks. When the file is missing or
+- Each move that checks out a changeset (bisect steps and the end of a
+  restack included) reads the file at the target and takes the profile as
+  it is there, announcing once its checks pass what it adds in files and
+  bytes, and what it drops with the untracked files left there; it never
+  asks. The new list is saved before the first write, so a move cut off
+  part way finishes with it. When the file is missing or
   wrong at the target, or lacks the profile, the copy keeps its last list
   and warns.
-- Paths are validated (relative, no `.` or `..`, no globs, no `.leep`),
-  groups may not take each other in in a circle, and the file (64 KiB),
+- Paths are validated (relative, no `.` or `..`, no globs, no control
+  folder or Windows device name),
+  groups may not take each other in in a circle, and the file (64 KiB, refused before it is downloaded),
   groups (128) and paths per profile (2048) are bounded.
 - A profile is not access control.
 
@@ -281,6 +285,7 @@ Left out: profiles worked out from `Cargo.toml` on the client; globs;
 per-user profiles outside the repository; a guard on files only a full
 copy may commit (such as a rewritten `Cargo.lock`); `leep profile list`
 and `show` (`leep cat REV .leepprofiles` reads the file); following the
-profile on a sync that carries uncommitted changes; moving leep-cli's
+profile on a sync that carries uncommitted changes or at the steps of a
+merge, rebase, cherry-pick, revert or restack; moving leep-cli's
 repository checks out of its tests, which would make its profile smaller;
 the agent environment of section 1; a server meaning for the file.

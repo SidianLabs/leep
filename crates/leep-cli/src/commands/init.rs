@@ -85,22 +85,18 @@ pub fn run_with(
             )))
         }
     };
-    let mut made = make(
+    let made = make(
         client,
         server,
         &args.target_ref,
         &prefixes,
+        (args.profile.clone(), extra),
         &dir,
         token.filter(|_| store_token),
         cache,
         json,
         head,
     )?;
-    if args.profile.is_some() {
-        made.ctx.wc.config.profile = args.profile.clone();
-        made.ctx.wc.config.extra = extra;
-        made.ctx.wc.save_config()?;
-    }
     match made.base {
         Some(id) => {
             if json {
@@ -141,6 +137,10 @@ pub(crate) struct Made {
     pub written: usize,
 }
 
+/// The profile a new working copy follows and the paths added to it, saved
+/// with its config before the first file is written.
+pub(crate) type Follow = (Option<String>, Vec<String>);
+
 /// Make `dir` a working copy of `target_ref` on `server` and check out
 /// `head` (from [`head_of`]) into it: the one code path of `leep init` and
 /// `leep clone`. A failed checkout removes what it wrote, `.leep` included.
@@ -150,6 +150,7 @@ pub(crate) fn make(
     server: &str,
     target_ref: &str,
     prefixes: &[String],
+    follow: Follow,
     dir: &Path,
     stored_token: Option<String>,
     cache: Cache,
@@ -161,6 +162,7 @@ pub(crate) fn make(
         server,
         target_ref,
         prefixes,
+        follow,
         dir,
         stored_token,
         cache,
@@ -179,6 +181,7 @@ pub(crate) fn make_in(
     server: &str,
     target_ref: &str,
     prefixes: &[String],
+    follow: Follow,
     dir: &Path,
     stored_token: Option<String>,
     cache: Cache,
@@ -186,6 +189,7 @@ pub(crate) fn make_in(
     head: Option<ChangesetId>,
     register: bool,
 ) -> Result<Made> {
+    let (profile, extra) = follow;
     let prefixes = prefixes
         .iter()
         .map(|p| normalize_prefix(p))
@@ -202,8 +206,8 @@ pub(crate) fn make_in(
             author: None,
             commit: Default::default(),
             land: Default::default(),
-            profile: None,
-            extra: Vec::new(),
+            profile,
+            extra,
         },
     )?;
     if register {

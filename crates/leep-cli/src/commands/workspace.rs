@@ -76,8 +76,9 @@ pub struct AddArgs {
     /// Check out the whole repository, even if this working copy is sparse.
     #[arg(long)]
     pub full: bool,
-    /// Hold and follow profile NAME of `.leepprofiles` (default: this
-    /// working copy's profile, if it follows one).
+    /// Hold and follow profile NAME of `.leepprofiles`, without the paths
+    /// added beside this working copy's (default: this working copy's
+    /// profile and added paths, if it follows one).
     #[arg(long, value_name = "NAME", conflicts_with_all = ["full", "prefixes"])]
     pub profile: Option<String>,
     /// The new folder's agent session key (default: a new one).
@@ -479,6 +480,7 @@ fn add(ctx: &mut Ctx, args: &AddArgs) -> Result<i32> {
         &server,
         &target_ref,
         &prefixes,
+        (profile.clone(), extra.clone()),
         &stage,
         None,
         ctx.cache.clone(),

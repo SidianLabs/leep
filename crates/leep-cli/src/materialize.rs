@@ -187,32 +187,105 @@ fn by_diff(
 /// local edits; running it again with the same target finishes it. State is
 /// saved even on failure so the files already moved are recorded.
 pub fn materialize(ctx: &mut Ctx, target: ChangesetId, force: bool) -> Result<Stats> {
-    // A profile copy takes its profile as the target has it.
-    let followed = crate::profiles::follow(ctx, &target)?;
+    materialize_from(ctx, target, force, None)
+}
+
+/// [`materialize`] for a caller that changed the copy's prefixes from
+/// `before` (`checkout --prefix`, `--profile`): that change is said as the
+/// copy's own, and a profile is not followed again. The caller restores
+/// the list when the run is refused before its first write.
+pub fn materialize_from(
+    ctx: &mut Ctx,
+    target: ChangesetId,
+    force: bool,
+    before: Option<Vec<String>>,
+) -> Result<Stats> {
+    let mine = before.is_some();
+    let followed = match before {
+        Some(b) if b != ctx.wc.config.prefixes => Some(crate::profiles::Followed::between(
+            b,
+            &ctx.wc.config.prefixes,
+        )),
+        Some(_) => None,
+        // A profile copy takes its profile as the target has it.
+        None => crate::profiles::follow(ctx, &target)?,
+    };
     let listing = match target_files(ctx, &target) {
         Ok(listing) => listing,
         Err(e) => {
-            if let Some(f) = followed {
+            if let Some(f) = followed.filter(|_| !mine) {
                 ctx.wc.config.prefixes = f.before;
             }
             return Err(e);
         }
     };
-    if let Some(f) = &followed {
-        crate::profiles::announce(ctx, &target, f, &listing);
-    }
-    let done = materialize_listed(ctx, target, listing, force);
-    if let Some(f) = followed {
+    let notes = match &followed {
+        // From or to the whole repository there is no path to name.
+        Some(f) if !f.before.is_empty() && !ctx.wc.config.prefixes.is_empty() => {
+            let who = match (&ctx.wc.config.profile, mine) {
+                (Some(name), false) => format!("profile [{name}] at {}", short(target)),
+                _ => "this checkout".to_string(),
+            };
+            let left = left_behind(ctx, &f.dropped);
+            crate::profiles::announce_lines(&who, f, &listing, &left)
+        }
+        _ => Vec::new(),
+    };
+    let result = run(ctx, target, listing, force, &notes);
+    let saved = ctx.wc.save_state();
+    if let Some(f) = followed.filter(|_| !mine) {
         // As `checkout --prefix`: a run stopped part way needs the new
         // list to finish; one refused before writing keeps the old.
-        if done.is_ok() || ctx.wc.state.materializing == Some(target) {
+        if result.is_ok() || ctx.wc.state.materializing == Some(target) {
             ctx.wc.save_config()?;
         } else {
             ctx.wc.config.prefixes = f.before;
         }
     }
-    done
+    let stats = result?;
+    saved?;
+    Ok(stats)
 }
+
+/// The untracked files under `dropped`, ignored ones too (build output is
+/// what a drop most often leaves): a checkout removes only tracked files,
+/// so these stay on disk outside the copy's prefixes. The walk stops at
+/// [`LEFT_WALK_MAX`] files; the first few in path order are named.
+fn left_behind(ctx: &Ctx, dropped: &[String]) -> Vec<String> {
+    let (root, files) = (&ctx.wc.root, &ctx.wc.state.files);
+    let mut found = Vec::new();
+    let mut stack: Vec<String> = dropped
+        .iter()
+        .filter(|p| !crate::state::linked_parent(root, p))
+        .cloned()
+        .collect();
+    while let Some(path) = stack.pop() {
+        if found.len() >= LEFT_WALK_MAX {
+            break;
+        }
+        let Ok(md) = fs::symlink_metadata(root.join(&path)) else {
+            continue;
+        };
+        if !md.is_dir() {
+            if !files.contains_key(&path) {
+                found.push(path);
+            }
+            continue;
+        }
+        let Ok(rd) = fs::read_dir(root.join(&path)) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let name = crate::fmt::os_name(&entry.file_name());
+            stack.push(format!("{path}/{name}"));
+        }
+    }
+    found.sort();
+    found
+}
+
+/// The most files [`left_behind`] looks at.
+const LEFT_WALK_MAX: usize = 10_000;
 
 /// [`materialize`] with the target's files already listed by
 /// [`list_files`], for a caller that needed them first: one listing
@@ -223,18 +296,20 @@ pub fn materialize_listed(
     listing: BTreeMap<String, FileInfo>,
     force: bool,
 ) -> Result<Stats> {
-    let result = run(ctx, target, listing, force);
+    let result = run(ctx, target, listing, force, &[]);
     let saved = ctx.wc.save_state();
     let stats = result?;
     saved?;
     Ok(stats)
 }
 
+/// `notes` are said once every check has passed, before the first write.
 fn run(
     ctx: &mut Ctx,
     target: ChangesetId,
     listing: BTreeMap<String, FileInfo>,
     force: bool,
+    notes: &[String],
 ) -> Result<Stats> {
     // Only a forced checkout may clear a write that was cut off: anything
     // else would take the mix of before and after for edits.
@@ -454,9 +529,13 @@ fn run(
             folder_in_the_way(&abs, path, &mut going, target, resuming)?;
         }
     }
+    for line in notes {
+        eprintln!("{line}");
+    }
     if !stale.is_empty() || !todo.is_empty() {
         ctx.wc.state.materializing = Some(target);
         ctx.wc.save_state()?;
+        ctx.wc.save_sparse_config()?;
     }
 
     let mut stats = Stats::default();

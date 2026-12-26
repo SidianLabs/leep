@@ -25,7 +25,7 @@ use leep_core::{ChangesetId, RepoPath};
 use crate::client::Client;
 use crate::commands::Ctx;
 use crate::error::{CliError, ErrorKind, Result};
-use crate::fmt::{plural, short};
+use crate::fmt::{one_line, plural, short};
 
 /// The file, at the root of the repository.
 pub const FILE: &str = ".leepprofiles";
@@ -39,6 +39,22 @@ pub const MAX_GROUPS: usize = 128;
 /// The most paths one profile may resolve to.
 pub const MAX_PATHS: usize = 2048;
 const MAX_NAME: usize = 64;
+/// Text from the file quoted in a message is cut to this many characters.
+const MAX_QUOTE: usize = 80;
+/// The untracked files a drop leaves behind that are named.
+const MAX_LEFT_NAMED: usize = 3;
+
+/// Text from the file or the disk, on one line and cut short, for a
+/// message: a long or odd line cannot take over the terminal.
+fn quote(text: &str) -> String {
+    let line = one_line(text);
+    if line.chars().count() <= MAX_QUOTE {
+        return line;
+    }
+    let mut cut: String = line.chars().take(MAX_QUOTE).collect();
+    cut.push('…');
+    cut
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Item {
@@ -75,7 +91,7 @@ impl Profiles {
                     .ok_or_else(|| format!("line {n}: a group header ends with `]`"))?;
                 check_name(name).map_err(|e| format!("line {n}: {e}"))?;
                 if groups.contains_key(name) {
-                    return Err(format!("line {n}: group [{name}] is named twice"));
+                    return Err(format!("line {n}: group [{}] is named twice", quote(name)));
                 }
                 if groups.len() == MAX_GROUPS {
                     return Err(format!(
@@ -89,7 +105,8 @@ impl Profiles {
             }
             let Some(group) = current.as_ref() else {
                 return Err(format!(
-                    "line {n}: `{line}` comes before any group; start one with `[NAME]`"
+                    "line {n}: `{}` comes before any group; start one with `[NAME]`",
+                    quote(line)
                 ));
             };
             let item = match line.strip_prefix('@') {
@@ -114,7 +131,8 @@ impl Profiles {
     pub fn resolve(&self, name: &str) -> std::result::Result<Vec<String>, String> {
         if !self.groups.contains_key(name) {
             return Err(format!(
-                "there is no profile [{name}]; the file names {}",
+                "there is no profile [{}]; the file names {}",
+                quote(name),
                 self.list()
             ));
         }
@@ -209,8 +227,9 @@ fn check_name(name: &str) -> std::result::Result<(), String> {
         Ok(())
     } else {
         Err(format!(
-            "`{name}` is not a group name: use 1 to {MAX_NAME} letters, digits, `-`, `_` \
-             or `.`, not first `-` or `.`"
+            "`{}` is not a group name: use 1 to {MAX_NAME} letters, digits, `-`, `_` \
+             or `.`, not first `-` or `.`",
+            quote(name)
         ))
     }
 }
@@ -219,7 +238,7 @@ fn check_name(name: &str) -> std::result::Result<(), String> {
 /// `/` or `./`, no `.` or `..` parts, no backslash, no glob, not `.leep`.
 fn check_path(line: &str) -> std::result::Result<String, String> {
     let p = line.strip_suffix('/').unwrap_or(line);
-    let bad = |why: &str| Err(format!("`{line}` is not a profile path: {why}"));
+    let bad = |why: &str| Err(format!("`{}` is not a profile path: {why}", quote(line)));
     if p.is_empty() || p.starts_with('/') {
         return bad("it must be relative to the root of the repository");
     }
@@ -235,29 +254,78 @@ fn check_path(line: &str) -> std::result::Result<String, String> {
     if p.split('/').next() == Some(".leep") {
         return bad("`.leep` is the working copy's own folder");
     }
+    // What a checkout would refuse to write, on any system: a profile is
+    // shared, so one that works on Linux must work on Windows too.
+    for c in p.split('/') {
+        if crate::state::reserved_name(c) {
+            return bad(&format!("`{}` names a control folder", quote(c)));
+        }
+        if c.contains(':') {
+            return bad("`:` is a drive or stream separator on Windows");
+        }
+        if crate::state::windows_device(c) {
+            return bad(&format!("`{}` is a Windows device name", quote(c)));
+        }
+    }
     match RepoPath::new(p) {
         Ok(_) => Ok(p.to_string()),
         Err(e) => bad(&e.to_string()),
     }
 }
 
-/// Sorted, each path once, without those below another.
+/// Sorted, each path once, without those below another. In the order of
+/// their parts a path's descendants come right after it, so one pass that
+/// keeps the last path kept drops them.
 fn narrowest(mut paths: Vec<String>) -> Vec<String> {
-    paths.sort();
-    paths.dedup();
-    let all = paths.clone();
-    paths.retain(|p| {
-        !all.iter().any(|q| {
-            q != p && RepoPath::new(p.as_str()).is_ok_and(|rp| rp.is_within(q)) && p.len() > q.len()
-        })
-    });
-    paths
+    paths.sort_by(|a, b| a.split('/').cmp(b.split('/')));
+    let mut out: Vec<String> = Vec::with_capacity(paths.len());
+    for p in paths {
+        if out.last().is_some_and(|k| below_or_same(&p, k)) {
+            continue;
+        }
+        out.push(p);
+    }
+    out.sort();
+    out
+}
+
+/// `p` is `k` or below it.
+fn below_or_same(p: &str, k: &str) -> bool {
+    p.strip_prefix(k)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// Paths as a set to look a path's folders up in: whether one of them, or
+/// the path itself, is in the set, in as many lookups as it has parts.
+struct Scope<'a>(BTreeSet<&'a str>);
+
+impl<'a> Scope<'a> {
+    fn new(paths: &'a [String]) -> Scope<'a> {
+        Scope(paths.iter().map(String::as_str).collect())
+    }
+
+    fn holds(&self, path: &str) -> bool {
+        let mut end = 0;
+        for part in path.split('/') {
+            end += part.len();
+            if self.0.contains(&path[..end]) {
+                return true;
+            }
+            end += 1;
+        }
+        false
+    }
 }
 
 /// The text of `.leepprofiles` at `at`; `None` when it has none.
 pub fn read_at(client: &Client, at: &ChangesetId) -> Result<Option<String>> {
-    match client.file(at, FILE) {
-        Ok((bytes, _)) => String::from_utf8(bytes)
+    // Larger than a profile file may be: refused before it is downloaded.
+    match client.file_within(at, FILE, MAX_BYTES) {
+        Ok(None) => Err(CliError::user(format!(
+            "{FILE} at {} is more than the {MAX_BYTES} bytes a profile file may have",
+            short(at)
+        ))),
+        Ok(Some(bytes)) => String::from_utf8(bytes)
             .map(Some)
             .map_err(|_| CliError::user(format!("{FILE} at {} is not UTF-8", short(at)))),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
@@ -289,11 +357,26 @@ pub fn prefixes_at(
     Ok(narrowest(paths))
 }
 
-/// What a move did to a profile copy's prefixes, for [`announce`].
+/// What a move did to a sparse copy's prefixes, for [`announce_lines`].
 pub struct Followed {
     pub before: Vec<String>,
     pub added: Vec<String>,
     pub dropped: Vec<String>,
+}
+
+impl Followed {
+    /// From prefixes `before` to `now`, both sparse: a path counts as added
+    /// or dropped only if no path on the other side holds it.
+    pub fn between(before: Vec<String>, now: &[String]) -> Followed {
+        let (old, new) = (Scope::new(&before), Scope::new(now));
+        let added = now.iter().filter(|p| !old.holds(p)).cloned().collect();
+        let dropped = before.iter().filter(|p| !new.holds(p)).cloned().collect();
+        Followed {
+            before,
+            added,
+            dropped,
+        }
+    }
 }
 
 /// Before a checkout-style move to `target`, take the copy's profile as it
@@ -322,75 +405,70 @@ pub fn follow(ctx: &mut Ctx, target: &ChangesetId) -> Result<Option<Followed>> {
     if now == before {
         return Ok(None);
     }
-    let added: Vec<String> = now
-        .iter()
-        .filter(|p| !before.contains(p))
-        .cloned()
-        .collect();
-    let dropped: Vec<String> = before
-        .iter()
-        .filter(|p| !now.contains(p))
-        .cloned()
-        .collect();
+    let f = Followed::between(before, &now);
     ctx.wc.config.prefixes = now;
-    Ok(Some(Followed {
-        before,
-        added,
-        dropped,
-    }))
+    Ok(Some(f))
 }
 
-/// Say on stderr what a followed profile adds, in files and bytes from the
-/// target's `listing`, and drops. A large add is said, never asked.
-pub fn announce(
-    ctx: &Ctx,
-    target: &ChangesetId,
-    f: &Followed,
-    listing: &BTreeMap<String, leep_core::api::FileInfo>,
-) {
-    let name = ctx.wc.config.profile.as_deref().unwrap_or("");
-    for line in announce_lines(name, target, f, listing) {
-        eprintln!("{line}");
-    }
-}
-
-/// The lines [`announce`] prints.
+/// The lines to say on stderr for a move that changed the prefixes, `who`
+/// naming what changed them: what is added, in files and bytes from the
+/// target's `listing`, and what is dropped, with the untracked files the
+/// drop leaves behind (`left`). A large add is said, never asked.
 pub fn announce_lines(
-    name: &str,
-    target: &ChangesetId,
+    who: &str,
     f: &Followed,
     listing: &BTreeMap<String, leep_core::api::FileInfo>,
+    left: &[String],
 ) -> Vec<String> {
     let mut lines = Vec::new();
     if !f.added.is_empty() {
+        let (new, old) = (Scope::new(&f.added), Scope::new(&f.before));
         let (mut files, mut bytes) = (0usize, 0u64);
         for (p, info) in listing {
-            let Ok(rp) = RepoPath::new(p.as_str()) else {
-                continue;
-            };
-            let new = f.added.iter().any(|a| rp.is_within(a));
-            let old = f.before.iter().any(|b| rp.is_within(b));
-            if new && !old {
+            if new.holds(p) && !old.holds(p) {
                 files += 1;
                 bytes += info.size;
             }
         }
         lines.push(format!(
-            "profile [{name}] at {} adds {}: {}, {}",
-            short(target),
-            f.added.join(", "),
+            "{who} adds {}: {}, {}",
+            list(&f.added),
             plural(files, "file"),
             size(bytes)
         ));
     }
     if !f.dropped.is_empty() {
-        lines.push(format!(
-            "profile [{name}] at {} drops {}",
-            short(target),
-            f.dropped.join(", ")
-        ));
+        let mut line = format!("{who} drops {}", list(&f.dropped));
+        if !left.is_empty() {
+            let named: Vec<String> = left.iter().take(MAX_LEFT_NAMED).map(|p| quote(p)).collect();
+            let more = if left.len() > MAX_LEFT_NAMED {
+                ", …"
+            } else {
+                ""
+            };
+            let count = if left.len() >= 10_000 {
+                format!("{} or more untracked files", left.len())
+            } else {
+                plural(left.len(), "untracked file")
+            };
+            line.push_str(&format!(
+                "; {count} {} left there: {}{more}",
+                if left.len() == 1 { "is" } else { "are" },
+                named.join(", ")
+            ));
+        }
+        lines.push(line);
     }
     lines
+}
+
+/// Paths for a message, each quoted.
+fn list(paths: &[String]) -> String {
+    paths
+        .iter()
+        .map(|p| quote(p))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn size(bytes: u64) -> String {
@@ -511,15 +589,93 @@ mod tests {
             added: vec!["b".into()],
             dropped: vec!["c".into()],
         };
-        let at = ChangesetId(Hash::of_blob(b"at"));
-        let lines = announce_lines("cli", &at, &f, &listing);
+        let lines = announce_lines("profile [cli] at 1234", &f, &listing, &[]);
         assert_eq!(
             lines,
             [
-                format!("profile [cli] at {} adds b: 2 files, 3.0 MiB", short(at)),
-                format!("profile [cli] at {} drops c", short(at)),
+                "profile [cli] at 1234 adds b: 2 files, 3.0 MiB",
+                "profile [cli] at 1234 drops c",
             ]
         );
+        let left: Vec<String> = ["c/1", "c/2", "c/3", "c/4"].map(String::from).into();
+        let lines = announce_lines("this checkout", &f, &listing, &left);
+        assert_eq!(
+            lines[1],
+            "this checkout drops c; 4 untracked files are left there: c/1, c/2, c/3, …"
+        );
+        let lines = announce_lines("this checkout", &f, &listing, &left[..1]);
+        assert_eq!(
+            lines[1],
+            "this checkout drops c; 1 untracked file is left there: c/1"
+        );
+    }
+
+    #[test]
+    fn a_path_held_by_a_wider_one_is_neither_added_nor_dropped() {
+        let v = |x: &[&str]| x.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let f = Followed::between(v(&["a/b", "c", "d-x"]), &v(&["a", "d"]));
+        assert_eq!(f.added, ["a", "d"]);
+        assert_eq!(f.dropped, ["c", "d-x"]);
+        let f = Followed::between(v(&["a"]), &v(&["a/b"]));
+        assert!(f.added.is_empty());
+        assert_eq!(f.dropped, ["a"]);
+    }
+
+    #[test]
+    fn narrowest_keeps_siblings_that_sort_between_a_folder_and_its_files() {
+        let v = |x: &[&str]| x.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            narrowest(v(&["a/b", "a-x", "a", "a.y/z", "a.y", "b", "a"])),
+            ["a", "a-x", "a.y", "b"]
+        );
+        assert_eq!(narrowest(v(&["ab", "a/c"])), ["a/c", "ab"]);
+    }
+
+    #[test]
+    fn paths_a_checkout_would_not_write_are_refused() {
+        for (text, want) in [
+            (
+                "[a]
+.git/hooks
+",
+                "control folder",
+            ),
+            (
+                "[a]
+src/.LEEP
+",
+                "control folder",
+            ),
+            (
+                "[a]
+LEEP~1
+",
+                "control folder",
+            ),
+            (
+                "[a]
+src/con.txt
+",
+                "device",
+            ),
+            (
+                "[a]
+c:x
+", "`:`",
+            ),
+        ] {
+            let e = Profiles::parse(text).unwrap_err();
+            assert!(e.contains(want), "{text:?}: {e}");
+        }
+    }
+
+    #[test]
+    fn quoted_text_is_one_line_and_cut_short() {
+        let e = Profiles::parse(&format!("{}\x1b[2J\n", "y".repeat(200))).unwrap_err();
+        assert!(!e.contains('\x1b'), "{e:?}");
+        assert!(e.contains('…') && e.len() < 200, "{e}");
+        let e = parse("[a]\nx\n").resolve("b\u{1b}[2J").unwrap_err();
+        assert!(!e.contains('\x1b'), "{e:?}");
     }
 
     #[test]

@@ -695,7 +695,7 @@ fn smudge_racy(files: &mut BTreeMap<String, FileState>, now: i64) {
 /// drops and the trailing dots and spaces Windows drops, and including the
 /// 8.3 short names Windows gives such directories (`LEEP~1`, or `LEEP~2`
 /// and on where another name took the first).
-fn reserved_name(component: &str) -> bool {
+pub(crate) fn reserved_name(component: &str) -> bool {
     let ignorable = |c: &char| {
         matches!(
             c,
@@ -857,6 +857,32 @@ impl WorkCopy {
             config,
             state,
         })
+    }
+
+    /// Save only the sparse fields of the config (prefixes, profile and
+    /// extra paths), leaving the rest as on disk. A materialize run saves
+    /// them as it starts writing, so a run cut off part way leaves the list
+    /// it needs to finish; a switch's other config changes wait for its
+    /// own save.
+    pub fn save_sparse_config(&self) -> Result<()> {
+        let path = self.root.join(DIR).join("config.json");
+        let on_disk = crate::records::read_plain(&path, None)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Config>(&b).ok());
+        let Some(mut config) = on_disk else {
+            return self.save_config();
+        };
+        if config.prefixes == self.config.prefixes
+            && config.profile == self.config.profile
+            && config.extra == self.config.extra
+        {
+            return Ok(());
+        }
+        config.prefixes = self.config.prefixes.clone();
+        config.profile = self.config.profile.clone();
+        config.extra = self.config.extra.clone();
+        let b = serde_json::to_vec_pretty(&config)?;
+        atomic_write_mode(&path, &b, config.token.is_some())
     }
 
     pub fn save_config(&self) -> Result<()> {
