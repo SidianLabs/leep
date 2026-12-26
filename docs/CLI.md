@@ -2378,8 +2378,8 @@ last two cases. Behind the head, the count is asked for with one log entry
 of each end, sent together, each once and given 0.3 s; past that the line
 says ``base is behind main; `leep sync` moves it to the head`` and `behind`
 is absent. While a merge, cherry-pick, revert, restack or bisect is
-unfinished, the line stops after `main`: sync refuses the first four, and
-in a bisect it would move the copy off the revision under test. Before,
+unfinished, the line stops after `main`, since `leep sync` refuses in all
+five. Before,
 that case said nothing, as if the base were the head.
 
 `leep sync` and `leep rebase` leave out a local commit that landed on the

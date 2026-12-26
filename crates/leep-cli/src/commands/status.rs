@@ -717,8 +717,8 @@ pub fn run(ctx: &Ctx) -> Result<i32> {
             let by = n.map_or(String::new(), |n| {
                 format!("{} ", plural(n as usize, "commit"))
             });
-            // Unfinished work: sync refuses it, or (in a bisect) would move
-            // the copy off the revision under test.
+            // Sync refuses while a merge, pick, revert, restack or bisect
+            // is unfinished, so it is not advised then.
             if bisect.is_some() || ctx.refuse_in_progress().is_err() {
                 outln!("base is {by}behind {target}")
             } else {

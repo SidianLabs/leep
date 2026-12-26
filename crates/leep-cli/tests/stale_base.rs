@@ -396,9 +396,8 @@ fn status_behind_a_slow_server_says_behind_without_a_count() {
     assert!(st.get("behind").is_none(), "{st}");
 }
 
-/// Where `leep sync` refuses (a merge left to finish) or would move the
-/// copy off what is being tested (a bisect), the line says only how far
-/// behind the base is.
+/// Where `leep sync` refuses (a merge left to finish, a bisect), the line
+/// says only how far behind the base is.
 #[test]
 fn status_behind_with_work_unfinished_does_not_advise_sync() {
     // A merge stopped at a conflict, its base behind main.
