@@ -382,6 +382,11 @@ impl<'a> OutsideScope<'a> {
         self.above.contains(self.key(dir).as_ref())
     }
 
+    /// Whether `path` lies outside the prefixes.
+    pub fn outside(&self, path: &str) -> bool {
+        !self.within(path)
+    }
+
     /// Whether `path` is one the working copy does not see: outside its
     /// prefixes and not tracked. `leep status` lists such files (unless
     /// ignored), and `leep workspace remove` says they would be lost.
@@ -390,8 +395,9 @@ impl<'a> OutsideScope<'a> {
     }
 
     /// Whether `path` is tracked, spelled as on disk: where the disk
-    /// ignores case, in any case.
-    pub fn tracked(&self, path: &str) -> bool {
+    /// ignores case, in any case. Only for listing: it would also take a
+    /// second file whose name differs only in case for the tracked one.
+    fn tracked(&self, path: &str) -> bool {
         self.wc.state.files.contains_key(path)
             || (self.fold && self.tracked.contains(self.key(path).as_ref()))
     }

@@ -814,6 +814,30 @@ fn snapshot_with(
     Ok(out)
 }
 
+/// The files on disk that are neither tracked nor changed. Where the disk
+/// ignores case, a path is taken for a tracked one as `leep status` takes
+/// it ([`crate::status::fold_dir_case`]): only when that tracked file is
+/// not on disk under its own spelling and the file name is the same, so a
+/// second file whose spelling differs only in case is still named.
+fn untracked_on_disk<V>(
+    on_disk: &std::collections::BTreeMap<String, V>,
+    tracked: &std::collections::BTreeMap<String, crate::state::FileState>,
+    changed: &BTreeSet<String>,
+    fold: bool,
+) -> Vec<String> {
+    let names: std::collections::BTreeMap<String, ()> =
+        on_disk.keys().map(|p| (p.clone(), ())).collect();
+    let names = if fold {
+        crate::status::fold_dir_case(names, tracked)
+    } else {
+        names
+    };
+    names
+        .into_keys()
+        .filter(|p| !tracked.contains_key(p) && !changed.contains(p))
+        .collect()
+}
+
 /// Why `wc` holds work that exists nowhere else, one line each.
 fn what_would_be_lost(
     ctx: &Ctx,
@@ -857,17 +881,18 @@ fn what_would_be_lost(
             named(changed.iter().map(String::as_str))
         ));
     }
-    // The rule `leep status` lists by, ignored files included here.
+    let untracked = untracked_on_disk(
+        &on_disk.files,
+        &wc.state.files,
+        &changed,
+        crate::status::folds_case(&wc.root),
+    );
+    // Outside a sparse copy's prefixes, by the rule `leep status` lists by
+    // (ignored files included here).
     let scope = crate::status::OutsideScope::new(wc);
-    let untracked = on_disk.files.keys().filter(|p| {
-        !changed.contains(*p)
-            && !match &scope {
-                Some(s) => s.tracked(p),
-                None => wc.state.files.contains_key(*p),
-            }
-    });
-    let (outside, other): (Vec<&String>, Vec<&String>) =
-        untracked.partition(|p| scope.as_ref().is_some_and(|s| s.untracked(p)));
+    let (outside, other): (Vec<String>, Vec<String>) = untracked
+        .into_iter()
+        .partition(|p| scope.as_ref().is_some_and(|s| s.outside(p)));
     if !outside.is_empty() {
         why.push(format!(
             "it has untracked files outside its prefixes, which no commit there could record: {}",
@@ -881,7 +906,7 @@ fn what_would_be_lost(
     }
     let other: Vec<String> = other
         .into_iter()
-        .map(|p| crate::fmt::quote_path("", p))
+        .map(|p| crate::fmt::quote_path("", &p))
         .chain(on_disk.odd.keys().map(|p| odd_name(p)))
         .collect();
     if !other.is_empty() {
@@ -1241,6 +1266,55 @@ fn end_session(client: &Client, key: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The case rule of what remove counts as untracked, on made-up paths,
+    /// so it holds on every disk.
+    #[test]
+    fn untracked_on_disk_takes_a_case_only_spelling_for_a_tracked_file_only_when_it_is_missing() {
+        use std::collections::BTreeMap;
+        let state = crate::state::FileState::unverified(
+            leep_core::Hash::of_blob(b"x"),
+            leep_core::FileKind::Regular,
+            1,
+        );
+        let tracked = |paths: &[&str]| -> BTreeMap<String, crate::state::FileState> {
+            paths
+                .iter()
+                .map(|p| (p.to_string(), state.clone()))
+                .collect()
+        };
+        let disk = |paths: &[&str]| -> BTreeMap<String, ()> {
+            paths.iter().map(|p| (p.to_string(), ())).collect()
+        };
+        let none = BTreeSet::new();
+        // Only the other spelling on disk: the tracked file, folded.
+        assert!(
+            untracked_on_disk(&disk(&["Docs/x"]), &tracked(&["docs/x"]), &none, true).is_empty()
+        );
+        // Both spellings on disk: the second is a file of its own.
+        assert_eq!(
+            untracked_on_disk(
+                &disk(&["Docs/x", "docs/x"]),
+                &tracked(&["Docs/x"]),
+                &none,
+                true
+            ),
+            ["docs/x"]
+        );
+        // Another file name is never folded.
+        assert_eq!(
+            untracked_on_disk(&disk(&["Docs/X"]), &tracked(&["docs/x"]), &none, true),
+            ["Docs/X"]
+        );
+        // Without folding, spellings are paths of their own.
+        assert_eq!(
+            untracked_on_disk(&disk(&["Docs/x"]), &tracked(&["docs/x"]), &none, false),
+            ["Docs/x"]
+        );
+        // A changed file is named as changed instead.
+        let changed: BTreeSet<String> = ["new".to_string()].into();
+        assert!(untracked_on_disk(&disk(&["new"]), &tracked(&[]), &changed, false).is_empty());
+    }
 
     #[test]
     fn a_snapshot_stops_at_mounts_and_nested_working_copies() {
