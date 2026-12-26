@@ -463,6 +463,38 @@ fn enc_segment(s: &str) -> String {
     enc(s).replace('/', "%2F")
 }
 
+/// Whether `s` in a URL path holds a `.` or `..` segment (split at `/`
+/// unless `one`). The URL parser takes those as moves, percent-encoded or
+/// not (`%2e%2e` too), so the request would go to another path: another
+/// ref, or no route at all, which answers as if a login were needed.
+fn dot_segment(s: &str, one: bool) -> bool {
+    let dot = |p: &str| p == "." || p == "..";
+    if one {
+        dot(s)
+    } else {
+        s.split('/').any(dot)
+    }
+}
+
+/// What the server says of a revision it does not know, for one that
+/// [`dot_segment`] keeps from being asked.
+fn no_such_revision(rev: &str) -> CliError {
+    CliError::not_found(format!("no such revision: {rev:?}"))
+}
+
+/// The server's answer for a ref that does not exist.
+fn no_ref(name: &str) -> RefResponse {
+    RefResponse {
+        name: name.to_string(),
+        target: None,
+    }
+}
+
+/// [`no_such_revision`] for a ref.
+fn no_such_ref(name: &str) -> CliError {
+    CliError::not_found(format!("no such ref: {name:?}"))
+}
+
 /// The changeset a revision resolved to, if the server says
 /// ([`RESOLVED_HEADER`]).
 fn resolved_of(resp: &Response) -> Option<ChangesetId> {
@@ -1376,6 +1408,9 @@ impl Client {
     /// resolves (ADR 0082). A server from before that answers 400 for
     /// anything but a full id.
     pub fn get_changeset_at(&self, head: &str) -> Result<ChangesetInfo> {
+        if dot_segment(head, true) {
+            return Err(no_such_revision(head));
+        }
         self.json(
             self.http
                 .get(self.url(&format!("/v1/changesets/{}", enc_segment(head)))),
@@ -1480,6 +1515,9 @@ impl Client {
 
     /// `GET /v1/refs/{name}/checks`: head, known-good ref and red state.
     pub fn ref_checks(&self, name: &str) -> Result<RefChecksResponse> {
+        if dot_segment(name, false) {
+            return Err(no_such_ref(name));
+        }
         self.json(
             self.http
                 .get(self.url(&format!("/v1/refs/{}/checks", enc(name)))),
@@ -1496,6 +1534,9 @@ impl Client {
         name: &str,
         timeout: Duration,
     ) -> Result<leep_core::api::ReviewOverlapsResponse> {
+        if dot_segment(name, false) {
+            return Err(no_such_ref(name));
+        }
         let req = self
             .http
             .get(self.url(&format!("/v1/refs/{}/overlaps", enc(name))));
@@ -1524,6 +1565,9 @@ impl Client {
         }
         if let Some(g) = good {
             query.push(("good", g.to_string()));
+        }
+        if dot_segment(name, false) {
+            return Err(no_such_ref(name));
         }
         self.json(
             self.http
@@ -1753,6 +1797,9 @@ impl Client {
 
     /// `DELETE /v1/agents/{name}`: revoke `name` and its descendants.
     pub fn revoke_agent(&self, name: &str) -> Result<crate::commands::agent::Revoked> {
+        if dot_segment(name, true) {
+            return Err(CliError::not_found(format!("no such agent: {name:?}")));
+        }
         self.json(
             self.http
                 .delete(self.url(&format!("/v1/agents/{}", enc_segment(name)))),
@@ -1764,12 +1811,18 @@ impl Client {
     }
 
     pub fn get_ref(&self, name: &str) -> Result<RefResponse> {
+        if dot_segment(name, false) {
+            return Ok(no_ref(name));
+        }
         self.json(self.http.get(self.url(&format!("/v1/refs/{}", enc(name)))))
     }
 
     /// [`Client::get_ref`] asked once, within `timeout`: for a check that
     /// only filters what is printed and must not hold a command up.
     pub fn get_ref_once(&self, name: &str, timeout: Duration) -> Result<RefResponse> {
+        if dot_segment(name, false) {
+            return Ok(no_ref(name));
+        }
         let req = self.http.get(self.url(&format!("/v1/refs/{}", enc(name))));
         self.json_once(req, timeout)
     }
@@ -1794,6 +1847,9 @@ impl Client {
         after: Option<&str>,
         limit: usize,
     ) -> Result<RefLogResponse> {
+        if let Some(n) = name.filter(|n| dot_segment(n, false)) {
+            return Err(no_such_ref(n));
+        }
         let url = match name {
             Some(n) => self.url(&format!("/v1/reflog/{}", enc(n))),
             None => self.url("/v1/reflog"),
@@ -1810,6 +1866,11 @@ impl Client {
 
     /// Compare-and-swap a ref. A lost race (409) is `ok: false`, not an error.
     pub fn cas_ref(&self, name: &str, req: &CasRefRequest) -> Result<CasRefResponse> {
+        if dot_segment(name, false) {
+            return Err(CliError::user(format!(
+                "ref name {name:?}: a part of it is `.` or `..`"
+            )));
+        }
         let resp = self.send_once(
             self.named(
                 self.http
@@ -1827,6 +1888,9 @@ impl Client {
     /// unpushed stack onto `onto` and move the ref once. A stale
     /// `expected_base` is a 409, reported as a `Conflict` error.
     pub fn rebase_onto(&self, name: &str, req: &RebaseOntoRequest) -> Result<RebaseOntoResponse> {
+        if dot_segment(name, false) {
+            return Err(no_such_ref(name));
+        }
         self.json(
             self.http
                 .post(self.url(&format!("/v1/refs/{}/rebase-onto", enc(name))))
@@ -1835,6 +1899,9 @@ impl Client {
     }
 
     pub fn resolve(&self, rev: &str) -> Result<ChangesetId> {
+        if dot_segment(rev, false) {
+            return Err(no_such_revision(rev));
+        }
         let r: ResolveResponse = self.json(
             self.http
                 .get(self.url(&format!("/v1/resolve/{}", enc(rev)))),
@@ -1876,6 +1943,9 @@ impl Client {
     /// The one changeset whose id starts with `prefix`. Several matches are
     /// an `Ambiguous` error carrying the candidates (ADR 0035).
     pub fn resolve_prefix(&self, prefix: &str) -> Result<ChangesetId> {
+        if dot_segment(prefix, false) {
+            return Err(no_such_revision(prefix));
+        }
         let r: ResolvePrefixResponse = self.json(
             self.http
                 .get(self.url(&format!("/v1/resolve-prefix/{}", enc(prefix)))),
@@ -2003,6 +2073,9 @@ impl Client {
         q: &LogQuery,
         summary: bool,
     ) -> Result<(T, Option<ChangesetId>)> {
+        if dot_segment(head, true) {
+            return Err(no_such_revision(head));
+        }
         let params = q.params_for(summary);
         let resp = self.indexed_send(|| {
             self.http
@@ -4062,6 +4135,25 @@ mod tests {
                 ("after", "c1".to_string()),
             ]
         );
+    }
+
+    /// A `.` or `..` part would move the request to another path, which
+    /// encoding cannot stop (`%2e%2e` is a dot segment too).
+    #[test]
+    fn dot_segments_are_found() {
+        for s in ["..", ".", "a/../main", "../x", "a/.", "x/./y"] {
+            assert!(dot_segment(s, false), "{s}");
+        }
+        for s in ["a..b", "...", ".x", "a/.b/c", "main~1", "a//b"] {
+            assert!(!dot_segment(s, false), "{s}");
+        }
+        assert!(dot_segment("..", true) && dot_segment(".", true));
+        assert!(
+            !dot_segment("a/..", true),
+            "one segment once `/` is encoded"
+        );
+        let u = reqwest::Url::parse("http://h/v1/resolve/%2e%2e/x").unwrap();
+        assert_eq!(u.path(), "/v1/x", "why encoding is no answer");
     }
 
     #[test]

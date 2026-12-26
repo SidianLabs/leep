@@ -143,7 +143,12 @@ fn a_path_outside_the_prefixes_given_as_a_revision_gets_the_path_hint() {
     let log_hint = format!("`leep log --path {quoted}` lists");
     let follow_hint = format!("(`--follow {quoted}` keeps");
     let provenance_hint = format!("`leep provenance --path {quoted}` counts");
-    let cases: [(&Path, &[&str], Option<&str>); 8] = [
+    let cases: [(&Path, &[&str], Option<&str>); 9] = [
+        (
+            &sub,
+            &["log", "../other/d.txt"],
+            Some("`leep log --path other/d.txt` lists"),
+        ),
         (dir.path(), &["log", "my docs/it's a.md"], Some(&log_hint)),
         (
             dir.path(),
@@ -189,4 +194,43 @@ fn a_path_outside_the_prefixes_given_as_a_revision_gets_the_path_hint() {
             None => assert!(!err.contains("is a path here"), "{args:?}: {err}"),
         }
     }
+}
+
+/// A revision or ref name with a `.` or `..` part is not sent: the URL
+/// parser would take it as a move to another path, so the answer would be
+/// about another ref or ask for a login. It is a plain miss, exit 4.
+#[test]
+fn a_revision_with_a_dot_part_is_no_such_revision() {
+    let mock = Mock::start();
+    mock.seed(None, &[("top.txt", "top\n", FileKind::Regular)], &[]);
+    let (dir, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    ok(&leep(&mock, cache.path(), dir.path(), &["init"]));
+    mock.data.lock().unwrap().requests.clear();
+    for args in [
+        &["log", ".."][..],
+        &["log", "a/../main"],
+        &["show", "../main"],
+        &["show", "."],
+        &["diff", "main", "x/../main"],
+    ] {
+        let out = leep(&mock, cache.path(), dir.path(), args);
+        let err = String::from_utf8_lossy(&out.stderr).to_lowercase();
+        assert_eq!(out.status.code(), Some(4), "{args:?}: {err}");
+        assert!(err.contains("no such revision"), "{args:?}: {err}");
+        assert!(
+            !err.contains("login") && !err.contains("authentication"),
+            "{args:?}: {err}"
+        );
+    }
+    // Nor does a switch land on the ref the parser would make of it.
+    let out = leep(&mock, cache.path(), dir.path(), &["switch", "x/../main"]);
+    assert_ne!(out.status.code(), Some(0));
+    let sent = mock.data.lock().unwrap().requests.clone();
+    // The mock sees a path after the parser moved it: `/v1/log/..` would
+    // come as `/v1/`, `/v1/changesets/.` as `/v1/changesets/`.
+    assert!(!sent.iter().any(|r| r.ends_with('/')), "{sent:?}");
+    assert!(
+        !sent.iter().any(|r| r.contains("/v1/refs/main")),
+        "{sent:?}"
+    );
 }

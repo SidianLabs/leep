@@ -22,5 +22,12 @@
   only the metadata store and no longer ask for `LEEP_BLOBS`; were one to
   ask for a blob, its error says that this is a bug in leep-server to
   report, and that the step that failed marked nothing complete.
+- **Fixed.** A revision or ref name with a `.` or `..` part, such as
+  `../other/a.txt` from a subdirectory, is an unknown revision (exit 4);
+  before, it was sent, and the URL took the part as a move to another
+  path, so leep asked for a login or answered about another ref.
+- **Fixed.** The `--path` hint quotes a path that a shell would split.
+- **Fixed.** A land that stops on conflicts asks the server about reviews
+  once and briefly, so a slow server no longer holds up the report.
 - **Added.** `leep clone --profile NAME` holds and follows a sparse
   profile, as `leep init --profile` does.

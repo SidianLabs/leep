@@ -219,7 +219,13 @@ revision, as git's `log PATH` takes one, stays an error (exit 4), but when
 it names a file or folder on disk or at the target ref, from the working
 copy's root, the hint gives the flag that does what was meant: `leep log
 --path PATH`, or `leep provenance --path PATH`. The target is asked, so in
-a sparse copy a path outside the prefixes gets the hint too.
+a sparse copy a path outside the prefixes gets the hint too. The path is
+quoted for a shell where it needs it.
+
+A revision or ref name with a `.` or `..` part (`..`, `a/../main`) names
+nothing: it is not sent, since a URL would take the part as a move to
+another path, and fails as an unknown revision (exit 4), or as a branch
+that does not exist.
 
 ### Where two revisions parted
 
