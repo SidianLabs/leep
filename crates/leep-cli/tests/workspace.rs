@@ -797,10 +797,13 @@ fn no_keep_keeps_nothing_and_a_workspaces_own_copies_are_counted() {
     std::fs::write(ws.join("a/one.txt"), "changed\n").unwrap();
     // The restore keeps a copy in the workspace itself.
     env.ok(&ws, &["restore", "a/one.txt"]);
-    let out = env.ok(&env.repo(), &["workspace", "remove", ws.to_str().unwrap()]);
+    let out = env.run(&env.repo(), &["workspace", "remove", ws.to_str().unwrap()]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let err = text(&out.stderr);
     assert!(
-        out.contains("the 1 saved copy it had kept of its own work went with it"),
-        "{out}"
+        err.contains("1 saved copy of its own work, in its .leep/saved, goes with it")
+            && err.contains("`leep saved restore N --to DIR` inside it first"),
+        "{err}"
     );
 }
 
@@ -823,4 +826,59 @@ fn a_copy_that_cannot_be_written_stops_the_remove() {
     assert!(err.contains("could not keep a copy"), "{err}");
     assert!(err.contains("--no-keep"), "{err}");
     assert_eq!(read(&ws.join("a/one.txt")), "changed\n");
+}
+
+/// A file changed after a forced remove kept its copy, before the folder
+/// moved out of sight: the folder is put back, and the error names the
+/// file and the copy already kept.
+#[cfg(unix)]
+#[test]
+fn a_file_changed_after_the_copy_puts_the_folder_back() {
+    use std::io::{BufRead, BufReader, Write};
+    let env = Env::new();
+    env.init(&[]);
+    env.ok(&env.repo(), &["workspace", "add", "-c", "w"]);
+    let ws = env.at("repo-w");
+    std::fs::write(ws.join("a/one.txt"), "changed\n").unwrap();
+    let mut child = env
+        .cmd(
+            &env.repo(),
+            &["workspace", "remove", "--force", ws.to_str().unwrap()],
+        )
+        .env("LEEP_DEBUG_WAIT_BEFORE_WRITE", "workspace remove")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut err = BufReader::new(child.stderr.take().unwrap());
+    let mut seen = String::new();
+    loop {
+        let mut line = String::new();
+        assert!(err.read_line(&mut line).unwrap() > 0, "ended: {seen}");
+        seen.push_str(&line);
+        if line.contains("waiting before writing workspace remove") {
+            break;
+        }
+    }
+    std::fs::write(ws.join("a/one.txt"), "changed again, longer\n").unwrap();
+    child.stdin.take().unwrap().write_all(b"\n").unwrap();
+    let mut rest = String::new();
+    std::io::Read::read_to_string(&mut err, &mut rest).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(1), "{rest}");
+    assert!(
+        rest.contains("files changed after leep kept a copy: a/one.txt"),
+        "{rest}"
+    );
+    assert!(rest.contains("Saved copy 1 holds what they were"), "{rest}");
+    assert!(rest.contains("run the command again"), "{rest}");
+    assert_eq!(read(&ws.join("a/one.txt")), "changed again, longer\n");
+    // Run again: kept as it is now, and removed.
+    let v = env.json(
+        &env.repo(),
+        &["workspace", "remove", "--force", ws.to_str().unwrap()],
+    );
+    assert_eq!(v["saved"]["entry"], 2, "{v}");
+    assert!(!ws.exists());
 }

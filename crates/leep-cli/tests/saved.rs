@@ -962,3 +962,45 @@ fn a_delete_that_stops_names_what_it_deleted() {
     );
     assert!(saved::dir(&l.wc).join(three.to_string()).exists());
 }
+
+/// A manifest naming a file below another path of the same copy (a link
+/// `x` and a file `x/y`, or `X/y`) is refused before the first write, by
+/// `--to` and by a plain restore alike: the file would go through the link.
+#[cfg(unix)]
+#[test]
+fn a_manifest_with_a_path_below_another_is_refused() {
+    let l = Leep::new();
+    let outside = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(outside.path(), l.wc.join("x")).unwrap();
+    l.write("y", "through the link\n");
+    let n = l.keep(&["x", "y"]);
+    let at = saved::dir(&l.wc).join(n.to_string()).join("manifest.json");
+    let mut m: serde_json::Value = serde_json::from_slice(&fs::read(&at).unwrap()).unwrap();
+    for below in ["x/y", "X/y"] {
+        for f in m["files"].as_array_mut().unwrap() {
+            if f["kind"] != "symlink" {
+                f["path"] = below.into();
+            }
+        }
+        fs::write(&at, serde_json::to_vec(&m).unwrap()).unwrap();
+        let back = l._here.path().join("back");
+        for args in [
+            vec![
+                "saved",
+                "restore",
+                &n.to_string(),
+                "--to",
+                back.to_str().unwrap(),
+            ],
+            vec!["saved", "restore", &n.to_string(), "--force"],
+        ] {
+            let args: Vec<&str> = args.iter().map(|s| s.as_ref()).collect();
+            let out = l.here(&args);
+            assert_eq!(out.status.code(), Some(1), "{below} {args:?}");
+            let err = text(&out.stderr);
+            assert!(err.contains("another path of the same copy"), "{err}");
+        }
+        assert!(!back.exists());
+        assert!(fs::read_dir(outside.path()).unwrap().next().is_none());
+    }
+}

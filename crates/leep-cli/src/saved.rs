@@ -1121,7 +1121,32 @@ pub fn read_manifest(saved: &Path, n: u64) -> Result<Manifest> {
     for e in &m.files {
         check_kept_path(&name, &e.path)?;
     }
+    check_no_nesting(&name, &m.files)?;
     Ok(m)
+}
+
+/// No kept path lies below another, also compared without case: a link
+/// kept as `x` and a file as `x/y` would write the file through the link.
+fn check_no_nesting(name: &str, files: &[Entry]) -> Result<()> {
+    let all: std::collections::HashSet<String> =
+        files.iter().map(|e| e.path.to_lowercase()).collect();
+    for e in files {
+        let low = e.path.to_lowercase();
+        for (i, _) in low.match_indices('/') {
+            if all.contains(&low[..i]) {
+                return Err(crate::records::refused(
+                    name,
+                    "files.path",
+                    &format!(
+                        "names {} below {}, another path of the same copy",
+                        one_line(&format!("{:?}", e.path)),
+                        one_line(&format!("{:?}", &low[..i]))
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// [`read_manifest`], and each copy a plain file of the size the manifest

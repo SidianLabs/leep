@@ -235,7 +235,8 @@ Examples:
   leep saved show 7                     # the files of copy 7
   leep saved restore 7                  # write them back where they were
   leep saved restore 7 src/a.rs         # only that file
-  leep saved restore 7 --to ../back     # into a new folder instead
+  leep saved restore 7 --to ../back     # into a new folder instead (in the
+                                        #   working copy: new files there)
   leep saved delete 7 9                 # remove them (`--all`: every copy)
 restore, resolve --ours/--theirs, the aborts, checkout --force, reset --hard
 and workspace remove --force (its copy comes back with --to) keep a copy of the uncommitted work they discard in .leep/saved (on Unix readable

@@ -1169,10 +1169,24 @@ fn remove(ctx: &mut Ctx, args: &RemoveArgs) -> Result<i32> {
             ));
         }
     }
-    // Copies the removed folder kept of its own work go with it: said.
+    // Copies the removed folder kept of its own work go with it: said
+    // before anything goes, with the way to keep them.
     let own_saved = crate::saved::list(&target)
         .map(|l| l.entries.len() + l.older.len())
         .unwrap_or(0);
+    if own_saved > 0 {
+        eprintln!(
+            "{} of its own work, in its .leep/saved, go{} with it; to keep {}, run `leep saved \
+             restore N --to DIR` inside it first",
+            if own_saved == 1 {
+                "1 saved copy".to_string()
+            } else {
+                format!("{own_saved} saved copies")
+            },
+            if own_saved == 1 { "es" } else { "" },
+            if own_saved == 1 { "it" } else { "them" }
+        );
+    }
     // Before anything is moved or deleted, and only once nothing above
     // refused: a copy of what exists only there.
     let kept = match args.force && !args.no_keep {
@@ -1188,6 +1202,8 @@ fn remove(ctx: &mut Ctx, args: &RemoveArgs) -> Result<i32> {
     let private =
         private::marked_root(&target).is_some() || !matches!(private::marked_here(), Ok(None));
     drop(wc);
+    // For the tests: between the copy and the move.
+    crate::materialize::test_hook::before_write("workspace remove");
 
     // Out of sight first, so no command finds a half-deleted folder by name,
     // and what is deleted is what was checked.
@@ -1222,17 +1238,24 @@ fn remove(ctx: &mut Ctx, args: &RemoveArgs) -> Result<i32> {
             "a working copy or a mount appeared in it".to_string(),
         ));
     }
-    if !args.force {
+    // Forced with a copy: a file changed since it was looked at may hold
+    // what the copy does not, so it is not deleted either.
+    let kept_entry = kept.as_ref().and_then(|k| k.entry);
+    if !args.force || kept.is_some() {
         let changed = changed_between(&before, &after);
         if !changed.is_empty() {
-            return Err(put_back(
-                &hidden,
-                &target,
-                format!(
+            let why = match kept_entry {
+                Some(n) => format!(
+                    "files changed after leep kept a copy: {}. Saved copy {n} holds what \
+                     they were; run the command again to keep them as they are now",
+                    listed(changed)
+                ),
+                None => format!(
                     "files changed while it was being checked: {}",
                     listed(changed)
                 ),
-            ));
+            };
+            return Err(put_back(&hidden, &target, why));
         }
     }
     drop(lock);
@@ -1258,16 +1281,6 @@ fn remove(ctx: &mut Ctx, args: &RemoveArgs) -> Result<i32> {
         Some(key) => end_session(&ctx.client, &key),
         None => false,
     };
-    let own_line = (own_saved > 0).then(|| {
-        format!(
-            "{} it had kept of its own work went with it",
-            if own_saved == 1 {
-                "the 1 saved copy".to_string()
-            } else {
-                format!("the {own_saved} saved copies")
-            }
-        )
-    });
     if ctx.json {
         let mut v = serde_json::json!({
             "removed": target,
@@ -1284,9 +1297,6 @@ fn remove(ctx: &mut Ctx, args: &RemoveArgs) -> Result<i32> {
     } else {
         outln!("Removed workspace {}", target.display());
         if let Some(line) = kept.as_ref().and_then(|k| k.line()) {
-            outln!("{line}");
-        }
-        if let Some(line) = own_line {
             outln!("{line}");
         }
         if ended {

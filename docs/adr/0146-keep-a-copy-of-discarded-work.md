@@ -113,6 +113,13 @@ leaves out. What is not kept (larger or later untracked files, names that
 are not UTF-8, files over 64 MiB) is named on stderr before anything is
 removed, and the entry lists up to 1,000 of them. The manifest records the
 folder (FORMATS.md, `folder`), and `leep saved restore N --to DIR` writes
-the files into DIR, a new or empty folder outside `.leep`: never into a
-working copy they did not come from. The copies the removed workspace kept
-of its own work go with it, and one line counts them.
+the files into DIR, a new or empty folder outside `.leep` (inside a
+working copy they are new files there), never over a file. A manifest
+naming one path below another of the copy (a link `x` and a file `x/y`,
+also without case) is refused, and links are made after files.
+- After the copy, the folder is moved out of sight and looked at again,
+  as without `--force`: a file changed since it was looked at puts the
+  folder back, naming the file and the entry already kept; run it again.
+  With `--no-keep` nothing is compared. The copies the removed workspace kept
+of its own work go with it: one line on stderr counts them before
+anything goes and says to bring them out with `--to` from inside it.

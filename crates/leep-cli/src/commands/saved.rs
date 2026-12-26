@@ -54,7 +54,8 @@ pub struct RestoreArgs {
     pub discard_unkept: bool,
     /// Write the files into DIR instead, a new or empty folder whose parent
     /// exists, outside `.leep`: for the copy of a removed workspace, or to
-    /// look at a copy beside your work. Nothing in the working copy changes.
+    /// look at a copy beside your work. Nothing is written over; inside the
+    /// working copy, the files are new files there.
     #[arg(long, value_name = "DIR", conflicts_with = "force")]
     pub to: Option<std::path::PathBuf>,
 }
@@ -459,11 +460,11 @@ fn part_way(m: String, restored: &[String]) -> String {
     }
 }
 
-/// The kept permission bits, where the file system has them.
 /// `saved restore N --to DIR`: the entry's files (or those at or below
 /// `a.paths`, taken as the entry names them) written into `to`, a new or
 /// empty folder outside `.leep`. Every copy is checked before the first
-/// write, and nothing is written over: each file is created new.
+/// write, and nothing is written over: each file is created new, and the
+/// links after the files, so none is written through one.
 fn restore_to(
     ctx: &Ctx,
     a: &RestoreArgs,
@@ -554,10 +555,15 @@ fn restore_to(
         fs::create_dir(&abs)?;
     }
     let mut wrote: Vec<String> = Vec::new();
-    for (i, e) in &picked {
+    // Files first, then links: a link of the entry never stands where a
+    // file of it is written (the manifest has no path below another).
+    let mut order: Vec<&(usize, &saved::Entry)> = picked.iter().collect();
+    order.sort_by_key(|(_, e)| e.kind == Kind::Symlink);
+    for (i, e) in order {
+        let dest = abs.join(&e.path);
+        let mut made = false;
         let written = (|| -> Result<()> {
             let data = saved::read_file(dir, n, *i, e)?;
-            let dest = abs.join(&e.path);
             if let Some(p) = dest.parent() {
                 fs::create_dir_all(p)?;
             }
@@ -569,6 +575,7 @@ fn restore_to(
                     .write(true)
                     .create_new(true)
                     .open(&dest)?;
+                made = true;
                 f.write_all(&data)?;
                 f.sync_all()?;
                 set_mode(&dest, e);
@@ -576,6 +583,10 @@ fn restore_to(
             Ok(())
         })();
         if let Err(err) = written {
+            // Never leave a file half written: it was made here, by this.
+            if made {
+                let _ = fs::remove_file(&dest);
+            }
             return Err(err.map_message(|msg| {
                 format!(
                     "{msg}; {} of {} files of saved copy {n} were written to {shown}",
@@ -615,6 +626,7 @@ fn write_link(dest: &std::path::Path, target: &[u8]) -> std::io::Result<()> {
     }
 }
 
+/// The kept permission bits, where the file system has them.
 fn set_mode(abs: &std::path::Path, e: &saved::Entry) {
     #[cfg(unix)]
     if let (Some(mode), false) = (e.write_mode(), e.kind == Kind::Symlink) {
