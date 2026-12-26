@@ -251,6 +251,21 @@ When two branches have merged each other there can be several newest common
 changesets; this prints one of them, the same one each time. `leep merge`
 takes all of them into account.
 
+How far a branch is behind `main`: `leep status` says it for the working
+copy's own target ("The base against the target ref"); for a review ref
+whose target is the branch itself, count from where the two parted. Each
+`leep --json log` entry carries its `generation`, the length of the
+longest path to a root, so the difference counts the steps `main` took
+since along its longest line: `main` gained at least that many
+changesets, and exactly that many when it has no merges since (each land
+then adds one):
+
+```sh
+base=$(leep merge-base main review/x)
+gen() { leep --json log -n 1 "$1" | jq '.entries[0].generation'; }
+echo $(( $(gen main) - $(gen "$base") ))                # 0: review/x has all of main
+```
+
 ## Ignored files
 
 `status`, `commit` and the other commands that scan the working copy skip
@@ -1075,6 +1090,13 @@ With `--json`, a log or search that stopped at `-n` while more remains carries
 other flags and revision (use the full id the first page started from if a ref
 may move), continue from there. An older server without cursors answers one
 page.
+
+`leep search` asked while the server sheds searches (503 with
+`Leep-Refused`) asks again up to 4 times within 30 s, saying so on stderr
+(`...; searching again in 1.3s`), before exiting 3. Only for a person at a
+terminal: with `--json`, `LEEP_AGENT_MODEL` set or stderr not a terminal it
+exits 3 after the client's quick tries, so a swarm does not multiply the
+load on a shedding server.
 
 `leep log` prints each changeset's header and the first paragraph of its
 message, marking a cut message with `[...]`, and leaves out `git.*` metadata:
@@ -2664,12 +2686,40 @@ target ref's landed version; after `merge`, `cherry-pick` or `revert`,
 `--ours` keeps yours. Where that side deleted the file, the file is deleted.
 Each path prints `resolved PATH: took LABEL`, with the side's marker label;
 `--json` gives `{"resolved": [...], "took": [{"path", "side", "label",
-"deleted"}]}`. It works for conflicts with markers and for those without
+"deleted"}], "discarded": [...]}`, `discarded` naming the paths whose file
+held something other than the side taken (the markers, and any edits made
+there): see "Discarded work is named" below. It works for conflicts with markers and for those without
 a text merge (binary files, a delete against an edit), replaces whatever is
 on disk at those paths, and writes nothing if any path's side is unknown
 (a conflict recorded by an older `leep`). `--force` (mark resolved with
 markers still in the file) cannot be combined with either. A directory
 takes every conflicted file below it.
+
+### Discarded work is named
+
+`leep checkout --force`, `leep restore` and `leep resolve --ours|--theirs`
+name each path whose uncommitted content they throw away, one
+`discarded uncommitted PATH` line each, before their summary: an edited
+file written over or restored, a new file removed (`restore --force`) or
+written over, an ignored file in the way of a checkout, a conflicted file
+edited by hand, and a file whose executable bit or link the write takes
+away (on a system that keeps them). A file brought back as committed after
+you deleted it, or already holding what is written, is not named. Past 20
+paths one line says how many more; `--json` adds `discarded`, every path,
+sorted. Nothing keeps a copy of what is named. When the command fails part
+way (a download, a file changed meanwhile, a full disk), or after its
+writes (the working copy's state or settings cannot be saved), the error
+names, the same way on stderr and as `discarded` in the `--json` error,
+what it had already thrown away, and only that: the next run cannot see
+it. When the writes and the save after them both fail, the error of the
+writes is the one said.
+
+A refusal names `--force` only where the command has one: `checkout` and
+`reset --hard` do; `switch`, `sync`, `merge`, `rebase`, `bisect`, `init`
+and the others do not, and their hint says to commit or stash the changes,
+or to move the file in the way. That holds also for files edited while the
+command downloaded. A file in the way of `init` or `clone` is only to be
+moved: there is no working copy to commit it in yet.
 
 A path is a conflict only where the two sides really disagree. A file one
 side left as the base has it takes the other side's version; a change both
@@ -2794,9 +2844,37 @@ first.
 
 ## Resolving a conflicted land
 
-When `leep land` exits 5 the working copy is on the ref's head with your
-changes applied and the conflicts marked; resolve them, `leep commit`, and
-`leep land` again. When the land carried one changeset, `leep commit`
+When `leep land` exits 5 with a conflict report, nothing landed, and the
+working copy is on the ref's head with your changes applied and the
+conflicts marked. The steps:
+
+1. `leep status` lists the conflicted files (`C`).
+2. In each, keep what you want between the `<<<<<<<`, `=======` and
+   `>>>>>>>` lines and delete those lines; for a file without markers
+   (one side deleted it, or it is binary) the report says which side was
+   kept and how to take the other. Then `leep resolve PATH`, or take one
+   side whole with `--ours` or `--theirs` ("Resolving a conflicted file").
+3. `leep commit` (it reuses the landed changeset's message when there was
+   one; a stack asks for `-m`).
+4. `leep land` again. If the ref moved meanwhile, it may conflict again.
+
+In the conflict report, a file whose every conflict has both sides only
+adding lines at one place (an empty base section) says `markers written;
+both sides added lines here; keeping both (one side's lines first) carries
+the review`: keeping both sides whole, one side's lines first in every
+region, is the union rule of ADR 0089, unless the path is identical-only.
+
+A `leep land --squash` refused for a conflict is different: it says
+`nothing landed`, writes nothing and leaves nothing to resolve. Do what
+its hint says: for example merge the target into the branch, land there,
+run the checks and squash again, or `leep restack` when the hint offers
+it.
+
+The rest of this section is detail.
+
+### What the commit after a conflict records
+
+When the land carried one changeset, `leep commit`
 without `-m` reuses its message (the report says
 `` `leep commit` (its message by default) ``); a stack of several has no one
 message, so the report asks for `-m`. Until a land lands, `.leep/state.json` remembers the
@@ -2815,6 +2893,8 @@ working copy forgets the land: `checkout`, `switch` to an existing branch,
 `switch -c` at the same changeset and a `sync` with nothing to fetch keep it,
 so a commit made again after one of them names the same originals.
 
+### A land the server rebased
+
 A land the server replays onto a moved head gives the copy a new id and
 prints `Landed ID on REF (N attempts)` and then `rebased from ORIGINAL onto
 HEAD: your changes are unchanged (a clean rebase by the server), so reviews
@@ -2824,6 +2904,15 @@ It says "unchanged" only when the copy changes no path the original did not:
 a copy that changes nothing says the head already had the change, and one
 that changes more (from a server that landed a whole stack as one copy of
 its top) names the extra paths and asks for `leep show`.
+
+`leep review status` of a changeset whose verdicts carried from an origin
+says the same under that origin's `replaces ...; carried` line:
+`  rebased from ORIGINAL onto PARENT: your changes are unchanged (a.rs
+identical, b.rs rebased, c.rs union)`, naming each carried path's rule
+(ADR 0089), so nobody has to diff the two ids to see the rebase changed
+nothing reviewed.
+
+### Changesets the server leaves out
 
 After `leep rebase main` of a branch whose changes already landed on it,
 the server skips the stack's copies of changesets the branch has, as git
@@ -2875,7 +2964,11 @@ made of a commit that had landed), is skipped too; so is a cherry-pick
 that comes out empty because the ref already has its change.
 `leep cherry-pick` of a
 changeset already in the base's history is refused as before, with the
-same `leep revert R` hint when R keeps its change out. When a changeset of the stack still
+same `leep revert R` hint when R keeps its change out.
+
+### A stack that cannot land one changeset at a time
+
+When a changeset of the stack still
 clashes with the head on its own while the stack merges as a whole,
 `leep land` exits 5 with `Cannot land your stack one changeset at a time`
 (`--json`: `"whole_stack": true`), puts the working copy on the head with
@@ -2883,6 +2976,7 @@ the stack's combined change applied, and asks for one `leep commit` and
 `leep land`, as after a conflict. The server no longer lands such a stack as
 one copy of its top, which carried every member's change, other authors'
 included, under the top's message.
+
 The clean files a land answers leave out the changes of the changesets it
 skipped. A file the stack edited on top of a skipped change, and every
 path above or below it, is a conflict between the ref's version and the
@@ -2894,26 +2988,6 @@ difference like the rest, and taking the stack's version there brings the
 skipped change back, so keep only the lines your stack meant to change;
 where the ref still has the change, both sides agree on those lines and
 nothing is marked there.
-
-`leep search` asked while the server sheds searches (503 with
-`Leep-Refused`) asks again up to 4 times within 30 s, saying so on stderr
-(`...; searching again in 1.3s`), before exiting 3. Only for a person at a
-terminal: with `--json`, `LEEP_AGENT_MODEL` set or stderr not a terminal it
-exits 3 after the client's quick tries, so a swarm does not multiply the
-load on a shedding server.
-
-`leep review status` of a changeset whose verdicts carried from an origin
-says the same under that origin's `replaces ...; carried` line:
-`  rebased from ORIGINAL onto PARENT: your changes are unchanged (a.rs
-identical, b.rs rebased, c.rs union)`, naming each carried path's rule
-(ADR 0089), so nobody has to diff the two ids to see the rebase changed
-nothing reviewed.
-
-In the conflict report, a file whose every conflict has both sides only
-adding lines at one place (an empty base section) says `markers written;
-both sides added lines here; keeping both (one side's lines first) carries
-the review`: keeping both sides whole, one side's lines first in every
-region, is the union rule of ADR 0089, unless the path is identical-only.
 
 ## Bisect
 
@@ -3001,7 +3075,7 @@ with every version fetched. `leep cache` needs no working copy and no server:
 | `leep cache prune` | Remove the objects no known working copy has checked out that were last used at least 14 days ago. |
 | `--older-than AGE` | That age instead: seconds, or a number with `s`, `m`, `h` or `d` (`0` = any age). |
 | `--max-size SIZE` | Then, while the cache is larger than `SIZE` (bytes, or with `K`, `M`, `G`, `T`: `500M`, `10G`), remove the least recently used objects no working copy needs, whatever their age. Objects working copies need are never removed for the cap: if they alone exceed it, prune says so. |
-| `--all` | Remove every object, needed or not. Working copies keep their files; commands download what they need again. Not with `--older-than` or `--max-size`. |
+| `--all` | Remove every object, needed or not, and every temporary file a write cut short left. Working copies keep their files; commands download what they need again. Not with `--older-than` or `--max-size`. |
 | `--dry-run` | Report what would be removed; remove nothing. |
 | `--wait SECS` | How long to wait for other `leep` commands using the cache (default `60s`). |
 
@@ -3092,12 +3166,12 @@ is down is reported at once rather than after minutes. A small read (a
 ref, the ref list, a ref log page, a revision resolved, a page of at most
 1000 log entries, reviews, review requests, notes, sessions, checks,
 `whoami`) gives up after 60 s. Everything else keeps 300 s: writes, files,
-trees, diffs, blame, search, blobs, larger or filtered history pages, any
+trees, diffs, blame, search, larger or filtered history pages, any
 request that asks the server to wait, and the merge base and review status,
-whose answers are small but whose work grows with the history. The client
-has no limit on the time between bytes, only on the whole request, so a
-read whose answer can be large keeps the long limit and a slow link still
-receiving is not cut off. A timeout exits 3 and its hint names the limit
+whose answers are small but whose work grows with the history. Apart from
+blob downloads (below), the client has no limit on the time between bytes,
+only on the whole request, so a read whose answer can be large keeps the
+long limit and a slow link still receiving is not cut off. A timeout exits 3 and its hint names the limit
 that passed (`did not answer within 60s (this request's limit)`, or `did
 not take the connection within 10s (the connect limit), so nothing was
 sent`) and says to run the command again; only after a write does it add
@@ -3119,7 +3193,31 @@ object cache, and download the rest:
 
 Either way every blob is checked against its hash before it is used, and on
 a terminal a `downloading N/M files` line shows progress for checkouts of
-more than 200 files. To see which path a server takes, look for
+more than 200 files.
+
+A blob download (and a batch) waits up to 60 s for the answer to start and
+30 s for each next piece, so a stalled one fails in seconds while a slow
+link that still sends is never cut off (a whole download may take up to an
+hour). Each blob is kept in the cache as soon as it is whole, a batch's
+included. When the server is not answering (no connection, a timeout or a
+stall, a 502, 503 or 504), the downloads wait it out together, trying
+again after 0.5 s doubling to 4 s, jittered: stderr says so at most once
+a minute, even when not a terminal, and stdout keeps its one `--json`
+document. Bytes coming in for any download start the 60 s again, so a
+server restart or failover is ridden out; one that stays down fails the
+command (exit 3; a frozen server in about two minutes, the first minute
+spent on the first try, three when a batch waited first), and the hint says
+how many files are already in the cache and to run the same command again,
+which downloads only the rest. A batch the server did not answer and that
+brought nothing starts no further batches; the rest go one by one, on the
+clock. A try that failed after some of its blob came, and any other 5xx,
+is the blob's own: it is tried four times and the error names the blob.
+
+A full disk names the file and whether it was the cache or the working
+copy. When both are on one disk a checkout needs room for each file twice;
+`leep cache prune --all` or `LEEP_CACHE_DIR` on another disk makes room,
+and running the same command again keeps what it downloaded unless the
+cache was emptied. To see which path a server takes, look for
 `blob-batch` in the `features` of
 `curl -s -H "Authorization: Bearer $LEEP_TOKEN" "$LEEP_SERVER/v1/ready"`.
 
@@ -3335,7 +3433,7 @@ Decided in [ADR 0034](adr/0034-cli-exit-codes-and-json-errors.md).
 | 2 | The command line does not parse. |
 | 3 | The server or the network failed: unreachable, 5xx, a timeout, rate limited after retries. Running the command again may work. An HTTPS proxy that refuses to connect to the server's host (its `CONNECT` answered 403, 407 or any other non-200, as a sandbox's network allow-list does) is exit 1 instead, with a hint to allow the host: retrying does not help unless the proxy or its upstream was down. |
 | 4 | Not found: a revision, ref, branch, tag, file, stash or log entry; also `who --overlaps` with no live session of yours. |
-| 5 | Conflict: content conflicts to resolve (a land, sync, merge, cherry-pick, revert or stash apply that wrote markers; a command refused while conflicts wait), or a concurrent update that won (409, a lost compare-and-swap). |
+| 5 | Conflict: content conflicts to resolve (a land, sync, merge, cherry-pick, revert or stash apply that wrote markers; a command refused while conflicts wait), a conflict found before anything was written (`land --squash`, `land --check`: `nothing landed`, nothing to resolve), or a concurrent update that won (409, a lost compare-and-swap). The text says which; with `--json`, see "Exit 5 in JSON" below. |
 | 6 | Nothing to do: `commit`, `amend` or `stash push` found nothing to record. |
 | 7 | Nothing yet: a `--wait` ran out of time before what it waited for came (`review status --wait`, `review request --wait`: no verdict yet; `review inbox --wait`: no request). Not an error; `--json` prints the usual result. Waiting again may succeed. |
 | 130 | Interrupted (SIGINT; the shell reports 128 + 2). |
@@ -3425,6 +3523,29 @@ that never reached the server (the connection was refused) says only that.
 running the same command again can succeed. Commands that finish with
 conflicts (`land`, `sync`, `merge`, `cherry-pick`, `revert`, `stash apply`)
 print their normal JSON result and exit 5 rather than an error.
+
+### Exit 5 in JSON
+
+Exit 5 comes in two shapes, and the `code` alone does not tell whether
+there is something to resolve in the working copy:
+
+- A command that stopped on conflicts and wrote them into the working
+  copy is not an error: it prints its usual answer, with no `error`, and
+  the conflicting paths in `conflicts` (paths with markers) or `unmerged`
+  (paths without). `merge`, `cherry-pick`, `revert`, `restack` and `land`
+  also say `"status": "conflicts"`; `sync` and `stash apply`/`pop` have no
+  `status`, only those lists filled. Resolve them, then `leep commit`.
+  `land --check` answers like `land`, with `"check": true`, and writes
+  nothing: there is nothing to resolve.
+- Every other exit 5 is an error object with `"code": "conflict"`: a
+  `land --squash` refused because the branch conflicts with what landed
+  (`nothing landed`; nothing was written and there is nothing to
+  resolve; do what its hint says, such as merging the target into the
+  branch or `leep restack`), but also refusals about conflicts already in
+  the working copy (markers remain, unresolved paths at `commit`, an
+  operation in progress) and races (`retryable: true`). Read `message`
+  and `hint`; `leep --json status` shows whether conflicts wait: entries
+  of `changes` with `"status": "conflicted"`.
 
 ## When a command fails
 
@@ -3516,7 +3637,7 @@ changeset yet (exit 1: commit first, or name a ref).
   | `LEEP_LIST_BY_DIFF_LIMIT_MS` | For tests only: the limit in milliseconds on the two requests that prove a move's file list (default 10 s), after which the move lists all files. |
   | `LEEP_UPLOAD_BATCH_TIMEOUT_SCALE` | For tests only: a positive integer that divides each batch upload's timeout, so a test of a slow link times batches out in seconds. Never set it in real use: batches would time out and step down to single `PUT`s on a normal link. |
   | `LEEP_UPLOAD_JOBS` | Blob uploads in flight at once when `commit`, `amend`, `sync` or `stash` send new files (32). A server that caps a token's requests in flight lower answers some with `429`: each round of those halves the number, and the refused file is sent again after the stated pause (up to 8 tries; a pause over 10 s fails the command). |
-  | `LEEP_DOWNLOAD_JOBS` | Blob downloads in flight at once when `init`, `checkout`, `sync` or another command that moves the working copy fetches files missing from the cache (32). A download that gets no answer, stalls (30 s per try, plus 1 s per 32 KiB of the file, at most 300 s) or gets a 5xx is tried up to four times with jittered backoff; a 429 or a busy 503 is retried by the client after its `Retry-After`; a 4xx fails at once, and once one download has failed for good the others stop retrying. |
+  | `LEEP_DOWNLOAD_JOBS` | Blob downloads in flight at once when `init`, `checkout`, `sync` or another command that moves the working copy fetches files missing from the cache (32). A download that gets no answer, stalls (60 s for the answer to start, 30 s between pieces) or gets a 502, 503 or 504 is tried again until the server has not answered for 60 s; any other 5xx up to four times, with jittered backoff; a 429 or a busy 503 is retried by the client after its `Retry-After`; a 4xx fails at once, and once one download has failed for good the others stop retrying. |
   | `NO_COLOR`, `CLICOLOR_FORCE`, `CLICOLOR` | Colour, as above; output to a pipe is plain unless `CLICOLOR_FORCE` is set. |
   | `LEEP_PAGER`, `PAGER` | Pager for `log`, `diff` and `show` on a terminal; never used for a pipe. |
 

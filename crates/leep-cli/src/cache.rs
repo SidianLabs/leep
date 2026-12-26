@@ -19,7 +19,7 @@
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -27,7 +27,7 @@ use leep_core::api::{ChangesetInfo, FEATURE_BLOB_BATCH, MAX_BLOB_BATCH};
 use leep_core::{blob_batch, ChangesetId, Hash};
 
 use crate::client::Client;
-use crate::error::{CliError, Result};
+use crate::error::{CliError, Result, WriteTo};
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -275,11 +275,13 @@ impl Cache {
             std::process::id(),
             TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
         ));
-        fs::write(&tmp, data)?;
-        fs::rename(&tmp, path).inspect_err(|_| {
-            let _ = fs::remove_file(&tmp);
-        })?;
-        Ok(())
+        // Whatever fails, no temporary is left behind to fill the disk.
+        fs::write(&tmp, data)
+            .and_then(|()| fs::rename(&tmp, path))
+            .map_err(|e| {
+                let _ = fs::remove_file(&tmp);
+                CliError::from(e).writing(path, WriteTo::Cache)
+            })
     }
 
     /// Bring the blobs of `blobs` (hash and size) that are not cached into
@@ -328,11 +330,16 @@ impl Cache {
         let lists: Vec<&[Hash]> = todo.chunks(per).collect();
         let kept = AtomicUsize::new(0);
         let next = AtomicUsize::new(0);
+        // Set by a batch the server did not answer: no more are started.
+        let halt = AtomicBool::new(false);
         std::thread::scope(|s| {
             for _ in 0..BATCH_JOBS.min(lists.len()) {
                 s.spawn(|| {
-                    while let Some(list) = lists.get(next.fetch_add(1, Ordering::Relaxed)) {
-                        let n = self.fetch_batches(client, list, stored);
+                    while !halt.load(Ordering::Relaxed) {
+                        let Some(list) = lists.get(next.fetch_add(1, Ordering::Relaxed)) else {
+                            break;
+                        };
+                        let n = self.fetch_batches(client, list, stored, &halt);
                         kept.fetch_add(n, Ordering::Relaxed);
                     }
                 });
@@ -342,43 +349,108 @@ impl Cache {
     }
 
     /// Ask for `list` in batches until every blob is answered, or an
-    /// answer brings nothing new; returns how many blobs it stored.
+    /// answer brings nothing new; returns how many blobs it stored. Each
+    /// answer is read as it comes and each blob kept once it is whole, so
+    /// an answer cut short keeps what came before the cut, and memory holds
+    /// one blob, not the answer. A full disk ends the batch: [`Cache::fetch`]
+    /// then says so for the blob it was writing. A request the server did
+    /// not answer (no connection, a stall, a 502 to 504) that brought
+    /// nothing sets `halt`: the per-blob downloads that follow wait out an
+    /// outage on one clock and say so, where each batch would wait its own
+    /// minute without a word.
     fn fetch_batches(
         &self,
         client: &Client,
         list: &[Hash],
         on_stored: &(dyn Fn() + Sync),
+        halt: &AtomicBool,
     ) -> usize {
         let mut stored = 0;
         let mut left: Vec<Hash> = list.to_vec();
-        while !left.is_empty() {
-            let Ok(bytes) = client.get_blobs(&left, None) else {
-                break;
-            };
-            let Ok(entries) = blob_batch::decode(&bytes) else {
-                break;
-            };
+        while !left.is_empty() && !halt.load(Ordering::Relaxed) {
             let asked: HashSet<Hash> = left.iter().copied().collect();
             let mut answered = HashSet::new();
-            for e in entries {
-                if !asked.contains(e.hash()) {
-                    continue; // never asked for: not kept
-                }
-                answered.insert(*e.hash());
-                // A bad blob is not kept; `fetch` asks again and says why.
-                if let blob_batch::Entry::Blob(h, data) = e {
-                    if self.put(&h, data).is_ok() {
-                        stored += 1;
-                        on_stored();
-                    }
-                }
+            let mut full = false;
+            let mut decoder = blob_batch::Decoder::new();
+            let done = client.get_blobs(&left, None, &mut |piece| {
+                decoder
+                    .feed(piece, &mut |e| {
+                        if !asked.contains(e.hash()) {
+                            return Ok(()); // never asked for: not kept
+                        }
+                        answered.insert(*e.hash());
+                        // A bad blob is not kept; `fetch` asks again and says why.
+                        if let blob_batch::Entry::Blob(h, data) = e {
+                            match self.put(&h, data) {
+                                Ok(()) => {
+                                    stored += 1;
+                                    on_stored();
+                                }
+                                Err(e) if e.is_disk_full() => {
+                                    full = true;
+                                    return Err(leep_core::Error::Storage("disk full".into()));
+                                }
+                                Err(_) => {}
+                            }
+                        }
+                        Ok(())
+                    })
+                    .map_err(|e| CliError::server(e.to_string()))
+            });
+            // An answer cut short kept what came before the cut; the rest
+            // is asked again while each answer brings something.
+            let done = done.and_then(|()| decoder.finish().map_err(CliError::from));
+            if answered.is_empty() && done.as_ref().is_err_and(CliError::is_outage) {
+                halt.store(true, Ordering::Relaxed);
             }
-            if answered.is_empty() {
+            if full || answered.is_empty() {
                 break;
             }
             left.retain(|h| !answered.contains(h));
         }
         stored
+    }
+
+    /// Bring `h` into the cache unless it is there: streamed to its file
+    /// as it comes and verified on the way, so memory holds a piece of
+    /// the blob, not the blob. Whatever fails, no temporary is left.
+    /// `heard` is called as bytes come.
+    pub fn download(&self, client: &Client, h: &Hash, heard: &dyn Fn()) -> Result<()> {
+        self.in_use();
+        let path = self.path(h);
+        if path.exists() {
+            touch(&path);
+            return Ok(());
+        }
+        let shard = path.parent().expect("cache path has a parent");
+        fs::create_dir_all(shard).map_err(|e| CliError::from(e).writing(&path, WriteTo::Cache))?;
+        let tmp = shard.join(format!(
+            ".tmp-{}-{}",
+            std::process::id(),
+            TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let written = |e: std::io::Error| CliError::from(e).writing(&path, WriteTo::Cache);
+        let r = (|| {
+            let mut f = File::create(&tmp).map_err(written)?;
+            let mut hasher = Hash::blob_hasher();
+            client.get_blob_with(h, &mut |piece| {
+                heard();
+                hasher.update(piece);
+                std::io::Write::write_all(&mut f, piece).map_err(written)
+            })?;
+            if hasher.finish() != *h {
+                return Err(CliError::server(format!(
+                    "blob content does not match hash {h}; refusing to cache"
+                ))
+                .retryable(false));
+            }
+            drop(f);
+            fs::rename(&tmp, &path).map_err(written)
+        })();
+        if r.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        r
     }
 
     /// Cached bytes, downloading (and verifying) on a miss.
@@ -387,17 +459,6 @@ impl Cache {
             return Ok(d);
         }
         let data = client.get_blob(h)?;
-        self.put(h, &data)?;
-        Ok(data)
-    }
-
-    /// [`fetch`](Self::fetch), giving a download up to `timeout`
-    /// ([`Client::get_blob_within`]).
-    pub fn fetch_within(&self, client: &Client, h: &Hash, timeout: Duration) -> Result<Vec<u8>> {
-        if let Some(d) = self.get(h) {
-            return Ok(d);
-        }
-        let data = client.get_blob_within(h, timeout)?;
         self.put(h, &data)?;
         Ok(data)
     }

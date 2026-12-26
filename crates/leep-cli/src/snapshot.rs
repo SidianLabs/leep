@@ -201,7 +201,7 @@ fn plan_batches(blobs: &[(Hash, usize)], cap: usize) -> Vec<&[(Hash, usize)]> {
 }
 
 /// The time one attempt at a batch of `bytes` may take: the per-blob
-/// download rule (`materialize::blob_timeout`), 30 s plus the body at
+/// download rule this was modelled on, 30 s plus the body at
 /// 32 KiB/s, capped at the client's 300 s. A resend after a dropped
 /// connection or a 503 (`Client::put_blob_batch`) gets it again, so a
 /// batch as a whole can take longer. A full 8 MiB batch gets 286 s, so with

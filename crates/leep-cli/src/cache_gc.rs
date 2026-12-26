@@ -4,7 +4,8 @@
 //! Prune deletes only regular files it recognizes inside the cache
 //! directory: blobs (`xx/<62 hex>`), changesets (`changesets/xx/<62
 //! hex>`), abandoned temporary files (`.tmp-*`, older than
-//! [`TMP_GRACE`]) and registry entries of working copies that are gone. It
+//! [`TMP_GRACE`], or any with `--all`) and registry entries of working
+//! copies that are gone. It
 //! never follows a symbolic link and never removes a directory, so a
 //! command writing into a shard at the same moment never loses it, and
 //! nothing outside the cache, a working copy's files included, is touched.
@@ -24,7 +25,9 @@ use crate::error::Result;
 use crate::state::{State, DIR};
 
 /// A temporary file younger than this may still be written by a process
-/// that does not take the lock (an older `leep`, the MCP server).
+/// that does not take the lock (an older `leep`, the MCP server). `--all`
+/// takes them anyway: it is asked for when the disk is full, often of
+/// temporaries a failed write left; such a writer fails that one write.
 pub const TMP_GRACE: Duration = Duration::from_secs(3600);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -284,8 +287,8 @@ pub fn prune(cache: &Cache, opts: &PruneOptions) -> Result<PruneReport> {
     let mut doomed = vec![false; entries.len()];
     for (i, e) in entries.iter().enumerate() {
         doomed[i] = match e.kind {
-            Kind::Tmp => e.age(now) >= TMP_GRACE,
             _ if opts.all => true,
+            Kind::Tmp => e.age(now) >= TMP_GRACE,
             _ => !needed.holds(&e.kind) && e.age(now) >= opts.older_than,
         };
     }
@@ -539,7 +542,7 @@ mod tests {
     }
 
     #[test]
-    fn all_empties_the_cache_but_keeps_fresh_temporaries_and_the_registry() {
+    fn all_empties_the_cache_temporaries_too_but_keeps_the_registry() {
         let dir = tempfile::tempdir().unwrap();
         let wc = tempfile::tempdir().unwrap();
         let c = Cache::new(dir.path());
@@ -563,8 +566,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!((r.removed, r.remaining), (1, 0));
-        assert!(!c.path(&h).exists() && !stale.exists());
-        assert!(fresh.exists() && foreign.exists() && shard.is_dir());
+        assert!(!c.path(&h).exists() && !stale.exists() && !fresh.exists());
+        assert!(foreign.exists() && shard.is_dir());
         assert_eq!(status(&c).unwrap().working_copies.len(), 1);
     }
 
