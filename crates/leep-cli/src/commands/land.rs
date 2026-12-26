@@ -320,10 +320,11 @@ pub fn run(ctx: &mut Ctx, args: &LandArgs) -> Result<i32> {
             }
             if !ctx.json {
                 // Reviews come up only where the target asks for them; a
-                // server that does not say is taken to.
+                // server that does not say is taken to. Asked once and
+                // briefly: the files are written, and this is only words.
                 let reviewed = ctx
                     .client
-                    .review_status(&base, &target_ref)
+                    .review_status_once(&base, &target_ref, crate::client::NOTICE_TIMEOUT)
                     .map_or(true, |st| st.review_required != Some(false));
                 outln!(
                     "Cannot land cleanly: {} conflict{} against {} on {target_ref}",

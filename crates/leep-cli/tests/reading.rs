@@ -577,6 +577,36 @@ fn conflict_markers_drop_an_empty_base_and_explain_the_sections() {
         "{report}"
     );
     assert!(!report.to_lowercase().contains("review"), "{report}");
+
+    // A slow server: asked once, briefly, and no answer is taken as
+    // reviews required.
+    let mock = Mock::start();
+    let b = conflict(&leep, &mock, "");
+    {
+        let mut d = mock.data.lock().unwrap();
+        d.diff3 = true;
+        d.review_required = Some(false);
+        d.review_status_delay = Some(std::time::Duration::from_secs(20));
+        d.requests.clear();
+    }
+    let start = std::time::Instant::now();
+    let out = leep.run(b.path(), &["land"]);
+    assert_eq!(out.status.code(), Some(5));
+    assert!(start.elapsed() < std::time::Duration::from_secs(15));
+    assert!(
+        text(&out.stdout).contains("\nReviews of "),
+        "{}",
+        text(&out.stdout)
+    );
+    let asked = mock
+        .data
+        .lock()
+        .unwrap()
+        .requests
+        .iter()
+        .filter(|r| r.contains("/review-status"))
+        .count();
+    assert_eq!(asked, 1);
 }
 
 /// `leep commit` warns about a file holding a whole conflict, as a
