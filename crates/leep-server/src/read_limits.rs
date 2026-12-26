@@ -431,13 +431,15 @@ impl ReadLimits {
 /// `GET /v1/refs/{name}/checks` and `.../culprits` (ADR 0091) walk a ref's
 /// first-parent chain and log with ancestry checks, and `.../overlaps`
 /// (ADR 0140) diffs the ref against its fork and checks ancestry of the
-/// refs it names: history walks, limited like a filtered log. A ref whose
+/// refs it names: history walks, limited like a filtered log, and so does
+/// `/v1/review-refs`, which checks ancestry of each ref it names. A ref whose
 /// own name ends so is limited too, which costs nothing but a permit.
 fn is_ref_history_walk(path: &str) -> bool {
-    path.starts_with("/v1/refs/")
-        && ["/checks", "/culprits", "/overlaps"]
-            .iter()
-            .any(|s| path.ends_with(s))
+    path == "/v1/review-refs"
+        || (path.starts_with("/v1/refs/")
+            && ["/checks", "/culprits", "/overlaps"]
+                .iter()
+                .any(|s| path.ends_with(s)))
 }
 
 /// Whether `path` is a line log, `/v1/log/{id}/lines` (ADR 0144): blame's
@@ -687,6 +689,7 @@ mod tests {
             (Method::GET, "/v1/last-change/x?path=a.txt", "log_filtered"),
             (Method::GET, "/v1/refs/main/checks", "log_filtered"),
             (Method::GET, "/v1/refs/review/x/overlaps", "log_filtered"),
+            (Method::GET, "/v1/review-refs?path=a", "log_filtered"),
             (Method::POST, "/v1/context", "search"),
             (Method::POST, "/v1/land/check", "land_check"),
             (

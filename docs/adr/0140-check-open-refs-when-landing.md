@@ -1,6 +1,7 @@
 # 0140. Check open review refs when landing
 Status: Accepted. Amended 2026-12-25: `count` holds how many files the
-refs share ("Decision").
+refs share ("Decision"). Amended 2026-12-26: `GET /v1/review-refs` names
+the open refs that change a path ("Which refs change a path").
 Date: 2026-12-24
 
 ## Context
@@ -128,3 +129,55 @@ A file the default ref has exactly as the other ref has it is left out
 even while the asker changes it too: the asker's land then meets that
 content on the default ref, as a conflict or a merge, so the overlap is
 no longer with work in flight.
+
+## Which refs change a path (amendment of 2026-12-26)
+`leep who <path>` names the sessions working on a path, but not the review
+refs that change it, though the overlap cache already holds each ref's
+changed paths. `GET /v1/review-refs?path=p&limit=n` answers them from the
+same cache, by the same rules:
+
+- **Named.** Every `review/` ref the cache holds at its current head,
+  moved in the last 14 days, whose changed paths hold `p` or a path below
+  it (`p/...`; a neighbour that only starts with `p` is not below it), the
+  most recently moved first, at most `limit` (20 by default, at most 200).
+  Each with its head, who last moved it (`actor`), when (`moved_at`), up to
+  five of its files there (`paths`) and how many (`count`). A ref not held
+  yet is queued as for the notices, and the answer says `pending`; so does
+  a ref that moved between the listing and its check.
+- **Left out.** As for the notices: a ref the default ref holds (found by
+  `Repo::merge_bases`, and then remembered as such until it moves), and a
+  ref whose every file there the default ref's head already has as the ref
+  has it. The comparison is as above, but with a limit of its own: up to
+  1,000 files per answer, so one large directory does not leave the other
+  refs uncompared. A file past it, or not read in time, is named and
+  counted in the entry's `uncompared`, so `count` is then an upper bound.
+  A ref or file `may_read` refuses is left out without a word, and not
+  counted in `more` or `cut` either; what is compared and kept is the same
+  for every caller, and only what goes out is filtered. A ref landed on the
+  default ref only as a squash is held only once `squash-held-complete-v1`
+  is set; until `leep-server index-squash-holds` has run (OPERATIONS.md),
+  such a ref is left out while the default ref's file is the ref's, and
+  named again once the default ref changes that file afterwards.
+- **Never left out silently.** Refs are checked, past `limit` too, until
+  500 ms after the answer began, like `GET /v1/refs/{name}/overlaps`, so a
+  landed ref past the limit is found held and drops out. `more` counts the
+  open refs past `limit`, the refs not reached in time and the refs whose
+  check failed; none is named unchecked. A ref whose paths were cut at
+  2,000 may hide files at or below `p` when its last kept path sorts before
+  the last possible one there (`p` followed by `0`, the character after
+  `/`); it is counted in `cut` and its entry marked `cut`, whether it is
+  named, its kept files there are all as on the default ref, or it has
+  none there, but not when the default ref holds it. `cut` is apart from
+  `pending`, since asking again does not change it. Refs past the 14 days,
+  or not yet worked out, are not counted there; the second shows as
+  `pending`.
+- **Cached by the heads.** Each answer per (path, ref head, default ref
+  head) is kept once every file was compared and while it holds at most 64
+  files, at most 4,096 answers, all dropped past that; a held ref's answer
+  stays until it moves.
+- It counts against the `log_filtered` read class, and the server lists
+  `review-refs` in its features. The caller is not told apart: the CLI
+  marks the working copy's own ref `(this ref)` and a ref last moved by
+  its own principal, and hides nothing. While the answer is `pending` the
+  CLI asks once more within its 2 s and then says so. An older server, an
+  error or no answer in 2 s leaves `leep who` as it was.

@@ -42,6 +42,7 @@ pub const FEATURES: &[&str] = &[
     api::FEATURE_REVIEW_REQUESTS_ME,
     FEATURE_VERSION_HEADERS,
     api::FEATURE_LINE_LOG,
+    api::FEATURE_REVIEW_REFS,
 ];
 
 /// [`FEATURES`] as one header value.
