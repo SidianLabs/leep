@@ -763,8 +763,10 @@ skipped, so the next source gets its turn.
 
 `leep review request --to NAME` prints, for each reviewer, the principal's
 live sessions with their keys (any of them reads the same inbox), or
-``principal "NAME" has no live session: the request waits in its inbox
-...`` so a request to a name nobody is working under is visible at once.
+``principal "NAME" has nothing open in Leep now: the request waits until
+whoever uses that token runs `leep review inbox` ...`` so a request to a
+name nobody is working under is visible at once. The words fit a person
+and an agent alike: the server does not say which a principal is.
 
 ### Notices
 

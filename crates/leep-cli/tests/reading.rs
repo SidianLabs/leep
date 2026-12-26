@@ -1225,3 +1225,41 @@ fn commit_and_amend_read_the_message_from_a_file_or_stdin() {
     assert!(out.status.success());
     assert_eq!(message(&text(&out.stdout)), kept);
 }
+
+/// On a target that requires no review, `review show` says so once and
+/// lists each path once, with its counts; `--diff` adds only the diff.
+#[test]
+fn review_show_lists_each_path_once_where_no_review_is_required() {
+    let leep = Leep::new();
+    let mock = Mock::start();
+    mock.seed(
+        None,
+        &[
+            ("a.txt", "one\n", FileKind::Regular),
+            ("b.txt", "two\n", FileKind::Regular),
+        ],
+        &[],
+    );
+    let wc = init(&leep, &mock);
+    std::fs::write(wc.path().join("a.txt"), "one\nmore\n").unwrap();
+    std::fs::write(wc.path().join("b.txt"), "2\n").unwrap();
+    leep.ok(wc.path(), &["commit", "-m", "both"]);
+    let id = head_of(&leep, wc.path()).to_string();
+    mock.data.lock().unwrap().review_required = Some(false);
+    for extra in [None, Some("--diff")] {
+        let mut args = vec!["review", "show", &id[..12]];
+        args.extend(extra);
+        let out = leep.ok(wc.path(), &args);
+        let page = out.split("\ndiff --git").next().unwrap();
+        for (path, delta) in [("a.txt", "+1 -0"), ("b.txt", "+1 -1")] {
+            let lines: Vec<&str> = page
+                .lines()
+                .filter(|l| l.starts_with("  ") && l.split_whitespace().nth(1) == Some(path))
+                .collect();
+            assert_eq!(lines.len(), 1, "{extra:?} {path}: {out}");
+            assert!(lines[0].contains(delta), "{extra:?}: {out}");
+        }
+        assert_eq!(page.matches("requires no review").count(), 1, "{out}");
+        assert!(page.contains("\ndiff: leep diff "), "{out}");
+    }
+}

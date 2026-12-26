@@ -598,7 +598,40 @@ pub fn status_lines_with(
     onto: Option<ChangesetId>,
     reasons: &[(String, String)],
 ) -> Vec<String> {
-    let mut out = vec![format!(
+    let (mut out, tail) = status_parts(resp, onto, reasons);
+    // Measured as shown, escaped, so the columns line up.
+    let width = resp
+        .paths
+        .iter()
+        .map(|p| one_line(p.path.as_str()).chars().count())
+        .max()
+        .unwrap_or(0);
+    if !landed(resp) {
+        for p in &resp.paths {
+            let (state, why) = path_state(p);
+            out.push(one_line(&format!(
+                "  {state:<8} {:<width$}  {why}",
+                one_line(p.path.as_str())
+            )));
+        }
+        if resp.paths.is_empty() {
+            out.push("  (no changed paths)".into());
+        }
+    }
+    out.extend(tail);
+    out
+}
+
+/// What `review status` says above the paths' lines (the verdict, and that
+/// reviews decide nothing more or that none is needed) and below them
+/// (reasons, origins, a refusal, the diff), so `review show` can put its
+/// own path lines between.
+pub fn status_parts(
+    resp: &ReviewStatusResponse,
+    onto: Option<ChangesetId>,
+    reasons: &[(String, String)],
+) -> (Vec<String>, Vec<String>) {
+    let mut top = vec![format!(
         "changeset {} on {}: {}",
         short(resp.changeset),
         resp.target_ref,
@@ -611,43 +644,26 @@ pub fn status_lines_with(
             "not approved".into()
         }
     )];
-    // Measured as shown, escaped, so the columns line up.
-    let width = resp
-        .paths
-        .iter()
-        .map(|p| one_line(p.path.as_str()).chars().count())
-        .max()
-        .unwrap_or(0);
     if landed(resp) {
         // What each path would need no longer decides anything there; a
         // PENDING line would read as work left to do.
-        out.push(format!(
+        top.push(format!(
             "  reviews decide nothing more on {}: it holds the changeset",
             one_line(&resp.target_ref)
         ));
     } else {
-        out.extend(no_review_required(resp).map(|l| format!("  {l}")));
-        for p in &resp.paths {
-            let (state, why) = path_state(p);
-            out.push(format!(
-                "  {state:<8} {:<width$}  {why}",
-                one_line(p.path.as_str())
-            ));
-        }
-        if resp.paths.is_empty() {
-            out.push("  (no changed paths)".into());
-        }
+        top.extend(no_review_required(resp).map(|l| format!("  {l}")));
     }
-    out.extend(reason_lines(resp, reasons));
+    let mut tail = reason_lines(resp, reasons);
     for o in &resp.origins {
-        out.push(origin_line(resp.changeset, o));
-        out.extend(rebase_note(resp, o, onto));
+        tail.push(origin_line(resp.changeset, o));
+        tail.extend(rebase_note(resp, o, onto));
     }
     if let Some(why) = &resp.refused {
-        out.push(format!("refused: {why}"));
+        tail.push(format!("refused: {why}"));
     }
-    out.push(format!("diff: leep diff {}", short(resp.changeset)));
-    plain(out)
+    tail.push(format!("diff: leep diff {}", short(resp.changeset)));
+    (plain(top), plain(tail))
 }
 
 /// What became of the verdicts on an origin the changeset names
