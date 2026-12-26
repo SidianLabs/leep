@@ -1,6 +1,7 @@
 //! `leep reset`: move the working copy's base. Never touches a server ref.
 
 use std::collections::BTreeMap;
+use std::fs;
 
 use clap::Args;
 use leep_core::outln;
@@ -84,8 +85,10 @@ pub fn run(ctx: &mut Ctx, args: &ResetArgs) -> Result<i32> {
             .iter()
             .partition(|e| e.change != Change::Added || listing.contains_key(&e.path));
         let gone: Vec<String> = gone.into_iter().map(|e| e.path.clone()).collect();
-        let kept: Vec<String> = stay.into_iter().map(|e| e.path.clone()).collect();
+        let mut kept: Vec<String> = stay.into_iter().map(|e| e.path.clone()).collect();
         materialize(ctx, target, args.force)?;
+        // Files a checkout cut off part-way wrote go too (it names them).
+        kept.retain(|p| fs::symlink_metadata(ctx.wc.abs(p)).is_ok());
         (gone, kept)
     } else {
         // Keep the files; only what they are compared against changes. An

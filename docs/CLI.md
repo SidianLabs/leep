@@ -3084,7 +3084,14 @@ server), and once more just before it is written:
   overwrites every file that differs from `ID`, so the error names every
   file that holds neither what it held before nor what the checkout writes:
   copy those elsewhere, run it, then put them back. A checkout run again
-  without `--force` refuses the same way, with the same list.
+  without `--force` refuses the same way, with the same list. One killed
+  part way (a crash, `kill -9`) leaves the files it wrote of `ID`
+  untracked; `leep checkout --force` (or `reset --hard --force`) of another
+  changeset gives what finishing it first would: each file of `ID` the new
+  target lacks that holds `ID`'s content and kind is removed, and named
+  (`removing N files that the cut-off checkout of ID left, as it has them
+  (`leep cat ID PATH` reads one back): ...`); one that differs is kept and
+  named. Before, all of them stayed for the next commit to add.
 - Changed after `merge`, `rebase`, `cherry-pick`, `revert`, `stash apply`,
   `sync` carrying local changes, `land` (the local rebase of a stack that
   conflicts) or `apply` began writing: what the command wrote is put back,

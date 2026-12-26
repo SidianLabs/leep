@@ -384,6 +384,11 @@ fn run(
     } else {
         HashSet::new()
     };
+    let cut_off = if force {
+        cut_off_writes(ctx, &listing, target)?
+    } else {
+        CutOff::default()
+    };
 
     let mut todo: Vec<(&String, &FileInfo)> = Vec::new();
     for (path, info) in &listing {
@@ -529,10 +534,10 @@ fn run(
             folder_in_the_way(&abs, path, &mut going, target, resuming)?;
         }
     }
-    for line in notes {
+    for line in notes.iter().chain(&cut_off.lines()) {
         eprintln!("{line}");
     }
-    if !stale.is_empty() || !todo.is_empty() {
+    if !stale.is_empty() || !todo.is_empty() || !cut_off.remove.is_empty() {
         // Unsaved, the mark is taken back: callers read it as "under way"
         // and would keep the new list for a run that never started.
         let was = ctx.wc.state.materializing.replace(target);
@@ -570,6 +575,16 @@ fn run(
         prune_empty_dirs(&ctx.wc.root, &abs);
         ctx.wc.state.files.remove(&path);
         own.wrote(&path, None);
+    }
+
+    for path in &cut_off.remove {
+        let abs = ctx.wc.abs_for_write(path)?;
+        match fs::remove_file(&abs) {
+            Ok(()) => stats.removed += 1,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        prune_empty_dirs(&ctx.wc.root, &abs);
     }
 
     let progress = Progress::new("checking out", todo.len(), std::io::stderr().is_terminal());
@@ -629,6 +644,103 @@ fn run(
     ctx.wc.state.overlaying = None;
     ctx.wc.state.base = Some(target);
     Ok(stats)
+}
+
+/// Files a checkout cut off part-way wrote that a forced checkout of
+/// another changeset takes away, and those it keeps as changed since.
+#[derive(Debug, Default)]
+struct CutOff {
+    of: Option<ChangesetId>,
+    remove: Vec<String>,
+    edited: Vec<String>,
+}
+
+impl CutOff {
+    fn lines(&self) -> Vec<String> {
+        let Some(of) = self.of else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        if !self.remove.is_empty() {
+            out.push(format!(
+                "removing {} that the cut-off checkout of {of} left, as it has them \
+                 (`leep cat {} PATH` reads one back): {}",
+                count_files(self.remove.len()),
+                short(of),
+                list_paths(&self.remove)
+            ));
+        }
+        if !self.edited.is_empty() {
+            out.push(format!(
+                "keeping {} that {} has with other content or kind, as edits: {}",
+                count_files(self.edited.len()),
+                short(of),
+                list_paths(&self.edited)
+            ));
+        }
+        out
+    }
+}
+
+fn count_files(n: usize) -> String {
+    format!("{n} {}", if n == 1 { "file" } else { "files" })
+}
+
+/// A checkout killed part-way saved nothing after its mark, so the record
+/// still lists the tree it left, and the files it wrote of its own target
+/// (`materializing`) look untracked: a forced checkout of another
+/// changeset would keep them, and the next commit add them. One there that
+/// the new target and the record lack goes if it holds what the cut-off
+/// target has, content and kind: had that checkout finished, it would be
+/// tracked and go just the same, and its bytes are in that changeset. One
+/// that differs is kept. Each write goes through a temporary file and a
+/// rename, so none is found half-written. On a disk that folds case, a path
+/// one of the others' spells the same is that file, and is left to them.
+fn cut_off_writes(
+    ctx: &Ctx,
+    listing: &BTreeMap<String, FileInfo>,
+    target: ChangesetId,
+) -> Result<CutOff> {
+    let Some(of) = ctx.wc.state.materializing.filter(|m| *m != target) else {
+        return Ok(CutOff::default());
+    };
+    let root = &ctx.wc.root;
+    let folded: Option<HashSet<String>> = status::folds_case(root).then(|| {
+        listing
+            .keys()
+            .chain(ctx.wc.state.files.keys())
+            .map(|p| p.to_lowercase())
+            .collect()
+    });
+    let mut out = CutOff {
+        of: Some(of),
+        ..CutOff::default()
+    };
+    for (path, info) in list_files(ctx, &of)? {
+        if listing.contains_key(&path)
+            || ctx.wc.state.files.contains_key(&path)
+            || folded
+                .as_ref()
+                .is_some_and(|f| f.contains(&path.to_lowercase()))
+            || crate::state::linked_parent(root, &path)
+        {
+            continue;
+        }
+        let abs = root.join(&path);
+        let Ok(md) = fs::symlink_metadata(&abs) else {
+            continue;
+        };
+        if !status::is_recordable(&md) {
+            continue;
+        }
+        let found = scan_file(&abs, &md, None)?;
+        if found.content == info.content && same_kind(found.kind, info.kind) {
+            out.remove.push(path);
+        } else {
+            out.edited.push(path);
+        }
+    }
+    Ok(out)
 }
 
 /// What a path held when a checkout made its checks, so the checkout can

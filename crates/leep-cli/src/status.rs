@@ -149,7 +149,7 @@ fn has_tracked_under(files: &BTreeMap<String, FileState>, dir: &str) -> bool {
 /// Only regular files and symlinks can be stored. Sockets, FIFOs and devices
 /// are skipped, as git does: reading a socket fails and opening a FIFO
 /// blocks until a writer appears.
-fn is_recordable(md: &Metadata) -> bool {
+pub(crate) fn is_recordable(md: &Metadata) -> bool {
     md.is_file() || md.file_type().is_symlink()
 }
 
