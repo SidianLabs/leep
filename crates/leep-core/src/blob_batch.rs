@@ -50,6 +50,12 @@ pub const ZSTD_LEVEL: i32 = 1;
 /// would save next to nothing.
 pub const ZSTD_MIN_LEN: usize = 128;
 
+/// The largest window a zstd record's frame may need, as a power of two:
+/// 8 MiB. [`unpack`] refuses a frame that asks for more, so a small frame
+/// cannot make the client allocate the decoder's default of 128 MiB.
+/// [`pack`] at [`ZSTD_LEVEL`] stays far below it, whatever the blob's size.
+pub const ZSTD_WINDOW_LOG_MAX: u32 = 23;
+
 /// One record of an answer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Entry<'a> {
@@ -408,7 +414,8 @@ pub fn pack(data: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// The blob in a zstd record: `frame` must be exactly one zstd frame that
-/// unpacks to exactly `len` bytes. Memory grows with what the frame gives,
+/// needs a window of at most 2^[`ZSTD_WINDOW_LOG_MAX`] bytes and unpacks to
+/// exactly `len` bytes. Memory grows with what the frame gives,
 /// never with `len` alone, and stops one byte past `len`. Any fault is
 /// [`Error::Invalid`]; the caller drops that blob and fetches it raw, as it
 /// would a blob that does not hash to its hash.
@@ -420,9 +427,12 @@ pub fn unpack(frame: &[u8], len: u64) -> Result<Vec<u8>> {
         Ok(_) => return Err(bad("bytes after the frame")),
         Err(_) => return Err(bad("not a whole zstd frame")),
     }
-    let decoder = zstd::stream::read::Decoder::with_buffer(frame)
+    let mut decoder = zstd::stream::read::Decoder::with_buffer(frame)
         .map_err(|e| bad(&e.to_string()))?
         .single_frame();
+    decoder
+        .window_log_max(ZSTD_WINDOW_LOG_MAX)
+        .map_err(|e| bad(&e.to_string()))?;
     let mut out = Vec::new();
     decoder
         .take(len.saturating_add(1))
@@ -799,5 +809,24 @@ mod tests {
         want.extend([0; 8]);
         want.extend([0, 0, 0, 0, 2]);
         assert_eq!(e.finish(), want);
+    }
+
+    /// A frame that asks for a window above 8 MiB is refused before the
+    /// decoder allocates it; a blob above 8 MiB packed by [`pack`] needs no
+    /// such window and comes back.
+    #[test]
+    fn unpack_bounds_the_window() {
+        use std::io::Write;
+        let big = text(9 << 20);
+        let f = pack(&big).unwrap();
+        assert_eq!(unpack(&f, big.len() as u64).unwrap(), big);
+        let mut enc = zstd::stream::write::Encoder::new(Vec::new(), 1).unwrap();
+        enc.window_log(ZSTD_WINDOW_LOG_MAX + 1).unwrap();
+        enc.write_all(&big).unwrap();
+        let wide = enc.finish().unwrap();
+        // A decoder without the bound reads it.
+        assert_eq!(zstd::stream::decode_all(&wide[..]).unwrap(), big);
+        let e = unpack(&wide, big.len() as u64).unwrap_err().to_string();
+        assert!(e.contains("too much memory"), "{e}");
     }
 }

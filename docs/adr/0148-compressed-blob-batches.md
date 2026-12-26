@@ -53,8 +53,9 @@ window limits are left out.
 | each answer L3, 66 MB | 1.6 s (floor 4.3 s) | 6.3 s | 28 s |
 
 For A, the same rows give 0.4 / 2.0 / 9.2 s and 0.3 / 0.8 / 3.2 s.
-Source code shrinks 3 to 6 times. Slow links gain about 5 times, and a
-fast LAN gains nearly nothing.
+These are the estimates the design was made on; the measured figures
+follow the decision. Source code shrinks 3 to 6 times. Slow links gain
+about 5 times, and a fast LAN gains nearly nothing.
 
 ## Decision
 
@@ -93,7 +94,11 @@ a busy server spends bytes, never a wait or a 503.
 
 ### 4. The client
 The decoder hands a `0x03` record on as it does a blob, and `blob_batch::unpack`
-checks it. The frame must be exactly one zstd frame with nothing after it.
+checks it. The frame must be exactly one zstd frame with nothing after it,
+needing a window of at most 8 MiB (window log 23): the decoder's default
+would let a small frame make the client allocate 128 MiB, once per batch
+in flight. `pack` at level 1 uses a far smaller window, whatever the size
+of the blob.
 It must unpack to exactly the stated length. Memory grows with what the
 frame yields, never with the stated length alone, and unpacking stops one
 byte past it. The client also refuses, without unpacking, a record that
@@ -112,6 +117,55 @@ before. A new client never names `zstd` to an old server, and an old
 server would ignore the field anyway and answer version 1, which the client
 reads. No stored object, hash or existing field changes. Version 1's
 golden bytes are unchanged, and version 2 has its own.
+
+## Measured after step 1
+The same two trees, with release builds, on a local scratch server over
+loopback, with a fresh cache for each clone. Before is main as it was; after
+is step 1.
+
+Bytes of a clone (response bodies, counted at a proxy). There were no
+per-blob `GET`s in any clone:
+
+| | before | after | batches before → after |
+|---|---|---|---|
+| A | 22.50 MB | 7.55 MB (3.0×) | 22.26 → 7.31 MB, 6 answers |
+| B | 512.66 MB | 96.61 MB (5.3×) | 507.31 → 91.26 MB, 76 answers |
+
+An old client against the new server, and a new client against the old
+server, sent exactly the bytes of before, and both cloned.
+
+Clone time and CPU on loopback, with no bandwidth limit (3 runs each; CPU
+is user plus system):
+
+| | wall | client CPU | server CPU |
+|---|---|---|---|
+| A before | 0.19–0.22 s | 0.25 s | 0.03–0.15 s |
+| A after | 0.26–0.30 s | 0.32 s | 0.17–0.31 s |
+| B before | 3.82–3.95 s | 4.7 s | 2.0–2.2 s |
+| B after | 4.76–5.01 s | 5.8 s | 3.9–4.3 s |
+
+Compression sits on the critical path, so with no bandwidth limit a clone
+of B takes about 1 s longer, and each clone costs the server about twice
+the CPU. With the measured bytes, the calculated times of B at 1000, 100
+and 20 Mbit/s with a 40 ms round trip are 5.1, 42 and 206 s before, and
+1.8, 8.7 and 40 s after. At 1000 Mbit/s the local floor decides instead:
+3.9 s before, 4.9 s after.
+
+Eight at once, on a machine of 8 cores (4 compression permits). Eight
+clients asked for all of B at the same moment, as the CLI does (lists of
+1024 hashes, 4 in flight, asking again for what was left out). This was a
+replay without a checkout, because 8 working copies and caches of B do not
+fit the test machine's disk.
+
+| B, 8 clients | wall for all | bytes each | server CPU |
+|---|---|---|---|
+| before | 4.00 s | 507.3 MB | 6.1 s |
+| after | 2.57 s | 329.3 MB | 12.0 s |
+
+About 57% of the answers went raw, because their reads found no permit
+free. Nothing waited, and nothing was refused. Eight real clones of A at
+once took 0.47 s before and 0.51 s after, with 0.56 and 1.02 s of server
+CPU.
 
 ## Step 2, not built: sending stored frames as they are
 Land and upload packs store each blob as one whole zstd frame at level 1
@@ -143,8 +197,12 @@ load decides whether it is worth that.
   compressed, and this change adds none.
 
 ## Consequences
-- A clone over a slow link sends 3 to 6 times fewer bytes for source code.
-- A server spends up to half its cores compressing batch answers, and
-  sends raw when they are busy.
+- A clone of a source tree sends 3 to 5 times fewer bytes (measured: 3.0
+  and 5.3 times).
+- Each clone costs the server about twice the CPU. With no bandwidth limit,
+  a clone of B takes about 1 s longer (3.9 s against 4.9 s).
+- A server spends up to half its cores compressing batch answers, and sends
+  raw records when they are busy. Under 8 clients at once, more than half
+  the answers went raw. Step 2 would remove most of that CPU.
 - Uploads are still raw. Compressing them, and storing the client's frames
   as they are, would need its own ADR.

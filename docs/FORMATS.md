@@ -1947,7 +1947,8 @@ when empty; a server ignores names it does not know). A server that lists
 | zstd record | `0x03`, hash (32), blob length (`u64` big-endian), frame length (`u64` big-endian), one zstd frame |
 
 A `0x03` record in a version 1 answer is an unknown tag. The frame must be
-exactly one zstd frame that unpacks to exactly the blob length, with
+exactly one zstd frame that needs a window of at most 8 MiB (window log 23,
+`ZSTD_WINDOW_LOG_MAX`) and unpacks to exactly the blob length, with
 nothing after it (`blob_batch::unpack`). A client drops a record that
 fails this, and only that record, and fetches its blob with
 `GET /v1/blobs/{hash}`, which is unchanged and always raw. The server packs

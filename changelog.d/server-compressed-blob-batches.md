@@ -10,4 +10,5 @@
   record within its stated length and checks its hash as before. A record
   that does not unpack exactly is dropped, and its blob is fetched raw with
   `GET /v1/blobs/{hash}`. Older clients and older servers see no change.
-  Source trees measured 3 to 6 times fewer bytes on the wire.
+  A clone of a source tree measured 3 to 5 times fewer bytes on the wire,
+  for about twice the server CPU.
