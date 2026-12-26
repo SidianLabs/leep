@@ -65,7 +65,10 @@ pub fn added_paths(plan: &Plan) -> Vec<String> {
 /// List the conflicts a plan wrote. `other` is the changeset whose side was
 /// not kept, so `leep cat` can show it.
 pub fn print_conflicts(plan: &Plan, other: ChangesetId, labels: &Labels) {
-    use super::checkout::{conflict_line, path_arg};
+    use super::checkout::{conflict_line, followed_line, path_arg};
+    for f in &plan.followed {
+        outln!("{}", followed_line(f));
+    }
     for p in &plan.conflicts {
         outln!("{}", conflict_line(p, "markers written"));
     }

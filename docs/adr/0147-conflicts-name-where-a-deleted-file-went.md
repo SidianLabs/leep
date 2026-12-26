@@ -1,5 +1,5 @@
 # 0147. Conflicts name where a deleted file went
-Status: Accepted (step 1 built; step 2 decided, not built)
+Status: Accepted (step 1 built; step 2: the follow built, `resolve --into` decided, not built)
 Date: 2026-12-26
 
 ## Context
@@ -72,20 +72,53 @@ Step 1 (built):
   `sides.deleted`, and plain resolve works as before there; an older leep
   ignores the field.
 
-Step 2 (decided, not built): the client follows the rename. In
-`overlay::plan_conflicts`, for a conflict with an exact or kind-only
-`renamed`, it merges the base, the target and the changed text with
-`leep_core::text_merge`, writes the result at the target and removes the
-old path; markers make it an ordinary text conflict there. A similar
-match is named but not followed without `leep resolve --into TARGET
-PATH`. The result is the user's own commit, judged by the land policy on
-its real paths. Where `also` is not zero, the follow says that other files
-match as well.
+Step 2, the follow (built): the client follows the rename, in
+`overlay::plan_conflicts`, which every client stop goes through (merge,
+cherry-pick, revert, land, restack, sync, stash). A conflict is followed
+only where nothing else could have been meant:
+- `renamed` is exact, the search finished, and `also` is 0: with another
+  file of the same content, `to` is only the first in path order, and the
+  change could go into the wrong file unseen;
+- the base content is not empty: two empty files (an `__init__.py`) are
+  equal without being one file;
+- no other conflict of the answer names the same `to` or is at it (on a
+  disk that ignores case, names that differ only in case count as the
+  same, so a follow to `b.txt` does not meet a conflict at `B.txt` in one
+  file), and `to` is in the sparse prefixes;
+- what the plan writes at `to` still holds the base's content, checked on
+  the client.
+The move's file then is the base, so the three-way merge of the file is
+the changing side's file, binary or not: it is written at `to` and the
+old path is removed; a kind changed on one side is kept, on both sides it
+is not followed. A followed path is no longer a conflict: it is named on
+its own line (`F a.txt -> b.txt`) and in `followed` in `--json`. When every
+conflict of a stop was followed, an operation that waits for a commit
+(merge, cherry-pick, revert, land, restack) still exits 5 with
+`conflicted_count` 0; its first line says what happened ("Merged X without
+conflicts left: 1 file followed to where it was moved", "Not landed yet:
+..., to check first") rather than "Cannot ... 0 conflicting", and it says
+to check the new path, then commit; `sync`
+and `stash apply` end with exit 0, and `stash pop` keeps the stash, since
+the change went to another file than the one it was stashed from. The
+result is the user's own commit, judged by the land policy on its real
+paths. The writes go through the same journal and guards as every other
+write of the stop, so an abort undoes a follow, and a file in the way at
+`to` stops the command. A rename only in case on a disk that ignores case
+is one file there, and the overlay writes it as it writes any such rename.
+Every other match is named as in step 1, not followed.
+
+Step 2, `leep resolve --into TARGET PATH` (decided, not built): writes the
+merge of PATH's base, TARGET as it is on disk and the changing side's file
+at TARGET (markers make it an ordinary text conflict there), removes
+PATH, and keeps a copy of both first (ADR 0146). The hint that names it
+comes with it.
 
 Two sides renaming one file to different names (merged today as two
 copies) gets its own ADR.
 
 ## Consequences
+- An unchanged move against a change needs no one's choice: the change
+  lands where the file is now, and the commit records it there.
 - A plain `leep resolve` on every listed path no longer drops a change in
   silence; scripts get exit 5 and a message naming the choices instead.
 - Clean merges and lands do not run the search. A conflict of this kind

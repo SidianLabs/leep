@@ -181,6 +181,58 @@ pub struct Plan {
     /// A land resolution: recorded in the same save as `sparse` and the
     /// files, so the record never stands without its operation.
     pub land: Option<crate::state::ResolvingLand>,
+    /// Conflicts followed to where the other side moved the file: no
+    /// longer conflicts, their change written at the new path.
+    pub followed: Vec<Followed>,
+}
+
+/// A conflict where one side moved the file and the other changed it, which
+/// the plan followed (ADR 0147, step 2): the change is written at `to` and
+/// `path` is gone, as a merge of the two would have it.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct Followed {
+    pub path: String,
+    pub to: String,
+    /// For the line that says who moved it and whose change went there.
+    #[serde(skip)]
+    pub sides: ConflictSides,
+}
+
+/// What following conflict `c` writes at its `renamed.to`, where `mover`
+/// is what the plan writes there now; `None` where it is not followed.
+/// Only an exact move is followed, and only where nothing else could have
+/// been meant: the move's file still holds the base's content, the search
+/// found no other file with it (`also`), and the base is not empty (two
+/// empty files are equal without being one file). The mover's file is then
+/// the base, so the three-way merge of the file is the changing side's
+/// file; a kind changed on one side is kept, on both it is not followed.
+fn follow(c: &Conflict, mover: Option<&Want>) -> Option<Want> {
+    let r = c.renamed.as_ref()?;
+    if !c.deletes_against_change() || c.rename_unsearched || !r.exact || r.also != 0 {
+        return None;
+    }
+    let base = c.base.as_ref()?;
+    let changed = c.ours.as_ref().or(c.theirs.as_ref())?;
+    if base.size == 0 || base.content == Hash::of_blob(b"") {
+        return None;
+    }
+    let Some(Want::File { content, kind, .. }) = mover else {
+        return None;
+    };
+    if *content != base.content {
+        return None;
+    }
+    let kind = match (*kind == base.kind, changed.kind == base.kind) {
+        (true, _) => changed.kind,
+        (false, true) => *kind,
+        (false, false) if *kind == changed.kind => *kind,
+        (false, false) => return None,
+    };
+    Some(Want::File {
+        content: changed.content,
+        kind,
+        size: changed.size,
+    })
 }
 
 /// The way past a file in the way of `plan` at `p`.
@@ -245,6 +297,7 @@ pub fn plan(ctx: &Ctx, change: ChangesetId, onto: ChangesetId, labels: &Labels) 
                 again: None,
                 sparse: None,
                 land: None,
+                followed: Vec::new(),
             })
         }
         RebaseResponse::Conflicts {
@@ -342,8 +395,47 @@ pub fn plan_conflicts(
     let mut conflicts = Vec::new();
     let mut unmerged = Vec::new();
     let mut sides = BTreeMap::new();
+    let mut followed = Vec::new();
+    // A move is followed only to a path no other conflict of this answer
+    // names or is at: two changes must not meet in one file unseen. Where
+    // the disk ignores case, names that differ only in case are one file.
+    let fold = status::folds_case(&ctx.wc.root);
+    let key = |p: &str| {
+        if fold {
+            p.to_lowercase()
+        } else {
+            p.to_string()
+        }
+    };
+    let at: Vec<(String, String)> = found
+        .iter()
+        .map(|c| (key(c.path.as_str()), c.path.to_string()))
+        .collect();
+    let mut named: BTreeMap<String, usize> = BTreeMap::new();
+    for r in found.iter().filter_map(|c| c.renamed.as_ref()) {
+        *named.entry(key(r.to.as_str())).or_default() += 1;
+    }
     for c in found {
         let path = c.path.to_string();
+        if let Some(to) = c.renamed.as_ref().map(|r| r.to.to_string()) {
+            // The conflict's own path may be `to` in another case: a rename
+            // only in case, one file on such a disk, followed as such.
+            let k = key(&to);
+            let alone =
+                named.get(&k) == Some(&1) && !at.iter().any(|(ak, ap)| *ak == k && *ap != path);
+            if alone && ctx.wc.in_scope(&to) {
+                if let Some(w) = follow(&c, want.get(&to)) {
+                    want.insert(to.clone(), w);
+                    want.remove(&path);
+                    followed.push(Followed {
+                        path,
+                        to,
+                        sides: sides_of(&c, labels, keep),
+                    });
+                    continue;
+                }
+            }
+        }
         sides.insert(path.clone(), sides_of(&c, labels, keep));
         let (mine, other) = match keep {
             Keep::Theirs => (&c.theirs, &c.ours),
@@ -382,6 +474,7 @@ pub fn plan_conflicts(
         again: None,
         sparse,
         land: None,
+        followed,
     })
 }
 
@@ -1549,6 +1642,7 @@ pub fn move_to_then(ctx: &mut Ctx, id: ChangesetId, again: Option<&'static str>)
             again,
             sparse: None,
             land: None,
+            followed: Vec::new(),
         },
         None,
     )
@@ -1557,6 +1651,110 @@ pub fn move_to_then(ctx: &mut Ctx, id: ChangesetId, again: Option<&'static str>)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod follows {
+        use super::*;
+        use leep_core::api::ConflictRename;
+
+        const REG: FileKind = FileKind::Regular;
+        const EXE: FileKind = FileKind::Executable;
+
+        fn info(text: &str, kind: FileKind) -> FileInfo {
+            FileInfo {
+                path: RepoPath::new("a.txt").unwrap(),
+                content: Hash::of_blob(text.as_bytes()),
+                kind,
+                size: text.len() as u64,
+            }
+        }
+
+        fn file(text: &str, kind: FileKind) -> Want {
+            Want::from_info(&info(text, kind))
+        }
+
+        /// a.txt moved to b.txt on our side, changed on theirs.
+        fn moved(base: (&str, FileKind), changed: (&str, FileKind)) -> Conflict {
+            let mut c = Conflict::new(
+                RepoPath::new("a.txt").unwrap(),
+                Some(info(base.0, base.1)),
+                None,
+                Some(info(changed.0, changed.1)),
+                None,
+            );
+            c.renamed = Some(ConflictRename {
+                to: RepoPath::new("b.txt").unwrap(),
+                similarity: 100,
+                exact: true,
+                also: 0,
+            });
+            c
+        }
+
+        #[test]
+        fn an_exact_move_takes_the_change() {
+            let c = moved(("old\n", REG), ("new\n", REG));
+            assert_eq!(
+                follow(&c, Some(&file("old\n", REG))),
+                Some(file("new\n", REG))
+            );
+            // The other way round: theirs moved, ours changed.
+            let mut back = c.clone();
+            std::mem::swap(&mut back.ours, &mut back.theirs);
+            assert_eq!(
+                follow(&back, Some(&file("old\n", REG))),
+                Some(file("new\n", REG))
+            );
+        }
+
+        #[test]
+        fn a_kind_changed_on_one_side_is_kept() {
+            let mover_exe = moved(("old\n", REG), ("new\n", REG));
+            assert_eq!(
+                follow(&mover_exe, Some(&file("old\n", EXE))),
+                Some(file("new\n", EXE))
+            );
+            let changer_exe = moved(("old\n", REG), ("new\n", EXE));
+            assert_eq!(
+                follow(&changer_exe, Some(&file("old\n", REG))),
+                Some(file("new\n", EXE))
+            );
+            let both_same = moved(("old\n", REG), ("new\n", EXE));
+            assert_eq!(
+                follow(&both_same, Some(&file("old\n", EXE))),
+                Some(file("new\n", EXE))
+            );
+            let both = moved(("old\n", REG), ("new\n", FileKind::Symlink));
+            assert_eq!(follow(&both, Some(&file("old\n", EXE))), None);
+        }
+
+        #[test]
+        fn nothing_else_is_followed() {
+            let c = moved(("old\n", REG), ("new\n", REG));
+            let mover = file("old\n", REG);
+            // The file at the new path is not the base's any more.
+            assert_eq!(follow(&c, Some(&file("edited\n", REG))), None);
+            assert_eq!(follow(&c, None), None);
+            let text = Want::Text {
+                text: "old\n".into(),
+                kind: REG,
+            };
+            assert_eq!(follow(&c, Some(&text)), None);
+            let mut similar = c.clone();
+            similar.renamed.as_mut().unwrap().exact = false;
+            assert_eq!(follow(&similar, Some(&mover)), None);
+            let mut also = c.clone();
+            also.renamed.as_mut().unwrap().also = 1;
+            assert_eq!(follow(&also, Some(&mover)), None);
+            let mut unsearched = c.clone();
+            unsearched.rename_unsearched = true;
+            assert_eq!(follow(&unsearched, Some(&mover)), None);
+            let empty = moved(("", REG), ("x = 1\n", REG));
+            assert_eq!(follow(&empty, Some(&file("", REG))), None);
+            let mut both_changed = c.clone();
+            both_changed.ours = Some(info("ours\n", REG));
+            assert_eq!(follow(&both_changed, Some(&mover)), None);
+        }
+    }
 
     fn left(path: &str, written: bool, in_base: bool) -> Left {
         Left {
