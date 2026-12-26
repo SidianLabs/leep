@@ -170,6 +170,12 @@ answers computed the old way must not be served for the new semantics.
     held version and 12 MiB per open accumulator. The asked version's own
     lines are counted, not estimated, and a version past the limits is
     not compared and adds nothing.
+  - **Read before anything is reserved.** Outside the budget besides
+    those: the asked version's text, read to count its lines before the
+    estimate (one version per `blame` permit, dropped once counted), and
+    a line-log page's top text, read to check the range before the page
+    reserves, and counted in what it reserves (one version per request,
+    under its `blame` permit).
   - **Small replays take nothing.** A replay estimated at 16 MiB or less
     reserves nothing, so a small blame never queues behind a large one.
     Its diffs run in groups that fit 16 MiB less its window's texts, or

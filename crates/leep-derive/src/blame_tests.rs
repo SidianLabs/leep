@@ -1691,7 +1691,7 @@ async fn an_interrupted_blame_resumes_from_its_checkpoints() {
 
 /// Waits up to ten seconds for `cond`.
 async fn until(what: &str, cond: impl Fn() -> bool) {
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
     while !cond() {
         assert!(std::time::Instant::now() < deadline, "{what}");
         tokio::time::sleep(Duration::from_millis(5)).await;
@@ -2859,9 +2859,9 @@ async fn small_replays_take_nothing_and_large_ones_wait_for_room() {
         let r = r.clone();
         async move { r.blame(top, &rp("big")).await }
     });
-    until("the large blame waits", || r.blame_flights.running() == 1).await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    until("the large blame waits", || r.blame_memory_queued() == 1).await;
     assert!(!large.is_finished());
+    assert_eq!(memory(&r).reserved(), 256 << 20);
     drop(all);
     assert_eq!(large.await.unwrap().unwrap().lines.len(), 200_000);
     assert_eq!(memory(&r).reserved(), 0);
@@ -2921,7 +2921,7 @@ async fn a_wait_for_memory_is_joined_and_ends_when_nobody_waits_or_on_stop() {
         tokio::spawn(async move { r.blame_held(top, &rp("big"), None).await })
     };
     let first = ask(&r);
-    until("the blame waits", || r.blame_flights.running() == 1).await;
+    until("the blame waits", || r.blame_memory_queued() == 1).await;
     let second = ask(&r);
     until("the second joins", || r.blame_flights.joins() == 1).await;
     assert_eq!(r.blame_flights.running(), 1);
@@ -2931,10 +2931,11 @@ async fn a_wait_for_memory_is_joined_and_ends_when_nobody_waits_or_on_stop() {
         r.blame_flights.running() == 0
     })
     .await;
+    assert_eq!(r.blame_memory_queued(), 0);
     assert_eq!(memory(&r).reserved(), 256 << 20);
     // Stopping ends a wait somebody is still waiting on, with a 503.
     let third = ask(&r);
-    until("the blame waits again", || r.blame_flights.running() == 1).await;
+    until("the blame waits again", || r.blame_memory_queued() == 1).await;
     r.stop_blame_waits();
     let got = third.await.unwrap();
     assert!(matches!(got, Err(Error::Refused { .. })), "{got:?}");
@@ -3157,4 +3158,29 @@ async fn short_lines_below_long_ones_are_diffed_in_groups() {
             .unwrap();
         assert_eq!(run.most_groups, 1, "{path}");
     }
+}
+
+/// A reservation queued for room takes whatever is free into the queue and
+/// is served first as memory comes back (tokio's semaphore is fair), so a
+/// smaller one asked for later, which would have fitted what was free,
+/// cannot pass it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_queued_replay_is_not_passed_by_a_smaller_one() {
+    let r = repo_in_memory().with_blame_memory(256 << 20);
+    let most = memory(&r).try_reserve(200 << 20).unwrap();
+    assert!(memory(&r).has_room(50 << 20));
+    let queued = tokio::spawn({
+        let r = r.clone();
+        async move { r.reserve_replay(100 << 20).await }
+    });
+    until("the larger one is queued", || r.blame_memory_queued() == 1).await;
+    assert!(!memory(&r).has_room(50 << 20));
+    assert!(memory(&r).try_reserve(50 << 20).is_none());
+    assert!(memory(&r).try_reserve(1).is_none());
+    drop(most);
+    let weight = queued.await.unwrap().unwrap().expect("a budget");
+    assert_eq!(memory(&r).reserved(), 100 << 20);
+    let later = memory(&r).try_reserve(50 << 20).expect("room once served");
+    drop((weight, later));
+    assert_eq!(memory(&r).reserved(), 0);
 }

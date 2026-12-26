@@ -2872,7 +2872,9 @@ default 1073741824, 1 GiB; `0` turns it off) bounds what large blame
 replays hold together. A replay estimated above 16 MiB reserves its
 estimate for its run; smaller ones take nothing. Either way its diffs run
 in groups that fit what it was allowed, so older versions with far shorter
-lines than the blamed one cost time rather than memory. A detached blame with no
+lines than the blamed one cost the diffs time rather than memory; the
+credits and merge accumulators a replay holds can still pass its estimate
+for such versions, by at most 8 and 12 bytes a line (ADR 0065). A detached blame with no
 room waits, giving its `blame` read permit back while it does; an inline
 one, a line-log page and the warmer do not wait: the first two are refused
 with the class's 503, the warmer skips. A wait ends with 503 when nobody

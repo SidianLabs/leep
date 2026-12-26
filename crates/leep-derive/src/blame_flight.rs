@@ -310,6 +310,8 @@ pub(crate) struct BlameMemory {
     units: u32,
     stopping: AtomicBool,
     stop: Notify,
+    /// Replays queued for room now.
+    queued: AtomicUsize,
 }
 
 /// Memory reserved for one replay, given back when dropped.
@@ -327,6 +329,11 @@ impl Drop for Weight {
 /// How long a refused blame is told to wait before asking again.
 const RETRY_AFTER_MS: u64 = 2000;
 
+/// Why a wait for memory ended without it, as the reader of the answer
+/// sees it: whether the others waiting left or the server is stopping,
+/// asking again is the remedy.
+const NO_MEMORY_IN_TIME: &str = "this blame could not get memory in time";
+
 impl BlameMemory {
     pub(crate) fn new(bytes: u64) -> Self {
         let units =
@@ -337,6 +344,7 @@ impl BlameMemory {
             units,
             stopping: AtomicBool::new(false),
             stop: Notify::new(),
+            queued: AtomicUsize::new(0),
         }
     }
 
@@ -434,27 +442,35 @@ impl Repo {
             return Ok(Some(mem.weight(p)));
         }
         metrics::counter!("leep_blame_memory_waits_total").increment(1);
-        let gone = async {
-            match self.blame_wait.as_deref() {
-                Some(Waiting::Detached { hold, waiters }) => {
-                    waiters.waiting.store(true, Ordering::SeqCst);
-                    if let Some(h) = hold.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                        give_back(h);
-                    }
-                    waiters.all_gone().await
+        let detached = match self.blame_wait.as_deref() {
+            Some(Waiting::Detached { hold, waiters }) => {
+                waiters.waiting.store(true, Ordering::SeqCst);
+                if let Some(h) = hold.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    give_back(h);
                 }
-                _ => std::future::pending().await,
+                Some(waiters)
+            }
+            _ => None,
+        };
+        mem.queued.fetch_add(1, Ordering::SeqCst);
+        let gone = async {
+            match detached {
+                Some(waiters) => waiters.all_gone().await,
+                None => std::future::pending().await,
             }
         };
+        // Both ends are told to the reader, who may have joined just as
+        // the others left: the blame did not get memory in time.
         let got = tokio::select! {
             p = &mut fut => {
                 let p = p.map_err(|_| Error::Other("the blame memory budget closed".into()))?;
                 Ok(Some(mem.weight(p)))
             }
-            _ = gone => Err(mem.refusal("nobody waits for this blame any more")),
-            _ = mem.stopped() => Err(mem.refusal("the server is stopping")),
+            _ = gone => Err(mem.refusal(NO_MEMORY_IN_TIME)),
+            _ = mem.stopped() => Err(mem.refusal(NO_MEMORY_IN_TIME)),
         };
-        if let Some(Waiting::Detached { waiters, .. }) = self.blame_wait.as_deref() {
+        mem.queued.fetch_sub(1, Ordering::SeqCst);
+        if let Some(waiters) = detached {
             waiters.waiting.store(false, Ordering::SeqCst);
         }
         got
@@ -465,5 +481,21 @@ impl Repo {
         if let Some(m) = &self.blame_memory {
             m.stop();
         }
+    }
+
+    /// Blame replays queued for room in the memory budget now (for tests
+    /// that must wait for a blame to be waiting).
+    #[doc(hidden)]
+    pub fn blame_memory_queued(&self) -> usize {
+        self.blame_memory
+            .as_ref()
+            .map_or(0, |m| m.queued.load(Ordering::SeqCst))
+    }
+
+    /// Requests that joined a running detached blame so far; a joiner has
+    /// given its permit back, if it does, before it is counted.
+    #[doc(hidden)]
+    pub fn blame_joins(&self) -> usize {
+        self.blame_flights.joins()
     }
 }
