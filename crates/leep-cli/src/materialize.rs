@@ -596,7 +596,16 @@ fn run(
     // The files of a cut-off checkout that go are in a changeset: not
     // discarded work.
     let discarded = if force {
-        let mut d = discarded_by(&ctx.wc, &seen_dirty, &listing, &stale, &todo, &respelled_as);
+        let folds = status::folds_case(&ctx.wc.root);
+        let mut d = discarded_by(
+            &ctx.wc,
+            &seen_dirty,
+            &listing,
+            &stale,
+            &todo,
+            &respelled_as,
+            folds,
+        );
         d.retain(|p| !cut_off.removed.contains(p));
         d
     } else {
@@ -2049,6 +2058,42 @@ fn left_in_folder(abs: &Path, path: &str, going: &mut Going) -> Result<Option<Ve
     Ok(Some(left))
 }
 
+/// The paths of `todo` where a file found is not an untracked file of its
+/// own: tracked ones, ones status saw, and, where case folds (`folds`), a
+/// new spelling of a tracked file, which the look there finds. That is
+/// either a file this run removes under its old spelling while the folder
+/// still spells it so ([`case_renames`]), or one a cut-off run already
+/// wrote under the new one (`respelled_as`). Where both spellings are in
+/// the folder, as on a file system that keeps case, the file is its own.
+fn not_untracked<'a>(
+    wc: &crate::state::WorkCopy,
+    seen_dirty: &BTreeMap<String, Option<(Hash, FileKind)>>,
+    stale: &'a [String],
+    todo: &[(&'a String, &FileInfo)],
+    respelled_as: &HashSet<&str>,
+    folds: bool,
+) -> HashSet<&'a str> {
+    let untracked = || {
+        todo.iter()
+            .map(|(p, _)| p.as_str())
+            .filter(|p| !wc.state.files.contains_key(*p))
+    };
+    let mut out: HashSet<&str> = match folds {
+        true => pair_spellings(
+            untracked(),
+            stale.iter().map(String::as_str).collect(),
+            &mut Listings::new(&wc.root),
+        )
+        .into_keys()
+        .collect(),
+        false => HashSet::new(),
+    };
+    out.extend(todo.iter().map(|(p, _)| p.as_str()).filter(|p| {
+        wc.state.files.contains_key(*p) || seen_dirty.contains_key(*p) || respelled_as.contains(p)
+    }));
+    out
+}
+
 /// What a forced run throws away: a path status saw changed that it writes
 /// over with other content or removes, and a file status does not see (an
 /// ignored one) where it writes a file the working copy did not track. A
@@ -2060,6 +2105,7 @@ fn discarded_by(
     stale: &[String],
     todo: &[(&String, &FileInfo)],
     respelled_as: &HashSet<&str>,
+    folds: bool,
 ) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for (path, now) in seen_dirty {
@@ -2072,14 +2118,12 @@ fn discarded_by(
             out.push(path.clone());
         }
     }
+    // A new spelling of a tracked file: where case folds, the look there
+    // finds that file, whose edit, if any, is named under its old spelling
+    // above.
+    let skip = not_untracked(wc, seen_dirty, stale, todo, respelled_as, folds);
     for (path, info) in todo {
-        // A new spelling of a tracked file: where case folds, the look
-        // there finds that file, whose edit, if any, is named under its
-        // old spelling above; it is no untracked file of its own.
-        if wc.state.files.contains_key(*path)
-            || seen_dirty.contains_key(*path)
-            || respelled_as.contains(path.as_str())
-        {
+        if skip.contains(path.as_str()) {
             continue;
         }
         let Some(abs) = wc.abs_for_read(path) else {
@@ -3029,12 +3073,14 @@ mod tests {
         }
     }
 
-    /// Where case folds, the target's `read.txt` is the tracked
-    /// `Read.txt` respelled: the look at `read.txt` finds that file. An
-    /// edit to it is named once, under the old spelling; an unedited one,
-    /// whose committed content the write replaces, is not named. Here the
-    /// fold is played by a file at `read.txt` holding what `Read.txt`
-    /// holds, so it runs where case is kept too.
+    /// Where case folds, the target's `read.txt` is the tracked `Read.txt`
+    /// respelled, and the look at `read.txt` finds that file: it is no
+    /// untracked file of its own, whether the folder still spells it
+    /// `Read.txt` (a plain checkout) or a cut-off run already wrote
+    /// `read.txt`. Where the folder holds both, it is. The sets come from
+    /// the code the checkout runs; only the fold itself is given, as a file
+    /// system that keeps case cannot show it. An edit to the file is named
+    /// once, under the old spelling, and an unedited one is not named.
     #[test]
     fn a_respelled_file_is_named_once_under_its_old_spelling_and_only_if_edited() {
         let d = tempfile::tempdir().unwrap();
@@ -3043,11 +3089,10 @@ mod tests {
             serde_json::from_str(r#"{"server":"http://127.0.0.1:1"}"#).unwrap(),
         )
         .unwrap();
-        let committed = Hash::of_blob(b"one\n");
         wc.state.files.insert(
             "Read.txt".into(),
             FileState {
-                content: committed,
+                content: Hash::of_blob(b"one\n"),
                 kind: FileKind::Regular,
                 size: 4,
                 mtime_ns: 1,
@@ -3063,9 +3108,27 @@ mod tests {
         let stale = vec!["Read.txt".to_string()];
         let read = "read.txt".to_string();
         let todo = vec![(&read, &info)];
-        let respelled: HashSet<&str> = ["read.txt"].into();
+        let (old, new) = (d.path().join("Read.txt"), d.path().join("read.txt"));
+        // The checkout's own sets, as it computes them where case folds.
+        let sets = |wc: &crate::state::WorkCopy, resuming: bool| {
+            let gone = pair_respelled(
+                &stale,
+                &listing,
+                &wc.state.files,
+                resuming,
+                &mut Listings::new(d.path()),
+            );
+            let respelled_as: HashSet<String> = gone.into_values().collect();
+            let as_refs: HashSet<&str> = respelled_as.iter().map(String::as_str).collect();
+            let none = BTreeMap::new();
+            not_untracked(wc, &none, &stale, &todo, &as_refs, true).contains("read.txt")
+        };
+
+        // A plain checkout: the folder still says `Read.txt`.
+        fs::write(&old, "one\n").unwrap();
+        assert!(sets(&wc, false), "the old spelling is removed and found");
         for (body, edited) in [("mine\n", true), ("one\n", false)] {
-            fs::write(d.path().join("read.txt"), body).unwrap();
+            fs::write(&old, body).unwrap();
             let seen: BTreeMap<String, Option<(Hash, FileKind)>> = match edited {
                 true => [(
                     "Read.txt".to_string(),
@@ -3074,18 +3137,34 @@ mod tests {
                 .into(),
                 false => BTreeMap::new(),
             };
-            let named = discarded_by(&wc, &seen, &listing, &stale, &todo, &respelled);
+            let named = discarded_by(&wc, &seen, &listing, &stale, &todo, &HashSet::new(), true);
             let want: Vec<String> = match edited {
                 true => vec!["Read.txt".into()],
                 false => Vec::new(),
             };
             assert_eq!(named, want, "edited: {edited}");
-            // Without knowing the respelling, the look took it for an
-            // untracked file of its own.
-            let none = HashSet::new();
-            let before = discarded_by(&wc, &seen, &listing, &stale, &todo, &none);
-            assert!(before.contains(&read), "{before:?}");
         }
+
+        // A cut-off run wrote `read.txt` with what the target has.
+        fs::remove_file(&old).unwrap();
+        fs::write(&new, "two\n").unwrap();
+        assert!(sets(&wc, true), "the new spelling was already written");
+
+        // Both spellings in the folder: `read.txt` is a file of its own,
+        // and the forced write over it is named.
+        fs::write(&old, "one\n").unwrap();
+        fs::write(&new, "mine\n").unwrap();
+        assert!(!sets(&wc, false), "both spellings: its own file");
+        let named = discarded_by(
+            &wc,
+            &BTreeMap::new(),
+            &listing,
+            &stale,
+            &todo,
+            &HashSet::new(),
+            true,
+        );
+        assert_eq!(named, vec!["read.txt".to_string()]);
     }
 
     /// An executable file status saw edited is still "as seen" when nothing
