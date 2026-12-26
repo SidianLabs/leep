@@ -466,7 +466,7 @@ pub const GROUPS: &[(&str, &[&str])] = &[
         "Work",
         &[
             "clone", "init", "checkout", "status", "files", "diff", "commit", "amend", "stash",
-            "restore", "apply", "resolve", "reset", "sync", "land",
+            "saved", "restore", "apply", "resolve", "reset", "sync", "land",
         ],
     ),
     (
