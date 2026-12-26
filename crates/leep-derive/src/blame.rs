@@ -878,6 +878,7 @@ impl Repo {
                     complete: true,
                     replayed: 0,
                     checkpoints: 0,
+                    most_held: 0,
                 });
             }
         }
@@ -886,7 +887,12 @@ impl Repo {
             .await?;
         let (examined, walks, latest) = (graph.examined, graph.walks, graph.latest);
         let (resp, stats) = self.replay_graph(graph, path).await?;
-        let (complete, replayed, checkpoints) = (stats.complete, stats.replayed, stats.checkpoints);
+        let (complete, replayed, checkpoints, most_held) = (
+            stats.complete,
+            stats.replayed,
+            stats.checkpoints,
+            stats.most_held,
+        );
         let resp = match resp {
             Replayed::Cached(blame) => {
                 // The cached blame of the file's newest changer, which is
@@ -906,6 +912,7 @@ impl Repo {
                     complete,
                     replayed,
                     checkpoints,
+                    most_held,
                 });
             }
             Replayed::Fresh(resp) => resp,
@@ -927,6 +934,7 @@ impl Repo {
             complete,
             replayed,
             checkpoints,
+            most_held,
         })
     }
 
@@ -992,6 +1000,9 @@ pub(crate) struct BlameRun {
     /// Checkpoints written.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) checkpoints: usize,
+    /// [`crate::blame_follow::ReplayStats::most_held`].
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) most_held: usize,
 }
 
 /// One diff of consecutive versions, as `(tag, old lines, new lines)`.
@@ -1084,12 +1095,12 @@ pub(crate) fn split_lines(text: &str) -> impl Iterator<Item = &str> {
 /// its credit, the others go to `cs`. Also returns the indexes of the
 /// latter. The one rule for a replayed version and an extended blame
 /// (`blame_warm`), so the rows they write cannot differ.
-pub(crate) fn apply_base(
+pub(crate) fn apply_base<C: Copy>(
     ops: &Ops,
-    from: &[(ChangesetId, u32)],
-    cs: ChangesetId,
-) -> (Vec<(ChangesetId, u32)>, Vec<usize>) {
-    let mut lines: Vec<(ChangesetId, u32)> = Vec::new();
+    from: &[(C, u32)],
+    cs: C,
+) -> (Vec<(C, u32)>, Vec<usize>) {
+    let mut lines: Vec<(C, u32)> = Vec::new();
     let mut mine: Vec<usize> = Vec::new();
     for (tag, old, new) in ops {
         match tag {
