@@ -3150,21 +3150,24 @@ mod tests {
         fs::write(&new, "two\n").unwrap();
         assert!(sets(&wc, true), "the new spelling was already written");
 
-        // Both spellings in the folder: `read.txt` is a file of its own,
-        // and the forced write over it is named.
-        fs::write(&old, "one\n").unwrap();
-        fs::write(&new, "mine\n").unwrap();
-        assert!(!sets(&wc, false), "both spellings: its own file");
-        let named = discarded_by(
-            &wc,
-            &BTreeMap::new(),
-            &listing,
-            &stale,
-            &todo,
-            &HashSet::new(),
-            true,
-        );
-        assert_eq!(named, vec!["read.txt".to_string()]);
+        // Both spellings in the folder, which only a disk that keeps case
+        // can hold: `read.txt` is a file of its own, and the forced write
+        // over it is named.
+        if !status::folds_case(d.path()) {
+            fs::write(&old, "one\n").unwrap();
+            fs::write(&new, "mine\n").unwrap();
+            assert!(!sets(&wc, false), "both spellings: its own file");
+            let named = discarded_by(
+                &wc,
+                &BTreeMap::new(),
+                &listing,
+                &stale,
+                &todo,
+                &HashSet::new(),
+                true,
+            );
+            assert_eq!(named, vec!["read.txt".to_string()]);
+        }
     }
 
     /// An executable file status saw edited is still "as seen" when nothing
