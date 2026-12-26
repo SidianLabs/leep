@@ -143,12 +143,21 @@ pub struct CliError {
     disk_full: bool,
     /// Paths whose uncommitted content a command threw away before it
     /// failed, sorted: named with the error, since nothing else holds them.
-    /// Boxed, as `origin` is, so `Result`s stay small: a thin box.
-    #[allow(clippy::box_collection)]
-    discarded: Option<Box<Vec<String>>>,
+    /// With them, the copy the run kept first. Boxed, as `origin` is, so
+    /// `Result`s stay small.
+    discarded: Option<Box<Discards>>,
     /// Whether the request may have reached the server, for a write whose
     /// outcome then is unknown. Not part of `--json`.
     delivery: Delivery,
+}
+
+/// What a failed command threw away, and the copy it kept of it.
+#[derive(Debug, Default)]
+struct Discards {
+    /// Sorted, without repeats.
+    paths: Vec<String>,
+    /// The copy this run kept (ADR 0146): its `saved` field and line.
+    saved: Option<(serde_json::Value, String)>,
 }
 
 /// Where a write that failed was going.
@@ -401,16 +410,34 @@ impl CliError {
 
     /// Name `paths`, whose uncommitted content the command threw away before
     /// it failed, with the error (on stderr and in `--json`).
-    pub fn with_discarded(mut self, mut paths: Vec<String>) -> Self {
-        paths.extend(self.discarded.take().map(|b| *b).unwrap_or_default());
-        paths.sort();
-        paths.dedup();
-        self.discarded = (!paths.is_empty()).then(|| Box::new(paths));
+    pub fn with_discarded(mut self, paths: Vec<String>) -> Self {
+        if paths.is_empty() {
+            return self;
+        }
+        let d = self.discarded.get_or_insert_with(Box::default);
+        d.paths.extend(paths);
+        d.paths.sort();
+        d.paths.dedup();
+        self
+    }
+
+    /// Name the copy this run kept ([`crate::saved::kept_this_run`]): in
+    /// `--json` as `saved`, on stderr as its line.
+    pub fn with_saved(mut self, saved: Option<(serde_json::Value, String)>) -> Self {
+        if let Some(saved) = saved {
+            self.discarded.get_or_insert_with(Box::default).saved = Some(saved);
+        }
         self
     }
 
     pub fn discarded(&self) -> &[String] {
-        self.discarded.as_deref().map_or(&[], Vec::as_slice)
+        self.discarded
+            .as_deref()
+            .map_or(&[], |d| d.paths.as_slice())
+    }
+
+    fn saved(&self) -> Option<&(serde_json::Value, String)> {
+        self.discarded.as_deref().and_then(|d| d.saved.as_ref())
     }
 
     /// Mark what a failed request says about whether the server got it.
@@ -485,7 +512,8 @@ impl CliError {
     /// for a reused land id, and `refused` for a request the server refused
     /// before doing any work, `held_back`, the kinds of credentials not
     /// sent to this server, and `discarded`, the paths whose uncommitted
-    /// content the command threw away before it failed.
+    /// content the command threw away before it failed, and `saved`, the
+    /// copy it kept of them first.
     pub fn to_json(&self) -> serde_json::Value {
         let mut e = serde_json::json!({
             "code": self.kind.code(),
@@ -517,6 +545,9 @@ impl CliError {
         if !self.discarded().is_empty() {
             e["discarded"] = serde_json::json!(self.discarded());
         }
+        if let Some(saved) = self.saved() {
+            e["saved"] = saved.0.clone();
+        }
         serde_json::json!({ "error": e })
     }
 
@@ -542,6 +573,9 @@ impl CliError {
             for line in crate::fmt::discarded_lines(self.discarded()) {
                 eprintln!("{line}");
             }
+            if let Some(saved) = self.saved() {
+                eprintln!("{}", saved.1);
+            }
             if let Some(h) = &self.hint {
                 eprintln!("hint: {h}");
             }
@@ -553,6 +587,9 @@ impl CliError {
         }
         for line in crate::fmt::discarded_lines(self.discarded()) {
             eprintln!("{line}");
+        }
+        if let Some(saved) = self.saved() {
+            eprintln!("{}", saved.1);
         }
         if let Some(h) = &self.hint {
             eprintln!("hint: {h}");

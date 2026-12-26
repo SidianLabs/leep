@@ -2788,6 +2788,36 @@ refused. Servers that answer it list
 server answers 404 without Leep's route header. Nothing is stored, and no
 existing endpoint or field changed.
 
+## Saved copies (new client files, no server change, ADR 0146)
+
+`.leep/saved/<N>/` holds one kept entry, `N` a decimal number never reused
+(the highest given is in `.leep/saved/last`, written through a temporary
+file and a rename; a value past 999,999,999,999 is ignored). It is written as
+`.leep/saved/tmp-<pid>-<n>/` and renamed into place after its files are
+synced and its manifest written; a `tmp-*` folder left by a killed command
+is removed by the next one. `files/0001`, `files/0002`, ... hold the bytes
+(a link's target text for a link), in manifest order. `manifest.json`:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `version` | integer | `1`. A reader refuses a manifest of another version. |
+| `time` | integer | Unix seconds when it was kept. |
+| `command` | string | The command's name, never its arguments. |
+| `base`, `target` | changeset id or null | The working copy's base, and what the command was moving to. |
+| `folder` | string, optional | The folder the files were in when not this working copy (a removed workspace). |
+| `files` | array | Each `{path, raw?, kind, mode?, size, hash, did}`: the repository path, the raw name as hex when it is not UTF-8, `regular`, `executable` or `symlink`, the Unix permission bits, the size, the blob hash of the bytes, and `overwrote` or `deleted`. |
+| `not_kept` | array, default `[]` | Each `{path, size, why}`: a file the command discarded without a copy. |
+
+Every `path` is checked like the paths in `state.json` (a plain relative
+path, no `.` or `..`, no reserved name), and its first part may not be
+`.leep` or `.git`; a copy whose bytes do not match `hash` is refused, and
+an entry whose copies are missing or not of the `size` given is listed
+as unreadable and never pruned. `mode` is written back as its `rwx` bits
+only, the executable bits following `kind`.
+Folders are created 0700 and files 0600 on Unix. Other names under
+`saved/` (`<seconds>-<pid>/` folders of an older `apply` or rollback,
+files named by path) are left as they are, except by `leep saved delete`.
+
 ## Conflicts that name where a deleted file went (optional API and client state fields)
 
 `Conflict` in the `/v1` merge, rebase and land answers gains the optional

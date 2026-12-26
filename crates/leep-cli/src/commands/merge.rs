@@ -38,6 +38,10 @@ pub struct MergeArgs {
     /// keep every other change.
     #[arg(long)]
     pub abort: bool,
+    /// With `--abort`: discard files too large to keep a copy of (over
+    /// 64 MiB) without one; without it they stop the abort (ADR 0146).
+    #[arg(long, requires = "abort")]
+    pub discard_unkept: bool,
     /// Author of a clean merge commit (default as for `commit --author`).
     #[arg(long)]
     pub author: Option<String>,
@@ -67,7 +71,7 @@ pub fn run(ctx: &mut Ctx, args: &MergeArgs) -> Result<i32> {
         if ctx.wc.state.merge_in_progress.is_none() {
             return Err(CliError::user("no merge is in progress"));
         }
-        return abort(ctx, "merge");
+        return abort(ctx, "merge", args.discard_unkept);
     }
     let key = load_key(&args.sign)?;
     ctx.require_clean()?;

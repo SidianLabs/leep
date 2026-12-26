@@ -1326,6 +1326,12 @@ and the commit made on the head it rebased onto records the replaced stack in
 `leep.rebased_from` (comma-joined ids), a hint a server may use to carry
 review verdicts over to identical changes, or to the server's own rebase of
 them (ADR 0089).
+Before a command discards uncommitted content (a restore, an abort, a forced
+checkout), it keeps a copy in `.leep/saved/<N>/` (`saved.rs`): numbered files
+and a manifest, written in a temporary folder, synced and renamed into place
+before the command's first write, private to the working copy and never sent
+anywhere; `leep saved` lists, restores and deletes them
+([ADR 0146](adr/0146-keep-a-copy-of-discarded-work.md)).
 In a sparse working copy, a merge, pick or land resolution that stops on a
 conflict leaves its clean changes outside the prefixes off disk; the commit
 that ends it asks the server for them again by the recorded ids and adds

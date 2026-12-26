@@ -37,6 +37,7 @@ pub mod profiles;
 pub mod records;
 pub mod redirect;
 pub mod release;
+pub mod saved;
 pub mod server_match;
 pub mod sign;
 pub mod skew;
