@@ -201,9 +201,11 @@ $ leep switch main
 `--squash` makes one new changeset holding the branch's changes, with the
 message you give, and lands that; the branch stays as it was. If `main`
 moved meanwhile, the server rebases the squash and a note says so. If
-`main` needs review, the squash is refused with its id and the commands to
-ask for one (section 6); once it is approved, run the same
-`leep land --squash` again and it lands that changeset. On a conflict
+`main` needs review, a branch whose changesets were approved for `main`
+(section 7) lands as one changeset on those approvals
+([ADR 0129](adr/0129-merges-know-what-a-squash-holds.md)); otherwise the
+squash is refused with its id and the commands to ask for one (section 6),
+and once it is approved the same `leep land --squash` lands it. On a conflict
 (exit 5) nothing landed: `leep merge main`, `leep land`, and squash again.
 [CLI.md](CLI.md#landing-a-branch-as-one-changeset) has the details.
 
@@ -300,6 +302,24 @@ working copy. `LEEP_TOKEN`, `LEEP_AGENT_SESSION` and `LEEP_AGENT_MODEL`
 still win when set. `leep env` shows what is in force; `eval "$(leep env
 export)"` puts it in a shell's variables; `leep env unset` removes it.
 
+A second agent works in a second folder: `leep workspace add -c
+review/w2-work` makes one beside this working copy, with its own session
+key, and there `leep auth agent w2 --ttl 12h | leep env set --model
+my-model --token-stdin` gives it its own identity. Leave out
+`--new-session` there: the folder already has its session key.
+
+**Who can review an agent's work.** The server refuses a verdict, and a
+review request naming the reviewer, from the changeset's creator or anyone
+in its line: `alice` may not review what `alice/w1` made, nor `alice/w1`
+what `alice` made (`alice may not review a changeset created by its
+descendant alice/w1 (review lineage rule: ancestor)`). Another person
+(`bob`), or an agent of theirs, may. So may a sibling agent of `alice/w1`
+made with `--review` (`leep auth agent r1 --review`), unless the review
+policy sets `"lineage": {"siblings": true}`
+([ADR 0113](adr/0113-review-lineage-and-stale-sessions.md)). So on a ref
+that needs review, one person with agents needs a second person, or a
+sibling reviewer agent where the policy allows it.
+
 Then tell others what the agent is doing, so they see it before it lands:
 
 ```sh
@@ -370,5 +390,28 @@ sed -n 's/^token: //p' alice.out | leep auth login --server $SERVER --with-token
 ```
 
 Log in as `bob` with `HOME` pointed at another directory to play the
-reviewer. `leep auth agent` needs a signing key in the tokens file and
-`"spawn": true` on your entry ([DEPLOY.md](DEPLOY.md), ADR 0119).
+reviewer. `leep auth agent` (section 9) needs a signing key in the tokens
+file and `"spawn": true` on your entry ([DEPLOY.md](DEPLOY.md), ADR 0119).
+Make the key before you start the server, and add a `signed` section
+beside `tokens`:
+
+```sh
+leep-server gen-signing-key signing.key > signing.pub    # prints the public key
+```
+
+```json
+{ "tokens": [ { "name": "alice", ..., "spawn": true }, { "name": "bob", ... } ],
+  "signed": { "keys": { "k1": "<the line in signing.pub>" },
+              "key_id": "k1", "signing_key_file": "signing.key" } }
+```
+
+To try it on a git repository of your own, import its history before
+anyone lands, from the same folder: the server keeps its data in
+`./leep-data`, and `leep-git import` writes there directly
+([DEPLOY.md](DEPLOY.md#importing-from-git)).
+
+```sh
+leep-git import --meta 'sqlite://./leep-data/meta.db?mode=rwc' --blobs file://./leep-data/blobs \
+  --git-dir /path/to/repo --rev main --set-ref main
+leep clone $SERVER my-repo
+```
