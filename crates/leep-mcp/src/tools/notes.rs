@@ -227,6 +227,7 @@ impl Server {
             text,
             structured: Some(v),
             is_error: false,
+            items: Vec::new(),
         })
     }
 
@@ -288,6 +289,7 @@ impl Server {
             text,
             structured: Some(v),
             is_error: false,
+            items: Vec::new(),
         })
     }
 }

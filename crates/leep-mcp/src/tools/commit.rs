@@ -790,6 +790,19 @@ impl Server {
                 "merged_with_markers": c.merged_with_markers,
             }));
         }
+        // The sides' text as returned, and the merge with markers.
+        let mut found = Vec::new();
+        for item in &items {
+            let path = item["path"].as_str().unwrap_or_default();
+            for side in ["base", "ours", "theirs"] {
+                if let Some(t) = item[side]["text"].as_str() {
+                    found.extend(super::hidden::scan_labelled(&format!("{path} ({side})"), t));
+                }
+            }
+            if let Some(m) = item["merged_with_markers"].as_str() {
+                found.extend(super::hidden::scan_labelled(&format!("{path} (merged)"), m));
+            }
+        }
         let clean_paths: Vec<Value> = clean
             .iter()
             .map(|(p, ch)| {
@@ -840,7 +853,7 @@ impl Server {
         } else {
             v["sides"] = json!(sides);
         }
-        let mut out = ToolOutput::json(v);
+        let mut out = ToolOutput::json(v).with_item(super::hidden::notice(&found));
         out.is_error = true;
         out.text = if conflicts.is_empty() {
             format!("NOT LANDED: conflicts with {target_ref}.\n{}", out.text)
@@ -946,6 +959,7 @@ impl Stop<'_> {
             ),
             structured: Some(v),
             is_error: false,
+            items: Vec::new(),
         }
     }
 }

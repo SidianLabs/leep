@@ -323,6 +323,7 @@ impl Server {
             )));
         };
         let (shown, cut) = truncate(text, MAX_TEXT_BYTES);
+        let item = super::hidden::notice(&super::hidden::scan_text(shown));
         let mut out = shown.to_string();
         if kind == Some(FileKind::Symlink) {
             out = format!("[symlink to] {out}");
@@ -336,7 +337,7 @@ impl Server {
                 MAX_TEXT_BYTES / 1024
             );
         }
-        Ok(ToolOutput::text(out))
+        Ok(ToolOutput::text(out).with_item(item))
     }
 
     pub(super) fn diff(&self, args: Value) -> ToolResult {
@@ -450,7 +451,8 @@ impl Server {
                 ),
             );
         }
-        Ok(ToolOutput::text(out))
+        let item = super::hidden::notice(&super::hidden::scan_patch(&out));
+        Ok(ToolOutput::text(out).with_item(item))
     }
 
     pub(super) fn search(&self, args: Value) -> ToolResult {
@@ -476,9 +478,23 @@ impl Server {
         let resp = self
             .index_client(a.fresh.unwrap_or(false))
             .search(&id, &query)?;
+        // Each match whose line, as returned (cut to 1024 bytes), holds
+        // characters most viewers do not show says which.
+        let matches: Vec<Value> = resp
+            .matches
+            .iter()
+            .map(|m| {
+                let mut v = json!(m);
+                let kinds = super::hidden::kinds_of(&m.line, m.line_number == 1);
+                if !kinds.is_empty() {
+                    v["hidden"] = json!(super::hidden::kinds_listed(&kinds));
+                }
+                v
+            })
+            .collect();
         let mut v = json!({
             "rev": id.to_string(),
-            "matches": resp.matches,
+            "matches": matches,
             "truncated": resp.truncated,
             "stats": resp.stats,
         });
@@ -560,6 +576,7 @@ impl Server {
             text,
             structured: Some(v),
             is_error: false,
+            items: Vec::new(),
         })
     }
 
@@ -629,6 +646,7 @@ impl Server {
             .blame(&id, &a.path)?;
         let mut authors: BTreeMap<ChangesetId, String> = BTreeMap::new();
         let mut out = String::new();
+        let mut found = Vec::new();
         for (n, line) in blame.lines.iter().enumerate() {
             if n >= MAX_BLAME_LINES {
                 let _ = writeln!(
@@ -639,6 +657,12 @@ impl Server {
                 );
                 break;
             }
+            let text = line.text.trim_end_matches('\n');
+            found.extend(super::hidden::found(
+                &format!("line {}", n + 1),
+                text,
+                n == 0,
+            ));
             if let Entry::Vacant(e) = authors.entry(line.changeset) {
                 e.insert(self.client.get_changeset(&line.changeset)?.changeset.author);
             }
@@ -668,7 +692,7 @@ impl Server {
             ),
         };
         header.push_str(&out);
-        Ok(ToolOutput::text(header))
+        Ok(ToolOutput::text(header).with_item(super::hidden::notice(&found)))
     }
 }
 
