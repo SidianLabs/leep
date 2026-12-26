@@ -215,6 +215,7 @@ fn make(ctx: &mut Ctx, args: &CommitArgs, say: bool) -> Result<(ChangesetId, Vec
     ctx.refuse_interrupted()?;
     let mut st = status(&ctx.wc)?;
     st.refuse_conflicts()?;
+    crate::status::refuse_unreadable_files(&st, "commit")?;
     // Said before a refusal too: "nothing to commit" while such files sit
     // there is when they would be lost.
     if let (true, Some(line)) = (

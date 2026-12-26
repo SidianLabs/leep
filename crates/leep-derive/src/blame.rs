@@ -1055,6 +1055,10 @@ impl Repo {
                 let need = graph.estimate(bpl, line_limit, limits);
                 if need.total > SMALL_REPLAY {
                     _weight = self.reserve_replay(need.total).await?;
+                    #[cfg(test)]
+                    if let Some(mem) = &self.blame_memory {
+                        drop(mem.after_reserve.lock().await);
+                    }
                     graph.diff_room = need.window;
                 }
             }

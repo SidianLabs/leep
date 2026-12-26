@@ -1344,3 +1344,85 @@ fn a_blame_that_stopped_short_says_so_and_succeeds() {
     assert_eq!(v["cut"]["reason"], "too_large");
     assert_eq!(v["cut"]["at"][0], id.to_string());
 }
+
+/// A bare number that is neither a review request nor a revision says the
+/// request first, as the inbox numbers them, and stays "not found" (exit 4,
+/// `not_found` in `--json`) for `show` and each verdict.
+#[test]
+fn a_verdict_on_a_number_with_no_request_says_so() {
+    let leep = Leep::new();
+    let mock = Mock::start();
+    mock.seed(None, &[("a.txt", "1\n", FileKind::Regular)], &[]);
+    let wc = init(&leep, &mock);
+    let cases: [&[&str]; 4] = [
+        &["review", "approve", "2"],
+        &["review", "reject", "2", "-m", "no"],
+        &["review", "withdraw", "2"],
+        &["review", "show", "2"],
+    ];
+    for args in cases {
+        let out = leep.run(wc.path(), args);
+        assert_eq!(out.status.code(), Some(4), "{args:?}");
+        let err = text(&out.stderr);
+        assert!(
+            err.contains("there is no review request #2, and no changeset or revision 2")
+                && err.contains("`leep review inbox` lists the requests waiting for you"),
+            "{args:?}: {err}"
+        );
+        let mut json = vec!["--json"];
+        json.extend(args);
+        let out = leep.run(wc.path(), &json);
+        assert_eq!(out.status.code(), Some(4), "{args:?}");
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(v["error"]["code"], "not_found", "{args:?}: {v}");
+    }
+}
+
+/// `log --path` of a path no changeset changed says so on stderr, which a
+/// misspelled path would otherwise not show; not with `--json`.
+#[test]
+fn log_of_a_path_nothing_changed_says_so() {
+    let leep = Leep::new();
+    let mock = Mock::start();
+    mock.seed(None, &[("a.txt", "1\n", FileKind::Regular)], &[]);
+    let wc = init(&leep, &mock);
+    for oneline in [false, true] {
+        let mut args = vec!["log", "--path", "b.txt"];
+        if oneline {
+            args.push("--oneline");
+        }
+        let out = leep.run(wc.path(), &args);
+        assert!(out.status.success());
+        assert_eq!(text(&out.stdout), "");
+        let err = text(&out.stderr);
+        assert!(
+            err.contains("no changeset in this history changes b.txt; paths are from"),
+            "{err}"
+        );
+    }
+    let out = leep.run(wc.path(), &["log", "--path", "b.txt", "--author", "nobody"]);
+    assert!(text(&out.stderr).contains("changes b.txt with these filters"));
+    let out = leep.run(wc.path(), &["--json", "log", "--path", "b.txt"]);
+    assert!(out.status.success());
+    assert!(!text(&out.stderr).contains("no changeset"));
+    // `-n 0` asks for no entries, so an empty answer says nothing of the path.
+    for oneline in [false, true] {
+        let mut args = vec!["log", "--path", "b.txt", "-n", "0"];
+        if oneline {
+            args.push("--oneline");
+        }
+        let out = leep.run(wc.path(), &args);
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        assert!(
+            !text(&out.stderr).contains("no changeset"),
+            "{}",
+            text(&out.stderr)
+        );
+    }
+    let out = leep.run(wc.path(), &["log", "--path", "a.txt"]);
+    assert!(
+        !text(&out.stderr).contains("no changeset"),
+        "{}",
+        text(&out.stderr)
+    );
+}

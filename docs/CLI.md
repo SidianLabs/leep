@@ -220,7 +220,14 @@ it names a file or folder on disk or at the target ref, from the working
 copy's root, the hint gives the flag that does what was meant: `leep log
 --path PATH`, or `leep provenance --path PATH`. The target is asked, so in
 a sparse copy a path outside the prefixes gets the hint too. The path is
-quoted for a shell where it needs it.
+quoted for a shell where it needs it. A `leep log --path PATH` (or
+`--follow`) that finds nothing says so on stderr, as a misspelled path
+would otherwise look like one with no history: ``no changeset in this
+history changes PATH; paths are from the repository's root, as `leep files
+--rev REV` lists them`` (`with these filters` when others narrowed it). It
+still exits 0, and says nothing with `--json`, `-n 0` or `--after`, or when
+the answer is not the whole history of the head asked for (a server cut it
+short, or `--stale-ok` took it from an older changeset).
 
 A revision or ref name with a `.` or `..` part (`..`, `a/../main`) names
 nothing: it is not sent, since a URL would take the part as a move to
@@ -266,6 +273,28 @@ where a rule matches it. That commit says so in one line on stderr,
 `note: this commit takes in PATH, which an ignore rule matches: the merge
 added it`, and with `--json` lists such paths in `ignored_paths` (absent
 when there are none).
+
+A path the scan cannot look at (no permission, say) is never taken as
+deleted; only one that is not there is. A tracked file that cannot be
+read, or a folder holding tracked files that cannot be listed, stops every
+command that scans the working copy, which names up to twenty such paths.
+The way out is to make them readable by you, or to rename each aside in
+its own folder and bring back the committed version with `leep restore
+PATH`. macOS renames a folder only with write permission on it, so there
+the hint for a folder offers no rename: make it readable, and give the
+terminal access in System Settings, Privacy & Security if macOS protects
+the folder. A root `.gitignore` or `.leepignore` that is there but cannot be
+read stops them too, since the files it keeps out would otherwise count as
+new; a line in it that is not a pattern is left out with a warning. An
+untracked folder that cannot be listed only gets a warning naming it,
+since new files in it are not seen (`unreadable_folders` in `status
+--json`), and `status` then says `nothing to commit among the files leep
+could look at` rather than clean; an ignored one is not mentioned. A
+forced checkout that would write into such a folder stops before its
+first write, since it cannot see what the write would replace. An
+untracked file that cannot be read is listed by `status` (`? PATH (cannot
+be read)`, `unreadable_files` in `--json`), and `commit`, `amend` and
+`stash` refuse until it is readable, moved out or ignored.
 
 ## Sparse profiles
 
@@ -725,7 +754,9 @@ the server needs an upgrade.
 `leep review approve REV`, `reject REV -m WHY` and `withdraw REV` record a
 verdict on a changeset; the verdict holds for every ref. `REV` is a
 request (`#N`, or `N` when such a request exists) or a changeset (id, ref
-name, `@`). Without `REV`, `--ref REF` names the ref whose head is
+name, `@`); a bare number that is neither fails with `there is no review
+request #N, and no changeset or revision N`, and the hint names `leep
+review inbox`. Without `REV`, `--ref REF` names the ref whose head is
 reviewed: `leep review approve --ref review/x`. After the verdict the
 command says whether the changeset may now land, judged on: `--ref` when
 it is given with a revision; else the ref of the request named; else the
@@ -2284,7 +2315,8 @@ its target ref. `leep --json status` carries the same in `on_target`,
 
 | Case | Text | `on_target` | `ahead` | `behind` |
 |---|---|---|---|---|
-| The base is in the target's history | (nothing) | `true` | `null` | absent |
+| The base is the target's head | (nothing) | `true` | `null` | absent |
+| The base is in the target's history, below its head | ``base is M commits behind main; `leep sync` moves it to the head`` (without `M commits` when the count is late, and without the advice while work is unfinished: below) | `true` | `null` | M |
 | The target's head is in the base's history | `base is N commits ahead of main` | `false` | N | absent |
 | Each side has commits the other lacks | `base is N commits ahead, M commits behind main` | `false` | N | M |
 | No common ancestor | `base shares no history with main` | `false` | `null` | absent |
@@ -2342,7 +2374,13 @@ about it.
 
 `ahead` and `behind` are generation differences from the merge base, exact for
 a linear history. `leep sync` moves the local commits onto the head in the
-last two cases.
+last two cases. Behind the head, the count is asked for with one log entry
+of each end, sent together, each once and given 0.3 s; past that the line
+says ``base is behind main; `leep sync` moves it to the head`` and `behind`
+is absent. While a merge, cherry-pick, revert, restack or bisect is
+unfinished, the line stops after `main`, since `leep sync` refuses in all
+five. Before,
+that case said nothing, as if the base were the head.
 
 `leep sync` and `leep rebase` leave out a local commit that landed on the
 target as a server copy (a land whose working copy could not follow it),
@@ -3037,6 +3075,15 @@ your stored login instead; `add` says so. An exported `LEEP_AGENT_SESSION`
 wins over the folder's key, so `add` warns when yours differs.
 
 ## Large checkouts and slow links
+
+A request with no answer after 10 s says so on stderr, `still waiting for
+URL to answer (10s so far; this request gives up at 300s)`, and again every
+10 s, once for requests waiting together: a server that took the request
+and hangs would otherwise be silent until the time limit. Only on a
+terminal, never with `--json`, and not for blob transfers, which show
+their progress. A long poll (`leep watch`, `leep review inbox --wait`)
+asks the server to hold it, so it says nothing for that long. The time
+limits are unchanged.
 
 `init`, `checkout`, `switch`, `sync` and every other command that moves the
 working copy list the target's files once, skip every blob already in the

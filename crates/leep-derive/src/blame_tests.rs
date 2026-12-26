@@ -1740,8 +1740,12 @@ async fn concurrent_blames_share_one_computation_that_outlives_its_callers() {
         let (s, p) = (server.clone(), other.clone());
         tokio::spawn(async move { s.blame(tip, &p).await })
     };
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert_eq!(server.blame_flights.running(), 1);
+    // It has started once it reads: the flight is held at the gate, so no
+    // other read can.
+    tokio::time::timeout(Duration::from_secs(60), meta.entered.notified())
+        .await
+        .expect("the inline blame reads");
+    until("one flight runs", || server.blame_flights.running() == 1).await;
     inline.abort();
     let _ = inline.await;
 
@@ -2886,26 +2890,26 @@ async fn a_waiting_blame_gives_its_permit_back() {
     drop(all);
     waiting.await.unwrap().unwrap();
     // With room, the permit is kept until the blame ends.
+    // Held just after it reserved by the test's gate, so the check does
+    // not race the blame's end.
     let (r, top) = budget_repo().await;
     let (h, dropped) = hold();
-    let seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let gate = memory(&r).after_reserve.lock().await;
     let run = tokio::spawn({
         let r = r.clone();
         async move { r.blame_held(top, &rp("big"), Some(h)).await }
     });
     until("the blame reserved its memory", || {
-        let m = memory(&r).reserved();
-        if m > 0 && !dropped.load(Ordering::SeqCst) {
-            seen.store(true, Ordering::SeqCst);
-        }
-        m > 0 || run.is_finished()
+        memory(&r).reserved() > 0 || run.is_finished()
     })
     .await;
-    run.await.unwrap().unwrap();
+    assert!(!run.is_finished(), "the blame ended before it reserved");
     assert!(
-        seen.load(Ordering::SeqCst),
+        !dropped.load(Ordering::SeqCst),
         "the permit was held with the memory"
     );
+    drop(gate);
+    run.await.unwrap().unwrap();
     assert!(dropped.load(Ordering::SeqCst));
 }
 
@@ -2997,40 +3001,30 @@ async fn memory_is_given_back_on_failure_and_drop() {
         .await;
     assert!(matches!(got, Err(Error::Invalid(_))), "{:?}", got.err());
     assert_eq!(memory(&r).reserved(), 0);
-    // Dropped mid-replay: the diffs of a long chain take a while.
-    let mut tip = c1;
-    for k in 0..40 {
-        tip = commit(
-            &r,
-            &[tip],
-            &[("f", Some(&short_lines(&format!("v{k}"), 200_000)))],
-        )
-        .await;
-    }
+    // Dropped while it holds memory: held there by the test's gate. The
+    // file is another one, as a replay down to `c0` fails.
+    let g0 = commit(&r, &[c1], &[("g", Some(&short_lines("a", 200_000)))]).await;
+    let g1 = commit(&r, &[g0], &[("g", Some(&short_lines("b", 200_000)))]).await;
+    let gate = memory(&r).after_reserve.lock().await;
     let run = tokio::spawn({
         let r = r.clone();
         async move {
-            r.blame_run(
-                tip,
-                &rp("f"),
-                None,
-                false,
-                crate::blame_follow::FOLLOW_WALKS,
-            )
-            .await
-            .map(|_| ())
+            r.blame_run(g1, &rp("g"), None, false, crate::blame_follow::FOLLOW_WALKS)
+                .await
+                .map(|_| ())
         }
     });
     until("the replay holds memory", || {
         memory(&r).reserved() > 0 || run.is_finished()
     })
     .await;
-    assert!(
-        !run.is_finished(),
-        "the replay ended before it could be dropped"
-    );
+    if run.is_finished() {
+        let got = run.await.unwrap();
+        panic!("the replay ended before it could be dropped: {got:?}");
+    }
     run.abort();
     let _ = run.await;
+    drop(gate);
     assert_eq!(memory(&r).reserved(), 0);
 }
 
