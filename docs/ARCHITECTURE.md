@@ -1330,6 +1330,10 @@ In a sparse working copy, a merge, pick or land resolution that stops on a
 conflict leaves its clean changes outside the prefixes off disk; the commit
 that ends it asks the server for them again by the recorded ids and adds
 them (`outside.rs`, [ADR 0145](adr/0145-sparse-merges-carry-changes-outside.md)).
+Untracked files outside a sparse copy's prefixes are never committed;
+`status` lists them and `commit` counts them, from one bounded walk
+(`status::untracked_outside`) under the root ignore files, read from the
+base when they are not on disk.
 Conflicts with no text merge (binary, delete versus modify) keep the local
 version and are recorded in `state.unresolved`; they block the same way until
 `leep resolve PATH` or `leep restore PATH` clears them. If the
