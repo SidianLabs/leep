@@ -274,6 +274,28 @@ where a rule matches it. That commit says so in one line on stderr,
 added it`, and with `--json` lists such paths in `ignored_paths` (absent
 when there are none).
 
+A path the scan cannot look at (no permission, say) is never taken as
+deleted; only one that is not there is. A tracked file that cannot be
+read, or a folder holding tracked files that cannot be listed, stops every
+command that scans the working copy, which names up to twenty such paths.
+The way out is to make them readable by you, or to rename each aside in
+its own folder and bring back the committed version with `leep restore
+PATH`. macOS renames a folder only with write permission on it, so there
+the hint for a folder offers no rename: make it readable, and give the
+terminal access in System Settings, Privacy & Security if macOS protects
+the folder. A root `.gitignore` or `.leepignore` that is there but cannot be
+read stops them too, since the files it keeps out would otherwise count as
+new; a line in it that is not a pattern is left out with a warning. An
+untracked folder that cannot be listed only gets a warning naming it,
+since new files in it are not seen (`unreadable_folders` in `status
+--json`), and `status` then says `nothing to commit among the files leep
+could look at` rather than clean; an ignored one is not mentioned. A
+forced checkout that would write into such a folder stops before its
+first write, since it cannot see what the write would replace. An
+untracked file that cannot be read is listed by `status` (`? PATH (cannot
+be read)`, `unreadable_files` in `--json`), and `commit`, `amend` and
+`stash` refuse until it is readable, moved out or ignored.
+
 ## Sparse profiles
 
 A sparse working copy holds only its prefixes (`leep init --prefix PATH`).
