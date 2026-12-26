@@ -312,6 +312,30 @@ pub fn abort(ctx: &mut Ctx, what: &str) -> Result<i32> {
         .copied()
         .filter(|p| !not_reached.iter().any(|n| n == p) && !replaced.iter().any(|r| r == p))
         .collect();
+    // A folder now where the base has a file: the file was not put back,
+    // whatever the operation wrote there.
+    let mut folders: Vec<&str> = Vec::new();
+    for p in &other {
+        if ctx.wc.state.files.contains_key(*p) && on_disk(&ctx.wc, p)? == Some(Seen::DIR) {
+            folders.push(p);
+        }
+    }
+    // The folder's own files are the user's; the folder line names them.
+    let other: Vec<&str> = other
+        .into_iter()
+        .filter(|p| {
+            !folders
+                .iter()
+                .any(|f| p == f || p.strip_prefix(*f).is_some_and(|r| r.starts_with('/')))
+        })
+        .collect();
+    if !folders.is_empty() {
+        outln!(
+            "A folder is there now where the base has a file, so the file was not put back: \
+             {}; move the folder away, then `leep restore PATH` puts the file back",
+            folders.join(", ")
+        );
+    }
     if !other.is_empty() {
         if sure {
             outln!(
