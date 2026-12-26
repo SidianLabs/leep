@@ -631,6 +631,9 @@ impl Mock {
 
     fn start_with(tokens: Option<Tokens>) -> Mock {
         let data: Shared = Arc::default();
+        // Every test sees the real server's answer to a delete against a
+        // change.
+        data.lock().unwrap().plain_delete_conflicts = true;
         let router = Router::new()
             .route("/v1/blobs/missing", post(missing))
             .route("/v1/blobs/{hash}", put(put_blob).get(get_blob))
