@@ -148,8 +148,10 @@ Compression sits on the critical path, so with no bandwidth limit a clone
 of B takes about 1 s longer, and each clone costs the server about twice
 the CPU. With the measured bytes, the calculated times of B at 1000, 100
 and 20 Mbit/s with a 40 ms round trip are 5.1, 42 and 206 s before, and
-1.8, 8.7 and 40 s after. At 1000 Mbit/s the local floor decides instead:
-3.9 s before, 4.9 s after.
+1.8, 8.7 and 40 s after. At 1000 Mbit/s the local floor decides after
+the change (4.9 s), while before it the line still decides (512.66 MB take
+about 5.1 s), so there is no real difference; the loss of about 1 s shows
+only on links faster than that.
 
 Eight at once, on a machine of 8 cores (4 compression permits). Eight
 clients asked for all of B at the same moment, as the CLI does (lists of
