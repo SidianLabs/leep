@@ -1,5 +1,5 @@
 # 0147. Conflicts name where a deleted file went
-Status: Accepted (step 1 built; step 2: the follow built, `resolve --into` decided, not built)
+Status: Accepted (step 1 built; step 2: the follow and `resolve --into` built)
 Date: 2026-12-26
 
 ## Context
@@ -122,15 +122,26 @@ side, fetched by hash):
   (`markers`), TARGET then recorded as an ordinary text conflict whose
   sides (TARGET for the moving side, the change for the other) are kept
   when both can be fetched again, so `--ours`/`--theirs` work there too;
-- otherwise (binary, a link) it refuses and names the hand way; nothing
-  is written.
-Then PATH is removed and marked resolved. Before the first write a copy
-of what TARGET and PATH held is kept (ADR 0146), each path is looked at
-again before its write, and a failure part way names what was already
-changed. A conflict recorded without the base is refused with the hand
+- otherwise (binary, a link, or a merge over `MAX_FILE_STEPS`) it
+  refuses and names the hand way; nothing is written.
+The kind merges as the follow merges it: TARGET's kind where the change
+kept the base's, the change's where TARGET kept it, the one kind where
+both changed it alike; two different changes are refused. Markers exit 5
+(`conflicted_count` in `--json`).
+Blobs are fetched and both files read before a copy of what TARGET and
+PATH held is kept (ADR 0146); the copy's hashes (or the disk, for a file
+too large to copy) must equal what was read, else nothing is written.
+Each path is looked at again before its write. TARGET with markers is
+recorded as a conflict before they are written; PATH is removed last,
+and a failure there says that TARGET was written and how to finish (delete
+PATH, then take the deleting side). Then PATH is marked resolved.
+`merge --abort` afterwards puts back a TARGET the merge wrote or recorded
+as a conflict; a TARGET only the person's side changed, merged cleanly,
+is kept as their edit, its old content in the copy `--into` kept. A conflict recorded without the base is refused with the hand
 way. `--json`: `{resolved: [PATH], into, merged, removed, saved?}`. The
 conflict line of a rename that was named but not followed gives the
-command (`leep resolve --into b.txt a.txt` merges it there), and the plain
+command (`leep resolve --into b.txt a.txt` merges it there) where it can
+work (the base recorded, the new path in scope and not conflicted), and the plain
 resolve's refusal names `--into` in its hint.
 
 Two sides renaming one file to different names (merged today as two

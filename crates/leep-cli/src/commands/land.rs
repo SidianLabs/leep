@@ -253,6 +253,7 @@ pub fn run(ctx: &mut Ctx, args: &LandArgs) -> Result<i32> {
                         outln!("{}", super::checkout::followed_line(f));
                     }
                     super::checkout::report_conflicts(
+                        &ctx.wc,
                         landed,
                         &plan.conflicts,
                         &plan.unmerged,
@@ -359,6 +360,11 @@ pub fn run(ctx: &mut Ctx, args: &LandArgs) -> Result<i32> {
                         super::checkout::with_deleted_words(
                             ctx.wc.state.sides.get(c.path.as_str()),
                             c.path.as_str(),
+                            super::checkout::into_works(
+                                &ctx.wc,
+                                ctx.wc.state.sides.get(c.path.as_str()),
+                                &[&ctx.wc.state.conflicts, &ctx.wc.state.unresolved],
+                            ),
                             super::checkout::other_side_note(&short(onto), c.path.as_str()),
                         )
                     } else if c

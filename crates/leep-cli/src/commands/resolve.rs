@@ -145,7 +145,12 @@ fn refuse_dropped_changes(ctx: &Ctx, picked: &[String]) -> Result<()> {
             ("--theirs", "--ours")
         };
         let (arg, where_) = super::checkout::path_arg(p);
-        let words = super::checkout::deleted_words(Some(sides), p).unwrap_or_default();
+        let can_into = super::checkout::into_works(
+            &ctx.wc,
+            Some(sides),
+            &[&ctx.wc.state.conflicts, &ctx.wc.state.unresolved],
+        );
+        let words = super::checkout::deleted_words(Some(sides), p, can_into).unwrap_or_default();
         lines.push(format!(
             "  {}: {words}; `leep resolve {changed} {arg}` writes the changed version here, \
              `leep resolve {gone} {arg}` keeps it deleted{where_}",
@@ -373,18 +378,78 @@ impl Merged {
     }
 }
 
+/// The name the write hooks see once `--into` has read TARGET and PATH,
+/// before it keeps a copy of them.
+pub const INTO_READ: &str = "(resolve --into: read)";
+
+/// The kind of the file `--into` writes, merged three ways as following a
+/// move merges it: TARGET's kind `t`, the base's `b` and the changed
+/// side's `c`. `None` when both changed it, each to another kind.
+fn merge_kind(
+    t: leep_core::FileKind,
+    b: leep_core::FileKind,
+    c: leep_core::FileKind,
+) -> Option<leep_core::FileKind> {
+    use crate::materialize::same_kind;
+    if same_kind(t, b) {
+        Some(c)
+    } else if same_kind(c, b) || same_kind(t, c) {
+        Some(t)
+    } else {
+        None
+    }
+}
+
+/// A file as `--into` read it: its kind and bytes.
+struct Read {
+    kind: leep_core::FileKind,
+    bytes: Vec<u8>,
+}
+
+impl Read {
+    fn of(abs: &std::path::Path, md: &fs::Metadata) -> Result<Read> {
+        Ok(Read {
+            kind: crate::status::scan_file(abs, md, None)?.kind,
+            bytes: crate::status::read_content(abs, md)?,
+        })
+    }
+
+    fn hash(&self) -> leep_core::Hash {
+        leep_core::Hash::of_blob(&self.bytes)
+    }
+}
+
+/// Whether `path` holds what `--into` read there (`hash`): the copy kept
+/// of it says so, or, where none was kept, the file on disk now.
+fn still_as_read(ctx: &Ctx, kept: &crate::saved::Kept, path: &str, hash: leep_core::Hash) -> bool {
+    if let Some(f) = kept.files.iter().find(|f| f.path == path) {
+        return f.hash == hash;
+    }
+    ctx.wc
+        .abs_for_read(path)
+        .and_then(|a| {
+            let md = fs::symlink_metadata(&a).ok()?;
+            (md.is_file() || md.file_type().is_symlink())
+                .then(|| crate::status::read_content(&a, &md).ok())
+                .flatten()
+        })
+        .is_some_and(|b| leep_core::Hash::of_blob(&b) == hash)
+}
+
 /// `--into TARGET`: merge the change of `path`, a file one side deleted or
 /// moved and the other changed, into `target`, where it went, and remove
-/// `path` (ADR 0147). Everything is checked and read before the first
-/// write, and a copy of what goes is kept first (ADR 0146).
+/// `path` (ADR 0147). Everything is fetched, read and checked before a
+/// copy of what goes is kept (ADR 0146), and what was read is checked
+/// against that copy before the first write.
 fn into(ctx: &mut Ctx, path: &str, target: &str, discard_unkept: bool) -> Result<i32> {
+    use crate::error::exit;
     let (arg, where_) = super::checkout::path_arg(path);
+    let (p, t) = (crate::fmt::one_line(path), crate::fmt::one_line(target));
     let sides = ctx.wc.state.sides.get(path).cloned();
     let Some((sides, d)) = sides.and_then(|s| s.deleted.clone().map(|d| (s, d))) else {
         return Err(CliError::user(format!(
-            "{} is not a conflict where one side deleted or moved the file and the other \
-             changed it; --into is only for those",
-            crate::fmt::one_line(path)
+            "{p} is not a conflict where one side deleted or moved the file and the other \
+             changed it; --into is only for those"
         ))
         .with_hint(format!(
             "edit the file and run `leep resolve {arg}`, or take a side with `--ours` or \
@@ -393,30 +458,35 @@ fn into(ctx: &mut Ctx, path: &str, target: &str, discard_unkept: bool) -> Result
     };
     let Some(base) = d.base.clone() else {
         return Err(CliError::user(format!(
-            "the conflict at {} was recorded by an older leep, without the file both sides \
-             started from, so --into cannot merge it",
-            crate::fmt::one_line(path)
+            "the conflict at {p} was recorded by an older leep, without the file both sides \
+             started from, so --into cannot merge it"
         ))
         .with_hint(format!(
-            "write the change into the target by hand, delete {}, and run `leep resolve {arg}`; \
-             or take a side with `--ours` or `--theirs`{where_}",
-            crate::fmt::one_line(path)
+            "write the change into the target by hand, delete {p}, and run `leep resolve {arg}`; \
+             or take a side with `--ours` or `--theirs`{where_}"
         )));
     };
     let (changed, changed_is_ours) = match (&sides.ours.file, &sides.theirs.file) {
         (Some(f), None) => (f.clone(), true),
         (None, Some(f)) => (f.clone(), false),
-        _ => {
-            return Err(CliError::user(format!(
-                "{}: neither side is the delete",
-                crate::fmt::one_line(path)
-            )))
-        }
+        _ => return Err(CliError::user(format!("{p}: neither side is the delete"))),
     };
-    let changed_label = if changed_is_ours {
-        &sides.ours.label
+    let (changed_label, gone_flag) = if changed_is_ours {
+        (&sides.ours.label, "--theirs")
     } else {
-        &sides.theirs.label
+        (&sides.theirs.label, "--ours")
+    };
+    // "your change", "abc123 (merging)'s change"; "what you have".
+    let (whose, who) = match changed_label.as_str() {
+        "yours" => ("your".to_string(), "you".to_string()),
+        l => (format!("{l}'s"), l.to_string()),
+    };
+    // The way by hand, for every refusal of the merge itself.
+    let by_hand = || {
+        format!(
+            "write what you want at {t} by hand, delete {p}, and run `leep resolve {gone_flag} \
+             {arg}`; or take a side with `--ours` or `--theirs`{where_}"
+        )
     };
     // TARGET: another file, in scope, on disk, not itself a conflict.
     let same = target == path
@@ -424,8 +494,7 @@ fn into(ctx: &mut Ctx, path: &str, target: &str, discard_unkept: bool) -> Result
             && target.to_lowercase() == path.to_lowercase());
     if same {
         return Err(CliError::user(format!(
-            "{} is the conflicted file itself{}; name the file it was moved to",
-            crate::fmt::one_line(target),
+            "{t} is the conflicted file itself{}; name the file it was moved to",
             if target == path {
                 ""
             } else {
@@ -435,8 +504,7 @@ fn into(ctx: &mut Ctx, path: &str, target: &str, discard_unkept: bool) -> Result
     }
     if !ctx.wc.in_scope(target) {
         return Err(CliError::user(format!(
-            "{} is outside this working copy's sparse prefixes",
-            crate::fmt::one_line(target)
+            "{t} is outside this working copy's sparse prefixes"
         )));
     }
     if ctx
@@ -445,105 +513,127 @@ fn into(ctx: &mut Ctx, path: &str, target: &str, discard_unkept: bool) -> Result
         .conflicts
         .iter()
         .chain(&ctx.wc.state.unresolved)
-        .any(|p| p == target)
+        .any(|c| c == target)
     {
         return Err(CliError::user(format!(
-            "{} is itself conflicted; resolve it first",
-            crate::fmt::one_line(target)
+            "{t} is itself conflicted; resolve it first"
         )));
+    }
+    if crate::status::ignores_untracked(&ctx.wc.root, &ctx.wc.state.files, target)? {
+        return Err(CliError::user(format!(
+            "{t} is not tracked and the ignore rules keep it out, so it is not the working \
+             copy's file to merge into; nothing was written"
+        ))
+        .with_hint(by_hand()));
     }
     let not_a_file = || {
         CliError::user(format!(
-            "{} is not a file in the working copy; --into merges into an existing file",
-            crate::fmt::one_line(target)
+            "{t} is not a file in the working copy; --into merges into an existing file"
         ))
     };
     let t_abs = ctx.wc.abs_for_read(target).ok_or_else(not_a_file)?;
-    let t_md = match fs::symlink_metadata(&t_abs) {
-        Ok(md) if md.is_file() || md.file_type().is_symlink() => md,
+    // Where the writes go, checked before anything is kept.
+    ctx.wc.abs_for_write(target)?;
+    // Fetched first: a failed download stops before anything is read.
+    let b_bytes = ctx.cache.fetch(&ctx.client, &base.content)?;
+    let changed_bytes = ctx.cache.fetch(&ctx.client, &changed.content)?;
+    let t_read = match fs::symlink_metadata(&t_abs) {
+        Ok(md) if md.is_file() || md.file_type().is_symlink() => Read::of(&t_abs, &md)?,
         _ => return Err(not_a_file()),
     };
-    let t_state = crate::status::scan_file(&t_abs, &t_md, None)?;
-    let t_bytes = crate::status::read_content(&t_abs, &t_md)?;
     // PATH as it is on disk, if anything is there: the changed version, or
     // an edit of it since the stop.
-    let p_abs = ctx.wc.abs_for_read(path);
-    let p_disk = match p_abs.as_ref().map(|a| (a, fs::symlink_metadata(a))) {
-        Some((a, Ok(md))) if md.is_file() || md.file_type().is_symlink() => Some((
-            crate::status::scan_file(a, &md, None)?,
-            crate::status::read_content(a, &md)?,
-        )),
-        Some((_, Ok(_))) => {
-            return Err(CliError::user(format!(
-                "{} is not a file now; put the change into the target by hand",
-                crate::fmt::one_line(path)
-            )))
-        }
-        _ => None,
-    };
-    let (c_hash, c_kind, c_bytes) = match &p_disk {
-        Some((st, b)) => (st.content, st.kind, b.clone()),
-        None => (
-            changed.content,
-            changed.kind,
-            ctx.cache.fetch(&ctx.client, &changed.content)?,
-        ),
-    };
-    let symlinks =
-        t_state.kind == leep_core::FileKind::Symlink || c_kind == leep_core::FileKind::Symlink;
-    let (merged, write): (Merged, Option<(Vec<u8>, leep_core::FileKind)>) =
-        if t_state.content == base.content {
-            (Merged::Taken, Some((c_bytes.clone(), c_kind)))
-        } else if c_hash == base.content {
-            (Merged::Clean, None)
-        } else {
-            let b_bytes = ctx.cache.fetch(&ctx.client, &base.content)?;
-            let texts = (
-                std::str::from_utf8(&b_bytes),
-                std::str::from_utf8(&t_bytes),
-                std::str::from_utf8(&c_bytes),
-            );
-            let (Ok(b), Ok(t), Ok(c), false) = (texts.0, texts.1, texts.2, symlinks) else {
+    let p_read = match ctx.wc.abs_for_read(path) {
+        None => None,
+        Some(a) => match fs::symlink_metadata(&a) {
+            Ok(md) if md.is_file() || md.file_type().is_symlink() => Some(Read::of(&a, &md)?),
+            Ok(_) => {
+                return Err(
+                    CliError::user(format!("{p} is not a file now; nothing was written"))
+                        .with_hint(by_hand()),
+                )
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
                 return Err(CliError::user(format!(
-                    "{} or {} is not text, so the change cannot be merged line by line; \
-                     nothing was written",
-                    crate::fmt::one_line(path),
-                    crate::fmt::one_line(target)
+                    "cannot look at {p} ({e}), so what it holds is not known; nothing was \
+                     written"
                 ))
                 .with_hint(format!(
-                    "write what you want at {} by hand, delete {}, and run `leep resolve \
-                     {arg}`; or take a side with `--ours` or `--theirs`{where_}",
-                    crate::fmt::one_line(target),
-                    crate::fmt::one_line(path)
-                )));
-            };
-            // The markers' sides as the conflict named them: TARGET stands
-            // for the side that moved the file.
-            let (ours, theirs) = if changed_is_ours { (c, t) } else { (t, c) };
-            let labels = crate::markers::Labels::new(&sides.ours.label, &sides.theirs.label);
-            match leep_core::text_merge::merge(
-                b,
-                ours,
-                theirs,
-                leep_core::text_merge::DEFAULT_MARKER_LEN,
-            ) {
-                Ok(m) => (Merged::Clean, Some((m.into_bytes(), t_state.kind))),
-                Err(marked) => (
-                    Merged::Markers,
-                    Some((
-                        crate::markers::relabel(&marked, &labels).into_bytes(),
-                        t_state.kind,
-                    )),
-                ),
+                    "make {p} readable and run the command again; or {}",
+                    by_hand()
+                )))
             }
+        },
+    };
+    if p_read.is_some() {
+        ctx.wc.abs_for_write(path)?;
+    }
+    crate::materialize::test_hook::before_write(INTO_READ);
+    let t_hash = t_read.hash();
+    let (c_bytes, c_kind) = match &p_read {
+        Some(r) => (r.bytes.clone(), r.kind),
+        None => (changed_bytes, changed.kind),
+    };
+    let c_hash = leep_core::Hash::of_blob(&c_bytes);
+    let kind = merge_kind(t_read.kind, base.kind, c_kind).ok_or_else(|| {
+        CliError::user(format!(
+            "{t} and {p} each changed the file's kind ({:?} and {:?}, from {:?}), so --into \
+             cannot choose one; nothing was written",
+            t_read.kind, c_kind, base.kind
+        ))
+        .with_hint(by_hand())
+    })?;
+    let symlinks =
+        t_read.kind == leep_core::FileKind::Symlink || c_kind == leep_core::FileKind::Symlink;
+    let (content, markers): (Vec<u8>, bool) = if t_hash == base.content {
+        (c_bytes.clone(), false)
+    } else if c_hash == base.content {
+        (t_read.bytes.clone(), false)
+    } else {
+        let texts = (
+            std::str::from_utf8(&b_bytes),
+            std::str::from_utf8(&t_read.bytes),
+            std::str::from_utf8(&c_bytes),
+        );
+        let (Ok(b), Ok(tx), Ok(c), false) = (texts.0, texts.1, texts.2, symlinks) else {
+            return Err(CliError::user(format!(
+                "{p} or {t} is not text, so the change cannot be merged line by line; nothing \
+                 was written"
+            ))
+            .with_hint(by_hand()));
         };
+        // The markers' sides as the conflict named them: TARGET stands
+        // for the side that moved the file.
+        let (ours, theirs) = if changed_is_ours { (c, tx) } else { (tx, c) };
+        use leep_core::text_merge::{merge, merge_cost, DEFAULT_MARKER_LEN, MAX_FILE_STEPS};
+        if merge_cost(b, ours, theirs, MAX_FILE_STEPS).is_none() {
+            return Err(CliError::user(format!(
+                "{p} and {t} differ too much to merge here; nothing was written"
+            ))
+            .with_hint(by_hand()));
+        }
+        let labels = crate::markers::Labels::new(&sides.ours.label, &sides.theirs.label);
+        match merge(b, ours, theirs, DEFAULT_MARKER_LEN) {
+            Ok(m) => (m.into_bytes(), false),
+            Err(marked) => (crate::markers::relabel(&marked, &labels).into_bytes(), true),
+        }
+    };
+    let write = (leep_core::Hash::of_blob(&content) != t_hash
+        || !crate::materialize::same_kind(t_read.kind, kind))
+    .then_some((content, kind));
+    let merged = match (&write, markers) {
+        (_, true) => Merged::Markers,
+        (Some(_), false) if t_hash == base.content => Merged::Taken,
+        _ => Merged::Clean,
+    };
     // A conflict at TARGET can take a side whole when both versions can be
     // fetched again: TARGET's when it is a committed version.
     let target_sides = if merged == Merged::Markers {
         let t_file = crate::state::SideFile {
-            content: t_state.content,
-            kind: t_state.kind,
-            size: t_bytes.len() as u64,
+            content: t_hash,
+            kind: t_read.kind,
+            size: t_read.bytes.len() as u64,
         };
         let c_file = crate::state::SideFile {
             content: c_hash,
@@ -552,7 +642,7 @@ fn into(ctx: &mut Ctx, path: &str, target: &str, discard_unkept: bool) -> Result
         };
         let fetchable = |h: &leep_core::Hash| ctx.cache.fetch(&ctx.client, h).is_ok();
         (fetchable(&t_file.content) && fetchable(&c_file.content)).then(|| {
-            let (o, t) = if changed_is_ours {
+            let (o, th) = if changed_is_ours {
                 (c_file, t_file)
             } else {
                 (t_file, c_file)
@@ -564,7 +654,7 @@ fn into(ctx: &mut Ctx, path: &str, target: &str, discard_unkept: bool) -> Result
                 },
                 theirs: ConflictSide {
                     label: sides.theirs.label.clone(),
-                    file: Some(t),
+                    file: Some(th),
                 },
                 deleted: None,
             }
@@ -572,23 +662,69 @@ fn into(ctx: &mut Ctx, path: &str, target: &str, discard_unkept: bool) -> Result
     } else {
         None
     };
-    // A copy of what goes, before the first write (ADR 0146).
-    let mut throws: Vec<(&str, crate::saved::Did)> = Vec::new();
+    // A copy of what goes, before the first write (ADR 0146), then a look
+    // that what was kept, or is there where nothing was, is what was read.
+    let mut throws: Vec<(&str, crate::saved::Did, leep_core::Hash)> = Vec::new();
     if write.is_some() {
-        throws.push((target, crate::saved::Did::Overwrote));
+        throws.push((target, crate::saved::Did::Overwrote, t_hash));
     }
-    if p_disk.is_some() {
-        throws.push((path, crate::saved::Did::Deleted));
+    if p_read.is_some() {
+        throws.push((path, crate::saved::Did::Deleted, c_hash));
     }
     let kept = super::restore::keep_for(
         ctx,
         "resolve",
-        throws.clone(),
+        throws.iter().map(|(p, did, _)| (*p, *did)).collect(),
         super::restore::KeepFirst::Yes { discard_unkept },
     )?;
-    let mut thrown: Vec<String> = Vec::new();
-    let wrote = (|| -> Result<()> {
-        if let Some((bytes, kind)) = &write {
+    for (at, _, hash) in &throws {
+        if !still_as_read(ctx, &kept, at, *hash) {
+            return Err(CliError::user(format!(
+                "{} changed while leep read it, so the merge is not of what is there now; \
+                 nothing was written",
+                crate::fmt::one_line(at)
+            ))
+            .with_hint(match kept.entry {
+                Some(n) => format!(
+                    "what leep kept of it is entry {n} (`leep saved show {n}`); run the command \
+                     again to merge the file as it is now"
+                ),
+                None => "run the command again to merge the file as it is now".to_string(),
+            }));
+        }
+    }
+    for at in [target, path] {
+        if let Some(f) = ctx.wc.state.files.get_mut(at) {
+            f.mtime_ns = RACY_MTIME_NS;
+        }
+    }
+    // Markers make TARGET a conflict: recorded before they are written, so
+    // no stop leaves markers that nothing records.
+    let before = (
+        ctx.wc.state.conflicts.clone(),
+        ctx.wc.state.sides.get(target).cloned(),
+    );
+    if merged == Merged::Markers {
+        let state = &mut ctx.wc.state;
+        if !state.conflicts.iter().any(|c| c == target) {
+            state.conflicts.push(target.to_string());
+        }
+        match &target_sides {
+            Some(s) => {
+                state.sides.insert(target.to_string(), s.clone());
+            }
+            None => {
+                state.sides.remove(target);
+            }
+        }
+        ctx.wc.save_state().map_err(|e| {
+            CliError::user(format!(
+                "could not record {t} as a conflict ({e}); nothing was written"
+            ))
+        })?;
+    }
+    if let Some((bytes, kind)) = &write {
+        let wrote = (|| -> Result<()> {
             let abs = ctx.wc.abs_for_write(target)?;
             crate::materialize::test_hook::before_write(target);
             kept.check(&ctx.wc.root, target)?;
@@ -597,79 +733,117 @@ fn into(ctx: &mut Ctx, path: &str, target: &str, discard_unkept: bool) -> Result
                 &abs,
                 bytes,
                 *kind,
-            )?;
-            thrown.push(target.to_string());
+            )
+        })();
+        if let Err(e) = wrote {
+            if merged != Merged::Markers {
+                return Err(e);
+            }
+            // Take back the record of markers that were not written.
+            let state = &mut ctx.wc.state;
+            state.conflicts = before.0;
+            match before.1 {
+                Some(s) => {
+                    state.sides.insert(target.to_string(), s);
+                }
+                None => {
+                    state.sides.remove(target);
+                }
+            }
+            return match ctx.wc.save_state() {
+                Ok(()) => Err(e),
+                Err(s) => Err(CliError::user(format!(
+                    "{e}; {t} was recorded as a conflict and then not written, and taking that \
+                     record back failed too ({s})"
+                ))
+                .with_hint(format!(
+                    "run `leep resolve {}` to clear it, then run this command again",
+                    super::checkout::path_arg(target).0
+                ))),
+            };
         }
-        if p_disk.is_some() {
+    }
+    let mut thrown: Vec<String> = Vec::new();
+    if write.is_some() {
+        thrown.push(target.to_string());
+    }
+    if p_read.is_some() {
+        let removed = (|| -> Result<()> {
             let abs = ctx.wc.abs_for_write(path)?;
             crate::materialize::test_hook::before_write(path);
             kept.check(&ctx.wc.root, path)?;
             match fs::remove_file(&abs) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e.into()),
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(e.into()),
             }
-            thrown.push(path.to_string());
+        })();
+        if let Err(e) = removed {
+            let done = match (merged, &write) {
+                (_, None) => format!("{t} already held {whose} change"),
+                (Merged::Markers, _) => format!(
+                    "{t} was written with {whose} change and conflict markers, and \
+                     is a conflict of its own"
+                ),
+                _ => format!("{t} was written with {whose} change"),
+            };
+            // The state is saved for the racy mtimes; PATH stays a conflict.
+            let _ = ctx.wc.save_state();
+            return Err(
+                CliError::user(format!("{done}, but {p} could not be removed: {e}"))
+                    .with_hint(format!(
+                        "delete {p}, then run `leep resolve {gone_flag} {arg}`, which keeps it \
+                 deleted{where_}"
+                    ))
+                    .with_discarded(thrown),
+            );
         }
-        for p in [target, path] {
-            if let Some(f) = ctx.wc.state.files.get_mut(p) {
-                f.mtime_ns = RACY_MTIME_NS;
-            }
-        }
-        Ok(())
-    })();
-    if let Err(e) = wrote {
-        return Err(e.with_discarded(thrown));
+        thrown.push(path.to_string());
     }
     let state = &mut ctx.wc.state;
-    state.conflicts.retain(|p| p != path);
-    state.unresolved.retain(|p| p != path);
+    state.conflicts.retain(|c| c != path);
+    state.unresolved.retain(|c| c != path);
     state.sides.remove(path);
-    if merged == Merged::Markers {
-        state.conflicts.push(target.to_string());
-        match target_sides {
-            Some(s) => {
-                state.sides.insert(target.to_string(), s);
-            }
-            None => {
-                state.sides.remove(target);
-            }
-        }
-    }
     naming_discarded(ctx.wc.save_state(), &thrown)?;
+    let code = if merged == Merged::Markers {
+        exit::CONFLICT
+    } else {
+        exit::OK
+    };
     if ctx.json {
         let mut out = serde_json::json!({
             "resolved": [path], "into": target, "merged": merged.name(),
-            "removed": p_disk.is_some(),
+            "removed": p_read.is_some(),
         });
         if kept.entry.is_some() || !kept.not_kept.is_empty() {
             out["saved"] = kept.json();
         }
-        return print_json(&out).map(|()| 0);
+        super::print_answer(&out, code, &ctx.wc)?;
+        return Ok(code);
     }
-    let (p, t) = (crate::fmt::one_line(path), crate::fmt::one_line(target));
     match merged {
         Merged::Taken => outln!(
-            "resolved {p}: {changed_label}'s change written to {t}, which held the file both \
+            "resolved {p}: {whose} change written to {t}, which held the file both \
              sides started from"
         ),
         Merged::Clean if write.is_none() => {
-            outln!("resolved {p}: {t} already holds what {changed_label} has; nothing to merge")
+            let has = if who == "you" { "have" } else { "has" };
+            outln!("resolved {p}: {t} already holds what {who} {has}; nothing to merge")
         }
-        Merged::Clean => outln!("resolved {p}: {changed_label}'s change merged into {t}"),
+        Merged::Clean => outln!("resolved {p}: {whose} change merged into {t}"),
         Merged::Markers => {
             let (targ, twhere) = super::checkout::path_arg(target);
             outln!(
-                "resolved {p}: {changed_label}'s change merged into {t} with conflict markers; \
+                "resolved {p}: {whose} change merged into {t} with conflict markers; \
                  edit {t}, then `leep resolve {targ}`{twhere}"
             )
         }
     }
-    if p_disk.is_some() {
+    if p_read.is_some() {
         outln!("removed {p}");
     }
     if let Some(line) = kept.line() {
         outln!("{line}");
     }
-    Ok(0)
+    Ok(code)
 }

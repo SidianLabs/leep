@@ -369,6 +369,7 @@ fn finish(
         );
     }
     report_conflicts(
+        &ctx.wc,
         new_base,
         conflicts,
         unmerged,
@@ -409,7 +410,11 @@ pub(crate) fn other_side_note(onto: &str, path: &str) -> String {
 /// moved it if the server found it, and that the other side's change is
 /// not there. `None` for other conflicts, and for one an older leep
 /// recorded.
-pub(crate) fn deleted_words(sides: Option<&ConflictSides>, path: &str) -> Option<String> {
+pub(crate) fn deleted_words(
+    sides: Option<&ConflictSides>,
+    path: &str,
+    can_into: bool,
+) -> Option<String> {
     let sides = sides?;
     let d = sides.deleted.as_ref()?;
     let (gone, changed) = if sides.ours.file.is_none() {
@@ -440,9 +445,9 @@ pub(crate) fn deleted_words(sides: Option<&ConflictSides>, path: &str) -> Option
                 1 => ", as is 1 more file with the same content".to_string(),
                 n => format!(", as are {n} more files with the same content"),
             };
-            // The command that puts the change there, when both names
-            // can be typed as they are.
-            let into = if one_line(path) == path && to == r.to.as_str() {
+            // The command that puts the change there, when it can (see
+            // [`into_works`]) and both names can be typed as they are.
+            let into = if can_into && one_line(path) == path && to == r.to.as_str() {
                 format!(" (`leep resolve --into {to} {path}` merges it there)")
             } else {
                 String::new()
@@ -520,13 +525,32 @@ pub(crate) fn nothing_left(followed: &[crate::overlay::Followed], then: &str) ->
     )
 }
 
+/// Whether `leep resolve --into` can take the conflict of `sides` to where
+/// the file was moved: the file both sides started from is recorded, and
+/// the new path is in scope and not itself one of the `conflicted` paths.
+pub(crate) fn into_works(
+    wc: &crate::state::WorkCopy,
+    sides: Option<&ConflictSides>,
+    conflicted: &[&[String]],
+) -> bool {
+    let Some(d) = sides.and_then(|s| s.deleted.as_ref()) else {
+        return false;
+    };
+    let Some(r) = &d.renamed else {
+        return false;
+    };
+    let to = r.to.as_str();
+    d.base.is_some() && wc.in_scope(to) && !conflicted.iter().any(|l| l.iter().any(|p| p == to))
+}
+
 /// `note` after what [`deleted_words`] says about the conflict, if anything.
 pub(crate) fn with_deleted_words(
     sides: Option<&ConflictSides>,
     path: &str,
+    can_into: bool,
     note: String,
 ) -> String {
-    match deleted_words(sides, path) {
+    match deleted_words(sides, path, can_into) {
         Some(w) => format!("{w}; {note}"),
         None => note,
     }
@@ -535,6 +559,7 @@ pub(crate) fn with_deleted_words(
 /// Say which carried-over files need a decision, and how to make it. `sync`
 /// and `land` move uncommitted changes the same way, so they say it alike.
 pub fn report_conflicts(
+    wc: &crate::state::WorkCopy,
     new_base: leep_core::ChangesetId,
     conflicts: &[String],
     unmerged: &[String],
@@ -552,7 +577,13 @@ pub fn report_conflicts(
         outln!("{}", crate::markers::explain(&labels));
     }
     for p in unmerged {
-        let note = with_deleted_words(sides.get(p), p, other_side_note(&short(new_base), p));
+        let can_into = into_works(wc, sides.get(p), &[conflicts, unmerged]);
+        let note = with_deleted_words(
+            sides.get(p),
+            p,
+            can_into,
+            other_side_note(&short(new_base), p),
+        );
         outln!("{}", conflict_line(p, &note));
     }
     outln!(
