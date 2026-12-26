@@ -132,6 +132,27 @@ fn take_side(ctx: &mut Ctx, picked: &[String], ours: bool) -> Result<i32> {
             None => None,
         });
     }
+    // What is on disk now and not the side taken goes: the markers, and
+    // whatever was edited there since. Looked at before any write.
+    let mut discarded = Vec::new();
+    for (path, side) in &chosen {
+        let Some(abs) = ctx.wc.abs_for_read(path) else {
+            continue;
+        };
+        let differs = match fs::symlink_metadata(&abs) {
+            // Never read a FIFO or a device: the read could block.
+            Ok(md) if !(md.is_file() || md.file_type().is_symlink()) => true,
+            Ok(md) => match &side.file {
+                Some(f) => crate::status::read_content(&abs, &md)
+                    .map_or(true, |b| leep_core::Hash::of_blob(&b) != f.content),
+                None => true,
+            },
+            Err(_) => false,
+        };
+        if differs {
+            discarded.push((*path).clone());
+        }
+    }
     for ((path, side), bytes) in chosen.iter().zip(&data) {
         let abs = ctx.wc.abs_for_write(path)?;
         match (&side.file, bytes) {
@@ -165,7 +186,13 @@ fn take_side(ctx: &mut Ctx, picked: &[String], ours: bool) -> Result<i32> {
                 })
             })
             .collect();
-        return print_json(&serde_json::json!({ "resolved": picked, "took": took })).map(|()| 0);
+        return print_json(&serde_json::json!({
+            "resolved": picked, "took": took, "discarded": discarded,
+        }))
+        .map(|()| 0);
+    }
+    for line in crate::fmt::discarded_lines(&discarded) {
+        outln!("{line}");
     }
     for (p, s) in &chosen {
         if s.file.is_some() {

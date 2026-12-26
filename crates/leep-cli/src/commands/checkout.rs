@@ -43,7 +43,7 @@ pub fn checkout(ctx: &mut Ctx, args: &CheckoutArgs) -> Result<i32> {
     // Rerunning an interrupted checkout finishes it; `materialize` checks
     // that every difference on disk is part of that move.
     if !args.force && ctx.wc.state.materializing != Some(id) {
-        ctx.require_clean()?;
+        ctx.require_clean_or(Some("`leep checkout --force REV` drops them for good"))?;
     }
     // New prefixes are saved only once the checkout is under way: one
     // refused before its first write keeps the old ones, on disk and here.
@@ -117,7 +117,8 @@ pub fn checkout(ctx: &mut Ctx, args: &CheckoutArgs) -> Result<i32> {
     // A list changed here is the user's own; otherwise a profile copy
     // follows its profile to `id`, as any move does.
     let mine = (sparse_of(ctx) != before).then(|| before.0.clone());
-    let done = materialize_from(ctx, id, args.force, mine);
+    let done = materialize_from(ctx, id, args.force, mine)
+        .map_err(|e| crate::materialize::in_the_way_or_force(e, "leep checkout --force REV"));
     if let Some(w) = warning {
         if done.is_ok() || ctx.wc.state.materializing == Some(id) {
             eprintln!("{w}");
@@ -173,7 +174,7 @@ pub fn sync(ctx: &mut Ctx, args: &SyncArgs) -> Result<i32> {
     ctx.refuse_in_progress()?;
     let name = ctx.wc.config.target_ref.clone();
     if args.no_rebase {
-        ctx.require_clean()?;
+        ctx.require_clean_or(Some("`leep sync` without --no-rebase carries them over"))?;
     }
     let head = ctx.client.get_ref(&name)?.target.ok_or_else(|| {
         CliError::not_found(format!("ref {name} does not exist"))
@@ -289,10 +290,17 @@ fn strict_sync(
         )));
     }
     let code = plain_sync(ctx, head)?;
+    // Remembered like a switch's, so `leep branch --left` lists it.
+    let listed = super::branch::leave_behind(ctx, base, head, &target, &target).is_some();
     eprintln!(
         "note: abandoned {}, which is not on {target}; return to it with \
-         `leep checkout {base}` or keep it with `leep branch <name> {base}`",
-        short(base)
+         `leep checkout {base}` or keep it with `leep branch <name> {base}`{}",
+        short(base),
+        if listed {
+            " (`leep branch --left` lists it)"
+        } else {
+            ""
+        }
     );
     Ok(code)
 }
@@ -406,7 +414,8 @@ pub fn report_conflicts(
     }
     outln!(
         "Resolve the conflicts (`leep resolve PATH` when you have chosen, \
-         `leep resolve --ours|--theirs PATH` for one side whole, or `leep restore PATH`), then `leep commit`."
+         `leep resolve --ours|--theirs PATH` for one side whole, or `leep restore PATH`, which \
+         drops your uncommitted version for good), then `leep commit`."
     );
 }
 
@@ -418,9 +427,13 @@ fn report(
 ) -> Result<()> {
     if ctx.json {
         print_json(&serde_json::json!({
-            "base": id, "written": stats.written, "removed": stats.removed
+            "base": id, "written": stats.written, "removed": stats.removed,
+            "discarded": stats.discarded,
         }))
     } else {
+        for line in crate::fmt::discarded_lines(&stats.discarded) {
+            outln!("{line}");
+        }
         outln!(
             "{verb} {} ({} written, {} removed)",
             short(id),

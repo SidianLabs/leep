@@ -73,7 +73,11 @@ pub fn run(ctx: &mut Ctx, args: &ResetArgs) -> Result<i32> {
     let before = status(&ctx.wc)?;
     if args.hard && !args.force && !before.is_clean() {
         return Err(CliError::user(
-            "working copy has uncommitted changes; --hard would discard them (use --force)",
+            "working copy has uncommitted changes; --hard would discard them",
+        )
+        .with_hint(
+            "`leep status` lists them; `leep commit -m MSG` records them, `leep stash` sets them \
+             aside, or `leep reset --hard --force REV` discards them for good",
         ));
     }
 
@@ -85,7 +89,9 @@ pub fn run(ctx: &mut Ctx, args: &ResetArgs) -> Result<i32> {
             .partition(|e| e.change != Change::Added || listing.contains_key(&e.path));
         let gone: Vec<String> = gone.into_iter().map(|e| e.path.clone()).collect();
         let kept: Vec<String> = stay.into_iter().map(|e| e.path.clone()).collect();
-        materialize(ctx, target, args.force)?;
+        materialize(ctx, target, args.force).map_err(|e| {
+            crate::materialize::in_the_way_or_force(e, "leep reset --hard --force REV")
+        })?;
         (gone, kept)
     } else {
         // Keep the files; only what they are compared against changes. An

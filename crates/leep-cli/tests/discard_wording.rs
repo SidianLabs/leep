@@ -1,0 +1,307 @@
+//! Commands that throw away uncommitted work name each path they throw
+//! away (a bounded list, every path in `--json`), and the refusals before
+//! them name only flags the command has.
+
+mod common;
+
+use std::path::Path;
+use std::process::{Command, Output};
+
+use common::Mock;
+use leep_core::FileKind;
+
+const REG: FileKind = FileKind::Regular;
+
+struct Leep {
+    cache: tempfile::TempDir,
+}
+
+impl Leep {
+    fn new() -> Leep {
+        Leep {
+            cache: tempfile::tempdir().unwrap(),
+        }
+    }
+
+    fn run(&self, dir: &Path, args: &[&str]) -> Output {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_leep"));
+        for (k, _) in std::env::vars() {
+            if k.starts_with("LEEP_") {
+                c.env_remove(k);
+            }
+        }
+        c.current_dir(dir)
+            .env("LEEP_CACHE_DIR", self.cache.path())
+            .env("LEEP_AUTHOR", "tester")
+            .env("NO_COLOR", "1")
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    fn ok(&self, dir: &Path, args: &[&str]) -> Output {
+        let out = self.run(dir, args);
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out
+    }
+}
+
+fn text(b: &[u8]) -> String {
+    String::from_utf8_lossy(b).into_owned()
+}
+
+fn json(o: &Output) -> serde_json::Value {
+    serde_json::from_slice(&o.stdout).unwrap()
+}
+
+/// A working copy of `main` (a.txt, b.txt, `.leepignore` with `*.log`),
+/// with a ref `other` that changes a.txt and adds n.txt and x.log.
+fn setup(leep: &Leep, mock: &Mock) -> tempfile::TempDir {
+    let base = mock.seed(
+        None,
+        &[
+            ("a.txt", "a\n", REG),
+            ("b.txt", "b\n", REG),
+            (".leepignore", "*.log\n", REG),
+        ],
+        &[],
+    );
+    mock.seed_on(
+        "other",
+        Some(base),
+        &[
+            ("a.txt", "a-other\n", REG),
+            ("n.txt", "n-other\n", REG),
+            ("x.log", "log-other\n", REG),
+        ],
+        &[],
+    );
+    let wc = tempfile::tempdir().unwrap();
+    leep.ok(wc.path(), &["--server", &mock.url, "init", "."]);
+    wc
+}
+
+fn write(wc: &Path, path: &str, body: &str) {
+    let p = wc.join(path);
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(p, body).unwrap();
+}
+
+/// `checkout --force` names the edit, the new file and the ignored file it
+/// writes over, and not a new file it leaves alone or an unchanged file.
+#[test]
+fn a_forced_checkout_names_what_it_discards() {
+    let leep = Leep::new();
+    let mock = Mock::start();
+    let wc = setup(&leep, &mock);
+    write(wc.path(), "a.txt", "mine\n");
+    write(wc.path(), "n.txt", "my new\n");
+    write(wc.path(), "x.log", "my log\n");
+    write(wc.path(), "keep.txt", "untouched\n");
+    let refused = leep.run(wc.path(), &["checkout", "other"]);
+    let hint = text(&refused.stderr);
+    assert!(
+        hint.contains("`leep checkout --force REV` drops them for good"),
+        "{hint}"
+    );
+    let out = leep.ok(wc.path(), &["checkout", "--force", "other"]);
+    let o = text(&out.stdout);
+    for p in ["a.txt", "n.txt", "x.log"] {
+        assert!(o.contains(&format!("discarded uncommitted {p}\n")), "{o}");
+    }
+    assert!(!o.contains("keep.txt") && !o.contains("b.txt"), "{o}");
+    assert_eq!(
+        std::fs::read_to_string(wc.path().join("keep.txt")).unwrap(),
+        "untouched\n"
+    );
+
+    // `--json` carries the list; nothing discarded is an empty one.
+    let out = leep.ok(wc.path(), &["--json", "checkout", "--force", "main"]);
+    assert_eq!(json(&out)["discarded"], serde_json::json!([]));
+}
+
+/// Past the bound, one line says how many more, and `--json` has them all.
+#[test]
+fn a_long_discard_list_is_cut_and_json_has_every_path() {
+    let leep = Leep::new();
+    let mock = Mock::start();
+    let files: Vec<(String, String)> = (0..25)
+        .map(|i| (format!("f{i:02}.txt"), "x\n".into()))
+        .collect();
+    let seeded: Vec<(&str, &str, FileKind)> = files
+        .iter()
+        .map(|(p, b)| (p.as_str(), b.as_str(), REG))
+        .collect();
+    mock.seed(None, &seeded, &[]);
+    let wc = tempfile::tempdir().unwrap();
+    leep.ok(wc.path(), &["--server", &mock.url, "init", "."]);
+    for (p, _) in &files {
+        write(wc.path(), p, "mine\n");
+    }
+    let out = leep.ok(wc.path(), &["checkout", "--force", "@"]);
+    let o = text(&out.stdout);
+    assert_eq!(o.matches("discarded uncommitted ").count(), 20, "{o}");
+    assert!(
+        o.contains("discarded 5 more files (`--json` lists every path)"),
+        "{o}"
+    );
+    for (p, _) in &files {
+        write(wc.path(), p, "mine again\n");
+    }
+    let out = leep.ok(wc.path(), &["--json", "restore", "."]);
+    assert_eq!(json(&out)["discarded"].as_array().unwrap().len(), 25);
+}
+
+/// `restore` says which paths lost uncommitted work, and not a deleted
+/// file it brings back as committed.
+#[test]
+fn restore_names_what_it_discards() {
+    let leep = Leep::new();
+    let mock = Mock::start();
+    let wc = setup(&leep, &mock);
+    write(wc.path(), "a.txt", "mine\n");
+    std::fs::remove_file(wc.path().join("b.txt")).unwrap();
+    write(wc.path(), "n.txt", "my new\n");
+    let out = leep.ok(wc.path(), &["restore", "--force", "."]);
+    let o = text(&out.stdout);
+    assert!(o.contains("discarded uncommitted a.txt\n"), "{o}");
+    assert!(o.contains("discarded uncommitted n.txt\n"), "{o}");
+    assert!(
+        o.contains("restored b.txt\n") && !o.contains("discarded uncommitted b.txt"),
+        "{o}"
+    );
+
+    // From a source: an edit is discarded, a clean file is not.
+    write(wc.path(), "a.txt", "mine\n");
+    let out = leep.ok(
+        wc.path(),
+        &["--json", "restore", "--source", "other", "a.txt", "b.txt"],
+    );
+    assert_eq!(json(&out)["discarded"], serde_json::json!(["a.txt"]));
+}
+
+/// `resolve --theirs` names a conflicted file edited by hand, which it
+/// replaces; not one that already holds the side taken.
+#[test]
+fn resolve_names_a_hand_edit_it_replaces() {
+    let leep = Leep::new();
+    let mock = Mock::start();
+    let wc = setup(&leep, &mock);
+    write(wc.path(), "a.txt", "mine\n");
+    leep.ok(wc.path(), &["commit", "-m", "mine"]);
+    let out = leep.run(wc.path(), &["merge", "other"]);
+    assert_eq!(out.status.code(), Some(5), "{}", text(&out.stderr));
+    write(wc.path(), "a.txt", "half resolved\n");
+    let out = leep.ok(wc.path(), &["--json", "resolve", "--theirs", "a.txt"]);
+    assert_eq!(json(&out)["discarded"], serde_json::json!(["a.txt"]));
+    assert_eq!(
+        std::fs::read_to_string(wc.path().join("a.txt")).unwrap(),
+        "a-other\n"
+    );
+}
+
+#[test]
+fn resolve_says_nothing_when_the_file_holds_the_side_taken() {
+    let leep = Leep::new();
+    let mock = Mock::start();
+    let wc = setup(&leep, &mock);
+    write(wc.path(), "a.txt", "mine\n");
+    leep.ok(wc.path(), &["commit", "-m", "mine"]);
+    assert_eq!(
+        leep.run(wc.path(), &["merge", "other"]).status.code(),
+        Some(5)
+    );
+    write(wc.path(), "a.txt", "a-other\n");
+    let out = leep.ok(wc.path(), &["resolve", "--theirs", "a.txt"]);
+    assert!(
+        !text(&out.stdout).contains("discarded"),
+        "{}",
+        text(&out.stdout)
+    );
+}
+
+/// A refusal names `--force` only where the command has it.
+#[test]
+fn refusals_name_only_flags_the_command_has() {
+    let leep = Leep::new();
+    let mock = Mock::start();
+    let wc = setup(&leep, &mock);
+    write(wc.path(), "a.txt", "mine\n");
+    for args in [
+        &["switch", "other"][..],
+        &["merge", "other"],
+        &["rebase", "other"],
+    ] {
+        let out = leep.run(wc.path(), args);
+        assert_ne!(out.status.code(), Some(0), "{args:?}");
+        let err = text(&out.stderr);
+        assert!(
+            err.contains("`leep stash` sets them aside"),
+            "{args:?}: {err}"
+        );
+        assert!(!err.contains("--force"), "{args:?}: {err}");
+    }
+    let err = text(&leep.run(wc.path(), &["sync", "--no-rebase"]).stderr);
+    assert!(
+        err.contains("`leep sync` without --no-rebase carries them over"),
+        "{err}"
+    );
+    let err = text(&leep.run(wc.path(), &["reset", "--hard", "@"]).stderr);
+    assert!(
+        err.contains("`leep reset --hard --force REV` discards them for good"),
+        "{err}"
+    );
+
+    // `init` over a file of the user's: no flag to name.
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "a.txt", "mine\n");
+    let out = leep.run(dir.path(), &["--server", &mock.url, "init", "."]);
+    let err = text(&out.stderr);
+    assert!(
+        err.contains("untracked file a.txt would be overwritten"),
+        "{err}"
+    );
+    assert!(
+        err.contains("move it out of the way") && !err.contains("--force"),
+        "{err}"
+    );
+
+    // `checkout` over an ignored file, which status does not see: it names
+    // its own flag.
+    std::fs::remove_file(wc.path().join("a.txt")).unwrap();
+    leep.ok(wc.path(), &["restore", "a.txt"]);
+    write(wc.path(), "x.log", "my log\n");
+    let err = text(&leep.run(wc.path(), &["checkout", "other"]).stderr);
+    assert!(
+        err.contains("untracked file x.log would be overwritten"),
+        "{err}"
+    );
+    assert!(
+        err.contains("`leep checkout --force REV` overwrites it for good"),
+        "{err}"
+    );
+}
+
+/// `sync --no-rebase --discard` remembers the commit it leaves, as a switch
+/// does, so `branch --left` lists it.
+#[test]
+fn a_discarding_sync_is_listed_by_branch_left() {
+    let leep = Leep::new();
+    let mock = Mock::start();
+    let wc = setup(&leep, &mock);
+    write(wc.path(), "c.txt", "c\n");
+    leep.ok(wc.path(), &["commit", "-m", "local only"]);
+    let id = json(&leep.ok(wc.path(), &["--json", "log", "-n", "1"]))["entries"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let out = leep.ok(wc.path(), &["sync", "--no-rebase", "--discard"]);
+    let err = text(&out.stderr);
+    assert!(err.contains("(`leep branch --left` lists it)"), "{err}");
+    let left = text(&leep.ok(wc.path(), &["branch", "--left"]).stdout);
+    assert!(left.contains(&format!("leep checkout {id}")), "{left}");
+}

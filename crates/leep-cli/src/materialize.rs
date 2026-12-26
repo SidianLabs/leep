@@ -24,6 +24,10 @@ use crate::status::{self, scan_file, Change};
 pub struct Stats {
     pub written: usize,
     pub removed: usize,
+    /// With `force`: the paths whose uncommitted content (an edit, a new
+    /// file, an ignored file in the way) this run writes over or removes,
+    /// sorted. Nothing else holds those bytes.
+    pub discarded: Vec<String>,
 }
 
 /// Files of `id` under the configured prefixes, keyed by path.
@@ -529,6 +533,11 @@ fn run(
             folder_in_the_way(&abs, path, &mut going, target, resuming)?;
         }
     }
+    let discarded = if force {
+        discarded_by(ctx, &seen_dirty, &listing, &stale, &todo)
+    } else {
+        Vec::new()
+    };
     for line in notes {
         eprintln!("{line}");
     }
@@ -543,7 +552,10 @@ fn run(
         ctx.wc.save_sparse_config()?;
     }
 
-    let mut stats = Stats::default();
+    let mut stats = Stats {
+        discarded,
+        ..Stats::default()
+    };
     let tmp = tmp_dir(&ctx.wc.root);
     let total = stale.len() + todo.len();
     let mut own = OwnWrites::new(&ctx.wc.root);
@@ -1667,6 +1679,53 @@ fn left_in_folder(abs: &Path, path: &str, going: &mut Going) -> Result<Option<Ve
     Ok(Some(left))
 }
 
+/// What a forced run throws away: a path status saw changed that it writes
+/// over with other content or removes, and a file status does not see (an
+/// ignored one) where it writes a file the working copy did not track. A
+/// new file the target lacks is left alone, so it is not listed.
+fn discarded_by(
+    ctx: &Ctx,
+    seen_dirty: &BTreeMap<String, Option<(Hash, FileKind)>>,
+    listing: &BTreeMap<String, FileInfo>,
+    stale: &[String],
+    todo: &[(&String, &FileInfo)],
+) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for (path, now) in seen_dirty {
+        let Some(now) = now else { continue };
+        let lost = match listing.get(path) {
+            Some(info) => (info.content, info.kind) != *now,
+            None => stale.contains(path),
+        };
+        if lost {
+            out.push(path.clone());
+        }
+    }
+    for (path, info) in todo {
+        if ctx.wc.state.files.contains_key(*path) || seen_dirty.contains_key(*path) {
+            continue;
+        }
+        let Some(abs) = ctx.wc.abs_for_read(path) else {
+            continue;
+        };
+        // A folder there is handled by the checks for folders in the way.
+        let differs = match fs::symlink_metadata(&abs) {
+            // Never read a FIFO or a device: the read could block.
+            Ok(md) if md.is_file() || md.file_type().is_symlink() => {
+                status::read_content(&abs, &md).map_or(true, |b| Hash::of_blob(&b) != info.content)
+            }
+            Ok(md) => !md.is_dir(),
+            Err(_) => false,
+        };
+        if differs {
+            out.push((*path).clone());
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
 pub(crate) fn check_not_in_the_way(abs: &Path, path: &str, content: &Hash) -> Result<()> {
     let Ok(md) = fs::symlink_metadata(abs) else {
         return Ok(());
@@ -1674,9 +1733,26 @@ pub(crate) fn check_not_in_the_way(abs: &Path, path: &str, content: &Hash) -> Re
     if md.is_file() && Hash::of_blob(&fs::read(abs)?) == *content {
         return Ok(());
     }
-    Err(CliError::user(format!(
-        "untracked file {path} would be overwritten (use --force)"
-    )))
+    Err(
+        CliError::user(format!("{IN_THE_WAY_PREFIX}{path}{IN_THE_WAY_SUFFIX}"))
+            .with_hint("move it out of the way, or commit it, then run the command again"),
+    )
+}
+
+const IN_THE_WAY_PREFIX: &str = "untracked file ";
+const IN_THE_WAY_SUFFIX: &str = " would be overwritten";
+
+/// For a command that has `--force` (`checkout`, `reset --hard`): an
+/// untracked file in the way says that flag overwrites it, for good.
+pub(crate) fn in_the_way_or_force(e: CliError, forced: &str) -> CliError {
+    let m = e.message();
+    if !(m.starts_with(IN_THE_WAY_PREFIX) && m.ends_with(IN_THE_WAY_SUFFIX)) {
+        return e;
+    }
+    e.with_hint(format!(
+        "move it out of the way, or commit it, then run the command again; \
+         `{forced}` overwrites it for good"
+    ))
 }
 
 pub(crate) fn prune_empty_dirs(root: &Path, file: &Path) {
