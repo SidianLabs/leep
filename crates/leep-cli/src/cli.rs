@@ -257,7 +257,12 @@ pub fn main(checkout: Option<&str>) -> ExitCode {
     };
     let json = cli.json;
     term::init(cli.color);
-    match run(cli) {
+    let result = run(cli);
+    // After the output and its pager, once.
+    if let Some(note) = term::escaped_note().filter(|_| !json) {
+        eprintln!("{note}");
+    }
+    match result {
         Ok(code) => ExitCode::from(code as u8),
         Err(e) => {
             e.report(json);

@@ -167,6 +167,10 @@ pub struct CatArgs {
     pub rev: String,
     /// Repository-relative path.
     pub path: String,
+    /// Write the file's bytes as they are even to a terminal: control
+    /// characters and all, and a binary file too.
+    #[arg(long)]
+    pub raw: bool,
 }
 
 #[derive(Args, Debug)]
@@ -556,8 +560,37 @@ pub fn signature_lines(resp: &SignaturesResponse) -> Vec<String> {
 pub fn cat(r: &Remote, args: &CatArgs) -> Result<i32> {
     let id = r.resolve(&args.rev)?;
     let (data, _) = r.client.file(&id, &args.path)?;
-    leep_core::stdout::write_all(&data)?;
+    // Only a terminal: cat prints no colour, so `--color` and
+    // CLICOLOR_FORCE change nothing, and `--json` keeps the bytes.
+    let terminal = term::stdout_tty() && !r.json && !args.raw;
+    let (out, escaped) = cat_bytes(&args.path, data, terminal)?;
+    if escaped {
+        term::mark_escaped();
+    }
+    leep_core::stdout::write_all(&out)?;
     Ok(0)
+}
+
+/// What `leep cat` writes: the bytes, or for a terminal a text file with
+/// its control and invisible characters shown escaped (and whether any
+/// were), and no binary file at all.
+fn cat_bytes(path: &str, data: Vec<u8>, terminal: bool) -> Result<(Vec<u8>, bool)> {
+    if !terminal {
+        return Ok((data, false));
+    }
+    let Some(text) = (!data.contains(&0))
+        .then(|| std::str::from_utf8(&data).ok())
+        .flatten()
+    else {
+        return Err(CliError::user(format!(
+            "{} is a binary file ({} bytes), not written to a terminal",
+            crate::fmt::one_line(path),
+            data.len()
+        ))
+        .with_hint("redirect it to a file (`leep cat REV PATH > FILE`), or pass --raw"));
+    };
+    let (shown, escaped) = term::escape_text(text);
+    Ok((shown.into_bytes(), escaped))
 }
 
 pub fn blame(r: &Remote, args: &BlameArgs) -> Result<i32> {
@@ -630,10 +663,15 @@ pub fn blame_lines(resp: &BlameResponse, who: bool) -> Vec<String> {
                     "{} {a:<aw$} {m:<mw$} {:>4} | {}",
                     short(l.changeset),
                     i + 1,
-                    l.text
+                    term::shown_line(&l.text, i == 0)
                 )
             } else {
-                format!("{} {:>4} | {}", short(l.changeset), i + 1, l.text)
+                format!(
+                    "{} {:>4} | {}",
+                    short(l.changeset),
+                    i + 1,
+                    term::shown_line(&l.text, i == 0)
+                )
             }
         })
         .collect()
@@ -812,6 +850,36 @@ mod tests {
             super::path_not_revision(other, "a.md", Some("docs/a.md")).hint(),
             None
         );
+    }
+
+    #[test]
+    fn cat_escapes_text_and_refuses_binary_only_for_a_terminal() {
+        let text = b"\xef\xbb\xbffn\na\x1b[2Jb\r\nc\rd\n".to_vec();
+        let (out, escaped) = super::cat_bytes("x.rs", text.clone(), true).unwrap();
+        assert!(escaped);
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "\u{feff}fn\na\\u{1b}[2Jb\r\nc\\rd\n"
+        );
+        assert_eq!(
+            super::cat_bytes("x.rs", text.clone(), false).unwrap(),
+            (text, false)
+        );
+        let plain = b"plain\ttext\r\n".to_vec();
+        assert_eq!(
+            super::cat_bytes("p", plain.clone(), true).unwrap(),
+            (plain, false)
+        );
+        for bin in [&b"\x7fELF\0x"[..], &b"\xff\xfe"[..]] {
+            let e = super::cat_bytes("b.bin", bin.to_vec(), true).unwrap_err();
+            assert_eq!(e.exit_code(), 1);
+            assert!(e.message().contains("binary file"), "{}", e.message());
+            assert!(e.hint().unwrap().contains("--raw"));
+            assert_eq!(
+                super::cat_bytes("b.bin", bin.to_vec(), false).unwrap().0,
+                bin
+            );
+        }
     }
 
     #[test]
