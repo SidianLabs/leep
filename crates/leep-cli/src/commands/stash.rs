@@ -7,7 +7,7 @@
 use clap::{Args, Subcommand};
 
 use super::restore::{discard, KeepFirst};
-use super::{print_json, Ctx};
+use super::{print_answer, print_json, Ctx};
 use crate::error::{exit, CliError, Result};
 use crate::fmt::{plural, short};
 use crate::overlay;
@@ -256,10 +256,11 @@ fn apply(ctx: &mut Ctx, target: Option<&str>, pop: bool) -> Result<i32> {
         }
     }
     if ctx.json {
-        print_json(&serde_json::json!({
+        let v = serde_json::json!({
             "stash": id, "written": stats.written, "removed": stats.removed,
             "conflicts": plan.conflicts, "unmerged": plan.unmerged, "dropped": drop_it,
-        }))?;
+        });
+        print_answer(&v, code, &ctx.wc)?;
         return Ok(code);
     }
     outln!(

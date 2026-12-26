@@ -17,7 +17,7 @@ use leep_core::outln;
 use leep_core::{Changeset, ChangesetId, FileChange};
 
 use super::integrate::{abort, added_paths, load_key, print_conflicts, sign};
-use super::{print_json, Ctx};
+use super::{print_answer, print_json, Ctx};
 use crate::error::{exit, CliError, Result};
 use crate::fmt::short;
 use crate::markers::Labels;
@@ -360,12 +360,13 @@ fn finish(
             // For a revert the other side is the inverse change.
             let other = pick.temp.unwrap_or(pick.from);
             if ctx.json {
-                print_json(&serde_json::json!({
+                let v = serde_json::json!({
                     "status": "conflicts", "operation": verb, "base": base,
                     "from": pick.from, "changeset": pick.temp, "message": pick.message,
                     "written": stats.written, "removed": stats.removed,
                     "conflicts": plan.conflicts, "unmerged": plan.unmerged,
-                }))?;
+                });
+                print_answer(&v, exit::CONFLICT, &ctx.wc)?;
             } else {
                 outln!(
                     "Cannot {verb} {} (\"{}\") cleanly: {} conflicting",

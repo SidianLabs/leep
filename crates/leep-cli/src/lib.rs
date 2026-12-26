@@ -8,6 +8,7 @@
 #![warn(clippy::print_stdout)]
 
 pub mod agent_env;
+pub mod answer;
 pub mod bisect;
 pub mod cache;
 pub mod cache_gc;
