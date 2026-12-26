@@ -2931,7 +2931,10 @@ While a bisect is in progress, `status` says so (`--json`: `bisecting`, with
 `bad`, `good`, `skip`, `original_base` and `original_ref`), and `commit`,
 `amend`, `land`, `merge`, `rebase`, `cherry-pick`, `revert` and `sync`
 refuse with a pointer to `leep bisect reset`. `checkout` and `switch` still
-work; `reset` returns to where the bisect started either way. A step refuses
+work; `reset` returns to where the bisect started either way. After such a
+checkout, `bisect good`, `bad` or `skip` without a revision marks what is
+checked out, and says so on stderr: `note: marking ID good (checked out
+here), not ID, the candidate the bisect checked out`. A step refuses
 edits to tracked files, which the next checkout would overwrite; untracked
 files (build output) may stay.
 

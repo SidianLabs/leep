@@ -506,3 +506,43 @@ fn bisect_run_stops_unmarked_when_its_command_writes_the_working_copy() {
     assert!(err.contains("was not marked"), "{err}");
     assert_eq!(marks(&wc), before, "no mark was recorded");
 }
+
+/// A mark without a revision after a checkout elsewhere is of what is
+/// checked out, not of the candidate, and says so; on the candidate it
+/// says nothing.
+#[test]
+fn a_mark_after_a_checkout_elsewhere_names_what_it_marks() {
+    let mock = Mock::start();
+    let c = linear(&mock, 20, 13, &[]);
+    let wc = Wc::new(mock);
+    ok(&wc.run(&["bisect", "start", "main", &c[1].to_string()]));
+    let cand: ChangesetId = wc.json(&["status"])["base"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_ne!(cand, c[5]);
+    ok(&wc.run(&["checkout", &c[5].to_string()]));
+    let out = wc.run(&["bisect", "good"]);
+    ok(&out);
+    let err = String::from_utf8_lossy(&out.stderr);
+    let short = |id: ChangesetId| id.to_string()[..12].to_string();
+    assert!(
+        err.contains(&format!(
+            "note: marking {} good (checked out here), not {}, the candidate",
+            short(c[5]),
+            short(cand)
+        )),
+        "{err}"
+    );
+    let log = wc.json(&["bisect", "log"]);
+    assert!(log.to_string().contains(&c[5].to_string()), "{log}");
+    // Now on the next candidate: no note.
+    let out = wc.run(&["bisect", "bad"]);
+    ok(&out);
+    assert!(
+        !String::from_utf8_lossy(&out.stderr).contains("note: marking"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

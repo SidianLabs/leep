@@ -169,6 +169,9 @@ fn start(ctx: &mut Ctx, args: &StartArgs) -> Result<i32> {
 fn mark(ctx: &mut Ctx, op: Mark, revs: &[String]) -> Result<i32> {
     let mut bs = load(ctx)?;
     require_tracked_clean(ctx)?;
+    if revs.is_empty() {
+        say_marked_is_not_chosen(ctx, &bs, op);
+    }
     let at = ["@".to_string()];
     let revs = if revs.is_empty() { &at[..] } else { revs };
     for r in revs {
@@ -176,6 +179,37 @@ fn mark(ctx: &mut Ctx, op: Mark, revs: &[String]) -> Result<i32> {
     }
     let out = advance(ctx, &mut bs)?;
     report(ctx, &bs, &out)
+}
+
+/// The candidate the bisect checked out last: the one its marks choose.
+/// `None` before both a bad and a good one are marked, once it is found,
+/// or when the server cannot say.
+fn chosen(ctx: &Ctx, bs: &BisectState) -> Option<ChangesetId> {
+    let bad = bs.bad.filter(|_| !bs.good.is_empty())?;
+    let c = bisect::candidates(&mut Server(&ctx.client), bad, &bs.good).ok()?;
+    let skip: HashSet<ChangesetId> = bs.skip.iter().copied().collect();
+    match bisect::choose(&c, &skip) {
+        Next::Test { id, .. } => Some(id),
+        _ => None,
+    }
+}
+
+/// A mark without a revision is of what is checked out. After a `leep
+/// checkout` elsewhere that is not the candidate the bisect chose, so the
+/// mark says which revision it is about.
+fn say_marked_is_not_chosen(ctx: &Ctx, bs: &BisectState, op: Mark) {
+    let (Some(base), Some(cand)) = (ctx.wc.state.base, chosen(ctx, bs)) else {
+        return;
+    };
+    if base != cand {
+        eprintln!(
+            "note: marking {} {} (checked out here), not {}, the candidate the bisect \
+             checked out",
+            short(base),
+            op.name(),
+            short(cand)
+        );
+    }
 }
 
 /// The result of a step.
