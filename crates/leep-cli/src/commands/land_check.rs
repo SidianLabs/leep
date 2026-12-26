@@ -11,7 +11,7 @@ use leep_core::signature::NOT_SIGNED_MARKER;
 use leep_core::{outln, Changeset, ChangesetId};
 
 use super::land::{self, LandArgs};
-use super::{print_json, Ctx};
+use super::{print_answer, Ctx};
 use crate::client::LandReply;
 use crate::error::{exit, CliError, Result};
 use crate::fmt::{one_line, plural, short};
@@ -228,7 +228,7 @@ pub fn plain(ctx: &mut Ctx, args: &LandArgs) -> Result<i32> {
         if dirty {
             v["uncommitted"] = land::uncommitted_json(&st, None);
         }
-        print_json(&v)?;
+        print_answer(&v, exit_code(&reply), &ctx.wc)?;
         return Ok(exit_code(&reply));
     }
     if created {

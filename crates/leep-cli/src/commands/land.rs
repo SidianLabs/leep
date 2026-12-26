@@ -14,7 +14,7 @@ use leep_core::review::NEEDS_REVIEW_MARKER;
 use leep_core::signature::NOT_SIGNED_MARKER;
 use leep_core::{ChangesetId, FileChange, FileKind, RepoPath};
 
-use super::{print_json, Ctx};
+use super::{print_answer, print_json, Ctx};
 use crate::client::LogQuery;
 use crate::client::{new_land_id, LandReply};
 use crate::error::{exit, CliError, Delivery, ErrorKind, Result};
@@ -302,7 +302,7 @@ pub fn run(ctx: &mut Ctx, args: &LandArgs) -> Result<i32> {
                 if whole_stack {
                     v["whole_stack"] = serde_json::Value::Bool(true);
                 }
-                print_json(&v)?;
+                print_answer(&v, exit::CONFLICT, &ctx.wc)?;
                 return Ok(exit::CONFLICT);
             }
             if conflicts.is_empty() {

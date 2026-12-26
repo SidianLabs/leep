@@ -427,6 +427,18 @@ pub fn print_json<T: Serialize>(v: &T) -> Result<()> {
     Ok(())
 }
 
+/// Print the `--json` answer of a command that ends with `code`. An exit 5
+/// answer ends with `conflicted_count`, the paths `wc` records as in
+/// conflict now; any other is printed as [`print_json`] does.
+pub fn print_answer<T: Serialize>(v: &T, code: i32, wc: &WorkCopy) -> Result<()> {
+    let text = serde_json::to_string_pretty(v)?;
+    outln!(
+        "{}",
+        crate::answer::for_exit(text, code, || wc.conflicted_count())
+    );
+    Ok(())
+}
+
 /// The message from repeated `-m`, joined as git does: each value is a
 /// paragraph, separated by a blank line, so `-m SUBJECT -m BODY` works.
 /// One value is kept as given; with several, trailing whitespace of each is

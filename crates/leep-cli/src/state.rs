@@ -877,6 +877,18 @@ pub fn linked_parent(root: &Path, path: &str) -> bool {
 }
 
 impl WorkCopy {
+    /// How many paths this working copy records as in conflict, with
+    /// markers or without, each once: `conflicted_count` in an exit 5
+    /// answer.
+    pub fn conflicted_count(&self) -> usize {
+        let s = &self.state;
+        s.conflicts.len()
+            + s.unresolved
+                .iter()
+                .filter(|p| !s.conflicts.contains(p))
+                .count()
+    }
+
     pub fn init(root: &Path, config: Config) -> Result<Self> {
         let dir = root.join(DIR);
         if dir.exists() {

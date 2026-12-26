@@ -2527,6 +2527,9 @@ working copy may have other uncommitted changes; a merge, cherry-pick or
 conflict in progress must be finished first. `--json` gives each file's
 `change` (`added`, `modified`, `deleted`, `renamed`, `unchanged`), the
 hunks that `moved` and by how much, `conflicts`, and why a file was `kept`.
+Its `unresolved` lists the paths kept as they were, without markers; on
+exit 5, `conflicted_count` counts every path the working copy has in
+conflict afterwards, those with markers and any from before included.
 
 A hunk with no old lines (an insertion from `diff -U0`) has nothing to be
 found by: it applies at the line it names, moved only as far as the hunks
@@ -3433,7 +3436,7 @@ Decided in [ADR 0034](adr/0034-cli-exit-codes-and-json-errors.md).
 | 2 | The command line does not parse. |
 | 3 | The server or the network failed: unreachable, 5xx, a timeout, rate limited after retries. Running the command again may work. An HTTPS proxy that refuses to connect to the server's host (its `CONNECT` answered 403, 407 or any other non-200, as a sandbox's network allow-list does) is exit 1 instead, with a hint to allow the host: retrying does not help unless the proxy or its upstream was down. |
 | 4 | Not found: a revision, ref, branch, tag, file, stash or log entry; also `who --overlaps` with no live session of yours. |
-| 5 | Conflict: content conflicts to resolve (a land, sync, merge, cherry-pick, revert or stash apply that wrote markers; a command refused while conflicts wait), a conflict found before anything was written (`land --squash`, `land --check`: `nothing landed`, nothing to resolve), or a concurrent update that won (409, a lost compare-and-swap). The text says which; with `--json`, see "Exit 5 in JSON" below. |
+| 5 | Conflict: content conflicts to resolve (a land, sync, merge, cherry-pick, revert or stash apply that wrote markers; a command refused while conflicts wait), a conflict found before anything was written (`land --squash`, `land --check`: `nothing landed`, nothing to resolve), or a concurrent update that won (409, a lost compare-and-swap). The text says which; with `--json`, every exit 5 answer also says in `conflicted_count` how many paths this working copy has in conflict (see "Exit 5 in JSON" below). |
 | 6 | Nothing to do: `commit`, `amend` or `stash push` found nothing to record. |
 | 7 | Nothing yet: a `--wait` ran out of time before what it waited for came (`review status --wait`, `review request --wait`: no verdict yet; `review inbox --wait`: no request). Not an error; `--json` prints the usual result. Waiting again may succeed. |
 | 130 | Interrupted (SIGINT; the shell reports 128 + 2). |
@@ -3546,6 +3549,17 @@ there is something to resolve in the working copy:
   operation in progress) and races (`retryable: true`). Read `message`
   and `hint`; `leep --json status` shows whether conflicts wait: entries
   of `changes` with `"status": "conflicted"`.
+
+Both shapes carry `conflicted_count`, the number of paths this working
+copy records as in conflict after the command, with markers or without,
+each path once (what `leep --json status` marks `"status":
+"conflicted"`): as the last field of a stop's answer, or in the `error`
+object. 0 means there is nothing to resolve here, as after a refused
+`land --squash` in a clean working copy. It is absent when the command
+could not read the working copy's state, as when another `leep` holds its
+lock: then it is not known. `leep apply`'s own `unresolved` is something
+else: the list of the patch's paths it kept as they were, without the
+paths it wrote markers into or any in conflict before.
 
 ## When a command fails
 

@@ -527,7 +527,15 @@ impl CliError {
     /// the hint instead.
     pub fn report(&self, json: bool) {
         if json {
-            outln!("{}", self.to_json());
+            let mut j = self.to_json();
+            // How many paths are in conflict here, on an exit 5 answer
+            // whose command could read the working copy's state.
+            if let Some(n) =
+                crate::answer::for_error().filter(|_| self.exit_code() == exit::CONFLICT)
+            {
+                j["error"]["conflicted_count"] = serde_json::json!(n);
+            }
+            outln!("{j}");
         }
         if let Some(g) = &self.guidance {
             eprintln!("leep: {g}");
