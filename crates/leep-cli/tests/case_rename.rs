@@ -24,6 +24,7 @@ use leep_core::{ChangesetId, FileKind};
 /// A working copy of `main`, or `None` where its folder keeps case.
 fn init_wc(mock: &Mock, dir: &Path, cache: &Path) -> Option<Ctx> {
     let args = InitArgs {
+        profile: None,
         target_ref: "main".into(),
         prefixes: Vec::new(),
         dir: Some(dir.to_path_buf()),
@@ -58,6 +59,8 @@ fn rev(ctx: &mut Ctx, rev: impl ToString) {
         rev: rev.to_string(),
         prefixes: Vec::new(),
         add_prefixes: Vec::new(),
+        profile: None,
+        full: false,
         force: false,
     };
     checkout(ctx, &args).unwrap();
@@ -267,6 +270,8 @@ fn an_edit_to_the_renamed_file_still_stops_the_command() {
         rev: two.to_string(),
         prefixes: Vec::new(),
         add_prefixes: Vec::new(),
+        profile: None,
+        full: false,
         force: false,
     };
     assert!(checkout(&mut ctx, &args).is_err());
@@ -438,6 +443,8 @@ fn resume_after_kill_with(
         rev: two.to_string(),
         prefixes: Vec::new(),
         add_prefixes: Vec::new(),
+        profile: None,
+        full: false,
         force,
     };
     let done = checkout(&mut ctx, &args);

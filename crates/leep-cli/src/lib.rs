@@ -32,6 +32,7 @@ pub mod own_commits;
 pub mod patch;
 pub mod paths;
 pub mod private;
+pub mod profiles;
 pub mod records;
 pub mod redirect;
 pub mod release;

@@ -538,6 +538,7 @@ fn one_case(c: Case, n: &mut Count) {
     n.setups += 1;
     let before = w.tmp.path().join("before");
     let init = InitArgs {
+        profile: None,
         target_ref: "main".into(),
         prefixes: vec![],
         dir: Some(before.clone()),

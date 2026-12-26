@@ -266,6 +266,8 @@ fn checkout_into(r: &Remote, id: ChangesetId, target: &str, dir: &Path) -> Resul
             author: None,
             commit: Default::default(),
             land: Default::default(),
+            profile: None,
+            extra: Vec::new(),
         },
     )?;
     r.cache.register(&root);

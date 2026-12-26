@@ -5,7 +5,7 @@ use clap::Args;
 use super::{print_json, Ctx};
 use crate::error::{exit, CliError, Result};
 use crate::fmt::{one_line, plural, short};
-use crate::materialize::materialize;
+use crate::materialize::{materialize, materialize_from};
 use crate::overlay::{self, rebase_stack};
 use crate::snapshot;
 use crate::state::normalize_prefix;
@@ -17,12 +17,20 @@ pub struct CheckoutArgs {
     /// Ref or tag name, changeset id (full, or 4+ leading hex digits), or `@`.
     pub rev: String,
     /// Replace the sparse prefixes with these (repeatable). The whole set
-    /// must be given; see --add-prefix to widen.
-    #[arg(long = "prefix", conflicts_with = "add_prefixes")]
+    /// must be given; see --add-prefix to widen. Stops following a profile.
+    #[arg(long = "prefix", conflicts_with_all = ["add_prefixes", "profile", "full"])]
     pub prefixes: Vec<String>,
-    /// Add sparse prefixes to the current set (repeatable).
+    /// Add sparse prefixes to the current set (repeatable); kept beside a
+    /// profile's paths.
     #[arg(long = "add-prefix", value_name = "PREFIX")]
     pub add_prefixes: Vec<String>,
+    /// Hold and follow profile NAME of `.leepprofiles` as REV has it,
+    /// keeping the paths added beside the profile followed until now.
+    #[arg(long, value_name = "NAME", conflicts_with = "full")]
+    pub profile: Option<String>,
+    /// Hold the whole repository: no prefixes, no profile.
+    #[arg(long, conflicts_with = "add_prefixes")]
+    pub full: bool,
     /// Discard local changes and overwrite untracked files.
     #[arg(long)]
     pub force: bool,
@@ -39,13 +47,33 @@ pub fn checkout(ctx: &mut Ctx, args: &CheckoutArgs) -> Result<i32> {
     }
     // New prefixes are saved only once the checkout is under way: one
     // refused before its first write keeps the old ones, on disk and here.
-    let before = ctx.wc.config.prefixes.clone();
-    if !args.prefixes.is_empty() {
+    let before = sparse_of(ctx);
+    // Said only once the checkout goes on.
+    let mut warning = None;
+    if let Some(name) = &args.profile {
+        // The paths kept beside a profile stay beside the new one.
+        let mut extra = ctx.wc.config.extra.clone();
+        for p in &args.add_prefixes {
+            let p = normalize_prefix(p)?;
+            if !extra.contains(&p) {
+                extra.push(p);
+            }
+        }
+        ctx.wc.config.prefixes = crate::profiles::prefixes_at(&ctx.client, &id, name, &extra)?;
+        ctx.wc.config.profile = Some(name.clone());
+        ctx.wc.config.extra = extra;
+    } else if args.full {
+        ctx.wc.config.prefixes.clear();
+        ctx.wc.config.profile = None;
+        ctx.wc.config.extra.clear();
+    } else if !args.prefixes.is_empty() {
         ctx.wc.config.prefixes = args
             .prefixes
             .iter()
             .map(|p| normalize_prefix(p))
             .collect::<Result<_>>()?;
+        ctx.wc.config.profile = None;
+        ctx.wc.config.extra.clear();
     } else if !args.add_prefixes.is_empty() {
         // A working copy with no prefixes holds everything already; adding
         // one would narrow it, so there is nothing to widen.
@@ -54,22 +82,58 @@ pub fn checkout(ctx: &mut Ctx, args: &CheckoutArgs) -> Result<i32> {
                 "this working copy is not sparse: it already holds the whole repository",
             ));
         }
+        let following = ctx.wc.config.profile.clone();
         for p in &args.add_prefixes {
             let p = normalize_prefix(p)?;
+            if following.is_some() && !ctx.wc.config.extra.contains(&p) {
+                ctx.wc.config.extra.push(p.clone());
+            }
             if !ctx.wc.config.prefixes.contains(&p) {
                 ctx.wc.config.prefixes.push(p);
             }
         }
+        // The profile as `id` has it, with the paths beside it; when it is
+        // wrong there, the list as it was with the new paths.
+        if let Some(name) = following {
+            let extra = ctx.wc.config.extra.clone();
+            match crate::profiles::prefixes_at(&ctx.client, &id, &name, &extra) {
+                Ok(paths) => ctx.wc.config.prefixes = paths,
+                Err(e) if e.kind() == crate::error::ErrorKind::User => {
+                    let kept = ctx.wc.config.prefixes.len();
+                    warning = Some(crate::profiles::not_followed(&name, &id, &e, kept));
+                }
+                Err(e) => {
+                    (
+                        ctx.wc.config.prefixes,
+                        ctx.wc.config.profile,
+                        ctx.wc.config.extra,
+                    ) = before;
+                    return Err(e);
+                }
+            }
+        }
     }
     let left = ctx.wc.state.base;
-    let done = materialize(ctx, id, args.force);
-    if ctx.wc.config.prefixes != before {
+    // A list changed here is the user's own; otherwise a profile copy
+    // follows its profile to `id`, as any move does.
+    let mine = (sparse_of(ctx) != before).then(|| before.0.clone());
+    let done = materialize_from(ctx, id, args.force, mine);
+    if let Some(w) = warning {
+        if done.is_ok() || ctx.wc.state.materializing == Some(id) {
+            eprintln!("{w}");
+        }
+    }
+    if sparse_of(ctx) != before {
         // Stopped part way, the files of the new prefixes may be on disk
         // and recorded: the run that finishes it needs them.
         if done.is_ok() || ctx.wc.state.materializing == Some(id) {
             ctx.wc.save_config()?;
         } else {
-            ctx.wc.config.prefixes = before;
+            (
+                ctx.wc.config.prefixes,
+                ctx.wc.config.profile,
+                ctx.wc.config.extra,
+            ) = before;
         }
     }
     let stats = done?;
@@ -82,6 +146,12 @@ pub fn checkout(ctx: &mut Ctx, args: &CheckoutArgs) -> Result<i32> {
         }
     }
     Ok(0)
+}
+
+/// What a copy holds: its prefixes, profile and the paths beside it.
+fn sparse_of(ctx: &Ctx) -> (Vec<String>, Option<String>, Vec<String>) {
+    let c = &ctx.wc.config;
+    (c.prefixes.clone(), c.profile.clone(), c.extra.clone())
 }
 
 #[derive(Args, Debug, Default)]
