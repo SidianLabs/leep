@@ -38,6 +38,17 @@ pub const LIST_FILE: &str = "workspaces.json";
 /// How many untracked files a refusal names.
 const NAMED: usize = 5;
 
+/// What a forced remove keeps of the files leep does not track (ignored,
+/// or outside a sparse copy's prefixes): those up to this size, ...
+const KEEP_UNTRACKED_MAX: u64 = 64 * 1024;
+/// ... at most this many, shallowest first. Build output and dependency
+/// folders are what is left out.
+const KEEP_UNTRACKED_COUNT: usize = 1000;
+/// How many files not kept a remove names on stderr; `--json` lists more.
+const NOT_KEPT_SHOWN: usize = 20;
+/// How many files not kept the entry and `--json` list.
+const NOT_KEPT_LISTED: usize = 1000;
+
 #[derive(Subcommand, Debug)]
 pub enum WorkspaceCmd {
     /// Make another working copy of this repository in a new folder, on its
@@ -92,9 +103,13 @@ pub struct RemoveArgs {
     pub path: PathBuf,
     /// Delete it even with uncommitted changes, untracked or ignored files,
     /// stashes or commits that have not landed. Never a folder `add` did
-    /// not make.
+    /// not make. A copy of its edits, new files and small ignored files is
+    /// kept first in this working copy (`leep saved`).
     #[arg(long)]
     pub force: bool,
+    /// With `--force`: keep no copy of the work in it.
+    #[arg(long, requires = "force")]
+    pub no_keep: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1154,6 +1169,30 @@ fn remove(ctx: &mut Ctx, args: &RemoveArgs) -> Result<i32> {
             ));
         }
     }
+    // Copies the removed folder kept of its own work go with it: said
+    // before anything goes, with the way to keep them.
+    let own_saved = crate::saved::list(&target)
+        .map(|l| l.entries.len() + l.older.len())
+        .unwrap_or(0);
+    if own_saved > 0 {
+        eprintln!(
+            "{} of its own work, in its .leep/saved, go{} with it; to keep {}, run `leep saved \
+             restore N --to DIR` inside it first",
+            if own_saved == 1 {
+                "1 saved copy".to_string()
+            } else {
+                format!("{own_saved} saved copies")
+            },
+            if own_saved == 1 { "es" } else { "" },
+            if own_saved == 1 { "it" } else { "them" }
+        );
+    }
+    // Before anything is moved or deleted, and only once nothing above
+    // refused: a copy of what exists only there.
+    let kept = match args.force && !args.no_keep {
+        true => Some(keep_before_remove(ctx, &wc, &target, &before)?),
+        false => None,
+    };
     let session = AgentEnv::load(&target.join(DIR).join(agent_env::FILE))
         .ok()
         .and_then(|e| e.session)
@@ -1163,6 +1202,8 @@ fn remove(ctx: &mut Ctx, args: &RemoveArgs) -> Result<i32> {
     let private =
         private::marked_root(&target).is_some() || !matches!(private::marked_here(), Ok(None));
     drop(wc);
+    // For the tests: between the copy and the move.
+    crate::materialize::test_hook::before_write("workspace remove");
 
     // Out of sight first, so no command finds a half-deleted folder by name,
     // and what is deleted is what was checked.
@@ -1197,17 +1238,24 @@ fn remove(ctx: &mut Ctx, args: &RemoveArgs) -> Result<i32> {
             "a working copy or a mount appeared in it".to_string(),
         ));
     }
-    if !args.force {
+    // Forced with a copy: a file changed since it was looked at may hold
+    // what the copy does not, so it is not deleted either.
+    let kept_entry = kept.as_ref().and_then(|k| k.entry);
+    if !args.force || kept.is_some() {
         let changed = changed_between(&before, &after);
         if !changed.is_empty() {
-            return Err(put_back(
-                &hidden,
-                &target,
-                format!(
+            let why = match kept_entry {
+                Some(n) => format!(
+                    "files changed after leep kept a copy: {}. Saved copy {n} holds what \
+                     they were; run the command again to keep them as they are now",
+                    listed(changed)
+                ),
+                None => format!(
                     "files changed while it was being checked: {}",
                     listed(changed)
                 ),
-            ));
+            };
+            return Err(put_back(&hidden, &target, why));
         }
     }
     drop(lock);
@@ -1234,17 +1282,137 @@ fn remove(ctx: &mut Ctx, args: &RemoveArgs) -> Result<i32> {
         None => false,
     };
     if ctx.json {
-        print_json(&serde_json::json!({
+        let mut v = serde_json::json!({
             "removed": target,
             "session_ended": ended,
-        }))?;
+            "own_saved": own_saved,
+        });
+        if let Some(k) = kept
+            .as_ref()
+            .filter(|k| k.entry.is_some() || !k.not_kept.is_empty())
+        {
+            v["saved"] = k.json();
+        }
+        print_json(&v)?;
     } else {
         outln!("Removed workspace {}", target.display());
+        if let Some(line) = kept.as_ref().and_then(|k| k.line()) {
+            outln!("{line}");
+        }
         if ended {
             outln!("Ended its agent session.");
         }
     }
     Ok(0)
+}
+
+/// Keep a copy of the work in `target` that exists nowhere else before a
+/// forced remove: its uncommitted edits and new files, and the files leep
+/// does not track up to [`KEEP_UNTRACKED_MAX`], at most
+/// [`KEEP_UNTRACKED_COUNT`], shallowest first. The rest, and names that
+/// are not UTF-8, are named on stderr before anything goes. The entry is
+/// written in the working copy the command runs in, under its lock.
+fn keep_before_remove(
+    ctx: &Ctx,
+    wc: &WorkCopy,
+    target: &Path,
+    before: &Snapshot,
+) -> Result<crate::saved::Kept> {
+    use crate::saved::{Did, Keeping, NotKept};
+    let no_keep = |e: CliError| {
+        let h = e.hint().map(|h| format!("{h}; ")).unwrap_or_default();
+        e.with_hint(format!(
+            "{h}or remove it without a copy: leep workspace remove --force --no-keep {}",
+            target.display()
+        ))
+    };
+    let st = crate::status::status(wc).map_err(|e| {
+        no_keep(CliError::user(format!(
+            "{} was not removed: its status could not be read to keep a copy of its work \
+             ({e}); nothing was deleted",
+            target.display()
+        )))
+    })?;
+    let changed: BTreeSet<String> = st.entries.iter().map(|e| e.path.clone()).collect();
+    let mut keep: Vec<String> = st
+        .entries
+        .iter()
+        .filter(|e| {
+            e.change != crate::status::Change::Deleted && before.files.contains_key(&e.path)
+        })
+        .map(|e| e.path.clone())
+        .collect();
+    let mut untracked: Vec<(usize, String, u64)> = untracked_on_disk(
+        &before.files,
+        &wc.state.files,
+        &changed,
+        crate::status::folds_case(&wc.root),
+    )
+    .into_iter()
+    .map(|p| {
+        let size = before.files.get(&p).map_or(0, |f| f.0);
+        (p.matches('/').count(), p, size)
+    })
+    .collect();
+    untracked.sort();
+    let mut not_kept = Vec::new();
+    let mut taken = 0;
+    for (_, path, size) in untracked {
+        let why = if size > KEEP_UNTRACKED_MAX {
+            "not tracked, over 64 KiB"
+        } else if taken >= KEEP_UNTRACKED_COUNT {
+            "not tracked, past the first 1000"
+        } else {
+            taken += 1;
+            keep.push(path);
+            continue;
+        };
+        not_kept.push(NotKept {
+            path,
+            size,
+            why: why.to_string(),
+        });
+    }
+    for (rel, (size, _)) in &before.odd {
+        not_kept.push(NotKept {
+            path: odd_name(rel),
+            size: *size,
+            why: "a name that is not UTF-8".to_string(),
+        });
+    }
+    for n in not_kept.iter().take(NOT_KEPT_SHOWN) {
+        eprintln!("{}", crate::saved::not_kept_line(n));
+    }
+    if not_kept.len() > NOT_KEPT_SHOWN {
+        eprintln!(
+            "not kept: {} more (`--json` lists up to {NOT_KEPT_LISTED})",
+            plural(not_kept.len() - NOT_KEPT_SHOWN, "file")
+        );
+    }
+    not_kept.truncate(NOT_KEPT_LISTED);
+    let k = Keeping {
+        command: "workspace remove",
+        base: wc.state.base,
+        target: None,
+        paths: keep.iter().map(|p| (p.as_str(), Did::Deleted)).collect(),
+        in_use: Vec::new(),
+    };
+    // `workspace remove` takes no lock on the working copy it runs in;
+    // writing an entry there does.
+    let _here = wc_lock::take(
+        &ctx.wc.root,
+        Mode::Exclusive,
+        "workspace remove",
+        wc_lock::wait_from_env()?,
+    )?;
+    crate::saved::keep_folder(
+        target,
+        &ctx.wc.root,
+        target.display().to_string(),
+        &k,
+        not_kept,
+    )
+    .map_err(no_keep)
 }
 
 /// End the live session `key` on the server, if there is one of the
