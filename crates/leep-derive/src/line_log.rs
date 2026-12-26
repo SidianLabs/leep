@@ -429,6 +429,19 @@ impl Repo {
             .blame_graph(id, tip, q.path, Some(cuts), false, FOLLOW_WALKS)
             .await?;
         let top = g.top;
+        // A page reserves what it may hold once, before it reads anything
+        // more, and is refused rather than wait: it runs in its request,
+        // holding a blame permit, and must neither fill the class while it
+        // waits nor hold memory while it waits for more (ADR 0144).
+        let need = page_estimate(&g, top_size.div_ceil(lines.max(1) as u64).max(1));
+        let _weight = match &self.blame_memory {
+            Some(mem) if need > crate::blame_follow::SMALL_REPLAY => {
+                Some(mem.try_reserve(need).ok_or_else(|| {
+                    mem.refusal("the blame memory budget has no room for this line log now")
+                })?)
+            }
+            _ => None,
+        };
         let mut w = Walk {
             repo: self,
             g,
@@ -504,6 +517,24 @@ impl Repo {
             stats,
         ))
     }
+}
+
+/// Per line of a version a step diffs, as [`MAX_VERSION_LINES`] says.
+const DIFF_PER_LINE: u64 = 70;
+
+/// About the most a page over `g` holds, the asked version having `bpl`
+/// bytes per line: the versions read ([`MAX_BYTES_READ`], and a step past
+/// it of a version and its parents), never more than all of them, and one
+/// step's diffs.
+fn page_estimate(g: &crate::blame_follow::Graph, bpl: u64) -> u64 {
+    let largest = g.nodes.iter().map(|n| n.info.size).max().unwrap_or(0);
+    let total: u64 = g.nodes.iter().map(|n| n.info.size).sum();
+    let step = (MAX_PARENTS as u64 + 1) * largest;
+    let lines = largest
+        .div_ceil(bpl)
+        .min(MAX_VERSION_LINES as u64)
+        .min(largest);
+    total.min(MAX_BYTES_READ + step) + (MAX_PARENTS as u64 + 1) * lines * DIFF_PER_LINE
 }
 
 /// Open the versions a cursor names, refusing it unless it is one this

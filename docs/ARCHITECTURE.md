@@ -539,7 +539,11 @@ compares versions of at most `--blame-max-bytes` and `--blame-max-lines`:
 a blamed file past them is refused unless its blame is cached, and a
 version past them further down is not compared, its lines left with the
 version made from it. An incomplete answer says where it stopped in
-`cut` (`walk_limit` or `too_large`).
+`cut` (`walk_limit` or `too_large`). A replay estimated past 16 MiB reserves its
+estimate from `--blame-memory`: a detached blame waits for room, giving its
+read permit back while it does, and an inline blame, a line-log page or
+the warmer is refused or skips instead. A window's diffs run in groups
+that fit what the estimate allowed, counted from the texts once read.
 
 **Long blames** ([ADR 0078](adr/0078-blame-checkpoints-and-detached-blames.md)).
 After every 256 versions replayed, the replay caches the next complete

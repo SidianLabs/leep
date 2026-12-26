@@ -26,7 +26,11 @@
 
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::future::Future;
+use std::ops::Range;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::Poll;
 
 use bytes::Bytes;
 use leep_core::api::{BlameCut, BlameLine, FileInfo};
@@ -36,7 +40,7 @@ use similar::DiffTag;
 
 use crate::blame::{
     apply_base, cache_key, diff_pairs, split_lines, strip_eol, BlameLimits, CachedBlame, Cuts, End,
-    Found, CONTENT_BATCH, CONTENT_BYTES, KIND,
+    Found, Ops, CONTENT_BATCH, CONTENT_BYTES, KIND,
 };
 use crate::derived::{decode_u64, DerivedKind, HistoryTree, LastMerge};
 use crate::indexing::bounded::{newest_indexed, Bounded};
@@ -73,6 +77,21 @@ pub(crate) struct Graph {
     checkpoint_every: usize,
     /// Where the walks stopped following the file.
     unfollowed: Unfollowed,
+    /// What the costliest window of the replay may hold, texts and diffs
+    /// ([`Estimate::window`]); each window's diffs run in groups that fit
+    /// what its texts leave of it, at least one pair at a time.
+    pub(crate) diff_room: u64,
+    /// The replay's windows, planned once for the estimate and the replay.
+    plan: std::sync::OnceLock<(ReplayLimits, Vec<Window>)>,
+}
+
+/// [`Graph::estimate`]'s answer.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Estimate {
+    /// About the most the replay holds at once.
+    pub(crate) total: u64,
+    /// Of that, the costliest window's texts and diffs.
+    pub(crate) window: u64,
 }
 
 /// Where a blame stopped following the file's history, by why: the parents
@@ -127,6 +146,10 @@ pub(crate) struct ReplayStats {
     /// versions and merges' accumulators.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) most_held: usize,
+    /// Groups the diffs of one window ran in, at most (see
+    /// [`Graph::diff_room`]).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) most_groups: usize,
 }
 
 /// A changer's version of the file, or a cached blame.
@@ -573,6 +596,8 @@ impl Repo {
             starts: b.walked,
             checkpoint_every: self.blame_checkpoint_every,
             unfollowed: b.unfollowed,
+            diff_room: u64::MAX,
+            plan: std::sync::OnceLock::new(),
         })
     }
 
@@ -801,10 +826,13 @@ impl Repo {
             checkpoints: 0,
             cut: None,
             most_held: 0,
+            most_groups: 0,
         };
         if let Some(c) = g.nodes[g.top].cached.take() {
             return Ok((Replayed::Cached(c), stats));
         }
+        // Planned by the estimate from the same graph, if it was made.
+        let planned = g.plan.take();
         let n = g.nodes.len();
         let mut ids = Ids::default();
         // Versions still to be made from each by first parent or rename
@@ -868,7 +896,10 @@ impl Repo {
             }
         }
         let cached: Vec<bool> = (0..n).map(|i| leaves.contains_key(&i)).collect();
-        let windows = plan_windows(nodes, &order, &cached, &folds, self.blame_replay);
+        let windows = match planned {
+            Some((limits, windows)) if limits == self.blame_replay => windows,
+            _ => plan_windows(nodes, &order, &cached, &folds, self.blame_replay),
+        };
         let windows = &windows;
         let read = |k: usize| async move {
             match windows.get(k) {
@@ -989,116 +1020,154 @@ impl Repo {
                 // judged, so `source` finds them.
                 held.insert(i, Held::placeholder(left[i]));
             }
-            let (ops, ahead) =
-                futures_util::future::join(diff_pairs(Arc::new(arena), pairs), read(k + 1)).await;
-            let ops = ops?;
-            next = ahead?;
-            for (j, &i) in window.iter().enumerate() {
-                let node = &nodes[i];
-                let base = node.base.filter(|d| !cached[i] && !large.contains(d));
-                if large.contains(&i) {
-                    kept.remove(&i);
-                    release(&mut held, base);
-                    continue;
+            // The diffs run in groups that fit what this window's texts
+            // leave of the replay's room, while the next window is read. A
+            // version is applied as soon as the group with its last pair
+            // is diffed, and its pairs' ops dropped.
+            let room = g.diff_room.saturating_sub(window_texts(nodes, windows, k));
+            let groups = diff_groups(&arena, &pairs, room);
+            stats.most_groups = stats.most_groups.max(groups.len());
+            let mut last: Vec<Option<usize>> = base_pair.clone();
+            for (j, f) in fold_pairs.iter().enumerate() {
+                for &(_, _, p) in f {
+                    last[j] = Some(last[j].map_or(p, |q| q.max(p)));
                 }
-                let mut fresh = false;
-                let into = kept.remove(&i);
-                let state = if let Some(p) = bad.get(&i) {
-                    Err(p.clone())
-                } else if let Some(lines) = leaves.remove(&i) {
-                    Ok(lines)
-                } else {
-                    fresh = true;
-                    let own = texts[j].as_ref().expect("a good version has its text");
-                    let cs = ids.of(node.cs);
-                    let (mut lines, mine) = match (base_pair[j], node.base) {
-                        (Some(p), Some(d)) => {
-                            let from = held[&d].state.as_ref().expect("a good base");
-                            apply_base(&ops[p], from, cs)
-                        }
-                        _ => {
-                            let n = split_lines(own).count();
-                            (
-                                (0..n).map(|l| (cs, l as u32 + 1)).collect(),
-                                (0..n).collect(),
-                            )
-                        }
-                    };
-                    if let Some(into) = &into {
-                        for l in mine {
-                            let (side, credit) = into[l];
-                            if side != UNKEPT {
-                                lines[l] = credit;
+            }
+            let arena = Arc::new(arena);
+            let mut ahead = std::pin::pin!(read(k + 1));
+            let mut ahead_done = None;
+            let mut ops: Vec<Ops> = Vec::with_capacity(pairs.len());
+            let mut applied = 0;
+            for group in groups {
+                let part = beside(
+                    diff_pairs(arena.clone(), pairs[group].to_vec()),
+                    ahead.as_mut(),
+                    &mut ahead_done,
+                )
+                .await?;
+                ops.extend(part);
+                let done = applied;
+                while applied < window.len() && last[applied].is_none_or(|p| p < ops.len()) {
+                    let (j, i) = (applied, window[applied]);
+                    applied += 1;
+                    let node = &nodes[i];
+                    let base = node.base.filter(|d| !cached[i] && !large.contains(d));
+                    if large.contains(&i) {
+                        kept.remove(&i);
+                        release(&mut held, base);
+                        continue;
+                    }
+                    let mut fresh = false;
+                    let into = kept.remove(&i);
+                    let state = if let Some(p) = bad.get(&i) {
+                        Err(p.clone())
+                    } else if let Some(lines) = leaves.remove(&i) {
+                        Ok(lines)
+                    } else {
+                        fresh = true;
+                        let own = texts[j].as_ref().expect("a good version has its text");
+                        let cs = ids.of(node.cs);
+                        let (mut lines, mine) = match (base_pair[j], node.base) {
+                            (Some(p), Some(d)) => {
+                                let from = held[&d].state.as_ref().expect("a good base");
+                                apply_base(&ops[p], from, cs)
+                            }
+                            _ => {
+                                let n = split_lines(own).count();
+                                (
+                                    (0..n).map(|l| (cs, l as u32 + 1)).collect(),
+                                    (0..n).collect(),
+                                )
+                            }
+                        };
+                        if let Some(into) = &into {
+                            for l in mine {
+                                let (side, credit) = into[l];
+                                if side != UNKEPT {
+                                    lines[l] = credit;
+                                }
                             }
                         }
-                    }
-                    Ok(lines)
-                };
-                drop(into);
-                if let Ok(lines) = &state {
-                    for &(m, side, p) in &fold_pairs[j] {
-                        let t = text(m).expect("a folded merge has its text");
-                        let into = kept
-                            .entry(m)
-                            .or_insert_with(|| vec![(UNKEPT, (0, 0)); split_lines(t).count()]);
-                        let side = side as u32;
-                        for (tag, old, new) in &ops[p] {
-                            if *tag == DiffTag::Equal {
-                                for (o, l) in old.clone().zip(new.clone()) {
-                                    if into[l].0 > side {
-                                        into[l] = (side, lines[o]);
+                        Ok(lines)
+                    };
+                    drop(into);
+                    if let Ok(lines) = &state {
+                        for &(m, side, p) in &fold_pairs[j] {
+                            let t = text(m).expect("a folded merge has its text");
+                            let into = kept
+                                .entry(m)
+                                .or_insert_with(|| vec![(UNKEPT, (0, 0)); split_lines(t).count()]);
+                            let side = side as u32;
+                            for (tag, old, new) in &ops[p] {
+                                if *tag == DiffTag::Equal {
+                                    for (o, l) in old.clone().zip(new.clone()) {
+                                        if into[l].0 > side {
+                                            into[l] = (side, lines[o]);
+                                        }
                                     }
                                 }
                             }
                         }
                     }
-                }
-                release(&mut held, base);
-                if fresh {
-                    stats.replayed += 1;
-                    since += 1;
-                }
-                let checkpoint = every > 0
-                    && since >= every
-                    && fresh
-                    && on_line[i]
-                    && complete[i]
-                    && i != g.top
-                    && state.is_ok();
-                let keys = match (cache_at.get(&i).filter(|_| complete[i]), checkpoint) {
-                    (Some(keys), _) => Some(keys.clone()),
-                    (None, true) => Some(vec![node.cs]),
-                    (None, false) => None,
-                };
-                if let (Some(keys), Ok(lines), Some(text)) = (keys, &state, &texts[j]) {
-                    let blame = ids.credited(&node.info.path, text, lines)?;
-                    let value = Bytes::from(postcard::to_stdvec(&blame)?);
-                    for at in keys {
-                        self.meta()
-                            .put_derived(KIND, &cache_key(at, &node.info.path), value.clone())
-                            .await?;
+                    release(&mut held, base);
+                    if fresh {
+                        stats.replayed += 1;
+                        since += 1;
                     }
-                    if checkpoint {
-                        stats.checkpoints += 1;
-                        since = 0;
+                    let checkpoint = every > 0
+                        && since >= every
+                        && fresh
+                        && on_line[i]
+                        && complete[i]
+                        && i != g.top
+                        && state.is_ok();
+                    let keys = match (cache_at.get(&i).filter(|_| complete[i]), checkpoint) {
+                        (Some(keys), _) => Some(keys.clone()),
+                        (None, true) => Some(vec![node.cs]),
+                        (None, false) => None,
+                    };
+                    if let (Some(keys), Ok(lines), Some(text)) = (keys, &state, &texts[j]) {
+                        let blame = ids.credited(&node.info.path, text, lines)?;
+                        let value = Bytes::from(postcard::to_stdvec(&blame)?);
+                        for at in keys {
+                            self.meta()
+                                .put_derived(KIND, &cache_key(at, &node.info.path), value.clone())
+                                .await?;
+                        }
+                        if checkpoint {
+                            stats.checkpoints += 1;
+                            since = 0;
+                        }
+                    }
+                    if i == g.top {
+                        top_text = texts[j].clone();
+                    }
+                    if left[i] == 0 {
+                        // Only folded into merges, which is done.
+                        held.remove(&i);
+                    } else {
+                        held.insert(
+                            i,
+                            Held {
+                                state,
+                                left: left[i],
+                            },
+                        );
                     }
                 }
-                if i == g.top {
-                    top_text = texts[j].clone();
-                }
-                if left[i] == 0 {
-                    // Only folded into merges, which is done.
-                    held.remove(&i);
-                } else {
-                    held.insert(
-                        i,
-                        Held {
-                            state,
-                            left: left[i],
-                        },
-                    );
+                for j in done..applied {
+                    for p in base_pair[j]
+                        .into_iter()
+                        .chain(fold_pairs[j].iter().map(|f| f.2))
+                    {
+                        ops[p] = Ops::new();
+                    }
                 }
             }
+            next = match ahead_done.take() {
+                Some(r) => r?,
+                None => ahead.await?,
+            };
             kept_texts = w.keep.iter().map(|&s| (s, text(s).cloned())).collect();
             stats.most_held = stats
                 .most_held
@@ -1136,13 +1205,235 @@ fn release(held: &mut HashMap<usize, Held>, d: Option<usize>) {
     }
 }
 
+/// Replays estimated at or below this take nothing from the memory budget
+/// (`--blame-memory`, ADR 0065), so a small blame never queues behind a
+/// large one. Each runs under a read-class permit (detached or inline), so
+/// at most the class's permits of them run at once: at the default of
+/// `max(2, cores)`, 16 MiB each is 128 MiB on 8 cores beside the default
+/// budget of 1 GiB. Their diffs run in groups that fit it, or one pair at a
+/// time ([`Graph::diff_room`]), so lines shorter than estimated cost them
+/// at most one pair more (ADR 0065).
+pub(crate) const SMALL_REPLAY: u64 = 16 << 20;
+
+/// Per line of each version in a diff pair, while a window is diffed:
+/// Myers' two arrays (16), the line numbered (4), its entry in the diff
+/// task's map of distinct lines, which every task builds for the texts it
+/// diffs (up to 82 while the map grows), and the ops, up to one per line
+/// (48). Fitted to measured peaks of chains, octopus merges and branchy
+/// histories, which it is at or above (ADR 0065).
+const PAIR_PER_LINE: u64 = 160;
+
+/// Texts in memory per byte of the texts two windows hold: a text read is
+/// copied out of the blob, so for a while it is there twice.
+const TEXT_COPIES: (u64, u64) = (3, 2);
+
+/// Per line of the asked version, for the blame built at the end: each
+/// line's changeset, number and text as a `BlameLine`, and the encoded
+/// row cached.
+const FINAL_PER_LINE: u64 = 160;
+
+/// A line's credit while held (see [`Credit`]).
+const CREDIT: u64 = 8;
+
+/// A line's entry in a merge's accumulator: the parent number and credit.
+const KEPT: u64 = 12;
+
+/// The part of [`Graph::estimate`] the asked version alone makes: its text
+/// and its blame as built, with `lines` lines. A lower bound of the whole.
+pub(crate) fn version_estimate(size: u64, lines: u64) -> u64 {
+    size + lines * FINAL_PER_LINE
+}
+
+/// [`Graph::estimate`] for one diff of two versions of `bytes` together
+/// and `lines` together, whose newer one has `top_lines`: the blame
+/// warmer's.
+pub(crate) fn pair_estimate(bytes: u64, lines: u64, top_lines: u64) -> u64 {
+    texts_in_memory(bytes) + lines * (PAIR_PER_LINE + CREDIT) + top_lines * FINAL_PER_LINE
+}
+
+fn texts_in_memory(bytes: u64) -> u64 {
+    bytes * TEXT_COPIES.0 / TEXT_COPIES.1
+}
+
+impl Graph {
+    /// About the most a replay of this graph holds at once, in bytes,
+    /// with the asked version's `bpl` bytes per line standing for every
+    /// version's (each capped at its bytes and at the line limit). The
+    /// replay's windows are planned here as the replay plans them, from
+    /// the versions' sizes, and the window costing most counts:
+    ///
+    /// - its texts (those it replays, reads and was left by the window
+    ///   before) and the next window's, being read meanwhile
+    ///   ([`TEXT_COPIES`]);
+    /// - the lines of every pair it diffs, a version counted once per pair
+    ///   it is in ([`PAIR_PER_LINE`]): a merge's text is diffed with each
+    ///   other parent folded into it;
+    ///
+    /// and to that:
+    ///
+    /// - the credits held for versions still to be made from, and the
+    ///   merges' accumulators, at the point of the replay where most are
+    ///   held at once (known from the graph: the replay goes in its order);
+    /// - the asked version's text and blame as built and cached
+    ///   ([`FINAL_PER_LINE`]).
+    ///
+    /// An older version with shorter lines than the asked one has more
+    /// lines than this counts; ADR 0065 says by how much at most.
+    pub(crate) fn estimate(&self, bpl: u64, line_limit: usize, limits: ReplayLimits) -> Estimate {
+        let bpl = bpl.max(1);
+        let lines = |size: u64| size.div_ceil(bpl).min(line_limit as u64).min(size);
+        let nodes = &self.nodes;
+        let n = nodes.len();
+        let mut order: Vec<usize> = (0..n).collect();
+        order.sort_by_key(|&i| (nodes[i].generation, i));
+        let mut folds: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n];
+        for (m, node) in nodes.iter().enumerate() {
+            for &(k, d) in &node.sides {
+                folds[d].push((m, k));
+            }
+        }
+        let cached: Vec<bool> = nodes.iter().map(|x| x.cached.is_some()).collect();
+        // The costliest window: its texts and the next's, and its pairs.
+        let planned = self
+            .plan
+            .get_or_init(|| (limits, plan_windows(nodes, &order, &cached, &folds, limits)));
+        let fresh;
+        let windows = if planned.0 == limits {
+            &planned.1
+        } else {
+            fresh = plan_windows(nodes, &order, &cached, &folds, limits);
+            &fresh
+        };
+        let mut window = 0u64;
+        for (k, w) in windows.iter().enumerate() {
+            let mut pair_lines = 0u64;
+            for &x in &w.nodes {
+                let own = lines(nodes[x].info.size);
+                if let Some(d) = nodes[x].base.filter(|_| !cached[x]) {
+                    pair_lines += own + lines(nodes[d].info.size);
+                }
+                for &(m, _) in &folds[x] {
+                    pair_lines += own + lines(nodes[m].info.size);
+                }
+            }
+            window = window.max(window_texts(nodes, windows, k) + pair_lines * PAIR_PER_LINE);
+        }
+        // Credits held and accumulators open, by position in the replay.
+        let mut pos = vec![0usize; n];
+        for (p, &i) in order.iter().enumerate() {
+            pos[i] = p;
+        }
+        let mut last_use = vec![None::<usize>; n];
+        let mut first_fold = vec![None::<usize>; n];
+        for (i, node) in nodes.iter().enumerate() {
+            if let Some(d) = node.base {
+                last_use[d] = Some(last_use[d].map_or(pos[i], |u: usize| u.max(pos[i])));
+            }
+            for &(_, s) in &node.sides {
+                first_fold[i] = Some(first_fold[i].map_or(pos[s], |f: usize| f.min(pos[s])));
+            }
+        }
+        last_use[self.top] = Some(n);
+        let mut delta = vec![0i128; n + 2];
+        let mut open = |from: usize, to: usize, bytes: u64| {
+            delta[from] += bytes as i128;
+            delta[to + 1] -= bytes as i128;
+        };
+        for i in 0..n {
+            let l = lines(nodes[i].info.size);
+            if let Some(u) = last_use[i] {
+                open(pos[i], u.max(pos[i]), l * CREDIT);
+            }
+            if let Some(f) = first_fold[i] {
+                open(f, pos[i], l * KEPT);
+            }
+        }
+        let (mut cur, mut held) = (0i128, 0i128);
+        for d in delta {
+            cur += d;
+            held = held.max(cur);
+        }
+        let top = &nodes[self.top].info;
+        Estimate {
+            total: window + held as u64 + lines(top.size) * FINAL_PER_LINE + top.size,
+            window,
+        }
+    }
+}
+
+/// The texts in memory while window `k` of `windows` is diffed: those it
+/// replays and reads, those the window before kept, and the next window's,
+/// read meanwhile ([`TEXT_COPIES`]).
+fn window_texts(nodes: &[Node], windows: &[Window], k: usize) -> u64 {
+    let bytes = |v: &[usize]| -> u64 { v.iter().map(|&i| nodes[i].info.size).sum() };
+    let w = &windows[k];
+    let before = k.checked_sub(1).map_or(0, |b| bytes(&windows[b].keep));
+    let ahead = windows
+        .get(k + 1)
+        .map_or(0, |v| bytes(&v.nodes) + bytes(&v.reads));
+    texts_in_memory(bytes(&w.nodes) + bytes(&w.reads) + before + ahead)
+}
+
+/// `work`, polling `beside` meanwhile until `work` is done; what `beside`
+/// gives, if it finished, is kept in `done`.
+async fn beside<W: Future, B: Future>(
+    work: W,
+    mut beside: Pin<&mut B>,
+    done: &mut Option<B::Output>,
+) -> W::Output {
+    let mut work = std::pin::pin!(work);
+    std::future::poll_fn(|cx| {
+        if done.is_none() {
+            if let Poll::Ready(v) = beside.as_mut().poll(cx) {
+                *done = Some(v);
+            }
+        }
+        work.as_mut().poll(cx)
+    })
+    .await
+}
+
+/// The diffs of a window, `pairs` of `texts`, cut into consecutive groups
+/// whose lines, both sides of each pair at [`PAIR_PER_LINE`], fit `room`;
+/// a pair larger than `room` is a group of its own. A window whose texts
+/// could not pass `room` even at one byte a line is one group, and its
+/// lines are not counted.
+fn diff_groups(texts: &[Arc<String>], pairs: &[(usize, usize)], room: u64) -> Vec<Range<usize>> {
+    let all = 0..pairs.len();
+    let most: u64 = pairs
+        .iter()
+        .map(|&(a, b)| (texts[a].len() + texts[b].len()) as u64)
+        .sum();
+    if most.saturating_mul(PAIR_PER_LINE) <= room {
+        return vec![all];
+    }
+    let lines: Vec<u64> = texts
+        .iter()
+        .map(|t| split_lines(t).count() as u64)
+        .collect();
+    let mut groups = Vec::new();
+    let (mut start, mut cost) = (0, 0u64);
+    for (p, &(a, b)) in pairs.iter().enumerate() {
+        let c = (lines[a] + lines[b]) * PAIR_PER_LINE;
+        if p > start && cost + c > room {
+            groups.push(start..p);
+            (start, cost) = (p, 0);
+        }
+        cost += c;
+    }
+    if start < pairs.len() {
+        groups.push(start..pairs.len());
+    }
+    groups
+}
+
 /// Bytes of versions' texts kept from one window to the next (see
 /// [`Repo::replay_graph`]): past it a text is dropped and read again with
 /// the window that needs it.
 pub(crate) const HELD_TEXTS: u64 = 64 << 20;
 
 /// What one replay reads and keeps at once.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ReplayLimits {
     /// Versions a window replays, at most ([`CONTENT_BATCH`]).
     pub(crate) versions: usize,
@@ -1198,7 +1489,7 @@ impl Ids {
 /// One window of a replay: the versions it replays, in replay order; the
 /// texts of earlier versions it reads again (not kept, but needed: a base,
 /// or a merge it folds into); and the texts it keeps for later windows.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Window {
     nodes: Vec<usize>,
     reads: Vec<usize>,
