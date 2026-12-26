@@ -245,6 +245,59 @@ pub(crate) async fn open(meta: &str, blobs: &str) -> anyhow::Result<Repo> {
     Ok(crate::new_repo(blobs, meta))
 }
 
+/// A repo on the metadata store alone, for a command that reads no blobs
+/// (`index-reviews`, `index-squash-holds`), so it asks for no `LEEP_BLOBS`.
+/// Its blob store refuses every call: a read no one foresaw fails plainly,
+/// as the bug it is, instead of going somewhere unexpected. These commands
+/// set each marker only after the step it covers ends, so a step that
+/// fails this way has marked nothing complete.
+pub(crate) async fn open_meta_only(meta: &str, command: &'static str) -> anyhow::Result<Repo> {
+    check_exists(meta, None)?;
+    let meta = crate::open_meta(meta).await.context("opening meta store")?;
+    Ok(crate::new_repo(no_blobs(command), meta))
+}
+
+/// The blob store of [`open_meta_only`], which refuses every call.
+pub(crate) fn no_blobs(command: &'static str) -> Arc<dyn leep_core::BlobStore> {
+    Arc::new(NoBlobs { command })
+}
+
+/// The blob store of [`open_meta_only`].
+struct NoBlobs {
+    command: &'static str,
+}
+
+impl NoBlobs {
+    fn refuse(&self) -> leep_core::Error {
+        leep_core::Error::Storage(format!(
+            "{} reads only the metadata store, yet it asked for a blob: this is a bug in \
+             leep-server, please report it with this message. The step that failed marked \
+             nothing complete",
+            self.command
+        ))
+    }
+}
+
+#[async_trait::async_trait]
+impl leep_core::BlobStore for NoBlobs {
+    async fn put_with_hash(&self, _: leep_core::Hash, _: bytes::Bytes) -> leep_core::Result<()> {
+        Err(self.refuse())
+    }
+    async fn get(&self, _: &leep_core::Hash) -> leep_core::Result<Option<bytes::Bytes>> {
+        Err(self.refuse())
+    }
+    async fn list_page(
+        &self,
+        _: Option<leep_core::Hash>,
+        _: usize,
+    ) -> leep_core::Result<Vec<leep_core::store::BlobMeta>> {
+        Err(self.refuse())
+    }
+    async fn delete(&self, _: &leep_core::Hash) -> leep_core::Result<()> {
+        Err(self.refuse())
+    }
+}
+
 /// Kind names from the command line: `all`, `none`, or names from the table.
 fn parse_kinds(names: &[String], what: Which) -> anyhow::Result<Vec<&'static str>> {
     let mut out: Vec<&'static str> = Vec::new();

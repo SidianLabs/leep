@@ -323,7 +323,17 @@ struct Held {
 /// leaves running past its end (a detached blame, ADR 0078) keeps a clone,
 /// so the class still counts it until it ends.
 #[derive(Clone)]
-pub struct ReadPermit(#[allow(dead_code)] Arc<OwnedSemaphorePermit>);
+pub struct ReadPermit(Arc<std::sync::Mutex<Option<OwnedSemaphorePermit>>>);
+
+impl ReadPermit {
+    /// Give the permit back to the class now, for every clone, though the
+    /// request is still open: a detached blame that waits for memory, and
+    /// a request joining a blame already counted, no longer count (ADR
+    /// 0065).
+    pub fn give_back(&self) {
+        drop(self.0.lock().unwrap_or_else(|e| e.into_inner()).take());
+    }
+}
 
 impl Drop for Held {
     fn drop(&mut self) {
@@ -499,7 +509,7 @@ pub async fn enforce(
     let name = class.class.name();
     metrics::gauge!("leep_read_class_in_flight", "class" => name).increment(1.0);
     metrics::counter!("leep_read_class_admitted_total", "class" => name).increment(1);
-    let permit = ReadPermit(Arc::new(permit));
+    let permit = ReadPermit(Arc::new(std::sync::Mutex::new(Some(permit))));
     req.extensions_mut().insert(permit.clone());
     let mut held = Held {
         class,

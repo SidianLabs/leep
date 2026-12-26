@@ -186,6 +186,10 @@ pub struct Data {
     /// Owners, and the `OWNERS` files naming them, that review status
     /// reports for every path.
     pub review_owners: (Vec<String>, Vec<String>),
+    /// `review_required` of every review status (`None`: an older server).
+    pub review_required: Option<bool>,
+    /// Hold every review status this long, like a slow server.
+    pub review_status_delay: Option<std::time::Duration>,
     /// Review requests `GET /v1/review-requests` lists (by `changeset`
     /// only) and `GET /v1/review-requests/{id}` answers.
     pub review_requests: Vec<ReviewRequestEntry>,
@@ -300,6 +304,8 @@ pub struct Data {
     pub no_whoami: bool,
     /// Answer `GET /v1/merge-base` 500.
     pub fail_merge_base: bool,
+    /// Answer `GET /v1/file/{id}` 500.
+    pub fail_file_reads: bool,
 }
 
 pub type Shared = Arc<Mutex<Data>>;
@@ -881,6 +887,10 @@ async fn review_status(
     Query(q): Query<HashMap<String, String>>,
 ) -> Resp<ReviewStatusResponse> {
     use leep_core::review::Verdict;
+    let delay = s.lock().unwrap().review_status_delay;
+    if let Some(d) = delay {
+        tokio::time::sleep(d).await;
+    }
     let id: ChangesetId = id
         .parse()
         .map_err(|_| err(StatusCode::BAD_REQUEST, "bad id"))?;
@@ -920,7 +930,7 @@ async fn review_status(
         })
         .collect();
     Ok(Json(ReviewStatusResponse {
-        review_required: None,
+        review_required: d.review_required,
         changeset: id,
         target_ref: q.get("ref").cloned().unwrap_or_else(|| "main".into()),
         approved: rule == "owner" || paths.is_empty(),
@@ -1387,6 +1397,9 @@ async fn file(
         .map_err(|_| err(StatusCode::BAD_REQUEST, "bad id"))?;
     let mut d = s.lock().unwrap();
     record(&mut d, "file", &raw);
+    if d.fail_file_reads {
+        return Err(err(StatusCode::INTERNAL_SERVER_ERROR, "file read failed"));
+    }
     let path = q.get("path").map(String::as_str).unwrap_or("");
     let missing = || err(StatusCode::NOT_FOUND, "no such file");
     let f = d

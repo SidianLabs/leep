@@ -730,3 +730,50 @@ fn a_failed_save_of_the_mark_keeps_the_old_list() {
     assert!(on_disk(&ctx, "crates/cli/src/lib.rs"));
     assert!(!on_disk(&ctx, "crates/store/src/lib.rs"));
 }
+
+/// `leep clone --profile` holds and follows the profile as `init` does,
+/// with `--prefix` paths beside it; an unknown profile is refused before
+/// anything is written.
+#[test]
+fn clone_with_a_profile_holds_its_paths_and_follows_it() {
+    let (env, _) = Env::new(PROFILES);
+    let top = tempfile::tempdir().unwrap();
+    let (code, err) = leep(
+        &env,
+        top.path(),
+        &[
+            "clone",
+            &env.mock.url,
+            "wc",
+            "--profile",
+            "store",
+            "--prefix",
+            "docs/OTHER.md",
+        ],
+    );
+    assert_eq!(code, 0, "{err}");
+    let root = top.path().join("wc");
+    for p in [
+        "crates/store/src/lib.rs",
+        "crates/cli/Cargo.toml",
+        "docs/OTHER.md",
+    ] {
+        assert!(root.join(p).exists(), "{p}");
+    }
+    for p in ["crates/cli/src/lib.rs", "docs/CLI.md"] {
+        assert!(!root.join(p).exists(), "{p}");
+    }
+    let saved: serde_json::Value =
+        serde_json::from_slice(&fs::read(root.join(".leep/config.json")).unwrap()).unwrap();
+    assert_eq!(saved["profile"], "store");
+    assert_eq!(saved["extra"], serde_json::json!(["docs/OTHER.md"]));
+
+    let (code, err) = leep(
+        &env,
+        top.path(),
+        &["clone", &env.mock.url, "nope", "--profile", "nope"],
+    );
+    assert_ne!(code, 0);
+    assert!(err.contains("no profile [nope]"), "{err}");
+    assert!(!top.path().join("nope").exists());
+}
