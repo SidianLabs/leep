@@ -483,7 +483,8 @@ fn more_changes_past_n_are_noted() {
     assert!(out.status.success(), "{}", text(&out.stderr));
     let err = text(&out.stderr);
     assert!(
-        err.contains("more changes to these lines than the 2 shown") && err.contains("--after p1"),
+        err.contains("there may be more changes to these lines than the 2 shown")
+            && err.contains("--after p1"),
         "{err}"
     );
     let out = env.run(&["log", "-L", "2,3:src/lib.rs"]);
@@ -525,6 +526,48 @@ fn a_file_with_a_colon_is_pointed_to_the_line_form() {
         err.contains("a file whose name holds a colon needs -L START,END:FILE"),
         "{err}"
     );
-    let out = env.run(&["log", "-L", ":fn a:src/missing.rs"]);
-    assert!(!text(&out.stderr).contains("holds a colon"));
+    // Neither a plain file nor a name with `::` in it gets the hint.
+    for arg in [
+        ":fn a:src/missing.rs",
+        ":impl fmt::Display for X > fn fmt:src/missing.rs",
+    ] {
+        let out = env.run(&["log", "-L", arg]);
+        assert!(!out.status.success(), "{arg}");
+        assert!(!text(&out.stderr).contains("holds a colon"), "{arg}");
+    }
+}
+
+/// An entry's lines are shown escaped for a person (colour on stands in
+/// for a terminal) and as sent into a pipe, with the note once.
+#[test]
+fn an_entrys_lines_are_shown_escaped_on_a_terminal() {
+    let e = entry(
+        6,
+        "src/lib.rs",
+        None,
+        false,
+        part(
+            1,
+            1,
+            lines(&["a\u{1b}[2Jb\n"]),
+            lines(&["c\u{202e}d\u{e0041}\n"]),
+        ),
+    );
+    let env = Env::new(Some(vec![page(vec![e], None)]));
+    let out = env.run(&["--color=always", "log", "-L", "1,1:src/lib.rs"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let stdout = text(&out.stdout);
+    assert!(
+        stdout.contains("a\\u{1b}[2Jb") && stdout.contains("c\\u{202e}d\\u{e0041}"),
+        "{stdout:?}"
+    );
+    assert!(!stdout.contains('\u{202e}') && !stdout.contains("\u{1b}[2J"));
+    assert_eq!(text(&out.stderr).matches("are shown as").count(), 1);
+    let out = env.run(&["log", "-L", "1,1:src/lib.rs"]);
+    let stdout = text(&out.stdout);
+    assert!(
+        stdout.contains("-a\u{1b}[2Jb\n+c\u{202e}d\u{e0041}\n"),
+        "{stdout:?}"
+    );
+    assert!(!text(&out.stderr).contains("are shown as"));
 }

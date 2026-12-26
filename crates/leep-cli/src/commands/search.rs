@@ -67,7 +67,7 @@ pub fn search_lines(resp: &SearchResponse) -> Vec<String> {
                 "{}:{}:{}",
                 crate::fmt::one_line(m.path.as_str()),
                 m.line_number,
-                crate::fmt::content_line(&m.line)
+                crate::fmt::content_line(&m.line, m.line_number == 1)
             )
         })
         .collect()

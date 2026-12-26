@@ -264,7 +264,8 @@ pub fn log_lines(r: &Remote, args: &LogArgs, raw: &str) -> Result<i32> {
         Spec::Name(name) => {
             // `:NAME:FILE` splits at the last colon, so a file whose name
             // holds one was read as part of the name.
-            let colons = raw.matches(':').count();
+            // A `::` in a name (`impl fmt::Display`) is not one of them.
+            let colons = raw.replace("::", "").matches(':').count();
             let (data, kind) = r.client.file(&id, &path).map_err(|e| {
                 if e.kind() == ErrorKind::NotFound && colons > 2 {
                     e.with_hint("a file whose name holds a colon needs -L START,END:FILE")
@@ -366,8 +367,8 @@ pub fn log_lines(r: &Remote, args: &LogArgs, raw: &str) -> Result<i32> {
         term::page(&out, false)?;
         if let Some(n) = &next {
             eprintln!(
-                "(more changes to these lines than the {} shown: a larger -n lists more, \
-                 and --after {n} the ones after these)",
+                "(there may be more changes to these lines than the {} shown: a larger -n \
+                 lists more, and --after {n} the ones after these)",
                 entries.len()
             );
         }
