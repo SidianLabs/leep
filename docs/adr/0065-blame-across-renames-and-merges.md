@@ -113,10 +113,105 @@ answers computed the old way must not be served for the new semantics.
     anything: the lines that would have come from it stay credited to the
     version made from it, and nothing made from it is complete, so the
     answer is not cached, nor a checkpoint or a walk's start above it. The
-    answer says so in `cut`, with reason `too_large`.
+    answer says so in `cut`, with reason `too_large`. A version past the
+    byte limit stops the walk there; one past the line limit is known only
+    once read, so the walk and the replay go on below it although the
+    answer cannot use what they find.
+  - Complete rows cached before the limits were lowered are still used,
+    also below the asked version, so such a blame can answer without a cut
+    where a server with an empty cache reports one; the row is right.
   - The blame warmer (ADR 0083) leaves no row for a version past them or
     one made from such a version, so a warmed row is always the one a
     request would cache.
+- **Memory budget.** *Amended 2026-12-26:* the limits bound one version;
+  how many versions a replay holds at once is bounded by its windows, and
+  how many replays run at once by the read class and the flight slots.
+  `--blame-memory` (`LEEP_BLAME_MEMORY`, default 1 GiB, `0` turns it off)
+  bounds what the large replays hold together.
+  - **The estimate.** Once the graph is walked, a replay's need is
+    estimated from the graph's file infos and the asked version's bytes
+    per line `b` (its size over its lines, counted from its text; a
+    version's lines are taken as its size over `b`, at most the line
+    limit). The replay's windows are planned from the sizes as the replay
+    plans them, and the costliest window counts: one and a half times the
+    texts it and the next window (read meanwhile) hold, as a text read is
+    for a while there twice, plus 160 bytes per line of every pair it
+    diffs, a version counted once per pair it is in, since every diff task
+    numbers the texts it diffs and a merge's text is diffed with each
+    other parent folded into it. To that come 8 bytes per line of every
+    version whose credits are held and 12 per line of every open merge
+    accumulator, at the most of both over the replay order, and the asked
+    version's text plus 160 bytes per line for the blame built at the end.
+    The per-line costs were fitted to the measured peaks of long chains,
+    octopus merges and branchy histories, which the estimate is at or
+    above.
+  - **Diffs in groups.** Each version's lines are estimated, so an older
+    version with shorter lines than the asked one has more than counted:
+    up to `b` times as many (lines of one byte), at most the line limit.
+    So the replay does not trust the estimate for its diffs. Once a
+    window's texts are read, each pair's lines are counted, both sides,
+    and the pairs are diffed in consecutive groups whose lines at 160
+    bytes fit what the window's texts leave of the estimate's costliest
+    window; a pair larger than that is a group of its own. A version is
+    applied as soon as the group with its last pair is diffed, and those
+    diffs are dropped. A window whose lines are as estimated fits and is
+    one group, as before; a window whose texts could not pass the room
+    even at one byte a line is not counted. One pair is at most two
+    versions at the line limit: 320 MiB at the default.
+  - **What can still go past the estimate.** The credits held for
+    versions still to be made from (8 bytes a line) and the merges'
+    accumulators (12 bytes a line of the merge) are kept outside the
+    groups, and their lines are estimated as above. Which versions are
+    held at once is known from the graph and counted; only their lines
+    can be more. So the replay can go past its estimate by at most 8
+    bytes for each line beyond its estimate of every version whose
+    credits are held at once, and 12 for each such line of every merge
+    accumulating at once: with the default line limit, at most 8 MiB per
+    held version and 12 MiB per open accumulator. The asked version's own
+    lines are counted, not estimated, and a version past the limits is
+    not compared and adds nothing.
+  - **Small replays take nothing.** A replay estimated at 16 MiB or less
+    reserves nothing, so a small blame never queues behind a large one.
+    Its diffs run in groups that fit 16 MiB less its window's texts, or
+    one pair at a time. So one small replay holds at most its texts and
+    16 MiB, or, where one pair is larger, its texts and that pair: 336
+    MiB at the default line limit, plus credits and accumulators past
+    their estimate as above. Each runs under a `blame` read permit, its
+    request's or the one its flight keeps (ADR 0078), so at most the
+    class's permits run at once: at the default `max(2, cores)`, 128 MiB
+    on 8 cores and 32 MiB on two as estimated, and at most 2.6 GiB and
+    672 MiB if every one meets a pair of two versions at the line limit,
+    beside a 1 GiB budget. With the class `off` nothing bounds their
+    number, as nothing bounded blames before. The estimate is made only
+    when the graph's bytes alone say the replay may not be small, and the
+    asked version is read for its lines only then.
+  - **A large replay reserves its estimate** (in KiB units on one
+    semaphore) before the replay and holds it to the end, failure or
+    drop included. An estimate larger than the budget reserves the whole
+    budget, so it runs alone.
+  - **Waiting.** A detached blame (one that holds a flight slot) with no
+    room waits in the semaphore's queue. Once it is queued it gives its
+    `blame` read permit back, and does not take it again, so waiting
+    blames do not fill the class: the class bounds admissions and walks,
+    the slots bound the blames waiting, and the budget bounds the
+    replays. A request asking for the same blame joins the waiting flight
+    and gives its permit back too. The wait ends with the reservation,
+    when nobody waits for the flight any more, or when the server stops;
+    the last two answer the class's `503` (`Leep-Refused: read-class`,
+    `Retry-After: 2`).
+  - **Inline blames are refused, not queued.** A blame that runs in its
+    request (no flight slot free) keeps its permit, so it may not wait:
+    with no room it gets the class's `503`, before the walk where the
+    asked version alone says so, else after it.
+  - **The warmer and the line log never wait.** The blame warmer (ADR
+    0083) estimates each pair it extends and skips it when the budget has
+    no room at once. A line-log page (ADR 0144) reserves its estimate once,
+    after its graph, and is refused with the class's `503` when there is
+    no room, so it never holds weight while waiting for more.
+  - Refusals count in `leep_read_class_shed_total{class="blame"}`; waits
+    in `leep_blame_memory_waits_total`; the budget and what is reserved
+    are the gauges `leep_blame_memory_budget_bytes` and
+    `leep_blame_memory_reserved_bytes`.
 - **`cut`.** *Amended 2026-12-26:* `/v1/blame` answers carry
   `cut: {reason, at}` when the blame is incomplete, and leave it out when
   it is complete (as older servers do, where it means not known). With

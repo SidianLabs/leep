@@ -898,3 +898,184 @@ async fn a_full_land_check_class_refuses_the_next_check() {
         "no check moved the ref"
     );
 }
+
+/// Reads of `held` after the first wait while armed, after saying so on
+/// `entered`: a blame reads the asked version once to count its lines,
+/// then again in its replay.
+struct HeldBlobs {
+    inner: MemoryBlobStore,
+    held: std::sync::Mutex<Option<Hash>>,
+    reads: AtomicUsize,
+    entered: Notify,
+    release: Semaphore,
+}
+
+impl HeldBlobs {
+    async fn pass(&self, hashes: &[Hash]) {
+        let h = *self.held.lock().unwrap();
+        if h.is_some_and(|h| hashes.contains(&h)) && self.reads.fetch_add(1, Ordering::SeqCst) > 0 {
+            self.entered.notify_one();
+            let _ = self.release.acquire().await;
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl leep_core::BlobStore for HeldBlobs {
+    async fn put_with_hash(&self, hash: Hash, data: Bytes) -> Result<()> {
+        self.inner.put_with_hash(hash, data).await
+    }
+    async fn get(&self, hash: &Hash) -> Result<Option<Bytes>> {
+        self.pass(std::slice::from_ref(hash)).await;
+        self.inner.get(hash).await
+    }
+    async fn get_many(&self, hashes: &[Hash]) -> Result<Vec<Option<Bytes>>> {
+        self.pass(hashes).await;
+        self.inner.get_many(hashes).await
+    }
+    async fn list_page(
+        &self,
+        after: Option<Hash>,
+        limit: usize,
+    ) -> Result<Vec<leep_core::store::BlobMeta>> {
+        self.inner.list_page(after, limit).await
+    }
+    async fn delete(&self, hash: &Hash) -> Result<()> {
+        self.inner.delete(hash).await
+    }
+}
+
+/// A file of short lines, which a blame replay holds more for than its
+/// bytes say.
+fn short_lines(tag: char) -> String {
+    (0..300_000).map(|i| format!("{tag}{}\n", i % 7)).collect()
+}
+
+/// A repository with a blame memory budget that fits one replay of a
+/// [`short_lines`] file, not two, and one such file per tag, with
+/// `small.txt`; behind the read classes, with `slots` detached blames.
+async fn budget_rig(slots: usize, tags: &[char]) -> (Router, Arc<HeldBlobs>, ChangesetId) {
+    let blobs = Arc::new(HeldBlobs {
+        inner: MemoryBlobStore::new(),
+        held: Default::default(),
+        reads: AtomicUsize::new(0),
+        entered: Notify::new(),
+        release: Semaphore::new(0),
+    });
+    let repo = Repo::new(blobs.clone(), Arc::new(MemoryMetaStore::new()))
+        .with_blame_memory(100 << 20)
+        .with_detached_blames(slots);
+    let mut head = commit(&repo, &[], "small.txt", "s\n").await;
+    for &t in tags {
+        head = commit(&repo, &[head], &format!("{t}.txt"), &short_lines(t)).await;
+    }
+    let config = leep_server::reload::ConfigHandle::fixed(
+        leep_server::reload::RuntimeConfig::fixed(None, None, None, None, None),
+    );
+    let app = leep_server::router_with_read_limits(
+        repo,
+        1 << 20,
+        leep_server::limits::BodyLimits::under(1 << 20),
+        Duration::from_secs(60),
+        config,
+        leep_server::ReadyOptions::default(),
+        ReadConcurrency {
+            blame: ClassLimit::Permits(2),
+            ..ReadConcurrency::off()
+        },
+    );
+    *blobs.held.lock().unwrap() = Some(Hash::of_blob(short_lines(tags[0]).as_bytes()));
+    (app, blobs, head)
+}
+
+fn blame_of(app: &Router, head: ChangesetId, path: &str) -> tokio::task::JoinHandle<Reply> {
+    let (app, uri) = (app.clone(), format!("/v1/blame/{head}?path={path}"));
+    tokio::spawn(async move { get(&app, &uri).await })
+}
+
+/// With a memory budget for blame replays, a detached blame that waits
+/// for memory gives its read-class permit back: one large blame running
+/// and one waiting leave room in a class of two for a small blame.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn large_blames_waiting_for_memory_leave_the_blame_class_free() {
+    let (app, blobs, head) = budget_rig(8, &['a', 'b']).await;
+    // The first reserves its memory and stalls reading its replay.
+    let first = blame_of(&app, head, "a.txt");
+    tokio::time::timeout(Duration::from_secs(10), blobs.entered.notified())
+        .await
+        .expect("the first blame reached its replay");
+    // The second waits for memory, its permit given back.
+    let second = blame_of(&app, head, "b.txt");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    if second.is_finished() {
+        let r = second.await.unwrap();
+        panic!("the second large blame did not wait: {:?}", r.status);
+    }
+    let small = get(&app, &format!("/v1/blame/{head}?path=small.txt")).await;
+    assert_eq!(small.status, StatusCode::OK);
+    *blobs.held.lock().unwrap() = None;
+    blobs.release.close();
+    assert_eq!(first.await.unwrap().status, StatusCode::OK);
+    assert_eq!(second.await.unwrap().status, StatusCode::OK);
+}
+
+/// With every flight slot taken, a large blame that cannot have its memory
+/// at once is refused with the class's 503, and a small one still runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn with_every_slot_taken_a_large_blame_is_refused() {
+    let (app, blobs, head) = budget_rig(1, &['a', 'b']).await;
+    let first = blame_of(&app, head, "a.txt");
+    tokio::time::timeout(Duration::from_secs(10), blobs.entered.notified())
+        .await
+        .expect("the first blame reached its replay");
+    let small = get(&app, &format!("/v1/blame/{head}?path=small.txt")).await;
+    assert_eq!(small.status, StatusCode::OK);
+    let refused = get(&app, &format!("/v1/blame/{head}?path=b.txt")).await;
+    assert_eq!(refused.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(refused.headers[REFUSED_HEADER], REFUSED_READ_CLASS);
+    assert!(refused.headers.contains_key(header::RETRY_AFTER));
+    assert!(refused.error().error.contains("--blame-memory"));
+    *blobs.held.lock().unwrap() = None;
+    blobs.release.close();
+    assert_eq!(first.await.unwrap().status, StatusCode::OK);
+    assert_eq!(
+        get(&app, &format!("/v1/blame/{head}?path=b.txt"))
+            .await
+            .status,
+        StatusCode::OK
+    );
+}
+
+/// A client asking again for a blame that waits for memory joins it, and
+/// takes neither a flight slot nor a permit while it waits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn asking_again_for_a_waiting_blame_joins_it() {
+    let (app, blobs, head) = budget_rig(2, &['a', 'b', 'c']).await;
+    let first = blame_of(&app, head, "a.txt");
+    tokio::time::timeout(Duration::from_secs(10), blobs.entered.notified())
+        .await
+        .expect("the first blame reached its replay");
+    let waiting = blame_of(&app, head, "b.txt");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // A joiner is admitted by the class before it sees the flight waiting and
+    // gives its permit back, so two joiners arriving at once can still find
+    // the class full; space them.
+    let again = blame_of(&app, head, "b.txt");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let again2 = blame_of(&app, head, "b.txt");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !again.is_finished() && !again2.is_finished(),
+        "both requests join the waiting blame"
+    );
+    // Both slots are taken; a third large file is refused, a small one runs.
+    let refused = get(&app, &format!("/v1/blame/{head}?path=c.txt")).await;
+    assert_eq!(refused.status, StatusCode::SERVICE_UNAVAILABLE);
+    let small = get(&app, &format!("/v1/blame/{head}?path=small.txt")).await;
+    assert_eq!(small.status, StatusCode::OK);
+    *blobs.held.lock().unwrap() = None;
+    blobs.release.close();
+    for t in [first, waiting, again, again2] {
+        assert_eq!(t.await.unwrap().status, StatusCode::OK);
+    }
+}

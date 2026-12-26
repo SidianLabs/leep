@@ -261,6 +261,9 @@ measured until the response head is ready, not until the body is streamed.
 | `leep_warm_duration_seconds` | histogram | `group` = `history`, `log-filter`, `search`, `blame` | Time for one index group's loop to warm the heads that moved since its last pass, together (ADR 0058). Seconds to hours after an import or a restart onto a large history; milliseconds once warm. `blame` is the blame warmer's passes that looked at a changeset (ADR 0083), at most about 200 ms each. |
 | `leep_warm_blame_total` | counter | `result` = `written`, `missed`, `skipped` | Tracked files a landed changeset wrote, by what the blame warmer did (ADR 0083): `written` extended the file's cached blame by one diff; `missed` found no cached blame at the parent's newest changer (a merge, rename, gap or restart broke the chain), so the file is cold on that ref until blamed again; `skipped` was a creation, rename, merge, a version over 1 MiB or not UTF-8. A high `missed` share means blames are spread over files changed between blames. |
 | `leep_warm_blame_shed_total` | counter | | Blame warmer passes skipped because every `blame` read permit was taken (ADR 0083, ADR 0074). The lands wait for a later pass. Steadily rising with `leep_read_class_shed_total{class="blame"}`: the class is too small for the blame load. |
+| `leep_blame_memory_budget_bytes` | gauge | | The blame memory budget, `--blame-memory` (ADR 0065); absent when it is `0`. |
+| `leep_blame_memory_reserved_bytes` | gauge | | What the large blame replays running now reserved from the budget. Near the budget with `leep_blame_memory_waits_total` rising: large blames are queueing. |
+| `leep_blame_memory_waits_total` | counter | | Detached blames that waited for room in the budget. |
 | `leep_blame_tracked_paths` | gauge | | Files whose blames the blame warmer keeps current: those blamed in the last 30 minutes, at most `--warm-blame-paths`. |
 | `leep_line_log_pages_total` | counter | none | Pages of `GET /v1/log/{id}/lines` answered (ADR 0144). Each page builds the file's version graph as a cold blame does, then diffs the versions it steps through. |
 | `leep_line_log_versions_total` | counter | none | Versions a line log stepped through (one diff against each parent's version). Against `leep_line_log_pages_total`, the work per page. |
@@ -312,7 +315,7 @@ measured until the response head is ready, not until the body is streamed.
 | `leep_request_body_refused_total` | counter | `reason` = `budget`, `principal`, `size`; `class` = `blob`, `blob-batch`, `json` | Requests refused by the server-wide body limits: `budget` is a 503 because the budget was spent, `principal` a 429 because the token already holds its share of it, `size` a 413 over `--max-blob-bytes` (`class="blob"`), over the smaller of 8 MiB and `--max-blob-bytes` for a batch of blobs (`class="blob-batch"`, `POST /v1/blobs/upload`, ADR 0134), or over `--max-json-body-bytes` (`class="json"`). All nine series exist from startup. |
 | `leep_read_class_permits` | gauge | `class` = `search`, `land_check`, `blame`, `log_filtered` | Permits of an expensive read class (`--read-concurrency`, ADR 0060): how many such requests this server runs at once. Absent for a class that is `off`. |
 | `leep_read_class_in_flight` | gauge | `class` | Requests of the class holding a permit, until their response body has been sent or dropped. |
-| `leep_read_class_shed_total` | counter | `class` | Requests of the class refused at once with `503` `unavailable`, `Retry-After` and `Leep-Refused: read-class` because every permit was in use. They also count in `leep_http_requests_total` as 503; `LeepServerErrors` subtracts them. The series exist from startup for each limited class. |
+| `leep_read_class_shed_total` | counter | `class` | Requests of the class refused at once with `503` `unavailable`, `Retry-After` and `Leep-Refused: read-class` because every permit was in use; for `blame`, also blames and line-log pages the memory budget refused (ADR 0065). They also count in `leep_http_requests_total` as 503; `LeepServerErrors` subtracts them. The series exist from startup for each limited class. |
 | `leep_read_class_admitted_total` | counter | `class` | Requests of the class that got a permit. With `leep_read_class_shed_total`, the share shed. |
 | `leep_read_class_completed_total` | counter | `class` | Admitted requests answered 2xx, counted when the permit is released. Per permit, the class's throughput (`LeepReadsShedding`). |
 | `leep_land_admission_refused_total` | counter | `route` = `direct`, `forwarded` | Lands refused at once with `503` `unavailable`, `Retry-After` and `Leep-Refused: admission` because their ref's queue was at `--land-queue-batches` ([Land admission](#land-admission), ADR 0060). `forwarded`: the land came from another server, which relays the 503. Counted by the server that batches the ref; both series exist from startup. Not in `leep_land_total`. They also count in `leep_http_requests_total` as 503, a forwarded one on both servers; `LeepServerErrors` and `LeepLandErrors` subtract them. |
@@ -2863,6 +2866,23 @@ is already cached. A version past them further down the file's history is
 not compared: its lines stay credited to the version made from it, the
 answer carries `cut` with reason `too_large`, and it is not cached. The
 blame warmer skips such versions too.
+
+**Blame memory (ADR 0065).** `--blame-memory` (`LEEP_BLAME_MEMORY`,
+default 1073741824, 1 GiB; `0` turns it off) bounds what large blame
+replays hold together. A replay estimated above 16 MiB reserves its
+estimate for its run; smaller ones take nothing. Either way its diffs run
+in groups that fit what it was allowed, so older versions with far shorter
+lines than the blamed one cost time rather than memory. A detached blame with no
+room waits, giving its `blame` read permit back while it does; an inline
+one, a line-log page and the warmer do not wait: the first two are refused
+with the class's 503, the warmer skips. A wait ends with 503 when nobody
+waits for the blame any more or the server stops. Watch
+`leep_blame_memory_reserved_bytes` against `leep_blame_memory_budget_bytes`
+and `leep_blame_memory_waits_total`; refusals count in
+`leep_read_class_shed_total{class="blame"}`. Raise the budget on a host
+with memory to spare when waits or refusals climb while the process is
+well under its memory; lower it when large blames push the process near
+its limit.
 
 **The warmer with several servers.** In `--indexing local` (the default)
 every server runs a warmer: it reads the ref log every `--warm-interval`
