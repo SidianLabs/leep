@@ -249,6 +249,9 @@ pub fn run(ctx: &mut Ctx, args: &LandArgs) -> Result<i32> {
                 }
                 if let Some(Ok(plan)) = &carried {
                     outln!("Your uncommitted changes were carried over.");
+                    for f in &plan.followed {
+                        outln!("{}", super::checkout::followed_line(f));
+                    }
                     super::checkout::report_conflicts(
                         landed,
                         &plan.conflicts,
@@ -289,11 +292,17 @@ pub fn run(ctx: &mut Ctx, args: &LandArgs) -> Result<i32> {
             };
             // Recorded by the overlay's last save, with the files and any
             // sparse record: a stop between two saves cannot lose it.
-            let unmerged = rebase_locally(ctx, &resolving, &conflicts, &clean)
+            let (unmerged, followed) = rebase_locally(ctx, &resolving, &conflicts, &clean)
                 .map_err(|e| not_rebased(e, onto, &target_ref, base))?;
+            // No conflicting path: the stack lands only as one changeset.
+            let whole_stack = conflicts.is_empty();
+            // A followed conflict is no longer one: its change is at the
+            // new path.
+            let conflicts: Vec<Conflict> = conflicts
+                .into_iter()
+                .filter(|c| !followed.iter().any(|f| f.path == c.path.as_str()))
+                .collect();
             if ctx.json {
-                // No conflicting path: the stack lands only as one changeset.
-                let whole_stack = conflicts.is_empty();
                 let resp = LandResponse::Conflicts {
                     onto,
                     conflicts,
@@ -303,10 +312,11 @@ pub fn run(ctx: &mut Ctx, args: &LandArgs) -> Result<i32> {
                 if whole_stack {
                     v["whole_stack"] = serde_json::Value::Bool(true);
                 }
+                super::checkout::add_followed(&mut v, &followed);
                 print_answer(&v, exit::CONFLICT, &ctx.wc)?;
                 return Ok(exit::CONFLICT);
             }
-            if conflicts.is_empty() {
+            if whole_stack {
                 let known = ctx
                     .wc
                     .state
@@ -327,12 +337,23 @@ pub fn run(ctx: &mut Ctx, args: &LandArgs) -> Result<i32> {
                     .client
                     .review_status_once(&base, &target_ref, crate::client::NOTICE_TIMEOUT)
                     .map_or(true, |st| st.review_required != Some(false));
-                outln!(
-                    "Cannot land cleanly: {} conflict{} against {} on {target_ref}",
-                    conflicts.len(),
-                    if conflicts.len() == 1 { "" } else { "s" },
-                    short(onto)
-                );
+                if conflicts.is_empty() && !followed.is_empty() {
+                    outln!(
+                        "Not landed yet: {}, to check first",
+                        super::checkout::all_followed(&followed)
+                    );
+                } else {
+                    outln!(
+                        "Cannot land cleanly: {} conflict{} against {} on {target_ref}{}",
+                        conflicts.len(),
+                        if conflicts.len() == 1 { "" } else { "s" },
+                        short(onto),
+                        super::checkout::followed_count(&followed)
+                    );
+                }
+                for f in &followed {
+                    outln!("{}", super::checkout::followed_line(f));
+                }
                 for c in &conflicts {
                     let note = if unmerged.contains(&c.path.to_string()) {
                         super::checkout::with_deleted_words(
@@ -379,12 +400,24 @@ pub fn run(ctx: &mut Ctx, args: &LandArgs) -> Result<i32> {
                     "`leep commit -m MESSAGE`"
                 };
                 let replaced = resolving_names(ctx);
-                outln!(
+                if conflicts.is_empty() {
+                    outln!(
+                        "Your working copy is now on {} with your changes applied.\n{}\n\
+                         The commit records that it replaces {replaced} (`leep.rebased_from`).",
+                        short(onto),
+                        super::checkout::nothing_left(
+                            &followed,
+                            &format!("run {commit} and `leep land`")
+                        ),
+                    );
+                } else {
+                    outln!(
                     "Your working copy is now on {} with your changes applied.\n\
                      Resolve the conflicts (`leep resolve PATH` once chosen, or `leep resolve --ours|--theirs PATH` to take one side whole), then run {commit} and `leep land`.\n\
                      The commit records that it replaces {replaced} (`leep.rebased_from`).",
                     short(onto),
                 );
+                }
                 if reviewed {
                     outln!(
                         "Reviews of {replaced} carry only where your resolution is its change \
@@ -540,9 +573,13 @@ pub(super) fn uncommitted_json(
         Some(Err(e)) => (&[][..], &[][..], Some(e.to_string())),
         None => (&[][..], &[][..], None),
     };
-    serde_json::json!({
+    let mut v = serde_json::json!({
         "paths": paths, "conflicts": conflicts, "unmerged": unmerged, "error": error,
-    })
+    });
+    if let Some(Ok(p)) = carried {
+        super::checkout::add_followed(&mut v, &p.followed);
+    }
+    v
 }
 
 /// The warnings `land` printed on this thread, for tests that follow
@@ -1281,7 +1318,7 @@ fn rebase_locally(
     resolving: &ResolvingLand,
     conflicts: &[Conflict],
     clean: &BTreeMap<RepoPath, FileChange>,
-) -> Result<Vec<String>> {
+) -> Result<(Vec<String>, Vec<overlay::Followed>)> {
     let (target_ref, onto) = (resolving.target_ref.as_str(), resolving.onto);
     // A conflict outside needs its file on disk. Clean changes outside are
     // left off it and asked for again by the resolving commit (ADR 0145),
@@ -1322,7 +1359,7 @@ fn rebase_locally(
         ..plan
     };
     overlay::apply(ctx, &plan, None)?;
-    Ok(plan.unmerged)
+    Ok((plan.unmerged, plan.followed))
 }
 
 /// The kind a marker file is written with: yours (`theirs`, the stack

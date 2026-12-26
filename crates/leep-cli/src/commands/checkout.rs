@@ -214,7 +214,7 @@ pub fn sync(ctx: &mut Ctx, args: &SyncArgs) -> Result<i32> {
             return plain_sync(ctx, head);
         }
         let stats = materialize(ctx, new_base, false)?;
-        return finish(ctx, new_base, &stats, moved, None, &[], &[]);
+        return finish(ctx, new_base, &stats, moved, None, None);
     }
 
     // Before the snapshot is stored, only the server holds anything new
@@ -245,15 +245,7 @@ pub fn sync(ctx: &mut Ctx, args: &SyncArgs) -> Result<i32> {
             kept_msg(e)
         }
     })?;
-    finish(
-        ctx,
-        new_base,
-        &stats,
-        moved,
-        Some(snapshot),
-        &plan.conflicts,
-        &plan.unmerged,
-    )
+    finish(ctx, new_base, &stats, moved, Some(snapshot), Some(&plan))
 }
 
 /// `sync --no-rebase`: move to `head` only when that leaves no local commit
@@ -321,21 +313,25 @@ fn finish(
     stats: &crate::materialize::Stats,
     moved: Option<(leep_core::ChangesetId, usize, Vec<crate::landed::Skipped>)>,
     snapshot: Option<leep_core::ChangesetId>,
-    conflicts: &[String],
-    unmerged: &[String],
+    plan: Option<&overlay::Plan>,
 ) -> Result<i32> {
+    let (conflicts, unmerged, followed) = match plan {
+        Some(p) => (&p.conflicts[..], &p.unmerged[..], &p.followed[..]),
+        None => (&[][..], &[][..], &[][..]),
+    };
     let code = if conflicts.is_empty() && unmerged.is_empty() {
         exit::OK
     } else {
         exit::CONFLICT
     };
     if ctx.json {
-        let v = serde_json::json!({
+        let mut v = serde_json::json!({
             "base": new_base, "written": stats.written, "removed": stats.removed,
             "rebased_commits": moved.as_ref().map_or(0, |(_, n, _)| *n),
             "skipped": moved.as_ref().map_or(&[][..], |(_, _, s)| &s[..]),
             "snapshot": snapshot, "conflicts": conflicts, "unmerged": unmerged,
         });
+        add_followed(&mut v, followed);
         print_answer(&v, code, &ctx.wc)?;
         return Ok(code);
     }
@@ -361,6 +357,16 @@ fn finish(
     );
     if snapshot.is_some() {
         outln!("Your uncommitted changes were carried over.");
+    }
+    for f in followed {
+        outln!("{}", followed_line(f));
+    }
+    if let (Some(s), false) = (snapshot, followed.is_empty()) {
+        outln!(
+            "To undo a follow, `leep restore --source {} PATH` brings your file back at its \
+             old path from the snapshot, and `leep restore TO` takes back the new path's.",
+            short(s)
+        );
     }
     report_conflicts(
         new_base,
@@ -444,6 +450,66 @@ pub(crate) fn deleted_words(sides: Option<&ConflictSides>) -> Option<String> {
         ),
         (None, false) => format!("deleted on {by}; {other} changed it"),
     })
+}
+
+/// The line of a conflict the plan followed to where the file was moved
+/// (ADR 0147, step 2): who moved it, and whose change is now there.
+pub(crate) fn followed_line(f: &crate::overlay::Followed) -> String {
+    let s = &f.sides;
+    let (gone, changed) = if s.ours.file.is_none() {
+        (&s.ours, &s.theirs)
+    } else {
+        (&s.theirs, &s.ours)
+    };
+    let who = |label: &str, mine: &str| match label {
+        "yours" => mine.to_string(),
+        "working copy" => "the working copy".to_string(),
+        l => l.to_string(),
+    };
+    let to = one_line(&f.to);
+    format!(
+        "  F {} -> {to} (renamed to {to} on {}; {} change is written there; check it)",
+        one_line(&f.path),
+        who(gone.label.as_str(), "your side"),
+        match changed.label.as_str() {
+            "yours" => "your".to_string(),
+            l => format!("{}'s", who(l, "")),
+        },
+    )
+}
+
+/// `followed` in a stop's `--json` answer, where the plan followed any.
+pub(crate) fn add_followed(v: &mut serde_json::Value, followed: &[crate::overlay::Followed]) {
+    if !followed.is_empty() {
+        v["followed"] = serde_json::json!(followed);
+    }
+}
+
+/// After "N conflicting" in a stop's first line: how many were followed.
+pub(crate) fn followed_count(followed: &[crate::overlay::Followed]) -> String {
+    match followed.len() {
+        0 => String::new(),
+        n => format!(", {} followed to where it was moved", plural(n, "file")),
+    }
+}
+
+/// A stop's first line, after what happened, when every conflict was
+/// followed: "Cannot ... 0 conflicting" would read as a failure.
+pub(crate) fn all_followed(followed: &[crate::overlay::Followed]) -> String {
+    format!(
+        "{} followed to where it was moved",
+        plural(followed.len(), "file")
+    )
+}
+
+/// What to check before the commit that ends an operation whose every
+/// conflict was followed: the paths the changes went to.
+pub(crate) fn nothing_left(followed: &[crate::overlay::Followed], then: &str) -> String {
+    let tos: Vec<String> = followed.iter().map(|f| one_line(&f.to)).collect();
+    format!(
+        "Nothing is left to resolve: check {}, then {then}.",
+        tos.join(", ")
+    )
 }
 
 /// `note` after what [`deleted_words`] says about the conflict, if anything.

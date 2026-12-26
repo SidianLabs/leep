@@ -1,7 +1,9 @@
 //! Conflicts where one side moved a file and the other changed it name the
 //! new path, and a plain `leep resolve` does not drop the change while the
 //! path still holds what the operation left there (ADR 0147). Against the
-//! mock server, which names exact moves as the real server does.
+//! mock server, which names exact moves as the real server does; here it
+//! names them as similar ones, which are named and not followed (an exact
+//! move is followed: tests/follow_renames.rs).
 
 mod common;
 
@@ -104,6 +106,7 @@ fn short(id: ChangesetId) -> String {
 fn seeded() -> (Mock, ChangesetId) {
     let mock = Mock::start();
     mock.data.lock().unwrap().plain_delete_conflicts = true;
+    mock.data.lock().unwrap().renames_similar = true;
     let base = mock.seed(None, &[("a.txt", TEXT, REG), ("m.txt", "m\n", REG)], &[]);
     (mock, base)
 }
@@ -125,7 +128,7 @@ fn a_merge_names_your_move_and_plain_resolve_keeps_the_change() {
     let l = line(&out, "a.txt");
     assert!(
         l.contains(&format!(
-            "renamed to b.txt on your side; {} (merging) changed it, and that change is not in b.txt",
+            "renamed to b.txt on your side, 90% similar; {} (merging) changed it, and that change is not in b.txt",
             short(main)
         )),
         "{l}"
@@ -186,7 +189,7 @@ fn a_merge_names_their_move_and_a_refusal_marks_nothing() {
     let l = line(&out, "a.txt");
     assert!(
         l.contains(&format!(
-            "renamed to b.txt on {} (merging); you changed it, and that change is not in b.txt",
+            "renamed to b.txt on {} (merging), 90% similar; you changed it, and that change is not in b.txt",
             short(main)
         )),
         "{l}"
@@ -227,7 +230,7 @@ fn a_land_names_the_move_on_the_ref() {
     let l = line(&out, "a.txt");
     assert!(
         l.contains(
-            "renamed to b.txt on main (landed); you changed it, and that change is not in b.txt"
+            "renamed to b.txt on main (landed), 90% similar; you changed it, and that change is not in b.txt"
         ),
         "{l}"
     );
@@ -237,7 +240,7 @@ fn a_land_names_the_move_on_the_ref() {
     let c = &v["conflicts"][0];
     assert_eq!(c["path"], "a.txt");
     assert_eq!(c["renamed"]["to"], "b.txt");
-    assert_eq!(c["renamed"]["exact"], true);
+    assert_eq!(c["renamed"]["exact"], false);
     assert!(c["ours"].is_null(), "{v}");
 }
 
@@ -274,7 +277,10 @@ fn a_cherry_pick_names_your_move() {
     let wc = Wc::new(&mock);
     let out = conflicted(&wc.run(&["cherry-pick", &picked.to_string()]));
     let l = line(&out, "a.txt");
-    assert!(l.contains("renamed to b.txt on your side; "), "{l}");
+    assert!(
+        l.contains("renamed to b.txt on your side, 90% similar; "),
+        "{l}"
+    );
     assert!(l.contains(&short(picked)), "{l}");
     assert!(!Path::new(&wc.path("a.txt")).exists());
     let refused = conflicted(&wc.run(&["resolve", "a.txt"]));
