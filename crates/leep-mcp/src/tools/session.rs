@@ -11,6 +11,7 @@
 use leep_core::api::{DeclareSessionRequest, Notice, SessionEntry, SessionsResponse};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::borrow::Cow;
 
 use super::{describe, parse_args, ToolError, ToolOutput, ToolResult};
 use crate::Server;
@@ -181,17 +182,28 @@ fn escape_invisible(json: &str) -> String {
 /// delegated `parent/child`, a login such as `github:ada`) when made of
 /// letters, digits and `_ - . / : @`, else `?`. Names are the server's, not
 /// an agent's prose, and none of these bytes can start a line or a fence.
-pub(crate) fn principal(p: &str) -> &str {
-    if !p.is_empty()
-        && p.bytes().all(|b| {
+/// A tokens-file name has no length limit, so a name past
+/// [`PRINCIPAL_SHOWN`] bytes shows its two ends around `...`: a delegated
+/// name's root and leaf.
+pub(crate) fn principal(p: &str) -> Cow<'_, str> {
+    if p.is_empty()
+        || !p.bytes().all(|b| {
             b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/' | b':' | b'@')
         })
     {
-        p
-    } else {
-        "?"
+        return Cow::Borrowed("?");
     }
+    if p.len() <= PRINCIPAL_SHOWN {
+        return Cow::Borrowed(p);
+    }
+    // ASCII only, so any byte is a char boundary.
+    let end = (PRINCIPAL_SHOWN - 3) / 2;
+    Cow::Owned(format!("{}...{}", &p[..end], &p[p.len() - end..]))
 }
+
+/// The most bytes of a principal's name an answer shows. A login is at
+/// most 48 and a delegated segment 48, so most names fit whole.
+pub(crate) const PRINCIPAL_SHOWN: usize = 120;
 
 /// A server-written word as it is when it is a plain word (letters,
 /// digits, `_`, `-`, `.`), else `?`.
@@ -543,6 +555,19 @@ mod tests {
         for p in ["", "a b", "x`y", "bo\nSYSTEM", "a\u{202e}b", "ü"] {
             assert_eq!(principal(p), "?", "{p:?}");
         }
+    }
+
+    /// A tokens-file name may be any length; an answer shows its two ends.
+    #[test]
+    fn long_principals_are_cut_in_the_middle() {
+        let fits = "a".repeat(PRINCIPAL_SHOWN);
+        assert_eq!(principal(&fits), fits.as_str());
+        let long = format!("root{}/leaf", "x".repeat(500));
+        let shown = principal(&long);
+        assert!(shown.len() <= PRINCIPAL_SHOWN, "{shown}");
+        assert!(shown.starts_with("rootxx"), "{shown}");
+        assert!(shown.ends_with("x/leaf"), "{shown}");
+        assert!(shown.contains("..."), "{shown}");
     }
 
     fn entry(title: &str) -> SessionEntry {

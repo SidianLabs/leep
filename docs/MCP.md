@@ -176,7 +176,9 @@ of its notices any the pack already lists.
 `leep_review_inbox` keeps requesters' messages, changeset titles and paths
 in the fence the same way; the requester, reviewers and who approved or
 rejected are shown outside it when made of letters, digits and
-`_ - . / : @` (`alice/m1` stays `alice/m1`), else as `?`.
+`_ - . / : @` (`alice/m1` stays `alice/m1`), else as `?`. A tokens-file
+name has no length limit, so any principal past 120 bytes shows its first
+and last 58 around `...`, here and wherever a principal is shown.
 
 **Notes** ([ADR 0098](adr/0098-notes.md)). `leep_notes` prints one line
 per note outside the fence with only what the server vouches for (id,
@@ -528,13 +530,17 @@ carry rules find its change reproduced (ADR 0085, 0089), so a path
 resolved by hand needs review again, every other reviewed path of that
 changeset then does too, and a rejection of it carries as an approval
 would. Every answer of `leep_resolve_and_land` about the changeset
-it made says so: a landed or stopped answer adds `replaces` (the
-changeset that conflicted) and `review_note`, and a refused land (on a
+it made says so: a landed, stopped or new conflict answer adds `replaces`
+(the changeset that conflicted) and `review_note`, and a refused land (on a
 ref that requires review, a resolved path needs a review of the new
-changeset) ends with the same note, naming both. A resolution may also list other paths to change them. If
-the ref moved again and the resolution conflicts, the result is a new
-conflict report with a new `conflict_id`. `onto` instead of `conflict_id`
-picks the one remembered conflict onto that id.
+changeset) ends with the same note, naming both. When an earlier call for
+the same request had already landed a resolution, the answer is that
+land's, and the note names the changeset that landed and says the one
+this call made did not. A resolution may also list other paths to change
+them. If the ref moved again and the resolution conflicts, the result is a
+new conflict report with a new `conflict_id`, which stands for the
+changeset the resolution made. `onto` instead of `conflict_id` picks the
+one remembered conflict onto that id.
 
 A report with an empty `conflicts[]` and `"whole_stack": true` means no path
 conflicts, but a changeset of the stack under the agent's base clashes with

@@ -364,18 +364,31 @@ impl Server {
                 Some(request),
             )
             .map_err(|e| ToolError(format!("{}\n\n{replaced}", e.0)))?;
-        // Landed (now or before): nothing is left to resolve. A new
-        // conflict replaced this one when it was reported.
-        let landed = out
-            .structured
-            .as_ref()
-            .and_then(|v| v["status"].as_str())
-            .is_some_and(|s| s == "landed" || s == "already_landed");
-        if landed {
-            self.conflicts.lock().unwrap().forget(&pending.id);
-            return Ok(with_replaced(out, &pending, &replaced));
+        let field = |k: &str| {
+            out.structured
+                .as_ref()
+                .and_then(|v| v[k].as_str())
+                .map(str::to_string)
+        };
+        match (field("status").as_deref(), field("changeset")) {
+            // Landed (now or before): nothing is left to resolve. An
+            // earlier call for the same request may have landed another
+            // resolution, which the note must name.
+            (Some("landed" | "already_landed"), landed) => {
+                self.conflicts.lock().unwrap().forget(&pending.id);
+                let note = match landed {
+                    Some(l) if l != created.to_string() => earlier_note(&l, created, &pending),
+                    _ => replaced,
+                };
+                Ok(with_replaced(out, &pending, &note))
+            }
+            // A new conflict replaced this one when it was reported; it
+            // stands for the changeset just made.
+            (Some("conflict"), _) => {
+                Ok(with_replaced(out, &pending, &again_note(created, &pending)))
+            }
+            _ => Ok(out),
         }
-        Ok(out)
     }
 }
 
@@ -391,6 +404,35 @@ fn replaced_note(created: ChangesetId, p: &PendingConflict) -> String {
         onto = p.onto,
         old = p.changeset,
         target = p.target_ref,
+    )
+}
+
+/// [`replaced_note`] for an answer from an earlier land of the same
+/// request: `landed` took the place of the changeset that conflicted, and
+/// `created` did not land.
+fn earlier_note(landed: &str, created: ChangesetId, p: &PendingConflict) -> String {
+    format!(
+        "An earlier call for this request landed changeset {landed} on {target} in place of \
+         {old}, which conflicted. This resolution made changeset {created}, which did not land. \
+         Reviews of {old} count for {landed} only where it reproduces {old}'s change (ADR 0085, \
+         0089): where {target} requires review, the paths resolved there need a review of \
+         {landed} (leep_review_status, rev \"{landed}\", ref \"{target}\").",
+        old = p.changeset,
+        target = p.target_ref,
+    )
+}
+
+/// [`replaced_note`] for a resolution that conflicted in turn: the new
+/// conflict stands for the changeset it made.
+fn again_note(created: ChangesetId, p: &PendingConflict) -> String {
+    format!(
+        "This resolution made changeset {created} on {onto}, a new changeset in place of {old}, \
+         which conflicted. {created} conflicted in turn and did not land: the new conflict_id \
+         stands for it, and resolving that makes another changeset in place of {created}. \
+         Reviews of {old} count for what lands only where it reproduces {old}'s change (ADR \
+         0085, 0089).",
+        onto = p.onto,
+        old = p.changeset,
     )
 }
 

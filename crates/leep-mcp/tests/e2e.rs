@@ -1850,6 +1850,14 @@ fn resolve_and_land_by_onto_and_conflicting_again() {
     assert_eq!(again["isError"], true);
     assert_eq!(v["onto"], head2);
     assert_ne!(v["conflict_id"], first_id);
+    // The new conflict stands for the changeset this resolution made,
+    // which replaced the one that conflicted first.
+    let made = v["changeset"].as_str().unwrap().to_string();
+    assert_eq!(v["replaces"], r["structuredContent"]["changeset"]);
+    let note = v["review_note"].as_str().unwrap();
+    assert!(note.contains(&format!("made changeset {made}")), "{note}");
+    assert!(note.contains("did not land"), "{note}");
+    assert!(text(&again).contains(note), "{}", text(&again));
     // The first conflict was replaced.
     let stale = call(
         &s,
@@ -1885,6 +1893,63 @@ fn resolve_and_land_by_onto_and_conflicting_again() {
     assert_eq!(
         shown["agent"]["request_id"],
         format!("conflict:{}", first_id.as_str().unwrap())
+    );
+}
+
+/// A resolution whose request an earlier call already landed (its answer
+/// lost) is answered with that land, and the note names the changeset that
+/// landed, not the one this call made.
+#[test]
+fn a_resolution_answered_by_an_earlier_land_names_it() {
+    let s = Server::new(config(&start_server()));
+    let base = data(&commit(
+        &s,
+        json!({ "message": "base", "changes": [{ "path": "a.txt", "content": "1\n" }] }),
+    ))["landed"]
+        .clone();
+    data(&commit(
+        &s,
+        json!({ "base": base, "message": "x", "changes": [{ "path": "a.txt", "content": "x\n" }] }),
+    ));
+    let r = commit(
+        &s,
+        json!({ "base": base, "message": "y", "request_id": "req-r",
+                "changes": [{ "path": "a.txt", "content": "y\n" }] }),
+    );
+    let c = &r["structuredContent"];
+    assert_eq!(c["status"], "conflict");
+    let conflicted = c["changeset"].clone();
+    // The first resolution lands under the request's land id, and its
+    // answer never reaches the agent.
+    let earlier = data(&commit(
+        &s,
+        json!({ "base": c["onto"], "message": "y", "request_id": "req-r",
+                "changes": [{ "path": "a.txt", "content": "xy\n" }] }),
+    ));
+    assert_eq!(earlier["status"], "landed");
+    let landed = earlier["changeset"].as_str().unwrap().to_string();
+
+    let again = call(
+        &s,
+        "leep_resolve_and_land",
+        json!({ "conflict_id": c["conflict_id"],
+                "resolutions": [{ "path": "a.txt", "content": "yx\n" }] }),
+    );
+    let v = &again["structuredContent"];
+    assert_eq!(v["status"], "already_landed", "{}", text(&again));
+    assert_eq!(v["changeset"], landed.as_str());
+    assert_eq!(v["differing_paths"], json!(["a.txt"]));
+    assert_eq!(v["replaces"], conflicted);
+    let note = v["review_note"].as_str().unwrap();
+    assert!(
+        note.contains(&format!("landed changeset {landed}")),
+        "{note}"
+    );
+    assert!(note.contains("which did not land"), "{note}");
+    assert!(note.contains(&format!("a review of {landed}")), "{note}");
+    assert_eq!(
+        text(&call(&s, "leep_read_file", json!({ "path": "a.txt" }))),
+        "xy\n"
     );
 }
 
