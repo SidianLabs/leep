@@ -621,6 +621,43 @@ fn conflicts_stop_it_and_continue_goes_on_after_a_commit_by_hand_too() {
     assert!(w.ok(&b, &["status"]).contains("nothing to commit"));
 }
 
+/// A commit of the stack changed a file main has moved since: the stop
+/// names the new path on the side restacked so far, and the commit as the
+/// side that changed it (ADR 0147), the right way round for a rebase.
+#[test]
+fn a_stop_names_where_main_moved_the_file() {
+    let w = world();
+    let (a, b) = stacked(&w);
+    w.ok(&a, &["switch", "main"]);
+    fs::rename(a.join("f.txt"), a.join("g.txt")).unwrap();
+    w.commit(&a, "main: move f.txt");
+    w.ok(&a, &["land"]);
+    let all = exits(&w.run(&b, &["restack"]), 5, "stopped at");
+    let l = all
+        .lines()
+        .find(|l| l.trim_start().starts_with("C f.txt ("))
+        .unwrap_or_else(|| panic!("{all}"));
+    let (mover, rest) = l
+        .split_once("renamed to g.txt on ")
+        .and_then(|(_, r)| r.split_once("; "))
+        .unwrap_or_else(|| panic!("{l}"));
+    assert!(mover.ends_with(" so far"), "{l}");
+    assert!(
+        rest.contains("(review/b) changed it, and that change is not in g.txt"),
+        "{l}"
+    );
+    assert!(!b.join("f.txt").exists(), "the delete is kept");
+    let refused = exits(
+        &w.run(&b, &["resolve", "f.txt"]),
+        5,
+        "nothing was marked resolved",
+    );
+    assert!(
+        refused.contains("`leep resolve --theirs f.txt` writes the changed version here"),
+        "{refused}"
+    );
+}
+
 #[test]
 fn abort_puts_back_every_file_and_keeps_the_users_own() {
     let w = world();

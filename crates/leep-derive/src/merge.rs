@@ -15,6 +15,7 @@ use leep_core::{
 };
 
 use crate::changeset_gc::RescueBy;
+use crate::conflict_renames::{Merged, Side, RENAME_BUDGET};
 use crate::squash_of::StackSquashes;
 use crate::text_merge::{merge3_async, MergeWork, TooCostly, DEFAULT_MARKER_LEN};
 use crate::{ConflictPolicy, Repo};
@@ -370,6 +371,8 @@ impl Repo {
                     ours: our_info,
                     theirs: e.new,
                     merged_with_markers: None,
+                    renamed: None,
+                    rename_unsearched: false,
                 });
                 continue;
             }
@@ -385,6 +388,8 @@ impl Repo {
                     ours: our_info,
                     theirs: e.new,
                     merged_with_markers: m,
+                    renamed: None,
+                    rename_unsearched: false,
                 }),
             }
         }
@@ -425,6 +430,8 @@ impl Repo {
                     ours: our_info,
                     theirs: new,
                     merged_with_markers: None,
+                    renamed: None,
+                    rename_unsearched: false,
                 });
             }
         }
@@ -585,6 +592,8 @@ impl Repo {
                         ours: o.clone(),
                         theirs: t.clone(),
                         merged_with_markers: None,
+                        renamed: None,
+                        rename_unsearched: false,
                     });
                     continue;
                 };
@@ -609,6 +618,8 @@ impl Repo {
                                     ours: o.clone(),
                                     theirs: t.clone(),
                                     merged_with_markers: None,
+                                    renamed: None,
+                                    rename_unsearched: false,
                                 });
                             }
                         }
@@ -627,6 +638,8 @@ impl Repo {
                 ours: o.clone(),
                 theirs: t.clone(),
                 merged_with_markers: None,
+                renamed: None,
+                rename_unsearched: false,
             });
         }
         m.conflicts.sort_by(|a, b| a.path.cmp(&b.path));
@@ -653,8 +666,31 @@ impl Repo {
             .await?;
         let m = self.merge_changesets(ours, theirs).await?;
         if !m.conflicts.is_empty() {
+            let mut conflicts = m.conflicts;
+            let merged = async {
+                let bases = self.merge_bases(ours, theirs).await?;
+                Ok(Merged {
+                    base: self.tree_or_empty(bases.first().copied()).await?,
+                    ours: Side {
+                        tree: self.root_tree(ours).await?,
+                        at: ours,
+                    },
+                    theirs: Side {
+                        tree: self.root_tree(theirs).await?,
+                        at: theirs,
+                    },
+                })
+            };
+            self.name_conflict_renames(
+                &mut conflicts,
+                merged,
+                &[ours, theirs],
+                principal,
+                RENAME_BUDGET,
+            )
+            .await;
             return Ok(MergeResponse::Conflicts {
-                conflicts: m.conflicts,
+                conflicts,
                 clean: m.changes,
             });
         }
@@ -773,8 +809,50 @@ impl Repo {
 
     /// Replay `cs`'s changes (relative to its first parent) onto `onto`.
     pub async fn rebase(&self, cs: ChangesetId, onto: ChangesetId) -> Result<RebaseResponse> {
-        self.rebase_as(cs, onto, ConflictPolicy::Merge, &MergeWork::new())
-            .await
+        self.rebase_by(cs, onto, None).await
+    }
+
+    /// [`Repo::rebase`] for `principal`, who reads the paths its conflicts
+    /// name (ADR 0147).
+    pub async fn rebase_by(
+        &self,
+        cs: ChangesetId,
+        onto: ChangesetId,
+        principal: Option<&str>,
+    ) -> Result<RebaseResponse> {
+        let resp = self
+            .rebase_as(cs, onto, ConflictPolicy::Merge, &MergeWork::new())
+            .await?;
+        let RebaseResponse::Conflicts {
+            mut conflicts,
+            clean,
+        } = resp
+        else {
+            return Ok(resp);
+        };
+        let merged = async {
+            let parent = self.get_changeset(cs).await?.parents.first().copied();
+            Ok(Merged {
+                base: self.tree_or_empty(parent).await?,
+                ours: Side {
+                    tree: self.root_tree(onto).await?,
+                    at: onto,
+                },
+                theirs: Side {
+                    tree: self.root_tree(cs).await?,
+                    at: cs,
+                },
+            })
+        };
+        self.name_conflict_renames(
+            &mut conflicts,
+            merged,
+            &[cs, onto],
+            principal,
+            RENAME_BUDGET,
+        )
+        .await;
+        Ok(RebaseResponse::Conflicts { conflicts, clean })
     }
 
     /// [`Repo::rebase`] with `policy` deciding same-path overlaps.

@@ -21,6 +21,9 @@ pub mod changeset_reach;
 pub mod changeset_sweep;
 pub mod checks;
 mod comments;
+mod conflict_renames;
+#[cfg(test)]
+mod conflict_renames_tests;
 pub mod context;
 mod cursor;
 pub mod derived;

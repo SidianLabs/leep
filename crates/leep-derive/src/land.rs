@@ -2,6 +2,7 @@
 //! no merge queue. Concurrent lands of one ref in one process are grouped
 //! into batches that move the ref once (ADR 0032).
 
+use crate::conflict_renames::{Merged, Side, RENAME_BUDGET};
 use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::hash::BuildHasher;
@@ -1105,11 +1106,62 @@ impl Repo {
             // Not admitted: counted by the admission metric alone.
             Settled::Answered(result @ Err(Error::Refused { .. })) => Some((result, stats.facts)),
             Settled::Answered(result) => {
+                let result = self.name_land_renames(cs, target_ref, actor, result).await;
                 stats.record(&result, started.elapsed());
                 Some((result, stats.facts))
             }
             Settled::Rerouted => None,
         }
+    }
+
+    /// A land's conflict answer with the files its deletes went to named
+    /// (ADR 0147). Run once the land has answered, outside its queue, so a
+    /// busy ref neither waits for it nor runs it per attempt; the stack is
+    /// collected again for its fork.
+    async fn name_land_renames(
+        &self,
+        cs: ChangesetId,
+        target_ref: &str,
+        actor: Option<&str>,
+        result: Result<LandResponse>,
+    ) -> Result<LandResponse> {
+        let Ok(LandResponse::Conflicts {
+            onto,
+            mut conflicts,
+            clean,
+        }) = result
+        else {
+            return result;
+        };
+        let merged = async {
+            let deadline = ReplayDeadline {
+                at: tokio::time::Instant::now() + RENAME_BUDGET,
+                target_ref,
+            };
+            let mut origins = crate::land_damaged_origin::Origins::default();
+            let fork = self
+                .collect_stack(cs, onto, &mut origins, deadline)
+                .await?
+                .fork;
+            Ok(Merged {
+                base: self.tree_or_empty(fork).await?,
+                ours: Side {
+                    tree: self.root_tree(onto).await?,
+                    at: onto,
+                },
+                theirs: Side {
+                    tree: self.root_tree(cs).await?,
+                    at: cs,
+                },
+            })
+        };
+        self.name_conflict_renames(&mut conflicts, merged, &[cs, onto], actor, RENAME_BUDGET)
+            .await;
+        Ok(LandResponse::Conflicts {
+            onto,
+            conflicts,
+            clean,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]

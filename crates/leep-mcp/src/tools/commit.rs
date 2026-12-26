@@ -782,13 +782,21 @@ impl Server {
         let sides = sides_text(target_ref, onto);
         let mut items = Vec::new();
         for c in conflicts {
-            items.push(json!({
+            let mut item = json!({
                 "path": c.path.to_string(),
                 "base": self.side_view(c.base.as_ref())?,
                 "ours": self.side_view(c.ours.as_ref())?,
                 "theirs": self.side_view(c.theirs.as_ref())?,
                 "merged_with_markers": c.merged_with_markers,
-            }));
+            });
+            // Where the deleting side moved the file (ADR 0147).
+            if let Some(r) = &c.renamed {
+                item["renamed"] = json!(r);
+            }
+            if c.rename_unsearched {
+                item["rename_unsearched"] = json!(true);
+            }
+            items.push(item);
         }
         // The sides' text as returned, and the merge with markers.
         let mut found = Vec::new();
@@ -836,6 +844,18 @@ impl Server {
              leep_commit_and_land again with base set to {onto} and ALL files you meant to \
              change, keeping {target_ref}'s edits to any of them."
             )
+        };
+        let guidance = if conflicts.iter().any(|c| c.renamed.is_some()) {
+            format!(
+                "{guidance} Where a conflict has `renamed`, one side deleted the path and moved \
+                 the file to `renamed.to`, and the other side changed it at the old path: that \
+                 change is in neither file yet. Put it into `renamed.to` and resolve the old path \
+                 in the same call, normally with delete:true. A resolution replaces the whole \
+                 file, so start from `renamed.to`'s present content at `onto` (leep_read_file), \
+                 not from your own old copy."
+            )
+        } else {
+            guidance
         };
         let v = json!({
             "status": "conflict",

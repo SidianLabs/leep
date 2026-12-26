@@ -1336,7 +1336,15 @@ Untracked files outside a sparse copy's prefixes are never committed;
 base when they are not on disk.
 Conflicts with no text merge (binary, delete versus modify) keep the local
 version and are recorded in `state.unresolved`; they block the same way until
-`leep resolve PATH` or `leep restore PATH` clears them. If the
+`leep resolve PATH` or `leep restore PATH` clears them. The tree merge
+matches files by path; for a delete against a change the server names
+where the deleting side moved the file (`Conflict::renamed`, from the
+detection `diff?renames` uses, once per answer and only when such a
+conflict exists, within `conflict_renames::RENAME_BUDGET`; a land runs it
+after deciding to answer, outside its slot). It never moves the change
+itself. The client keeps the shape in `sides.deleted` and refuses a plain
+`leep resolve` while the path still holds what the merge left
+([ADR 0147](adr/0147-conflicts-name-where-a-deleted-file-went.md)). If the
 base is not in the target's history, `sync` first rebases the unlanded
 first-parent stack onto the head, one changeset at a time; a conflict there
 stops with nothing changed. `restore`, `reset` and `stash` write files the same

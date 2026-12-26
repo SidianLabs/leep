@@ -3121,6 +3121,10 @@ pub struct MergeRequest {
     pub extra: BTreeMap<String, String>,
 }
 
+/// Feature: conflicts where one side deleted a path and the other changed
+/// it carry `renamed` or `rename_unsearched` (ADR 0147).
+pub const FEATURE_CONFLICT_RENAMES: &str = "conflict-renames";
+
 /// A path both sides changed incompatibly. For text files `merged` holds the
 /// content with `<<<<<<<`/`=======`/`>>>>>>>` markers.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -3131,6 +3135,63 @@ pub struct Conflict {
     pub theirs: Option<FileInfo>,
     #[serde(default)]
     pub merged_with_markers: Option<String>,
+    /// Where the side that deleted `path` (the one of `ours` and `theirs`
+    /// that is absent) moved the file, found as `GET /v1/diff?renames`
+    /// finds renames, over that side's diff from the merge base (ADR 0147).
+    /// Absent when the other side did not change the file, when no rename
+    /// was found, and from older servers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renamed: Option<ConflictRename>,
+    /// The search for `renamed` did not finish (its time budget, the
+    /// similarity limits, or a failed read), so its absence says nothing.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub rename_unsearched: bool,
+}
+
+impl Conflict {
+    /// A conflict with no rename looked for.
+    pub fn new(
+        path: RepoPath,
+        base: Option<FileInfo>,
+        ours: Option<FileInfo>,
+        theirs: Option<FileInfo>,
+        merged_with_markers: Option<String>,
+    ) -> Conflict {
+        Conflict {
+            path,
+            base,
+            ours,
+            theirs,
+            merged_with_markers,
+            renamed: None,
+            rename_unsearched: false,
+        }
+    }
+
+    /// One side deleted the file and the other changed it: the conflicts
+    /// whose `renamed` is looked for.
+    pub fn deletes_against_change(&self) -> bool {
+        self.base.is_some() && (self.ours.is_none() != self.theirs.is_none())
+    }
+}
+
+/// See [`Conflict::renamed`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConflictRename {
+    /// The file's path on the side that deleted [`Conflict::path`].
+    pub to: RepoPath,
+    /// 0 to 100, as [`RenameEntry::similarity`].
+    pub similarity: u8,
+    /// As [`RenameEntry::exact`].
+    pub exact: bool,
+    /// Other files that side added with the same content and kind (a copy
+    /// made before the delete, say): `to` is the first in path order.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub also: u32,
+}
+
+fn is_zero_u32(n: &u32) -> bool {
+    *n == 0
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -3620,6 +3681,50 @@ mod tests {
         );
         let back: RebaseOntoResponse = serde_json::from_value(v).unwrap();
         assert!(matches!(back, RebaseOntoResponse::Conflicts { .. }));
+    }
+
+    /// ADR 0147: the fields are left out when unset, so an older client's
+    /// view is unchanged, and an older server's conflict loads.
+    #[test]
+    fn conflict_rename_shape_is_stable() {
+        let info = FileInfo {
+            path: RepoPath::new("a.txt").unwrap(),
+            content: Hash::of_blob(b"a"),
+            kind: FileKind::Regular,
+            size: 1,
+        };
+        let mut c = Conflict {
+            path: RepoPath::new("a.txt").unwrap(),
+            base: Some(info.clone()),
+            ours: None,
+            theirs: Some(info),
+            merged_with_markers: None,
+            renamed: None,
+            rename_unsearched: false,
+        };
+        assert!(c.deletes_against_change());
+        let plain = serde_json::to_value(&c).unwrap();
+        assert!(plain.get("renamed").is_none() && plain.get("rename_unsearched").is_none());
+        let back: Conflict = serde_json::from_value(plain).unwrap();
+        assert_eq!(back, c);
+        c.renamed = Some(ConflictRename {
+            to: RepoPath::new("b.txt").unwrap(),
+            similarity: 87,
+            exact: false,
+            also: 2,
+        });
+        c.rename_unsearched = true;
+        let v = serde_json::to_value(&c).unwrap();
+        assert_eq!(
+            v["renamed"],
+            serde_json::json!({"to": "b.txt", "similarity": 87, "exact": false, "also": 2})
+        );
+        assert_eq!(v["rename_unsearched"], true);
+        let back: Conflict = serde_json::from_value(v).unwrap();
+        assert_eq!(back, c);
+        c.renamed.as_mut().unwrap().also = 0;
+        let v = serde_json::to_value(&c).unwrap();
+        assert!(v["renamed"].get("also").is_none(), "{v}");
     }
 
     #[test]
@@ -5085,6 +5190,8 @@ mod tests {
                         ours: None,
                         theirs: None,
                         merged_with_markers: Some("<<<<<<<\n=======\n>>>>>>>\n".into()),
+                        renamed: None,
+                        rename_unsearched: false,
                     }],
                     clean: [(
                         RepoPath::new("src/b.rs").unwrap(),

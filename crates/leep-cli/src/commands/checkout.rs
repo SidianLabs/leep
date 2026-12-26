@@ -8,7 +8,7 @@ use crate::fmt::{one_line, plural, short};
 use crate::materialize::{materialize, materialize_from};
 use crate::overlay::{self, rebase_stack};
 use crate::snapshot;
-use crate::state::normalize_prefix;
+use crate::state::{normalize_prefix, ConflictSides};
 use crate::status::status;
 use leep_core::outln;
 
@@ -350,7 +350,13 @@ fn finish(
     if snapshot.is_some() {
         outln!("Your uncommitted changes were carried over.");
     }
-    report_conflicts(new_base, conflicts, unmerged, &ctx.wc.config.target_ref);
+    report_conflicts(
+        new_base,
+        conflicts,
+        unmerged,
+        &ctx.wc.config.target_ref,
+        &ctx.wc.state.sides,
+    );
     Ok(code)
 }
 
@@ -380,6 +386,62 @@ pub(crate) fn other_side_note(onto: &str, path: &str) -> String {
     )
 }
 
+/// What the line of a conflict where one side deleted the file and the
+/// other changed it says first (ADR 0147): who deleted it, where that side
+/// moved it if the server found it, and that the other side's change is
+/// not there. `None` for other conflicts, and for one an older leep
+/// recorded.
+pub(crate) fn deleted_words(sides: Option<&ConflictSides>) -> Option<String> {
+    let sides = sides?;
+    let d = sides.deleted.as_ref()?;
+    let (gone, changed) = if sides.ours.file.is_none() {
+        (&sides.ours, &sides.theirs)
+    } else {
+        (&sides.theirs, &sides.ours)
+    };
+    let by = match gone.label.as_str() {
+        "yours" => "your side".to_string(),
+        "working copy" => "the working copy".to_string(),
+        l => l.to_string(),
+    };
+    let other = match changed.label.as_str() {
+        "yours" => "you".to_string(),
+        "working copy" => "the working copy".to_string(),
+        l => l.to_string(),
+    };
+    Some(match (&d.renamed, d.unsearched) {
+        (Some(r), _) => {
+            let to = one_line(r.to.as_str());
+            let how = if r.exact {
+                String::new()
+            } else {
+                format!(", {}% similar", r.similarity)
+            };
+            let also = match r.also {
+                0 => String::new(),
+                1 => ", as is 1 more file with the same content".to_string(),
+                n => format!(", as are {n} more files with the same content"),
+            };
+            format!(
+                "renamed to {to} on {by}{how}{also}; {other} changed it, and that change is not in {to}"
+            )
+        }
+        (None, true) => format!(
+            "deleted on {by}, and where it went is not known (the search did not finish); \
+             {other} changed it"
+        ),
+        (None, false) => format!("deleted on {by}; {other} changed it"),
+    })
+}
+
+/// `note` after what [`deleted_words`] says about the conflict, if anything.
+pub(crate) fn with_deleted_words(sides: Option<&ConflictSides>, note: String) -> String {
+    match deleted_words(sides) {
+        Some(w) => format!("{w}; {note}"),
+        None => note,
+    }
+}
+
 /// Say which carried-over files need a decision, and how to make it. `sync`
 /// and `land` move uncommitted changes the same way, so they say it alike.
 pub fn report_conflicts(
@@ -387,6 +449,7 @@ pub fn report_conflicts(
     conflicts: &[String],
     unmerged: &[String],
     target_ref: &str,
+    sides: &std::collections::BTreeMap<String, ConflictSides>,
 ) {
     if conflicts.is_empty() && unmerged.is_empty() {
         return;
@@ -399,10 +462,8 @@ pub fn report_conflicts(
         outln!("{}", crate::markers::explain(&labels));
     }
     for p in unmerged {
-        outln!(
-            "{}",
-            conflict_line(p, &other_side_note(&short(new_base), p))
-        );
+        let note = with_deleted_words(sides.get(p), other_side_note(&short(new_base), p));
+        outln!("{}", conflict_line(p, &note));
     }
     outln!(
         "Resolve the conflicts (`leep resolve PATH` when you have chosen, \

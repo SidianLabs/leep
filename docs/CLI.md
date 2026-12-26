@@ -2671,6 +2671,23 @@ on disk at those paths, and writes nothing if any path's side is unknown
 markers still in the file) cannot be combined with either. A directory
 takes every conflicted file below it.
 
+Merges match files by path. When one side moved or deleted a file and
+the other changed it, the conflict line says which side deleted it and,
+when the server found it, where it went: `C a.txt (renamed to b.txt on
+your side; main (landed) changed it, and that change is not in b.txt; no
+text merge: kept your version)`. The new path is the one
+`leep diff --renames` pairs the old one with ("N% similar" when not
+identical; "as is 1 more file with the same content" when a copy matches
+too). `--json` answers carry the server's `renamed` as it came
+([ADR 0147](adr/0147-conflicts-name-where-a-deleted-file-went.md)). For
+such a conflict, `leep resolve PATH` without a side refuses (exit 5) while
+the path still holds what the operation left there, the kept version or
+no file, since that drops one side's change: move the change where it
+belongs and take a side with `--ours` or `--theirs`, as the message
+shows. Once you have written something else at the path, deleted it or
+brought it back, plain `leep resolve PATH` takes it. A refusal marks none
+of the paths named in that call.
+
 A path is a conflict only where the two sides really disagree. A file one
 side left as the base has it takes the other side's version; a change both
 sides made the same way (an edit, an added file, a deletion) is taken once,

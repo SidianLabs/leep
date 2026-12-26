@@ -124,6 +124,8 @@ impl Repo {
                 ours,
                 theirs,
                 merged_with_markers,
+                renamed: None,
+                rename_unsearched: false,
             });
         }
         m.conflicts.sort_by(|a, b| a.path.cmp(&b.path));

@@ -768,7 +768,11 @@ pub fn definitions() -> Vec<Value> {
              sending only the conflicting files. Give the report's `conflict_id` and, for EVERY \
              conflicting path, its full resolved content or delete:true. The clean part of your \
              change is kept by the MCP server, so do not resend it; you may add other paths to \
-             change them too. Lands one new changeset on the reported `onto` with your original \
+             change them too. Where a conflict has `renamed`, one side moved the file to \
+             `renamed.to` and the other changed the old path: put that change into `renamed.to` \
+             and resolve the conflicting path in the same call, normally with delete:true. A \
+             resolution replaces the whole file, so start from `renamed.to`'s present content at \
+             `onto` (leep_read_file), not from your own old copy. Lands one new changeset on the reported `onto` with your original \
              message and provenance, under the same request_id, so a retry lands at most once. \
              The result is like leep_commit_and_land's: landed, or a new conflict report with a \
              new conflict_id if the ref moved again. If the conflict is not remembered (the MCP \

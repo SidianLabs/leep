@@ -24,7 +24,8 @@ use crate::materialize::{
     Stats,
 };
 use crate::state::{
-    ConflictSide, ConflictSides, FileState, MergeState, Overlaying, PickState, SideFile, SparseOpen,
+    ConflictSide, ConflictSides, DeletedConflict, FileState, MarkerSide, MergeState, Overlaying,
+    PickState, SideFile, SparseOpen,
 };
 use crate::status::{self, mtime_ns, read_content, scan_file, Change, Status};
 
@@ -194,7 +195,7 @@ fn move_out(p: &str, plan: &Plan) -> String {
 
 /// The two sides of the server's conflict `c`, named as the markers name
 /// them: `ours` is the `<<<<<<<` side (the server's `ours`).
-pub fn sides_of(c: &Conflict, labels: &Labels) -> ConflictSides {
+pub fn sides_of(c: &Conflict, labels: &Labels, keep: Keep) -> ConflictSides {
     let side = |label: &str, f: &Option<FileInfo>| ConflictSide {
         label: label.to_string(),
         file: f.as_ref().map(|i| SideFile {
@@ -203,9 +204,18 @@ pub fn sides_of(c: &Conflict, labels: &Labels) -> ConflictSides {
             size: i.size,
         }),
     };
+    let deleted = c.deletes_against_change().then(|| DeletedConflict {
+        kept: match keep {
+            Keep::Ours => MarkerSide::Ours,
+            Keep::Theirs => MarkerSide::Theirs,
+        },
+        renamed: c.renamed.clone(),
+        unsearched: c.rename_unsearched,
+    });
     ConflictSides {
         ours: side(&labels.ours, &c.ours),
         theirs: side(&labels.theirs, &c.theirs),
+        deleted,
     }
 }
 
@@ -334,7 +344,7 @@ pub fn plan_conflicts(
     let mut sides = BTreeMap::new();
     for c in found {
         let path = c.path.to_string();
-        sides.insert(path.clone(), sides_of(&c, labels));
+        sides.insert(path.clone(), sides_of(&c, labels, keep));
         let (mine, other) = match keep {
             Keep::Theirs => (&c.theirs, &c.ours),
             Keep::Ours => (&c.ours, &c.theirs),

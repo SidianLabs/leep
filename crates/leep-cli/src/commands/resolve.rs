@@ -69,6 +69,7 @@ pub fn run(ctx: &mut Ctx, args: &ResolveArgs) -> Result<i32> {
     if args.ours || args.theirs {
         return take_side(ctx, &picked, args.ours);
     }
+    refuse_dropped_changes(ctx, &picked)?;
     if !args.force {
         let marked: Vec<&String> = picked
             .iter()
@@ -96,6 +97,84 @@ pub fn run(ctx: &mut Ctx, args: &ResolveArgs) -> Result<i32> {
     }
     outln!("Marked {} resolved", plural(picked.len(), "file"));
     Ok(0)
+}
+
+/// Refuse a plain resolve while a path whose conflict deletes against a
+/// change still holds what the operation left there (ADR 0147): taking it
+/// would drop one side's change without anyone choosing that. Written
+/// content, or a delete or a file brought back since, is the person's
+/// choice and goes through. Nothing of `picked` is marked when one path is
+/// refused.
+fn refuse_dropped_changes(ctx: &Ctx, picked: &[String]) -> Result<()> {
+    let mut lines = Vec::new();
+    for p in picked {
+        let Some(sides) = ctx.wc.state.sides.get(p) else {
+            continue;
+        };
+        let Some(d) = &sides.deleted else {
+            continue;
+        };
+        if !left_as_merged(ctx, p, sides, d) {
+            continue;
+        }
+        let (gone, changed) = if sides.ours.file.is_none() {
+            ("--ours", "--theirs")
+        } else {
+            ("--theirs", "--ours")
+        };
+        let (arg, where_) = super::checkout::path_arg(p);
+        let words = super::checkout::deleted_words(Some(sides)).unwrap_or_default();
+        lines.push(format!(
+            "  {}: {words}; `leep resolve {changed} {arg}` writes the changed version here, \
+             `leep resolve {gone} {arg}` keeps it deleted{where_}",
+            crate::fmt::one_line(p)
+        ));
+    }
+    if lines.is_empty() {
+        return Ok(());
+    }
+    let others = picked.len() - lines.len();
+    let not_others = match others {
+        0 => String::new(),
+        1 => ", nor the other file named".to_string(),
+        n => format!(", nor the {n} other files named"),
+    };
+    Err(CliError::conflict(format!(
+        "{} still {} what the operation left after one side deleted it and the other \
+         changed it, so a plain resolve would drop a change without a choice:\n{}\n\
+         nothing was marked resolved{not_others}",
+        plural(lines.len(), "file"),
+        if lines.len() == 1 { "holds" } else { "hold" },
+        lines.join("\n")
+    ))
+    .with_hint(
+        "put each change where it belongs, then take a side with `--ours` or `--theirs` as \
+         shown; or write what you want at the path (or delete it) and run `leep resolve PATH`",
+    ))
+}
+
+/// Whether `path` still holds the side the operation kept: no file where
+/// that side is the delete, or that side's content (compared by content
+/// alone, so a lost executable bit on Windows does not count as a change).
+fn left_as_merged(
+    ctx: &Ctx,
+    path: &str,
+    sides: &crate::state::ConflictSides,
+    d: &crate::state::DeletedConflict,
+) -> bool {
+    let kept = match d.kept {
+        crate::state::MarkerSide::Ours => &sides.ours,
+        crate::state::MarkerSide::Theirs => &sides.theirs,
+    };
+    let Some(abs) = ctx.wc.abs_for_read(path) else {
+        return false;
+    };
+    match (fs::symlink_metadata(&abs), &kept.file) {
+        (Err(e), None) => e.kind() == std::io::ErrorKind::NotFound,
+        (Ok(md), Some(f)) if !md.is_dir() => crate::status::read_content(&abs, &md)
+            .is_ok_and(|b| leep_core::Hash::of_blob(&b) == f.content),
+        _ => false,
+    }
 }
 
 /// `--ours` / `--theirs`: write the chosen side of each of `picked` and mark
