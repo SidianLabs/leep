@@ -3091,8 +3091,10 @@ server), and once more just before it is written:
   target lacks that holds `ID`'s content and kind, looked at again just
   before it goes, is removed, and named (`removed N files that the cut-off
   checkout of ID left, as it has them (`leep cat ID PATH` reads one back):
-  ...`); one that differs is kept and named. They go before anything else
-  is written, so one killed among them is finished by the next run. If `ID`
+  ...`); one that differs, or cannot be read, is kept and named. Each line
+  names twenty; `--json` lists every one in `cut_off_removed` and
+  `cut_off_kept`. They go before anything else is written, so one killed
+  among them is finished by the next run. If `ID`
   cannot be listed any more, a warning says its files may still be there,
   and the checkout goes on. Before, all of them stayed for the next commit
   to add.

@@ -24,6 +24,10 @@ use crate::status::{self, scan_file, Change};
 pub struct Stats {
     pub written: usize,
     pub removed: usize,
+    /// Files a checkout cut off part-way left, which a forced one removed
+    /// (counted in `removed`), and those it kept as edits.
+    pub left_removed: Vec<String>,
+    pub left_kept: Vec<String>,
 }
 
 /// Files of `id` under the configured prefixes, keyed by path.
@@ -519,6 +523,13 @@ fn run(
         }
         return Err(edited_while_downloading(&edited));
     }
+    // What a cut-off checkout left goes now, while the mark still names
+    // it, so that a run killed among these finds them again; and before
+    // the look below, which then sees what stayed.
+    let cut_removed = cut_off.take_away(ctx)?;
+    let going_set: HashSet<&str> = stale.iter().map(String::as_str).collect();
+    let mut going = Going::new(&ctx.wc.root, &going_set);
+    let removed = |a: &str| stale.iter().any(|s| s == a);
     // A folder may have been made, or filled, where a file goes while the
     // files downloaded: look again before the first write. One lstat a
     // path; the rest only for a folder.
@@ -542,12 +553,6 @@ fn run(
     for line in notes {
         eprintln!("{line}");
     }
-    // While the mark still names the cut-off checkout, so that a run killed
-    // among these finds them again.
-    let cut_removed = cut_off.take_away(ctx)?;
-    for line in cut_off.lines() {
-        eprintln!("{line}");
-    }
     if !stale.is_empty() || !todo.is_empty() {
         // Unsaved, the mark is taken back: callers read it as "under way"
         // and would keep the new list for a run that never started.
@@ -561,6 +566,8 @@ fn run(
 
     let mut stats = Stats {
         removed: cut_removed,
+        left_removed: cut_off.removed.clone(),
+        left_kept: cut_off.edited.clone(),
         ..Stats::default()
     };
     let tmp = tmp_dir(&ctx.wc.root);
@@ -669,8 +676,18 @@ impl CutOff {
     }
 
     /// Remove each file that still holds what the cut-off target has; one
-    /// changed since it was judged is kept, as an edit. How many went.
+    /// changed since it was judged is kept, as an edit. Says what it did,
+    /// also when a removal fails. How many went.
     fn take_away(&mut self, ctx: &Ctx) -> Result<usize> {
+        let done = self.remove_each(ctx);
+        self.edited.sort();
+        for line in self.lines() {
+            eprintln!("{line}");
+        }
+        done.map(|()| self.removed.len())
+    }
+
+    fn remove_each(&mut self, ctx: &Ctx) -> Result<()> {
         for (path, content, kind) in std::mem::take(&mut self.remove) {
             let abs = ctx.wc.abs_for_write(&path)?;
             test_hook::before_write(&path);
@@ -691,8 +708,7 @@ impl CutOff {
             }
             prune_empty_dirs(&ctx.wc.root, &abs);
         }
-        self.edited.sort();
-        Ok(self.removed.len())
+        Ok(())
     }
 
     fn lines(&self) -> Vec<String> {
@@ -706,7 +722,7 @@ impl CutOff {
                  (`leep cat {} PATH` reads one back): {}",
                 count_files(self.removed.len()),
                 short(of),
-                list_paths(&self.removed)
+                list_paths_up_to(&self.removed, CUT_OFF_NAMED)
             ));
         }
         if !self.edited.is_empty() {
@@ -714,12 +730,15 @@ impl CutOff {
                 "kept {} that {} has with other content or kind, as edits: {}",
                 count_files(self.edited.len()),
                 short(of),
-                list_paths(&self.edited)
+                list_paths_up_to(&self.edited, CUT_OFF_NAMED)
             ));
         }
         out
     }
 }
+
+/// How many left files each line names; `--json` has them all.
+const CUT_OFF_NAMED: usize = 20;
 
 fn count_files(n: usize) -> String {
     format!("{n} {}", if n == 1 { "file" } else { "files" })
@@ -788,8 +807,10 @@ fn cut_off_writes(
         if !status::is_recordable(&md) {
             continue;
         }
-        let found = scan_file(&abs, &md, None)?;
-        if found.content == info.content && same_kind(found.kind, info.kind) {
+        // One that cannot be read is kept, as one that differs.
+        let same = scan_file(&abs, &md, None)
+            .is_ok_and(|f| f.content == info.content && same_kind(f.kind, info.kind));
+        if same {
             out.remove.push((path, info.content, info.kind));
         } else {
             out.edited.push(path);
@@ -965,9 +986,14 @@ fn part_way_hint(target: ChangesetId, edits: Option<&[String]>) -> String {
 
 /// `paths` for a message, up to five and a count of the rest.
 fn list_paths<S: AsRef<str>>(paths: &[S]) -> String {
+    list_paths_up_to(paths, 5)
+}
+
+/// `paths` for a message, up to `n` and a count of the rest.
+fn list_paths_up_to<S: AsRef<str>>(paths: &[S], n: usize) -> String {
     let shown: Vec<String> = paths
         .iter()
-        .take(5)
+        .take(n)
         .map(|p| crate::fmt::one_line(p.as_ref()))
         .collect();
     match paths.len().saturating_sub(shown.len()) {

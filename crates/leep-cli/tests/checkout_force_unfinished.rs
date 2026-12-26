@@ -474,3 +474,157 @@ fn a_left_file_changed_before_it_goes_is_kept() {
     );
     assert_eq!(ctx.wc.state.materializing, None);
 }
+
+/// Twenty left files are named in the text, the rest counted; `--json`
+/// lists every one, for checkout and for reset --hard.
+#[test]
+fn the_text_names_twenty_and_json_lists_every_left_file() {
+    for reset in [false, true] {
+        let mock = Mock::start();
+        let head = mock.seed(None, &[("keep.txt", "k\n", R)], &[]);
+        let names: Vec<String> = (0..25).map(|i| format!("g/f{i:02}.txt")).collect();
+        let mut files: Vec<(&str, &str, FileKind)> =
+            names.iter().map(|p| (p.as_str(), "g\n", R)).collect();
+        files.push(("z.txt", "z\n", R));
+        mock.seed_on("other", Some(head), &files, &[]);
+        let (cache, dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let url = mock.url.clone();
+        ok(leep(cache.path(), dir.path())
+            .args(["--server", url.as_str(), "init", "."])
+            .output()
+            .unwrap());
+        let wc = Wc { mock, cache, dir };
+        wc.killed_before_writing("other", &[], "z.txt");
+        fs::write(wc.path("g/f24.txt"), "edited\n").unwrap();
+        let main = head.to_string();
+        let args: Vec<&str> = if reset {
+            vec!["reset", "--hard", "--force", &main]
+        } else {
+            vec!["checkout", "main", "--force"]
+        };
+        let (_, err) = ok(wc.run(&args));
+        let shown = names[..20].join(", ");
+        assert!(
+            err.contains(&format!("removed 24 files that the cut-off checkout of"))
+                && err.contains(&format!("): {shown} and 4 more\n")),
+            "reset {reset}: {err}"
+        );
+        // Again from the same state, for the JSON.
+        fs::remove_file(wc.path("g/f24.txt")).unwrap();
+        wc.killed_before_writing("other", &[], "z.txt");
+        fs::write(wc.path("g/f24.txt"), "edited\n").unwrap();
+        let mut json = vec!["--json"];
+        json.extend(&args);
+        let (out, _) = ok(wc.run(&json));
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        let removed: Vec<&str> = v["cut_off_removed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p.as_str().unwrap())
+            .collect();
+        assert_eq!(removed, names[..24], "reset {reset}: {out}");
+        assert_eq!(v["cut_off_kept"], serde_json::json!(["g/f24.txt"]), "{out}");
+    }
+}
+
+/// A removal that fails stops the run, after naming what went before it.
+#[cfg(unix)]
+#[test]
+fn a_failed_removal_names_what_went_before_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let (wc, cut) = repo(false, false);
+    wc.killed_before_writing(&cut.to_string(), &[], "src/g/three.txt");
+    let g = wc.path("src/g");
+    fs::set_permissions(&g, fs::Permissions::from_mode(0o555)).unwrap();
+    if fs::write(g.join("probe"), "x").is_ok() {
+        fs::remove_file(g.join("probe")).unwrap();
+        fs::set_permissions(&g, fs::Permissions::from_mode(0o755)).unwrap();
+        eprintln!("skipped: this user writes in a read-only folder");
+        return;
+    }
+    let out = wc.run(&["checkout", "main", "--force"]);
+    fs::set_permissions(&g, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(!out.status.success());
+    let err = text(&out.stderr);
+    assert!(
+        err.contains("removed 1 file that the cut-off checkout of")
+            && err.contains("): out/g.txt\n"),
+        "{err}"
+    );
+    assert!(!wc.path("out/g.txt").exists());
+    // The mark still names the cut-off checkout: the next run finishes.
+    let (_, err) = ok(wc.run(&["checkout", "main", "--force"]));
+    assert!(err.contains("): src/g/four.txt, src/g/one.txt\n"), "{err}");
+    assert_eq!(wc.disk(), main_tree(false, &[]));
+}
+
+/// A left file changed during the downloads stays, and where the target
+/// needs a folder there, the run refuses before writing anything of the
+/// target, with the mark still on the cut-off checkout.
+#[test]
+fn a_kept_left_file_in_the_way_stops_the_run_before_any_write() {
+    use leep_cli::cache::Cache;
+    use leep_cli::commands::checkout::{checkout, CheckoutArgs};
+    use leep_cli::commands::init::{self, InitArgs};
+    use leep_cli::state::WorkCopy;
+    let mock = Mock::start();
+    let head = mock.seed(None, &[("src/a/b.txt", "b\n", R)], &[]);
+    let cut = mock.seed_on(
+        "other",
+        Some(head),
+        &[("src/a", "a file\n", R), ("src/z.txt", "z\n", R)],
+        &["src/a/b.txt"],
+    );
+    let (cache, dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let url = mock.url.clone();
+    ok(leep(cache.path(), dir.path())
+        .args(["--server", url.as_str(), "init", "."])
+        .output()
+        .unwrap());
+    let wc = Wc { mock, cache, dir };
+    wc.killed_before_writing("other", &[], "src/z.txt");
+    let spare = tempfile::tempdir().unwrap();
+    let args = InitArgs {
+        profile: None,
+        target_ref: "main".into(),
+        prefixes: vec![],
+        dir: Some(spare.path().to_path_buf()),
+    };
+    let (ctx, _) = init::run(
+        &args,
+        &wc.mock.url,
+        None,
+        false,
+        Cache::new(wc.cache.path()),
+        false,
+    )
+    .unwrap();
+    let mut ctx = leep_cli::commands::Ctx {
+        wc: WorkCopy::open(wc.dir.path()).unwrap(),
+        ..ctx
+    };
+    let a = wc.path("src/a");
+    let _hook = leep_cli::materialize::test_hook::set(move |p| {
+        if p == "src/a" {
+            fs::write(&a, "a file, edited\n").unwrap();
+        }
+    });
+    let rerun = CheckoutArgs {
+        rev: "main".into(),
+        prefixes: vec![],
+        add_prefixes: vec![],
+        profile: None,
+        full: false,
+        force: true,
+    };
+    let e = checkout(&mut ctx, &rerun).unwrap_err().to_string();
+    assert!(e.contains("src/a is a file here"), "{e}");
+    assert_eq!(
+        fs::read_to_string(wc.path("src/a")).unwrap(),
+        "a file, edited\n"
+    );
+    assert!(!wc.path("src/a/b.txt").exists());
+    let saved = WorkCopy::open(wc.dir.path()).unwrap().state;
+    assert_eq!(saved.materializing, Some(cut));
+}

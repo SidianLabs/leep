@@ -78,6 +78,7 @@ pub fn run(ctx: &mut Ctx, args: &ResetArgs) -> Result<i32> {
         ));
     }
 
+    let mut left = crate::materialize::Stats::default();
     let (discarded, kept) = if args.hard {
         // New files not in REV stay; everything else listed is rewritten.
         let (gone, stay): (Vec<_>, Vec<_>) = before
@@ -86,7 +87,7 @@ pub fn run(ctx: &mut Ctx, args: &ResetArgs) -> Result<i32> {
             .partition(|e| e.change != Change::Added || listing.contains_key(&e.path));
         let gone: Vec<String> = gone.into_iter().map(|e| e.path.clone()).collect();
         let mut kept: Vec<String> = stay.into_iter().map(|e| e.path.clone()).collect();
-        materialize(ctx, target, args.force)?;
+        left = materialize(ctx, target, args.force)?;
         // Files a checkout cut off part-way wrote go too (it names them).
         kept.retain(|p| fs::symlink_metadata(ctx.wc.abs(p)).is_ok());
         (gone, kept)
@@ -116,6 +117,7 @@ pub fn run(ctx: &mut Ctx, args: &ResetArgs) -> Result<i32> {
         &discarded,
         &kept,
         after.entries.len(),
+        &left,
     )?;
     Ok(0)
 }
@@ -196,12 +198,15 @@ fn report(
     discarded: &[String],
     kept: &[String],
     pending: usize,
+    left: &crate::materialize::Stats,
 ) -> Result<()> {
     if ctx.json {
-        return print_json(&serde_json::json!({
+        let mut out = serde_json::json!({
             "base": new, "previous": old, "hard": hard,
             "discarded": discarded, "kept": kept, "uncommitted": pending,
-        }));
+        });
+        super::checkout::left_fields(&mut out, left);
+        return print_json(&out);
     }
     for p in discarded {
         outln!("discarded {}", crate::fmt::one_line(p));
