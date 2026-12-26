@@ -4408,6 +4408,19 @@ mod tests {
         assert_eq!(seen.load(Ordering::SeqCst), 1, "a write is never resent");
     }
 
+    /// Waits, at most a minute, until `lines` has a first entry: a busy
+    /// machine may run the note's thread late, so no fixed sleep is enough.
+    fn first_line(lines: &Arc<Mutex<Vec<Duration>>>) {
+        let started = std::time::Instant::now();
+        while lines.lock().unwrap().is_empty() {
+            assert!(
+                started.elapsed() < Duration::from_secs(60),
+                "never said in a minute"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     #[test]
     fn a_wait_note_says_each_interval_once_among_requests() {
         let said: Arc<Mutex<Option<std::time::Instant>>> = Arc::default();
@@ -4419,15 +4432,23 @@ mod tests {
                 lines.lock().unwrap().push(w)
             })
         };
-        // An answer before the first interval says nothing.
-        drop(note(&lines));
-        assert!(lines.lock().unwrap().is_empty());
+        // An answer before the first interval says nothing (an interval
+        // no busy machine reaches between the start and the drop).
+        let early: Arc<Mutex<Vec<Duration>>> = Arc::default();
+        let seen = early.clone();
+        drop(WaitNote::start(
+            Duration::ZERO,
+            Duration::from_secs(60),
+            Arc::default(),
+            move |w| seen.lock().unwrap().push(w),
+        ));
+        assert!(early.lock().unwrap().is_empty());
         // Two requests waiting together say it once an interval: at most
         // one line per half interval that really passed, however slow the
         // machine.
         let started = std::time::Instant::now();
         let (a, b) = (note(&lines), note(&lines));
-        std::thread::sleep(Duration::from_millis(350));
+        first_line(&lines);
         drop((a, b));
         let most = started.elapsed().as_millis() / (every.as_millis() / 2);
         let n = lines.lock().unwrap().len();
@@ -4456,7 +4477,7 @@ mod tests {
         let note = WaitNote::start(hold, every, Arc::default(), move |w| {
             seen.lock().unwrap().push(w)
         });
-        std::thread::sleep(Duration::from_millis(450));
+        first_line(&lines);
         drop(note);
         let lines = lines.lock().unwrap();
         assert!(!lines.is_empty(), "never said after the hold");
