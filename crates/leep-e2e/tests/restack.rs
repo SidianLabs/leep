@@ -1371,6 +1371,32 @@ fn a_file_put_in_the_way_after_the_check_is_named_with_a_way_past_it() {
 }
 
 #[test]
+fn a_folder_put_where_the_abort_takes_the_branchs_file_stops_it_before_any_write() {
+    let w = world();
+    let (_, b) = conflicting_with(&w, &[("a.txt", "b's a\n")]);
+    exits(&w.run(&b, &["restack"]), 5, "1 of 3");
+    let f = fs::read_to_string(b.join("f.txt")).unwrap();
+    let (code, seen) = abort_with(&w, &b, || {
+        fs::remove_file(b.join("a.txt")).unwrap();
+        fs::create_dir(b.join("a.txt")).unwrap();
+        fs::write(b.join("a.txt/x"), "the user's x\n").unwrap();
+    });
+    assert_eq!(code, Some(1), "{seen}");
+    assert!(
+        seen.contains("a.txt is a folder where the branch has a file")
+            && seen.contains("nothing was written"),
+        "{seen}"
+    );
+    assert_eq!(fs::read_to_string(b.join("f.txt")).unwrap(), f, "{seen}");
+    assert_eq!(
+        fs::read_to_string(b.join("a.txt/x")).unwrap(),
+        "the user's x\n"
+    );
+    fs::rename(b.join("a.txt"), b.join("../a-moved")).unwrap();
+    exits(&w.run(&b, &["restack", "--abort"]), 0, "Gave up");
+}
+
+#[test]
 fn a_ref_on_a_copy_is_refused_however_the_copy_is_named() {
     let w = world();
     let (_, b) = conflicting(&w);

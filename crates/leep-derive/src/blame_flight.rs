@@ -312,6 +312,9 @@ pub(crate) struct BlameMemory {
     stop: Notify,
     /// Replays queued for room now.
     queued: AtomicUsize,
+    /// Held by a test to stop a replay just after it reserved memory.
+    #[cfg(test)]
+    pub(crate) after_reserve: tokio::sync::Mutex<()>,
 }
 
 /// Memory reserved for one replay, given back when dropped.
@@ -345,6 +348,8 @@ impl BlameMemory {
             stopping: AtomicBool::new(false),
             stop: Notify::new(),
             queued: AtomicUsize::new(0),
+            #[cfg(test)]
+            after_reserve: tokio::sync::Mutex::new(()),
         }
     }
 

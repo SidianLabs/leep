@@ -261,14 +261,28 @@ impl Seen {
     };
 }
 
+/// The error for a path whose look-up failed for another reason than
+/// "not found": leep cannot tell what is there, so it does not act as if
+/// nothing were.
+pub(crate) fn looking_at(path: &str, e: std::io::Error) -> CliError {
+    CliError::user(format!(
+        "cannot look at {}: {e}",
+        crate::fmt::one_line(path)
+    ))
+    .with_hint("make it and the folders above it readable by you, then run the command again")
+}
+
 /// What is at `path` on disk: `None` when nothing is there, and
 /// [`Seen::DIR`] for a directory.
 pub(crate) fn on_disk(wc: &crate::state::WorkCopy, path: &str) -> Result<Option<Seen>> {
     let Some(abs) = wc.abs_for_read(path) else {
         return Ok(None);
     };
-    let Ok(md) = fs::symlink_metadata(&abs) else {
-        return Ok(None);
+    let md = match fs::symlink_metadata(&abs) {
+        Ok(md) => md,
+        Err(e) if status::is_absent(&e) => return Ok(None),
+        // Not known to be gone: taking it so could write over it.
+        Err(e) => return Err(looking_at(path, e)),
     };
     if md.is_dir() {
         return Ok(Some(Seen::DIR));
@@ -524,7 +538,8 @@ fn in_the_way(
                     ))
                     .with_hint(format!("move {q} away, {again}")));
                 }
-                Err(_) => break,
+                Err(e) if status::is_absent(&e) => break,
+                Err(e) => return Err(looking_at(q, e)),
             }
         }
         wc.abs_for_write_past(p, &|q| going.contains(q))?;

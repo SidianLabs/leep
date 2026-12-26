@@ -72,6 +72,7 @@ pub fn run(ctx: &mut Ctx, args: &AmendArgs) -> Result<i32> {
     ctx.refuse_in_progress()?;
     let st = status(&ctx.wc)?;
     st.refuse_conflicts()?;
+    crate::status::refuse_unreadable_files(&st, "amend")?;
     let target = ctx.wc.config.target_ref.clone();
     if let Some(head) = ctx.client.get_ref(&target)?.target {
         if contained_in(ctx, base, head)? {

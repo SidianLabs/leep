@@ -345,8 +345,12 @@ fn run(
     // What status saw at each path it reported, for the checks before
     // each write: the file as it is now, or `None` if it is gone.
     let mut seen_dirty: BTreeMap<String, Option<(Hash, FileKind)>> = BTreeMap::new();
+    // Untracked folders status could not list (each ending in `/`).
+    let mut unlistable: Vec<String> = Vec::new();
     let dirty: HashSet<String> = if force || resuming {
-        let entries = status::status(&ctx.wc)?.entries;
+        let st = status::status(&ctx.wc)?;
+        unlistable = st.unreadable_folders;
+        let entries = st.entries;
         for e in &entries {
             seen_dirty.insert(e.path.clone(), e.now.as_ref().map(|n| (n.content, n.kind)));
         }
@@ -404,6 +408,27 @@ fn run(
         if !up_to_date || dirty.contains(path) || rewrite.contains(path.as_str()) {
             todo.push((path, info));
         }
+    }
+    // A forced write into a folder that cannot be listed would replace
+    // unseen whatever is there under the path (a file a cut-off checkout
+    // left or the user's, or one spelled otherwise where case folds).
+    if let Some((path, folder)) = into_unlistable(
+        todo.iter().map(|(p, _)| p.as_str()),
+        &unlistable,
+        status::folds_case(&ctx.wc.root),
+    ) {
+        return Err(CliError::user(format!(
+            "{} cannot be listed, and {} has {} in it, so leep cannot tell what writing it \
+             would replace; nothing was written",
+            crate::fmt::one_line(folder),
+            short(target),
+            crate::fmt::one_line(path),
+        ))
+        .with_hint(status::readable_hint(
+            folder.trim_end_matches('/'),
+            false,
+            true,
+        )));
     }
 
     // Everything that can fail without touching the disk happens first.
@@ -658,6 +683,33 @@ fn run(
     ctx.wc.state.overlaying = None;
     ctx.wc.state.base = Some(target);
     Ok(stats)
+}
+
+/// The first of `writes` inside one of the `unlistable` folders (each
+/// ending in `/`), with that folder; compared folded where case folds.
+fn into_unlistable<'a, 'b>(
+    writes: impl IntoIterator<Item = &'a str>,
+    unlistable: &'b [String],
+    folds: bool,
+) -> Option<(&'a str, &'b str)> {
+    if unlistable.is_empty() {
+        return None;
+    }
+    let key = |p: &str| {
+        if folds {
+            p.to_lowercase()
+        } else {
+            p.to_string()
+        }
+    };
+    let folders: Vec<(String, &str)> = unlistable.iter().map(|f| (key(f), f.as_str())).collect();
+    writes.into_iter().find_map(|p| {
+        let k = key(p);
+        folders
+            .iter()
+            .find(|(f, _)| k.starts_with(f.as_str()))
+            .map(|(_, f)| (p, *f))
+    })
 }
 
 /// Files a checkout cut off part-way wrote that a forced checkout of
@@ -1819,7 +1871,8 @@ fn file_in_the_way<'a>(
             }
             Ok(md) => md,
             // Nothing there: the write makes the folders from here down.
-            Err(_) => return Ok(()),
+            Err(e) if status::is_absent(&e) => return Ok(()),
+            Err(e) => return Err(crate::commands::restore::looking_at(q, e)),
         };
         if going.holds(q) {
             return Ok(());
@@ -1945,8 +1998,10 @@ fn left_in_folder(abs: &Path, path: &str, going: &mut Going) -> Result<Option<Ve
 }
 
 pub(crate) fn check_not_in_the_way(abs: &Path, path: &str, content: &Hash) -> Result<()> {
-    let Ok(md) = fs::symlink_metadata(abs) else {
-        return Ok(());
+    let md = match fs::symlink_metadata(abs) {
+        Ok(md) => md,
+        Err(e) if status::is_absent(&e) => return Ok(()),
+        Err(e) => return Err(crate::commands::restore::looking_at(path, e)),
     };
     if md.is_file() && Hash::of_blob(&fs::read(abs)?) == *content {
         return Ok(());
@@ -2282,6 +2337,22 @@ mod tests {
             assert!(!spelled("Read.txt", "read.txt"));
             assert!(!spelled("Dir/a.txt", "dir/a.txt"));
         }
+    }
+
+    #[test]
+    fn a_write_into_an_unlistable_folder_is_found_folded_where_case_folds() {
+        let folders = vec!["src/a/".to_string()];
+        let w = ["src/b.txt", "Src/A/c.txt", "src/a/d.txt"];
+        assert_eq!(
+            into_unlistable(w, &folders, false),
+            Some(("src/a/d.txt", "src/a/"))
+        );
+        assert_eq!(
+            into_unlistable(w, &folders, true),
+            Some(("Src/A/c.txt", "src/a/"))
+        );
+        assert_eq!(into_unlistable(["src/ab.txt"], &folders, true), None);
+        assert_eq!(into_unlistable(w, &[], true), None);
     }
 
     /// What a path of a cut-off target is beside the new target's and the
