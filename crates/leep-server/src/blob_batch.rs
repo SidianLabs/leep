@@ -367,16 +367,6 @@ mod tests {
         out
     }
 
-    fn texts(n: usize, len: usize) -> Vec<Vec<u8>> {
-        (0..n)
-            .map(|i| {
-                let mut t = text(len);
-                t.extend_from_slice(format!("{i}").as_bytes());
-                t
-            })
-            .collect()
-    }
-
     /// A known frame, and a blob known to stay raw, need no permit; a blob
     /// under the minimum gets no entry.
     #[tokio::test]

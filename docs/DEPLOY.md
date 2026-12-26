@@ -675,8 +675,8 @@ so a file between 256 MiB and 512 MiB that committed before is now refused, by
 (and `--max-inflight-bytes`, which must be at least as large) if your
 repositories hold such files. Bodies are held in memory while they are hashed
 and stored, so size the budget with the container: memory use is about
-`--cache-bytes` plus `--derive-cache-bytes` plus `--max-inflight-bytes` plus a
-few hundred MB. `leep-git import` writes the stores directly and is not
+`--cache-bytes` plus `--derive-cache-bytes` plus `--batch-frame-cache-bytes`
+plus `--max-inflight-bytes` plus a few hundred MB. `leep-git import` writes the stores directly and is not
 limited. Tuning and the alert are in
 [OPERATIONS.md](OPERATIONS.md#body-limits-and-the-in-flight-budget).
 
@@ -989,6 +989,7 @@ every variable with its default (a test keeps it in step with the flags).
 | `LEEP_META_INDEX_POOL_SIZE` | a sixteenth of `LEEP_META_POOL_SIZE`, at least 4 | Further Postgres connections reserved for the index warmer (ADR 0073), opened on first use by a server that warms; count them in the same sum. `0` reserves none. |
 | `LEEP_META_POOL_MIN` | `4` | Postgres connections the server opens at startup and keeps open even when idle (ADR 0084): this many of the pool and of the land reserve, one each of the index and lease pools, 10 at the default. Each server holds them all the time; count them against `max_connections`. `0` opens connections on first use; commands such as `gc` always do. |
 | `LEEP_DERIVE_CACHE_BYTES` | 468 MiB | Budget of the in-memory derived-index caches (path history, trees, unstored trees derived on read, search's directory filters, skiplists read by blame and filtered logs, filtered log, derived segment blocks and data blobs); separate from `--cache-bytes`, the blob cache. |
+| `LEEP_BATCH_FRAME_CACHE_BYTES` | 128 MiB | Bytes of zstd frames kept for blob batches, so clones of one tree compress it once (ADR 0148); `0` turns it off. |
 | `LEEP_HEADER_READ_TIMEOUT` | `30s` | Time a client has to send a complete request head, from when its connection opens and, on HTTP/1.1, from the end of its previous request (so it also closes idle keep-alive connections); `0` turns it off. See [OPERATIONS.md](OPERATIONS.md#connections). |
 | `LEEP_IDLE_TIMEOUT` | `2m` | Close a connection with no request in progress for this long; `0` turns it off. |
 | `LEEP_BODY_IDLE_TIMEOUT` | `60s` | A request body that delivers nothing, or a response the client reads nothing of, for this long fails and its connection closes, freeing the permits the request holds; `0` turns it off. |

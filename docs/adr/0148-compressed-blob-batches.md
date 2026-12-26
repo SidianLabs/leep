@@ -1,5 +1,5 @@
 # 0148. Compressed blob batches
-Status: Proposed (step 1 built; step 2 described, not built)
+Status: Proposed (step 1 built; stored frames rejected; a cache of frames built)
 Date: 2026-12-26
 
 ## Context
@@ -169,24 +169,89 @@ free. Nothing waited, and nothing was refused. Eight real clones of A at
 once took 0.47 s before and 0.51 s after, with 0.56 and 1.02 s of server
 CPU.
 
-## Step 2, not built: sending stored frames as they are
+## Step 2, rejected: sending stored frames as they are
 Land and upload packs store each blob as one whole zstd frame at level 1
 (`packput.rs`). That frame could go out as a `0x03` record without being
-decoded or compressed again, which would save the server's CPU on both
-sides. Deltas (`repack`) need their base, so they would still be decoded
-and compressed again.
+decoded or compressed again. Deltas (`repack`) need their base, so they
+would still be decoded and compressed again.
 
-It is not built, for three reasons. It adds a new way to read the store,
-beside `BlobStore::get`. It skips the server's own check that a stored
-object decodes to its hash (`finish` in `leep-store/src/packset.rs`), so
-damage would first be seen by a client. And it would have to keep refusing
-whatever `read_contents` refuses. The server CPU that step 1 costs under
-load decides whether it is worth that.
+It would need a new `BlobStore` method returning a whole stored frame,
+with a default of "none" and answers from the filesystem and object
+stores. It would skip the server's own check that a stored object decodes
+to its hash (`finish` in `leep-store/src/packset.rs`). Damage would then
+first show on a client: the client drops the record and asks
+`GET /v1/blobs/{hash}`, which decodes and answers the server's own
+`corrupt packed object` error as a 500. Nothing scrubs the store
+periodically; only `leep-server verify --rehash` decodes reachable blobs.
 
+We measured how much of a store it could serve, on a scratch store. The
+store held the Leep tree plus a 13 MB and a 12 MB file, then 40 lands that
+each changed 25 files:
+
+| Head blobs (1,543) | whole frames | deltas | loose |
+|---|---|---|---|
+| after the lands | 1,541 (L1) | 0 | 2 (the large files, raw) |
+| after the incremental repack the auto repack runs (ADR 0100, L9) | 708 (46%) | 835 (54%) | 0 |
+| after `repack --full`, at L9 or L22 | the same: frames are reused | | |
+
+By source bytes, leaving out the two large files, a third of the head is
+whole frames after the auto repack. The changed files' head versions are
+deltas against their previous versions, so they cannot be sent without
+their bases. A first `repack --full --level 22` writes large blobs as
+single-segment frames of their own size (12 and 13 MB windows), over the
+8 MiB limit of section 4, so those would be decoded too. A live store is
+all whole frames only between a land and the next auto repack.
+
+So stored frames would save CPU on about a third of the bytes, at the
+price of a new read path and a skipped check. We rejected them, and built
+the cache below instead.
+
+## Step 2b: a cache of frames
+The server keeps what blobs pack to in memory, by blob hash
+(`--batch-frame-cache-bytes`, default 128 MiB, `0` turns it off). A hash
+names its bytes forever, so an entry is never stale. An entry holds the
+frame, or a mark that the blob stays raw, so an incompressible blob is not
+tried again. Blobs under the 128-byte minimum get no entry.
+
+- The cache is asked only after `read_contents` has answered the blob, so
+  every check of a read still runs. A blob that is gone, or that may not be
+  read, is never answered from the cache.
+- A hit needs no compression permit. Only misses are compressed, under a
+  permit as in step 1, and kept.
+- An entry is charged its frame plus 160 bytes for its key and slots, so
+  many stays-raw entries are bounded too. A frame over an eighth of the
+  cache is not kept.
+- Least recently used entries go first, but an entry used in the last 5
+  minutes is never pushed out. A new entry that finds no room is not kept.
+  With a plain LRU, a tree that packs to more than the cache is read in the
+  same order by every clone, and each clone pushes out what the next one
+  reads first: no hits at all. With the 5-minute rule the cache keeps the
+  part it holds.
+- Frames are handed out as `Bytes`. The lock is never held while a frame
+  is made or copied.
+
+Measured with B, a release build on loopback, with the background repack
+off so that CPU is the clones'. Each configuration ran in a fresh server
+process. The cache of B holds 21,963 entries in 86.0 MB:
+
+| B | server CPU, clone 1 | clones 2 and 3 | hits per clone after the first | 8 clients at once (warm): wall, bytes each, server CPU |
+|---|---|---|---|---|
+| cache off | 3.7 s | 3.6–3.7 s | — | 2.60 s, 325 MB, 12.1 s |
+| 128 MiB (default) | (a) | 1.8–1.9 s | all | 1.46 s, 84 MB, 6.8 s |
+| 44 MiB, plain LRU | 3.8 s | 3.7 s | 0 | 2.47 s, 262 MB, 12.1 s |
+| 44 MiB, keep rule | 3.6 s | 2.6–2.7 s | 11,213 of 21,963 (51%) | 1.89 s, 235 MB, 8.8 s |
+
+(a) The first clone of the first run also paid for the server's warmer
+deriving the new ref's indexes (8.4 s); the 44 MiB runs show what a first
+clone costs.
+
+Clone wall time was 3.9 to 4.2 s with a warm cache, against 4.4 s with it
+off. The server's resident memory after the 8 clients was 1,008 MB with the
+cache full, and 747 MB with it off.
 ## Not chosen
 - **One zstd stream for each answer.** It is 15 to 30% smaller than a frame
   per blob (B at L3: 65 against 90 MB). But it cannot reuse stored frames
-  (step 2), it ties the client's decode of a blob to every blob before it,
+  (the stored frames of step 2), it ties the client's decode of a blob to every blob before it,
   and it costs more server CPU at the levels where it gains. A later version
   byte can add it if the numbers ask for it.
 - **Levels above 1 on the fly.** L3 saves another 5% for each blob as its
@@ -204,7 +269,11 @@ load decides whether it is worth that.
 - Each clone costs the server about twice the CPU. With no bandwidth limit,
   a clone of B takes about 1 s longer (3.9 s against 4.9 s).
 - A server spends up to half its cores compressing batch answers, and sends
-  raw records when they are busy. Under 8 clients at once, more than half
-  the answers went raw. Step 2 would remove most of that CPU.
+  raw records when they are busy. Under 8 clients at once and no frame
+  cache, more than half the answers went raw.
+- With the frame cache, a tree is compressed once per server process while
+  it fits: later clones cost about the server CPU of before step 1, and 8
+  clients at once all get packed answers. It holds up to
+  `--batch-frame-cache-bytes` (128 MiB) more memory per process.
 - Uploads are still raw. Compressing them, and storing the client's frames
   as they are, would need its own ADR.
