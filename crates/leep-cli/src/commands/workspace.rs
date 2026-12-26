@@ -76,6 +76,11 @@ pub struct AddArgs {
     /// Check out the whole repository, even if this working copy is sparse.
     #[arg(long)]
     pub full: bool,
+    /// Hold and follow profile NAME of `.leepprofiles`, without the paths
+    /// added beside this working copy's (default: this working copy's
+    /// profile and added paths, if it follows one).
+    #[arg(long, value_name = "NAME", conflicts_with_all = ["full", "prefixes"])]
+    pub profile: Option<String>,
     /// The new folder's agent session key (default: a new one).
     #[arg(long, value_name = "KEY")]
     pub session: Option<String>,
@@ -389,12 +394,39 @@ fn add(ctx: &mut Ctx, args: &AddArgs) -> Result<i32> {
             (name, h, None)
         }
     };
-    let prefixes = if args.full {
-        Vec::new()
-    } else if args.prefixes.is_empty() {
-        src.config.prefixes.clone()
+    // A profile is taken as the new folder's base has it.
+    let (prefixes, profile, extra) = if args.full {
+        (Vec::new(), None, Vec::new())
+    } else if let Some(name) = &args.profile {
+        let at = head.ok_or_else(|| {
+            CliError::user(format!(
+                "ref {target_ref} does not exist yet, so it has no profiles"
+            ))
+        })?;
+        let paths = crate::profiles::prefixes_at(client, &at, name, &[])?;
+        (paths, Some(name.clone()), Vec::new())
+    } else if !args.prefixes.is_empty() {
+        (args.prefixes.clone(), None, Vec::new())
+    } else if let (Some(name), Some(at)) = (&src.config.profile, head) {
+        let extra = src.config.extra.clone();
+        match crate::profiles::prefixes_at(client, &at, name, &extra) {
+            Ok(paths) => (paths, Some(name.clone()), extra),
+            Err(e) if e.kind() == ErrorKind::User => {
+                eprintln!(
+                    "warning: profile [{name}] is not followed at {}: {e}; the new folder \
+                     takes this working copy's paths",
+                    short(at)
+                );
+                (src.config.prefixes.clone(), Some(name.clone()), extra)
+            }
+            Err(e) => return Err(e),
+        }
     } else {
-        args.prefixes.clone()
+        (
+            src.config.prefixes.clone(),
+            src.config.profile.clone(),
+            src.config.extra.clone(),
+        )
     };
     let (path, name) = place(args.path.as_deref(), &origin, &target_ref)?;
     let parent = path.parent().unwrap_or(&path).to_path_buf();
@@ -448,6 +480,7 @@ fn add(ctx: &mut Ctx, args: &AddArgs) -> Result<i32> {
         &server,
         &target_ref,
         &prefixes,
+        (profile.clone(), extra.clone()),
         &stage,
         None,
         ctx.cache.clone(),
@@ -474,6 +507,8 @@ fn add(ctx: &mut Ctx, args: &AddArgs) -> Result<i32> {
         new.config.author = src.config.author.clone();
         new.config.commit = src.config.commit.clone();
         new.config.land = src.config.land.clone();
+        new.config.profile = profile.clone();
+        new.config.extra = extra.clone();
         new.save_config()?;
         AgentEnv {
             session: Some(session.clone()),

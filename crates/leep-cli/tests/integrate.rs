@@ -44,6 +44,7 @@ impl Env {
     fn wc(&mut self) -> Ctx {
         let dir = tempfile::tempdir().unwrap();
         let args = InitArgs {
+            profile: None,
             target_ref: "main".into(),
             prefixes: vec![],
             dir: Some(dir.path().to_path_buf()),
@@ -383,6 +384,8 @@ fn merge_conflict_writes_markers_then_commit_records_both_parents() {
                 rev: "main".into(),
                 prefixes: vec![],
                 add_prefixes: vec![],
+                profile: None,
+                full: false,
                 force: false,
             },
         )

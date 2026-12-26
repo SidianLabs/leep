@@ -253,6 +253,66 @@ where a rule matches it. That commit says so in one line on stderr,
 added it`, and with `--json` lists such paths in `ignored_paths` (absent
 when there are none).
 
+## Sparse profiles
+
+A sparse working copy holds only its prefixes (`leep init --prefix PATH`).
+A profile names such a list in a tracked file at the root,
+`.leepprofiles`, so it is reviewed and changed like any other file:
+
+```text
+# a comment
+[workspace]          # a group: Cargo.toml and every crate's manifest
+Cargo.toml
+crates/leep-cli/Cargo.toml
+[cli]                # any group is a profile
+@workspace           # takes in another group's paths
+crates/leep-cli      # a folder or a single file, relative to the root
+docs/CLI.md
+```
+
+A path is a folder or a file as `--prefix` takes it, without globs, `.` or
+`..` parts, a leading `/`, backslashes, `:`, a control folder's name
+(`.leep`, `.git`, in any case or short form) or a Windows device name; a
+wrong line is refused naming its line. Groups may not take each other in in a circle. The file
+may be 64 KiB (a larger one is refused before it is downloaded), with 128 groups, and a profile 2048 paths. Every profile
+also holds `.leepprofiles` and `.leepignore`.
+
+- `leep init --profile NAME` holds profile NAME as the ref has it, with any
+  `--prefix` paths beside it. `leep checkout REV --profile NAME` switches
+  to it, keeping the paths added beside the profile before
+  (`--add-prefix` adds more); `--full` holds the whole repository again,
+  and `--prefix` sets a plain list without a profile. Both of those drop
+  the added paths. `leep workspace add` carries the profile and its added
+  paths, working it out again at the new folder's base; with `--profile
+  NAME` the new folder starts without added paths, and `--full` holds
+  everything.
+- The copy follows the profile: each move that checks out a changeset
+  (`switch`, `checkout`, `sync`, `reset --hard`, the checkout after a land
+  or a squash's land, each `bisect` step and `bisect reset`, and the end
+  of a `restack`) reads `.leepprofiles` at the target and writes the paths
+  it adds and removes the files of those it drops, as `checkout
+  --add-prefix` and `--prefix` do. Once its checks pass, before the first
+  write, it says on stderr what it adds, in files and bytes, and what it
+  drops, with the untracked files (ignored ones too, such as build output)
+  left in the dropped paths, naming the first few; a large add is said,
+  never asked. A checkout that changes the list itself says the same. A
+  sync that carries uncommitted changes, and the steps of a `merge`,
+  `rebase`, `cherry-pick`, `revert` or `restack`, keep the list until the
+  next such move.
+- The new list is saved as the first file is about to be written, so a
+  move cut off part way is finished with the list it started.
+- When the target has no `.leepprofiles`, or the file is wrong there, or
+  lacks the profile, the copy keeps its last list and a warning says how to
+  choose again; the move goes on.
+- A profile only chooses what is on disk. It is not access control: `leep
+  cat`, `files --rev`, search and log still read every path.
+
+`.leep/config.json` keeps the profile's name (`profile`) and the paths
+added beside it (`extra`), next to `prefixes`, which holds the list as of
+the last move. See [ADR 0124](adr/0124-builds-and-tests-on-shared-runners.md),
+"Named sparse profiles". Leep's own `.leepprofiles` has `cli` and `store`;
+a test checks it against the crates' manifests.
+
 ## Names that are not UTF-8
 
 Leep stores paths as UTF-8, so a file whose name is not (bytes that are
@@ -2560,6 +2620,39 @@ changes paths outside the prefixes, naming them, and change nothing. See
 An older leep sees an open operation like this as one cut off while
 writing, and offers only `--abort`, so it never commits it without the
 changes outside.
+
+## Taking back a ref's moves
+
+`leep undo [REF]` moves REF back to where it was before its newest move;
+`--to SEQ` (an entry of `leep reflog REF`) to where it was before SEQ,
+which takes back every move since. Each is checked against who made it:
+the server records the token's principal as each move's actor, and undo
+compares that with its own (`leep whoami`). If one of the moves it would
+take back is someone else's, undo changes nothing, names the moves (actor,
+operation, time, entry and both ids) and says the ways on: `leep revert
+ID` and a land to take back one change, naming what your own newest land
+below put on the ref when it is still there (once per changeset, if it
+brought several), or the same undo with `--force`. A move without an
+actor (made before actors were recorded, by an import or by an operator
+command) counts as someone else's. An agent's token and its owner's are
+two principals; two sessions with one token are one. On a server without
+tokens no move has an actor and none can be told apart, so undo goes on
+and says so; a server too old to answer `whoami` is taken the same way.
+If the ref moved after undo read its log, it changes nothing. `--to`
+reads at most 10000 entries to see whose they are, and refuses past that.
+With `--force` it reads the same; past the bound, or when the ref moved
+meanwhile, it goes on and says it did not read them all.
+
+On success undo says which way the ref went (`back`, `forward` or
+`sideways`, left out when the server cannot say), which entries it took
+back and by whom, and, when the way back
+is a straight line of up to 200 changesets, how many leave the ref.
+`--json` adds `direction`, `taken_back` (each `seq`, `actor`, `operation`,
+`old`, `new`, `yours`; null when not all were read), `leaving` and
+`forced` (true when `--force` was needed, or may have been). A protected
+ref only moves
+forward, so there undo of a land is refused and says to revert instead
+(ADR 0018).
 
 ## Giving up a merge, cherry-pick or revert
 

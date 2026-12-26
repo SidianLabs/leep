@@ -50,6 +50,7 @@ impl Env {
         let args = InitArgs {
             target_ref: target.into(),
             prefixes: if sparse { vec!["in".into()] } else { vec![] },
+            profile: None,
             dir: Some(dir.path().to_path_buf()),
         };
         let ctx = init::run(

@@ -35,6 +35,7 @@ fn wc(n: usize) -> Wc {
     let base = mock.seed(None, &[("a.txt", "a\n", FileKind::Regular)], &[]);
     let dirs = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let args = InitArgs {
+        profile: None,
         target_ref: "main".into(),
         prefixes: vec![],
         dir: Some(dirs.0.path().to_path_buf()),

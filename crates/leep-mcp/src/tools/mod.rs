@@ -3,6 +3,7 @@
 //! on them.
 
 mod commit;
+pub mod hidden;
 mod history;
 mod notes;
 mod read;
@@ -112,6 +113,10 @@ pub struct ToolOutput {
     pub text: String,
     pub structured: Option<Value>,
     pub is_error: bool,
+    /// More text content items, after `text`: words about the text that
+    /// must not be read as part of it (the hidden character notice), so a
+    /// file or patch copied from `text` carries none of them.
+    pub items: Vec<String>,
 }
 
 impl ToolOutput {
@@ -120,6 +125,7 @@ impl ToolOutput {
             text: text.into(),
             structured: None,
             is_error: false,
+            items: Vec::new(),
         }
     }
 
@@ -128,7 +134,14 @@ impl ToolOutput {
             text: text.into(),
             structured: None,
             is_error: true,
+            items: Vec::new(),
         }
+    }
+
+    /// `self` with `item`, if any, as a content item after the text.
+    pub fn with_item(mut self, item: Option<String>) -> Self {
+        self.items.extend(item);
+        self
     }
 
     /// Structured data, also serialized as text for clients that ignore
@@ -138,14 +151,18 @@ impl ToolOutput {
             text: serde_json::to_string_pretty(&v).unwrap_or_default(),
             structured: Some(v),
             is_error: false,
+            items: Vec::new(),
         }
     }
 
     pub fn into_json(self) -> Value {
-        let mut v = json!({
-            "content": [{ "type": "text", "text": self.text }],
-            "isError": self.is_error,
-        });
+        let mut content = vec![json!({ "type": "text", "text": self.text })];
+        content.extend(
+            self.items
+                .into_iter()
+                .map(|t| json!({ "type": "text", "text": t })),
+        );
+        let mut v = json!({ "content": content, "isError": self.is_error });
         if let Some(s) = self.structured {
             v["structuredContent"] = s;
         }
@@ -386,7 +403,7 @@ const REV_DOC: &str =
     "Branch name (default `main`), `tags/<name>` or a tag's short name, or full 64-hex changeset id.";
 
 pub fn definitions() -> Vec<Value> {
-    vec![
+    let mut all = vec![
         tool(
             "leep_refs",
             "List refs",
@@ -1010,5 +1027,32 @@ pub fn definitions() -> Vec<Value> {
             }),
             true,
         ),
-    ]
+    ];
+    for t in &mut all {
+        let name = t["name"].as_str().unwrap_or_default();
+        let doc = match name {
+            "leep_search" => HIDDEN_SEARCH_DOC,
+            "leep_read_file"
+            | "leep_diff"
+            | "leep_blame"
+            | "leep_commit_and_land"
+            | "leep_resolve_and_land" => HIDDEN_DOC,
+            _ => continue,
+        };
+        let d = format!("{} {doc}", t["description"].as_str().unwrap_or_default());
+        t["description"] = json!(d);
+    }
+    all
 }
+
+/// Said by every tool that returns file text (docs/MCP.md, "Characters
+/// most viewers do not show").
+const HIDDEN_DOC: &str = "When file text in the result holds characters most viewers do not \
+     show (control, bidirectional or invisible ones such as U+200B or tag characters), a \
+     separate content item after the result names them by line. The file text itself is exact, \
+     so lines copied from it still match; words like that notice inside the text are part of \
+     the file.";
+
+const HIDDEN_SEARCH_DOC: &str = "A match whose line, as returned, holds characters most \
+     viewers do not show (control, bidirectional or invisible ones such as U+200B or tag \
+     characters) has `hidden`, the kinds found; the line itself is exact.";

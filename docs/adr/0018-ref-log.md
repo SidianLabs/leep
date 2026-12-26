@@ -89,3 +89,40 @@ with 400 and the CLI says to `leep revert` the change and land the revert.
 On a protected ref, `undo` still works for moves that go forward, such as
 redoing an undo made before the policy was added, subject to the policy.
 Unprotected refs are unaffected.
+
+## Whose moves undo takes back (amendment, 2026-12-26)
+
+`leep undo` now compares each move it would take back with the caller. The
+server records the token's principal as a move's actor; the CLI asks
+`whoami` for its own and, for `undo` without `--to`, looks at the newest
+entry; with `--to SEQ`, at every entry from the newest down to SEQ, read
+page by page and at most 10000 (past that it refuses and says so). The
+newest entry read must name the ref's current value, or it changes
+nothing, as a move made meanwhile would otherwise be taken back unseen.
+If any is someone else's, it changes nothing, names those moves and
+points at `leep revert ID` and a land, naming what the caller's own
+newest land below put on the ref (its `new`, not the changeset the land
+asked for, which a rebase replaced) when the next 100 entries hold one
+and it is still in the ref's history, or at the same undo with `--force`.
+`--force` reads the same entries to say whose they were; past the bound
+or when the ref moved meanwhile it goes on, and says it did not read
+them all rather than give a wrong count.
+
+- A move without an actor (before actors were recorded, an import, an
+  operator command) counts as someone else's.
+- An agent's token and its owner's are two principals. Two sessions of
+  one token are one principal; nothing tells them apart.
+- Without tokens no move has an actor and the caller has no principal, so
+  undo cannot tell moves apart: it goes on and says so. A move with an
+  actor, from before tokens were turned off, counts as someone else's. A
+  server that answers `whoami` 404 (older than it) is taken the same way.
+- The compare-and-swap is unchanged; this is a check in the client, before
+  it, and changes nothing on the server or in any rule above.
+
+On success it says which way the ref went (`back`, `forward` or
+`sideways`, from the merge base of the two ids; left out when that
+request fails), what it took back and by
+whom, and how many changesets leave the ref when the way back is a
+straight line within one page of the log. `--json` has the same as new
+fields.
+

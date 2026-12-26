@@ -1300,7 +1300,10 @@ builds the target's files from that record and one `GET /v1/diff` from the
 base, and uses them only if their root tree, hashed by the client
 (`tree_hash.rs`), is the target's `root_tree`; anything else, and every
 sparse checkout, lists the target's files as before
-([ADR 0137](adr/0137-moves-list-by-a-proven-diff.md)). A plain checkout (`materialize.rs`)
+([ADR 0137](adr/0137-moves-list-by-a-proven-diff.md)). A copy that
+follows a profile in `.leepprofiles` (`profiles.rs`) works its prefixes out
+again from the target's file before such a move (ADR 0124, "Named sparse
+profiles"). A plain checkout (`materialize.rs`)
 fetches every blob before its first write and names its target in
 `materializing` until the base is recorded, so a run cut off part-way blocks
 `status` and `commit` until it is run again. `sync` with local changes and
@@ -1408,7 +1411,9 @@ ref from its current value to that entry's old value, with operation `undo`,
 through `cas_ref_checked`, so name rules, immutable tags, protected deletes,
 forward-only protected refs and signature or review policies still apply and a
 concurrent move is a 409. Undoing a land on a protected ref is therefore
-refused; the CLI points at `leep revert`. It never touches the working copy. Undoing a delete recreates the ref, undoing a
+refused; the CLI points at `leep revert`. Before the swap the CLI checks
+whose moves it takes back and refuses someone else's without `--force`
+(ADR 0018, amendment). It never touches the working copy. Undoing a delete recreates the ref, undoing a
 create deletes it, and the redo of an undo is another undo. The log is
 unbounded; every entry's targets are roots of the changeset sweep (ADR
 0059), so what the log names is never deleted.

@@ -19,6 +19,11 @@ use leep_core::{Changeset, ChangesetId, FileChange, FileKind, Hash, RepoPath};
 
 #[derive(Default)]
 pub struct Data {
+    /// The principal the mock serves as, for whoami and as each ref move's
+    /// actor; `None` is `mock`.
+    pub principal: Option<String>,
+    /// Serve as a server without tokens: no principal, no actors.
+    pub no_tokens: bool,
     /// Every request received, as `METHOD /path`, in order.
     pub requests: Vec<String>,
     /// The `Authorization` header of each of [`Data::requests`], if any.
@@ -288,6 +293,13 @@ pub struct Data {
     /// Run once when a merge is asked for, as another client would that
     /// moves a ref after this one read it.
     pub on_merge: Option<fn(&mut Data)>,
+    /// Run once after a ref log page is read, as another client would that
+    /// moves a ref while this one reads its log.
+    pub on_reflog: Option<fn(&mut Data)>,
+    /// Answer `GET /v1/whoami` 404, like a server older than it.
+    pub no_whoami: bool,
+    /// Answer `GET /v1/merge-base` 500.
+    pub fail_merge_base: bool,
 }
 
 pub type Shared = Arc<Mutex<Data>>;
@@ -298,6 +310,14 @@ pub struct Mock {
 }
 
 impl Data {
+    /// Who [`Data::principal`] and [`Data::no_tokens`] make the caller.
+    pub fn caller(&self) -> Option<String> {
+        if self.no_tokens {
+            return None;
+        }
+        Some(self.principal.clone().unwrap_or_else(|| "mock".into()))
+    }
+
     pub fn insert(&mut self, cs: Changeset) -> ChangesetId {
         let mut files = cs
             .parents
@@ -385,7 +405,7 @@ impl Data {
             old,
             new,
             time: 1_760_000_000 + seq as i64,
-            actor: Some("mock".into()),
+            actor: self.caller(),
             operation: op.to_string(),
             message,
             land_id: None,
@@ -640,9 +660,17 @@ fn err(code: StatusCode, msg: &str) -> (StatusCode, Json<ErrorResponse>) {
     (code, Json(ErrorResponse::new(msg)))
 }
 
-/// One fixed identity: the mock checks tokens only at its gate.
-async fn whoami() -> Json<serde_json::Value> {
-    Json(serde_json::json!({"name": "mock", "role": "write", "kind": "user"}))
+/// The identity [`Data::caller`] names: the mock checks tokens only at its
+/// gate.
+async fn whoami(State(s): State<Shared>) -> Resp<serde_json::Value> {
+    let d = s.lock().unwrap();
+    if d.no_whoami {
+        return Err(err(StatusCode::NOT_FOUND, "not found"));
+    }
+    Ok(match d.caller() {
+        Some(name) => Json(serde_json::json!({"name": name, "role": "write", "kind": "user"})),
+        None => Json(serde_json::json!({"name": null, "role": null})),
+    })
 }
 
 async fn missing(
@@ -1069,7 +1097,7 @@ fn page<T>(d: &Data, items: Vec<T>, limit: usize, after: Option<&str>) -> (Vec<T
     (out, next)
 }
 
-fn reflog_page(d: &Data, name: Option<&str>, q: LogParams) -> Json<RefLogResponse> {
+fn reflog_page(d: &mut Data, name: Option<&str>, q: LogParams) -> Json<RefLogResponse> {
     let all: Vec<RefLogEntry> = d
         .reflog
         .iter()
@@ -1079,11 +1107,14 @@ fn reflog_page(d: &Data, name: Option<&str>, q: LogParams) -> Json<RefLogRespons
         .cloned()
         .collect();
     let (entries, next) = page(d, all, q.limit.unwrap_or(50), q.after.as_deref());
+    if let Some(hook) = d.on_reflog.take() {
+        hook(d);
+    }
     Json(RefLogResponse { entries, next })
 }
 
 async fn reflog_all(State(s): State<Shared>, Query(q): Query<LogParams>) -> Json<RefLogResponse> {
-    reflog_page(&s.lock().unwrap(), None, q)
+    reflog_page(&mut s.lock().unwrap(), None, q)
 }
 
 async fn reflog_one(
@@ -1091,7 +1122,7 @@ async fn reflog_one(
     Path(name): Path<String>,
     Query(q): Query<LogParams>,
 ) -> Json<RefLogResponse> {
-    reflog_page(&s.lock().unwrap(), Some(&name), q)
+    reflog_page(&mut s.lock().unwrap(), Some(&name), q)
 }
 
 /// A ref or full id, then git-style suffixes walked one parent at a time
@@ -1271,6 +1302,9 @@ async fn merge_base(
     Query(q): Query<BaseQuery>,
 ) -> Resp<MergeBaseResponse> {
     let d = s.lock().unwrap();
+    if d.fail_merge_base {
+        return Err(err(StatusCode::INTERNAL_SERVER_ERROR, "merge-base failed"));
+    }
     for id in [q.a, q.b] {
         if !d.changesets.contains_key(&id) {
             return Err(err(StatusCode::NOT_FOUND, "no such changeset"));
