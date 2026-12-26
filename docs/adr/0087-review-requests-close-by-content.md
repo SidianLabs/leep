@@ -217,6 +217,10 @@ alone. The requester rule does not apply to any of them, and a squash
 without a checked claim closes nothing of its branch. A rejected request
 closes as `landed`, as it does when its change lands rebased. This changes
 which requests are listed as open, never a land's decision or a review
-status. It runs in the same task after the land: one `squash-of-v1` read
-per changeset the land added, and for a squash up to 64 changeset reads
-and ancestry checks.
+status. It runs in the same task after the land, after the rules above
+and only when an open request of the ref is left that they did not
+close, once per land: one `squash-of-v1` read per changeset the land
+added and, per squash row, an ancestry check and three reads for each
+changeset of its stack, up to 64. A squash whose rows or history cannot
+be read (its tip swept after the branch was deleted, a store error) is
+logged and closes nothing; the other rules and squashes go on.

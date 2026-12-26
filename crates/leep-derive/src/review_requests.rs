@@ -49,6 +49,22 @@ const LIST_WALK_LIMIT: usize = 64;
 /// changesets its row holds.
 const SQUASH_CANDIDATE_LIMIT: usize = 64;
 
+/// What the squashes a land added close (ADR 0087, amended 2026-12-26).
+#[derive(Default)]
+struct SquashRules {
+    /// Each squash taken as its stack, with the tip's first-parent chain.
+    stacked: Vec<(ChangesetId, Vec<ChangesetId>)>,
+    /// Each other squash, with the changesets its row holds, for content.
+    squashed: Vec<(ChangesetId, Vec<ChangesetId>)>,
+}
+
+/// A squash the close could not work out closes nothing; said once per
+/// land in the log and counted.
+fn squash_left_out(z: ChangesetId, e: &Error) {
+    metrics::counter!("leep_review_request_squash_errors_total").increment(1);
+    tracing::warn!(squash = %z, error = %e, "a squash's review requests were left open: its rows or history could not be read");
+}
+
 /// Carry candidates one listing's walk of a ref collects before it stops.
 const LIST_CANDIDATE_LIMIT: usize = 256;
 
@@ -598,13 +614,11 @@ impl Repo {
         }
         let mut copies = HashMap::new();
         let mut named = Vec::new();
-        // A squash whose claim the server checked (its `squash-of-v1`
-        // row) lands its branch: what landing the tip as a stack would
-        // close, it closes (`stacked`); a copy no longer that stack offers
-        // what it holds to the content rule (`squashed`). Never the
-        // requester rule.
-        let mut stacked: Vec<(ChangesetId, Vec<ChangesetId>)> = Vec::new();
-        let mut squashed: Vec<(ChangesetId, Vec<ChangesetId>)> = Vec::new();
+        // The added changesets and their origins, for the squash rule,
+        // worked out only once a request is left that the rules before it
+        // did not close.
+        let mut added_with_origin = Vec::new();
+        let mut squashes: Option<SquashRules> = None;
         let (added, logged_by, from) = self.land_added(target_ref, landed).await?;
         // The requester rule needs the move to be this actor's own: an
         // older entry by someone else (a re-land of their changeset) or no
@@ -638,16 +652,7 @@ impl Repo {
             if !candidates.is_empty() {
                 named.push((z, candidates));
             }
-            if let Some(row) = self.squash_of(z).await? {
-                match self.squash_landing(z, origin, rules, &mut scope).await? {
-                    Some(chain) => stacked.push((z, chain)),
-                    None => {
-                        let mut holds = row.holds;
-                        holds.truncate(SQUASH_CANDIDATE_LIMIT);
-                        squashed.push((z, holds));
-                    }
-                }
-            }
+            added_with_origin.push((z, origin));
         }
         let now = unix_now();
         let mut closed = 0;
@@ -682,6 +687,16 @@ impl Repo {
                     landed_as = Some(*z);
                 }
             }
+            if landed_as.is_none() && squashes.is_none() {
+                squashes = Some(
+                    self.squash_rules(&added_with_origin, rules, &mut scope)
+                        .await,
+                );
+            }
+            let (stacked, squashed) = match &squashes {
+                Some(sq) => (&sq.stacked[..], &sq.squashed[..]),
+                None => (&[][..], &[][..]),
+            };
             for (z, chain) in stacked.iter().rev() {
                 if landed_as.is_some() {
                     break;
@@ -720,6 +735,45 @@ impl Repo {
             self.review_hub.bump();
         }
         Ok(closed)
+    }
+
+    /// What the squashes among `added` (newest first, each with its
+    /// server copy's origin) close, by [`Repo::squash_landing`]: a squash
+    /// whose claim the server checked (its `squash-of-v1` row) lands its
+    /// branch, so what landing the tip as a stack would close, it closes
+    /// (`stacked`); one that is not taken as its stack offers the newest
+    /// changesets its row holds to the content rule (`squashed`). Never
+    /// the requester rule. Never fails: a squash whose rows or history
+    /// cannot be read (a tip swept after its branch was deleted, a store
+    /// error) is logged and closes nothing, and the other rules and
+    /// squashes go on.
+    async fn squash_rules(
+        &self,
+        added: &[(ChangesetId, Option<ChangesetId>)],
+        rules: &ReviewRules,
+        scope: &mut CarryScope<'_, '_>,
+    ) -> SquashRules {
+        let mut out = SquashRules::default();
+        for &(z, origin) in added {
+            let row = match self.squash_of(z).await {
+                Ok(Some(row)) => row,
+                Ok(None) => continue,
+                Err(e) => {
+                    squash_left_out(z, &e);
+                    continue;
+                }
+            };
+            match self.squash_landing(z, origin, rules, scope).await {
+                Ok(Some(chain)) => out.stacked.push((z, chain)),
+                Ok(None) => {
+                    let mut holds = row.holds;
+                    holds.truncate(SQUASH_CANDIDATE_LIMIT);
+                    out.squashed.push((z, holds));
+                }
+                Err(e) => squash_left_out(z, &e),
+            }
+        }
+        out
     }
 
     /// The changesets a land of the squash `z` lands as a stack: its tip and
@@ -2404,8 +2458,9 @@ mod tests {
 
     /// When main moved, the land lands a server copy of the squash. A copy
     /// that lands the squash's reviewed change stands for it, so the stack
-    /// closes; one that does not (its file was merged with main's change)
-    /// offers what the squash holds to the content rule alone.
+    /// closes: one onto an unrelated change, and one whose file was merged
+    /// with main's change, which ADR 0089's rebase rule still counts as the
+    /// squash's change.
     #[tokio::test]
     async fn a_rebased_squash_closes_by_its_stack() {
         let r = repo();
@@ -2508,5 +2563,89 @@ mod tests {
         );
         assert_eq!(state(&r, &q_old).await, (ReviewRequestState::Open, None));
         assert_eq!(state(&r, &q_fixed).await, (ReviewRequestState::Open, None));
+    }
+
+    /// Under `carry identical` (ADR 0092) a copy whose file was merged with
+    /// main's change is not the squash's change, so it is not taken as the
+    /// stack: the changesets the row holds go to the content rule alone,
+    /// and only the one whose file landed as reviewed closes.
+    #[tokio::test]
+    async fn a_copy_that_is_not_the_squash_closes_by_content_only() {
+        let r = repo();
+        let lines = |first: &str, last: &str| format!("{first}\n2\n3\n4\n5\n6\n{last}\n");
+        let base = files_commit(
+            &r,
+            &[],
+            &[
+                ("OWNERS", Some("carry identical\n")),
+                ("a.rs", Some(&lines("1", "7"))),
+                ("b.rs", Some("1\n")),
+            ],
+            "base",
+        )
+        .await;
+        r.meta().cas_ref("main", None, Some(base)).await.unwrap();
+        let x0 = files_commit(&r, &[base], &[("a.rs", Some(&lines("x", "7")))], "x0").await;
+        let x1 = files_commit(&r, &[x0], &[("b.rs", Some("2\n"))], "x1").await;
+        let (q0, _) = r
+            .request_review(ask(x0, "ada", &["rhea"]), None)
+            .await
+            .unwrap();
+        let (q1, _) = r
+            .request_review(ask(x1, "eve", &["rhea"]), None)
+            .await
+            .unwrap();
+        let other = files_commit(&r, &[base], &[("a.rs", Some(&lines("1", "m")))], "o").await;
+        landed_by(&r, other, "bo").await;
+        let landed = squash_land(&r, base, x1, true, "cy").await;
+        assert_eq!(
+            crate::tests::text(&r, landed, "a.rs").await.as_deref(),
+            Some(lines("x", "m").as_str())
+        );
+        assert_eq!(state(&r, &q0).await, (ReviewRequestState::Open, None));
+        assert_eq!(
+            state(&r, &q1).await,
+            (ReviewRequestState::Landed, Some(landed))
+        );
+    }
+
+    /// A squash whose tip was swept costs only that squash: in the same
+    /// land, a request that the server copy of a changeset below it closes
+    /// still closes.
+    #[tokio::test]
+    async fn a_squash_that_cannot_be_read_costs_only_itself() {
+        let r = repo();
+        let base = files_commit(&r, &[], &[("a.rs", Some("1\n"))], "base").await;
+        r.meta().cas_ref("main", None, Some(base)).await.unwrap();
+        // X, requested, then a branch on X squashed onto X.
+        let x = files_commit(&r, &[base], &[("x.rs", Some("x\n"))], "x").await;
+        let t = files_commit(&r, &[x], &[("t.rs", Some("t\n"))], "t").await;
+        let (qx, _) = r
+            .request_review(ask(x, "ada", &["rhea"]), None)
+            .await
+            .unwrap();
+        let (qt, _) = r
+            .request_review(ask(t, "eve", &["rhea"]), None)
+            .await
+            .unwrap();
+        let cs = crate::squash_skip_tests::squash_cs(&r, x, t, "squash").await;
+        let (s, _) = r.create_squash(cs, t, None).await.unwrap();
+        // Main moved: the land adds a copy of X and a copy of the squash.
+        let o = files_commit(&r, &[base], &[("o.rs", Some("o\n"))], "o").await;
+        landed_by(&r, o, "bo").await;
+        let landed = landed_by(&r, s, "cy").await;
+        assert_ne!(landed, s);
+        let x_copy = r.get_changeset(landed).await.unwrap().parents[0];
+        assert_eq!(r.rebased_origin(x_copy).await.unwrap(), Some(x));
+        // The branch was deleted and its tip swept before the close ran.
+        r.meta().delete_changesets(&[t], &[]).await.unwrap();
+        r.close_landed_review_requests("main", s, landed, Some("cy"), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            state(&r, &qx).await,
+            (ReviewRequestState::Landed, Some(x_copy))
+        );
+        assert_eq!(state(&r, &qt).await, (ReviewRequestState::Open, None));
     }
 }
