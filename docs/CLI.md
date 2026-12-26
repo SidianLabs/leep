@@ -35,7 +35,8 @@ URL you would give `--server`) in a new folder: `DIR`, else the last part of
 the URL's path (`https://leep.example.com/acme` makes `acme`; a URL with no
 path, or whose last part is no plain folder name, such as `con`, `NUL`,
 `COM1` or one ending in a dot, needs `DIR`). It runs `leep init`'s code: every file at the ref, or
-under each `--prefix PATH`, is downloaded into the folder and the blob
+under each `--prefix PATH`, or in profile NAME with `--profile NAME` (as
+`leep init --profile`, below), is downloaded into the folder and the blob
 cache, with the same batching, checks and retries. **History is not
 copied.** It stays on the server, which `log`, `show`, `cat`, `blame`,
 `commit`, `sync` and `land` read or write, so those exit 3 when it cannot be
@@ -284,7 +285,7 @@ wrong line is refused naming its line. Groups may not take each other in in a ci
 may be 64 KiB (a larger one is refused before it is downloaded), with 128 groups, and a profile 2048 paths. Every profile
 also holds `.leepprofiles` and `.leepignore`.
 
-- `leep init --profile NAME` holds profile NAME as the ref has it, with any
+- `leep init --profile NAME` (and `leep clone --profile NAME`) holds profile NAME as the ref has it, with any
   `--prefix` paths beside it. `leep checkout REV --profile NAME` switches
   to it, keeping the paths added beside the profile before
   (`--add-prefix` adds more); `--full` holds the whole repository again,
