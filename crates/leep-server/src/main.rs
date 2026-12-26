@@ -238,6 +238,13 @@ struct Args {
     /// --blame-max-bytes.
     #[arg(long, env = "LEEP_BLAME_MAX_LINES", default_value_t = leep_derive::BlameLimits::LINES)]
     blame_max_lines: usize,
+    /// Memory blame replays may reserve at once, in bytes (ADR 0065); 0
+    /// turns the budget off. A replay estimated past 16 MiB reserves its
+    /// estimate first: a detached blame waits for it (giving its `blame`
+    /// read permit back meanwhile), one run in its request is refused with
+    /// 503, and the warmer skips the file.
+    #[arg(long, env = "LEEP_BLAME_MEMORY", default_value_t = 1 << 30)]
+    blame_memory: u64,
     /// Bytes of open review refs' changed paths kept in memory for overlap
     /// notices (ADR 0140): a land on a `review/` ref hears of others that
     /// change its files. Least recently used refs go first; a ref not held
@@ -2379,7 +2386,13 @@ fn check_settings(args: &Args) -> anyhow::Result<()> {
             }
             return Ok(());
         }
-        Some(Cmd::CompactChangesets { .. } | Cmd::Notes { .. }) => false,
+        // These two read only metadata (`repair::open_meta_only`).
+        Some(
+            Cmd::CompactChangesets { .. }
+            | Cmd::Notes { .. }
+            | Cmd::IndexReviews(_)
+            | Cmd::IndexSquashHolds(_),
+        ) => false,
         Some(
             Cmd::Gc { .. }
             | Cmd::Repack(_)
@@ -2387,9 +2400,7 @@ fn check_settings(args: &Args) -> anyhow::Result<()> {
             | Cmd::Verify(_)
             | Cmd::Repair(_)
             | Cmd::Backup(_)
-            | Cmd::UpgradeIndex(_)
-            | Cmd::IndexReviews(_)
-            | Cmd::IndexSquashHolds(_),
+            | Cmd::UpgradeIndex(_),
         ) => true,
     };
     let meta = args.default_stores.meta && !std::path::Path::new("./leep-data/meta.db").exists();
@@ -2770,12 +2781,12 @@ async fn run() -> anyhow::Result<()> {
         Some(Cmd::UpgradeIndex(u)) => {
             std::process::exit(upgrade_cli::run_upgrade_index(&args.meta, &args.blobs, u).await)
         }
-        Some(Cmd::IndexReviews(a)) => std::process::exit(
-            index_reviews_cli::run_index_reviews(&args.meta, &args.blobs, a).await,
-        ),
-        Some(Cmd::IndexSquashHolds(a)) => std::process::exit(
-            index_squash_holds_cli::run_index_squash_holds(&args.meta, &args.blobs, a).await,
-        ),
+        Some(Cmd::IndexReviews(a)) => {
+            std::process::exit(index_reviews_cli::run_index_reviews(&args.meta, a).await)
+        }
+        Some(Cmd::IndexSquashHolds(a)) => {
+            std::process::exit(index_squash_holds_cli::run_index_squash_holds(&args.meta, a).await)
+        }
         Some(cmd) => return run_command(cmd),
         None => {}
     }
@@ -2876,7 +2887,8 @@ async fn run() -> anyhow::Result<()> {
         .with_land_conflicts(land_conflicts(&args))
         .with_lazy_create_trees(args.lazy_create_trees == Switch::On)
         .with_blame_tracking(args.warm_blame_paths)
-        .with_blame_limits(args.blame_max_bytes, args.blame_max_lines);
+        .with_blame_limits(args.blame_max_bytes, args.blame_max_lines)
+        .with_blame_memory(args.blame_memory);
     if args.sessions == Switch::Off {
         repo = repo.with_coord(None);
     }
@@ -3168,6 +3180,7 @@ async fn run() -> anyhow::Result<()> {
         "creates' tree nodes (ADR 0069)"
     );
     let events = repo.clone();
+    let blames = repo.clone();
     let mut app = leep_server::router_with_read_classes(
         repo,
         args.max_body_bytes,
@@ -3215,6 +3228,8 @@ async fn run() -> anyhow::Result<()> {
             app,
             async move {
                 shutdown_signal().await;
+                // Blames waiting for memory end, so their connections close.
+                blames.stop_blame_waits();
                 leep_server::sessions::stop_events(&events).await;
                 if let Some(l) = releasing {
                     l.shutdown().await;
@@ -3233,6 +3248,7 @@ async fn run() -> anyhow::Result<()> {
         app,
         async move {
             shutdown_signal().await;
+            blames.stop_blame_waits();
             leep_server::sessions::stop_events(&events).await;
             stopping.shutdown().await;
             if let Some(l) = releasing {

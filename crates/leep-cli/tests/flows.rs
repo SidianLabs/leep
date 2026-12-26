@@ -1435,26 +1435,26 @@ fn branch_create_switch_land_and_delete() {
 
     // Create at the base; a second create and bad names are refused.
     assert_eq!(
-        branch::branch(&ctx, &branch_args("feature", None)).unwrap(),
+        branch::branch(&mut ctx, &branch_args("feature", None)).unwrap(),
         0
     );
     assert_eq!(ref_of(&mock, "feature"), Some(base));
-    let e = msg(branch::branch(&ctx, &branch_args("feature", None)).unwrap_err());
+    let e = msg(branch::branch(&mut ctx, &branch_args("feature", None)).unwrap_err());
     assert_eq!(e, "branch feature already exists");
     for bad in ["a..b", "x.lock", "with space"] {
         assert!(
-            branch::branch(&ctx, &branch_args(bad, None)).is_err(),
+            branch::branch(&mut ctx, &branch_args(bad, None)).is_err(),
             "{bad}"
         );
         assert_eq!(ref_of(&mock, bad), None);
     }
-    let e = msg(branch::branch(&ctx, &branch_args("tags/x", None)).unwrap_err());
+    let e = msg(branch::branch(&mut ctx, &branch_args("tags/x", None)).unwrap_err());
     assert!(e.contains("leep tag"), "{e}");
-    let e = missing(branch::branch(&ctx, &branch_args("x", Some("nope"))).unwrap_err());
+    let e = missing(branch::branch(&mut ctx, &branch_args("x", Some("nope"))).unwrap_err());
     assert!(e.contains("unknown revision"), "{e}");
     assert_eq!(
         branch::branch(
-            &ctx,
+            &mut ctx,
             &BranchArgs {
                 name: None,
                 ..branch_args("", None)
@@ -1501,26 +1501,29 @@ fn branch_create_switch_land_and_delete() {
     assert_eq!(ref_of(&mock, "main"), Some(base));
 
     // Merged into the target: `-d` works. The target itself never deletes.
-    branch::branch(&ctx, &branch_args("old", Some(&base.to_string()))).unwrap();
-    assert_eq!(branch::branch(&ctx, &delete_args("old", false)).unwrap(), 0);
+    branch::branch(&mut ctx, &branch_args("old", Some(&base.to_string()))).unwrap();
+    assert_eq!(
+        branch::branch(&mut ctx, &delete_args("old", false)).unwrap(),
+        0
+    );
     assert_eq!(ref_of(&mock, "old"), None);
-    let e = msg(branch::branch(&ctx, &delete_args("feature", true)).unwrap_err());
+    let e = msg(branch::branch(&mut ctx, &delete_args("feature", true)).unwrap_err());
     assert!(e.contains("target"), "{e}");
-    let e = missing(branch::branch(&ctx, &delete_args("gone", false)).unwrap_err());
+    let e = missing(branch::branch(&mut ctx, &delete_args("gone", false)).unwrap_err());
     assert!(e.contains("does not exist"), "{e}");
 
     // Back on main, `feature` holds unmerged work: `-d` refuses, `-D` deletes.
     branch::switch(&mut ctx, &switch_args("main", false, None)).unwrap();
     assert_eq!(read(&ctx, "a.txt"), "a\n");
-    let e = msg(branch::branch(&ctx, &delete_args("feature", false)).unwrap_err());
+    let e = msg(branch::branch(&mut ctx, &delete_args("feature", false)).unwrap_err());
     assert!(e.contains("not fully merged") && e.contains("-D"), "{e}");
     assert_eq!(ref_of(&mock, "feature"), Some(work));
     assert_eq!(
-        branch::branch(&ctx, &delete_args("feature", true)).unwrap(),
+        branch::branch(&mut ctx, &delete_args("feature", true)).unwrap(),
         0
     );
     assert_eq!(ref_of(&mock, "feature"), None);
-    let e = msg(branch::branch(&ctx, &delete_args("main", true)).unwrap_err());
+    let e = msg(branch::branch(&mut ctx, &delete_args("main", true)).unwrap_err());
     assert!(e.contains("target"), "{e}");
 }
 
@@ -1636,7 +1639,7 @@ fn switch_notes_only_a_base_nothing_reaches() {
     assert!(text.contains(&format!("leep checkout {local}")), "{text}");
     assert!(text.contains("local"), "{text}");
     assert!(list(true).contains(&local.to_string()));
-    branch::branch(&ctx, &branch_args("kept", Some(&local.to_string()))).unwrap();
+    branch::branch(&mut ctx, &branch_args("kept", Some(&local.to_string()))).unwrap();
     assert!(!list(false).contains(&local.to_string()));
 }
 
@@ -1773,7 +1776,7 @@ fn tags_are_created_listed_resolved_and_deleted() {
     assert_eq!(ref_of(&mock, "tags/v1"), ref_of(&mock, "tags/v2"));
 
     // A tag is not a branch.
-    let e = msg(branch::branch(&ctx, &delete_args("tags/v1", true)).unwrap_err());
+    let e = msg(branch::branch(&mut ctx, &delete_args("tags/v1", true)).unwrap_err());
     assert!(e.contains("leep tag -d v1"), "{e}");
     let e = msg(branch::switch(&mut ctx, &switch_args("tags/v1", false, None)).unwrap_err());
     assert!(e.contains("is a tag"), "{e}");
@@ -1783,9 +1786,9 @@ fn tags_are_created_listed_resolved_and_deleted() {
 fn branch_and_tag_need_a_base_or_a_rev() {
     let mock = Mock::start();
     let (wc_dir, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-    let ctx = init_wc(&mock, wc_dir.path(), cache.path(), &[]).unwrap();
+    let mut ctx = init_wc(&mock, wc_dir.path(), cache.path(), &[]).unwrap();
     assert!(ctx.wc.state.base.is_none());
-    let e = msg(branch::branch(&ctx, &branch_args("x", None)).unwrap_err());
+    let e = msg(branch::branch(&mut ctx, &branch_args("x", None)).unwrap_err());
     assert!(e.contains("no base"), "{e}");
     let e = msg(branch::tag(&ctx, &tag_args("x", None, false)).unwrap_err());
     assert!(e.contains("no base"), "{e}");

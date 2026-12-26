@@ -184,7 +184,7 @@ mod verify_lazy_tests;
 mod write_batch_tests;
 
 pub use blame::BlameLimits;
-pub use blame_flight::BlameHold;
+pub use blame_flight::{BlameHold, GiveBack};
 /// The comment lexer, public only so the fuzz harness can check it directly.
 #[doc(hidden)]
 pub use comments::{strip_comments, strip_comments_unchecked};

@@ -7,12 +7,12 @@ use std::path::{Path, PathBuf};
 
 use clap::Args;
 
-use super::init::{head_of, make_in, Made};
+use super::init::{head_of, make_in, profile_paths, Made};
 use super::print_json;
 use crate::cache::Cache;
 use crate::client::Client;
 use crate::error::{CliError, ErrorKind, Result};
-use crate::fmt::{plural, short};
+use crate::fmt::{one_line, plural, short};
 use crate::state::WorkCopy;
 use leep_core::{outln, ChangesetId};
 
@@ -36,6 +36,10 @@ pub struct CloneArgs {
     /// the whole repository.
     #[arg(long = "prefix")]
     pub prefixes: Vec<String>,
+    /// Hold and follow profile NAME of the ref's `.leepprofiles`, as `leep
+    /// init --profile` does; `--prefix` paths are kept beside it.
+    #[arg(long, value_name = "NAME")]
+    pub profile: Option<String>,
 }
 
 /// What every human-readable clone says after it lists what it wrote.
@@ -63,13 +67,20 @@ pub fn run(
     // Asked before anything is written, so an unreachable server or a wrong
     // ref leaves the disk as it was.
     let (target_ref, head) = pick_ref(&client, args.target_ref.as_deref())?;
+    let (prefixes, follow) = profile_paths(
+        &client,
+        &target_ref,
+        head,
+        args.profile.as_deref(),
+        &args.prefixes,
+    )?;
     let fill = |into: &Path| {
         make_in(
             client,
             &server,
             &target_ref,
-            &args.prefixes,
-            (None, Vec::new()),
+            &prefixes,
+            follow,
             into,
             None,
             cache.clone(),
@@ -104,7 +115,8 @@ pub fn run(
             "target_ref": target_ref,
             "base": base,
             "written": written,
-            "prefixes": args.prefixes,
+            "prefixes": prefixes,
+            "profile": args.profile,
             "inside_working_copy": outer,
         }))?;
         return Ok(0);
@@ -116,7 +128,7 @@ pub fn run(
             root.display(),
             short(id),
             plural(written, "file"),
-            under(&args.prefixes),
+            under(&prefixes, args.profile.as_deref()),
         ),
         None => outln!(
             "Cloned {server} into {}: ref {target_ref} does not exist yet, so there are no \
@@ -128,11 +140,12 @@ pub fn run(
     Ok(0)
 }
 
-fn under(prefixes: &[String]) -> String {
+fn under(prefixes: &[String], profile: Option<&str>) -> String {
+    let by = profile.map_or(String::new(), |p| format!(" (profile {})", one_line(p)));
     if prefixes.is_empty() {
-        String::new()
+        by
     } else {
-        format!(" under {}", prefixes.join(", "))
+        format!(" under {}{by}", prefixes.join(", "))
     }
 }
 
