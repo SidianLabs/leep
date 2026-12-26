@@ -2475,7 +2475,12 @@ a second kind of mutable state beside refs, behind its own trait,
   answer, each side in one batched read, until 40 ms of the land's 50 ms,
   or 500 ms for the GET; a file not compared counts, and a ref left with
   no file gives its place to the next).
-  `GET /v1/refs/{name}/overlaps` answers the same from the cache.
+  `GET /v1/refs/{name}/overlaps` answers the same from the cache, and
+  `GET /v1/review-refs?path=p` (`leep who <path>`) names the open review
+  refs whose cached paths reach `p`, by the same rules but comparing up
+  to 1,000 files, counting the refs it could not name (past its limit,
+  not reached in 500 ms, or failed) and the large refs whose cut may hide
+  files there.
 - **Context packs** ([ADR 0097](adr/0097-context-pack.md)). `POST
   /v1/context {task, paths?, ref?, session?, task_key?, budget_bytes?}`
   answers, with no model, what the server already has on a task: files

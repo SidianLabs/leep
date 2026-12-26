@@ -172,6 +172,8 @@ mod ref_move_rescue_tests;
 #[cfg(test)]
 mod review_overlaps_tests;
 #[cfg(test)]
+mod review_refs_tests;
+#[cfg(test)]
 mod scope_maint_tests;
 #[cfg(test)]
 mod scope_tests;

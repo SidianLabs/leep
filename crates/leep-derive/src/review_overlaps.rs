@@ -17,8 +17,11 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
-use leep_core::api::{Notice, NoticeText, ReviewOverlapsResponse, REVIEW_REF_NOTICE};
-use leep_core::{ChangesetId, FileKind, Hash, RepoPath, Result};
+use leep_core::api::{
+    Notice, NoticeText, ReviewOverlapsResponse, ReviewRefEntry, ReviewRefsResponse,
+    REVIEW_REF_NOTICE,
+};
+use leep_core::{ChangesetId, Error, FileKind, Hash, RepoPath, Result};
 
 use crate::blame_warm::WarmGate;
 use crate::Repo;
@@ -52,6 +55,16 @@ pub const fn compare_window(budget: Duration) -> Duration {
 /// How long `GET /v1/refs/{name}/overlaps` compares, from when the answer
 /// began: no land waits for it, but `leep status` gives it 2 s.
 pub const GET_COMPARE_WINDOW: Duration = Duration::from_millis(500);
+/// Refs `GET /v1/review-refs` names unless asked for fewer.
+pub const DEFAULT_REVIEW_REFS: usize = 20;
+/// Answers of `GET /v1/review-refs` kept per (path, ref head, default
+/// head); past it they are all dropped.
+const MAX_NAMED: usize = 4_096;
+/// Files one kept answer may hold; a larger one is worked out each time.
+pub const MAX_NAMED_FILES: usize = 64;
+/// Files `GET /v1/review-refs` compares with the default ref's head per
+/// answer, within its [`GET_COMPARE_WINDOW`].
+pub const REFS_COMPARED: usize = 1_000;
 /// Background computations at once.
 pub const WORKERS: usize = 2;
 /// Refs waiting for the background; more are dropped and asked for again
@@ -93,6 +106,8 @@ struct Settings {
     budget: Duration,
     /// Changed paths read and kept per ref.
     max_paths: usize,
+    /// Files `GET /v1/review-refs` compares per answer.
+    refs_compared: usize,
 }
 
 /// The cache and background queue, shared by a repository's clones.
@@ -125,7 +140,15 @@ pub(crate) struct State {
     shown: HashMap<String, u64>,
     /// Heads whose paths could not be read, logged once each.
     failed: HashSet<(String, ChangesetId)>,
+    /// `GET /v1/review-refs`'s answer per (path, ref head, default head),
+    /// for every caller: the ref's files there the default ref has
+    /// otherwise, or `None` when the default ref holds the ref.
+    pub(crate) named: HashMap<NamedKey, Option<Arc<[String]>>>,
 }
+
+/// (path, ref head, default ref head): what a `GET /v1/review-refs` answer
+/// about one ref is kept by.
+pub(crate) type NamedKey = (String, ChangesetId, ChangesetId);
 
 #[derive(Clone)]
 pub(crate) struct Entry {
@@ -137,6 +160,9 @@ pub(crate) struct Entry {
     actor: Option<String>,
     /// When, in unix seconds.
     moved_at: i64,
+    /// Its paths were cut at the limit: past the last one kept, nothing
+    /// is known.
+    cut: bool,
     bytes: usize,
     used: u64,
 }
@@ -148,6 +174,23 @@ enum Still {
     Skip,
     /// The default ref holds it.
     Held,
+}
+
+/// What [`Repo::changes_path`] found about one ref.
+enum Checked {
+    /// Open, with these files there that the caller may read and the
+    /// default ref has otherwise, `uncompared` of them not compared.
+    Open { files: Vec<String>, uncompared: u64 },
+    /// Every file there is as on the default ref.
+    Same,
+    /// The default ref holds it.
+    Held,
+    /// None of its files there may the caller read.
+    Unreadable,
+    /// Its check failed.
+    Failed,
+    /// It moved since the listing.
+    Moved,
 }
 
 #[derive(Clone)]
@@ -169,6 +212,7 @@ impl ReviewOverlaps {
             limit,
             budget: LAND_BUDGET,
             max_paths: MAX_PATHS,
+            refs_compared: REFS_COMPARED,
         })
     }
 
@@ -234,6 +278,18 @@ impl ReviewOverlaps {
         metrics::gauge!("leep_review_overlaps_cache_entries").set(st.entries.len() as f64);
     }
 
+    fn named(&self, key: &NamedKey) -> Option<Option<Arc<[String]>>> {
+        self.state.lock().unwrap().named.get(key).cloned()
+    }
+
+    fn remember(&self, key: NamedKey, files: Option<Arc<[String]>>) {
+        let mut st = self.state.lock().unwrap();
+        if st.named.len() >= MAX_NAMED {
+            st.named.clear();
+        }
+        st.named.insert(key, files);
+    }
+
     /// Whether this is the first failure seen for `name` at `head`.
     fn first_failure(&self, name: &str, head: ChangesetId) -> bool {
         let mut st = self.state.lock().unwrap();
@@ -273,6 +329,19 @@ fn shared(a: &[String], b: &[String]) -> Vec<String> {
     small
         .iter()
         .filter(|p| large.binary_search(p).is_ok())
+        .cloned()
+        .collect()
+}
+
+/// The paths of sorted `paths` that are `path` or below it. They all sort
+/// between `path` and `path` + `0`, the character after `/`.
+fn at_or_below(paths: &[String], path: &str) -> Vec<String> {
+    let past = format!("{path}0");
+    let start = paths.partition_point(|p| p.as_str() < path);
+    paths[start..]
+        .iter()
+        .take_while(|p| p.as_str() < past.as_str())
+        .filter(|p| p.as_str() == path || p.strip_prefix(path).is_some_and(|r| r.starts_with('/')))
         .cloned()
         .collect()
 }
@@ -322,6 +391,15 @@ impl Repo {
     pub(crate) fn with_review_overlap_max_paths(mut self, n: usize) -> Self {
         let mut s = self.review_overlaps.settings;
         s.max_paths = n;
+        self.review_overlaps = Arc::new(ReviewOverlaps::with(s));
+        self
+    }
+
+    /// Compare at most `n` files per `GET /v1/review-refs` answer.
+    #[cfg(test)]
+    pub(crate) fn with_review_refs_compared(mut self, n: usize) -> Self {
+        let mut s = self.review_overlaps.settings;
+        s.refs_compared = n;
         self.review_overlaps = Arc::new(ReviewOverlaps::with(s));
         self
     }
@@ -408,6 +486,193 @@ impl Repo {
             notices,
             pending,
         })
+    }
+
+    /// `GET /v1/review-refs?path=p`: the open review refs that change
+    /// `path` or a path below it, the most recently moved first, by the
+    /// rules of the overlap notices. Only refs already worked out are
+    /// looked at; the others are queued and the answer says `pending`.
+    /// Refs are checked, past `limit` too, until [`GET_COMPARE_WINDOW`]
+    /// after the answer began; open refs past `limit`, refs not reached
+    /// and refs whose check failed are counted in `more`, never named
+    /// unchecked.
+    pub async fn review_refs_for(
+        &self,
+        path: &str,
+        limit: Option<usize>,
+        principal: Option<&str>,
+    ) -> Result<ReviewRefsResponse> {
+        let until = Instant::now() + GET_COMPARE_WINDOW;
+        let path = path.trim_matches('/');
+        if path.is_empty() {
+            return Err(Error::Invalid(
+                "review refs: name a file or directory in `path`".into(),
+            ));
+        }
+        RepoPath::new(path)?;
+        let limit = limit.unwrap_or(DEFAULT_REVIEW_REFS).clamp(1, MAX_REFS);
+        let mut out = ReviewRefsResponse::default();
+        if self.review_overlaps.settings.limit == 0 {
+            return Ok(out);
+        }
+        let cache = &self.review_overlaps;
+        let refs = self.meta().list_refs().await?;
+        let now = now_secs();
+        let past = format!("{path}0");
+        let mut candidates = Vec::new();
+        let mut missing = 0;
+        for (r, h) in &refs {
+            if !self.overlaps_apply(r) {
+                continue;
+            }
+            let Some(e) = cache.get(r, *h) else {
+                missing += 1;
+                self.queue_review_ref(r);
+                continue;
+            };
+            let View::Paths(paths) = &e.view else {
+                continue;
+            };
+            if now - e.moved_at > RECENT_SECS {
+                continue;
+            }
+            // A ref or file the caller may not read is not counted either:
+            // a count would tell that it exists.
+            let readable =
+                |p: &str| crate::reads::may_read(principal, crate::reads::ReadAt::Ref(r), p);
+            // Paths past the last one kept may be at or below `path`.
+            let hides = e.cut && paths.last().is_some_and(|l| l.as_str() < past.as_str());
+            let under = at_or_below(paths, path);
+            if under.iter().any(|p| readable(p)) {
+                candidates.push((r.as_str(), *h, under, hides, e));
+            } else if hides && readable(path) {
+                out.cut += 1;
+            }
+        }
+        if missing > 0 {
+            metrics::counter!("leep_review_overlaps_misses_total").increment(missing);
+        }
+        out.pending = missing > 0;
+        candidates.sort_by(|a, b| b.4.moved_at.cmp(&a.4.moved_at).then(a.0.cmp(b.0)));
+        let default_head = self.meta().get_ref(self.default_ref()).await?;
+        let mut compare = Compare {
+            left: self.review_overlaps.settings.refs_compared,
+            until,
+            on_default: HashMap::new(),
+        };
+        let mut rest = candidates.into_iter();
+        for (r, h, under, hides, e) in rest.by_ref() {
+            let (actor, moved_at) = (e.actor.clone(), e.moved_at);
+            let check =
+                self.changes_path(r, h, e, under, path, default_head, principal, &mut compare);
+            // A check whose answer is known (cached) is taken even past the
+            // time: polled once before the deadline is looked at.
+            match tokio::time::timeout_at(until, check).await {
+                Ok(Checked::Open { files, uncompared }) => {
+                    out.cut += u64::from(hides);
+                    if out.refs.len() < limit {
+                        out.refs.push(ReviewRefEntry {
+                            name: r.to_string(),
+                            head: h,
+                            actor,
+                            moved_at,
+                            count: u64::try_from(files.len()).unwrap_or(u64::MAX),
+                            paths: files.into_iter().take(PATHS_PER_NOTICE).collect(),
+                            uncompared,
+                            cut: hides,
+                        });
+                    } else {
+                        out.more += 1;
+                    }
+                }
+                // Its kept files are as on the default ref, but a cut may
+                // hide others.
+                Ok(Checked::Same) => out.cut += u64::from(hides),
+                Ok(Checked::Held | Checked::Unreadable) => {}
+                Ok(Checked::Failed) => out.more += 1,
+                Ok(Checked::Moved) => out.pending = true,
+                Err(_) => {
+                    out.more += 1;
+                    break;
+                }
+            }
+        }
+        out.more += rest.len() as u64;
+        Ok(out)
+    }
+
+    /// What open ref `r`, cached at `h` as `e`, does to the files at or
+    /// below `path` (`under`, from the cache, not filtered for the
+    /// caller): the ones the default ref has otherwise, of those the
+    /// caller may read. The answer before that filter is kept per (path,
+    /// head, default head) once every file was compared and while it holds
+    /// at most [`MAX_NAMED_FILES`], so one caller's answer is never another's.
+    #[allow(clippy::too_many_arguments)]
+    async fn changes_path(
+        &self,
+        r: &str,
+        h: ChangesetId,
+        e: Entry,
+        under: Vec<String>,
+        path: &str,
+        default_head: Option<ChangesetId>,
+        principal: Option<&str>,
+        compare: &mut Compare,
+    ) -> Checked {
+        let cache = &self.review_overlaps;
+        let shown = |files: &[String], not: &[String]| -> Checked {
+            let readable =
+                |p: &String| crate::reads::may_read(principal, crate::reads::ReadAt::Ref(r), p);
+            if !under.iter().any(readable) {
+                return Checked::Unreadable;
+            }
+            let not: HashSet<&String> = not.iter().collect();
+            let files: Vec<String> = files.iter().filter(|p| readable(p)).cloned().collect();
+            if files.is_empty() {
+                return Checked::Same;
+            }
+            let uncompared = files.iter().filter(|p| not.contains(p)).count();
+            Checked::Open {
+                files,
+                uncompared: u64::try_from(uncompared).unwrap_or(u64::MAX),
+            }
+        };
+        let Some(d) = default_head else {
+            return shown(&under, &under);
+        };
+        let key = (path.to_string(), h, d);
+        if let Some(known) = cache.named(&key) {
+            return match known {
+                None => Checked::Held,
+                Some(files) => shown(&files, &[]),
+            };
+        }
+        match self.held_or_moved(r, h, Some(d)).await {
+            Ok(Still::Open) => {}
+            Ok(Still::Skip) => return Checked::Moved,
+            Ok(Still::Held) => {
+                cache.insert(
+                    r,
+                    Entry {
+                        view: View::Quiet,
+                        ..e
+                    },
+                );
+                cache.remember(key, None);
+                return Checked::Held;
+            }
+            Err(err) => {
+                if cache.first_failure(r, h) {
+                    tracing::warn!(target: "leep::review_overlaps", name = %r, error = %err, "ref left out");
+                }
+                return Checked::Failed;
+            }
+        }
+        let (files, not) = self.not_on_default(under.clone(), h, d, compare).await;
+        if not.is_empty() && files.len() <= MAX_NAMED_FILES {
+            cache.remember(key, Some(files.clone().into()));
+        }
+        shown(&files, &not)
     }
 
     /// The notices for `name` at `head`, and whether some refs were not
@@ -504,7 +769,7 @@ impl Repo {
                 }
                 let f = &mut found[i];
                 let both = std::mem::take(&mut f.both);
-                f.both = self.not_on_default(both, f.h, d, &mut compare).await;
+                f.both = self.not_on_default(both, f.h, d, &mut compare).await.0;
                 if f.both.is_empty() {
                     found.remove(i);
                 } else {
@@ -599,14 +864,15 @@ impl Repo {
     /// counts as equal) is the same at `h` and at `default_head`. Each side
     /// is read in one batch ([`Repo::files_at`]); the default ref's side is
     /// kept for the next ref. A path past `c.left`, a read that fails, or
-    /// one not done by `c.until` keeps its paths.
+    /// one not done by `c.until` keeps its paths; they are also answered
+    /// apart, as not compared.
     async fn not_on_default(
         &self,
         paths: Vec<String>,
         h: ChangesetId,
         default_head: ChangesetId,
         c: &mut Compare,
-    ) -> Vec<String> {
+    ) -> (Vec<String>, Vec<String>) {
         let take = paths.len().min(c.left);
         c.left -= take;
         let asked: Vec<RepoPath> = paths[..take]
@@ -614,10 +880,10 @@ impl Repo {
             .filter_map(|p| RepoPath::new(p.as_str()).ok())
             .collect();
         if asked.is_empty() || Instant::now() >= c.until {
-            return paths;
+            return (paths.clone(), paths);
         }
         let Some(theirs) = self.files_until(h, &asked, c.until).await else {
-            return paths;
+            return (paths.clone(), paths);
         };
         let need: Vec<RepoPath> = asked
             .iter()
@@ -626,22 +892,25 @@ impl Repo {
             .collect();
         if !need.is_empty() {
             let Some(got) = self.files_until(default_head, &need, c.until).await else {
-                return paths;
+                return (paths.clone(), paths);
             };
             c.on_default.extend(got);
         }
-        paths
-            .into_iter()
-            .filter(|p| {
-                let Ok(path) = RepoPath::new(p.as_str()) else {
-                    return true;
-                };
-                match (theirs.get(&path), c.on_default.get(&path)) {
-                    (Some(a), Some(b)) => a != b,
-                    _ => true,
+        let (mut left, mut not) = (Vec::new(), Vec::new());
+        for p in paths {
+            let same = RepoPath::new(p.as_str())
+                .ok()
+                .and_then(|path| Some(theirs.get(&path)? == c.on_default.get(&path)?));
+            match same {
+                Some(true) => {}
+                Some(false) => left.push(p),
+                None => {
+                    not.push(p.clone());
+                    left.push(p);
                 }
-            })
-            .collect()
+            }
+        }
+        (left, not)
     }
 
     /// Content and kind of `paths` at `id`, `None` for a path with no file;
@@ -683,6 +952,18 @@ impl Repo {
         if self.is_ancestor(h, head).await? || self.is_ancestor(head, h).await? {
             return Ok(Still::Skip);
         }
+        self.held_or_moved(r, h, default_head).await
+    }
+
+    /// Whether `r`, cached at `h`, is held by the default ref (directly
+    /// or, once the store knows every squash's holds, by a squash: ADR
+    /// 0129), has moved since, or is still open.
+    async fn held_or_moved(
+        &self,
+        r: &str,
+        h: ChangesetId,
+        default_head: Option<ChangesetId>,
+    ) -> Result<Still> {
         if let Some(d) = default_head {
             if self.merge_bases(d, h).await?.contains(&h) {
                 return Ok(Still::Held);
@@ -704,15 +985,19 @@ impl Repo {
             until,
             actor,
             moved_at,
+            cut: false,
             bytes: 0,
             used: 0,
         };
         match self.review_ref_view(name, head).await {
-            Ok((view, actor, moved_at, keep)) => {
+            Ok((view, actor, moved_at, keep, cut)) => {
                 metrics::counter!("leep_review_overlaps_computed_total").increment(1);
                 // An answer that holds only for now (no default ref yet)
                 // is used once and not kept.
-                entry(view, actor, moved_at, (!keep).then(now_secs))
+                Entry {
+                    cut,
+                    ..entry(view, actor, moved_at, (!keep).then(now_secs))
+                }
             }
             Err(err) => {
                 if self.review_overlaps.first_failure(name, head) {
@@ -729,21 +1014,21 @@ impl Repo {
         &self,
         name: &str,
         head: ChangesetId,
-    ) -> Result<(View, Option<String>, i64, bool)> {
+    ) -> Result<(View, Option<String>, i64, bool, bool)> {
         let last = self.meta().ref_log(Some(name), None, 1).await?;
         let (actor, moved_at) = match last.into_iter().next() {
             Some(l) if l.new == Some(head) => (l.actor, l.time),
             _ => (None, now_secs()),
         };
         if now_secs() - moved_at > RECENT_SECS {
-            return Ok((View::Quiet, actor, moved_at, true));
+            return Ok((View::Quiet, actor, moved_at, true, false));
         }
         let Some(default_head) = self.meta().get_ref(self.default_ref()).await? else {
-            return Ok((View::Quiet, actor, moved_at, false));
+            return Ok((View::Quiet, actor, moved_at, false, false));
         };
         let bases = self.merge_bases(default_head, head).await?;
         if bases.contains(&head) {
-            return Ok((View::Quiet, actor, moved_at, true));
+            return Ok((View::Quiet, actor, moved_at, true, false));
         }
         let fork = bases.first().copied();
         // One page, in path order: an unrelated or huge history is read
@@ -763,8 +1048,9 @@ impl Repo {
             .collect();
         paths.sort();
         paths.dedup();
+        let cut = page.next.is_some() || paths.len() > max;
         paths.truncate(max);
-        Ok((View::Paths(paths.into()), actor, moved_at, true))
+        Ok((View::Paths(paths.into()), actor, moved_at, true, cut))
     }
 
     /// Ask the background to work out `name` at its current head.

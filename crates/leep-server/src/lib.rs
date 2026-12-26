@@ -366,6 +366,7 @@ pub fn router_with_read_classes(
         .route("/v1/notes/{id}/report", post(notes::report))
         .route("/v1/notes/{id}/endorse", post(notes::endorse))
         .route("/v1/context", post(context::pack))
+        .route("/v1/review-refs", get(review_refs))
         .route("/v1/refs", get(list_refs))
         .route("/v1/refs/{*name}", get(get_ref).post(post_ref))
         .route("/v1/reflog", get(ref_log_all))
@@ -1496,6 +1497,24 @@ async fn get_ref(
 const CHECKS_SUFFIX: &str = "/checks";
 const CULPRITS_SUFFIX: &str = "/culprits";
 const OVERLAPS_SUFFIX: &str = "/overlaps";
+
+#[derive(serde::Deserialize)]
+struct ReviewRefsQuery {
+    #[serde(default)]
+    path: String,
+    limit: Option<usize>,
+}
+
+/// `GET /v1/review-refs?path=p` (ADR 0140): the open review refs that
+/// change `p`, for `leep who <path>`.
+async fn review_refs(
+    State(repo): S,
+    auth::MaybePrincipal(who): auth::MaybePrincipal,
+    Query(q): Query<ReviewRefsQuery>,
+) -> ApiResult<Json<leep_core::api::ReviewRefsResponse>> {
+    let who = who.as_ref().map(|p| p.name.as_str());
+    Ok(Json(repo.review_refs_for(&q.path, q.limit, who).await?))
+}
 
 /// Operations only the server itself may record: lands, the git import and
 /// promotions of known-good refs (ADR 0091).
