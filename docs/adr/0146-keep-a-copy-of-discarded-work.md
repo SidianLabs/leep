@@ -6,8 +6,8 @@ Date: 2026-12-26
 Several commands throw away uncommitted work that is in no commit and no
 stash: `restore PATH` and `restore --source`, the aborts of `merge`,
 `cherry-pick`, `revert` and `restack`, `resolve --ours|--theirs`,
-`checkout --force` and `reset --hard --force`; `workspace remove --force`
-throws away a whole working copy. Since "Discarded work is named" they say which paths go, but the bytes are
+`checkout --force`, `reset --hard --force` and `workspace remove --force`,
+which throws away a whole working copy. Since "Discarded work is named" they say which paths go, but the bytes are
 gone. `restore PATH` and the aborts need no flag, and agents run them
 freely. Only `apply` and overlay rollbacks kept anything, in
 `.leep/saved/<seconds>-<pid>/`, and `apply` deletes those copies when it
@@ -31,7 +31,9 @@ copy there could not be promised private or really deleted.
   write. If the copy cannot be made (a full disk, permissions, a link
   where a folder should be), the temporary folder goes and the command
   stops before it writes anything; its hint names `leep saved delete`
-  only when space ran out. There is no `--no-keep`.
+  only when space ran out. Only `workspace remove --force` has a
+  `--no-keep`, named in that hint, because people run it to free a full
+  disk.
 - A command that fails after its copy (a refused write, a full disk, a
   state it cannot save) names the copy with its error, on stderr and as
   `saved` in the `--json` error, next to `discarded`: whatever it fails
@@ -100,9 +102,26 @@ copy there could not be promised private or really deleted.
 - The store and `leep saved` land first, then the hooks in the
   discarding commands.
 
-## A later step: `workspace remove`
-`workspace remove --force` deletes a whole working copy, and is not yet
-covered: a later change keeps its edits and new files (and small ignored
-ones) before it removes anything, with `leep saved restore N --to DIR` to
-bring them back elsewhere, and gives it a `--no-keep`, the only one,
-because people run it to free a full disk.
+## `workspace remove`, a later step
+`workspace remove --force` deletes a whole working copy, so it keeps
+what exists only there before anything goes, in the working copy it runs
+in (under that one's lock, which the command otherwise does not take):
+the uncommitted edits and new files, and the files leep does not track
+(ignored, or outside a sparse copy's prefixes) up to 64 KiB, at most
+1,000, shallowest first. Build output and dependency folders are what that
+leaves out. What is not kept (larger or later untracked files, names that
+are not UTF-8, files over 64 MiB) is named on stderr before anything is
+removed, and the entry lists up to 1,000 of them. The manifest records the
+folder (FORMATS.md, `folder`), and `leep saved restore N --to DIR` writes
+the files into DIR, a new or empty folder outside `.leep` (inside a
+working copy they are new files there), never over a file. A manifest
+naming one path below another of the copy (a link `x` and a file `x/y`)
+is refused. Names are compared exactly, since `Build` beside `build/` is
+an honest copy where the disk keeps case; where it ignores case, `--to`
+makes links after files, so such a link fails as already there.
+- After the copy, the folder is moved out of sight and looked at again,
+  as without `--force`: a file changed since it was looked at puts the
+  folder back, naming the file and the entry already kept; run it again.
+  With `--no-keep` nothing is compared. The copies the removed workspace kept
+of its own work go with it: one line on stderr counts them before
+anything goes and says to bring them out with `--to` from inside it.

@@ -2818,7 +2818,10 @@ existing endpoint or field changed.
 file and a rename; a value past 999,999,999,999 is ignored). It is written as
 `.leep/saved/tmp-<pid>-<n>/` and renamed into place after its files are
 synced and its manifest written; a `tmp-*` folder left by a killed command
-is removed by the next one. `files/0001`, `files/0002`, ... hold the bytes
+is removed by the next one. An entry is deleted (by `leep saved delete` or
+by aging out) by renaming it to a `tmp-*` name first, then removing that,
+so an entry is whole or gone: what a failed removal leaves is a `tmp-*`
+folder, never a copy, and the next one tries again. `files/0001`, `files/0002`, ... hold the bytes
 (a link's target text for a link), in manifest order. `manifest.json`:
 
 | Field | Type | Meaning |
