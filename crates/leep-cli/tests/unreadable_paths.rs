@@ -380,3 +380,28 @@ fn a_folder_spelled_otherwise_that_cannot_be_listed_stops_status_where_case_fold
     assert!(err.contains("cannot look at"), "{err}");
     unlock(&wc.path("Sub"));
 }
+
+/// An ignore file is read whole: a line that is not UTF-8 (a Latin-1
+/// comment) is taken as it is and the rules below it hold, and a line that
+/// is not a pattern beside a good one only warns.
+#[test]
+fn every_rule_of_an_ignore_file_counts_whatever_its_other_lines() {
+    let wc = Wc::new(&[("a.txt", "a\n", R)], &[]);
+    fs::write(wc.path(".gitignore"), b"# caf\xe9\n.env\n").unwrap();
+    fs::write(wc.path(".leepignore"), "[z-a]\nbuild/\n").unwrap();
+    fs::write(wc.path(".env"), "SECRET=1\n").unwrap();
+    fs::create_dir_all(wc.path("build")).unwrap();
+    fs::write(wc.path("build/out.bin"), "o\n").unwrap();
+    fs::write(wc.path("a.txt"), "a, edited\n").unwrap();
+    let (out, err) = ok(wc.run(&["status"]));
+    assert!(!out.contains(".env") && !out.contains("build/"), "{out}");
+    assert!(
+        err.contains("warning: .leepignore has lines that are not patterns")
+            && err.contains("line 1:"),
+        "{err}"
+    );
+    assert!(!err.contains(".gitignore"), "{err}");
+    ok(wc.run(&["commit", "-m", "edit a"]));
+    let (out, _) = ok(wc.run(&["status"]));
+    assert!(!out.contains(".env") && !out.contains("build/"), "{out}");
+}

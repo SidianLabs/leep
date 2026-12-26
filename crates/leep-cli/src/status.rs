@@ -269,11 +269,10 @@ fn load_ignore(root: &Path) -> Result<Gitignore> {
             Err(e) if is_absent(&e) => continue,
             Err(e) => return Err(unreadable_ignore(name, &e.to_string())),
         }
-        if let Some(e) = b.add(&f) {
-            if e.is_io() {
-                return Err(unreadable_ignore(name, &e.to_string()));
-            }
-            warn_bad_patterns(name, &e);
+        match add_rules(&mut b, &f) {
+            Ok(bad) => warn_bad_patterns(name, &bad),
+            Err(e) if is_absent(&e) => {}
+            Err(e) => return Err(unreadable_ignore(name, &e.to_string())),
         }
     }
     b.build().map_err(|e| {
@@ -294,9 +293,31 @@ fn unreadable_ignore(name: &str, why: &str) -> crate::error::CliError {
     .with_hint(readable_hint(name))
 }
 
-/// Says once per run that an ignore file has lines that are not patterns.
-fn warn_bad_patterns(name: &str, e: &ignore::Error) {
+/// Adds the rules of the ignore file `f` to `b`, read whole, so only a
+/// real read error stops: `GitignoreBuilder::add` stops at the first line
+/// that is not UTF-8 and calls it one. Such a line is taken lossily, as
+/// the walk takes names, and a leading byte order mark is dropped, as
+/// `add` drops it. Each line that is not a pattern is left out, and
+/// returned as `line N: why`.
+fn add_rules(b: &mut GitignoreBuilder, f: &Path) -> std::io::Result<Vec<String>> {
+    let bytes = fs::read(f)?;
+    let text = String::from_utf8_lossy(&bytes);
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    let mut bad = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        if let Err(e) = b.add_line(Some(f.to_path_buf()), line) {
+            bad.push(format!("line {}: {e}", i + 1));
+        }
+    }
+    Ok(bad)
+}
+
+/// Says once per run which lines of an ignore file are not patterns.
+fn warn_bad_patterns(name: &str, bad: &[String]) {
     static SAID: std::sync::Mutex<Option<HashSet<String>>> = std::sync::Mutex::new(None);
+    if bad.is_empty() {
+        return;
+    }
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
     if said
         .get_or_insert_with(HashSet::new)
@@ -305,7 +326,7 @@ fn warn_bad_patterns(name: &str, e: &ignore::Error) {
         eprintln!(
             "warning: {name} has lines that are not patterns, left out (the other rules hold): \
              {}",
-            crate::fmt::one_line(&e.to_string())
+            crate::fmt::one_line(&bad.join("; "))
         );
     }
 }
@@ -670,7 +691,7 @@ fn outside_ignore(
         let f = wc.root.join(name);
         match fs::metadata(&f) {
             Ok(md) if md.is_file() => {
-                if b.add(f).is_some_and(|e| e.is_io()) {
+                if add_rules(&mut b, &f).is_err() {
                     unread = true;
                 }
                 continue;
