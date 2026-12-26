@@ -39,6 +39,7 @@ pub mod review;
 pub mod review_range;
 pub mod review_request;
 pub mod review_show;
+pub mod saved;
 pub mod search;
 pub mod session;
 pub mod squash;

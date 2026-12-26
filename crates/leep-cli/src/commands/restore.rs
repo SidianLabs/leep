@@ -4,7 +4,7 @@
 //! Every file is replaced through a temp file and rename, so a path is either
 //! untouched or fully restored. Only the paths printed are changed.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
@@ -32,6 +32,19 @@ pub struct RestoreArgs {
     /// `--source` has the path. Without it they are left alone.
     #[arg(long)]
     pub force: bool,
+    /// Discard files too large to keep a copy of (over 64 MiB) without one;
+    /// without it they stop the restore (ADR 0146).
+    #[arg(long)]
+    pub discard_unkept: bool,
+}
+
+/// Whether [`discard`] keeps a copy of what it throws away first (ADR
+/// 0146). There is no default: a stash, which saved the work on the server
+/// first, keeps none; every other caller must say.
+#[derive(Clone, Copy, Debug)]
+pub enum KeepFirst {
+    No,
+    Yes { discard_unkept: bool },
 }
 
 /// What a restore did, by path.
@@ -48,6 +61,47 @@ pub struct Discarded {
     /// content comes back, which the summary says.
     #[serde(skip)]
     pub were_deleted: usize,
+    /// The copy kept of what went (ADR 0146): its entry and the files not
+    /// kept. Left out when nothing was kept or named.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub saved: Option<serde_json::Value>,
+    #[serde(skip)]
+    pub saved_line: Option<String>,
+}
+
+impl Discarded {
+    fn note_kept(&mut self, kept: &crate::saved::Kept) {
+        if kept.entry.is_some() || !kept.not_kept.is_empty() {
+            self.saved = Some(kept.json());
+        }
+        self.saved_line = kept.line();
+    }
+}
+
+/// Keep a copy of `paths` before the first write of a restore, or nothing
+/// with [`KeepFirst::No`].
+pub(crate) fn keep_for(
+    ctx: &Ctx,
+    command: &'static str,
+    paths: Vec<(&str, crate::saved::Did)>,
+    keep: KeepFirst,
+) -> Result<crate::saved::Kept> {
+    let KeepFirst::Yes { discard_unkept } = keep else {
+        return Ok(crate::saved::Kept::default());
+    };
+    let k = crate::saved::Keeping {
+        command,
+        base: ctx.wc.state.base,
+        target: ctx.wc.state.base,
+        paths,
+        in_use: Vec::new(),
+    };
+    crate::saved::keep_first(
+        &ctx.wc.root,
+        &k,
+        crate::saved::Unkept::Refuse("--discard-unkept"),
+        discard_unkept,
+    )
 }
 
 /// True if `path` is `spec` or below it; the empty spec is the whole tree.
@@ -162,14 +216,24 @@ pub fn run(ctx: &mut Ctx, args: &RestoreArgs) -> Result<i32> {
                     }
                 }
             }
-            let mut done = discard(ctx, &picked, args.force, AGAIN)?;
+            let keep = KeepFirst::Yes {
+                discard_unkept: args.discard_unkept,
+            };
+            let mut done = discard(ctx, &picked, args.force, AGAIN, keep)?;
             done.were_deleted = picked
                 .iter()
                 .filter(|e| e.change == Change::Deleted && done.restored.contains(&e.path))
                 .count();
             done
         }
-        Some(rev) => from_source(ctx, rev, &specs, &st.entries, args.force)?,
+        Some(rev) => from_source(
+            ctx,
+            rev,
+            &specs,
+            &st.entries,
+            args.force,
+            args.discard_unkept,
+        )?,
     };
     report(ctx, &done, args.source.as_deref())?;
     Ok(0)
@@ -184,6 +248,7 @@ pub fn discard(
     entries: &[StatusEntry],
     remove_new: bool,
     again: &str,
+    keep: KeepFirst,
 ) -> Result<Discarded> {
     let mut done = Discarded::default();
     // Fetch first: a network failure must not leave a half-restored tree.
@@ -210,6 +275,20 @@ pub fn discard(
         .map(|e| e.path.as_str())
         .collect();
     in_the_way(&ctx.wc, &writes, &going, again)?;
+    // What this throws away, kept before the first write; a deleted file,
+    // with nothing to keep, is looked at again before its write too.
+    let throws: Vec<(&str, crate::saved::Did)> = entries
+        .iter()
+        .filter_map(|e| {
+            if ctx.wc.state.files.contains_key(&e.path) {
+                Some((e.path.as_str(), crate::saved::Did::Overwrote))
+            } else {
+                remove_new.then_some((e.path.as_str(), crate::saved::Did::Deleted))
+            }
+        })
+        .collect();
+    let kept = keep_for(ctx, "restore", throws, keep)?;
+    done.note_kept(&kept);
     // Removals first, so a folder they empty is gone before a file is
     // written where it stood.
     let mut order: Vec<&StatusEntry> = entries.iter().collect();
@@ -217,6 +296,8 @@ pub fn discard(
     let result = (|| -> Result<()> {
         for e in order {
             let abs = ctx.wc.abs_for_write(&e.path)?;
+            crate::materialize::test_hook::before_write(&e.path);
+            kept.check(&ctx.wc.root, &e.path)?;
             match ctx.wc.state.files.get(&e.path).cloned() {
                 Some(f) => {
                     clear_folder(&abs, &e.path)?;
@@ -264,6 +345,13 @@ pub(crate) struct Seen {
 }
 
 impl Seen {
+    fn of(f: &crate::state::FileState) -> Seen {
+        Seen {
+            content: f.content,
+            kind: f.kind,
+        }
+    }
+
     /// What [`on_disk`] says for a directory: content no file has.
     pub(crate) const DIR: Seen = Seen {
         content: Hash([0xff; 32]),
@@ -315,6 +403,35 @@ pub(crate) fn holds(disk: Option<Seen>, want: Option<(Hash, Option<FileKind>)>) 
             d.content == content && kind.is_none_or(|k| crate::materialize::same_kind(d.kind, k))
         }
         _ => false,
+    }
+}
+
+/// Whether a file read from disk as `disk` holds `want`, on a system that
+/// keeps file kinds or not ([`crate::materialize::same_kind_where`]).
+fn holds_where(disk: Seen, want: &FileInfo, keeps_kinds: bool) -> bool {
+    disk.content == want.content
+        && crate::materialize::same_kind_where(disk.kind, want.kind, keeps_kinds)
+}
+
+/// Whether `q`, a tracked path, is among a `--source` restore's paths:
+/// in the revision's files, or tracked within `specs`.
+fn candidates_has(
+    target: &BTreeMap<String, FileInfo>,
+    tracked: &BTreeMap<String, crate::state::FileState>,
+    specs: &[String],
+    q: &str,
+) -> bool {
+    target.contains_key(q) || (tracked.contains_key(q) && specs.iter().any(|s| within(q, s)))
+}
+
+/// Whether the disk (`now`, as [`on_disk`] gives it) still holds what a
+/// plan saw there (`seen`): a folder where nothing was seen passes, as
+/// `in_the_way` vetted it and only an empty one is removed.
+fn still(now: Option<Seen>, seen: Option<Seen>) -> bool {
+    match (now, seen) {
+        (Some(Seen::DIR), None) => true,
+        (now, Some(s)) if s != Seen::DIR => holds(now, Some((s.content, Some(s.kind)))),
+        (now, seen) => now == seen,
     }
 }
 
@@ -376,6 +493,7 @@ fn from_source(
     specs: &[String],
     entries: &[StatusEntry],
     force: bool,
+    discard_unkept: bool,
 ) -> Result<Discarded> {
     let id = ctx.remote().resolve(rev)?;
     let mut target: BTreeMap<String, FileInfo> = BTreeMap::new();
@@ -408,18 +526,74 @@ fn from_source(
         )
         .collect();
 
-    let mut plan: Vec<(String, Option<FileInfo>)> = Vec::new();
+    // Where the disk ignores case, a tracked file by its folded name: a
+    // path found on disk under another spelling of a tracked file is that
+    // file, not an ignored one.
+    let folded: HashMap<String, &str> = if crate::status::folds_case(&ctx.wc.root) {
+        ctx.wc
+            .state
+            .files
+            .keys()
+            .map(|q| (q.to_lowercase(), q.as_str()))
+            .collect()
+    } else {
+        HashMap::new()
+    };
+    // Each path with what the plan saw on disk, looked at again just
+    // before its write, and whether that holds work nothing else has.
+    let mut plan: Vec<(String, Option<FileInfo>, Option<Seen>, bool)> = Vec::new();
     let mut blocked = Vec::new();
+    // A folder there is checked by `in_the_way` below.
+    let look =
+        |p: &str| -> Result<Option<Seen>> { Ok(on_disk(&ctx.wc, p)?.filter(|d| *d != Seen::DIR)) };
     for p in candidates {
         let want = target.get(&p).cloned();
         let tracked = ctx.wc.state.files.get(&p);
         let entry = entry_of.get(p.as_str());
-        let now = match entry {
-            Some(e) if e.change == Change::Deleted => None,
-            Some(e) => e.now.as_ref().or(tracked),
-            None => tracked,
+        let other_spelling = folded
+            .get(&p.to_lowercase())
+            .copied()
+            .filter(|q| *q != p && tracked.is_none() && entry.is_none());
+        // What is there; whether writing over it loses work; whether that
+        // work is a new file (the user's only copy, refused without
+        // `--force`); and whether it was read from disk, not from status.
+        let (now, lost, new, from_disk) = match (entry, tracked, other_spelling) {
+            (Some(e), _, _) if e.change == Change::Deleted => (None, false, false, false),
+            // A conflicted path with nothing on disk: status has no `now`.
+            (Some(e), _, _) if e.now.is_none() => {
+                let d = look(&p)?;
+                (d, d.is_some(), d.is_some() && tracked.is_none(), true)
+            }
+            (Some(e), _, _) => (e.now.as_ref().map(Seen::of), true, tracked.is_none(), false),
+            (None, Some(t), _) => (Some(Seen::of(t)), false, false, false),
+            // That tracked file goes first in this restore, so nothing is
+            // there once it is gone.
+            (None, None, Some(q)) if candidates_has(&target, &ctx.wc.state.files, specs, q) => {
+                (None, false, false, false)
+            }
+            // Otherwise this write goes over that file, as status saw it.
+            (None, None, Some(q)) => match entry_of.get(q) {
+                Some(e) if e.change == Change::Deleted => {
+                    let d = look(&p)?;
+                    (d, d.is_some(), d.is_some(), true)
+                }
+                Some(e) => match &e.now {
+                    Some(n) => (Some(Seen::of(n)), true, false, false),
+                    None => {
+                        let d = look(&p)?;
+                        (d, d.is_some(), false, true)
+                    }
+                },
+                None => (ctx.wc.state.files.get(q).map(Seen::of), false, false, false),
+            },
+            // Neither tracked nor listed: an ignored file, if anything.
+            (None, None, None) => {
+                let d = look(&p)?;
+                (d, d.is_some(), d.is_some(), true)
+            }
         };
         let same = match (&want, now) {
+            (Some(w), Some(n)) if from_disk => holds_where(n, w, cfg!(unix)),
             (Some(w), Some(n)) => w.content == n.content && w.kind == n.kind,
             (None, None) => true,
             _ => false,
@@ -427,8 +601,7 @@ fn from_source(
         if same {
             continue;
         }
-        // A new file that `--source` would replace is the user's only copy.
-        if tracked.is_none() && now.is_some() {
+        if new {
             if want.is_none() {
                 continue;
             }
@@ -437,7 +610,7 @@ fn from_source(
                 continue;
             }
         }
-        plan.push((p, want));
+        plan.push((p, want, now, lost));
     }
     if !blocked.is_empty() {
         return Err(CliError::user(format!(
@@ -451,33 +624,54 @@ fn from_source(
     // files this restore removes, unchanged since the base.
     let going: HashSet<&str> = plan
         .iter()
-        .filter(|(p, w)| {
+        .filter(|(p, w, _, _)| {
             w.is_none() && ctx.wc.state.files.contains_key(p) && !entry_of.contains_key(p.as_str())
         })
-        .map(|(p, _)| p.as_str())
+        .map(|(p, _, _, _)| p.as_str())
         .collect();
     let writes: Vec<&str> = plan
         .iter()
-        .filter(|(_, w)| w.is_some())
-        .map(|(p, _)| p.as_str())
+        .filter(|(_, w, _, _)| w.is_some())
+        .map(|(p, _, _, _)| p.as_str())
         .collect();
     in_the_way(&ctx.wc, &writes, &going, AGAIN)?;
-    for (_, w) in &plan {
+    for (_, w, _, _) in &plan {
         if let Some(w) = w {
             ctx.cache.fetch(&ctx.client, &w.content)?;
         }
     }
     // Removals first, so a folder they empty is gone before a file is
     // written where it stood.
-    plan.sort_by_key(|(_, w)| w.is_some());
+    plan.sort_by_key(|(_, w, _, _)| w.is_some());
 
     let mut done = Discarded::default();
     // A path status saw changed, whose content is on disk, holds work this
     // write or removal throws away.
-    let lost = |p: &str| entry_of.get(p).is_some_and(|e| e.change != Change::Deleted);
+    let throws: Vec<(&str, crate::saved::Did)> = plan
+        .iter()
+        .filter(|(_, _, _, lost)| *lost)
+        .map(|(p, w, _, _)| {
+            let did = match w {
+                Some(_) => crate::saved::Did::Overwrote,
+                None => crate::saved::Did::Deleted,
+            };
+            (p.as_str(), did)
+        })
+        .collect();
+    let kept = keep_for(ctx, "restore", throws, KeepFirst::Yes { discard_unkept })?;
+    done.note_kept(&kept);
     let result = (|| -> Result<()> {
-        for (p, want) in &plan {
+        for (p, want, seen, lost) in &plan {
             let abs = ctx.wc.abs_for_write(p)?;
+            crate::materialize::test_hook::before_write(p);
+            kept.check(&ctx.wc.root, p)?;
+            if !still(on_disk(&ctx.wc, p)?, *seen) {
+                return Err(CliError::user(format!(
+                    "{} changed since it was looked at; it was not written over",
+                    crate::fmt::one_line(p)
+                ))
+                .with_hint("run the restore again, which looks at it anew"));
+            }
             match want {
                 Some(w) => {
                     let data = ctx.cache.get(&w.content).ok_or_else(|| {
@@ -492,7 +686,7 @@ fn from_source(
                     done.removed.push(p.clone());
                 }
             }
-            if lost(p) {
+            if *lost {
                 done.discarded.push(p.clone());
             }
             ctx.wc.state.conflicts.retain(|c| c != p);
@@ -670,6 +864,9 @@ fn report(ctx: &Ctx, d: &Discarded, source: Option<&str>) -> Result<()> {
     if let Some(line) = deleted_line(d.were_deleted) {
         outln!("{line}");
     }
+    if let Some(line) = &d.saved_line {
+        outln!("{line}");
+    }
     Ok(())
 }
 
@@ -692,6 +889,49 @@ fn deleted_line(n: usize) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An ignored file holding what `--source` would write is left alone
+    /// where the system keeps no executable bit, though the revision has
+    /// the file executable; where it keeps one, the bit is a difference.
+    /// A link found on disk matches only a link.
+    #[test]
+    fn a_file_read_from_disk_matches_by_content_and_same_kind() {
+        let h = Hash::of_blob(b"x\n");
+        let want = |kind| FileInfo {
+            path: leep_core::RepoPath::new("a").unwrap(),
+            content: h,
+            kind,
+            size: 2,
+        };
+        let seen = |kind| Seen { content: h, kind };
+        assert!(holds_where(
+            seen(FileKind::Regular),
+            &want(FileKind::Executable),
+            false
+        ));
+        assert!(!holds_where(
+            seen(FileKind::Regular),
+            &want(FileKind::Executable),
+            true
+        ));
+        // A link found there is a link; a plain file may hold a link's
+        // target where links are written as files.
+        assert!(!holds_where(
+            seen(FileKind::Symlink),
+            &want(FileKind::Regular),
+            false
+        ));
+        assert!(holds_where(
+            seen(FileKind::Executable),
+            &want(FileKind::Executable),
+            true
+        ));
+        let other = Seen {
+            content: Hash::of_blob(b"y\n"),
+            kind: FileKind::Regular,
+        };
+        assert!(!holds_where(other, &want(FileKind::Regular), false));
+    }
 
     /// A link to a folder found in a folder being cleared is not entered:
     /// clearing stops, and the link and what it points at are kept.

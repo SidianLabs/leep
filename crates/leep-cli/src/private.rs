@@ -232,6 +232,8 @@ pub fn writes(cmd: &Command) -> Option<&'static str> {
         Command::Merge(_) | Command::CherryPick(_) | Command::Revert(_) => None,
         // Reads a patch into the working files; it sends nothing.
         Command::Apply(_) => None,
+        // Local copies only: nothing goes to the server.
+        Command::Saved(_) => None,
         Command::Land(_) => Some("land"),
         Command::Sync(a) if !a.no_rebase => Some("sync"),
         Command::Sync(_) => None,

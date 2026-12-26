@@ -748,6 +748,7 @@ fn restore_args(paths: &[&str], source: Option<&str>, force: bool) -> RestoreArg
         paths: paths.iter().map(|s| s.to_string()).collect(),
         source: source.map(Into::into),
         force,
+        discard_unkept: false,
     }
 }
 
@@ -974,4 +975,53 @@ fn a_change_does_not_follow_onto_another_conflict_spelled_otherwise() {
     let mut left = ctx.wc.state.unresolved.clone();
     left.sort();
     assert_eq!(left, ["B.txt", "a.txt"]);
+}
+
+/// `restore --source` where the revision spells a tracked file otherwise
+/// (`Read.txt` tracked, `read.txt` in the revision): the path found on disk
+/// under the new spelling is the tracked file, which the restore removes
+/// first, so the new spelling is written whether the content is equal or
+/// not. An edit in the tracked file is kept and named once.
+#[test]
+fn restore_from_a_revision_takes_another_spelling_for_the_tracked_file() {
+    for (case, content, edit) in [
+        ("equal", "one\n", false),
+        ("different", "two\n", false),
+        ("edited", "two\n", true),
+    ] {
+        let mock = Mock::start();
+        let one = mock.seed(
+            None,
+            &[
+                ("Read.txt", "one\n", FileKind::Regular),
+                ("x.txt", "x\n", FileKind::Regular),
+            ],
+            &[],
+        );
+        mock.seed_on(
+            "b",
+            Some(one),
+            &[("read.txt", content, FileKind::Regular)],
+            &["Read.txt"],
+        );
+        let (dir, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let Some(mut ctx) = init_wc(&mock, dir.path(), cache.path()) else {
+            return;
+        };
+        if edit {
+            fs::write(dir.path().join("Read.txt"), "mine\n").unwrap();
+        }
+        restore::run(&mut ctx, &restore_args(&["."], Some("b"), false)).unwrap();
+        assert_eq!(names(dir.path()), ["read.txt", "x.txt"], "{case}");
+        assert_eq!(read(dir.path(), "read.txt"), content, "{case}");
+        let l = leep_cli::saved::list(dir.path()).unwrap();
+        if edit {
+            assert_eq!(l.entries.len(), 1, "{case}");
+            let m = l.entries[0].1.as_ref().unwrap();
+            let paths: Vec<&str> = m.files.iter().map(|f| f.path.as_str()).collect();
+            assert_eq!(paths, ["Read.txt"], "{case}");
+        } else {
+            assert!(l.entries.is_empty(), "{case}");
+        }
+    }
 }
