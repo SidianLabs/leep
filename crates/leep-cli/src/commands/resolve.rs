@@ -22,6 +22,7 @@ use crate::status::still_conflicted;
 use leep_core::outln;
 
 #[derive(Args, Debug)]
+#[command(group(clap::ArgGroup::new("side").args(["ours", "theirs"])))]
 pub struct ResolveArgs {
     /// Conflicted files or directories (relative to the current directory).
     #[arg(required = true)]
@@ -44,7 +45,7 @@ pub struct ResolveArgs {
     /// With `--ours` or `--theirs`: discard files too large to keep a copy
     /// of (over 64 MiB) without one; without it they stop the resolve
     /// (ADR 0146).
-    #[arg(long)]
+    #[arg(long, requires = "side")]
     pub discard_unkept: bool,
 }
 

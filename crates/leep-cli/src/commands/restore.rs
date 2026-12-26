@@ -94,6 +94,7 @@ pub(crate) fn keep_for(
         base: ctx.wc.state.base,
         target: ctx.wc.state.base,
         paths,
+        in_use: Vec::new(),
     };
     crate::saved::keep_first(
         &ctx.wc.root,
@@ -344,6 +345,13 @@ pub(crate) struct Seen {
 }
 
 impl Seen {
+    fn of(f: &crate::state::FileState) -> Seen {
+        Seen {
+            content: f.content,
+            kind: f.kind,
+        }
+    }
+
     /// What [`on_disk`] says for a directory: content no file has.
     pub(crate) const DIR: Seen = Seen {
         content: Hash([0xff; 32]),
@@ -395,6 +403,17 @@ pub(crate) fn holds(disk: Option<Seen>, want: Option<(Hash, Option<FileKind>)>) 
             d.content == content && kind.is_none_or(|k| crate::materialize::same_kind(d.kind, k))
         }
         _ => false,
+    }
+}
+
+/// Whether the disk (`now`, as [`on_disk`] gives it) still holds what a
+/// plan saw there (`seen`): a folder where nothing was seen passes, as
+/// `in_the_way` vetted it and only an empty one is removed.
+fn still(now: Option<Seen>, seen: Option<Seen>) -> bool {
+    match (now, seen) {
+        (Some(Seen::DIR), None) => true,
+        (now, Some(s)) if s != Seen::DIR => holds(now, Some((s.content, Some(s.kind)))),
+        (now, seen) => now == seen,
     }
 }
 
@@ -489,16 +508,23 @@ fn from_source(
         )
         .collect();
 
-    let mut plan: Vec<(String, Option<FileInfo>)> = Vec::new();
+    // Each path with what the plan saw on disk, looked at again just
+    // before its write.
+    let mut plan: Vec<(String, Option<FileInfo>, Option<Seen>)> = Vec::new();
     let mut blocked = Vec::new();
+    // Files status does not list and leep does not track (ignored ones),
+    // which this restore writes over: the user's only copy, like a new file.
+    let mut unlisted: HashSet<String> = HashSet::new();
     for p in candidates {
         let want = target.get(&p).cloned();
         let tracked = ctx.wc.state.files.get(&p);
         let entry = entry_of.get(p.as_str());
-        let now = match entry {
-            Some(e) if e.change == Change::Deleted => None,
-            Some(e) => e.now.as_ref().or(tracked),
-            None => tracked,
+        let now: Option<Seen> = match (entry, tracked) {
+            (Some(e), _) if e.change == Change::Deleted => None,
+            (Some(e), _) => e.now.as_ref().or(tracked).map(Seen::of),
+            (None, Some(t)) => Some(Seen::of(t)),
+            // A folder there is checked by `in_the_way` below.
+            (None, None) => on_disk(&ctx.wc, &p)?.filter(|d| *d != Seen::DIR),
         };
         let same = match (&want, now) {
             (Some(w), Some(n)) => w.content == n.content && w.kind == n.kind,
@@ -517,8 +543,11 @@ fn from_source(
                 blocked.push(p.clone());
                 continue;
             }
+            if entry.is_none() {
+                unlisted.insert(p.clone());
+            }
         }
-        plan.push((p, want));
+        plan.push((p, want, now));
     }
     if !blocked.is_empty() {
         return Err(CliError::user(format!(
@@ -532,34 +561,36 @@ fn from_source(
     // files this restore removes, unchanged since the base.
     let going: HashSet<&str> = plan
         .iter()
-        .filter(|(p, w)| {
+        .filter(|(p, w, _)| {
             w.is_none() && ctx.wc.state.files.contains_key(p) && !entry_of.contains_key(p.as_str())
         })
-        .map(|(p, _)| p.as_str())
+        .map(|(p, _, _)| p.as_str())
         .collect();
     let writes: Vec<&str> = plan
         .iter()
-        .filter(|(_, w)| w.is_some())
-        .map(|(p, _)| p.as_str())
+        .filter(|(_, w, _)| w.is_some())
+        .map(|(p, _, _)| p.as_str())
         .collect();
     in_the_way(&ctx.wc, &writes, &going, AGAIN)?;
-    for (_, w) in &plan {
+    for (_, w, _) in &plan {
         if let Some(w) = w {
             ctx.cache.fetch(&ctx.client, &w.content)?;
         }
     }
     // Removals first, so a folder they empty is gone before a file is
     // written where it stood.
-    plan.sort_by_key(|(_, w)| w.is_some());
+    plan.sort_by_key(|(_, w, _)| w.is_some());
 
     let mut done = Discarded::default();
     // A path status saw changed, whose content is on disk, holds work this
     // write or removal throws away.
-    let lost = |p: &str| entry_of.get(p).is_some_and(|e| e.change != Change::Deleted);
+    let lost = |p: &str| {
+        entry_of.get(p).is_some_and(|e| e.change != Change::Deleted) || unlisted.contains(p)
+    };
     let throws: Vec<(&str, crate::saved::Did)> = plan
         .iter()
-        .filter(|(p, _)| lost(p))
-        .map(|(p, w)| {
+        .filter(|(p, _, _)| lost(p))
+        .map(|(p, w, _)| {
             let did = match w {
                 Some(_) => crate::saved::Did::Overwrote,
                 None => crate::saved::Did::Deleted,
@@ -570,9 +601,17 @@ fn from_source(
     let kept = keep_for(ctx, "restore", throws, KeepFirst::Yes { discard_unkept })?;
     done.note_kept(&kept);
     let result = (|| -> Result<()> {
-        for (p, want) in &plan {
+        for (p, want, seen) in &plan {
             let abs = ctx.wc.abs_for_write(p)?;
+            crate::materialize::test_hook::before_write(p);
             kept.check(&ctx.wc.root, p)?;
+            if !still(on_disk(&ctx.wc, p)?, *seen) {
+                return Err(CliError::user(format!(
+                    "{} changed since it was looked at; it was not written over",
+                    crate::fmt::one_line(p)
+                ))
+                .with_hint("run the restore again, which looks at it anew"));
+            }
             match want {
                 Some(w) => {
                     let data = ctx.cache.get(&w.content).ok_or_else(|| {

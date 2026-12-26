@@ -1462,6 +1462,7 @@ fn abort(ctx: &mut Ctx, discard_unkept: bool) -> Result<i32> {
             base: ctx.wc.state.base,
             target: Some(j.branch_tip),
             paths: throws,
+            in_use: Vec::new(),
         },
         crate::saved::Unkept::Refuse("--discard-unkept"),
         discard_unkept,

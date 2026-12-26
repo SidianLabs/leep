@@ -645,6 +645,7 @@ fn run(
                 base: ctx.wc.state.base,
                 target: Some(target),
                 paths,
+                in_use: Vec::new(),
             };
             crate::saved::keep_first(&ctx.wc.root, &k, crate::saved::Unkept::GoOn, true)?
         }

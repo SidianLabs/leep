@@ -56,9 +56,10 @@ pub struct RestoreArgs {
 
 #[derive(Args, Debug)]
 pub struct DeleteArgs {
-    /// The copy's number, or an older copy's folder name.
+    /// The copies' numbers, or older copies' folder names. Each is
+    /// looked up before any is deleted.
     #[arg(required_unless_present = "all", conflicts_with = "all")]
-    pub which: Option<String>,
+    pub which: Vec<String>,
     /// Every saved copy, older ones too.
     #[arg(long)]
     pub all: bool,
@@ -92,7 +93,7 @@ fn list(ctx: &Ctx) -> Result<i32> {
     let pruned = match saved::open_dir(&ctx.wc.root)? {
         Some(dir) => {
             saved::clear_tmp(&dir);
-            saved::prune(&dir, None)
+            saved::prune(&dir, &[])
         }
         None => Vec::new(),
     };
@@ -121,12 +122,8 @@ fn list(ctx: &Ctx) -> Result<i32> {
         super::print_json(&json!({ "entries": entries, "older": older, "pruned": pruned }))?;
         return Ok(0);
     }
-    if !pruned.is_empty() {
-        let names: Vec<String> = pruned.iter().map(u64::to_string).collect();
-        outln!(
-            "aged out: {} (older than 30 days, or past 50 copies or 512 MiB)",
-            names.join(", ")
-        );
+    if let Some(line) = saved::aged_out_line(&pruned) {
+        outln!("{line}");
     }
     if l.entries.is_empty() && l.older.is_empty() {
         outln!("no saved copies");
@@ -361,6 +358,7 @@ fn restore(ctx: &mut Ctx, a: &RestoreArgs) -> Result<i32> {
             base: ctx.wc.state.base,
             target: None,
             paths: others.iter().map(|p| (*p, Did::Overwrote)).collect(),
+            in_use: vec![n],
         },
         saved::Unkept::Refuse("--discard-unkept"),
         a.discard_unkept,
@@ -458,12 +456,20 @@ fn delete(ctx: &Ctx, a: &DeleteArgs) -> Result<i32> {
                 .chain(l.older.iter().map(|(name, _, _)| name.clone()))
                 .collect()
         }
-        (Some(w), false) => vec![w.clone()],
-        (None, false) => unreachable!("clap requires one"),
+        (w, false) => {
+            let mut seen = std::collections::HashSet::new();
+            w.iter().filter(|n| seen.insert(*n)).cloned().collect()
+        }
     };
+    // Every name is found before the first is deleted: a typo deletes
+    // nothing.
+    let found = names
+        .iter()
+        .map(|n| saved::deletable(root, n).map(|at| (n, at)))
+        .collect::<Result<Vec<_>>>()?;
     let mut done = Vec::new();
-    for name in &names {
-        saved::delete(root, name)?;
+    for (name, at) in found {
+        std::fs::remove_dir_all(&at)?;
         done.push(name.clone());
     }
     if ctx.json {

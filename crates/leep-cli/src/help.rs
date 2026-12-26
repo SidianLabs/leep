@@ -235,7 +235,7 @@ Examples:
   leep saved show 7                     # the files of copy 7
   leep saved restore 7                  # write them back where they were
   leep saved restore 7 src/a.rs         # only that file
-  leep saved delete 7                   # remove it (`--all`: every copy)
+  leep saved delete 7 9                 # remove them (`--all`: every copy)
 restore, resolve --ours/--theirs, the aborts, checkout --force and reset --hard
 keep a copy of the uncommitted work they discard in .leep/saved (on Unix readable
 only by you), never sent to the server. At most 50 copies and 512 MiB are kept,

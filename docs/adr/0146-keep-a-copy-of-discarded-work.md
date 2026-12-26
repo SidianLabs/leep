@@ -6,8 +6,8 @@ Date: 2026-12-26
 Several commands throw away uncommitted work that is in no commit and no
 stash: `restore PATH` and `restore --source`, the aborts of `merge`,
 `cherry-pick`, `revert` and `restack`, `resolve --ours|--theirs`,
-`checkout --force`, `reset --hard --force` and `workspace remove --force`.
-Since "Discarded work is named" they say which paths go, but the bytes are
+`checkout --force` and `reset --hard --force`; `workspace remove --force`
+throws away a whole working copy. Since "Discarded work is named" they say which paths go, but the bytes are
 gone. `restore PATH` and the aborts need no flag, and agents run them
 freely. Only `apply` and overlay rollbacks kept anything, in
 `.leep/saved/<seconds>-<pid>/`, and `apply` deletes those copies when it
@@ -30,9 +30,12 @@ copy there could not be promised private or really deleted.
   last, then renamed to `<N>`; only then does the command make its first
   write. If the copy cannot be made (a full disk, permissions, a link
   where a folder should be), the temporary folder goes and the command
-  stops before it writes anything, naming `leep saved delete` in its
-  hint. There is no general `--no-keep`; only `workspace remove --force`
-  gets one, because people run it to free a full disk.
+  stops before it writes anything; its hint names `leep saved delete`
+  only when space ran out. There is no `--no-keep`.
+- A command that fails after its copy (a refused write, a full disk, a
+  state it cannot save) names the copy with its error, on stderr and as
+  `saved` in the `--json` error, next to `discarded`: whatever it fails
+  on, the entry was written, and only the error says where.
 - Folders are 0700 and files 0600 on Unix (on Windows they inherit
   `.leep`'s ACL), so a kept file is never more readable than the working
   copy that held it.
@@ -41,9 +44,12 @@ copy there could not be promised private or really deleted.
   `resolve` and the four aborts, which need no `--force`, then stop unless
   given `--discard-unkept`; `checkout --force` and `reset --hard --force`
   go on. Past a limit
-  the oldest entries go, but only after the new one is in place and never
-  the one just made; an entry alone over 512 MiB leaves out its largest
-  files, each named. Numbers are never reused (`.leep/saved/last`).
+  the oldest entries go, but only after the new one is in place, never
+  the one just made and never one the command reads from (`saved restore
+  N --force` keeps N); the command says which went, in one line and as
+  `aged_out` in `saved`. An entry alone over 512 MiB leaves out its
+  largest files, each named. Numbers are never reused
+  (`.leep/saved/last`).
 - The older `<seconds>-<pid>/` folders exist because an apply or a
   rollback failed and may be the only copy. They are listed, shown and
   deleted, but never aged out or counted, and `saved restore` refuses
@@ -55,8 +61,8 @@ copy there could not be promised private or really deleted.
   The copies are synced eight at a time before the manifest: one by one,
   5,000 small files took 2.3 s in a debug build on Linux, and 0.75 s eight
   at a time (on macOS each sync is a full flush, so the gain is larger).
-- Each path's size, mtime and hash (or that nothing was there) are
-  recorded with the copy. Just before the command writes a path, it looks
+- Each path's size, mtime, hash and executable bit (or that nothing was
+  there) are recorded with the copy. Just before the command writes a path, it looks
   again and stops if the path differs, naming what it already wrote. The
   window left is the time between that look and the write itself, a few
   system calls; an edit made in it is lost as it was before this change.
@@ -74,7 +80,8 @@ copy there could not be promised private or really deleted.
   first. It is as careful as a checkout: a manifest from disk is not
   trusted (an absolute path, `..`, `.leep` or `.git` is refused), nothing
   is written through a link or outside the root, and every copy is
-  checked against its hash. `delete N|--all` removes entries.
+  checked against its hash. `delete N...|--all` removes entries, each
+  named one looked up before any is deleted.
 - Each discarding command ends with one line, `kept a copy of N
   discarded file(s): leep saved restore N`, and its `--json` gains one
   `saved` field with the entry and the paths not kept.
@@ -90,5 +97,12 @@ copy there could not be promised private or really deleted.
   keeps nothing; its `apply` still deletes only its own folder.
 - `stash` keeps no copy (its work is on the server already); a new
   caller of `restore::discard` must say whether it keeps one.
-- The store and `leep saved` land first; the hooks in the discarding
-  commands follow, and the one in `workspace remove` last.
+- The store and `leep saved` land first, then the hooks in the
+  discarding commands.
+
+## A later step: `workspace remove`
+`workspace remove --force` deletes a whole working copy, and is not yet
+covered: a later change keeps its edits and new files (and small ignored
+ones) before it removes anything, with `leep saved restore N --to DIR` to
+bring them back elsewhere, and gives it a `--no-keep`, the only one,
+because people run it to free a full disk.

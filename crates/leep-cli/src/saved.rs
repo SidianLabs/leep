@@ -143,6 +143,9 @@ pub struct Keeping<'a> {
     pub base: Option<ChangesetId>,
     pub target: Option<ChangesetId>,
     pub paths: Vec<(&'a str, Did)>,
+    /// Entries the command reads from while it keeps this one: never
+    /// pushed out by the keep (`leep saved restore N --force`).
+    pub in_use: Vec<u64>,
 }
 
 /// How a path looked when a command kept what it discards.
@@ -154,14 +157,21 @@ enum Was {
     Folder,
     /// Not a file or a link (a FIFO, a device): never read.
     Special,
-    /// Kept: these bytes, at this size and time.
+    /// Kept: these bytes, at this size and time. `exec` is the file's
+    /// executable bit, where the file system has one: a chmod changes
+    /// neither size, time nor bytes.
     Copied {
         size: u64,
         mtime_ns: i64,
         hash: Hash,
+        exec: Option<bool>,
     },
     /// Named as not kept.
-    NotKept { size: u64, mtime_ns: i64 },
+    NotKept {
+        size: u64,
+        mtime_ns: i64,
+        exec: Option<bool>,
+    },
 }
 
 /// What [`Kept::look`] finds at a path just before the command writes it.
@@ -187,6 +197,8 @@ pub struct Kept {
     pub entry: Option<u64>,
     pub files: Vec<KeptFile>,
     pub not_kept: Vec<NotKept>,
+    /// Older entries the new one pushed out.
+    pub aged_out: Vec<u64>,
     was: BTreeMap<String, Was>,
 }
 
@@ -217,6 +229,7 @@ impl Kept {
                     size,
                     mtime_ns,
                     hash,
+                    ..
                 },
                 Now::Link(t),
             ) => match *size == t.len() as u64 && Hash::of_blob(&t) == *hash {
@@ -228,14 +241,17 @@ impl Kept {
                     size,
                     mtime_ns,
                     hash,
+                    exec,
                 },
                 Now::File {
                     size: s,
                     mtime_ns: m,
+                    exec: x,
                 },
             ) => {
                 let same = *size == s
                     && *mtime_ns == m
+                    && *exec == x
                     && hash_file(&root.join(path), *size).is_ok_and(|h| h == *hash);
                 match same {
                     true => Look::Kept,
@@ -243,13 +259,18 @@ impl Kept {
                 }
             }
             (
-                Was::NotKept { size, mtime_ns },
+                Was::NotKept {
+                    size,
+                    mtime_ns,
+                    exec,
+                },
                 Now::File {
                     size: s,
                     mtime_ns: m,
+                    exec: x,
                 },
-            ) if *size == s && *mtime_ns == m => Look::NotKept,
-            (Was::NotKept { size, mtime_ns }, Now::Link(t))
+            ) if *size == s && *mtime_ns == m && *exec == x => Look::NotKept,
+            (Was::NotKept { size, mtime_ns, .. }, Now::Link(t))
                 if *size == t.len() as u64 && *mtime_ns == t_mtime(root, path) =>
             {
                 Look::NotKept
@@ -278,14 +299,19 @@ impl Kept {
         }))
     }
 
-    /// The line a command ends with when it kept something.
+    /// What a command ends with when it kept something: the entry, then
+    /// the entries it pushed out, if any, on a line of their own.
     pub fn line(&self) -> Option<String> {
         let n = self.entry?;
         let count = self.files.len();
-        Some(format!(
+        let kept = format!(
             "kept a copy of {count} discarded file{}: leep saved restore {n}",
             if count == 1 { "" } else { "s" }
-        ))
+        );
+        Some(match aged_out_line(&self.aged_out) {
+            Some(gone) => format!("{kept}\n{gone}"),
+            None => kept,
+        })
     }
 
     /// The lines naming what is not kept, said before the first write.
@@ -299,8 +325,33 @@ impl Kept {
             "entry": self.entry,
             "files": self.files.iter().map(|f| &f.path).collect::<Vec<_>>(),
             "not_kept": self.not_kept,
+            "aged_out": self.aged_out,
         })
     }
+}
+
+/// `aged out: N, M (...)` for entries [`prune`] removed; `None` for none.
+pub fn aged_out_line(gone: &[u64]) -> Option<String> {
+    if gone.is_empty() {
+        return None;
+    }
+    let names: Vec<String> = gone.iter().map(u64::to_string).collect();
+    Some(format!(
+        "aged out: saved {} {} (older than 30 days, or past 50 copies or 512 MiB)",
+        if gone.len() == 1 { "copy" } else { "copies" },
+        names.join(", ")
+    ))
+}
+
+/// What this run kept, for an error after the keep to name: the
+/// [`Kept::json`] and [`Kept::line`] of the last entry written.
+static KEPT_THIS_RUN: std::sync::Mutex<Option<(serde_json::Value, String)>> =
+    std::sync::Mutex::new(None);
+
+/// The entry this run kept, if any: a command that fails after its keep
+/// names it with the error, wherever it fails ([`crate::error::CliError::with_saved`]).
+pub fn kept_this_run() -> Option<(serde_json::Value, String)> {
+    KEPT_THIS_RUN.lock().ok()?.clone()
 }
 
 /// `not kept: PATH (SIZE, why)`, escaped.
@@ -319,7 +370,11 @@ enum Now {
     Folder,
     Special,
     Link(Vec<u8>),
-    File { size: u64, mtime_ns: i64 },
+    File {
+        size: u64,
+        mtime_ns: i64,
+        exec: Option<bool>,
+    },
 }
 
 fn look_at(root: &Path, path: &str) -> std::io::Result<Now> {
@@ -341,6 +396,7 @@ fn look_at(root: &Path, path: &str) -> std::io::Result<Now> {
         Now::File {
             size: md.len(),
             mtime_ns: crate::status::mtime_ns(&md),
+            exec: mode_of(&md).map(|m| m & 0o111 != 0),
         }
     } else {
         Now::Special
@@ -504,7 +560,7 @@ fn mode_of(_md: &fs::Metadata) -> Option<u32> {
 /// would pass [`MAX_BYTES`]. On any failure nothing is kept, nothing of
 /// the working copy was touched, and the error says so; the command must
 /// then stop. Older entries are pushed out only after the new one is in
-/// place, never the new one itself.
+/// place, never the new one itself nor one of `k.in_use`.
 pub fn keep(root: &Path, k: &Keeping, max_file: u64) -> Result<Kept> {
     keep_within(root, k, max_file, MAX_BYTES)
 }
@@ -582,6 +638,7 @@ struct Planned {
     link: Option<Vec<u8>>,
     size: u64,
     mtime_ns: i64,
+    exec: Option<bool>,
 }
 
 /// What [`plan`] decided from sizes alone, before anything is read.
@@ -605,7 +662,7 @@ fn plan(root: &Path, k: &Keeping, max_file: u64, max_bytes: u64) -> Result<Plan>
         if !seen.insert(*path) {
             continue;
         }
-        let now = look_at(root, path).map_err(|e| could_not(k, &e.to_string()))?;
+        let now = look_at(root, path).map_err(|e| could_not(k, &e.to_string(), false))?;
         let w = match now {
             Now::Absent => Was::Absent,
             Now::Folder => Was::Folder,
@@ -619,32 +676,50 @@ fn plan(root: &Path, k: &Keeping, max_file: u64, max_bytes: u64) -> Result<Plan>
                         size,
                         why: "a link whose target is not UTF-8".to_string(),
                     });
-                    Was::NotKept { size, mtime_ns }
+                    Was::NotKept {
+                        size,
+                        mtime_ns,
+                        exec: None,
+                    }
                 } else {
                     copy.push(Planned {
                         path: path.to_string(),
                         did: *did,
                         size,
                         mtime_ns,
+                        exec: None,
                         link: Some(t),
                     });
                     continue;
                 }
             }
-            Now::File { size, mtime_ns } if size > max_file => {
+            Now::File {
+                size,
+                mtime_ns,
+                exec,
+            } if size > max_file => {
                 not_kept.push(NotKept {
                     path: path.to_string(),
                     size,
                     why: format!("over {}", crate::cache_gc::human_bytes(max_file)),
                 });
-                Was::NotKept { size, mtime_ns }
+                Was::NotKept {
+                    size,
+                    mtime_ns,
+                    exec,
+                }
             }
-            Now::File { size, mtime_ns } => {
+            Now::File {
+                size,
+                mtime_ns,
+                exec,
+            } => {
                 copy.push(Planned {
                     path: path.to_string(),
                     did: *did,
                     size,
                     mtime_ns,
+                    exec,
                     link: None,
                 });
                 continue;
@@ -672,6 +747,7 @@ fn plan(root: &Path, k: &Keeping, max_file: u64, max_bytes: u64) -> Result<Plan>
                 Was::NotKept {
                     size: copy[i].size,
                     mtime_ns: copy[i].mtime_ns,
+                    exec: copy[i].exec,
                 },
             );
             i += 1;
@@ -703,10 +779,11 @@ impl Plan {
                 entry: None,
                 files: Vec::new(),
                 not_kept,
+                aged_out: Vec::new(),
                 was,
             });
         }
-        let saved = open_or_make(root).map_err(|e| could_not(k, e.message()))?;
+        let saved = open_or_make(root).map_err(|e| could_not(k, e.message(), e.is_disk_full()))?;
         clear_tmp(&saved);
         let tmp = saved.join(format!(
             "tmp-{}-{}",
@@ -724,10 +801,12 @@ impl Plan {
             Ok(w) => w,
             Err(e) => {
                 let _ = fs::remove_dir_all(&tmp);
-                return Err(could_not(k, &e.to_string()));
+                return Err(could_not(k, &e.to_string(), crate::error::disk_full(&e)));
             }
         };
-        prune(&saved, Some(n));
+        let mut in_use = k.in_use.clone();
+        in_use.push(n);
+        let aged_out = prune(&saved, &in_use);
         let mut files = Vec::with_capacity(entries.len());
         for (e, mtime_ns) in entries {
             was.insert(
@@ -736,6 +815,7 @@ impl Plan {
                     size: e.size,
                     mtime_ns,
                     hash: e.hash,
+                    exec: e.mode.map(|m| m & 0o111 != 0),
                 },
             );
             files.push(KeptFile {
@@ -744,12 +824,17 @@ impl Plan {
                 hash: e.hash,
             });
         }
-        Ok(Kept {
+        let kept = Kept {
             entry: Some(n),
             files,
             not_kept,
+            aged_out,
             was,
-        })
+        };
+        if let (Ok(mut last), Some(line)) = (KEPT_THIS_RUN.lock(), kept.line()) {
+            *last = Some((kept.json(), line));
+        }
+        Ok(kept)
     }
 }
 
@@ -852,16 +937,21 @@ fn sync_files(names: &[PathBuf]) -> std::io::Result<()> {
     .map_err(|e| std::io::Error::other(e.message().to_string()))
 }
 
-fn could_not(k: &Keeping, why: &str) -> CliError {
+fn could_not(k: &Keeping, why: &str, full: bool) -> CliError {
     let n = k.paths.len();
-    CliError::user(format!(
+    let e = CliError::user(format!(
         "could not keep a copy of the {n} file{} this would discard ({why}); nothing was changed",
         if n == 1 { "" } else { "s" }
-    ))
-    .with_hint(
-        "make room in .leep/saved with `leep saved delete N` (or `--all`), or copy the files \
-         elsewhere, then run the command again",
-    )
+    ));
+    // Deleting saved copies helps only when space is what ran out.
+    if full {
+        e.with_hint(
+            "make room: delete saved copies with `leep saved delete N` (or `--all`), or copy \
+             the files elsewhere, then run the command again",
+        )
+    } else {
+        e.with_hint("copy the files elsewhere, then run the command again")
+    }
 }
 
 /// The next entry number: past every entry there is and every one there
@@ -934,11 +1024,11 @@ pub fn clear_tmp(saved: &Path) {
 
 /// Age out and cap the numbered entries, in `saved` as [`open_dir`] gave
 /// it: older than [`MAX_AGE`] first, then the oldest while more than
-/// [`MAX_ENTRIES`] or [`MAX_BYTES`]. `keep` is never removed, and neither
+/// [`MAX_ENTRIES`] or [`MAX_BYTES`]. No entry of `keep` is removed, nor
 /// is an entry that cannot be read ([`check_entry`]): it may be the only
 /// copy, and only `leep saved delete` removes it. Sizes are taken from the
 /// files on disk. Older leeps' folders are left alone.
-pub fn prune(saved: &Path, keep: Option<u64>) -> Vec<u64> {
+pub fn prune(saved: &Path, keep: &[u64]) -> Vec<u64> {
     let now = unix_now();
     let mut all: Vec<(u64, u64, u64)> = list_numbers(saved)
         .into_iter()
@@ -956,7 +1046,7 @@ pub fn prune(saved: &Path, keep: Option<u64>) -> Vec<u64> {
         }
     };
     all.retain(|&(n, time, _)| {
-        let old = Some(n) != keep && now.saturating_sub(time) > MAX_AGE.as_secs();
+        let old = !keep.contains(&n) && now.saturating_sub(time) > MAX_AGE.as_secs();
         if old {
             remove(n, &mut gone);
         }
@@ -968,7 +1058,7 @@ pub fn prune(saved: &Path, keep: Option<u64>) -> Vec<u64> {
         if count <= MAX_ENTRIES && bytes <= MAX_BYTES {
             break;
         }
-        if Some(n) == keep {
+        if keep.contains(&n) {
             continue;
         }
         remove(n, &mut gone);
@@ -1153,6 +1243,13 @@ pub fn older_exists(root: &Path, name: &str) -> Result<bool> {
 
 /// Delete entry `n`, or an older leep's folder.
 pub fn delete(root: &Path, which: &str) -> Result<()> {
+    fs::remove_dir_all(deletable(root, which)?)?;
+    Ok(())
+}
+
+/// The folder of copy `which` (a number, or an older copy's name), checked
+/// to be one, so a command naming several finds each before it deletes any.
+pub fn deletable(root: &Path, which: &str) -> Result<PathBuf> {
     let missing = || {
         CliError::not_found(format!("no saved copy {}", one_line(which)))
             .with_hint("`leep saved` lists them")
@@ -1165,8 +1262,7 @@ pub fn delete(root: &Path, which: &str) -> Result<()> {
     if !ok || !fs::symlink_metadata(&at).is_ok_and(|m| m.is_dir()) {
         return Err(missing());
     }
-    fs::remove_dir_all(&at)?;
-    Ok(())
+    Ok(at)
 }
 
 #[cfg(test)]
@@ -1179,6 +1275,7 @@ mod tests {
             base: None,
             target: None,
             paths: paths.iter().map(|p| (*p, Did::Overwrote)).collect(),
+            in_use: Vec::new(),
         }
     }
 
@@ -1310,7 +1407,11 @@ mod tests {
             "{e}"
         );
         assert!(e.message().ends_with("nothing was changed"), "{e}");
-        assert!(e.hint().unwrap().contains("leep saved delete"));
+        // Not a matter of space: deleting saved copies would not help.
+        assert!(!e.hint().unwrap().contains("leep saved delete"), "{e:?}");
+        let k = keeping(&["a.txt"]);
+        let full = could_not(&k, "no space left on device", true);
+        assert!(full.hint().unwrap().contains("leep saved delete N"));
         fs::remove_file(dir(root)).unwrap();
         // A tmp folder a failed or killed keep left goes at the next keep.
         fs::create_dir_all(dir(root).join("tmp-1-1/files")).unwrap();
@@ -1357,7 +1458,7 @@ mod tests {
             serde_json::to_vec(&m).unwrap(),
         )
         .unwrap();
-        assert_eq!(prune(&saved, None), [4]);
+        assert_eq!(prune(&saved, &[]), [4]);
         assert!(saved.join("1700000000-42").is_dir());
         // `keep` is never removed, even when it is the one too old.
         let mut m = read_manifest(&saved, 5).unwrap();
@@ -1367,7 +1468,7 @@ mod tests {
             serde_json::to_vec(&m).unwrap(),
         )
         .unwrap();
-        assert!(prune(&saved, Some(5)).is_empty());
+        assert!(prune(&saved, &[5]).is_empty());
     }
 
     #[test]
@@ -1491,7 +1592,7 @@ mod tests {
         let saved = dir(root);
         rewrite(&saved, 5, |v| v["files"][0]["size"] = (u64::MAX / 2).into());
         assert!(check_entry(&saved, 5).is_err());
-        assert!(prune(&saved, None).is_empty());
+        assert!(prune(&saved, &[]).is_empty());
         assert_eq!(list_numbers(&saved).len(), 5);
         // A copy replaced by a link is not counted through it either.
         #[cfg(unix)]
@@ -1500,7 +1601,7 @@ mod tests {
             fs::remove_file(&f).unwrap();
             std::os::unix::fs::symlink(root.join("a.txt"), &f).unwrap();
             assert!(check_entry(&saved, 4).is_err());
-            assert!(prune(&saved, None).is_empty());
+            assert!(prune(&saved, &[]).is_empty());
         }
     }
 
@@ -1583,6 +1684,45 @@ mod tests {
             assert!(kept.not_kept[0].why.contains("not UTF-8"));
             assert_eq!(kept.look(root, "ln"), Look::NotKept);
         }
+    }
+
+    /// A chmod changes neither size, time nor bytes: the executable bit
+    /// is looked at too, for a kept file and for one not kept.
+    #[cfg(unix)]
+    #[test]
+    fn a_chmod_after_the_copy_counts_as_a_change() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = wc();
+        let root = d.path();
+        let set = |p: &str, m: u32| {
+            let at = root.join(p);
+            let mtime = fs::metadata(&at).unwrap().modified().unwrap();
+            fs::set_permissions(&at, fs::Permissions::from_mode(m)).unwrap();
+            // The time stays, as a chmod leaves it.
+            fs::File::options()
+                .write(true)
+                .open(&at)
+                .unwrap()
+                .set_modified(mtime)
+                .unwrap();
+        };
+        fs::write(root.join("a.txt"), "x").unwrap();
+        fs::write(root.join("big"), "0123456789").unwrap();
+        set("a.txt", 0o644);
+        set("big", 0o644);
+        let kept = keep(root, &keeping(&["a.txt", "big"]), 5).unwrap();
+        assert_eq!(kept.look(root, "a.txt"), Look::Kept);
+        assert_eq!(kept.look(root, "big"), Look::NotKept);
+        set("a.txt", 0o755);
+        set("big", 0o755);
+        assert_eq!(kept.look(root, "a.txt"), Look::Changed);
+        assert_eq!(kept.look(root, "big"), Look::Changed);
+        set("a.txt", 0o600);
+        assert_eq!(
+            kept.look(root, "a.txt"),
+            Look::Kept,
+            "only the x bit counts"
+        );
     }
 
     /// Review point 8: a damaged `last` never wraps a number around, and

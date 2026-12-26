@@ -214,6 +214,7 @@ pub fn abort(ctx: &mut Ctx, what: &'static str, discard_unkept: bool) -> Result<
             base: Some(base),
             target: Some(base),
             paths: throws,
+            in_use: Vec::new(),
         },
         crate::saved::Unkept::Refuse("--discard-unkept"),
         discard_unkept,

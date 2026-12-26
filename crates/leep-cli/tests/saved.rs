@@ -88,6 +88,16 @@ impl Leep {
     /// Start `args` with `env` set, and read its stderr until a line holds
     /// `until`: the command then waits at a test hook (ADR 0146 tests).
     fn start_until(&self, args: &[&str], env: (&str, &str), until: &str) -> Child {
+        self.start_reading(args, env, until).0
+    }
+
+    /// As [`Leep::start_until`], with the rest of stderr from the thread.
+    fn start_reading(
+        &self,
+        args: &[&str],
+        env: (&str, &str),
+        until: &str,
+    ) -> (Child, std::thread::JoinHandle<String>) {
         let mut child = self
             .command(&self.wc, args)
             .env(env.0, env.1)
@@ -107,8 +117,12 @@ impl Leep {
             }
         }
         // The rest of stderr is read so the command never blocks on it.
-        std::thread::spawn(move || std::io::copy(&mut err, &mut std::io::sink()));
-        child
+        let rest = std::thread::spawn(move || {
+            let mut rest = String::new();
+            let _ = std::io::Read::read_to_string(&mut err, &mut rest);
+            rest
+        });
+        (child, rest)
     }
 
     fn ok(&self, dir: &Path, args: &[&str]) -> String {
@@ -134,6 +148,7 @@ impl Leep {
             base: None,
             target: None,
             paths: paths.iter().map(|p| (*p, Did::Overwrote)).collect(),
+            in_use: Vec::new(),
         };
         saved::keep(&self.wc, &k, saved::MAX_FILE)
             .unwrap()
@@ -277,8 +292,26 @@ fn copies_are_deleted_one_or_all_and_numbers_are_not_reused() {
     );
     l.ok(&l.wc, &["saved", "delete", &two.to_string()]);
     assert_eq!(l.keep(&["a.txt"]), two + 1);
+    let three = two + 1;
+    let four = l.keep(&["a.txt"]);
+    // Several at once, each looked up first: one unknown deletes none.
+    let out = l.here(&["saved", "delete", &three.to_string(), "99"]);
+    assert_eq!(out.status.code(), Some(4), "{}", text(&out.stderr));
+    assert!(saved::dir(&l.wc).join(three.to_string()).exists());
+    let v = l.json(&[
+        "saved",
+        "delete",
+        &three.to_string(),
+        &four.to_string(),
+        &three.to_string(),
+    ]);
+    assert_eq!(
+        v["deleted"],
+        serde_json::json!([three.to_string(), four.to_string()]),
+        "{v}"
+    );
     let v = l.json(&["saved", "delete", "--all"]);
-    assert_eq!(v["deleted"].as_array().unwrap().len(), 3, "{v}");
+    assert_eq!(v["deleted"].as_array().unwrap().len(), 2, "{v}");
     assert!(!older.exists());
     assert_eq!(l.ok(&l.wc, &["saved"]), "no saved copies\n");
     let out = l.here(&["saved", "delete", &one.to_string()]);
@@ -577,7 +610,9 @@ fn a_copy_that_cannot_be_written_stops_the_command() {
         let err = text(&out.stderr);
         assert!(err.contains("could not keep a copy of the 1 file"), "{err}");
         assert!(err.contains("nothing was changed"), "{err}");
-        assert!(err.contains("leep saved delete"), "{err}");
+        // Not a matter of space: deleting copies is not offered.
+        assert!(!err.contains("leep saved delete"), "{err}");
+        assert!(err.contains("copy the files elsewhere"), "{err}");
         assert_eq!(l.read("a.txt"), "edit\n");
     }
 }
@@ -649,6 +684,174 @@ fn a_file_changed_after_its_copy_is_not_written_over() {
     l.write("a.txt", "my edit\n");
     let mut child = l.start_until(
         &["restore", "a.txt"],
+        ("LEEP_DEBUG_WAIT_BEFORE_WRITE", "a.txt"),
+        "waiting before writing a.txt",
+    );
+    l.write("a.txt", "edited meanwhile\n");
+    child.stdin.take().unwrap().write_all(b"\n").unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(l.read("a.txt"), "edited meanwhile\n");
+}
+
+/// A command that fails after its copy names the copy with the error, on
+/// stderr and as `saved` in `--json`, wherever it fails: here a restore,
+/// and a forced `saved restore`, each stopped at a file changed meanwhile.
+#[cfg(unix)]
+#[test]
+fn a_command_that_fails_after_its_copy_names_the_copy() {
+    let l = Leep::new();
+    let stopped = |args: &[&str], path: &str, meanwhile: &str| {
+        let (mut child, rest) = l.start_reading(
+            args,
+            ("LEEP_DEBUG_WAIT_BEFORE_WRITE", path),
+            &format!("waiting before writing {path}"),
+        );
+        l.write(path, meanwhile);
+        child.stdin.take().unwrap().write_all(b"\n").unwrap();
+        let out = child.wait_with_output().unwrap();
+        let err = rest.join().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{err}");
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        (v["error"].clone(), err)
+    };
+    l.write("a.txt", "my edit\n");
+    let (e, err) = stopped(&["--json", "restore", "a.txt"], "a.txt", "meanwhile\n");
+    assert_eq!(e["saved"]["entry"], 1, "{e}");
+    assert_eq!(e["saved"]["files"], serde_json::json!(["a.txt"]), "{e}");
+    assert!(
+        err.contains("kept a copy of 1 discarded file: leep saved restore 1"),
+        "{err}"
+    );
+    let (e, err) = stopped(
+        &["--json", "saved", "restore", "1", "--force"],
+        "a.txt",
+        "again\n",
+    );
+    assert_eq!(e["saved"]["entry"], 2, "{e}");
+    assert!(err.contains("leep saved restore 2"), "{err}");
+    assert_eq!(l.read("a.txt"), "again\n");
+    l.ok(&l.wc, &["saved", "restore", "2", "--force"]);
+    assert_eq!(l.read("a.txt"), "meanwhile\n");
+}
+
+/// `saved restore N --force` keeps the work it writes over, which ages
+/// entries out: never N, which it is about to read.
+#[test]
+fn a_forced_restore_never_ages_out_the_entry_it_restores() {
+    let l = Leep::new();
+    l.write("a.txt", "first edit\n");
+    let n = l.keep(&["a.txt"]);
+    for i in 1..saved::MAX_ENTRIES {
+        l.write("dir/b.txt", &format!("edit {i}\n"));
+        l.keep(&["dir/b.txt"]);
+    }
+    l.write("a.txt", "second edit\n");
+    let v = l.json(&["saved", "restore", &n.to_string(), "--force"]);
+    assert_eq!(l.read("a.txt"), "first edit\n", "{v}");
+    assert!(l.wc.join(".leep/saved").join(n.to_string()).is_dir());
+    // The entry it pushed out instead is named.
+    assert_eq!(v["saved"]["aged_out"], serde_json::json!([2]), "{v}");
+    l.write("a.txt", "third edit\n");
+    let out = l.ok(&l.wc, &["saved", "restore", &n.to_string(), "--force"]);
+    assert!(out.contains("aged out: saved copy 3 ("), "{out}");
+}
+
+#[test]
+fn a_forced_restore_never_ages_out_an_old_entry_it_restores() {
+    let l = Leep::new();
+    l.write("a.txt", "first edit\n");
+    let n = l.keep(&["a.txt"]);
+    let at = l.wc.join(format!(".leep/saved/{n}/manifest.json"));
+    let mut m: serde_json::Value = serde_json::from_slice(&fs::read(&at).unwrap()).unwrap();
+    let old = m["time"].as_u64().unwrap() - saved::MAX_AGE.as_secs() - 3600;
+    m["time"] = old.into();
+    fs::write(&at, serde_json::to_vec(&m).unwrap()).unwrap();
+    l.write("a.txt", "second edit\n");
+    let v = l.json(&["saved", "restore", &n.to_string(), "--force"]);
+    assert_eq!(l.read("a.txt"), "first edit\n", "{v}");
+    let again = v["saved"]["entry"].as_u64().unwrap();
+    assert!(again > n, "{v}");
+    l.ok(&l.wc, &["saved", "restore", &again.to_string(), "--force"]);
+    assert_eq!(l.read("a.txt"), "second edit\n");
+}
+
+/// `--discard-unkept` goes with what discards: a resolve without a side
+/// discards nothing, so it is refused there.
+#[test]
+fn discard_unkept_without_a_side_or_abort_is_refused() {
+    let l = Leep::new();
+    for args in [
+        &["resolve", "--discard-unkept", "a.txt"][..],
+        &["merge", "--discard-unkept", "main"][..],
+        &["cherry-pick", "--discard-unkept", "main"][..],
+        &["restack", "--discard-unkept"][..],
+        &["saved", "restore", "1", "--discard-unkept"][..],
+    ] {
+        let out = l.here(args);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{args:?}: {}",
+            text(&out.stderr)
+        );
+    }
+}
+
+/// `restore --source REV PATH` over an ignored file: status does not list
+/// it, but it is the user's only copy. Refused without `--force`; with it,
+/// kept first and named as discarded; nothing to do when it already holds
+/// what would be written.
+#[test]
+fn restore_from_a_revision_never_silently_replaces_an_ignored_file() {
+    let l = Leep::new();
+    l.mock.seed_on(
+        "other",
+        None,
+        &[(".env", "from rev\n", FileKind::Regular)],
+        &[],
+    );
+    l.write(".gitignore", ".env\n");
+    l.write(".env", "local values\n");
+    let out = l.here(&["restore", "--source", "other", ".env"]);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+    assert!(
+        text(&out.stderr).contains("--force"),
+        "{}",
+        text(&out.stderr)
+    );
+    assert_eq!(l.read(".env"), "local values\n");
+    assert!(!saved::dir(&l.wc).exists(), "nothing kept");
+
+    let v = l.json(&["restore", "--source", "other", "--force", ".env"]);
+    assert_eq!(l.read(".env"), "from rev\n");
+    assert_eq!(v["discarded"], serde_json::json!([".env"]), "{v}");
+    assert_eq!(v["saved"]["files"], serde_json::json!([".env"]), "{v}");
+    let n = v["saved"]["entry"].as_u64().unwrap();
+    l.ok(&l.wc, &["saved", "restore", &n.to_string(), "--force"]);
+    assert_eq!(l.read(".env"), "local values\n");
+
+    l.write(".env", "from rev\n");
+    let v = l.json(&["restore", "--source", "other", ".env"]);
+    assert_eq!(v["discarded"], serde_json::json!([]), "{v}");
+    assert!(v.get("saved").is_none(), "{v}");
+    assert_eq!(l.read(".env"), "from rev\n");
+}
+
+/// A file status saw clean is looked at again just before a restore from
+/// a revision writes over it: an edit made meanwhile stops the restore.
+#[cfg(unix)]
+#[test]
+fn restore_from_a_revision_stops_at_a_clean_file_changed_meanwhile() {
+    let l = Leep::new();
+    l.mock.seed_on(
+        "other",
+        None,
+        &[("a.txt", "from rev\n", FileKind::Regular)],
+        &[],
+    );
+    let mut child = l.start_until(
+        &["restore", "--source", "other", "a.txt"],
         ("LEEP_DEBUG_WAIT_BEFORE_WRITE", "a.txt"),
         "waiting before writing a.txt",
     );

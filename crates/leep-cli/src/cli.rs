@@ -269,6 +269,8 @@ pub fn main(checkout: Option<&str>) -> ExitCode {
     match result {
         Ok(code) => ExitCode::from(code as u8),
         Err(e) => {
+            // A command that kept a copy and then failed names the copy.
+            let e = e.with_saved(crate::saved::kept_this_run());
             e.report(json);
             ExitCode::from(e.exit_code() as u8)
         }
