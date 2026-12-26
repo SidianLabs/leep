@@ -166,6 +166,16 @@ fn commands_name_the_missing_settings() {
         "{}",
         stderr(&o)
     );
+    // These read only metadata, so they name only LEEP_META.
+    for args in [&["index-reviews"][..], &["index-squash-holds"]] {
+        let o = run(d.path(), args);
+        let e = stderr(&o);
+        assert_eq!(o.status.code(), Some(2), "{args:?}: {e}");
+        assert!(
+            e.contains("LEEP_META is not set") && !e.contains("LEEP_BLOBS"),
+            "{args:?}: {e}"
+        );
+    }
     // Commands that open no store need no settings.
     let o = run(d.path(), &["gen-token", "--name", "x", "--role", "read"]);
     assert!(o.status.success(), "{}", stderr(&o));

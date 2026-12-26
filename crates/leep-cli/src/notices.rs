@@ -247,6 +247,31 @@ impl Memory {
         before - self.held.len()
     }
 
+    /// Take the held notices `skip` picks out of this command's
+    /// [`Memory::select`], kept for a later one: give them back with
+    /// [`Memory::put_back`] before saving.
+    pub fn set_aside(&mut self, mut skip: impl FnMut(&Notice) -> bool) -> Vec<(i64, Notice)> {
+        let (aside, keep) = std::mem::take(&mut self.held)
+            .into_iter()
+            .partition(|(_, n)| skip(n));
+        self.held = keep;
+        aside
+    }
+
+    /// Hold again what [`Memory::set_aside`] took, oldest first.
+    pub fn put_back(&mut self, aside: Vec<(i64, Notice)>) {
+        if aside.is_empty() {
+            return;
+        }
+        let rest = std::mem::replace(&mut self.held, aside);
+        self.held.extend(rest);
+        self.held.sort_by_key(|(t, _)| *t);
+        if self.held.len() > MAX_HELD {
+            let drop = self.held.len() - MAX_HELD;
+            self.held.drain(..drop);
+        }
+    }
+
     /// Whether notices are held for a later command.
     pub fn holds(&self) -> bool {
         !self.held.is_empty()
@@ -449,6 +474,29 @@ mod tests {
             st.is_stale(&landed(id(n)));
         }
         assert_eq!(asked.borrow().len(), MAX_LANDED_CHECKS);
+    }
+
+    /// Notices set aside are not shown and not marked seen, and are held
+    /// again for a later command.
+    #[test]
+    fn notices_set_aside_come_back_later() {
+        let mut m = Memory::default();
+        let focus = NoticeFocus {
+            paths: Some(vec!["b.rs".into()]),
+            ..Default::default()
+        };
+        assert!(m
+            .select(vec![landed(id(1)), landed(id(2))], &focus, 1000)
+            .is_empty());
+        let aside = m.set_aside(|n| n.changeset == Some(id(1)));
+        assert_eq!(aside.len(), 1);
+        let shown = m.select(Vec::new(), &all(), 1001);
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].changeset, Some(id(2)));
+        m.put_back(aside);
+        let later = m.select(Vec::new(), &all(), 1002);
+        assert_eq!(later.len(), 1);
+        assert_eq!(later[0].changeset, Some(id(1)));
     }
 
     /// Dropped held notices are gone, the rest still held.

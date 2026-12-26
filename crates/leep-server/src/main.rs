@@ -2386,7 +2386,13 @@ fn check_settings(args: &Args) -> anyhow::Result<()> {
             }
             return Ok(());
         }
-        Some(Cmd::CompactChangesets { .. } | Cmd::Notes { .. }) => false,
+        // These two read only metadata (`repair::open_meta_only`).
+        Some(
+            Cmd::CompactChangesets { .. }
+            | Cmd::Notes { .. }
+            | Cmd::IndexReviews(_)
+            | Cmd::IndexSquashHolds(_),
+        ) => false,
         Some(
             Cmd::Gc { .. }
             | Cmd::Repack(_)
@@ -2394,9 +2400,7 @@ fn check_settings(args: &Args) -> anyhow::Result<()> {
             | Cmd::Verify(_)
             | Cmd::Repair(_)
             | Cmd::Backup(_)
-            | Cmd::UpgradeIndex(_)
-            | Cmd::IndexReviews(_)
-            | Cmd::IndexSquashHolds(_),
+            | Cmd::UpgradeIndex(_),
         ) => true,
     };
     let meta = args.default_stores.meta && !std::path::Path::new("./leep-data/meta.db").exists();
@@ -2777,12 +2781,12 @@ async fn run() -> anyhow::Result<()> {
         Some(Cmd::UpgradeIndex(u)) => {
             std::process::exit(upgrade_cli::run_upgrade_index(&args.meta, &args.blobs, u).await)
         }
-        Some(Cmd::IndexReviews(a)) => std::process::exit(
-            index_reviews_cli::run_index_reviews(&args.meta, &args.blobs, a).await,
-        ),
-        Some(Cmd::IndexSquashHolds(a)) => std::process::exit(
-            index_squash_holds_cli::run_index_squash_holds(&args.meta, &args.blobs, a).await,
-        ),
+        Some(Cmd::IndexReviews(a)) => {
+            std::process::exit(index_reviews_cli::run_index_reviews(&args.meta, a).await)
+        }
+        Some(Cmd::IndexSquashHolds(a)) => {
+            std::process::exit(index_squash_holds_cli::run_index_squash_holds(&args.meta, a).await)
+        }
         Some(cmd) => return run_command(cmd),
         None => {}
     }
