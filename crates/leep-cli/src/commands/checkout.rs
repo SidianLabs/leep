@@ -2,7 +2,7 @@
 
 use clap::Args;
 
-use super::{print_json, Ctx};
+use super::{print_answer, print_json, Ctx};
 use crate::error::{exit, naming_discarded, CliError, Result};
 use crate::fmt::{one_line, plural, short};
 use crate::materialize::{materialize, materialize_from};
@@ -330,12 +330,13 @@ fn finish(
         exit::CONFLICT
     };
     if ctx.json {
-        print_json(&serde_json::json!({
+        let v = serde_json::json!({
             "base": new_base, "written": stats.written, "removed": stats.removed,
             "rebased_commits": moved.as_ref().map_or(0, |(_, n, _)| *n),
             "skipped": moved.as_ref().map_or(&[][..], |(_, _, s)| &s[..]),
             "snapshot": snapshot, "conflicts": conflicts, "unmerged": unmerged,
-        }))?;
+        });
+        print_answer(&v, code, &ctx.wc)?;
         return Ok(code);
     }
     if let Some((_, n, skipped)) = &moved {
