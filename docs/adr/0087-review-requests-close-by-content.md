@@ -199,3 +199,24 @@ the content rule uses `carried_paths` with its rebased and union rules
 (identical only on a strict land ref), so a request also closes when its
 reviewed change lands as the server's rebase of it or as a union of
 insertions. `ReviewRequestEntry` gains `paths` and `changed`.
+
+*Amended 2026-12-26 (with ADR 0129):* a land that adds a squash S with a
+checked claim (`squash-of-v1`) closes what landing S's tip T as a stack
+would close. When S passes `squash_stack` (one parent P in T's history,
+T's root tree, at most 64 changesets), an open request on the land's ref
+closes as `landed`, with `landed_as` = S, when its changeset is T or on
+T's first-parent chain down to P: a merge on that chain, and a request
+followed by later fixes to the same files, included. A changeset that
+came in only through a merge's other parent is not on that chain and
+stays open, as after a stack land, which closes such a changeset only
+through a hint. A server copy of S whose parent is no longer in T's
+history counts as S when it lands S's reviewed change
+(`lands_reviewed_change`, as for a rebase). Otherwise, and past 64
+changesets, the newest 64 the row holds are offered to the content rule
+alone. The requester rule does not apply to any of them, and a squash
+without a checked claim closes nothing of its branch. A rejected request
+closes as `landed`, as it does when its change lands rebased. This changes
+which requests are listed as open, never a land's decision or a review
+status. It runs in the same task after the land: one `squash-of-v1` read
+per changeset the land added, and for a squash up to 64 changeset reads
+and ancestry checks.

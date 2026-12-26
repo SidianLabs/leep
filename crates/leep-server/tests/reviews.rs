@@ -3581,3 +3581,85 @@ async fn status_names_the_reviews_that_cannot_be_read() {
     api.approve(c, "mallory").await;
     assert!(api.status(c).await.paths[0].unreadable_by.is_empty());
 }
+
+/// Waits until the land's own close task has closed request `id`, up to
+/// ten seconds (the task's timeout).
+async fn closed_request(api: &Api, id: u64) -> leep_core::review_request::ReviewRequest {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let q = api.repo.review_request(id).await.unwrap();
+        if q.state != leep_core::review_request::ReviewRequestState::Open
+            || std::time::Instant::now() > deadline
+        {
+            return q;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+fn ask_review(c: ChangesetId, by: &str) -> leep_core::review_request::NewReviewRequest {
+    leep_core::review_request::NewReviewRequest {
+        changeset: c,
+        target_ref: "main".into(),
+        requester: by.into(),
+        reviewers: vec!["alice".into()],
+        message: String::new(),
+        created: leep_core::store::unix_now(),
+    }
+}
+
+/// A request on a branch whose checked squash lands closes as landed, as
+/// landing the branch itself would close it, a rejected one included (ADR
+/// 0087, 0129). Closing changes which requests are open, never what may
+/// land: the review status of the branch's tip and of another squash of it
+/// is the same before and after.
+#[tokio::test]
+async fn a_landed_squash_closes_its_branchs_requests_and_judges_nothing() {
+    use leep_core::review_request::ReviewRequestState;
+    let api = Api::with(POLICY);
+    let base = api
+        .seed_main(&[("OWNERS", Some("alice\n")), ("a", Some("0\n"))])
+        .await;
+    let t1 = api
+        .commit(&[base], &[("a", Some("1\n")), ("b", Some("b\n"))])
+        .await;
+    let t2 = api.commit(&[t1], &[("a", Some("2\n"))]).await;
+    let files = [("a", "2\n"), ("b", "b\n")];
+    let s = api.squash(base, t2, &files, "squash").await;
+    let again = api.squash(base, t2, &files, "squash again").await;
+    let (q1, _) = api
+        .repo
+        .request_review(ask_review(t1, "dave"), None)
+        .await
+        .unwrap();
+    let (q2, _) = api
+        .repo
+        .request_review(ask_review(t2, "erin"), None)
+        .await
+        .unwrap();
+    api.approve(t1, "alice").await;
+    api.approve(t2, "alice").await;
+    // A non-owner's reject on t1 does not block the land, and the request
+    // ends as for a rebase: landed.
+    let r = api.review(t1, "carol", Verdict::Reject).await;
+    assert_eq!(r.status, StatusCode::OK);
+
+    let before = [api.status(t2).await, api.status(again).await];
+    assert!(before[1].approved, "{:?}", before[1]);
+    let r = api.land(s, "bob").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.error());
+    for q in [q1, q2] {
+        let q = closed_request(&api, q.id).await;
+        assert_eq!(
+            (q.state, q.landed_as),
+            (ReviewRequestState::Landed, Some(s)),
+            "{}",
+            q.changeset
+        );
+    }
+    let after = [api.status(t2).await, api.status(again).await];
+    assert_eq!(
+        serde_json::to_value(&before).unwrap(),
+        serde_json::to_value(&after).unwrap()
+    );
+}
