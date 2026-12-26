@@ -158,6 +158,11 @@ fn a_tool_that_panics_answers_an_error_and_the_next_call_works() {
         "{m}"
     );
     assert!(
+        m.contains("call again with the same one") && m.contains("read the ref"),
+        "{m}"
+    );
+    assert!(!m.contains("other calls work"), "{m}");
+    assert!(
         !m.contains("LEEP_DEBUG_PANIC_IN_TOOL"),
         "the panic's own text: {m}"
     );

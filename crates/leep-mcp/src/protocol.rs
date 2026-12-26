@@ -189,9 +189,10 @@ impl Server {
                     INTERNAL_ERROR,
                     format!(
                         "{what} failed inside leep-mcp (a bug; its message is on leep-mcp's \
-                         stderr). What the call did before it failed is not known: after a \
-                         call that writes, such as a land, read the ref before calling again. \
-                         leep-mcp is still running, and other calls work."
+                         stderr), and what it did before that is not known. If the call had a \
+                         request_id or a conflict_id, call again with the same one, which lands \
+                         at most once; otherwise read the ref before calling again. leep-mcp is \
+                         still running."
                     ),
                 ))
             }
