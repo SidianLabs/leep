@@ -509,7 +509,11 @@ On overlapping edits nothing lands, `main` is unchanged, and the result
 - `conflict_id`: names this conflict for `leep_resolve_and_land`;
 - `onto`: the current head the change must be based on;
 - `conflicts[]`: `path`, `base`, `ours` (what `main` has), `theirs` (the
-  agent's version) as text, and `merged_with_markers` when available;
+  agent's version) as text, and `merged_with_markers` when available; and
+  where one side deleted the path and the other changed it, `renamed`
+  (`to`, `similarity`, `exact`, `also`) when the deleting side moved the
+  file, or `rename_unsearched: true` when the server's search did not
+  finish ([ADR 0147](adr/0147-conflicts-name-where-a-deleted-file-went.md));
 - `sides`: which side is which, in words (the first line of the text says it
   too);
 - `clean_paths`: paths that merged cleanly;
@@ -517,7 +521,19 @@ On overlapping edits nothing lands, `main` is unchanged, and the result
 
 The agent resolves each conflict itself and calls `leep_resolve_and_land`
 with the `conflict_id` and `resolutions`: the full resolved content (or
-`delete: true`) of every conflicting path, and nothing else. The MCP server
+`delete: true`) of every conflicting path. Where a conflict has `renamed`,
+the change belongs in `renamed.to`: send that file's new content and
+resolve the conflicting path in the same call, normally with
+`delete: true`. A resolution replaces the whole file, so start from
+`renamed.to`'s present content at `onto` (`leep_read_file`), not from
+the agent's own old copy. `delete: true` for a conflicting path `onto` no longer
+has (the ref moved or deleted it) leaves it deleted, and for a path of the
+clean part it takes back the addition; for any other path `onto` lacks it
+is refused, naming the path. When every resolution is such a delete of
+a path `onto` does not have and no clean change remains, nothing lands
+and the answer is `status: "unchanged"` (`onto`, `target_ref`, `note`):
+the ref already holds the result and the conflict is finished. Any other
+resolution lands a changeset, even one whose content equals `onto`'s. The MCP server
 remembers the rest from the conflict: the server's `clean` changes, relative
 to `onto`, for every path that merged cleanly (including paths both sides
 changed in different places, whose merged text keeps the other side's
