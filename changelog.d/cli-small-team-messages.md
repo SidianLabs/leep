@@ -2,3 +2,7 @@
 - **Fixed.** `leep land --squash` of a branch whose one commit is its own
   squash (same message, made in the same second) no longer claims it or
   prints the note that the server does not record what a squash holds.
+- **Fixed.** A path given to `leep log`, `show` or `provenance` as their
+  revision gets the `--path` hint when the target ref holds it, so a
+  sparse copy gets it for a path outside its prefixes too; before, only a
+  path on disk did.

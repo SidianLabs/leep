@@ -111,3 +111,65 @@ fn init_with_prefix_writes_only_that_directory_and_status_is_clean() {
     .unwrap();
     assert_eq!(json["changes"], Value::Array(vec![]), "status: {json}");
 }
+
+/// A path given where a revision goes is pointed at `--path` when the
+/// target holds it, in a sparse copy for a path outside the prefixes too,
+/// which is not on disk. It stays an error: the argument is never taken as
+/// a path.
+#[test]
+fn a_path_outside_the_prefixes_given_as_a_revision_gets_the_path_hint() {
+    let mock = Mock::start();
+    mock.seed(
+        None,
+        &[
+            ("top.txt", "top\n", FileKind::Regular),
+            ("sub/a.txt", "a\n", FileKind::Regular),
+            ("other/d.txt", "d\n", FileKind::Regular),
+        ],
+        &[],
+    );
+    let (dir, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    ok(&leep(
+        &mock,
+        cache.path(),
+        dir.path(),
+        &["init", "--prefix", "sub"],
+    ));
+    assert!(!dir.path().join("other").exists());
+    let sub = dir.path().join("sub");
+    let cases: [(&Path, &[&str], Option<&str>); 5] = [
+        (
+            dir.path(),
+            &["log", "other/d.txt"],
+            Some("`leep log --path other/d.txt` lists"),
+        ),
+        (
+            &sub,
+            &["log", "a.txt"],
+            Some("`leep log --path sub/a.txt` lists"),
+        ),
+        (
+            dir.path(),
+            &["show", "other"],
+            Some("`leep log --path other` lists"),
+        ),
+        (
+            dir.path(),
+            &["provenance", "top.txt"],
+            Some("`leep provenance --path top.txt` counts"),
+        ),
+        (dir.path(), &["log", "nowhere.txt"], None),
+    ];
+    for (cwd, args, hint) in cases {
+        let out = leep(&mock, cache.path(), cwd, args);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(4), "{args:?}: {err}");
+        match hint {
+            Some(h) => assert!(
+                err.contains("is a path here") && err.contains(h),
+                "{args:?}: {err}"
+            ),
+            None => assert!(!err.contains("is a path here"), "{args:?}: {err}"),
+        }
+    }
+}

@@ -213,6 +213,13 @@ Walking past the first changeset, or asking for a parent that does not exist,
 fails with exit 4. A malformed suffix (`main~x`, `main^{commit}`) and git's
 reflog syntax (`main@{1}`; use `leep reflog`) fail with exit 1.
 
+A path given to `leep log`, `leep show` or `leep provenance` as their
+revision, as git's `log PATH` takes one, stays an error (exit 4), but when
+it names a file or folder on disk or at the target ref, from the working
+copy's root, the hint gives the flag that does what was meant: `leep log
+--path PATH`, or `leep provenance --path PATH`. The target is asked, so in
+a sparse copy a path outside the prefixes gets the hint too.
+
 ### Where two revisions parted
 
 `leep merge-base A B` prints the full id of the newest changeset both have in
