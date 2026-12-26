@@ -384,7 +384,7 @@ fn run(
     } else {
         HashSet::new()
     };
-    let cut_off = if force {
+    let mut cut_off = if force {
         cut_off_writes(ctx, &listing, target)?
     } else {
         CutOff::default()
@@ -402,8 +402,9 @@ fn run(
     // Everything that can fail without touching the disk happens first.
     // A link this checkout removes is gone before anything is written
     // below it.
-    let removed = |a: &str| stale.iter().any(|s| s == a);
-    for path in &stale {
+    // What a cut-off checkout left goes first, before the mark moves.
+    let removed = |a: &str| stale.iter().chain(cut_off.paths()).any(|s| s == a);
+    for path in stale.iter().chain(cut_off.paths()) {
         ctx.wc.abs_for_write_past(path, &removed)?;
     }
     // A new spelling of a file removed here holds that file until then:
@@ -418,7 +419,11 @@ fn run(
     .into_keys()
     .map(str::to_string)
     .collect();
-    let going_set: HashSet<&str> = stale.iter().map(String::as_str).collect();
+    let going_set: HashSet<&str> = stale
+        .iter()
+        .chain(cut_off.paths())
+        .map(String::as_str)
+        .collect();
     let mut going = Going::new(&ctx.wc.root, &going_set);
     let mut folders = HashSet::new();
     for (path, info) in &todo {
@@ -534,10 +539,16 @@ fn run(
             folder_in_the_way(&abs, path, &mut going, target, resuming)?;
         }
     }
-    for line in notes.iter().chain(&cut_off.lines()) {
+    for line in notes {
         eprintln!("{line}");
     }
-    if !stale.is_empty() || !todo.is_empty() || !cut_off.remove.is_empty() {
+    // While the mark still names the cut-off checkout, so that a run killed
+    // among these finds them again.
+    let cut_removed = cut_off.take_away(ctx)?;
+    for line in cut_off.lines() {
+        eprintln!("{line}");
+    }
+    if !stale.is_empty() || !todo.is_empty() {
         // Unsaved, the mark is taken back: callers read it as "under way"
         // and would keep the new list for a run that never started.
         let was = ctx.wc.state.materializing.replace(target);
@@ -548,7 +559,10 @@ fn run(
         ctx.wc.save_sparse_config()?;
     }
 
-    let mut stats = Stats::default();
+    let mut stats = Stats {
+        removed: cut_removed,
+        ..Stats::default()
+    };
     let tmp = tmp_dir(&ctx.wc.root);
     let total = stale.len() + todo.len();
     let mut own = OwnWrites::new(&ctx.wc.root);
@@ -575,16 +589,6 @@ fn run(
         prune_empty_dirs(&ctx.wc.root, &abs);
         ctx.wc.state.files.remove(&path);
         own.wrote(&path, None);
-    }
-
-    for path in &cut_off.remove {
-        let abs = ctx.wc.abs_for_write(path)?;
-        match fs::remove_file(&abs) {
-            Ok(()) => stats.removed += 1,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
-        }
-        prune_empty_dirs(&ctx.wc.root, &abs);
     }
 
     let progress = Progress::new("checking out", todo.len(), std::io::stderr().is_terminal());
@@ -647,32 +651,67 @@ fn run(
 }
 
 /// Files a checkout cut off part-way wrote that a forced checkout of
-/// another changeset takes away, and those it keeps as changed since.
+/// another changeset takes away, and those it keeps as changed.
 #[derive(Debug, Default)]
 struct CutOff {
     of: Option<ChangesetId>,
-    remove: Vec<String>,
+    /// With what the cut-off target has there, to look again before each
+    /// goes: the downloads between can take minutes.
+    remove: Vec<(String, Hash, FileKind)>,
+    /// Those it removed.
+    removed: Vec<String>,
     edited: Vec<String>,
 }
 
 impl CutOff {
+    fn paths(&self) -> impl Iterator<Item = &String> {
+        self.remove.iter().map(|(p, _, _)| p)
+    }
+
+    /// Remove each file that still holds what the cut-off target has; one
+    /// changed since it was judged is kept, as an edit. How many went.
+    fn take_away(&mut self, ctx: &Ctx) -> Result<usize> {
+        for (path, content, kind) in std::mem::take(&mut self.remove) {
+            let abs = ctx.wc.abs_for_write(&path)?;
+            test_hook::before_write(&path);
+            let Ok(md) = fs::symlink_metadata(&abs) else {
+                continue;
+            };
+            let same = status::is_recordable(&md)
+                && scan_file(&abs, &md, None)
+                    .is_ok_and(|f| f.content == content && same_kind(f.kind, kind));
+            if !same {
+                self.edited.push(path);
+                continue;
+            }
+            match fs::remove_file(&abs) {
+                Ok(()) => self.removed.push(path),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+            prune_empty_dirs(&ctx.wc.root, &abs);
+        }
+        self.edited.sort();
+        Ok(self.removed.len())
+    }
+
     fn lines(&self) -> Vec<String> {
         let Some(of) = self.of else {
             return Vec::new();
         };
         let mut out = Vec::new();
-        if !self.remove.is_empty() {
+        if !self.removed.is_empty() {
             out.push(format!(
-                "removing {} that the cut-off checkout of {of} left, as it has them \
+                "removed {} that the cut-off checkout of {of} left, as it has them \
                  (`leep cat {} PATH` reads one back): {}",
-                count_files(self.remove.len()),
+                count_files(self.removed.len()),
                 short(of),
-                list_paths(&self.remove)
+                list_paths(&self.removed)
             ));
         }
         if !self.edited.is_empty() {
             out.push(format!(
-                "keeping {} that {} has with other content or kind, as edits: {}",
+                "kept {} that {} has with other content or kind, as edits: {}",
                 count_files(self.edited.len()),
                 short(of),
                 list_paths(&self.edited)
@@ -696,6 +735,8 @@ fn count_files(n: usize) -> String {
 /// that differs is kept. Each write goes through a temporary file and a
 /// rename, so none is found half-written. On a disk that folds case, a path
 /// one of the others' spells the same is that file, and is left to them.
+/// When the cut-off target cannot be listed (the server is gone, or no
+/// longer has it), a warning says what may be left, and nothing goes.
 fn cut_off_writes(
     ctx: &Ctx,
     listing: &BTreeMap<String, FileInfo>,
@@ -703,6 +744,20 @@ fn cut_off_writes(
 ) -> Result<CutOff> {
     let Some(of) = ctx.wc.state.materializing.filter(|m| *m != target) else {
         return Ok(CutOff::default());
+    };
+    let theirs = match list_files(ctx, &of) {
+        Ok(files) => files,
+        Err(e) => {
+            eprintln!(
+                "warning: the files of {}, whose checkout was cut off here, could not be \
+                 listed ({}); any it wrote that {} lacks are still here, and `leep status` \
+                 lists them as new",
+                short(of),
+                crate::fmt::one_line(&e.to_string()),
+                short(target)
+            );
+            return Ok(CutOff::default());
+        }
     };
     let root = &ctx.wc.root;
     let folded: Option<HashSet<String>> = status::folds_case(root).then(|| {
@@ -716,7 +771,7 @@ fn cut_off_writes(
         of: Some(of),
         ..CutOff::default()
     };
-    for (path, info) in list_files(ctx, &of)? {
+    for (path, info) in theirs {
         if listing.contains_key(&path)
             || ctx.wc.state.files.contains_key(&path)
             || folded
@@ -735,7 +790,7 @@ fn cut_off_writes(
         }
         let found = scan_file(&abs, &md, None)?;
         if found.content == info.content && same_kind(found.kind, info.kind) {
-            out.remove.push(path);
+            out.remove.push((path, info.content, info.kind));
         } else {
             out.edited.push(path);
         }

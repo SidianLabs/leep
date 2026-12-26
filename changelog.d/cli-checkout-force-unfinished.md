@@ -5,4 +5,5 @@
   and the new one lacks, as untracked files the next commit would add. It
   now removes each that holds what that target has, content and kind, and
   names them with the changeset to read them back from; one that differs is
-  kept and named.
+  kept and named. If that target cannot be listed any more, a warning says
+  its files may still be there.

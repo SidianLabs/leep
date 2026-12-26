@@ -88,11 +88,18 @@ impl Wc {
     /// Run `checkout rev` (and `more`) until it pauses just before writing
     /// `at`, and kill it there, as a power cut or `kill -9` would.
     fn killed_before_writing(&self, rev: &str, more: &[&str], at: &str) {
+        let mut args = vec!["checkout", rev];
+        args.extend(more);
+        self.killed_at(&args, at);
+    }
+
+    /// Run `leep args` until it pauses just before writing or removing
+    /// `at`, and kill it there.
+    fn killed_at(&self, args: &[&str], at: &str) {
         use std::io::{BufRead, BufReader};
         let mut child = leep(self.cache.path(), self.dir.path())
             .env("LEEP_DEBUG_PAUSE_BEFORE_WRITE", at)
-            .args(["checkout", rev])
-            .args(more)
+            .args(args)
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped())
             .spawn()
@@ -196,9 +203,9 @@ fn a_forced_checkout_takes_away_what_a_killed_checkout_wrote() {
         );
         // Outside the prefixes in a sparse copy, out/g.txt was not written.
         let gone = if sparse {
-            "removing 2 files that the cut-off checkout of"
+            "removed 2 files that the cut-off checkout of"
         } else {
-            "removing 3 files that the cut-off checkout of"
+            "removed 3 files that the cut-off checkout of"
         };
         let named = if sparse {
             "): src/g/four.txt, src/g/one.txt\n"
@@ -337,4 +344,133 @@ fn a_hard_reset_after_a_killed_checkout_takes_them_away_too() {
     let all = format!("{stdout}{err}");
     let kept: Vec<&str> = all.lines().filter(|l| l.contains("kept")).collect();
     assert!(kept.iter().all(|l| !l.contains("src/g/")), "{all}");
+}
+
+/// A forced checkout killed while it removes what the first cut-off one
+/// left: the mark still names that one, so the next forced run finds the
+/// rest and takes them away.
+#[test]
+fn a_forced_checkout_killed_among_the_removals_is_finished_by_the_next() {
+    let (wc, cut) = repo(false, false);
+    wc.killed_before_writing(&cut.to_string(), &[], "src/g/three.txt");
+    // Removed in path order: out/g.txt, then src/g/four.txt.
+    wc.killed_at(&["checkout", "main", "--force"], "src/g/four.txt");
+    assert!(!wc.path("out/g.txt").exists());
+    assert!(wc.path("src/g/four.txt").exists());
+    let (_, err) = ok(wc.run(&["checkout", "main", "--force"]));
+    assert_eq!(wc.disk(), main_tree(false, &[]));
+    assert!(err.contains("): src/g/four.txt, src/g/one.txt\n"), "{err}");
+}
+
+/// When the cut-off target cannot be listed any more, the forced checkout
+/// still runs, and warns that its files may be left.
+#[test]
+fn a_forced_checkout_goes_on_when_the_cut_off_target_is_gone() {
+    let (wc, cut) = repo(true, false);
+    wc.killed_before_writing(&cut.to_string(), &[], "src/g/three.txt");
+    {
+        let mut d = wc.mock.data.lock().unwrap();
+        d.changesets.remove(&cut);
+        d.files.remove(&cut);
+    }
+    let (_, err) = ok(wc.run(&["checkout", "main", "--force"]));
+    assert!(
+        err.contains("could not be listed") && err.contains("are still here"),
+        "{err}"
+    );
+    let disk = wc.disk();
+    assert_eq!(disk["src/both.txt"], "main\n");
+    assert_eq!(disk["src/g/four.txt"], "four\n");
+}
+
+/// A file the cut-off checkout left where the new target needs a folder,
+/// and the reverse: it goes first, so it is not in the way.
+#[test]
+fn a_left_file_or_folder_is_not_in_the_way() {
+    for file_first in [true, false] {
+        let mock = Mock::start();
+        let (main_files, cut_files, gone): (Vec<_>, Vec<_>, &[&str]) = if file_first {
+            // main has the folder src/a; the cut-off tree the file src/a.
+            (
+                vec![("src/a/b.txt", "b\n", R)],
+                vec![("src/a", "a file\n", R), ("src/z.txt", "z\n", R)],
+                &["src/a/b.txt"],
+            )
+        } else {
+            (
+                vec![("src/a", "a file\n", R)],
+                vec![("src/a/b.txt", "b\n", R), ("src/z.txt", "z\n", R)],
+                &["src/a"],
+            )
+        };
+        let head = mock.seed(None, &main_files, &[]);
+        mock.seed_on("other", Some(head), &cut_files, gone);
+        let (cache, dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let url = mock.url.clone();
+        ok(leep(cache.path(), dir.path())
+            .args(["--server", url.as_str(), "init", "."])
+            .output()
+            .unwrap());
+        let wc = Wc { mock, cache, dir };
+        wc.killed_before_writing("other", &[], "src/z.txt");
+        let (_, err) = ok(wc.run(&["checkout", "main", "--force"]));
+        let want: BTreeMap<String, String> = main_files
+            .iter()
+            .map(|(p, b, _)| (p.to_string(), b.to_string()))
+            .collect();
+        assert_eq!(wc.disk(), want, "file first {file_first}: {err}");
+    }
+}
+
+/// A left file changed after it was judged, as during the downloads, is
+/// looked at again just before it goes: kept, and named.
+#[test]
+fn a_left_file_changed_before_it_goes_is_kept() {
+    use leep_cli::cache::Cache;
+    use leep_cli::commands::checkout::{checkout, CheckoutArgs};
+    use leep_cli::commands::init::{self, InitArgs};
+    use leep_cli::state::WorkCopy;
+    let (wc, cut) = repo(false, false);
+    wc.killed_before_writing(&cut.to_string(), &[], "src/g/three.txt");
+    // A context for the same server, then the killed copy as its copy.
+    let spare = tempfile::tempdir().unwrap();
+    let args = InitArgs {
+        profile: None,
+        target_ref: "main".into(),
+        prefixes: vec![],
+        dir: Some(spare.path().to_path_buf()),
+    };
+    let (ctx, _) = init::run(
+        &args,
+        &wc.mock.url,
+        None,
+        false,
+        Cache::new(wc.cache.path()),
+        false,
+    )
+    .unwrap();
+    let mut ctx = leep_cli::commands::Ctx {
+        wc: WorkCopy::open(wc.dir.path()).unwrap(),
+        ..ctx
+    };
+    let four = wc.path("src/g/four.txt");
+    let _hook = leep_cli::materialize::test_hook::set(move |p| {
+        if p == "src/g/four.txt" {
+            fs::write(&four, "four, edited\n").unwrap();
+        }
+    });
+    let rerun = CheckoutArgs {
+        rev: "main".into(),
+        prefixes: vec![],
+        add_prefixes: vec![],
+        profile: None,
+        full: false,
+        force: true,
+    };
+    checkout(&mut ctx, &rerun).unwrap();
+    assert_eq!(
+        wc.disk(),
+        main_tree(false, &[("src/g/four.txt", "four, edited\n")])
+    );
+    assert_eq!(ctx.wc.state.materializing, None);
 }

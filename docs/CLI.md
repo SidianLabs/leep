@@ -3088,10 +3088,14 @@ server), and once more just before it is written:
   part way (a crash, `kill -9`) leaves the files it wrote of `ID`
   untracked; `leep checkout --force` (or `reset --hard --force`) of another
   changeset gives what finishing it first would: each file of `ID` the new
-  target lacks that holds `ID`'s content and kind is removed, and named
-  (`removing N files that the cut-off checkout of ID left, as it has them
-  (`leep cat ID PATH` reads one back): ...`); one that differs is kept and
-  named. Before, all of them stayed for the next commit to add.
+  target lacks that holds `ID`'s content and kind, looked at again just
+  before it goes, is removed, and named (`removed N files that the cut-off
+  checkout of ID left, as it has them (`leep cat ID PATH` reads one back):
+  ...`); one that differs is kept and named. They go before anything else
+  is written, so one killed among them is finished by the next run. If `ID`
+  cannot be listed any more, a warning says its files may still be there,
+  and the checkout goes on. Before, all of them stayed for the next commit
+  to add.
 - Changed after `merge`, `rebase`, `cherry-pick`, `revert`, `stash apply`,
   `sync` carrying local changes, `land` (the local rebase of a stack that
   conflicts) or `apply` began writing: what the command wrote is put back,
