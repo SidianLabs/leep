@@ -75,6 +75,21 @@ pub struct LogArgs {
         conflicts_with_all = ["path", "follow", "author", "agent", "agent_model", "agent_session", "extra"]
     )]
     pub graph: bool,
+    /// The history of a range of lines, followed across renames and merges
+    /// (ADR 0144): `START,END:FILE`, `START,+N:FILE`, or `:NAME:FILE` for an
+    /// item of a Rust file, named by its full path (`impl Repo > fn land`),
+    /// `kind name` (`fn land`) or bare name (`land`). Each changeset that
+    /// changed the range prints with the range's part of its diff. Not with
+    /// the filters, `--graph`, `--oneline` or `--stale-ok`.
+    #[arg(
+        short = 'L',
+        value_name = "RANGE:FILE",
+        conflicts_with_all = [
+            "path", "follow", "author", "agent", "agent_model", "agent_session", "extra",
+            "graph", "oneline", "stale_ok",
+        ]
+    )]
+    pub lines: Option<String>,
 }
 
 impl LogArgs {
@@ -186,16 +201,16 @@ pub fn note_stale(answered_at: Option<leep_core::ChangesetId>, behind: Option<u6
 
 /// How much of a changeset [`header`] prints.
 #[derive(Clone, Copy, Debug)]
-struct Detail {
+pub(super) struct Detail {
     /// The 12-digit short id, which every command accepts back; `--json`
     /// always has the full id.
-    abbreviate: bool,
+    pub(super) abbreviate: bool,
     /// `Parent:` lines, for `show`.
-    parents: bool,
+    pub(super) parents: bool,
     /// Every metadata key and the whole message. Without it `git.*` keys
     /// are left out: imported history carries raw commit headers there
     /// (signatures, encodings), kilobytes per entry that a log reader skips.
-    full: bool,
+    pub(super) full: bool,
 }
 
 impl Detail {
@@ -209,7 +224,7 @@ impl Detail {
 /// Metadata keys a default `leep log` leaves out.
 const QUIET_EXTRA_PREFIX: &str = "git.";
 
-fn header(info: &ChangesetInfo, d: Detail) -> String {
+pub(super) fn header(info: &ChangesetInfo, d: Detail) -> String {
     let id = if d.abbreviate {
         short(info.id)
     } else {
@@ -324,6 +339,9 @@ fn with_subjects(resp: &leep_core::api::LogResponse) -> Result<serde_json::Value
 }
 
 pub fn log(r: &Remote, args: &LogArgs) -> Result<i32> {
+    if let Some(spec) = &args.lines {
+        return super::log_lines::log_lines(r, args, spec);
+    }
     log_of(r, args).map_err(|e| match args.rev.as_deref() {
         Some(rev) => path_not_revision(e, rev, repo_relative(rev).as_deref()),
         None => e,
@@ -852,6 +870,7 @@ mod tests {
             oneline: false,
             verbose: false,
             graph: false,
+            lines: None,
         }
     }
 

@@ -2,8 +2,8 @@
 Status: Accepted
 Date: 2026-12-25
 
-This record has the server half: the endpoint, the walk and its bounds.
-The client half (`leep log -L`) adds its own section when it lands.
+The server half (the endpoint, the walk and its bounds) and the client
+half (`leep log -L`).
 
 ## Context
 `git log -L START,END:FILE` and `git log -L :NAME:FILE` answer "who changed
@@ -205,3 +205,33 @@ the same changesets as `git log -L`.
   the list can differ from git's, as above.
 - Left out: several ranges in one request, other diff shapes for merges
   (git's `-m` or combined diffs), copy detection, and the working copy.
+
+## The client
+`leep log -L START,END:FILE`, `START,+N:FILE` and `:NAME:FILE` ask the
+server and print what it answers (docs/CLI.md, "The history of a range of
+lines"); no version is downloaded, except the file at `REV` once for
+`:NAME:`.
+
+- A name is found with `leep diff --functions`' reader (ADR 0143): by full
+  path, else `kind name`, else bare name; more than one match at the first
+  of those that matches is refused with the list, as is a file it cannot
+  read, with its reason. Rust only: any other file is refused, never
+  guessed at.
+- Each entry is `leep log`'s header and one block in ADR 0142's format,
+  built from the ranges the server sent: a hunk per part holding the whole
+  part, as `git log -L` prints it, its paths quoted and its messages
+  escaped as `leep log` and `leep diff` do. An entry sent without its text
+  prints its numbers, a line saying the text is left out, and
+  `leep diff ID -- PATH`, its path from the current directory and quoted
+  for a shell. A stop two pages carry is printed once.
+- `-n` counts entries and is the page size asked for, so the server stops
+  walking at it; output that ends there while the server has more says so
+  on stderr, so the first page is not taken for the whole history. A
+  cursor the server already gave in this command stops the CLI with an
+  error after it prints what came. Nothing is written but the output, so
+  an interrupt between pages leaves nothing behind.
+- The CLI asks only a server that lists `line-log` in its features (the
+  version headers of ADR 0120, else `GET /v1/ready`), and says that `leep
+  log -L` needs a newer server otherwise; it never falls back to reading
+  the versions itself.
+
