@@ -258,20 +258,32 @@ impl Ctx {
     }
 
     pub fn require_clean(&self) -> Result<()> {
+        self.require_clean_or(None)
+    }
+
+    /// [`Ctx::require_clean`] for a command with its own way past the
+    /// refusal (`checkout --force`), which the hint then names. Only such a
+    /// command names one: the others have no flag that drops the changes.
+    pub fn require_clean_or(&self, way: Option<&str>) -> Result<()> {
         self.refuse_in_progress()?;
         let st = crate::status::status(&self.wc)?;
         st.refuse_conflicts()?;
         if st.is_clean() {
-            Ok(())
-        } else {
-            Err(CliError::user(
-                "working copy has uncommitted changes, and this command would overwrite them",
-            )
-            .with_hint(
-                "`leep status` lists them; `leep commit -m MSG` records them, `leep stash` \
-                 sets them aside, or pass --force where the command takes it to drop them",
-            ))
+            return Ok(());
         }
+        let hint = match way {
+            Some(w) => format!(
+                "`leep status` lists them; `leep commit -m MSG` records them, `leep stash` \
+                 sets them aside, or {w}"
+            ),
+            None => "`leep status` lists them; `leep commit -m MSG` records them, or \
+                     `leep stash` sets them aside"
+                .to_string(),
+        };
+        Err(CliError::user(
+            "working copy has uncommitted changes, and this command would overwrite them",
+        )
+        .with_hint(hint))
     }
 
     pub fn remote(&self) -> Remote<'_> {

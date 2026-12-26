@@ -633,8 +633,7 @@ fn precheck(
 /// A file of the user's where this change writes one: the commands that
 /// overlay have no `--force` for it, so the way past is to move it.
 fn in_the_way(e: CliError, p: &str, plan: &Plan) -> CliError {
-    e.map_message(|m| m.replace(" (use --force)", ""))
-        .with_hint(move_out(p, plan))
+    e.with_hint(move_out(p, plan))
 }
 
 /// Make the disk match `plan.want`, and record `plan.new_base` and its files

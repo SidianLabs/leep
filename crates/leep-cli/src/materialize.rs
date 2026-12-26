@@ -14,7 +14,7 @@ use leep_core::{ChangesetId, FileKind, Hash};
 
 use crate::client::jittered;
 use crate::commands::Ctx;
-use crate::error::{CliError, ErrorKind, Result};
+use crate::error::{naming_discarded, CliError, ErrorKind, Result};
 use crate::fmt::short;
 use crate::snapshot::{for_each_parallel_stoppable, jobs_from_env};
 use crate::state::FileState;
@@ -24,6 +24,10 @@ use crate::status::{self, scan_file, Change};
 pub struct Stats {
     pub written: usize,
     pub removed: usize,
+    /// With `force`: the paths whose uncommitted content (an edit, a new
+    /// file, an ignored file in the way) this run writes over or removes,
+    /// sorted. Nothing else holds those bytes.
+    pub discarded: Vec<String>,
     /// Files a checkout cut off part-way left, which a forced one removed
     /// (counted in `removed`), and those it kept as edits.
     pub left_removed: Vec<String>,
@@ -237,17 +241,20 @@ pub fn materialize_from(
     };
     let result = run(ctx, target, listing, force, &notes);
     let saved = ctx.wc.save_state();
+    let mut config = Ok(());
     if let Some(f) = followed.filter(|_| !mine) {
         // As `checkout --prefix`: a run stopped part way needs the new
         // list to finish; one refused before writing keeps the old.
         if result.is_ok() || ctx.wc.state.materializing == Some(target) {
-            ctx.wc.save_config()?;
+            config = ctx.wc.save_config();
         } else {
             ctx.wc.config.prefixes = f.before;
         }
     }
+    // The run's own error first: it names what was thrown away.
     let stats = result?;
-    saved?;
+    naming_discarded(saved, &stats.discarded)?;
+    naming_discarded(config, &stats.discarded)?;
     Ok(stats)
 }
 
@@ -303,7 +310,7 @@ pub fn materialize_listed(
     let result = run(ctx, target, listing, force, &[]);
     let saved = ctx.wc.save_state();
     let stats = result?;
-    saved?;
+    naming_discarded(saved, &stats.discarded)?;
     Ok(stats)
 }
 
@@ -477,7 +484,15 @@ fn run(
             continue;
         }
         if !force && !ctx.wc.state.files.contains_key(*path) && !renamed.contains(*path) {
-            check_not_in_the_way(&abs, path, &info.content)?;
+            // A first checkout (`init`, `clone`) has no working copy to
+            // commit the file in yet.
+            check_not_in_the_way(&abs, path, &info.content).map_err(|e| {
+                if ctx.wc.state.base.is_none() {
+                    e.with_hint("move it out of the way, then run the command again")
+                } else {
+                    e
+                }
+            })?;
         }
     }
     if !todo.is_empty() && status::folds_case(&ctx.wc.root) {
@@ -578,6 +593,24 @@ fn run(
             folder_in_the_way(&abs, path, &mut going, target, resuming)?;
         }
     }
+    // The files of a cut-off checkout that go are in a changeset: not
+    // discarded work.
+    let discarded = if force {
+        let folds = status::folds_case(&ctx.wc.root);
+        let mut d = discarded_by(
+            &ctx.wc,
+            &seen_dirty,
+            &listing,
+            &stale,
+            &todo,
+            &respelled_as,
+            folds,
+        );
+        d.retain(|p| !cut_off.removed.contains(p));
+        d
+    } else {
+        Vec::new()
+    };
     for line in notes {
         eprintln!("{line}");
     }
@@ -593,6 +626,7 @@ fn run(
     }
 
     let mut stats = Stats {
+        discarded,
         removed: cut_removed,
         left_removed: cut_off.removed.clone(),
         left_kept: cut_off.edited.clone(),
@@ -606,72 +640,101 @@ fn run(
             .get(path)
             .is_some_and(|e| !e.holds(&ctx.wc, path) && !own.explains(&ctx.wc, path))
     };
-    for path in stale {
-        if gone.contains_key(&path) {
-            ctx.wc.state.files.remove(&path);
-            continue;
-        }
-        let abs = ctx.wc.abs_for_write(&path)?;
-        if changed(ctx, &own, &path) {
-            let edits = edits_at_stop(ctx, &listing, &expect, &own);
-            return Err(edited_while_writing(&path, target, &stats, total, edits));
-        }
-        match fs::remove_file(&abs) {
-            Ok(()) => stats.removed += 1,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
-        }
-        prune_empty_dirs(&ctx.wc.root, &abs);
-        ctx.wc.state.files.remove(&path);
-        own.wrote(&path, None);
-    }
-
-    let progress = Progress::new("checking out", todo.len(), std::io::stderr().is_terminal());
-    for (path, info) in todo {
-        let abs = ctx.wc.abs_for_write(path)?;
-        let data = ctx.cache.fetch(&ctx.client, &info.content)?;
-        test_hook::before_write(path);
-        if changed(ctx, &own, path) {
-            let edits = edits_at_stop(ctx, &listing, &expect, &own);
-            return Err(edited_while_writing(path, target, &stats, total, edits));
-        }
-        // A folder where the file goes was found empty but for what this
-        // checkout removed ([`left_in_folder`]): it goes with the empty
-        // folders below it, which removing those files may have left (a
-        // folder already gone stops the pruning). Anything else in it stops
-        // the checkout, part way, and is kept.
-        if fs::symlink_metadata(&abs).is_ok_and(|m| m.is_dir()) {
-            if let Err(e) = remove_empty_folders(&abs, path) {
+    // On a failure part way, what was already thrown away is named with
+    // the error: the next run cannot see it.
+    let mut thrown: Vec<String> = Vec::new();
+    // A respelled path's old spelling, whose content the write of the new
+    // one replaces where case folds.
+    let old_spelling: HashMap<&str, &str> = gone
+        .iter()
+        .map(|(old, new)| (new.as_str(), old.as_str()))
+        .collect();
+    let wrote = (|| -> Result<()> {
+        for path in stale {
+            if gone.contains_key(&path) {
+                ctx.wc.state.files.remove(&path);
+                continue;
+            }
+            let abs = ctx.wc.abs_for_write(&path)?;
+            if changed(ctx, &own, &path) {
                 let edits = edits_at_stop(ctx, &listing, &expect, &own);
-                return Err(CliError::user(format!(
-                    "{} is a folder where {} has a file, and it could not be removed ({e}); \
-                     what is in it is kept, and the checkout stopped after {} of {total} files, \
-                     part way to {}",
-                    crate::fmt::one_line(path),
-                    short(target),
-                    stats.written + stats.removed,
-                    short(target),
-                ))
-                .with_hint(part_way_hint(target, edits.as_deref())));
+                return Err(edited_while_writing(&path, target, &stats, total, edits));
+            }
+            match fs::remove_file(&abs) {
+                Ok(()) => stats.removed += 1,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+            prune_empty_dirs(&ctx.wc.root, &abs);
+            ctx.wc.state.files.remove(&path);
+            own.wrote(&path, None);
+            if stats.discarded.contains(&path) {
+                thrown.push(path.clone());
             }
         }
-        write_file(&tmp, &abs, &data, info.kind)?;
-        own.wrote(path, Some((info.content, info.kind)));
-        let md = fs::symlink_metadata(&abs)?;
-        let fs_state = scan_file(&abs, &md, None)?;
-        ctx.wc.state.files.insert(
-            path.clone(),
-            FileState {
-                content: info.content,
-                kind: info.kind,
-                size: info.size,
-                mtime_ns: fs_state.mtime_ns,
-            },
-        );
-        stats.written += 1;
-        progress.tick(stats.written);
+
+        let progress = Progress::new("checking out", todo.len(), std::io::stderr().is_terminal());
+        for (path, info) in todo {
+            let abs = ctx.wc.abs_for_write(path)?;
+            let data = ctx.cache.fetch(&ctx.client, &info.content)?;
+            test_hook::before_write(path);
+            if changed(ctx, &own, path) {
+                let edits = edits_at_stop(ctx, &listing, &expect, &own);
+                return Err(edited_while_writing(path, target, &stats, total, edits));
+            }
+            // A folder where the file goes was found empty but for what this
+            // checkout removed ([`left_in_folder`]): it goes with the empty
+            // folders below it, which removing those files may have left (a
+            // folder already gone stops the pruning). Anything else in it stops
+            // the checkout, part way, and is kept.
+            if fs::symlink_metadata(&abs).is_ok_and(|m| m.is_dir()) {
+                if let Err(e) = remove_empty_folders(&abs, path) {
+                    let edits = edits_at_stop(ctx, &listing, &expect, &own);
+                    return Err(CliError::user(format!(
+                        "{} is a folder where {} has a file, and it could not be removed ({e}); \
+                         what is in it is kept, and the checkout stopped after {} of {total} files, \
+                         part way to {}",
+                        crate::fmt::one_line(path),
+                        short(target),
+                        stats.written + stats.removed,
+                        short(target),
+                    ))
+                    .with_hint(part_way_hint(target, edits.as_deref())));
+                }
+            }
+            write_file(&tmp, &abs, &data, info.kind)?;
+            own.wrote(path, Some((info.content, info.kind)));
+            for p in [
+                Some(path.as_str()),
+                old_spelling.get(path.as_str()).copied(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if stats.discarded.iter().any(|d| d == p) {
+                    thrown.push(p.to_string());
+                }
+            }
+            let md = fs::symlink_metadata(&abs)?;
+            let fs_state = scan_file(&abs, &md, None)?;
+            ctx.wc.state.files.insert(
+                path.clone(),
+                FileState {
+                    content: info.content,
+                    kind: info.kind,
+                    size: info.size,
+                    mtime_ns: fs_state.mtime_ns,
+                },
+            );
+            stats.written += 1;
+            progress.tick(stats.written);
+        }
+        drop(progress);
+        Ok(())
+    })();
+    if let Err(e) = wrote {
+        return Err(e.with_discarded(thrown));
     }
-    drop(progress);
 
     ctx.wc.state.conflicts.clear();
     ctx.wc.state.unresolved.clear();
@@ -1058,16 +1121,14 @@ fn edited_while_downloading(paths: &[&str]) -> CliError {
     } else {
         String::new()
     };
-    CliError::user(format!(
-        "{}{more} changed while leep was downloading the files to write; nothing was \
-         written, and your edits are kept",
-        shown.join(", ")
-    ))
-    .with_hint(
-        "the working copy is as it was before this command, with your edits: commit or stash \
-         them (or add --force to discard them), then run the command again",
-    )
+    CliError::user(format!("{}{more}{DOWNLOADING_SUFFIX}", shown.join(", ")))
+        .with_hint(format!("{DOWNLOADING_HINT}, then run the command again"))
 }
+
+const DOWNLOADING_SUFFIX: &str = " changed while leep was downloading the files to write; \
+                                  nothing was written, and your edits are kept";
+const DOWNLOADING_HINT: &str =
+    "the working copy is as it was before this command, with your edits: commit or stash them";
 
 /// The error for a file changed after a checkout began writing: it is
 /// kept, and the working copy is part way to `target`. `edits` are the
@@ -1997,6 +2058,98 @@ fn left_in_folder(abs: &Path, path: &str, going: &mut Going) -> Result<Option<Ve
     Ok(Some(left))
 }
 
+/// The paths of `todo` where a file found is not an untracked file of its
+/// own: tracked ones, ones status saw, and, where case folds (`folds`), a
+/// new spelling of a tracked file, which the look there finds. That is
+/// either a file this run removes under its old spelling while the folder
+/// still spells it so ([`case_renames`]), or one a cut-off run already
+/// wrote under the new one (`respelled_as`). Where both spellings are in
+/// the folder, as on a file system that keeps case, the file is its own.
+fn not_untracked<'a>(
+    wc: &crate::state::WorkCopy,
+    seen_dirty: &BTreeMap<String, Option<(Hash, FileKind)>>,
+    stale: &'a [String],
+    todo: &[(&'a String, &FileInfo)],
+    respelled_as: &HashSet<&str>,
+    folds: bool,
+) -> HashSet<&'a str> {
+    let untracked = || {
+        todo.iter()
+            .map(|(p, _)| p.as_str())
+            .filter(|p| !wc.state.files.contains_key(*p))
+    };
+    let mut out: HashSet<&str> = match folds {
+        true => pair_spellings(
+            untracked(),
+            stale.iter().map(String::as_str).collect(),
+            &mut Listings::new(&wc.root),
+        )
+        .into_keys()
+        .collect(),
+        false => HashSet::new(),
+    };
+    out.extend(todo.iter().map(|(p, _)| p.as_str()).filter(|p| {
+        wc.state.files.contains_key(*p) || seen_dirty.contains_key(*p) || respelled_as.contains(p)
+    }));
+    out
+}
+
+/// What a forced run throws away: a path status saw changed that it writes
+/// over with other content or removes, and a file status does not see (an
+/// ignored one) where it writes a file the working copy did not track. A
+/// new file the target lacks is left alone, so it is not listed.
+fn discarded_by(
+    wc: &crate::state::WorkCopy,
+    seen_dirty: &BTreeMap<String, Option<(Hash, FileKind)>>,
+    listing: &BTreeMap<String, FileInfo>,
+    stale: &[String],
+    todo: &[(&String, &FileInfo)],
+    respelled_as: &HashSet<&str>,
+    folds: bool,
+) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for (path, now) in seen_dirty {
+        let Some(now) = now else { continue };
+        let lost = match listing.get(path) {
+            Some(info) => info.content != now.0 || !same_kind(now.1, info.kind),
+            None => stale.contains(path),
+        };
+        if lost {
+            out.push(path.clone());
+        }
+    }
+    // A new spelling of a tracked file: where case folds, the look there
+    // finds that file, whose edit, if any, is named under its old spelling
+    // above.
+    let skip = not_untracked(wc, seen_dirty, stale, todo, respelled_as, folds);
+    for (path, info) in todo {
+        if skip.contains(path.as_str()) {
+            continue;
+        }
+        let Some(abs) = wc.abs_for_read(path) else {
+            continue;
+        };
+        // A folder there is handled by the checks for folders in the way.
+        // The kind too, as the checkout compares it: an executable bit or a
+        // link the write replaces is lost as well.
+        let differs = match fs::symlink_metadata(&abs) {
+            // Never read a FIFO or a device: the read could block.
+            Ok(md) if md.is_file() || md.file_type().is_symlink() => scan_file(&abs, &md, None)
+                .map_or(true, |s| {
+                    s.content != info.content || !same_kind(s.kind, info.kind)
+                }),
+            Ok(md) => !md.is_dir(),
+            Err(_) => false,
+        };
+        if differs {
+            out.push((*path).clone());
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
 pub(crate) fn check_not_in_the_way(abs: &Path, path: &str, content: &Hash) -> Result<()> {
     let md = match fs::symlink_metadata(abs) {
         Ok(md) => md,
@@ -2006,9 +2159,32 @@ pub(crate) fn check_not_in_the_way(abs: &Path, path: &str, content: &Hash) -> Re
     if md.is_file() && Hash::of_blob(&fs::read(abs)?) == *content {
         return Ok(());
     }
-    Err(CliError::user(format!(
-        "untracked file {path} would be overwritten (use --force)"
-    )))
+    Err(
+        CliError::user(format!("{IN_THE_WAY_PREFIX}{path}{IN_THE_WAY_SUFFIX}"))
+            .with_hint("move it out of the way, or commit it, then run the command again"),
+    )
+}
+
+const IN_THE_WAY_PREFIX: &str = "untracked file ";
+const IN_THE_WAY_SUFFIX: &str = " would be overwritten";
+
+/// For a command that has `--force` (`checkout`, `reset --hard`): an
+/// untracked file in the way, or files edited while it downloaded, say
+/// that flag throws them away, for good.
+pub(crate) fn in_the_way_or_force(e: CliError, forced: &str) -> CliError {
+    let m = e.message();
+    if m.ends_with(DOWNLOADING_SUFFIX) {
+        return e.with_hint(format!(
+            "{DOWNLOADING_HINT}, then run the command again; `{forced}` drops them for good"
+        ));
+    }
+    if !(m.starts_with(IN_THE_WAY_PREFIX) && m.ends_with(IN_THE_WAY_SUFFIX)) {
+        return e;
+    }
+    e.with_hint(format!(
+        "move it out of the way, or commit it, then run the command again; \
+         `{forced}` overwrites it for good"
+    ))
 }
 
 pub(crate) fn prune_empty_dirs(root: &Path, file: &Path) {
@@ -2279,6 +2455,28 @@ mod tests {
     }
 
     use super::*;
+
+    /// Files edited while a checkout downloaded: only a command that has
+    /// `--force` names it, as for a file in the way.
+    #[test]
+    fn edits_while_downloading_name_force_only_where_the_command_has_it() {
+        let e = edited_while_downloading(&["a.txt"]);
+        let plain = e.hint().unwrap_or_default().to_string();
+        assert!(
+            plain.ends_with("commit or stash them, then run the command again"),
+            "{plain}"
+        );
+        assert!(!plain.contains("--force"), "{plain}");
+        let forced = in_the_way_or_force(e, "leep checkout --force REV");
+        let hint = forced.hint().unwrap_or_default();
+        assert!(
+            hint.contains("`leep checkout --force REV` drops them for good"),
+            "{hint}"
+        );
+        assert!(forced
+            .message()
+            .starts_with("a.txt changed while leep was downloading"));
+    }
 
     /// Where case folds, a path goes when the disk holds a going path's
     /// spelling and not its own (or the other way round), or it is one;
@@ -2872,6 +3070,103 @@ mod tests {
         for kind in [FileKind::Regular, FileKind::Executable, FileKind::Symlink] {
             assert!(stage(&taken, b"x", kind).is_err(), "{kind:?}");
             assert_eq!(fs::read(&taken).unwrap(), b"keep");
+        }
+    }
+
+    /// Where case folds, the target's `read.txt` is the tracked `Read.txt`
+    /// respelled, and the look at `read.txt` finds that file: it is no
+    /// untracked file of its own, whether the folder still spells it
+    /// `Read.txt` (a plain checkout) or a cut-off run already wrote
+    /// `read.txt`. Where the folder holds both, it is. The sets come from
+    /// the code the checkout runs; only the fold itself is given, as a file
+    /// system that keeps case cannot show it. An edit to the file is named
+    /// once, under the old spelling, and an unedited one is not named.
+    #[test]
+    fn a_respelled_file_is_named_once_under_its_old_spelling_and_only_if_edited() {
+        let d = tempfile::tempdir().unwrap();
+        let mut wc = crate::state::WorkCopy::init(
+            d.path(),
+            serde_json::from_str(r#"{"server":"http://127.0.0.1:1"}"#).unwrap(),
+        )
+        .unwrap();
+        wc.state.files.insert(
+            "Read.txt".into(),
+            FileState {
+                content: Hash::of_blob(b"one\n"),
+                kind: FileKind::Regular,
+                size: 4,
+                mtime_ns: 1,
+            },
+        );
+        let info = FileInfo {
+            path: leep_core::RepoPath::new("read.txt").unwrap(),
+            content: Hash::of_blob(b"two\n"),
+            kind: FileKind::Regular,
+            size: 4,
+        };
+        let listing: BTreeMap<String, FileInfo> = [("read.txt".to_string(), info.clone())].into();
+        let stale = vec!["Read.txt".to_string()];
+        let read = "read.txt".to_string();
+        let todo = vec![(&read, &info)];
+        let (old, new) = (d.path().join("Read.txt"), d.path().join("read.txt"));
+        // The checkout's own sets, as it computes them where case folds.
+        let sets = |wc: &crate::state::WorkCopy, resuming: bool| {
+            let gone = pair_respelled(
+                &stale,
+                &listing,
+                &wc.state.files,
+                resuming,
+                &mut Listings::new(d.path()),
+            );
+            let respelled_as: HashSet<String> = gone.into_values().collect();
+            let as_refs: HashSet<&str> = respelled_as.iter().map(String::as_str).collect();
+            let none = BTreeMap::new();
+            not_untracked(wc, &none, &stale, &todo, &as_refs, true).contains("read.txt")
+        };
+
+        // A plain checkout: the folder still says `Read.txt`.
+        fs::write(&old, "one\n").unwrap();
+        assert!(sets(&wc, false), "the old spelling is removed and found");
+        for (body, edited) in [("mine\n", true), ("one\n", false)] {
+            fs::write(&old, body).unwrap();
+            let seen: BTreeMap<String, Option<(Hash, FileKind)>> = match edited {
+                true => [(
+                    "Read.txt".to_string(),
+                    Some((Hash::of_blob(body.as_bytes()), FileKind::Regular)),
+                )]
+                .into(),
+                false => BTreeMap::new(),
+            };
+            let named = discarded_by(&wc, &seen, &listing, &stale, &todo, &HashSet::new(), true);
+            let want: Vec<String> = match edited {
+                true => vec!["Read.txt".into()],
+                false => Vec::new(),
+            };
+            assert_eq!(named, want, "edited: {edited}");
+        }
+
+        // A cut-off run wrote `read.txt` with what the target has.
+        fs::remove_file(&old).unwrap();
+        fs::write(&new, "two\n").unwrap();
+        assert!(sets(&wc, true), "the new spelling was already written");
+
+        // Both spellings in the folder, which only a disk that keeps case
+        // can hold: `read.txt` is a file of its own, and the forced write
+        // over it is named.
+        if !status::folds_case(d.path()) {
+            fs::write(&old, "one\n").unwrap();
+            fs::write(&new, "mine\n").unwrap();
+            assert!(!sets(&wc, false), "both spellings: its own file");
+            let named = discarded_by(
+                &wc,
+                &BTreeMap::new(),
+                &listing,
+                &stale,
+                &todo,
+                &HashSet::new(),
+                true,
+            );
+            assert_eq!(named, vec!["read.txt".to_string()]);
         }
     }
 

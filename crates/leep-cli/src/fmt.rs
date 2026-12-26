@@ -195,6 +195,28 @@ fn is_bidi_or_separator(c: char) -> bool {
     )
 }
 
+/// How many discarded paths a command names on its own lines; `--json`
+/// carries every one.
+pub const DISCARDED_SHOWN: usize = 20;
+
+/// One line per path a command threw away uncommitted content of, at most
+/// [`DISCARDED_SHOWN`], then one line for the rest.
+pub fn discarded_lines(paths: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = paths
+        .iter()
+        .take(DISCARDED_SHOWN)
+        .map(|p| format!("discarded uncommitted {}", one_line(p)))
+        .collect();
+    if paths.len() > DISCARDED_SHOWN {
+        let n = paths.len() - DISCARDED_SHOWN;
+        out.push(format!(
+            "discarded {n} more {} (`--json` lists every path)",
+            if n == 1 { "file" } else { "files" }
+        ));
+    }
+    out
+}
+
 /// `1 file`, `2 files`.
 pub fn plural(n: usize, noun: &str) -> String {
     format!("{n} {noun}{}", if n == 1 { "" } else { "s" })
@@ -816,6 +838,24 @@ pub(crate) mod hostile {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn discarded_paths_are_listed_up_to_a_bound() {
+        let paths: Vec<String> = (0..DISCARDED_SHOWN + 3).map(|i| format!("f{i}")).collect();
+        let lines = discarded_lines(&paths);
+        assert_eq!(lines.len(), DISCARDED_SHOWN + 1);
+        assert_eq!(lines[0], "discarded uncommitted f0");
+        assert_eq!(
+            lines[DISCARDED_SHOWN],
+            "discarded 3 more files (`--json` lists every path)"
+        );
+        assert_eq!(
+            discarded_lines(&["a\nb".into()]),
+            ["discarded uncommitted a\\nb"]
+        );
+        assert!(discarded_lines(&[]).is_empty());
+    }
+
     use super::*;
 
     #[test]
