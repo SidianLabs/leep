@@ -214,6 +214,8 @@ pub struct Repo {
     /// Versions a blame replays between checkpoints (ADR 0078); tests make
     /// it small.
     pub(crate) blame_checkpoint_every: usize,
+    /// What one blame replay reads and keeps at once; tests make it small.
+    pub(crate) blame_replay: crate::blame_follow::ReplayLimits,
     /// Files blamed lately, whose blames the blame warmer keeps current
     /// (ADR 0083); shared by clones.
     pub(crate) blame_tracker: Arc<crate::blame_warm::BlameTracker>,
@@ -837,6 +839,7 @@ impl Repo {
             cache_nodes: true,
             blame_flights: Arc::default(),
             blame_checkpoint_every: crate::blame::CHECKPOINT_EVERY,
+            blame_replay: Default::default(),
             blame_tracker: Arc::default(),
             coord,
             beats: Arc::default(),
