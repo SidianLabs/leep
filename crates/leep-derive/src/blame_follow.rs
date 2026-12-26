@@ -29,14 +29,14 @@ use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::sync::Arc;
 
 use bytes::Bytes;
-use leep_core::api::{BlameLine, FileInfo};
+use leep_core::api::{BlameCut, BlameLine, FileInfo};
 use leep_core::rename::RenameOptions;
 use leep_core::{ChangesetId, Error, FileChange, Hash, RepoPath, Result};
 use similar::DiffTag;
 
 use crate::blame::{
-    apply_base, cache_key, diff_pairs, split_lines, strip_eol, CachedBlame, Cuts, End, Found,
-    CONTENT_BATCH, CONTENT_BYTES, KIND,
+    apply_base, cache_key, diff_pairs, split_lines, strip_eol, BlameLimits, CachedBlame, Cuts, End,
+    Found, CONTENT_BATCH, CONTENT_BYTES, KIND,
 };
 use crate::derived::{decode_u64, DerivedKind, HistoryTree, LastMerge};
 use crate::indexing::bounded::{newest_indexed, Bounded};
@@ -71,6 +71,45 @@ pub(crate) struct Graph {
     /// Versions replayed between checkpoints (0: none); see
     /// [`Repo::replay_graph`].
     checkpoint_every: usize,
+    /// Where the walks stopped following the file.
+    unfollowed: Unfollowed,
+}
+
+/// Where a blame stopped following the file's history, by why: the parents
+/// whose history a bound kept it from walking, and the changesets whose
+/// version is past the [`BlameLimits`].
+#[derive(Default)]
+pub(crate) struct Unfollowed {
+    walk: Vec<ChangesetId>,
+    large: Vec<ChangesetId>,
+}
+
+impl Unfollowed {
+    /// The cut an answer reports: `too_large` if any version was, as
+    /// asking again does not change it, else `walk_limit`; its changesets
+    /// sorted, the first [`BlameCut::MOST_AT`]. Both are sets, so the
+    /// report does not depend on the order of the walks or the windows.
+    fn report(self) -> BlameCut {
+        let (reason, mut at) = if self.large.is_empty() {
+            (BlameCut::WALK_LIMIT, self.walk)
+        } else {
+            (BlameCut::TOO_LARGE, self.large)
+        };
+        at.sort_unstable();
+        at.dedup();
+        at.truncate(BlameCut::MOST_AT);
+        BlameCut {
+            reason: reason.to_string(),
+            at,
+        }
+    }
+}
+
+/// Why a version was not followed.
+#[derive(Clone, Copy)]
+enum Why {
+    Walk,
+    Large,
 }
 
 /// What [`Repo::replay_graph`] did besides the blame.
@@ -81,6 +120,8 @@ pub(crate) struct ReplayStats {
     pub(crate) replayed: usize,
     /// Checkpoints written.
     pub(crate) checkpoints: usize,
+    /// Where it stopped following the file; `None` when `complete`.
+    pub(crate) cut: Option<BlameCut>,
     /// Versions whose text or credits were kept from one window to the
     /// next at once, at most: versions still to be made from, merges'
     /// versions and merges' accumulators.
@@ -104,8 +145,9 @@ pub(crate) struct Node {
     pub(crate) sides: Vec<(usize, usize)>,
     /// The bounded handle (ADR 0058) the walk that found it ran on.
     bounded: Option<Arc<Bounded>>,
-    /// A merge or rename of this version was not followed (a bound was
-    /// hit): its blame, and every blame made from it, is incomplete.
+    /// A merge or rename of this version, or the version it was made from,
+    /// was not followed (a bound was hit, or it is past the limits): its
+    /// blame, and every blame made from it, is incomplete.
     pub(crate) cut: bool,
 }
 
@@ -196,14 +238,37 @@ struct Builder {
     walks: usize,
     /// Where walks below merges and renames started, and their versions.
     walked: Vec<(ChangesetId, usize)>,
+    limits: BlameLimits,
+    unfollowed: Unfollowed,
 }
 
 impl Builder {
-    /// A bound kept `slot` from being followed.
-    fn cut(&mut self, slot: Slot) {
+    /// `slot` is not followed, for `why`, at `at`.
+    fn cut(&mut self, slot: Slot, why: Why, at: ChangesetId) {
         match slot {
             Slot::Top => {}
             Slot::Renamed(to) | Slot::Side(to, _) => self.nodes[to].cut = true,
+        }
+        self.note(why, at);
+    }
+
+    fn note(&mut self, why: Why, at: ChangesetId) {
+        match why {
+            Why::Walk => self.unfollowed.walk.push(at),
+            Why::Large => self.unfollowed.large.push(at),
+        }
+    }
+
+    /// A walk for `slot` met `x`, whose version is past the byte limit,
+    /// below `prev` (the version made from it) or first: the walk stops
+    /// there.
+    fn stop_large(&mut self, slot: Slot, prev: Option<usize>, x: ChangesetId) {
+        match prev {
+            Some(p) => {
+                self.nodes[p].cut = true;
+                self.note(Why::Large, x);
+            }
+            None => self.cut(slot, Why::Large, x),
         }
     }
 
@@ -245,11 +310,18 @@ impl Builder {
             None => first = Some(n),
         };
         let mut met = false;
+        // Stopped at a version past the limits.
+        let mut stopped = false;
         for (x, info) in chain {
             // A walk of the same batch found the rest.
             if let Some(&n) = self.changers.get(&(x, w.path.clone())) {
                 link(self, n, prev);
                 met = true;
+                break;
+            }
+            if self.limits.too_many_bytes(info.size) {
+                self.stop_large(w.slot, prev, x);
+                (met, stopped) = (true, true);
                 break;
             }
             let n = self.add(
@@ -278,29 +350,36 @@ impl Builder {
                         Error::Other(format!("blame walk stopped at unknown changer {x}"))
                     })?)
                 }
-                End::Cached(x, blame, info) => {
-                    Some(match self.changers.get(&(x, w.path.clone())) {
-                        Some(&n) => n,
-                        None => self.add(
-                            &w.path,
-                            Node {
-                                cs: x,
-                                info,
-                                generation: 0,
-                                cached: Some(blame),
-                                base: None,
-                                renamed: false,
-                                sides: Vec::new(),
-                                bounded: None,
-                                cut: false,
-                            },
-                        ),
-                    })
-                }
+                End::Cached(x, blame, info) => match self.changers.get(&(x, w.path.clone())) {
+                    Some(&n) => Some(n),
+                    None if self.limits.too_many_bytes(info.size) => {
+                        self.stop_large(w.slot, prev, x);
+                        stopped = true;
+                        None
+                    }
+                    None => Some(self.add(
+                        &w.path,
+                        Node {
+                            cs: x,
+                            info,
+                            generation: 0,
+                            cached: Some(blame),
+                            base: None,
+                            renamed: false,
+                            sides: Vec::new(),
+                            bounded: None,
+                            cut: false,
+                        },
+                    )),
+                },
             };
             if let Some(n) = below {
                 link(self, n, prev);
             }
+        }
+        if first.is_none() && stopped && !matches!(w.slot, Slot::Top) {
+            // Its first version is past the limits: nothing to attach.
+            return Ok(fresh);
         }
         let first = first.ok_or_else(|| {
             Error::Other(format!(
@@ -379,7 +458,10 @@ impl Repo {
         cache: bool,
         most_walks: usize,
     ) -> Result<Graph> {
-        let mut b = Builder::default();
+        let mut b = Builder {
+            limits: self.blame_limits,
+            ..Default::default()
+        };
         let mut queue = Queue::default();
         queue.push(
             u64::MAX,
@@ -401,6 +483,12 @@ impl Repo {
                 let key = (w.at, w.path.clone());
                 if let Some(&n) = b.starts.get(&key).or_else(|| b.changers.get(&key)) {
                     b.attach(w.slot, n);
+                    continue;
+                }
+                // Checked before a cached blame there is used, which would
+                // still be compared with the version made from it.
+                if !matches!(w.slot, Slot::Top) && b.limits.too_many_bytes(w.info.size) {
+                    b.cut(w.slot, Why::Large, w.at);
                     continue;
                 }
                 batch.push(w);
@@ -444,7 +532,7 @@ impl Repo {
                 }
                 if !matches!(w.slot, Slot::Top) {
                     if b.walks >= most_walks {
-                        b.cut(w.slot);
+                        b.cut(w.slot, Why::Walk, w.at);
                         continue;
                     }
                     b.walks += 1;
@@ -454,7 +542,7 @@ impl Repo {
                     match self.side_bounds(w.at).await? {
                         Some(bounds) => w.bounded = Some(bounds),
                         None => {
-                            b.cut(w.slot);
+                            b.cut(w.slot, Why::Walk, w.at);
                             continue;
                         }
                     }
@@ -484,6 +572,7 @@ impl Repo {
             cache,
             starts: b.walked,
             checkpoint_every: self.blame_checkpoint_every,
+            unfollowed: b.unfollowed,
         })
     }
 
@@ -710,6 +799,7 @@ impl Repo {
             complete: true,
             replayed: 0,
             checkpoints: 0,
+            cut: None,
             most_held: 0,
         };
         if let Some(c) = g.nodes[g.top].cached.take() {
@@ -742,21 +832,20 @@ impl Repo {
             }
         }
         left[g.top] += 1;
+        let mut unfollowed = std::mem::take(&mut g.unfollowed);
+        let limits = self.blame_limits;
         let nodes = &g.nodes;
         let mut order: Vec<usize> = (0..n).collect();
         order.sort_by_key(|&i| (nodes[i].generation, i));
         // A blame is complete when no bound cut it or anything it is made
-        // from; only complete blames are cached.
+        // from, and none of them is past the limits; only complete blames
+        // are cached. Known as each version is replayed, as lines are
+        // counted once read.
         let mut complete = vec![false; n];
-        for &i in &order {
-            let node = &nodes[i];
-            complete[i] = !node.cut
-                && node
-                    .base
-                    .iter()
-                    .chain(node.sides.iter().map(|(_, s)| s))
-                    .all(|&d| complete[d]);
-        }
+        // Versions past the line limit: not compared with anything, and
+        // their lines not followed.
+        let mut large: HashSet<usize> = HashSet::new();
+        let mut counted: HashSet<usize> = HashSet::new();
         // The top's first-parent line, which a later blame of the top walks
         // first: a checkpoint is found there.
         let mut on_line = vec![false; n];
@@ -770,7 +859,7 @@ impl Repo {
         let mut cache_at: HashMap<usize, Vec<ChangesetId>> = HashMap::new();
         if g.cache {
             for &(at, i) in &g.starts {
-                if complete[i] && !leaves.contains_key(&i) {
+                if !leaves.contains_key(&i) {
                     let keys = cache_at.entry(i).or_insert_with(|| vec![nodes[i].cs]);
                     if !keys.contains(&at) {
                         keys.push(at);
@@ -808,6 +897,18 @@ impl Repo {
         let mut next = read(0).await?;
         for (k, w) in windows.iter().enumerate() {
             let (texts, reads) = next.take().expect("a window read for each window");
+            // Lines are counted as soon as a text is read, before it is
+            // compared with anything.
+            for (&s, t) in w.nodes.iter().zip(&texts).chain(w.reads.iter().zip(&reads)) {
+                if limits.needs_count(nodes[s].info.size) && counted.insert(s) {
+                    if let Some(t) = t {
+                        if limits.too_many_lines(t).is_some() {
+                            large.insert(s);
+                            unfollowed.large.push(nodes[s].cs);
+                        }
+                    }
+                }
+            }
             kept_texts.extend(w.reads.iter().copied().zip(reads));
             let window = &w.nodes[..];
             let here: HashMap<usize, usize> =
@@ -839,13 +940,25 @@ impl Repo {
             let mut fold_pairs: Vec<Vec<(usize, usize, usize)>> = vec![Vec::new(); window.len()];
             for (j, &i) in window.iter().enumerate() {
                 let node = &nodes[i];
+                complete[i] = !node.cut
+                    && !large.contains(&i)
+                    && node
+                        .base
+                        .iter()
+                        .chain(node.sides.iter().map(|(_, s)| s))
+                        .all(|&d| complete[d]);
+                if large.contains(&i) {
+                    continue;
+                }
                 let Some(own) = &texts[j] else {
                     bad.insert(i, node.info.path.clone());
                     continue;
                 };
                 let own_at = text_of(i, own, &mut arena);
                 if !cached[i] {
-                    if let Some(d) = node.base {
+                    // A version past the limits is not followed: this one's
+                    // lines are its own.
+                    if let Some(d) = node.base.filter(|d| !large.contains(d)) {
                         match source(&bad, &held, d) {
                             Ok(()) => {
                                 let t = text(d).expect("a good version has its text");
@@ -862,8 +975,11 @@ impl Repo {
                     }
                 }
                 for &(m, side) in &folds[i] {
-                    // A merge that is not UTF-8 fails; nothing is folded
-                    // into it.
+                    // A merge that is not UTF-8 fails, and one past the
+                    // limits is not replayed; nothing is folded into it.
+                    if large.contains(&m) {
+                        continue;
+                    }
                     if let Some(t) = text(m) {
                         fold_pairs[j].push((m, side, pairs.len()));
                         pairs.push((own_at, text_of(m, t, &mut arena)));
@@ -879,6 +995,12 @@ impl Repo {
             next = ahead?;
             for (j, &i) in window.iter().enumerate() {
                 let node = &nodes[i];
+                let base = node.base.filter(|d| !cached[i] && !large.contains(d));
+                if large.contains(&i) {
+                    kept.remove(&i);
+                    release(&mut held, base);
+                    continue;
+                }
                 let mut fresh = false;
                 let into = kept.remove(&i);
                 let state = if let Some(p) = bad.get(&i) {
@@ -931,13 +1053,7 @@ impl Repo {
                         }
                     }
                 }
-                if let Some(d) = node.base.filter(|_| !cached[i]) {
-                    let h = held.get_mut(&d).expect("a source is held until used");
-                    h.left -= 1;
-                    if h.left == 0 {
-                        held.remove(&d);
-                    }
-                }
+                release(&mut held, base);
                 if fresh {
                     stats.replayed += 1;
                     since += 1;
@@ -949,7 +1065,7 @@ impl Repo {
                     && complete[i]
                     && i != g.top
                     && state.is_ok();
-                let keys = match (cache_at.get(&i), checkpoint) {
+                let keys = match (cache_at.get(&i).filter(|_| complete[i]), checkpoint) {
                     (Some(keys), _) => Some(keys.clone()),
                     (None, true) => Some(vec![node.cs]),
                     (None, false) => None,
@@ -988,6 +1104,12 @@ impl Repo {
                 .most_held
                 .max(held.len() + kept_texts.len() + kept.len());
         }
+        if large.contains(&g.top) {
+            return Err(Error::Invalid(format!(
+                "{path} has more lines than the blame limit of {}",
+                limits.lines
+            )));
+        }
         let top = held.remove(&g.top).expect("the top version is held");
         let lines = top
             .state
@@ -995,7 +1117,22 @@ impl Repo {
         let text = top_text.expect("a good version has its text");
         let resp = ids.credited(path, &text, &lines)?;
         stats.complete = complete[g.top];
+        if !stats.complete {
+            stats.cut = Some(unfollowed.report());
+        }
         Ok((Replayed::Fresh(resp), stats))
+    }
+}
+
+/// Version `d` was made from once more; it is dropped when nothing is left
+/// to be made from it.
+fn release(held: &mut HashMap<usize, Held>, d: Option<usize>) {
+    if let Some(d) = d {
+        let h = held.get_mut(&d).expect("a source is held until used");
+        h.left -= 1;
+        if h.left == 0 {
+            held.remove(&d);
+        }
     }
 }
 

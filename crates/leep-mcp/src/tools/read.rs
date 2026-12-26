@@ -691,6 +691,9 @@ impl Server {
                 short(&id)
             ),
         };
+        if let Some(cut) = &blame.cut {
+            header.push_str(&format!("note: {}\n", cut.note()));
+        }
         header.push_str(&out);
         Ok(ToolOutput::text(header).with_item(super::hidden::notice(&found)))
     }
