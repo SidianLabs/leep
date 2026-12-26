@@ -13,6 +13,7 @@ use leep_core::api::{Authorship, Conflict, MergeRequest, MergeResponse};
 use leep_core::outln;
 use leep_core::{ChangesetId, FileChange, RepoPath};
 
+use super::checkout::{add_followed, all_followed, followed_count, nothing_left};
 use super::integrate::{abort, added_paths, load_key, print_conflicts, sign};
 use super::{print_answer, print_json, Ctx};
 use crate::error::{exit, CliError, Result};
@@ -260,22 +261,43 @@ pub fn run(ctx: &mut Ctx, args: &MergeArgs) -> Result<i32> {
                 if not_counted.is_some() {
                     v["squashes_counted"] = false.into();
                 }
+                add_followed(&mut v, &plan.followed);
                 print_answer(&v, exit::CONFLICT, &ctx.wc)?;
             } else {
-                outln!(
-                    "Cannot merge {} cleanly: {} conflicting",
-                    short(other),
-                    crate::fmt::plural(plan.conflicts.len() + plan.unmerged.len(), "file")
-                );
+                let left = plan.conflicts.len() + plan.unmerged.len();
+                if left == 0 {
+                    outln!(
+                        "Merged {} without conflicts left: {}",
+                        short(other),
+                        all_followed(&plan.followed)
+                    );
+                } else {
+                    outln!(
+                        "Cannot merge {} cleanly: {} conflicting{}",
+                        short(other),
+                        crate::fmt::plural(left, "file"),
+                        followed_count(&plan.followed)
+                    );
+                }
                 print_conflicts(
                     &plan,
                     other,
                     &Labels::new("yours", format!("{} (merging)", short(other))),
                 );
-                outln!(
-                    "Resolve them (`leep resolve PATH` once chosen, or `--ours|--theirs PATH` for one side whole), then `leep commit` to finish the \
-                     merge, or `leep merge --abort`."
-                );
+                if left == 0 {
+                    outln!(
+                        "{}",
+                        nothing_left(
+                            &plan.followed,
+                            "`leep commit` to finish the merge, or `leep merge --abort`"
+                        )
+                    );
+                } else {
+                    outln!(
+                        "Resolve them (`leep resolve PATH` once chosen, or `--ours|--theirs PATH` for one side whole), then `leep commit` to finish the \
+                         merge, or `leep merge --abort`."
+                    );
+                }
                 print_reverted(true);
                 if let Some(line) = not_counted {
                     eprintln!("{line}");

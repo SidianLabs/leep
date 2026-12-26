@@ -248,7 +248,9 @@ fn apply(ctx: &mut Ctx, target: Option<&str>, pop: bool) -> Result<i32> {
     let stats = overlay::apply(ctx, &plan, None)?;
     let conflicted = !plan.conflicts.is_empty() || !plan.unmerged.is_empty();
     let code = if conflicted { exit::CONFLICT } else { exit::OK };
-    let drop_it = pop && !conflicted;
+    // A change that went to another file than the one it was stashed from
+    // keeps the stash, which still holds it where it was made.
+    let drop_it = pop && !conflicted && plan.followed.is_empty();
     if drop_it {
         if let Some(i) = index {
             ctx.wc.state.stashes.remove(i);
@@ -256,10 +258,11 @@ fn apply(ctx: &mut Ctx, target: Option<&str>, pop: bool) -> Result<i32> {
         }
     }
     if ctx.json {
-        let v = serde_json::json!({
+        let mut v = serde_json::json!({
             "stash": id, "written": stats.written, "removed": stats.removed,
             "conflicts": plan.conflicts, "unmerged": plan.unmerged, "dropped": drop_it,
         });
+        super::checkout::add_followed(&mut v, &plan.followed);
         print_answer(&v, code, &ctx.wc)?;
         return Ok(code);
     }
@@ -270,7 +273,10 @@ fn apply(ctx: &mut Ctx, target: Option<&str>, pop: bool) -> Result<i32> {
         stats.written,
         stats.removed
     );
-    use super::checkout::{conflict_line, path_arg};
+    use super::checkout::{conflict_line, followed_line, path_arg};
+    for f in &plan.followed {
+        outln!("{}", followed_line(f));
+    }
     for p in &plan.conflicts {
         outln!("{}", conflict_line(p, "markers written"));
     }
@@ -292,6 +298,11 @@ fn apply(ctx: &mut Ctx, target: Option<&str>, pop: bool) -> Result<i32> {
         }
     } else if drop_it {
         outln!("Dropped stash {}", index.unwrap_or(0));
+    } else if pop && !plan.followed.is_empty() {
+        outln!(
+            "The stash was kept, as a change went to another file than the one it was \
+             stashed from; `leep stash drop` removes it once you have checked."
+        );
     }
     Ok(code)
 }
