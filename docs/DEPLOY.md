@@ -333,12 +333,14 @@ The cut repository's commits have other git ids than the original's.
 
 Right after an import, expect the blob store to be several times the size
 of the git repository. The import writes whole packs; the automatic delta
-repack (OPERATIONS.md, "Automatic delta repack") then compresses them in
-the background, in batches a check interval apart, and the packs it
-replaced are deleted only a fence later (`--fence`). So the store shrinks
-to its settled size over some minutes after the import ends, without
-anyone doing anything; a disk alert in that window is expected, but leave
-room for the import's full size.
+repack (OPERATIONS.md, "Automatic delta repack") compresses them. It runs
+inside `leep-server`, in the background, in batches a check interval
+apart, and the packs it replaced are deleted only a fence later
+(`--background-repack-fence`). So nothing shrinks until a server runs on
+that store; with one running, the store comes down to its settled size
+over some minutes after the import ends, without anyone doing anything.
+Leave room for the import's full size, and expect a disk alert in that
+window.
 
 For a long history, see
 [OPERATIONS.md](OPERATIONS.md#indexing-a-large-history); to keep a git remote
