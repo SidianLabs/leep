@@ -13,6 +13,7 @@ use leep_cli::commands::init::{self, InitArgs};
 use leep_cli::commands::land::{self, LandArgs};
 use leep_cli::commands::reflog::{self, ReflogArgs, UndoArgs};
 use leep_cli::commands::Ctx;
+use leep_cli::fmt::short;
 use leep_core::{ChangesetId, RefLogEntry};
 
 fn init_wc(mock: &Mock, dir: &Path, cache: &Path) -> Ctx {
@@ -59,9 +60,19 @@ fn log(mock: &Mock) -> Vec<RefLogEntry> {
 }
 
 fn undo(ctx: &Ctx, name: Option<&str>, to: Option<u64>) -> leep_cli::error::Result<i32> {
+    undo_as(ctx, name, to, false)
+}
+
+fn undo_as(
+    ctx: &Ctx,
+    name: Option<&str>,
+    to: Option<u64>,
+    force: bool,
+) -> leep_cli::error::Result<i32> {
     let args = UndoArgs {
         refname: name.map(Into::into),
         to,
+        force,
     };
     reflog::undo(&ctx.remote(), &args)
 }
@@ -251,4 +262,230 @@ fn reflog_lists_newest_first_filters_by_ref_and_pages() {
         };
         assert_eq!(reflog::reflog(&r, &args).unwrap(), 0);
     }
+}
+
+/// Act as `who` from now on: whoami answers it and moves record it.
+fn as_principal(mock: &Mock, who: &str) {
+    mock.data.lock().unwrap().principal = Some(who.into());
+}
+
+#[test]
+fn undo_takes_back_ones_own_move() {
+    let (mock, mut ctx, _wc, _cache) = setup();
+    as_principal(&mock, "bob");
+    let first = land_file(&mut ctx, "1\n");
+    land_file(&mut ctx, "2\n");
+    assert_eq!(undo(&ctx, None, None).unwrap(), 0);
+    assert_eq!(ref_of(&mock, "main"), Some(first));
+    assert_eq!(log(&mock).last().unwrap().actor.as_deref(), Some("bob"));
+}
+
+#[test]
+fn undo_of_another_principals_move_is_refused_naming_it() {
+    let (mock, mut ctx, _wc, _cache) = setup();
+    as_principal(&mock, "bob");
+    land_file(&mut ctx, "bob\n");
+    let bobs = log(&mock).last().unwrap().clone();
+    as_principal(&mock, "alice");
+    let alices = land_file(&mut ctx, "alice\n");
+    as_principal(&mock, "bob");
+    let before = log(&mock).len();
+    let e = undo(&ctx, None, None).unwrap_err();
+    let hint = e.hint().unwrap_or_default().to_string();
+    let m = msg(e);
+    assert!(
+        m.contains("the last move of main is not yours (bob): alice, land at"),
+        "{m}"
+    );
+    assert!(m.contains(&format!("entry {}", bobs.seq + 1)), "{m}");
+    assert!(m.contains(&short(alices)), "{m}");
+    let bob_id = bobs.new.unwrap().to_string();
+    assert!(
+        hint.contains(&format!(
+            "to take back your own land (entry {}), `leep revert {bob_id}`",
+            bobs.seq
+        )),
+        "{hint}"
+    );
+    assert!(hint.contains("`leep undo main --force`"), "{hint}");
+    // Nothing moved, nothing was logged.
+    assert_eq!(ref_of(&mock, "main"), Some(alices));
+    assert_eq!(log(&mock).len(), before);
+    // --force takes it back all the same.
+    assert_eq!(undo_as(&ctx, None, None, true).unwrap(), 0);
+    assert_eq!(ref_of(&mock, "main"), bobs.new);
+}
+
+#[test]
+fn an_agent_and_its_owner_are_two_principals() {
+    let (mock, mut ctx, _wc, _cache) = setup();
+    as_principal(&mock, "alice/w1");
+    land_file(&mut ctx, "agent\n");
+    as_principal(&mock, "alice");
+    let m = msg(undo(&ctx, None, None).unwrap_err());
+    assert!(m.contains("not yours (alice): alice/w1, land"), "{m}");
+}
+
+#[test]
+fn undo_to_an_entry_looks_at_every_move_it_takes_back() {
+    let (mock, mut ctx, _wc, _cache) = setup();
+    as_principal(&mock, "bob");
+    let first = land_file(&mut ctx, "1\n");
+    land_file(&mut ctx, "2\n");
+    as_principal(&mock, "alice");
+    land_file(&mut ctx, "3\n");
+    as_principal(&mock, "carol");
+    land_file(&mut ctx, "4\n");
+    as_principal(&mock, "bob");
+    let top = ref_of(&mock, "main");
+    // Back to before entry 2: takes back 2 (bob), 3 (alice), 4 (carol).
+    let m = msg(undo(&ctx, None, Some(2)).unwrap_err());
+    assert!(
+        m.contains(
+            "undo --to 2 takes back every move of main since, and 2 of them are not yours (bob)"
+        ),
+        "{m}"
+    );
+    assert!(
+        m.contains("\n  carol, land at") && m.contains("\n  alice, land at"),
+        "{m}"
+    );
+    assert_eq!(ref_of(&mock, "main"), top);
+    // Only one's own moves: goes on.
+    as_principal(&mock, "carol");
+    assert_eq!(undo(&ctx, None, Some(4)).unwrap(), 0);
+    // With --force, all of them.
+    as_principal(&mock, "bob");
+    assert_eq!(undo_as(&ctx, None, Some(2), true).unwrap(), 0);
+    assert_eq!(ref_of(&mock, "main"), Some(first));
+    // The redo is bob's own undo: no force needed.
+    let redo = log(&mock).last().unwrap().seq;
+    assert_eq!(undo(&ctx, None, Some(redo)).unwrap(), 0);
+}
+
+#[test]
+fn undo_of_another_principals_delete_or_create_is_refused() {
+    let (mock, mut ctx, _wc, _cache) = setup();
+    as_principal(&mock, "bob");
+    let tip = land_file(&mut ctx, "1\n");
+    let args = |force_delete: bool| BranchArgs {
+        name: Some("feature".into()),
+        rev: None,
+        delete: false,
+        force_delete,
+        left: false,
+    };
+    as_principal(&mock, "alice");
+    branch::branch(&ctx, &args(false)).unwrap();
+    as_principal(&mock, "bob");
+    let m = msg(undo(&ctx, Some("feature"), None).unwrap_err());
+    assert!(m.contains("alice, cas at") && m.contains("- -> "), "{m}");
+    assert_eq!(ref_of(&mock, "feature"), Some(tip));
+    as_principal(&mock, "alice");
+    branch::branch(&ctx, &args(true)).unwrap();
+    as_principal(&mock, "bob");
+    let m = msg(undo(&ctx, Some("feature"), None).unwrap_err());
+    assert!(m.contains("alice, cas at") && m.contains(" -> -)"), "{m}");
+    assert_eq!(ref_of(&mock, "feature"), None);
+    assert_eq!(undo_as(&ctx, Some("feature"), None, true).unwrap(), 0);
+    assert_eq!(ref_of(&mock, "feature"), Some(tip));
+}
+
+#[test]
+fn without_tokens_undo_cannot_tell_moves_apart_and_goes_on() {
+    let (mock, mut ctx, _wc, _cache) = setup();
+    mock.data.lock().unwrap().no_tokens = true;
+    let first = land_file(&mut ctx, "1\n");
+    land_file(&mut ctx, "2\n");
+    assert_eq!(log(&mock).last().unwrap().actor, None);
+    assert_eq!(undo(&ctx, None, None).unwrap(), 0);
+    assert_eq!(ref_of(&mock, "main"), Some(first));
+    // A move recorded with an actor, before tokens were turned off, is
+    // someone's: refused.
+    assert_eq!(undo(&ctx, None, None).unwrap(), 0);
+    mock.data.lock().unwrap().reflog.last_mut().unwrap().actor = Some("alice".into());
+    let m = msg(undo(&ctx, None, None).unwrap_err());
+    assert!(
+        m.contains("(you have no principal on this server): alice, undo at")
+            && m.contains("has no tokens"),
+        "{m}"
+    );
+}
+
+#[test]
+fn a_move_without_an_actor_is_nobodys() {
+    let (mock, mut ctx, _wc, _cache) = setup();
+    land_file(&mut ctx, "1\n");
+    mock.data.lock().unwrap().reflog.last_mut().unwrap().actor = None;
+    let m = msg(undo(&ctx, None, None).unwrap_err());
+    assert!(
+        m.contains("not yours (mock): no recorded principal, land"),
+        "{m}"
+    );
+}
+
+#[test]
+fn undo_to_far_back_stops_reading_and_says_so() {
+    let (mock, mut ctx, _wc, _cache) = setup();
+    let a = land_file(&mut ctx, "a\n");
+    let b = land_file(&mut ctx, "b\n");
+    {
+        let mut d = mock.data.lock().unwrap();
+        for i in 0..10_001 {
+            d.set_ref("main", Some(if i % 2 == 0 { a } else { b }), "cas", None);
+        }
+    }
+    let top = ref_of(&mock, "main");
+    let e = undo(&ctx, None, Some(1)).unwrap_err();
+    let hint = e.hint().unwrap_or_default().to_string();
+    let m = msg(e);
+    assert!(
+        m.contains("moved more than 10000 times after entry 1"),
+        "{m}"
+    );
+    assert!(hint.contains("--to 1 --force"), "{hint}");
+    assert_eq!(ref_of(&mock, "main"), top);
+}
+
+#[test]
+fn undo_says_what_it_took_back_and_which_way() {
+    let (mock, mut ctx, _wc, _cache) = setup();
+    as_principal(&mock, "bob");
+    let first = land_file(&mut ctx, "1\n");
+    land_file(&mut ctx, "2\n");
+    land_file(&mut ctx, "3\n");
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_leep"))
+        .current_dir(&ctx.wc.root)
+        .env("LEEP_CACHE_DIR", _cache.path())
+        .env_remove("LEEP_TOKEN")
+        .env_remove("LEEP_SERVER")
+        .args(["--json", "undo", "--to", "2"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["direction"], "back", "{v}");
+    assert_eq!(v["leaving"], 2, "{v}");
+    assert_eq!(v["forced"], false, "{v}");
+    let taken = v["taken_back"].as_array().unwrap();
+    assert_eq!(taken.len(), 2, "{v}");
+    assert_eq!(taken[0]["actor"], "bob");
+    assert_eq!(taken[0]["yours"], true);
+    assert_eq!(ref_of(&mock, "main"), Some(first));
+    // The redo goes forward, and says so.
+    let redo = v["seq"].as_u64().unwrap().to_string();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_leep"))
+        .current_dir(&ctx.wc.root)
+        .env("LEEP_CACHE_DIR", _cache.path())
+        .env_remove("LEEP_TOKEN")
+        .env_remove("LEEP_SERVER")
+        .args(["undo", "--to", &redo])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("Moved main forward:"), "{text}");
 }

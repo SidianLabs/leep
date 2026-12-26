@@ -2551,6 +2551,32 @@ An older leep sees an open operation like this as one cut off while
 writing, and offers only `--abort`, so it never commits it without the
 changes outside.
 
+## Taking back a ref's moves
+
+`leep undo [REF]` moves REF back to where it was before its newest move;
+`--to SEQ` (an entry of `leep reflog REF`) to where it was before SEQ,
+which takes back every move since. Each is checked against who made it:
+the server records the token's principal as each move's actor, and undo
+compares that with its own (`leep whoami`). If one of the moves it would
+take back is someone else's, undo changes nothing, names the moves (actor,
+operation, time, entry and both ids) and says the ways on: `leep revert
+ID` and a land to take back one change, naming your own newest land below
+when there is one, or the same undo with `--force`. A move without an
+actor (made before actors were recorded, by an import or by an operator
+command) counts as someone else's. An agent's token and its owner's are
+two principals; two sessions with one token are one. On a server without
+tokens no move has an actor and none can be told apart, so undo goes on
+and says so. `--to` reads at most 10000 entries to see whose they are,
+and refuses past that (`--force` does not look).
+
+On success undo says which way the ref went (`back`, `forward` or
+`sideways`), which entries it took back and by whom, and, when the way back
+is a straight line of up to 200 changesets, how many leave the ref.
+`--json` adds `direction`, `taken_back` (each `seq`, `actor`, `operation`,
+`old`, `new`, `yours`), `leaving` and `forced`. A protected ref only moves
+forward, so there undo of a land is refused and says to revert instead
+(ADR 0018).
+
 ## Giving up a merge, cherry-pick or revert
 
 `leep merge --abort`, `leep cherry-pick --abort` and `leep revert --abort`
