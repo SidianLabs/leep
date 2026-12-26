@@ -621,15 +621,19 @@ fn conflicts_stop_it_and_continue_goes_on_after_a_commit_by_hand_too() {
     assert!(w.ok(&b, &["status"]).contains("nothing to commit"));
 }
 
-/// A commit of the stack changed a file main has moved since: the stop
-/// names the new path on the side restacked so far, and the commit as the
-/// side that changed it (ADR 0147), the right way round for a rebase.
+/// A commit of the stack changed a file main has moved since, with an
+/// edit: the stop names the new path on the side restacked so far, and the
+/// commit as the side that changed it (ADR 0147), the right way round for a
+/// rebase. A move with an edit is named, not followed.
 #[test]
 fn a_stop_names_where_main_moved_the_file() {
     let w = world();
     let (a, b) = stacked(&w);
     w.ok(&a, &["switch", "main"]);
     fs::rename(a.join("f.txt"), a.join("g.txt")).unwrap();
+    let mut moved = fs::read_to_string(a.join("g.txt")).unwrap();
+    moved.push_str("added on main\n");
+    fs::write(a.join("g.txt"), moved).unwrap();
     w.commit(&a, "main: move f.txt");
     w.ok(&a, &["land"]);
     let all = exits(&w.run(&b, &["restack"]), 5, "stopped at");
@@ -641,7 +645,10 @@ fn a_stop_names_where_main_moved_the_file() {
         .split_once("renamed to g.txt on ")
         .and_then(|(_, r)| r.split_once("; "))
         .unwrap_or_else(|| panic!("{l}"));
-    assert!(mover.ends_with(" so far"), "{l}");
+    assert!(
+        mover.contains(" so far, ") && mover.ends_with("% similar"),
+        "{l}"
+    );
     assert!(
         rest.contains("(review/b) changed it, and that change is not in g.txt"),
         "{l}"

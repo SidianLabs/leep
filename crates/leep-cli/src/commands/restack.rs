@@ -962,22 +962,35 @@ fn stop(
         });
         taken_fields(j.taken.as_ref(), &mut doc);
         ignored_field(&j, &mut doc);
+        super::checkout::add_followed(&mut doc, &plan.followed);
         print_answer(&doc, exit::CONFLICT, &ctx.wc)?;
     } else {
+        let left = plan.conflicts.len() + plan.unmerged.len();
         outln!(
-            "Restack of {} stopped at {} (\"{}\"), {} of {}: {} conflicting",
+            "Restack of {} stopped at {} (\"{}\"), {} of {}: {} conflicting{}",
             one_line(&j.branch),
             short(c),
             prose_line(picked.message.lines().next().unwrap_or("")),
             j.copied.len() + 1,
             j.copied.len() + j.left.len(),
-            plural(plan.conflicts.len() + plan.unmerged.len(), "file")
+            plural(left, "file"),
+            super::checkout::followed_count(&plan.followed)
         );
         print_conflicts(&plan, c, &labels);
-        outln!(
-            "Resolve them (`leep resolve PATH`), then `leep restack --continue`; `leep \
-             restack --abort` gives it up. No ref is made until the last copy."
-        );
+        if left == 0 {
+            outln!(
+                "{} No ref is made until the last copy.",
+                super::checkout::nothing_left(
+                    &plan.followed,
+                    "`leep restack --continue`; `leep restack --abort` gives it up"
+                )
+            );
+        } else {
+            outln!(
+                "Resolve them (`leep resolve PATH`), then `leep restack --continue`; `leep \
+                 restack --abort` gives it up. No ref is made until the last copy."
+            );
+        }
     }
     Ok(exit::CONFLICT)
 }

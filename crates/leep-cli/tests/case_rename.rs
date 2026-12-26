@@ -880,3 +880,47 @@ fn a_respelled_file_is_named_once_and_only_when_edited() {
         assert_eq!(read(dir.path(), "read.txt"), "two\n");
     }
 }
+
+/// A merge of a branch that renamed a file only in case, unchanged, into
+/// one that changed it: the change follows the rename (ADR 0147, step 2).
+/// On a disk that ignores case both spellings are one file, so the write
+/// of the new spelling must not be undone by the removal of the old one.
+#[test]
+fn a_change_follows_a_rename_in_case() {
+    let mock = Mock::start();
+    mock.data.lock().unwrap().plain_delete_conflicts = true;
+    let one = mock.seed(None, &[("Read.txt", "one\n", FileKind::Regular)], &[]);
+    mock.seed_on(
+        "b",
+        Some(one),
+        &[("read.txt", "one\n", FileKind::Regular)],
+        &["Read.txt"],
+    );
+    let mine = mock.seed_on(
+        "c",
+        Some(one),
+        &[("Read.txt", "mine\n", FileKind::Regular)],
+        &[],
+    );
+    let (dir, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let Some(mut ctx) = init_wc(&mock, dir.path(), cache.path()) else {
+        return;
+    };
+    rev(&mut ctx, mine);
+    let args = MergeArgs {
+        rev: Some("b".into()),
+        author: Some("tester".into()),
+        ..Default::default()
+    };
+    assert_eq!(merge::run(&mut ctx, &args).unwrap(), 5);
+    assert_eq!(names(dir.path()), ["read.txt"]);
+    assert_eq!(read(dir.path(), "read.txt"), "mine\n");
+    let st = leep_cli::status::status(&ctx.wc).unwrap();
+    assert!(
+        st.entries
+            .iter()
+            .all(|e| e.change != leep_cli::status::Change::Conflicted),
+        "{:?}",
+        st.entries
+    );
+}

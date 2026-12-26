@@ -2716,6 +2716,27 @@ brought it back, plain `leep resolve PATH` takes it. A refusal marks none
 of the paths named in that call. `--force` does not get past it: it only
 lets markers through.
 
+Where one side moved the file unchanged and the other changed it, the
+change is followed: it is written at the new path and the old one is
+removed, so the move and the change both stand, and the path is no longer
+a conflict. The line says so, `F a.txt -> b.txt (renamed to b.txt on your
+side; main (landed)'s change is written there; check it)`, and `--json`
+answers list it in `followed` (`path`, `to`). Only an exact move is
+followed, and only where nothing else could have been meant: not when
+another file has the same content (the line says "as is 1 more file with
+the same content"), not for an empty file (an `__init__.py`), not when two
+conflicts name the same new path, and not to a path outside a sparse
+checkout's prefixes. Those are named as above. When every conflict was
+followed, `merge`, `cherry-pick`, `revert`, `land` and `restack` still stop
+with exit 5 and `conflicted_count` 0: check the new path, then `leep
+commit` (`leep restack --continue`). `sync` and `stash apply` end with exit
+0; `stash pop` keeps the stash, as its change went to another file than
+the one it was stashed from. To undo a follow, abort the operation
+(`leep merge --abort` and the like). After a `sync`, which has no abort,
+`leep restore --source SNAPSHOT OLD` brings your file back at its old path
+from the snapshot the sync names, and `leep restore NEW` takes back the
+new path's version.
+
 A path is a conflict only where the two sides really disagree. A file one
 side left as the base has it takes the other side's version; a change both
 sides made the same way (an edit, an added file, a deletion) is taken once,
