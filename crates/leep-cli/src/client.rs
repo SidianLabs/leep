@@ -889,6 +889,24 @@ impl Client {
         *self.request_id.lock().unwrap() = random_request_id();
     }
 
+    /// Let the next call use this client after a panic part way through
+    /// one (leep-mcp answers such a call with an error and goes on): a
+    /// lock held during the panic is released poisoned, and each of these
+    /// holds one value a later call sets or reads whole, so it is taken as
+    /// left.
+    pub fn clear_poison(&self) {
+        self.request_id.clear_poison();
+        self.wait_said.clear_poison();
+        self.session.clear_poison();
+        self.notices.clear_poison();
+        self.focus.clear_poison();
+        self.refused_at.clear_poison();
+        #[cfg(test)]
+        if let Some(p) = &self.pauses {
+            p.clear_poison();
+        }
+    }
+
     fn named(&self, req: RequestBuilder) -> RequestBuilder {
         let mut req = req.header(REQUEST_ID_HEADER, self.request_id());
         if let Some(k) = self.session() {

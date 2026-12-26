@@ -16,6 +16,7 @@ const PARSE_ERROR: i64 = -32700;
 const INVALID_REQUEST: i64 = -32600;
 const METHOD_NOT_FOUND: i64 = -32601;
 const INVALID_PARAMS: i64 = -32602;
+const INTERNAL_ERROR: i64 = -32603;
 
 /// Sent in the `initialize` answer; many clients put it in the agent's
 /// system prompt, so it is the only guidance an agent may get before it
@@ -152,7 +153,18 @@ impl Server {
             ));
         }
         let params = obj.get("params").cloned().unwrap_or(Value::Null);
-        let reply = match method {
+        let tool = (method == "tools/call")
+            .then(|| {
+                params
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .flatten();
+        // A bug that panics in one call answers that call with an error;
+        // the agent keeps its server. The panic's message goes to stderr
+        // (the default hook), never into the answer or onto stdout.
+        let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match method {
             "initialize" => Ok(json!({
                 "protocolVersion": PROTOCOL_VERSION,
                 "capabilities": { "tools": { "listChanged": false } },
@@ -163,6 +175,26 @@ impl Server {
             "tools/list" => Ok(json!({ "tools": tools::definitions() })),
             "tools/call" => self.tools_call(params),
             other => Err((METHOD_NOT_FOUND, format!("method not found: {other}"))),
+        }));
+        let reply = match run {
+            Ok(reply) => reply,
+            Err(_) => {
+                self.clear_poison();
+                let what = match &tool {
+                    Some(t) => format!("the tool {t}"),
+                    None => format!("the method {method}"),
+                };
+                eprintln!("leep-mcp: {what} panicked (above); answered with an error, serving on");
+                Err((
+                    INTERNAL_ERROR,
+                    format!(
+                        "{what} failed inside leep-mcp (a bug; its message is on leep-mcp's \
+                         stderr). What the call did before it failed is not known: after a \
+                         call that writes, such as a land, read the ref before calling again. \
+                         leep-mcp is still running, and other calls work."
+                    ),
+                ))
+            }
         };
         Some(match reply {
             Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
@@ -179,6 +211,15 @@ impl Server {
         // One request id per tool call, so an error names the server's log
         // lines for that call alone.
         self.client.new_request_id();
+        // For the test of a panicking call, in debug builds only: panic in
+        // this tool, holding two of the server's locks as a bug inside a
+        // tool could, so the test sees that the next call still works.
+        #[cfg(debug_assertions)]
+        if std::env::var("LEEP_DEBUG_PANIC_IN_TOOL").as_deref() == Ok(name) {
+            let _requests = self.requests.lock();
+            let _position = self.position.lock();
+            panic!("LEEP_DEBUG_PANIC_IN_TOOL is {name}");
+        }
         let out = match self.call_tool(name, args) {
             None => return Err((INVALID_PARAMS, format!("unknown tool: {name}"))),
             Some(Ok(o)) => o,
@@ -193,6 +234,23 @@ impl Server {
             out.text.push_str(&note);
         }
         Ok(out.into_json())
+    }
+}
+
+impl Server {
+    /// After a panic part way through a call: a lock held then is released
+    /// poisoned, and every later call would panic on it. Each of these maps
+    /// is changed by whole inserts and removes, so what a panic left is
+    /// kept as it is.
+    fn clear_poison(&self) {
+        self.requests.clear_poison();
+        self.pending_lands.clear_poison();
+        self.conflicts.clear_poison();
+        self.stopped.clear_poison();
+        self.notice_poll.clear_poison();
+        self.position.clear_poison();
+        self.addressed.clear_poison();
+        self.client.clear_poison();
     }
 }
 
