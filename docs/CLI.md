@@ -251,6 +251,21 @@ When two branches have merged each other there can be several newest common
 changesets; this prints one of them, the same one each time. `leep merge`
 takes all of them into account.
 
+How far a branch is behind `main`: `leep status` says it for the working
+copy's own target ("The base against the target ref"); for a review ref
+whose target is the branch itself, count from where the two parted. Each
+`leep --json log` entry carries its `generation`, the length of the
+longest path to a root, so the difference counts the steps `main` took
+since along its longest line: `main` gained at least that many
+changesets, and exactly that many when it has no merges since (each land
+then adds one):
+
+```sh
+base=$(leep merge-base main review/x)
+gen() { leep --json log -n 1 "$1" | jq '.entries[0].generation'; }
+echo $(( $(gen main) - $(gen "$base") ))                # 0: review/x has all of main
+```
+
 ## Ignored files
 
 `status`, `commit` and the other commands that scan the working copy skip
@@ -1075,6 +1090,13 @@ With `--json`, a log or search that stopped at `-n` while more remains carries
 other flags and revision (use the full id the first page started from if a ref
 may move), continue from there. An older server without cursors answers one
 page.
+
+`leep search` asked while the server sheds searches (503 with
+`Leep-Refused`) asks again up to 4 times within 30 s, saying so on stderr
+(`...; searching again in 1.3s`), before exiting 3. Only for a person at a
+terminal: with `--json`, `LEEP_AGENT_MODEL` set or stderr not a terminal it
+exits 3 after the client's quick tries, so a swarm does not multiply the
+load on a shedding server.
 
 `leep log` prints each changeset's header and the first paragraph of its
 message, marking a cut message with `[...]`, and leaves out `git.*` metadata:
@@ -2822,9 +2844,37 @@ first.
 
 ## Resolving a conflicted land
 
-When `leep land` exits 5 the working copy is on the ref's head with your
-changes applied and the conflicts marked; resolve them, `leep commit`, and
-`leep land` again. When the land carried one changeset, `leep commit`
+When `leep land` exits 5 with a conflict report, nothing landed, and the
+working copy is on the ref's head with your changes applied and the
+conflicts marked. The steps:
+
+1. `leep status` lists the conflicted files (`C`).
+2. In each, keep what you want between the `<<<<<<<`, `=======` and
+   `>>>>>>>` lines and delete those lines; for a file without markers
+   (one side deleted it, or it is binary) the report says which side was
+   kept and how to take the other. Then `leep resolve PATH`, or take one
+   side whole with `--ours` or `--theirs` ("Resolving a conflicted file").
+3. `leep commit` (it reuses the landed changeset's message when there was
+   one; a stack asks for `-m`).
+4. `leep land` again. If the ref moved meanwhile, it may conflict again.
+
+In the conflict report, a file whose every conflict has both sides only
+adding lines at one place (an empty base section) says `markers written;
+both sides added lines here; keeping both (one side's lines first) carries
+the review`: keeping both sides whole, one side's lines first in every
+region, is the union rule of ADR 0089, unless the path is identical-only.
+
+A `leep land --squash` refused for a conflict is different: it says
+`nothing landed`, writes nothing and leaves nothing to resolve. Do what
+its hint says: for example merge the target into the branch, land there,
+run the checks and squash again, or `leep restack` when the hint offers
+it.
+
+The rest of this section is detail.
+
+### What the commit after a conflict records
+
+When the land carried one changeset, `leep commit`
 without `-m` reuses its message (the report says
 `` `leep commit` (its message by default) ``); a stack of several has no one
 message, so the report asks for `-m`. Until a land lands, `.leep/state.json` remembers the
@@ -2843,6 +2893,8 @@ working copy forgets the land: `checkout`, `switch` to an existing branch,
 `switch -c` at the same changeset and a `sync` with nothing to fetch keep it,
 so a commit made again after one of them names the same originals.
 
+### A land the server rebased
+
 A land the server replays onto a moved head gives the copy a new id and
 prints `Landed ID on REF (N attempts)` and then `rebased from ORIGINAL onto
 HEAD: your changes are unchanged (a clean rebase by the server), so reviews
@@ -2852,6 +2904,15 @@ It says "unchanged" only when the copy changes no path the original did not:
 a copy that changes nothing says the head already had the change, and one
 that changes more (from a server that landed a whole stack as one copy of
 its top) names the extra paths and asks for `leep show`.
+
+`leep review status` of a changeset whose verdicts carried from an origin
+says the same under that origin's `replaces ...; carried` line:
+`  rebased from ORIGINAL onto PARENT: your changes are unchanged (a.rs
+identical, b.rs rebased, c.rs union)`, naming each carried path's rule
+(ADR 0089), so nobody has to diff the two ids to see the rebase changed
+nothing reviewed.
+
+### Changesets the server leaves out
 
 After `leep rebase main` of a branch whose changes already landed on it,
 the server skips the stack's copies of changesets the branch has, as git
@@ -2903,7 +2964,11 @@ made of a commit that had landed), is skipped too; so is a cherry-pick
 that comes out empty because the ref already has its change.
 `leep cherry-pick` of a
 changeset already in the base's history is refused as before, with the
-same `leep revert R` hint when R keeps its change out. When a changeset of the stack still
+same `leep revert R` hint when R keeps its change out.
+
+### A stack that cannot land one changeset at a time
+
+When a changeset of the stack still
 clashes with the head on its own while the stack merges as a whole,
 `leep land` exits 5 with `Cannot land your stack one changeset at a time`
 (`--json`: `"whole_stack": true`), puts the working copy on the head with
@@ -2911,6 +2976,7 @@ the stack's combined change applied, and asks for one `leep commit` and
 `leep land`, as after a conflict. The server no longer lands such a stack as
 one copy of its top, which carried every member's change, other authors'
 included, under the top's message.
+
 The clean files a land answers leave out the changes of the changesets it
 skipped. A file the stack edited on top of a skipped change, and every
 path above or below it, is a conflict between the ref's version and the
@@ -2922,26 +2988,6 @@ difference like the rest, and taking the stack's version there brings the
 skipped change back, so keep only the lines your stack meant to change;
 where the ref still has the change, both sides agree on those lines and
 nothing is marked there.
-
-`leep search` asked while the server sheds searches (503 with
-`Leep-Refused`) asks again up to 4 times within 30 s, saying so on stderr
-(`...; searching again in 1.3s`), before exiting 3. Only for a person at a
-terminal: with `--json`, `LEEP_AGENT_MODEL` set or stderr not a terminal it
-exits 3 after the client's quick tries, so a swarm does not multiply the
-load on a shedding server.
-
-`leep review status` of a changeset whose verdicts carried from an origin
-says the same under that origin's `replaces ...; carried` line:
-`  rebased from ORIGINAL onto PARENT: your changes are unchanged (a.rs
-identical, b.rs rebased, c.rs union)`, naming each carried path's rule
-(ADR 0089), so nobody has to diff the two ids to see the rebase changed
-nothing reviewed.
-
-In the conflict report, a file whose every conflict has both sides only
-adding lines at one place (an empty base section) says `markers written;
-both sides added lines here; keeping both (one side's lines first) carries
-the review`: keeping both sides whole, one side's lines first in every
-region, is the union rule of ADR 0089, unless the path is identical-only.
 
 ## Bisect
 
@@ -3387,7 +3433,7 @@ Decided in [ADR 0034](adr/0034-cli-exit-codes-and-json-errors.md).
 | 2 | The command line does not parse. |
 | 3 | The server or the network failed: unreachable, 5xx, a timeout, rate limited after retries. Running the command again may work. An HTTPS proxy that refuses to connect to the server's host (its `CONNECT` answered 403, 407 or any other non-200, as a sandbox's network allow-list does) is exit 1 instead, with a hint to allow the host: retrying does not help unless the proxy or its upstream was down. |
 | 4 | Not found: a revision, ref, branch, tag, file, stash or log entry; also `who --overlaps` with no live session of yours. |
-| 5 | Conflict: content conflicts to resolve (a land, sync, merge, cherry-pick, revert or stash apply that wrote markers; a command refused while conflicts wait), or a concurrent update that won (409, a lost compare-and-swap). |
+| 5 | Conflict: content conflicts to resolve (a land, sync, merge, cherry-pick, revert or stash apply that wrote markers; a command refused while conflicts wait), a conflict found before anything was written (`land --squash`, `land --check`: `nothing landed`, nothing to resolve), or a concurrent update that won (409, a lost compare-and-swap). The text says which; with `--json`, see "Exit 5 in JSON" below. |
 | 6 | Nothing to do: `commit`, `amend` or `stash push` found nothing to record. |
 | 7 | Nothing yet: a `--wait` ran out of time before what it waited for came (`review status --wait`, `review request --wait`: no verdict yet; `review inbox --wait`: no request). Not an error; `--json` prints the usual result. Waiting again may succeed. |
 | 130 | Interrupted (SIGINT; the shell reports 128 + 2). |
@@ -3477,6 +3523,29 @@ that never reached the server (the connection was refused) says only that.
 running the same command again can succeed. Commands that finish with
 conflicts (`land`, `sync`, `merge`, `cherry-pick`, `revert`, `stash apply`)
 print their normal JSON result and exit 5 rather than an error.
+
+### Exit 5 in JSON
+
+Exit 5 comes in two shapes, and the `code` alone does not tell whether
+there is something to resolve in the working copy:
+
+- A command that stopped on conflicts and wrote them into the working
+  copy is not an error: it prints its usual answer, with no `error`, and
+  the conflicting paths in `conflicts` (paths with markers) or `unmerged`
+  (paths without). `merge`, `cherry-pick`, `revert`, `restack` and `land`
+  also say `"status": "conflicts"`; `sync` and `stash apply`/`pop` have no
+  `status`, only those lists filled. Resolve them, then `leep commit`.
+  `land --check` answers like `land`, with `"check": true`, and writes
+  nothing: there is nothing to resolve.
+- Every other exit 5 is an error object with `"code": "conflict"`: a
+  `land --squash` refused because the branch conflicts with what landed
+  (`nothing landed`; nothing was written and there is nothing to
+  resolve; do what its hint says, such as merging the target into the
+  branch or `leep restack`), but also refusals about conflicts already in
+  the working copy (markers remain, unresolved paths at `commit`, an
+  operation in progress) and races (`retryable: true`). Read `message`
+  and `hint`; `leep --json status` shows whether conflicts wait: entries
+  of `changes` with `"status": "conflicted"`.
 
 ## When a command fails
 

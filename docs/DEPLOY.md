@@ -312,6 +312,36 @@ Old repositories have some: in git's own history up to v1.7.0, 98 trees.
 `git fsck` lists them as `badFilemode`; `git ls-tree` does not, because it
 shows them as `100644`.
 
+The import takes the whole ancestry of `--rev`; it has no option to take
+part of it, and it refuses a shallow clone (`git clone --depth`), whose
+history is incomplete. To start Leep's history at a later commit, cut the
+git history into a new repository first, and import that:
+
+```sh
+cd /path/to/repo
+git replace --graft <first-commit-to-keep>      # it becomes a root commit
+git init -b main /path/to/cut
+git fast-export main | git -C /path/to/cut fast-import
+leep-git import --git-dir /path/to/cut --rev main --set-ref main
+git replace -d <first-commit-to-keep>           # the original is unchanged
+```
+
+The commit you keep first holds its whole tree, so nothing at the head is
+lost; the commits before it are. A merge whose other parent reaches
+further back brings that line in too: graft each such parent as well.
+The cut repository's commits have other git ids than the original's.
+
+Right after an import, expect the blob store to be several times the size
+of the git repository. The import writes whole packs; the automatic delta
+repack (OPERATIONS.md, "Automatic delta repack") compresses them. It runs
+inside `leep-server`, in the background, in batches a check interval
+apart, and the packs it replaced are deleted only a fence later
+(`--background-repack-fence`). So nothing shrinks until a server runs on
+that store; with one running, the store comes down to its settled size
+over some minutes after the import ends, without anyone doing anything.
+Leave room for the import's full size, and expect a disk alert in that
+window.
+
 For a long history, see
 [OPERATIONS.md](OPERATIONS.md#indexing-a-large-history); to keep a git remote
 in step continuously, use the [git mirror](OPERATIONS.md#git-mirror).
