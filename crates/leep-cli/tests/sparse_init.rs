@@ -125,6 +125,7 @@ fn a_path_outside_the_prefixes_given_as_a_revision_gets_the_path_hint() {
             ("top.txt", "top\n", FileKind::Regular),
             ("sub/a.txt", "a\n", FileKind::Regular),
             ("other/d.txt", "d\n", FileKind::Regular),
+            ("my docs/it's a.md", "m\n", FileKind::Regular),
         ],
         &[],
     );
@@ -137,7 +138,23 @@ fn a_path_outside_the_prefixes_given_as_a_revision_gets_the_path_hint() {
     ));
     assert!(!dir.path().join("other").exists());
     let sub = dir.path().join("sub");
-    let cases: [(&Path, &[&str], Option<&str>); 5] = [
+    // Quoted for a shell where the path needs it, so the command pastes.
+    let quoted = "'my docs/it'\\''s a.md'";
+    let log_hint = format!("`leep log --path {quoted}` lists");
+    let follow_hint = format!("(`--follow {quoted}` keeps");
+    let provenance_hint = format!("`leep provenance --path {quoted}` counts");
+    let cases: [(&Path, &[&str], Option<&str>); 8] = [
+        (dir.path(), &["log", "my docs/it's a.md"], Some(&log_hint)),
+        (
+            dir.path(),
+            &["log", "my docs/it's a.md"],
+            Some(&follow_hint),
+        ),
+        (
+            dir.path(),
+            &["provenance", "my docs/it's a.md"],
+            Some(&provenance_hint),
+        ),
         (
             dir.path(),
             &["log", "other/d.txt"],

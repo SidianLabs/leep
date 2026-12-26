@@ -414,15 +414,18 @@ fn repo_relative(arg: &str, on_disk: bool) -> Option<String> {
 /// copy's root), or `e` as it was.
 fn path_not_revision(e: CliError, rev: &str, path: Option<&str>, cmd: PathFor) -> CliError {
     match path {
-        Some(path) if missing_revision(&e) => e.with_hint(match cmd {
-            PathFor::Log => format!(
-                "`{rev}` is a path here, not a revision: `leep log --path {path}` lists the \
+        Some(path) if missing_revision(&e) => e.with_hint({
+            let path = crate::commands::log_lines::shell_word(path);
+            match cmd {
+                PathFor::Log => format!(
+                    "`{rev}` is a path here, not a revision: `leep log --path {path}` lists the \
                  changesets that touched it (`--follow {path}` keeps going across renames)"
-            ),
-            PathFor::Provenance => format!(
-                "`{rev}` is a path here, not a revision: `leep provenance --path {path}` \
+                ),
+                PathFor::Provenance => format!(
+                    "`{rev}` is a path here, not a revision: `leep provenance --path {path}` \
                  counts only the changesets that touched it"
-            ),
+                ),
+            }
         }),
         _ => e,
     }
