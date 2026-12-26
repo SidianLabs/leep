@@ -815,6 +815,36 @@ pub struct Conflict {
     pub theirs: Option<FileInfo>,
     #[serde(default)]
     pub merged_with_markers: Option<String>,
+    /// Where the side that deleted `path` (the one of `ours` and `theirs`
+    /// that is absent) moved the file, found as `GET /v1/diff?renames`
+    /// finds renames, over that side's diff from the merge base (ADR 0147).
+    /// Absent when the other side did not change the file, when no rename
+    /// was found, and from older servers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renamed: Option<ConflictRename>,
+    /// The search for `renamed` did not finish (its time budget, the
+    /// similarity limits, or a failed read), so its absence says nothing.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub rename_unsearched: bool,
+}
+```
+
+### ConflictRename
+
+See `renamed`.
+
+```rust
+pub struct ConflictRename {
+    /// The file's path on the side that deleted [`Conflict::path`].
+    pub to: RepoPath,
+    /// 0 to 100, as [`RenameEntry::similarity`].
+    pub similarity: u8,
+    /// As [`RenameEntry::exact`].
+    pub exact: bool,
+    /// Other files that side added with the same content and kind (a copy
+    /// made before the delete, say): `to` is the first in path order.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub also: u32,
 }
 ```
 
