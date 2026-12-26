@@ -177,10 +177,12 @@ say, with `--json`, and with `--raw`, it writes the stored bytes.
 
 Names are shown the same way wherever leep prints them on one line (paths,
 refs, item names of `leep diff --functions`, authors): their control,
-bidirectional and invisible characters escaped, on a pipe too, so that no
-name can look like another; ZWNJ and ZWJ are kept. git prints file lines as they are: its pager, `less -R`, shows
-most controls as `^[` and passes colour sequences, and without a pager
-the bytes go to the terminal.
+bidirectional and invisible characters escaped, on a pipe too, so that
+none of these can hide in a name; ZWNJ and ZWJ are kept.
+
+git prints file lines as they are: its pager, `less -R`, shows most
+controls as `^[` and passes colour sequences, and without a pager the
+bytes go to the terminal.
 
 ## Revisions
 
