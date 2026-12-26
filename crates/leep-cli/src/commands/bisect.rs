@@ -155,6 +155,7 @@ fn start(ctx: &mut Ctx, args: &StartArgs) -> Result<i32> {
         good: vec![],
         skip: vec![],
         log: vec![],
+        current: None,
     };
     if let Some(b) = &args.bad {
         record(ctx, &mut bs, Mark::Bad, b)?;
@@ -181,24 +182,11 @@ fn mark(ctx: &mut Ctx, op: Mark, revs: &[String]) -> Result<i32> {
     report(ctx, &bs, &out)
 }
 
-/// The candidate the bisect checked out last: the one its marks choose.
-/// `None` before both a bad and a good one are marked, once it is found,
-/// or when the server cannot say.
-fn chosen(ctx: &Ctx, bs: &BisectState) -> Option<ChangesetId> {
-    let bad = bs.bad.filter(|_| !bs.good.is_empty())?;
-    let c = bisect::candidates(&mut Server(&ctx.client), bad, &bs.good).ok()?;
-    let skip: HashSet<ChangesetId> = bs.skip.iter().copied().collect();
-    match bisect::choose(&c, &skip) {
-        Next::Test { id, .. } => Some(id),
-        _ => None,
-    }
-}
-
 /// A mark without a revision is of what is checked out. After a `leep
-/// checkout` elsewhere that is not the candidate the bisect chose, so the
-/// mark says which revision it is about.
+/// checkout` elsewhere that is not the candidate the bisect checked out,
+/// so the mark says which revision it is about.
 fn say_marked_is_not_chosen(ctx: &Ctx, bs: &BisectState, op: Mark) {
-    let (Some(base), Some(cand)) = (ctx.wc.state.base, chosen(ctx, bs)) else {
+    let (Some(base), Some(cand)) = (ctx.wc.state.base, bs.current) else {
         return;
     };
     if base != cand {
@@ -229,6 +217,8 @@ enum Outcome {
 /// Work out the next step from the marks, save them, and check out the
 /// next candidate. Nothing is saved if the marks make no sense.
 fn advance(ctx: &mut Ctx, bs: &mut BisectState) -> Result<Outcome> {
+    // Set again only once a checkout of a candidate has worked.
+    bs.current = None;
     let Some(bad) = bs.bad.filter(|_| !bs.good.is_empty()) else {
         bs.save(&ctx.wc.root)?;
         return Ok(Outcome::Waiting);
@@ -253,6 +243,8 @@ fn advance(ctx: &mut Ctx, bs: &mut BisectState) -> Result<Outcome> {
             if ctx.wc.state.base != Some(id) {
                 materialize(ctx, id, false)?;
             }
+            bs.current = Some(id);
+            bs.save(&ctx.wc.root)?;
             Ok(Outcome::Testing {
                 info: Box::new(info),
                 remaining,
