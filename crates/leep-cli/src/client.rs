@@ -514,12 +514,22 @@ fn resolved_of(resp: &Response) -> Option<ChangesetId> {
 /// that long, so a long-running client (leep-mcp, the git mirror) does not
 /// send a request on a connection the server is closing.
 const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(20);
-/// How long a request may take, unless it sets its own.
+/// How long a request may take, unless it sets its own. The blocking client
+/// has no limit on the time between bytes, only on the whole request, so a
+/// read whose answer can be large keeps this one: a slow link still
+/// receiving must not be cut off.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
+/// How long a connection may take to open: a server that does not take it
+/// in this long is down or unreachable, and waiting longer only hides that.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a small read ([`small_read`]) may take: its answer is a few
+/// kilobytes, so past this the server is stuck, not busy sending.
+const SMALL_READ_TIMEOUT: Duration = Duration::from_secs(60);
 
 fn http_builder() -> reqwest::blocking::ClientBuilder {
     Http::builder()
         .timeout(REQUEST_TIMEOUT)
+        .connect_timeout(CONNECT_TIMEOUT)
         .pool_idle_timeout(POOL_IDLE_TIMEOUT)
         .redirect(crate::redirect::same_address_only())
 }
@@ -919,16 +929,18 @@ impl Client {
         let built = built
             .map_err(|e| CliError::user(leep_core::redact::text(&format!("bad request: {e}"))))?;
         self.guard(&built)?;
+        let limit = built.timeout().copied().unwrap_or(REQUEST_TIMEOUT);
         let r = http.execute(built);
         self.heard(&r);
-        r.map_err(|e| self.unreachable(e))
+        r.map_err(|e| self.unreachable(e, limit))
     }
 
     fn send(&self, req: RequestBuilder) -> Result<Response> {
         self.usable()?;
         let (http, built) = self.named(req).build_split();
-        let built = built
+        let mut built = built
             .map_err(|e| CliError::user(leep_core::redact::text(&format!("bad request: {e}"))))?;
+        let limit = limit_of(&mut built);
         // `POST /v1/context` is a query (ADR 0097): sent again on a shed
         // or a rate limit like a search.
         let idempotent = built.method() == reqwest::Method::GET
@@ -970,7 +982,7 @@ impl Client {
                     current = spare.expect("matched above");
                     continue;
                 }
-                (r, _) => r.map_err(|e| self.unreachable(e))?,
+                (r, _) => r.map_err(|e| self.unreachable(e, limit))?,
             };
             // The server's version and features ride on every answer (ADR 0120).
             crate::skew::observe(resp.headers());
@@ -1043,9 +1055,9 @@ impl Client {
         next_step(e, &self.base, echoed)
     }
 
-    /// A request that never got an answer. A timeout may have taken effect;
-    /// a refused connection did not.
-    fn unreachable(&self, e: reqwest::Error) -> CliError {
+    /// A request that never got an answer within `limit` (its own time
+    /// limit). A timeout may have taken effect; a refused connection did not.
+    fn unreachable(&self, e: reqwest::Error, limit: Duration) -> CliError {
         if let Some(refused) = crate::redirect::refusal(&self.shown, &e) {
             return refused.with_hint(crate::redirect::ELSEWHERE_HINT);
         }
@@ -1091,13 +1103,12 @@ impl Client {
             ErrorKind::Unreachable
         };
         let hint = if e.is_timeout() {
-            "the server took too long to answer; the request may or may not have taken \
-             effect, so run the command again. `leep whoami` shows which server is asked \
-             and where its URL comes from"
+            timeout_hint(e.is_connect(), limit)
         } else {
             "check the URL and that leep-server runs there (`curl URL/v1/ready`); \
              `leep whoami` shows which server is asked and where its URL comes from \
              (--server, LEEP_SERVER or .leep/config.json)"
+                .to_string()
         };
         CliError::new(
             kind,
@@ -2889,6 +2900,76 @@ pub(crate) fn jittered(wait: Duration) -> Duration {
 
 /// An answer that does not decode: a version mismatch or a broken proxy, so
 /// running the command again will not help.
+/// What a timeout means and which limit passed: the connection's, after
+/// which nothing was sent, or the request's, after which it may or may not
+/// have taken effect. Either way the command can be run again.
+fn timeout_hint(connect: bool, limit: Duration) -> String {
+    let whoami = "`leep whoami` shows which server is asked and where its URL comes from";
+    if connect {
+        format!(
+            "the server did not take the connection within {} (the connect limit), so \
+             nothing was sent; run the command again. {whoami}",
+            seconds(CONNECT_TIMEOUT)
+        )
+    } else {
+        format!(
+            "the server did not answer within {} (this request's limit); the request may \
+             or may not have taken effect, so run the command again. {whoami}",
+            seconds(limit)
+        )
+    }
+}
+
+/// The time `req` may take: its own, else [`SMALL_READ_TIMEOUT`] for a
+/// [`small_read`] (set on it), else the client's [`REQUEST_TIMEOUT`].
+fn limit_of(req: &mut reqwest::blocking::Request) -> Duration {
+    if req.timeout().is_none() && small_read(req) {
+        *req.timeout_mut() = Some(SMALL_READ_TIMEOUT);
+    }
+    req.timeout().copied().unwrap_or(REQUEST_TIMEOUT)
+}
+
+/// A limit as the hints say it: whole seconds, or tenths below that.
+fn seconds(d: Duration) -> String {
+    if d.subsec_millis() == 0 {
+        format!("{}s", d.as_secs())
+    } else {
+        format!("{:.1}s", d.as_secs_f64())
+    }
+}
+
+/// A GET whose answer is small and quick to make: refs, a log page, a
+/// status, reviews, notes, sessions and the like. It gets
+/// [`SMALL_READ_TIMEOUT`]; files, trees, diffs, blame, search, blobs,
+/// filtered history and anything that asks the server to `wait` keep
+/// [`REQUEST_TIMEOUT`].
+fn small_read(req: &reqwest::blocking::Request) -> bool {
+    if req.method() != reqwest::Method::GET {
+        return false;
+    }
+    let url = req.url();
+    let asked = |name: &str| url.query_pairs().any(|(k, _)| k == name);
+    if asked("wait") {
+        return false;
+    }
+    let Some((_, rest)) = url.path().split_once("/v1/") else {
+        return false;
+    };
+    let segs: Vec<&str> = rest.split('/').collect();
+    match segs.as_slice() {
+        ["health" | "ready" | "whoami" | "agents" | "notices" | "refs" | "notes" | "sessions"]
+        | ["review-requests" | "merge-base" | "reflog"]
+        | ["refs" | "notes" | "sessions" | "review-requests" | "reflog", _]
+        | ["resolve" | "resolve-prefix", _]
+        | ["refs", _, "checks"]
+        | ["git", "style"]
+        | ["changesets", _, "signatures" | "reviews" | "review-status" | "checks"] => true,
+        // A page of history, unless a filter makes the server search it.
+        ["log", _] => !(asked("path") || asked("author") || asked("extra")),
+        _ => false,
+    }
+}
+
 fn bad_response(e: reqwest::Error) -> CliError {
     bad_answer(e)
 }
@@ -3916,6 +3997,91 @@ mod tests {
             }
         });
         url
+    }
+
+    #[test]
+    fn small_reads_get_a_minute_and_the_rest_keep_five() {
+        let client = Client::new("http://127.0.0.1:1/base");
+        let limit = |method: reqwest::Method, path: &str| {
+            let mut req = client
+                .http
+                .request(method, client.url(path))
+                .build()
+                .unwrap();
+            limit_of(&mut req)
+        };
+        let get = |path: &str| limit(reqwest::Method::GET, path);
+        for small in [
+            "/v1/refs",
+            "/v1/refs/review%2Fx",
+            "/v1/refs/main/checks",
+            "/v1/whoami",
+            "/v1/health",
+            "/v1/changesets/abc/review-status?ref=main",
+            "/v1/changesets/abc/reviews",
+            "/v1/review-requests?state=open",
+            "/v1/review-requests/7",
+            "/v1/notes?path=a",
+            "/v1/sessions/3",
+            "/v1/resolve/main~2",
+            "/v1/merge-base?a=x&b=y",
+            "/v1/log/abc?limit=50",
+        ] {
+            assert_eq!(get(small), SMALL_READ_TIMEOUT, "{small}");
+        }
+        for large in [
+            "/v1/changesets/abc",
+            "/v1/files/abc?prefix=src",
+            "/v1/tree/abc",
+            "/v1/file/abc?path=a",
+            "/v1/diff?from=a&to=b",
+            "/v1/blame/abc?path=a",
+            "/v1/search/abc?q=x",
+            "/v1/blobs/abc",
+            "/v1/log/abc?limit=50&path=src",
+            "/v1/log/abc?author=me",
+            "/v1/log/abc/lines?path=a",
+            "/v1/review-requests?wait=30",
+            "/v1/events?wait=30",
+            "/v1/refs/main/culprits",
+        ] {
+            assert_eq!(get(large), REQUEST_TIMEOUT, "{large}");
+        }
+        // Writes keep the long limit; a request's own limit wins.
+        assert_eq!(limit(reqwest::Method::POST, "/v1/land"), REQUEST_TIMEOUT);
+        assert_eq!(
+            limit(reqwest::Method::PUT, "/v1/refs/main"),
+            REQUEST_TIMEOUT
+        );
+        let mut own = client
+            .http
+            .get(client.url("/v1/refs"))
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+        assert_eq!(limit_of(&mut own), Duration::from_secs(2));
+    }
+
+    #[test]
+    fn a_timeout_names_the_limit_that_passed() {
+        let url = stalling_stub("");
+        let e = Client::new(&url)
+            .get_ref_once("main", Duration::from_millis(300))
+            .unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Timeout, "{e}");
+        let hint = e.hint().unwrap_or_default();
+        assert!(
+            hint.contains("did not answer within 0.3s (this request's limit)")
+                && hint.contains("run the command again"),
+            "{hint}"
+        );
+        let connect = timeout_hint(true, REQUEST_TIMEOUT);
+        assert!(
+            connect.contains("within 10s (the connect limit), so nothing was sent")
+                && connect.contains("run the command again"),
+            "{connect}"
+        );
+        assert!(timeout_hint(false, SMALL_READ_TIMEOUT).contains("within 60s"));
     }
 
     #[test]
