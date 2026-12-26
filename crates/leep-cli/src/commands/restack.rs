@@ -1405,8 +1405,9 @@ fn abort(ctx: &mut Ctx) -> Result<i32> {
         let cut = st.overlaying.is_some() || st.materializing.is_some();
         return Err(refusal(&j, &look.refused, conflicted, cut));
     }
-    // A path to adopt that cannot be looked at stops the abort here, before
-    // anything is written; only "not found" means nothing is there.
+    // A path to adopt that cannot be looked at, or that is not a file or
+    // link, stops the abort here, before anything is written; only "not
+    // found" means nothing is there.
     for p in &look.adopt {
         let Some(abs) = ctx.wc.abs_for_read(p) else {
             continue;
@@ -1417,7 +1418,20 @@ fn abort(ctx: &mut Ctx) -> Result<i32> {
                     return Err(crate::commands::restore::looking_at(p, e));
                 }
             }
-            Ok(_) => {}
+            Ok(md) if crate::status::is_recordable(&md) => {}
+            Ok(md) => {
+                return Err(CliError::user(format!(
+                    "{} is {} where the branch has a file, so leep cannot take it back; \
+                     nothing was written",
+                    crate::fmt::one_line(p),
+                    if md.is_dir() {
+                        "a folder"
+                    } else {
+                        "neither a file nor a link"
+                    },
+                ))
+                .with_hint("move it aside, then run `leep restack --abort` again"));
+            }
             Err(e) if crate::status::is_absent(&e) => {}
             Err(e) => return Err(crate::commands::restore::looking_at(p, e)),
         }

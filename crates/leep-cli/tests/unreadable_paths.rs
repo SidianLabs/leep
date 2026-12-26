@@ -341,12 +341,24 @@ fn an_ignore_file_that_cannot_be_read_stops_the_commit() {
         err.contains("cannot tell which files it keeps out"),
         "{err}"
     );
+    assert!(err.contains("`leep restore .gitignore`"), "{err}");
     let err = fails(wc.run(&["commit", "-m", "edit a"]));
     assert!(err.contains(".gitignore"), "{err}");
     let err = fails(wc.run(&["land"]));
     assert!(err.contains(".gitignore"), "{err}");
     assert_eq!(wc.main(), main, "nothing landed");
     unlock(&wc.path(".gitignore"));
+    // One never committed: restore has nothing to bring back.
+    fs::write(wc.path(".leepignore"), "build/\n").unwrap();
+    assert!(lock(&wc.path(".leepignore")));
+    let err = fails(wc.run(&["status"]));
+    assert!(err.contains("cannot read .leepignore ("), "{err}");
+    assert!(
+        err.contains("rename it aside; then run the command again"),
+        "{err}"
+    );
+    assert!(!err.contains("leep restore"), "{err}");
+    unlock(&wc.path(".leepignore"));
     // A bad line beside the good one: the warning, and .env stays out.
     fs::write(wc.path(".leepignore"), "[z-a]\n").unwrap();
     let (out, err) = ok(wc.run(&["status"]));
@@ -436,7 +448,52 @@ fn a_forced_checkout_stops_at_an_unlistable_folder_it_writes_into() {
     assert!(err.contains("new/ cannot be listed, and"), "{err}");
     assert!(err.contains("has new/x.txt in it"), "{err}");
     assert!(err.contains("nothing was written"), "{err}");
+    // new/ is not tracked: restore has nothing to bring back there.
+    assert!(
+        err.contains("rename it aside; then run the command again"),
+        "{err}"
+    );
+    assert!(!err.contains("leep restore"), "{err}");
     assert_eq!(fs::read_to_string(wc.path("a.txt")).unwrap(), "a\n");
     unlock(&wc.path("new"));
     assert_eq!(fs::read_to_string(wc.path("new/x.txt")).unwrap(), "mine\n");
+}
+
+/// While some folder cannot be listed, a tracked file whose path now holds
+/// what cannot be recorded (a folder, a FIFO) is deleted, as is one that is
+/// gone: only a file or link there may be in the folder not listed.
+#[test]
+fn a_tracked_file_replaced_by_a_folder_or_fifo_is_deleted_beside_an_unlistable_folder() {
+    let wc = Wc::new(
+        &[
+            ("notes", "n\n", R),
+            ("pipe", "p\n", R),
+            ("gone.txt", "g\n", R),
+            ("a.txt", "a\n", R),
+        ],
+        &[],
+    );
+    fs::remove_file(wc.path("notes")).unwrap();
+    fs::create_dir(wc.path("notes")).unwrap();
+    fs::write(wc.path("notes/a"), "a\n").unwrap();
+    fs::remove_file(wc.path("pipe")).unwrap();
+    let made = Command::new("mkfifo").arg(wc.path("pipe")).status();
+    assert!(made.is_ok_and(|s| s.success()), "mkfifo");
+    fs::remove_file(wc.path("gone.txt")).unwrap();
+    fs::create_dir(wc.path("locked")).unwrap();
+    fs::write(wc.path("locked/l.txt"), "l\n").unwrap();
+    if !lock(&wc.path("locked")) {
+        return;
+    }
+    let (out, err) = ok(wc.run(&["status"]));
+    for line in ["D notes", "D pipe", "D gone.txt", "notes/a"] {
+        assert!(out.contains(line), "{line}: {out}");
+    }
+    assert!(err.contains("locked/"), "{err}");
+    ok(wc.run(&["commit", "-m", "replace notes"]));
+    let (out, _) = ok(wc.run(&["status"]));
+    for path in ["notes", "pipe", "gone.txt"] {
+        assert!(!out.contains(&format!("D {path}")), "{path}: {out}");
+    }
+    unlock(&wc.path("locked"));
 }

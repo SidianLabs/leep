@@ -144,7 +144,7 @@ pub fn unreadable_tracked_error(tracked: &[(String, String)]) -> crate::error::C
         },
         name_some(tracked.iter().map(|(p, _)| p.as_str())),
     ))
-    .with_hint(readable_hint(tracked[0].0.trim_end_matches('/')))
+    .with_hint(readable_hint(tracked[0].0.trim_end_matches('/'), true))
 }
 
 /// The error of a command that records untracked files, for those it
@@ -259,20 +259,22 @@ pub const IGNORE_FILES: [&str; 2] = [".gitignore", ".leepignore"];
 /// them, the files they keep out would count as new and a commit would
 /// take them in. Only one that is not there means no rules. A line that is
 /// not a pattern is left out with a warning, since the other rules hold.
-fn load_ignore(root: &Path) -> Result<Gitignore> {
+fn load_ignore(root: &Path, tracked: &BTreeMap<String, FileState>) -> Result<Gitignore> {
     let mut b = GitignoreBuilder::new(root);
     for name in IGNORE_FILES {
+        let unreadable =
+            |e: std::io::Error| unreadable_ignore(name, &e.to_string(), tracked.contains_key(name));
         let f = root.join(name);
         match fs::metadata(&f) {
             Ok(md) if md.is_file() => {}
             Ok(_) => continue,
             Err(e) if is_absent(&e) => continue,
-            Err(e) => return Err(unreadable_ignore(name, &e.to_string())),
+            Err(e) => return Err(unreadable(e)),
         }
         match add_rules(&mut b, &f) {
             Ok(bad) => warn_bad_patterns(name, &bad),
             Err(e) if is_absent(&e) => {}
-            Err(e) => return Err(unreadable_ignore(name, &e.to_string())),
+            Err(e) => return Err(unreadable(e)),
         }
     }
     b.build().map_err(|e| {
@@ -286,11 +288,11 @@ fn load_ignore(root: &Path) -> Result<Gitignore> {
 }
 
 /// The error for a root ignore file that is there but cannot be read.
-fn unreadable_ignore(name: &str, why: &str) -> crate::error::CliError {
+fn unreadable_ignore(name: &str, why: &str, tracked: bool) -> crate::error::CliError {
     crate::error::CliError::user(format!(
         "cannot read {name} ({why}), so leep cannot tell which files it keeps out"
     ))
-    .with_hint(readable_hint(name))
+    .with_hint(readable_hint(name, tracked))
 }
 
 /// Adds the rules of the ignore file `f` to `b`, read whole, so only a
@@ -333,18 +335,23 @@ fn warn_bad_patterns(name: &str, bad: &[String]) {
 
 /// The way out for paths leep cannot look at, `example` among them: make
 /// them readable (with chmod, on unix), or move them out of the working
-/// copy and have `leep restore` bring back the committed version.
-pub(crate) fn readable_hint(example: &str) -> String {
+/// copy and, when `tracked`, have `leep restore` bring back the committed
+/// version (it has nothing to bring back for an untracked path).
+pub(crate) fn readable_hint(example: &str, tracked: bool) -> String {
     let chmod = if cfg!(unix) {
         " (`chmod u+rx FOLDER`, `chmod u+r FILE`)"
     } else {
         ""
     };
-    format!(
-        "make each readable by you{chmod}, or rename it aside and run `leep restore {}` to \
-         bring back the committed version; then run the command again",
-        crate::fmt::one_line(example)
-    )
+    if tracked {
+        format!(
+            "make each readable by you{chmod}, or rename it aside and run `leep restore {}` to \
+             bring back the committed version; then run the command again",
+            crate::fmt::one_line(example)
+        )
+    } else {
+        format!("make each readable by you{chmod}, or rename it aside; then run the command again")
+    }
 }
 
 fn has_tracked_under(files: &BTreeMap<String, FileState>, dir: &str) -> bool {
@@ -388,7 +395,7 @@ pub fn walk_naming(
     not_utf8: &mut Vec<String>,
     unreadable: &mut Unreadable,
 ) -> Result<BTreeMap<String, Metadata>> {
-    let ignore = load_ignore(root)?;
+    let ignore = load_ignore(root, tracked)?;
     // A folder that could not be listed, or whose listing broke off: an
     // error if it holds tracked files (the root always does, as far as
     // leep can tell), a warning if it is neither that nor ignored.
@@ -1042,7 +1049,7 @@ pub fn status(wc: &WorkCopy) -> Result<Status> {
         found.remove(&path);
     }
     // A tracked file not found while some folder could not be listed may be
-    // in it: only one its own look-up does not find is gone.
+    // in it: only one its own look-up does not find as a file or link is gone.
     if unreadable.hidden {
         let named: Vec<String> = unreadable.tracked.iter().map(|(p, _)| p.clone()).collect();
         let under_named = |path: &str| {
@@ -1058,6 +1065,8 @@ pub fn status(wc: &WorkCopy) -> Result<Status> {
                 Some(Err(e)) if is_absent(&e) => {}
                 None => {}
                 Some(Err(e)) => unreadable.tracked.push((path.clone(), e.to_string())),
+                // A folder or FIFO in its place is not recorded: it is deleted.
+                Some(Ok(md)) if !is_recordable(&md) => {}
                 Some(Ok(_)) => unreadable.tracked.push((
                     path.clone(),
                     "in a folder that cannot be listed".to_string(),
