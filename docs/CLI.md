@@ -3127,8 +3127,8 @@ link that still sends is never cut off (a whole download may take up to an
 hour). Each blob is kept in the cache as soon as it is whole, a batch's
 included. When the server is not answering (no connection, a timeout or a
 stall, a 502, 503 or 504), the downloads wait it out together, trying
-again after 0.5 s doubling to 4 s, jittered: stderr says so once per
-outage, even when not a terminal, and stdout keeps its one `--json`
+again after 0.5 s doubling to 4 s, jittered: stderr says so at most once
+a minute, even when not a terminal, and stdout keeps its one `--json`
 document. Bytes coming in for any download start the 60 s again, so a
 server restart or failover is ridden out; one that stays down fails the
 command (exit 3; a frozen server in about two minutes, the first minute

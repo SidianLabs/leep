@@ -1657,38 +1657,50 @@ fn debug_ms(name: &str) -> Option<Duration> {
 /// stops when bytes come for any download. Past [`OUTAGE_LIMIT`] the
 /// downloads give up.
 pub(crate) struct Outage {
-    since: std::sync::Mutex<Option<Instant>>,
+    /// When the clock started, and when the line on stderr was last said.
+    clock: std::sync::Mutex<(Option<Instant>, Option<Instant>)>,
     limit: Duration,
     gave_up: std::sync::atomic::AtomicBool,
+    /// How many times the line was said, for tests.
+    said: AtomicUsize,
 }
 
 impl Outage {
     pub(crate) fn new() -> Self {
         Self {
-            since: std::sync::Mutex::new(None),
+            clock: std::sync::Mutex::new((None, None)),
             limit: debug_ms("LEEP_DEBUG_OUTAGE_MS").unwrap_or(OUTAGE_LIMIT),
             gave_up: Default::default(),
+            said: AtomicUsize::new(0),
         }
     }
 
     fn ok(&self) {
-        *self.since.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.clock.lock().unwrap_or_else(|e| e.into_inner()).0 = None;
     }
 
     /// Note a failure that is an outage; `false` once the outage has
-    /// lasted past the limit. The first failure of an outage says so on
-    /// stderr, once, whether or not it is a terminal: a command that waits
-    /// a minute should say why.
+    /// lasted past the limit. A failure that starts the clock says so on
+    /// stderr, whether or not it is a terminal (a command that waits a
+    /// minute should say why), but at most once per limit: with one
+    /// download streaming and the others failing, the clock starts again
+    /// and again.
     fn failed(&self, e: &CliError) -> bool {
-        let mut since = self.since.lock().unwrap_or_else(|e| e.into_inner());
+        let mut clock = self.clock.lock().unwrap_or_else(|e| e.into_inner());
+        let (since, said) = &mut *clock;
         match *since {
             None => {
-                *since = Some(Instant::now());
-                eprintln!(
-                    "the server is not answering ({}); downloads wait up to {} for it",
-                    e.message(),
-                    seconds(self.limit)
-                );
+                let now = Instant::now();
+                *since = Some(now);
+                if said.is_none_or(|t| now.duration_since(t) >= self.limit) {
+                    *said = Some(now);
+                    self.said.fetch_add(1, Ordering::Relaxed);
+                    eprintln!(
+                        "the server is not answering ({}); downloads wait up to {} for it",
+                        e.message(),
+                        seconds(self.limit)
+                    );
+                }
                 true
             }
             Some(t) if t.elapsed() < self.limit => true,
@@ -2776,6 +2788,32 @@ mod tests {
         );
         assert!(r.is_err() && other == 1);
         assert!(o.failed(&e), "a fresh clock, not past the limit");
+    }
+
+    /// The clock starts again after each piece any download gets, so the
+    /// line is said at most once per limit, not each time it starts.
+    #[test]
+    fn the_outage_line_is_said_at_most_once_per_limit() {
+        let e = CliError::new(ErrorKind::Unreachable, "down");
+        let o = Outage {
+            limit: Duration::from_secs(3600),
+            ..Outage::new()
+        };
+        for _ in 0..5 {
+            assert!(o.failed(&e));
+            o.ok();
+        }
+        assert!(o.failed(&e));
+        assert_eq!(o.said.load(Ordering::Relaxed), 1);
+        // Past the limit since it was said, a new outage says it again.
+        let o = Outage {
+            limit: Duration::ZERO,
+            ..Outage::new()
+        };
+        assert!(o.failed(&e));
+        o.ok();
+        assert!(o.failed(&e));
+        assert_eq!(o.said.load(Ordering::Relaxed), 2);
     }
 
     #[test]
