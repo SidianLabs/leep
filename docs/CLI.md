@@ -140,6 +140,50 @@ On a terminal, `log`, `diff` and `show` page through `LEEP_PAGER`, else
 just prints). An empty `LEEP_PAGER`, or `cat`, turns paging off. Output to a
 pipe or a file, and `--json`, is never paged.
 
+### File content shown to a person
+
+`diff`, `show -p`, `review show --diff`, `log -L` and `blame` show the
+control, bidirectional and invisible characters of a file's lines escaped,
+as `\u{1b}` or `\r`, when the output is for a person: stdout is a
+terminal, or colour is on (`--color always`, `CLICOLOR_FORCE`); `cat`
+only on a terminal (below). Into a
+file or a pipe without colour, and in `--json`, the bytes stay as stored,
+so `leep diff > fix.patch` still applies with `leep apply` or `git apply`.
+When anything was escaped, one note says so on stderr once the output and
+its pager are done: `(control and invisible characters in file lines are
+shown as \u{..}; redirect the output to a file for the bytes)`. `search`
+shows its matched lines by the same rule everywhere, pipes included. One
+table decides, for all of them:
+
+| Characters | Shown |
+|---|---|
+| Controls (C0 but tab, DEL, C1, among them ESC, BEL and the one-byte CSI U+009B) | escaped |
+| Tab | as it is |
+| CR right before the line's end (CRLF files) | as it is |
+| CR anywhere else | escaped |
+| Bidirectional embeddings, overrides and isolates (U+202A to U+202E, U+2066 to U+2069) | escaped |
+| Line and paragraph separators (U+2028, U+2029) | escaped |
+| Zero width space (U+200B), word joiner and invisible operators (U+2060 to U+2064), tag characters (U+E0000 to U+E007F) | escaped |
+| Byte order mark (U+FEFF) | as it is at the start of the file, escaped elsewhere |
+| The direction marks U+200E, U+200F and U+061C, ZWNJ (U+200C), ZWJ (U+200D), all other UTF-8 | as it is |
+
+A backslash in the file is not doubled, so a file that holds the text
+`\u{1b}` reads the same as an escaped ESC; the note, and the bytes in a
+file, tell them apart. `leep cat` looks only at whether stdout is a
+terminal, since it prints no colour: there it writes a text file with the
+same escapes, unpaged, and refuses a binary file (a NUL byte or not
+UTF-8; exit 1). Anywhere else, whatever `--color` or `CLICOLOR_FORCE`
+say, with `--json`, and with `--raw`, it writes the stored bytes.
+
+Names are shown the same way wherever leep prints them on one line (paths,
+refs, item names of `leep diff --functions`, authors): their control,
+bidirectional and invisible characters escaped, on a pipe too, so that
+none of these can hide in a name; ZWNJ and ZWJ are kept.
+
+git prints file lines as they are: its pager, `less -R`, shows most
+controls as `^[` and passes colour sequences, and without a pager the
+bytes go to the terminal.
+
 ## Revisions
 
 Wherever a command takes a revision (`REV`, `FROM TO`, `--rev`, `--source`):
@@ -965,8 +1009,9 @@ the changeset and why, once even when two pages report it.
 `-n` counts entries (20 by default) and the server stops walking once it
 has them; the CLI asks page after page until then and stops with an error
 if the server answers with a cursor it already gave. When the output ends
-at `-n` and the server has more, a note on stderr says so, with the
-`--after NEXT` that goes on. With `--json` the answer is
+at `-n` and the server gave a cursor, a note on stderr says there may be
+more (the server stops at the limit before it knows whether the lines it
+still follows changed again), with the `--after NEXT` that goes on. With `--json` the answer is
 `{"entries": [...], "stops"?: [...], "next"?: CURSOR}`, each entry the fields
 `leep log --json` gives a changeset plus `path`, `from` (the old name
 across a rename), `created`, `ranges` (`old_start`, `old_lines`,
@@ -1178,6 +1223,9 @@ pair as renames, and so the text. `leep_diff` has no `--binary`, finds
 renames only when asked (`renames`), and leaves out a file over 1 MiB a
 side, what passes 16 MiB read in one call, or what passes 256 KiB
 printed, saying so on lines that start `[leep_diff:` (docs/MCP.md).
+On a terminal, or with colour on, a file's lines are shown with their
+control and invisible characters escaped ("File content shown to a
+person"); into a file or a pipe they are the bytes.
 
 A patch is a list of blocks, one per changed file. Each starts with
 `diff --git a/OLD b/NEW`, then the header lines that apply, in this order:

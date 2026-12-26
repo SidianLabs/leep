@@ -184,6 +184,9 @@ pub struct Data {
     /// Review requests `GET /v1/review-requests` lists (by `changeset`
     /// only) and `GET /v1/review-requests/{id}` answers.
     pub review_requests: Vec<ReviewRequestEntry>,
+    /// The lines `GET /v1/blame` answers, each from the asked changeset;
+    /// `None` is one line, `hello`.
+    pub blame_lines: Option<Vec<String>>,
     /// Every `POST /v1/notes` body, in order; `GET /v1/notes` lists them.
     pub notes: Vec<AddNoteRequest>,
     /// The query of every `GET /v1/notes`, in order.
@@ -2209,11 +2212,18 @@ async fn blame(
     };
     Ok(Json(BlameResponse {
         path: RepoPath::new("a.txt").unwrap(),
-        lines: vec![BlameLine {
-            changeset: id,
-            origin_line: 1,
-            text: "hello".into(),
-        }],
+        lines: d
+            .blame_lines
+            .clone()
+            .unwrap_or_else(|| vec!["hello".into()])
+            .into_iter()
+            .enumerate()
+            .map(|(i, text)| BlameLine {
+                changeset: id,
+                origin_line: i as u32 + 1,
+                text,
+            })
+            .collect(),
         changesets: BTreeMap::from([(id, summary)]),
         answered_at: None,
         behind: None,
