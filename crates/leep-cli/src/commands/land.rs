@@ -254,6 +254,7 @@ pub fn run(ctx: &mut Ctx, args: &LandArgs) -> Result<i32> {
                         &plan.conflicts,
                         &plan.unmerged,
                         &target_ref,
+                        &plan.sides,
                     );
                 }
                 if let Some(line) = session_line(ctx, base, landed) {
@@ -334,7 +335,10 @@ pub fn run(ctx: &mut Ctx, args: &LandArgs) -> Result<i32> {
                 );
                 for c in &conflicts {
                     let note = if unmerged.contains(&c.path.to_string()) {
-                        super::checkout::other_side_note(&short(onto), c.path.as_str())
+                        super::checkout::with_deleted_words(
+                            ctx.wc.state.sides.get(c.path.as_str()),
+                            super::checkout::other_side_note(&short(onto), c.path.as_str()),
+                        )
                     } else if c
                         .merged_with_markers
                         .as_deref()
@@ -1415,6 +1419,8 @@ mod tests {
             ours,
             theirs,
             merged_with_markers: Some(String::new()),
+            renamed: None,
+            rename_unsearched: false,
         };
         let exec = c(side(FileKind::Executable), side(FileKind::Executable));
         assert_eq!(conflict_kind(&exec), FileKind::Executable);
