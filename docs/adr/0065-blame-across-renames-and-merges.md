@@ -178,7 +178,8 @@ answers computed the old way must not be served for the new semantics.
     under its `blame` permit). The blame warmer reads nothing before it
     has room: it estimates each pair from the two sizes, the old
     version's lines (its cached blame has one per line) and the new
-    one's as its size over the old one's bytes per line, and reserves
+    one's as its size over the old one's bytes per line (32 bytes after
+    a version without lines), and reserves
     that before it reads the two texts; once read, a pair past the
     estimate takes the rest, if free, or is skipped.
   - **Small replays take nothing.** A replay estimated at 16 MiB or less

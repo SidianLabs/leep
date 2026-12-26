@@ -2878,7 +2878,9 @@ for such versions, by at most 8 and 12 bytes a line (ADR 0065). A detached blame
 room waits, giving its `blame` read permit back while it does; an inline
 one, a line-log page and the warmer do not wait: the first two are refused
 with the class's 503, the warmer skips, asking before it reads either
-text. A wait ends with 503 when nobody waits for the blame any more or the
+text. A file the warmer skips stays cold on that ref until somebody blames
+it again, as after any skip, since the next version has no row to extend:
+a budget that is often full costs those files their warm blames. A wait ends with 503 when nobody waits for the blame any more or the
 server stops. `verify` recomputes one blame at a time in its own process
 and without a budget, bounded by the limits and the windows; if it ever
 runs inside the server, it needs the budget and must not queue in front of

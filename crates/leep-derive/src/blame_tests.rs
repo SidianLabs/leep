@@ -3248,6 +3248,29 @@ async fn the_warmer_reads_no_text_without_room() {
     }
     drop(all);
 
+    // After an empty version the new one's lines are guessed at an
+    // ordinary length, not one per byte: a megabyte of ordinary lines is a
+    // small pair, extended with the whole budget taken.
+    let root = commit(&r, &[next], &[("e", Some(""))]).await;
+    r.meta()
+        .cas_ref("main", Some(next), Some(root))
+        .await
+        .unwrap();
+    warm_pass(&mut w, &mut b).await;
+    r.blame(root, &rp("e")).await.unwrap();
+    let all = memory(&r).try_reserve(256 << 20).unwrap();
+    let filled: String = (0..25_000).map(|i| format!("line {i:034}\n")).collect();
+    assert_eq!(filled.len(), 1_000_000);
+    let next = commit(&r, &[root], &[("e", Some(&filled))]).await;
+    r.meta()
+        .cas_ref("main", Some(root), Some(next))
+        .await
+        .unwrap();
+    let report = warm_pass(&mut w, &mut b).await;
+    assert_eq!((report.written, report.skipped), (1, 0));
+    drop(all);
+    assert_eq!(r.blame(next, &rp("e")).await.unwrap().lines.len(), 25_000);
+
     // Room for the estimate, then the new version's lines are past it.
     let mem = memory(&r);
     let mut held = Vec::new();
