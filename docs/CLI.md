@@ -2708,6 +2708,38 @@ sides changed identically does not make the lines next to it conflict
 criss-cross case: a file one side never touched after both lines merged
 the same work).
 
+## Saved copies of discarded work
+
+`leep saved` lists the copies leep keeps of uncommitted work, in
+`.leep/saved/` of this working copy, newest first: number, age, the
+command that kept it, and its files. The copies stay on this machine:
+folders are 0700 and files 0600 on Unix, and nothing under `.leep` is
+ever committed, uploaded or cached
+([ADR 0146](adr/0146-keep-a-copy-of-discarded-work.md)).
+
+- `leep saved show N` lists an entry's files: path, kind, size, and
+  whether the command overwrote or deleted it.
+- `leep saved restore N [PATH...]` writes the files back, or only those
+  at or below the paths. A path that is missing, clean, or already holds
+  the copy is fine; one holding other uncommitted work is refused, and
+  nothing is written, unless `--force`, which first keeps that work as a
+  new entry (named on stderr and as `saved` in `--json`). Every path is
+  checked before the first write; a manifest naming a path outside the
+  working copy, in `.leep` or `.git`, or a copy that no longer matches
+  its hash, is refused.
+- `leep saved delete N` (several numbers may be given) or `--all` removes
+  entries. On a copy-on-write file system or an SSD, as with any `rm`,
+  that does not overwrite the blocks.
+
+At most 50 entries and 512 MiB are kept, none older than 30 days; past
+that the oldest go when a new entry is in place or the list is read. A
+file over 64 MiB is not kept and is named. Older copies left by a failed
+`apply` or rollback (`SECONDS-PID` folders, files named by path) are
+listed as "older copies, no manifest" and can be shown and deleted, but
+never age out; copy their files back by hand. `--json` gives `{"entries":
+[{"entry", "time", "command", "files", ...}], "older": [...], "pruned":
+[...]}`.
+
 ## Merging in a sparse working copy
 
 In a sparse working copy, `leep merge`, `cherry-pick`, `revert` and the

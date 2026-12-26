@@ -229,6 +229,18 @@ The cache is shared by every working copy on the machine (LEEP_CACHE_DIR, else
 $XDG_CACHE_HOME/leep/objects, else ~/.cache/leep/objects). Prune keeps what any
 known working copy has checked out and waits for running leep commands.";
 
+pub const SAVED: &str = "\
+Examples:
+  leep saved                            # the copies kept, newest first
+  leep saved show 7                     # the files of copy 7
+  leep saved restore 7                  # write them back where they were
+  leep saved restore 7 src/a.rs         # only that file
+  leep saved delete 7                   # remove it (`--all`: every copy)
+restore, resolve --ours/--theirs, the aborts, checkout --force and reset --hard
+keep a copy of the uncommitted work they discard in .leep/saved, readable only
+by you, and never sent to the server. At most 50 copies and 512 MiB are kept,
+none older than 30 days; a file over 64 MiB is named as not kept.";
+
 pub const REVIEW: &str = "\
 Examples:
   leep review status @                  # who still has to approve (exit 1 if not approved)

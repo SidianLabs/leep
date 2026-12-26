@@ -158,6 +158,11 @@ pub fn mode(cmd: &Command) -> Option<(Mode, &'static str)> {
             _ => (X, "stash"),
         },
         Command::Restore(_) => (X, "restore"),
+        // Listing ages copies out, so only `show` reads alone.
+        Command::Saved(a) => match &a.cmd {
+            Some(crate::commands::saved::SavedCmd::Show(_)) => (S, "saved show"),
+            _ => (X, "saved"),
+        },
         Command::Apply(_) => (X, "apply"),
         Command::Resolve(_) => (X, "resolve"),
         Command::Reset(_) => (X, "reset"),

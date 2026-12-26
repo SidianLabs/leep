@@ -14,8 +14,8 @@ use crate::client::Client;
 use crate::commands::{
     agent, amend, apply, auth, bisect, branch, cache as cache_cmd, checkout, checks, clone, commit,
     completions, config, context, diff, env, files, history, init, keygen, land, land_check, merge,
-    note, pick, rebase, reflog, reset, resolve, restack, restore, review, search, session, squash,
-    stash, status, upgrade, watch, Ctx, Remote,
+    note, pick, rebase, reflog, reset, resolve, restack, restore, review, saved, search, session,
+    squash, stash, status, upgrade, watch, Ctx, Remote,
 };
 use crate::error::{CliError, ErrorKind, Result};
 use crate::help;
@@ -101,6 +101,10 @@ pub enum Command {
     Amend(amend::AmendArgs),
     /// Shelve uncommitted changes and bring them back later.
     Stash(stash::StashArgs),
+    /// List and bring back the copies kept of uncommitted work a command
+    /// discarded.
+    #[command(after_help = help::SAVED)]
+    Saved(saved::SavedArgs),
     /// Discard uncommitted changes to files, or restore them from a revision.
     Restore(restore::RestoreArgs),
     /// Take a patch (from `leep diff` or `git diff`) into the working files.
@@ -981,6 +985,7 @@ fn run_with(
         Command::Commit(a) => commit::run(&mut ctx, a),
         Command::Amend(a) => amend::run(&mut ctx, a),
         Command::Stash(a) => stash::run(&mut ctx, a),
+        Command::Saved(a) => saved::run(&mut ctx, a),
         Command::Restore(a) => restore::run(&mut ctx, a),
         Command::Apply(a) => apply::run(&mut ctx, a),
         Command::Files(a) => files::run(&ctx, a),

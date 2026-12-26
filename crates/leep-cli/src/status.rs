@@ -889,7 +889,7 @@ fn is_executable(md: &Metadata) -> bool {
 
 /// The kind of a plain file on disk. The exec bit decides.
 #[cfg(unix)]
-fn local_kind(md: &Metadata, _prev: Option<&FileState>) -> FileKind {
+pub(crate) fn local_kind(md: &Metadata, _prev: Option<&FileState>) -> FileKind {
     if is_executable(md) {
         FileKind::Executable
     } else {
@@ -902,7 +902,7 @@ fn local_kind(md: &Metadata, _prev: Option<&FileState>) -> FileKind {
 /// `core.filemode=false`, so a checkout never reports a kind change it could
 /// not have made. A new file is regular; the bit cannot be set from here.
 #[cfg(not(unix))]
-fn local_kind(_md: &Metadata, prev: Option<&FileState>) -> FileKind {
+pub(crate) fn local_kind(_md: &Metadata, prev: Option<&FileState>) -> FileKind {
     match prev {
         Some(p) if p.kind == FileKind::Executable => FileKind::Executable,
         _ => FileKind::Regular,
