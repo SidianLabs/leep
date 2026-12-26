@@ -175,7 +175,13 @@ answers computed the old way must not be served for the new semantics.
     estimate (one version per `blame` permit, dropped once counted), and
     a line-log page's top text, read to check the range before the page
     reserves, and counted in what it reserves (one version per request,
-    under its `blame` permit).
+    under its `blame` permit). The blame warmer reads nothing before it
+    has room: it estimates each pair from the two sizes, the old
+    version's lines (its cached blame has one per line) and the new
+    one's as its size over the old one's bytes per line (32 bytes after
+    a version without lines), and reserves
+    that before it reads the two texts; once read, a pair past the
+    estimate takes the rest, if free, or is skipped.
   - **Small replays take nothing.** A replay estimated at 16 MiB or less
     reserves nothing, so a small blame never queues behind a large one.
     Its diffs run in groups that fit 16 MiB less its window's texts, or
@@ -214,6 +220,10 @@ answers computed the old way must not be served for the new semantics.
     no room at once. A line-log page (ADR 0144) reserves its estimate once,
     after its graph, and is refused with the class's `503` when there is
     no room, so it never holds weight while waiting for more.
+  - **verify recomputes without a budget.** `verify` recomputes one
+    blame at a time, in a process of its own and without a budget,
+    bounded by the limits and the windows; if it ever runs inside the
+    server, it needs the budget and must not queue in front of requests.
   - Refusals count in `leep_read_class_shed_total{class="blame"}`; waits
     in `leep_blame_memory_waits_total`; the budget and what is reserved
     are the gauges `leep_blame_memory_budget_bytes` and
