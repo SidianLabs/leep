@@ -2238,6 +2238,33 @@ impl Client {
         })
     }
 
+    /// `GET /v1/log/{id}/lines` (ADR 0144): one page of the history of lines
+    /// `start..=end` of `path`. Only for a server whose features name
+    /// [`leep_core::api::FEATURE_LINE_LOG`].
+    pub fn log_lines(
+        &self,
+        id: &ChangesetId,
+        path: &str,
+        (start, end): (u32, u32),
+        limit: usize,
+        after: Option<&str>,
+    ) -> Result<leep_core::api::LineLogResponse> {
+        let mut q = vec![
+            ("path", path.to_string()),
+            ("start", start.to_string()),
+            ("end", end.to_string()),
+            ("limit", limit.to_string()),
+        ];
+        if let Some(a) = after {
+            q.push(("after", a.to_string()));
+        }
+        self.indexed(|| {
+            self.http
+                .get(self.url(&format!("/v1/log/{id}/lines")))
+                .query(&q)
+        })
+    }
+
     pub fn merge_base(&self, a: &ChangesetId, b: &ChangesetId) -> Result<MergeBaseResponse> {
         self.json(
             self.http

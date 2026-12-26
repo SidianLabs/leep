@@ -917,6 +917,55 @@ continues. With `--path`, `--follow`, `--author`, `--agent`,
 CLI does not rewrite parents as git does. With `--json` it is ignored and
 the raw response is printed.
 
+### The history of a range of lines
+
+`leep log -L START,END:FILE [REV]` lists the changesets that changed lines
+`START` to `END` of `FILE` (repository-relative, as for `leep blame`) at
+`REV`, newest first, as `git log -L` does ([ADR
+0144](adr/0144-history-of-a-range-of-lines.md)). `START,+N:FILE` is the `N`
+lines from `START`. `:NAME:FILE` takes the lines of an item of a Rust file,
+its doc comments and attributes included, found as `leep diff --functions`
+finds items: by its full path (`:impl Repo > fn land:`), by `kind name`
+(`:fn land:`) or by its bare name (`:land:`). A name that matches more than
+one item is refused with each one's full path and lines (exit 2); the name
+is what follows the first colon up to the last one, so a name may hold
+`::` but the file may not hold a colon (when such a file is not found the
+error says to use `-L START,END:FILE`, which takes any file name). Any other file is refused with "-L
+:NAME: reads the items of Rust (.rs) files only". The name is looked up
+once, at `REV`; from there the lines are followed.
+
+The server follows the range (`GET /v1/log/{id}/lines`): across renames and
+into merged branches as `leep blame` does, listing a merge only when no
+parent had the range as the merge has it, and each changeset once. Each
+entry is `leep log`'s header and then the range's part of the changeset's
+diff in the format of `leep diff` ("The diff format"): `diff --git`, the
+`---` and `+++` lines (`/dev/null` where the file was created, the old name
+across a rename), and a hunk per changed part of the range that holds the
+whole part, its unchanged lines as context. An entry too large to send
+whole (over 10,000 lines or 1 MiB) prints its line numbers, says that
+its text is left out, and names the `leep diff ID -- PATH` that shows it,
+with PATH from the current directory and quoted where a shell needs it.
+Where the server stopped following a line of history early (a version
+that is not text, over 16 MiB or 1,000,000 lines, a merge's parents past
+its fourth, or too many merges and lines at once), a note on stderr names
+the changeset and why, once even when two pages report it.
+
+`-n` counts entries (20 by default) and the server stops walking once it
+has them; the CLI asks page after page until then and stops with an error
+if the server answers with a cursor it already gave. When the output ends
+at `-n` and the server has more, a note on stderr says so, with the
+`--after NEXT` that goes on. With `--json` the answer is
+`{"entries": [...], "stops"?: [...], "next"?: CURSOR}`, each entry the fields
+`leep log --json` gives a changeset plus `path`, `from` (the old name
+across a rename), `created`, `ranges` (`old_start`, `old_lines`,
+`new_start`, `new_lines`, `old`, `new`), and `patch`, the printed block
+(`text_omitted` instead when the text was left out). `--after NEXT`
+continues. `-L` takes one range, and is refused with `--path`, `--follow`,
+`--author`, the agent filters, `--extra`, `--graph`, `--oneline` and
+`--stale-ok`. A server that does not list `line-log` in its features is
+refused: `leep log -L` needs a newer leep-server, and the CLI does not
+fetch the versions itself.
+
 ## Reading one change
 
 `leep diff REV` shows what changeset REV changed: its diff against its first
@@ -2410,6 +2459,37 @@ sides changed identically does not make the lines next to it conflict
 ([ADR 0071](adr/0071-criss-cross-merges-check-every-base.md) covers the
 criss-cross case: a file one side never touched after both lines merged
 the same work).
+
+## Merging in a sparse working copy
+
+In a sparse working copy, `leep merge`, `cherry-pick`, `revert` and the
+resolution of a conflicted `leep land` take the other side's clean changes
+outside the prefixes without writing them: `leep status` lists them under
+`outside this sparse checkout, not on disk, and recorded by the commit that
+ends it` (`outside` in `--json`, path to `M` or `D`), and `leep diff`
+names them on stderr. The commit that ends the operation asks the server
+for them again, by the changeset ids the operation recorded when it
+started, and records what it answers, so its tree is the one a full
+working copy commits. If that answer differs from the list, it commits the
+answer and says so on stderr. A conflict outside the prefixes is still
+refused, before anything is written (widen with `leep checkout @
+--add-prefix PATH`). The commit also refuses, and commits nothing, when
+the prefixes changed since the operation started, and when the record was
+lost (by an older leep, say) while changes outside are due; `--abort`
+then leaves the working copy as before. A land of a stack of several
+changesets that does not start where it and the target part (a merge of
+the target in it) is refused before anything is written; resolve it in a
+full working copy. While a land's resolution with changes outside is
+open, commands that would replay, set aside or leave its files (`sync`,
+`stash`, `merge`, `switch`, a soft `reset` and the like) refuse and name
+the two ways on: `leep commit`, or `leep reset --hard --force` to the
+stack's old tip. `leep stash pop` and `apply` refuse a stash that
+changes paths outside the prefixes, naming them, and change nothing. See
+[ADR 0145](adr/0145-sparse-merges-carry-changes-outside.md).
+
+An older leep sees an open operation like this as one cut off while
+writing, and offers only `--abort`, so it never commits it without the
+changes outside.
 
 ## Giving up a merge, cherry-pick or revert
 

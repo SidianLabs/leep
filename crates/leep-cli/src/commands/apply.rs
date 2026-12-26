@@ -273,6 +273,8 @@ pub fn run(ctx: &mut Ctx, args: &ApplyArgs) -> Result<i32> {
             pending: None,
             sides: BTreeMap::new(),
             again: None,
+            sparse: None,
+            land: None,
         };
         if args.check {
             overlay::check(ctx, &plan)?;
