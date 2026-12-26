@@ -48,6 +48,8 @@ pub fn checkout(ctx: &mut Ctx, args: &CheckoutArgs) -> Result<i32> {
     // New prefixes are saved only once the checkout is under way: one
     // refused before its first write keeps the old ones, on disk and here.
     let before = sparse_of(ctx);
+    // Said only once the checkout goes on.
+    let mut warning = None;
     if let Some(name) = &args.profile {
         // The paths kept beside a profile stay beside the new one.
         let mut extra = ctx.wc.config.extra.clone();
@@ -96,7 +98,10 @@ pub fn checkout(ctx: &mut Ctx, args: &CheckoutArgs) -> Result<i32> {
             let extra = ctx.wc.config.extra.clone();
             match crate::profiles::prefixes_at(&ctx.client, &id, &name, &extra) {
                 Ok(paths) => ctx.wc.config.prefixes = paths,
-                Err(e) if e.kind() == crate::error::ErrorKind::User => {}
+                Err(e) if e.kind() == crate::error::ErrorKind::User => {
+                    let kept = ctx.wc.config.prefixes.len();
+                    warning = Some(crate::profiles::not_followed(&name, &id, &e, kept));
+                }
                 Err(e) => {
                     (
                         ctx.wc.config.prefixes,
@@ -113,6 +118,11 @@ pub fn checkout(ctx: &mut Ctx, args: &CheckoutArgs) -> Result<i32> {
     // follows its profile to `id`, as any move does.
     let mine = (sparse_of(ctx) != before).then(|| before.0.clone());
     let done = materialize_from(ctx, id, args.force, mine);
+    if let Some(w) = warning {
+        if done.is_ok() || ctx.wc.state.materializing == Some(id) {
+            eprintln!("{w}");
+        }
+    }
     if sparse_of(ctx) != before {
         // Stopped part way, the files of the new prefixes may be on disk
         // and recorded: the run that finishes it needs them.

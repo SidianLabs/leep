@@ -392,10 +392,8 @@ pub fn follow(ctx: &mut Ctx, target: &ChangesetId) -> Result<Option<Followed>> {
         Ok(p) => p,
         Err(e) if e.kind() == ErrorKind::User => {
             eprintln!(
-                "warning: profile [{name}] is not followed at {}: {e}; this working copy keeps \
-                 its {}. Choose again with `leep checkout @ --profile NAME`, or `--full`",
-                short(target),
-                plural(ctx.wc.config.prefixes.len(), "path")
+                "{}",
+                not_followed(&name, target, &e, ctx.wc.config.prefixes.len())
             );
             return Ok(None);
         }
@@ -408,6 +406,18 @@ pub fn follow(ctx: &mut Ctx, target: &ChangesetId) -> Result<Option<Followed>> {
     let f = Followed::between(before, &now);
     ctx.wc.config.prefixes = now;
     Ok(Some(f))
+}
+
+/// The warning for a profile that cannot be taken at `target` (the file
+/// gone, wrong, or without it): the copy keeps its list of `kept` paths.
+pub fn not_followed(name: &str, target: &ChangesetId, e: &CliError, kept: usize) -> String {
+    format!(
+        "warning: profile [{}] is not followed at {}: {e}; this working copy keeps its {}. \
+         Choose again with `leep checkout @ --profile NAME`, or `--full`",
+        quote(name),
+        short(target),
+        plural(kept, "path")
+    )
 }
 
 /// The lines to say on stderr for a move that changed the prefixes, `who`

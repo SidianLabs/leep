@@ -533,8 +533,13 @@ fn run(
         eprintln!("{line}");
     }
     if !stale.is_empty() || !todo.is_empty() {
-        ctx.wc.state.materializing = Some(target);
-        ctx.wc.save_state()?;
+        // Unsaved, the mark is taken back: callers read it as "under way"
+        // and would keep the new list for a run that never started.
+        let was = ctx.wc.state.materializing.replace(target);
+        if let Err(e) = ctx.wc.save_state() {
+            ctx.wc.state.materializing = was;
+            return Err(e);
+        }
         ctx.wc.save_sparse_config()?;
     }
 

@@ -651,3 +651,82 @@ fn a_merge_stopped_on_a_conflict_commits_when_the_other_side_changed_the_profile
     assert!(on_disk(&ctx, "crates/store/src/lib.rs"));
     assert!(!on_disk(&ctx, "docs/OTHER.md"));
 }
+
+#[test]
+fn add_prefix_where_the_profile_is_wrong_warns_once_if_it_goes_on() {
+    let (mut env, b0) = Env::new(PROFILES);
+    let ctx = env.init(Some("cli"), &[]).unwrap();
+    let root = ctx.wc.root.clone();
+    let before = ctx.wc.config.prefixes.clone();
+    let kept = "crates/store/target/keep.txt";
+    let c1 = env.mock.seed(
+        Some(b0),
+        &[(".leepprofiles", "[other]\nx\n", REG), (kept, "k\n", REG)],
+        &[],
+    );
+    drop(ctx);
+    // Refused on a file in the way: no warning.
+    fs::create_dir_all(root.join("crates/store/target")).unwrap();
+    fs::write(root.join(kept), "mine\n").unwrap();
+    let rev = c1.to_string();
+    let (code, err) = leep(
+        &env,
+        &root,
+        &["checkout", &rev, "--add-prefix", "crates/store"],
+    );
+    assert_ne!(code, 0, "{err}");
+    assert!(!err.contains("not followed"), "{err}");
+    // Goes on: said once, and the list is the last one with the new path.
+    fs::remove_file(root.join(kept)).unwrap();
+    let (code, err) = leep(
+        &env,
+        &root,
+        &["checkout", &rev, "--add-prefix", "crates/store"],
+    );
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(err.matches("not followed").count(), 1, "{err}");
+    assert!(
+        err.contains("warning: profile [cli] is not followed at"),
+        "{err}"
+    );
+    assert!(err.contains("there is no profile [cli]"), "{err}");
+    let mut want = before;
+    want.push("crates/store".into());
+    let ctx = Ctx {
+        wc: leep_cli::state::WorkCopy::open(&root).unwrap(),
+        client: leep_cli::client::Client::new(&env.mock.url),
+        cache: Cache::new(env.cache.path()),
+        json: false,
+    };
+    assert_eq!(prefixes(&ctx), want);
+    assert_eq!(ctx.wc.config.extra, ["crates/store"]);
+    assert!(on_disk(&ctx, "crates/store/src/lib.rs"));
+}
+
+/// A checkout whose save of the materializing mark fails keeps the old
+/// list, in memory and on disk: nothing says a run is under way.
+#[cfg(unix)]
+#[test]
+fn a_failed_save_of_the_mark_keeps_the_old_list() {
+    use std::os::unix::fs::PermissionsExt;
+    let (mut env, _) = Env::new(PROFILES);
+    let mut ctx = env.init(Some("cli"), &[]).unwrap();
+    let before = ctx.wc.config.clone();
+    let on_disk_before = fs::read(ctx.wc.root.join(".leep/config.json")).unwrap();
+    let dot = ctx.wc.root.join(".leep");
+    fs::set_permissions(&dot, fs::Permissions::from_mode(0o555)).unwrap();
+    // Root writes anyway: nothing to test there.
+    if fs::write(dot.join("probe"), b"").is_ok() {
+        fs::set_permissions(&dot, fs::Permissions::from_mode(0o755)).unwrap();
+        return;
+    }
+    let r = checkout(&mut ctx, &checkout_args(Some("store"), false, &[], &[]));
+    fs::set_permissions(&dot, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(r.is_err());
+    assert_eq!(ctx.wc.state.materializing, None);
+    assert!(ctx.wc.config == before);
+    assert_eq!(fs::read(dot.join("config.json")).unwrap(), on_disk_before);
+    // Nothing was written: the old profile's files are all there.
+    assert!(on_disk(&ctx, "crates/cli/src/lib.rs"));
+    assert!(!on_disk(&ctx, "crates/store/src/lib.rs"));
+}
