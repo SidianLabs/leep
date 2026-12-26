@@ -3085,8 +3085,23 @@ URL to answer (10s so far; this request gives up at 300s)`, and again every
 and hangs would otherwise be silent until the time limit. Only on a
 terminal, never with `--json`, and not for blob transfers, which show
 their progress. A long poll (`leep watch`, `leep review inbox --wait`)
-asks the server to hold it, so it says nothing for that long. The time
-limits are unchanged.
+asks the server to hold it, so it says nothing for that long.
+
+A connection the server does not take within 10 s fails, so a server that
+is down is reported at once rather than after minutes. A small read (a
+ref, the ref list, a ref log page, a revision resolved, a page of at most
+1000 log entries, reviews, review requests, notes, sessions, checks,
+`whoami`) gives up after 60 s. Everything else keeps 300 s: writes, files,
+trees, diffs, blame, search, blobs, larger or filtered history pages, any
+request that asks the server to wait, and the merge base and review status,
+whose answers are small but whose work grows with the history. The client
+has no limit on the time between bytes, only on the whole request, so a
+read whose answer can be large keeps the long limit and a slow link still
+receiving is not cut off. A timeout exits 3 and its hint names the limit
+that passed (`did not answer within 60s (this request's limit)`, or `did
+not take the connection within 10s (the connect limit), so nothing was
+sent`) and says to run the command again; only after a write does it add
+that the request may or may not have taken effect.
 
 `init`, `checkout`, `switch`, `sync` and every other command that moves the
 working copy list the target's files once, skip every blob already in the
