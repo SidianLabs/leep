@@ -2725,10 +2725,14 @@ answers list it in `followed` (`path`, `to`). Only an exact move is
 followed, and only where nothing else could have been meant: not when
 another file has the same content (the line says "as is 1 more file with
 the same content"), not for an empty file (an `__init__.py`), not when two
-conflicts name the same new path, and not to a path outside a sparse
-checkout's prefixes. Those are named as above. When every conflict was
-followed, `merge`, `cherry-pick`, `revert`, `land` and `restack` still stop
-with exit 5 and `conflicted_count` 0: check the new path, then `leep
+conflicts name the same new path or one is at it (on a file system that
+ignores case, `b.txt` and `B.txt` are the same path), and not to a path
+outside a sparse checkout's prefixes. Those are named as above. When every
+conflict was followed, `merge`, `cherry-pick`, `revert`, `land` and
+`restack` still stop with exit 5 and `conflicted_count` 0, and the first
+line says what happened (`Merged 1a2b3c4d5e6f without conflicts left: 1
+file followed to where it was moved`; `Not landed yet: 1 file followed to
+where it was moved, to check first`): check the new path, then `leep
 commit` (`leep restack --continue`). `sync` and `stash apply` end with exit
 0; `stash pop` keeps the stash, as its change went to another file than
 the one it was stashed from. To undo a follow, abort the operation

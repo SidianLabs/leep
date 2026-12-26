@@ -397,16 +397,32 @@ pub fn plan_conflicts(
     let mut sides = BTreeMap::new();
     let mut followed = Vec::new();
     // A move is followed only to a path no other conflict of this answer
-    // names or is at: two changes must not meet in one file unseen.
-    let at: BTreeSet<String> = found.iter().map(|c| c.path.to_string()).collect();
+    // names or is at: two changes must not meet in one file unseen. Where
+    // the disk ignores case, names that differ only in case are one file.
+    let fold = status::folds_case(&ctx.wc.root);
+    let key = |p: &str| {
+        if fold {
+            p.to_lowercase()
+        } else {
+            p.to_string()
+        }
+    };
+    let at: Vec<(String, String)> = found
+        .iter()
+        .map(|c| (key(c.path.as_str()), c.path.to_string()))
+        .collect();
     let mut named: BTreeMap<String, usize> = BTreeMap::new();
     for r in found.iter().filter_map(|c| c.renamed.as_ref()) {
-        *named.entry(r.to.to_string()).or_default() += 1;
+        *named.entry(key(r.to.as_str())).or_default() += 1;
     }
     for c in found {
         let path = c.path.to_string();
         if let Some(to) = c.renamed.as_ref().map(|r| r.to.to_string()) {
-            let alone = named.get(&to) == Some(&1) && !at.contains(&to);
+            // The conflict's own path may be `to` in another case: a rename
+            // only in case, one file on such a disk, followed as such.
+            let k = key(&to);
+            let alone =
+                named.get(&k) == Some(&1) && !at.iter().any(|(ak, ap)| *ak == k && *ap != path);
             if alone && ctx.wc.in_scope(&to) {
                 if let Some(w) = follow(&c, want.get(&to)) {
                     want.insert(to.clone(), w);

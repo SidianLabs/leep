@@ -4,6 +4,9 @@
   stash write the change at the new path and remove the old one, instead
   of leaving a conflict. The line `F OLD -> NEW` and `followed` in
   `--json` name it. Only an exact move is followed, and not when another
-  file has the same content, for an empty file, or when two conflicts
-  name the same new path; those are named as before. An abort undoes it;
-  `stash pop` keeps the stash.
+  file has the same content, for an empty file, or when another conflict
+  names the same new path or is at it (spelled otherwise, where the disk
+  ignores case); those are named as before. When every conflict was
+  followed, the first line says what happened ("Merged ... without
+  conflicts left", "Not landed yet: ..."). An abort undoes it; `stash pop`
+  keeps the stash.

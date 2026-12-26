@@ -924,3 +924,54 @@ fn a_change_follows_a_rename_in_case() {
         st.entries
     );
 }
+
+/// A move is not followed to a path that, on a disk that ignores case, is
+/// one file with another conflict's path: the two changes would meet in it
+/// unseen. Here this side moved a.txt to b.txt and deleted B.txt; the
+/// merged branch changed both.
+#[test]
+fn a_change_does_not_follow_onto_another_conflict_spelled_otherwise() {
+    let mock = Mock::start();
+    mock.data.lock().unwrap().plain_delete_conflicts = true;
+    let one = mock.seed(
+        None,
+        &[
+            ("a.txt", "one\n", FileKind::Regular),
+            ("B.txt", "base\n", FileKind::Regular),
+        ],
+        &[],
+    );
+    mock.seed_on(
+        "b",
+        Some(one),
+        &[
+            ("a.txt", "theirs a\n", FileKind::Regular),
+            ("B.txt", "theirs B\n", FileKind::Regular),
+        ],
+        &[],
+    );
+    let mine = mock.seed_on(
+        "c",
+        Some(one),
+        &[("b.txt", "one\n", FileKind::Regular)],
+        &["a.txt", "B.txt"],
+    );
+    let (dir, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let Some(mut ctx) = init_wc(&mock, dir.path(), cache.path()) else {
+        return;
+    };
+    rev(&mut ctx, mine);
+    let args = MergeArgs {
+        rev: Some("b".into()),
+        author: Some("tester".into()),
+        ..Default::default()
+    };
+    assert_eq!(merge::run(&mut ctx, &args).unwrap(), 5);
+    // Followed, the branch's change to a.txt would be in b.txt, the file a
+    // resolution of B.txt then writes.
+    assert_eq!(names(dir.path()), ["b.txt"]);
+    assert_eq!(read(dir.path(), "b.txt"), "one\n");
+    let mut left = ctx.wc.state.unresolved.clone();
+    left.sort();
+    assert_eq!(left, ["B.txt", "a.txt"]);
+}

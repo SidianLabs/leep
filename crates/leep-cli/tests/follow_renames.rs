@@ -209,9 +209,12 @@ fn the_text_says_where_the_change_went() {
         "{all}"
     );
     assert!(
-        all.contains("0 files conflicting, 1 file followed to where it was moved"),
+        all.contains(&format!(
+            "Merged {short} without conflicts left: 1 file followed to where it was moved"
+        )),
         "{all}"
     );
+    assert!(!all.contains("Cannot"), "{all}");
     assert!(
         all.contains("Nothing is left to resolve: check b.txt, then `leep commit`"),
         "{all}"
@@ -369,6 +372,44 @@ fn a_cherry_pick_follows() {
     assert_eq!(code, Some(5), "{v}");
     assert_eq!(followed(&v), [("a.txt".into(), "b.txt".into())], "{v}");
     assert_eq!(wc.read("b.txt"), EDITED);
+}
+
+/// When every conflict was followed, the first lines of a land and a
+/// cherry-pick say what happened, not that they cannot.
+#[test]
+fn the_text_of_a_land_and_a_pick_says_what_happened() {
+    let (mock, base) = seeded();
+    let wc = Wc::new(&mock);
+    wc.mv("a.txt", "b.txt");
+    wc.commit("move a");
+    mock.seed(Some(base), &[("a.txt", EDITED, REG)], &[]);
+    let out = wc.run(&["land"]);
+    assert_eq!(out.status.code(), Some(5), "{}", text(&out));
+    let all = text(&out);
+    assert!(
+        all.contains("Not landed yet: 1 file followed to where it was moved, to check first"),
+        "{all}"
+    );
+    assert!(!all.contains("Cannot"), "{all}");
+
+    let (mock, base) = seeded();
+    let picked = mock.seed_on("review/e", Some(base), &[("a.txt", EDITED, REG)], &[]);
+    let wc = Wc::new(&mock);
+    wc.mv("a.txt", "b.txt");
+    wc.commit("move a");
+    ok(&wc.run(&["land"]));
+    let out = wc.run(&["cherry-pick", &picked.to_string()]);
+    assert_eq!(out.status.code(), Some(5), "{}", text(&out));
+    let all = text(&out);
+    let short = &picked.to_string()[..12];
+    assert!(
+        all.contains(&format!(
+            "Cherry-picked {short} (\"seed\") without conflicts left: 1 file followed to where \
+             it was moved"
+        )),
+        "{all}"
+    );
+    assert!(!all.contains("Cannot"), "{all}");
 }
 
 /// Main moved the file into a folder of its old name: the file goes and the

@@ -700,6 +700,11 @@ fn stops_on_a_file_main_moved_unchanged_are_followed() {
         let all = exits(&out, 5, "Restack of review/b stopped at");
         assert!(all.contains("F f.txt -> g.txt"), "{all}");
         assert!(
+            all.contains(": no conflicts left, 1 file followed to where it was moved"),
+            "{all}"
+        );
+        assert!(!all.contains("0 files conflicting"), "{all}");
+        assert!(
             all.contains("Nothing is left to resolve: check g.txt, then `leep restack --continue`"),
             "{all}"
         );

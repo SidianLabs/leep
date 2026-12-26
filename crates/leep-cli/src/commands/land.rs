@@ -337,13 +337,20 @@ pub fn run(ctx: &mut Ctx, args: &LandArgs) -> Result<i32> {
                     .client
                     .review_status_once(&base, &target_ref, crate::client::NOTICE_TIMEOUT)
                     .map_or(true, |st| st.review_required != Some(false));
-                outln!(
-                    "Cannot land cleanly: {} conflict{} against {} on {target_ref}{}",
-                    conflicts.len(),
-                    if conflicts.len() == 1 { "" } else { "s" },
-                    short(onto),
-                    super::checkout::followed_count(&followed)
-                );
+                if conflicts.is_empty() && !followed.is_empty() {
+                    outln!(
+                        "Not landed yet: {}, to check first",
+                        super::checkout::all_followed(&followed)
+                    );
+                } else {
+                    outln!(
+                        "Cannot land cleanly: {} conflict{} against {} on {target_ref}{}",
+                        conflicts.len(),
+                        if conflicts.len() == 1 { "" } else { "s" },
+                        short(onto),
+                        super::checkout::followed_count(&followed)
+                    );
+                }
                 for f in &followed {
                     outln!("{}", super::checkout::followed_line(f));
                 }

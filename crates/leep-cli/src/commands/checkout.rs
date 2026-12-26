@@ -493,6 +493,15 @@ pub(crate) fn followed_count(followed: &[crate::overlay::Followed]) -> String {
     }
 }
 
+/// A stop's first line, after what happened, when every conflict was
+/// followed: "Cannot ... 0 conflicting" would read as a failure.
+pub(crate) fn all_followed(followed: &[crate::overlay::Followed]) -> String {
+    format!(
+        "{} followed to where it was moved",
+        plural(followed.len(), "file")
+    )
+}
+
 /// What to check before the commit that ends an operation whose every
 /// conflict was followed: the paths the changes went to.
 pub(crate) fn nothing_left(followed: &[crate::overlay::Followed], then: &str) -> String {

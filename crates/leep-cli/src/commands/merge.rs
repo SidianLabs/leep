@@ -13,7 +13,7 @@ use leep_core::api::{Authorship, Conflict, MergeRequest, MergeResponse};
 use leep_core::outln;
 use leep_core::{ChangesetId, FileChange, RepoPath};
 
-use super::checkout::{add_followed, followed_count, nothing_left};
+use super::checkout::{add_followed, all_followed, followed_count, nothing_left};
 use super::integrate::{abort, added_paths, load_key, print_conflicts, sign};
 use super::{print_answer, print_json, Ctx};
 use crate::error::{exit, CliError, Result};
@@ -261,12 +261,20 @@ pub fn run(ctx: &mut Ctx, args: &MergeArgs) -> Result<i32> {
                 print_answer(&v, exit::CONFLICT, &ctx.wc)?;
             } else {
                 let left = plan.conflicts.len() + plan.unmerged.len();
-                outln!(
-                    "Cannot merge {} cleanly: {} conflicting{}",
-                    short(other),
-                    crate::fmt::plural(left, "file"),
-                    followed_count(&plan.followed)
-                );
+                if left == 0 {
+                    outln!(
+                        "Merged {} without conflicts left: {}",
+                        short(other),
+                        all_followed(&plan.followed)
+                    );
+                } else {
+                    outln!(
+                        "Cannot merge {} cleanly: {} conflicting{}",
+                        short(other),
+                        crate::fmt::plural(left, "file"),
+                        followed_count(&plan.followed)
+                    );
+                }
                 print_conflicts(
                     &plan,
                     other,

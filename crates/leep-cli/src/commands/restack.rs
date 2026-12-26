@@ -966,15 +966,25 @@ fn stop(
         print_answer(&doc, exit::CONFLICT, &ctx.wc)?;
     } else {
         let left = plan.conflicts.len() + plan.unmerged.len();
+        let what = if left == 0 {
+            format!(
+                "no conflicts left, {}, to check first",
+                super::checkout::all_followed(&plan.followed)
+            )
+        } else {
+            format!(
+                "{} conflicting{}",
+                plural(left, "file"),
+                super::checkout::followed_count(&plan.followed)
+            )
+        };
         outln!(
-            "Restack of {} stopped at {} (\"{}\"), {} of {}: {} conflicting{}",
+            "Restack of {} stopped at {} (\"{}\"), {} of {}: {what}",
             one_line(&j.branch),
             short(c),
             prose_line(picked.message.lines().next().unwrap_or("")),
             j.copied.len() + 1,
             j.copied.len() + j.left.len(),
-            plural(left, "file"),
-            super::checkout::followed_count(&plan.followed)
         );
         print_conflicts(&plan, c, &labels);
         if left == 0 {

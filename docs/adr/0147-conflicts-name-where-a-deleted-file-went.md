@@ -81,8 +81,10 @@ only where nothing else could have been meant:
   change could go into the wrong file unseen;
 - the base content is not empty: two empty files (an `__init__.py`) are
   equal without being one file;
-- no other conflict of the answer names the same `to` or is at it, and
-  `to` is in the sparse prefixes;
+- no other conflict of the answer names the same `to` or is at it (on a
+  disk that ignores case, names that differ only in case count as the
+  same, so a follow to `b.txt` does not meet a conflict at `B.txt` in one
+  file), and `to` is in the sparse prefixes;
 - what the plan writes at `to` still holds the base's content, checked on
   the client.
 The move's file then is the base, so the three-way merge of the file is
@@ -92,7 +94,10 @@ is not followed. A followed path is no longer a conflict: it is named on
 its own line (`F a.txt -> b.txt`) and in `followed` in `--json`. When every
 conflict of a stop was followed, an operation that waits for a commit
 (merge, cherry-pick, revert, land, restack) still exits 5 with
-`conflicted_count` 0 and says to check the new path, then commit; `sync`
+`conflicted_count` 0; its first line says what happened ("Merged X without
+conflicts left: 1 file followed to where it was moved", "Not landed yet:
+..., to check first") rather than "Cannot ... 0 conflicting", and it says
+to check the new path, then commit; `sync`
 and `stash apply` end with exit 0, and `stash pop` keeps the stash, since
 the change went to another file than the one it was stashed from. The
 result is the user's own commit, judged by the land policy on its real
