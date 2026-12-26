@@ -17,3 +17,6 @@
   refs are still named.
 - **Fixed.** A land that stops on conflicts speaks of reviews only when
   the target requires them.
+- **Fixed.** `leep-server index-reviews` and `index-squash-holds` read
+  only the metadata store and no longer ask for `LEEP_BLOBS`; were one to
+  ask for a blob, its error names both `--meta` and `--blobs`.

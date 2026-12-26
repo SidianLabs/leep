@@ -1780,7 +1780,9 @@ Once the schema is current it also prints whether each write guard is set
    new land: look at `leep reflog <ref>` first. No other command retries,
    so an agent runs it again.
 5. Once every server runs a version with the review index (ADR 0128), run
-   `leep-server index-reviews` once. From then on servers without the review
+   `leep-server index-reviews` once. It reads only the metadata store, so
+   it needs `LEEP_META` (or `--meta`) and no `LEEP_BLOBS`; so does step 6.
+   From then on servers without the review
    index are locked out until `index-reviews --undo` has run with this
    version, so keep it installed until then (DEPLOY.md lists what the command
    exits 1 for). Servers that have the review index, older ones included,
