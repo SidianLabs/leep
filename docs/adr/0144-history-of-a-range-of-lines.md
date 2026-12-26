@@ -225,8 +225,10 @@ lines"); no version is downloaded, except the file at `REV` once for
   `leep diff ID -- PATH`, its path from the current directory and quoted
   for a shell. A stop two pages carry is printed once.
 - `-n` counts entries and is the page size asked for, so the server stops
-  walking at it; output that ends there while the server has more says so
-  on stderr, so the first page is not taken for the whole history. A
+  walking at it; output that ends there with a cursor says on stderr that
+  there may be more (the server stops before it knows whether the open
+  versions hold any), so the first page is not taken for the whole
+  history. A
   cursor the server already gave in this command stops the CLI with an
   error after it prints what came. Nothing is written but the output, so
   an interrupt between pages leaves nothing behind.

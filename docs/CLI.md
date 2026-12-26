@@ -988,8 +988,9 @@ the changeset and why, once even when two pages report it.
 `-n` counts entries (20 by default) and the server stops walking once it
 has them; the CLI asks page after page until then and stops with an error
 if the server answers with a cursor it already gave. When the output ends
-at `-n` and the server has more, a note on stderr says so, with the
-`--after NEXT` that goes on. With `--json` the answer is
+at `-n` and the server gave a cursor, a note on stderr says there may be
+more (the server stops at the limit before it knows whether the lines it
+still follows changed again), with the `--after NEXT` that goes on. With `--json` the answer is
 `{"entries": [...], "stops"?: [...], "next"?: CURSOR}`, each entry the fields
 `leep log --json` gives a changeset plus `path`, `from` (the old name
 across a rename), `created`, `ranges` (`old_start`, `old_lines`,

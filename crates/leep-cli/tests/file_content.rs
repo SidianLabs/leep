@@ -1,7 +1,8 @@
 //! A file's lines as a person is shown them: on a terminal or with colour
-//! on (`--color=always` stands in for a terminal
-//! here), `diff`, `show -p`, `review show --diff` and `blame` show control
-//! and invisible characters escaped by the table search uses
+//! on (`--color=always` stands in for a terminal here), `diff`, `show -p`,
+//! `review show --diff`, `blame` and `cat` (and `log -L`, in
+//! tests/log_lines.rs) show control and invisible characters escaped by
+//! the table search uses
 //! (`fmt::content_hidden`), and say so once on stderr. Into a pipe, and in
 //! `--json`, the bytes stay as stored, so a patch still applies.
 
@@ -203,6 +204,65 @@ fn file_lines_are_shown_escaped_to_a_person_and_stored_bytes_elsewhere() {
         assert!(json.status.success(), "{args:?}: {}", text(&json.stderr));
         assert!(!text(&json.stderr).contains(NOTE), "{args:?}");
     }
+}
+
+/// `cat` for a person shows a text file escaped, unpaged, and refuses a
+/// binary one unless `--raw`; into a pipe it writes the bytes.
+#[test]
+fn cat_shows_text_escaped_and_refuses_binary_on_a_terminal() {
+    let (leep, mock, wc, _root, id) = setup();
+    let id = id.to_string();
+    let shown = leep.run(wc.path(), &["--color=always", "cat", &id, "x.rs"]);
+    assert!(shown.status.success(), "{}", text(&shown.stderr));
+    let out = text(&shown.stdout);
+    assert_eq!(unescaped(&out), Vec::<char>::new(), "{out:?}");
+    assert!(out.starts_with("\u{feff}fn main() {}\n"), "{out:?}");
+    assert!(out.contains("c\\u{1b}[2Jd\n") && out.contains("before\\rafter\r\n"));
+    assert_eq!(text(&shown.stderr).matches(NOTE).count(), 1);
+    let piped = leep.run(wc.path(), &["cat", &id, "x.rs"]);
+    assert_eq!(piped.stdout, body().as_bytes());
+    assert!(!text(&piped.stderr).contains(NOTE));
+    // A binary file.
+    let bin: &[u8] = b"\x7fELF\0\x1b[2J";
+    let bin_id = {
+        let mut d = mock.data.lock().unwrap();
+        let h = Hash::of_blob(bin);
+        d.blobs.insert(h, bin.to_vec());
+        let changes = [(
+            RepoPath::new("b.bin").unwrap(),
+            FileChange::Modify {
+                content: h,
+                kind: FileKind::Regular,
+                size: bin.len() as u64,
+            },
+        )]
+        .into();
+        d.insert(Changeset {
+            parents: vec![],
+            author: "ada".into(),
+            timestamp: 3,
+            message: "bin".into(),
+            changes,
+            extra: Default::default(),
+        })
+        .to_string()
+    };
+    let refused = leep.run(wc.path(), &["--color=always", "cat", &bin_id, "b.bin"]);
+    assert_eq!(refused.status.code(), Some(1), "{}", text(&refused.stderr));
+    assert!(refused.stdout.is_empty());
+    let err = text(&refused.stderr);
+    assert!(
+        err.contains("binary file") && err.contains("--raw"),
+        "{err}"
+    );
+    let raw = leep.run(
+        wc.path(),
+        &["--color=always", "cat", "--raw", &bin_id, "b.bin"],
+    );
+    assert!(raw.status.success());
+    assert_eq!(raw.stdout, bin);
+    let piped = leep.run(wc.path(), &["cat", &bin_id, "b.bin"]);
+    assert_eq!(piped.stdout, bin);
 }
 
 /// A patch written to a pipe applies and rebuilds the file byte for byte.
