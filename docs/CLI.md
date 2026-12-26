@@ -3029,7 +3029,7 @@ with every version fetched. `leep cache` needs no working copy and no server:
 | `leep cache prune` | Remove the objects no known working copy has checked out that were last used at least 14 days ago. |
 | `--older-than AGE` | That age instead: seconds, or a number with `s`, `m`, `h` or `d` (`0` = any age). |
 | `--max-size SIZE` | Then, while the cache is larger than `SIZE` (bytes, or with `K`, `M`, `G`, `T`: `500M`, `10G`), remove the least recently used objects no working copy needs, whatever their age. Objects working copies need are never removed for the cap: if they alone exceed it, prune says so. |
-| `--all` | Remove every object, needed or not. Working copies keep their files; commands download what they need again. Not with `--older-than` or `--max-size`. |
+| `--all` | Remove every object, needed or not, and every temporary file a write cut short left. Working copies keep their files; commands download what they need again. Not with `--older-than` or `--max-size`. |
 | `--dry-run` | Report what would be removed; remove nothing. |
 | `--wait SECS` | How long to wait for other `leep` commands using the cache (default `60s`). |
 
@@ -3120,12 +3120,12 @@ is down is reported at once rather than after minutes. A small read (a
 ref, the ref list, a ref log page, a revision resolved, a page of at most
 1000 log entries, reviews, review requests, notes, sessions, checks,
 `whoami`) gives up after 60 s. Everything else keeps 300 s: writes, files,
-trees, diffs, blame, search, blobs, larger or filtered history pages, any
+trees, diffs, blame, search, larger or filtered history pages, any
 request that asks the server to wait, and the merge base and review status,
-whose answers are small but whose work grows with the history. The client
-has no limit on the time between bytes, only on the whole request, so a
-read whose answer can be large keeps the long limit and a slow link still
-receiving is not cut off. A timeout exits 3 and its hint names the limit
+whose answers are small but whose work grows with the history. Apart from
+blob downloads (below), the client has no limit on the time between bytes,
+only on the whole request, so a read whose answer can be large keeps the
+long limit and a slow link still receiving is not cut off. A timeout exits 3 and its hint names the limit
 that passed (`did not answer within 60s (this request's limit)`, or `did
 not take the connection within 10s (the connect limit), so nothing was
 sent`) and says to run the command again; only after a write does it add
@@ -3147,7 +3147,31 @@ object cache, and download the rest:
 
 Either way every blob is checked against its hash before it is used, and on
 a terminal a `downloading N/M files` line shows progress for checkouts of
-more than 200 files. To see which path a server takes, look for
+more than 200 files.
+
+A blob download (and a batch) waits up to 60 s for the answer to start and
+30 s for each next piece, so a stalled one fails in seconds while a slow
+link that still sends is never cut off (a whole download may take up to an
+hour). Each blob is kept in the cache as soon as it is whole, a batch's
+included. When the server is not answering (no connection, a timeout or a
+stall, a 502, 503 or 504), the downloads wait it out together, trying
+again after 0.5 s doubling to 4 s, jittered: stderr says so at most once
+a minute, even when not a terminal, and stdout keeps its one `--json`
+document. Bytes coming in for any download start the 60 s again, so a
+server restart or failover is ridden out; one that stays down fails the
+command (exit 3; a frozen server in about two minutes, the first minute
+spent on the first try, three when a batch waited first), and the hint says
+how many files are already in the cache and to run the same command again,
+which downloads only the rest. A batch the server did not answer and that
+brought nothing starts no further batches; the rest go one by one, on the
+clock. A try that failed after some of its blob came, and any other 5xx,
+is the blob's own: it is tried four times and the error names the blob.
+
+A full disk names the file and whether it was the cache or the working
+copy. When both are on one disk a checkout needs room for each file twice;
+`leep cache prune --all` or `LEEP_CACHE_DIR` on another disk makes room,
+and running the same command again keeps what it downloaded unless the
+cache was emptied. To see which path a server takes, look for
 `blob-batch` in the `features` of
 `curl -s -H "Authorization: Bearer $LEEP_TOKEN" "$LEEP_SERVER/v1/ready"`.
 
@@ -3544,7 +3568,7 @@ changeset yet (exit 1: commit first, or name a ref).
   | `LEEP_LIST_BY_DIFF_LIMIT_MS` | For tests only: the limit in milliseconds on the two requests that prove a move's file list (default 10 s), after which the move lists all files. |
   | `LEEP_UPLOAD_BATCH_TIMEOUT_SCALE` | For tests only: a positive integer that divides each batch upload's timeout, so a test of a slow link times batches out in seconds. Never set it in real use: batches would time out and step down to single `PUT`s on a normal link. |
   | `LEEP_UPLOAD_JOBS` | Blob uploads in flight at once when `commit`, `amend`, `sync` or `stash` send new files (32). A server that caps a token's requests in flight lower answers some with `429`: each round of those halves the number, and the refused file is sent again after the stated pause (up to 8 tries; a pause over 10 s fails the command). |
-  | `LEEP_DOWNLOAD_JOBS` | Blob downloads in flight at once when `init`, `checkout`, `sync` or another command that moves the working copy fetches files missing from the cache (32). A download that gets no answer, stalls (30 s per try, plus 1 s per 32 KiB of the file, at most 300 s) or gets a 5xx is tried up to four times with jittered backoff; a 429 or a busy 503 is retried by the client after its `Retry-After`; a 4xx fails at once, and once one download has failed for good the others stop retrying. |
+  | `LEEP_DOWNLOAD_JOBS` | Blob downloads in flight at once when `init`, `checkout`, `sync` or another command that moves the working copy fetches files missing from the cache (32). A download that gets no answer, stalls (60 s for the answer to start, 30 s between pieces) or gets a 502, 503 or 504 is tried again until the server has not answered for 60 s; any other 5xx up to four times, with jittered backoff; a 429 or a busy 503 is retried by the client after its `Retry-After`; a 4xx fails at once, and once one download has failed for good the others stop retrying. |
   | `NO_COLOR`, `CLICOLOR_FORCE`, `CLICOLOR` | Colour, as above; output to a pipe is plain unless `CLICOLOR_FORCE` is set. |
   | `LEEP_PAGER`, `PAGER` | Pager for `log`, `diff` and `show` on a terminal; never used for a pipe. |
 
