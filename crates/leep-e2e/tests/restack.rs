@@ -259,6 +259,13 @@ fn a_restack_keeps_the_branchs_undo_and_leaves_the_branch_as_it_was() {
     );
     expect_b_on_main(&b);
     assert_eq!(w.target(&b), "review/b-2");
+    // Recorded, so the old ref's overlap notice is left out on the new one.
+    let state: serde_json::Value =
+        serde_json::from_slice(&fs::read(b.join(".leep/state.json")).unwrap()).unwrap();
+    assert_eq!(
+        state["restacked_from"],
+        serde_json::json!({"branch": "review/b-2", "from": "review/b", "tip": tip})
+    );
     assert_eq!(w.head(&b, "review/b"), tip, "the old ref is unchanged");
     assert_eq!(w.head(&b, "review/b-2"), w.head(&b, "@"));
     assert_eq!(

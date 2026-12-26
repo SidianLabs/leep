@@ -261,6 +261,300 @@ pub fn walk_naming(
     Ok(out)
 }
 
+/// Most directory entries [`untracked_outside`] reads before it stops.
+pub const OUTSIDE_WALK: usize = 50_000;
+
+/// Untracked files outside a sparse working copy's prefixes: `leep commit`
+/// does not see them, and `leep checkout @ --add-prefix PATH` takes them in.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
+pub struct Outside {
+    /// Sorted, at most as many as asked for: each file in a folder above a
+    /// prefix, and each folder outside them all that holds such files, as
+    /// one entry ending in `/`.
+    pub paths: Vec<String>,
+    /// There are more entries than listed.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub more: bool,
+    /// How many files were found; with `stopped`, at least that many.
+    pub count: usize,
+    /// The walk stopped after [`OUTSIDE_WALK`] entries, so there may be
+    /// more.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub stopped: bool,
+    /// A root ignore file outside the prefixes could not be read from the
+    /// server, so files it ignores may be listed.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub ignore_unread: bool,
+}
+
+impl Outside {
+    pub fn is_empty(&self) -> bool {
+        self.count == 0 && !self.stopped
+    }
+}
+
+/// What the server gave for a root ignore file not on disk.
+pub enum Fetched {
+    Text(Vec<u8>),
+    /// The base has no such file.
+    Missing,
+    /// The server did not answer in time, or failed: the next file is
+    /// not asked for either.
+    Failed,
+    /// It was answered, but cannot be read as rules: too large, or a link.
+    NotRules,
+}
+
+/// What a sparse working copy does not see, looked up in sets, so a
+/// profile of thousands of paths costs no more per entry than one.
+pub struct OutsideScope<'a> {
+    wc: &'a WorkCopy,
+    /// On a disk that ignores case, every key below is in lower case, and
+    /// so is each path looked up.
+    fold: bool,
+    prefixes: HashSet<String>,
+    /// Every folder above a prefix.
+    above: HashSet<String>,
+    /// The tracked paths, in lower case, when `fold`.
+    tracked: HashSet<String>,
+}
+
+impl<'a> OutsideScope<'a> {
+    /// `None` for a full working copy, which has no outside.
+    pub fn new(wc: &'a WorkCopy) -> Option<OutsideScope<'a>> {
+        if wc.config.prefixes.is_empty() {
+            return None;
+        }
+        let fold = folds_case(&wc.root);
+        let key = |p: &str| {
+            if fold {
+                p.to_lowercase()
+            } else {
+                p.to_string()
+            }
+        };
+        let mut above = HashSet::new();
+        for p in &wc.config.prefixes {
+            let mut at = p.as_str();
+            while let Some((up, _)) = at.rsplit_once('/') {
+                above.insert(key(up));
+                at = up;
+            }
+        }
+        Some(OutsideScope {
+            wc,
+            fold,
+            prefixes: wc.config.prefixes.iter().map(|p| key(p)).collect(),
+            above,
+            tracked: if fold {
+                wc.state.files.keys().map(|p| p.to_lowercase()).collect()
+            } else {
+                HashSet::new()
+            },
+        })
+    }
+
+    fn key<'p>(&self, p: &'p str) -> std::borrow::Cow<'p, str> {
+        if self.fold {
+            p.to_lowercase().into()
+        } else {
+            p.into()
+        }
+    }
+
+    /// Whether `path` or a folder above it is a prefix, in as many lookups
+    /// as it has parts.
+    fn within(&self, path: &str) -> bool {
+        let path = self.key(path);
+        let mut end = 0;
+        for part in path.split('/') {
+            end += part.len();
+            if self.prefixes.contains(&path[..end]) {
+                return true;
+            }
+            end += 1;
+        }
+        false
+    }
+
+    /// Whether folder `dir` holds a prefix below it.
+    fn above(&self, dir: &str) -> bool {
+        self.above.contains(self.key(dir).as_ref())
+    }
+
+    /// Whether `path` lies outside the prefixes.
+    pub fn outside(&self, path: &str) -> bool {
+        !self.within(path)
+    }
+
+    /// Whether `path` is one the working copy does not see: outside its
+    /// prefixes and not tracked. `leep status` lists such files (unless
+    /// ignored), and `leep workspace remove` says they would be lost.
+    pub fn untracked(&self, path: &str) -> bool {
+        !self.within(path) && !self.tracked(path)
+    }
+
+    /// Whether `path` is tracked, spelled as on disk: where the disk
+    /// ignores case, in any case. Only for listing: it would also take a
+    /// second file whose name differs only in case for the tracked one.
+    fn tracked(&self, path: &str) -> bool {
+        self.wc.state.files.contains_key(path)
+            || (self.fold && self.tracked.contains(self.key(path).as_ref()))
+    }
+}
+
+/// The root ignore files, as [`walk`] reads them, with those not on disk
+/// and outside the prefixes taken from `fetch` (the base's copy; `None`
+/// asks for none). A file on disk always wins. Nested ignore files are not
+/// read here either. Also whether one could not be read.
+fn outside_ignore(
+    wc: &WorkCopy,
+    mut fetch: Option<&mut dyn FnMut(&str) -> Fetched>,
+) -> (Gitignore, bool) {
+    let mut b = GitignoreBuilder::new(&wc.root);
+    let mut unread = false;
+    for name in IGNORE_FILES {
+        let f = wc.root.join(name);
+        if f.is_file() {
+            let _ = b.add(f);
+            continue;
+        }
+        let Some(f) = fetch.as_mut().filter(|_| !wc.in_scope(name)) else {
+            continue;
+        };
+        match f(name) {
+            Fetched::Text(bytes) => {
+                for line in String::from_utf8_lossy(&bytes).lines() {
+                    let _ = b.add_line(None, line);
+                }
+            }
+            Fetched::Missing => {}
+            Fetched::NotRules => unread = true,
+            // A slow server would make each file wait as long: none more.
+            Fetched::Failed => {
+                unread = true;
+                fetch = None;
+            }
+        }
+    }
+    (b.build().unwrap_or_else(|_| Gitignore::empty()), unread)
+}
+
+#[cfg(unix)]
+fn device(md: &Metadata) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    Some(md.dev())
+}
+
+#[cfg(not(unix))]
+fn device(_md: &Metadata) -> Option<u64> {
+    None
+}
+
+/// The untracked files outside `wc`'s prefixes that no root ignore rule
+/// matches, listing at most `list` entries. A full working copy reads
+/// nothing. The walk goes down only into folders above a prefix or outside
+/// all of them, skips `.leep`, `.git`, ignored folders, nested working
+/// copies and other file systems, follows no link, and stops after
+/// [`OUTSIDE_WALK`] entries. Root ignore files outside the prefixes come
+/// from `fetch`, asked only once the walk meets something outside, so a
+/// copy with nothing there asks nothing. Names that are not UTF-8 are left
+/// out, as nothing can store them.
+pub fn untracked_outside(
+    wc: &WorkCopy,
+    fetch: &mut dyn FnMut(&str) -> Fetched,
+    list: usize,
+) -> Outside {
+    let mut out = Outside::default();
+    let Some(scope) = OutsideScope::new(wc) else {
+        return out;
+    };
+    let (mut ignore, _) = outside_ignore(wc, None);
+    let mut asked = false;
+    let home = fs::symlink_metadata(&wc.root).ok().and_then(|m| device(&m));
+    let mut files = Vec::new();
+    let mut folders = std::collections::BTreeSet::new();
+    let mut read = 0usize;
+    // Each folder carries whether it is ignored (one above a prefix is
+    // walked all the same, and lists nothing) and the folder outside the
+    // prefixes it lies in, which stands for it in the list.
+    let mut stack: Vec<(String, bool, Option<String>)> = vec![(String::new(), false, None)];
+    'walk: while let Some((dir, mut dir_ignored, top)) = stack.pop() {
+        // Pushed before the base's rules were read: judged again.
+        if asked && !dir.is_empty() && ignore.matched_path_or_any_parents(&dir, true).is_ignore() {
+            if top.is_some() {
+                continue;
+            }
+            dir_ignored = true;
+        }
+        let abs = if dir.is_empty() {
+            wc.root.clone()
+        } else {
+            wc.root.join(&dir)
+        };
+        let Ok(rd) = fs::read_dir(&abs) else { continue };
+        for entry in rd {
+            read += 1;
+            if read > OUTSIDE_WALK {
+                out.stopped = true;
+                break 'walk;
+            }
+            let Ok(entry) = entry else { continue };
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if name == DIR || name == ".git" {
+                continue;
+            }
+            let rel = if dir.is_empty() {
+                name
+            } else {
+                format!("{dir}/{name}")
+            };
+            if scope.within(&rel) {
+                continue;
+            }
+            let Ok(md) = entry.metadata() else { continue };
+            let up = md.is_dir() && scope.above(&rel);
+            if !up && !asked {
+                asked = true;
+                let (rules, unread) = outside_ignore(wc, Some(fetch));
+                ignore = rules;
+                out.ignore_unread = unread;
+            }
+            if md.is_dir() {
+                let ignored = dir_ignored || ignore.matched(&rel, true).is_ignore();
+                if (ignored && !up)
+                    || (!up && entry.path().join(DIR).is_dir())
+                    || device(&md) != home
+                {
+                    continue;
+                }
+                let top = top.clone().or_else(|| (!up).then(|| rel.clone()));
+                stack.push((rel, ignored, top));
+            } else if is_recordable(&md)
+                && !dir_ignored
+                && !ignore.matched(&rel, false).is_ignore()
+                && scope.untracked(&rel)
+            {
+                out.count += 1;
+                match &top {
+                    Some(t) => {
+                        folders.insert(format!("{t}/"));
+                    }
+                    None => files.push(rel),
+                }
+            }
+        }
+    }
+    files.extend(folders);
+    files.sort();
+    out.more = files.len() > list;
+    files.truncate(list);
+    out.paths = files;
+    out
+}
+
 /// A file's mtime in nanoseconds since the epoch; 0 before it or if
 /// unreadable. Saturates rather than wrapping, so no file can carry
 /// [`crate::state::RACY_MTIME_NS`].

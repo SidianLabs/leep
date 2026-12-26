@@ -10,7 +10,7 @@ use std::process::{Command, Output};
 
 use common::Mock;
 use leep_core::api::Notice;
-use leep_core::FileKind;
+use leep_core::{ChangesetId, FileKind};
 
 const REG: FileKind = FileKind::Regular;
 
@@ -310,4 +310,152 @@ fn status_says_how_many_files_a_ref_shares_when_some_are_unnamed() {
         )),
         "{out}"
     );
+}
+
+/// Record in `wc` that a restack copied `from` at `tip` to `branch`.
+fn restacked(wc: &Path, branch: &str, from: &str, tip: Option<ChangesetId>) {
+    let path = wc.join(".leep/state.json");
+    let mut state: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let mut r = serde_json::json!({ "branch": branch, "from": from });
+    if let Some(t) = tip {
+        r["tip"] = serde_json::json!(t);
+    }
+    state["restacked_from"] = r;
+    std::fs::write(&path, serde_json::to_vec(&state).unwrap()).unwrap();
+}
+
+fn restack_record(wc: &Path) -> serde_json::Value {
+    let path = wc.join(".leep/state.json");
+    let state: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    state["restacked_from"].clone()
+}
+
+/// Put `n` in `wc`'s notice memory as held for a later command.
+fn hold(wc: &Path, n: &Notice) {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let memory = serde_json::json!({ "held": [[now, n]] });
+    std::fs::write(
+        wc.join(".leep/notices.json"),
+        serde_json::to_vec(&memory).unwrap(),
+    )
+    .unwrap();
+}
+
+/// A ref `review/b` on the mock, at main's head; its tip.
+fn review_b(mock: &Mock) -> ChangesetId {
+    let mut d = mock.data.lock().unwrap();
+    let main = d.refs["main"];
+    d.refs.insert("review/b".into(), main);
+    main
+}
+
+/// After a restack, while the ref it copied from is still at the tip that
+/// was copied, it holds the same work as the one the copy is on: its
+/// notice is left out while the copy is there, and only its. On another
+/// ref it is said again.
+#[test]
+fn a_restacked_copy_hears_nothing_about_the_ref_it_was_copied_from() {
+    let leep = Leep::new();
+    let mock = Mock::start();
+    let wc = on(&leep, &mock, "review/b-2");
+    let tip = review_b(&mock);
+    restacked(wc.path(), "review/b-2", "review/b", Some(tip));
+    let notices = vec![
+        overlap("review/b", "ada", &["a.txt"]),
+        overlap("review/c", "bo", &["a.txt"]),
+    ];
+    mock.data.lock().unwrap().land_extra = Some(serde_json::json!({ "notices": notices }));
+    let err = stderr(&leep.ok(wc.path(), &["land"]));
+    assert!(err.contains("[review_ref] \"review/c\""), "{err}");
+    assert!(!err.contains("\"review/b\""), "{err}");
+    // On another ref, the old one's notice is about other work again.
+    leep.ok(wc.path(), &["switch", "-c", "review/d"]);
+    std::fs::write(wc.path().join("a.txt"), "more\n").unwrap();
+    leep.ok(wc.path(), &["commit", "-m", "more"]);
+    let err = stderr(&leep.ok(wc.path(), &["land"]));
+    assert!(err.contains("[review_ref] \"review/b\""), "{err}");
+}
+
+/// The notice is said when the ref copied from has moved since (a
+/// teammate landed more on it), when the server does not say where it is
+/// in time, and when the restack did not record the tip it copied.
+#[test]
+fn a_restacked_copy_hears_about_the_old_ref_unless_it_is_known_unmoved() {
+    let leep = Leep::new();
+    let mock = Mock::start();
+    let wc = on(&leep, &mock, "review/b-2");
+    let tip = review_b(&mock);
+    let about_b = overlap("review/b", "ada", &["a.txt"]);
+    let said = |wc: &Path| {
+        // Held, so that each run is judged afresh and nothing is seen.
+        hold(wc, &about_b);
+        let err = stderr(&leep.ok(wc, &["status"]));
+        err.contains("[review_ref] \"review/b\"")
+    };
+    restacked(wc.path(), "review/b-2", "review/b", Some(tip));
+    assert!(!said(wc.path()));
+    // Moved: the two refs no longer hold the same work.
+    mock.seed_on("review/b", Some(tip), &[("c.txt", "theirs\n", REG)], &[]);
+    assert!(said(wc.path()));
+    mock.data
+        .lock()
+        .unwrap()
+        .refs
+        .insert("review/b".into(), tip);
+    assert!(!said(wc.path()));
+    // No answer within the brief limit.
+    mock.data.lock().unwrap().ref_delay = Some(std::time::Duration::from_secs(5));
+    assert!(said(wc.path()));
+    mock.data.lock().unwrap().ref_delay = None;
+    // No tip recorded.
+    restacked(wc.path(), "review/b-2", "review/b", None);
+    assert!(said(wc.path()));
+}
+
+/// A held notice about the ref copied from is left out, not forgotten: a
+/// command on another ref says it.
+#[test]
+fn a_held_notice_about_the_old_ref_waits_for_another_ref() {
+    let leep = Leep::new();
+    let mock = Mock::start();
+    let wc = on(&leep, &mock, "review/b-2");
+    let tip = review_b(&mock);
+    restacked(wc.path(), "review/b-2", "review/b", Some(tip));
+    hold(wc.path(), &overlap("review/b", "ada", &["a.txt"]));
+    let err = stderr(&leep.ok(wc.path(), &["status"]));
+    assert!(!err.contains("\"review/b\""), "{err}");
+    let err = stderr(&leep.ok(wc.path(), &["switch", "-c", "review/d"]));
+    assert!(err.contains("[review_ref] \"review/b\""), "{err}");
+}
+
+/// The record goes when either ref is deleted or a branch of either name
+/// is made: the name then stands for other work.
+#[test]
+fn the_restack_record_goes_with_either_ref() {
+    let leep = Leep::new();
+    let mock = Mock::start();
+    let wc = on(&leep, &mock, "review/b-2");
+    let tip = review_b(&mock);
+    restacked(wc.path(), "review/b-2", "review/b", Some(tip));
+    leep.ok(wc.path(), &["switch", "-c", "review/d"]);
+    assert_ne!(restack_record(wc.path()), serde_json::Value::Null);
+    leep.ok(wc.path(), &["branch", "-D", "review/b-2"]);
+    assert_eq!(restack_record(wc.path()), serde_json::Value::Null);
+    restacked(wc.path(), "review/b-2", "review/b", Some(tip));
+    leep.ok(wc.path(), &["branch", "-D", "review/b"]);
+    assert_eq!(restack_record(wc.path()), serde_json::Value::Null);
+    restacked(wc.path(), "review/b-2", "review/b", Some(tip));
+    leep.ok(wc.path(), &["branch", "review/b-2"]);
+    assert_eq!(restack_record(wc.path()), serde_json::Value::Null);
+    restacked(wc.path(), "review/e", "review/b", Some(tip));
+    leep.ok(wc.path(), &["switch", "-c", "review/e"]);
+    assert_eq!(restack_record(wc.path()), serde_json::Value::Null);
+    // Another name keeps it.
+    restacked(wc.path(), "review/b-2", "review/b", Some(tip));
+    leep.ok(wc.path(), &["branch", "review/f"]);
+    assert_ne!(restack_record(wc.path()), serde_json::Value::Null);
 }

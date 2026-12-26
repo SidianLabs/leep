@@ -12,7 +12,7 @@ use leep_core::{ChangesetId, Error, Hash, RepoPath, Result, TreeEntry};
 use similar::{Algorithm, DiffTag};
 
 use crate::batched_reads::{BatchedBlobs, BatchedMeta};
-use crate::blame_follow::Replayed;
+use crate::blame_follow::{Replayed, SMALL_REPLAY};
 use crate::derived::{self, DerivedKind, HistoryEntry, LastMerge, RootTree, SkipEntry, Skiplist};
 use crate::history::agent_keys;
 use crate::tree_ops::file_info;
@@ -278,29 +278,57 @@ impl Repo {
     }
 
     /// Why the version `info` at `id` is past [`Repo::blame_limits`], if
-    /// it is: by its size, or, read, by its lines.
-    async fn past_limits(&self, id: ChangesetId, info: &FileInfo) -> Result<Option<String>> {
+    /// it is: by its size, or, read, by its lines. Also its lines, if they
+    /// were counted.
+    async fn past_limits(
+        &self,
+        id: ChangesetId,
+        info: &FileInfo,
+    ) -> Result<(Option<String>, Option<u64>)> {
         let limits = self.blame_limits;
         let path = &info.path;
         if limits.too_many_bytes(info.size) {
-            return Ok(Some(format!(
+            let why = format!(
                 "{path} at {id} is {} bytes, past the blame limit of {} bytes",
                 info.size, limits.bytes
-            )));
+            );
+            return Ok((Some(why), None));
         }
         if !limits.needs_count(info.size) {
-            return Ok(None);
+            return Ok((None, None));
         }
-        let Some(Some(text)) = self.texts_of(&[info]).await?.pop() else {
+        let Some(lines) = self.lines_of(info).await? else {
             // Not UTF-8: the replay says so.
-            return Ok(None);
+            return Ok((None, None));
         };
-        Ok(limits.too_many_lines(&text).map(|n| {
+        let why = (lines > limits.lines as u64).then(|| {
             format!(
-                "{path} at {id} has {n} lines, past the blame limit of {} lines",
+                "{path} at {id} has {lines} lines, past the blame limit of {} lines",
                 limits.lines
             )
-        }))
+        });
+        Ok((why, Some(lines)))
+    }
+
+    /// The lines of the version `info`, read; `None` if it is not UTF-8.
+    async fn lines_of(&self, info: &FileInfo) -> Result<Option<u64>> {
+        Ok(match self.texts_of(&[info]).await?.pop() {
+            Some(Some(text)) => Some(split_lines(&text).count() as u64),
+            _ => None,
+        })
+    }
+
+    /// The asked version's bytes per line, from `lines` if counted, else
+    /// read (at least 1).
+    async fn bytes_per_line(&self, info: &FileInfo, lines: Option<u64>) -> Result<u64> {
+        let lines = match lines {
+            Some(l) => Some(l),
+            None => self.lines_of(info).await?,
+        };
+        Ok(match lines {
+            Some(l) if l > 0 => (info.size / l).max(1),
+            _ => info.size.max(1),
+        })
     }
 
     /// Where blame goes next from `cur`, given `entry`, the path-history
@@ -955,11 +983,13 @@ impl Repo {
                     replayed: 0,
                     checkpoints: 0,
                     most_held: 0,
+                    most_groups: 0,
                     cut: None,
                 });
             }
         }
-        if let Some(why) = self.past_limits(id, &tip).await? {
+        let (why, top_lines) = self.past_limits(id, &tip).await?;
+        if let Some(why) = why {
             // A complete blame cached before the limits (or under larger
             // ones) is still the answer.
             if cache {
@@ -972,22 +1002,71 @@ impl Repo {
                         replayed: 0,
                         checkpoints: 0,
                         most_held: 0,
+                        most_groups: 0,
                         cut: None,
                     });
                 }
             }
             return Err(Error::Invalid(why));
         }
-        let graph = self
+        let limits = self.blame_replay;
+        let line_limit = self.blame_limits.lines;
+        // A blame run in its request is refused rather than wait for memory
+        // (blame_flight); where the asked version alone is past what small
+        // replays may hold and the budget has no room for it, that is known
+        // before the walk.
+        let inline = matches!(
+            self.blame_wait.as_deref(),
+            Some(crate::blame_flight::Waiting::Inline)
+        );
+        let mut bpl = None;
+        if let (true, Some(mem)) = (inline, &self.blame_memory) {
+            let alone = |bpl: u64| {
+                let lines = tip.size.div_ceil(bpl).min(line_limit as u64).min(tip.size);
+                crate::blame_follow::version_estimate(tip.size, lines)
+            };
+            if alone(1) > SMALL_REPLAY {
+                let b = self.bytes_per_line(&tip, top_lines).await?;
+                bpl = Some(b);
+                let need = alone(b);
+                if need > SMALL_REPLAY && !mem.has_room(need) {
+                    return Err(
+                        mem.refusal("the blame memory budget has no room for this blame now")
+                    );
+                }
+            }
+        }
+        let tip_info = tip.clone();
+        let mut graph = self
             .blame_graph(id, tip, path, cuts, cache, most_walks)
             .await?;
+        // Small replays take nothing; the asked version is read for its
+        // bytes per line only when its bytes alone say it may not be small.
+        // The diffs then run in groups that fit what was reserved, or the
+        // small threshold.
+        let mut _weight = None;
+        if self.blame_memory.is_some() {
+            graph.diff_room = SMALL_REPLAY;
+            if graph.estimate(1, line_limit, limits).total > SMALL_REPLAY {
+                let bpl = match bpl {
+                    Some(b) => b,
+                    None => self.bytes_per_line(&tip_info, top_lines).await?,
+                };
+                let need = graph.estimate(bpl, line_limit, limits);
+                if need.total > SMALL_REPLAY {
+                    _weight = self.reserve_replay(need.total).await?;
+                    graph.diff_room = need.window;
+                }
+            }
+        }
         let (examined, walks, latest) = (graph.examined, graph.walks, graph.latest);
         let (resp, stats) = self.replay_graph(graph, path).await?;
-        let (complete, replayed, checkpoints, most_held, cut) = (
+        let (complete, replayed, checkpoints, most_held, most_groups, cut) = (
             stats.complete,
             stats.replayed,
             stats.checkpoints,
             stats.most_held,
+            stats.most_groups,
             stats.cut,
         );
         let resp = match resp {
@@ -1010,6 +1089,7 @@ impl Repo {
                     replayed,
                     checkpoints,
                     most_held,
+                    most_groups,
                     cut: None,
                 });
             }
@@ -1033,6 +1113,7 @@ impl Repo {
             replayed,
             checkpoints,
             most_held,
+            most_groups,
             cut,
         })
     }
@@ -1102,6 +1183,9 @@ pub(crate) struct BlameRun {
     /// [`crate::blame_follow::ReplayStats::most_held`].
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) most_held: usize,
+    /// [`crate::blame_follow::ReplayStats::most_groups`].
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) most_groups: usize,
     /// Where it stopped following the file's history; `None` when
     /// `complete`.
     pub(crate) cut: Option<BlameCut>,

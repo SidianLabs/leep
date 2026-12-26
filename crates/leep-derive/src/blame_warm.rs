@@ -234,6 +234,20 @@ impl Repo {
         if past(old.size, &old_text) || past(size, &new_text) {
             return Ok(Extended::Skipped);
         }
+        // Past what a small replay holds, it takes memory only if it is
+        // free now: the warmer never queues in front of a request.
+        let need = crate::blame_follow::pair_estimate(
+            old.size + size,
+            (split_lines(&old_text).count() + split_lines(&new_text).count()) as u64,
+            split_lines(&new_text).count() as u64,
+        );
+        let _weight = match &self.blame_memory {
+            Some(mem) if need > crate::blame_follow::SMALL_REPLAY => match mem.try_reserve(need) {
+                Some(w) => Some(w),
+                None => return Ok(Extended::Skipped),
+            },
+            _ => None,
+        };
         if split_lines(&old_text).count() != lines.len() {
             return Err(leep_core::Error::Storage(format!(
                 "cached blame of {path} at the newest changer below {parent} does not match its file"
