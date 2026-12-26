@@ -142,9 +142,12 @@ fn take_side(ctx: &mut Ctx, picked: &[String], ours: bool) -> Result<i32> {
         let differs = match fs::symlink_metadata(&abs) {
             // Never read a FIFO or a device: the read could block.
             Ok(md) if !(md.is_file() || md.file_type().is_symlink()) => true,
+            // The kind too, as checkout compares it: an executable bit or a
+            // link the side does not have is lost as well.
             Ok(md) => match &side.file {
-                Some(f) => crate::status::read_content(&abs, &md)
-                    .map_or(true, |b| leep_core::Hash::of_blob(&b) != f.content),
+                Some(f) => crate::status::scan_file(&abs, &md, None).map_or(true, |s| {
+                    s.content != f.content || !crate::materialize::same_kind(s.kind, f.kind)
+                }),
                 None => true,
             },
             Err(_) => false,
@@ -153,23 +156,35 @@ fn take_side(ctx: &mut Ctx, picked: &[String], ours: bool) -> Result<i32> {
             discarded.push((*path).clone());
         }
     }
-    for ((path, side), bytes) in chosen.iter().zip(&data) {
-        let abs = ctx.wc.abs_for_write(path)?;
-        match (&side.file, bytes) {
-            (Some(f), Some(b)) => {
-                write_file(&crate::materialize::tmp_dir(&ctx.wc.root), &abs, b, f.kind)?
+    // On a failure part way, what was already thrown away is named with
+    // the error: the next run cannot see it.
+    let mut thrown: Vec<String> = Vec::new();
+    let wrote = (|| -> Result<()> {
+        for ((path, side), bytes) in chosen.iter().zip(&data) {
+            let abs = ctx.wc.abs_for_write(path)?;
+            match (&side.file, bytes) {
+                (Some(f), Some(b)) => {
+                    write_file(&crate::materialize::tmp_dir(&ctx.wc.root), &abs, b, f.kind)?
+                }
+                _ => match fs::remove_file(&abs) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.into()),
+                },
             }
-            _ => match fs::remove_file(&abs) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e.into()),
-            },
+            if discarded.contains(*path) {
+                thrown.push((*path).clone());
+            }
+            // The file's size and mtime may match what the state recorded:
+            // make status hash it again.
+            if let Some(f) = ctx.wc.state.files.get_mut(path.as_str()) {
+                f.mtime_ns = RACY_MTIME_NS;
+            }
         }
-        // The file's size and mtime may match what the state recorded:
-        // make status hash it again.
-        if let Some(f) = ctx.wc.state.files.get_mut(path.as_str()) {
-            f.mtime_ns = RACY_MTIME_NS;
-        }
+        Ok(())
+    })();
+    if let Err(e) = wrote {
+        return Err(e.with_discarded(thrown));
     }
     ctx.wc.state.conflicts.retain(|p| !picked.contains(p));
     ctx.wc.state.unresolved.retain(|p| !picked.contains(p));

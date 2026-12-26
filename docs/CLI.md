@@ -2680,15 +2680,21 @@ name each path whose uncommitted content they throw away, one
 `discarded uncommitted PATH` line each, before their summary: an edited
 file written over or restored, a new file removed (`restore --force`) or
 written over, an ignored file in the way of a checkout, a conflicted file
-edited by hand. A file brought back as committed after you deleted it, or
-already holding what is written, is not named. Past 20 paths one line says
-how many more; `--json` adds `discarded`, every path, sorted. Nothing keeps
-a copy of what is named.
+edited by hand, and a file whose executable bit or link the write takes
+away (on a system that keeps them). A file brought back as committed after
+you deleted it, or already holding what is written, is not named. Past 20
+paths one line says how many more; `--json` adds `discarded`, every path,
+sorted. Nothing keeps a copy of what is named. When the command fails part
+way (a download, a file changed meanwhile, a full disk), the error names,
+the same way on stderr and as `discarded` in the `--json` error, what it
+had already thrown away, and only that: the next run cannot see it.
 
 A refusal names `--force` only where the command has one: `checkout` and
-`reset --hard` do; `switch`, `merge`, `rebase`, `bisect`, `init` and the
-others do not, and their hint says to commit or stash the changes, or to
-move the file in the way.
+`reset --hard` do; `switch`, `sync`, `merge`, `rebase`, `bisect`, `init`
+and the others do not, and their hint says to commit or stash the changes,
+or to move the file in the way. That holds also for files edited while the
+command downloaded. A file in the way of `init` or `clone` is only to be
+moved: there is no working copy to commit it in yet.
 
 A path is a conflict only where the two sides really disagree. A file one
 side left as the base has it takes the other side's version; a change both

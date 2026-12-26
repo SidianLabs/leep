@@ -305,3 +305,126 @@ fn a_discarding_sync_is_listed_by_branch_left() {
     let left = text(&leep.ok(wc.path(), &["branch", "--left"]).stdout);
     assert!(left.contains(&format!("leep checkout {id}")), "{left}");
 }
+
+/// A forced checkout that fails after its first write names what it had
+/// already thrown away, and only that, on stderr and in the `--json`
+/// error: the next run cannot see it.
+#[cfg(unix)]
+#[test]
+fn a_forced_checkout_that_fails_part_way_names_what_went() {
+    use std::os::unix::fs::PermissionsExt;
+    let leep = Leep::new();
+    let mock = Mock::start();
+    let base = mock.seed(None, &[("a.txt", "a\n", REG), ("d/x.txt", "x\n", REG)], &[]);
+    mock.seed_on(
+        "other",
+        Some(base),
+        &[("a.txt", "a-other\n", REG), ("d/x.txt", "x-other\n", REG)],
+        &[],
+    );
+    let wc = tempfile::tempdir().unwrap();
+    leep.ok(wc.path(), &["--server", &mock.url, "init", "."]);
+    write(wc.path(), "a.txt", "mine\n");
+    write(wc.path(), "d/x.txt", "mine too\n");
+    // d/ takes no new file: the write of d/x.txt, after a.txt, fails.
+    let d = wc.path().join("d");
+    std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o555)).unwrap();
+    if std::fs::write(d.join("probe"), "").is_ok() {
+        eprintln!("skipped: d/ is still writable (running as root?)");
+        return;
+    }
+    let out = leep.run(wc.path(), &["--json", "checkout", "--force", "other"]);
+    std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(!out.status.success(), "{}", text(&out.stdout));
+    let err = text(&out.stderr);
+    assert!(err.contains("discarded uncommitted a.txt\n"), "{err}");
+    assert!(!err.contains("discarded uncommitted d/x.txt"), "{err}");
+    let doc = json(&out);
+    assert_eq!(
+        doc["error"]["discarded"],
+        serde_json::json!(["a.txt"]),
+        "{doc}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(wc.path().join("a.txt")).unwrap(),
+        "a-other\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(wc.path().join("d/x.txt")).unwrap(),
+        "mine too\n"
+    );
+}
+
+/// A file that holds the bytes written but loses its executable bit to
+/// the write is named, by a forced checkout over an untracked file and by
+/// `resolve` over a hand-resolved one.
+#[cfg(unix)]
+#[test]
+fn a_mode_the_write_takes_away_is_named() {
+    use std::os::unix::fs::PermissionsExt;
+    let exec = |p: &Path| {
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    let leep = Leep::new();
+    let mock = Mock::start();
+    let wc = setup(&leep, &mock);
+    write(wc.path(), "n.txt", "n-other\n");
+    exec(&wc.path().join("n.txt"));
+    let out = leep.ok(wc.path(), &["--json", "checkout", "--force", "other"]);
+    assert_eq!(json(&out)["discarded"], serde_json::json!(["n.txt"]));
+
+    let leep = Leep::new();
+    let mock = Mock::start();
+    let wc = setup(&leep, &mock);
+    write(wc.path(), "a.txt", "mine\n");
+    leep.ok(wc.path(), &["commit", "-m", "mine"]);
+    assert_eq!(
+        leep.run(wc.path(), &["merge", "other"]).status.code(),
+        Some(5)
+    );
+    write(wc.path(), "a.txt", "a-other\n");
+    exec(&wc.path().join("a.txt"));
+    let out = leep.ok(wc.path(), &["--json", "resolve", "--theirs", "a.txt"]);
+    assert_eq!(json(&out)["discarded"], serde_json::json!(["a.txt"]));
+}
+
+/// `restore` lists what it discards sorted, though it removes new files
+/// before it writes the others.
+#[test]
+fn restore_lists_what_it_discards_sorted() {
+    let leep = Leep::new();
+    let mock = Mock::start();
+    let wc = setup(&leep, &mock);
+    write(wc.path(), "a.txt", "mine\n");
+    write(wc.path(), "z-new.txt", "new\n");
+    write(wc.path(), "0-new.txt", "new\n");
+    write(wc.path(), "b.txt", "mine\n");
+    let out = leep.ok(wc.path(), &["--json", "restore", "--force", "."]);
+    assert_eq!(
+        json(&out)["discarded"],
+        serde_json::json!(["0-new.txt", "a.txt", "b.txt", "z-new.txt"])
+    );
+}
+
+/// `init` into a folder with a file in the way says only to move it:
+/// there is no working copy to commit it in yet.
+#[test]
+fn a_file_in_the_way_of_init_is_only_to_be_moved() {
+    let leep = Leep::new();
+    let mock = Mock::start();
+    mock.seed(None, &[("a.txt", "a\n", REG)], &[]);
+    let wc = tempfile::tempdir().unwrap();
+    write(wc.path(), "a.txt", "mine\n");
+    let out = leep.run(wc.path(), &["--server", &mock.url, "init", "."]);
+    assert!(!out.status.success());
+    let err = text(&out.stderr);
+    assert!(
+        err.contains("untracked file a.txt would be overwritten"),
+        "{err}"
+    );
+    assert!(
+        err.contains("move it out of the way, then run the command again"),
+        "{err}"
+    );
+    assert!(!err.contains("commit"), "{err}");
+}

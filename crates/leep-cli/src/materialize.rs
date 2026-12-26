@@ -481,7 +481,15 @@ fn run(
             continue;
         }
         if !force && !ctx.wc.state.files.contains_key(*path) && !renamed.contains(*path) {
-            check_not_in_the_way(&abs, path, &info.content)?;
+            // A first checkout (`init`, `clone`) has no working copy to
+            // commit the file in yet.
+            check_not_in_the_way(&abs, path, &info.content).map_err(|e| {
+                if ctx.wc.state.base.is_none() {
+                    e.with_hint("move it out of the way, then run the command again")
+                } else {
+                    e
+                }
+            })?;
         }
     }
     if !todo.is_empty() && status::folds_case(&ctx.wc.root) {
@@ -582,8 +590,12 @@ fn run(
             folder_in_the_way(&abs, path, &mut going, target, resuming)?;
         }
     }
+    // The files of a cut-off checkout that go are in a changeset: not
+    // discarded work.
     let discarded = if force {
-        discarded_by(ctx, &seen_dirty, &listing, &stale, &todo)
+        let mut d = discarded_by(ctx, &seen_dirty, &listing, &stale, &todo);
+        d.retain(|p| !cut_off.removed.contains(p));
+        d
     } else {
         Vec::new()
     };
@@ -616,72 +628,87 @@ fn run(
             .get(path)
             .is_some_and(|e| !e.holds(&ctx.wc, path) && !own.explains(&ctx.wc, path))
     };
-    for path in stale {
-        if gone.contains_key(&path) {
-            ctx.wc.state.files.remove(&path);
-            continue;
-        }
-        let abs = ctx.wc.abs_for_write(&path)?;
-        if changed(ctx, &own, &path) {
-            let edits = edits_at_stop(ctx, &listing, &expect, &own);
-            return Err(edited_while_writing(&path, target, &stats, total, edits));
-        }
-        match fs::remove_file(&abs) {
-            Ok(()) => stats.removed += 1,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
-        }
-        prune_empty_dirs(&ctx.wc.root, &abs);
-        ctx.wc.state.files.remove(&path);
-        own.wrote(&path, None);
-    }
-
-    let progress = Progress::new("checking out", todo.len(), std::io::stderr().is_terminal());
-    for (path, info) in todo {
-        let abs = ctx.wc.abs_for_write(path)?;
-        let data = ctx.cache.fetch(&ctx.client, &info.content)?;
-        test_hook::before_write(path);
-        if changed(ctx, &own, path) {
-            let edits = edits_at_stop(ctx, &listing, &expect, &own);
-            return Err(edited_while_writing(path, target, &stats, total, edits));
-        }
-        // A folder where the file goes was found empty but for what this
-        // checkout removed ([`left_in_folder`]): it goes with the empty
-        // folders below it, which removing those files may have left (a
-        // folder already gone stops the pruning). Anything else in it stops
-        // the checkout, part way, and is kept.
-        if fs::symlink_metadata(&abs).is_ok_and(|m| m.is_dir()) {
-            if let Err(e) = remove_empty_folders(&abs, path) {
+    // On a failure part way, what was already thrown away is named with
+    // the error: the next run cannot see it.
+    let mut thrown: Vec<String> = Vec::new();
+    let wrote = (|| -> Result<()> {
+        for path in stale {
+            if gone.contains_key(&path) {
+                ctx.wc.state.files.remove(&path);
+                continue;
+            }
+            let abs = ctx.wc.abs_for_write(&path)?;
+            if changed(ctx, &own, &path) {
                 let edits = edits_at_stop(ctx, &listing, &expect, &own);
-                return Err(CliError::user(format!(
-                    "{} is a folder where {} has a file, and it could not be removed ({e}); \
-                     what is in it is kept, and the checkout stopped after {} of {total} files, \
-                     part way to {}",
-                    crate::fmt::one_line(path),
-                    short(target),
-                    stats.written + stats.removed,
-                    short(target),
-                ))
-                .with_hint(part_way_hint(target, edits.as_deref())));
+                return Err(edited_while_writing(&path, target, &stats, total, edits));
+            }
+            match fs::remove_file(&abs) {
+                Ok(()) => stats.removed += 1,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+            prune_empty_dirs(&ctx.wc.root, &abs);
+            ctx.wc.state.files.remove(&path);
+            own.wrote(&path, None);
+            if stats.discarded.contains(&path) {
+                thrown.push(path.clone());
             }
         }
-        write_file(&tmp, &abs, &data, info.kind)?;
-        own.wrote(path, Some((info.content, info.kind)));
-        let md = fs::symlink_metadata(&abs)?;
-        let fs_state = scan_file(&abs, &md, None)?;
-        ctx.wc.state.files.insert(
-            path.clone(),
-            FileState {
-                content: info.content,
-                kind: info.kind,
-                size: info.size,
-                mtime_ns: fs_state.mtime_ns,
-            },
-        );
-        stats.written += 1;
-        progress.tick(stats.written);
+
+        let progress = Progress::new("checking out", todo.len(), std::io::stderr().is_terminal());
+        for (path, info) in todo {
+            let abs = ctx.wc.abs_for_write(path)?;
+            let data = ctx.cache.fetch(&ctx.client, &info.content)?;
+            test_hook::before_write(path);
+            if changed(ctx, &own, path) {
+                let edits = edits_at_stop(ctx, &listing, &expect, &own);
+                return Err(edited_while_writing(path, target, &stats, total, edits));
+            }
+            // A folder where the file goes was found empty but for what this
+            // checkout removed ([`left_in_folder`]): it goes with the empty
+            // folders below it, which removing those files may have left (a
+            // folder already gone stops the pruning). Anything else in it stops
+            // the checkout, part way, and is kept.
+            if fs::symlink_metadata(&abs).is_ok_and(|m| m.is_dir()) {
+                if let Err(e) = remove_empty_folders(&abs, path) {
+                    let edits = edits_at_stop(ctx, &listing, &expect, &own);
+                    return Err(CliError::user(format!(
+                        "{} is a folder where {} has a file, and it could not be removed ({e}); \
+                         what is in it is kept, and the checkout stopped after {} of {total} files, \
+                         part way to {}",
+                        crate::fmt::one_line(path),
+                        short(target),
+                        stats.written + stats.removed,
+                        short(target),
+                    ))
+                    .with_hint(part_way_hint(target, edits.as_deref())));
+                }
+            }
+            write_file(&tmp, &abs, &data, info.kind)?;
+            own.wrote(path, Some((info.content, info.kind)));
+            if stats.discarded.contains(path) {
+                thrown.push(path.clone());
+            }
+            let md = fs::symlink_metadata(&abs)?;
+            let fs_state = scan_file(&abs, &md, None)?;
+            ctx.wc.state.files.insert(
+                path.clone(),
+                FileState {
+                    content: info.content,
+                    kind: info.kind,
+                    size: info.size,
+                    mtime_ns: fs_state.mtime_ns,
+                },
+            );
+            stats.written += 1;
+            progress.tick(stats.written);
+        }
+        drop(progress);
+        Ok(())
+    })();
+    if let Err(e) = wrote {
+        return Err(e.with_discarded(thrown));
     }
-    drop(progress);
 
     ctx.wc.state.conflicts.clear();
     ctx.wc.state.unresolved.clear();
@@ -1068,16 +1095,14 @@ fn edited_while_downloading(paths: &[&str]) -> CliError {
     } else {
         String::new()
     };
-    CliError::user(format!(
-        "{}{more} changed while leep was downloading the files to write; nothing was \
-         written, and your edits are kept",
-        shown.join(", ")
-    ))
-    .with_hint(
-        "the working copy is as it was before this command, with your edits: commit or stash \
-         them (or add --force to discard them), then run the command again",
-    )
+    CliError::user(format!("{}{more}{DOWNLOADING_SUFFIX}", shown.join(", ")))
+        .with_hint(format!("{DOWNLOADING_HINT}, then run the command again"))
 }
+
+const DOWNLOADING_SUFFIX: &str = " changed while leep was downloading the files to write; \
+                                  nothing was written, and your edits are kept";
+const DOWNLOADING_HINT: &str =
+    "the working copy is as it was before this command, with your edits: commit or stash them";
 
 /// The error for a file changed after a checkout began writing: it is
 /// kept, and the working copy is part way to `target`. `edits` are the
@@ -2022,7 +2047,7 @@ fn discarded_by(
     for (path, now) in seen_dirty {
         let Some(now) = now else { continue };
         let lost = match listing.get(path) {
-            Some(info) => (info.content, info.kind) != *now,
+            Some(info) => info.content != now.0 || !same_kind(now.1, info.kind),
             None => stale.contains(path),
         };
         if lost {
@@ -2037,11 +2062,14 @@ fn discarded_by(
             continue;
         };
         // A folder there is handled by the checks for folders in the way.
+        // The kind too, as the checkout compares it: an executable bit or a
+        // link the write replaces is lost as well.
         let differs = match fs::symlink_metadata(&abs) {
             // Never read a FIFO or a device: the read could block.
-            Ok(md) if md.is_file() || md.file_type().is_symlink() => {
-                status::read_content(&abs, &md).map_or(true, |b| Hash::of_blob(&b) != info.content)
-            }
+            Ok(md) if md.is_file() || md.file_type().is_symlink() => scan_file(&abs, &md, None)
+                .map_or(true, |s| {
+                    s.content != info.content || !same_kind(s.kind, info.kind)
+                }),
             Ok(md) => !md.is_dir(),
             Err(_) => false,
         };
@@ -2073,9 +2101,15 @@ const IN_THE_WAY_PREFIX: &str = "untracked file ";
 const IN_THE_WAY_SUFFIX: &str = " would be overwritten";
 
 /// For a command that has `--force` (`checkout`, `reset --hard`): an
-/// untracked file in the way says that flag overwrites it, for good.
+/// untracked file in the way, or files edited while it downloaded, say
+/// that flag throws them away, for good.
 pub(crate) fn in_the_way_or_force(e: CliError, forced: &str) -> CliError {
     let m = e.message();
+    if m.ends_with(DOWNLOADING_SUFFIX) {
+        return e.with_hint(format!(
+            "{DOWNLOADING_HINT}, then run the command again; `{forced}` drops them for good"
+        ));
+    }
     if !(m.starts_with(IN_THE_WAY_PREFIX) && m.ends_with(IN_THE_WAY_SUFFIX)) {
         return e;
     }
@@ -2353,6 +2387,28 @@ mod tests {
     }
 
     use super::*;
+
+    /// Files edited while a checkout downloaded: only a command that has
+    /// `--force` names it, as for a file in the way.
+    #[test]
+    fn edits_while_downloading_name_force_only_where_the_command_has_it() {
+        let e = edited_while_downloading(&["a.txt"]);
+        let plain = e.hint().unwrap_or_default().to_string();
+        assert!(
+            plain.ends_with("commit or stash them, then run the command again"),
+            "{plain}"
+        );
+        assert!(!plain.contains("--force"), "{plain}");
+        let forced = in_the_way_or_force(e, "leep checkout --force REV");
+        let hint = forced.hint().unwrap_or_default();
+        assert!(
+            hint.contains("`leep checkout --force REV` drops them for good"),
+            "{hint}"
+        );
+        assert!(forced
+            .message()
+            .starts_with("a.txt changed while leep was downloading"));
+    }
 
     /// Where case folds, a path goes when the disk holds a going path's
     /// spelling and not its own (or the other way round), or it is one;

@@ -195,7 +195,6 @@ fn is_bidi_or_separator(c: char) -> bool {
     )
 }
 
-/// `1 file`, `2 files`.
 /// How many discarded paths a command names on its own lines; `--json`
 /// carries every one.
 pub const DISCARDED_SHOWN: usize = 20;
@@ -218,6 +217,7 @@ pub fn discarded_lines(paths: &[String]) -> Vec<String> {
     out
 }
 
+/// `1 file`, `2 files`.
 pub fn plural(n: usize, noun: &str) -> String {
     format!("{n} {noun}{}", if n == 1 { "" } else { "s" })
 }

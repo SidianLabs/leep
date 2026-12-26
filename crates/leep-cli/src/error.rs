@@ -129,12 +129,20 @@ pub struct CliError {
     origin: Option<Box<Origin>>,
     /// For an expected refusal (a land that needs review): what a person
     /// reads on stderr instead of `message`, with no HTTP status or request
-    /// id. `--json` keeps the full `message` and `request_id`.
-    guidance: Option<Box<str>>,
+    /// id. `--json` keeps the full `message` and `request_id`. A thin box
+    /// (8 bytes, not a `Box<str>`'s 16) leaves room for `discarded` within
+    /// the size clippy allows an error.
+    #[allow(clippy::box_collection)]
+    guidance: Option<Box<String>>,
     /// A command that writes files stopped and could not put all of them
     /// back as they were (some kept the user's later edits, or failed), so
     /// a caller must not say the working copy is unchanged.
     left_partly: bool,
+    /// Paths whose uncommitted content a command threw away before it
+    /// failed, sorted: named with the error, since nothing else holds them.
+    /// Boxed, as `origin` is, so `Result`s stay small: a thin box.
+    #[allow(clippy::box_collection)]
+    discarded: Option<Box<Vec<String>>>,
     /// Whether the request may have reached the server, for a write whose
     /// outcome then is unknown. Not part of `--json`.
     delivery: Delivery,
@@ -200,6 +208,7 @@ impl CliError {
             origin: None,
             guidance: None,
             left_partly: false,
+            discarded: None,
             delivery: Delivery::Unknown,
         }
     }
@@ -207,12 +216,12 @@ impl CliError {
     /// Show `text` to a person instead of the message and the request id:
     /// the refusal is a normal step of a workflow, not a failure to report.
     pub fn with_guidance(mut self, text: impl Into<String>) -> Self {
-        self.guidance = Some(text.into().into_boxed_str());
+        self.guidance = Some(Box::new(text.into()));
         self
     }
 
     pub fn guidance(&self) -> Option<&str> {
-        self.guidance.as_deref()
+        self.guidance.as_deref().map(String::as_str)
     }
 
     fn origin_mut(&mut self) -> &mut Origin {
@@ -328,6 +337,19 @@ impl CliError {
         self
     }
 
+    /// Name `paths`, whose uncommitted content the command threw away before
+    /// it failed, with the error (on stderr and in `--json`).
+    pub fn with_discarded(mut self, mut paths: Vec<String>) -> Self {
+        paths.sort();
+        paths.dedup();
+        self.discarded = (!paths.is_empty()).then(|| Box::new(paths));
+        self
+    }
+
+    pub fn discarded(&self) -> &[String] {
+        self.discarded.as_deref().map_or(&[], Vec::as_slice)
+    }
+
     /// Mark what a failed request says about whether the server got it.
     pub fn with_delivery(mut self, d: Delivery) -> Self {
         self.delivery = d;
@@ -398,8 +420,9 @@ impl CliError {
     /// plus `candidates` for an ambiguous short id, `server_code` when the
     /// server named the error, `request_id` when a request failed, `land`
     /// for a reused land id, and `refused` for a request the server refused
-    /// before doing any work, and `held_back`, the kinds of credentials not
-    /// sent to this server.
+    /// before doing any work, `held_back`, the kinds of credentials not
+    /// sent to this server, and `discarded`, the paths whose uncommitted
+    /// content the command threw away before it failed.
     pub fn to_json(&self) -> serde_json::Value {
         let mut e = serde_json::json!({
             "code": self.kind.code(),
@@ -428,6 +451,9 @@ impl CliError {
         if let Some(h) = self.origin.as_ref().filter(|o| !o.held_back.is_empty()) {
             e["held_back"] = serde_json::json!(h.held_back);
         }
+        if !self.discarded().is_empty() {
+            e["discarded"] = serde_json::json!(self.discarded());
+        }
         serde_json::json!({ "error": e })
     }
 
@@ -442,6 +468,9 @@ impl CliError {
         }
         if let Some(g) = &self.guidance {
             eprintln!("leep: {g}");
+            for line in crate::fmt::discarded_lines(self.discarded()) {
+                eprintln!("{line}");
+            }
             if let Some(h) = &self.hint {
                 eprintln!("hint: {h}");
             }
@@ -450,6 +479,9 @@ impl CliError {
         eprintln!("leep: {}", self.message);
         for c in &self.candidates {
             eprintln!("  {c}");
+        }
+        for line in crate::fmt::discarded_lines(self.discarded()) {
+            eprintln!("{line}");
         }
         if let Some(h) = &self.hint {
             eprintln!("hint: {h}");

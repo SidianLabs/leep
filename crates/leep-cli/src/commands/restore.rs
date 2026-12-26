@@ -248,8 +248,11 @@ pub fn discard(
         Ok(())
     })();
     let saved = ctx.wc.save_state();
-    result?;
+    // Named with the error: the next run cannot see what already went. A
+    // stash, which saved it first, says so instead.
+    result.map_err(|e| e.with_discarded(done.discarded.clone()))?;
     saved?;
+    done.discarded.sort();
     Ok(done)
 }
 
@@ -475,9 +478,6 @@ fn from_source(
     let result = (|| -> Result<()> {
         for (p, want) in &plan {
             let abs = ctx.wc.abs_for_write(p)?;
-            if lost(p) {
-                done.discarded.push(p.clone());
-            }
             match want {
                 Some(w) => {
                     let data = ctx.cache.get(&w.content).ok_or_else(|| {
@@ -492,14 +492,18 @@ fn from_source(
                     done.removed.push(p.clone());
                 }
             }
+            if lost(p) {
+                done.discarded.push(p.clone());
+            }
             ctx.wc.state.conflicts.retain(|c| c != p);
             ctx.wc.state.unresolved.retain(|c| c != p);
         }
         Ok(())
     })();
     let saved = ctx.wc.save_state();
-    result?;
+    result.map_err(|e| e.with_discarded(done.discarded.clone()))?;
     saved?;
+    done.discarded.sort();
     Ok(done)
 }
 
