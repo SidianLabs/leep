@@ -2460,6 +2460,37 @@ sides changed identically does not make the lines next to it conflict
 criss-cross case: a file one side never touched after both lines merged
 the same work).
 
+## Merging in a sparse working copy
+
+In a sparse working copy, `leep merge`, `cherry-pick`, `revert` and the
+resolution of a conflicted `leep land` take the other side's clean changes
+outside the prefixes without writing them: `leep status` lists them under
+`outside this sparse checkout, not on disk, and recorded by the commit that
+ends it` (`outside` in `--json`, path to `M` or `D`), and `leep diff`
+names them on stderr. The commit that ends the operation asks the server
+for them again, by the changeset ids the operation recorded when it
+started, and records what it answers, so its tree is the one a full
+working copy commits. If that answer differs from the list, it commits the
+answer and says so on stderr. A conflict outside the prefixes is still
+refused, before anything is written (widen with `leep checkout @
+--add-prefix PATH`). The commit also refuses, and commits nothing, when
+the prefixes changed since the operation started, and when the record was
+lost (by an older leep, say) while changes outside are due; `--abort`
+then leaves the working copy as before. A land of a stack of several
+changesets that does not start where it and the target part (a merge of
+the target in it) is refused before anything is written; resolve it in a
+full working copy. While a land's resolution with changes outside is
+open, commands that would replay, set aside or leave its files (`sync`,
+`stash`, `merge`, `switch`, a soft `reset` and the like) refuse and name
+the two ways on: `leep commit`, or `leep reset --hard --force` to the
+stack's old tip. `leep stash pop` and `apply` refuse a stash that
+changes paths outside the prefixes, naming them, and change nothing. See
+[ADR 0145](adr/0145-sparse-merges-carry-changes-outside.md).
+
+An older leep sees an open operation like this as one cut off while
+writing, and offers only `--abort`, so it never commits it without the
+changes outside.
+
 ## Giving up a merge, cherry-pick or revert
 
 `leep merge --abort`, `leep cherry-pick --abort` and `leep revert --abort`
