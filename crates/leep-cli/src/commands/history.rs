@@ -382,11 +382,18 @@ fn path_at_target(r: &Remote, arg: &str) -> Option<String> {
 
 /// An empty `log --path` reads like a path with no history; a misspelled
 /// one is the likelier cause, so say so on stderr (not with `--json`).
-fn say_no_path_history(args: &LogArgs) {
+/// Only for a whole answer about the asked head: not past `--after`, with
+/// `-n 0`, with a cursor for more (`next`), or from an older changeset
+/// (`answered_at`, under `--stale-ok`).
+fn say_no_path_history(
+    args: &LogArgs,
+    next: Option<&str>,
+    answered_at: Option<leep_core::ChangesetId>,
+) {
     let Some(path) = args.path.as_deref().or(args.follow.as_deref()) else {
         return;
     };
-    if args.after.is_some() {
+    if args.after.is_some() || args.limit == 0 || next.is_some() || answered_at.is_some() {
         return;
     }
     let filtered = args.author.is_some()
@@ -468,7 +475,7 @@ fn log_of(r: &Remote, args: &LogArgs) -> Result<i32> {
             return Ok(0);
         }
         if resp.entries.is_empty() {
-            say_no_path_history(args);
+            say_no_path_history(args, resp.next.as_deref(), resp.answered_at);
         }
         let mut graph = args.graph.then(Graph::new);
         for info in &resp.entries {
@@ -491,7 +498,7 @@ fn log_of(r: &Remote, args: &LogArgs) -> Result<i32> {
         return Ok(0);
     }
     if resp.entries.is_empty() {
-        say_no_path_history(args);
+        say_no_path_history(args, resp.next.as_deref(), resp.answered_at);
     }
     let mut graph = args.graph.then(Graph::new);
     for info in &resp.entries {

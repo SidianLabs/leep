@@ -225,7 +225,9 @@ quoted for a shell where it needs it. A `leep log --path PATH` (or
 would otherwise look like one with no history: ``no changeset in this
 history changes PATH; paths are from the repository's root, as `leep files
 --rev REV` lists them`` (`with these filters` when others narrowed it). It
-still exits 0, and says nothing with `--json`.
+still exits 0, and says nothing with `--json`, `-n 0` or `--after`, or when
+the answer is not the whole history of the head asked for (a server cut it
+short, or `--stale-ok` took it from an older changeset).
 
 A revision or ref name with a `.` or `..` part (`..`, `a/../main`) names
 nothing: it is not sent, since a URL would take the part as a move to
@@ -3050,7 +3052,9 @@ URL to answer (10s so far; this request gives up at 300s)`, and again every
 10 s, once for requests waiting together: a server that took the request
 and hangs would otherwise be silent until the time limit. Only on a
 terminal, never with `--json`, and not for blob transfers, which show
-their progress. The time limits are unchanged.
+their progress. A long poll (`leep watch`, `leep review inbox --wait`)
+asks the server to hold it, so it says nothing for that long. The time
+limits are unchanged.
 
 `init`, `checkout`, `switch`, `sync` and every other command that moves the
 working copy list the target's files once, skip every blob already in the
