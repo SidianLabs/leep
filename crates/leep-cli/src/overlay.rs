@@ -108,15 +108,15 @@ impl Pending {
     }
 }
 
-/// Every path `plan` writes or removes over its base, with the content it
-/// writes there (`None`: removed): what an abort of the merge, cherry-pick or
-/// revert it stops throws away, and nothing else.
 /// Whether nothing is at `abs`: a look-up that fails otherwise does not
 /// say so.
 fn gone(abs: &Path) -> bool {
     matches!(fs::symlink_metadata(abs), Err(e) if status::is_absent(&e))
 }
 
+/// Every path `plan` writes or removes over its base, with the content it
+/// writes there (`None`: removed): what an abort of the merge, cherry-pick or
+/// revert it stops throws away, and nothing else.
 pub fn written_paths(plan: &Plan) -> BTreeMap<String, Option<Hash>> {
     let mut out: BTreeMap<String, Option<Hash>> = BTreeMap::new();
     for (p, w) in &plan.want {

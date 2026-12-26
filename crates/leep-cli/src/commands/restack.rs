@@ -1405,6 +1405,23 @@ fn abort(ctx: &mut Ctx) -> Result<i32> {
         let cut = st.overlaying.is_some() || st.materializing.is_some();
         return Err(refusal(&j, &look.refused, conflicted, cut));
     }
+    // A path to adopt that cannot be looked at stops the abort here, before
+    // anything is written; only "not found" means nothing is there.
+    for p in &look.adopt {
+        let Some(abs) = ctx.wc.abs_for_read(p) else {
+            continue;
+        };
+        match std::fs::symlink_metadata(&abs) {
+            Ok(md) if md.is_file() => {
+                if let Err(e) = std::fs::File::open(&abs) {
+                    return Err(crate::commands::restore::looking_at(p, e));
+                }
+            }
+            Ok(_) => {}
+            Err(e) if crate::status::is_absent(&e) => {}
+            Err(e) => return Err(crate::commands::restore::looking_at(p, e)),
+        }
+    }
     // One save before the first write: from here `--continue` refuses, a
     // kill leaves an abort that runs again to the end, and the commits kept
     // are where `leep branch --left` finds them.

@@ -1542,7 +1542,8 @@ fn file_in_the_way<'a>(
             }
             Ok(md) => md,
             // Nothing there: the write makes the folders from here down.
-            Err(_) => return Ok(()),
+            Err(e) if status::is_absent(&e) => return Ok(()),
+            Err(e) => return Err(crate::commands::restore::looking_at(q, e)),
         };
         if going.holds(q) {
             return Ok(());

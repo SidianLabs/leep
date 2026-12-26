@@ -733,7 +733,14 @@ pub fn run(ctx: &Ctx) -> Result<i32> {
             if stashes == 1 { "stash" } else { "stashes" }
         );
     }
-    if st.is_clean() && st.not_utf8.is_empty() && st.unreadable_files.is_empty() {
+    if st.is_clean()
+        && st.not_utf8.is_empty()
+        && st.unreadable_files.is_empty()
+        && !st.unreadable_folders.is_empty()
+    {
+        // Not "clean": what is in those folders is not known.
+        outln!("nothing to commit among the files leep could look at");
+    } else if st.is_clean() && st.not_utf8.is_empty() && st.unreadable_files.is_empty() {
         outln!("nothing to commit, working copy clean");
         nothing_checked_out(ctx);
     } else if st.is_clean() {

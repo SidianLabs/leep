@@ -538,7 +538,8 @@ fn in_the_way(
                     ))
                     .with_hint(format!("move {q} away, {again}")));
                 }
-                Err(_) => break,
+                Err(e) if status::is_absent(&e) => break,
+                Err(e) => return Err(looking_at(q, e)),
             }
         }
         wc.abs_for_write_past(p, &|q| going.contains(q))?;

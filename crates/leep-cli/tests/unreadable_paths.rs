@@ -137,6 +137,10 @@ fn a_folder_that_cannot_be_listed_is_not_taken_as_deleted() {
     );
     assert!(err.contains(": sub/ (Permission denied"), "{err}");
     assert!(err.contains("chmod u+rx FOLDER"), "{err}");
+    assert!(
+        err.contains("`leep restore sub` to bring back the committed version"),
+        "{err}"
+    );
     let err = fails(wc.run(&["commit", "-m", "edit a"]));
     assert!(err.contains("sub/"), "{err}");
     let err = fails(wc.run(&["land"]));
@@ -184,7 +188,11 @@ fn an_untracked_folder_is_warned_about_and_an_ignored_one_is_not() {
         return;
     }
     let (out, err) = ok(wc.run(&["status"]));
-    assert!(out.contains("working copy clean"), "{out}");
+    assert!(
+        out.contains("nothing to commit among the files leep could look at"),
+        "{out}"
+    );
+    assert!(!out.contains("clean"), "{out}");
     assert_eq!(
         err.matches("warning: cannot list 1 folder").count(),
         1,
@@ -285,4 +293,90 @@ fn at_most_twenty_unreadable_paths_are_named() {
     for i in 0..25 {
         unlock(&wc.path(&format!("d{i:02}")));
     }
+}
+
+/// The other way out the hint gives, where chmod does not help: rename the
+/// folder aside (in its own parent: moving a folder to another one needs
+/// write permission on it), and `leep restore` brings back the committed
+/// version; the renamed folder only gets a warning, and a forced checkout
+/// works after it.
+#[test]
+fn moving_an_unreadable_folder_out_and_restoring_it_works() {
+    let wc = Wc::new(&[("sub/f.txt", "f\n", R), ("a.txt", "a\n", R)], &[]);
+    if !lock(&wc.path("sub")) {
+        return;
+    }
+    fs::rename(wc.path("sub"), wc.path("sub.unreadable")).unwrap();
+    ok(wc.run(&["restore", "sub"]));
+    assert_eq!(fs::read_to_string(wc.path("sub/f.txt")).unwrap(), "f\n");
+    let (out, err) = ok(wc.run(&["status"]));
+    assert!(out.contains("nothing to commit among the files"), "{out}");
+    assert!(err.contains("sub.unreadable/"), "{err}");
+    let main = wc.main();
+    ok(wc.run(&["checkout", &main, "--force"]));
+    assert_eq!(fs::read_to_string(wc.path("sub/f.txt")).unwrap(), "f\n");
+    unlock(&wc.path("sub.unreadable"));
+    let (out, _) = ok(wc.run(&["status"]));
+    assert!(
+        out.contains("? sub.unreadable/f.txt") || out.contains("A sub.unreadable/f.txt"),
+        "{out}"
+    );
+}
+
+/// A root ignore file that is there but cannot be read stops status and
+/// commit, named: without its rules the `.env` it keeps out would be
+/// committed. A line that is not a pattern is only warned about.
+#[test]
+fn an_ignore_file_that_cannot_be_read_stops_the_commit() {
+    let wc = Wc::new(&[("a.txt", "a\n", R), (".gitignore", ".env\n", R)], &[]);
+    fs::write(wc.path(".env"), "SECRET=1\n").unwrap();
+    fs::write(wc.path("a.txt"), "a, edited\n").unwrap();
+    let main = wc.main();
+    if !lock(&wc.path(".gitignore")) {
+        return;
+    }
+    let err = fails(wc.run(&["status"]));
+    assert!(err.contains("cannot read .gitignore ("), "{err}");
+    assert!(
+        err.contains("cannot tell which files it keeps out"),
+        "{err}"
+    );
+    let err = fails(wc.run(&["commit", "-m", "edit a"]));
+    assert!(err.contains(".gitignore"), "{err}");
+    let err = fails(wc.run(&["land"]));
+    assert!(err.contains(".gitignore"), "{err}");
+    assert_eq!(wc.main(), main, "nothing landed");
+    unlock(&wc.path(".gitignore"));
+    // A bad line beside the good one: the warning, and .env stays out.
+    fs::write(wc.path(".leepignore"), "[z-a]\n").unwrap();
+    let (out, err) = ok(wc.run(&["status"]));
+    assert!(!out.contains(".env"), "{out}");
+    assert!(
+        err.contains("warning: .leepignore has lines that are not patterns"),
+        "{err}"
+    );
+    let (_, _) = ok(wc.run(&["commit", "-m", "edit a"]));
+    let (out, _) = ok(wc.run(&["status"]));
+    assert!(!out.contains(".env"), "{out}");
+}
+
+/// Where case folds, a tracked file whose folder is on disk spelled
+/// otherwise and cannot be listed is not taken as deleted.
+#[test]
+fn a_folder_spelled_otherwise_that_cannot_be_listed_stops_status_where_case_folds() {
+    let wc = Wc::new(&[("sub/f.txt", "f\n", R), ("a.txt", "a\n", R)], &[]);
+    if !wc.path(".LEEP").exists() {
+        eprintln!("skipped: this file system keeps case apart");
+        return;
+    }
+    fs::rename(wc.path("sub"), wc.path("Sub-tmp")).unwrap();
+    fs::rename(wc.path("Sub-tmp"), wc.path("Sub")).unwrap();
+    if !lock(&wc.path("Sub")) {
+        return;
+    }
+    let err = fails(wc.run(&["status"]));
+    assert!(err.contains("sub/f.txt") || err.contains("Sub/"), "{err}");
+    let err = fails(wc.run(&["commit", "-m", "x"]));
+    assert!(err.contains("cannot look at"), "{err}");
+    unlock(&wc.path("Sub"));
 }
