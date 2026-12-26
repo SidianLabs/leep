@@ -1285,3 +1285,32 @@ fn review_show_lists_each_path_once_where_no_review_is_required() {
         assert!(page.contains("\ndiff: leep diff "), "{out}");
     }
 }
+
+#[test]
+fn a_blame_that_stopped_short_says_so_and_succeeds() {
+    let mock = Mock::start();
+    let id = mock.seed(None, &[("cut.txt", "a\n", FileKind::Regular)], &[]);
+    let leep = Leep::new();
+    let wc = init(&leep, &mock);
+    let out = leep.run(wc.path(), &["--server", &mock.url, "blame", "cut.txt"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let err = text(&out.stderr);
+    assert!(
+        err.contains("blame is incomplete (too_large)") && err.contains(&id.to_string()[..12]),
+        "{err}"
+    );
+    assert!(
+        text(&out.stdout).contains("| hello"),
+        "{}",
+        text(&out.stdout)
+    );
+    // `--json` carries the field, and says the same on stderr.
+    let out = leep.run(
+        wc.path(),
+        &["--server", &mock.url, "--json", "blame", "cut.txt"],
+    );
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["cut"]["reason"], "too_large");
+    assert_eq!(v["cut"]["at"][0], id.to_string());
+}

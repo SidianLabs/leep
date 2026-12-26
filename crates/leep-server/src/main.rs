@@ -228,6 +228,16 @@ struct Args {
     /// server's own blames), and takes a `blame` read permit per pass.
     #[arg(long, env = "LEEP_WARM_BLAME_PATHS", default_value_t = leep_derive::blame_warm::TRACKED_PATHS)]
     warm_blame_paths: usize,
+    /// Largest version of a file, in bytes, that a blame compares. A blame
+    /// of a larger file is refused (400) unless its blame is cached; a blame
+    /// that meets one further down its history credits that version's
+    /// lines to the version made from it and says so in `cut` (ADR 0065).
+    #[arg(long, env = "LEEP_BLAME_MAX_BYTES", default_value_t = leep_derive::BlameLimits::BYTES)]
+    blame_max_bytes: u64,
+    /// Largest version of a file, in lines, that a blame compares; as
+    /// --blame-max-bytes.
+    #[arg(long, env = "LEEP_BLAME_MAX_LINES", default_value_t = leep_derive::BlameLimits::LINES)]
+    blame_max_lines: usize,
     /// Bytes of open review refs' changed paths kept in memory for overlap
     /// notices (ADR 0140): a land on a `review/` ref hears of others that
     /// change its files. Least recently used refs go first; a ref not held
@@ -2869,7 +2879,8 @@ async fn run() -> anyhow::Result<()> {
         .with_land_fast_path(args.land_fast_path == Switch::On)
         .with_land_conflicts(land_conflicts(&args))
         .with_lazy_create_trees(args.lazy_create_trees == Switch::On)
-        .with_blame_tracking(args.warm_blame_paths);
+        .with_blame_tracking(args.warm_blame_paths)
+        .with_blame_limits(args.blame_max_bytes, args.blame_max_lines);
     if args.sessions == Switch::Off {
         repo = repo.with_coord(None);
     }

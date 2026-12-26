@@ -259,6 +259,11 @@ lag) to the result: a slightly older answer now. With `fresh: true` they ask
 for the requested revision, retry once within 5 s, and otherwise return an
 error naming the index, its lag and when to retry.
 
+When the server did not follow part of a file's history (ADR 0065: a version
+past its blame limits, or as many merges and renames as one request may),
+`leep_blame` still answers, with a `note: blame is incomplete (REASON)` line
+above the lines naming where it stopped and whether asking again helps.
+
 `leep_search` greps a revision on the server, so an agent need not list and read
 every file. `query` is a literal by default; `regex: true` uses Rust regex syntax
 and `case_insensitive: true` ignores case. `path` limits it to a directory or
@@ -269,6 +274,54 @@ the server stopped after scanning its byte budget: narrow with `path`/`glob`.
 The first search of a revision that was never indexed can take a while (the
 operator can run `leep-server derive-search <rev>` ahead of time); later ones
 are fast. `leep_search` is read-only and works with a `read` token.
+
+### Characters most viewers do not show
+
+File text in a result is exact, so a line copied from it still matches the
+file. A model reads every character, but the person reading over its
+shoulder may not: a terminal or chat view hides control characters (ESC,
+BEL, CR in mid-line, C1), bidirectional controls (U+202A to U+202E, U+2066
+to U+2069), U+2028 and U+2029, and invisible ones (U+200B, U+2060 to
+U+2064, U+FEFF, and the tag characters U+E0000 to U+E007F). These are the
+characters `leep diff`, `leep cat` and `leep blame` escape on a terminal
+(docs/CLI.md, "File content shown to a person"); a byte order mark that
+starts the file and a CR that ends a line are not counted, and ZWJ, ZWNJ
+and the direction marks are kept as ordinary text.
+
+When `leep_read_file`, `leep_diff` or `leep_blame` return text that holds
+any of them, or a conflict report from `leep_commit_and_land` or
+`leep_resolve_and_land` does in a side or in `merged_with_markers`, the
+result has a second content item after the text. It is a note, never part
+of the text, and the text itself is unchanged; a truncation note that is
+inside the text today stays there. Words like the note's inside the text
+belong to the file. The note names each line in the file's own numbering
+(`line 12`; in a patch `src/a.rs:12`, `src/a.rs:12 (old)` for a removed
+line, a deleted file by its old path and a new one by its new path, or
+`patch line 3` for a header; in a conflict `a.txt (theirs) line 2`) and
+the kinds it holds, with counts. A place is escaped as names are on the
+command line, path and all, so a path with a line break stays on one line
+of the note, and one longer than 80 bytes is cut at the front, so its side
+and line number stay. The note lists at most 5 kinds on a line, then `and
+N more kinds`, and at most 10 lines, then `and N more lines`. So it is at
+most 3,300 bytes, tested against the longest one.
+
+A conflict report also gives the note's lines, without its heading, as
+`hidden` in `structuredContent`, for clients that read only that; the
+field is absent when there is nothing. The report's text is unchanged.
+`leep_context` and `leep_task_start` return no file text (a pack's files
+carry a count of matching lines, not the lines), so they have no note.
+
+`leep_search` returns matches in its structured result, so a match whose
+line holds any of them has `hidden`, the list of kinds (capped the same
+way), and no field otherwise. A match line longer than 1024 bytes comes
+back shortened; `hidden` describes the line as returned, not the part cut
+off.
+
+The note is information, not a judgement. Emoji flags hold tag
+characters, some generated files and test fixtures hold ESC on purpose,
+and right-to-left text may need its controls. It says where they are, so
+that the agent can mention them when it shows or quotes such a line to a
+person.
 
 ### Review
 

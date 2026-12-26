@@ -2893,6 +2893,59 @@ pub struct BlameResponse {
     pub answered_at: Option<ChangesetId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub behind: Option<u64>,
+    /// Set when the blame did not follow some of the file's history, so
+    /// lines from there are credited to the version above it (ADR 0065).
+    /// Absent when the blame is complete, and from servers older than this
+    /// field, where it means not known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cut: Option<BlameCut>,
+}
+
+/// Why a blame stopped following part of a file's history, and where.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlameCut {
+    /// `walk_limit` (the blame followed as many merges and renames as one
+    /// request may; asking again goes further) or `too_large` (a version
+    /// is past the server's blame limits and is not compared; asking again
+    /// does not change it). With both, `too_large`.
+    pub reason: String,
+    /// The changesets where it stopped, for that reason, sorted: at most
+    /// [`BlameCut::MOST_AT`]. For `walk_limit`, the parents whose history
+    /// was not followed; for `too_large`, the versions past the limits.
+    pub at: Vec<ChangesetId>,
+}
+
+impl BlameCut {
+    pub const WALK_LIMIT: &'static str = "walk_limit";
+    pub const TOO_LARGE: &'static str = "too_large";
+    /// Changesets named in `at`, at most.
+    pub const MOST_AT: usize = 16;
+
+    /// One sentence for a person or an agent reading the blame: what was
+    /// not followed, what that does to the lines, and whether asking again
+    /// helps. The CLI and the MCP tool say the same.
+    pub fn note(&self) -> String {
+        let at: Vec<String> = self
+            .at
+            .iter()
+            .map(|c| c.to_string().chars().take(12).collect())
+            .collect();
+        let at = at.join(", ");
+        if self.reason == Self::TOO_LARGE {
+            format!(
+                "blame is incomplete (too_large): versions past the server's blame limits \
+                 were not compared, so lines from them are credited to the newer version \
+                 made from them; at {at}"
+            )
+        } else {
+            format!(
+                "blame is incomplete ({}): it stopped following the file's history, so \
+                 lines from below are credited to the newer version made from it; asking \
+                 again follows further; at {at}",
+                self.reason
+            )
+        }
+    }
 }
 
 /// The history of a range of lines: `GET /v1/log/{id}/lines?path=P&start=S
@@ -4309,13 +4362,27 @@ mod tests {
             )]),
             answered_at: None,
             behind: None,
+            cut: None,
         };
         let v = serde_json::to_value(&r).unwrap();
         assert_eq!(
             v["changesets"][id.to_string()]["agent"]["agent.model"],
             "m1"
         );
+        // A complete blame has no `cut`, as from an older server.
+        assert!(v.get("cut").is_none());
         assert_eq!(serde_json::from_value::<BlameResponse>(v).unwrap(), r);
+        let cut = BlameResponse {
+            cut: Some(BlameCut {
+                reason: BlameCut::TOO_LARGE.into(),
+                at: vec![id],
+            }),
+            ..r
+        };
+        let v = serde_json::to_value(&cut).unwrap();
+        assert_eq!(v["cut"]["reason"], "too_large");
+        assert_eq!(v["cut"]["at"][0], id.to_string());
+        assert_eq!(serde_json::from_value::<BlameResponse>(v).unwrap(), cut);
     }
 
     #[test]

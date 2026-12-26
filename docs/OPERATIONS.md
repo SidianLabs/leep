@@ -2856,6 +2856,16 @@ permit for each pass with work (none free: it waits,
 tracked file the land wrote, about the size of the file. Set
 `--warm-blame-paths 0` to turn it off; blames then behave as before.
 
+**Blame limits (ADR 0065).** A blame compares versions of a file of at most
+`--blame-max-bytes` (`LEEP_BLAME_MAX_BYTES`, default 67108864, 64 MiB) and
+`--blame-max-lines` (`LEEP_BLAME_MAX_LINES`, default 1048576), a version
+exactly at them included. A blame of a file past them is refused with 400,
+naming the file, its size or lines and the limit, unless its complete blame
+is already cached. A version past them further down the file's history is
+not compared: its lines stay credited to the version made from it, the
+answer carries `cut` with reason `too_large`, and it is not cached. The
+blame warmer skips such versions too.
+
 **The warmer with several servers.** In `--indexing local` (the default)
 every server runs a warmer: it reads the ref log every `--warm-interval`
 (`LEEP_WARM_INTERVAL`, default 250 ms) and lists every ref every 5 s, and

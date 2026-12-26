@@ -63,7 +63,8 @@ answers computed the old way must not be served for the new semantics.
   answer's `scanned` (`Leep-Index-Scanned`). Past either bound the newest
   merges not yet followed keep the lines they brought in, as before, and
   the answer is **not cached**, so a cached row is always the complete
-  answer.
+  answer. *Amended 2026-12-26:* the answer says so in `cut` (below), with
+  reason `walk_limit`; both bounds report that reason.
 - **Progress past the bounds.** A version's blame is complete when no
   bound cut a merge or rename of it or of anything it is made from. The
   complete blame at each walk's start is cached (keyed by the start and by
@@ -74,10 +75,10 @@ answers computed the old way must not be served for the new semantics.
   blame needing `W` walks is complete, and cached, after about
   `W / 1,024` requests, each bounded as one is. Until then each request
   repeats the head walk and the replay. The `blame` read class (ADR 0060,
-  `--read-concurrency blame=...`, off by default) is the operator's limit
-  on how many such requests run at once; it is not built yet and accepts
-  only `off`, so for now the per-request bounds and the request timeout are
-  the limits. The API is unchanged.
+  `--read-concurrency blame=...`) is the operator's limit on how many such
+  requests run at once. *Corrected 2026-12-26:* this said the class was
+  not built yet and accepted only `off`; ADR 0074 built it, with a default
+  of `max(2, cores)`.
 - **Memory.** A long chain holds about two windows of versions, as before.
   A version's credits are kept until every version made from it by first
   parent or rename is replayed. *Amended 2026-12-25:* each other parent of
@@ -94,6 +95,39 @@ answers computed the old way must not be served for the new semantics.
   soonest first; the others are read again, by content hash, with the
   window that needs them. Every pair diffed is a pair diffed before, so
   answers and cached rows are unchanged.
+- **Version limits.** *Amended 2026-12-26:* a blame compares versions of
+  at most `--blame-max-bytes` (default 64 MiB) and `--blame-max-lines`
+  (default 1,048,576 lines), whichever comes first, a version exactly at
+  them included, so the work one blame does on one version is bounded by
+  the limits rather than by the largest version in the file's history.
+  - The bytes are checked from the file info, before the text is read. The
+    lines are counted once the text is read, before it is diffed or its
+    lines numbered; only a version larger in bytes than the line limit is
+    counted, as a line has at least one byte.
+  - The blamed version past them: the blame is refused (`Invalid`, 400),
+    naming the file, its size or lines, and the limit, unless its complete
+    blame is cached (at the changeset or at its newest changer), which is
+    the answer as before.
+  - A version further down past them, whether reached by first parent, as
+    a rename source or as another parent of a merge, is not compared with
+    anything: the lines that would have come from it stay credited to the
+    version made from it, and nothing made from it is complete, so the
+    answer is not cached, nor a checkpoint or a walk's start above it. The
+    answer says so in `cut`, with reason `too_large`.
+  - The blame warmer (ADR 0083) leaves no row for a version past them or
+    one made from such a version, so a warmed row is always the one a
+    request would cache.
+- **`cut`.** *Amended 2026-12-26:* `/v1/blame` answers carry
+  `cut: {reason, at}` when the blame is incomplete, and leave it out when
+  it is complete (as older servers do, where it means not known). With
+  cuts of both kinds the reason is `too_large`, as asking again does not
+  change it; otherwise `walk_limit`, which the next request goes past.
+  `at` is that reason's changesets, sorted by id, the first 16: for
+  `walk_limit` the parents whose history was not walked, for `too_large`
+  the changesets where a version past the limits was met. Both are sets of
+  the graph, not of the order walks or windows ran in, so the same history
+  and cached rows give the same `cut`. `leep blame` prints it on stderr and
+  exits 0; the MCP tool `leep_blame` puts it above the lines.
 - **Non-UTF-8 versions.** One on the blamed file's first-parent line fails
   the blame (`Invalid`), as before. One reached through a merge or rename
   is not followed: the merge keeps those lines.
@@ -117,7 +151,8 @@ answers computed the old way must not be served for the new semantics.
 - **Determinism.** A complete blame depends only on history: a walk that
   stops at another walk's changer or at a cached row reaches the same
   version it would by walking on. Incomplete answers are never stored.
-- `/v1/blame` is unchanged: `origin_line` is the line in the crediting
+- `/v1/blame` is unchanged but for `cut` (*amended 2026-12-26*): absent
+  on a complete blame. `origin_line` is the line in the crediting
   changeset's version, which may be under the file's old name.
 - **Diff timeout.** Diffs past `DIFF_TIMEOUT` (500 ms) settle for a correct
   but less minimal answer, which only blurs which changeset gets a line's
