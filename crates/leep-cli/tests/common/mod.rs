@@ -171,6 +171,9 @@ pub struct Data {
     /// Answer a delete against a change with no text merge, as the real
     /// server does, instead of markers around one empty side.
     pub plain_delete_conflicts: bool,
+    /// Name an exact move as one 90% similar, as the real server names a
+    /// move with an edit: named, but not followed (ADR 0147, step 2).
+    pub renames_similar: bool,
     /// Answer 500 to every files request, like a server going down between
     /// two of a command's calls.
     pub fail_files: bool,
@@ -1744,7 +1747,13 @@ async fn rebase(State(s): State<Shared>, Json(r): Json<RebaseRequest>) -> Resp<R
     }
     if !conflicts.is_empty() {
         let theirs_files = d.files[&r.changeset].clone();
-        name_renames(&mut conflicts, &base_files, &ours_files, &theirs_files);
+        name_renames(
+            &mut conflicts,
+            &base_files,
+            &ours_files,
+            &theirs_files,
+            d.renames_similar,
+        );
         return Ok(Json(RebaseResponse::Conflicts { conflicts, clean }));
     }
     let mut extra = orig.extra.clone();
@@ -1773,6 +1782,7 @@ fn name_renames(
     base: &BTreeMap<String, FileInfo>,
     ours: &BTreeMap<String, FileInfo>,
     theirs: &BTreeMap<String, FileInfo>,
+    similar: bool,
 ) {
     for c in conflicts.iter_mut().filter(|c| c.deletes_against_change()) {
         let side = if c.ours.is_none() { ours } else { theirs };
@@ -1786,8 +1796,8 @@ fn name_renames(
         if let Some(to) = hits.next() {
             c.renamed = Some(leep_core::api::ConflictRename {
                 to: RepoPath::new(to.as_str()).unwrap(),
-                similarity: 100,
-                exact: true,
+                similarity: if similar { 90 } else { 100 },
+                exact: !similar,
                 also: hits.count() as u32,
             });
         }
@@ -1862,7 +1872,13 @@ async fn merge(State(s): State<Shared>, Json(r): Json<MergeRequest>) -> Resp<Mer
         });
     }
     if !conflicts.is_empty() {
-        name_renames(&mut conflicts, &base_files, &ours_files, &theirs_files);
+        name_renames(
+            &mut conflicts,
+            &base_files,
+            &ours_files,
+            &theirs_files,
+            d.renames_similar,
+        );
         if d.omit_merge_clean {
             clean.clear();
         }
@@ -2098,7 +2114,13 @@ fn land_in(d: &mut Data, r: LandRequest, check: Option<Option<Changeset>>) -> Re
     }
     if !conflicts.is_empty() {
         let theirs_files = d.files[&r.changeset].clone();
-        name_renames(&mut conflicts, &base_files, &head_files, &theirs_files);
+        name_renames(
+            &mut conflicts,
+            &base_files,
+            &head_files,
+            &theirs_files,
+            d.renames_similar,
+        );
         return Ok(Json(LandResponse::Conflicts {
             onto: head,
             conflicts,

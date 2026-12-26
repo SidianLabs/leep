@@ -16,6 +16,7 @@ use leep_core::changeset::{EXTRA_REBASED_FROM, EXTRA_REVERT_OF};
 use leep_core::outln;
 use leep_core::{Changeset, ChangesetId, FileChange};
 
+use super::checkout::{add_followed, all_followed, followed_count, nothing_left};
 use super::integrate::{abort, added_paths, load_key, print_conflicts, sign};
 use super::{print_answer, print_json, Ctx};
 use crate::error::{exit, CliError, Result};
@@ -360,29 +361,52 @@ fn finish(
             // For a revert the other side is the inverse change.
             let other = pick.temp.unwrap_or(pick.from);
             if ctx.json {
-                let v = serde_json::json!({
+                let mut v = serde_json::json!({
                     "status": "conflicts", "operation": verb, "base": base,
                     "from": pick.from, "changeset": pick.temp, "message": pick.message,
                     "written": stats.written, "removed": stats.removed,
                     "conflicts": plan.conflicts, "unmerged": plan.unmerged,
                 });
+                add_followed(&mut v, &plan.followed);
                 print_answer(&v, exit::CONFLICT, &ctx.wc)?;
             } else {
-                outln!(
-                    "Cannot {verb} {} (\"{}\") cleanly: {} conflicting",
-                    short(pick.from),
-                    crate::fmt::prose_line(&pick.summary),
-                    crate::fmt::plural(plan.conflicts.len() + plan.unmerged.len(), "file")
-                );
+                let left = plan.conflicts.len() + plan.unmerged.len();
+                if left == 0 {
+                    let done = if verb == "revert" {
+                        "Reverted"
+                    } else {
+                        "Cherry-picked"
+                    };
+                    outln!(
+                        "{done} {} (\"{}\") without conflicts left: {}",
+                        short(pick.from),
+                        crate::fmt::prose_line(&pick.summary),
+                        all_followed(&plan.followed)
+                    );
+                } else {
+                    outln!(
+                        "Cannot {verb} {} (\"{}\") cleanly: {} conflicting{}",
+                        short(pick.from),
+                        crate::fmt::prose_line(&pick.summary),
+                        crate::fmt::plural(left, "file"),
+                        followed_count(&plan.followed)
+                    );
+                }
                 print_conflicts(
                     &plan,
                     other,
                     &Labels::new("yours", format!("{} ({verb})", short(pick.from))),
                 );
-                outln!(
-                    "Resolve them (`leep resolve PATH` once chosen, or `--ours|--theirs PATH` for one side whole), then `leep commit` to record \
-                     the {verb}, or `leep {verb} --abort`."
-                );
+                if left == 0 {
+                    let then =
+                        format!("`leep commit` to record the {verb}, or `leep {verb} --abort`");
+                    outln!("{}", nothing_left(&plan.followed, &then));
+                } else {
+                    outln!(
+                        "Resolve them (`leep resolve PATH` once chosen, or `--ours|--theirs PATH` for one side whole), then `leep commit` to record \
+                         the {verb}, or `leep {verb} --abort`."
+                    );
+                }
             }
             Ok(exit::CONFLICT)
         }

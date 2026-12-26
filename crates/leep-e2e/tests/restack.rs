@@ -621,15 +621,19 @@ fn conflicts_stop_it_and_continue_goes_on_after_a_commit_by_hand_too() {
     assert!(w.ok(&b, &["status"]).contains("nothing to commit"));
 }
 
-/// A commit of the stack changed a file main has moved since: the stop
-/// names the new path on the side restacked so far, and the commit as the
-/// side that changed it (ADR 0147), the right way round for a rebase.
+/// A commit of the stack changed a file main has moved since, with an
+/// edit: the stop names the new path on the side restacked so far, and the
+/// commit as the side that changed it (ADR 0147), the right way round for a
+/// rebase. A move with an edit is named, not followed.
 #[test]
 fn a_stop_names_where_main_moved_the_file() {
     let w = world();
     let (a, b) = stacked(&w);
     w.ok(&a, &["switch", "main"]);
     fs::rename(a.join("f.txt"), a.join("g.txt")).unwrap();
+    let mut moved = fs::read_to_string(a.join("g.txt")).unwrap();
+    moved.push_str("added on main\n");
+    fs::write(a.join("g.txt"), moved).unwrap();
     w.commit(&a, "main: move f.txt");
     w.ok(&a, &["land"]);
     let all = exits(&w.run(&b, &["restack"]), 5, "stopped at");
@@ -641,7 +645,10 @@ fn a_stop_names_where_main_moved_the_file() {
         .split_once("renamed to g.txt on ")
         .and_then(|(_, r)| r.split_once("; "))
         .unwrap_or_else(|| panic!("{l}"));
-    assert!(mover.ends_with(" so far"), "{l}");
+    assert!(
+        mover.contains(" so far, ") && mover.ends_with("% similar"),
+        "{l}"
+    );
     assert!(
         rest.contains("(review/b) changed it, and that change is not in g.txt"),
         "{l}"
@@ -656,6 +663,85 @@ fn a_stop_names_where_main_moved_the_file() {
         refused.contains("`leep resolve --theirs f.txt` writes the changed version here"),
         "{refused}"
     );
+}
+
+/// `main` after [`stacked`], with f.txt moved to g.txt unchanged.
+fn moved_on_main(w: &World, a: &Path) {
+    w.ok(a, &["switch", "main"]);
+    fs::rename(a.join("f.txt"), a.join("g.txt")).unwrap();
+    w.commit(a, "main: move f.txt");
+    w.ok(a, &["land"]);
+}
+
+/// Main moved f.txt unchanged since the stack was made: each stop on a
+/// commit that changed it is followed to g.txt, with nothing left to
+/// resolve; a commit and `--continue` go on to the end, and the copy has
+/// every change at g.txt and no f.txt (ADR 0147, step 2).
+#[test]
+fn stops_on_a_file_main_moved_unchanged_are_followed() {
+    let w = world();
+    let (a, b) = stacked(&w);
+    moved_on_main(&w, &a);
+    let tip = w.head(&b, "review/b");
+    let mut out = w.run(&b, &["--json", "restack"]);
+    assert_eq!(out.status.code(), Some(5), "{}", stderr(&out));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["followed"][0]["path"], "f.txt", "{v}");
+    assert_eq!(v["followed"][0]["to"], "g.txt", "{v}");
+    assert_eq!(v["conflicted_count"], 0, "{v}");
+    let mut stops = 1;
+    loop {
+        assert!(!b.join("f.txt").exists());
+        w.ok(&b, &["commit"]);
+        out = w.run(&b, &["restack", "--continue"]);
+        if out.status.code() != Some(5) {
+            break;
+        }
+        let all = exits(&out, 5, "Restack of review/b stopped at");
+        assert!(all.contains("F f.txt -> g.txt"), "{all}");
+        assert!(
+            all.contains(": no conflicts left, 1 file followed to where it was moved"),
+            "{all}"
+        );
+        assert!(!all.contains("0 files conflicting"), "{all}");
+        assert!(
+            all.contains("Nothing is left to resolve: check g.txt, then `leep restack --continue`"),
+            "{all}"
+        );
+        stops += 1;
+        assert!(stops <= 3, "{all}");
+    }
+    exits(&out, 0, "commits copied");
+    assert!(!b.join("f.txt").exists());
+    // B1's line 5 and B2's line 2, both at the new path.
+    let g = fs::read_to_string(b.join("g.txt")).unwrap();
+    let lines: Vec<&str> = g.lines().collect();
+    assert_eq!((lines[1], lines[4]), ("l2", "b5"), "{g}");
+    assert_eq!(fs::read_to_string(b.join("b.txt")).unwrap(), "b\n");
+    assert_eq!(w.target(&b), "review/b-2");
+    assert_eq!(w.head(&b, "review/b-2"), w.head(&b, "@"));
+    assert_eq!(w.head(&b, "review/b"), tip);
+    assert!(w.ok(&b, &["status"]).contains("nothing to commit"));
+}
+
+/// `--abort` at a stop that followed a move puts both paths back.
+#[test]
+fn abort_after_a_follow_puts_back_both_paths() {
+    let w = world();
+    let (a, b) = stacked(&w);
+    moved_on_main(&w, &a);
+    let (before, tip, refs) = (files(&b), w.head(&b, "@"), w.refs(&b));
+    let all = exits(&w.run(&b, &["restack"]), 5, "stopped at");
+    assert!(all.contains("F f.txt -> g.txt"), "{all}");
+    exits(
+        &w.run(&b, &["restack", "--abort"]),
+        0,
+        "Gave up the restack of review/b",
+    );
+    assert_eq!(files(&b), before);
+    assert_eq!(w.head(&b, "@"), tip);
+    assert_eq!(w.target(&b), "review/b");
+    assert_eq!(w.refs(&b), refs);
 }
 
 #[test]
