@@ -542,7 +542,8 @@ version made from it. An incomplete answer says where it stopped in
 `cut` (`walk_limit` or `too_large`). A replay estimated past 16 MiB reserves its
 estimate from `--blame-memory`: a detached blame waits for room, giving its
 read permit back while it does, and an inline blame, a line-log page or
-the warmer is refused or skips instead. A window's diffs run in groups
+the warmer is refused or skips instead; the warmer asks for room from the
+sizes before it reads a pair. A window's diffs run in groups
 that fit what the estimate allowed, counted from the texts once read.
 
 **Long blames** ([ADR 0078](adr/0078-blame-checkpoints-and-detached-blames.md)).
@@ -1329,6 +1330,10 @@ In a sparse working copy, a merge, pick or land resolution that stops on a
 conflict leaves its clean changes outside the prefixes off disk; the commit
 that ends it asks the server for them again by the recorded ids and adds
 them (`outside.rs`, [ADR 0145](adr/0145-sparse-merges-carry-changes-outside.md)).
+Untracked files outside a sparse copy's prefixes are never committed;
+`status` lists them and `commit` counts them, from one bounded walk
+(`status::untracked_outside`) under the root ignore files, read from the
+base when they are not on disk.
 Conflicts with no text merge (binary, delete versus modify) keep the local
 version and are recorded in `state.unresolved`; they block the same way until
 `leep resolve PATH` or `leep restore PATH` clears them. If the

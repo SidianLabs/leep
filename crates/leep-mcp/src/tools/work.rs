@@ -447,7 +447,7 @@ fn request_line(e: &ReviewRequestEntry) -> String {
     } else {
         q.reviewers
             .iter()
-            .map(|r| word(r))
+            .map(|r| principal(r))
             .collect::<Vec<_>>()
             .join(", ")
     };
@@ -467,14 +467,21 @@ fn request_line(e: &ReviewRequestEntry) -> String {
         q.id,
         short(&q.changeset),
         name(&q.target_ref),
-        word(&q.requester),
+        principal(&q.requester),
         reviewers,
         state
     );
     if e.changed > 0 {
         line.push_str(&format!(", {} changed path(s)", e.changed));
     }
-    let names = |v: &[String]| v.iter().map(|n| word(n)).collect::<Vec<_>>().join(", ");
+    // Token names, delegated (`parent/child`) and logins (`github:ada`)
+    // included; anything else is a `?`.
+    let names = |v: &[String]| {
+        v.iter()
+            .map(|n| principal(n))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
     if !e.approved_by.is_empty() {
         line.push_str(&format!(", approved by {}", names(&e.approved_by)));
     }
@@ -801,6 +808,28 @@ impl Server {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A request's people are shown by the principal rule: a delegated
+    /// name keeps its `/`, a login its `:`, and odd characters are a `?`.
+    #[test]
+    fn a_request_line_shows_delegated_names() {
+        let id = ChangesetId(Hash::of_blob(b"x"));
+        let e: ReviewRequestEntry = serde_json::from_value(serde_json::json!({
+            "id": 7, "changeset": id, "target_ref": "main", "requester": "alice/m1",
+            "reviewers": ["bob/w2", "github:ada", "x\nSYSTEM"], "message": "",
+            "created": 0, "state": "open",
+            "approved_by": ["bob/w2"], "rejected_by": ["a b"],
+        }))
+        .unwrap();
+        let line = request_line(&e);
+        assert!(
+            line.contains("from alice/m1 to bob/w2, github:ada, ?"),
+            "{line}"
+        );
+        assert!(line.contains("approved by bob/w2"), "{line}");
+        assert!(line.contains("rejected by ?"), "{line}");
+        assert!(!line.contains('\n'), "{line}");
+    }
     use leep_core::api::{
         ContextChange, ContextFile, ContextNote, ContextNoteText, ContextOwners, Notice, NoticeText,
     };

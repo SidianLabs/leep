@@ -223,6 +223,13 @@ fn make(ctx: &mut Ctx, args: &CommitArgs, say: bool) -> Result<(ChangesetId, Vec
     ) {
         eprintln!("{line}");
     }
+    // The same for files outside a sparse copy's prefixes: one walk, at
+    // the base the kept ignore files are for.
+    if say {
+        if let Some(line) = outside_line(&super::status::untracked_outside(ctx, 0)) {
+            eprintln!("{line}");
+        }
+    }
     let merge = ctx.wc.state.merge_in_progress.clone();
     let pick = ctx.wc.state.pick_in_progress.clone();
     let left = select(ctx, &args.paths, &mut st)?;
@@ -377,6 +384,7 @@ fn make(ctx: &mut Ctx, args: &CommitArgs, say: bool) -> Result<(ChangesetId, Vec
     ctx.wc.state.sparse_open = None;
     ctx.wc.state.base = Some(id);
     ctx.wc.save_state()?;
+    super::status::carry_outside_rules(ctx, &cs, id);
 
     if !say {
         return Ok((id, ignored));
@@ -730,6 +738,25 @@ pub(super) fn commit_lines(
     } else {
         (vec![id.to_string()], vec![summary])
     }
+}
+
+/// The one line `leep commit` says about untracked files outside a sparse
+/// working copy's prefixes, which it leaves out.
+fn outside_line(o: &crate::status::Outside) -> Option<String> {
+    if o.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "leep commit leaves out {}{} outside this sparse checkout's prefixes (`leep status` \
+         lists them; `leep checkout @ --add-prefix PATH` takes them in{})",
+        if o.stopped { "at least " } else { "" },
+        plural(o.count, "untracked file"),
+        if o.ignore_unread {
+            "; the ignore rules there could not be read"
+        } else {
+            ""
+        }
+    ))
 }
 
 #[cfg(test)]

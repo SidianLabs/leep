@@ -363,6 +363,28 @@ impl BlameMemory {
         }
     }
 
+    /// Make what `held` covers at least `need`, taking only what is free
+    /// now; false if it is not. Nothing held covers a small replay, and a
+    /// weight of the whole budget covers anything (it runs alone).
+    pub(crate) fn top_up(&self, need: u64, held: &mut Vec<Weight>) -> bool {
+        let have: u64 = held.iter().map(|w| w.bytes).sum();
+        let covers = match have {
+            0 => crate::blame_follow::SMALL_REPLAY,
+            h if h >= self.units as u64 * 1024 => u64::MAX,
+            h => h,
+        };
+        if need <= covers {
+            return true;
+        }
+        match self.try_reserve(need - have) {
+            Some(w) => {
+                held.push(w);
+                true
+            }
+            None => false,
+        }
+    }
+
     /// `bytes` now, or `None`.
     pub(crate) fn try_reserve(&self, bytes: u64) -> Option<Weight> {
         let p = self

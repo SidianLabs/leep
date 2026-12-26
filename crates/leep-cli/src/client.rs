@@ -2019,15 +2019,45 @@ impl Client {
     /// the server says it is larger than `max` bytes and cut off past `max`
     /// when it does not say: `None` for such a file.
     pub fn file_within(&self, id: &ChangesetId, path: &str, max: usize) -> Result<Option<Vec<u8>>> {
+        Ok(self
+            .file_quick(id, path, max, None)?
+            .map(|(bytes, _)| bytes))
+    }
+
+    /// [`Client::file_within`], with the kind the server names; with
+    /// `within`, asked once, as [`Client::notes_on`] is, and given up after
+    /// that long.
+    pub fn file_quick(
+        &self,
+        id: &ChangesetId,
+        path: &str,
+        max: usize,
+        within: Option<Duration>,
+    ) -> Result<Option<(Vec<u8>, Option<FileKind>)>> {
         use std::io::Read;
-        let resp = self.send(
-            self.http
-                .get(self.url(&format!("/v1/file/{id}")))
-                .query(&[("path", path)]),
-        )?;
+        let req = self
+            .http
+            .get(self.url(&format!("/v1/file/{id}")))
+            .query(&[("path", path)]);
+        let resp = match within {
+            None => self.send(req)?,
+            Some(t) => {
+                self.skip_if_refused()?;
+                let resp = self.send_once(self.named(req).timeout(t))?;
+                if !resp.status().is_success() {
+                    return Err(self.error_from(resp));
+                }
+                resp
+            }
+        };
         if resp.content_length().is_some_and(|n| n > max as u64) {
             return Ok(None);
         }
+        let kind = resp
+            .headers()
+            .get("x-leep-kind")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| serde_json::from_value(serde_json::Value::String(s.to_string())).ok());
         let mut bytes = Vec::new();
         resp.take(max as u64 + 1)
             .read_to_end(&mut bytes)
@@ -2037,7 +2067,7 @@ impl Client {
                     leep_core::redact::text(&e.to_string())
                 ))
             })?;
-        Ok((bytes.len() <= max).then_some(bytes))
+        Ok((bytes.len() <= max).then_some((bytes, kind)))
     }
 
     pub fn log(&self, id: &ChangesetId, q: &LogQuery) -> Result<LogResponse> {

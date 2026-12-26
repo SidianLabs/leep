@@ -304,6 +304,8 @@ pub struct Data {
     pub no_whoami: bool,
     /// Answer `GET /v1/merge-base` 500.
     pub fail_merge_base: bool,
+    /// Answer `GET /v1/file/{id}` 500.
+    pub fail_file_reads: bool,
 }
 
 pub type Shared = Arc<Mutex<Data>>;
@@ -1395,6 +1397,9 @@ async fn file(
         .map_err(|_| err(StatusCode::BAD_REQUEST, "bad id"))?;
     let mut d = s.lock().unwrap();
     record(&mut d, "file", &raw);
+    if d.fail_file_reads {
+        return Err(err(StatusCode::INTERNAL_SERVER_ERROR, "file read failed"));
+    }
     let path = q.get("path").map(String::as_str).unwrap_or("");
     let missing = || err(StatusCode::NOT_FOUND, "no such file");
     let f = d
