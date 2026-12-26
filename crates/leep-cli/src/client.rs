@@ -1923,6 +1923,31 @@ impl Client {
         Ok((bytes.to_vec(), kind))
     }
 
+    /// [`Client::file`] of a file read whole into memory, refused unread when
+    /// the server says it is larger than `max` bytes and cut off past `max`
+    /// when it does not say: `None` for such a file.
+    pub fn file_within(&self, id: &ChangesetId, path: &str, max: usize) -> Result<Option<Vec<u8>>> {
+        use std::io::Read;
+        let resp = self.send(
+            self.http
+                .get(self.url(&format!("/v1/file/{id}")))
+                .query(&[("path", path)]),
+        )?;
+        if resp.content_length().is_some_and(|n| n > max as u64) {
+            return Ok(None);
+        }
+        let mut bytes = Vec::new();
+        resp.take(max as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| {
+                CliError::server(format!(
+                    "download failed: {}",
+                    leep_core::redact::text(&e.to_string())
+                ))
+            })?;
+        Ok((bytes.len() <= max).then_some(bytes))
+    }
+
     pub fn log(&self, id: &ChangesetId, q: &LogQuery) -> Result<LogResponse> {
         Ok(self.log_at(&id.to_string(), q)?.0)
     }

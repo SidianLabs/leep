@@ -1296,7 +1296,10 @@ builds the target's files from that record and one `GET /v1/diff` from the
 base, and uses them only if their root tree, hashed by the client
 (`tree_hash.rs`), is the target's `root_tree`; anything else, and every
 sparse checkout, lists the target's files as before
-([ADR 0137](adr/0137-moves-list-by-a-proven-diff.md)). A plain checkout (`materialize.rs`)
+([ADR 0137](adr/0137-moves-list-by-a-proven-diff.md)). A copy that
+follows a profile in `.leepprofiles` (`profiles.rs`) works its prefixes out
+again from the target's file before such a move (ADR 0124, "Named sparse
+profiles"). A plain checkout (`materialize.rs`)
 fetches every blob before its first write and names its target in
 `materializing` until the base is recorded, so a run cut off part-way blocks
 `status` and `commit` until it is run again. `sync` with local changes and

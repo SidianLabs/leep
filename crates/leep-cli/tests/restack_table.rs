@@ -711,6 +711,7 @@ fn one_case(c: Case, n: &mut Count) {
     }
     let stop = w.tmp.path().join("stop");
     let init = InitArgs {
+        profile: None,
         target_ref: "review/b".into(),
         prefixes: vec![],
         dir: Some(stop.clone()),
@@ -1103,6 +1104,7 @@ fn a_sparse_restack_stops_and_goes_on_as_a_full_one() {
                 } else {
                     vec![]
                 },
+                profile: None,
                 dir: Some(dir.clone()),
             };
             let cache = Cache::new(w.cache.path());
@@ -1162,6 +1164,7 @@ fn a_stop_cut_off_before_its_first_write_names_only_the_restack_abort() {
         let w = world(c);
         let dir = w.tmp.path().join("wc");
         let init = InitArgs {
+            profile: None,
             target_ref: "review/b".into(),
             prefixes: vec![],
             dir: Some(dir.clone()),
@@ -1289,6 +1292,7 @@ fn blocked(w: &World, c: Case, n: &mut Count) {
     let what = format!("{c:?} blocked");
     let dir = w.tmp.path().join("blocked");
     let init = InitArgs {
+        profile: None,
         target_ref: "review/b".into(),
         prefixes: vec![],
         dir: Some(dir.clone()),
