@@ -278,6 +278,12 @@ impl Server {
                         size,
                     }
                 }
+                // Already gone at `onto` (the ref deleted or moved it): the
+                // delete asks for what is there, so the path is left out.
+                FileChange::Delete if self.existing_kind(Some(pending.onto), &path)?.is_none() => {
+                    changes.remove(&path);
+                    continue;
+                }
                 other => other,
             };
             changes.insert(path, change);

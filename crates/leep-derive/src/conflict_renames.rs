@@ -50,7 +50,8 @@ struct Found {
     to: RepoPath,
     similarity: u8,
     exact: bool,
-    also: u32,
+    /// Other files that side added with the same content and kind.
+    also: Vec<RepoPath>,
 }
 
 impl Repo {
@@ -110,7 +111,11 @@ impl Repo {
                             to: f.to.clone(),
                             similarity: f.similarity,
                             exact: f.exact,
-                            also: f.also,
+                            also: f
+                                .also
+                                .iter()
+                                .filter(|p| may_read(principal, ReadAt::Changeset(at), p.as_str()))
+                                .count() as u32,
                         });
                     }
                     // A target the caller may not read is not named, and
@@ -151,8 +156,9 @@ impl Repo {
                 (Some(b), true) => added
                     .iter()
                     .filter(|a| a.path != r.to && a.content == b.content && a.kind == b.kind)
-                    .count() as u32,
-                _ => 0,
+                    .map(|a| a.path.clone())
+                    .collect(),
+                _ => Vec::new(),
             };
             found.insert(
                 c.path.clone(),

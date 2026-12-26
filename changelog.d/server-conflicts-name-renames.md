@@ -13,3 +13,6 @@
   left there, since that drops one side's change; anything written,
   deleted or brought back there since goes through as before. A refusal
   marks none of the paths named.
+- **Fixed.** `leep_resolve_and_land` takes `delete: true` for a
+  conflicting path the ref has already deleted or moved, instead of
+  failing with "delete of absent path".

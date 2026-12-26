@@ -526,7 +526,8 @@ the change belongs in `renamed.to`: send that file's new content and
 resolve the conflicting path in the same call, normally with
 `delete: true`. A resolution replaces the whole file, so start from
 `renamed.to`'s present content at `onto` (`leep_read_file`), not from
-the agent's own old copy. The MCP server
+the agent's own old copy. `delete: true` for a path `onto` no longer
+has (the ref moved or deleted it) leaves it deleted. The MCP server
 remembers the rest from the conflict: the server's `clean` changes, relative
 to `onto`, for every path that merged cleanly (including paths both sides
 changed in different places, whose merged text keeps the other side's

@@ -133,6 +133,20 @@ async fn a_copy_beside_the_move_is_counted() {
     let conflicts = merge_conflicts(&r, ours, theirs).await;
     let named = only(&conflicts, "a.txt").renamed.clone().unwrap();
     assert_eq!((named.to.as_str(), named.also), ("b.txt", 1));
+
+    // A copy the caller may not read is not counted.
+    let who = "renames-test-no-copy";
+    crate::reads::refuse_in_tests(who, "c.txt");
+    let conflicts = match r
+        .merge_by(merge_req(ours, theirs), Some(who))
+        .await
+        .unwrap()
+    {
+        MergeResponse::Conflicts { conflicts, .. } => conflicts,
+        MergeResponse::Merged { .. } => panic!("expected conflicts"),
+    };
+    let named = only(&conflicts, "a.txt").renamed.clone().unwrap();
+    assert_eq!((named.to.as_str(), named.also), ("b.txt", 0));
 }
 
 /// A folder moved on one side and every file in it edited on the other:
@@ -394,5 +408,51 @@ async fn a_rebase_names_where_the_file_went() {
     assert_eq!(
         only(&conflicts, "a.txt").renamed.as_ref().unwrap().to,
         rp("b.txt")
+    );
+}
+
+/// The target passes `may_read` like any path in the answer: a caller who
+/// may not read it is told nothing about it, not even that a search ran
+/// short, and another caller still gets the name.
+#[tokio::test]
+async fn a_target_the_caller_may_not_read_is_not_named() {
+    let who = "renames-test-no-target";
+    crate::reads::refuse_in_tests(who, "d/b.txt");
+    let r = repo();
+    let base = commit(&r, &[], &[("d/a.txt", Some(TEXT))], "base").await;
+    let ours = commit(
+        &r,
+        &[base],
+        &[("d/a.txt", None), ("d/b.txt", Some(TEXT))],
+        "move",
+    )
+    .await;
+    let theirs = commit(&r, &[base], &[("d/a.txt", Some(&edited()))], "edit").await;
+    let conflicts = match r
+        .merge_by(merge_req(ours, theirs), Some(who))
+        .await
+        .unwrap()
+    {
+        MergeResponse::Conflicts { conflicts, .. } => conflicts,
+        MergeResponse::Merged { .. } => panic!("expected conflicts"),
+    };
+    let c = only(&conflicts, "d/a.txt");
+    assert!(c.renamed.is_none() && !c.rename_unsearched, "{c:?}");
+    let conflicts = match r
+        .merge_by(merge_req(ours, theirs), Some("renames-test-reader"))
+        .await
+        .unwrap()
+    {
+        MergeResponse::Conflicts { conflicts, .. } => conflicts,
+        MergeResponse::Merged { .. } => panic!("expected conflicts"),
+    };
+    assert_eq!(
+        only(&conflicts, "d/a.txt")
+            .renamed
+            .as_ref()
+            .unwrap()
+            .to
+            .as_str(),
+        "d/b.txt"
     );
 }

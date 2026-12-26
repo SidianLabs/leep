@@ -1106,7 +1106,8 @@ impl Repo {
             // Not admitted: counted by the admission metric alone.
             Settled::Answered(result @ Err(Error::Refused { .. })) => Some((result, stats.facts)),
             Settled::Answered(result) => {
-                let result = self.name_land_renames(cs, target_ref, actor, result).await;
+                // Boxed: the search must not grow every land's future.
+                let result = Box::pin(self.name_land_renames(cs, target_ref, actor, result)).await;
                 stats.record(&result, started.elapsed());
                 Some((result, stats.facts))
             }
@@ -1118,7 +1119,7 @@ impl Repo {
     /// (ADR 0147). Run once the land has answered, outside its queue, so a
     /// busy ref neither waits for it nor runs it per attempt; the stack is
     /// collected again for its fork.
-    async fn name_land_renames(
+    pub(crate) async fn name_land_renames(
         &self,
         cs: ChangesetId,
         target_ref: &str,

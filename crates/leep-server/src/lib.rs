@@ -2382,8 +2382,15 @@ async fn land_check(
         return Ok(refused);
     }
     let create = land.create.unwrap_or(true);
+    let principal = who.as_ref().map(|p| p.name.as_str());
     let (resp, facts) = check
-        .facts(land.changeset, &land.target_ref, create, land.land_id)
+        .facts_by(
+            land.changeset,
+            &land.target_ref,
+            create,
+            land.land_id,
+            principal,
+        )
         .await;
     let mut answer = leep_core::api::LandAnswer {
         answer: resp?,

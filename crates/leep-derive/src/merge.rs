@@ -681,13 +681,13 @@ impl Repo {
                     },
                 })
             };
-            self.name_conflict_renames(
+            Box::pin(self.name_conflict_renames(
                 &mut conflicts,
                 merged,
                 &[ours, theirs],
                 principal,
                 RENAME_BUDGET,
-            )
+            ))
             .await;
             return Ok(MergeResponse::Conflicts {
                 conflicts,
@@ -844,13 +844,13 @@ impl Repo {
                 },
             })
         };
-        self.name_conflict_renames(
+        Box::pin(self.name_conflict_renames(
             &mut conflicts,
             merged,
             &[cs, onto],
             principal,
             RENAME_BUDGET,
-        )
+        ))
         .await;
         Ok(RebaseResponse::Conflicts { conflicts, clean })
     }

@@ -31,8 +31,10 @@ Step 1 (built):
   a conflict, not per replay attempt, and outside its land slot and any
   database connection. One budget covers all of it, reads included; a
   search that fails or runs out answers the conflict without a name and
-  sets `rename_unsearched`, never an error. The target is checked with the
-  caller's read access like any path in the answer.
+  sets `rename_unsearched`, never an error. `POST /v1/land/check` names
+  them the same way, since its answer must be the land's. The target, and
+  each file `also` counts, is checked with the caller's read access like
+  any path in the answer.
 - The server still refuses and names the file; it does not move the
   change. CLAUDE.md forbids resolving conflicts silently on the server,
   and a change written at a path it was not made at would be judged, and
