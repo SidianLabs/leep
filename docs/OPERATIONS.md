@@ -2879,9 +2879,10 @@ room waits, giving its `blame` read permit back while it does; an inline
 one, a line-log page and the warmer do not wait: the first two are refused
 with the class's 503, the warmer skips, asking before it reads either
 text. A wait ends with 503 when nobody waits for the blame any more or the
-server stops. A `verify` run in the server's process recomputes blames
-within the same budget, behind every blame; `leep-server verify`
-and the backup checks run in a process of their own without one. Watch
+server stops. `verify` recomputes one blame at a time in its own process
+and without a budget, bounded by the limits and the windows; if it ever
+runs inside the server, it needs the budget and must not queue in front of
+requests. Watch
 `leep_blame_memory_reserved_bytes` against `leep_blame_memory_budget_bytes`
 and `leep_blame_memory_waits_total`; refusals count in
 `leep_read_class_shed_total{class="blame"}`. Raise the budget on a host

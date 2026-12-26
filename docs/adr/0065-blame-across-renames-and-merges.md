@@ -219,16 +219,10 @@ answers computed the old way must not be served for the new semantics.
     no room at once. A line-log page (ADR 0144) reserves its estimate once,
     after its graph, and is refused with the class's `503` when there is
     no room, so it never holds weight while waiting for more.
-  - **verify waits behind every blame.** `verify` recomputes blame rows
-    in a repository of its own, which takes the caller's budget: the
-    server's, where both run in one process. Its replays wait outside the
-    semaphore's queue, as a queued waiter takes the memory given back
-    before anyone else may: each time a reservation is given back it
-    tries again, so it takes room only when it is free and no blame is
-    queued. While it waits it holds no reservation, no place in the
-    queue, no `blame` read permit and no flight slot (it is not a
-    request); the server stopping ends the wait. A steady stream of
-    blames can keep it waiting, which a background check may.
+  - **verify recomputes without a budget.** `verify` recomputes one
+    blame at a time, in a process of its own and without a budget,
+    bounded by the limits and the windows; if it ever runs inside the
+    server, it needs the budget and must not queue in front of requests.
   - Refusals count in `leep_read_class_shed_total{class="blame"}`; waits
     in `leep_blame_memory_waits_total`; the budget and what is reserved
     are the gauges `leep_blame_memory_budget_bytes` and

@@ -543,9 +543,7 @@ version made from it. An incomplete answer says where it stopped in
 estimate from `--blame-memory`: a detached blame waits for room, giving its
 read permit back while it does, and an inline blame, a line-log page or
 the warmer is refused or skips instead; the warmer asks for room from the
-sizes before it reads a pair. `verify`'s recomputations share the budget of
-the process they run in and wait outside the queue, behind every blame.
-A window's diffs run in groups
+sizes before it reads a pair. A window's diffs run in groups
 that fit what the estimate allowed, counted from the texts once read.
 
 **Long blames** ([ADR 0078](adr/0078-blame-checkpoints-and-detached-blames.md)).

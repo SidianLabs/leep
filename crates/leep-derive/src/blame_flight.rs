@@ -286,7 +286,7 @@ impl Drop for WaitingOn {
 }
 
 /// How a replay that needs memory the budget has not free waits for it.
-/// A replay with none queues, and ends only at shutdown.
+/// A replay with neither waits, and ends only at shutdown.
 pub(crate) enum Waiting {
     /// A detached blame (ADR 0078): once queued for memory it gives its
     /// read-class permit back, so blames waiting for memory do not fill
@@ -300,12 +300,6 @@ pub(crate) enum Waiting {
     /// is refused with the class's 503 rather than wait, as waiting would
     /// hold its permit and fill the class again.
     Inline,
-    /// verify's recomputations, which share a server's budget when run in
-    /// its process: they wait outside the semaphore's queue and take room
-    /// only when it is free and no blame is queued, as a queued waiter
-    /// gathers the memory given back before anyone else may take it. The
-    /// wait ends when the server stops.
-    Background,
 }
 
 /// Memory blame replays may reserve at once (`--blame-memory`, ADR 0065),
@@ -316,24 +310,19 @@ pub(crate) struct BlameMemory {
     units: u32,
     stopping: AtomicBool,
     stop: Notify,
-    /// Replays waiting for room now, queued or in the background.
+    /// Replays queued for room now.
     queued: AtomicUsize,
-    /// Told whenever a [`Weight`] is given back, for background waits.
-    freed: Arc<Notify>,
 }
 
 /// Memory reserved for one replay, given back when dropped.
 pub(crate) struct Weight {
-    permit: Option<OwnedSemaphorePermit>,
+    _permit: OwnedSemaphorePermit,
     bytes: u64,
-    freed: Arc<Notify>,
 }
 
 impl Drop for Weight {
     fn drop(&mut self) {
         metrics::gauge!("leep_blame_memory_reserved_bytes").decrement(self.bytes as f64);
-        drop(self.permit.take());
-        self.freed.notify_waiters();
     }
 }
 
@@ -356,7 +345,6 @@ impl BlameMemory {
             stopping: AtomicBool::new(false),
             stop: Notify::new(),
             queued: AtomicUsize::new(0),
-            freed: Arc::new(Notify::new()),
         }
     }
 
@@ -370,9 +358,8 @@ impl BlameMemory {
         let bytes = permit.num_permits() as u64 * 1024;
         metrics::gauge!("leep_blame_memory_reserved_bytes").increment(bytes as f64);
         Weight {
-            permit: Some(permit),
+            _permit: permit,
             bytes,
-            freed: self.freed.clone(),
         }
     }
 
@@ -450,39 +437,12 @@ impl BlameMemory {
     }
 }
 
-/// A [`Waiting::Background`] wait: try again each time memory is given
-/// back, holding no place in the queue meanwhile.
-async fn background(mem: &BlameMemory, bytes: u64) -> Result<Weight> {
-    metrics::counter!("leep_blame_memory_waits_total").increment(1);
-    mem.queued.fetch_add(1, Ordering::SeqCst);
-    let got = loop {
-        let freed = mem.freed.notified();
-        tokio::pin!(freed);
-        // Told of every give-back from here on, so none is missed between
-        // the try and the wait.
-        freed.as_mut().enable();
-        if mem.stopping.load(Ordering::SeqCst) {
-            break Err(mem.refusal(NO_MEMORY_IN_TIME));
-        }
-        if let Some(w) = mem.try_reserve(bytes) {
-            break Ok(w);
-        }
-        tokio::select! {
-            _ = &mut freed => {}
-            _ = mem.stopped() => break Err(mem.refusal(NO_MEMORY_IN_TIME)),
-        }
-    };
-    mem.queued.fetch_sub(1, Ordering::SeqCst);
-    got
-}
-
 impl Repo {
     /// Reserve `bytes` of [`Repo::blame_memory`] for a replay, as its
     /// [`Waiting`] says: at once if they are free; else a detached blame
     /// queues, gives its permit back and waits, an inline one is refused,
     /// and any other waits. A wait ends with a refusal when the server
-    /// stops or nobody waits for the blame any more. A background one waits
-    /// outside the queue ([`Waiting::Background`]). `None` without a
+    /// stops or nobody waits for the blame any more. `None` without a
     /// budget.
     pub(crate) async fn reserve_replay(&self, bytes: u64) -> Result<Option<Weight>> {
         let Some(mem) = &self.blame_memory else {
@@ -491,12 +451,8 @@ impl Repo {
         if let Some(w) = mem.try_reserve(bytes) {
             return Ok(Some(w));
         }
-        match self.blame_wait.as_deref() {
-            Some(Waiting::Inline) => {
-                return Err(mem.refusal("the blame memory budget has no room for this blame now"))
-            }
-            Some(Waiting::Background) => return background(mem, bytes).await.map(Some),
-            _ => {}
+        if matches!(self.blame_wait.as_deref(), Some(Waiting::Inline)) {
+            return Err(mem.refusal("the blame memory budget has no room for this blame now"));
         }
         let fut = mem.sem.clone().acquire_many_owned(mem.units_of(bytes));
         tokio::pin!(fut);
@@ -549,9 +505,8 @@ impl Repo {
         }
     }
 
-    /// Blame replays waiting for room in the memory budget now, queued or
-    /// in the background (for tests that must wait for a blame to be
-    /// waiting).
+    /// Blame replays queued for room in the memory budget now (for tests
+    /// that must wait for a blame to be waiting).
     #[doc(hidden)]
     pub fn blame_memory_queued(&self) -> usize {
         self.blame_memory

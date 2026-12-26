@@ -392,14 +392,9 @@ pub async fn verify(
     let shadow_blobs = ShadowBlobs::new(repo.blobs().clone());
     // The caller's cache budget: an operator who bounds a server's caches
     // bounds its verify too.
-    let mut shadow = Repo::new(shadow_blobs.clone(), shadow_meta.clone())
+    let shadow = Repo::new(shadow_blobs.clone(), shadow_meta.clone())
         .with_cache_budget(repo.cache_budget)
         .without_root_cache();
-    // The caller's blame memory budget too, the same one where verify runs
-    // in a server's process: its recomputations wait for room in the
-    // background, behind every blame (ADR 0065).
-    shadow.blame_memory = repo.blame_memory.clone();
-    shadow.blame_wait = Some(Arc::new(crate::blame_flight::Waiting::Background));
     shadow.log_filter.copy_side_budget(&repo.log_filter);
     let mut v = Verifier {
         repo,
