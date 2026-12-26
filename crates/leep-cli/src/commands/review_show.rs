@@ -14,7 +14,7 @@ use leep_core::ChangesetId;
 use serde::Serialize;
 
 use super::diff::{diff_items, Item, PathFilter};
-use super::review::{path_state, status_lines_with};
+use super::review::{path_state, status_parts};
 use super::review_range::Range;
 use super::review_request::entry_lines;
 use super::{print_json, Ctx, Remote};
@@ -122,7 +122,17 @@ pub(crate) fn resolve_request_or_rev(
             }
             Ok((cs, Some(e)))
         }
-        None => Ok((r.resolve(id)?, None)),
+        None => r.resolve(id).map(|cs| (cs, None)).map_err(|e| {
+            // Bare digits that are neither: say the request first, since
+            // that is what a number in the inbox's list looks like.
+            match request_number(id) {
+                Some((n, false)) if e.kind() == ErrorKind::NotFound => CliError::not_found(
+                    format!("there is no review request #{n}, and no changeset or revision {id}"),
+                )
+                .with_hint("`leep review inbox` lists the requests waiting for you"),
+                _ => e,
+            }
+        }),
     }
 }
 
@@ -427,8 +437,8 @@ pub fn show_lines(
     out.push(String::new());
     // The status as `review status` says it, with each path's stat and
     // carry rule beside it.
-    let lines = status_lines_with(st, None, reasons);
-    out.push(lines[0].clone());
+    let (top, tail) = status_parts(st, None, reasons);
+    out.extend(top);
     // Measured as shown, escaped, so the columns line up.
     let width = st
         .paths
@@ -452,8 +462,8 @@ pub fn show_lines(
     if st.paths.is_empty() {
         out.push("  (no changed paths)".into());
     }
-    // The origin, refusal and diff lines of `review status`.
-    out.extend(lines.into_iter().skip(1 + st.paths.len().max(1)));
+    // The reason, origin, refusal and diff lines of `review status`.
+    out.extend(tail);
     let (added, removed): (usize, usize) = stat
         .iter()
         .map(|s| (s.added.unwrap_or(0), s.removed.unwrap_or(0)))

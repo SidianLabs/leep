@@ -67,30 +67,19 @@ pub fn run_with(
     // Ask first so an unreachable server does not leave a half-made `.leep`.
     let head = head_of(&client, &args.target_ref)?;
     let dir = args.dir.clone().unwrap_or_else(|| PathBuf::from("."));
-    let (prefixes, extra) = match (&args.profile, head) {
-        (None, _) => (args.prefixes.clone(), Vec::new()),
-        (Some(name), Some(at)) => {
-            let extra = args
-                .prefixes
-                .iter()
-                .map(|p| normalize_prefix(p))
-                .collect::<Result<Vec<_>>>()?;
-            let paths = crate::profiles::prefixes_at(&client, &at, name, &extra)?;
-            (paths, extra)
-        }
-        (Some(_), None) => {
-            return Err(CliError::user(format!(
-                "ref {} does not exist yet, so it has no profiles",
-                args.target_ref
-            )))
-        }
-    };
+    let (prefixes, follow) = profile_paths(
+        &client,
+        &args.target_ref,
+        head,
+        args.profile.as_deref(),
+        &args.prefixes,
+    )?;
     let made = make(
         client,
         server,
         &args.target_ref,
         &prefixes,
-        (args.profile.clone(), extra),
+        follow,
         &dir,
         token.filter(|_| store_token),
         cache,
@@ -118,6 +107,33 @@ pub fn run_with(
         ),
     }
     Ok((made.ctx, 0))
+}
+
+/// The paths a new working copy checks out, and what it follows: with
+/// `profile`, that profile of the ref's `.leepprofiles` at `head` and
+/// `prefixes` kept beside it; else `prefixes` alone. Shared by `init` and
+/// `clone`; asked before anything is written.
+pub(crate) fn profile_paths(
+    client: &Client,
+    target_ref: &str,
+    head: Option<ChangesetId>,
+    profile: Option<&str>,
+    prefixes: &[String],
+) -> Result<(Vec<String>, Follow)> {
+    match (profile, head) {
+        (None, _) => Ok((prefixes.to_vec(), (None, Vec::new()))),
+        (Some(name), Some(at)) => {
+            let extra = prefixes
+                .iter()
+                .map(|p| normalize_prefix(p))
+                .collect::<Result<Vec<_>>>()?;
+            let paths = crate::profiles::prefixes_at(client, &at, name, &extra)?;
+            Ok((paths, (Some(name.to_string()), extra)))
+        }
+        (Some(_), None) => Err(CliError::user(format!(
+            "ref {target_ref} does not exist yet, so it has no profiles"
+        ))),
+    }
 }
 
 /// The head of `target_ref`, `None` when the ref does not exist yet (and

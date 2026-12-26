@@ -2687,6 +2687,19 @@ target). While it is set, a plain
 that rewrites the file drops it, which only lifts the refusal. Nothing is
 sent to the server.
 
+## Restack origin (optional client state field, no server change)
+
+`.leep/state.json` gains the optional `restacked_from`: `{branch, from,
+tip}`, the ref the last `leep restack` made, the ref it copied the
+commits of, and `from`'s tip then, set when the new ref is made. While the
+working copy's target is `branch` and the server says `from` is still at
+`tip`, a `review_ref` notice about `from` is left out of what is shown (a
+held one stays held). `tip` is optional; without it nothing is left out.
+`leep branch -d`/`-D` of either ref, and `leep branch` or `leep switch -c`
+making a branch of either name, clear the field. Absent means none; an
+older leep ignores it, and one that rewrites the file drops it, which only
+lets that notice through again. Nothing is sent to the server.
+
 ## Open sparse operations (optional client state fields, no server change)
 
 `.leep/state.json`'s `overlaying` gains the optional `sparse`, written by a
@@ -2709,6 +2722,23 @@ never commits the operation without the changes outside. This leep reads
 revert stored, so the commit asks the server with the same changeset.
 Absent (an older leep, or a cherry-pick), the commit uses `from`, and for
 a revert makes an equal inverse again.
+
+## Ignore files outside a sparse copy (new client file, no server change)
+
+In a sparse working copy, `leep status` and `leep commit` read the root
+`.gitignore` and `.leepignore` that lie outside the prefixes, and so are not
+on disk, from the server at the base, and keep them in
+`.leep/outside-ignore.json`, so later runs make no request until the base
+changes (a commit on that base, which cannot change them, carries them
+over). It is a cache: not an API, never sent to the server, ignored by an
+older CLI. A file that is missing, does not parse or names another base is
+read as absent; it is written atomically, and a failed write is ignored.
+It is a JSON object:
+
+| Key | Type | Meaning |
+|---|---|---|
+| `base` | changeset id | The base the files were read at. |
+| `files` | object | Each ignore file's name to its text, or `null` when the server said the base has none. A failed read is not kept. |
 
 ## Review overlap notices (new notice level, field and sub-path, ADR 0140)
 

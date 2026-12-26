@@ -98,6 +98,9 @@ pub struct Client {
     /// already this command; shared by clones, so a command says it once.
     busy_notes: bool,
     busy_noted: Arc<std::sync::atomic::AtomicBool>,
+    /// When the last "still waiting" line was said, shared by clones, so
+    /// requests in parallel say it once an interval between them.
+    wait_said: Arc<Mutex<Option<std::time::Instant>>>,
     /// [`ADMISSION_WAIT`], shorter in tests.
     admission_wait: Duration,
     /// In unit tests, where set: the pauses before retries, recorded
@@ -463,6 +466,38 @@ fn enc_segment(s: &str) -> String {
     enc(s).replace('/', "%2F")
 }
 
+/// Whether `s` in a URL path holds a `.` or `..` segment (split at `/`
+/// unless `one`). The URL parser takes those as moves, percent-encoded or
+/// not (`%2e%2e` too), so the request would go to another path: another
+/// ref, or no route at all, which answers as if a login were needed.
+fn dot_segment(s: &str, one: bool) -> bool {
+    let dot = |p: &str| p == "." || p == "..";
+    if one {
+        dot(s)
+    } else {
+        s.split('/').any(dot)
+    }
+}
+
+/// What the server says of a revision it does not know, for one that
+/// [`dot_segment`] keeps from being asked.
+fn no_such_revision(rev: &str) -> CliError {
+    CliError::not_found(format!("no such revision: {rev:?}"))
+}
+
+/// The server's answer for a ref that does not exist.
+fn no_ref(name: &str) -> RefResponse {
+    RefResponse {
+        name: name.to_string(),
+        target: None,
+    }
+}
+
+/// [`no_such_revision`] for a ref.
+fn no_such_ref(name: &str) -> CliError {
+    CliError::not_found(format!("no such ref: {name:?}"))
+}
+
 /// The changeset a revision resolved to, if the server says
 /// ([`RESOLVED_HEADER`]).
 fn resolved_of(resp: &Response) -> Option<ChangesetId> {
@@ -479,10 +514,12 @@ fn resolved_of(resp: &Response) -> Option<ChangesetId> {
 /// that long, so a long-running client (leep-mcp, the git mirror) does not
 /// send a request on a connection the server is closing.
 const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long a request may take, unless it sets its own.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
 
 fn http_builder() -> reqwest::blocking::ClientBuilder {
     Http::builder()
-        .timeout(Duration::from_secs(300))
+        .timeout(REQUEST_TIMEOUT)
         .pool_idle_timeout(POOL_IDLE_TIMEOUT)
         .redirect(crate::redirect::same_address_only())
 }
@@ -541,6 +578,7 @@ impl Client {
             refusal_retries: true,
             busy_notes: false,
             busy_noted: Arc::default(),
+            wait_said: Arc::default(),
             admission_wait: ADMISSION_WAIT,
             #[cfg(test)]
             pauses: None,
@@ -594,6 +632,32 @@ impl Client {
     pub fn with_busy_notes(mut self, yes: bool) -> Self {
         self.busy_notes = yes;
         self
+    }
+
+    /// While `req` has no answer, a line on stderr every [`WAIT_NOTE_EVERY`]:
+    /// a server that accepted the request and hangs is otherwise silent
+    /// until the timeout. Only where busy notes are said (never `--json`),
+    /// only on a terminal, and not for blob transfers, which show progress.
+    /// A request that asks the server to hold it (`wait`, a long poll) is
+    /// meant to wait that long: its lines start only after that.
+    fn wait_note(&self, req: &reqwest::blocking::Request) -> Option<WaitNote> {
+        use std::io::IsTerminal;
+        self.wait_note_on(req, std::io::stderr().is_terminal())
+    }
+
+    /// [`Client::wait_note`] with whether stderr is a terminal.
+    fn wait_note_on(&self, req: &reqwest::blocking::Request, terminal: bool) -> Option<WaitNote> {
+        if !self.busy_notes || req.url().path().contains("/v1/blobs") || !terminal {
+            return None;
+        }
+        let shown = self.shown.clone();
+        let limit = req.timeout().copied().unwrap_or(REQUEST_TIMEOUT);
+        Some(WaitNote::start(
+            asked_hold(req.url()),
+            WAIT_NOTE_EVERY,
+            self.wait_said.clone(),
+            move |waited| eprintln!("{}", wait_line(&shown, waited, limit)),
+        ))
     }
 
     /// One stderr line, the first time a command's read is refused and
@@ -895,7 +959,9 @@ impl Client {
             } else {
                 None
             };
+            let note = self.wait_note(&current);
             let r = http.execute(current);
+            drop(note);
             self.heard(&r);
             let resp = match (r, spare.as_ref()) {
                 (Err(e), Some(_)) if drops < DROPPED_RESENDS && dropped(&e) => {
@@ -1376,6 +1442,9 @@ impl Client {
     /// resolves (ADR 0082). A server from before that answers 400 for
     /// anything but a full id.
     pub fn get_changeset_at(&self, head: &str) -> Result<ChangesetInfo> {
+        if dot_segment(head, true) {
+            return Err(no_such_revision(head));
+        }
         self.json(
             self.http
                 .get(self.url(&format!("/v1/changesets/{}", enc_segment(head)))),
@@ -1434,6 +1503,21 @@ impl Client {
         )
     }
 
+    /// [`Client::review_status`] asked once, within `timeout`, without the
+    /// retries: for wording around a result already reached.
+    pub fn review_status_once(
+        &self,
+        id: &ChangesetId,
+        target_ref: &str,
+        timeout: Duration,
+    ) -> Result<ReviewStatusResponse> {
+        let req = self
+            .http
+            .get(self.url(&format!("/v1/changesets/{id}/review-status")))
+            .query(&[("ref", target_ref)]);
+        self.json_once(req, timeout)
+    }
+
     /// `POST /v1/changesets/{id}/checks` (ADR 0091): the poster is the token.
     pub fn post_check(
         &self,
@@ -1465,6 +1549,9 @@ impl Client {
 
     /// `GET /v1/refs/{name}/checks`: head, known-good ref and red state.
     pub fn ref_checks(&self, name: &str) -> Result<RefChecksResponse> {
+        if dot_segment(name, false) {
+            return Err(no_such_ref(name));
+        }
         self.json(
             self.http
                 .get(self.url(&format!("/v1/refs/{}/checks", enc(name)))),
@@ -1481,6 +1568,9 @@ impl Client {
         name: &str,
         timeout: Duration,
     ) -> Result<leep_core::api::ReviewOverlapsResponse> {
+        if dot_segment(name, false) {
+            return Err(no_such_ref(name));
+        }
         let req = self
             .http
             .get(self.url(&format!("/v1/refs/{}/overlaps", enc(name))));
@@ -1509,6 +1599,9 @@ impl Client {
         }
         if let Some(g) = good {
             query.push(("good", g.to_string()));
+        }
+        if dot_segment(name, false) {
+            return Err(no_such_ref(name));
         }
         self.json(
             self.http
@@ -1738,6 +1831,9 @@ impl Client {
 
     /// `DELETE /v1/agents/{name}`: revoke `name` and its descendants.
     pub fn revoke_agent(&self, name: &str) -> Result<crate::commands::agent::Revoked> {
+        if dot_segment(name, true) {
+            return Err(CliError::not_found(format!("no such agent: {name:?}")));
+        }
         self.json(
             self.http
                 .delete(self.url(&format!("/v1/agents/{}", enc_segment(name)))),
@@ -1749,7 +1845,20 @@ impl Client {
     }
 
     pub fn get_ref(&self, name: &str) -> Result<RefResponse> {
+        if dot_segment(name, false) {
+            return Ok(no_ref(name));
+        }
         self.json(self.http.get(self.url(&format!("/v1/refs/{}", enc(name)))))
+    }
+
+    /// [`Client::get_ref`] asked once, within `timeout`: for a check that
+    /// only filters what is printed and must not hold a command up.
+    pub fn get_ref_once(&self, name: &str, timeout: Duration) -> Result<RefResponse> {
+        if dot_segment(name, false) {
+            return Ok(no_ref(name));
+        }
+        let req = self.http.get(self.url(&format!("/v1/refs/{}", enc(name))));
+        self.json_once(req, timeout)
     }
 
     /// Ref log entries, newest first; `name = None` covers every ref and
@@ -1772,6 +1881,9 @@ impl Client {
         after: Option<&str>,
         limit: usize,
     ) -> Result<RefLogResponse> {
+        if let Some(n) = name.filter(|n| dot_segment(n, false)) {
+            return Err(no_such_ref(n));
+        }
         let url = match name {
             Some(n) => self.url(&format!("/v1/reflog/{}", enc(n))),
             None => self.url("/v1/reflog"),
@@ -1788,6 +1900,11 @@ impl Client {
 
     /// Compare-and-swap a ref. A lost race (409) is `ok: false`, not an error.
     pub fn cas_ref(&self, name: &str, req: &CasRefRequest) -> Result<CasRefResponse> {
+        if dot_segment(name, false) {
+            return Err(CliError::user(format!(
+                "ref name {name:?}: a part of it is `.` or `..`"
+            )));
+        }
         let resp = self.send_once(
             self.named(
                 self.http
@@ -1805,6 +1922,9 @@ impl Client {
     /// unpushed stack onto `onto` and move the ref once. A stale
     /// `expected_base` is a 409, reported as a `Conflict` error.
     pub fn rebase_onto(&self, name: &str, req: &RebaseOntoRequest) -> Result<RebaseOntoResponse> {
+        if dot_segment(name, false) {
+            return Err(no_such_ref(name));
+        }
         self.json(
             self.http
                 .post(self.url(&format!("/v1/refs/{}/rebase-onto", enc(name))))
@@ -1813,6 +1933,9 @@ impl Client {
     }
 
     pub fn resolve(&self, rev: &str) -> Result<ChangesetId> {
+        if dot_segment(rev, false) {
+            return Err(no_such_revision(rev));
+        }
         let r: ResolveResponse = self.json(
             self.http
                 .get(self.url(&format!("/v1/resolve/{}", enc(rev)))),
@@ -1854,6 +1977,9 @@ impl Client {
     /// The one changeset whose id starts with `prefix`. Several matches are
     /// an `Ambiguous` error carrying the candidates (ADR 0035).
     pub fn resolve_prefix(&self, prefix: &str) -> Result<ChangesetId> {
+        if dot_segment(prefix, false) {
+            return Err(no_such_revision(prefix));
+        }
         let r: ResolvePrefixResponse = self.json(
             self.http
                 .get(self.url(&format!("/v1/resolve-prefix/{}", enc(prefix)))),
@@ -1927,15 +2053,45 @@ impl Client {
     /// the server says it is larger than `max` bytes and cut off past `max`
     /// when it does not say: `None` for such a file.
     pub fn file_within(&self, id: &ChangesetId, path: &str, max: usize) -> Result<Option<Vec<u8>>> {
+        Ok(self
+            .file_quick(id, path, max, None)?
+            .map(|(bytes, _)| bytes))
+    }
+
+    /// [`Client::file_within`], with the kind the server names; with
+    /// `within`, asked once, as [`Client::notes_on`] is, and given up after
+    /// that long.
+    pub fn file_quick(
+        &self,
+        id: &ChangesetId,
+        path: &str,
+        max: usize,
+        within: Option<Duration>,
+    ) -> Result<Option<(Vec<u8>, Option<FileKind>)>> {
         use std::io::Read;
-        let resp = self.send(
-            self.http
-                .get(self.url(&format!("/v1/file/{id}")))
-                .query(&[("path", path)]),
-        )?;
+        let req = self
+            .http
+            .get(self.url(&format!("/v1/file/{id}")))
+            .query(&[("path", path)]);
+        let resp = match within {
+            None => self.send(req)?,
+            Some(t) => {
+                self.skip_if_refused()?;
+                let resp = self.send_once(self.named(req).timeout(t))?;
+                if !resp.status().is_success() {
+                    return Err(self.error_from(resp));
+                }
+                resp
+            }
+        };
         if resp.content_length().is_some_and(|n| n > max as u64) {
             return Ok(None);
         }
+        let kind = resp
+            .headers()
+            .get("x-leep-kind")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| serde_json::from_value(serde_json::Value::String(s.to_string())).ok());
         let mut bytes = Vec::new();
         resp.take(max as u64 + 1)
             .read_to_end(&mut bytes)
@@ -1945,7 +2101,7 @@ impl Client {
                     leep_core::redact::text(&e.to_string())
                 ))
             })?;
-        Ok((bytes.len() <= max).then_some(bytes))
+        Ok((bytes.len() <= max).then_some((bytes, kind)))
     }
 
     pub fn log(&self, id: &ChangesetId, q: &LogQuery) -> Result<LogResponse> {
@@ -1981,6 +2137,9 @@ impl Client {
         q: &LogQuery,
         summary: bool,
     ) -> Result<(T, Option<ChangesetId>)> {
+        if dot_segment(head, true) {
+            return Err(no_such_revision(head));
+        }
         let params = q.params_for(summary);
         let resp = self.indexed_send(|| {
             self.http
@@ -2573,6 +2732,83 @@ pub enum BatchPut {
 /// reported at once: neither passes in a second.
 fn dropped(e: &reqwest::Error) -> bool {
     e.is_request() && !e.is_connect() && !e.is_timeout() && !e.is_redirect()
+}
+
+/// How long a request waits for its answer before stderr says so, and how
+/// often it says so again.
+const WAIT_NOTE_EVERY: Duration = Duration::from_secs(10);
+
+/// How long the request at `url` asks the server to hold it before
+/// answering: its `wait` parameter, in seconds; zero without one.
+fn asked_hold(url: &reqwest::Url) -> Duration {
+    url.query_pairs()
+        .find(|(k, _)| k == "wait")
+        .and_then(|(_, v)| v.parse::<f64>().ok())
+        .filter(|s| s.is_finite() && *s > 0.0)
+        .map(|s| Duration::from_secs_f64(s.min(86_400.0)))
+        .unwrap_or_default()
+}
+
+/// The line [`Client::wait_note`] says.
+fn wait_line(server: &str, waited: Duration, limit: Duration) -> String {
+    format!(
+        "still waiting for {server} to answer ({}s so far; this request gives up at {}s)",
+        waited.as_secs(),
+        limit.as_secs()
+    )
+}
+
+/// After `hold`, calls `say` with the time waited every `every` until
+/// dropped, at most once an interval among all notes sharing `said`.
+struct WaitNote {
+    stop: Option<std::sync::mpsc::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl WaitNote {
+    fn start(
+        hold: Duration,
+        every: Duration,
+        said: Arc<Mutex<Option<std::time::Instant>>>,
+        say: impl Fn(Duration) + Send + 'static,
+    ) -> WaitNote {
+        let (stop, stopped) = std::sync::mpsc::channel::<()>();
+        let started = std::time::Instant::now();
+        let thread = std::thread::spawn(move || {
+            if !hold.is_zero()
+                && !matches!(
+                    stopped.recv_timeout(hold),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                )
+            {
+                return;
+            }
+            while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = stopped.recv_timeout(every)
+            {
+                let now = std::time::Instant::now();
+                let mut last = said.lock().unwrap();
+                if last.is_some_and(|t| now.duration_since(t) < every / 2) {
+                    continue;
+                }
+                *last = Some(now);
+                drop(last);
+                say(started.elapsed());
+            }
+        });
+        WaitNote {
+            stop: Some(stop),
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for WaitNote {
+    fn drop(&mut self) {
+        drop(self.stop.take());
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
 }
 
 /// The stderr line of a read the server refused and this client retries.
@@ -3955,6 +4191,82 @@ mod tests {
     }
 
     #[test]
+    fn a_wait_note_says_each_interval_once_among_requests() {
+        let said: Arc<Mutex<Option<std::time::Instant>>> = Arc::default();
+        let lines: Arc<Mutex<Vec<Duration>>> = Arc::default();
+        let every = Duration::from_millis(100);
+        let note = |lines: &Arc<Mutex<Vec<Duration>>>| {
+            let lines = lines.clone();
+            WaitNote::start(Duration::ZERO, every, said.clone(), move |w| {
+                lines.lock().unwrap().push(w)
+            })
+        };
+        // An answer before the first interval says nothing.
+        drop(note(&lines));
+        assert!(lines.lock().unwrap().is_empty());
+        // Two requests waiting together say it once an interval: at most
+        // one line per half interval that really passed, however slow the
+        // machine.
+        let started = std::time::Instant::now();
+        let (a, b) = (note(&lines), note(&lines));
+        std::thread::sleep(Duration::from_millis(350));
+        drop((a, b));
+        let most = started.elapsed().as_millis() / (every.as_millis() / 2);
+        let n = lines.lock().unwrap().len();
+        assert!(n >= 1 && n as u128 <= most, "{n} lines, at most {most}");
+        assert!(lines.lock().unwrap()[0] >= every);
+        assert_eq!(
+            wait_line("http://h", Duration::from_secs(20), REQUEST_TIMEOUT),
+            "still waiting for http://h to answer (20s so far; this request gives up at 300s)"
+        );
+    }
+
+    /// A long poll asks the server to hold it: nothing is said while it
+    /// waits as asked, and only after that.
+    #[test]
+    fn a_long_poll_says_nothing_while_it_waits_as_asked() {
+        let url = |q: &str| reqwest::Url::parse(&format!("http://h/v1/events?{q}")).unwrap();
+        assert_eq!(asked_hold(&url("wait=30.000")), Duration::from_secs(30));
+        assert_eq!(asked_hold(&url("for=me&wait=5")), Duration::from_secs(5));
+        assert_eq!(asked_hold(&url("limit=5")), Duration::ZERO);
+        assert_eq!(asked_hold(&url("wait=soon")), Duration::ZERO);
+        assert_eq!(asked_hold(&url("wait=-1")), Duration::ZERO);
+        let lines: Arc<Mutex<Vec<Duration>>> = Arc::default();
+        let every = Duration::from_millis(50);
+        let hold = Duration::from_millis(300);
+        let seen = lines.clone();
+        let note = WaitNote::start(hold, every, Arc::default(), move |w| {
+            seen.lock().unwrap().push(w)
+        });
+        std::thread::sleep(Duration::from_millis(450));
+        drop(note);
+        let lines = lines.lock().unwrap();
+        assert!(!lines.is_empty(), "never said after the hold");
+        assert!(lines[0] >= hold + every, "{:?}", lines[0]);
+        // Where stderr is not a terminal, or under `--json` (no busy
+        // notes), or for a blob, no note is started at all.
+        let client = Client::new("http://127.0.0.1:1").with_busy_notes(true);
+        let get = |path: &str| client.http.get(client.url(path)).build().unwrap();
+        assert!(client.wait_note_on(&get("/v1/refs"), false).is_none());
+        assert!(client.wait_note_on(&get("/v1/blobs/x"), true).is_none());
+        assert!(client.wait_note_on(&get("/v1/refs"), true).is_some());
+        let quiet_client = Client::new("http://127.0.0.1:1");
+        assert!(quiet_client.wait_note_on(&get("/v1/refs"), true).is_none());
+        // Answered during the hold: nothing, and the drop does not wait.
+        let started = std::time::Instant::now();
+        let quiet: Arc<Mutex<Vec<Duration>>> = Arc::default();
+        let seen = quiet.clone();
+        drop(WaitNote::start(
+            Duration::from_secs(30),
+            every,
+            Arc::default(),
+            move |w| seen.lock().unwrap().push(w),
+        ));
+        assert!(quiet.lock().unwrap().is_empty());
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
     fn a_land_with_a_land_id_is_resent_after_a_timeout() {
         const TIMED_OUT: &str = "HTTP/1.1 408 Request Timeout\r\ncontent-length: 0\r\n\
             connection: close\r\n\r\n";
@@ -4040,6 +4352,25 @@ mod tests {
                 ("after", "c1".to_string()),
             ]
         );
+    }
+
+    /// A `.` or `..` part would move the request to another path, which
+    /// encoding cannot stop (`%2e%2e` is a dot segment too).
+    #[test]
+    fn dot_segments_are_found() {
+        for s in ["..", ".", "a/../main", "../x", "a/.", "x/./y"] {
+            assert!(dot_segment(s, false), "{s}");
+        }
+        for s in ["a..b", "...", ".x", "a/.b/c", "main~1", "a//b"] {
+            assert!(!dot_segment(s, false), "{s}");
+        }
+        assert!(dot_segment("..", true) && dot_segment(".", true));
+        assert!(
+            !dot_segment("a/..", true),
+            "one segment once `/` is encoded"
+        );
+        let u = reqwest::Url::parse("http://h/v1/resolve/%2e%2e/x").unwrap();
+        assert_eq!(u.path(), "/v1/x", "why encoding is no answer");
     }
 
     #[test]

@@ -93,6 +93,12 @@ Nothing bounded either route but `--request-timeout`.
   keeps one rule for every class, which ADR 0060 argued for. If a later
   run shows many sheds landing just before a permit frees, a queue can be
   added behind the same flag without a protocol change.
+  *Amended 2026-12-26:* a detached blame waiting for room in the blame
+  memory budget (ADR 0065, `--blame-memory`) gives its permit back once
+  it is queued. The class bounds admissions and walks, the flight slots
+  (ADR 0078) bound the blames waiting, and the budget bounds the replays.
+  A blame the budget refuses, inline or after its wait ended, is counted
+  in `leep_read_class_shed_total{class="blame"}`.
 - **Metrics.** Two counters join ADR 0060's three, per class:
   `leep_read_class_admitted_total{class}` (got a permit) and
   `leep_read_class_completed_total{class}` (admitted and answered 2xx,

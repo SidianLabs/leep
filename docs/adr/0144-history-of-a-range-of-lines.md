@@ -134,6 +134,12 @@ Blame reads such merges its own way: each parent's version is a version
 of blame's graph, read in windows of 64 versions or 32 MiB, and each other
 parent is folded into the merge when it is replayed (ADR 0065).
 
+*Amended 2026-12-26:* a page whose estimate (the texts it may read, at
+most `MAX_BYTES_READ` and one step past it, plus one step's diffs) is
+past 16 MiB reserves it from the blame memory budget once, after its
+graph, and is refused with the `blame` class's `503` when there is no
+room, rather than wait (ADR 0065).
+
 ### The cursor
 The cursor is `cursor.rs`'s (kind `LineLog`), bound by fingerprint to
 `(id, path, start, end)`, and holds the open versions as

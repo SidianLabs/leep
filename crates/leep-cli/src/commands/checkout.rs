@@ -426,10 +426,12 @@ fn report(
     stats: &crate::materialize::Stats,
 ) -> Result<()> {
     if ctx.json {
-        print_json(&serde_json::json!({
+        let mut out = serde_json::json!({
             "base": id, "written": stats.written, "removed": stats.removed,
             "discarded": stats.discarded,
-        }))
+        });
+        left_fields(&mut out, stats);
+        print_json(&out)
     } else {
         for line in crate::fmt::discarded_lines(&stats.discarded) {
             outln!("{line}");
@@ -441,6 +443,17 @@ fn report(
             stats.removed
         );
         Ok(())
+    }
+}
+
+/// A forced run after a checkout cut off part-way: every file it removed
+/// of that checkout's, and every one it kept, where text names twenty.
+pub(crate) fn left_fields(out: &mut serde_json::Value, stats: &crate::materialize::Stats) {
+    if !stats.left_removed.is_empty() {
+        out["cut_off_removed"] = serde_json::json!(stats.left_removed);
+    }
+    if !stats.left_kept.is_empty() {
+        out["cut_off_kept"] = serde_json::json!(stats.left_kept);
     }
 }
 

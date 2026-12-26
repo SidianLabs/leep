@@ -14,10 +14,11 @@ use leep_core::ChangesetId;
 use serde::Serialize;
 
 use super::{print_json, Ctx};
+use crate::error::ErrorKind;
 use crate::error::Result;
 use crate::fmt::{one_line, plural, rename_line, short};
 use crate::own_commits;
-use crate::status::{status, working_renames, Change, Status};
+use crate::status::{status, working_renames, Change, Outside, Status};
 
 #[derive(Serialize)]
 struct Report<'a> {
@@ -28,6 +29,12 @@ struct Report<'a> {
     /// (`\xNN` for each byte that is not).
     #[serde(skip_serializing_if = "<[String]>::is_empty")]
     not_utf8: &'a [String],
+    /// Untracked files that could not be read: a commit refuses them.
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    unreadable_files: &'a [String],
+    /// Untracked folders that could not be listed, each ending in `/`.
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    unreadable_folders: &'a [String],
     stashes: usize,
     /// A merge waiting for its commit: the changeset being merged in.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -74,8 +81,10 @@ struct Report<'a> {
     /// too long for two log pages.
     #[serde(skip_serializing_if = "Option::is_none")]
     ahead_own: Option<u64>,
-    /// Commits the target gained since the base left its history; only when
-    /// the two have diverged.
+    /// Commits the target gained since the base left its history, when the
+    /// two have diverged; or, with `on_target` true, commits its head is
+    /// ahead of the base (absent if the server could not say within
+    /// [`behind_within`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     behind: Option<u64>,
     /// Deleted and added files that look like one moved file. `changes` still
@@ -96,6 +105,11 @@ struct Report<'a> {
     /// grow if asked later. Left out when false.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     review_overlaps_pending: bool,
+    /// In a sparse working copy, the untracked files outside its prefixes
+    /// that no ignore rule matches: `leep commit` leaves them out. Absent
+    /// when there are none, and in a full working copy.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    untracked_outside: Option<Outside>,
 }
 
 #[derive(Serialize)]
@@ -283,6 +297,9 @@ enum Relation {
     OnTarget,
     /// The target's head is in the base's history.
     Ahead(u64),
+    /// The base is in the target's history, below its head: the
+    /// generations between, if the server said within [`behind_within`].
+    Behind(Option<u64>),
     /// Each side has commits the other lacks.
     Diverged {
         ahead: u64,
@@ -341,6 +358,45 @@ fn second_page(floor: u64, low: u64) -> Option<usize> {
     (gens <= OWN_SECOND_PAGE).then(|| (gens + gens / 4 + 32).min(OWN_SECOND_PAGE))
 }
 
+/// How long [`behind_by`] waits. Past it, the line says behind without a
+/// count: on a slow server the count costs a status on a base left behind
+/// at most this, on top of the fork request before it.
+/// `LEEP_DEBUG_BEHIND_WITHIN_MS` sets it, in debug builds only, for tests
+/// on loaded runners.
+fn behind_within() -> Duration {
+    const BEHIND_WITHIN: Duration = Duration::from_millis(300);
+    if cfg!(debug_assertions) {
+        if let Some(ms) = std::env::var("LEEP_DEBUG_BEHIND_WITHIN_MS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+        {
+            return Duration::from_millis(ms);
+        }
+    }
+    BEHIND_WITHIN
+}
+
+/// How many generations `head` is above `base`, its ancestor: one log
+/// entry of each, asked for at once, each sent once within
+/// [`behind_within`].
+fn behind_by(ctx: &Ctx, base: ChangesetId, head: ChangesetId) -> Option<u64> {
+    let within = behind_within();
+    let generation = |id: ChangesetId| {
+        ctx.client
+            .log_summary_once(&id, 1, None, within)
+            .ok()?
+            .entries
+            .first()
+            .filter(|e| e.id == id)
+            .map(|e| e.generation)
+    };
+    let (h, b) = std::thread::scope(|s| {
+        let b = s.spawn(|| generation(base));
+        (generation(head), b.join().ok().flatten())
+    });
+    Some(h?.saturating_sub(b?))
+}
+
 fn counts(ctx: &Ctx, base: ChangesetId) -> Counts {
     let mut out = Counts::default();
     let target = ctx.wc.config.target_ref.as_str();
@@ -367,12 +423,16 @@ fn counts(ctx: &Ctx, base: ChangesetId) -> Counts {
     };
     // The walk must get down to one of these; the trunk's may lie lower.
     let target_held = held.clone();
-    match target_fork {
-        Some(Some(f)) if f == base => {
+    match (target_fork, head) {
+        (Some(Some(f)), Some(h)) if f == base && h != base => {
+            out.rel = Some(Relation::Behind(behind_by(ctx, base, h)));
+            return out;
+        }
+        (Some(Some(f)), _) if f == base => {
             out.rel = Some(Relation::OnTarget);
             return out;
         }
-        Some(None) => {
+        (Some(None), _) => {
             out.rel = Some(Relation::Unrelated);
             return out;
         }
@@ -560,6 +620,8 @@ pub fn run(ctx: &Ctx) -> Result<i32> {
     let private = marked.as_deref().and_then(crate::private::Private::load);
     let notes = changed_notes(ctx, &st, marked.is_some());
     let overlaps = review_overlaps(ctx);
+    let outside = untracked_outside(ctx, if ctx.json { OUTSIDE_JSON } else { OUTSIDE_TEXT });
+    let outside = (!outside.is_empty()).then_some(outside);
     if ctx.json {
         print_json(&Report {
             base: ctx.wc.state.base.map(|b| b.to_string()),
@@ -573,6 +635,8 @@ pub fn run(ctx: &Ctx) -> Result<i32> {
                 })
                 .collect(),
             not_utf8: &st.not_utf8,
+            unreadable_files: &st.unreadable_files,
+            unreadable_folders: &st.unreadable_folders,
             stashes,
             merging: ctx
                 .wc
@@ -595,18 +659,23 @@ pub fn run(ctx: &Ctx) -> Result<i32> {
                 original_ref: b.original_ref,
             }),
             private: private.clone(),
-            on_target: rel.as_ref().map(|r| matches!(r, Relation::OnTarget)),
+            on_target: rel
+                .as_ref()
+                .map(|r| matches!(r, Relation::OnTarget | Relation::Behind(_))),
             ahead,
             ahead_not_on_main: own,
             ahead_own,
             behind: match rel {
-                Some(Relation::Diverged { behind, .. }) => Some(behind),
+                Some(Relation::Diverged { behind, .. } | Relation::Behind(Some(behind))) => {
+                    Some(behind)
+                }
                 _ => None,
             },
             renames,
             notes: notes.notes.iter().map(StatusNote::from).collect(),
             review_overlaps_pending: overlaps.as_ref().is_some_and(|o| o.pending),
             review_overlaps: overlaps.map(|o| o.notices),
+            untracked_outside: outside,
         })?;
         return Ok(0);
     }
@@ -644,6 +713,18 @@ pub fn run(ctx: &Ctx) -> Result<i32> {
             plural(ahead as usize, "commit"),
             plural(behind as usize, "commit")
         ),
+        Some(Relation::Behind(n)) => {
+            let by = n.map_or(String::new(), |n| {
+                format!("{} ", plural(n as usize, "commit"))
+            });
+            // Sync refuses while a merge, pick, revert, restack or bisect
+            // is unfinished, so it is not advised then.
+            if bisect.is_some() || ctx.refuse_in_progress().is_err() {
+                outln!("base is {by}behind {target}")
+            } else {
+                outln!("base is {by}behind {target}; `leep sync` moves it to the head")
+            }
+        }
         Some(Relation::Unrelated) => outln!("base shares no history with {target}"),
         _ => {}
     }
@@ -716,7 +797,14 @@ pub fn run(ctx: &Ctx) -> Result<i32> {
             if stashes == 1 { "stash" } else { "stashes" }
         );
     }
-    if st.is_clean() && st.not_utf8.is_empty() {
+    if st.is_clean()
+        && st.not_utf8.is_empty()
+        && st.unreadable_files.is_empty()
+        && !st.unreadable_folders.is_empty()
+    {
+        // Not "clean": what is in those folders is not known.
+        outln!("nothing to commit among the files leep could look at");
+    } else if st.is_clean() && st.not_utf8.is_empty() && st.unreadable_files.is_empty() {
         outln!("nothing to commit, working copy clean");
         nothing_checked_out(ctx);
     } else if st.is_clean() {
@@ -726,6 +814,23 @@ pub fn run(ctx: &Ctx) -> Result<i32> {
     if let Some(line) = crate::status::not_utf8_line(&st.not_utf8, "status") {
         eprintln!("{line}");
     }
+    if !st.unreadable_files.is_empty() {
+        eprintln!(
+            "warning: {} untracked {} cannot be read; `leep commit` refuses until {} readable, \
+             moved out or ignored",
+            st.unreadable_files.len(),
+            if st.unreadable_files.len() == 1 {
+                "file"
+            } else {
+                "files"
+            },
+            if st.unreadable_files.len() == 1 {
+                "it is"
+            } else {
+                "they are"
+            },
+        );
+    }
     for line in change_lines(&st, &renames) {
         let note = match line.strip_prefix("C ") {
             Some(p) if ctx.wc.state.unresolved.iter().any(|u| one_line(u) == p) => {
@@ -734,6 +839,14 @@ pub fn run(ctx: &Ctx) -> Result<i32> {
             _ => "",
         };
         outln!("{}{note}", paint_letter(&line));
+    }
+    for path in &st.unreadable_files {
+        outln!("? {} (cannot be read)", one_line(path));
+    }
+    if let Some(o) = &outside {
+        for line in outside_untracked_lines(o) {
+            outln!("{line}");
+        }
     }
     warn_old_temp_files(ctx, &st, "`leep commit` would record");
     if let Some(line) = notes_line(&notes) {
@@ -849,6 +962,144 @@ fn paint_letter(line: &str) -> String {
         }
         _ => line.to_string(),
     }
+}
+
+/// How many untracked files outside the prefixes status names, and with
+/// `--json`.
+const OUTSIDE_TEXT: usize = 10;
+const OUTSIDE_JSON: usize = 100;
+
+/// Where the ignore files from outside the prefixes are kept, by base.
+const OUTSIDE_RULES: &str = "outside-ignore.json";
+/// Largest ignore file read from the server.
+const MAX_IGNORE_FILE: usize = 256 * 1024;
+/// How long each of those reads may take.
+const IGNORE_WITHIN: Duration = Duration::from_secs(2);
+
+/// `.leep/outside-ignore.json`: a cache, read as absent when it is
+/// missing, damaged or of another base (FORMATS.md).
+#[derive(Serialize, serde::Deserialize)]
+struct OutsideRules {
+    base: ChangesetId,
+    /// Each root ignore file as the base has it; `None` when it has none.
+    files: std::collections::BTreeMap<String, Option<String>>,
+}
+
+fn rules_path(ctx: &Ctx) -> std::path::PathBuf {
+    ctx.wc.root.join(crate::state::DIR).join(OUTSIDE_RULES)
+}
+
+fn kept_rules(ctx: &Ctx) -> Option<OutsideRules> {
+    std::fs::read(rules_path(ctx))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+}
+
+/// Best effort: a failed write leaves the next run to ask again.
+fn keep_rules(ctx: &Ctx, rules: &OutsideRules) {
+    if let Ok(bytes) = serde_json::to_vec(rules) {
+        let _ = crate::state::atomic_write(&rules_path(ctx), &bytes);
+    }
+}
+
+/// The untracked files outside a sparse working copy's prefixes, at most
+/// `list` entries named ([`crate::status::untracked_outside`]). A full
+/// working copy reads nothing. A root ignore file outside the prefixes is
+/// read from the server at the base, briefly and only when the walk meets
+/// something outside, and kept in `.leep` for that base; one that cannot be
+/// read is left out and said.
+pub(crate) fn untracked_outside(ctx: &Ctx, list: usize) -> Outside {
+    use crate::status::Fetched;
+    if ctx.wc.config.prefixes.is_empty() {
+        return Outside::default();
+    }
+    let base = ctx.wc.state.base;
+    let mut kept = kept_rules(ctx).filter(|r| Some(r.base) == base);
+    let mut fetched = Vec::new();
+    let out = crate::status::untracked_outside(
+        &ctx.wc,
+        &mut |name| {
+            if let Some(v) = kept.as_ref().and_then(|k| k.files.get(name)) {
+                return v
+                    .clone()
+                    .map_or(Fetched::Missing, |t| Fetched::Text(t.into_bytes()));
+            }
+            let Some(base) = base else {
+                return Fetched::Missing;
+            };
+            let got = match ctx
+                .client
+                .file_quick(&base, name, MAX_IGNORE_FILE, Some(IGNORE_WITHIN))
+            {
+                // A link's text is no rules.
+                Ok(Some((_, Some(leep_core::FileKind::Symlink)))) | Ok(None) => {
+                    return Fetched::NotRules
+                }
+                Ok(Some((bytes, _))) => Some(String::from_utf8_lossy(&bytes).into_owned()),
+                Err(e) if e.kind() == ErrorKind::NotFound => None,
+                // Offline, slow or failing: not kept.
+                Err(_) => return Fetched::Failed,
+            };
+            fetched.push((name.to_string(), got.clone()));
+            got.map_or(Fetched::Missing, |t| Fetched::Text(t.into_bytes()))
+        },
+        list,
+    );
+    if let (false, Some(base)) = (fetched.is_empty(), base) {
+        let k = kept.get_or_insert_with(|| OutsideRules {
+            base,
+            files: Default::default(),
+        });
+        k.files.extend(fetched);
+        keep_rules(ctx, k);
+    }
+    out
+}
+
+/// After the commit `cs`, made as `id`: the kept ignore files hold for
+/// `id` too when its one parent is their base and it changes neither of
+/// them, so the next status asks nothing.
+pub(crate) fn carry_outside_rules(ctx: &Ctx, cs: &leep_core::Changeset, id: ChangesetId) {
+    let Some(mut k) = kept_rules(ctx) else { return };
+    let touched = cs
+        .changes
+        .keys()
+        .any(|p| crate::status::IGNORE_FILES.contains(&p.as_str()));
+    if cs.parents == [k.base] && !touched {
+        k.base = id;
+        keep_rules(ctx, &k);
+    }
+}
+
+/// The status lines for untracked files outside the prefixes.
+pub(crate) fn outside_untracked_lines(o: &Outside) -> Vec<String> {
+    let mut lines = vec![format!(
+        "untracked outside this sparse checkout's prefixes, which `leep commit` leaves out \
+         (`leep checkout @ --add-prefix PATH` takes them in{}):",
+        if o.ignore_unread {
+            "; the ignore rules there could not be read, so ignored files may show"
+        } else {
+            ""
+        }
+    )];
+    lines.extend(
+        o.paths
+            .iter()
+            .map(|p| format!("  {}", crate::fmt::quote_path("", p))),
+    );
+    if o.more || o.stopped {
+        lines.push(format!(
+            "  {}{} in all{}",
+            if o.stopped { "at least " } else { "" },
+            plural(o.count, "file"),
+            if o.stopped {
+                format!(" (stopped after {} entries)", crate::status::OUTSIDE_WALK)
+            } else {
+                format!(" (`leep --json status` lists up to {OUTSIDE_JSON})")
+            }
+        ));
+    }
+    lines
 }
 
 /// The outside changes of an open operation in a sparse working copy.

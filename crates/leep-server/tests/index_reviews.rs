@@ -28,6 +28,21 @@ fn run(dir: &Path, meta: &str, args: &[&str]) -> Output {
         .unwrap()
 }
 
+/// [`run`] with `LEEP_META` alone, as `index-reviews` needs (it reads no
+/// blobs), from a directory without `./leep-data`.
+fn ok_meta_only(dir: &Path, meta: &str, args: &[&str]) -> String {
+    let o = Command::new(env!("CARGO_BIN_EXE_leep-server"))
+        .args(args)
+        .current_dir(dir)
+        .env("LEEP_META", meta)
+        .env_remove("LEEP_BLOBS")
+        .env_remove("RUST_LOG")
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{args:?}: {}", text(&o));
+    text(&o)
+}
+
 fn text(o: &Output) -> String {
     format!(
         "{}\n{}",
@@ -99,8 +114,11 @@ async fn index_undo_and_restore(url: &str, into: &str) {
     old_server(&*meta, gone, Verdict::Reject).await.unwrap();
     assert_eq!(state(&repo, url).await, (false, false, false));
 
-    let out = ok(d, url, &["index-reviews"]);
+    let out = ok_meta_only(d, url, &["index-reviews"]);
     assert!(out.contains("2 review(s), 1 row(s) added"), "{out}");
+    // index-squash-holds reads no blobs either.
+    let out = ok_meta_only(d, url, &["index-squash-holds"]);
+    assert!(out.contains("index-squash-holds: complete"), "{out}");
     assert_eq!(state(&repo, url).await, (true, true, true));
     let status = ok(d, url, &["migrate", "--status"]);
     assert!(
@@ -145,8 +163,8 @@ async fn index_undo_and_restore(url: &str, into: &str) {
     );
     assert_eq!(state(&restored, into).await, (true, true, true));
 
-    ok(d, url, &["index-reviews", "--undo"]);
-    ok(d, url, &["index-reviews", "--undo"]);
+    ok_meta_only(d, url, &["index-reviews", "--undo"]);
+    ok_meta_only(d, url, &["index-reviews", "--undo"]);
     assert_eq!(state(&repo, url).await, (false, false, false));
     let status = ok(d, url, &["migrate", "--status"]);
     assert!(status.contains("(review-v1): not set"), "{status}");
@@ -156,7 +174,7 @@ async fn index_undo_and_restore(url: &str, into: &str) {
     assert_eq!(state(&restored, into).await, (false, false, false));
 
     // The verdict stored meanwhile takes its row over.
-    let out = ok(d, url, &["index-reviews"]);
+    let out = ok_meta_only(d, url, &["index-reviews"]);
     assert!(out.contains("0 row(s) added, 1 replaced"), "{out}");
     let rows = meta
         .list_derived(REVIEW_INDEX_KIND, None, 10)

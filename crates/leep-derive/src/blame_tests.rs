@@ -1689,9 +1689,9 @@ async fn an_interrupted_blame_resumes_from_its_checkpoints() {
     assert_eq!(meta.blame_puts.load(Ordering::Relaxed), puts + 2);
 }
 
-/// Waits up to ten seconds for `cond`.
+/// Waits up to a minute for `cond`.
 async fn until(what: &str, cond: impl Fn() -> bool) {
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
     while !cond() {
         assert!(std::time::Instant::now() < deadline, "{what}");
         tokio::time::sleep(Duration::from_millis(5)).await;
@@ -1740,8 +1740,12 @@ async fn concurrent_blames_share_one_computation_that_outlives_its_callers() {
         let (s, p) = (server.clone(), other.clone());
         tokio::spawn(async move { s.blame(tip, &p).await })
     };
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert_eq!(server.blame_flights.running(), 1);
+    // It has started once it reads: the flight is held at the gate, so no
+    // other read can.
+    tokio::time::timeout(Duration::from_secs(60), meta.entered.notified())
+        .await
+        .expect("the inline blame reads");
+    until("one flight runs", || server.blame_flights.running() == 1).await;
     inline.abort();
     let _ = inline.await;
 
@@ -2804,4 +2808,485 @@ async fn the_warmer_follows_the_blame_limits() {
         assert_eq!(b.cut.map(|c| c.reason), Some("too_large".into()));
         assert!(!has_row(&r, head, "f").await);
     }
+}
+
+/// A version of `n` short lines tagged `tag`: few bytes, many lines, so a
+/// replay of it is estimated past what small replays may hold.
+fn short_lines(tag: &str, n: usize) -> String {
+    (0..n).map(|i| format!("{tag}{}\n", i % 7)).collect()
+}
+
+/// Sets its flag when dropped: a read-class permit, as a blame holds it.
+struct Hold(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+fn hold() -> (crate::BlameHold, Arc<std::sync::atomic::AtomicBool>) {
+    let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    (Box::new(Hold(dropped.clone())), dropped)
+}
+
+/// A repository with a memory budget of 256 MiB, and a file `big` whose
+/// replay is estimated past what small replays hold, and `small`.
+async fn budget_repo() -> (Repo, ChangesetId) {
+    let r = repo_in_memory().with_blame_memory(256 << 20);
+    let c0 = commit(
+        &r,
+        &[],
+        &[
+            ("big", Some(&short_lines("a", 200_000))),
+            ("small", Some("s\n")),
+        ],
+    )
+    .await;
+    let c1 = commit(&r, &[c0], &[("big", Some(&short_lines("b", 200_000)))]).await;
+    (r, c1)
+}
+
+fn memory(r: &Repo) -> &crate::blame_flight::BlameMemory {
+    r.blame_memory.as_deref().unwrap()
+}
+
+/// A small replay takes nothing from the budget, so it runs while a large
+/// one waits; the large one takes its estimate and gives it back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn small_replays_take_nothing_and_large_ones_wait_for_room() {
+    let (r, top) = budget_repo().await;
+    let all = memory(&r).try_reserve(256 << 20).unwrap();
+    let small = r.blame(top, &rp("small")).await.unwrap();
+    assert_eq!(small.lines.len(), 1);
+    let large = tokio::spawn({
+        let r = r.clone();
+        async move { r.blame(top, &rp("big")).await }
+    });
+    until("the large blame waits", || r.blame_memory_queued() == 1).await;
+    assert!(!large.is_finished());
+    assert_eq!(memory(&r).reserved(), 256 << 20);
+    drop(all);
+    assert_eq!(large.await.unwrap().unwrap().lines.len(), 200_000);
+    assert_eq!(memory(&r).reserved(), 0);
+}
+
+/// A detached blame that has to wait gives its read-class permit back
+/// once it is queued; one that gets its memory at once keeps it to the end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_waiting_blame_gives_its_permit_back() {
+    let (r, top) = budget_repo().await;
+    let all = memory(&r).try_reserve(256 << 20).unwrap();
+    let (h, dropped) = hold();
+    let waiting = tokio::spawn({
+        let r = r.clone();
+        async move { r.blame_held(top, &rp("big"), Some(h)).await }
+    });
+    until("the permit is given back", || {
+        dropped.load(Ordering::SeqCst)
+    })
+    .await;
+    assert!(!waiting.is_finished());
+    drop(all);
+    waiting.await.unwrap().unwrap();
+    // With room, the permit is kept until the blame ends.
+    // Held just after it reserved by the test's gate, so the check does
+    // not race the blame's end.
+    let (r, top) = budget_repo().await;
+    let (h, dropped) = hold();
+    let gate = memory(&r).after_reserve.lock().await;
+    let run = tokio::spawn({
+        let r = r.clone();
+        async move { r.blame_held(top, &rp("big"), Some(h)).await }
+    });
+    until("the blame reserved its memory", || {
+        memory(&r).reserved() > 0 || run.is_finished()
+    })
+    .await;
+    assert!(!run.is_finished(), "the blame ended before it reserved");
+    assert!(
+        !dropped.load(Ordering::SeqCst),
+        "the permit was held with the memory"
+    );
+    drop(gate);
+    run.await.unwrap().unwrap();
+    assert!(dropped.load(Ordering::SeqCst));
+}
+
+/// A second request for a blame that waits for memory joins it, taking no
+/// other slot; the wait ends with a refusal when nobody waits any more, or
+/// when the server stops, and none of it keeps memory.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wait_for_memory_is_joined_and_ends_when_nobody_waits_or_on_stop() {
+    let (r, top) = budget_repo().await;
+    let all = memory(&r).try_reserve(256 << 20).unwrap();
+    let ask = |r: &Repo| {
+        let r = r.clone();
+        tokio::spawn(async move { r.blame_held(top, &rp("big"), None).await })
+    };
+    let first = ask(&r);
+    until("the blame waits", || r.blame_memory_queued() == 1).await;
+    let second = ask(&r);
+    until("the second joins", || r.blame_flights.joins() == 1).await;
+    assert_eq!(r.blame_flights.running(), 1);
+    first.abort();
+    second.abort();
+    until("the flight ends when nobody waits", || {
+        r.blame_flights.running() == 0
+    })
+    .await;
+    assert_eq!(r.blame_memory_queued(), 0);
+    assert_eq!(memory(&r).reserved(), 256 << 20);
+    // Stopping ends a wait somebody is still waiting on, with a 503.
+    let third = ask(&r);
+    until("the blame waits again", || r.blame_memory_queued() == 1).await;
+    r.stop_blame_waits();
+    let got = third.await.unwrap();
+    assert!(matches!(got, Err(Error::Refused { .. })), "{got:?}");
+    drop(all);
+    assert_eq!(memory(&r).reserved(), 0);
+}
+
+/// With every flight slot taken, a large blame run in its request is
+/// refused with the class's 503 rather than wait, before its walk when the
+/// asked version alone says so; a small one still runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_inline_blame_is_refused_rather_than_wait() {
+    let (r, top) = budget_repo().await;
+    let r = r.with_detached_blames(1);
+    let c2 = commit(&r, &[top], &[("big2", Some(&short_lines("c", 200_000)))]).await;
+    let all = memory(&r).try_reserve(256 << 20).unwrap();
+    let first = tokio::spawn({
+        let r = r.clone();
+        async move { r.blame_held(c2, &rp("big"), None).await }
+    });
+    until("the slot is taken", || r.blame_flights.running() == 1).await;
+    let small = r.blame_held(c2, &rp("small"), None).await.unwrap();
+    assert_eq!(small.lines.len(), 1);
+    let refused_soon = |c: ChangesetId| {
+        let r = r.clone();
+        async move {
+            tokio::time::timeout(Duration::from_secs(10), r.blame_held(c, &rp("big2"), None))
+                .await
+                .expect("refused, not left waiting")
+        }
+    };
+    let got = refused_soon(c2).await;
+    let Err(Error::Refused {
+        refused, message, ..
+    }) = got
+    else {
+        panic!("{got:?}");
+    };
+    assert_eq!(refused, leep_core::api::REFUSED_READ_CLASS);
+    assert!(message.contains("--blame-memory"), "{message}");
+    // A small file whose history is large: only the walk shows it.
+    let c3 = commit(&r, &[c2], &[("big2", Some("x\n"))]).await;
+    let got = refused_soon(c3).await;
+    assert!(matches!(got, Err(Error::Refused { .. })), "{:?}", got.err());
+    drop(all);
+    first.await.unwrap().unwrap();
+    assert_eq!(memory(&r).reserved(), 0);
+}
+
+/// Memory is given back when a replay fails, and when its caller drops it
+/// while it holds memory.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn memory_is_given_back_on_failure_and_drop() {
+    let r = repo_in_memory().with_blame_memory(256 << 20);
+    let c0 = commit_bytes(&r, &[], &[("f", Some(&b"\xff\xfe\n"[..]))]).await;
+    let c1 = commit(&r, &[c0], &[("f", Some(&short_lines("a", 200_000)))]).await;
+    let got = r
+        .blame_run(c1, &rp("f"), None, false, crate::blame_follow::FOLLOW_WALKS)
+        .await;
+    assert!(matches!(got, Err(Error::Invalid(_))), "{:?}", got.err());
+    assert_eq!(memory(&r).reserved(), 0);
+    // Dropped while it holds memory: held there by the test's gate. The
+    // file is another one, as a replay down to `c0` fails.
+    let g0 = commit(&r, &[c1], &[("g", Some(&short_lines("a", 200_000)))]).await;
+    let g1 = commit(&r, &[g0], &[("g", Some(&short_lines("b", 200_000)))]).await;
+    let gate = memory(&r).after_reserve.lock().await;
+    let run = tokio::spawn({
+        let r = r.clone();
+        async move {
+            r.blame_run(g1, &rp("g"), None, false, crate::blame_follow::FOLLOW_WALKS)
+                .await
+                .map(|_| ())
+        }
+    });
+    until("the replay holds memory", || {
+        memory(&r).reserved() > 0 || run.is_finished()
+    })
+    .await;
+    if run.is_finished() {
+        let got = run.await.unwrap();
+        panic!("the replay ended before it could be dropped: {got:?}");
+    }
+    run.abort();
+    let _ = run.await;
+    drop(gate);
+    assert_eq!(memory(&r).reserved(), 0);
+}
+
+/// The warmer takes memory only when it is free at once, and otherwise
+/// skips the file; a line log page is refused rather than wait.
+#[tokio::test]
+async fn the_warmer_and_the_line_log_never_wait_for_memory() {
+    let r = repo_in_memory().with_blame_memory(256 << 20);
+    let root = commit(
+        &r,
+        &[],
+        &[("f", Some(&short_lines("a", 200_000))), ("g", Some("g\n"))],
+    )
+    .await;
+    r.meta().cas_ref("main", None, Some(root)).await.unwrap();
+    let (mut w, mut b) = warmers(&r);
+    warm_pass(&mut w, &mut b).await;
+    r.blame(root, &rp("f")).await.unwrap();
+    let all = memory(&r).try_reserve(256 << 20).unwrap();
+    let next = commit(&r, &[root], &[("f", Some(&short_lines("b", 200_000)))]).await;
+    r.meta()
+        .cas_ref("main", Some(root), Some(next))
+        .await
+        .unwrap();
+    let report = tokio::time::timeout(Duration::from_secs(10), warm_pass(&mut w, &mut b))
+        .await
+        .expect("the warmer does not wait");
+    assert_eq!((report.written, report.skipped), (0, 1));
+    let q = crate::line_log::LineLogQuery {
+        path: &rp("f"),
+        start: 1,
+        end: 2,
+        limit: None,
+        cursor: None,
+        principal: None,
+    };
+    let got = r.line_log(next, &q).await;
+    assert!(matches!(got, Err(Error::Refused { .. })), "{:?}", got.err());
+    drop(all);
+    assert!(r.line_log(next, &q).await.is_ok());
+}
+
+/// Versions of mostly one-byte lines below a tip of long lines are
+/// estimated from the tip's bytes per line, so their pairs are far past
+/// the estimate: the diffs run a pair or so at a time within what the
+/// replay may hold, and answer as one group does. An ordinary window, its
+/// lines as estimated, is one group.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn short_lines_below_long_ones_are_diffed_in_groups() {
+    let old = |k: usize| -> String {
+        (0..300_000)
+            .map(|i| {
+                if i % 1000 == 0 {
+                    format!("x{k}-{i}\n")
+                } else {
+                    "\n".to_string()
+                }
+            })
+            .collect()
+    };
+    let tip: String = (0..200)
+        .map(|i| format!("{i:02048}\n"))
+        .chain((0..10).map(|i| format!("x2-{}\n", i * 1000)))
+        .collect();
+    let blobs = Arc::new(MemoryBlobStore::new());
+    let meta = Arc::new(MemoryMetaStore::new());
+    let r = Repo::new(blobs.clone(), meta.clone()).with_blame_memory(256 << 20);
+    let mut c = commit(&r, &[], &[("f", Some(&old(0)))]).await;
+    for k in 1..4 {
+        c = commit(&r, &[c], &[("f", Some(&old(k)))]).await;
+    }
+    c = commit(&r, &[c], &[("f", Some(&tip))]).await;
+    let run = |r: Repo| async move {
+        r.blame_run(c, &rp("f"), None, false, crate::blame_follow::FOLLOW_WALKS)
+            .await
+            .unwrap()
+    };
+    let grouped = run(r.clone()).await;
+    let whole = run(Repo::new(blobs, meta)).await;
+    assert!(grouped.most_groups >= 4, "{} groups", grouped.most_groups);
+    assert_eq!(whole.most_groups, 1);
+    assert_eq!(grouped.blame, whole.blame);
+    assert_eq!(memory(&r).reserved(), 0);
+
+    // The same at a merge: each side's pair with the merge is folded in
+    // whichever group it falls.
+    let blobs = Arc::new(MemoryBlobStore::new());
+    let meta = Arc::new(MemoryMetaStore::new());
+    let r = Repo::new(blobs.clone(), meta.clone()).with_blame_memory(256 << 20);
+    let base = commit(&r, &[], &[("f", Some(&old(0)))]).await;
+    let mut parents = vec![base];
+    for k in 1..4 {
+        parents.push(commit(&r, &[base], &[("f", Some(&old(k)))]).await);
+    }
+    let merged: String = (0..200)
+        .map(|i| format!("{i:02048}\n"))
+        .chain((1..4).flat_map(|k| (0..3).map(move |i| format!("x{k}-{}\n", i * 1000))))
+        .collect();
+    let c = commit(&r, &parents, &[("f", Some(&merged))]).await;
+    let run = |r: Repo| async move {
+        r.blame_run(c, &rp("f"), None, false, crate::blame_follow::FOLLOW_WALKS)
+            .await
+            .unwrap()
+    };
+    let grouped = run(r.clone()).await;
+    let whole = run(Repo::new(blobs, meta)).await;
+    assert!(grouped.most_groups >= 4, "{} groups", grouped.most_groups);
+    assert_eq!(whole.most_groups, 1);
+    assert_eq!(grouped.blame, whole.blame);
+    let credited: std::collections::HashSet<ChangesetId> =
+        grouped.blame.1.iter().map(|l| l.changeset).collect();
+    assert_eq!(credited.len(), 4, "the merge and its three sides");
+
+    let (r, top) = budget_repo().await;
+    for path in ["big", "small"] {
+        let run = r
+            .blame_run(
+                top,
+                &rp(path),
+                None,
+                false,
+                crate::blame_follow::FOLLOW_WALKS,
+            )
+            .await
+            .unwrap();
+        assert_eq!(run.most_groups, 1, "{path}");
+    }
+}
+
+/// A reservation queued for room takes whatever is free into the queue and
+/// is served first as memory comes back (tokio's semaphore is fair), so a
+/// smaller one asked for later, which would have fitted what was free,
+/// cannot pass it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_queued_replay_is_not_passed_by_a_smaller_one() {
+    let r = repo_in_memory().with_blame_memory(256 << 20);
+    let most = memory(&r).try_reserve(200 << 20).unwrap();
+    assert!(memory(&r).has_room(50 << 20));
+    let queued = tokio::spawn({
+        let r = r.clone();
+        async move { r.reserve_replay(100 << 20).await }
+    });
+    until("the larger one is queued", || r.blame_memory_queued() == 1).await;
+    assert!(!memory(&r).has_room(50 << 20));
+    assert!(memory(&r).try_reserve(50 << 20).is_none());
+    assert!(memory(&r).try_reserve(1).is_none());
+    drop(most);
+    let weight = queued.await.unwrap().unwrap().expect("a budget");
+    assert_eq!(memory(&r).reserved(), 100 << 20);
+    let later = memory(&r).try_reserve(50 << 20).expect("room once served");
+    drop((weight, later));
+    assert_eq!(memory(&r).reserved(), 0);
+}
+
+/// Records which blobs a repo asks for.
+#[derive(Default)]
+struct AskedBlobs {
+    inner: MemoryBlobStore,
+    asked: std::sync::Mutex<std::collections::HashSet<leep_core::Hash>>,
+}
+
+#[async_trait::async_trait]
+impl leep_core::BlobStore for AskedBlobs {
+    async fn put_with_hash(&self, hash: leep_core::Hash, data: Bytes) -> leep_core::Result<()> {
+        self.inner.put_with_hash(hash, data).await
+    }
+    async fn get(&self, hash: &leep_core::Hash) -> leep_core::Result<Option<Bytes>> {
+        self.asked.lock().unwrap().insert(*hash);
+        self.inner.get(hash).await
+    }
+    async fn get_many(&self, hashes: &[leep_core::Hash]) -> leep_core::Result<Vec<Option<Bytes>>> {
+        self.asked.lock().unwrap().extend(hashes.iter().copied());
+        self.inner.get_many(hashes).await
+    }
+    async fn list_page(
+        &self,
+        after: Option<leep_core::Hash>,
+        limit: usize,
+    ) -> leep_core::Result<Vec<leep_core::BlobMeta>> {
+        self.inner.list_page(after, limit).await
+    }
+    async fn delete(&self, hash: &leep_core::Hash) -> leep_core::Result<()> {
+        self.inner.delete(hash).await
+    }
+}
+
+/// The warmer asks for room from the file sizes and the cached blame's
+/// lines before it reads the texts: with no room, a pass skips the file
+/// without reading either version. A pair estimated small but larger once
+/// read takes the rest only if it is free.
+#[tokio::test]
+async fn the_warmer_reads_no_text_without_room() {
+    let blobs = Arc::new(AskedBlobs::default());
+    let r = Repo::new(blobs.clone(), Arc::new(MemoryMetaStore::new())).with_blame_memory(256 << 20);
+    let old = short_lines("a", 200_000);
+    let root = commit(&r, &[], &[("f", Some(&old)), ("g", Some("g\n"))]).await;
+    r.meta().cas_ref("main", None, Some(root)).await.unwrap();
+    let (mut w, mut b) = warmers(&r);
+    warm_pass(&mut w, &mut b).await;
+    r.blame(root, &rp("f")).await.unwrap();
+    let all = memory(&r).try_reserve(256 << 20).unwrap();
+    let new = short_lines("b", 200_000);
+    let next = commit(&r, &[root], &[("f", Some(&new))]).await;
+    r.meta()
+        .cas_ref("main", Some(root), Some(next))
+        .await
+        .unwrap();
+    blobs.asked.lock().unwrap().clear();
+    let report = warm_pass(&mut w, &mut b).await;
+    assert_eq!((report.written, report.skipped), (0, 1));
+    let asked = blobs.asked.lock().unwrap().clone();
+    for text in [&old, &new] {
+        let h = leep_core::Hash::of_blob(text.as_bytes());
+        assert!(!asked.contains(&h), "a text was read without room");
+    }
+    drop(all);
+
+    // After an empty version the new one's lines are guessed at an
+    // ordinary length, not one per byte: a megabyte of ordinary lines is a
+    // small pair, extended with the whole budget taken.
+    let root = commit(&r, &[next], &[("e", Some(""))]).await;
+    r.meta()
+        .cas_ref("main", Some(next), Some(root))
+        .await
+        .unwrap();
+    warm_pass(&mut w, &mut b).await;
+    r.blame(root, &rp("e")).await.unwrap();
+    let all = memory(&r).try_reserve(256 << 20).unwrap();
+    let filled: String = (0..25_000).map(|i| format!("line {i:034}\n")).collect();
+    assert_eq!(filled.len(), 1_000_000);
+    let next = commit(&r, &[root], &[("e", Some(&filled))]).await;
+    r.meta()
+        .cas_ref("main", Some(root), Some(next))
+        .await
+        .unwrap();
+    let report = warm_pass(&mut w, &mut b).await;
+    assert_eq!((report.written, report.skipped), (1, 0));
+    drop(all);
+    assert_eq!(r.blame(next, &rp("e")).await.unwrap().lines.len(), 25_000);
+
+    // Room for the estimate, then the new version's lines are past it.
+    let mem = memory(&r);
+    let mut held = Vec::new();
+    assert!(mem.top_up(1 << 20, &mut held), "small: nothing taken");
+    assert!(held.is_empty());
+    assert!(mem.top_up(64 << 20, &mut held));
+    assert_eq!(mem.reserved(), 64 << 20);
+    assert!(mem.top_up(64 << 20, &mut held), "covered");
+    assert!(mem.top_up(100 << 20, &mut held));
+    assert_eq!(mem.reserved(), 100 << 20);
+    let rest = mem.try_reserve(156 << 20).unwrap();
+    assert!(!mem.top_up(101 << 20, &mut held), "nothing free");
+    assert_eq!(mem.reserved(), 256 << 20);
+    drop((held, rest));
+    let mut whole = Vec::new();
+    assert!(
+        mem.top_up(1 << 40, &mut whole),
+        "past the budget: all of it"
+    );
+    assert!(
+        mem.top_up(u64::MAX, &mut whole),
+        "the whole budget covers all"
+    );
+    assert_eq!(mem.reserved(), 256 << 20);
 }

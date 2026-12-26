@@ -555,6 +555,58 @@ fn conflict_markers_drop_an_empty_base_and_explain_the_sections() {
         "{}",
         text(&out.stdout)
     );
+    assert!(
+        text(&out.stdout).contains("\nReviews of "),
+        "{}",
+        text(&out.stdout)
+    );
+
+    // A target that requires no review: nothing about reviews.
+    let mock = Mock::start();
+    {
+        let mut d = mock.data.lock().unwrap();
+        d.diff3 = true;
+        d.review_required = Some(false);
+    }
+    let b = conflict(&leep, &mock, "");
+    let out = leep.run(b.path(), &["land"]);
+    assert_eq!(out.status.code(), Some(5));
+    let report = text(&out.stdout);
+    assert!(
+        report.contains("keeping both (one side's lines first) is the usual answer)"),
+        "{report}"
+    );
+    assert!(!report.to_lowercase().contains("review"), "{report}");
+
+    // A slow server: asked once, briefly, and no answer is taken as
+    // reviews required.
+    let mock = Mock::start();
+    let b = conflict(&leep, &mock, "");
+    {
+        let mut d = mock.data.lock().unwrap();
+        d.diff3 = true;
+        d.review_required = Some(false);
+        d.review_status_delay = Some(std::time::Duration::from_secs(20));
+        d.requests.clear();
+    }
+    let start = std::time::Instant::now();
+    let out = leep.run(b.path(), &["land"]);
+    assert_eq!(out.status.code(), Some(5));
+    assert!(start.elapsed() < std::time::Duration::from_secs(15));
+    assert!(
+        text(&out.stdout).contains("\nReviews of "),
+        "{}",
+        text(&out.stdout)
+    );
+    let asked = mock
+        .data
+        .lock()
+        .unwrap()
+        .requests
+        .iter()
+        .filter(|r| r.contains("/review-status"))
+        .count();
+    assert_eq!(asked, 1);
 }
 
 /// `leep commit` warns about a file holding a whole conflict, as a
@@ -1226,6 +1278,44 @@ fn commit_and_amend_read_the_message_from_a_file_or_stdin() {
     assert_eq!(message(&text(&out.stdout)), kept);
 }
 
+/// On a target that requires no review, `review show` says so once and
+/// lists each path once, with its counts; `--diff` adds only the diff.
+#[test]
+fn review_show_lists_each_path_once_where_no_review_is_required() {
+    let leep = Leep::new();
+    let mock = Mock::start();
+    mock.seed(
+        None,
+        &[
+            ("a.txt", "one\n", FileKind::Regular),
+            ("b.txt", "two\n", FileKind::Regular),
+        ],
+        &[],
+    );
+    let wc = init(&leep, &mock);
+    std::fs::write(wc.path().join("a.txt"), "one\nmore\n").unwrap();
+    std::fs::write(wc.path().join("b.txt"), "2\n").unwrap();
+    leep.ok(wc.path(), &["commit", "-m", "both"]);
+    let id = head_of(&leep, wc.path()).to_string();
+    mock.data.lock().unwrap().review_required = Some(false);
+    for extra in [None, Some("--diff")] {
+        let mut args = vec!["review", "show", &id[..12]];
+        args.extend(extra);
+        let out = leep.ok(wc.path(), &args);
+        let page = out.split("\ndiff --git").next().unwrap();
+        for (path, delta) in [("a.txt", "+1 -0"), ("b.txt", "+1 -1")] {
+            let lines: Vec<&str> = page
+                .lines()
+                .filter(|l| l.starts_with("  ") && l.split_whitespace().nth(1) == Some(path))
+                .collect();
+            assert_eq!(lines.len(), 1, "{extra:?} {path}: {out}");
+            assert!(lines[0].contains(delta), "{extra:?}: {out}");
+        }
+        assert_eq!(page.matches("requires no review").count(), 1, "{out}");
+        assert!(page.contains("\ndiff: leep diff "), "{out}");
+    }
+}
+
 #[test]
 fn a_blame_that_stopped_short_says_so_and_succeeds() {
     let mock = Mock::start();
@@ -1253,4 +1343,86 @@ fn a_blame_that_stopped_short_says_so_and_succeeds() {
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["cut"]["reason"], "too_large");
     assert_eq!(v["cut"]["at"][0], id.to_string());
+}
+
+/// A bare number that is neither a review request nor a revision says the
+/// request first, as the inbox numbers them, and stays "not found" (exit 4,
+/// `not_found` in `--json`) for `show` and each verdict.
+#[test]
+fn a_verdict_on_a_number_with_no_request_says_so() {
+    let leep = Leep::new();
+    let mock = Mock::start();
+    mock.seed(None, &[("a.txt", "1\n", FileKind::Regular)], &[]);
+    let wc = init(&leep, &mock);
+    let cases: [&[&str]; 4] = [
+        &["review", "approve", "2"],
+        &["review", "reject", "2", "-m", "no"],
+        &["review", "withdraw", "2"],
+        &["review", "show", "2"],
+    ];
+    for args in cases {
+        let out = leep.run(wc.path(), args);
+        assert_eq!(out.status.code(), Some(4), "{args:?}");
+        let err = text(&out.stderr);
+        assert!(
+            err.contains("there is no review request #2, and no changeset or revision 2")
+                && err.contains("`leep review inbox` lists the requests waiting for you"),
+            "{args:?}: {err}"
+        );
+        let mut json = vec!["--json"];
+        json.extend(args);
+        let out = leep.run(wc.path(), &json);
+        assert_eq!(out.status.code(), Some(4), "{args:?}");
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(v["error"]["code"], "not_found", "{args:?}: {v}");
+    }
+}
+
+/// `log --path` of a path no changeset changed says so on stderr, which a
+/// misspelled path would otherwise not show; not with `--json`.
+#[test]
+fn log_of_a_path_nothing_changed_says_so() {
+    let leep = Leep::new();
+    let mock = Mock::start();
+    mock.seed(None, &[("a.txt", "1\n", FileKind::Regular)], &[]);
+    let wc = init(&leep, &mock);
+    for oneline in [false, true] {
+        let mut args = vec!["log", "--path", "b.txt"];
+        if oneline {
+            args.push("--oneline");
+        }
+        let out = leep.run(wc.path(), &args);
+        assert!(out.status.success());
+        assert_eq!(text(&out.stdout), "");
+        let err = text(&out.stderr);
+        assert!(
+            err.contains("no changeset in this history changes b.txt; paths are from"),
+            "{err}"
+        );
+    }
+    let out = leep.run(wc.path(), &["log", "--path", "b.txt", "--author", "nobody"]);
+    assert!(text(&out.stderr).contains("changes b.txt with these filters"));
+    let out = leep.run(wc.path(), &["--json", "log", "--path", "b.txt"]);
+    assert!(out.status.success());
+    assert!(!text(&out.stderr).contains("no changeset"));
+    // `-n 0` asks for no entries, so an empty answer says nothing of the path.
+    for oneline in [false, true] {
+        let mut args = vec!["log", "--path", "b.txt", "-n", "0"];
+        if oneline {
+            args.push("--oneline");
+        }
+        let out = leep.run(wc.path(), &args);
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        assert!(
+            !text(&out.stderr).contains("no changeset"),
+            "{}",
+            text(&out.stderr)
+        );
+    }
+    let out = leep.run(wc.path(), &["log", "--path", "a.txt"]);
+    assert!(
+        !text(&out.stderr).contains("no changeset"),
+        "{}",
+        text(&out.stderr)
+    );
 }

@@ -21,7 +21,7 @@ use leep_meta::features::{
 };
 use leep_meta::SchemaMode;
 
-use crate::repair::{open, EXIT_COULD_NOT_RUN};
+use crate::repair::{open_meta_only, EXIT_COULD_NOT_RUN};
 
 const EXIT_DONE: i32 = 0;
 const EXIT_NOT_TRUSTED: i32 = 1;
@@ -39,8 +39,8 @@ pub struct IndexReviewsArgs {
     old_servers_stopped: bool,
 }
 
-pub async fn run_index_reviews(meta: &str, blobs: &str, args: IndexReviewsArgs) -> i32 {
-    match inner(meta, blobs, args).await {
+pub async fn run_index_reviews(meta: &str, args: IndexReviewsArgs) -> i32 {
+    match inner(meta, args).await {
         Ok(code) => code,
         Err(e) => {
             eprintln!("error: {e:#}");
@@ -49,8 +49,8 @@ pub async fn run_index_reviews(meta: &str, blobs: &str, args: IndexReviewsArgs) 
     }
 }
 
-async fn inner(meta: &str, blobs: &str, args: IndexReviewsArgs) -> anyhow::Result<i32> {
-    let repo = open(meta, blobs).await?;
+async fn inner(meta: &str, args: IndexReviewsArgs) -> anyhow::Result<i32> {
+    let repo = open_meta_only(meta, "index-reviews").await?;
     let mode = if crate::NO_MIGRATE.load(Ordering::Relaxed) {
         SchemaMode::RequireCurrent
     } else {
@@ -330,6 +330,26 @@ mod tests {
             old_review(&**repo.meta(), gone).await;
         }
         kept
+    }
+
+    /// Reviews an older server stored, and orphans, are indexed and the
+    /// store marked from the metadata store alone: the blob store refuses
+    /// every call, as `open_meta_only` opens it.
+    #[tokio::test]
+    async fn indexes_stored_reviews_reading_no_blob() {
+        let full = unindexed().await;
+        with_orphans(&full, 2).await;
+        let repo = Repo::new(
+            crate::repair::no_blobs("index-reviews"),
+            full.meta().clone(),
+        );
+        let feature = Recorded::default();
+        assert_eq!(run(&repo, &feature, false, false).await.unwrap(), EXIT_DONE);
+        assert!(feature.has().await.unwrap());
+        assert!(repo.review_index_complete().await.unwrap().is_some());
+        assert_eq!(index_rows(&repo).await, 1);
+        assert_eq!(run(&repo, &feature, true, false).await.unwrap(), EXIT_DONE);
+        assert!(repo.review_index_complete().await.unwrap().is_none());
     }
 
     async fn index_rows(repo: &Repo) -> usize {

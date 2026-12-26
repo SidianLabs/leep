@@ -108,6 +108,12 @@ impl Pending {
     }
 }
 
+/// Whether nothing is at `abs`: a look-up that fails otherwise does not
+/// say so.
+fn gone(abs: &Path) -> bool {
+    matches!(fs::symlink_metadata(abs), Err(e) if status::is_absent(&e))
+}
+
 /// Every path `plan` writes or removes over its base, with the content it
 /// writes there (`None`: removed): what an abort of the merge, cherry-pick or
 /// revert it stops throws away, and nothing else.
@@ -731,7 +737,9 @@ pub fn apply_with(
                     let kind = scan_file(&abs, &md, None)?.kind;
                     Some((read_content(&abs, &md)?, kind))
                 }
-                Err(_) => None,
+                Err(e) if crate::status::is_absent(&e) => None,
+                // Not known to be gone: writing could lose what is there.
+                Err(e) => return Err(crate::commands::restore::looking_at(p, e)),
             };
             // Uncommitted edits with no snapshot to hold them: keep a copy
             // before writing over them, or do not write over them.
@@ -968,13 +976,13 @@ fn rollback(ctx: &Ctx, journal: Vec<Undo>, saved_in: Option<std::path::PathBuf>)
                         done.put_back += 1;
                         continue;
                     }
-                    abs.as_ref().is_ok_and(|a| fs::symlink_metadata(a).is_err()) || ours(u.meant)
+                    abs.as_ref().is_ok_and(|a| gone(a)) || ours(u.meant)
                 }
             };
         let ok = restore
             && abs.as_ref().is_ok_and(|abs| match &u.prev {
                 Some((data, kind)) => write_file(&tmp_dir(&ctx.wc.root), abs, data, *kind).is_ok(),
-                None if fs::symlink_metadata(abs).is_err() => true,
+                None if gone(abs) => true,
                 None => remove_file(&ctx.wc.root, abs).is_ok(),
             });
         if ok {

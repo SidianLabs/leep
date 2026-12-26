@@ -115,9 +115,11 @@ land by someone else on those files is a `landed` notice again:
   `scope` or `claims`).
 
 There is no tool
-to approve a review, post a check result or end a session early: use
-`leep review approve`, `leep checks post` (a CI token only) and
-`leep session end` from the CLI.
+to approve a review, post a check result, end a session early or take
+back a ref's move: use `leep review approve`, `leep checks post` (a CI
+token only), `leep session end` and `leep undo` (or `leep revert` and a
+land, which a protected ref needs; docs/CLI.md, "Taking back a ref's
+moves") from the CLI. `leep_reflog` shows the moves.
 
 ## Tools
 
@@ -166,13 +168,20 @@ principal, state and counts.
 server vouches for (item id, `why`, level, principal, changeset, counts,
 `carry`, check names), and every path, title, author, model, owner name
 and agent session key in the fenced `untrusted` block, one JSON row per
-item keyed by the same id. Sections the server could not make in time are
+item keyed by the same id, in the order of the lines. A file's row also
+repeats its `why`, and its `matches` and `co_changes` when they are above
+zero, so the fenced rows alone are one list with everything about each
+file. Sections the server could not make in time are
 listed as omitted; the rest still comes. A pack marks no notice as said.
 Files with the same owners, or the same last change, are one item listing
 them all; a `carry` rule is explained once. `leep_task_start` leaves out
 of its notices any the pack already lists.
 `leep_review_inbox` keeps requesters' messages, changeset titles and paths
-in the fence the same way.
+in the fence the same way; the requester, reviewers and who approved or
+rejected are shown outside it when made of letters, digits and
+`_ - . / : @` (`alice/m1` stays `alice/m1`), else as `?`. A tokens-file
+name has no length limit, so any principal past 120 bytes shows its first
+and last 58 around `...`, here and wherever a principal is shown.
 
 **Notes** ([ADR 0098](adr/0098-notes.md)). `leep_notes` prints one line
 per note outside the fence with only what the server vouches for (id,
@@ -218,8 +227,10 @@ fails, since events are lossy. Against a server without events it asks
 every 30 seconds. Each notice is a numbered line outside the fence with what the
 server vouches for (level, session id, principal, landed changeset id,
 count, `by` and similarity; a `landed` notice `by task_key` adds that
-your duplicate landed the task, keeping the key in the fence); a level or name that is not a word of
-letters, digits, `_`, `-` and `.` shows as `?`. Titles, paths and task
+your duplicate landed the task, keeping the key in the fence); a level or
+word that is not made of letters, digits, `_`, `-` and `.` shows as `?`,
+and so does a principal's name that is not made of those and `/`, `:`
+and `@` (a delegated `parent/child`, a login such as `github:ada`). Titles, paths and task
 keys follow in a fenced `untrusted` block, one row per notice, under the
 same fixed line, with C1 controls, line separators and bidirectional controls
 escaped. A `review_ref` notice ([ADR 0140](adr/0140-check-open-refs-when-landing.md),
@@ -377,9 +388,9 @@ place the rule lives; it reads the other side's path, `other_path`):
 | `same_file` | the other session names one of the files itself, not only a directory holding it (a scope) |
 | `near`, `in_scope`, a level the client does not know, anything `via` a related file | never |
 
-A stopped call has created the changeset but not landed it. Like a
-conflict report its result is not an error (`isError: false`; nothing
-failed), starts `NOT LANDED: stopped before landing`, and carries
+A stopped call has created the changeset but not landed it. Unlike a
+conflict report (`isError: true`, below), its result is not an error
+(`isError: false`; nothing failed and nothing needs fixing first), starts `NOT LANDED: stopped before landing`, and carries
 `{status: "stopped", landed: false, changeset, target_ref, files_changed,
 stopped_by: [Notice], guidance}`; the text lists every notice that stopped
 it under "Notices about other agents' work near yours that stopped this
@@ -521,10 +532,18 @@ reviews of the conflicted changeset count for it only where the server's
 carry rules find its change reproduced (ADR 0085, 0089), so a path
 resolved by hand needs review again, every other reviewed path of that
 changeset then does too, and a rejection of it carries as an approval
-would. A resolution may also list other paths to change them. If
-the ref moved again and the resolution conflicts, the result is a new
-conflict report with a new `conflict_id`. `onto` instead of `conflict_id`
-picks the one remembered conflict onto that id.
+would. Every answer of `leep_resolve_and_land` about the changeset
+it made says so: a landed, stopped or new conflict answer adds `replaces`
+(the changeset that conflicted) and `review_note`, and a refused land (on a
+ref that requires review, a resolved path needs a review of the new
+changeset) ends with the same note, naming both. When an earlier call for
+the same request had already landed a resolution, the answer is that
+land's, and the note names the changeset that landed and says the one
+this call made did not. A resolution may also list other paths to change
+them. If the ref moved again and the resolution conflicts, the result is a
+new conflict report with a new `conflict_id`, which stands for the
+changeset the resolution made. `onto` instead of `conflict_id` picks the
+one remembered conflict onto that id.
 
 A report with an empty `conflicts[]` and `"whole_stack": true` means no path
 conflicts, but a changeset of the stack under the agent's base clashes with

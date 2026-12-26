@@ -218,6 +218,11 @@ pub struct Repo {
     pub(crate) blame_replay: crate::blame_follow::ReplayLimits,
     /// The largest version of a file a blame compares (ADR 0065).
     pub(crate) blame_limits: crate::blame::BlameLimits,
+    /// What blame replays may reserve at once; `None`: no budget.
+    pub(crate) blame_memory: Option<Arc<crate::blame_flight::BlameMemory>>,
+    /// How this handle's replay waits for memory: set on the handle a
+    /// detached or inline blame runs on.
+    pub(crate) blame_wait: Option<Arc<crate::blame_flight::Waiting>>,
     /// Files blamed lately, whose blames the blame warmer keeps current
     /// (ADR 0083); shared by clones.
     pub(crate) blame_tracker: Arc<crate::blame_warm::BlameTracker>,
@@ -843,6 +848,8 @@ impl Repo {
             blame_checkpoint_every: crate::blame::CHECKPOINT_EVERY,
             blame_replay: Default::default(),
             blame_limits: Default::default(),
+            blame_memory: None,
+            blame_wait: None,
             blame_tracker: Arc::default(),
             coord,
             beats: Arc::default(),
@@ -872,6 +879,22 @@ impl Repo {
     /// further down stops there.
     pub fn with_blame_limits(mut self, bytes: u64, lines: usize) -> Self {
         self.blame_limits = crate::blame::BlameLimits { bytes, lines };
+        self
+    }
+
+    /// Let blame replays reserve at most `bytes` at once (ADR 0065); 0: no
+    /// budget.
+    pub fn with_blame_memory(mut self, bytes: u64) -> Self {
+        self.blame_memory =
+            (bytes > 0).then(|| Arc::new(crate::blame_flight::BlameMemory::new(bytes)));
+        self
+    }
+
+    /// Run at most `slots` blames detached at once (ADR 0078); past them a
+    /// blame runs in its request. The default is twice the cores, at
+    /// least 4.
+    pub fn with_detached_blames(mut self, slots: usize) -> Self {
+        self.blame_flights = Arc::new(crate::blame_flight::BlameFlights::new(slots));
         self
     }
 

@@ -35,7 +35,8 @@ URL you would give `--server`) in a new folder: `DIR`, else the last part of
 the URL's path (`https://leep.example.com/acme` makes `acme`; a URL with no
 path, or whose last part is no plain folder name, such as `con`, `NUL`,
 `COM1` or one ending in a dot, needs `DIR`). It runs `leep init`'s code: every file at the ref, or
-under each `--prefix PATH`, is downloaded into the folder and the blob
+under each `--prefix PATH`, or in profile NAME with `--profile NAME` (as
+`leep init --profile`, below), is downloaded into the folder and the blob
 cache, with the same batching, checks and retries. **History is not
 copied.** It stays on the server, which `log`, `show`, `cat`, `blame`,
 `commit`, `sync` and `land` read or write, so those exit 3 when it cannot be
@@ -213,6 +214,26 @@ Walking past the first changeset, or asking for a parent that does not exist,
 fails with exit 4. A malformed suffix (`main~x`, `main^{commit}`) and git's
 reflog syntax (`main@{1}`; use `leep reflog`) fail with exit 1.
 
+A path given to `leep log`, `leep show` or `leep provenance` as their
+revision, as git's `log PATH` takes one, stays an error (exit 4), but when
+it names a file or folder on disk or at the target ref, from the working
+copy's root, the hint gives the flag that does what was meant: `leep log
+--path PATH`, or `leep provenance --path PATH`. The target is asked, so in
+a sparse copy a path outside the prefixes gets the hint too. The path is
+quoted for a shell where it needs it. A `leep log --path PATH` (or
+`--follow`) that finds nothing says so on stderr, as a misspelled path
+would otherwise look like one with no history: ``no changeset in this
+history changes PATH; paths are from the repository's root, as `leep files
+--rev REV` lists them`` (`with these filters` when others narrowed it). It
+still exits 0, and says nothing with `--json`, `-n 0` or `--after`, or when
+the answer is not the whole history of the head asked for (a server cut it
+short, or `--stale-ok` took it from an older changeset).
+
+A revision or ref name with a `.` or `..` part (`..`, `a/../main`) names
+nothing: it is not sent, since a URL would take the part as a move to
+another path, and fails as an unknown revision (exit 4), or as a branch
+that does not exist.
+
 ### Where two revisions parted
 
 `leep merge-base A B` prints the full id of the newest changeset both have in
@@ -253,6 +274,28 @@ where a rule matches it. That commit says so in one line on stderr,
 added it`, and with `--json` lists such paths in `ignored_paths` (absent
 when there are none).
 
+A path the scan cannot look at (no permission, say) is never taken as
+deleted; only one that is not there is. A tracked file that cannot be
+read, or a folder holding tracked files that cannot be listed, stops every
+command that scans the working copy, which names up to twenty such paths.
+The way out is to make them readable by you, or to rename each aside in
+its own folder and bring back the committed version with `leep restore
+PATH`. macOS renames a folder only with write permission on it, so there
+the hint for a folder offers no rename: make it readable, and give the
+terminal access in System Settings, Privacy & Security if macOS protects
+the folder. A root `.gitignore` or `.leepignore` that is there but cannot be
+read stops them too, since the files it keeps out would otherwise count as
+new; a line in it that is not a pattern is left out with a warning. An
+untracked folder that cannot be listed only gets a warning naming it,
+since new files in it are not seen (`unreadable_folders` in `status
+--json`), and `status` then says `nothing to commit among the files leep
+could look at` rather than clean; an ignored one is not mentioned. A
+forced checkout that would write into such a folder stops before its
+first write, since it cannot see what the write would replace. An
+untracked file that cannot be read is listed by `status` (`? PATH (cannot
+be read)`, `unreadable_files` in `--json`), and `commit`, `amend` and
+`stash` refuse until it is readable, moved out or ignored.
+
 ## Sparse profiles
 
 A sparse working copy holds only its prefixes (`leep init --prefix PATH`).
@@ -277,7 +320,7 @@ wrong line is refused naming its line. Groups may not take each other in in a ci
 may be 64 KiB (a larger one is refused before it is downloaded), with 128 groups, and a profile 2048 paths. Every profile
 also holds `.leepprofiles` and `.leepignore`.
 
-- `leep init --profile NAME` holds profile NAME as the ref has it, with any
+- `leep init --profile NAME` (and `leep clone --profile NAME`) holds profile NAME as the ref has it, with any
   `--prefix` paths beside it. `leep checkout REV --profile NAME` switches
   to it, keeping the paths added beside the profile before
   (`--add-prefix` adds more); `--full` holds the whole repository again,
@@ -354,6 +397,32 @@ A sparse working copy lists only its prefixes, says so on stderr, and adds
 `leep restore`. `leep files --rev REV [PATH...]` (`-r`) lists a revision's
 files from the server instead (`/v1/files`), and `rev` is its id; a sparse
 copy does not limit its paths, and `--rev @` is the base's whole tree.
+
+## Untracked files outside a sparse working copy
+
+`leep commit` in a sparse working copy records only paths inside its
+prefixes. `leep status` lists the untracked files outside them in their own
+section, with the way to take them in, `leep checkout @ --add-prefix
+PATH`: each file in a folder above a prefix, and each folder outside them
+all as one line (`notes/`), 10 lines and then how many files in all;
+`--json` adds `untracked_outside` (`paths`, up to 100; `count`, files;
+`more`; `stopped`; `ignore_unread`). `leep commit` says how many it leaves
+out in one line on stderr, also when there is nothing to commit. Files a
+checkout's narrower prefixes left on disk show there too.
+
+Ignored files are left out. Like everywhere else, only the root
+`.gitignore` and `.leepignore` count. One on disk wins; one outside the
+prefixes, and so not on disk, is read from the server at the base, at most
+256 KiB, only once the walk meets something outside, and kept in
+`.leep/outside-ignore.json` for that base and the commits made on it. A
+read that fails or takes 2 seconds stops the other, so a slow server costs
+2 seconds at most. When one cannot be read (or is a link in the base), the
+section says so and ignored files may show. Where the disk ignores case, a
+prefix and its folder match in any case.
+The walk skips `.leep`, `.git`, ignored folders, nested working copies and
+other file systems, follows no link, and stops after 50000 entries, saying
+so. A full working copy does none of this. `leep workspace remove` names
+the same files, ignored ones too, among what it would lose.
 
 ## Resetting in a sparse working copy
 
@@ -685,7 +754,9 @@ the server needs an upgrade.
 `leep review approve REV`, `reject REV -m WHY` and `withdraw REV` record a
 verdict on a changeset; the verdict holds for every ref. `REV` is a
 request (`#N`, or `N` when such a request exists) or a changeset (id, ref
-name, `@`). Without `REV`, `--ref REF` names the ref whose head is
+name, `@`); a bare number that is neither fails with `there is no review
+request #N, and no changeset or revision N`, and the hint names `leep
+review inbox`. Without `REV`, `--ref REF` names the ref whose head is
 reviewed: `leep review approve --ref review/x`. After the verdict the
 command says whether the changeset may now land, judged on: `--ref` when
 it is given with a revision; else the ref of the request named; else the
@@ -816,8 +887,10 @@ skipped, so the next source gets its turn.
 
 `leep review request --to NAME` prints, for each reviewer, the principal's
 live sessions with their keys (any of them reads the same inbox), or
-``principal "NAME" has no live session: the request waits in its inbox
-...`` so a request to a name nobody is working under is visible at once.
+``principal "NAME" has nothing open in Leep now: the request waits until
+whoever uses that token runs `leep review inbox` ...`` so a request to a
+name nobody is working under is visible at once. The words fit a person
+and an agent alike: the server does not say which a principal is.
 
 ### Notices
 
@@ -839,6 +912,14 @@ ref, who last moved it, and up to five of the files both change. When
 they share more, the line says how many: `also changes 7 files of yours,
 5 named: ...`, or `at least 5` from a server that does not count them.
 Each ref is said once per working copy until its set of files changes.
+After `leep restack`, the ref it copied from is left out while the working
+copy is on the ref the restack made and the old ref is still at the tip
+that was copied: the two then hold the same work. Once someone lands more
+on the old ref, it is said again. Only when there is such a notice does
+leep ask where the old ref is, once and within 3 seconds; with no answer,
+the notice is said. A held notice about it is kept for a command on
+another ref. Deleting either ref, or making a branch of either name,
+ends this.
 
 Levels, lowest first: `near` (same directory), `in_scope` (one path only
 lies in a directory the other scoped, such as a session scoped to all of
@@ -1703,7 +1784,9 @@ if no file differs.
   rebase makes of it. A server that refuses the claim, or does not know
   claims, still gets the squash, with a note on stderr (also under
   `--json`): a branch made on the squashed one may then conflict with the
-  squash when it merges the target.
+  squash when it merges the target. A branch of one commit landed with
+  that commit's message in the second it was made squashes into that very
+  commit: nothing is squashed, so nothing is claimed and there is no note.
 
 `--json` adds `squashed: {ref, head, changeset}` to the land's answer.
 
@@ -2232,7 +2315,8 @@ its target ref. `leep --json status` carries the same in `on_target`,
 
 | Case | Text | `on_target` | `ahead` | `behind` |
 |---|---|---|---|---|
-| The base is in the target's history | (nothing) | `true` | `null` | absent |
+| The base is the target's head | (nothing) | `true` | `null` | absent |
+| The base is in the target's history, below its head | ``base is M commits behind main; `leep sync` moves it to the head`` (without `M commits` when the count is late, and without the advice while work is unfinished: below) | `true` | `null` | M |
 | The target's head is in the base's history | `base is N commits ahead of main` | `false` | N | absent |
 | Each side has commits the other lacks | `base is N commits ahead, M commits behind main` | `false` | N | M |
 | No common ancestor | `base shares no history with main` | `false` | `null` | absent |
@@ -2290,7 +2374,13 @@ about it.
 
 `ahead` and `behind` are generation differences from the merge base, exact for
 a linear history. `leep sync` moves the local commits onto the head in the
-last two cases.
+last two cases. Behind the head, the count is asked for with one log entry
+of each end, sent together, each once and given 0.3 s; past that the line
+says ``base is behind main; `leep sync` moves it to the head`` and `behind`
+is absent. While a merge, cherry-pick, revert, restack or bisect is
+unfinished, the line stops after `main`, since `leep sync` refuses in all
+five. Before,
+that case said nothing, as if the base were the head.
 
 `leep sync` and `leep rebase` leave out a local commit that landed on the
 target as a server copy (a land whose working copy could not follow it),
@@ -3005,6 +3095,15 @@ wins over the folder's key, so `add` warns when yours differs.
 
 ## Large checkouts and slow links
 
+A request with no answer after 10 s says so on stderr, `still waiting for
+URL to answer (10s so far; this request gives up at 300s)`, and again every
+10 s, once for requests waiting together: a server that took the request
+and hangs would otherwise be silent until the time limit. Only on a
+terminal, never with `--json`, and not for blob transfers, which show
+their progress. A long poll (`leep watch`, `leep review inbox --wait`)
+asks the server to hold it, so it says nothing for that long. The time
+limits are unchanged.
+
 `init`, `checkout`, `switch`, `sync` and every other command that moves the
 working copy list the target's files once, skip every blob already in the
 object cache, and download the rest:
@@ -3103,7 +3202,28 @@ server), and once more just before it is written:
   overwrites every file that differs from `ID`, so the error names every
   file that holds neither what it held before nor what the checkout writes:
   copy those elsewhere, run it, then put them back. A checkout run again
-  without `--force` refuses the same way, with the same list.
+  without `--force` refuses the same way, with the same list. One killed
+  part way (a crash, `kill -9`) leaves the files it wrote of `ID`
+  untracked; `leep checkout --force` (or `reset --hard --force`) of another
+  changeset gives what finishing it first would: each file of `ID` the new
+  target lacks that holds `ID`'s content and kind, looked at again just
+  before it goes, is removed, and named (`removed N files that the cut-off
+  checkout of ID left, as it has them (`leep cat ID PATH` reads one back):
+  ...`); one that differs, or cannot be read, is kept and named. Each line
+  names twenty; `--json` lists every one in `cut_off_removed` and
+  `cut_off_kept`, each key only when there is something to list. Only
+  files inside the profile the command leaves are looked at. On a disk
+  that ignores case, a file of `ID` that is a file of the new target
+  spelled otherwise goes the same way, and the new target's file is then
+  written under its own spelling, though a folder that still holds other
+  files keeps the spelling it has, as after any checkout; if the file holds
+  anything else, the checkout stops before it writes anything of the new
+  target. They go before
+  anything else is written, so one killed
+  among them is finished by the next run. If `ID`
+  cannot be listed any more, a warning says its files may still be there,
+  and the checkout goes on. Before, all of them stayed for the next commit
+  to add.
 - Changed after `merge`, `rebase`, `cherry-pick`, `revert`, `stash apply`,
   `sync` carrying local changes, `land` (the local rebase of a stack that
   conflicts) or `apply` began writing: what the command wrote is put back,

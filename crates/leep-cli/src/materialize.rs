@@ -28,6 +28,10 @@ pub struct Stats {
     /// file, an ignored file in the way) this run writes over or removes,
     /// sorted. Nothing else holds those bytes.
     pub discarded: Vec<String>,
+    /// Files a checkout cut off part-way left, which a forced one removed
+    /// (counted in `removed`), and those it kept as edits.
+    pub left_removed: Vec<String>,
+    pub left_kept: Vec<String>,
 }
 
 /// Files of `id` under the configured prefixes, keyed by path.
@@ -345,8 +349,12 @@ fn run(
     // What status saw at each path it reported, for the checks before
     // each write: the file as it is now, or `None` if it is gone.
     let mut seen_dirty: BTreeMap<String, Option<(Hash, FileKind)>> = BTreeMap::new();
+    // Untracked folders status could not list (each ending in `/`).
+    let mut unlistable: Vec<String> = Vec::new();
     let dirty: HashSet<String> = if force || resuming {
-        let entries = status::status(&ctx.wc)?.entries;
+        let st = status::status(&ctx.wc)?;
+        unlistable = st.unreadable_folders;
+        let entries = st.entries;
         for e in &entries {
             seen_dirty.insert(e.path.clone(), e.now.as_ref().map(|n| (n.content, n.kind)));
         }
@@ -388,21 +396,51 @@ fn run(
     } else {
         HashSet::new()
     };
+    let mut cut_off = if force {
+        cut_off_writes(ctx, &listing, target)?
+    } else {
+        CutOff::default()
+    };
 
+    // A target's file the cut-off checkout spelled otherwise is written
+    // again under its own spelling once that one goes.
+    let rewrite: HashSet<&str> = cut_off.respelled.values().map(String::as_str).collect();
     let mut todo: Vec<(&String, &FileInfo)> = Vec::new();
     for (path, info) in &listing {
         let current = ctx.wc.state.files.get(path);
         let up_to_date = current.is_some_and(|c| c.content == info.content && c.kind == info.kind);
-        if !up_to_date || dirty.contains(path) {
+        if !up_to_date || dirty.contains(path) || rewrite.contains(path.as_str()) {
             todo.push((path, info));
         }
+    }
+    // A forced write into a folder that cannot be listed would replace
+    // unseen whatever is there under the path (a file a cut-off checkout
+    // left or the user's, or one spelled otherwise where case folds).
+    if let Some((path, folder)) = into_unlistable(
+        todo.iter().map(|(p, _)| p.as_str()),
+        &unlistable,
+        status::folds_case(&ctx.wc.root),
+    ) {
+        return Err(CliError::user(format!(
+            "{} cannot be listed, and {} has {} in it, so leep cannot tell what writing it \
+             would replace; nothing was written",
+            crate::fmt::one_line(folder),
+            short(target),
+            crate::fmt::one_line(path),
+        ))
+        .with_hint(status::readable_hint(
+            folder.trim_end_matches('/'),
+            false,
+            true,
+        )));
     }
 
     // Everything that can fail without touching the disk happens first.
     // A link this checkout removes is gone before anything is written
     // below it.
-    let removed = |a: &str| stale.iter().any(|s| s == a);
-    for path in &stale {
+    // What a cut-off checkout left goes first, before the mark moves.
+    let removed = |a: &str| stale.iter().chain(cut_off.paths()).any(|s| s == a);
+    for path in stale.iter().chain(cut_off.paths()) {
         ctx.wc.abs_for_write_past(path, &removed)?;
     }
     // A new spelling of a file removed here holds that file until then:
@@ -417,7 +455,11 @@ fn run(
     .into_keys()
     .map(str::to_string)
     .collect();
-    let going_set: HashSet<&str> = stale.iter().map(String::as_str).collect();
+    let going_set: HashSet<&str> = stale
+        .iter()
+        .chain(cut_off.paths())
+        .map(String::as_str)
+        .collect();
     let mut going = Going::new(&ctx.wc.root, &going_set);
     let mut folders = HashSet::new();
     for (path, info) in &todo {
@@ -513,6 +555,13 @@ fn run(
         }
         return Err(edited_while_downloading(&edited));
     }
+    // What a cut-off checkout left goes now, while the mark still names
+    // it, so that a run killed among these finds them again; and before
+    // the look below, which then sees what stayed.
+    let cut_removed = cut_off.take_away(ctx, target)?;
+    let going_set: HashSet<&str> = stale.iter().map(String::as_str).collect();
+    let mut going = Going::new(&ctx.wc.root, &going_set);
+    let removed = |a: &str| stale.iter().any(|s| s == a);
     // A folder may have been made, or filled, where a file goes while the
     // files downloaded: look again before the first write. One lstat a
     // path; the rest only for a folder.
@@ -554,6 +603,9 @@ fn run(
 
     let mut stats = Stats {
         discarded,
+        removed: cut_removed,
+        left_removed: cut_off.removed.clone(),
+        left_kept: cut_off.edited.clone(),
         ..Stats::default()
     };
     let tmp = tmp_dir(&ctx.wc.root);
@@ -641,6 +693,286 @@ fn run(
     ctx.wc.state.overlaying = None;
     ctx.wc.state.base = Some(target);
     Ok(stats)
+}
+
+/// The first of `writes` inside one of the `unlistable` folders (each
+/// ending in `/`), with that folder; compared folded where case folds.
+fn into_unlistable<'a, 'b>(
+    writes: impl IntoIterator<Item = &'a str>,
+    unlistable: &'b [String],
+    folds: bool,
+) -> Option<(&'a str, &'b str)> {
+    if unlistable.is_empty() {
+        return None;
+    }
+    let key = |p: &str| {
+        if folds {
+            p.to_lowercase()
+        } else {
+            p.to_string()
+        }
+    };
+    let folders: Vec<(String, &str)> = unlistable.iter().map(|f| (key(f), f.as_str())).collect();
+    writes.into_iter().find_map(|p| {
+        let k = key(p);
+        folders
+            .iter()
+            .find(|(f, _)| k.starts_with(f.as_str()))
+            .map(|(_, f)| (p, *f))
+    })
+}
+
+/// Files a checkout cut off part-way wrote that a forced checkout of
+/// another changeset takes away, and those it keeps as changed.
+#[derive(Debug, Default)]
+struct CutOff {
+    of: Option<ChangesetId>,
+    /// With what the cut-off target has there, to look again before each
+    /// goes: the downloads between can take minutes.
+    remove: Vec<(String, Hash, FileKind)>,
+    /// Those of `remove` that are a new target's path spelled otherwise
+    /// ([`Spelling::Respelled`]), with that path: written after, even if
+    /// up to date, and one changed meanwhile stops the run.
+    respelled: HashMap<String, String>,
+    /// Those it removed.
+    removed: Vec<String>,
+    edited: Vec<String>,
+}
+
+impl CutOff {
+    fn paths(&self) -> impl Iterator<Item = &String> {
+        self.remove.iter().map(|(p, _, _)| p)
+    }
+
+    /// Remove each file that still holds what the cut-off target has; one
+    /// changed since it was judged is kept, as an edit. Says what it did,
+    /// also when a removal fails. How many went.
+    fn take_away(&mut self, ctx: &Ctx, target: ChangesetId) -> Result<usize> {
+        let done = self.remove_each(ctx, target);
+        self.edited.sort();
+        for line in self.lines() {
+            eprintln!("{line}");
+        }
+        done.map(|()| self.removed.len())
+    }
+
+    fn remove_each(&mut self, ctx: &Ctx, target: ChangesetId) -> Result<()> {
+        for (path, content, kind) in std::mem::take(&mut self.remove) {
+            let abs = ctx.wc.abs_for_write(&path)?;
+            test_hook::before_write(&path);
+            let Ok(md) = fs::symlink_metadata(&abs) else {
+                continue;
+            };
+            let same = status::is_recordable(&md)
+                && scan_file(&abs, &md, None)
+                    .is_ok_and(|f| f.content == content && same_kind(f.kind, kind));
+            if !same {
+                if let (Some(q), Some(of)) = (self.respelled.get(&path), self.of) {
+                    return Err(respelled_kept(&path, q, of, target));
+                }
+                self.edited.push(path);
+                continue;
+            }
+            match fs::remove_file(&abs) {
+                Ok(()) => self.removed.push(path),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+            prune_empty_dirs(&ctx.wc.root, &abs);
+        }
+        Ok(())
+    }
+
+    fn lines(&self) -> Vec<String> {
+        let Some(of) = self.of else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        if !self.removed.is_empty() {
+            out.push(format!(
+                "removed {} that the cut-off checkout of {of} left, as it has them \
+                 (`leep cat {} PATH` reads one back): {}",
+                count_files(self.removed.len()),
+                short(of),
+                list_paths_up_to(&self.removed, CUT_OFF_NAMED)
+            ));
+        }
+        if !self.edited.is_empty() {
+            out.push(format!(
+                "kept {} that {} has with other content or kind, as edits: {}",
+                count_files(self.edited.len()),
+                short(of),
+                list_paths_up_to(&self.edited, CUT_OFF_NAMED)
+            ));
+        }
+        out
+    }
+}
+
+/// How many left files each line names; `--json` has them all.
+const CUT_OFF_NAMED: usize = 20;
+
+fn count_files(n: usize) -> String {
+    format!("{n} {}", if n == 1 { "file" } else { "files" })
+}
+
+/// A checkout killed part-way saved nothing after its mark, so the record
+/// still lists the tree it left, and the files it wrote of its own target
+/// (`materializing`) look untracked: a forced checkout of another
+/// changeset would keep them, and the next commit add them. One there that
+/// the new target and the record lack goes if it holds what the cut-off
+/// target has, content and kind: had that checkout finished, it would be
+/// tracked and go just the same, and its bytes are in that changeset. One
+/// that differs is kept. Each write goes through a temporary file and a
+/// rename, so none is found half-written. On a disk that folds case, a path
+/// one of the others' spells the same is that file, and is left to them,
+/// unless it is the new target's path and the folders spell it as the
+/// cut-off target does ([`Spelling::Respelled`]).
+/// When the cut-off target cannot be listed (the server is gone, or no
+/// longer has it), a warning says what may be left, and nothing goes.
+fn cut_off_writes(
+    ctx: &Ctx,
+    listing: &BTreeMap<String, FileInfo>,
+    target: ChangesetId,
+) -> Result<CutOff> {
+    let Some(of) = ctx.wc.state.materializing.filter(|m| *m != target) else {
+        return Ok(CutOff::default());
+    };
+    let theirs = match list_files(ctx, &of) {
+        Ok(files) => files,
+        Err(e) => {
+            eprintln!(
+                "warning: the files of {}, whose checkout was cut off here, could not be \
+                 listed ({}); any it wrote that {} lacks are still here, and `leep status` \
+                 lists them as new",
+                short(of),
+                crate::fmt::one_line(&e.to_string()),
+                short(target)
+            );
+            return Ok(CutOff::default());
+        }
+    };
+    let root = &ctx.wc.root;
+    let mut folded = status::folds_case(root).then(|| Folded {
+        target: unique_folded(listing.keys()),
+        records: ctx
+            .wc
+            .state
+            .files
+            .keys()
+            .map(|p| p.to_lowercase())
+            .collect(),
+        listings: Listings::new(root),
+    });
+    let mut out = CutOff {
+        of: Some(of),
+        ..CutOff::default()
+    };
+    for (path, info) in theirs {
+        if listing.contains_key(&path)
+            || ctx.wc.state.files.contains_key(&path)
+            || crate::state::linked_parent(root, &path)
+        {
+            continue;
+        }
+        let respelled = match folded.as_mut().map(|f| f.spelling(&path)) {
+            Some(Spelling::Theirs) => continue,
+            Some(Spelling::Respelled(q)) => Some(q.to_string()),
+            Some(Spelling::Own) | None => None,
+        };
+        let abs = root.join(&path);
+        let Ok(md) = fs::symlink_metadata(&abs) else {
+            continue;
+        };
+        if !status::is_recordable(&md) {
+            continue;
+        }
+        // One that cannot be read is kept, as one that differs.
+        let same = scan_file(&abs, &md, None)
+            .is_ok_and(|f| f.content == info.content && same_kind(f.kind, info.kind));
+        match (same, respelled) {
+            (true, q) => {
+                if let Some(q) = q {
+                    out.respelled.insert(path.clone(), q);
+                }
+                out.remove.push((path, info.content, info.kind));
+            }
+            (false, Some(q)) => return Err(respelled_kept(&path, &q, of, target)),
+            (false, None) => out.edited.push(path),
+        }
+    }
+    Ok(out)
+}
+
+/// A file the cut-off checkout of `of` wrote as `path`, which on this disk
+/// is the file `target` has as `q`, and which holds something else than
+/// `of` has there: writing `q` would overwrite it, and keeping it would
+/// leave `q` under the wrong spelling.
+fn respelled_kept(path: &str, q: &str, of: ChangesetId, target: ChangesetId) -> CliError {
+    CliError::user(format!(
+        "{} is, on this disk that does not tell case apart, the file {} has as {}, and it \
+         holds other content or kind than the cut-off checkout of {} wrote there; nothing of \
+         {} was written",
+        crate::fmt::one_line(path),
+        short(target),
+        crate::fmt::one_line(q),
+        short(of),
+        short(target),
+    ))
+    .with_hint(format!(
+        "move {} out of the working copy to keep it, then run the command again",
+        crate::fmt::one_line(path)
+    ))
+}
+
+/// Each folded name of `paths` with its one path (`None`: two share it).
+fn unique_folded<'a>(paths: impl Iterator<Item = &'a String>) -> HashMap<String, Option<&'a str>> {
+    let mut by_folded: HashMap<String, Option<&str>> = HashMap::new();
+    for p in paths {
+        by_folded
+            .entry(p.to_lowercase())
+            .and_modify(|v| *v = None)
+            .or_insert(Some(p));
+    }
+    by_folded
+}
+
+/// What a path of a cut-off target is, on a disk that folds case, beside
+/// the new target's paths and the record's.
+#[derive(Debug, PartialEq, Eq)]
+enum Spelling<'a> {
+    /// No path of theirs is spelled the same: the path is the cut-off
+    /// checkout's own.
+    Own,
+    /// The new target's path, which the folders spell otherwise: the
+    /// cut-off checkout wrote it under its own spelling. It goes like the
+    /// other files that checkout left, and the new target's file is
+    /// written under its spelling.
+    Respelled(&'a str),
+    /// A file of theirs, which their own checks handle: a path of the
+    /// record (removed or kept as tracked), a new target's path the folders
+    /// spell as it has it, or a name two of the target's paths share.
+    Theirs,
+}
+
+/// The new target's and the record's paths by folded name, and the folders
+/// listed so far, for [`Folded::spelling`].
+struct Folded<'a> {
+    target: HashMap<String, Option<&'a str>>,
+    records: HashSet<String>,
+    listings: Listings,
+}
+
+impl<'a> Folded<'a> {
+    fn spelling(&mut self, p: &str) -> Spelling<'a> {
+        let key = p.to_lowercase();
+        match self.target.get(&key) {
+            Some(Some(q)) if *q != p && self.listings.spelled(p, q) => Spelling::Respelled(q),
+            Some(_) => Spelling::Theirs,
+            None if self.records.contains(&key) => Spelling::Theirs,
+            None => Spelling::Own,
+        }
+    }
 }
 
 /// What a path held when a checkout made its checks, so the checkout can
@@ -810,9 +1142,14 @@ fn part_way_hint(target: ChangesetId, edits: Option<&[String]>) -> String {
 
 /// `paths` for a message, up to five and a count of the rest.
 fn list_paths<S: AsRef<str>>(paths: &[S]) -> String {
+    list_paths_up_to(paths, 5)
+}
+
+/// `paths` for a message, up to `n` and a count of the rest.
+fn list_paths_up_to<S: AsRef<str>>(paths: &[S], n: usize) -> String {
     let shown: Vec<String> = paths
         .iter()
-        .take(5)
+        .take(n)
         .map(|p| crate::fmt::one_line(p.as_ref()))
         .collect();
     match paths.len().saturating_sub(shown.len()) {
@@ -961,20 +1298,10 @@ fn pair_respelled(
     resuming: bool,
     listings: &mut Listings,
 ) -> HashMap<String, String> {
-    fn unique<'a>(paths: impl Iterator<Item = &'a String>) -> HashMap<String, Option<&'a str>> {
-        let mut by_folded: HashMap<String, Option<&str>> = HashMap::new();
-        for p in paths {
-            by_folded
-                .entry(p.to_lowercase())
-                .and_modify(|v| *v = None)
-                .or_insert(Some(p));
-        }
-        by_folded
-    }
-    let targets = unique(target.keys());
+    let targets = unique_folded(target.keys());
     let root = listings.root.clone();
     let mut out = HashMap::new();
-    for (folded, q) in unique(stale.iter()) {
+    for (folded, q) in unique_folded(stale.iter()) {
         let (Some(q), Some(Some(p))) = (q, targets.get(&folded)) else {
             continue;
         };
@@ -1554,7 +1881,8 @@ fn file_in_the_way<'a>(
             }
             Ok(md) => md,
             // Nothing there: the write makes the folders from here down.
-            Err(_) => return Ok(()),
+            Err(e) if status::is_absent(&e) => return Ok(()),
+            Err(e) => return Err(crate::commands::restore::looking_at(q, e)),
         };
         if going.holds(q) {
             return Ok(());
@@ -1727,8 +2055,10 @@ fn discarded_by(
 }
 
 pub(crate) fn check_not_in_the_way(abs: &Path, path: &str, content: &Hash) -> Result<()> {
-    let Ok(md) = fs::symlink_metadata(abs) else {
-        return Ok(());
+    let md = match fs::symlink_metadata(abs) {
+        Ok(md) => md,
+        Err(e) if status::is_absent(&e) => return Ok(()),
+        Err(e) => return Err(crate::commands::restore::looking_at(path, e)),
     };
     if md.is_file() && Hash::of_blob(&fs::read(abs)?) == *content {
         return Ok(());
@@ -2081,6 +2411,65 @@ mod tests {
             assert!(!spelled("Read.txt", "read.txt"));
             assert!(!spelled("Dir/a.txt", "dir/a.txt"));
         }
+    }
+
+    #[test]
+    fn a_write_into_an_unlistable_folder_is_found_folded_where_case_folds() {
+        let folders = vec!["src/a/".to_string()];
+        let w = ["src/b.txt", "Src/A/c.txt", "src/a/d.txt"];
+        assert_eq!(
+            into_unlistable(w, &folders, false),
+            Some(("src/a/d.txt", "src/a/"))
+        );
+        assert_eq!(
+            into_unlistable(w, &folders, true),
+            Some(("Src/A/c.txt", "src/a/"))
+        );
+        assert_eq!(into_unlistable(["src/ab.txt"], &folders, true), None);
+        assert_eq!(into_unlistable(w, &[], true), None);
+    }
+
+    /// What a path of a cut-off target is beside the new target's and the
+    /// record's, decided as on a disk that folds case (here folders keep
+    /// case; only the file system differs).
+    #[test]
+    fn a_cut_off_path_is_the_new_targets_only_as_the_folders_spell_it() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        // The cut-off checkout wrote src/Foo.txt and Src2/foo.txt; the new
+        // target has src/foo.txt, src2/foo.txt and kept.txt (on disk as
+        // it spells it), and two paths of one folded name.
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join("Src2")).unwrap();
+        fs::write(root.join("src/Foo.txt"), "x").unwrap();
+        fs::write(root.join("Src2/foo.txt"), "x").unwrap();
+        fs::write(root.join("kept.txt"), "x").unwrap();
+        let target: Vec<String> = ["src/foo.txt", "src2/foo.txt", "kept.txt", "Twice", "twice"]
+            .iter()
+            .map(|p| p.to_string())
+            .collect();
+        let mut f = Folded {
+            target: unique_folded(target.iter()),
+            records: ["old/Gone.txt".to_string().to_lowercase()]
+                .into_iter()
+                .collect(),
+            listings: Listings::new(root),
+        };
+        assert_eq!(
+            f.spelling("src/Foo.txt"),
+            Spelling::Respelled("src/foo.txt")
+        );
+        assert_eq!(
+            f.spelling("Src2/foo.txt"),
+            Spelling::Respelled("src2/foo.txt")
+        );
+        // On disk as the new target spells it: that file, not left over.
+        assert_eq!(f.spelling("KEPT.txt"), Spelling::Theirs);
+        assert_eq!(f.spelling("TWICE"), Spelling::Theirs);
+        assert_eq!(f.spelling("old/gone.txt"), Spelling::Theirs);
+        assert_eq!(f.spelling("new.txt"), Spelling::Own);
+        // Not on disk under either spelling: nothing says it is theirs.
+        assert_eq!(f.spelling("src/Bar.txt"), Spelling::Own);
     }
 
     fn info(path: &str, body: &[u8]) -> FileInfo {

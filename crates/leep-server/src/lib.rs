@@ -2026,8 +2026,10 @@ async fn blame(
 ) -> ApiResult<Response> {
     let path = RepoPath::new(q.path)?;
     // The blame finishes past a timeout (ADR 0078) and keeps the class's
-    // permit until it does.
-    let hold = permit.map(|Extension(p)| Box::new(p) as leep_derive::BlameHold);
+    // permit until it does, or until it waits for memory (ADR 0065).
+    let hold = permit.map(|Extension(p)| {
+        Box::new(leep_derive::GiveBack::new(move || p.give_back())) as leep_derive::BlameHold
+    });
     let Answered {
         mut value,
         answered_at,

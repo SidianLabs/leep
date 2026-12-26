@@ -144,7 +144,7 @@ fn undo_recreates_a_deleted_branch_and_deletes_a_created_one() {
         force_delete: false,
         left: false,
     };
-    branch::branch(&ctx, &create).unwrap();
+    branch::branch(&mut ctx, &create).unwrap();
     let delete = BranchArgs {
         name: Some("feature".into()),
         rev: None,
@@ -152,7 +152,7 @@ fn undo_recreates_a_deleted_branch_and_deletes_a_created_one() {
         force_delete: true,
         left: false,
     };
-    branch::branch(&ctx, &delete).unwrap();
+    branch::branch(&mut ctx, &delete).unwrap();
     assert_eq!(ref_of(&mock, "feature"), None);
 
     undo(&ctx, Some("feature"), None).unwrap();
@@ -377,13 +377,13 @@ fn undo_of_another_principals_delete_or_create_is_refused() {
         left: false,
     };
     as_principal(&mock, "alice");
-    branch::branch(&ctx, &args(false)).unwrap();
+    branch::branch(&mut ctx, &args(false)).unwrap();
     as_principal(&mock, "bob");
     let m = msg(undo(&ctx, Some("feature"), None).unwrap_err());
     assert!(m.contains("alice, cas at") && m.contains("- -> "), "{m}");
     assert_eq!(ref_of(&mock, "feature"), Some(tip));
     as_principal(&mock, "alice");
-    branch::branch(&ctx, &args(true)).unwrap();
+    branch::branch(&mut ctx, &args(true)).unwrap();
     as_principal(&mock, "bob");
     let m = msg(undo(&ctx, Some("feature"), None).unwrap_err());
     assert!(m.contains("alice, cas at") && m.contains(" -> -)"), "{m}");
