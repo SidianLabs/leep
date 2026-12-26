@@ -2799,14 +2799,24 @@ ever committed, uploaded or cached
   checked before the first write; a manifest naming a path outside the
   working copy, in `.leep` or `.git`, or a copy that no longer matches
   its hash, is refused.
+- `leep saved restore N --to DIR [PATH...]` writes the files into DIR
+  instead, a new or empty folder whose parent exists, outside `.leep`.
+  Each file is created new, links after files, and nothing is written
+  over; a DIR inside the working copy holds new files there, which a
+  commit would take in. A copy kept by `workspace remove` comes back only
+  this way. A manifest naming one path below another of the same copy is
+  refused by every restore; names that differ only in case are fine
+  (`Build` beside `build/x`), and where the disk ignores case `--to`
+  reports the second of two such names as already there.
 - `leep saved delete N...` removes the entries named, each looked up
-  before any is deleted, and `--all` every entry. On a copy-on-write file system or an SSD, as with any `rm`,
+  before any is deleted, and `--all` every entry; one it cannot delete
+  stops it, naming those it already deleted. On a copy-on-write file system or an SSD, as with any `rm`,
   that does not overwrite the blocks.
 
 The commands that keep a copy are `restore` (also with `--source`),
 `resolve --ours|--theirs`, `merge --abort`, `cherry-pick --abort`,
-`revert --abort`, `restack --abort`, `checkout --force` and `reset --hard
---force`. Each keeps what it is about to throw away before its first
+`revert --abort`, `restack --abort`, `checkout --force`, `reset --hard
+--force` and `workspace remove --force` (below). Each keeps what it is about to throw away before its first
 write, and ends with `kept a copy of N discarded files: leep saved restore
 N`; its `--json` gains `saved`: `{"entry", "files", "not_kept",
 "aged_out"}`. Just
@@ -3248,7 +3258,7 @@ sharing the object cache ([ADR 0133](adr/0133-workspaces.md)):
 |---|---|
 | `leep workspace add [PATH] [-c NAME [--at REV] \| -b NAME]` | A new folder (default beside the origin, the first working copy, named after it: `../<origin>-<branch>`). `-c` creates the branch on the server at this working copy's base (or `--at`), `-b` takes an existing one, neither keeps this working copy's ref; the branch is always printed. Carries over the server, the sparse paths (`--prefix`, `--full` to change them), `author`, the `commit` and `land` settings and a private mark; never a token. It gets a new session key in its `.leep/agent.json` (`--session KEY` to choose it), so every command run there is that session's. `--json`: `{path, target_ref, created_branch, base, written, session, prefixes, private, token_source, agent_token_not_copied, config_token_not_copied, warnings}`. A failure leaves no folder; a branch `-c` made stays, and the error says so. |
 | `leep workspace list` | The origin and its workspaces: path, ref, base, `clean`, `changes`, `busy` (another command at work there), `missing` or `unreadable` (its `.leep` cannot be read). |
-| `leep workspace remove PATH [--force]` | Delete a workspace `add` made, and end its session if `add` made the key. Refuses while it holds work that exists nowhere else: uncommitted changes, conflicts, stashes, ignored or untracked files or ones whose name is not UTF-8 (a few are named, escaped), a base not landed on its branch or the origin's ref, or a branch gone from the server. It moves the folder out of sight first and checks it again there; a file changed meanwhile puts it back. `--force` deletes anyway, but never a folder `add` did not make, the one you are in, one holding another working copy or a mounted file system, and never a folder it could not first move out of sight. |
+| `leep workspace remove PATH [--force]` | Delete a workspace `add` made, and end its session if `add` made the key. Refuses while it holds work that exists nowhere else: uncommitted changes, conflicts, stashes, ignored or untracked files or ones whose name is not UTF-8 (a few are named, escaped), a base not landed on its branch or the origin's ref, or a branch gone from the server. It moves the folder out of sight first and checks it again there; a file changed meanwhile puts it back. `--force` deletes anyway, but never a folder `add` did not make, the one you are in, one holding another working copy or a mounted file system, and never a folder it could not first move out of sight. Before anything goes, `--force` keeps a copy of its edits, new files and untracked or ignored files up to 64 KiB (at most 1000, shallowest first) in this working copy's saved copies, names on stderr what it leaves out (larger or later files, names that are not UTF-8), and ends with `kept a copy of N files of PATH: leep saved restore N --to DIR` (`--json`: `saved`); a copy that cannot be written stops it. After the copy it still checks the folder again once it is out of sight: a file changed since puts the folder back, naming the file and the copy already kept, and you run it again. `--no-keep` keeps none and checks nothing. The copies the workspace kept of its own work go with it: a line on stderr counts them before anything goes (`own_saved` in `--json`); bring them out first with `leep saved restore N --to DIR` run inside it. |
 
 If the origin uses an agent token of its own (`leep env set
 --token-stdin`), the new folder does not share it and uses `LEEP_TOKEN` or
