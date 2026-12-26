@@ -10,6 +10,7 @@ pub mod auth;
 pub mod auto_compact;
 pub mod background_repack;
 pub mod backup;
+mod blob_batch;
 pub mod checks;
 pub mod conn;
 mod context;
@@ -1050,7 +1051,9 @@ async fn missing_blobs(State(repo): S, body: Bytes) -> ApiResult<Json<MissingBlo
 /// round trip per file. Blobs are read [`leep_core::store::GET_IN_FLIGHT`]
 /// at a time, and reading stops once the answer's byte budget is spent, so
 /// the server holds at most the budget plus one read's worth per request.
-/// A hash left out was not reached; the client asks for it again.
+/// A hash left out was not reached; the client asks for it again. A client
+/// that names `zstd` gets version 2, its blobs packed where they shrink
+/// (ADR 0148, [`blob_batch::answer`]).
 async fn blob_batch(State(repo): S, body: Bytes) -> ApiResult<Response> {
     let req: BlobBatchRequest = parse_json(&body)?;
     if req.hashes.len() > MAX_BLOB_BATCH {
@@ -1065,7 +1068,12 @@ async fn blob_batch(State(repo): S, body: Bytes) -> ApiResult<Response> {
         .map_or(MAX_BLOB_BATCH_BYTES, |b| b.min(MAX_BLOB_BATCH_BYTES));
     let mut seen = std::collections::HashSet::new();
     let hashes: Vec<Hash> = req.hashes.into_iter().filter(|h| seen.insert(*h)).collect();
-    let answer = blob_batch_answer(&repo, &hashes, budget).await?;
+    let zstd = req
+        .encodings
+        .iter()
+        .any(|e| e == leep_core::api::ENCODING_ZSTD);
+    let packers = zstd.then(blob_batch::packers);
+    let answer = blob_batch::answer(&repo, &hashes, budget, packers).await?;
     Ok(octet_stream(Bytes::from(answer), []))
 }
 
@@ -1083,35 +1091,6 @@ async fn blob_upload(State(repo): S, body: Bytes) -> ApiResult<Json<BlobUploadRe
     Ok(Json(BlobUploadResponse {
         stored: stored as u32,
     }))
-}
-
-/// The framed answer for `hashes` (distinct), stopping before the blob that
-/// would take the blob bytes past `budget`, unless it is the first blob.
-async fn blob_batch_answer(repo: &Repo, hashes: &[Hash], budget: u64) -> ApiResult<Vec<u8>> {
-    let mut out = leep_core::blob_batch::Encoder::new();
-    let mut spent = 0u64;
-    let mut any_blob = false;
-    for chunk in hashes.chunks(leep_core::store::GET_IN_FLIGHT) {
-        let found = repo.read_contents(chunk).await?;
-        for (h, data) in chunk.iter().zip(found) {
-            match data {
-                None => out.missing(h),
-                Some(d) => {
-                    let size = d.len() as u64;
-                    if any_blob && spent.saturating_add(size) > budget {
-                        return Ok(out.finish());
-                    }
-                    out.blob(h, &d);
-                    spent += size;
-                    any_blob = true;
-                }
-            }
-        }
-        if spent >= budget {
-            break;
-        }
-    }
-    Ok(out.finish())
 }
 
 /// The creating token is recorded with the changeset (ADR 0086).

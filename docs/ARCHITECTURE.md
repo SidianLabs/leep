@@ -1448,7 +1448,12 @@ request (`POST /v1/blobs/batch`, up to 1024 blobs or 8 MiB an answer, a few
 requests in flight, one for at most 64 blobs under 1 MiB; ADR 0111; the
 features read from the `Leep-Features` header of an earlier answer, ADR
 0120), so a cold checkout is a handful of round trips
-rather than one per file; the client verifies each blob against its hash and
+rather than one per file. A server that also lists `blob-batch-zstd` is
+asked for zstd records, and sends each blob that shrinks as its own level-1
+frame, compressed on the fly under a semaphore of half its cores, raw when
+that is busy ([ADR 0148](adr/0148-compressed-blob-batches.md)); the client
+unpacks each one within its stated length. The client verifies each blob
+against its hash and
 leaves anything a batch did not bring to one `GET /v1/blobs/{hash}` per blob,
 which is also the only path against older servers. Only
 requested prefixes are materialized; other files are fetched on demand with

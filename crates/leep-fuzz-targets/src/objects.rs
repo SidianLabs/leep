@@ -146,19 +146,29 @@ pub fn signature(data: &[u8]) {
     assert_eq!(Signature::decode(&enc).unwrap().encode(), enc);
 }
 
-/// A `POST /v1/blobs/batch` answer (ADR 0111): a client decodes bytes from
-/// the network. What decodes re-encodes to the same bytes, so the format has
-/// one encoding and nothing is skipped.
+/// A `POST /v1/blobs/batch` answer (ADR 0111, ADR 0148): a client decodes
+/// bytes from the network. What decodes re-encodes to the same bytes, so the
+/// format has one encoding and nothing is skipped; a zstd record unpacks to
+/// its length or is refused, and never panics.
 pub fn blob_batch(data: &[u8]) {
-    use leep_core::blob_batch::{decode, Encoder, Entry};
+    use leep_core::blob_batch::{decode, unpack, Encoder, Entry, VERSION_ZSTD};
     let Ok(entries) = decode(data) else {
         return;
     };
-    let mut e = Encoder::new();
+    let mut e = match data[0] {
+        VERSION_ZSTD => Encoder::with_zstd(),
+        _ => Encoder::new(),
+    };
     for entry in &entries {
         match entry {
             Entry::Blob(h, d) => e.blob(h, d),
             Entry::Missing(h) => e.missing(h),
+            Entry::Zstd(h, n, f) => {
+                if let Ok(b) = unpack(f, *n) {
+                    assert_eq!(b.len() as u64, *n);
+                }
+                e.zstd(h, *n, f)
+            }
         }
     }
     assert_eq!(e.finish(), data, "one encoding per answer");
