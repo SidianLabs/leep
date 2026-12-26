@@ -355,6 +355,29 @@ A sparse working copy lists only its prefixes, says so on stderr, and adds
 files from the server instead (`/v1/files`), and `rev` is its id; a sparse
 copy does not limit its paths, and `--rev @` is the base's whole tree.
 
+## Untracked files outside a sparse working copy
+
+`leep commit` in a sparse working copy records only paths inside its
+prefixes. `leep status` lists the untracked files outside them in their own
+section, with the way to take them in, `leep checkout @ --add-prefix
+PATH`: each file in a folder above a prefix, and each folder outside them
+all as one line (`notes/`), 10 lines and then how many files in all;
+`--json` adds `untracked_outside` (`paths`, up to 100; `count`, files;
+`more`; `stopped`; `ignore_unread`). `leep commit` says how many it leaves
+out in one line on stderr, also when there is nothing to commit. Files a
+checkout's narrower prefixes left on disk show there too.
+
+Ignored files are left out. Like everywhere else, only the root
+`.gitignore` and `.leepignore` count. One on disk wins; one outside the
+prefixes, and so not on disk, is read from the server at the base, at most
+256 KiB and 2 seconds each, only once the walk meets something outside, and
+kept in `.leep/outside-ignore.json` for that base and the commits made on
+it. When it cannot be read, the section says so and ignored files may show.
+The walk skips `.leep`, `.git`, ignored folders, nested working copies and
+other file systems, follows no link, and stops after 50000 entries, saying
+so. A full working copy does none of this. `leep workspace remove` names
+the same files, ignored ones too, among what it would lose.
+
 ## Resetting in a sparse working copy
 
 `leep reset REV` without `--hard` keeps the files and compares them with

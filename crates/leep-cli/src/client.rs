@@ -1927,12 +1927,34 @@ impl Client {
     /// the server says it is larger than `max` bytes and cut off past `max`
     /// when it does not say: `None` for such a file.
     pub fn file_within(&self, id: &ChangesetId, path: &str, max: usize) -> Result<Option<Vec<u8>>> {
+        self.file_quick(id, path, max, None)
+    }
+
+    /// [`Client::file_within`]; with `within`, asked once, as
+    /// [`Client::notes_on`] is, and given up after that long.
+    pub fn file_quick(
+        &self,
+        id: &ChangesetId,
+        path: &str,
+        max: usize,
+        within: Option<Duration>,
+    ) -> Result<Option<Vec<u8>>> {
         use std::io::Read;
-        let resp = self.send(
-            self.http
-                .get(self.url(&format!("/v1/file/{id}")))
-                .query(&[("path", path)]),
-        )?;
+        let req = self
+            .http
+            .get(self.url(&format!("/v1/file/{id}")))
+            .query(&[("path", path)]);
+        let resp = match within {
+            None => self.send(req)?,
+            Some(t) => {
+                self.skip_if_refused()?;
+                let resp = self.send_once(self.named(req).timeout(t))?;
+                if !resp.status().is_success() {
+                    return Err(self.error_from(resp));
+                }
+                resp
+            }
+        };
         if resp.content_length().is_some_and(|n| n > max as u64) {
             return Ok(None);
         }

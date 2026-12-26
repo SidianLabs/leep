@@ -2710,6 +2710,23 @@ revert stored, so the commit asks the server with the same changeset.
 Absent (an older leep, or a cherry-pick), the commit uses `from`, and for
 a revert makes an equal inverse again.
 
+## Ignore files outside a sparse copy (new client file, no server change)
+
+In a sparse working copy, `leep status` and `leep commit` read the root
+`.gitignore` and `.leepignore` that lie outside the prefixes, and so are not
+on disk, from the server at the base, and keep them in
+`.leep/outside-ignore.json`, so later runs make no request until the base
+changes (a commit on that base, which cannot change them, carries them
+over). It is a cache: not an API, never sent to the server, ignored by an
+older CLI. A file that is missing, does not parse or names another base is
+read as absent; it is written atomically, and a failed write is ignored.
+It is a JSON object:
+
+| Key | Type | Meaning |
+|---|---|---|
+| `base` | changeset id | The base the files were read at. |
+| `files` | object | Each ignore file's name to its text, or `null` when the server said the base has none. A failed read is not kept. |
+
 ## Review overlap notices (new notice level, field and sub-path, ADR 0140)
 
 A landed `POST /v1/land` answer on a `review/` ref may carry notices of the
