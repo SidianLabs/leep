@@ -361,6 +361,17 @@ impl CliError {
         self.map_message(|m| format!("{m}, writing {} in {place}", path.display()))
     }
 
+    /// Whether the error says the server is not answering at all, rather
+    /// than failing one request: no connection, a timeout or a stall, or
+    /// a 502, 503 or 504 from it or a proxy in front of it.
+    pub fn is_outage(&self) -> bool {
+        match self.kind {
+            ErrorKind::Unreachable | ErrorKind::Timeout => true,
+            ErrorKind::Server => matches!(self.http_status(), Some(502..=504)),
+            _ => false,
+        }
+    }
+
     /// Whether the error is an io error that said the disk is full.
     pub fn is_disk_full(&self) -> bool {
         self.disk_full

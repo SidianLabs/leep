@@ -3094,10 +3094,10 @@ ref, the ref list, a ref log page, a revision resolved, a page of at most
 `whoami`) gives up after 60 s. Everything else keeps 300 s: writes, files,
 trees, diffs, blame, search, larger or filtered history pages, any
 request that asks the server to wait, and the merge base and review status,
-whose answers are small but whose work grows with the history. The client
-has no limit on the time between bytes, only on the whole request, so a
-read whose answer can be large keeps the long limit and a slow link still
-receiving is not cut off. A timeout exits 3 and its hint names the limit
+whose answers are small but whose work grows with the history. Apart from
+blob downloads (below), the client has no limit on the time between bytes,
+only on the whole request, so a read whose answer can be large keeps the
+long limit and a slow link still receiving is not cut off. A timeout exits 3 and its hint names the limit
 that passed (`did not answer within 60s (this request's limit)`, or `did
 not take the connection within 10s (the connect limit), so nothing was
 sent`) and says to run the command again; only after a write does it add
@@ -3129,10 +3129,14 @@ included. When the server is not answering (no connection, a timeout or a
 stall, a 502, 503 or 504), the downloads wait it out together, trying
 again after 0.5 s doubling to 4 s, jittered: stderr says so once per
 outage, even when not a terminal, and stdout keeps its one `--json`
-document. Any download that succeeds starts the 60 s again, so a server
-restart or failover is ridden out; one that stays down fails the command
-(exit 3), and the hint says how many files are already in the cache and to
-run the same command again, which downloads only the rest. Any other 5xx
+document. Bytes coming in for any download start the 60 s again, so a
+server restart or failover is ridden out; one that stays down fails the
+command (exit 3; a frozen server in about two minutes, the first minute
+spent on the first try, three when a batch waited first), and the hint says
+how many files are already in the cache and to run the same command again,
+which downloads only the rest. A batch the server did not answer and that
+brought nothing starts no further batches; the rest go one by one, on the
+clock. A try that failed after some of its blob came, and any other 5xx,
 is the blob's own: it is tried four times and the error names the blob.
 
 A full disk names the file and whether it was the cache or the working

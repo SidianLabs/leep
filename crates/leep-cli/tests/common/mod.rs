@@ -270,6 +270,11 @@ pub struct Data {
     /// How blob downloads (`GET /v1/blobs/{hash}`, `POST /v1/blobs/batch`)
     /// fail, like a server that is down, frozen or slow.
     pub blob_fault: Option<BlobFault>,
+    /// Faults for one blob's `GET`, one per request in order; once they
+    /// are used up, [`Data::blob_fault`] applies.
+    pub blob_faults: HashMap<Hash, std::collections::VecDeque<BlobFault>>,
+    /// Pauses of [`BlobFault::StallOnce`] answers that are over.
+    pub stalls_ended: usize,
     /// Advertise `land-id`, and answer a land whose id was seen with that
     /// land's result (ADR 0057).
     pub land_ids: bool,
@@ -444,6 +449,8 @@ pub const GATE_HEADER: &str = "x-made-up-gate";
 pub enum BlobFault {
     /// A 502 from the proxy for this many more downloads, then answers.
     Down(usize),
+    /// A 502 after this long.
+    LateDown(std::time::Duration),
     /// Never answers.
     Frozen,
     /// The answer in pieces of this many bytes, one each `every`.
@@ -452,54 +459,91 @@ pub enum BlobFault {
         every: std::time::Duration,
     },
     /// The next answer stops halfway for `pause`, then ends; the others
-    /// are whole.
+    /// are whole. [`Data::stalls_ended`] counts the pauses over, whether
+    /// or not the client still reads.
     StallOnce { pause: std::time::Duration },
+    /// Every answer sends this many bytes, then nothing more.
+    StallAfter(usize),
 }
 
-/// Applies [`Data::blob_fault`] to blob downloads.
+/// Applies [`Data::blob_faults`] for the blob asked, else
+/// [`Data::blob_fault`], to blob downloads.
 async fn blob_faults(
     State(s): State<Shared>,
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
-    let path = req.uri().path();
-    let download = (req.method() == axum::http::Method::GET && path.starts_with("/v1/blobs/"))
-        || (req.method() == axum::http::Method::POST && path == "/v1/blobs/batch");
+    use std::time::Duration;
+    let path = req.uri().path().to_string();
+    let get = req.method() == axum::http::Method::GET && path.starts_with("/v1/blobs/");
+    let download = get || (req.method() == axum::http::Method::POST && path == "/v1/blobs/batch");
     let fault = {
         let mut d = s.lock().unwrap();
-        let f = d.blob_fault.clone().filter(|_| download);
-        match &f {
-            Some(BlobFault::Down(n)) => {
-                d.blob_fault = n.checked_sub(1).filter(|&n| n > 0).map(BlobFault::Down);
+        let own = path
+            .strip_prefix("/v1/blobs/")
+            .and_then(|h| h.parse::<Hash>().ok())
+            .filter(|_| get)
+            .and_then(|h| d.blob_faults.get_mut(&h).and_then(|q| q.pop_front()));
+        match own {
+            Some(f) => Some(f),
+            None => {
+                let f = d.blob_fault.clone().filter(|_| download);
+                match &f {
+                    Some(BlobFault::Down(n)) => {
+                        d.blob_fault = n.checked_sub(1).filter(|&n| n > 0).map(BlobFault::Down);
+                    }
+                    Some(BlobFault::StallOnce { .. }) => d.blob_fault = None,
+                    _ => {}
+                }
+                f
             }
-            Some(BlobFault::StallOnce { .. }) => d.blob_fault = None,
-            _ => {}
         }
-        f
     };
-    let (pieces, every) = match fault {
+    let hour = Duration::from_secs(3600);
+    // How the answer is cut: the sizes of its pieces (the last one takes
+    // the rest), the pause before each later piece, and whether its end
+    // is counted in `stalls_ended`.
+    let (cut, every, counted): (Vec<usize>, Duration, bool) = match fault {
         None => return next.run(req).await,
         Some(BlobFault::Down(_)) => {
             return (StatusCode::BAD_GATEWAY, "502 Bad Gateway").into_response();
         }
+        Some(BlobFault::LateDown(after)) => {
+            tokio::time::sleep(after).await;
+            return (StatusCode::BAD_GATEWAY, "502 Bad Gateway").into_response();
+        }
         Some(BlobFault::Frozen) => {
-            tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+            tokio::time::sleep(hour).await;
             return StatusCode::GATEWAY_TIMEOUT.into_response();
         }
-        Some(BlobFault::Trickle { piece, every }) => (piece, every),
-        Some(BlobFault::StallOnce { pause }) => (usize::MAX, pause),
+        Some(BlobFault::Trickle { piece, every }) => (vec![piece], every, false),
+        Some(BlobFault::StallOnce { pause }) => (vec![], pause, true),
+        Some(BlobFault::StallAfter(n)) => (vec![n.max(1), usize::MAX], hour, false),
     };
     let resp = next.run(req).await;
-    let (parts, body) = resp.into_parts();
+    let (mut parts, body) = resp.into_parts();
     let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
-    let chunks: Vec<Bytes> = match pieces {
-        usize::MAX => {
+    let chunks: Vec<Bytes> = match cut.as_slice() {
+        [] => {
             let half = bytes.len() / 2;
             vec![bytes.slice(..half), bytes.slice(half..)]
         }
-        n => bytes.chunks(n).map(Bytes::copy_from_slice).collect(),
+        [piece] => bytes.chunks(*piece).map(Bytes::copy_from_slice).collect(),
+        [first, _] => {
+            let at = (*first).min(bytes.len().saturating_sub(1));
+            vec![bytes.slice(..at), bytes.slice(at..)]
+        }
+        _ => unreachable!(),
     };
+    if counted {
+        // A client gone drops the body unread, so the pause is timed apart.
+        let state = s.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(every).await;
+            state.lock().unwrap().stalls_ended += 1;
+        });
+    }
     let stream = futures_util::stream::unfold(
         (chunks.into_iter(), true),
         move |(mut c, first)| async move {
@@ -510,7 +554,6 @@ async fn blob_faults(
             Some((Ok::<_, std::convert::Infallible>(next), (c, false)))
         },
     );
-    let mut parts = parts;
     parts.headers.remove(axum::http::header::CONTENT_LENGTH);
     axum::response::Response::from_parts(parts, axum::body::Body::from_stream(stream))
 }

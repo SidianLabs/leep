@@ -555,9 +555,11 @@ const RUNNING: u8 = 0;
 const FINISHED: u8 = 1;
 const DROPPED: u8 = 2;
 
+type Counter = &'static std::sync::atomic::AtomicUsize;
+
 /// The waiting side's hold on a helper: dropped before the helper
-/// finished, the helper counts as left behind until it does.
-struct Helper(Arc<std::sync::atomic::AtomicU8>);
+/// finished, the helper counts in `Counter` as left behind until it does.
+struct Helper(Arc<std::sync::atomic::AtomicU8>, Counter);
 
 impl Helper {
     fn finish(&self) {
@@ -568,18 +570,21 @@ impl Helper {
 impl Drop for Helper {
     fn drop(&mut self) {
         use std::sync::atomic::Ordering::SeqCst;
+        // Counted before the state says so, and taken back if the helper
+        // had ended: [`Finished`] only takes back what was counted.
+        self.1.fetch_add(1, SeqCst);
         if self
             .0
             .compare_exchange(RUNNING, DROPPED, SeqCst, SeqCst)
-            .is_ok()
+            .is_err()
         {
-            LEFT_BEHIND.fetch_add(1, SeqCst);
+            self.1.fetch_sub(1, SeqCst);
         }
     }
 }
 
 /// The helper's side: at its end, it is no longer left behind.
-struct Finished(Arc<std::sync::atomic::AtomicU8>);
+struct Finished(Arc<std::sync::atomic::AtomicU8>, Counter);
 
 impl Drop for Finished {
     fn drop(&mut self) {
@@ -590,7 +595,7 @@ impl Drop for Finished {
             .is_err()
             && self.0.load(SeqCst) == DROPPED
         {
-            LEFT_BEHIND.fetch_sub(1, SeqCst);
+            self.1.fetch_sub(1, SeqCst);
         }
     }
 }
@@ -1513,14 +1518,14 @@ impl Client {
         }
         let (tx, rx) = sync_channel::<Piece>(DOWNLOAD_QUEUE);
         let state = Arc::new(std::sync::atomic::AtomicU8::new(RUNNING));
-        let helper = Helper(state.clone());
+        let helper = Helper(state.clone(), &LEFT_BEHIND);
         let client = self.clone();
         let req = req.timeout(DOWNLOAD_REQUEST_LIMIT);
         let label = what.to_string();
         std::thread::Builder::new()
             .name("leep-download".into())
             .spawn(move || {
-                let _done = Finished(state);
+                let _done = Finished(state, &LEFT_BEHIND);
                 let mut resp = match client.send(req) {
                     Ok(r) => r,
                     Err(e) => {
@@ -1551,7 +1556,11 @@ impl Client {
                     }
                 }
             })
-            .map_err(|e| CliError::server(format!("could not start a download: {e}")))?;
+            .map_err(|e| {
+                // No helper runs, so none is left behind.
+                helper.finish();
+                CliError::server(format!("could not start a download: {e}"))
+            })?;
         let mut started = false;
         loop {
             let limit = if started { then } else { first };
@@ -4385,6 +4394,41 @@ mod tests {
             "{connect}"
         );
         assert!(timeout_hint(false, SMALL_READ_TIMEOUT, true).contains("within 60s"));
+    }
+
+    /// A helper dropped while running counts as left behind until it
+    /// ends, whichever side lets go first and however the two interleave;
+    /// the count never wraps below zero.
+    #[test]
+    fn a_dropped_download_helper_is_counted_until_it_ends() {
+        use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering::SeqCst};
+        static C: AtomicUsize = AtomicUsize::new(0);
+        let pair = || {
+            let state = Arc::new(AtomicU8::new(RUNNING));
+            (Helper(state.clone(), &C), Finished(state, &C))
+        };
+        let (h, f) = pair();
+        drop(h);
+        assert_eq!(C.load(SeqCst), 1, "dropped while running");
+        drop(f);
+        assert_eq!(C.load(SeqCst), 0, "back once it ended");
+        let (h, f) = pair();
+        drop(f);
+        drop(h);
+        assert_eq!(C.load(SeqCst), 0, "ended first: never counted");
+        let (h, f) = pair();
+        h.finish();
+        drop(h);
+        drop(f);
+        assert_eq!(C.load(SeqCst), 0, "finished: not left behind");
+        for _ in 0..2000 {
+            let (h, f) = pair();
+            let t = std::thread::spawn(move || drop(f));
+            drop(h);
+            t.join().unwrap();
+            assert!(C.load(SeqCst) <= 1);
+        }
+        assert_eq!(C.load(SeqCst), 0);
     }
 
     #[test]

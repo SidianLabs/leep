@@ -19,7 +19,7 @@
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -330,11 +330,16 @@ impl Cache {
         let lists: Vec<&[Hash]> = todo.chunks(per).collect();
         let kept = AtomicUsize::new(0);
         let next = AtomicUsize::new(0);
+        // Set by a batch the server did not answer: no more are started.
+        let halt = AtomicBool::new(false);
         std::thread::scope(|s| {
             for _ in 0..BATCH_JOBS.min(lists.len()) {
                 s.spawn(|| {
-                    while let Some(list) = lists.get(next.fetch_add(1, Ordering::Relaxed)) {
-                        let n = self.fetch_batches(client, list, stored);
+                    while !halt.load(Ordering::Relaxed) {
+                        let Some(list) = lists.get(next.fetch_add(1, Ordering::Relaxed)) else {
+                            break;
+                        };
+                        let n = self.fetch_batches(client, list, stored, &halt);
                         kept.fetch_add(n, Ordering::Relaxed);
                     }
                 });
@@ -348,16 +353,21 @@ impl Cache {
     /// answer is read as it comes and each blob kept once it is whole, so
     /// an answer cut short keeps what came before the cut, and memory holds
     /// one blob, not the answer. A full disk ends the batch: [`Cache::fetch`]
-    /// then says so for the blob it was writing.
+    /// then says so for the blob it was writing. A request the server did
+    /// not answer (no connection, a stall, a 502 to 504) that brought
+    /// nothing sets `halt`: the per-blob downloads that follow wait out an
+    /// outage on one clock and say so, where each batch would wait its own
+    /// minute without a word.
     fn fetch_batches(
         &self,
         client: &Client,
         list: &[Hash],
         on_stored: &(dyn Fn() + Sync),
+        halt: &AtomicBool,
     ) -> usize {
         let mut stored = 0;
         let mut left: Vec<Hash> = list.to_vec();
-        while !left.is_empty() {
+        while !left.is_empty() && !halt.load(Ordering::Relaxed) {
             let asked: HashSet<Hash> = left.iter().copied().collect();
             let mut answered = HashSet::new();
             let mut full = false;
@@ -389,7 +399,10 @@ impl Cache {
             });
             // An answer cut short kept what came before the cut; the rest
             // is asked again while each answer brings something.
-            let _ = done.and_then(|()| decoder.finish().map_err(CliError::from));
+            let done = done.and_then(|()| decoder.finish().map_err(CliError::from));
+            if answered.is_empty() && done.as_ref().is_err_and(CliError::is_outage) {
+                halt.store(true, Ordering::Relaxed);
+            }
             if full || answered.is_empty() {
                 break;
             }
@@ -401,7 +414,8 @@ impl Cache {
     /// Bring `h` into the cache unless it is there: streamed to its file
     /// as it comes and verified on the way, so memory holds a piece of
     /// the blob, not the blob. Whatever fails, no temporary is left.
-    pub fn download(&self, client: &Client, h: &Hash) -> Result<()> {
+    /// `heard` is called as bytes come.
+    pub fn download(&self, client: &Client, h: &Hash, heard: &dyn Fn()) -> Result<()> {
         self.in_use();
         let path = self.path(h);
         if path.exists() {
@@ -420,6 +434,7 @@ impl Cache {
             let mut f = File::create(&tmp).map_err(written)?;
             let mut hasher = Hash::blob_hasher();
             client.get_blob_with(h, &mut |piece| {
+                heard();
                 hasher.update(piece);
                 std::io::Write::write_all(&mut f, piece).map_err(written)
             })?;

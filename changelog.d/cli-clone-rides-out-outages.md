@@ -1,8 +1,8 @@
 ### Downloads ride out a server that stops answering
 - **Changed.** `clone`, `checkout`, `switch`, `sync` and the other commands
   that download files wait out a server that is not answering (no
-  connection, a stall, a 502, 503 or 504) for up to 60 s since the last
-  download that succeeded, say so once on stderr, and on giving up say how
+  connection, a stall, a 502, 503 or 504) until it has sent nothing for
+  60 s, say so once on stderr, and on giving up say how
   many files are already in the cache and to run the same command again.
   A download waits 60 s for an answer and 30 s between pieces, so a stall
   fails in seconds and a slow link that still sends is never cut off.

@@ -1619,7 +1619,7 @@ impl Drop for Progress {
 pub(crate) const DOWNLOAD_JOBS: usize = 32;
 
 /// Tries per blob before a server error that is not an outage
-/// ([`outage_error`]) fails the checkout: a 500 is likely the blob's own,
+/// ([`CliError::is_outage`]) fails the checkout: a 500 is likely the blob's own,
 /// and one among thousands should not throw away the rest.
 const DOWNLOAD_ATTEMPTS: u32 = 4;
 /// Pause before the first retry of a blob; it doubles for each later one.
@@ -1633,9 +1633,10 @@ const MAX_DOWNLOAD_BACKOFF: Duration = Duration::from_secs(4);
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(10);
 /// How long downloads wait out a server that does not answer (no
 /// connection, a timeout or stall, a 502, 503 or 504) before the command
-/// gives up. Any download that succeeds starts it again, so a restart or
-/// a failover is ridden out, and a server that stays down is reported in a
-/// minute, not left to hang.
+/// gives up. Bytes coming in for any download start it again, so a restart
+/// or a failover is ridden out, and a server that stays down is reported,
+/// not left to hang: a frozen one in about two minutes (a minute for the
+/// first try to fail, then this), three when a batch waited first.
 const OUTAGE_LIMIT: Duration = Duration::from_secs(60);
 /// How often a pause between tries checks whether the checkout has
 /// already failed.
@@ -1653,7 +1654,7 @@ fn debug_ms(name: &str) -> Option<Duration> {
 
 /// The one clock all the downloads of a command share for an outage: it
 /// starts at the first failure that says the server is not answering and
-/// stops at the next download that succeeds. Past [`OUTAGE_LIMIT`] the
+/// stops when bytes come for any download. Past [`OUTAGE_LIMIT`] the
 /// downloads give up.
 pub(crate) struct Outage {
     since: std::sync::Mutex<Option<Instant>>,
@@ -1700,17 +1701,6 @@ impl Outage {
 
     fn gave_up(&self) -> bool {
         self.gave_up.load(Ordering::Relaxed)
-    }
-}
-
-/// A failure that says the server is not answering at all, rather than
-/// failing this one blob: no connection, a timeout or a stall, or a 502,
-/// 503 or 504 from it or a proxy in front of it.
-fn outage_error(e: &CliError) -> bool {
-    match e.kind() {
-        ErrorKind::Unreachable | ErrorKind::Timeout => true,
-        ErrorKind::Server => matches!(e.http_status(), Some(502..=504)),
-        _ => false,
     }
 }
 
@@ -1766,7 +1756,7 @@ pub(crate) fn fetch_all(
             h,
             &outage,
             &stopped,
-            || cache.download(client, h),
+            |heard| cache.download(client, h, heard),
             |d| nap(d, &stopped),
         );
         if r.is_ok() {
@@ -1795,7 +1785,7 @@ pub(crate) fn fetch_all(
 }
 
 /// Run `fetch` until it succeeds, sleeping [`backoff`] between tries,
-/// while it fails [`transient`]ly: through an outage ([`outage_error`])
+/// while it fails [`transient`]ly: through an outage ([`CliError::is_outage`])
 /// until the shared clock runs out, otherwise up to [`DOWNLOAD_ATTEMPTS`]
 /// tries; and no more once `stopped` (the checkout has failed anyway). A
 /// blob is content-addressed and only read, so asking again cannot do
@@ -1805,13 +1795,20 @@ fn fetch_retrying(
     h: &Hash,
     outage: &Outage,
     stopped: &impl Fn() -> bool,
-    mut fetch: impl FnMut() -> Result<()>,
+    mut fetch: impl FnMut(&dyn Fn()) -> Result<()>,
     mut sleep: impl FnMut(Duration),
 ) -> Result<()> {
     let mut attempt = 1;
     let mut pauses = 1;
     loop {
-        let e = match fetch() {
+        // Bytes of the blob coming in: the server answers, so the outage
+        // clock stops, for every download.
+        let came = std::cell::Cell::new(false);
+        let heard = || {
+            came.set(true);
+            outage.ok();
+        };
+        let e = match fetch(&heard) {
             Ok(()) => {
                 outage.ok();
                 return Ok(());
@@ -1821,7 +1818,10 @@ fn fetch_retrying(
         if stopped() || !transient(&e) {
             return Err(e);
         }
-        let down = outage_error(&e);
+        // A try that got some of the blob and then failed is the blob's
+        // own failure, counted in its tries: a server that always sends a
+        // little and then stalls must not keep the command going for ever.
+        let down = e.is_outage() && !came.get();
         let more = match down {
             true => outage.failed(&e),
             false => attempt < DOWNLOAD_ATTEMPTS,
@@ -2677,7 +2677,7 @@ mod tests {
             &Hash::of_blob(b"x"),
             &Outage::new(),
             &|| false,
-            || {
+            |_| {
                 tries += 1;
                 answers.next().expect("no more tries than answers")
             },
@@ -2730,18 +2730,66 @@ mod tests {
         assert_eq!(tries, 3 * DOWNLOAD_ATTEMPTS as usize + 1);
     }
 
+    /// Point 1 of the review: bytes coming in stop the clock, and a try
+    /// that failed after some came counts against its blob, not the clock.
+    #[test]
+    fn a_try_that_got_bytes_is_the_blobs_own_failure_and_stops_the_clock() {
+        let o = Outage {
+            limit: Duration::ZERO,
+            ..Outage::new()
+        };
+        let mut tries = 0;
+        let r = fetch_retrying(
+            &Hash::of_blob(b"x"),
+            &o,
+            &|| false,
+            |heard| {
+                tries += 1;
+                heard();
+                Err(CliError::new(ErrorKind::Timeout, "no data for 30s"))
+            },
+            |_| {},
+        );
+        let e = r.unwrap_err();
+        assert_eq!(
+            tries, DOWNLOAD_ATTEMPTS as usize,
+            "its own tries, not the clock"
+        );
+        assert!(e.message().contains("downloading blob"), "{e}");
+        assert!(!o.gave_up());
+
+        // Another download's bytes stop an outage another one started.
+        let e = CliError::new(ErrorKind::Unreachable, "down");
+        assert!(o.failed(&e));
+        let mut other = 0;
+        let r = fetch_retrying(
+            &Hash::of_blob(b"y"),
+            &o,
+            &|| false,
+            |heard| {
+                other += 1;
+                heard();
+                // Not finished: bytes alone stop the clock.
+                Err(CliError::new(ErrorKind::NotFound, "gone"))
+            },
+            |_| {},
+        );
+        assert!(r.is_err() && other == 1);
+        assert!(o.failed(&e), "a fresh clock, not past the limit");
+    }
+
     #[test]
     fn only_no_answer_and_502_to_504_are_an_outage() {
         let status = |s| CliError::server("x").with_http_status(s);
         for s in [502, 503, 504] {
-            assert!(outage_error(&status(s)), "{s}");
+            assert!(status(s).is_outage(), "{s}");
         }
         for s in [500, 501, 505] {
-            assert!(!outage_error(&status(s)), "{s}");
+            assert!(!status(s).is_outage(), "{s}");
         }
-        assert!(outage_error(&CliError::new(ErrorKind::Unreachable, "x")));
-        assert!(outage_error(&CliError::new(ErrorKind::Timeout, "x")));
-        assert!(!outage_error(&CliError::new(ErrorKind::NotFound, "x")));
+        assert!(CliError::new(ErrorKind::Unreachable, "x").is_outage());
+        assert!(CliError::new(ErrorKind::Timeout, "x").is_outage());
+        assert!(!CliError::new(ErrorKind::NotFound, "x").is_outage());
     }
 
     #[test]
@@ -2767,7 +2815,7 @@ mod tests {
             &Hash::of_blob(b"x"),
             &o,
             &|| false,
-            || {
+            |_| {
                 tries += 1;
                 Err(CliError::new(ErrorKind::Unreachable, "down"))
             },
@@ -2832,7 +2880,7 @@ mod tests {
             &Hash::of_blob(b"x"),
             &Outage::new(),
             &|| true,
-            || {
+            |_| {
                 tries += 1;
                 err(ErrorKind::Unreachable)
             },
@@ -2848,7 +2896,7 @@ mod tests {
             &Hash::of_blob(b"x"),
             &Outage::new(),
             &|| stop.get(),
-            || {
+            |_| {
                 tries += 1;
                 err(ErrorKind::Timeout)
             },
