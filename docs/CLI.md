@@ -3153,7 +3153,28 @@ server), and once more just before it is written:
   overwrites every file that differs from `ID`, so the error names every
   file that holds neither what it held before nor what the checkout writes:
   copy those elsewhere, run it, then put them back. A checkout run again
-  without `--force` refuses the same way, with the same list.
+  without `--force` refuses the same way, with the same list. One killed
+  part way (a crash, `kill -9`) leaves the files it wrote of `ID`
+  untracked; `leep checkout --force` (or `reset --hard --force`) of another
+  changeset gives what finishing it first would: each file of `ID` the new
+  target lacks that holds `ID`'s content and kind, looked at again just
+  before it goes, is removed, and named (`removed N files that the cut-off
+  checkout of ID left, as it has them (`leep cat ID PATH` reads one back):
+  ...`); one that differs, or cannot be read, is kept and named. Each line
+  names twenty; `--json` lists every one in `cut_off_removed` and
+  `cut_off_kept`, each key only when there is something to list. Only
+  files inside the profile the command leaves are looked at. On a disk
+  that ignores case, a file of `ID` that is a file of the new target
+  spelled otherwise goes the same way, and the new target's file is then
+  written under its own spelling, though a folder that still holds other
+  files keeps the spelling it has, as after any checkout; if the file holds
+  anything else, the checkout stops before it writes anything of the new
+  target. They go before
+  anything else is written, so one killed
+  among them is finished by the next run. If `ID`
+  cannot be listed any more, a warning says its files may still be there,
+  and the checkout goes on. Before, all of them stayed for the next commit
+  to add.
 - Changed after `merge`, `rebase`, `cherry-pick`, `revert`, `stash apply`,
   `sync` carrying local changes, `land` (the local rebase of a stack that
   conflicts) or `apply` began writing: what the command wrote is put back,

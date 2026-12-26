@@ -1,6 +1,7 @@
 //! `leep reset`: move the working copy's base. Never touches a server ref.
 
 use std::collections::BTreeMap;
+use std::fs;
 
 use clap::Args;
 use leep_core::outln;
@@ -77,6 +78,7 @@ pub fn run(ctx: &mut Ctx, args: &ResetArgs) -> Result<i32> {
         ));
     }
 
+    let mut left = crate::materialize::Stats::default();
     let (discarded, kept) = if args.hard {
         // New files not in REV stay; everything else listed is rewritten.
         let (gone, stay): (Vec<_>, Vec<_>) = before
@@ -84,8 +86,10 @@ pub fn run(ctx: &mut Ctx, args: &ResetArgs) -> Result<i32> {
             .iter()
             .partition(|e| e.change != Change::Added || listing.contains_key(&e.path));
         let gone: Vec<String> = gone.into_iter().map(|e| e.path.clone()).collect();
-        let kept: Vec<String> = stay.into_iter().map(|e| e.path.clone()).collect();
-        materialize(ctx, target, args.force)?;
+        let mut kept: Vec<String> = stay.into_iter().map(|e| e.path.clone()).collect();
+        left = materialize(ctx, target, args.force)?;
+        // Files a checkout cut off part-way wrote go too (it names them).
+        kept.retain(|p| fs::symlink_metadata(ctx.wc.abs(p)).is_ok());
         (gone, kept)
     } else {
         // Keep the files; only what they are compared against changes. An
@@ -109,7 +113,7 @@ pub fn run(ctx: &mut Ctx, args: &ResetArgs) -> Result<i32> {
         ctx,
         old,
         target,
-        args.hard,
+        args.hard.then_some(&left),
         &discarded,
         &kept,
         after.entries.len(),
@@ -189,16 +193,22 @@ fn report(
     ctx: &Ctx,
     old: ChangesetId,
     new: ChangesetId,
-    hard: bool,
+    // With `--hard`, what moving the files did.
+    moved: Option<&crate::materialize::Stats>,
     discarded: &[String],
     kept: &[String],
     pending: usize,
 ) -> Result<()> {
+    let hard = moved.is_some();
     if ctx.json {
-        return print_json(&serde_json::json!({
+        let mut out = serde_json::json!({
             "base": new, "previous": old, "hard": hard,
             "discarded": discarded, "kept": kept, "uncommitted": pending,
-        }));
+        });
+        if let Some(m) = moved {
+            super::checkout::left_fields(&mut out, m);
+        }
+        return print_json(&out);
     }
     for p in discarded {
         outln!("discarded {}", crate::fmt::one_line(p));
