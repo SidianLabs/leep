@@ -661,7 +661,7 @@ fn delete(ctx: &Ctx, a: &DeleteArgs) -> Result<i32> {
         .collect::<Result<Vec<_>>>()?;
     let mut done: Vec<String> = Vec::new();
     for (name, at) in found {
-        if let Err(e) = std::fs::remove_dir_all(&at) {
+        if let Err(e) = saved::discard(&at) {
             let gone = match done.len() {
                 0 => "none was deleted".to_string(),
                 _ => format!(

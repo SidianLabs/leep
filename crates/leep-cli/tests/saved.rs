@@ -922,45 +922,59 @@ fn restore_from_a_revision_without_a_conflicted_gone_path_settles_it() {
     assert_eq!(conflicts(), serde_json::json!([]));
 }
 
-/// `saved delete A B` that stops at a copy it cannot delete names the ones
-/// it already deleted.
+/// `saved delete` takes a copy out of the list whole, even when some of its
+/// files will not go: they wait in a `tmp-` folder, which is never a copy,
+/// and `leep saved` removes them once it may. A copy is never left half
+/// deleted.
 #[cfg(unix)]
 #[test]
-fn a_delete_that_stops_names_what_it_deleted() {
+fn a_copy_whose_files_will_not_go_is_still_deleted_whole() {
     use std::os::unix::fs::PermissionsExt;
     let l = Leep::new();
     l.write("a.txt", "x\n");
     let (one, two, three) = (l.keep(&["a.txt"]), l.keep(&["a.txt"]), l.keep(&["a.txt"]));
-    let stuck = saved::dir(&l.wc).join(two.to_string()).join("files");
+    let dir = saved::dir(&l.wc);
+    let stuck = dir.join(two.to_string()).join("files");
     fs::set_permissions(&stuck, fs::Permissions::from_mode(0o555)).unwrap();
     if fs::write(stuck.join("probe"), "").is_ok() {
+        fs::set_permissions(&stuck, fs::Permissions::from_mode(0o755)).unwrap();
+        eprintln!(
+            "skipped: {} is still writable (running as root?)",
+            stuck.display()
+        );
         return;
     }
-    let out = l.here(&[
-        "--json",
+    let tmps = || -> Vec<std::path::PathBuf> {
+        fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("tmp-"))
+            .map(|e| e.path())
+            .collect()
+    };
+    let v = l.json(&[
         "saved",
         "delete",
         &one.to_string(),
         &two.to_string(),
         &three.to_string(),
     ]);
-    fs::set_permissions(&stuck, fs::Permissions::from_mode(0o755)).unwrap();
-    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
-    let err = text(&out.stderr);
-    assert!(
-        err.contains(&format!("saved copy {two} could not be deleted")),
-        "{err}"
-    );
-    assert!(err.contains(&format!("deleted before it: {one}")), "{err}");
-    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert!(
-        v["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains(&format!("deleted before it: {one}")),
+    assert_eq!(
+        v["deleted"],
+        serde_json::json!([one.to_string(), two.to_string(), three.to_string()]),
         "{v}"
     );
-    assert!(saved::dir(&l.wc).join(three.to_string()).exists());
+    for n in [one, two, three] {
+        assert!(!dir.join(n.to_string()).exists(), "{n}");
+    }
+    let left = tmps();
+    assert_eq!(left.len(), 1, "{left:?}");
+    let v = l.json(&["saved"]);
+    assert_eq!(v["entries"], serde_json::json!([]), "{v}");
+    assert_eq!(tmps(), left, "still stuck");
+    fs::set_permissions(left[0].join("files"), fs::Permissions::from_mode(0o755)).unwrap();
+    l.json(&["saved"]);
+    assert_eq!(tmps(), Vec::<std::path::PathBuf>::new());
 }
 
 /// A manifest naming a file below another path of the same copy (a link

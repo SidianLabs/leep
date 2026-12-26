@@ -690,12 +690,14 @@ fn a_forced_remove_keeps_a_copy_that_comes_back_with_to() {
     std::fs::write(ws.join(".env"), "KEY=1\n").unwrap();
     std::fs::create_dir(ws.join("logs")).unwrap();
     std::fs::write(ws.join("logs/big.log"), vec![b'x'; 70 * 1024]).unwrap();
+    // A name that is not UTF-8, where the file system takes one (APFS
+    // refuses it).
     #[cfg(unix)]
-    {
+    let odd = {
         use std::os::unix::ffi::OsStrExt;
         let odd = std::ffi::OsStr::from_bytes(b"odd-\xff.txt");
-        std::fs::write(ws.join(odd), "odd\n").unwrap();
-    }
+        std::fs::write(ws.join(odd), "odd\n").is_ok()
+    };
     let out = env.run(
         &env.repo(),
         &[
@@ -711,7 +713,9 @@ fn a_forced_remove_keeps_a_copy_that_comes_back_with_to() {
     let err = text(&out.stderr);
     assert!(err.contains("not kept: logs/big.log"), "{err}");
     #[cfg(unix)]
-    assert!(err.contains("not UTF-8"), "{err}");
+    if odd {
+        assert!(err.contains("not UTF-8"), "{err}");
+    }
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
     let n = v["saved"]["entry"].as_u64().unwrap();
     let mut files: Vec<&str> = v["saved"]["files"]
