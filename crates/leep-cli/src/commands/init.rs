@@ -24,6 +24,10 @@ pub struct InitArgs {
     /// the whole repository. Faster on slow links, since init downloads every file.
     #[arg(long = "prefix")]
     pub prefixes: Vec<String>,
+    /// Hold and follow profile NAME of the ref's `.leepprofiles`; `--prefix`
+    /// paths are kept beside it.
+    #[arg(long, value_name = "NAME")]
+    pub profile: Option<String>,
     /// Directory to initialize (default: current directory).
     pub dir: Option<PathBuf>,
 }
@@ -63,11 +67,30 @@ pub fn run_with(
     // Ask first so an unreachable server does not leave a half-made `.leep`.
     let head = head_of(&client, &args.target_ref)?;
     let dir = args.dir.clone().unwrap_or_else(|| PathBuf::from("."));
+    let (prefixes, extra) = match (&args.profile, head) {
+        (None, _) => (args.prefixes.clone(), Vec::new()),
+        (Some(name), Some(at)) => {
+            let extra = args
+                .prefixes
+                .iter()
+                .map(|p| normalize_prefix(p))
+                .collect::<Result<Vec<_>>>()?;
+            let paths = crate::profiles::prefixes_at(&client, &at, name, &extra)?;
+            (paths, extra)
+        }
+        (Some(_), None) => {
+            return Err(CliError::user(format!(
+                "ref {} does not exist yet, so it has no profiles",
+                args.target_ref
+            )))
+        }
+    };
     let made = make(
         client,
         server,
         &args.target_ref,
-        &args.prefixes,
+        &prefixes,
+        (args.profile.clone(), extra),
         &dir,
         token.filter(|_| store_token),
         cache,
@@ -114,6 +137,10 @@ pub(crate) struct Made {
     pub written: usize,
 }
 
+/// The profile a new working copy follows and the paths added to it, saved
+/// with its config before the first file is written.
+pub(crate) type Follow = (Option<String>, Vec<String>);
+
 /// Make `dir` a working copy of `target_ref` on `server` and check out
 /// `head` (from [`head_of`]) into it: the one code path of `leep init` and
 /// `leep clone`. A failed checkout removes what it wrote, `.leep` included.
@@ -123,6 +150,7 @@ pub(crate) fn make(
     server: &str,
     target_ref: &str,
     prefixes: &[String],
+    follow: Follow,
     dir: &Path,
     stored_token: Option<String>,
     cache: Cache,
@@ -134,6 +162,7 @@ pub(crate) fn make(
         server,
         target_ref,
         prefixes,
+        follow,
         dir,
         stored_token,
         cache,
@@ -152,6 +181,7 @@ pub(crate) fn make_in(
     server: &str,
     target_ref: &str,
     prefixes: &[String],
+    follow: Follow,
     dir: &Path,
     stored_token: Option<String>,
     cache: Cache,
@@ -159,6 +189,7 @@ pub(crate) fn make_in(
     head: Option<ChangesetId>,
     register: bool,
 ) -> Result<Made> {
+    let (profile, extra) = follow;
     let prefixes = prefixes
         .iter()
         .map(|p| normalize_prefix(p))
@@ -175,6 +206,8 @@ pub(crate) fn make_in(
             author: None,
             commit: Default::default(),
             land: Default::default(),
+            profile,
+            extra,
         },
     )?;
     if register {

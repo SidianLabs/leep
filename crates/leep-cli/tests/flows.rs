@@ -29,6 +29,7 @@ fn init_wc(
     prefixes: &[&str],
 ) -> Result<Ctx, leep_cli::error::CliError> {
     let args = InitArgs {
+        profile: None,
         target_ref: "main".into(),
         prefixes: prefixes.iter().map(|s| s.to_string()).collect(),
         dir: Some(dir.to_path_buf()),
@@ -195,6 +196,8 @@ fn checkout_materializes_prefixes_modes_and_prunes() {
         rev: "main".into(),
         prefixes: vec![".".into()],
         add_prefixes: vec![],
+        profile: None,
+        full: false,
         force: false,
     };
     checkout(&mut ctx, &all).unwrap();
@@ -239,6 +242,8 @@ fn checkout_materializes_prefixes_modes_and_prunes() {
         rev: "@".into(),
         prefixes: vec![],
         add_prefixes: vec![],
+        profile: None,
+        full: false,
         force: true,
     };
     checkout(&mut ctx, &back).unwrap();
@@ -526,6 +531,7 @@ mod auth {
         store: bool,
     ) -> Result<Ctx, leep_cli::error::CliError> {
         let args = InitArgs {
+            profile: None,
             target_ref: "main".into(),
             prefixes: vec![],
             dir: Some(dir.to_path_buf()),
@@ -1641,6 +1647,7 @@ fn init_refuses_a_changeset_id_as_its_ref() {
     let base = mock.seed(None, &[("a.txt", "a\n", FileKind::Regular)], &[]);
     for rev in [base.to_string(), base.to_string()[..12].to_string()] {
         let args = InitArgs {
+            profile: None,
             target_ref: rev.clone(),
             prefixes: vec![],
             dir: Some(wc_dir.path().to_path_buf()),
@@ -1663,6 +1670,7 @@ fn init_refuses_a_changeset_id_as_its_ref() {
 
     // A new ref with a hex name that is no changeset is still fine.
     let args = InitArgs {
+        profile: None,
         target_ref: "abcd1234".into(),
         prefixes: vec![],
         dir: Some(wc_dir.path().to_path_buf()),
@@ -1747,6 +1755,8 @@ fn tags_are_created_listed_resolved_and_deleted() {
             rev: "tags/v1".into(),
             prefixes: vec![],
             add_prefixes: vec![],
+            profile: None,
+            full: false,
             force: false,
         },
     )
@@ -2103,6 +2113,8 @@ fn a_checkout_whose_third_blob_fails_moves_nothing() {
         rev: to.to_string(),
         prefixes: vec![],
         add_prefixes: vec![],
+        profile: None,
+        full: false,
         force: false,
     };
     assert!(checkout(&mut ctx, &args).is_err());
@@ -2170,6 +2182,8 @@ fn a_checkout_retries_a_blob_that_fails_once() {
         rev: to.to_string(),
         prefixes: vec![],
         add_prefixes: vec![],
+        profile: None,
+        full: false,
         force: false,
     };
     checkout(&mut ctx, &args).unwrap();
@@ -2197,6 +2211,8 @@ fn a_checkout_does_not_retry_a_missing_blob() {
         rev: to.to_string(),
         prefixes: vec![],
         add_prefixes: vec![],
+        profile: None,
+        full: false,
         force: false,
     };
     let err = checkout(&mut ctx, &args).err().unwrap();
@@ -2229,6 +2245,8 @@ fn a_failed_checkout_stops_retrying_other_blobs() {
         rev: to.to_string(),
         prefixes: vec![],
         add_prefixes: vec![],
+        profile: None,
+        full: false,
         force: false,
     };
     let started = std::time::Instant::now();
@@ -2307,6 +2325,8 @@ fn an_interrupted_checkout_blocks_status_and_commit_until_rerun() {
         rev: to.to_string(),
         prefixes: vec![],
         add_prefixes: vec![],
+        profile: None,
+        full: false,
         force: false,
     };
     // A local edit made since cannot be told from the move: it needs --force.

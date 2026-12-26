@@ -69,6 +69,7 @@ pub fn run(
             &server,
             &target_ref,
             &args.prefixes,
+            (None, Vec::new()),
             into,
             None,
             cache.clone(),

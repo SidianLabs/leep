@@ -534,7 +534,12 @@ not cached. The complete blame at each walk's start is cached, and a walk
 whose start has one is not started, so a repeated request goes further. The graph is replayed oldest first by generation, a version kept
 only until the versions made from it are replayed. A version that is not
 UTF-8 fails the blame when it is on the blamed file's first-parent line, as
-before, and is not followed from a merge or rename otherwise.
+before, and is not followed from a merge or rename otherwise. A blame
+compares versions of at most `--blame-max-bytes` and `--blame-max-lines`:
+a blamed file past them is refused unless its blame is cached, and a
+version past them further down is not compared, its lines left with the
+version made from it. An incomplete answer says where it stopped in
+`cut` (`walk_limit` or `too_large`).
 
 **Long blames** ([ADR 0078](adr/0078-blame-checkpoints-and-detached-blames.md)).
 After every 256 versions replayed, the replay caches the next complete
@@ -1291,7 +1296,10 @@ builds the target's files from that record and one `GET /v1/diff` from the
 base, and uses them only if their root tree, hashed by the client
 (`tree_hash.rs`), is the target's `root_tree`; anything else, and every
 sparse checkout, lists the target's files as before
-([ADR 0137](adr/0137-moves-list-by-a-proven-diff.md)). A plain checkout (`materialize.rs`)
+([ADR 0137](adr/0137-moves-list-by-a-proven-diff.md)). A copy that
+follows a profile in `.leepprofiles` (`profiles.rs`) works its prefixes out
+again from the target's file before such a move (ADR 0124, "Named sparse
+profiles"). A plain checkout (`materialize.rs`)
 fetches every blob before its first write and names its target in
 `materializing` until the base is recorded, so a run cut off part-way blocks
 `status` and `commit` until it is run again. `sync` with local changes and

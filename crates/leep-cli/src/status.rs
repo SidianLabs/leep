@@ -555,6 +555,8 @@ mod tests {
                 author: None,
                 commit: Default::default(),
                 land: Default::default(),
+                profile: None,
+                extra: Vec::new(),
             },
         )
         .unwrap()

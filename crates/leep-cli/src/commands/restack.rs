@@ -1285,6 +1285,7 @@ fn publish(ctx: &mut Ctx, mut j: RestackState) -> Result<i32> {
     }
     ctx.wc.state.restack = None;
     ctx.wc.save_state()?;
+    follow_profile(ctx, tip);
     if ctx.json {
         let mut doc = serde_json::json!({
             "status": "restacked", "branch": j.branch, "branch_tip": j.branch_tip,
@@ -1321,6 +1322,25 @@ fn publish(ctx: &mut Ctx, mut j: RestackState) -> Result<i32> {
         one_line(&j.name)
     );
     Ok(0)
+}
+
+/// A profile copy takes its profile as the restacked tip has it, as any
+/// move does: the copies were made on the target's files with the list as
+/// it was. The restack is done whatever happens here, so a refusal is said
+/// as a warning; a write cut off part way is left for later commands to
+/// name, as any other.
+fn follow_profile(ctx: &mut Ctx, tip: ChangesetId) {
+    if ctx.wc.config.profile.is_none() {
+        return;
+    }
+    if let Err(e) = materialize(ctx, tip, false) {
+        eprintln!(
+            "warning: the restack is done, but this working copy did not take its profile \
+             as {} has it: {}; `leep checkout @` tries again",
+            short(tip),
+            e.message()
+        );
+    }
 }
 
 /// Every copy must still be on the server before a ref names it: changeset

@@ -18,6 +18,7 @@ use leep_core::{ChangesetId, RefLogEntry};
 
 fn init_wc(mock: &Mock, dir: &Path, cache: &Path) -> Ctx {
     let args = InitArgs {
+        profile: None,
         target_ref: "main".into(),
         prefixes: vec![],
         dir: Some(dir.to_path_buf()),

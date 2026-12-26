@@ -41,6 +41,7 @@ impl Env {
         let args = InitArgs {
             target_ref: "topic".into(),
             prefixes: if sparse { vec!["in".into()] } else { vec![] },
+            profile: None,
             dir: Some(dir.path().to_path_buf()),
         };
         let ctx = init::run(
@@ -217,6 +218,8 @@ fn a_widened_copy_squashes_by_hand() {
         rev: "@".into(),
         prefixes: vec![],
         add_prefixes: vec!["out".into()],
+        profile: None,
+        full: false,
         force: false,
     };
     checkout(&mut ctx, &widen).unwrap();

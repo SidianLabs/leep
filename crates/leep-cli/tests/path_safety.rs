@@ -17,6 +17,7 @@ use leep_core::FileKind;
 
 fn init_wc(mock: &Mock, dir: &Path, cache: &Path) -> Ctx {
     let args = InitArgs {
+        profile: None,
         target_ref: "main".into(),
         prefixes: vec![],
         dir: Some(dir.to_path_buf()),
@@ -31,6 +32,8 @@ fn checkout_rev(ctx: &mut Ctx, rev: &str, force: bool) -> String {
         rev: rev.into(),
         prefixes: vec![],
         add_prefixes: vec![],
+        profile: None,
+        full: false,
         force,
     };
     checkout(ctx, &args).unwrap_err().to_string()

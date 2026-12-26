@@ -2218,7 +2218,8 @@ async fn last_change(
 }
 
 /// One summary per line owner; every line is attributed to the requested
-/// changeset, which is all the CLI tests need.
+/// changeset, which is all the CLI tests need. A blame of `cut.txt` says it
+/// stopped at a version past the limits.
 async fn blame(
     State(s): State<Shared>,
     Path(id): Path<String>,
@@ -2261,6 +2262,13 @@ async fn blame(
         changesets: BTreeMap::from([(id, summary)]),
         answered_at: None,
         behind: None,
+        cut: raw
+            .as_deref()
+            .is_some_and(|q| q.contains("path=cut.txt"))
+            .then(|| leep_core::api::BlameCut {
+                reason: leep_core::api::BlameCut::TOO_LARGE.into(),
+                at: vec![id],
+            }),
     }))
 }
 
