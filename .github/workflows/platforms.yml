@@ -105,8 +105,21 @@ jobs:
         run: |
           $dist = Join-Path $PWD 'dist'
           $server = Start-Process python -ArgumentList '-m','http.server','8765','--bind','127.0.0.1','--directory',$dist -PassThru -WindowStyle Hidden
-          Start-Sleep -Seconds 3
           try {
+            # Wait until the server answers, at most 60 s: a fixed sleep
+            # was sometimes too short.
+            $deadline = (Get-Date).AddSeconds(60)
+            while ($true) {
+              try {
+                $c = [Net.Sockets.TcpClient]::new('127.0.0.1', 8765)
+                $c.Dispose()
+                break
+              } catch {
+                if ($server.HasExited) { throw "the local web server exited with $($server.ExitCode)" }
+                if ((Get-Date) -gt $deadline) { throw 'the local web server did not answer on 127.0.0.1:8765 within 60 s' }
+                Start-Sleep -Milliseconds 250
+              }
+            }
             $env:LEEP_RELEASES_URL = 'http://127.0.0.1:8765'
             $env:LEEP_INSTALL_DIR = Join-Path $env:RUNNER_TEMP 'leep-install'
             & "$dist/install.ps1"
@@ -125,9 +138,17 @@ jobs:
         if: runner.os != 'Windows'
         run: |
           python3 -m http.server 8765 --bind 127.0.0.1 --directory dist &
-          trap 'kill %1' EXIT
-          sleep 3
+          server=$!
+          trap 'kill $server' EXIT
           url=http://127.0.0.1:8765 dir="$RUNNER_TEMP/leep-install"
+          # Wait until the server answers, at most 60 s: a fixed sleep was
+          # sometimes too short.
+          for _ in $(seq 240); do
+            curl -sf -o /dev/null "$url/" && break
+            kill -0 "$server" 2>/dev/null || { echo "the local web server exited" >&2; exit 1; }
+            sleep 0.25
+          done
+          curl -sf -o /dev/null "$url/" || { echo "the local web server did not answer on $url within 60 s" >&2; exit 1; }
           sh dist/install.sh --from "$url" --dir "$dir"
           "$dir/leep" --version
           "$dir/leep-mcp" --version

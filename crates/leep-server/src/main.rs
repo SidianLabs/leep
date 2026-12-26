@@ -2327,7 +2327,12 @@ async fn shutdown_signal() {
 
 /// Subcommands that open no store, so the store and server flags every
 /// subcommand inherits (`global = true`) mean nothing to them.
-const STORELESS_SUBCOMMANDS: [&str; 3] = ["hash-token", "gen-token", "backup-verify"];
+const STORELESS_SUBCOMMANDS: [&str; 4] = [
+    "hash-token",
+    "gen-token",
+    "gen-signing-key",
+    "backup-verify",
+];
 
 /// [`Args`]'s command, with the inherited flags left out of the help of
 /// [`STORELESS_SUBCOMMANDS`]. They stay accepted there (in either position,

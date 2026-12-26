@@ -442,8 +442,16 @@ head's owners, as in any land.
 
 **What it does not do.** A squash sent without a claim (an older CLI, or a
 claim the server refused) is judged on its own reviews, as before. Review
-requests on T still close by the content rules of ADR 0087. They do not
-close because S landed, since S is not a carry of T. The CLI's squash
+requests on the branch close as landing the branch itself would close
+them (*amended 2026-12-26*, ADR 0087): when S passes `squash_stack`, the
+requests on T and on T's first-parent chain down to P close as landed
+with S, as a land of T would put those on the ref's first-parent chain;
+a server copy of S that lands S's reviewed change, as a rebase is
+judged, counts as S; past that, the newest 64 changesets the row holds
+are compared by ADR 0087's content rule alone. Before, they closed only
+by content, so the usual branch (a request followed by fixes, or made
+on a merge of the trunk) stayed open in every inbox after it landed. The
+checked claim is what makes this safe: S's tree is T's. The CLI's squash
 stays one changeset with no `leep.rebased_from`.
 
 ## Amendment (2026-12-23): stacked branches the rows do not reach

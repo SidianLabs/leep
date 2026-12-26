@@ -380,6 +380,37 @@ fn path_at_target(r: &Remote, arg: &str) -> Option<String> {
     (!page.files.is_empty()).then_some(path)
 }
 
+/// An empty `log --path` reads like a path with no history; a misspelled
+/// one is the likelier cause, so say so on stderr (not with `--json`).
+/// Only for a whole answer about the asked head: not past `--after`, with
+/// `-n 0`, with a cursor for more (`next`), or from an older changeset
+/// (`answered_at`, under `--stale-ok`).
+fn say_no_path_history(
+    args: &LogArgs,
+    next: Option<&str>,
+    answered_at: Option<leep_core::ChangesetId>,
+) {
+    let Some(path) = args.path.as_deref().or(args.follow.as_deref()) else {
+        return;
+    };
+    if args.after.is_some() || args.limit == 0 || next.is_some() || answered_at.is_some() {
+        return;
+    }
+    let filtered = args.author.is_some()
+        || args.agent
+        || args.agent_model.is_some()
+        || args.agent_session.is_some()
+        || !args.extra.is_empty();
+    let rev = args.rev.as_deref().unwrap_or("@");
+    eprintln!(
+        "no changeset in this history changes {}{}; paths are from the repository's \
+         root, as `leep files --rev {}` lists them",
+        crate::fmt::one_line(path),
+        if filtered { " with these filters" } else { "" },
+        crate::fmt::one_line(rev)
+    );
+}
+
 /// `arg`, a path from the current directory, as `--path` takes it: from
 /// the root of the working copy holding the current directory,
 /// `/`-separated. With `on_disk`, `None` unless it exists; outside a
@@ -443,6 +474,9 @@ fn log_of(r: &Remote, args: &LogArgs) -> Result<i32> {
             print_json(&resp)?;
             return Ok(0);
         }
+        if resp.entries.is_empty() {
+            say_no_path_history(args, resp.next.as_deref(), resp.answered_at);
+        }
         let mut graph = args.graph.then(Graph::new);
         for info in &resp.entries {
             let line = oneline(info);
@@ -462,6 +496,9 @@ fn log_of(r: &Remote, args: &LogArgs) -> Result<i32> {
     if r.json {
         print_json(&with_subjects(&resp)?)?;
         return Ok(0);
+    }
+    if resp.entries.is_empty() {
+        say_no_path_history(args, resp.next.as_deref(), resp.answered_at);
     }
     let mut graph = args.graph.then(Graph::new);
     for info in &resp.entries {
