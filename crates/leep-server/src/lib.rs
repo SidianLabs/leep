@@ -2157,9 +2157,16 @@ async fn merge(
     Ok(Json(repo.merge_by(parse_json(&body)?, actor).await?))
 }
 
-async fn rebase(State(repo): S, body: Bytes) -> ApiResult<Json<RebaseResponse>> {
+/// Conflicts name where a deleted file went as the caller may read it
+/// (ADR 0147).
+async fn rebase(
+    State(repo): S,
+    auth::MaybePrincipal(who): auth::MaybePrincipal,
+    body: Bytes,
+) -> ApiResult<Json<RebaseResponse>> {
     let req: RebaseRequest = parse_json(&body)?;
-    Ok(Json(repo.rebase(req.changeset, req.onto).await?))
+    let actor = who.as_ref().map(|p| p.name.as_str());
+    Ok(Json(repo.rebase_by(req.changeset, req.onto, actor).await?))
 }
 
 /// `POST /v1/landed-copies` (ADR 0135): what `sync` and `rebase` need not
@@ -2375,8 +2382,15 @@ async fn land_check(
         return Ok(refused);
     }
     let create = land.create.unwrap_or(true);
+    let principal = who.as_ref().map(|p| p.name.as_str());
     let (resp, facts) = check
-        .facts(land.changeset, &land.target_ref, create, land.land_id)
+        .facts_by(
+            land.changeset,
+            &land.target_ref,
+            create,
+            land.land_id,
+            principal,
+        )
         .await;
     let mut answer = leep_core::api::LandAnswer {
         answer: resp?,

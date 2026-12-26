@@ -2817,3 +2817,27 @@ only, the executable bits following `kind`.
 Folders are created 0700 and files 0600 on Unix. Other names under
 `saved/` (`<seconds>-<pid>/` folders of an older `apply` or rollback,
 files named by path) are left as they are, except by `leep saved delete`.
+
+## Conflicts that name where a deleted file went (optional API and client state fields)
+
+`Conflict` in the `/v1` merge, rebase and land answers gains the optional
+`renamed` and `rename_unsearched`
+([ADR 0147](adr/0147-conflicts-name-where-a-deleted-file-went.md)). For a
+conflict where one side deleted the path and the other changed it,
+`renamed` is `{to, similarity, exact, also}`: the path the deleting side
+moved the file to, as `GET /v1/diff?renames` pairs it on the diff from the
+merge base to that side; `also` (left out when 0) counts other files that
+side added with the same content and kind, `to` being the first in path
+order. `rename_unsearched: true` (left out when false) says the search
+failed, ran out of time or stopped at its limits, so no `renamed` does not
+mean no rename. A server that has them lists `conflict-renames` in
+`/v1/ready`'s features. `Conflict` is JSON only, never postcard.
+
+Each entry of `.leep/state.json`'s `sides` gains the optional `deleted`
+for such a conflict: `{kept: "ours" | "theirs", renamed?, unsearched?}`,
+`kept` being the side whose version the operation left at the path (no
+file when that side is the delete). `leep resolve PATH` without a side
+reads it to refuse while the path still holds that. It is written from the
+conflict's shape, so it is there with any server. An older leep ignores
+it, and one that rewrites the file drops it, which lets a plain resolve
+through as before.

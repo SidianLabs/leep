@@ -2125,7 +2125,16 @@ fn run_everyday_workflow(stores: &Stores, work: &Path) {
     assert_eq!(out.status.code(), Some(5), "{}", stderr(&out));
     assert!(stdout(&out).contains("no text merge"), "{}", stdout(&out));
     assert!(client.ok(&b, &["status"]).contains("C c.txt"));
-    client.ok(&b, &["resolve", "c.txt"]);
+    // A plain resolve would drop the head's change without a choice
+    // (ADR 0147); taking the stash's side keeps the delete.
+    let out = client.run(&b, &["resolve", "c.txt"]);
+    assert_eq!(out.status.code(), Some(5), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("`leep resolve --theirs c.txt` keeps it deleted"),
+        "{}",
+        stderr(&out)
+    );
+    client.ok(&b, &["resolve", "--theirs", "c.txt"]);
     client.ok(&b, &["stash", "drop"]);
     assert_eq!(
         fs::read_to_string(b.join("b.txt")).unwrap(),
