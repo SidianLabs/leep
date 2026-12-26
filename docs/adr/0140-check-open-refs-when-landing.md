@@ -142,31 +142,42 @@ same cache, by the same rules:
   most recently moved first, at most `limit` (20 by default, at most 200).
   Each with its head, who last moved it (`actor`), when (`moved_at`), up to
   five of its files there (`paths`) and how many (`count`). A ref not held
-  yet is queued as for the notices, and the answer says `pending`.
+  yet is queued as for the notices, and the answer says `pending`; so does
+  a ref that moved between the listing and its check.
 - **Left out.** As for the notices: a ref the default ref holds (found by
-  `Repo::merge_bases`, and then remembered as such until it moves), a ref
-  that moved since it was worked out, a ref whose history cannot be read,
-  and a ref whose every file there the default ref's head already has as
-  the ref has it (compared as above, at most 64 files per answer). A ref
-  or file `may_read` refuses is left out without a word, and not counted in `more` or `cut` either. A ref landed on
-  the default ref only as a squash is held only once
-  `squash-held-complete-v1` is set; until `leep-server index-squash-holds`
-  has run (OPERATIONS.md), such a ref is left out while the default ref's
-  file is the ref's, and named again once the default ref changes that file
-  afterwards.
-- **Never left out silently.** The checks stop 500 ms after the answer
-  began, like `GET /v1/refs/{name}/overlaps`, and stop at `limit`; the
-  refs that change `p` and were not checked are counted in `more`, never
-  named unchecked. A ref whose paths were cut at 2,000 and whose last kept
-  path sorts before every path at or below `p` may change `p` without
-  the cache knowing: it is counted in `cut`, apart from `pending`, since
-  asking again does not change it. Refs past the 14 days, or not yet
-  worked out, are not counted there; the second shows as `pending`.
+  `Repo::merge_bases`, and then remembered as such until it moves), and a
+  ref whose every file there the default ref's head already has as the ref
+  has it. The comparison is as above, but with a limit of its own: up to
+  1,000 files per answer, so one large directory does not leave the other
+  refs uncompared. A file past it, or not read in time, is named and
+  counted in the entry's `uncompared`, so `count` is then an upper bound.
+  A ref or file `may_read` refuses is left out without a word, and not
+  counted in `more` or `cut` either; what is compared and kept is the same
+  for every caller, and only what goes out is filtered. A ref landed on the
+  default ref only as a squash is held only once `squash-held-complete-v1`
+  is set; until `leep-server index-squash-holds` has run (OPERATIONS.md),
+  such a ref is left out while the default ref's file is the ref's, and
+  named again once the default ref changes that file afterwards.
+- **Never left out silently.** Refs are checked, past `limit` too, until
+  500 ms after the answer began, like `GET /v1/refs/{name}/overlaps`, so a
+  landed ref past the limit is found held and drops out. `more` counts the
+  open refs past `limit`, the refs not reached in time and the refs whose
+  check failed; none is named unchecked. A ref whose paths were cut at
+  2,000 may hide files at or below `p` when its last kept path sorts before
+  the last possible one there (`p` followed by `0`, the character after
+  `/`); it is counted in `cut` and its entry marked `cut`, whether it is
+  named, its kept files there are all as on the default ref, or it has
+  none there, but not when the default ref holds it. `cut` is apart from
+  `pending`, since asking again does not change it. Refs past the 14 days,
+  or not yet worked out, are not counted there; the second shows as
+  `pending`.
 - **Cached by the heads.** Each answer per (path, ref head, default ref
-  head) is kept once every file was compared, at most 4,096, all dropped
-  past that; a ref's held answer stays until it moves.
+  head) is kept once every file was compared and while it holds at most 64
+  files, at most 4,096 answers, all dropped past that; a held ref's answer
+  stays until it moves.
 - It counts against the `log_filtered` read class, and the server lists
   `review-refs` in its features. The caller is not told apart: the CLI
   marks the working copy's own ref `(this ref)` and a ref last moved by
-  its own principal, and hides nothing. An older server, an error or no
-  answer in 2 s leaves `leep who` as it was.
+  its own principal, and hides nothing. While the answer is `pending` the
+  CLI asks once more within its 2 s and then says so. An older server, an
+  error or no answer in 2 s leaves `leep who` as it was.

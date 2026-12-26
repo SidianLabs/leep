@@ -29,7 +29,7 @@ fn who_names_the_review_refs_that_change_a_path() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     let stores = Stores::sqlite(&root.join("data"));
-    let server = Server::start(&stores, root);
+    let mut server = Server::start(&stores, root);
     let client = Client::new(&server.url, &root.join("cache"));
     let seed = root.join("seed");
     client.ok(root, &["init", seed.to_str().unwrap()]);
@@ -84,6 +84,18 @@ fn who_names_the_review_refs_that_change_a_path() {
         .collect();
     names.sort();
     assert_eq!(names, ["review/one", "review/two"], "{v}");
+
+    // After a restart the server knows no ref yet: `who` names them after
+    // asking again, or says they are still being worked out, never only
+    // that nobody works there.
+    let port = server.addr.port();
+    server.kill();
+    let _server = Server::start_on(port, &stores, root);
+    let text = client.ok(&seed, &["who", "src/a.rs"]);
+    assert!(
+        text.contains("review/two") || text.contains("still working out some open review refs"),
+        "{text}"
+    );
 
     // review/one lands on main as itself: it is no longer named.
     client.ok(&one, &["land", "--ref", "main"]);

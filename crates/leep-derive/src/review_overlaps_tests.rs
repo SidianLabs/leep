@@ -310,11 +310,13 @@ async fn zero_bytes_turns_it_off() {
 /// A memory store whose ref log can be slow, and which can move a ref just
 /// after a listing of refs answered.
 #[derive(Default)]
-struct Hooked {
+pub(crate) struct Hooked {
     inner: leep_core::memory::MemoryMetaStore,
     slow_ref_log_ms: std::sync::atomic::AtomicU64,
     fail_ref_log: std::sync::Mutex<Option<String>>,
-    after_list: std::sync::Mutex<Option<(String, ChangesetId)>>,
+    pub(crate) after_list: std::sync::Mutex<Option<(String, ChangesetId)>>,
+    /// Reading this ref's head fails.
+    pub(crate) fail_get_ref: std::sync::Mutex<Option<String>>,
 }
 
 #[async_trait::async_trait]
@@ -336,6 +338,9 @@ impl leep_core::MetaStore for Hooked {
         self.inner.list_changesets(after, limit).await
     }
     async fn get_ref(&self, name: &str) -> leep_core::Result<Option<ChangesetId>> {
+        if self.fail_get_ref.lock().unwrap().as_deref() == Some(name) {
+            return Err(leep_core::Error::Storage("unreadable for the test".into()));
+        }
         self.inner.get_ref(name).await
     }
     async fn cas_ref_logged(
@@ -395,7 +400,7 @@ impl leep_core::MetaStore for Hooked {
     }
 }
 
-fn hooked() -> (Repo, Arc<Hooked>) {
+pub(crate) fn hooked() -> (Repo, Arc<Hooked>) {
     let meta = Arc::new(Hooked::default());
     let r = Repo::new(
         Arc::new(leep_core::memory::MemoryBlobStore::new()),

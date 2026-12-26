@@ -627,14 +627,20 @@ pub fn who(r: &Remote, a: &WhoArgs, wc: Option<&WorkCopy>) -> Result<i32> {
         }
         return Ok(0);
     }
-    let refs = refs.filter(|f| !f.refs.is_empty() || f.cut > 0 || f.more > 0);
-    if resp.sessions.is_empty() && refs.is_some() {
-        // The refs below say who else works there.
-    } else if resp.sessions.is_empty() {
+    let refs = refs.filter(|f| !f.refs.is_empty() || f.cut > 0 || f.more > 0 || f.pending);
+    let path = a.path.as_deref().unwrap_or_default();
+    let mine = wc.map(|w| w.config.target_ref.as_str());
+    let named = refs.as_ref().is_some_and(|f| !f.refs.is_empty());
+    if resp.sessions.is_empty() && !named {
         if a.quiet {
             outln!("nobody went quiet there (no live session unheard from for 10 minutes)");
         } else {
             outln!("nobody is working there");
+        }
+        if let Some(refs) = refs {
+            for line in review_ref_lines(&refs, path, mine, None, now_secs()) {
+                outln!("{line}");
+            }
         }
         return Ok(0);
     }
@@ -678,8 +684,6 @@ pub fn who(r: &Remote, a: &WhoArgs, wc: Option<&WorkCopy>) -> Result<i32> {
         outln!("(more: run again with -n larger, or use --json and `before={n}`)");
     }
     if let Some(refs) = refs {
-        let path = a.path.as_deref().unwrap_or_default();
-        let mine = wc.map(|w| w.config.target_ref.as_str());
         for line in review_ref_lines(&refs, path, mine, my_principal.as_deref(), now) {
             outln!("{line}");
         }
@@ -703,8 +707,10 @@ const REVIEW_REFS_SHOWN: usize = 10;
 const REVIEW_REFS_WITHIN: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// The open review refs that change the asked path (ADR 0140), asked only
-/// for a plain `who <path>` of a server that names the feature. Any failure
-/// is `None`, and the command prints what it printed before.
+/// for a plain `who <path>` of a server that names the feature. While the
+/// server is still working refs out (after a restart), it is asked once
+/// more within the same 2 s. Any failure is `None`, and the command prints
+/// what it printed before.
 fn review_refs(r: &Remote, a: &WhoArgs) -> Option<ReviewRefsResponse> {
     let path = a
         .path
@@ -718,10 +724,25 @@ fn review_refs(r: &Remote, a: &WhoArgs) -> Option<ReviewRefsResponse> {
     if !seen.features.iter().any(|f| f == FEATURE_REVIEW_REFS) {
         return None;
     }
-    r.client
+    let start = std::time::Instant::now();
+    let first = r
+        .client
         .review_refs_once(path, REVIEW_REFS_SHOWN, REVIEW_REFS_WITHIN)
-        .ok()
+        .ok()?;
+    let left = REVIEW_REFS_WITHIN.saturating_sub(start.elapsed() + REVIEW_REFS_AGAIN_AFTER);
+    if !first.pending || left < REVIEW_REFS_AGAIN_AFTER {
+        return Some(first);
+    }
+    std::thread::sleep(REVIEW_REFS_AGAIN_AFTER);
+    match r.client.review_refs_once(path, REVIEW_REFS_SHOWN, left) {
+        Ok(again) => Some(again),
+        Err(_) => Some(first),
+    }
 }
+
+/// How long `who` waits before asking again while the server works refs
+/// out: about what working out a few refs in the background takes.
+const REVIEW_REFS_AGAIN_AFTER: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// The lines for the review refs found: each ref with who moved it and
 /// when, the working copy's own ref and refs of my principal marked, and
@@ -744,6 +765,7 @@ pub fn review_ref_lines(
     for e in &refs.refs {
         out.push(found_ref_line(e, mine, my_principal, now));
         let only_itself = e.count == 1
+            && e.uncompared == 0
             && e.paths.first().map(String::as_str) == Some(path.trim().trim_matches('/'));
         if !only_itself && !e.paths.is_empty() {
             let mut files = e
@@ -756,6 +778,14 @@ pub fn review_ref_lines(
             if e.count > shown {
                 files.push_str(&format!(" and {} more", e.count - shown));
             }
+            if e.uncompared > 0 {
+                // Some may be on main already: the count is an upper bound.
+                files = format!(
+                    "up to {}, {} not compared with main: {files}",
+                    plural(e.count as usize, "file"),
+                    e.uncompared
+                );
+            }
             out.push(format!("    {files}"));
         }
     }
@@ -764,13 +794,12 @@ pub fn review_ref_lines(
         n => format!("{n} {many} were"),
     };
     if refs.more > 0 {
+        let more = match refs.more {
+            1 => "1 more review ref".to_string(),
+            n => format!("{n} more review refs"),
+        };
         out.push(format!(
-            "{} not checked (past the limit or the time): may be open or landed",
-            were(
-                refs.more,
-                "more review ref that changes it",
-                "more review refs that change it"
-            )
+            "{more} may change it (past the limit, or not checked in time)"
         ));
     }
     if refs.cut > 0 {
@@ -778,6 +807,12 @@ pub fn review_ref_lines(
             "{} not looked at in full",
             were(refs.cut, "large review ref", "large review refs")
         ));
+    }
+    if refs.pending {
+        out.push(
+            "(the server is still working out some open review refs: asking again may show more)"
+                .to_string(),
+        );
     }
     out
 }
@@ -801,6 +836,9 @@ fn found_ref_line(
         line.push_str("  (this ref)");
     } else if my_principal.is_some_and(|p| p != ANONYMOUS && Some(p) == e.actor.as_deref()) {
         line.push_str("  (moved by your principal)");
+    }
+    if e.cut {
+        line.push_str("  (large: not looked at in full)");
     }
     line
 }
@@ -1210,6 +1248,8 @@ mod tests {
             moved_at: 1_000,
             paths: paths.iter().map(|p| p.to_string()).collect(),
             count,
+            uncompared: 0,
+            cut: false,
         }
     }
 
@@ -1240,7 +1280,7 @@ mod tests {
         assert_eq!(lines[4], "    src/a.rs, src/b.rs and 5 more");
         assert_eq!(
             lines[5],
-            "1 more review ref that changes it was not checked (past the limit or the time): may be open or landed"
+            "1 more review ref may change it (past the limit, or not checked in time)"
         );
         assert_eq!(lines[6], "2 large review refs were not looked at in full");
         assert_eq!(lines.len(), 7);
@@ -1250,7 +1290,7 @@ mod tests {
         };
         assert_eq!(
             review_ref_lines(&many, "src", None, None, 0),
-            ["3 more review refs that change it were not checked (past the limit or the time): may be open or landed"]
+            ["3 more review refs may change it (past the limit, or not checked in time)"]
         );
         // Nothing found but large refs: only the count.
         let only_cut = ReviewRefsResponse {
@@ -1261,6 +1301,56 @@ mod tests {
             review_ref_lines(&only_cut, "src", None, None, 0),
             ["1 large review ref was not looked at in full"]
         );
+    }
+
+    /// A server still working refs out says so on one line, found refs or
+    /// not, so an empty answer after a restart never reads as "nobody".
+    #[test]
+    fn a_pending_answer_says_more_may_come() {
+        let pending = ReviewRefsResponse {
+            pending: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            review_ref_lines(&pending, "src", None, None, 0),
+            ["(the server is still working out some open review refs: asking again may show more)"]
+        );
+        let found_too = ReviewRefsResponse {
+            refs: vec![found("review/a", Some("bo"), &["src/a.rs"], 1)],
+            pending: true,
+            ..Default::default()
+        };
+        let lines = review_ref_lines(&found_too, "src/a.rs", None, None, 1_000);
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert!(lines[2].starts_with("(the server is still working out"));
+    }
+
+    /// Files not compared with main make the count an upper bound, said
+    /// even for a single file; a ref whose cut may hide more files there
+    /// is marked.
+    #[test]
+    fn uncompared_files_and_a_cut_are_said() {
+        let mut one = found("review/a", Some("bo"), &["src/a.rs"], 1);
+        one.uncompared = 1;
+        let mut big = found("review/b", Some("bo"), &["src/a.rs", "src/b.rs"], 2);
+        big.cut = true;
+        let refs = ReviewRefsResponse {
+            refs: vec![one, big],
+            cut: 1,
+            ..Default::default()
+        };
+        let lines = review_ref_lines(&refs, "src/a.rs", None, None, 1_000);
+        assert_eq!(lines[1], "  review/a  by bo, moved just now");
+        assert_eq!(
+            lines[2],
+            "    up to 1 file, 1 not compared with main: src/a.rs"
+        );
+        assert_eq!(
+            lines[3],
+            "  review/b  by bo, moved just now  (large: not looked at in full)"
+        );
+        assert_eq!(lines[4], "    src/a.rs, src/b.rs");
+        assert_eq!(lines[5], "1 large review ref was not looked at in full");
     }
 
     fn review_ref(paths: &[&str], count: Option<u64>) -> leep_core::api::Notice {

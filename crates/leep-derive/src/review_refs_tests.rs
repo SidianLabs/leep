@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use leep_core::api::ReviewRefsResponse;
 use leep_core::{Changeset, ChangesetId, Error, FileChange};
 
-use crate::review_overlaps_tests::{base, put_ref, review, roomy, settle};
+use crate::review_overlaps_tests::{base, hooked, put_ref, review, roomy, settle};
 use crate::tests::commit;
 use crate::Repo;
 
@@ -214,4 +214,157 @@ async fn zero_bytes_turns_it_off() {
     let out = r.review_refs_for("a", None, None).await.unwrap();
     assert_eq!(out, ReviewRefsResponse::default());
     assert_eq!(r.review_overlaps.state.lock().unwrap().queue.len(), 0);
+}
+
+/// A ref whose kept paths were cut where more of its files there may
+/// follow is marked and counted, named or not: also when every file kept
+/// there is as on main, which leaves it unnamed.
+#[tokio::test]
+async fn a_cut_that_may_hide_files_below_the_path_is_counted() {
+    let r = roomy().with_review_overlap_max_paths(3);
+    let m = base(&r).await;
+    review(&r, "review/big", m, &["d/a", "d/b", "d/c", "d/e"], "bea").await;
+    let out = warm(&r, "d").await;
+    assert_eq!(
+        named(&out),
+        vec![("review/big", vec!["d/a", "d/b", "d/c"], 3)]
+    );
+    assert!(out.refs[0].cut);
+    assert_eq!(out.cut, 1);
+    // main makes the same edits to the kept files: unnamed, still counted.
+    let same = commit(
+        &r,
+        &[m],
+        &[
+            ("d/a", Some("x\n")),
+            ("d/b", Some("x\n")),
+            ("d/c", Some("x\n")),
+        ],
+        "same",
+    )
+    .await;
+    put_ref(&r, "main", same, "ada").await;
+    let out = warm(&r, "d").await;
+    assert!(out.refs.is_empty(), "{out:?}");
+    assert_eq!(out.cut, 1);
+    // A file kept before the cut is not hidden by it.
+    let out = warm(&r, "d/a").await;
+    assert_eq!(out.cut, 0, "{out:?}");
+}
+
+/// The endpoint compares up to its own limit per answer; past it, a file
+/// is named but said to be not compared, and such an answer is not kept.
+#[tokio::test]
+async fn files_past_the_compare_limit_are_said_to_be_uncompared() {
+    let r = roomy().with_review_refs_compared(3);
+    let m = base(&r).await;
+    review(&r, "review/p", m, &["d/1", "d/2"], "bea").await;
+    review(&r, "review/q", m, &["d/1", "d/2"], "dan").await;
+    let out = warm(&r, "d").await;
+    let mut got: Vec<(&str, u64, u64)> = out
+        .refs
+        .iter()
+        .map(|e| (e.name.as_str(), e.count, e.uncompared))
+        .collect();
+    got.sort();
+    assert_eq!(got, vec![("review/p", 2, 0), ("review/q", 2, 1)], "{out:?}");
+    let kept = r.review_overlaps.state.lock().unwrap().named.len();
+    assert_eq!(kept, 1, "only the complete answer is kept");
+}
+
+/// A complete answer with more files than one kept answer may hold is
+/// worked out each time, never kept.
+#[tokio::test]
+async fn a_large_answer_is_not_kept() {
+    let r = roomy();
+    let m = base(&r).await;
+    let many: Vec<String> = (0..crate::review_overlaps::MAX_NAMED_FILES + 1)
+        .map(|i| format!("d/f{i:03}"))
+        .collect();
+    let files: Vec<&str> = many.iter().map(String::as_str).collect();
+    review(&r, "review/wide", m, &files, "bea").await;
+    let out = warm(&r, "d").await;
+    assert_eq!(out.refs[0].count, many.len() as u64);
+    assert_eq!(out.refs[0].uncompared, 0);
+    assert!(r.review_overlaps.state.lock().unwrap().named.is_empty());
+}
+
+/// Past `limit` the refs are still checked: landed ones drop out, and only
+/// open ones (or ones not reached) are counted in `more`.
+#[tokio::test]
+async fn refs_past_the_limit_are_checked_and_only_open_ones_counted() {
+    let r = roomy();
+    let m = base(&r).await;
+    let a = review(&r, "review/a-landed", m, &["a"], "bea").await;
+    let b = review(&r, "review/b-landed", a, &["a"], "bea").await;
+    for (name, body) in [("review/c-open", "c\n"), ("review/d-open", "d\n")] {
+        let id = commit(&r, &[m], &[("a", Some(body))], name).await;
+        put_ref(&r, name, id, "dan").await;
+    }
+    warm(&r, "a").await;
+    put_ref(&r, "main", b, "ada").await;
+    let out = r.review_refs_for("a", Some(1), None).await.unwrap();
+    assert_eq!(
+        named(&out),
+        vec![("review/c-open", vec!["a"], 1)],
+        "{out:?}"
+    );
+    assert_eq!(out.more, 1, "{out:?}");
+}
+
+/// A ref whose check fails is counted in `more`; a ref that moves while
+/// the answer is made sets `pending`.
+#[tokio::test]
+async fn a_failed_check_counts_and_a_moved_ref_is_pending() {
+    let (r, meta) = hooked();
+    let m = base(&r).await;
+    review(&r, "review/failing", m, &["a"], "bea").await;
+    warm(&r, "a").await;
+    // main moves, so no answer is kept for the new heads, and reading the
+    // ref's head fails from now on.
+    let moved = commit(&r, &[m], &[("c", Some("y\n"))], "moved").await;
+    put_ref(&r, "main", moved, "ada").await;
+    *meta.fail_get_ref.lock().unwrap() = Some("review/failing".into());
+    let out = r.review_refs_for("a", None, None).await.unwrap();
+    assert!(out.refs.is_empty(), "{out:?}");
+    assert_eq!(out.more, 1, "{out:?}");
+    *meta.fail_get_ref.lock().unwrap() = None;
+
+    let (r, meta) = hooked();
+    let m = base(&r).await;
+    let moving = review(&r, "review/moving", m, &["b"], "dan").await;
+    warm(&r, "b").await;
+    // Again on new heads, so the check reads the ref's head after the
+    // listing; the ref moves in between.
+    let moved = commit(&r, &[m], &[("c", Some("z\n"))], "moved again").await;
+    put_ref(&r, "main", moved, "ada").await;
+    let next = commit(&r, &[moving], &[("b", Some("y\n"))], "next").await;
+    *meta.after_list.lock().unwrap() = Some(("review/moving".into(), next));
+    let out = r.review_refs_for("b", None, None).await.unwrap();
+    assert!(out.refs.is_empty(), "{out:?}");
+    assert!(out.pending, "{out:?}");
+}
+
+/// What one caller may not read is neither named nor counted for them,
+/// and the answer kept for the next caller holds every file.
+#[tokio::test]
+async fn files_a_caller_may_not_read_are_left_out_for_them_only() {
+    let who = "refs-test-no-secrets";
+    crate::reads::refuse_in_tests(who, "d/secret");
+    crate::reads::refuse_in_tests(who, "s/only");
+    let r = roomy();
+    let m = base(&r).await;
+    review(&r, "review/mixed", m, &["d/open", "d/secret"], "bea").await;
+    review(&r, "review/hidden", m, &["s/only"], "bea").await;
+    warm(&r, "d").await;
+    let refused = r.review_refs_for("d", None, Some(who)).await.unwrap();
+    assert_eq!(named(&refused), vec![("review/mixed", vec!["d/open"], 1)]);
+    let all = r.review_refs_for("d", None, Some("someone")).await.unwrap();
+    assert_eq!(
+        named(&all),
+        vec![("review/mixed", vec!["d/open", "d/secret"], 2)]
+    );
+    warm(&r, "s").await;
+    let none = r.review_refs_for("s", None, Some(who)).await.unwrap();
+    assert_eq!(none, ReviewRefsResponse::default());
 }
