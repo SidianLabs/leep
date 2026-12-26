@@ -160,8 +160,9 @@ Examples:
 
 pub const UNDO: &str = "\
 Examples:
-  leep undo                             # the target ref's last move
-  leep reflog main -n 5 && leep undo main --to 41";
+  leep undo                             # the target ref's last move, if it is yours
+  leep reflog main -n 5 && leep undo main --to 41
+  leep undo main --force                # someone else's move too";
 
 pub const AUTH: &str = "\
 Examples:

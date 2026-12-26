@@ -456,8 +456,8 @@ commit that failed may or may not have applied.
 
 - Fix the store; agents retry and `land` resolves ambiguous commits itself.
 - If a land is reported failed but the log shows it landed, nothing to do. If it
-  landed wrongly, `leep undo main` (unprotected refs) or `leep revert` plus a land
-  (protected refs). Never edit the ref.
+  landed wrongly, `leep undo main --force` (unprotected refs; `--force` since
+  the land is not yours) or `leep revert` plus a land (protected refs). Never edit the ref.
 - Do not retry in a tight loop while the store is down; the CLI does not retry
   writes, so restart the agent step after the fix.
 
@@ -1877,7 +1877,7 @@ has the table.
 2. **`rewound`**: someone ran `leep undo` (or a raw ref CAS) on a mirrored
    ref, so Leep is behind the remote. Either land a revert in Leep, which
    the mirror pushes as a fast-forward, or undo the undo (`leep undo`
-   again). For a scratch branch where rewinding is normal, restart the
+   again, with `--force` if someone else made it). For a scratch branch where rewinding is normal, restart the
    mirror with `--allow-rewind NAME`. A git-primary ref never gets here:
    its undo is moved forward again to the remote's tip within a cycle
    (`restored`, a healthy state, counted in `leep_mirror_restores_total`),

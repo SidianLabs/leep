@@ -1407,7 +1407,9 @@ ref from its current value to that entry's old value, with operation `undo`,
 through `cas_ref_checked`, so name rules, immutable tags, protected deletes,
 forward-only protected refs and signature or review policies still apply and a
 concurrent move is a 409. Undoing a land on a protected ref is therefore
-refused; the CLI points at `leep revert`. It never touches the working copy. Undoing a delete recreates the ref, undoing a
+refused; the CLI points at `leep revert`. Before the swap the CLI checks
+whose moves it takes back and refuses someone else's without `--force`
+(ADR 0018, amendment). It never touches the working copy. Undoing a delete recreates the ref, undoing a
 create deletes it, and the redo of an undo is another undo. The log is
 unbounded; every entry's targets are roots of the changeset sweep (ADR
 0059), so what the log names is never deleted.
