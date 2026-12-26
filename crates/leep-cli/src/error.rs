@@ -551,6 +551,17 @@ impl CliError {
         serde_json::json!({ "error": e })
     }
 
+    /// [`to_json`](Self::to_json) as [`report`](Self::report) prints it:
+    /// on an exit 5 answer whose command could read the working copy's
+    /// state, with how many paths are in conflict there.
+    fn reported_json(&self) -> serde_json::Value {
+        let mut j = self.to_json();
+        if let Some(n) = crate::answer::for_error().filter(|_| self.exit_code() == exit::CONFLICT) {
+            j["error"]["conflicted_count"] = serde_json::json!(n);
+        }
+        j
+    }
+
     /// Print `leep: message` plus any candidates and hint on stderr, and
     /// with `json` also the [`to_json`](Self::to_json) document on stdout,
     /// where agents read results (ADR 0034). The last line names the request
@@ -558,15 +569,7 @@ impl CliError {
     /// the hint instead.
     pub fn report(&self, json: bool) {
         if json {
-            let mut j = self.to_json();
-            // How many paths are in conflict here, on an exit 5 answer
-            // whose command could read the working copy's state.
-            if let Some(n) =
-                crate::answer::for_error().filter(|_| self.exit_code() == exit::CONFLICT)
-            {
-                j["error"]["conflicted_count"] = serde_json::json!(n);
-            }
-            outln!("{j}");
+            outln!("{}", self.reported_json());
         }
         if let Some(g) = &self.guidance {
             eprintln!("leep: {g}");
@@ -640,6 +643,24 @@ impl From<serde_json::Error> for CliError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An exit 5 error after a kept copy names both the copy and the
+    /// conflicts left.
+    #[test]
+    fn a_conflict_after_a_kept_copy_carries_saved_and_conflicted_count() {
+        let saved = serde_json::json!({ "entry": 3, "files": ["a.txt"] });
+        let e = CliError::conflict("stopped")
+            .with_saved(Some((saved.clone(), "kept a copy".to_string())));
+        crate::answer::set_for_error(Some(2));
+        let j = e.reported_json();
+        crate::answer::set_for_error(None);
+        assert_eq!(j["error"]["saved"], saved, "{j}");
+        assert_eq!(j["error"]["conflicted_count"], 2, "{j}");
+        // Not known: no count, the copy still named.
+        let j = e.reported_json();
+        assert!(j["error"].get("conflicted_count").is_none(), "{j}");
+        assert_eq!(j["error"]["saved"], saved, "{j}");
+    }
 
     #[test]
     fn every_kind_has_a_documented_code_and_exit() {
