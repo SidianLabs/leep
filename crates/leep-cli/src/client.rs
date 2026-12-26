@@ -98,6 +98,9 @@ pub struct Client {
     /// already this command; shared by clones, so a command says it once.
     busy_notes: bool,
     busy_noted: Arc<std::sync::atomic::AtomicBool>,
+    /// When the last "still waiting" line was said, shared by clones, so
+    /// requests in parallel say it once an interval between them.
+    wait_said: Arc<Mutex<Option<std::time::Instant>>>,
     /// [`ADMISSION_WAIT`], shorter in tests.
     admission_wait: Duration,
     /// In unit tests, where set: the pauses before retries, recorded
@@ -511,10 +514,12 @@ fn resolved_of(resp: &Response) -> Option<ChangesetId> {
 /// that long, so a long-running client (leep-mcp, the git mirror) does not
 /// send a request on a connection the server is closing.
 const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long a request may take, unless it sets its own.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
 
 fn http_builder() -> reqwest::blocking::ClientBuilder {
     Http::builder()
-        .timeout(Duration::from_secs(300))
+        .timeout(REQUEST_TIMEOUT)
         .pool_idle_timeout(POOL_IDLE_TIMEOUT)
         .redirect(crate::redirect::same_address_only())
 }
@@ -573,6 +578,7 @@ impl Client {
             refusal_retries: true,
             busy_notes: false,
             busy_noted: Arc::default(),
+            wait_said: Arc::default(),
             admission_wait: ADMISSION_WAIT,
             #[cfg(test)]
             pauses: None,
@@ -630,6 +636,27 @@ impl Client {
 
     /// One stderr line, the first time a command's read is refused and
     /// retried, so a busy read does not look hung.
+    /// While `req` has no answer, a line on stderr every [`WAIT_NOTE_EVERY`]:
+    /// a server that accepted the request and hangs is otherwise silent
+    /// until the timeout. Only where busy notes are said (never `--json`),
+    /// only on a terminal, and not for blob transfers, which show progress.
+    fn wait_note(&self, req: &reqwest::blocking::Request) -> Option<WaitNote> {
+        use std::io::IsTerminal;
+        if !self.busy_notes
+            || req.url().path().contains("/v1/blobs")
+            || !std::io::stderr().is_terminal()
+        {
+            return None;
+        }
+        let shown = self.shown.clone();
+        let limit = req.timeout().copied().unwrap_or(REQUEST_TIMEOUT);
+        Some(WaitNote::start(
+            WAIT_NOTE_EVERY,
+            self.wait_said.clone(),
+            move |waited| eprintln!("{}", wait_line(&shown, waited, limit)),
+        ))
+    }
+
     fn note_busy_read(&self, resp: &Response, wait: Duration) {
         use std::sync::atomic::Ordering;
         if !self.busy_notes || self.busy_noted.swap(true, Ordering::SeqCst) {
@@ -927,7 +954,9 @@ impl Client {
             } else {
                 None
             };
+            let note = self.wait_note(&current);
             let r = http.execute(current);
+            drop(note);
             self.heard(&r);
             let resp = match (r, spare.as_ref()) {
                 (Err(e), Some(_)) if drops < DROPPED_RESENDS && dropped(&e) => {
@@ -2701,6 +2730,63 @@ fn dropped(e: &reqwest::Error) -> bool {
 }
 
 /// The stderr line of a read the server refused and this client retries.
+/// How long a request waits for its answer before stderr says so, and how
+/// often it says so again.
+const WAIT_NOTE_EVERY: Duration = Duration::from_secs(10);
+
+/// The line [`Client::wait_note`] says.
+fn wait_line(server: &str, waited: Duration, limit: Duration) -> String {
+    format!(
+        "still waiting for {server} to answer ({}s so far; this request gives up at {}s)",
+        waited.as_secs(),
+        limit.as_secs()
+    )
+}
+
+/// Calls `say` with the time waited every `every` until dropped, at most
+/// once an interval among all notes sharing `said`.
+struct WaitNote {
+    stop: Option<std::sync::mpsc::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl WaitNote {
+    fn start(
+        every: Duration,
+        said: Arc<Mutex<Option<std::time::Instant>>>,
+        say: impl Fn(Duration) + Send + 'static,
+    ) -> WaitNote {
+        let (stop, stopped) = std::sync::mpsc::channel::<()>();
+        let started = std::time::Instant::now();
+        let thread = std::thread::spawn(move || {
+            while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = stopped.recv_timeout(every)
+            {
+                let now = std::time::Instant::now();
+                let mut last = said.lock().unwrap();
+                if last.is_some_and(|t| now.duration_since(t) < every / 2) {
+                    continue;
+                }
+                *last = Some(now);
+                drop(last);
+                say(started.elapsed());
+            }
+        });
+        WaitNote {
+            stop: Some(stop),
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for WaitNote {
+    fn drop(&mut self) {
+        drop(self.stop.take());
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
 fn busy_read_line(reason: &str, wait: Duration) -> String {
     format!(
         "server busy ({reason}); trying again in {:.1}s",
@@ -4077,6 +4163,31 @@ mod tests {
         assert_eq!(e.exit_code(), 3, "{e}");
         assert!(e.to_string().contains("run the command again"), "{e}");
         assert_eq!(seen.load(Ordering::SeqCst), 1, "a write is never resent");
+    }
+
+    #[test]
+    fn a_wait_note_says_each_interval_once_among_requests() {
+        let said: Arc<Mutex<Option<std::time::Instant>>> = Arc::default();
+        let lines: Arc<Mutex<Vec<Duration>>> = Arc::default();
+        let every = Duration::from_millis(100);
+        let note = |lines: &Arc<Mutex<Vec<Duration>>>| {
+            let lines = lines.clone();
+            WaitNote::start(every, said.clone(), move |w| lines.lock().unwrap().push(w))
+        };
+        // An answer before the first interval says nothing.
+        drop(note(&lines));
+        assert!(lines.lock().unwrap().is_empty());
+        // Two requests waiting together say it once an interval.
+        let (a, b) = (note(&lines), note(&lines));
+        std::thread::sleep(Duration::from_millis(350));
+        drop((a, b));
+        let n = lines.lock().unwrap().len();
+        assert!((2..=4).contains(&n), "{n} lines");
+        assert!(lines.lock().unwrap()[0] >= every);
+        assert_eq!(
+            wait_line("http://h", Duration::from_secs(20), REQUEST_TIMEOUT),
+            "still waiting for http://h to answer (20s so far; this request gives up at 300s)"
+        );
     }
 
     #[test]

@@ -380,6 +380,30 @@ fn path_at_target(r: &Remote, arg: &str) -> Option<String> {
     (!page.files.is_empty()).then_some(path)
 }
 
+/// An empty `log --path` reads like a path with no history; a misspelled
+/// one is the likelier cause, so say so on stderr (not with `--json`).
+fn say_no_path_history(args: &LogArgs) {
+    let Some(path) = args.path.as_deref().or(args.follow.as_deref()) else {
+        return;
+    };
+    if args.after.is_some() {
+        return;
+    }
+    let filtered = args.author.is_some()
+        || args.agent
+        || args.agent_model.is_some()
+        || args.agent_session.is_some()
+        || !args.extra.is_empty();
+    let rev = args.rev.as_deref().unwrap_or("@");
+    eprintln!(
+        "no changeset in this history changes {}{}; paths are from the repository's \
+         root, as `leep files --rev {}` lists them",
+        crate::fmt::one_line(path),
+        if filtered { " with these filters" } else { "" },
+        crate::fmt::one_line(rev)
+    );
+}
+
 /// `arg`, a path from the current directory, as `--path` takes it: from
 /// the root of the working copy holding the current directory,
 /// `/`-separated. With `on_disk`, `None` unless it exists; outside a
@@ -443,6 +467,9 @@ fn log_of(r: &Remote, args: &LogArgs) -> Result<i32> {
             print_json(&resp)?;
             return Ok(0);
         }
+        if resp.entries.is_empty() {
+            say_no_path_history(args);
+        }
         let mut graph = args.graph.then(Graph::new);
         for info in &resp.entries {
             let line = oneline(info);
@@ -462,6 +489,9 @@ fn log_of(r: &Remote, args: &LogArgs) -> Result<i32> {
     if r.json {
         print_json(&with_subjects(&resp)?)?;
         return Ok(0);
+    }
+    if resp.entries.is_empty() {
+        say_no_path_history(args);
     }
     let mut graph = args.graph.then(Graph::new);
     for info in &resp.entries {

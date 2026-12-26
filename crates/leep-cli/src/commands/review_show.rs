@@ -122,7 +122,17 @@ pub(crate) fn resolve_request_or_rev(
             }
             Ok((cs, Some(e)))
         }
-        None => Ok((r.resolve(id)?, None)),
+        None => r.resolve(id).map(|cs| (cs, None)).map_err(|e| {
+            // Bare digits that are neither: say the request first, since
+            // that is what a number in the inbox's list looks like.
+            match request_number(id) {
+                Some((n, false)) if e.kind() == ErrorKind::NotFound => CliError::user(format!(
+                    "there is no review request #{n}, and no changeset or revision {id}"
+                ))
+                .with_hint("`leep review inbox` lists the requests waiting for you"),
+                _ => e,
+            }
+        }),
     }
 }
 

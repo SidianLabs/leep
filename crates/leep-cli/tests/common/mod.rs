@@ -2030,11 +2030,14 @@ fn log_of(d: &Data, id: ChangesetId, raw: &Option<String>) -> Resp<LogResponse> 
     let mut order: Vec<(u64, ChangesetId)> = gen.iter().map(|(c, g)| (*g, *c)).collect();
     order.sort_unstable_by(|a, b| b.cmp(a));
     let q = pairs(raw);
+    let following = q.iter().any(|(k, v)| k == "follow" && v == "true");
     let mut entries = Vec::new();
     for (generation, c) in order {
         let cs = d.changesets[&c].clone();
         let ok = q.iter().all(|(k, v)| match k.as_str() {
             "author" => cs.author.to_lowercase().contains(&v.to_lowercase()),
+            // As the server's path history: changesets that change it.
+            "path" if !following => cs.changes.keys().any(|p| p.is_within(v)),
             "extra" => match v.split_once(':') {
                 Some((k, want)) => cs.extra.get(k).is_some_and(|h| h == want),
                 None => cs.extra.contains_key(v),
