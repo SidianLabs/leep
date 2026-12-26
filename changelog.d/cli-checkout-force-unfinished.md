@@ -11,4 +11,5 @@
   On a disk that ignores case (macOS, Windows), a file it wrote under
   another spelling of one of the new target's files goes too, and the new
   target's file is written under its own spelling, so the next commit
-  records no rename.
+  records no rename; a folder that still holds other files keeps the
+  spelling it has, as after any checkout.

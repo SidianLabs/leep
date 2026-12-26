@@ -858,7 +858,7 @@ fn respelled_kept(path: &str, q: &str, of: ChangesetId, target: ChangesetId) -> 
         short(target),
     ))
     .with_hint(format!(
-        "move {} out of the working copy to keep it, then run the checkout again",
+        "move {} out of the working copy to keep it, then run the command again",
         crate::fmt::one_line(path)
     ))
 }

@@ -3149,8 +3149,10 @@ server), and once more just before it is written:
   files inside the profile the command leaves are looked at. On a disk
   that ignores case, a file of `ID` that is a file of the new target
   spelled otherwise goes the same way, and the new target's file is then
-  written under its own spelling; if it holds anything else, the checkout
-  stops before it writes anything of the new target. They go before
+  written under its own spelling, though a folder that still holds other
+  files keeps the spelling it has, as after any checkout; if the file holds
+  anything else, the checkout stops before it writes anything of the new
+  target. They go before
   anything else is written, so one killed
   among them is finished by the next run. If `ID`
   cannot be listed any more, a warning says its files may still be there,
