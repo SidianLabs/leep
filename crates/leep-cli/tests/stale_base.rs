@@ -330,3 +330,57 @@ fn a_conflict_the_working_copy_cannot_take_is_one_error() {
         assert_eq!(v["conflicts"].as_array().map(Vec::len), Some(1), "{v}");
     }
 }
+
+/// A clean copy whose target moved on since its checkout: still on the
+/// target (its base is in the target's history), and said to be behind,
+/// with what to run.
+#[test]
+fn status_of_a_base_behind_its_target_says_so() {
+    let leep = Leep::new();
+    let mock = Mock::start();
+    let m1 = mock.seed(None, &file("1\n"), &[]);
+    let wc = tempfile::tempdir().unwrap();
+    leep.ok(wc.path(), &["--server", &mock.url, "init", "."]);
+    let st = leep.json(wc.path(), &["status"]);
+    assert_eq!(st["on_target"], true, "{st}");
+    assert!(st.get("behind").is_none(), "at the head: {st}");
+    let out = leep.ok(wc.path(), &["status"]);
+    assert!(!out.contains("behind"), "{out}");
+
+    let m2 = mock.seed(Some(m1), &file("2\n"), &[]);
+    mock.seed(Some(m2), &file("3\n"), &[]);
+    let st = leep.json(wc.path(), &["status"]);
+    assert_eq!(st["on_target"], true, "{st}");
+    assert_eq!(st["behind"], 2, "{st}");
+    assert!(st.get("ahead").is_none_or(|a| a.is_null()), "{st}");
+    let out = leep.ok(wc.path(), &["status"]);
+    assert!(
+        out.contains("base is 2 commits behind main; `leep sync` moves it to the head"),
+        "{out}"
+    );
+    assert!(out.contains("working copy clean"), "{out}");
+}
+
+/// A server slow to answer the count costs status at most a moment, and
+/// the line still says behind, without a number.
+#[test]
+fn status_behind_a_slow_server_says_behind_without_a_count() {
+    let leep = Leep::new();
+    let mock = Mock::start();
+    let m1 = mock.seed(None, &file("1\n"), &[]);
+    let wc = tempfile::tempdir().unwrap();
+    leep.ok(wc.path(), &["--server", &mock.url, "init", "."]);
+    mock.seed(Some(m1), &file("2\n"), &[]);
+    mock.data.lock().unwrap().log_delay = Some(std::time::Duration::from_secs(5));
+    let started = std::time::Instant::now();
+    let out = leep.ok(wc.path(), &["status"]);
+    let took = started.elapsed();
+    assert!(
+        out.contains("base is behind main; `leep sync` moves it to the head"),
+        "{out}"
+    );
+    assert!(took < std::time::Duration::from_secs(3), "took {took:?}");
+    let st = leep.json(wc.path(), &["status"]);
+    assert_eq!(st["on_target"], true, "{st}");
+    assert!(st.get("behind").is_none(), "{st}");
+}

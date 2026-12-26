@@ -2232,7 +2232,8 @@ its target ref. `leep --json status` carries the same in `on_target`,
 
 | Case | Text | `on_target` | `ahead` | `behind` |
 |---|---|---|---|---|
-| The base is in the target's history | (nothing) | `true` | `null` | absent |
+| The base is the target's head | (nothing) | `true` | `null` | absent |
+| The base is in the target's history, below its head | ``base is M commits behind main; `leep sync` moves it to the head`` | `true` | `null` | M |
 | The target's head is in the base's history | `base is N commits ahead of main` | `false` | N | absent |
 | Each side has commits the other lacks | `base is N commits ahead, M commits behind main` | `false` | N | M |
 | No common ancestor | `base shares no history with main` | `false` | `null` | absent |
@@ -2290,7 +2291,10 @@ about it.
 
 `ahead` and `behind` are generation differences from the merge base, exact for
 a linear history. `leep sync` moves the local commits onto the head in the
-last two cases.
+last two cases. Behind the head, the count is asked for with one log entry
+of each end, sent once and given 0.3 s; past that the line says `base is
+behind main` and `behind` is absent. Before, that case said nothing, as if
+the base were the head.
 
 `leep sync` and `leep rebase` leave out a local commit that landed on the
 target as a server copy (a land whose working copy could not follow it),

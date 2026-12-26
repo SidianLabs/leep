@@ -74,8 +74,10 @@ struct Report<'a> {
     /// too long for two log pages.
     #[serde(skip_serializing_if = "Option::is_none")]
     ahead_own: Option<u64>,
-    /// Commits the target gained since the base left its history; only when
-    /// the two have diverged.
+    /// Commits the target gained since the base left its history, when the
+    /// two have diverged; or, with `on_target` true, commits its head is
+    /// ahead of the base (absent if the server could not say within
+    /// [`BEHIND_WITHIN`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     behind: Option<u64>,
     /// Deleted and added files that look like one moved file. `changes` still
@@ -283,6 +285,9 @@ enum Relation {
     OnTarget,
     /// The target's head is in the base's history.
     Ahead(u64),
+    /// The base is in the target's history, below its head: the
+    /// generations between, if the server said within [`BEHIND_WITHIN`].
+    Behind(Option<u64>),
     /// Each side has commits the other lacks.
     Diverged {
         ahead: u64,
@@ -341,6 +346,30 @@ fn second_page(floor: u64, low: u64) -> Option<usize> {
     (gens <= OWN_SECOND_PAGE).then(|| (gens + gens / 4 + 32).min(OWN_SECOND_PAGE))
 }
 
+/// How long [`behind_by`] waits. Past it, the line says behind without a
+/// count: a slow server costs a status on a base left behind at most this.
+const BEHIND_WITHIN: Duration = Duration::from_millis(300);
+
+/// How many generations `head` is above `base`, its ancestor: one log
+/// entry of each, asked for at once, each sent once within
+/// [`BEHIND_WITHIN`].
+fn behind_by(ctx: &Ctx, base: ChangesetId, head: ChangesetId) -> Option<u64> {
+    let generation = |id: ChangesetId| {
+        ctx.client
+            .log_summary_once(&id, 1, None, BEHIND_WITHIN)
+            .ok()?
+            .entries
+            .first()
+            .filter(|e| e.id == id)
+            .map(|e| e.generation)
+    };
+    let (h, b) = std::thread::scope(|s| {
+        let b = s.spawn(|| generation(base));
+        (generation(head), b.join().ok().flatten())
+    });
+    Some(h?.saturating_sub(b?))
+}
+
 fn counts(ctx: &Ctx, base: ChangesetId) -> Counts {
     let mut out = Counts::default();
     let target = ctx.wc.config.target_ref.as_str();
@@ -367,12 +396,16 @@ fn counts(ctx: &Ctx, base: ChangesetId) -> Counts {
     };
     // The walk must get down to one of these; the trunk's may lie lower.
     let target_held = held.clone();
-    match target_fork {
-        Some(Some(f)) if f == base => {
+    match (target_fork, head) {
+        (Some(Some(f)), Some(h)) if f == base && h != base => {
+            out.rel = Some(Relation::Behind(behind_by(ctx, base, h)));
+            return out;
+        }
+        (Some(Some(f)), _) if f == base => {
             out.rel = Some(Relation::OnTarget);
             return out;
         }
-        Some(None) => {
+        (Some(None), _) => {
             out.rel = Some(Relation::Unrelated);
             return out;
         }
@@ -595,12 +628,16 @@ pub fn run(ctx: &Ctx) -> Result<i32> {
                 original_ref: b.original_ref,
             }),
             private: private.clone(),
-            on_target: rel.as_ref().map(|r| matches!(r, Relation::OnTarget)),
+            on_target: rel
+                .as_ref()
+                .map(|r| matches!(r, Relation::OnTarget | Relation::Behind(_))),
             ahead,
             ahead_not_on_main: own,
             ahead_own,
             behind: match rel {
-                Some(Relation::Diverged { behind, .. }) => Some(behind),
+                Some(Relation::Diverged { behind, .. } | Relation::Behind(Some(behind))) => {
+                    Some(behind)
+                }
                 _ => None,
             },
             renames,
@@ -644,6 +681,12 @@ pub fn run(ctx: &Ctx) -> Result<i32> {
             plural(ahead as usize, "commit"),
             plural(behind as usize, "commit")
         ),
+        Some(Relation::Behind(n)) => {
+            let by = n.map_or(String::new(), |n| {
+                format!("{} ", plural(n as usize, "commit"))
+            });
+            outln!("base is {by}behind {target}; `leep sync` moves it to the head")
+        }
         Some(Relation::Unrelated) => outln!("base shares no history with {target}"),
         _ => {}
     }
