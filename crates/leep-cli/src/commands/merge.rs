@@ -280,6 +280,7 @@ pub fn run(ctx: &mut Ctx, args: &MergeArgs) -> Result<i32> {
                     );
                 }
                 print_conflicts(
+                    &ctx.wc,
                     &plan,
                     other,
                     &Labels::new("yours", format!("{} (merging)", short(other))),

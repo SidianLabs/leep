@@ -900,3 +900,188 @@ fn restore_from_a_revision_writes_a_conflicted_path_with_nothing_on_disk() {
     assert_eq!(l.read("a.txt"), "committed\n");
     assert_eq!(v["discarded"], serde_json::json!([]), "{v}");
 }
+
+/// A conflicted path gone from disk and not in the revision: the restore
+/// settles it, as it did before it looked at the disk.
+#[test]
+fn restore_from_a_revision_without_a_conflicted_gone_path_settles_it() {
+    let l = Leep::seeded(true);
+    l.mock
+        .seed_on("bare", None, &[("b.txt", "b\n", FileKind::Regular)], &[]);
+    let out = l.here(&["merge", "other"]);
+    assert_ne!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    fs::remove_file(l.wc.join("a.txt")).unwrap();
+    let conflicts = || {
+        let st: serde_json::Value =
+            serde_json::from_slice(&fs::read(l.wc.join(".leep/state.json")).unwrap()).unwrap();
+        st["conflicts"].clone()
+    };
+    assert_eq!(conflicts(), serde_json::json!(["a.txt"]));
+    l.ok(&l.wc, &["restore", "--source", "bare", "a.txt"]);
+    assert!(!l.wc.join("a.txt").exists());
+    assert_eq!(conflicts(), serde_json::json!([]));
+}
+
+/// `saved delete` takes a copy out of the list whole, even when some of its
+/// files will not go: they wait in a `tmp-` folder, which is never a copy,
+/// and `leep saved` removes them once it may. A copy is never left half
+/// deleted.
+#[cfg(unix)]
+#[test]
+fn a_copy_whose_files_will_not_go_is_still_deleted_whole() {
+    use std::os::unix::fs::PermissionsExt;
+    let l = Leep::new();
+    l.write("a.txt", "x\n");
+    let (one, two, three) = (l.keep(&["a.txt"]), l.keep(&["a.txt"]), l.keep(&["a.txt"]));
+    let dir = saved::dir(&l.wc);
+    let stuck = dir.join(two.to_string()).join("files");
+    fs::set_permissions(&stuck, fs::Permissions::from_mode(0o555)).unwrap();
+    if fs::write(stuck.join("probe"), "").is_ok() {
+        fs::set_permissions(&stuck, fs::Permissions::from_mode(0o755)).unwrap();
+        eprintln!(
+            "skipped: {} is still writable (running as root?)",
+            stuck.display()
+        );
+        return;
+    }
+    let tmps = || -> Vec<std::path::PathBuf> {
+        fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("tmp-"))
+            .map(|e| e.path())
+            .collect()
+    };
+    let v = l.json(&[
+        "saved",
+        "delete",
+        &one.to_string(),
+        &two.to_string(),
+        &three.to_string(),
+    ]);
+    assert_eq!(
+        v["deleted"],
+        serde_json::json!([one.to_string(), two.to_string(), three.to_string()]),
+        "{v}"
+    );
+    for n in [one, two, three] {
+        assert!(!dir.join(n.to_string()).exists(), "{n}");
+    }
+    let left = tmps();
+    assert_eq!(left.len(), 1, "{left:?}");
+    let v = l.json(&["saved"]);
+    assert_eq!(v["entries"], serde_json::json!([]), "{v}");
+    assert_eq!(tmps(), left, "still stuck");
+    fs::set_permissions(left[0].join("files"), fs::Permissions::from_mode(0o755)).unwrap();
+    l.json(&["saved"]);
+    assert_eq!(tmps(), Vec::<std::path::PathBuf>::new());
+}
+
+/// A manifest naming a file below another path of the same copy (a link
+/// `x` and a file `x/y`) is refused before the first write, by `--to` and
+/// by a plain restore alike: the file would go through the link.
+#[cfg(unix)]
+#[test]
+fn a_manifest_with_a_path_below_another_is_refused() {
+    let l = Leep::new();
+    let outside = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(outside.path(), l.wc.join("x")).unwrap();
+    l.write("y", "through the link\n");
+    let n = l.keep(&["x", "y"]);
+    let at = saved::dir(&l.wc).join(n.to_string()).join("manifest.json");
+    let mut m: serde_json::Value = serde_json::from_slice(&fs::read(&at).unwrap()).unwrap();
+    for below in ["x/y"] {
+        for f in m["files"].as_array_mut().unwrap() {
+            if f["kind"] != "symlink" {
+                f["path"] = below.into();
+            }
+        }
+        fs::write(&at, serde_json::to_vec(&m).unwrap()).unwrap();
+        let back = l._here.path().join("back");
+        for args in [
+            vec![
+                "saved",
+                "restore",
+                &n.to_string(),
+                "--to",
+                back.to_str().unwrap(),
+            ],
+            vec!["saved", "restore", &n.to_string(), "--force"],
+        ] {
+            let args: Vec<&str> = args.iter().map(|s| s.as_ref()).collect();
+            let out = l.here(&args);
+            assert_eq!(out.status.code(), Some(1), "{below} {args:?}");
+            let err = text(&out.stderr);
+            assert!(err.contains("another path of the same copy"), "{err}");
+        }
+        assert!(!back.exists());
+        assert!(fs::read_dir(outside.path()).unwrap().next().is_none());
+    }
+}
+
+/// Names that differ only in case are an honest copy where the disk keeps
+/// case: a file `Build` beside a folder `build/` is kept, listed as
+/// readable, and comes back with `--to` and in place.
+#[test]
+fn a_file_and_a_folder_named_alike_but_for_case_come_back() {
+    let l = Leep::new();
+    if leep_cli::status::folds_case(&l.wc) {
+        return;
+    }
+    fs::create_dir(l.wc.join("build")).unwrap();
+    l.write("Build", "script\n");
+    l.write("build/x", "output\n");
+    let n = l.keep(&["Build", "build/x"]).to_string();
+    let v = l.json(&["saved"]);
+    assert_eq!(v["entries"][0]["files"], 2, "{v}");
+    let back = l._here.path().join("back");
+    l.ok(
+        &l.wc,
+        &["saved", "restore", &n, "--to", back.to_str().unwrap()],
+    );
+    assert_eq!(fs::read_to_string(back.join("Build")).unwrap(), "script\n");
+    assert_eq!(
+        fs::read_to_string(back.join("build/x")).unwrap(),
+        "output\n"
+    );
+    fs::remove_file(l.wc.join("Build")).unwrap();
+    fs::remove_dir_all(l.wc.join("build")).unwrap();
+    l.ok(&l.wc, &["saved", "restore", &n]);
+    assert_eq!(l.read("Build"), "script\n");
+    assert_eq!(l.read("build/x"), "output\n");
+}
+
+/// Where the disk ignores case, a link `X` and a file `x/y` of one copy:
+/// `--to` writes the file first, then the link fails as already there, so
+/// nothing is written outside DIR.
+#[cfg(unix)]
+#[test]
+fn a_link_named_like_a_folder_but_for_case_never_leads_out_of_dir() {
+    let l = Leep::new();
+    if !leep_cli::status::folds_case(&l.wc) {
+        return;
+    }
+    let outside = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(outside.path(), l.wc.join("X")).unwrap();
+    l.write("y", "inside\n");
+    let n = l.keep(&["X", "y"]);
+    let at = saved::dir(&l.wc).join(n.to_string()).join("manifest.json");
+    let mut m: serde_json::Value = serde_json::from_slice(&fs::read(&at).unwrap()).unwrap();
+    for f in m["files"].as_array_mut().unwrap() {
+        if f["kind"] != "symlink" {
+            f["path"] = "x/y".into();
+        }
+    }
+    fs::write(&at, serde_json::to_vec(&m).unwrap()).unwrap();
+    let back = l._here.path().join("back");
+    let out = l.here(&[
+        "saved",
+        "restore",
+        &n.to_string(),
+        "--to",
+        back.to_str().unwrap(),
+    ]);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+    assert_eq!(fs::read_to_string(back.join("x/y")).unwrap(), "inside\n");
+    assert!(fs::read_dir(outside.path()).unwrap().next().is_none());
+}

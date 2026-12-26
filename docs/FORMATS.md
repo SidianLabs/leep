@@ -2795,7 +2795,10 @@ existing endpoint or field changed.
 file and a rename; a value past 999,999,999,999 is ignored). It is written as
 `.leep/saved/tmp-<pid>-<n>/` and renamed into place after its files are
 synced and its manifest written; a `tmp-*` folder left by a killed command
-is removed by the next one. `files/0001`, `files/0002`, ... hold the bytes
+is removed by the next one. An entry is deleted (by `leep saved delete` or
+by aging out) by renaming it to a `tmp-*` name first, then removing that,
+so an entry is whole or gone: what a failed removal leaves is a `tmp-*`
+folder, never a copy, and the next one tries again. `files/0001`, `files/0002`, ... hold the bytes
 (a link's target text for a link), in manifest order. `manifest.json`:
 
 | Field | Type | Meaning |
@@ -2841,3 +2844,10 @@ reads it to refuse while the path still holds that. It is written from the
 conflict's shape, so it is there with any server. An older leep ignores
 it, and one that rewrites the file drops it, which lets a plain resolve
 through as before.
+
+`deleted` gains the optional `base` (`{content, kind, size}`, as a side's
+`file`): the file both sides started from, which `leep resolve --into
+TARGET PATH` merges with. A conflict recorded without it (by a leep
+before this field) is refused by `--into`, which names the hand way; an
+older leep ignores the field. Nothing changes on the server or in `/v1`
+(ADR 0147).

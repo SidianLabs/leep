@@ -199,6 +199,9 @@ pub struct Kept {
     pub not_kept: Vec<NotKept>,
     /// Older entries the new one pushed out.
     pub aged_out: Vec<u64>,
+    /// The folder the files were read from when it is not this working
+    /// copy (a removed workspace): they come back with `--to`.
+    pub folder: Option<String>,
     was: BTreeMap<String, Was>,
 }
 
@@ -304,10 +307,14 @@ impl Kept {
     pub fn line(&self) -> Option<String> {
         let n = self.entry?;
         let count = self.files.len();
-        let kept = format!(
-            "kept a copy of {count} discarded file{}: leep saved restore {n}",
-            if count == 1 { "" } else { "s" }
-        );
+        let s = if count == 1 { "" } else { "s" };
+        let kept = match &self.folder {
+            Some(f) => format!(
+                "kept a copy of {count} file{s} of {}: leep saved restore {n} --to DIR",
+                one_line(f)
+            ),
+            None => format!("kept a copy of {count} discarded file{s}: leep saved restore {n}"),
+        };
         Some(match aged_out_line(&self.aged_out) {
             Some(gone) => format!("{kept}\n{gone}"),
             None => kept,
@@ -326,6 +333,7 @@ impl Kept {
             "files": self.files.iter().map(|f| &f.path).collect::<Vec<_>>(),
             "not_kept": self.not_kept,
             "aged_out": self.aged_out,
+            "folder": self.folder,
         })
     }
 }
@@ -566,7 +574,7 @@ pub fn keep(root: &Path, k: &Keeping, max_file: u64) -> Result<Kept> {
 }
 
 fn keep_within(root: &Path, k: &Keeping, max_file: u64, max_bytes: u64) -> Result<Kept> {
-    plan(root, k, max_file, max_bytes)?.write(root, k)
+    plan(root, k, max_file, max_bytes)?.write(root, root, k, None)
 }
 
 /// What a command does when files are too large to keep.
@@ -595,7 +603,29 @@ pub fn keep_first(root: &Path, k: &Keeping, unkept: Unkept, discard_unkept: bool
     for n in &plan.not_kept {
         eprintln!("{}", not_kept_line(n));
     }
-    plan.write(root, k)
+    plan.write(root, root, k, None)
+}
+
+/// A copy of what is about to go with a whole folder (`workspace remove`):
+/// the files of `k`, read below `from`, kept in the entries of the working
+/// copy at `root` with `folder` recorded, so they come back with
+/// `leep saved restore N --to DIR`. Files too large are named on stderr
+/// and the command goes on (it was forced). `also` are files the caller
+/// chose not to keep and names itself; the manifest records them too.
+pub fn keep_folder(
+    from: &Path,
+    root: &Path,
+    folder: String,
+    k: &Keeping,
+    also: Vec<NotKept>,
+) -> Result<Kept> {
+    let mut plan = plan(from, k, MAX_FILE, MAX_BYTES)?;
+    for n in &plan.not_kept {
+        eprintln!("{}", not_kept_line(n));
+    }
+    plan.not_kept.extend(also);
+    plan.not_kept.sort_by(|a, b| a.path.cmp(&b.path));
+    plan.write(from, root, k, Some(folder))
 }
 
 fn too_large(not_kept: &[NotKept], flag: &str) -> CliError {
@@ -767,7 +797,7 @@ fn plan(root: &Path, k: &Keeping, max_file: u64, max_bytes: u64) -> Result<Plan>
 impl Plan {
     /// Copy the planned files into a new entry, then push out old ones;
     /// see [`keep`].
-    fn write(self, root: &Path, k: &Keeping) -> Result<Kept> {
+    fn write(self, from: &Path, root: &Path, k: &Keeping, folder: Option<String>) -> Result<Kept> {
         let Plan {
             copy,
             max_file,
@@ -780,6 +810,7 @@ impl Plan {
                 files: Vec::new(),
                 not_kept,
                 aged_out: Vec::new(),
+                folder,
                 was,
             });
         }
@@ -790,13 +821,14 @@ impl Plan {
             std::process::id(),
             TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
-        let written = write_entry(root, &tmp, k, &copy, max_file, &not_kept).and_then(|entries| {
-            let n = next_number(&saved)?;
-            fs::rename(&tmp, saved.join(n.to_string()))?;
-            sync_dir(&saved);
-            write_last(&saved, n);
-            Ok((n, entries))
-        });
+        let written = write_entry(from, &tmp, k, folder.as_deref(), &copy, max_file, &not_kept)
+            .and_then(|entries| {
+                let n = next_number(&saved)?;
+                fs::rename(&tmp, saved.join(n.to_string()))?;
+                sync_dir(&saved);
+                write_last(&saved, n);
+                Ok((n, entries))
+            });
         let (n, entries) = match written {
             Ok(w) => w,
             Err(e) => {
@@ -829,6 +861,7 @@ impl Plan {
             files,
             not_kept,
             aged_out,
+            folder,
             was,
         };
         if let (Ok(mut last), Some(line)) = (KEPT_THIS_RUN.lock(), kept.line()) {
@@ -847,6 +880,7 @@ fn write_entry(
     root: &Path,
     tmp: &Path,
     k: &Keeping,
+    folder: Option<&str>,
     copy: &[Planned],
     max_file: u64,
     not_kept: &[NotKept],
@@ -915,7 +949,7 @@ fn write_entry(
         command: k.command.to_string(),
         base: k.base,
         target: k.target,
-        folder: None,
+        folder: folder.map(str::to_string),
         files: entries.iter().map(|(e, _)| e.clone()).collect(),
         not_kept: not_kept.to_vec(),
     };
@@ -1007,6 +1041,23 @@ pub fn is_older(name: &str) -> bool {
     all_digits(parts.next()) && all_digits(parts.next()) && parts.next().is_none()
 }
 
+/// Take the folder `at` in `.leep/saved` out of the list, then delete it.
+/// It is renamed to a `tmp-` name first, so an entry is whole or gone,
+/// never half there: a delete that fails part way (a file it may not
+/// remove) leaves a `tmp-` folder, which [`clear_tmp`] tries again at the
+/// next keep. An error means the rename failed and the entry is untouched.
+pub fn discard(at: &Path) -> std::io::Result<()> {
+    let saved = at.parent().unwrap_or(Path::new("."));
+    let tmp = saved.join(format!(
+        "tmp-{}-{}",
+        std::process::id(),
+        TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    fs::rename(at, &tmp)?;
+    let _ = fs::remove_dir_all(&tmp);
+    Ok(())
+}
+
 /// Remove `tmp-*` folders and `last.tmp-*` files a killed command left,
 /// in `saved` as [`open_dir`] gave it. Run under the working copy's
 /// exclusive lock, so no other command is writing one.
@@ -1027,7 +1078,8 @@ pub fn clear_tmp(saved: &Path) {
 /// [`MAX_ENTRIES`] or [`MAX_BYTES`]. No entry of `keep` is removed, nor
 /// is an entry that cannot be read ([`check_entry`]): it may be the only
 /// copy, and only `leep saved delete` removes it. Sizes are taken from the
-/// files on disk. Older leeps' folders are left alone.
+/// files on disk. Older leeps' folders are left alone. Entries go by
+/// [`discard`], so none is ever left half removed.
 pub fn prune(saved: &Path, keep: &[u64]) -> Vec<u64> {
     let now = unix_now();
     let mut all: Vec<(u64, u64, u64)> = list_numbers(saved)
@@ -1040,17 +1092,18 @@ pub fn prune(saved: &Path, keep: &[u64]) -> Vec<u64> {
         .collect();
     all.sort();
     let mut gone = Vec::new();
-    let remove = |n: u64, gone: &mut Vec<u64>| {
-        if fs::remove_dir_all(saved.join(n.to_string())).is_ok() {
+    // Only what went counts: an entry that could not be taken out of the
+    // list still holds its bytes, so the limits are not met by it.
+    let remove = |n: u64, gone: &mut Vec<u64>| -> bool {
+        let went = discard(&saved.join(n.to_string())).is_ok();
+        if went {
             gone.push(n);
         }
+        went
     };
     all.retain(|&(n, time, _)| {
         let old = !keep.contains(&n) && now.saturating_sub(time) > MAX_AGE.as_secs();
-        if old {
-            remove(n, &mut gone);
-        }
-        !old
+        !(old && remove(n, &mut gone))
     });
     let mut bytes = all.iter().fold(0u64, |t, e| t.saturating_add(e.2));
     let mut count = all.len();
@@ -1058,10 +1111,9 @@ pub fn prune(saved: &Path, keep: &[u64]) -> Vec<u64> {
         if count <= MAX_ENTRIES && bytes <= MAX_BYTES {
             break;
         }
-        if keep.contains(&n) {
+        if keep.contains(&n) || !remove(n, &mut gone) {
             continue;
         }
-        remove(n, &mut gone);
         count -= 1;
         bytes = bytes.saturating_sub(b);
     }
@@ -1087,7 +1139,34 @@ pub fn read_manifest(saved: &Path, n: u64) -> Result<Manifest> {
     for e in &m.files {
         check_kept_path(&name, &e.path)?;
     }
+    check_no_nesting(&name, &m.files)?;
     Ok(m)
+}
+
+/// No kept path lies below another: a link kept as `x` and a file as
+/// `x/y` would write the file through the link. Names are compared
+/// exactly: a file `Build` beside a folder `build/` is an honest copy on a
+/// disk that keeps case. Where the disk ignores case, `--to` makes links
+/// after files, so such a link fails as already there, and a restore in
+/// place never writes through a link.
+fn check_no_nesting(name: &str, files: &[Entry]) -> Result<()> {
+    let all: std::collections::HashSet<&str> = files.iter().map(|e| e.path.as_str()).collect();
+    for e in files {
+        for (i, _) in e.path.match_indices('/') {
+            if all.contains(&e.path[..i]) {
+                return Err(crate::records::refused(
+                    name,
+                    "files.path",
+                    &format!(
+                        "names {} below {}, another path of the same copy",
+                        one_line(&format!("{:?}", e.path)),
+                        one_line(&format!("{:?}", &e.path[..i]))
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// [`read_manifest`], and each copy a plain file of the size the manifest
@@ -1241,9 +1320,10 @@ pub fn older_exists(root: &Path, name: &str) -> Result<bool> {
     Ok(is_older(name) && fs::symlink_metadata(saved.join(name)).is_ok_and(|m| m.is_dir()))
 }
 
-/// Delete entry `n`, or an older leep's folder.
+/// Delete entry `n`, or an older leep's folder, by [`discard`]: what a
+/// failed delete leaves is no longer a copy, and the next keep removes it.
 pub fn delete(root: &Path, which: &str) -> Result<()> {
-    fs::remove_dir_all(deletable(root, which)?)?;
+    discard(&deletable(root, which)?)?;
     Ok(())
 }
 
@@ -1471,6 +1551,63 @@ mod tests {
         assert!(prune(&saved, &[5]).is_empty());
     }
 
+    /// An entry that will not go is not counted as gone: the next ones go
+    /// in its place, so the limit holds.
+    #[cfg(unix)]
+    #[test]
+    fn an_entry_whose_files_will_not_go_leaves_no_half_entry() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = wc();
+        let root = d.path();
+        fs::write(root.join("a.txt"), "x").unwrap();
+        for _ in 0..MAX_ENTRIES {
+            keep(root, &keeping(&["a.txt"]), MAX_FILE).unwrap();
+        }
+        let saved = dir(root);
+        let stuck = saved.join("1/files");
+        fs::set_permissions(&stuck, fs::Permissions::from_mode(0o555)).unwrap();
+        if fs::write(stuck.join("probe"), "").is_ok() {
+            fs::set_permissions(&stuck, fs::Permissions::from_mode(0o755)).unwrap();
+            eprintln!(
+                "skipped: {} is still writable (running as root?)",
+                stuck.display()
+            );
+            return;
+        }
+        let tmps = || -> Vec<PathBuf> {
+            let mut t: Vec<PathBuf> = fs::read_dir(&saved)
+                .unwrap()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().starts_with("tmp-"))
+                .map(|e| e.path())
+                .collect();
+            t.sort();
+            t
+        };
+        // Entry 1 leaves the list whole, though its files stay on disk in
+        // a `tmp-` folder; the next keep tries again, and prunes entry 2.
+        keep(root, &keeping(&["a.txt"]), MAX_FILE).unwrap();
+        let left = list_numbers(&saved);
+        let stuck_tmp = tmps();
+        assert_eq!(left.len(), MAX_ENTRIES, "{left:?}");
+        assert!(!left.contains(&1) && left.contains(&2), "{left:?}");
+        assert_eq!(stuck_tmp.len(), 1, "{stuck_tmp:?}");
+        keep(root, &keeping(&["a.txt"]), MAX_FILE).unwrap();
+        let left = list_numbers(&saved);
+        assert_eq!(left.len(), MAX_ENTRIES, "{left:?}");
+        assert!(!left.contains(&2) && left.contains(&3), "{left:?}");
+        assert_eq!(tmps(), stuck_tmp);
+        // Once the files may go, the next keep removes what was left.
+        fs::set_permissions(
+            stuck_tmp[0].join("files"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        keep(root, &keeping(&["a.txt"]), MAX_FILE).unwrap();
+        assert_eq!(tmps(), Vec::<PathBuf>::new());
+        assert_eq!(list_numbers(&saved).len(), MAX_ENTRIES);
+    }
+
     #[test]
     fn a_number_once_given_never_names_another_entry() {
         let d = wc();
@@ -1617,7 +1754,7 @@ mod tests {
         let plan = plan(root, &k, 10, MAX_BYTES).unwrap();
         assert_eq!(plan.copy.len(), 1);
         fs::write(root.join("a.txt"), "now well past ten bytes").unwrap();
-        let err = plan.write(root, &k).unwrap_err();
+        let err = plan.write(root, root, &k, None).unwrap_err();
         assert!(err.message().contains("grew past"), "{}", err.message());
         assert!(
             err.message().contains("nothing was changed"),

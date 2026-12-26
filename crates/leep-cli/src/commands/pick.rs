@@ -393,6 +393,7 @@ fn finish(
                     );
                 }
                 print_conflicts(
+                    &ctx.wc,
                     &plan,
                     other,
                     &Labels::new("yours", format!("{} ({verb})", short(pick.from))),

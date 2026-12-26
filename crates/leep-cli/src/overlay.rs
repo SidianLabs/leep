@@ -263,6 +263,7 @@ pub fn sides_of(c: &Conflict, labels: &Labels, keep: Keep) -> ConflictSides {
         },
         renamed: c.renamed.clone(),
         unsearched: c.rename_unsearched,
+        base: side("", &c.base).file,
     });
     ConflictSides {
         ours: side(&labels.ours, &c.ours),

@@ -519,6 +519,7 @@ fn merge_conflict_resolves_to_a_whole_side() {
                 ours,
                 theirs: !ours,
                 discard_unkept: false,
+                into: None,
             },
         )
         .unwrap();
@@ -583,6 +584,7 @@ fn merge_binary_conflict_keeps_our_file_and_blocks_until_resolved() {
             ours: false,
             theirs: false,
             discard_unkept: false,
+            into: None,
         },
     )
     .unwrap();
@@ -1272,6 +1274,7 @@ fn revert_binary_conflict_keeps_our_file_and_needs_resolve() {
             ours: false,
             theirs: false,
             discard_unkept: false,
+            into: None,
         },
     )
     .unwrap();
@@ -1406,6 +1409,7 @@ fn conflict_markers_name_the_sides_and_old_labels_still_count() {
                 ours: false,
                 theirs: false,
                 discard_unkept: false,
+                into: None,
             },
         )
     };
