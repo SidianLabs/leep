@@ -2791,7 +2791,8 @@ existing endpoint or field changed.
 ## Saved copies (new client files, no server change, ADR 0146)
 
 `.leep/saved/<N>/` holds one kept entry, `N` a decimal number never reused
-(the highest given is in `.leep/saved/last`). It is written as
+(the highest given is in `.leep/saved/last`, written through a temporary
+file and a rename; a value past 999,999,999,999 is ignored). It is written as
 `.leep/saved/tmp-<pid>-<n>/` and renamed into place after its files are
 synced and its manifest written; a `tmp-*` folder left by a killed command
 is removed by the next one. `files/0001`, `files/0002`, ... hold the bytes
@@ -2809,7 +2810,10 @@ is removed by the next one. `files/0001`, `files/0002`, ... hold the bytes
 
 Every `path` is checked like the paths in `state.json` (a plain relative
 path, no `.` or `..`, no reserved name), and its first part may not be
-`.leep` or `.git`; a copy whose bytes do not match `hash` is refused.
+`.leep` or `.git`; a copy whose bytes do not match `hash` is refused, and
+an entry whose copies are missing or not of the `size` given is listed
+as unreadable and never pruned. `mode` is written back as its `rwx` bits
+only, the executable bits following `kind`.
 Folders are created 0700 and files 0600 on Unix. Other names under
 `saved/` (`<seconds>-<pid>/` folders of an older `apply` or rollback,
 files named by path) are left as they are, except by `leep saved delete`.

@@ -48,6 +48,10 @@ pub struct RestoreArgs {
     /// copy of that work first.
     #[arg(long)]
     pub force: bool,
+    /// With `--force`: write over work too large to keep a copy of (over
+    /// 64 MiB) without one.
+    #[arg(long, requires = "force")]
+    pub discard_unkept: bool,
 }
 
 #[derive(Args, Debug)]
@@ -84,11 +88,15 @@ fn files_word(n: usize) -> String {
 }
 
 fn list(ctx: &Ctx) -> Result<i32> {
-    let dir = saved::dir(&ctx.wc.root);
     // Listing ages entries out, as keeping does: run under the lock.
-    saved::clear_tmp(&dir);
-    let pruned = saved::prune(&dir, None);
-    let l = saved::list(&ctx.wc.root);
+    let pruned = match saved::open_dir(&ctx.wc.root)? {
+        Some(dir) => {
+            saved::clear_tmp(&dir);
+            saved::prune(&dir, None)
+        }
+        None => Vec::new(),
+    };
+    let l = saved::list(&ctx.wc.root)?;
     if ctx.json {
         let entries: Vec<_> = l
             .entries
@@ -99,7 +107,7 @@ fn list(ctx: &Ctx) -> Result<i32> {
                     "time": m.time,
                     "command": m.command,
                     "files": m.files.len(),
-                    "bytes": m.files.iter().map(|f| f.size).sum::<u64>(),
+                    "bytes": m.files.iter().fold(0u64, |t, f| t.saturating_add(f.size)),
                     "not_kept": m.not_kept.len(),
                 }),
                 Err(e) => json!({ "entry": n, "error": e.message() }),
@@ -113,6 +121,13 @@ fn list(ctx: &Ctx) -> Result<i32> {
         super::print_json(&json!({ "entries": entries, "older": older, "pruned": pruned }))?;
         return Ok(0);
     }
+    if !pruned.is_empty() {
+        let names: Vec<String> = pruned.iter().map(u64::to_string).collect();
+        outln!(
+            "aged out: {} (older than 30 days, or past 50 copies or 512 MiB)",
+            names.join(", ")
+        );
+    }
     if l.entries.is_empty() && l.older.is_empty() {
         outln!("no saved copies");
         return Ok(0);
@@ -120,7 +135,7 @@ fn list(ctx: &Ctx) -> Result<i32> {
     for (n, m) in &l.entries {
         match m {
             Ok(m) => {
-                let bytes: u64 = m.files.iter().map(|f| f.size).sum();
+                let bytes = m.files.iter().fold(0u64, |t, f| t.saturating_add(f.size));
                 outln!(
                     "{n:>4}  {:<12} {:<20} {}, {}",
                     ago(m.time),
@@ -129,7 +144,10 @@ fn list(ctx: &Ctx) -> Result<i32> {
                     crate::cache_gc::human_bytes(bytes)
                 );
             }
-            Err(e) => outln!("{n:>4}  cannot be read: {}", e.message()),
+            Err(e) => outln!(
+                "{n:>4}  cannot be read, never aged out (`leep saved delete {n}`): {}",
+                one_line(e.message())
+            ),
         }
     }
     if !l.older.is_empty() {
@@ -142,8 +160,8 @@ fn list(ctx: &Ctx) -> Result<i32> {
 }
 
 fn show(ctx: &Ctx, which: &str) -> Result<i32> {
-    let dir = saved::dir(&ctx.wc.root);
-    if saved::older_exists(&ctx.wc.root, which) {
+    if saved::older_exists(&ctx.wc.root, which)? {
+        let dir = saved::dir(&ctx.wc.root);
         let files = saved::older_files(&dir.join(which));
         if ctx.json {
             super::print_json(&json!({ "name": which, "files": files }))?;
@@ -155,8 +173,8 @@ fn show(ctx: &Ctx, which: &str) -> Result<i32> {
         }
         return Ok(0);
     }
-    let n = number(&ctx.wc.root, which)?;
-    let m = saved::read_manifest(&dir, n)?;
+    let (dir, n) = number(&ctx.wc.root, which)?;
+    let m = saved::check_entry(&dir, n)?;
     if ctx.json {
         super::print_json(&json!({ "entry": n, "manifest": m }))?;
         return Ok(0);
@@ -183,12 +201,7 @@ fn show(ctx: &Ctx, which: &str) -> Result<i32> {
         );
     }
     for k in &m.not_kept {
-        outln!(
-            "  not kept: {} ({}, {})",
-            one_line(&k.path),
-            crate::cache_gc::human_bytes(k.size),
-            k.why
-        );
+        outln!("  {}", saved::not_kept_line(k));
     }
     Ok(0)
 }
@@ -201,9 +214,10 @@ fn kind_word(k: Kind) -> &'static str {
     }
 }
 
-/// The number of an entry there is; an older copy is named as such.
-fn number(root: &std::path::Path, which: &str) -> Result<u64> {
-    if saved::older_exists(root, which) {
+/// The folder and number of an entry there is; an older copy is named as
+/// such.
+fn number(root: &std::path::Path, which: &str) -> Result<(std::path::PathBuf, u64)> {
+    if saved::older_exists(root, which)? {
         return Err(CliError::user(format!(
             "{which} is an older copy with no manifest: leep did not record its kinds or \
              modes, so it does not write it back"
@@ -213,15 +227,19 @@ fn number(root: &std::path::Path, which: &str) -> Result<u64> {
              lists them"
         )));
     }
-    saved::entry_number(which)
-        .filter(|n| saved::dir(root).join(n.to_string()).is_dir())
-        .ok_or_else(|| {
-            CliError::not_found(format!("no saved copy {}", one_line(which)))
-                .with_hint("`leep saved` lists them")
-        })
+    let missing = || {
+        CliError::not_found(format!("no saved copy {}", one_line(which)))
+            .with_hint("`leep saved` lists them")
+    };
+    let dir = saved::open_dir(root)?.ok_or_else(missing)?;
+    let n = saved::entry_number(which)
+        .filter(|n| fs::symlink_metadata(dir.join(n.to_string())).is_ok_and(|m| m.is_dir()))
+        .ok_or_else(missing)?;
+    Ok((dir, n))
 }
 
 /// What is at a kept file's path now.
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Now {
     Missing,
     /// Holds what was kept.
@@ -233,11 +251,37 @@ enum Now {
     Folder,
 }
 
+/// How `e`'s path looks now.
+fn now_at(ctx: &Ctx, e: &saved::Entry, dirty: &HashMap<&str, status::Change>) -> Result<Now> {
+    let abs = ctx.wc.abs_for_write(&e.path)?;
+    Ok(match fs::symlink_metadata(&abs) {
+        Err(err) if status::is_absent(&err) => Now::Missing,
+        Err(err) => return Err(super::restore::looking_at(&e.path, err)),
+        Ok(md) if md.is_dir() => Now::Folder,
+        Ok(md) => {
+            let f = status::scan_file(&abs, &md, None)?;
+            if f.content == e.hash && crate::materialize::same_kind(f.kind, e.kind.file_kind()) {
+                Now::Same
+            } else if ctx
+                .wc
+                .state
+                .files
+                .get(&e.path)
+                .is_some_and(|b| b.content == f.content)
+                && !dirty.contains_key(e.path.as_str())
+            {
+                Now::Clean
+            } else {
+                Now::Other
+            }
+        }
+    })
+}
+
 fn restore(ctx: &mut Ctx, a: &RestoreArgs) -> Result<i32> {
     let root = ctx.wc.root.clone();
-    let dir = saved::dir(&root);
-    let n = number(&root, &a.which)?;
-    let m = saved::read_manifest(&dir, n)?;
+    let (dir, n) = number(&root, &a.which)?;
+    let m = saved::check_entry(&dir, n)?;
     if let Some(f) = &m.folder {
         return Err(CliError::user(format!(
             "saved copy {n} holds files of the folder {}, not of this working copy",
@@ -276,32 +320,14 @@ fn restore(ctx: &mut Ctx, a: &RestoreArgs) -> Result<i32> {
         .iter()
         .map(|e| (e.path.as_str(), e.change))
         .collect();
-    // Look at every path before writing any: a refusal changes nothing.
+    // Look at every path, and check every copy, before writing any: a
+    // refusal changes nothing. No copy is held meanwhile.
     let mut plan = Vec::new();
     for (i, e) in &picked {
-        let data = saved::read_file(&dir, n, *i, e)?;
-        let abs = ctx.wc.abs_for_write(&e.path)?;
-        let now = match fs::symlink_metadata(&abs) {
-            Err(err) if status::is_absent(&err) => Now::Missing,
-            Err(err) => return Err(super::restore::looking_at(&e.path, err)),
-            Ok(md) if md.is_dir() => Now::Folder,
-            Ok(md) => {
-                let f = status::scan_file(&abs, &md, None)?;
-                if f.content == e.hash && crate::materialize::same_kind(f.kind, e.kind.file_kind())
-                {
-                    Now::Same
-                } else if ctx.wc.state.files.contains_key(&e.path)
-                    && !dirty.contains_key(e.path.as_str())
-                {
-                    Now::Clean
-                } else {
-                    Now::Other
-                }
-            }
-        };
-        plan.push((e, data, now));
+        saved::verify_file(&dir, n, *i, e)?;
+        plan.push((*i, *e, now_at(ctx, e, &dirty)?));
     }
-    if let Some((e, _, _)) = plan.iter().find(|(_, _, now)| matches!(now, Now::Folder)) {
+    if let Some((_, e, _)) = plan.iter().find(|(_, _, now)| *now == Now::Folder) {
         return Err(CliError::user(format!(
             "{} is a folder now; nothing was restored",
             one_line(&e.path)
@@ -309,8 +335,8 @@ fn restore(ctx: &mut Ctx, a: &RestoreArgs) -> Result<i32> {
     }
     let others: Vec<&str> = plan
         .iter()
-        .filter(|(_, _, now)| matches!(now, Now::Other))
-        .map(|(e, _, _)| e.path.as_str())
+        .filter(|(_, _, now)| *now == Now::Other)
+        .map(|(_, e, _)| e.path.as_str())
         .collect();
     if !others.is_empty() && !a.force {
         return Err(CliError::user(format!(
@@ -326,41 +352,52 @@ fn restore(ctx: &mut Ctx, a: &RestoreArgs) -> Result<i32> {
             "`leep saved restore {n} --force` keeps a copy of that work first, then writes over it"
         )));
     }
-    let kept = match others.is_empty() {
-        true => saved::Kept::default(),
-        false => saved::keep(
-            &root,
-            &Keeping {
-                command: "saved restore",
-                base: ctx.wc.state.base,
-                target: None,
-                paths: others.iter().map(|p| (*p, Did::Overwrote)).collect(),
-            },
-            saved::MAX_FILE,
-        )?,
-    };
-    if !ctx.json {
-        for line in kept.not_kept_lines() {
-            eprintln!("{line}");
-        }
-    }
+    // With --force, the work written over is kept first, like any
+    // discard: a file too large to keep stops it without --discard-unkept.
+    let kept = saved::keep_first(
+        &root,
+        &Keeping {
+            command: "saved restore",
+            base: ctx.wc.state.base,
+            target: None,
+            paths: others.iter().map(|p| (*p, Did::Overwrote)).collect(),
+        },
+        saved::Unkept::Refuse("--discard-unkept"),
+        a.discard_unkept,
+    )?;
     let tmp = crate::materialize::tmp_dir(&root);
     let (mut restored, mut unchanged) = (Vec::new(), Vec::new());
-    for (e, data, now) in &plan {
-        if matches!(now, Now::Same) {
+    for (i, e, planned) in &plan {
+        if *planned == Now::Same {
             unchanged.push(e.path.clone());
             continue;
         }
-        if !kept.still(&root, &e.path) {
+        let stop = |m: String, restored: &[String]| part_way(m, restored);
+        crate::materialize::test_hook::before_write(&e.path);
+        // Looked at again just before its write: a path that is no longer
+        // as planned (or as kept) is not written over.
+        let again =
+            now_at(ctx, e, &dirty).map_err(|err| err.map_message(|m| stop(m, &restored)))?;
+        let as_planned = match planned {
+            Now::Other => kept.look(&root, &e.path) != saved::Look::Changed,
+            p => again == *p,
+        };
+        if !as_planned {
             return Err(CliError::user(format!(
-                "{} changed while its copy was kept; it was not written over",
+                "{} changed since it was looked at; it was not written over",
                 one_line(&e.path)
             ))
-            .map_message(|m| part_way(m, &restored)));
+            .with_hint(format!("`leep saved restore {n}` looks at it anew"))
+            .map_message(|m| stop(m, &restored)));
         }
-        let abs = ctx.wc.abs_for_write(&e.path)?;
-        crate::materialize::write_file(&tmp, &abs, data, e.kind.file_kind())
-            .map_err(|err| err.map_message(|m| part_way(m, &restored)))?;
+        let abs = ctx
+            .wc
+            .abs_for_write(&e.path)
+            .map_err(|err| err.map_message(|m| stop(m, &restored)))?;
+        let data = saved::read_file(&dir, n, *i, e)
+            .map_err(|err| err.map_message(|m| stop(m, &restored)))?;
+        crate::materialize::write_file(&tmp, &abs, &data, e.kind.file_kind())
+            .map_err(|err| err.map_message(|m| stop(m, &restored)))?;
         set_mode(&abs, e);
         restored.push(e.path.clone());
     }
@@ -402,7 +439,7 @@ fn part_way(m: String, restored: &[String]) -> String {
 /// The kept permission bits, where the file system has them.
 fn set_mode(abs: &std::path::Path, e: &saved::Entry) {
     #[cfg(unix)]
-    if let (Some(mode), false) = (e.mode, e.kind == Kind::Symlink) {
+    if let (Some(mode), false) = (e.write_mode(), e.kind == Kind::Symlink) {
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(abs, fs::Permissions::from_mode(mode));
     }
@@ -414,7 +451,7 @@ fn delete(ctx: &Ctx, a: &DeleteArgs) -> Result<i32> {
     let root = &ctx.wc.root;
     let names: Vec<String> = match (&a.which, a.all) {
         (_, true) => {
-            let l = saved::list(root);
+            let l = saved::list(root)?;
             l.entries
                 .iter()
                 .map(|(n, _)| n.to_string())

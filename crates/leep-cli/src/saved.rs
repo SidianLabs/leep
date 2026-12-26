@@ -10,8 +10,9 @@
 //! does the command write. Older leeps (apply, overlay rollbacks) leave
 //! `<seconds>-<pid>/` folders of files named by path: they are listed and
 //! can be deleted, but never aged out, since they may be the only copy.
+//! An entry that cannot be read is treated the same way.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -36,8 +37,12 @@ pub const MAX_FILE: u64 = 64 * 1024 * 1024;
 pub const MAX_AGE: Duration = Duration::from_secs(30 * 24 * 3600);
 /// Largest manifest read: one names at most a working copy's files.
 const MAX_MANIFEST: u64 = 64 * 1024 * 1024;
+/// Largest entry number leep gives or reads; a larger `last` is ignored.
+const MAX_NUMBER: u64 = 999_999_999_999;
 /// Where the copies live, inside `.leep`.
 pub const DIR: &str = "saved";
+/// Files synced at once when an entry is written.
+const SYNC_JOBS: usize = 8;
 
 /// What the command did to a kept file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -110,6 +115,18 @@ pub struct Entry {
     pub did: Did,
 }
 
+impl Entry {
+    /// The permission bits to write back: only `rwx` for each class, with
+    /// the executable bits taken from the kind, not from the number.
+    pub fn write_mode(&self) -> Option<u32> {
+        let m = self.mode? & 0o777;
+        Some(match self.kind {
+            Kind::Executable => m | 0o100 | ((m & 0o044) >> 2),
+            _ => m & !0o111,
+        })
+    }
+}
+
 /// A file the command discards without a copy, named before it writes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NotKept {
@@ -119,6 +136,8 @@ pub struct NotKept {
 }
 
 /// What a command is about to discard: each path with what it does there.
+/// A path with nothing on disk is fine: it is looked at again before the
+/// write like the others.
 pub struct Keeping<'a> {
     pub command: &'static str,
     pub base: Option<ChangesetId>,
@@ -126,42 +145,137 @@ pub struct Keeping<'a> {
     pub paths: Vec<(&'a str, Did)>,
 }
 
-/// What [`keep`] kept, and how each file looked when it was copied, so a
-/// command can stop if it changed before its write.
+/// How a path looked when a command kept what it discards.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Was {
+    /// Nothing there.
+    Absent,
+    /// A folder: nothing of it is kept, and nothing is written there.
+    Folder,
+    /// Not a file or a link (a FIFO, a device): never read.
+    Special,
+    /// Kept: these bytes, at this size and time.
+    Copied {
+        size: u64,
+        mtime_ns: i64,
+        hash: Hash,
+    },
+    /// Named as not kept.
+    NotKept { size: u64, mtime_ns: i64 },
+}
+
+/// What [`Kept::look`] finds at a path just before the command writes it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Look {
+    /// As it was when copied: the copy holds it.
+    Kept,
+    /// As it was, and named as not kept: nothing holds it.
+    NotKept,
+    /// As it was, with nothing there to keep (no file, a folder).
+    NothingToKeep,
+    /// Changed since: writing would throw away what nothing holds.
+    Changed,
+    /// Not among the paths the command named.
+    NotNamed,
+}
+
+/// What [`keep`] kept, and how each path looked then, so that a command
+/// can stop if one changed before its write.
 #[derive(Debug, Default)]
 pub struct Kept {
     /// The entry's number; `None` when there was nothing to keep.
     pub entry: Option<u64>,
     pub files: Vec<KeptFile>,
     pub not_kept: Vec<NotKept>,
+    was: BTreeMap<String, Was>,
 }
 
 #[derive(Debug)]
 pub struct KeptFile {
     pub path: String,
     pub size: u64,
-    pub mtime_ns: i64,
     pub hash: Hash,
 }
 
 impl Kept {
-    /// Whether `path` still looks as it did when it was copied: same size,
-    /// time and, where it was copied, content. Checked just before the
-    /// command writes over it; a path not copied passes.
-    pub fn still(&self, root: &Path, path: &str) -> bool {
-        let Some(f) = self.files.iter().find(|f| f.path == path) else {
-            return true;
+    /// How `path` looks now against how it looked when it was kept.
+    pub fn look(&self, root: &Path, path: &str) -> Look {
+        let Some(was) = self.was.get(path) else {
+            return Look::NotNamed;
         };
-        let abs = root.join(path);
-        match fs::symlink_metadata(&abs) {
-            Ok(md) => {
-                md.len() == f.size
-                    && crate::status::mtime_ns(&md) == f.mtime_ns
-                    && crate::status::read_content(&abs, &md)
-                        .is_ok_and(|d| Hash::of_blob(&d) == f.hash)
+        let now = match look_at(root, path) {
+            Ok(now) => now,
+            Err(_) => return Look::Changed,
+        };
+        match (was, now) {
+            // A folder holds no bytes of its own (its files are paths of
+            // their own), and the command may empty and remove it first.
+            (Was::Absent | Was::Folder, Now::Absent | Now::Folder) => Look::NothingToKeep,
+            (Was::Special, Now::Special) => Look::NothingToKeep,
+            (
+                Was::Copied {
+                    size,
+                    mtime_ns,
+                    hash,
+                },
+                Now::Link(t),
+            ) => match *size == t.len() as u64 && Hash::of_blob(&t) == *hash {
+                true if *mtime_ns == t_mtime(root, path) => Look::Kept,
+                _ => Look::Changed,
+            },
+            (
+                Was::Copied {
+                    size,
+                    mtime_ns,
+                    hash,
+                },
+                Now::File {
+                    size: s,
+                    mtime_ns: m,
+                },
+            ) => {
+                let same = *size == s
+                    && *mtime_ns == m
+                    && hash_file(&root.join(path), *size).is_ok_and(|h| h == *hash);
+                match same {
+                    true => Look::Kept,
+                    false => Look::Changed,
+                }
             }
-            Err(_) => false,
+            (
+                Was::NotKept { size, mtime_ns },
+                Now::File {
+                    size: s,
+                    mtime_ns: m,
+                },
+            ) if *size == s && *mtime_ns == m => Look::NotKept,
+            (Was::NotKept { size, mtime_ns }, Now::Link(t))
+                if *size == t.len() as u64 && *mtime_ns == t_mtime(root, path) =>
+            {
+                Look::NotKept
+            }
+            _ => Look::Changed,
         }
+    }
+
+    /// [`Kept::look`] as the error that stops a command before it writes
+    /// over a path changed since it was kept. A path the command did not
+    /// name passes: its own checks cover it.
+    pub fn check(&self, root: &Path, path: &str) -> Result<()> {
+        if self.look(root, path) != Look::Changed {
+            return Ok(());
+        }
+        Err(CliError::user(format!(
+            "{} changed after leep kept a copy of what it held; it was not written over",
+            one_line(path)
+        ))
+        .with_hint(match self.entry {
+            Some(n) => format!(
+                "the copy is entry {n} (`leep saved show {n}`); run the command again to keep \
+                 the file as it is now"
+            ),
+            None => "run the command again to keep the file as it is now".to_string(),
+        }))
     }
 
     /// The line a command ends with when it kept something.
@@ -176,17 +290,7 @@ impl Kept {
 
     /// The lines naming what is not kept, said before the first write.
     pub fn not_kept_lines(&self) -> Vec<String> {
-        self.not_kept
-            .iter()
-            .map(|n| {
-                format!(
-                    "not kept: {} ({}, {})",
-                    one_line(&n.path),
-                    crate::cache_gc::human_bytes(n.size),
-                    n.why
-                )
-            })
-            .collect()
+        self.not_kept.iter().map(not_kept_line).collect()
     }
 
     /// The `saved` field of a command's `--json`.
@@ -196,6 +300,109 @@ impl Kept {
             "files": self.files.iter().map(|f| &f.path).collect::<Vec<_>>(),
             "not_kept": self.not_kept,
         })
+    }
+}
+
+/// `not kept: PATH (SIZE, why)`, escaped.
+pub fn not_kept_line(n: &NotKept) -> String {
+    format!(
+        "not kept: {} ({}, {})",
+        one_line(&n.path),
+        crate::cache_gc::human_bytes(n.size),
+        one_line(&n.why)
+    )
+}
+
+/// What is at a path now, looked at without following a link.
+enum Now {
+    Absent,
+    Folder,
+    Special,
+    Link(Vec<u8>),
+    File { size: u64, mtime_ns: i64 },
+}
+
+fn look_at(root: &Path, path: &str) -> std::io::Result<Now> {
+    // Through a linked folder nothing is read: the command refuses there.
+    if crate::state::linked_parent(root, path) {
+        return Ok(Now::Absent);
+    }
+    let abs = root.join(path);
+    let md = match fs::symlink_metadata(&abs) {
+        Ok(md) => md,
+        Err(e) if crate::status::is_absent(&e) => return Ok(Now::Absent),
+        Err(e) => return Err(e),
+    };
+    Ok(if md.is_dir() {
+        Now::Folder
+    } else if md.file_type().is_symlink() {
+        Now::Link(link_bytes(&abs)?)
+    } else if md.is_file() {
+        Now::File {
+            size: md.len(),
+            mtime_ns: crate::status::mtime_ns(&md),
+        }
+    } else {
+        Now::Special
+    })
+}
+
+fn t_mtime(root: &Path, path: &str) -> i64 {
+    fs::symlink_metadata(root.join(path)).map_or(i64::MIN, |md| crate::status::mtime_ns(&md))
+}
+
+/// A link's target as bytes; on Unix the raw bytes.
+fn link_bytes(abs: &Path) -> std::io::Result<Vec<u8>> {
+    let t = fs::read_link(abs)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        Ok(t.into_os_string().into_vec())
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(t.to_string_lossy().into_owned().into_bytes())
+    }
+}
+
+/// The hash of the regular file at `abs`, read in pieces without following
+/// a link; an error if it is not `size` bytes.
+fn hash_file(abs: &Path, size: u64) -> std::io::Result<Hash> {
+    let f = crate::records::open_nofollow(abs, OpenOptions::new().read(true))?;
+    let mut h = Hash::blob_hasher();
+    let n = copy_hashing(f, &mut std::io::sink(), &mut h, size)?;
+    if n != size {
+        return Err(std::io::Error::other("the file changed size"));
+    }
+    Ok(h.finish())
+}
+
+/// Copy `from` to `to` in pieces, hashing them, and stop with an error
+/// past `max` bytes.
+fn copy_hashing(
+    mut from: impl Read,
+    to: &mut impl Write,
+    h: &mut leep_core::hash::BlobHasher,
+    max: u64,
+) -> std::io::Result<u64> {
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut n: u64 = 0;
+    loop {
+        let got = match from.read(&mut buf) {
+            Ok(0) => return Ok(n),
+            Ok(got) => got,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        n = n.saturating_add(got as u64);
+        if n > max {
+            return Err(std::io::Error::other(format!(
+                "it grew past {}",
+                crate::cache_gc::human_bytes(max)
+            )));
+        }
+        h.update(&buf[..got]);
+        to.write_all(&buf[..got])?;
     }
 }
 
@@ -210,21 +417,38 @@ fn unix_now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-/// `.leep/saved`, made 0700 if missing; never through a link.
-fn open_dir(root: &Path) -> Result<PathBuf> {
+fn not_a_folder(d: &Path) -> CliError {
+    CliError::user(format!(
+        "{} is not a folder, and leep's folder of saved copies is always one; nothing was \
+         changed",
+        d.display()
+    ))
+    .with_hint("move it out of .leep, then run the command again")
+}
+
+/// `.leep/saved` if it is there, refused when it is a link or not a
+/// folder: every reader and writer opens it through here, so nothing is
+/// listed, read or deleted through a link.
+pub fn open_dir(root: &Path) -> Result<Option<PathBuf>> {
     let d = dir(root);
     match fs::symlink_metadata(&d) {
-        Ok(md) if md.is_dir() => {}
-        Ok(_) => {
-            return Err(CliError::user(format!(
-                "{} is not a folder, and leep's folder of saved copies is always one; \
-                 nothing was changed",
-                d.display()
-            )))
-        }
-        Err(_) => make_private_dir(&d)?,
+        Ok(md) if md.is_dir() => Ok(Some(d)),
+        Ok(_) => Err(not_a_folder(&d)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
     }
-    Ok(d)
+}
+
+/// [`open_dir`], made 0700 if missing.
+fn open_or_make(root: &Path) -> Result<PathBuf> {
+    match open_dir(root)? {
+        Some(d) => Ok(d),
+        None => {
+            let d = dir(root);
+            make_private_dir(&d)?;
+            Ok(d)
+        }
+    }
 }
 
 fn make_private_dir(d: &Path) -> std::io::Result<()> {
@@ -263,70 +487,10 @@ fn file_name(n: usize) -> String {
     format!("{n:04}")
 }
 
-/// A file as it is on disk, read through one open handle, so the size,
-/// time and bytes kept belong together.
-struct Read1 {
-    data: Vec<u8>,
-    kind: FileKind,
-    mode: Option<u32>,
-    size: u64,
-    mtime_ns: i64,
-}
-
-/// `abs` read for keeping: `Ok(None)` when there is nothing there to keep
-/// (missing, or a folder); `Err(size)` when it is over `max`.
-fn read_for_keeping(
-    abs: &Path,
-    max: u64,
-) -> std::io::Result<Option<std::result::Result<Read1, u64>>> {
-    let md = match fs::symlink_metadata(abs) {
-        Ok(md) => md,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
-    };
-    if md.is_dir() {
-        return Ok(None);
-    }
-    if md.file_type().is_symlink() {
-        let data = fs::read_link(abs)?
-            .to_string_lossy()
-            .into_owned()
-            .into_bytes();
-        return Ok(Some(Ok(Read1 {
-            size: data.len() as u64,
-            data,
-            kind: FileKind::Symlink,
-            mode: None,
-            mtime_ns: crate::status::mtime_ns(&md),
-        })));
-    }
-    if !md.is_file() {
-        // A FIFO or a device: never read, as status never reads one.
-        return Ok(None);
-    }
-    let mut f = File::open(abs)?;
-    let md = f.metadata()?;
-    if md.len() > max {
-        return Ok(Some(Err(md.len())));
-    }
-    let mut data = Vec::with_capacity(md.len() as usize);
-    (&mut f).take(max + 1).read_to_end(&mut data)?;
-    if data.len() as u64 > max {
-        return Ok(Some(Err(data.len() as u64)));
-    }
-    Ok(Some(Ok(Read1 {
-        size: data.len() as u64,
-        kind: crate::status::local_kind(&md, None),
-        mode: mode_of(&md),
-        mtime_ns: crate::status::mtime_ns(&md),
-        data,
-    })))
-}
-
 #[cfg(unix)]
 fn mode_of(md: &fs::Metadata) -> Option<u32> {
     use std::os::unix::fs::PermissionsExt;
-    Some(md.permissions().mode() & 0o7777)
+    Some(md.permissions().mode() & 0o777)
 }
 
 #[cfg(not(unix))]
@@ -346,116 +510,319 @@ pub fn keep(root: &Path, k: &Keeping, max_file: u64) -> Result<Kept> {
 }
 
 fn keep_within(root: &Path, k: &Keeping, max_file: u64, max_bytes: u64) -> Result<Kept> {
-    let mut read = Vec::new();
+    plan(root, k, max_file, max_bytes)?.write(root, k)
+}
+
+/// What a command does when files are too large to keep.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unkept {
+    /// Stop before anything is written, naming the flag that discards them
+    /// without a copy: for commands that need no `--force` to discard.
+    Refuse(&'static str),
+    /// Name them and go on: the command was forced.
+    GoOn,
+}
+
+/// Keep a copy of what `k` discards before the command's first write, as
+/// [`keep`] does with the usual limits. Files too large to keep are named
+/// on stderr before anything is written, or, with [`Unkept::Refuse`] and
+/// `discard_unkept` unset, stop the command with nothing kept or changed.
+/// A file that grows past the limit while it is copied stops the command
+/// in either case: it was not named before.
+pub fn keep_first(root: &Path, k: &Keeping, unkept: Unkept, discard_unkept: bool) -> Result<Kept> {
+    let plan = plan(root, k, MAX_FILE, MAX_BYTES)?;
+    if let (Unkept::Refuse(flag), false) = (unkept, discard_unkept) {
+        if !plan.not_kept.is_empty() {
+            return Err(too_large(&plan.not_kept, flag));
+        }
+    }
+    for n in &plan.not_kept {
+        eprintln!("{}", not_kept_line(n));
+    }
+    plan.write(root, k)
+}
+
+fn too_large(not_kept: &[NotKept], flag: &str) -> CliError {
+    let n = not_kept.len();
+    let names: Vec<String> = not_kept
+        .iter()
+        .take(5)
+        .map(|f| {
+            format!(
+                "{} ({}, {})",
+                one_line(&f.path),
+                crate::cache_gc::human_bytes(f.size),
+                one_line(&f.why)
+            )
+        })
+        .collect();
+    let more = if n > 5 {
+        format!(" and {} more", n - 5)
+    } else {
+        String::new()
+    };
+    let (them, are) = match n {
+        1 => ("it", "1 file this would discard is".to_string()),
+        n => ("them", format!("{n} files this would discard are")),
+    };
+    CliError::user(format!(
+        "{are} too large to keep a copy of: {}{more}; nothing was changed",
+        names.join(", ")
+    ))
+    .with_hint(format!(
+        "copy {them} elsewhere first, or pass {flag} to discard {them} without a copy"
+    ))
+}
+
+/// One file to copy, as its lstat found it.
+struct Planned {
+    path: String,
+    did: Did,
+    /// A link's target bytes; `None` for a regular file.
+    link: Option<Vec<u8>>,
+    size: u64,
+    mtime_ns: i64,
+}
+
+/// What [`plan`] decided from sizes alone, before anything is read.
+struct Plan {
+    copy: Vec<Planned>,
+    /// A file that grows past this while it is copied fails the keep.
+    max_file: u64,
+    not_kept: Vec<NotKept>,
+    was: BTreeMap<String, Was>,
+}
+
+/// Look at each path of `k` (lstat, never through a link) and decide by
+/// size what is kept: nothing is read or written yet, so a refusal for
+/// files too large costs nothing.
+fn plan(root: &Path, k: &Keeping, max_file: u64, max_bytes: u64) -> Result<Plan> {
+    let mut copy = Vec::new();
     let mut not_kept = Vec::new();
+    let mut was = BTreeMap::new();
     let mut seen = BTreeSet::new();
     for (path, did) in &k.paths {
         if !seen.insert(*path) {
             continue;
         }
-        let abs = root.join(path);
-        match read_for_keeping(&abs, max_file).map_err(|e| could_not(k, &e.to_string()))? {
-            None => {}
-            Some(Err(size)) => not_kept.push(NotKept {
-                path: path.to_string(),
-                size,
-                why: format!("over {}", crate::cache_gc::human_bytes(max_file)),
-            }),
-            Some(Ok(r)) => read.push((path.to_string(), *did, r)),
-        }
+        let now = look_at(root, path).map_err(|e| could_not(k, &e.to_string()))?;
+        let w = match now {
+            Now::Absent => Was::Absent,
+            Now::Folder => Was::Folder,
+            Now::Special => Was::Special,
+            Now::Link(t) => {
+                let mtime_ns = t_mtime(root, path);
+                let size = t.len() as u64;
+                if std::str::from_utf8(&t).is_err() {
+                    not_kept.push(NotKept {
+                        path: path.to_string(),
+                        size,
+                        why: "a link whose target is not UTF-8".to_string(),
+                    });
+                    Was::NotKept { size, mtime_ns }
+                } else {
+                    copy.push(Planned {
+                        path: path.to_string(),
+                        did: *did,
+                        size,
+                        mtime_ns,
+                        link: Some(t),
+                    });
+                    continue;
+                }
+            }
+            Now::File { size, mtime_ns } if size > max_file => {
+                not_kept.push(NotKept {
+                    path: path.to_string(),
+                    size,
+                    why: format!("over {}", crate::cache_gc::human_bytes(max_file)),
+                });
+                Was::NotKept { size, mtime_ns }
+            }
+            Now::File { size, mtime_ns } => {
+                copy.push(Planned {
+                    path: path.to_string(),
+                    did: *did,
+                    size,
+                    mtime_ns,
+                    link: None,
+                });
+                continue;
+            }
+        };
+        was.insert(path.to_string(), w);
     }
     // An entry alone over the total: the largest files are left out.
-    let mut total: u64 = read.iter().map(|(_, _, r)| r.size).sum();
+    let mut total = copy.iter().fold(0u64, |t, p| t.saturating_add(p.size));
     if total > max_bytes {
-        read.sort_by_key(|(_, _, r)| std::cmp::Reverse(r.size));
+        copy.sort_by_key(|p| std::cmp::Reverse(p.size));
         let mut i = 0;
-        while total > max_bytes && i < read.len() {
-            total -= read[i].2.size;
+        while total > max_bytes && i < copy.len() {
+            total = total.saturating_sub(copy[i].size);
             not_kept.push(NotKept {
-                path: read[i].0.clone(),
-                size: read[i].2.size,
+                path: copy[i].path.clone(),
+                size: copy[i].size,
                 why: format!(
                     "the copy would pass {}",
                     crate::cache_gc::human_bytes(max_bytes)
                 ),
             });
+            was.insert(
+                copy[i].path.clone(),
+                Was::NotKept {
+                    size: copy[i].size,
+                    mtime_ns: copy[i].mtime_ns,
+                },
+            );
             i += 1;
         }
-        read.drain(..i);
-        read.sort_by(|a, b| a.0.cmp(&b.0));
+        copy.drain(..i);
+        copy.sort_by(|a, b| a.path.cmp(&b.path));
     }
     not_kept.sort_by(|a, b| a.path.cmp(&b.path));
-    if read.is_empty() {
-        return Ok(Kept {
-            entry: None,
-            files: Vec::new(),
-            not_kept,
-        });
-    }
-    let saved = open_dir(root).map_err(|e| could_not(k, e.message()))?;
-    clear_tmp(&saved);
-    let tmp = saved.join(format!(
-        "tmp-{}-{}",
-        std::process::id(),
-        TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    ));
-    let written = write_entry(&tmp, k, &read, &not_kept).and_then(|()| {
-        let n = next_number(&saved);
-        let to = saved.join(n.to_string());
-        fs::rename(&tmp, &to)?;
-        sync_dir(&saved);
-        let _ = fs::write(saved.join("last"), n.to_string());
-        Ok(n)
-    });
-    let n = match written {
-        Ok(n) => n,
-        Err(e) => {
-            let _ = fs::remove_dir_all(&tmp);
-            return Err(could_not(k, &e.to_string()));
-        }
-    };
-    prune(&saved, Some(n));
-    Ok(Kept {
-        entry: Some(n),
-        files: read
-            .into_iter()
-            .map(|(path, _, r)| KeptFile {
-                hash: Hash::of_blob(&r.data),
-                path,
-                size: r.size,
-                mtime_ns: r.mtime_ns,
-            })
-            .collect(),
+    Ok(Plan {
+        copy,
+        max_file,
         not_kept,
+        was,
     })
+}
+
+impl Plan {
+    /// Copy the planned files into a new entry, then push out old ones;
+    /// see [`keep`].
+    fn write(self, root: &Path, k: &Keeping) -> Result<Kept> {
+        let Plan {
+            copy,
+            max_file,
+            not_kept,
+            mut was,
+        } = self;
+        if copy.is_empty() {
+            return Ok(Kept {
+                entry: None,
+                files: Vec::new(),
+                not_kept,
+                was,
+            });
+        }
+        let saved = open_or_make(root).map_err(|e| could_not(k, e.message()))?;
+        clear_tmp(&saved);
+        let tmp = saved.join(format!(
+            "tmp-{}-{}",
+            std::process::id(),
+            TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let written = write_entry(root, &tmp, k, &copy, max_file, &not_kept).and_then(|entries| {
+            let n = next_number(&saved)?;
+            fs::rename(&tmp, saved.join(n.to_string()))?;
+            sync_dir(&saved);
+            write_last(&saved, n);
+            Ok((n, entries))
+        });
+        let (n, entries) = match written {
+            Ok(w) => w,
+            Err(e) => {
+                let _ = fs::remove_dir_all(&tmp);
+                return Err(could_not(k, &e.to_string()));
+            }
+        };
+        prune(&saved, Some(n));
+        let mut files = Vec::with_capacity(entries.len());
+        for (e, mtime_ns) in entries {
+            was.insert(
+                e.path.clone(),
+                Was::Copied {
+                    size: e.size,
+                    mtime_ns,
+                    hash: e.hash,
+                },
+            );
+            files.push(KeptFile {
+                path: e.path,
+                size: e.size,
+                hash: e.hash,
+            });
+        }
+        Ok(Kept {
+            entry: Some(n),
+            files,
+            not_kept,
+            was,
+        })
+    }
 }
 
 static TMP_SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// Write the entry's files and manifest into `tmp`; each file's entry
+/// with the time it had when it was opened. A file that changed kind or
+/// grew past [`MAX_FILE`] since it was looked at fails the whole entry.
 fn write_entry(
+    root: &Path,
     tmp: &Path,
     k: &Keeping,
-    read: &[(String, Did, Read1)],
+    copy: &[Planned],
+    max_file: u64,
     not_kept: &[NotKept],
-) -> std::io::Result<()> {
+) -> std::io::Result<Vec<(Entry, i64)>> {
     make_private_dir(tmp)?;
     let files = tmp.join("files");
     make_private_dir(&files)?;
-    let mut entries = Vec::with_capacity(read.len());
-    for (i, (path, did, r)) in read.iter().enumerate() {
-        let mut f = create_private_file(&files.join(file_name(i + 1)))?;
-        f.write_all(&r.data)?;
-        f.sync_all()?;
-        entries.push(Entry {
-            path: path.clone(),
-            raw: None,
-            kind: Kind::of(r.kind),
-            mode: r.mode,
-            size: r.size,
-            hash: Hash::of_blob(&r.data),
-            did: *did,
-        });
+    let mut entries = Vec::with_capacity(copy.len());
+    let mut names = Vec::with_capacity(copy.len());
+    for (i, p) in copy.iter().enumerate() {
+        let name = files.join(file_name(i + 1));
+        let mut out = create_private_file(&name)?;
+        let (kind, mode, size, hash, mtime_ns) = match &p.link {
+            Some(t) => {
+                out.write_all(t)?;
+                (Kind::Symlink, None, p.size, Hash::of_blob(t), p.mtime_ns)
+            }
+            None => {
+                let abs = root.join(&p.path);
+                let f = crate::records::open_nofollow(&abs, OpenOptions::new().read(true))?;
+                let md = f.metadata()?;
+                if !md.is_file() {
+                    return Err(std::io::Error::other(format!(
+                        "{} is no longer a file",
+                        one_line(&p.path)
+                    )));
+                }
+                let mut h = Hash::blob_hasher();
+                let size = copy_hashing(&f, &mut out, &mut h, max_file).map_err(|e| {
+                    std::io::Error::new(e.kind(), format!("{}: {e}", one_line(&p.path)))
+                })?;
+                let kind = Kind::of(crate::status::local_kind(&md, None));
+                (
+                    kind,
+                    mode_of(&md),
+                    size,
+                    h.finish(),
+                    crate::status::mtime_ns(&md),
+                )
+            }
+        };
+        drop(out);
+        names.push(name);
+        if i == 0 {
+            // For the kill tests: during the copy, before the manifest.
+            crate::materialize::test_hook::before_write(".leep/saved");
+        }
+        entries.push((
+            Entry {
+                path: p.path.clone(),
+                raw: None,
+                kind,
+                mode,
+                size,
+                hash,
+                did: p.did,
+            },
+            mtime_ns,
+        ));
     }
+    sync_files(&names)?;
     sync_dir(&files);
     let m = Manifest {
         version: VERSION,
@@ -464,14 +831,25 @@ fn write_entry(
         base: k.base,
         target: k.target,
         folder: None,
-        files: entries,
+        files: entries.iter().map(|(e, _)| e.clone()).collect(),
         not_kept: not_kept.to_vec(),
     };
     let mut f = create_private_file(&tmp.join("manifest.json"))?;
     f.write_all(&serde_json::to_vec_pretty(&m).map_err(std::io::Error::other)?)?;
     f.sync_all()?;
     sync_dir(tmp);
-    Ok(())
+    Ok(entries)
+}
+
+/// Sync the written copies, several at a time: one by one, a full flush
+/// each (macOS), thousands of small files would take long.
+fn sync_files(names: &[PathBuf]) -> std::io::Result<()> {
+    crate::snapshot::for_each_parallel(names, SYNC_JOBS, |p| {
+        let f = OpenOptions::new().write(true).open(p)?;
+        f.sync_all()?;
+        Ok(())
+    })
+    .map_err(|e| std::io::Error::other(e.message().to_string()))
 }
 
 fn could_not(k: &Keeping, why: &str) -> CliError {
@@ -487,14 +865,30 @@ fn could_not(k: &Keeping, why: &str) -> CliError {
 }
 
 /// The next entry number: past every entry there is and every one there
-/// was (`last`), so a number printed once never names another entry.
-fn next_number(saved: &Path) -> u64 {
+/// was (`last`), so a number printed once never names another entry. An
+/// absurd `last` is ignored.
+fn next_number(saved: &Path) -> std::io::Result<u64> {
     let last = fs::read_to_string(saved.join("last"))
         .ok()
         .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|n| *n <= MAX_NUMBER)
         .unwrap_or(0);
     let most = list_numbers(saved).into_iter().max().unwrap_or(0);
-    last.max(most) + 1
+    last.max(most)
+        .checked_add(1)
+        .filter(|n| *n <= MAX_NUMBER)
+        .ok_or_else(|| std::io::Error::other("no entry number is left"))
+}
+
+/// Record `n` as given, through a temporary file and a rename. Best
+/// effort: the folders alone also keep numbers from being given twice
+/// while their entries are there.
+fn write_last(saved: &Path, n: u64) {
+    let tmp = saved.join(format!("last.tmp-{}", std::process::id()));
+    let ok = fs::write(&tmp, n.to_string()).and_then(|()| fs::rename(&tmp, saved.join("last")));
+    if ok.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
 }
 
 fn list_numbers(saved: &Path) -> Vec<u64> {
@@ -502,15 +896,17 @@ fn list_numbers(saved: &Path) -> Vec<u64> {
         .into_iter()
         .flatten()
         .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
         .filter_map(|e| entry_number(&e.file_name().to_string_lossy()))
         .collect()
 }
 
-/// `N` for an entry folder: digits only, no leading zero.
+/// `N` for an entry folder: digits only, no leading zero, not absurd.
 pub fn entry_number(name: &str) -> Option<u64> {
     (!name.is_empty() && name.bytes().all(|b| b.is_ascii_digit()) && !name.starts_with('0'))
         .then(|| name.parse().ok())
         .flatten()
+        .filter(|n| *n <= MAX_NUMBER)
 }
 
 /// `<seconds>-<pid>`, a folder an older leep left.
@@ -521,30 +917,35 @@ pub fn is_older(name: &str) -> bool {
     all_digits(parts.next()) && all_digits(parts.next()) && parts.next().is_none()
 }
 
-/// Remove `tmp-*` folders a killed command left. Run under the working
-/// copy's exclusive lock, so no other command is writing one.
+/// Remove `tmp-*` folders and `last.tmp-*` files a killed command left,
+/// in `saved` as [`open_dir`] gave it. Run under the working copy's
+/// exclusive lock, so no other command is writing one.
 pub fn clear_tmp(saved: &Path) {
     for e in fs::read_dir(saved).into_iter().flatten().flatten() {
-        if e.file_name().to_string_lossy().starts_with("tmp-") {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let Ok(t) = e.file_type() else { continue };
+        if name.starts_with("tmp-") && t.is_dir() {
             let _ = fs::remove_dir_all(e.path());
+        } else if name.starts_with("last.tmp-") && !t.is_dir() {
+            let _ = fs::remove_file(e.path());
         }
     }
 }
 
-/// Age out and cap the numbered entries: older than [`MAX_AGE`] first,
-/// then the oldest while more than [`MAX_ENTRIES`] or [`MAX_BYTES`].
-/// `keep` is never removed. Older leeps' folders are left alone.
+/// Age out and cap the numbered entries, in `saved` as [`open_dir`] gave
+/// it: older than [`MAX_AGE`] first, then the oldest while more than
+/// [`MAX_ENTRIES`] or [`MAX_BYTES`]. `keep` is never removed, and neither
+/// is an entry that cannot be read ([`check_entry`]): it may be the only
+/// copy, and only `leep saved delete` removes it. Sizes are taken from the
+/// files on disk. Older leeps' folders are left alone.
 pub fn prune(saved: &Path, keep: Option<u64>) -> Vec<u64> {
     let now = unix_now();
     let mut all: Vec<(u64, u64, u64)> = list_numbers(saved)
         .into_iter()
-        .map(|n| {
-            let m = read_manifest(saved, n).ok();
-            let time = m.as_ref().map_or(0, |m| m.time);
-            let bytes = m
-                .as_ref()
-                .map_or(0, |m| m.files.iter().map(|f| f.size).sum());
-            (n, time, bytes)
+        .filter_map(|n| {
+            let m = check_entry(saved, n).ok()?;
+            let bytes = m.files.iter().fold(0u64, |t, f| t.saturating_add(f.size));
+            Some((n, m.time, bytes))
         })
         .collect();
     all.sort();
@@ -561,7 +962,7 @@ pub fn prune(saved: &Path, keep: Option<u64>) -> Vec<u64> {
         }
         !old
     });
-    let mut bytes: u64 = all.iter().map(|e| e.2).sum();
+    let mut bytes = all.iter().fold(0u64, |t, e| t.saturating_add(e.2));
     let mut count = all.len();
     for &(n, _, b) in &all {
         if count <= MAX_ENTRIES && bytes <= MAX_BYTES {
@@ -572,7 +973,7 @@ pub fn prune(saved: &Path, keep: Option<u64>) -> Vec<u64> {
         }
         remove(n, &mut gone);
         count -= 1;
-        bytes -= b;
+        bytes = bytes.saturating_sub(b);
     }
     gone
 }
@@ -599,6 +1000,24 @@ pub fn read_manifest(saved: &Path, n: u64) -> Result<Manifest> {
     Ok(m)
 }
 
+/// [`read_manifest`], and each copy a plain file of the size the manifest
+/// gives: an entry that fails is never pruned.
+pub fn check_entry(saved: &Path, n: u64) -> Result<Manifest> {
+    let m = read_manifest(saved, n)?;
+    let files = saved.join(n.to_string()).join("files");
+    for (i, e) in m.files.iter().enumerate() {
+        let ok = fs::symlink_metadata(files.join(file_name(i + 1)))
+            .is_ok_and(|md| md.is_file() && md.len() == e.size);
+        if !ok {
+            return Err(CliError::user(format!(
+                "the copy of {} in entry {n} is missing or not the size its manifest gives",
+                one_line(&e.path)
+            )));
+        }
+    }
+    Ok(m)
+}
+
 /// A kept path names a file of the working copy: relative, no `..`, and
 /// never in `.leep` or `.git`.
 fn check_kept_path(name: &str, path: &str) -> Result<()> {
@@ -621,42 +1040,68 @@ fn check_kept_path(name: &str, path: &str) -> Result<()> {
     Ok(())
 }
 
-/// The bytes of file `i` (from 0) of entry `n`, checked against its hash.
-pub fn read_file(saved: &Path, n: u64, i: usize, e: &Entry) -> Result<Vec<u8>> {
-    let at = saved
+fn copy_path(saved: &Path, n: u64, i: usize) -> PathBuf {
+    saved
         .join(n.to_string())
         .join("files")
-        .join(file_name(i + 1));
-    let data = crate::records::read_plain(&at, Some(e.size)).map_err(|err| {
-        CliError::user(format!(
+        .join(file_name(i + 1))
+}
+
+fn damaged(n: u64, e: &Entry) -> CliError {
+    CliError::user(format!(
+        "the copy of {} in entry {n} is damaged: it does not hash to what was kept",
+        one_line(&e.path)
+    ))
+}
+
+/// Check file `i` (from 0) of entry `n` against its hash, reading it in
+/// pieces: nothing of it is held.
+pub fn verify_file(saved: &Path, n: u64, i: usize, e: &Entry) -> Result<()> {
+    match hash_file(&copy_path(saved, n, i), e.size) {
+        Ok(h) if h == e.hash => Ok(()),
+        Ok(_) => Err(damaged(n, e)),
+        Err(err) => Err(CliError::user(format!(
             "the copy of {} in entry {n} cannot be read: {err}",
             one_line(&e.path)
-        ))
-    })?;
+        ))),
+    }
+}
+
+/// The bytes of file `i` (from 0) of entry `n`, checked against its hash.
+pub fn read_file(saved: &Path, n: u64, i: usize, e: &Entry) -> Result<Vec<u8>> {
+    let data =
+        crate::records::read_plain(&copy_path(saved, n, i), Some(e.size)).map_err(|err| {
+            CliError::user(format!(
+                "the copy of {} in entry {n} cannot be read: {err}",
+                one_line(&e.path)
+            ))
+        })?;
     if Hash::of_blob(&data) != e.hash {
-        return Err(CliError::user(format!(
-            "the copy of {} in entry {n} is damaged: it does not hash to what was kept",
-            one_line(&e.path)
-        )));
+        return Err(damaged(n, e));
     }
     Ok(data)
 }
 
 /// What `.leep/saved` holds, for `leep saved`.
 pub struct Listing {
-    /// Numbered entries, newest first; an unreadable manifest is `Err`.
+    /// Numbered entries, newest first; one that cannot be read is `Err`.
     pub entries: Vec<(u64, Result<Manifest>)>,
     /// Older leeps' folders, newest first: name, time, files.
     pub older: Vec<(String, u64, usize)>,
 }
 
-pub fn list(root: &Path) -> Listing {
-    let saved = dir(root);
+pub fn list(root: &Path) -> Result<Listing> {
+    let Some(saved) = open_dir(root)? else {
+        return Ok(Listing {
+            entries: Vec::new(),
+            older: Vec::new(),
+        });
+    };
     let mut numbers = list_numbers(&saved);
     numbers.sort_unstable_by(|a, b| b.cmp(a));
     let entries = numbers
         .into_iter()
-        .map(|n| (n, read_manifest(&saved, n)))
+        .map(|n| (n, check_entry(&saved, n)))
         .collect();
     let mut older: Vec<(String, u64, usize)> = fs::read_dir(&saved)
         .into_iter()
@@ -672,7 +1117,7 @@ pub fn list(root: &Path) -> Listing {
         })
         .collect();
     older.sort_by(|a, b| b.1.cmp(&a.1).then(b.0.cmp(&a.0)));
-    Listing { entries, older }
+    Ok(Listing { entries, older })
 }
 
 /// The files of an older leep's folder, relative, never through a link.
@@ -699,20 +1144,26 @@ pub fn older_files(d: &Path) -> Vec<String> {
 }
 
 /// Whether `name` is an older leep's folder in `.leep/saved`.
-pub fn older_exists(root: &Path, name: &str) -> bool {
-    is_older(name) && fs::symlink_metadata(dir(root).join(name)).is_ok_and(|m| m.is_dir())
+pub fn older_exists(root: &Path, name: &str) -> Result<bool> {
+    let Some(saved) = open_dir(root)? else {
+        return Ok(false);
+    };
+    Ok(is_older(name) && fs::symlink_metadata(saved.join(name)).is_ok_and(|m| m.is_dir()))
 }
 
 /// Delete entry `n`, or an older leep's folder.
 pub fn delete(root: &Path, which: &str) -> Result<()> {
-    let saved = dir(root);
+    let missing = || {
+        CliError::not_found(format!("no saved copy {}", one_line(which)))
+            .with_hint("`leep saved` lists them")
+    };
+    let Some(saved) = open_dir(root)? else {
+        return Err(missing());
+    };
     let ok = entry_number(which).is_some() || is_older(which);
     let at = saved.join(which);
     if !ok || !fs::symlink_metadata(&at).is_ok_and(|m| m.is_dir()) {
-        return Err(
-            CliError::not_found(format!("no saved copy {}", one_line(which)))
-                .with_hint("`leep saved` lists them"),
-        );
+        return Err(missing());
     }
     fs::remove_dir_all(&at)?;
     Ok(())
@@ -789,10 +1240,15 @@ mod tests {
             assert_eq!(mode(&saved.join("1/manifest.json")), 0o600);
             assert_eq!(mode(&saved.join("1/files/0002")), 0o600);
         }
-        assert!(kept.still(root, "a.txt"));
+        assert_eq!(kept.look(root, "a.txt"), Look::Kept);
         fs::write(root.join("a.txt"), "changed again\n").unwrap();
-        assert!(!kept.still(root, "a.txt"), "a change after the copy shows");
-        assert!(kept.still(root, "not-kept.txt"));
+        assert_eq!(
+            kept.look(root, "a.txt"),
+            Look::Changed,
+            "a change after the copy shows"
+        );
+        assert!(kept.check(root, "a.txt").is_err());
+        assert_eq!(kept.look(root, "not-named.txt"), Look::NotNamed);
         assert_eq!(
             kept.line().unwrap(),
             format!(
@@ -886,7 +1342,7 @@ mod tests {
         for _ in 0..MAX_ENTRIES + 3 {
             keep(root, &keeping(&["a.txt"]), MAX_FILE).unwrap();
         }
-        let l = list(root);
+        let l = list(root).unwrap();
         assert_eq!(l.entries.len(), MAX_ENTRIES);
         assert_eq!(l.entries[0].0, MAX_ENTRIES as u64 + 3, "newest first");
         assert_eq!(l.entries.last().unwrap().0, 4);
@@ -982,5 +1438,173 @@ mod tests {
         fs::write(saved.join("1/files/0001"), "y").unwrap();
         let e = read_file(&saved, 1, 0, &good.files[0]).unwrap_err();
         assert!(e.message().contains("damaged"), "{e}");
+    }
+
+    fn rewrite(saved: &Path, n: u64, f: impl FnOnce(&mut serde_json::Value)) {
+        let at = saved.join(n.to_string()).join("manifest.json");
+        let mut v: serde_json::Value = serde_json::from_slice(&fs::read(&at).unwrap()).unwrap();
+        f(&mut v);
+        fs::write(&at, serde_json::to_vec(&v).unwrap()).unwrap();
+    }
+
+    /// Review point 1: an entry that cannot be read (a manifest that does
+    /// not parse, a newer version) is never aged out nor pushed out, nor
+    /// counted against the limits.
+    #[test]
+    fn an_entry_that_cannot_be_read_is_never_pruned() {
+        let d = wc();
+        let root = d.path();
+        fs::write(root.join("a.txt"), "x").unwrap();
+        for _ in 0..3 {
+            keep(root, &keeping(&["a.txt"]), MAX_FILE).unwrap();
+        }
+        let saved = dir(root);
+        fs::write(saved.join("1/manifest.json"), "{ not json").unwrap();
+        rewrite(&saved, 2, |v| {
+            v["version"] = 99.into();
+            v["time"] = 1.into();
+        });
+        assert!(read_manifest(&saved, 2).is_err());
+        for _ in 0..MAX_ENTRIES {
+            keep(root, &keeping(&["a.txt"]), MAX_FILE).unwrap();
+        }
+        assert!(saved.join("1").is_dir() && saved.join("2").is_dir());
+        let l = list(root).unwrap();
+        let readable = l.entries.iter().filter(|(_, m)| m.is_ok()).count();
+        assert_eq!(readable, MAX_ENTRIES, "the two are not counted");
+        assert!(l.entries.iter().any(|(n, m)| *n == 1 && m.is_err()));
+        delete(root, "1").unwrap();
+        assert!(!saved.join("1").exists());
+    }
+
+    /// Review point 2: sizes come from the files on disk. A manifest that
+    /// claims more than its files hold is an entry that cannot be read: it
+    /// pushes nothing out, and is never pruned.
+    #[test]
+    fn a_manifest_claiming_huge_sizes_pushes_nothing_out() {
+        let d = wc();
+        let root = d.path();
+        fs::write(root.join("a.txt"), "x").unwrap();
+        for _ in 0..5 {
+            keep(root, &keeping(&["a.txt"]), MAX_FILE).unwrap();
+        }
+        let saved = dir(root);
+        rewrite(&saved, 5, |v| v["files"][0]["size"] = (u64::MAX / 2).into());
+        assert!(check_entry(&saved, 5).is_err());
+        assert!(prune(&saved, None).is_empty());
+        assert_eq!(list_numbers(&saved).len(), 5);
+        // A copy replaced by a link is not counted through it either.
+        #[cfg(unix)]
+        {
+            let f = saved.join("4/files/0001");
+            fs::remove_file(&f).unwrap();
+            std::os::unix::fs::symlink(root.join("a.txt"), &f).unwrap();
+            assert!(check_entry(&saved, 4).is_err());
+            assert!(prune(&saved, None).is_empty());
+        }
+    }
+
+    /// Review point 5: what is kept is decided by sizes before anything is
+    /// read, and a file that grows past the limit while it is copied fails
+    /// the keep, leaving nothing.
+    #[test]
+    fn a_file_that_grows_past_the_limit_while_kept_fails_the_keep() {
+        let d = wc();
+        let root = d.path();
+        fs::write(root.join("a.txt"), "small").unwrap();
+        let k = keeping(&["a.txt"]);
+        let plan = plan(root, &k, 10, MAX_BYTES).unwrap();
+        assert_eq!(plan.copy.len(), 1);
+        fs::write(root.join("a.txt"), "now well past ten bytes").unwrap();
+        let err = plan.write(root, &k).unwrap_err();
+        assert!(err.message().contains("grew past"), "{}", err.message());
+        assert!(
+            err.message().contains("nothing was changed"),
+            "{}",
+            err.message()
+        );
+        let saved = dir(root);
+        assert!(list_numbers(&saved).is_empty());
+        assert_eq!(fs::read_dir(&saved).unwrap().count(), 0, "no tmp left");
+    }
+
+    /// Review point 6: a linked `.leep/saved` is never listed, read, pruned
+    /// or deleted through.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_saved_folder_is_never_followed() {
+        let d = wc();
+        let root = d.path();
+        let elsewhere = tempfile::tempdir().unwrap();
+        fs::create_dir_all(elsewhere.path().join("1/files")).unwrap();
+        fs::create_dir_all(elsewhere.path().join("tmp-1-1")).unwrap();
+        fs::create_dir_all(elsewhere.path().join("1700000000-1")).unwrap();
+        std::os::unix::fs::symlink(elsewhere.path(), dir(root)).unwrap();
+        assert!(open_dir(root).is_err());
+        assert!(list(root).is_err());
+        assert!(older_exists(root, "1700000000-1").is_err());
+        assert!(delete(root, "1").is_err());
+        assert!(delete(root, "1700000000-1").is_err());
+        fs::write(root.join("a.txt"), "x").unwrap();
+        assert!(keep(root, &keeping(&["a.txt"]), MAX_FILE).is_err());
+        for name in ["1", "tmp-1-1", "1700000000-1"] {
+            assert!(elsewhere.path().join(name).is_dir(), "{name}");
+        }
+    }
+
+    /// Review point 7: the mode written back is only `rwx`, its executable
+    /// bits from the kind; a link whose target is not UTF-8 is named as not
+    /// kept rather than kept changed.
+    #[test]
+    fn modes_are_masked_and_odd_link_targets_are_not_kept() {
+        let e = |kind, mode| Entry {
+            path: "a".into(),
+            raw: None,
+            kind,
+            mode: Some(mode),
+            size: 0,
+            hash: Hash::of_blob(b""),
+            did: Did::Overwrote,
+        };
+        assert_eq!(e(Kind::Regular, 0o104755).write_mode(), Some(0o644));
+        assert_eq!(e(Kind::Regular, 0o6777).write_mode(), Some(0o666));
+        assert_eq!(e(Kind::Executable, 0o600).write_mode(), Some(0o700));
+        assert_eq!(e(Kind::Executable, 0o644).write_mode(), Some(0o755));
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let d = wc();
+            let root = d.path();
+            let target = std::ffi::OsStr::from_bytes(b"to-\xff");
+            std::os::unix::fs::symlink(target, root.join("ln")).unwrap();
+            let kept = keep(root, &keeping(&["ln"]), MAX_FILE).unwrap();
+            assert_eq!(kept.entry, None);
+            assert_eq!(kept.not_kept.len(), 1);
+            assert!(kept.not_kept[0].why.contains("not UTF-8"));
+            assert_eq!(kept.look(root, "ln"), Look::NotKept);
+        }
+    }
+
+    /// Review point 8: a damaged `last` never wraps a number around, and
+    /// `last` is written through a temporary file.
+    #[test]
+    fn an_absurd_last_is_ignored() {
+        let d = wc();
+        let root = d.path();
+        fs::write(root.join("a.txt"), "x").unwrap();
+        fs::create_dir(dir(root)).unwrap();
+        fs::write(dir(root).join("last"), u64::MAX.to_string()).unwrap();
+        let kept = keep(root, &keeping(&["a.txt"]), MAX_FILE).unwrap();
+        assert_eq!(kept.entry, Some(1));
+        assert_eq!(fs::read_to_string(dir(root).join("last")).unwrap(), "1");
+        let names: Vec<String> = fs::read_dir(dir(root))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            !names.iter().any(|n| n.starts_with("last.tmp")),
+            "{names:?}"
+        );
+        assert_eq!(entry_number("1000000000000"), None);
     }
 }

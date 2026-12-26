@@ -1446,6 +1446,7 @@ fn restore_and_resolve_refuse_while_a_write_is_cut_off() {
             paths: vec!["a.txt".into()],
             source: None,
             force: false,
+            discard_unkept: false,
         },
     )
     .unwrap_err();
@@ -1461,6 +1462,7 @@ fn restore_and_resolve_refuse_while_a_write_is_cut_off() {
             force: false,
             ours: false,
             theirs: false,
+            discard_unkept: false,
         },
     )
     .unwrap_err();

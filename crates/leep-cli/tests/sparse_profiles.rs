@@ -564,6 +564,7 @@ fn restack_takes_the_profile_as_its_new_tip_has_it() {
         dry_run: false,
         go_on: false,
         abort: false,
+        discard_unkept: false,
     };
     assert_eq!(restack::run(&mut ctx, &r).unwrap(), 0);
     assert_eq!(ctx.wc.config.target_ref, "review/b-2");

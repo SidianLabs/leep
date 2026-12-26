@@ -458,6 +458,7 @@ fn a_merge_resolved_entirely_to_our_side_still_commits_as_a_merge() {
             paths: vec!["a.txt".into()],
             source: None,
             force: false,
+            discard_unkept: false,
         },
     )
     .unwrap();
@@ -516,6 +517,7 @@ fn merge_conflict_resolves_to_a_whole_side() {
                 force: false,
                 ours,
                 theirs: !ours,
+                discard_unkept: false,
             },
         )
         .unwrap();
@@ -579,6 +581,7 @@ fn merge_binary_conflict_keeps_our_file_and_blocks_until_resolved() {
             force: false,
             ours: false,
             theirs: false,
+            discard_unkept: false,
         },
     )
     .unwrap();
@@ -1240,6 +1243,7 @@ fn revert_binary_conflict_keeps_our_file_and_needs_resolve() {
             force: false,
             ours: false,
             theirs: false,
+            discard_unkept: false,
         },
     )
     .unwrap();
@@ -1373,6 +1377,7 @@ fn conflict_markers_name_the_sides_and_old_labels_still_count() {
                 force: false,
                 ours: false,
                 theirs: false,
+                discard_unkept: false,
             },
         )
     };

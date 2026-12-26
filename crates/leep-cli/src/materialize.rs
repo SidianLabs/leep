@@ -32,6 +32,10 @@ pub struct Stats {
     /// (counted in `removed`), and those it kept as edits.
     pub left_removed: Vec<String>,
     pub left_kept: Vec<String>,
+    /// With `force`: the copy kept of `discarded` (ADR 0146), as the
+    /// command's `--json` gives it, and its line.
+    pub saved: Option<serde_json::Value>,
+    pub saved_line: Option<String>,
 }
 
 /// Files of `id` under the configured prefixes, keyed by path.
@@ -195,17 +199,20 @@ fn by_diff(
 /// local edits; running it again with the same target finishes it. State is
 /// saved even on failure so the files already moved are recorded.
 pub fn materialize(ctx: &mut Ctx, target: ChangesetId, force: bool) -> Result<Stats> {
-    materialize_from(ctx, target, force, None)
+    materialize_from(ctx, target, force.then_some("checkout --force"), None)
 }
 
 /// [`materialize`] for a caller that changed the copy's prefixes from
 /// `before` (`checkout --prefix`, `--profile`): that change is said as the
 /// copy's own, and a profile is not followed again. The caller restores
 /// the list when the run is refused before its first write.
+/// `forced` names the forcing command (`checkout --force`, `reset
+/// --hard`) for the copy it keeps of what it discards; `None` refuses to
+/// write over uncommitted work.
 pub fn materialize_from(
     ctx: &mut Ctx,
     target: ChangesetId,
-    force: bool,
+    forced: Option<&'static str>,
     before: Option<Vec<String>>,
 ) -> Result<Stats> {
     let mine = before.is_some();
@@ -239,7 +246,7 @@ pub fn materialize_from(
         }
         _ => Vec::new(),
     };
-    let result = run(ctx, target, listing, force, &notes);
+    let result = run(ctx, target, listing, forced, &notes);
     let saved = ctx.wc.save_state();
     let mut config = Ok(());
     if let Some(f) = followed.filter(|_| !mine) {
@@ -307,7 +314,13 @@ pub fn materialize_listed(
     listing: BTreeMap<String, FileInfo>,
     force: bool,
 ) -> Result<Stats> {
-    let result = run(ctx, target, listing, force, &[]);
+    let result = run(
+        ctx,
+        target,
+        listing,
+        force.then_some("checkout --force"),
+        &[],
+    );
     let saved = ctx.wc.save_state();
     let stats = result?;
     naming_discarded(saved, &stats.discarded)?;
@@ -319,9 +332,10 @@ fn run(
     ctx: &mut Ctx,
     target: ChangesetId,
     listing: BTreeMap<String, FileInfo>,
-    force: bool,
+    forced: Option<&'static str>,
     notes: &[String],
 ) -> Result<Stats> {
+    let force = forced.is_some();
     // Only a forced checkout may clear a write that was cut off: anything
     // else would take the mix of before and after for edits.
     if !force {
@@ -611,6 +625,31 @@ fn run(
     } else {
         Vec::new()
     };
+    // A copy of what goes, before the mark below and the first write
+    // (ADR 0146). Forced: a file too large to keep is named and goes.
+    let kept = match forced {
+        Some(command) if !discarded.is_empty() => {
+            let writes: HashSet<&str> = todo.iter().map(|(p, _)| p.as_str()).collect();
+            let paths = discarded
+                .iter()
+                .map(|p| {
+                    let did = match writes.contains(p.as_str()) {
+                        true => crate::saved::Did::Overwrote,
+                        false => crate::saved::Did::Deleted,
+                    };
+                    (p.as_str(), did)
+                })
+                .collect();
+            let k = crate::saved::Keeping {
+                command,
+                base: ctx.wc.state.base,
+                target: Some(target),
+                paths,
+            };
+            crate::saved::keep_first(&ctx.wc.root, &k, crate::saved::Unkept::GoOn, true)?
+        }
+        _ => crate::saved::Kept::default(),
+    };
     for line in notes {
         eprintln!("{line}");
     }
@@ -626,6 +665,8 @@ fn run(
     }
 
     let mut stats = Stats {
+        saved: (kept.entry.is_some() || !kept.not_kept.is_empty()).then(|| kept.json()),
+        saved_line: kept.line(),
         discarded,
         removed: cut_removed,
         left_removed: cut_off.removed.clone(),
@@ -660,6 +701,7 @@ fn run(
                 let edits = edits_at_stop(ctx, &listing, &expect, &own);
                 return Err(edited_while_writing(&path, target, &stats, total, edits));
             }
+            kept.check(&ctx.wc.root, &path)?;
             match fs::remove_file(&abs) {
                 Ok(()) => stats.removed += 1,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -681,6 +723,10 @@ fn run(
             if changed(ctx, &own, path) {
                 let edits = edits_at_stop(ctx, &listing, &expect, &own);
                 return Err(edited_while_writing(path, target, &stats, total, edits));
+            }
+            kept.check(&ctx.wc.root, path)?;
+            if let Some(old) = old_spelling.get(path.as_str()) {
+                kept.check(&ctx.wc.root, old)?;
             }
             // A folder where the file goes was found empty but for what this
             // checkout removed ([`left_in_folder`]): it goes with the empty

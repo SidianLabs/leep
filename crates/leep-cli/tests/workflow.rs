@@ -172,6 +172,7 @@ fn restore_args(paths: &[&str], source: Option<&str>, force: bool) -> RestoreArg
         paths: paths.iter().map(|s| s.to_string()).collect(),
         source: source.map(Into::into),
         force,
+        discard_unkept: false,
     }
 }
 
@@ -1477,6 +1478,7 @@ fn resolve_args(paths: &[&str], force: bool) -> ResolveArgs {
         force,
         ours: false,
         theirs: false,
+        discard_unkept: false,
     }
 }
 
@@ -1486,6 +1488,7 @@ fn side_args(paths: &[&str], ours: bool) -> ResolveArgs {
         force: false,
         ours,
         theirs: !ours,
+        discard_unkept: false,
     }
 }
 

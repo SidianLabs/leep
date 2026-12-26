@@ -748,6 +748,7 @@ fn restore_args(paths: &[&str], source: Option<&str>, force: bool) -> RestoreArg
         paths: paths.iter().map(|s| s.to_string()).collect(),
         source: source.map(Into::into),
         force,
+        discard_unkept: false,
     }
 }
 

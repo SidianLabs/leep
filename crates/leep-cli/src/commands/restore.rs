@@ -32,6 +32,19 @@ pub struct RestoreArgs {
     /// `--source` has the path. Without it they are left alone.
     #[arg(long)]
     pub force: bool,
+    /// Discard files too large to keep a copy of (over 64 MiB) without one;
+    /// without it they stop the restore (ADR 0146).
+    #[arg(long)]
+    pub discard_unkept: bool,
+}
+
+/// Whether [`discard`] keeps a copy of what it throws away first (ADR
+/// 0146). There is no default: a stash, which saved the work on the server
+/// first, keeps none; every other caller must say.
+#[derive(Clone, Copy, Debug)]
+pub enum KeepFirst {
+    No,
+    Yes { discard_unkept: bool },
 }
 
 /// What a restore did, by path.
@@ -48,6 +61,46 @@ pub struct Discarded {
     /// content comes back, which the summary says.
     #[serde(skip)]
     pub were_deleted: usize,
+    /// The copy kept of what went (ADR 0146): its entry and the files not
+    /// kept. Left out when nothing was kept or named.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub saved: Option<serde_json::Value>,
+    #[serde(skip)]
+    pub saved_line: Option<String>,
+}
+
+impl Discarded {
+    fn note_kept(&mut self, kept: &crate::saved::Kept) {
+        if kept.entry.is_some() || !kept.not_kept.is_empty() {
+            self.saved = Some(kept.json());
+        }
+        self.saved_line = kept.line();
+    }
+}
+
+/// Keep a copy of `paths` before the first write of a restore, or nothing
+/// with [`KeepFirst::No`].
+pub(crate) fn keep_for(
+    ctx: &Ctx,
+    command: &'static str,
+    paths: Vec<(&str, crate::saved::Did)>,
+    keep: KeepFirst,
+) -> Result<crate::saved::Kept> {
+    let KeepFirst::Yes { discard_unkept } = keep else {
+        return Ok(crate::saved::Kept::default());
+    };
+    let k = crate::saved::Keeping {
+        command,
+        base: ctx.wc.state.base,
+        target: ctx.wc.state.base,
+        paths,
+    };
+    crate::saved::keep_first(
+        &ctx.wc.root,
+        &k,
+        crate::saved::Unkept::Refuse("--discard-unkept"),
+        discard_unkept,
+    )
 }
 
 /// True if `path` is `spec` or below it; the empty spec is the whole tree.
@@ -162,14 +215,24 @@ pub fn run(ctx: &mut Ctx, args: &RestoreArgs) -> Result<i32> {
                     }
                 }
             }
-            let mut done = discard(ctx, &picked, args.force, AGAIN)?;
+            let keep = KeepFirst::Yes {
+                discard_unkept: args.discard_unkept,
+            };
+            let mut done = discard(ctx, &picked, args.force, AGAIN, keep)?;
             done.were_deleted = picked
                 .iter()
                 .filter(|e| e.change == Change::Deleted && done.restored.contains(&e.path))
                 .count();
             done
         }
-        Some(rev) => from_source(ctx, rev, &specs, &st.entries, args.force)?,
+        Some(rev) => from_source(
+            ctx,
+            rev,
+            &specs,
+            &st.entries,
+            args.force,
+            args.discard_unkept,
+        )?,
     };
     report(ctx, &done, args.source.as_deref())?;
     Ok(0)
@@ -184,6 +247,7 @@ pub fn discard(
     entries: &[StatusEntry],
     remove_new: bool,
     again: &str,
+    keep: KeepFirst,
 ) -> Result<Discarded> {
     let mut done = Discarded::default();
     // Fetch first: a network failure must not leave a half-restored tree.
@@ -210,6 +274,20 @@ pub fn discard(
         .map(|e| e.path.as_str())
         .collect();
     in_the_way(&ctx.wc, &writes, &going, again)?;
+    // What this throws away, kept before the first write; a deleted file,
+    // with nothing to keep, is looked at again before its write too.
+    let throws: Vec<(&str, crate::saved::Did)> = entries
+        .iter()
+        .filter_map(|e| {
+            if ctx.wc.state.files.contains_key(&e.path) {
+                Some((e.path.as_str(), crate::saved::Did::Overwrote))
+            } else {
+                remove_new.then_some((e.path.as_str(), crate::saved::Did::Deleted))
+            }
+        })
+        .collect();
+    let kept = keep_for(ctx, "restore", throws, keep)?;
+    done.note_kept(&kept);
     // Removals first, so a folder they empty is gone before a file is
     // written where it stood.
     let mut order: Vec<&StatusEntry> = entries.iter().collect();
@@ -217,6 +295,8 @@ pub fn discard(
     let result = (|| -> Result<()> {
         for e in order {
             let abs = ctx.wc.abs_for_write(&e.path)?;
+            crate::materialize::test_hook::before_write(&e.path);
+            kept.check(&ctx.wc.root, &e.path)?;
             match ctx.wc.state.files.get(&e.path).cloned() {
                 Some(f) => {
                     clear_folder(&abs, &e.path)?;
@@ -376,6 +456,7 @@ fn from_source(
     specs: &[String],
     entries: &[StatusEntry],
     force: bool,
+    discard_unkept: bool,
 ) -> Result<Discarded> {
     let id = ctx.remote().resolve(rev)?;
     let mut target: BTreeMap<String, FileInfo> = BTreeMap::new();
@@ -475,9 +556,23 @@ fn from_source(
     // A path status saw changed, whose content is on disk, holds work this
     // write or removal throws away.
     let lost = |p: &str| entry_of.get(p).is_some_and(|e| e.change != Change::Deleted);
+    let throws: Vec<(&str, crate::saved::Did)> = plan
+        .iter()
+        .filter(|(p, _)| lost(p))
+        .map(|(p, w)| {
+            let did = match w {
+                Some(_) => crate::saved::Did::Overwrote,
+                None => crate::saved::Did::Deleted,
+            };
+            (p.as_str(), did)
+        })
+        .collect();
+    let kept = keep_for(ctx, "restore", throws, KeepFirst::Yes { discard_unkept })?;
+    done.note_kept(&kept);
     let result = (|| -> Result<()> {
         for (p, want) in &plan {
             let abs = ctx.wc.abs_for_write(p)?;
+            kept.check(&ctx.wc.root, p)?;
             match want {
                 Some(w) => {
                     let data = ctx.cache.get(&w.content).ok_or_else(|| {
@@ -668,6 +763,9 @@ fn report(ctx: &Ctx, d: &Discarded, source: Option<&str>) -> Result<()> {
         );
     }
     if let Some(line) = deleted_line(d.were_deleted) {
+        outln!("{line}");
+    }
+    if let Some(line) = &d.saved_line {
         outln!("{line}");
     }
     Ok(())

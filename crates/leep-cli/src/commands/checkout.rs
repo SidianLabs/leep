@@ -117,7 +117,7 @@ pub fn checkout(ctx: &mut Ctx, args: &CheckoutArgs) -> Result<i32> {
     // A list changed here is the user's own; otherwise a profile copy
     // follows its profile to `id`, as any move does.
     let mine = (sparse_of(ctx) != before).then(|| before.0.clone());
-    let done = materialize_from(ctx, id, args.force, mine)
+    let done = materialize_from(ctx, id, args.force.then_some("checkout --force"), mine)
         .map_err(|e| crate::materialize::in_the_way_or_force(e, "leep checkout --force REV"));
     if let Some(w) = warning {
         if done.is_ok() || ctx.wc.state.materializing == Some(id) {
@@ -445,6 +445,9 @@ fn report(
             stats.written,
             stats.removed
         );
+        if let Some(line) = &stats.saved_line {
+            outln!("{line}");
+        }
         Ok(())
     }
 }
@@ -457,6 +460,9 @@ pub(crate) fn left_fields(out: &mut serde_json::Value, stats: &crate::materializ
     }
     if !stats.left_kept.is_empty() {
         out["cut_off_kept"] = serde_json::json!(stats.left_kept);
+    }
+    if let Some(saved) = &stats.saved {
+        out["saved"] = saved.clone();
     }
 }
 

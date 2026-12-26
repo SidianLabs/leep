@@ -237,9 +237,10 @@ Examples:
   leep saved restore 7 src/a.rs         # only that file
   leep saved delete 7                   # remove it (`--all`: every copy)
 restore, resolve --ours/--theirs, the aborts, checkout --force and reset --hard
-keep a copy of the uncommitted work they discard in .leep/saved, readable only
-by you, and never sent to the server. At most 50 copies and 512 MiB are kept,
-none older than 30 days; a file over 64 MiB is named as not kept.";
+keep a copy of the uncommitted work they discard in .leep/saved (on Unix readable
+only by you), never sent to the server. At most 50 copies and 512 MiB are kept,
+none older than 30 days. A file over 64 MiB is not kept: restore, resolve and the
+aborts stop unless --discard-unkept; checkout --force and reset --hard name it.";
 
 pub const REVIEW: &str = "\
 Examples:

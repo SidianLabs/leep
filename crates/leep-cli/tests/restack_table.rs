@@ -240,6 +240,7 @@ fn args(abort: bool, go_on: bool) -> RestackArgs {
         dry_run: false,
         go_on,
         abort,
+        discard_unkept: false,
     }
 }
 
@@ -401,6 +402,7 @@ impl Run<'_> {
             force: false,
             ours: false,
             theirs: false,
+            discard_unkept: false,
         };
         let r = capture::output(|| resolve::run(&mut self.ctx, &a)).0;
         r.unwrap_or_else(|e| panic!("{}: resolve: {e}", self.what));
@@ -1216,6 +1218,7 @@ fn a_stop_cut_off_before_its_first_write_names_only_the_restack_abort() {
             paths: vec![P.into()],
             source: None,
             force: false,
+            discard_unkept: false,
         };
         names_restack(&restore::run(&mut ctx, &a).unwrap_err(), "restore");
         if edit {

@@ -10,7 +10,7 @@ use leep_core::ChangesetId;
 use super::{print_json, Ctx};
 use crate::error::{naming_discarded, CliError, Result};
 use crate::fmt::{one_line, plural, short};
-use crate::materialize::{materialize, target_files};
+use crate::materialize::target_files;
 use crate::state::FileState;
 use crate::status::{status, Change};
 
@@ -91,9 +91,13 @@ pub fn run(ctx: &mut Ctx, args: &ResetArgs) -> Result<i32> {
             .partition(|e| e.change != Change::Added || listing.contains_key(&e.path));
         let gone: Vec<String> = gone.into_iter().map(|e| e.path.clone()).collect();
         let mut kept: Vec<String> = stay.into_iter().map(|e| e.path.clone()).collect();
-        left = materialize(ctx, target, args.force).map_err(|e| {
-            crate::materialize::in_the_way_or_force(e, "leep reset --hard --force REV")
-        })?;
+        left = crate::materialize::materialize_from(
+            ctx,
+            target,
+            args.force.then_some("reset --hard"),
+            None,
+        )
+        .map_err(|e| crate::materialize::in_the_way_or_force(e, "leep reset --hard --force REV"))?;
         // Files a checkout cut off part-way wrote go too (it names them).
         kept.retain(|p| fs::symlink_metadata(ctx.wc.abs(p)).is_ok());
         (gone, kept)
@@ -233,6 +237,9 @@ fn report(
             short(old),
             plural(discarded.len(), "change")
         );
+        if let Some(line) = moved.and_then(|m| m.saved_line.as_ref()) {
+            outln!("{line}");
+        }
     } else {
         outln!(
             "Reset base to {} (was {}); {} kept as uncommitted",

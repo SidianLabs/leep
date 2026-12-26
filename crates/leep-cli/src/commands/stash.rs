@@ -6,7 +6,7 @@
 
 use clap::{Args, Subcommand};
 
-use super::restore::discard;
+use super::restore::{discard, KeepFirst};
 use super::{print_json, Ctx};
 use crate::error::{exit, CliError, Result};
 use crate::fmt::{plural, short};
@@ -122,7 +122,8 @@ fn push(ctx: &mut Ctx, args: &PushArgs) -> Result<i32> {
         ))
     })?;
     let again = "then `leep stash drop` and `leep stash` again";
-    let done = discard(ctx, &st.entries, true, again).map_err(|e| {
+    // Saved on the server already: no copy is kept here.
+    let done = discard(ctx, &st.entries, true, again, KeepFirst::No).map_err(|e| {
         let safe = CliError::user(format!(
             "{e}; your changes are safe in stash 0 ({id}), `leep stash apply` re-applies them"
         ));

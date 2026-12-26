@@ -2684,7 +2684,8 @@ edited by hand, and a file whose executable bit or link the write takes
 away (on a system that keeps them). A file brought back as committed after
 you deleted it, or already holding what is written, is not named. Past 20
 paths one line says how many more; `--json` adds `discarded`, every path,
-sorted. Nothing keeps a copy of what is named. When the command fails part
+sorted. A copy of what is named is kept first ("Saved copies of discarded
+work" below). When the command fails part
 way (a download, a file changed meanwhile, a full disk), or after its
 writes (the working copy's state or settings cannot be saved), the error
 names, the same way on stderr and as `discarded` in the `--json` error,
@@ -2731,9 +2732,27 @@ ever committed, uploaded or cached
   entries. On a copy-on-write file system or an SSD, as with any `rm`,
   that does not overwrite the blocks.
 
+The commands that keep a copy are `restore` (also with `--source`),
+`resolve --ours|--theirs`, `merge --abort`, `cherry-pick --abort`,
+`revert --abort`, `restack --abort`, `checkout --force` and `reset --hard
+--force`. Each keeps what it is about to throw away before its first
+write, and ends with `kept a copy of N discarded files: leep saved restore
+N`; its `--json` gains `saved`: `{"entry", "files", "not_kept"}`. Just
+before it writes a path, it looks at the path again and stops, naming
+what it already wrote, if the file changed since the copy. If the copy
+cannot be written (a full disk, permissions), the command stops before it
+changes anything; `leep saved delete` makes room. `stash` keeps no copy:
+the work is on the server already.
+
 At most 50 entries and 512 MiB are kept, none older than 30 days; past
-that the oldest go when a new entry is in place or the list is read. A
-file over 64 MiB is not kept and is named. Older copies left by a failed
+that the oldest go when a new entry is in place or the list is read, and
+the list says which went. An entry that cannot be read (a damaged
+manifest, a newer leep's, a copy missing) is never aged out: it is
+listed, and only `leep saved delete` removes it. A file over 64 MiB (or
+a link whose target is not UTF-8) is not kept, and is named before the
+first write: `restore`, `resolve` and the aborts then stop unless given
+`--discard-unkept`, and `checkout --force` and `reset --hard --force` go
+on. `saved restore --force` keeps the work it writes over the same way. Older copies left by a failed
 `apply` or rollback (`SECONDS-PID` folders, files named by path) are
 listed as "older copies, no manifest" and can be shown and deleted, but
 never age out; copy their files back by hand. `--json` gives `{"entries":

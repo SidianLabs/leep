@@ -67,11 +67,15 @@ pub struct RestackArgs {
     /// Give the restack up: back to the branch as it was, and no ref made.
     #[arg(long)]
     pub abort: bool,
+    /// With `--abort`: discard files too large to keep a copy of (over
+    /// 64 MiB) without one; without it they stop the abort (ADR 0146).
+    #[arg(long, requires = "abort")]
+    pub discard_unkept: bool,
 }
 
 pub fn run(ctx: &mut Ctx, args: &RestackArgs) -> Result<i32> {
     if args.abort {
-        return abort(ctx);
+        return abort(ctx, args.discard_unkept);
     }
     if args.go_on {
         return go_on(ctx);
@@ -1365,7 +1369,7 @@ fn check_copies(ctx: &Ctx, j: &RestackState, tip: ChangesetId) -> Result<()> {
     }
 }
 
-fn abort(ctx: &mut Ctx) -> Result<i32> {
+fn abort(ctx: &mut Ctx, discard_unkept: bool) -> Result<i32> {
     let Some(mut j) = ctx.wc.state.restack.clone() else {
         return Err(CliError::user("no restack is in progress here"));
     };
@@ -1436,6 +1440,32 @@ fn abort(ctx: &mut Ctx) -> Result<i32> {
             Err(e) => return Err(crate::commands::restore::looking_at(p, e)),
         }
     }
+    // A copy of what going back throws away, before anything is recorded
+    // or written (ADR 0146). Each path is looked at again just before its
+    // write, so one changed since the copy stops the abort there.
+    let throws: Vec<(&str, crate::saved::Did)> = look
+        .put_back
+        .iter()
+        .filter(|(_, seen)| seen.is_some())
+        .map(|(p, _)| {
+            let did = match ctx.wc.state.files.contains_key(p) {
+                true => crate::saved::Did::Overwrote,
+                false => crate::saved::Did::Deleted,
+            };
+            (p.as_str(), did)
+        })
+        .collect();
+    let saved = crate::saved::keep_first(
+        &ctx.wc.root,
+        &crate::saved::Keeping {
+            command: "restack --abort",
+            base: ctx.wc.state.base,
+            target: Some(j.branch_tip),
+            paths: throws,
+        },
+        crate::saved::Unkept::Refuse("--discard-unkept"),
+        discard_unkept,
+    )?;
     // One save before the first write: from here `--continue` refuses, a
     // kill leaves an abort that runs again to the end, and the commits kept
     // are where `leep branch --left` finds them.
@@ -1526,12 +1556,16 @@ fn abort(ctx: &mut Ctx) -> Result<i32> {
         made,
     } = found;
     if ctx.json {
-        print_json(&serde_json::json!({
+        let mut out = serde_json::json!({
             "status": "aborted", "operation": "restack", "branch": j.branch,
             "base": j.branch_tip, "branch_head": branch_head,
             "discarded": discarded.len(), "discarded_paths": discarded,
             "kept": kept, "kept_tip": kept_tip, "made": made.then_some(&j.name),
-        }))?;
+        });
+        if saved.entry.is_some() || !saved.not_kept.is_empty() {
+            out["saved"] = saved.json();
+        }
+        print_json(&out)?;
         return Ok(0);
     }
     outln!(
@@ -1584,6 +1618,9 @@ fn abort(ctx: &mut Ctx) -> Result<i32> {
         );
     } else {
         outln!("No ref was made.");
+    }
+    if let Some(line) = saved.line() {
+        outln!("{line}");
     }
     Ok(0)
 }

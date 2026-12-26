@@ -7,8 +7,9 @@
 mod common;
 
 use std::fs;
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Child, Command, Output, Stdio};
 
 use common::Mock;
 use leep_cli::saved::{self, Did, Keeping};
@@ -23,8 +24,14 @@ struct Leep {
 
 impl Leep {
     fn new() -> Leep {
+        Leep::seeded(false)
+    }
+
+    /// With `diverged`, `main` and `other` both changed `a.txt` since
+    /// their base, so `leep merge other` stops on a conflict there.
+    fn seeded(diverged: bool) -> Leep {
         let mock = Mock::start();
-        mock.seed(
+        let base = mock.seed(
             None,
             &[
                 ("a.txt", "committed\n", FileKind::Regular),
@@ -33,6 +40,15 @@ impl Leep {
             ],
             &[],
         );
+        if diverged {
+            mock.seed_on(
+                "other",
+                Some(base),
+                &[("a.txt", "theirs\n", FileKind::Regular)],
+                &[],
+            );
+            mock.seed(Some(base), &[("a.txt", "ours\n", FileKind::Regular)], &[]);
+        }
         let here = tempfile::tempdir().unwrap();
         let wc = here.path().join("wc");
         let l = Leep {
@@ -47,6 +63,10 @@ impl Leep {
     }
 
     fn run(&self, dir: &Path, args: &[&str]) -> Output {
+        self.command(dir, args).output().unwrap()
+    }
+
+    fn command(&self, dir: &Path, args: &[&str]) -> Command {
         let mut c = Command::new(env!("CARGO_BIN_EXE_leep"));
         for (k, _) in std::env::vars() {
             if k.starts_with("LEEP_") {
@@ -62,7 +82,33 @@ impl Leep {
             .env("LEEP_AUTHOR", "tester")
             .env("NO_COLOR", "1")
             .args(args);
-        c.output().unwrap()
+        c
+    }
+
+    /// Start `args` with `env` set, and read its stderr until a line holds
+    /// `until`: the command then waits at a test hook (ADR 0146 tests).
+    fn start_until(&self, args: &[&str], env: (&str, &str), until: &str) -> Child {
+        let mut child = self
+            .command(&self.wc, args)
+            .env(env.0, env.1)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut err = BufReader::new(child.stderr.take().unwrap());
+        let mut seen = String::new();
+        loop {
+            let mut line = String::new();
+            assert!(err.read_line(&mut line).unwrap() > 0, "ended: {seen}");
+            seen.push_str(&line);
+            if line.contains(until) {
+                break;
+            }
+        }
+        // The rest of stderr is read so the command never blocks on it.
+        std::thread::spawn(move || std::io::copy(&mut err, &mut std::io::sink()));
+        child
     }
 
     fn ok(&self, dir: &Path, args: &[&str]) -> String {
@@ -267,7 +313,12 @@ fn a_restore_never_writes_through_a_linked_folder() {
     fs::remove_dir_all(l.wc.join("dir")).unwrap();
     std::os::unix::fs::symlink(elsewhere.path(), l.wc.join("dir")).unwrap();
     let out = l.here(&["saved", "restore", &n.to_string()]);
-    assert_ne!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let err = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(3), "{err}");
+    assert!(
+        err.contains("refusing to write dir/b.txt: dir is a symbolic link"),
+        "{err}"
+    );
     assert_eq!(fs::read_dir(elsewhere.path()).unwrap().count(), 0);
 }
 
@@ -284,4 +335,326 @@ fn a_commit_after_a_keep_sends_nothing_kept() {
     assert!(!d.puts.contains(&secret), "{:?}", d.puts);
     assert!(!d.uploads.iter().flatten().any(|h| *h == secret));
     assert!(!d.blobs.contains_key(&secret));
+}
+
+fn entries(l: &Leep) -> Vec<u64> {
+    let v = l.json(&["saved"]);
+    v["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["entry"].as_u64().unwrap())
+        .collect()
+}
+
+/// Review point 3: `saved restore --force` keeps the work it writes over
+/// first, and a file too large to keep stops it unless `--discard-unkept`.
+#[test]
+fn a_forced_saved_restore_stops_at_work_too_large_to_keep() {
+    let l = Leep::new();
+    l.write("a.txt", "kept edit\n");
+    let n = l.keep(&["a.txt"]);
+    let f = fs::OpenOptions::new()
+        .write(true)
+        .open(l.wc.join("a.txt"))
+        .unwrap();
+    f.set_len(saved::MAX_FILE + 1).unwrap();
+    drop(f);
+    let out = l.here(&["saved", "restore", &n.to_string(), "--force"]);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+    let err = text(&out.stderr);
+    assert!(err.contains("too large to keep a copy of: a.txt"), "{err}");
+    assert!(err.contains("--discard-unkept"), "{err}");
+    assert_eq!(
+        fs::metadata(l.wc.join("a.txt")).unwrap().len(),
+        saved::MAX_FILE + 1
+    );
+    assert_eq!(entries(&l), [n]);
+    let v = l.json(&[
+        "saved",
+        "restore",
+        &n.to_string(),
+        "--force",
+        "--discard-unkept",
+    ]);
+    assert_eq!(l.read("a.txt"), "kept edit\n");
+    assert_eq!(v["saved"]["not_kept"][0]["path"], "a.txt", "{v}");
+}
+
+/// Review point 4: every path is looked at again just before its write,
+/// one that was missing included: a file made there since is kept as it
+/// is, and the error names what was already written.
+#[test]
+fn a_saved_restore_stops_at_a_path_changed_since_it_looked() {
+    let l = Leep::new();
+    l.write("dir/b.txt", "kept b\n");
+    l.write("new.txt", "kept new\n");
+    let n = l.keep(&["dir/b.txt", "new.txt"]);
+    l.write("dir/b.txt", "b\n");
+    fs::remove_file(l.wc.join("new.txt")).unwrap();
+    let mut child = l.start_until(
+        &["saved", "restore", &n.to_string()],
+        ("LEEP_DEBUG_WAIT_BEFORE_WRITE", "new.txt"),
+        "waiting before writing new.txt",
+    );
+    l.write("new.txt", "made meanwhile\n");
+    child.stdin.take().unwrap().write_all(b"\n").unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(l.read("new.txt"), "made meanwhile\n");
+    assert_eq!(l.read("dir/b.txt"), "kept b\n", "written before it");
+}
+
+/// Review point 6: a linked `.leep/saved` is refused, and nothing in the
+/// folder it names is listed or deleted.
+#[cfg(unix)]
+#[test]
+fn a_linked_saved_folder_is_refused() {
+    let l = Leep::new();
+    let elsewhere = tempfile::tempdir().unwrap();
+    fs::create_dir_all(elsewhere.path().join("1/files")).unwrap();
+    std::os::unix::fs::symlink(elsewhere.path(), saved::dir(&l.wc)).unwrap();
+    for args in [
+        &["saved"][..],
+        &["saved", "delete", "--all"],
+        &["saved", "delete", "1"],
+    ] {
+        let out = l.here(args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        let err = text(&out.stderr);
+        assert!(err.contains(".leep/saved is a link"), "{args:?}: {err}");
+    }
+    assert!(elsewhere.path().join("1").is_dir());
+    l.write("a.txt", "edit\n");
+    let out = l.here(&["restore", "a.txt"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(text(&out.stderr).contains(".leep/saved is a link"));
+    assert_eq!(l.read("a.txt"), "edit\n", "nothing was changed");
+}
+
+/// `restore PATH` keeps what it throws away, says so, and the copy comes
+/// back; its `--json` names the entry.
+#[test]
+fn restore_keeps_a_copy_that_comes_back() {
+    let l = Leep::new();
+    l.write("a.txt", "my edit\n");
+    l.write("new.txt", "a new file\n");
+    let out = l.ok(&l.wc, &["restore", "a.txt"]);
+    assert!(
+        out.contains("kept a copy of 1 discarded file: leep saved restore 1"),
+        "{out}"
+    );
+    assert_eq!(l.read("a.txt"), "committed\n");
+    let v = l.json(&["restore", "--force", "new.txt"]);
+    assert_eq!(v["saved"]["entry"], 2, "{v}");
+    assert!(!l.wc.join("new.txt").exists());
+    l.ok(&l.wc, &["saved", "restore", "1"]);
+    l.ok(&l.wc, &["saved", "restore", "2"]);
+    assert_eq!(l.read("a.txt"), "my edit\n");
+    assert_eq!(l.read("new.txt"), "a new file\n");
+    // A clean restore keeps nothing.
+    l.ok(&l.wc, &["restore", "dir"]);
+    assert_eq!(entries(&l), [2, 1]);
+}
+
+/// A file too large to keep stops `restore` before anything is written,
+/// unless `--discard-unkept`; a forced checkout names it and goes on.
+#[test]
+fn a_file_too_large_to_keep_stops_a_restore_but_not_a_forced_checkout() {
+    let l = Leep::new();
+    let big = |l: &Leep| {
+        let f = fs::OpenOptions::new()
+            .write(true)
+            .open(l.wc.join("a.txt"))
+            .unwrap();
+        f.set_len(saved::MAX_FILE + 1).unwrap();
+    };
+    big(&l);
+    l.write("dir/b.txt", "small edit\n");
+    let out = l.here(&["restore", "a.txt", "dir/b.txt"]);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+    assert!(text(&out.stderr).contains("--discard-unkept"));
+    assert_eq!(l.read("dir/b.txt"), "small edit\n", "nothing was written");
+    assert!(entries(&l).is_empty(), "nothing was kept");
+    let out = l.run(
+        &l.wc,
+        &["restore", "--discard-unkept", "a.txt", "dir/b.txt"],
+    );
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(
+        text(&out.stderr).contains("not kept: a.txt (64.0 MiB"),
+        "{}",
+        text(&out.stderr)
+    );
+    assert_eq!(l.read("a.txt"), "committed\n");
+    assert_eq!(entries(&l), [1]);
+    // checkout --force goes on, naming it first.
+    big(&l);
+    let head = l.json(&["status"])["base"].as_str().unwrap().to_string();
+    let out = l.run(&l.wc, &["checkout", "--force", &head]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(
+        text(&out.stderr).contains("not kept: a.txt"),
+        "{}",
+        text(&out.stderr)
+    );
+    assert_eq!(l.read("a.txt"), "committed\n");
+}
+
+/// The forced checkout, `reset --hard --force`, the aborts and `resolve`
+/// each keep what they throw away, and `--json` names the entry.
+#[test]
+fn checkout_reset_resolve_and_merge_abort_keep_a_copy() {
+    let l = Leep::seeded(true);
+    let head = l.json(&["status"])["base"].as_str().unwrap().to_string();
+    l.write("a.txt", "edit before checkout\n");
+    let v = l.json(&["checkout", "--force", &head]);
+    assert_eq!(v["saved"]["entry"], 1, "{v}");
+    l.write("a.txt", "edit before reset\n");
+    let v = l.json(&["reset", "--hard", "--force", &head]);
+    assert_eq!(v["saved"]["entry"], 2, "{v}");
+    // A merge that stops on a conflict, then a hand resolution.
+    let out = l.run(&l.wc, &["merge", "other"]);
+    assert_ne!(out.status.code(), Some(0), "{}", text(&out.stdout));
+    l.write("a.txt", "hand resolution\n");
+    let out = l.ok(&l.wc, &["merge", "--abort"]);
+    assert!(out.contains("leep saved restore 3"), "{out}");
+    assert_eq!(l.read("a.txt"), "ours\n");
+    let out = l.run(&l.wc, &["merge", "other"]);
+    assert_ne!(out.status.code(), Some(0));
+    l.write("a.txt", "another hand resolution\n");
+    let v = l.json(&["resolve", "--theirs", "a.txt"]);
+    assert_eq!(v["saved"]["entry"], 4, "{v}");
+    assert_eq!(l.read("a.txt"), "theirs\n");
+    for (n, want) in [
+        (1, "edit before checkout\n"),
+        (2, "edit before reset\n"),
+        (3, "hand resolution\n"),
+        (4, "another hand resolution\n"),
+    ] {
+        let v = l.json(&["saved", "show", &n.to_string()]);
+        let m = &v["manifest"];
+        assert_eq!(m["files"][0]["path"], "a.txt", "{v}");
+        assert_eq!(
+            m["files"][0]["hash"],
+            serde_json::json!(Hash::of_blob(want.as_bytes())),
+            "{n}: {v}"
+        );
+    }
+    let commands: Vec<String> = (1..=4)
+        .map(|n| {
+            l.json(&["saved", "show", &n.to_string()])["manifest"]["command"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+    assert_eq!(
+        commands,
+        [
+            "checkout --force",
+            "reset --hard",
+            "merge --abort",
+            "resolve"
+        ]
+    );
+}
+
+/// A copy that cannot be written stops the command before it writes.
+#[test]
+fn a_copy_that_cannot_be_written_stops_the_command() {
+    let l = Leep::new();
+    fs::write(saved::dir(&l.wc), "a file where the folder goes").unwrap();
+    l.write("a.txt", "edit\n");
+    for args in [&["restore", "a.txt"][..], &["checkout", "--force", "main"]] {
+        let out = l.here(args);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "{args:?}: {}",
+            text(&out.stderr)
+        );
+        let err = text(&out.stderr);
+        assert!(err.contains("could not keep a copy of the 1 file"), "{err}");
+        assert!(err.contains("nothing was changed"), "{err}");
+        assert!(err.contains("leep saved delete"), "{err}");
+        assert_eq!(l.read("a.txt"), "edit\n");
+    }
+}
+
+/// Killed between the copy and the write: the work is in an entry and
+/// on disk, untouched; the next run keeps it again.
+#[cfg(unix)]
+#[test]
+fn killed_between_the_copy_and_the_write() {
+    let l = Leep::new();
+    l.write("a.txt", "my edit\n");
+    let mut child = l.start_until(
+        &["restore", "a.txt"],
+        ("LEEP_DEBUG_PAUSE_BEFORE_WRITE", "a.txt"),
+        "paused before writing a.txt",
+    );
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert_eq!(l.read("a.txt"), "my edit\n");
+    assert_eq!(entries(&l), [1]);
+    let out = l.ok(&l.wc, &["saved", "restore", "1"]);
+    assert!(out.contains("a.txt already holds the saved copy"), "{out}");
+    l.ok(&l.wc, &["restore", "a.txt"]);
+    assert_eq!(l.read("a.txt"), "committed\n");
+    l.ok(&l.wc, &["saved", "restore", "2"]);
+    assert_eq!(l.read("a.txt"), "my edit\n");
+}
+
+/// Killed during the copy: a temporary folder is left, the working copy
+/// is untouched, and the next command clears it.
+#[cfg(unix)]
+#[test]
+fn killed_during_the_copy() {
+    let l = Leep::new();
+    l.write("a.txt", "my edit\n");
+    l.write("dir/b.txt", "my b\n");
+    let mut child = l.start_until(
+        &["restore", "a.txt", "dir/b.txt"],
+        ("LEEP_DEBUG_PAUSE_BEFORE_WRITE", ".leep/saved"),
+        "paused before writing .leep/saved",
+    );
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert_eq!(l.read("a.txt"), "my edit\n");
+    assert_eq!(l.read("dir/b.txt"), "my b\n");
+    let tmp = || {
+        fs::read_dir(saved::dir(&l.wc))
+            .unwrap()
+            .filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("tmp-")
+            })
+            .count()
+    };
+    assert_eq!(tmp(), 1);
+    assert!(entries(&l).is_empty());
+    assert_eq!(tmp(), 0, "listing cleared it");
+}
+
+/// Changed between the copy and the write: the command stops there and
+/// the change stays.
+#[cfg(unix)]
+#[test]
+fn a_file_changed_after_its_copy_is_not_written_over() {
+    let l = Leep::new();
+    l.write("a.txt", "my edit\n");
+    let mut child = l.start_until(
+        &["restore", "a.txt"],
+        ("LEEP_DEBUG_WAIT_BEFORE_WRITE", "a.txt"),
+        "waiting before writing a.txt",
+    );
+    l.write("a.txt", "edited meanwhile\n");
+    child.stdin.take().unwrap().write_all(b"\n").unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(l.read("a.txt"), "edited meanwhile\n");
 }

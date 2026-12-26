@@ -41,6 +41,11 @@ pub struct ResolveArgs {
     /// stash), replacing what is on disk, and mark it resolved.
     #[arg(long)]
     pub theirs: bool,
+    /// With `--ours` or `--theirs`: discard files too large to keep a copy
+    /// of (over 64 MiB) without one; without it they stop the resolve
+    /// (ADR 0146).
+    #[arg(long)]
+    pub discard_unkept: bool,
 }
 
 pub fn run(ctx: &mut Ctx, args: &ResolveArgs) -> Result<i32> {
@@ -67,7 +72,7 @@ pub fn run(ctx: &mut Ctx, args: &ResolveArgs) -> Result<i32> {
         return Err(CliError::user("no conflicted file matches"));
     }
     if args.ours || args.theirs {
-        return take_side(ctx, &picked, args.ours);
+        return take_side(ctx, &picked, args.ours, args.discard_unkept);
     }
     if !args.force {
         let marked: Vec<&String> = picked
@@ -100,7 +105,7 @@ pub fn run(ctx: &mut Ctx, args: &ResolveArgs) -> Result<i32> {
 
 /// `--ours` / `--theirs`: write the chosen side of each of `picked` and mark
 /// it resolved. Every path's side is checked before any file is written.
-fn take_side(ctx: &mut Ctx, picked: &[String], ours: bool) -> Result<i32> {
+fn take_side(ctx: &mut Ctx, picked: &[String], ours: bool, discard_unkept: bool) -> Result<i32> {
     let flag = if ours { "--ours" } else { "--theirs" };
     let mut chosen: Vec<(&String, ConflictSide)> = Vec::new();
     let mut unknown = Vec::new();
@@ -156,12 +161,31 @@ fn take_side(ctx: &mut Ctx, picked: &[String], ours: bool) -> Result<i32> {
             discarded.push((*path).clone());
         }
     }
+    // A copy of what goes, before the first write (ADR 0146).
+    let throws: Vec<(&str, crate::saved::Did)> = chosen
+        .iter()
+        .filter(|(p, _)| discarded.contains(*p))
+        .map(|(p, side)| {
+            let did = match side.file {
+                Some(_) => crate::saved::Did::Overwrote,
+                None => crate::saved::Did::Deleted,
+            };
+            (p.as_str(), did)
+        })
+        .collect();
+    let kept = super::restore::keep_for(
+        ctx,
+        "resolve",
+        throws,
+        super::restore::KeepFirst::Yes { discard_unkept },
+    )?;
     // On a failure part way, what was already thrown away is named with
     // the error: the next run cannot see it.
     let mut thrown: Vec<String> = Vec::new();
     let wrote = (|| -> Result<()> {
         for ((path, side), bytes) in chosen.iter().zip(&data) {
             let abs = ctx.wc.abs_for_write(path)?;
+            kept.check(&ctx.wc.root, path)?;
             match (&side.file, bytes) {
                 (Some(f), Some(b)) => {
                     write_file(&crate::materialize::tmp_dir(&ctx.wc.root), &abs, b, f.kind)?
@@ -201,10 +225,13 @@ fn take_side(ctx: &mut Ctx, picked: &[String], ours: bool) -> Result<i32> {
                 })
             })
             .collect();
-        return print_json(&serde_json::json!({
+        let mut out = serde_json::json!({
             "resolved": picked, "took": took, "discarded": discarded,
-        }))
-        .map(|()| 0);
+        });
+        if kept.entry.is_some() || !kept.not_kept.is_empty() {
+            out["saved"] = kept.json();
+        }
+        return print_json(&out).map(|()| 0);
     }
     for line in crate::fmt::discarded_lines(&discarded) {
         outln!("{line}");
@@ -221,5 +248,8 @@ fn take_side(ctx: &mut Ctx, picked: &[String], ours: bool) -> Result<i32> {
         }
     }
     outln!("Marked {} resolved", plural(picked.len(), "file"));
+    if let Some(line) = kept.line() {
+        outln!("{line}");
+    }
     Ok(0)
 }

@@ -37,7 +37,10 @@ copy there could not be promised private or really deleted.
   `.leep`'s ACL), so a kept file is never more readable than the working
   copy that held it.
 - Limits: 50 entries, 512 MiB together, 64 MiB a file, 30 days. A file
-  over 64 MiB is named as not kept before the first write. Past a limit
+  over 64 MiB is named as not kept before the first write. `restore`,
+  `resolve` and the four aborts, which need no `--force`, then stop unless
+  given `--discard-unkept`; `checkout --force` and `reset --hard --force`
+  go on. Past a limit
   the oldest entries go, but only after the new one is in place and never
   the one just made; an entry alone over 512 MiB leaves out its largest
   files, each named. Numbers are never reused (`.leep/saved/last`).
@@ -45,12 +48,25 @@ copy there could not be promised private or really deleted.
   rollback failed and may be the only copy. They are listed, shown and
   deleted, but never aged out or counted, and `saved restore` refuses
   them with a hint to copy the files back by hand.
-- The file is read through one open handle and its size, mtime and hash
-  recorded. Just before the command writes a path, it compares the file
-  on disk with what was kept and stops if it differs. The window left is
-  the time between that check and the write itself, a few system calls;
-  an edit made in it is lost as it was before this change. A link is kept
-  as its target text and never followed.
+- What is kept is decided from sizes (lstat, never through a link)
+  before anything is read, so a refusal costs nothing. Each file is then
+  copied in pieces from one handle opened without following a link,
+  hashing as it goes; one that grows past 64 MiB meanwhile fails the keep.
+  The copies are synced eight at a time before the manifest: one by one,
+  5,000 small files took 2.3 s in a debug build on Linux, and 0.75 s eight
+  at a time (on macOS each sync is a full flush, so the gain is larger).
+- Each path's size, mtime and hash (or that nothing was there) are
+  recorded with the copy. Just before the command writes a path, it looks
+  again and stops if the path differs, naming what it already wrote. The
+  window left is the time between that look and the write itself, a few
+  system calls; an edit made in it is lost as it was before this change.
+  A link is kept as its target and never followed; one whose target is
+  not UTF-8 is named as not kept.
+- An entry that cannot be read (a manifest that does not parse, another
+  version, a copy missing or not the size the manifest gives) is never
+  aged out or pushed out and is not counted: it may be the only copy.
+  Sizes for the limits are taken from the files on disk. `.leep/saved`
+  itself is never used through a link.
 - `leep saved` lists entries newest first; `show N` lists the files;
   `restore N [PATH...]` writes files back where the path is missing,
   clean or already holds the copy, and refuses on a path holding other
@@ -72,5 +88,7 @@ copy there could not be promised private or really deleted.
   overwrite the blocks, as with any `rm`.
 - An older leep in the same working copy ignores the numbered entries and
   keeps nothing; its `apply` still deletes only its own folder.
+- `stash` keeps no copy (its work is on the server already); a new
+  caller of `restore::discard` must say whether it keeps one.
 - The store and `leep saved` land first; the hooks in the discarding
   commands follow, and the one in `workspace remove` last.

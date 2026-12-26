@@ -98,7 +98,7 @@ pub const ABORT_WRITTEN: &str = "(abort: all written)";
 /// written. A stop recorded by a leep that did not record every path it
 /// wrote (`wrote` absent) keeps the changes it cannot tell are the
 /// operation's, and says so.
-pub fn abort(ctx: &mut Ctx, what: &str) -> Result<i32> {
+pub fn abort(ctx: &mut Ctx, what: &'static str, discard_unkept: bool) -> Result<i32> {
     let base = ctx
         .wc
         .state
@@ -193,6 +193,31 @@ pub fn abort(ctx: &mut Ctx, what: &str) -> Result<i32> {
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
+    // A copy of what goes, before anything is recorded or written (ADR
+    // 0146). Each path is looked at again just before its write, so one
+    // changed since the copy stops the abort there.
+    let throws: Vec<(&str, crate::saved::Did)> = back
+        .iter()
+        .filter(|(_, seen)| seen.is_some())
+        .map(|(p, _)| {
+            let did = match ctx.wc.state.files.contains_key(p) {
+                true => crate::saved::Did::Overwrote,
+                false => crate::saved::Did::Deleted,
+            };
+            (p.as_str(), did)
+        })
+        .collect();
+    let saved = crate::saved::keep_first(
+        &ctx.wc.root,
+        &crate::saved::Keeping {
+            command: abort_name(what),
+            base: Some(base),
+            target: Some(base),
+            paths: throws,
+        },
+        crate::saved::Unkept::Refuse("--discard-unkept"),
+        discard_unkept,
+    )?;
     if !back.is_empty() {
         let state = &mut ctx.wc.state;
         state.overlaying = Some(Overlaying {
@@ -252,12 +277,16 @@ pub fn abort(ctx: &mut Ctx, what: &str) -> Result<i32> {
         .into_iter()
         .collect();
     if ctx.json {
-        print_json(&serde_json::json!({
+        let mut out = serde_json::json!({
             "status": "aborted", "operation": what, "base": base,
             "discarded": discarded.len(), "discarded_paths": discarded,
             "kept_paths": kept, "not_reached_paths": not_reached, "sure": sure,
             "replaced_paths": replaced,
-        }))?;
+        });
+        if saved.entry.is_some() || !saved.not_kept.is_empty() {
+            out["saved"] = saved.json();
+        }
+        print_json(&out)?;
         return Ok(0);
     }
     outln!(
@@ -304,7 +333,19 @@ pub fn abort(ctx: &mut Ctx, what: &str) -> Result<i32> {
             );
         }
     }
+    if let Some(line) = saved.line() {
+        outln!("{line}");
+    }
     Ok(0)
+}
+
+/// The manifest's name of the abort of `what`.
+fn abort_name(what: &str) -> &'static str {
+    match what {
+        "merge" => "merge --abort",
+        "revert" => "revert --abort",
+        _ => "cherry-pick --abort",
+    }
 }
 
 /// The paths a cut-off abort has put back, one JSON string per line in
