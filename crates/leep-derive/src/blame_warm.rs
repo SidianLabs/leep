@@ -203,13 +203,19 @@ impl Repo {
         content: Hash,
         size: u64,
     ) -> Result<Extended> {
-        if size > MAX_FILE_BYTES {
+        // Past the blame limits (ADR 0065), a request's blame is refused
+        // or cut short, and either way leaves no row; so does this.
+        let limits = self.blame_limits;
+        if size > MAX_FILE_BYTES || limits.too_many_bytes(size) {
             return Ok(Extended::Skipped);
         }
         let Some(old) = self.lookup_file(parent, path).await? else {
             // New here, or renamed: the blame follows another file.
             return Ok(Extended::Skipped);
         };
+        if limits.too_many_bytes(old.size) {
+            return Ok(Extended::Skipped);
+        }
         let Some((_, (_, lines))) = self.newest_changer_blame(parent, path).await? else {
             return Ok(Extended::Missed);
         };
@@ -222,6 +228,12 @@ impl Repo {
             // A request's blame fails on a version that is not UTF-8.
             return Ok(Extended::Skipped);
         };
+        let past = |size: u64, text: &str| {
+            limits.needs_count(size) && limits.too_many_lines(text).is_some()
+        };
+        if past(old.size, &old_text) || past(size, &new_text) {
+            return Ok(Extended::Skipped);
+        }
         if split_lines(&old_text).count() != lines.len() {
             return Err(leep_core::Error::Storage(format!(
                 "cached blame of {path} at the newest changer below {parent} does not match its file"

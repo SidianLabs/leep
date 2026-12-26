@@ -4493,3 +4493,29 @@ fn a_request_on_the_conflicted_change_closes_when_its_resolution_lands() {
     }
     panic!("the request on the conflicted changeset stayed open");
 }
+
+/// A blame that stopped at a version past the server's blame limits says
+/// so above its lines, and is not an error.
+#[test]
+fn a_blame_that_stopped_short_says_so() {
+    let s = Server::new(config(&serve(leep_server::router(
+        common::repo().with_blame_limits(1 << 20, 3),
+    ))));
+    for content in ["a\n", "a\nb\nc\nd\n", "a\nb\nc\n"] {
+        commit(
+            &s,
+            json!({ "message": "edit", "changes": [{ "path": "f", "content": content }] }),
+        );
+    }
+    let big = data(&call(&s, "leep_log", json!({})))["entries"][1]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let b = call(&s, "leep_blame", json!({ "path": "f" }));
+    assert_eq!(b["isError"], false, "{}", text(&b));
+    let t = text(&b);
+    assert!(
+        t.contains("note: blame is incomplete (too_large)") && t.contains(&big[..12]),
+        "{t}"
+    );
+}

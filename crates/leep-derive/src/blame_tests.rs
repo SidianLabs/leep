@@ -1303,9 +1303,13 @@ async fn repeated_blames_past_the_walk_limit_make_progress() {
             .unwrap();
         if run.complete {
             assert_eq!(run.blame, want);
+            assert_eq!(run.cut, None);
             assert!(stored.is_some());
             break;
         }
+        let cut = run.cut.as_ref().expect("an incomplete blame says where");
+        assert_eq!(cut.reason, "walk_limit");
+        assert!(!cut.at.is_empty() && cut.at.windows(2).all(|w| w[0] < w[1]));
         assert!(stored.is_none(), "an incomplete blame was cached");
         let wrong = on_merges(&run.blame);
         assert!(
@@ -2505,4 +2509,299 @@ fn repo_in_memory() -> Repo {
         Arc::new(MemoryBlobStore::new()),
         Arc::new(MemoryMetaStore::new()),
     )
+}
+
+/// Which of the blame limits a test is at or past.
+#[derive(Clone, Copy, Debug)]
+enum Limit {
+    Bytes,
+    Lines,
+}
+
+/// The first version in the limit tests: three lines, two of them long so
+/// a rename of a version made from it is found by similarity.
+const ORIGIN: &str =
+    "x\nshared line alpha, long enough to matter\nshared line beta, long as well\n";
+
+/// Limits for `limit`: the other one far away. A version of [`deep`] is
+/// exactly at them, or one past.
+fn small_limits(limit: Limit) -> crate::blame::BlameLimits {
+    match limit {
+        Limit::Bytes => crate::blame::BlameLimits {
+            bytes: ORIGIN.len() as u64 + 12,
+            lines: 1 << 20,
+        },
+        Limit::Lines => crate::blame::BlameLimits {
+            bytes: 1 << 20,
+            lines: 5,
+        },
+    }
+}
+
+/// [`ORIGIN`] and a line `z` (the version made from it in the tests), and
+/// padding to exactly at the limit, or one past it.
+fn deep(limit: Limit, past: bool) -> String {
+    let pad = match (limit, past) {
+        (Limit::Bytes, false) => format!("{}\n", "d".repeat(9)),
+        (Limit::Bytes, true) => format!("{}\n", "d".repeat(10)),
+        (Limit::Lines, false) => "d\n".to_string(),
+        (Limit::Lines, true) => "d\nd\n".to_string(),
+    };
+    format!("{ORIGIN}z\n{pad}")
+}
+
+/// Within the limits, made from [`deep`] by dropping its padding.
+fn above() -> String {
+    format!("{ORIGIN}z\n")
+}
+
+fn with_limits(r: &Repo, limit: Limit) -> Repo {
+    let mut r = r.clone();
+    r.blame_limits = small_limits(limit);
+    r.blame_checkpoint_every = 1;
+    r
+}
+
+async fn has_row(r: &Repo, at: ChangesetId, path: &str) -> bool {
+    r.meta()
+        .get_derived(crate::blame::KIND, &crate::blame::cache_key(at, &rp(path)))
+        .await
+        .unwrap()
+        .is_some()
+}
+
+/// The test limits hold exactly: a version at them is blamed, one past
+/// them is refused with a message naming the file, how large it is and
+/// the limit.
+#[tokio::test]
+async fn a_version_past_the_limits_is_refused_at_the_top() {
+    for limit in [Limit::Bytes, Limit::Lines] {
+        for past in [false, true] {
+            let r = with_limits(&repo_in_memory(), limit);
+            let c0 = commit(&r, &[], &[("f", Some(ORIGIN))]).await;
+            let text = deep(limit, past);
+            let c1 = commit(&r, &[c0], &[("f", Some(&text))]).await;
+            let got = r.blame(c1, &rp("f")).await;
+            if !past {
+                let b = got.unwrap();
+                assert_eq!(b.lines.len(), text.lines().count(), "{limit:?}");
+                assert_eq!(b.cut, None);
+                continue;
+            }
+            let Err(Error::Invalid(m)) = got else {
+                panic!("{limit:?}: {got:?}");
+            };
+            let l = small_limits(limit);
+            let want = match limit {
+                Limit::Bytes => format!(
+                    "is {} bytes, past the blame limit of {} bytes",
+                    text.len(),
+                    l.bytes
+                ),
+                Limit::Lines => format!(
+                    "has {} lines, past the blame limit of {} lines",
+                    text.lines().count(),
+                    l.lines
+                ),
+            };
+            assert!(m.starts_with("f at ") && m.ends_with(&want), "{m}");
+            assert!(!has_row(&r, c1, "f").await);
+        }
+    }
+}
+
+/// A blame cached before the limits were lowered is still the answer, at
+/// the changeset it was cached at and above its newest changer.
+#[tokio::test]
+async fn a_cached_blame_past_the_limits_is_served() {
+    for limit in [Limit::Bytes, Limit::Lines] {
+        let r = repo_in_memory();
+        let c0 = commit(&r, &[], &[("f", Some(ORIGIN))]).await;
+        let c1 = commit(&r, &[c0], &[("f", Some(&deep(limit, true)))]).await;
+        let c2 = commit(&r, &[c1], &[("g", Some("g\n"))]).await;
+        let want = r.blame(c1, &rp("f")).await.unwrap();
+        assert_eq!(want.cut, None);
+        let small = with_limits(&r, limit);
+        assert_eq!(small.blame(c1, &rp("f")).await.unwrap(), want, "{limit:?}");
+        let above = small.blame(c2, &rp("f")).await.unwrap();
+        assert_eq!(above.lines, want.lines, "{limit:?}");
+        // Not cached anywhere: refused.
+        let c3 = commit(
+            &r,
+            &[c2],
+            &[("f", Some(&format!("{}q\n", deep(limit, true))))],
+        )
+        .await;
+        assert!(matches!(
+            small.blame(c3, &rp("f")).await,
+            Err(Error::Invalid(_))
+        ));
+    }
+}
+
+/// How the version at or past the limits is reached from the one blamed.
+#[derive(Clone, Copy, Debug)]
+enum Reach {
+    FirstParent,
+    Rename,
+    MergeSide,
+}
+
+/// A version at the limits deeper in the history is followed; one past
+/// them is not compared with anything, so the lines that came from it stay
+/// credited to the version made from it, the answer says where it stopped,
+/// and nothing that depends on it is cached: not the top, not the version
+/// past the limits as a checkpoint or a walk's start.
+#[tokio::test]
+async fn a_version_past_the_limits_further_down_is_not_followed() {
+    for limit in [Limit::Bytes, Limit::Lines] {
+        for reach in [Reach::FirstParent, Reach::Rename, Reach::MergeSide] {
+            for past in [false, true] {
+                let what = format!("{limit:?} {reach:?} past {past}");
+                let r = with_limits(&repo_in_memory(), limit);
+                let big = deep(limit, past);
+                let (c0, c1, top, path) = match reach {
+                    Reach::FirstParent => {
+                        let c0 = commit(&r, &[], &[("f", Some(ORIGIN))]).await;
+                        let c1 = commit(&r, &[c0], &[("f", Some(&big))]).await;
+                        let c2 = commit(&r, &[c1], &[("f", Some(&above()))]).await;
+                        (c0, c1, c2, "f")
+                    }
+                    Reach::Rename => {
+                        let c0 = commit(&r, &[], &[("old", Some(ORIGIN))]).await;
+                        let c1 = commit(&r, &[c0], &[("old", Some(&big))]).await;
+                        let c2 = commit(&r, &[c1], &[("old", None), ("new", Some(&above()))]).await;
+                        (c0, c1, c2, "new")
+                    }
+                    Reach::MergeSide => {
+                        let c0 = commit(&r, &[], &[("f", Some(ORIGIN))]).await;
+                        let side = commit(&r, &[c0], &[("f", Some(&big))]).await;
+                        let main = commit(&r, &[c0], &[("g", Some("g\n"))]).await;
+                        let m = commit(&r, &[main, side], &[("f", Some(&above()))]).await;
+                        (c0, side, m, "f")
+                    }
+                };
+                let run = r
+                    .blame_run(
+                        top,
+                        &rp(path),
+                        None,
+                        true,
+                        crate::blame_follow::FOLLOW_WALKS,
+                    )
+                    .await
+                    .unwrap();
+                let lines: Vec<(&str, ChangesetId)> = run
+                    .blame
+                    .1
+                    .iter()
+                    .map(|l| (l.text.as_str(), l.changeset))
+                    .collect();
+                let first = if past && !matches!(reach, Reach::MergeSide) {
+                    top
+                } else {
+                    c0
+                };
+                let z = if past { top } else { c1 };
+                assert_eq!(lines[0], ("x", first), "{what}");
+                assert_eq!(lines[3], ("z", z), "{what}");
+                assert_eq!(run.complete, !past, "{what}");
+                if past {
+                    let cut = run.cut.expect(&what);
+                    assert_eq!(cut.reason, "too_large", "{what}");
+                    assert_eq!(cut.at, [c1], "{what}");
+                    assert!(!has_row(&r, top, path).await, "{what}");
+                    assert!(!has_row(&r, c1, "f").await, "{what}");
+                    assert!(!has_row(&r, c1, "old").await, "{what}");
+                    // The same answer again, and through the API.
+                    let again = r.blame(top, &rp(path)).await.unwrap();
+                    assert_eq!(again.lines, run.blame.1, "{what}");
+                    assert_eq!(again.cut.as_ref().map(|c| &c.at), Some(&vec![c1]));
+                } else {
+                    assert_eq!(run.cut, None, "{what}");
+                    assert!(has_row(&r, top, path).await, "{what}");
+                }
+            }
+        }
+    }
+}
+
+/// Several cuts report one reason, `too_large` over `walk_limit`, and its
+/// changesets sorted, whatever the order of the walks and windows.
+#[tokio::test]
+async fn several_cuts_are_reported_the_same_on_every_run() {
+    let r = repo_in_memory();
+    let limit = Limit::Bytes;
+    let c0 = commit(&r, &[], &[("f", Some(ORIGIN))]).await;
+    let mut parents = vec![commit(&r, &[c0], &[("g", Some("g\n"))]).await];
+    let mut large = Vec::new();
+    for k in 0..6 {
+        let text = if k % 2 == 0 {
+            format!("{}{k}\n", deep(limit, true))
+        } else {
+            format!("{ORIGIN}side {k}\n")
+        };
+        let side = commit(&r, &[c0], &[("f", Some(&text))]).await;
+        if k % 2 == 0 {
+            large.push(side);
+        }
+        parents.push(side);
+    }
+    large.sort();
+    let m = commit(&r, &parents, &[("f", Some(&above()))]).await;
+    for limits in replay_limits() {
+        let mut lr = with_limits(&r, limit);
+        lr.blame_replay = limits;
+        // One walk: two of the three small sides are not walked either.
+        let run = lr.blame_run(m, &rp("f"), None, false, 1).await.unwrap();
+        let cut = run.cut.unwrap();
+        assert_eq!((cut.reason.as_str(), &cut.at), ("too_large", &large));
+        // Without the large ones, the walk bound is reported.
+        let mut lr = lr.clone();
+        lr.blame_limits = crate::blame::BlameLimits::default();
+        let run = lr.blame_run(m, &rp("f"), None, false, 1).await.unwrap();
+        let cut = run.cut.unwrap();
+        assert_eq!(cut.reason, "walk_limit");
+        assert_eq!(cut.at.len(), 5);
+        assert!(cut.at.windows(2).all(|w| w[0] < w[1]));
+    }
+}
+
+/// The warmer leaves no row where a request would not: for a version past
+/// the limits, or one made from such a version; and it extends through a
+/// version at them as a request would.
+#[tokio::test]
+async fn the_warmer_follows_the_blame_limits() {
+    for limit in [Limit::Bytes, Limit::Lines] {
+        let r = with_limits(&repo_in_memory(), limit);
+        let root = commit(&r, &[], &[("f", Some(ORIGIN)), ("g", Some("g\n"))]).await;
+        r.meta().cas_ref("main", None, Some(root)).await.unwrap();
+        let (mut w, mut b) = warmers(&r);
+        warm_pass(&mut w, &mut b).await;
+        r.blame(root, &rp("f")).await.unwrap();
+        let mut head = root;
+        for (text, written) in [
+            (deep(limit, false), true),
+            (deep(limit, true), false),
+            (above(), false),
+        ] {
+            let next = commit(&r, &[head], &[("f", Some(&text))]).await;
+            r.meta()
+                .cas_ref("main", Some(head), Some(next))
+                .await
+                .unwrap();
+            head = next;
+            let report = warm_pass(&mut w, &mut b).await;
+            assert_eq!(report.written, written as usize, "{limit:?} {text:?}");
+            assert_eq!(has_row(&r, head, "f").await, written, "{limit:?}");
+            if written {
+                let (cold, _) = r.blame_walk_in(head, &rp("f"), None, false).await.unwrap();
+                let row = r.blame(head, &rp("f")).await.unwrap();
+                assert_eq!(row.lines, cold.1, "{limit:?}");
+            }
+        }
+        let b = r.blame(head, &rp("f")).await.unwrap();
+        assert_eq!(b.cut.map(|c| c.reason), Some("too_large".into()));
+        assert!(!has_row(&r, head, "f").await);
+    }
 }
