@@ -211,3 +211,36 @@ fn sync_and_stash_apply_stops_count_too() {
     let v = leep.stopped(c.path(), &["stash", "apply"]);
     assert_eq!(v["conflicted_count"], 1, "{v}");
 }
+
+#[test]
+fn a_file_whose_markers_were_removed_by_hand_is_not_counted() {
+    let leep = Leep::new();
+    let mock = Mock::start();
+    mock.seed(
+        None,
+        &[("a.txt", "base\n", REG), ("b.txt", "base\n", REG)],
+        &[],
+    );
+    let (a, b) = (init(&leep, &mock), init(&leep, &mock));
+    for (wc, side) in [(&a, "a"), (&b, "b")] {
+        for f in ["a.txt", "b.txt"] {
+            std::fs::write(wc.path().join(f), format!("from {side}\n")).unwrap();
+        }
+        leep.ok(wc.path(), &["commit", "-m", side]);
+    }
+    leep.ok(a.path(), &["land"]);
+    let v = leep.stopped(b.path(), &["merge", "main"]);
+    assert_eq!(v["conflicted_count"], 2, "{v}");
+    // The markers of a.txt taken out by hand, without `leep resolve`.
+    std::fs::write(b.path().join("a.txt"), "both\n").unwrap();
+    let v = leep.stopped(b.path(), &["commit", "-m", "too soon"]);
+    assert_eq!(v["error"]["conflicted_count"], 1, "{v}");
+    let st: Value = serde_json::from_str(&leep.ok(b.path(), &["--json", "status"])).unwrap();
+    let conflicted = st["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["status"] == "conflicted")
+        .count();
+    assert_eq!(conflicted, 1, "{st}");
+}

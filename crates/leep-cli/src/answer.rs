@@ -1,6 +1,6 @@
 //! `conflicted_count` on every exit 5 answer with `--json`: how many paths
-//! the working copy records as in conflict after the command, with markers
-//! or without, each once.
+//! `leep status` marks conflicted after the command
+//! ([`WorkCopy::conflicted_paths`]).
 //!
 //! A command that stops prints its answer through
 //! [`print_answer`](crate::commands::print_answer), which adds the field
@@ -39,8 +39,8 @@ pub(crate) fn take_stop_printed() -> bool {
     STOP_PRINTED.with(|c| c.replace(false))
 }
 
-/// The number of paths the working copy around the current directory
-/// records as in conflict; `None` outside a working copy or when its state
+/// The number of paths the working copy around the current directory has
+/// in conflict; `None` outside a working copy or when its state
 /// cannot be read.
 pub(crate) fn conflicted_here() -> Option<usize> {
     let root = crate::wc_lock::root_of(&std::env::current_dir().ok()?)?;

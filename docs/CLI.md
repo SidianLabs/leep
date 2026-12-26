@@ -3550,11 +3550,12 @@ there is something to resolve in the working copy:
   and `hint`; `leep --json status` shows whether conflicts wait: entries
   of `changes` with `"status": "conflicted"`.
 
-Both shapes carry `conflicted_count`, the number of paths this working
-copy records as in conflict after the command, with markers or without,
-each path once (what `leep --json status` marks `"status":
-"conflicted"`): as the last field of a stop's answer, or in the `error`
-object. 0 means there is nothing to resolve here, as after a refused
+Both shapes carry `conflicted_count`, the number of paths `leep --json
+status` would mark `"status": "conflicted"` after the command: each path
+recorded without a text merge, and each with markers that still has a
+marker line (one whose markers were removed by hand, or that was deleted,
+is not counted, as status does not list it as conflicted): as the last
+field of a stop's answer, or in the `error` object. 0 means there is nothing to resolve here, as after a refused
 `land --squash` in a clean working copy. It is absent when the command
 could not read the working copy's state, as when another `leep` holds its
 lock: then it is not known. `leep apply`'s own `unresolved` is something

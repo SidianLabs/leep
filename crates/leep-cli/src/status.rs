@@ -1115,28 +1115,18 @@ pub fn status(wc: &WorkCopy) -> Result<Status> {
             });
         }
     }
-    for path in &wc.state.unresolved {
-        match entries.iter_mut().find(|e| &e.path == path) {
+    // The same paths an exit 5 answer counts (`conflicted_count`).
+    for path in wc.conflicted_paths() {
+        match entries.iter_mut().find(|e| e.path == path) {
             Some(e) => e.change = Change::Conflicted,
-            None => entries.push(StatusEntry {
-                path: path.clone(),
-                change: Change::Conflicted,
-                now: None,
-            }),
-        }
-    }
-    for path in &wc.state.conflicts {
-        if still_conflicted(wc, path) {
-            match entries.iter_mut().find(|e| &e.path == path) {
-                Some(e) => e.change = Change::Conflicted,
-                None => {
-                    // Marker content identical to the recorded state.
-                    entries.push(StatusEntry {
-                        path: path.clone(),
-                        change: Change::Conflicted,
-                        now: None,
-                    });
-                }
+            None => {
+                // Unresolved, or marker content identical to the recorded
+                // state.
+                entries.push(StatusEntry {
+                    path: path.to_string(),
+                    change: Change::Conflicted,
+                    now: None,
+                });
             }
         }
     }
