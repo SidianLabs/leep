@@ -13,6 +13,7 @@ use leep_core::prefix::looks_like_prefix;
 use leep_core::refname::{self, is_tag, tag_ref, TAGS_PREFIX};
 use leep_core::ChangesetId;
 
+use super::log_lines::shell_word;
 use super::{print_json, Ctx};
 use crate::error::{CliError, ErrorKind, Result};
 use crate::fmt::{one_line, plural, prose_line, short};
@@ -23,13 +24,16 @@ use crate::state::{LeftBehind, WorkCopy, MAX_LEFT_BEHIND};
 #[derive(Args, Debug)]
 pub struct BranchArgs {
     /// Branch to create (or delete with `-d`/`-D`); omit to list branches.
+    /// Branches are refs on the server: creating or deleting one does it
+    /// for everyone, at once.
     pub name: Option<String>,
     /// Revision to create the branch at (default: the working copy base).
     pub rev: Option<String>,
-    /// Delete the branch if its head is already in the target ref's history.
+    /// Delete the branch on the server if its head is already in the target
+    /// ref's history.
     #[arg(short = 'd', long = "delete", conflicts_with = "force_delete")]
     pub delete: bool,
-    /// Delete the branch even if it is not merged.
+    /// Delete the branch on the server even if it is not merged.
     #[arg(short = 'D')]
     pub force_delete: bool,
     /// List the local commits a switch or checkout left on no branch, with
@@ -45,7 +49,7 @@ pub struct SwitchArgs {
     /// With `-c`: revision to create the branch at (default: the base).
     #[arg(requires = "create")]
     pub rev: Option<String>,
-    /// Create the branch first.
+    /// Create the branch first, on the server, for everyone.
     #[arg(short = 'c', long = "create")]
     pub create: bool,
 }
@@ -85,8 +89,31 @@ pub fn branch(ctx: &mut Ctx, args: &BranchArgs) -> Result<i32> {
         print_json(&serde_json::json!({ "name": name, "target": id }))?;
     } else {
         outln!("Created branch {name} at {}", short(id));
+        eprintln!("{}", created_note(name));
     }
     Ok(0)
+}
+
+/// Branches are server refs, which an agent used to git can take for local
+/// ones: a delete and a create to "move" one deletes it for everyone.
+fn created_note(name: &str) -> String {
+    format!(
+        "{name} is a ref on the server, seen by everyone; {} deletes it there",
+        delete_command(name)
+    )
+}
+
+fn deleted_note(name: &str, head: ChangesetId) -> String {
+    format!(
+        "{name} is deleted on the server, for everyone; `leep branch {} {head}` makes it again at the head it had",
+        shell_word(name)
+    )
+}
+
+/// The command that deletes `name`, quoted to paste: a ref name may hold
+/// characters a shell acts on (`$`, `&`, `;`, ...).
+fn delete_command(name: &str) -> String {
+    format!("`leep branch -d {}`", shell_word(name))
 }
 
 /// Switch, and remember a switch that failed: the target is then still the
@@ -115,6 +142,28 @@ pub fn switch(ctx: &mut Ctx, args: &SwitchArgs) -> Result<i32> {
 }
 
 fn switch_to(ctx: &mut Ctx, args: &SwitchArgs) -> Result<i32> {
+    let mut created = None;
+    let done = switch_inner(ctx, args, &mut created);
+    match (done, created) {
+        // The ref is on the server whatever went wrong after: said at once
+        // on stderr, and in the error for `--json`, which has no stderr note.
+        (Err(e), Some(at)) if ctx.json => Err(e.map_message(|m| {
+            format!(
+                "{m} (branch {} was created on the server at {}; {})",
+                args.name,
+                short(at),
+                delete_command(&args.name)
+            )
+        })),
+        (done, _) => done,
+    }
+}
+
+fn switch_inner(
+    ctx: &mut Ctx,
+    args: &SwitchArgs,
+    created: &mut Option<ChangesetId>,
+) -> Result<i32> {
     let name = args.name.as_str();
     // A branch created at the base moves no file, so uncommitted changes
     // (and conflicts not yet resolved) simply stay.
@@ -128,7 +177,15 @@ fn switch_to(ctx: &mut Ctx, args: &SwitchArgs) -> Result<i32> {
             ctx.require_clean()?;
         }
         let id = create_branch(ctx, name, at)?;
+        *created = Some(id);
         forget_restack(ctx, name);
+        // Before any file is written: if that fails, the branch exists.
+        if !ctx.json {
+            eprintln!(
+                "Created branch {name} on the server, seen by everyone; {} deletes it there",
+                delete_command(name)
+            );
+        }
         id
     } else {
         if is_tag(name) {
@@ -156,7 +213,8 @@ fn switch_to(ctx: &mut Ctx, args: &SwitchArgs) -> Result<i32> {
     if ctx.json {
         return print_json(&serde_json::json!({
             "target_ref": name, "base": head,
-            "written": stats.written, "removed": stats.removed
+            "written": stats.written, "removed": stats.removed,
+            "created": args.create,
         }))
         .map(|()| 0);
     }
@@ -482,6 +540,7 @@ fn delete_branch(ctx: &mut Ctx, name: &str, force: bool) -> Result<i32> {
             ),
             None => outln!("Deleted branch {name} (was {})", short(head)),
         }
+        eprintln!("{}", deleted_note(name, head));
     }
     Ok(0)
 }
