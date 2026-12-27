@@ -83,6 +83,8 @@ pub(crate) async fn children(
     let mut out = HashMap::new();
     let mut reads = TreeReads::new(&keys);
     while let Some(trees) = reads.ask() {
+        // Nodes in memory are read without waiting: do not hold the worker.
+        tokio::task::yield_now().await;
         let nodes = walker.read_trees_stored(trees).await?;
         reads.found(nodes.values());
         for (tree, node) in nodes {

@@ -1,11 +1,14 @@
 //! Retention of blob trigram rows (ADR 0102).
 
 use std::collections::{BTreeMap, HashSet};
+use std::future::Future;
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use leep_core::memory::{MemoryBlobStore, MemoryMetaStore};
-use leep_core::{Changeset, ChangesetId, FileKind, Hash, MetaStore, Result};
+use leep_core::{
+    BlobStore, Changeset, ChangesetId, FileKind, Hash, MetaStore, Result, TreeEntry, TreeNode,
+};
 
 use super::index::{BLOB_KIND, KEYFRAME_KIND, RETIRED_BLOB_KIND, TREE_KIND};
 use super::retention::{RetentionOptions, RetentionState};
@@ -1889,4 +1892,51 @@ async fn retention_expires_dead_filter_rows_where_segments_are_off() {
         .len();
     assert_eq!(again, old);
     assert_closed(&r, r.root_tree(ids[2]).await.unwrap(), "derived again").await;
+}
+
+/// The walks of the heads' trees and of dead filters give way before each
+/// read, though the store is in memory and answers without waiting, as the
+/// blob cache does: a walk that did not would hold its worker for as long as
+/// it takes.
+#[tokio::test]
+async fn walks_that_wait_for_nothing_give_way() {
+    let blobs = Arc::new(MemoryBlobStore::new());
+    let r = Repo::new(blobs.clone(), Arc::new(MemoryMetaStore::new()));
+    let dirs = 3000;
+    let files: Files = (0..dirs)
+        .map(|d| (format!("d{d}/f"), file(&d.to_string())))
+        .collect();
+    let head = commit_files(&r, &[], &files).await;
+    r.meta().cas_ref("main", None, Some(head)).await.unwrap();
+    async fn polls<T>(walk: impl Future<Output = T>) -> (T, usize) {
+        let mut polls = 0;
+        let mut walk = Box::pin(walk);
+        let out = std::future::poll_fn(|cx| {
+            polls += 1;
+            walk.as_mut().poll(cx)
+        })
+        .await;
+        (out, polls)
+    }
+    // At most 64 nodes a read.
+    let reads = dirs / 64;
+    let (live, n) = polls(r.content_live(None, std::time::Duration::ZERO, 0)).await;
+    assert!(live.unwrap().order(&Hash::of_blob(b"7")).is_some());
+    assert!(n > reads, "live walk: {n} polls");
+    let mut dead = HashSet::new();
+    for d in 0..dirs {
+        let entry = TreeEntry::Dir {
+            tree: Hash::of_blob(b"kept"),
+        };
+        let bytes = TreeNode {
+            entries: BTreeMap::from([(format!("dead{d}"), entry)]),
+        }
+        .encode();
+        let tree = Hash::of_object(TreeNode::KIND, &bytes);
+        blobs.put_with_hash(tree, bytes.into()).await.unwrap();
+        dead.insert(tree);
+    }
+    let (kids, n) = polls(super::filter_expiry::children(&r, &dead)).await;
+    assert_eq!(kids.unwrap().len(), dirs);
+    assert!(n > reads, "dead filters: {n} polls");
 }

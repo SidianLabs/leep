@@ -1,8 +1,10 @@
 //! Derived segments in the server (ADR 0104, 0105): a compactor pass every
 //! `--derived-segments-interval`, under a store-wide lease so one server at
 //! a time runs it, in the index lane (ADR 0073), so it draws on the index
-//! connections and never on the land path's.
+//! connections and never on the land path's, and on a blocking thread, so
+//! no part of it holds up a request ([`Passes`]).
 
+use std::future::Future;
 use std::time::Duration;
 
 use leep_core::lane::{scope, Lane};
@@ -159,13 +161,57 @@ fn record(r: &Option<PassReport>, took: Duration) {
     }
 }
 
-/// Start the task. Aborting the handle stops it. `None` for mode `off`.
-pub fn spawn(repo: Repo, schedule: Schedule) -> Option<tokio::task::JoinHandle<()>> {
+/// The running task. Dropping it stops the task at its next await.
+#[must_use = "dropping it stops the passes"]
+pub struct Passes {
+    stop: tokio::sync::oneshot::Sender<()>,
+    thread: tokio::task::JoinHandle<()>,
+}
+
+impl Passes {
+    /// Drive `work` on a blocking thread instead of a runtime worker, where
+    /// a long stretch without an await can stop every request: the worker
+    /// that waits for the sockets wakes no other when it wakes with one
+    /// task, so if that task is this one and the other workers sleep, nobody
+    /// waits for the sockets until the stretch ends. A pass has such
+    /// stretches that grow with the store (walks over every sealed key,
+    /// decoding, and reading a page of rows from a database that answers as
+    /// fast as they are read, which never uses up a task's budget), so all
+    /// of it runs here rather than each of them giving way on its own.
+    fn start(work: impl Future<Output = ()> + Send + 'static) -> Passes {
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let runtime = tokio::runtime::Handle::current();
+        let thread = tokio::task::spawn_blocking(move || {
+            runtime.block_on(async move {
+                tokio::select! {
+                    biased;
+                    _ = stopped => {}
+                    () = work => {}
+                }
+            })
+        });
+        Passes { stop, thread }
+    }
+
+    /// Stop the task and wait until it has: the pass is dropped at its next
+    /// await with what it holds (its lease lapses). A server does this before
+    /// its runtime goes: a pass still running then meets timers and
+    /// connections that fail at once, logs that it failed, and panics.
+    pub async fn stop(self) {
+        drop(self.stop);
+        // A panic was reported when it happened.
+        let _ = self.thread.await;
+    }
+}
+
+/// Start the task. `None` for mode `off`.
+#[must_use = "dropping it stops the passes"]
+pub fn spawn(repo: Repo, schedule: Schedule) -> Option<Passes> {
     if schedule.pass.mode == Mode::Off {
         return None;
     }
     describe();
-    Some(tokio::spawn(scope(Lane::Index, async move {
+    Some(Passes::start(scope(Lane::Index, async move {
         tokio::time::sleep(first_delay(&schedule)).await;
         let mut state = CompactState::default();
         loop {

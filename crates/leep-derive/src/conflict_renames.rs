@@ -11,11 +11,13 @@
 //!
 //! It runs once per answer, after the merge has decided to answer
 //! conflicts: one diff and one detection per deleting side for all such
-//! conflicts, under [`RENAME_BUDGET`], which covers every read. The budget
-//! cuts at await points only: the pairing and fingerprint steps are
-//! synchronous and, once started, finish within the rename limits. A search
-//! that fails or runs out names nothing and marks the conflicts
-//! `rename_unsearched`; it never turns the answer into an error.
+//! conflicts, under [`RENAME_BUDGET`], which covers every read and the
+//! pairing: a detection that outlasts it is dropped, and its work on the
+//! blocking pool stops at its next file, or, dropped during the setup of a
+//! diff of many entries, once that setup is done. A search that fails or
+//! runs out
+//! names nothing and marks the conflicts `rename_unsearched`; it never turns
+//! the answer into an error.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;

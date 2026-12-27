@@ -26,7 +26,14 @@
 //! candidate pairs, or more than `max_bytes` of candidate content, stage 3 is
 //! skipped and the result is marked `truncated`. This is git's rename limit
 //! with the limit expressed as a pair count: its default of 1000 means
-//! 1000 x 1000.
+//! 1000 x 1000. Stage 3 scores line by line only the pairs that share a
+//! line, through an index from line to added files (a pair sharing none
+//! scores 0, or 100 for two empty files, without it). Two more limits skip
+//! it the same way: more than `max_lines` distinct lines in the candidates
+//! (each content counted once), which bounds its memory and sorts, and more
+//! than `max_work` steps of that index (one per line shared by a deleted and
+//! an added file). Both are counted from the contents alone, so every caller
+//! gives the same answer for the same diff.
 
 use std::collections::{HashMap, VecDeque};
 
@@ -42,6 +49,15 @@ pub const DEFAULT_MAX_PAIRS: u64 = 1000 * 1000;
 pub const DEFAULT_MAX_BYTES: u64 = 256 * 1024 * 1024;
 /// Largest file compared by content, the same cap as the code search index.
 pub const MAX_SIMILARITY_BYTES: u64 = 1024 * 1024;
+/// Distinct lines of the candidates (the lines of each candidate content,
+/// counted once per content) above which similarity is skipped: they set
+/// its memory, about 50 bytes a line at most, and the size of its sorts.
+pub const DEFAULT_MAX_LINES: u64 = 4_000_000;
+/// Similarity steps (a line shared by a deleted and an added candidate,
+/// counted once per such pair of files) above which similarity is skipped.
+/// With the other limits, about a second in a release build at most; see
+/// PERFORMANCE.md.
+pub const DEFAULT_MAX_WORK: u64 = 200_000_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RenameOptions {
@@ -49,6 +65,10 @@ pub struct RenameOptions {
     pub threshold: u8,
     pub max_pairs: u64,
     pub max_bytes: u64,
+    /// See [`DEFAULT_MAX_LINES`].
+    pub max_lines: u64,
+    /// See [`DEFAULT_MAX_WORK`].
+    pub max_work: u64,
 }
 
 impl Default for RenameOptions {
@@ -57,6 +77,8 @@ impl Default for RenameOptions {
             threshold: DEFAULT_THRESHOLD,
             max_pairs: DEFAULT_MAX_PAIRS,
             max_bytes: DEFAULT_MAX_BYTES,
+            max_lines: DEFAULT_MAX_LINES,
+            max_work: DEFAULT_MAX_WORK,
         }
     }
 }
@@ -118,25 +140,28 @@ impl Fingerprint {
             .map(|l| (fnv1a(l), 1, l.len() as u32))
             .collect();
         lines.sort_unstable();
-        let mut merged: Vec<(u64, u32, u32)> = Vec::with_capacity(lines.len());
-        for (h, n, len) in lines {
-            match merged.last_mut() {
-                Some(last) if last.0 == h => last.1 += n,
-                _ => merged.push((h, n, len)),
+        // Repeats fold into the first of their run, which keeps its length.
+        lines.dedup_by(|later, first| {
+            let same = later.0 == first.0;
+            if same {
+                first.1 += later.1;
             }
-        }
+            same
+        });
+        lines.shrink_to_fit();
         Some(Fingerprint {
             total: bytes.len() as u64,
-            lines: merged,
+            lines,
         })
+    }
+
+    /// Its distinct lines, as [`RenameOptions::max_lines`] counts them.
+    pub fn distinct_lines(&self) -> u64 {
+        self.lines.len() as u64
     }
 
     /// Similarity with `other`, 0 to 100 (see the module doc).
     pub fn similarity(&self, other: &Fingerprint) -> u8 {
-        let sum = self.total + other.total;
-        if sum == 0 {
-            return 100;
-        }
         let (mut i, mut j, mut common) = (0, 0, 0u64);
         while i < self.lines.len() && j < other.lines.len() {
             let (a, b) = (self.lines[i], other.lines[j]);
@@ -150,8 +175,17 @@ impl Fingerprint {
                 }
             }
         }
-        (200 * common / sum).min(100) as u8
+        score(common, self.total + other.total)
     }
+}
+
+/// The score of two files sharing `common` bytes of lines, `sum` bytes
+/// between them.
+fn score(common: u64, sum: u64) -> u8 {
+    if sum == 0 {
+        return 100;
+    }
+    (200 * common / sum).min(100) as u8
 }
 
 /// Upper bound of the score of two files from their sizes alone: the most
@@ -174,6 +208,9 @@ pub struct RenameDetector {
     /// Indexes into `deleted` and `added` that similarity may still pair.
     open_deleted: Vec<usize>,
     open_added: Vec<usize>,
+    /// Candidate pairs and their bytes, as the limits counted them.
+    pairs: u64,
+    bytes: u64,
     truncated: bool,
 }
 
@@ -257,7 +294,20 @@ impl RenameDetector {
             renames,
             open_deleted,
             open_added,
+            pairs,
+            bytes,
             truncated,
+        }
+    }
+
+    /// Candidate pairs and their total bytes for the similarity stage; both
+    /// 0 when it is skipped. Callers use them to tell a small detection from
+    /// one worth moving off an async worker.
+    pub fn candidates(&self) -> (u64, u64) {
+        if self.open_deleted.is_empty() {
+            (0, 0)
+        } else {
+            (self.pairs, self.bytes)
         }
     }
 
@@ -276,28 +326,149 @@ impl RenameDetector {
         out
     }
 
-    /// Run the similarity stage. A file without a fingerprint (binary,
-    /// unreadable) is left unpaired.
-    pub fn finish(mut self, fingerprints: &HashMap<Hash, Fingerprint>) -> Detected {
-        let threshold = self.opts.threshold.min(100);
-        let mut scored: Vec<(u8, usize, usize)> = Vec::new();
-        for &i in &self.open_deleted {
-            let Some(fa) = fingerprints.get(&self.deleted[i].content) else {
+    /// The limit on the candidates' distinct lines, so a caller fingerprinting
+    /// them can stop once they pass it: the answer is then
+    /// [`Self::without_similarity`].
+    pub fn max_lines(&self) -> u64 {
+        self.opts.max_lines
+    }
+
+    /// The answer when a limit skips similarity: the exact renames, and
+    /// `truncated`.
+    pub fn without_similarity(mut self) -> Detected {
+        self.truncated = true;
+        self.done(Vec::new())
+    }
+
+    /// [`Self::finish`] with the fingerprints made here from `content`,
+    /// counting their lines as it goes: once they pass `max_lines` it reads
+    /// no more and answers [`Self::without_similarity`], as `finish` would,
+    /// so it never holds more lines than the limit allows.
+    pub fn finish_reading(self, mut content: impl FnMut(&Hash) -> Option<Vec<u8>>) -> Detected {
+        let mut fingerprints = HashMap::new();
+        let mut lines = 0u64;
+        for h in self.wanted() {
+            let Some(fp) = content(&h).and_then(|b| Fingerprint::of(&b)) else {
                 continue;
             };
-            for &j in &self.open_added {
-                let Some(fb) = fingerprints.get(&self.added[j].content) else {
-                    continue;
-                };
-                if best_possible(fa.total, fb.total) < threshold {
-                    continue;
+            lines += fp.distinct_lines();
+            if lines > self.opts.max_lines {
+                return self.without_similarity();
+            }
+            fingerprints.insert(h, fp);
+        }
+        self.finish(&fingerprints)
+    }
+
+    /// Run the similarity stage. A file without a fingerprint (binary,
+    /// unreadable) is left unpaired.
+    pub fn finish(self, fingerprints: &HashMap<Hash, Fingerprint>) -> Detected {
+        self.finish_unless(fingerprints, &|| false)
+            .expect("only `stop` ends it early")
+    }
+
+    /// [`Self::finish`], asking `stop` between its steps (counting lines,
+    /// gathering candidates, each of its two sorts) and before each deleted
+    /// file, so work nobody waits for any more ends soon; `None` when it said
+    /// stop. The longest stretch without a look is one of those steps: about
+    /// a tenth of a second at the limits, and a quarter of a second for one
+    /// deleted file against a million added ones (PERFORMANCE.md).
+    ///
+    /// Scores are the ones [`Fingerprint::similarity`] gives, but only pairs
+    /// that share a line are scored line by line: an index from line hash to
+    /// the added files holding it adds each shared line's weight to its
+    /// pair, and a pair sharing none scores 0 (100 for two empty files).
+    /// The distinct lines are counted first, then the index's steps; over
+    /// `max_lines` or `max_work` the stage is skipped and the result
+    /// `truncated`.
+    pub fn finish_unless(
+        mut self,
+        fingerprints: &HashMap<Hash, Fingerprint>,
+        stop: &dyn Fn() -> bool,
+    ) -> Option<Detected> {
+        let threshold = self.opts.threshold.min(100);
+        let with_fp = |files: &[FileInfo], open: &[usize]| -> Vec<(usize, &Fingerprint)> {
+            open.iter()
+                .filter_map(|&k| Some((k, fingerprints.get(&files[k].content)?)))
+                .collect()
+        };
+        let lines: u64 = self
+            .wanted()
+            .iter()
+            .filter_map(|h| fingerprints.get(h))
+            .map(Fingerprint::distinct_lines)
+            .sum();
+        if lines > self.opts.max_lines {
+            return Some(self.without_similarity());
+        }
+        if stop() {
+            return None;
+        }
+        let dels = with_fp(&self.deleted, &self.open_deleted);
+        let adds = with_fp(&self.added, &self.open_added);
+        if stop() {
+            return None;
+        }
+        let index = LineIndex::new(&adds);
+        if stop() {
+            return None;
+        }
+        let runs = index.runs(&dels);
+        let work: u64 = runs.iter().map(|&(a, b)| u64::from(b - a)).sum();
+        let mut scored: Vec<(u8, usize, usize)> = Vec::new();
+        if work > self.opts.max_work {
+            self.truncated = true;
+        } else {
+            // Files sharing no line score only against threshold 0, or 100
+            // when both are empty.
+            let empty: Vec<u32> = (0..adds.len() as u32)
+                .filter(|&k| adds[k as usize].1.total == 0)
+                .collect();
+            let mut common = vec![0u64; adds.len()];
+            let mut touched: Vec<u32> = Vec::new();
+            let mut run = runs.iter();
+            for &(i, fa) in &dels {
+                if stop() {
+                    return None;
                 }
-                let score = fa.similarity(fb);
-                if score >= threshold {
-                    scored.push((score, i, j));
+                for (&(_, ca, len), &(a, b)) in fa.lines.iter().zip(&mut run) {
+                    for &(k, cb) in &index.holders[a as usize..b as usize] {
+                        let c = &mut common[k as usize];
+                        if *c == 0 {
+                            touched.push(k);
+                        }
+                        *c += u64::from(ca.min(cb)) * u64::from(len);
+                    }
+                }
+                let mut consider = |k: u32| {
+                    let (j, fb) = adds[k as usize];
+                    if best_possible(fa.total, fb.total) < threshold {
+                        return;
+                    }
+                    let s = score(common[k as usize], fa.total + fb.total);
+                    if s >= threshold {
+                        scored.push((s, i, j));
+                    }
+                };
+                if threshold == 0 {
+                    (0..adds.len() as u32).for_each(&mut consider);
+                } else {
+                    touched.iter().copied().for_each(&mut consider);
+                    if fa.total == 0 {
+                        empty.iter().copied().for_each(&mut consider);
+                    }
+                }
+                for k in touched.drain(..) {
+                    common[k as usize] = 0;
                 }
             }
         }
+        Some(self.done(scored))
+    }
+
+    /// Take `scored` (score, deleted, added) greedily beside the exact
+    /// renames.
+    fn done(mut self, mut scored: Vec<(u8, usize, usize)>) -> Detected {
         // Inputs are sorted by path, so index order is path order.
         scored.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
         let mut used_del = vec![false; self.deleted.len()];
@@ -319,6 +490,65 @@ impl RenameDetector {
     }
 }
 
+/// The added candidates by line: each line hash with the files holding it
+/// and how often, in sorted arrays, so its cost does not depend on how the
+/// hashes fall.
+struct LineIndex {
+    /// The distinct line hashes, sorted.
+    keys: Vec<u64>,
+    /// Where each key's run of `holders` starts; one more entry, the end.
+    starts: Vec<u32>,
+    /// `(position in the added candidates, count)`, in key order.
+    holders: Vec<(u32, u32)>,
+}
+
+impl LineIndex {
+    fn new(adds: &[(usize, &Fingerprint)]) -> LineIndex {
+        let mut postings: Vec<(u64, u32, u32)> = adds
+            .iter()
+            .enumerate()
+            .flat_map(|(k, (_, fb))| fb.lines.iter().map(move |&(h, n, _)| (h, k as u32, n)))
+            .collect();
+        postings.sort_unstable();
+        let (mut keys, mut starts) = (Vec::new(), Vec::new());
+        for (at, p) in postings.iter().enumerate() {
+            if keys.last() != Some(&p.0) {
+                keys.push(p.0);
+                starts.push(at as u32);
+            }
+        }
+        starts.push(postings.len() as u32);
+        let holders = postings.into_iter().map(|(_, k, n)| (k, n)).collect();
+        LineIndex {
+            keys,
+            starts,
+            holders,
+        }
+    }
+
+    /// For every line of `dels`, in order, the range of `holders` holding
+    /// it: one sort and one merge with the keys, not a search per line.
+    fn runs(&self, dels: &[(usize, &Fingerprint)]) -> Vec<(u32, u32)> {
+        let mut lines: Vec<(u64, u32)> = dels
+            .iter()
+            .flat_map(|(_, fa)| fa.lines.iter().map(|l| l.0))
+            .zip(0u32..)
+            .collect();
+        let mut runs = vec![(0, 0); lines.len()];
+        lines.sort_unstable();
+        let mut at = 0;
+        for (h, n) in lines {
+            while at < self.keys.len() && self.keys[at] < h {
+                at += 1;
+            }
+            if self.keys.get(at) == Some(&h) {
+                runs[n as usize] = (self.starts[at], self.starts[at + 1]);
+            }
+        }
+        runs
+    }
+}
+
 /// Detect renames in one call. `content` returns a file's bytes by content
 /// hash, or `None` if unavailable; it is asked only for [`RenameDetector::wanted`]
 /// hashes, each once.
@@ -326,15 +556,9 @@ pub fn detect_renames(
     deleted: Vec<FileInfo>,
     added: Vec<FileInfo>,
     opts: RenameOptions,
-    mut content: impl FnMut(&Hash) -> Option<Vec<u8>>,
+    content: impl FnMut(&Hash) -> Option<Vec<u8>>,
 ) -> Detected {
-    let det = RenameDetector::new(deleted, added, opts);
-    let fps: HashMap<Hash, Fingerprint> = det
-        .wanted()
-        .into_iter()
-        .filter_map(|h| Some((h, Fingerprint::of(&content(&h)?)?)))
-        .collect();
-    det.finish(&fps)
+    RenameDetector::new(deleted, added, opts).finish_reading(content)
 }
 
 #[cfg(test)]
@@ -845,5 +1069,198 @@ mod tests {
             let again = detect_renames(del, add, opts, |h| bodies.get(h).cloned());
             assert_eq!(again, d, "seed {seed}");
         }
+    }
+
+    /// The similarity stage as it was before the line index: every pair
+    /// scored by [`Fingerprint::similarity`]. The index must give the same.
+    fn pairwise(mut det: RenameDetector, fps: &HashMap<Hash, Fingerprint>) -> Detected {
+        let threshold = det.opts.threshold.min(100);
+        let mut scored = Vec::new();
+        for &i in &det.open_deleted {
+            let Some(fa) = fps.get(&det.deleted[i].content) else {
+                continue;
+            };
+            for &j in &det.open_added {
+                let Some(fb) = fps.get(&det.added[j].content) else {
+                    continue;
+                };
+                if best_possible(fa.total, fb.total) < threshold {
+                    continue;
+                }
+                let s = fa.similarity(fb);
+                if s >= threshold {
+                    scored.push((s, i, j));
+                }
+            }
+        }
+        scored.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+        let mut used_del = vec![false; det.deleted.len()];
+        let mut used_add = vec![false; det.added.len()];
+        for (s, i, j) in scored {
+            if used_del[i] || used_add[j] {
+                continue;
+            }
+            (used_del[i], used_add[j]) = (true, true);
+            det.renames
+                .push(entry(&det.deleted[i], &det.added[j], s, false));
+        }
+        det.renames
+            .sort_by(|a, b| a.to.cmp(&b.to).then(a.from.cmp(&b.from)));
+        Detected {
+            renames: det.renames,
+            truncated: det.truncated,
+        }
+    }
+
+    #[test]
+    fn the_line_index_scores_as_every_pair_compared() {
+        for seed in 0..500u64 {
+            let mut rng = Rng(seed ^ 0x5eed);
+            let mut bodies: HashMap<Hash, Vec<u8>> = HashMap::new();
+            let mut side = |prefix: &str, n: u64, rng: &mut Rng| -> Vec<FileInfo> {
+                (0..n)
+                    .map(|i| {
+                        let (b, k) = if rng.below(12) == 0 {
+                            (Vec::new(), FileKind::Regular)
+                        } else {
+                            random_body(rng)
+                        };
+                        let f = file(&format!("{prefix}/f{i}"), &b, k);
+                        bodies.insert(f.content, b);
+                        f
+                    })
+                    .collect()
+            };
+            let del = side("old", rng.below(16), &mut rng);
+            let add = side("new", rng.below(16), &mut rng);
+            let opts = RenameOptions {
+                threshold: [0, 1, 30, 50, 67, 100][rng.below(6) as usize],
+                ..RenameOptions::default()
+            };
+            let det = RenameDetector::new(del.clone(), add.clone(), opts);
+            let fps: HashMap<Hash, Fingerprint> = det
+                .wanted()
+                .into_iter()
+                .filter_map(|h| Some((h, Fingerprint::of(bodies.get(&h)?)?)))
+                .collect();
+            let want = pairwise(RenameDetector::new(del, add, opts), &fps);
+            assert_eq!(det.finish(&fps), want, "seed {seed}");
+        }
+    }
+
+    #[test]
+    fn work_over_the_cap_skips_similarity_but_not_exact() {
+        let del = [reg("d0", "a\nb\n"), reg("d1", "a\nq\n")];
+        let add = [
+            reg("a0", "a\nb\nc\n"),
+            reg("a1", "a\nr\n"),
+            reg("a2", "z\n"),
+            reg("same", "a\nq\n"),
+        ];
+        // d1 pairs exactly with `same`. Left: d0 against a0, a1 and a2,
+        // where line "a" reaches a0 and a1 and line "b" reaches a0: 3 steps.
+        let at = |max_work: u64| {
+            run(
+                &del,
+                &add,
+                RenameOptions {
+                    max_work,
+                    ..RenameOptions::default()
+                },
+            )
+        };
+        let fits = at(3);
+        assert!(!fits.truncated);
+        assert_eq!(
+            pairs(&fits),
+            [("d0", "a0", 80, false), ("d1", "same", 100, true)]
+        );
+        let over = at(2);
+        assert!(over.truncated);
+        assert_eq!(pairs(&over), [("d1", "same", 100, true)]);
+    }
+
+    #[test]
+    fn distinct_lines_over_the_cap_skip_similarity_but_not_exact() {
+        // d0 has 2 distinct lines, a0 3 and a1 2; "dup" holds a1's content
+        // again, which counts once: 7 in all. d1 pairs exactly with `same`.
+        let del = [reg("d0", "a\nb\na\n"), reg("d1", "q\n")];
+        let add = [
+            reg("a0", "a\nb\nc\n"),
+            reg("a1", "a\nr\n"),
+            reg("dup", "a\nr\n"),
+            reg("same", "q\n"),
+        ];
+        let at = |max_lines: u64| {
+            run(
+                &del,
+                &add,
+                RenameOptions {
+                    max_lines,
+                    ..RenameOptions::default()
+                },
+            )
+        };
+        let fits = at(7);
+        assert!(!fits.truncated);
+        assert_eq!(fits.renames.len(), 2);
+        let over = at(6);
+        assert!(over.truncated);
+        assert_eq!(pairs(&over), [("d1", "same", 100, true)]);
+    }
+
+    #[test]
+    fn reading_stops_once_the_lines_pass_the_cap() {
+        // 20 candidates of 3 distinct lines each: 60 in all.
+        let del: Vec<_> = (0..10)
+            .map(|i| reg(&format!("d{i}"), &lines(3, &format!("d{i}"))))
+            .collect();
+        let add: Vec<_> = (0..10)
+            .map(|i| reg(&format!("a{i}"), &lines(3, &format!("a{i}"))))
+            .collect();
+        let bodies: HashMap<Hash, Vec<u8>> = del
+            .iter()
+            .chain(&add)
+            .map(|(f, b)| (f.content, b.clone()))
+            .collect();
+        let at = |max_lines: u64| {
+            let mut reads = 0;
+            let det = RenameDetector::new(
+                del.iter().map(|(f, _)| f.clone()).collect(),
+                add.iter().map(|(f, _)| f.clone()).collect(),
+                RenameOptions {
+                    max_lines,
+                    ..RenameOptions::default()
+                },
+            );
+            let out = det.finish_reading(|h| {
+                reads += 1;
+                bodies.get(h).cloned()
+            });
+            (out.truncated, reads)
+        };
+        assert_eq!(at(60), (false, 20));
+        assert_eq!(at(59), (true, 20));
+        assert_eq!(at(10), (true, 4));
+    }
+
+    #[test]
+    fn a_fingerprint_keeps_only_its_distinct_lines() {
+        let fp = Fingerprint::of(&vec![b'\n'; MAX_SIMILARITY_BYTES as usize]).unwrap();
+        assert_eq!(fp.distinct_lines(), 1);
+        assert_eq!(fp.lines.capacity(), 1);
+        assert_eq!(fp.lines[0].1, MAX_SIMILARITY_BYTES as u32);
+    }
+
+    #[test]
+    fn a_stop_ends_the_similarity_stage() {
+        let (d, a) = (reg("d", "a\nb\n"), reg("a", "a\nb\nc\n"));
+        let det = RenameDetector::new(vec![d.0], vec![a.0], RenameOptions::default());
+        let fps: HashMap<Hash, Fingerprint> = [&d.1, &a.1]
+            .into_iter()
+            .map(|b| (Hash::of_blob(b), Fingerprint::of(b).unwrap()))
+            .collect();
+        assert_eq!(det.candidates(), (1, 10));
+        assert!(det.finish_unless(&fps, &|| true).is_none());
     }
 }
