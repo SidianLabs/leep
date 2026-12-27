@@ -2761,6 +2761,9 @@ pub enum Gateway {
     /// Pass every request on but `GET /v1/ready`, which gets this page: a
     /// proxy that does not route the path.
     ReadyNotRouted(GatewayPage),
+    /// Answer `POST /v1/rebase` with this page and pass the rest on, as a
+    /// proxy that routes only some paths.
+    RebasePage(GatewayPage),
     /// Pass every request on but `POST /v1/land`, which gets this page and
     /// is not carried out: a gateway whose rule for writes refuses it.
     LandPage(GatewayPage),
@@ -2902,6 +2905,12 @@ async fn gateway(
         Some(Gateway::MissingPage(_)) => next.run(req).await,
         Some(Gateway::ReadyNotRouted(p)) if req.uri().path() == "/v1/ready" => gateway_page(&p, id),
         Some(Gateway::ReadyNotRouted(_)) => next.run(req).await,
+        Some(Gateway::RebasePage(p))
+            if req.method() == axum::http::Method::POST && req.uri().path() == "/v1/rebase" =>
+        {
+            gateway_page(&p, id)
+        }
+        Some(Gateway::RebasePage(_)) => next.run(req).await,
         Some(Gateway::LandPage(p)) if land => gateway_page(&p, id),
         Some(Gateway::LandPage(_)) => next.run(req).await,
         Some(Gateway::LandThen(first, then)) if land => {

@@ -2490,7 +2490,15 @@ fn an_interrupted_checkout_blocks_status_and_commit_until_rerun() {
     interrupted(leep_cli::commands::status::run(&ctx).unwrap_err());
     write(&ctx, "d.txt", "edited\n");
     interrupted(commit::run(&mut ctx, &commit_args("would revert upstream")).unwrap_err());
-    interrupted(sync(&mut ctx, &SyncArgs::default()).unwrap_err());
+    // A sync finishes the checkout first, and stops before writing over
+    // the file edited since.
+    let m = sync(&mut ctx, &SyncArgs::default())
+        .unwrap_err()
+        .to_string();
+    assert!(
+        m.contains("d.txt has local changes that finishing the interrupted checkout"),
+        "{m}"
+    );
     let rerun = CheckoutArgs {
         rev: to.to_string(),
         prefixes: vec![],

@@ -217,6 +217,24 @@ pub fn discarded_lines(paths: &[String]) -> Vec<String> {
     out
 }
 
+/// How many paths a refusal names before it counts the rest.
+pub const PATHS_SHOWN: usize = 10;
+
+/// At most [`PATHS_SHOWN`] of `paths`, escaped and joined, then how many
+/// more there are: a refusal that every command gives stays readable for a
+/// write of thousands of files.
+pub fn few<S: AsRef<str>>(paths: &[S]) -> String {
+    let shown: Vec<String> = paths
+        .iter()
+        .take(PATHS_SHOWN)
+        .map(|p| one_line(p.as_ref()))
+        .collect();
+    match paths.len().saturating_sub(shown.len()) {
+        0 => shown.join(", "),
+        n => format!("{} and {n} more", shown.join(", ")),
+    }
+}
+
 /// `1 file`, `2 files`.
 pub fn plural(n: usize, noun: &str) -> String {
     format!("{n} {noun}{}", if n == 1 { "" } else { "s" })
