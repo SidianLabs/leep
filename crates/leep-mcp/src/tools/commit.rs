@@ -25,6 +25,110 @@ use crate::Server;
 
 /// Per-side cap for text shown in a conflict report.
 const MAX_CONFLICT_TEXT: usize = 64 * 1024;
+
+/// What a conflict report may return, so an agent's context does not pay
+/// for every conflicting file in full.
+#[derive(Clone, Copy, Debug)]
+pub struct ReportLimits {
+    /// Bytes of file text (the sides and the merge with markers) of the
+    /// whole report. A conflict whose text does not fit is still named,
+    /// with its sizes, and its sides are read with `leep_read_file`.
+    pub text: usize,
+    /// Conflicting paths named, in a report and in the refusal of
+    /// `leep_resolve_and_land` that names the paths still unresolved.
+    pub named: usize,
+}
+
+impl Default for ReportLimits {
+    fn default() -> Self {
+        ReportLimits {
+            text: 512 * 1024,
+            named: 1_000,
+        }
+    }
+}
+
+/// A conflict report's parts, bounded by [`ReportLimits`].
+pub(super) struct Report {
+    /// The conflicts named, each with its sides' text unless `text_left_out`.
+    pub items: Vec<Value>,
+    /// Hidden characters in the text returned (and only there).
+    pub found: Vec<super::hidden::Found>,
+    /// At most `MAX_CLEAN_LISTED` of the cleanly merged paths.
+    pub clean_paths: Vec<Value>,
+    pub clean_count: usize,
+    /// Conflicts named without their text.
+    pub left_out: usize,
+    /// Conflicts past the names limit, only counted.
+    pub unnamed: usize,
+    /// Where `leep_read_file` reads each side, when some text was left out.
+    pub read_sides: Option<Value>,
+}
+
+/// Cleanly merged paths a report lists; the rest are counted. A merge of
+/// the default ref brings in everyone's work.
+pub(super) const MAX_CLEAN_LISTED: usize = 200;
+
+impl Report {
+    /// The report's counts of what it cut, added to `v` (none for a report
+    /// that cut nothing, which stays as it was), and the guidance that
+    /// says how to get the rest. `cli` is how to do it in a working copy.
+    pub(super) fn limits_said(
+        &self,
+        v: &mut Value,
+        total: usize,
+        limits: ReportLimits,
+        cli: &str,
+    ) -> Option<String> {
+        if self.clean_count > MAX_CLEAN_LISTED {
+            v["clean_count"] = json!(self.clean_count);
+        }
+        if self.left_out == 0 && self.unnamed == 0 {
+            return None;
+        }
+        v["conflict_count"] = json!(total);
+        let mut said = Vec::new();
+        if let Some(r) = &self.read_sides {
+            v["read_sides"] = r.clone();
+            said.push(format!(
+                "To keep this answer small, the text of {} conflicting paths was left out: each \
+                 has `text_left_out` and its sides' sizes, and no merge with markers. Read a side \
+                 with leep_read_file, `path` the conflict's path and `rev` that side's revision in \
+                 `read_sides` (if `base` is null, leep_merge_base of `ours` and `theirs` gives \
+                 it). The hidden character notice covers only the text returned here.",
+                self.left_out
+            ));
+        }
+        if self.unnamed > 0 {
+            v["conflicts_not_named"] = json!(self.unnamed);
+            said.push(format!(
+                "Only the first {named} of the {total} conflicting paths are named, in path \
+                 order; {rest} more are counted in `conflicts_not_named`. Resolve the ones named \
+                 and call leep_resolve_and_land: it refuses, naming in path order up to {named} \
+                 paths that still have no resolution, with their sizes. Call it again with all \
+                 your resolutions so far plus those, until it lands. A change with this many \
+                 conflicts is better split into smaller changes, or merged with the CLI in a \
+                 working copy: {cli}.",
+                named = limits.named,
+                rest = self.unnamed,
+            ));
+        }
+        Some(said.join(" "))
+    }
+
+    /// The hidden character notice for the text returned, saying that text
+    /// left out was not looked at.
+    pub(super) fn notice(&self) -> Option<String> {
+        let n = super::hidden::notice(&self.found)?;
+        Some(match self.left_out {
+            0 => n,
+            _ => format!(
+                "{n}\n(Only the text returned was looked at; the text left out of this report \
+                 (`text_left_out`) was not.)"
+            ),
+        })
+    }
+}
 /// Ref log pages read, at most, to find which changeset a land id landed
 /// when the server's refusal does not name it.
 const RECORD_SCAN_PAGES: usize = 10;
@@ -993,25 +1097,58 @@ impl Server {
     /// The parts of a conflict report every tool shares: each conflict's
     /// sides as text (capped), with where to start a moved file from (the
     /// revisions of the `ours` and `theirs` sides), the hidden text found in
-    /// them, and the paths that merged cleanly.
-    #[allow(clippy::type_complexity)]
+    /// them, and the paths that merged cleanly. Bounded by the server's
+    /// [`ReportLimits`]: a conflict whose text does not fit the budget is
+    /// named with its sizes and `text_left_out`, and past the names limit
+    /// the first ones in path order are named and the rest counted. A small
+    /// report is as it was before the limits.
     pub(super) fn conflict_items(
         &self,
         conflicts: &[Conflict],
         clean: &BTreeMap<RepoPath, FileChange>,
         ours_at: ChangesetId,
         theirs_at: ChangesetId,
-    ) -> Result<(Vec<Value>, Vec<super::hidden::Found>, Vec<Value>), ToolError> {
+    ) -> Result<Report, ToolError> {
+        let limits = self.report_limits;
         let conflicted: BTreeSet<&RepoPath> = conflicts.iter().map(|c| &c.path).collect();
+        // Past the limit, the first in path order: the order in which the
+        // refusal of leep_resolve_and_land names the rest.
+        let mut named: Vec<&Conflict> = conflicts.iter().collect();
+        if named.len() > limits.named {
+            named.sort_by(|a, b| a.path.cmp(&b.path));
+            named.truncate(limits.named);
+        }
         let mut items = Vec::new();
-        for c in conflicts {
-            let mut item = json!({
-                "path": c.path.to_string(),
-                "base": self.side_view(c.base.as_ref())?,
-                "ours": self.side_view(c.ours.as_ref())?,
-                "theirs": self.side_view(c.theirs.as_ref())?,
-                "merged_with_markers": c.merged_with_markers,
-            });
+        let mut used = 0usize;
+        let mut left_out = 0usize;
+        for c in &named {
+            // What its text would take, from the sizes alone, so the sides
+            // of a conflict left out are not read at all.
+            let cost: usize = [&c.base, &c.ours, &c.theirs]
+                .iter()
+                .filter_map(|f| f.as_ref())
+                .map(|f| (f.size as usize).min(MAX_CONFLICT_TEXT))
+                .sum::<usize>()
+                + c.merged_with_markers.as_ref().map_or(0, String::len);
+            let mut item = if used + cost <= limits.text {
+                used += cost;
+                json!({
+                    "path": c.path.to_string(),
+                    "base": self.side_view(c.base.as_ref())?,
+                    "ours": self.side_view(c.ours.as_ref())?,
+                    "theirs": self.side_view(c.theirs.as_ref())?,
+                    "merged_with_markers": c.merged_with_markers,
+                })
+            } else {
+                left_out += 1;
+                json!({
+                    "path": c.path.to_string(),
+                    "base": side_shape(c.base.as_ref()),
+                    "ours": side_shape(c.ours.as_ref()),
+                    "theirs": side_shape(c.theirs.as_ref()),
+                    "text_left_out": true,
+                })
+            };
             // Where the deleting side moved the file (ADR 0147).
             if let Some(r) = &c.renamed {
                 item["renamed"] = json!(r);
@@ -1035,8 +1172,10 @@ impl Server {
                 found.extend(super::hidden::scan_labelled(&format!("{path} (merged)"), m));
             }
         }
+        let clean_count = clean.len();
         let clean_paths: Vec<Value> = clean
             .iter()
+            .take(MAX_CLEAN_LISTED)
             .map(|(p, ch)| {
                 json!({
                     "path": p.to_string(),
@@ -1044,7 +1183,30 @@ impl Server {
                 })
             })
             .collect();
-        Ok((items, found, clean_paths))
+        let read_sides = (left_out > 0).then(|| {
+            // The base as the merge took it; without it, the agent asks
+            // leep_merge_base, so the report still names the way.
+            let base = self
+                .client
+                .merge_base(&ours_at, &theirs_at)
+                .ok()
+                .and_then(|m| m.base);
+            json!({
+                "tool": "leep_read_file",
+                "ours": ours_at.to_string(),
+                "theirs": theirs_at.to_string(),
+                "base": base.map(|b| b.to_string()),
+            })
+        });
+        Ok(Report {
+            items,
+            found,
+            clean_paths,
+            clean_count,
+            left_out,
+            unnamed: conflicts.len() - named.len(),
+            read_sides,
+        })
     }
 
     fn conflict_report(
@@ -1059,7 +1221,7 @@ impl Server {
         // The fields keep the merge's names, where `ours` is the ref and
         // `theirs` the agent's own change; the report says so in words.
         let sides = sides_text(target_ref, onto);
-        let (items, found, clean_paths) = self.conflict_items(conflicts, clean, onto, created)?;
+        let report = self.conflict_items(conflicts, clean, onto, created)?;
         let conflicted: BTreeSet<&RepoPath> = conflicts.iter().map(|c| &c.path).collect();
         let guidance = if conflicts.is_empty() {
             format!(
@@ -1086,31 +1248,39 @@ impl Server {
              change, keeping {target_ref}'s edits to any of them."
             )
         };
-        let guidance = match rename_guidance(conflicts, &conflicted, false) {
+        let mut guidance = match rename_guidance(conflicts, &conflicted, false) {
             Some(rules) => format!("{guidance} {rules}"),
             None => guidance,
         };
-        let v = json!({
+        let cli = format!(
+            "in a new directory, `leep init DIR`, then in it `leep switch {target_ref}` and \
+             `leep merge {created}`, edit each file with conflict markers, `leep resolve PATH`, \
+             `leep commit -m MESSAGE` and `leep land`"
+        );
+        let mut v = json!({
             "status": "conflict",
             "conflict_id": conflict_id,
             "target_ref": target_ref,
             "onto": onto.to_string(),
             "changeset": created.to_string(),
-            "conflicts": items,
-            "clean_paths": clean_paths,
-            "guidance": guidance,
+            "conflicts": report.items,
+            "clean_paths": report.clean_paths,
         });
-        let mut v = v;
+        if let Some(more) = report.limits_said(&mut v, conflicts.len(), self.report_limits, &cli) {
+            guidance = format!("{guidance} {more}");
+        }
+        v["guidance"] = json!(guidance);
         if conflicts.is_empty() {
             v["whole_stack"] = json!(true);
         } else {
             v["sides"] = json!(sides);
         }
-        let mut out = ToolOutput::json(v).with_item(super::hidden::notice(&found));
+        let found = &report.found;
+        let mut out = ToolOutput::json(v).with_item(report.notice());
         // For clients that read only `structuredContent`; not in the text,
         // which stays the report as it was.
         if let (Some(s), false) = (out.structured.as_mut(), found.is_empty()) {
-            s["hidden"] = json!(super::hidden::notice_lines(&found));
+            s["hidden"] = json!(super::hidden::notice_lines(found));
         }
         out.is_error = true;
         out.text = if conflicts.is_empty() {
@@ -1137,6 +1307,16 @@ impl Server {
                 json!({ "text": shown, "size": f.size, "truncated": cut })
             }
         })
+    }
+}
+
+/// One side of a conflict whose text was left out: its size, and its kind
+/// when it is not a regular file; absent is `null`.
+fn side_shape(f: Option<&FileInfo>) -> Value {
+    match f {
+        None => Value::Null,
+        Some(f) if f.kind == FileKind::Regular => json!({ "size": f.size }),
+        Some(f) => json!({ "size": f.size, "kind": f.kind }),
     }
 }
 
