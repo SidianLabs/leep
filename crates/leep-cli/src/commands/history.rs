@@ -684,17 +684,18 @@ pub fn cat(r: &Remote, args: &CatArgs) -> Result<i32> {
 /// The changeset and path `leep cat` reads: `REV PATH`, or `REV:PATH` as
 /// one argument. The whole argument is tried as a revision first (a ref
 /// older than the rule that forbids `:` in names keeps working), and split
-/// at its first `:` only when the server knows no such revision, so a path
-/// may hold a colon and a revision cannot.
+/// at its first `:` only when the server says it names no revision (404)
+/// or is no well-formed one (400, as `main~1:PATH` or `main:a~b` are), so
+/// a path may hold a colon and a revision cannot. Any other error stops.
 fn cat_target(
     r: &Remote,
     rev: &str,
     path: Option<&str>,
 ) -> Result<(leep_core::ChangesetId, String)> {
-    let not_found = |e: &CliError| e.kind() == ErrorKind::NotFound;
+    let not_one = |e: &CliError| e.kind() == ErrorKind::NotFound || e.http_status() == Some(400);
     if let Some(path) = path {
         return match r.resolve(rev) {
-            Err(e) if not_found(&e) && rev.contains(':') => Err(e.with_hint(format!(
+            Err(e) if not_one(&e) && rev.contains(':') => Err(e.with_hint(format!(
                 "REV:PATH is one argument, read only when it is alone: `leep cat {}` or \
                  `leep cat REV PATH`",
                 one_line(rev)
@@ -712,20 +713,26 @@ fn cat_target(
             ),
         ));
     };
-    match r.resolve(rev) {
-        Ok(id) => {
-            return Err(CliError::new(
-                ErrorKind::Usage,
-                format!(
-                    "{} is a revision, so leep cat needs a path after it: `leep cat {} PATH`",
-                    one_line(rev),
-                    one_line(rev)
-                ),
-            )
-            .with_hint(format!("it is {}", short(id))))
+    // `@` with a suffix is resolved here, not by the server, and is never
+    // a ref name: one that does not parse is not a revision, even outside
+    // a working copy, where asking would say there is no base.
+    let local = leep_core::revision::split(rev).0 == "@";
+    if !(local && leep_core::revision::parse(rev).is_err()) {
+        match r.resolve(rev) {
+            Ok(id) => {
+                return Err(CliError::new(
+                    ErrorKind::Usage,
+                    format!(
+                        "{} is a revision, so leep cat needs a path after it: `leep cat {} PATH`",
+                        one_line(rev),
+                        one_line(rev)
+                    ),
+                )
+                .with_hint(format!("it is {}", short(id))))
+            }
+            Err(e) if !not_one(&e) => return Err(e),
+            Err(_) => {}
         }
-        Err(e) if !not_found(&e) => return Err(e),
-        Err(_) => {}
     }
     if at.is_empty() {
         return Err(CliError::user(format!(

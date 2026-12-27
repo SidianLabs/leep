@@ -1212,8 +1212,11 @@ against the first parent, so a merge shows what it brought onto it.
 `leep cat REV PATH` prints a file as it is at a revision, and so does
 `leep cat REV:PATH`, as git writes it. The one argument is first tried as
 a revision, so a ref named before `:` was forbidden in names still works,
-and only a revision the server does not know is split, at its first `:`:
-`main:a:b.txt` is `a:b.txt` at `main`. The path is repository-relative in
+and only one the server does not know, or refuses as no well-formed
+revision (`main~1:a.txt`, or `main:x~y` with `~`, `^` or `@{` in the
+path), is split, at its first `:`: `main:a:b.txt` is `a:b.txt` at
+`main`, and `main~1:a.txt` is `a.txt` at `main~1`. A revision before the
+colon that is wrong gives its own error, as `leep cat REV PATH` would. The path is repository-relative in
 both forms, and a path missing at the revision gives the same error.
 `:PATH` names no revision and `REV:` no file; both are refused (exit 1),
 naming `@:PATH` and `leep files REV`. With a second argument the first is
