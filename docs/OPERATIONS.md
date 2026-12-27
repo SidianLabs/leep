@@ -2769,17 +2769,21 @@ WARN leep_server::stall: worker 0 of 4 of the async runtime was held for 1.5 s: 
 
 Each end of a hold is known to 100 ms. Sixty-one polls that each take
 over 16 ms look the same as one, and are as much a problem. When the
-thread's own tick is late by 100 ms or more, the process may have been
-stopped, and figures that did not move while the thread did not run say
-nothing, so a hold in progress is shortened by that lateness: a stopped
-process gives no hold, and a real one loses only the time in doubt. Less
-is a busy machine waking the thread late, which it does at every tick,
-and is not taken off: taken off, 60 ms at each tick hid a 1.5 s hold. So
-a stop of the whole process shorter than 100 ms cannot be told from a
-hold and counts as held, and a machine that wakes the thread 100 ms or
-more late many times during a hold still shortens it, so a hold just over
-a second can be missed there. A worker the operating
-system did not run for a second while the process ran counts as held. In a test with four workers busy with polls of
+thread's own tick is late by 500 ms or more, half the 1 s a hold needs,
+the process may have been stopped, and figures that did not move while
+the thread did not run say nothing, so a hold in progress is shortened by
+that lateness: a stop long enough to make a hold on its own gives none,
+and a real hold loses only the time in doubt. Less is kept: a busy
+machine wakes the thread late at every tick, and on macOS a tick came 80
+ms late on average and up to 150 ms over a 1.5 s hold, which with a limit
+of 100 ms read 1.036 s. So a stop of the whole process shorter than 500
+ms cannot be told from a hold and counts as held: a hold of 0.6 to 0.9 s
+with such a stop in it can be reported, and the `thread` clock of
+`leep_tick_lateness_seconds` shows the stop. A missed hold would leave a
+freeze without a trace, so this is the lesser error. A machine that
+wakes the thread 500 ms or more late many times during a hold still
+shortens it. A worker the operating system did not run for a second
+while the process ran counts as held. In a test with four workers busy with polls of
 50 µs, no worker went 100 ms with its busy time unmoved, and one held for
 3 s was seen held for 2.9 s.
 
