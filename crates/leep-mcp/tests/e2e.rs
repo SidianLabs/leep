@@ -789,8 +789,9 @@ fn a_commit_refused_for_review_lands_its_changeset_when_repeated() {
 }
 
 /// An agent's leep-mcp on a server whose `main` needs review, with a clock
-/// a second later at every reading, and alice, who may approve.
-fn reviewed_main() -> (Server, impl Fn(&str)) {
+/// a second later at every reading, alice, who may approve, and the
+/// server's URL (ben's token is `ben-t`).
+fn reviewed_main() -> (Server, impl Fn(&str), String) {
     use leep_cli::client::Client;
     use leep_core::api::AddReviewRequest;
     use leep_core::review::Verdict;
@@ -798,7 +799,8 @@ fn reviewed_main() -> (Server, impl Fn(&str)) {
 
     let tokens = json!({ "tokens": [
         { "name": "agent", "role": "write", "hash": auth::hash_token("agent-t") },
-        { "name": "alice", "role": "write", "hash": auth::hash_token("alice-t") } ] });
+        { "name": "alice", "role": "write", "hash": auth::hash_token("alice-t") },
+        { "name": "ben", "role": "write", "hash": auth::hash_token("ben-t") } ] });
     let auth = Auth::parse(&tokens.to_string()).unwrap();
     let policy = ReviewPolicy::parse(r#"{"refs":["main"]}"#).unwrap();
     let service = std::sync::Arc::new(ReviewService::new(auth.reviewers(), policy.rules));
@@ -815,6 +817,7 @@ fn reviewed_main() -> (Server, impl Fn(&str)) {
     ));
     let mut c = config(&url);
     c.token = Some("agent-t".to_string());
+    c.agent_session = Some("rv-agent".into());
     let agent = Server::new(c).with_clock(ticking());
     let alice = Client::with_token(&url, Some("alice-t"));
     let approve = move |id: &str| {
@@ -830,7 +833,7 @@ fn reviewed_main() -> (Server, impl Fn(&str)) {
             )
             .unwrap();
     };
-    (agent, approve)
+    (agent, approve, url)
 }
 
 /// Lands `args` on the reviewed `main`: refused, approved, landed by id.
@@ -852,7 +855,7 @@ fn land_reviewed(agent: &Server, approve: &impl Fn(&str), args: Value) -> String
 #[test]
 fn a_repeat_without_base_lands_the_approved_changeset_after_main_moved() {
     for same_file in [false, true] {
-        let (agent, approve) = reviewed_main();
+        let (agent, approve, _) = reviewed_main();
         land_reviewed(
             &agent,
             &approve,
@@ -884,11 +887,65 @@ fn a_repeat_without_base_lands_the_approved_changeset_after_main_moved() {
     }
 }
 
+/// A changeset refused for review, then approved and stopped by a notice
+/// about its file, is stopped again by the same call without `force`, and
+/// lands with it: with a `request_id`, and without one or `base` while
+/// main moves on another file in between.
+#[test]
+fn a_reused_changeset_stopped_by_a_notice_lands_only_with_force() {
+    for with_request in [true, false] {
+        let (agent, approve, url) = reviewed_main();
+        land_reviewed(
+            &agent,
+            &approve,
+            json!({ "message": "seed", "create_ref": true,
+                    "changes": [{ "path": "a.rs", "content": "fn a() {}\n" },
+                                { "path": "b.rs", "content": "fn b() {}\n" }] }),
+        );
+        let mut args = json!({ "message": "mine",
+            "changes": [{ "path": "a.rs", "content": "fn a() { 1 }\n" }] });
+        if with_request {
+            args["request_id"] = json!("r1");
+        }
+        let mine = refused_for_review(&commit(&agent, args.clone()));
+        let ben = agent_on(&url, "ben", "rv-ben");
+        let r = call(
+            &ben,
+            "leep_session_start",
+            json!({ "title": "a work", "claims": ["a.rs"], "base": "main" }),
+        );
+        assert_eq!(r["isError"], false, "{r}");
+        approve(&mine);
+        assert_eq!(stopped(&commit(&agent, args.clone())), mine);
+        if !with_request {
+            land_reviewed(
+                &agent,
+                &approve,
+                json!({ "message": "theirs",
+                        "changes": [{ "path": "b.rs", "content": "fn b() { 2 }\n" }] }),
+            );
+        }
+        let what = if with_request {
+            "request_id"
+        } else {
+            "moved head"
+        };
+        let r = commit(&agent, args.clone());
+        assert_eq!(stopped(&r), mine, "{what}: stopped again without force");
+        let mut forced = args;
+        forced["force"] = json!(true);
+        let r = commit(&agent, forced);
+        let v = data(&r);
+        assert_eq!(v["status"], "landed", "{what}: {}", text(&r));
+        assert_eq!(v["changeset"], mine.as_str(), "{what}");
+    }
+}
+
 /// With a `request_id`, the repeat after the approval lands what that
 /// request made, whatever message it gives.
 #[test]
 fn a_repeat_with_its_request_id_lands_the_approved_changeset() {
-    let (agent, approve) = reviewed_main();
+    let (agent, approve, _) = reviewed_main();
     let args = |message: &str| {
         json!({ "message": message, "create_ref": true, "request_id": "r1",
                 "changes": [{ "path": "a.rs", "content": "fn a() {}\n" }] })

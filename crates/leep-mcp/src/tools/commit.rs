@@ -585,12 +585,15 @@ impl Server {
             return Ok(None);
         }
         let earlier = self.stopped.lock().unwrap().find(id, target_ref).cloned();
+        // A changeset stopped before is stopped again until `force`, also
+        // when a call reuses it after a refusal for review (`made` given):
+        // its notices were said then, and none of them is fresh now.
         let (content, mut stops, again) = match (made, earlier) {
-            (Some(cs), _) => (timeless(cs), Vec::new(), false),
-            (None, Some(s)) => {
+            (_, Some(s)) => {
                 self.read_notices_now();
                 (s.content, s.notices, true)
             }
+            (Some(cs), None) => (timeless(cs), Vec::new(), false),
             (None, None) => return Ok(None),
         };
         let changed: Vec<String> = content.changes.keys().map(|p| p.to_string()).collect();
