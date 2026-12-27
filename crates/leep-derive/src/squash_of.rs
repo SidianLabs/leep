@@ -455,6 +455,45 @@ impl Repo {
         Ok(())
     }
 
+    /// `GET /v1/merge-base?a&b&squashes=1`'s answer: the plain base, and
+    /// what a merge counts with squashes. What a merge counts is extra: if
+    /// it fails, the plain base still answers, and the caller treats it as
+    /// a server that counts nothing.
+    pub async fn merge_base_counting(
+        &self,
+        a: ChangesetId,
+        b: ChangesetId,
+    ) -> Result<leep_core::api::MergeBaseResponse> {
+        let base = self.merge_base(a, b).await?;
+        let counted = async {
+            let bases = self.merge_bases(a, b).await?;
+            let counted = self.squash_held_complete().await?;
+            // Name the squash that made the base newer: a client refusing to
+            // squash on it says which.
+            let mut squash = None;
+            if let (Some(p), [held]) = (base, bases.as_slice()) {
+                if *held != p {
+                    let floor = self.generation(p).await?;
+                    squash = self.squash_holding(a, b, floor, *held, 64).await?;
+                }
+            }
+            Ok::<_, Error>((bases, squash, counted))
+        };
+        let (bases, squash, squashes_counted) = match counted.await {
+            Ok((bases, squash, counted)) => (bases, squash, Some(counted)),
+            Err(e) => {
+                tracing::warn!(error = %e, "merge-base: could not count squashes; answering the plain base");
+                (Vec::new(), None, None)
+            }
+        };
+        Ok(leep_core::api::MergeBaseResponse {
+            base,
+            bases,
+            squash,
+            squashes_counted,
+        })
+    }
+
     /// Whether every `squash-of-v1` row has its `squash-held-v1` entries
     /// (the backfill's marker). Until it is set no squash row counts in a
     /// merge.

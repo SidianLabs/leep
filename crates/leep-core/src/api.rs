@@ -50,6 +50,7 @@
 //! | POST | `/v1/merge` | [`MergeRequest`] | [`MergeResponse`] |
 //! | POST | `/v1/rebase` | [`RebaseRequest`] | [`RebaseResponse`] |
 //! | POST | `/v1/landed-copies` | [`LandedCopiesRequest`] | [`LandedCopiesResponse`] (for each changeset, the server's rebased copy of it that `onto`'s history already holds, found as a land finds one; needs a write token, like `/v1/rebase`; at most [`MAX_LANDED_COPIES`] changesets, else 400; 404 if `onto` or an asked changeset is unknown; 400 when a copy's chain of copies is too long to follow and 500 when a row on it is damaged, as for a land; advertised as [`FEATURE_LANDED_COPIES`]; ADR 0135) |
+//! | POST | `/v1/ref-status` | [`RefStatusRequest`] | [`RefStatusResponse`] (what `target` holds of each of at most [`MAX_REF_STATUS`] refs: as an ancestor, a standing squash, a landed copy, up to an earlier commit, reverted, or not known; for a ref nothing holds, whether the target's head has its content at every path it changed; its newest review request and last move. A read token may call it; landed copies are looked for only for a caller with write access, as `/v1/landed-copies` needs, and `copies_looked_up` says which. Its own read class `ref_status` (503 when full). Within its time limit: refs not reached answer `not_checked` and `complete` is false. 404 when `target` does not exist; one ref that cannot be read answers `not_known` with why, never an error for the rest. Advertised as [`FEATURE_REF_STATUS`]; ADR 0153) |
 //! | POST | `/v1/land` | [`LandRequest`] | [`LandResponse`], sent as [`LandAnswer`] with `notices` beside it (ADR 0096; on a `review/` ref also `review_ref` notices, with or without a session, ADR 0140), and `moved` and `skipped` from servers that report them (ADR 0135) (`create: false` refuses to create a missing `target_ref` with 404; absent creates it, as before; ADR 0036. `land_id` makes retries idempotent at any age; ADR 0057) |
 //! | POST | `/v1/land/check` | [`LandCheckRequest`] | [`LandAnswer`]: what a land of the same request onto the ref's head now would answer, landing, storing and moving nothing (ADR 0060 section 3). `attempts` is 0; a move names the copy the land would make, which is not stored, and a conflict's `clean` names merged text no store holds. `moved` and `skipped` as for a land; never `notices`. The same refusals as a land (scopes, policy, tag, `green/`, missing ref, reused land id); needs a write token and is the `land_check` read class (503 when full). With `squash`, the changeset to check is the squash in the body, not stored (ADR 0129). Advertised as [`FEATURE_LAND_CHECK`]. With `conflicts_first`, on a server advertising [`FEATURE_LAND_CHECK_CONFLICTS_FIRST`]: a land refused only because a path waits for an approval, that would also conflict, answers 200 with the conflicts and `refused`, the plain check's code and words; any other answer is as without it (ADR 0060, amendment of 2026-12-27) |
 //! | POST | `/v1/refs/{name}/rebase-onto` | [`RebaseOntoRequest`] | [`RebaseOntoResponse`] (replays the ref's first-parent stack above `expected_base` onto `onto` and moves the ref once, ordered with lands; 409 if the merge base of the head and `onto` is not `expected_base`; 422 `not_forward` on a `--protect-ref` ref; needs a write token; ADR 0062) |
@@ -3336,6 +3337,142 @@ pub struct LandedCopiesResponse {
     pub copies: Vec<Option<ChangesetId>>,
 }
 
+/// In [`crate::version::FEATURES`]: the server answers `POST
+/// /v1/ref-status` (ADR 0153).
+pub const FEATURE_REF_STATUS: &str = "ref-status";
+
+/// Most refs one [`RefStatusRequest`] may name.
+pub const MAX_REF_STATUS: usize = 256;
+
+/// Body of `POST /v1/ref-status` (ADR 0153): what `target` holds of each
+/// of `refs`, for `leep branch --status`. Reads only.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefStatusRequest {
+    pub target: String,
+    pub refs: Vec<String>,
+}
+
+/// Answer to [`RefStatusRequest`]: one entry per asked ref, in order.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefStatusResponse {
+    pub target: String,
+    /// The target's head the answers were read at.
+    pub head: ChangesetId,
+    pub refs: Vec<RefStatus>,
+    /// Every ref was checked, and every file comparison made.
+    pub complete: bool,
+    /// Landed copies were looked for: only for a caller that may call
+    /// `POST /v1/landed-copies`, which needs write access.
+    pub copies_looked_up: bool,
+}
+
+/// What [`RefStatusResponse::target`] holds of one ref.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefStatus {
+    pub name: String,
+    /// `None` when the ref does not exist.
+    pub head: Option<ChangesetId>,
+    pub held: Held,
+    /// For a ref nothing holds: whether the target's head has the tip's
+    /// content at every path the ref changed against its fork. `None` when
+    /// not compared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files: Option<FilesCompared>,
+    /// The newest review request of one of the ref's own commits, among
+    /// the newest [`REF_STATUS_REQUESTS`] requests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<RefRequest>,
+    /// The ref's last move in the ref log.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_move: Option<LastMove>,
+}
+
+/// How the target holds a ref. Only `ancestor`, `squash` and `copies` say
+/// it landed whole; `not_known` says nothing shows that it did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HeldState {
+    /// The tip is in the target's history.
+    Ancestor,
+    /// A squash in the target holds the tip, and nothing since reverts it.
+    Squash,
+    /// The target holds the server's rebased copy of the tip.
+    Copies,
+    /// A squash holds the ref only up to `base`, an earlier commit.
+    Earlier,
+    /// A squash held it, and `revert` reverted that since.
+    Reverted,
+    /// Nothing shows that it landed; [`Held::why`] may say more, and
+    /// [`RefStatus::files`] whether its content is there anyway.
+    NotKnown,
+    /// Not reached within the time limit.
+    NotChecked,
+}
+
+/// How the target holds a ref, and the ids that show it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Held {
+    pub state: HeldState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub squash: Option<ChangesetId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<ChangesetId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copy: Option<ChangesetId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revert: Option<ChangesetId>,
+    /// The ref's own commits: those on its first-parent line above the
+    /// fork. `None` past [`REF_STATUS_AHEAD_LIMIT`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ahead: Option<u64>,
+    /// Why the state is what it is, when that is not plain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+}
+
+/// Most own commits [`Held::ahead`] counts, and among which
+/// [`RefStatus::request`] is looked for.
+pub const REF_STATUS_AHEAD_LIMIT: u64 = 100;
+
+/// How many of the newest review requests a ref status reads.
+pub const REF_STATUS_REQUESTS: usize = 1000;
+
+/// Most changed paths a ref-status file comparison reads.
+pub const REF_STATUS_MAX_FILES: usize = 1000;
+
+/// Whether the target's head has a ref's content, path by path. Equal
+/// content is not proof that the ref landed: someone may have made the same
+/// change.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FilesCompared {
+    /// Paths the ref changed against its fork.
+    pub changed: u64,
+    /// Of those, the paths where the target's head has other content.
+    pub differ: u64,
+}
+
+/// A review request, as [`RefStatus`] names it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefRequest {
+    pub id: u64,
+    pub changeset: ChangesetId,
+    pub target_ref: String,
+    pub state: crate::review_request::ReviewRequestState,
+    /// Empty: any reviewer.
+    pub reviewers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub landed_as: Option<ChangesetId>,
+}
+
+/// A ref's newest ref-log entry.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LastMove {
+    pub actor: Option<String>,
+    /// Unix seconds by the server that applied the move.
+    pub time: i64,
+    pub operation: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RebaseRequest {
     /// Rebases this single changeset (its first-parent changes) onto `onto`.
@@ -3829,6 +3966,84 @@ mod tests {
             .unwrap(),
             serde_json::json!({"copies": [a.to_string(), null]})
         );
+    }
+
+    #[test]
+    fn ref_status_shapes_are_stable() {
+        let a = ChangesetId(Hash::of_blob(b"a"));
+        let r: RefStatusRequest = serde_json::from_value(serde_json::json!({
+            "target": "main", "refs": ["x"]
+        }))
+        .unwrap();
+        assert_eq!(r.refs, ["x"]);
+        let held = |state| Held {
+            state,
+            squash: None,
+            base: None,
+            copy: None,
+            revert: None,
+            ahead: None,
+            why: None,
+        };
+        let v = serde_json::to_value(RefStatusResponse {
+            target: "main".into(),
+            head: a,
+            refs: vec![
+                RefStatus {
+                    name: "x".into(),
+                    head: Some(a),
+                    held: Held {
+                        squash: Some(a),
+                        ahead: Some(2),
+                        ..held(HeldState::Squash)
+                    },
+                    files: None,
+                    request: None,
+                    last_move: None,
+                },
+                RefStatus {
+                    name: "y".into(),
+                    head: None,
+                    held: held(HeldState::NotKnown),
+                    files: Some(FilesCompared {
+                        changed: 3,
+                        differ: 0,
+                    }),
+                    request: None,
+                    last_move: Some(LastMove {
+                        actor: None,
+                        time: 7,
+                        operation: "land".into(),
+                    }),
+                },
+            ],
+            complete: false,
+            copies_looked_up: true,
+        })
+        .unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({
+                "target": "main", "head": a.to_string(), "complete": false,
+                "copies_looked_up": true,
+                "refs": [
+                    {"name": "x", "head": a.to_string(),
+                     "held": {"state": "squash", "squash": a.to_string(), "ahead": 2}},
+                    {"name": "y", "head": null, "held": {"state": "not_known"},
+                     "files": {"changed": 3, "differ": 0},
+                     "last_move": {"actor": null, "time": 7, "operation": "land"}},
+                ]
+            })
+        );
+        for (state, name) in [
+            (HeldState::Ancestor, "ancestor"),
+            (HeldState::Copies, "copies"),
+            (HeldState::Earlier, "earlier"),
+            (HeldState::Reverted, "reverted"),
+            (HeldState::NotChecked, "not_checked"),
+        ] {
+            assert_eq!(serde_json::to_value(state).unwrap(), name);
+        }
     }
 
     #[test]

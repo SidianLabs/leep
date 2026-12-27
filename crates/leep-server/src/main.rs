@@ -443,7 +443,8 @@ struct Args {
     /// refused at once with 503, Retry-After and `Leep-Refused: read-class`.
     /// Defaults: `search` and `land_check` (`POST /v1/land/check`) half the
     /// cores, at least 1; `blame` one per core, at least 2; `log_filtered`
-    /// (path, author or extra log, last-change) twice blame. `diff_large`
+    /// (path, author or extra log, last-change) twice blame; `ref_status`
+    /// (`POST /v1/ref-status`) half the cores, at least 1. `diff_large`
     /// takes only off.
     #[arg(long, env = "LEEP_READ_CONCURRENCY", value_delimiter = ',')]
     read_concurrency: Vec<String>,

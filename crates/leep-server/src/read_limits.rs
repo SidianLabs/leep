@@ -9,7 +9,8 @@
 //! `Leep-Refused: read-class`, never queued: a queue would only move the
 //! pile-up into server memory.
 //!
-//! The `search`, `blame` and `log_filtered` classes are built. The others
+//! The `search`, `land_check`, `blame`, `log_filtered` and `ref_status`
+//! classes are built. The others
 //! the ADR names are parsed, so the flag has its final shape, and may be set
 //! to `off`, which is what this server does for them; a number for one of
 //! them is refused at startup instead of being silently ignored.
@@ -43,15 +44,19 @@ pub enum ReadClass {
     LogFiltered,
     /// `GET /v1/diff` across many generations (not built).
     DiffLarge,
+    /// `POST /v1/ref-status` (ADR 0153): merge bases, squash and copy
+    /// lookups and file comparisons for up to 256 refs.
+    RefStatus,
 }
 
 impl ReadClass {
-    pub const ALL: [ReadClass; 5] = [
+    pub const ALL: [ReadClass; 6] = [
         ReadClass::Search,
         ReadClass::LandCheck,
         ReadClass::Blame,
         ReadClass::LogFiltered,
         ReadClass::DiffLarge,
+        ReadClass::RefStatus,
     ];
 
     /// The name in `--read-concurrency` and in the `class` metric label.
@@ -62,6 +67,7 @@ impl ReadClass {
             ReadClass::Blame => "blame",
             ReadClass::LogFiltered => "log_filtered",
             ReadClass::DiffLarge => "diff_large",
+            ReadClass::RefStatus => "ref_status",
         }
     }
 
@@ -73,7 +79,11 @@ impl ReadClass {
     pub fn is_built(self) -> bool {
         matches!(
             self,
-            ReadClass::Search | ReadClass::LandCheck | ReadClass::Blame | ReadClass::LogFiltered
+            ReadClass::Search
+                | ReadClass::LandCheck
+                | ReadClass::Blame
+                | ReadClass::LogFiltered
+                | ReadClass::RefStatus
         )
     }
 }
@@ -117,6 +127,13 @@ pub fn default_log_filtered_permits() -> usize {
     2 * default_blame_permits()
 }
 
+/// The `ref_status` class's default, as search's: half the cores, at least
+/// one. One request judges up to 256 refs; a few at once are enough for
+/// people and agents listing their branches.
+pub fn default_ref_status_permits() -> usize {
+    (cores() / 2).max(1)
+}
+
 fn cores() -> usize {
     std::thread::available_parallelism().map_or(1, |n| n.get())
 }
@@ -135,6 +152,7 @@ pub struct ReadConcurrency {
     pub land_check: ClassLimit,
     pub blame: ClassLimit,
     pub log_filtered: ClassLimit,
+    pub ref_status: ClassLimit,
 }
 
 impl Default for ReadConcurrency {
@@ -144,6 +162,7 @@ impl Default for ReadConcurrency {
             land_check: ClassLimit::Permits(default_land_check_permits()),
             blame: ClassLimit::Permits(default_blame_permits()),
             log_filtered: ClassLimit::Permits(default_log_filtered_permits()),
+            ref_status: ClassLimit::Permits(default_ref_status_permits()),
         }
     }
 }
@@ -156,6 +175,7 @@ impl ReadConcurrency {
             land_check: ClassLimit::Off,
             blame: ClassLimit::Off,
             log_filtered: ClassLimit::Off,
+            ref_status: ClassLimit::Off,
         }
     }
 
@@ -166,6 +186,7 @@ impl ReadConcurrency {
             ReadClass::LandCheck => self.land_check,
             ReadClass::Blame => self.blame,
             ReadClass::LogFiltered => self.log_filtered,
+            ReadClass::RefStatus => self.ref_status,
             _ => ClassLimit::Off,
         }
     }
@@ -216,13 +237,14 @@ impl ReadConcurrency {
                 ReadClass::LandCheck => out.land_check = limit,
                 ReadClass::Blame => out.blame = limit,
                 ReadClass::LogFiltered => out.log_filtered = limit,
+                ReadClass::RefStatus => out.ref_status = limit,
                 // Off is what this server does for them already.
                 _ if limit == ClassLimit::Off => {}
                 _ => {
                     return Err(format!(
                         "--read-concurrency {}: this server does not limit that class yet \
-                         (ADR 0060); only search, land_check, blame and log_filtered can be \
-                         limited, and the others only set to off",
+                         (ADR 0060); only search, land_check, blame, log_filtered and \
+                         ref_status can be limited, and the others only set to off",
                         class.name()
                     ))
                 }
@@ -352,6 +374,7 @@ pub struct ReadLimits {
     land_check: Option<Arc<Class>>,
     blame: Option<Arc<Class>>,
     log_filtered: Option<Arc<Class>>,
+    ref_status: Option<Arc<Class>>,
 }
 
 impl ReadLimits {
@@ -365,6 +388,7 @@ impl ReadLimits {
             land_check: class(ReadClass::LandCheck),
             blame: class(ReadClass::Blame),
             log_filtered: class(ReadClass::LogFiltered),
+            ref_status: class(ReadClass::RefStatus),
         })
     }
 
@@ -407,6 +431,9 @@ impl ReadLimits {
         }
         if method == Method::POST && uri.path() == "/v1/land/check" {
             return self.land_check.as_ref();
+        }
+        if method == Method::POST && uri.path() == "/v1/ref-status" {
+            return self.ref_status.as_ref();
         }
         if method != Method::GET && method != Method::HEAD {
             return None;
@@ -596,7 +623,11 @@ mod tests {
             let e = p(&[bad]).unwrap_err();
             assert!(e.contains(want), "{bad}: {e}");
         }
-        assert!(p(&["grep=1"]).unwrap_err().contains("log_filtered"));
+        assert!(p(&["grep=1"]).unwrap_err().contains("ref_status"));
+        assert_eq!(
+            p(&["ref_status=3"]).unwrap().ref_status,
+            ClassLimit::Permits(3)
+        );
     }
 
     #[test]
@@ -607,19 +638,21 @@ mod tests {
         assert_eq!(d.land_check, ClassLimit::Permits((cores / 2).max(1)));
         assert_eq!(d.blame, ClassLimit::Permits(cores.max(2)));
         assert_eq!(d.log_filtered, ClassLimit::Permits(2 * cores.max(2)));
+        assert_eq!(d.ref_status, ClassLimit::Permits((cores / 2).max(1)));
         assert_eq!(
             d.describe(),
             format!(
-                "search={},land_check={},blame={},log_filtered={}",
+                "search={},land_check={},blame={},log_filtered={},ref_status={}",
                 (cores / 2).max(1),
                 (cores / 2).max(1),
                 cores.max(2),
-                2 * cores.max(2)
+                2 * cores.max(2),
+                (cores / 2).max(1)
             )
         );
         assert_eq!(
             ReadConcurrency::off().describe(),
-            "search=off,land_check=off,blame=off,log_filtered=off"
+            "search=off,land_check=off,blame=off,log_filtered=off,ref_status=off"
         );
     }
 
@@ -658,6 +691,7 @@ mod tests {
             land_check: ClassLimit::Permits(1),
             blame: ClassLimit::Permits(1),
             log_filtered: ClassLimit::Permits(1),
+            ref_status: ClassLimit::Permits(1),
         });
         let class = |m: Method, u: &str| {
             l.class_of(&m, &u.parse::<Uri>().unwrap())
@@ -692,6 +726,7 @@ mod tests {
             (Method::GET, "/v1/review-refs?path=a", "log_filtered"),
             (Method::POST, "/v1/context", "search"),
             (Method::POST, "/v1/land/check", "land_check"),
+            (Method::POST, "/v1/ref-status", "ref_status"),
             (
                 Method::GET,
                 "/v1/refs/team/x/culprits?bad=a",

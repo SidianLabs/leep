@@ -644,7 +644,7 @@ impl Repo {
     /// once it has them. Each read takes up to `TREE_BATCH / 2` directory
     /// pairs, so a cold diff waits on the store about once per level of
     /// depth rather than once per changed directory.
-    async fn diff_trees_after(
+    pub(crate) async fn diff_trees_after(
         &self,
         from: Hash,
         to: Hash,

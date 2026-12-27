@@ -874,14 +874,14 @@ fn ct_position<'a>(
 }
 
 /// Mutating requests need `write`. `POST /v1/blobs/missing`, `POST
-/// /v1/blobs/batch` (ADR 0111) and `POST /v1/context` (ADR 0097) are
-/// queries, so a read token may call them.
+/// /v1/blobs/batch` (ADR 0111), `POST /v1/context` (ADR 0097) and `POST
+/// /v1/ref-status` (ADR 0153) are queries, so a read token may call them.
 pub(crate) fn needs_write(method: &Method, path: &str) -> bool {
     match *method {
         Method::GET | Method::HEAD => false,
         Method::POST => !matches!(
             path,
-            "/v1/blobs/missing" | "/v1/blobs/batch" | "/v1/context"
+            "/v1/blobs/missing" | "/v1/blobs/batch" | "/v1/context" | "/v1/ref-status"
         ),
         _ => true,
     }
@@ -1368,6 +1368,7 @@ mod tests {
         assert!(!needs_write(&Method::POST, "/v1/blobs/missing"));
         assert!(!needs_write(&Method::POST, "/v1/context"));
         assert!(!needs_write(&Method::POST, "/v1/blobs/batch"));
+        assert!(!needs_write(&Method::POST, "/v1/ref-status"));
         // Stores blobs (ADR 0134): a write, like PUT /v1/blobs/{hash}.
         assert!(needs_write(&Method::POST, "/v1/blobs/upload"));
         assert!(needs_write(&Method::POST, "/v1/land"));

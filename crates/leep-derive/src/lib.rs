@@ -62,6 +62,7 @@ mod path_history;
 mod prefetch;
 pub mod read_stats;
 pub mod reads;
+mod ref_status;
 mod renames;
 mod repo;
 pub mod review;
@@ -201,6 +202,7 @@ pub use land::{
 };
 pub use land_check::LandCheck;
 pub use land_fast::{ConflictPolicy, LandConflicts};
+pub use ref_status::RefStatusAsk;
 pub use repo::{
     default_derive_jobs, CacheUsage, PrefixMatch, Repo, DEFAULT_CACHE_BYTES,
     MAX_DEFAULT_DERIVE_JOBS, MAX_PREFIX_CANDIDATES,

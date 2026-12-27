@@ -391,6 +391,10 @@ pub fn router_with_read_classes(
         .route("/v1/merge", post(merge))
         .route("/v1/rebase", post(rebase))
         .route("/v1/landed-copies", post(landed_copies))
+        .route(
+            "/v1/ref-status",
+            post(ref_status).layer(Extension(RefStatusTime(ref_status_time(request_timeout)))),
+        )
         .route("/v1/land", post(land))
         .route("/v1/land/check", post(land_check))
         .fallback(no_such_endpoint);
@@ -2076,42 +2080,13 @@ async fn merge_base(
     Query(q): Query<MergeBaseQuery>,
 ) -> ApiResult<Json<MergeBaseResponse>> {
     let (a, b) = (cid(&q.a)?, cid(&q.b)?);
-    let base = repo.merge_base(a, b).await?;
     if !matches!(q.squashes.as_deref(), Some("1" | "true")) {
         return Ok(Json(MergeBaseResponse {
-            base,
+            base: repo.merge_base(a, b).await?,
             ..Default::default()
         }));
     }
-    // What a merge counts is extra: if it fails, the plain base still
-    // answers, and the client treats it as a server that counts nothing.
-    let counted = async {
-        let bases = repo.merge_bases(a, b).await?;
-        let counted = repo.squash_held_complete().await?;
-        // Name the squash that made the base newer: a client refusing to
-        // squash on it says which.
-        let mut squash = None;
-        if let (Some(p), [held]) = (base, bases.as_slice()) {
-            if *held != p {
-                let floor = repo.generation(p).await?;
-                squash = repo.squash_holding(a, b, floor, *held, 64).await?;
-            }
-        }
-        Ok::<_, leep_core::Error>((bases, squash, counted))
-    };
-    let (bases, squash, squashes_counted) = match counted.await {
-        Ok((bases, squash, counted)) => (bases, squash, Some(counted)),
-        Err(e) => {
-            tracing::warn!(error = %e, "merge-base: could not count squashes; answering the plain base");
-            (Vec::new(), None, None)
-        }
-    };
-    Ok(Json(MergeBaseResponse {
-        base,
-        bases,
-        squash,
-        squashes_counted,
-    }))
+    Ok(Json(repo.merge_base_counting(a, b).await?))
 }
 
 async fn git_style(State(repo): S) -> ApiResult<Json<leep_core::api::GitStyleResponse>> {
@@ -2163,6 +2138,43 @@ async fn landed_copies(
     let req: leep_core::api::LandedCopiesRequest = parse_json(&body)?;
     let copies = repo.landed_copies(req.onto, &req.changesets).await?;
     Ok(Json(leep_core::api::LandedCopiesResponse { copies }))
+}
+
+/// How long `POST /v1/ref-status` judges refs before it answers with what
+/// it has (ADR 0153).
+#[derive(Clone, Copy)]
+struct RefStatusTime(Duration);
+
+/// Half the request timeout, at most five seconds, so the answer, partial
+/// or not, comes well before the timeout cuts the request.
+fn ref_status_time(request_timeout: Duration) -> Duration {
+    const MOST: Duration = Duration::from_secs(5);
+    if request_timeout.is_zero() {
+        MOST
+    } else {
+        (request_timeout / 2).min(MOST)
+    }
+}
+
+/// `POST /v1/ref-status` (ADR 0153): how a target ref holds many refs, for
+/// `leep branch --status`. A read token may call it; landed copies are
+/// looked up only for a caller who could ask `POST /v1/landed-copies`.
+async fn ref_status(
+    State(repo): S,
+    Extension(config): Cfg,
+    Extension(RefStatusTime(time)): Extension<RefStatusTime>,
+    auth::MaybePrincipal(who): auth::MaybePrincipal,
+    body: Bytes,
+) -> ApiResult<Json<leep_core::api::RefStatusResponse>> {
+    let req: leep_core::api::RefStatusRequest = parse_json(&body)?;
+    let copies = config.auth.is_none() || who.is_some_and(|p| p.role == auth::Role::Write);
+    let ask = leep_derive::RefStatusAsk {
+        target: &req.target,
+        refs: &req.refs,
+        copies,
+        until: tokio::time::Instant::now() + time,
+    };
+    Ok(Json(repo.ref_status(ask).await?))
 }
 
 async fn land(

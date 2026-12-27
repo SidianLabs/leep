@@ -1245,7 +1245,15 @@ else (`ProtectOnly` in `leep-server`), for protection without signatures or
 review. The CLI has no special server API for this: `leep branch`,
 `leep switch` and `leep tag` are compare-and-swap calls on `/v1/refs/{name}`. `branch -d` deletes only if
 `merge_base(head, target) == head`, reading the head once and passing it as
-`expected` so a concurrent move fails with 409. `leep switch` needs a clean
+`expected` so a concurrent move fails with 409. `POST /v1/ref-status`
+(`leep-derive/src/ref_status.rs`) says, for up to 256 refs at once, how a
+target holds each (ancestor, standing squash, landed copy, up to an earlier
+commit, reverted, or not known), with the squash and revert judgement
+`branch -d` uses (`leep_core::squash_hold`); for refs nothing holds, a
+second pass compares the head's files at the paths the ref changed. It
+reads only, has its own read class and a time limit of half the request
+timeout, at most 5 s, and never says a ref may be deleted
+([ADR 0153](adr/0153-ref-status.md)). `leep switch` needs a clean
 working copy, sets `target_ref` in `.leep/config.json` and materializes the
 branch head the way `sync` does.
 
