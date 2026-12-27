@@ -5,7 +5,9 @@
 # runs with leep-perf-compare. A warm-up run of the base comes first and is
 # shown but not judged: on CI runners the first run was the slowest. Counts
 # and work per land gate hard; wall time gates only on collapses (p99 only
-# when both B runs are slow); pool peaks are shown and not judged.
+# when both B runs are slow); pool peaks are shown and not judged. When only
+# p99 checks alarm, one more A and B run (a3, b3) confirm or clear them; at
+# most one such pair is run.
 #
 # Usage:
 #   scripts/perf-ratio.sh --pg postgres://user@host:5432/postgres \
@@ -38,7 +40,7 @@ while [ $# -gt 0 ]; do
     --base) base=$2; shift 2 ;;
     --pr) pr=$2; shift 2 ;;
     --out) out=$2; shift 2 ;;
-    -h|--help) sed -n '2,28p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,30p' "$0"; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -49,7 +51,10 @@ die() { echo "error: $*" >&2; exit 2; }
 for b in leep-server leep-land-bench leep-swarm leep-perf-compare; do
   [ -x "$pr/$b" ] || die "no $b in --pr $pr"
 done
-command -v psql >/dev/null || die "psql is required"
+# For tests of this script only: a command run as `CMD NAME DIR` in place
+# of each server run, which writes that run's results to DIR.
+fake_run=${LEEP_PERF_RUN_CMD:-}
+[ -n "$fake_run" ] || command -v psql >/dev/null || die "psql is required"
 out=${out:-$(mktemp -d)}
 mkdir -p "$out"
 
@@ -84,6 +89,10 @@ run() {
   local name=$1 bin=$2
   local dir=$out/$name
   rm -rf "$dir"; mkdir -p "$dir/blobs"
+  if [ -n "$fake_run" ]; then
+    $fake_run "$name" "$dir"
+    return
+  fi
   db=leep_perf_${name}_$$
   psql -q "$pg" -c "DROP DATABASE IF EXISTS $db WITH (FORCE)" -c "CREATE DATABASE $db" >/dev/null
   local url=$base_url/$db
@@ -210,4 +219,18 @@ run b1 "$pr"
 run a2 "$base"
 run b2 "$pr"
 echo "== runs took $(( $(date +%s) - started ))s; results in $out"
-"$pr/leep-perf-compare" --warmup "$out/w0" --a "$out/a1,$out/a2" --b "$out/b1,$out/b2"
+compare() {
+  "$pr/leep-perf-compare" --warmup "$out/w0" --a "$out/a1,$out/a2" --b "$out/b1,$out/b2" "$@"
+}
+# Status 3: only p99 checks alarmed. One more pair, then the final verdict;
+# a second 3 is an error, so the job never runs more than one extra pair.
+status=0
+compare || status=$?
+[ "$status" = 3 ] || exit "$status"
+echo "== only p99 checks alarmed: one more pair to confirm or clear them"
+run a3 "$base"
+run b3 "$pr"
+status=0
+compare --extra-a "$out/a3" --extra-b "$out/b3" || status=$?
+[ "$status" != 3 ] || die "leep-perf-compare asked for another pair after the third"
+exit "$status"
