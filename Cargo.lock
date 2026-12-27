@@ -2653,6 +2653,7 @@ dependencies = [
  "bytes",
  "leep-core",
  "leep-testkit",
+ "log",
  "metrics",
  "serde_json",
  "sqlx",

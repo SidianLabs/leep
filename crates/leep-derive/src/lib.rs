@@ -49,6 +49,7 @@ pub mod land_priority;
 mod land_split;
 mod land_stack;
 mod land_stage;
+mod land_window;
 mod landed_copies;
 pub mod lazy_tree;
 pub mod line_log;
@@ -146,6 +147,8 @@ mod land_report_tests;
 mod land_stack_tests;
 #[cfg(test)]
 mod land_swept_origin_tests;
+#[cfg(test)]
+mod land_window_tests;
 #[cfg(test)]
 mod landed_copy_tests;
 #[cfg(test)]

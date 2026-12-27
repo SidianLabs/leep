@@ -970,7 +970,9 @@ the same transaction as the single ref update. Batching is what removed the
 cost of contention: lands on one ref in one process never race the CAS (they
 were serialized by a per-ref lock before), but each paid a ref read, a commit
 and a landed-copy scan as long as the number of agents ahead of it; a batch
-pays the read and commit once and its scans share the rows they read.
+pays the read and commit once and its scans share the rows they read, and
+where the head's line has no merge the lands of a batch share one window on
+it instead of walking it each (`land_window.rs`, ADR 0152).
 Batches overlap ([ADR 0072](adr/0072-pipelined-land-batches.md)): while
 one batch stores its writes and swaps the ref (a pack fsync and a
 Postgres transaction, about half of a batch's time under load), the leader
@@ -1554,7 +1556,11 @@ first by (generation, id) with the side or sides that reach them and stops at
 the first one both reach, or when either side runs out; parents and
 generations come from `Repo`'s ancestry cache or are read ahead in batches as
 the log walk does (ADR 0030). `is_ancestor` rides the skiplist and falls back
-to the same walk.
+to the same walk, but only below the newest merge on the descendant's
+first-parent chain (`last_merge-v1`), and not at all when that merge is at or
+below the ancestor's generation: above it there is only the chain the
+skiplist already answered for
+([ADR 0152](adr/0152-lands-far-behind-their-head.md)).
 
 **Git mirror** (`leep-git mirror run`, [ADR 0046](adr/0046-live-git-mirror.md)).
 A daemon outside the server, one per git remote, on the `/v1` API and the

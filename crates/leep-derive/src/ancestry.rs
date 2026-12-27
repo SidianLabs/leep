@@ -24,6 +24,8 @@ tokio::task_local! {
 tokio::task_local! {
     /// Calls of [`Repo::merge_bases`] in the scope, for tests that bound them.
     pub(crate) static MERGE_BASES_CALLS: std::cell::Cell<usize>;
+    /// Changesets [`Repo::newest_common_ancestor`] walked in the scope.
+    pub(crate) static WALKED: std::cell::Cell<usize>;
     /// A side budget for [`Repo::merge_bases`] in the scope, so a test can
     /// make it walk both sides.
     pub(crate) static MERGE_BASES_SIDE_BUDGET_FOR_TEST: usize;
@@ -62,6 +64,11 @@ const MERGE_BASES_SIDE_BUDGET: usize = 10_000;
 /// history; only parallel stretches run out.
 const FIRST_PARENT_STEPS: usize = 64;
 
+/// Generations between two changesets up to which `is_ancestor` walks
+/// without asking first where the nearest merge is: a read, against a walk
+/// the ancestry cache answers.
+const PLAIN_WALK: u64 = if cfg!(test) { 4 } else { 64 };
+
 impl Repo {
     /// True if `ancestor` is reachable from `descendant` (inclusive).
     pub async fn is_ancestor(
@@ -73,7 +80,8 @@ impl Repo {
             return Ok(true);
         }
         let target = self.generation(ancestor).await?;
-        if self.generation(descendant).await? <= target {
+        let from = self.generation(descendant).await?;
+        if from <= target {
             return Ok(false);
         }
         if self
@@ -82,11 +90,27 @@ impl Repo {
         {
             return Ok(true);
         }
+        // The walk below visits everything between the two. A land asks this
+        // of its changeset and the ref's head, so agents that all started
+        // from one head would pay for every land since, each.
+        let mut top = descendant;
+        if from - target > PLAIN_WALK {
+            if let Some(merge) = self.newest_merge(descendant).await? {
+                match merge {
+                    // Every ancestor above it is on the first-parent chain,
+                    // where `ancestor` is not.
+                    None => return Ok(false),
+                    Some((g, _)) if g <= target => return Ok(false),
+                    // Only behind the merge is there anything else.
+                    Some((_, id)) => top = id,
+                }
+            }
+        }
         // Full search over all parents. Nothing at or above `ancestor` can be
         // a common ancestor except `ancestor` itself.
         let floor = (target, ancestor);
         Ok(self
-            .newest_common_ancestor(descendant, ancestor, Some(floor))
+            .newest_common_ancestor(top, ancestor, Some(floor))
             .await?
             .is_some())
     }
@@ -629,6 +653,35 @@ impl Repo {
         derived::decode_u64(&derived::derive::<LastMerge>(self, id).await?)
     }
 
+    /// The newest merge on `tip`'s first-parent chain, itself included, with
+    /// its generation: `Some(None)` when the chain has none, `None` when that
+    /// is not known without deriving it.
+    async fn newest_merge(&self, tip: ChangesetId) -> Result<Option<Option<(u64, ChangesetId)>>> {
+        let at = match self.cached_last_merge(tip) {
+            Some(at) => at,
+            None => {
+                let row = derived::peek::<LastMerge>(self, tip).await;
+                let Some(at) = row.and_then(|v| derived::decode_u64(&v).ok()) else {
+                    return Ok(None);
+                };
+                self.remember_last_merge(tip, at);
+                at
+            }
+        };
+        if at == 0 {
+            return Ok(Some(None));
+        }
+        let (mut x, mut gx) = (tip, self.generation(tip).await?);
+        while gx > at {
+            let list = self.skiplist_noting_generations(x).await?;
+            match list.iter().rev().find(|e| e.generation >= at) {
+                Some(e) => (x, gx) = (e.id, e.generation),
+                None => return Ok(None),
+            }
+        }
+        Ok((gx == at).then_some(Some((at, x))))
+    }
+
     /// Skiplist of `id`. The generations it names are kept, so riding it
     /// down does not read them again.
     pub(crate) async fn skiplist_noting_generations(
@@ -778,6 +831,8 @@ impl Repo {
         }
         while queued[0] > 0 && queued[1] > 0 {
             let (g, id) = heap.pop().expect("queued changesets are on the heap");
+            #[cfg(test)]
+            let _ = WALKED.try_with(|c| c.set(c.get() + 1));
             let m = marks[&id];
             count(&mut queued, m, false);
             if m == BOTH {
@@ -1157,6 +1212,45 @@ mod tests {
     use leep_core::{BlobStore, Changeset, Error, Hash, MetaStore, RefLogEntry, RefUpdateContext};
 
     use super::*;
+
+    /// What a land asks of its head for a base far behind: nothing between
+    /// the two is walked above the newest merge.
+    #[tokio::test]
+    async fn is_ancestor_walks_only_below_the_newest_merge() {
+        use crate::tests::{commit, repo};
+        async fn walked(r: &Repo, a: ChangesetId, d: ChangesetId) -> (bool, usize) {
+            let ask = async {
+                let held = r.is_ancestor(a, d).await.unwrap();
+                (held, WALKED.with(|c| c.get()))
+            };
+            WALKED.scope(std::cell::Cell::new(0), ask).await
+        }
+        async fn grow(r: &Repo, line: &mut Vec<ChangesetId>, n: usize) {
+            for _ in 0..n {
+                let at = *line.last().unwrap();
+                line.push(commit(r, &[at], &[], &format!("c{}", line.len())).await);
+            }
+        }
+        let r = repo();
+        let mut line = vec![commit(&r, &[], &[("f", Some("0\n"))], "base").await];
+        let side = commit(&r, &[line[0]], &[("s", Some("s\n"))], "side").await;
+        let merged = commit(&r, &[line[0]], &[("m", Some("m\n"))], "merged").await;
+        grow(&r, &mut line, 200).await;
+        assert_eq!(walked(&r, side, line[200]).await, (false, 0));
+        assert_eq!(walked(&r, line[0], line[200]).await, (true, 0));
+
+        let files = [("m", Some("m\n"))];
+        line.push(commit(&r, &[line[200], merged], &files, "merge").await);
+        grow(&r, &mut line, 200).await;
+        let head = line[401];
+        let late = commit(&r, &[line[250]], &[("l", Some("l\n"))], "late").await;
+        assert_eq!(walked(&r, late, head).await, (false, 0));
+        // Behind the merge the walk is still needed: it starts at the merge.
+        let (held, n) = walked(&r, merged, head).await;
+        assert!(held && n < 210, "{n}");
+        let (held, n) = walked(&r, side, head).await;
+        assert!(!held && (200..210).contains(&n), "{n}");
+    }
 
     /// Counts reads and can delay each call or refuse batched ones.
     #[derive(Default)]
