@@ -62,6 +62,8 @@ pub struct Data {
     pub corrupt: HashSet<Hash>,
     /// Blobs the server answers 500 for, like a failing backend.
     pub fail_blobs: HashSet<Hash>,
+    /// Blobs the server answers 403 for, like a token that may not read them.
+    pub forbid_blobs: HashSet<Hash>,
     /// Blobs the server answers 500 for this many more times before it
     /// answers their bytes, like a transient fault.
     pub flaky_blobs: HashMap<Hash, usize>,
@@ -905,6 +907,9 @@ async fn get_blob(
     }
     if d.fail_blobs.contains(&h) {
         return Err(err(StatusCode::INTERNAL_SERVER_ERROR, "blob store failed"));
+    }
+    if d.forbid_blobs.contains(&h) {
+        return Err(err(StatusCode::FORBIDDEN, "token may not read this"));
     }
     d.blobs
         .get(&h)

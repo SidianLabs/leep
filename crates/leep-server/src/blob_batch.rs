@@ -168,6 +168,39 @@ impl FrameCache {
     }
 }
 
+/// What packing one blob gave.
+enum Packed {
+    Frame(Bytes),
+    /// The size or saving rule leaves it as it is, for good.
+    Raw,
+    /// Compression failed (no zstd context, a failed call): sent raw this
+    /// time, but not remembered, since another try may get past it.
+    Failed,
+}
+
+impl Packed {
+    fn frame(self) -> Option<Bytes> {
+        match self {
+            Packed::Frame(f) => Some(f),
+            Packed::Raw | Packed::Failed => None,
+        }
+    }
+}
+
+/// Keep what packing gave in `cache`: frames, and stays-raw marks only for
+/// blobs the size and saving rules left raw, never for a failure, which
+/// clones that keep coming would otherwise keep alive.
+fn remember<'a>(cache: &FrameCache, made: impl Iterator<Item = (Hash, &'a Packed)>, now: Instant) {
+    let entries = made
+        .filter_map(|(h, p)| match p {
+            Packed::Frame(f) => Some((h, Some(f.clone()))),
+            Packed::Raw => Some((h, None)),
+            Packed::Failed => None,
+        })
+        .collect();
+    cache.put(entries, now);
+}
+
 /// The framed answer for `hashes` (distinct), stopping before the blob that
 /// would take the blob bytes past `budget`, unless it is the first blob.
 /// The budget counts raw bytes, compressed or not, so what the server holds
@@ -240,25 +273,20 @@ pub(crate) async fn answer(
                     let mut packer = Packer::new();
                     blobs
                         .iter()
-                        .map(|b| {
-                            let p = packer.as_mut()?;
-                            p.pack(b).map(Bytes::copy_from_slice)
+                        .map(|b| match packer.as_mut().map(|p| p.pack(b)) {
+                            Ok(Ok(Some(f))) => Packed::Frame(Bytes::copy_from_slice(f)),
+                            Ok(Ok(None)) => Packed::Raw,
+                            Ok(Err(_)) | Err(_) => Packed::Failed,
                         })
                         .collect::<Vec<_>>()
                 })
                 .await
                 .map_err(|e| Error::Other(format!("packing a blob batch: {e}")))?;
                 if let Some(c) = frames {
-                    c.put(
-                        todo.iter()
-                            .zip(&made)
-                            .map(|(&i, f)| (*records[i].0, f.clone()))
-                            .collect(),
-                        now,
-                    );
+                    remember(c, todo.iter().map(|&i| *records[i].0).zip(&made), now);
                 }
-                for (&i, f) in todo.iter().zip(made) {
-                    packed[i] = f;
+                for (&i, p) in todo.iter().zip(made) {
+                    packed[i] = p.frame();
                 }
             }
         }
@@ -436,6 +464,24 @@ mod tests {
         assert_eq!(cache.held().0, 0, "over an eighth");
         cache.put(vec![(Hash([2; 32]), frame(1000 - ENTRY_COST))], now);
         assert_eq!(cache.held(), (1, 1000));
+    }
+
+    /// Only the size and saving rules leave a stays-raw mark; a blob whose
+    /// compression failed is sent raw but not remembered, so the next clone
+    /// tries it again.
+    #[test]
+    fn a_failed_pack_leaves_no_stays_raw_mark() {
+        let now = Instant::now();
+        let cache = FrameCache::new(1 << 20, FRAME_KEEP);
+        let (f, r, x) = (Hash([1; 32]), Hash([2; 32]), Hash([3; 32]));
+        let frame = Bytes::from_static(b"frame");
+        let made = [Packed::Frame(frame.clone()), Packed::Raw, Packed::Failed];
+        remember(&cache, [f, r, x].into_iter().zip(&made), now);
+        assert_eq!(
+            cache.get([f, r, x].iter(), now),
+            vec![Some(Some(frame)), Some(None), None]
+        );
+        assert_eq!(cache.held().0, 2);
     }
 
     /// Two passes over a tree twice the size of the cache: a plain LRU

@@ -8,8 +8,8 @@
   each compress. Entries used in the last 5 minutes are kept, so a tree
   larger than the cache still hits on the part it holds, but while one tree
   that fills the cache is cloned at least every 5 minutes, another gets no
-  room (the misses counter shows it; raise the size). A full cache measured
-  up to 1.35 times its size in resident memory, about 170 MB at the
-  default. New
+  room (the misses counter shows it; raise the size). The cache measured
+  up to 1.35 times what it holds in resident memory, so about 170 MB when
+  the default fills. New
   metrics: `leep_batch_frame_cache_hits_total`, `_misses_total`, `_bytes`
   and `_entries`.

@@ -1801,7 +1801,7 @@ fn look_back(
 fn put_back(ctx: &mut Ctx, paths: &[(String, Option<Seen>)]) -> Result<()> {
     for (p, _) in paths {
         if let Some(f) = ctx.wc.state.files.get(p) {
-            ctx.cache.fetch(&ctx.client, &f.content)?;
+            crate::materialize::fetch_file(ctx, p, &f.content)?;
         }
     }
     let tmp = crate::materialize::tmp_dir(&ctx.wc.root);

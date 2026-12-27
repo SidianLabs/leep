@@ -254,7 +254,7 @@ pub fn discard(
     // Fetch first: a network failure must not leave a half-restored tree.
     for e in entries {
         if let Some(f) = ctx.wc.state.files.get(&e.path) {
-            ctx.cache.fetch(&ctx.client, &f.content)?;
+            crate::materialize::fetch_file(ctx, &e.path, &f.content)?;
         }
     }
     // With `remove_new`, the new files among `entries` go first: the user
@@ -449,7 +449,7 @@ pub(crate) fn put_back_checked(
 ) -> Result<()> {
     for (p, _) in paths {
         if let Some(f) = ctx.wc.state.files.get(p) {
-            ctx.cache.fetch(&ctx.client, &f.content)?;
+            crate::materialize::fetch_file(ctx, p, &f.content)?;
         }
     }
     let tmp = tmp_dir(&ctx.wc.root);
@@ -638,9 +638,9 @@ fn from_source(
         .map(|(p, _, _, _)| p.as_str())
         .collect();
     in_the_way(&ctx.wc, &writes, &going, AGAIN)?;
-    for (_, w, _, _) in &plan {
+    for (p, w, _, _) in &plan {
         if let Some(w) = w {
-            ctx.cache.fetch(&ctx.client, &w.content)?;
+            crate::materialize::fetch_file(ctx, p, &w.content)?;
         }
     }
     // Removals first, so a folder they empty is gone before a file is

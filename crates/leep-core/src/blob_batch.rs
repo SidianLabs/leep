@@ -406,7 +406,7 @@ pub fn decode_upload(bytes: &[u8], max_records: usize) -> Result<Vec<(Hash, &[u8
 /// as it is: shorter than [`ZSTD_MIN_LEN`], or a frame that saves less than
 /// a twentieth (already compressed data, mostly).
 pub fn pack(data: &[u8]) -> Option<Vec<u8>> {
-    Packer::new()?.pack(data).map(<[u8]>::to_vec)
+    Packer::new().ok()?.pack(data).ok()?.map(<[u8]>::to_vec)
 }
 
 /// [`pack`] for many blobs: one zstd context, and one scratch buffer of the
@@ -418,24 +418,33 @@ pub struct Packer {
 }
 
 impl Packer {
-    pub fn new() -> Option<Self> {
-        let zstd = zstd::bulk::Compressor::new(ZSTD_LEVEL).ok()?;
-        Some(Packer {
+    /// Fails when zstd cannot make its context (out of memory).
+    pub fn new() -> Result<Self> {
+        let zstd = zstd::bulk::Compressor::new(ZSTD_LEVEL)
+            .map_err(|e| Error::Other(format!("zstd context: {e}")))?;
+        Ok(Packer {
             zstd,
             scratch: Vec::new(),
         })
     }
 
-    /// As [`pack`]; the frame lives in the scratch buffer until the next call.
-    pub fn pack(&mut self, data: &[u8]) -> Option<&[u8]> {
+    /// As [`pack`], but telling the two kinds of `None` apart: `Ok(None)`
+    /// when the size or saving rule leaves the blob as it is, which holds
+    /// for good, and an error when compression itself failed, which another
+    /// try may get past. The frame lives in the scratch buffer until the
+    /// next call.
+    pub fn pack(&mut self, data: &[u8]) -> Result<Option<&[u8]>> {
         if data.len() < ZSTD_MIN_LEN {
-            return None;
+            return Ok(None);
         }
         self.scratch.clear();
         self.scratch
             .reserve(zstd::zstd_safe::compress_bound(data.len()));
-        let n = self.zstd.compress_to_buffer(data, &mut self.scratch).ok()?;
-        (n < data.len() - data.len() / 20).then(|| &self.scratch[..n])
+        let n = self
+            .zstd
+            .compress_to_buffer(data, &mut self.scratch)
+            .map_err(|e| Error::Other(format!("zstd: {e}")))?;
+        Ok((n < data.len() - data.len() / 20).then(|| &self.scratch[..n]))
     }
 }
 
@@ -722,7 +731,7 @@ mod tests {
     fn a_reused_packer_packs_each_blob_as_a_fresh_one() {
         let mut p = Packer::new().unwrap();
         for t in [text(200_000), text(500), noise(5_000), text(30_000)] {
-            let f = p.pack(&t).map(<[u8]>::to_vec);
+            let f = p.pack(&t).unwrap().map(<[u8]>::to_vec);
             assert_eq!(f, pack(&t));
             if let Some(f) = f {
                 assert_eq!(unpack(&f, t.len() as u64).unwrap(), t);
