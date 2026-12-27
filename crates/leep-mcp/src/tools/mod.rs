@@ -12,7 +12,7 @@ mod session;
 mod work;
 
 pub use commit::request_land_id;
-pub(crate) use commit::StoppedLands;
+pub(crate) use commit::{AwaitingReview, StoppedLands};
 pub use read::REASONS_NOTE;
 pub(crate) use resolve::Conflicts;
 pub use session::UNTRUSTED_NOTE;
@@ -724,7 +724,13 @@ pub fn definitions() -> Vec<Value> {
              another). Calling again without force stops again. A new changeset is stopped again \
              by every notice about the files it changes; a possible duplicate of your task \
              stops once. Notices about nearby files (`near`), a \
-             directory someone scoped, or a file only related to your task never stop.",
+             directory someone scoped, or a file only related to your task never stop. On a ref \
+             that requires review, a land refused for review names the changeset it made; once \
+             it is approved, repeat the same call (or call with `changeset` set to its id): it \
+             lands that changeset and makes no new one, until the MCP server restarts. Without \
+             `base` the repeat matches whatever ref head it finds, and the server rebases that \
+             changeset onto it. With the same `request_id` the repeat lands what that request \
+             made, whatever `message` or `base` it gives; only changed files make another.",
             json!({
                 "type": "object",
                 "properties": {
@@ -782,7 +788,8 @@ pub fn definitions() -> Vec<Value> {
              files you meant to change. Like leep_commit_and_land it may stop before landing \
              (status `stopped`) for notices about the files it changes; call it again with the same \
              arguments and force:true to land the changeset it made (without force it stops \
-             again).",
+             again). A land refused for review names the changeset it made; once that is \
+             approved, repeat the same call to land it without making another.",
             json!({
                 "type": "object",
                 "properties": {
