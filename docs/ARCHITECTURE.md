@@ -2536,6 +2536,15 @@ a second kind of mutable state beside refs, behind its own trait,
   to 1,000 files, counting the refs it could not name (past its limit,
   not reached in 500 ms, or failed) and the large refs whose cut may hide
   files there.
+  A ref is held when the default ref's recent line holds every changeset
+  of it the default ref lacks as an ancestor by the server's rebased
+  copies (walked from the tip, at most 256). A ref whose tip is copied
+  there but not all of it (a pick of the top of a stack, or a claim in
+  `leep.rebased_from`) is named with `reworked`, and left out of the
+  notices only when every changeset of it is there by a row or a claim
+  ([ADR 0154](adr/0154-review-refs-landed-as-copies.md)). The line is
+  read once per head, up to 1,024 changesets, extended head by head to
+  about 4,096, and kept for the last 4 heads.
 - **Context packs** ([ADR 0097](adr/0097-context-pack.md)). `POST
   /v1/context {task, paths?, ref?, session?, task_key?, budget_bytes?}`
   answers, with no model, what the server already has on a task: files

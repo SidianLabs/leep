@@ -2,6 +2,7 @@
 //! 0140).
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use leep_core::api::ReviewRefsResponse;
 use leep_core::{Changeset, ChangesetId, Error, FileChange};
@@ -367,4 +368,250 @@ async fn files_a_caller_may_not_read_are_left_out_for_them_only() {
     warm(&r, "s").await;
     let none = r.review_refs_for("s", None, Some(who)).await.unwrap();
     assert_eq!(none, ReviewRefsResponse::default());
+}
+
+/// `review/one`'s tip changes `a` and `b` on `main`'s base; `main` then
+/// moves on (`c`) so that a land of it is a rebase.
+async fn moved_on(r: &Repo) -> (ChangesetId, ChangesetId, ChangesetId) {
+    let m = base(r).await;
+    let one = review(r, "review/one", m, &["a", "b"], "bea").await;
+    let other = commit(r, &[m], &[("c", Some("other\n"))], "other").await;
+    put_ref(r, "main", other, "ada").await;
+    (m, one, other)
+}
+
+/// A copy the server made of the tip and that `main` holds (a land that
+/// rebased it, or a clean cherry-pick) holds the ref: it is not named in
+/// `leep who` or in the notices, also once `main` changed its files again.
+#[tokio::test]
+async fn a_landed_copy_of_the_tip_holds_the_ref_after_main_changes_its_files() {
+    let r = roomy();
+    let (_, one, _) = moved_on(&r).await;
+    let copy = match r.land(one, "main").await.unwrap() {
+        leep_core::api::LandResponse::Landed {
+            landed, rebased, ..
+        } => {
+            assert!(rebased);
+            landed
+        }
+        other => panic!("{other:?}"),
+    };
+    assert_ne!(copy, one);
+    let again = commit(&r, &[copy], &[("a", Some("later\n"))], "later").await;
+    put_ref(&r, "main", again, "ada").await;
+    let out = warm(&r, "a").await;
+    assert!(named(&out).is_empty(), "{out:?}");
+    let two = review(&r, "review/two", again, &["a"], "dan").await;
+    assert!(r
+        .review_overlap_notices("review/two", two, Some("dan"))
+        .await
+        .is_empty());
+}
+
+/// A changeset on `main` that only claims, with `leep.rebased_from`, to be
+/// the tip reworked (a conflict resolved by hand, as leep_resolve_and_land
+/// lands it) does not hide the ref from `leep who`, which names the copy;
+/// it is left out of the notices, whose overlap is on `main` already.
+#[tokio::test]
+async fn a_reworked_copy_is_named_beside_the_ref_and_left_out_of_notices() {
+    let r = roomy();
+    let (_, one, other) = moved_on(&r).await;
+    let mut cs = crate::tests::changeset(&[other], BTreeMap::new(), "resolved");
+    for (p, t) in [("a", "resolved\n"), ("b", "x\n")] {
+        cs.changes.insert(
+            crate::tests::rp(p),
+            crate::tests::modify(&r, t.as_bytes()).await,
+        );
+    }
+    cs.extra.insert(
+        leep_core::changeset::EXTRA_REBASED_FROM.into(),
+        one.to_string(),
+    );
+    let reworked = r.create_changeset(cs).await.unwrap();
+    put_ref(&r, "main", reworked, "ada").await;
+    let out = warm(&r, "a").await;
+    assert_eq!(named(&out), vec![("review/one", vec!["a"], 1)], "{out:?}");
+    assert_eq!(out.refs[0].reworked, Some(reworked), "{out:?}");
+    let two = review(&r, "review/two", reworked, &["a"], "dan").await;
+    assert!(r
+        .review_overlap_notices("review/two", two, Some("dan"))
+        .await
+        .is_empty());
+    // A ref with no such copy has none named.
+    let three = commit(&r, &[other], &[("a", Some("three\n"))], "three").await;
+    put_ref(&r, "review/three", three, "eve").await;
+    let out = warm(&r, "a").await;
+    let e = out.refs.iter().find(|e| e.name == "review/three").unwrap();
+    assert_eq!(e.reworked, None);
+}
+
+/// A look at main's line cut off by its caller's budget (a land waits
+/// 50 ms for its notices) still finishes, for the next caller.
+#[tokio::test]
+async fn a_main_line_read_cut_off_still_finishes() {
+    use futures_util::FutureExt;
+
+    let r = roomy();
+    let (_, one, other) = moved_on(&r).await;
+    // Polled once and dropped, as a caller past its budget is.
+    let cut = r.on_main_line(one, other).now_or_never();
+    assert!(cut.is_none(), "{cut:?}");
+    for _ in 0..1000 {
+        let lines = r.review_overlaps.main_lines.lock().await;
+        if lines.iter().any(|l| l.head() == Some(other)) {
+            return;
+        }
+        drop(lines);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("the read did not finish");
+}
+
+/// `review/stack` holds three changesets on `p`, `q` and `s`, made on
+/// `main`'s base; `main` then moves on (`o`).
+async fn a_stack(r: &Repo) -> ([ChangesetId; 3], ChangesetId) {
+    let m = base(r).await;
+    let a = commit(r, &[m], &[("p", Some("p\n"))], "a").await;
+    let b = commit(r, &[a], &[("q", Some("q\n"))], "b").await;
+    let c = commit(r, &[b], &[("s", Some("s\n"))], "c").await;
+    put_ref(r, "review/stack", c, "bea").await;
+    let other = commit(r, &[m], &[("o", Some("o\n"))], "other").await;
+    put_ref(r, "main", other, "ada").await;
+    ([a, b, c], other)
+}
+
+/// `review/stack`'s entry, beside `review/two`'s once that is made.
+fn stack_entry(out: &ReviewRefsResponse) -> Option<&leep_core::api::ReviewRefEntry> {
+    out.refs.iter().find(|e| e.name == "review/stack")
+}
+
+/// Whether a notice for `review/two`, on `p`, names `review/stack`.
+async fn stack_in_notices(r: &Repo, on: ChangesetId) -> bool {
+    review(r, "review/two", on, &["p"], "dan").await;
+    r.review_overlaps_for("review/two", None)
+        .await
+        .unwrap()
+        .notices
+        .iter()
+        .any(|n| n.untrusted.title == "review/stack")
+}
+
+/// A clean cherry-pick of only the top of a stack copies one changeset:
+/// the ref stays named, with the copy beside it, and stays in the notices,
+/// since what its lower changesets change is not on `main`. The same once
+/// `main` changed their files again.
+#[tokio::test]
+async fn a_stack_with_only_its_top_picked_stays_named_and_in_the_notices() {
+    let r = roomy();
+    let ([_, _, c], other) = a_stack(&r).await;
+    let picked = match r.rebase(c, other).await.unwrap() {
+        leep_core::api::RebaseResponse::Rebased { id } => id,
+        conflicts => panic!("{conflicts:?}"),
+    };
+    put_ref(&r, "main", picked, "ada").await;
+    let out = warm(&r, "p").await;
+    let e = stack_entry(&out).unwrap_or_else(|| panic!("{out:?}"));
+    assert_eq!((e.paths.as_slice(), e.count), (&["p".to_string()][..], 1));
+    assert_eq!(e.reworked, Some(picked), "{out:?}");
+    assert!(stack_in_notices(&r, picked).await);
+    let later = commit(&r, &[picked], &[("p", Some("later\n"))], "later").await;
+    put_ref(&r, "main", later, "ada").await;
+    let out = warm(&r, "p").await;
+    let e = stack_entry(&out).unwrap_or_else(|| panic!("{out:?}"));
+    assert_eq!((e.paths.as_slice(), e.count), (&["p".to_string()][..], 1));
+    assert_eq!(e.reworked, Some(picked), "{out:?}");
+    assert!(stack_in_notices(&r, later).await);
+}
+
+/// A stack landed whole, rebased, is held: not named, not in the notices,
+/// also once `main` changed its files again.
+#[tokio::test]
+async fn a_stack_landed_whole_is_held_after_main_changes_its_files() {
+    let r = roomy();
+    let ([_, _, c], _) = a_stack(&r).await;
+    let landed = match r.land(c, "main").await.unwrap() {
+        leep_core::api::LandResponse::Landed {
+            landed, rebased, ..
+        } => {
+            assert!(rebased);
+            landed
+        }
+        other => panic!("{other:?}"),
+    };
+    let out = warm(&r, "p").await;
+    assert!(stack_entry(&out).is_none(), "{out:?}");
+    assert!(!stack_in_notices(&r, landed).await);
+    let later = commit(&r, &[landed], &[("p", Some("later\n"))], "later").await;
+    put_ref(&r, "main", later, "ada").await;
+    let out = warm(&r, "p").await;
+    assert!(stack_entry(&out).is_none(), "{out:?}");
+    assert!(!stack_in_notices(&r, later).await);
+}
+
+/// Around a land on `main`, requests with the old head come in beside
+/// those with the new one: each head is read once and answers from its own
+/// line, and the old head never replaces the new one's.
+#[tokio::test]
+async fn an_old_head_and_a_new_one_are_each_read_once() {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    let r = roomy();
+    let (_, one, old) = moved_on(&r).await;
+    let new = commit(&r, &[old], &[("d", Some("d\n"))], "new").await;
+    let reads = || r.review_overlaps.main_line_reads.load(SeqCst);
+    r.on_main_line(one, new).await.unwrap();
+    let after_new = reads();
+    assert!(after_new > 0);
+    r.on_main_line(one, old).await.unwrap();
+    let after_old = reads();
+    assert!(after_old > after_new, "the old head has its own line");
+    r.on_main_line(one, new).await.unwrap();
+    r.on_main_line(one, old).await.unwrap();
+    assert_eq!(reads(), after_old, "both lines are kept");
+}
+
+/// Not a check: how long a land on a review ref takes with 300 other open
+/// review refs on its file and 1,000 changesets on `main`, the first time
+/// and after `main` moved by one. Run with `--ignored --nocapture`.
+#[tokio::test]
+#[ignore]
+async fn measure_a_land_beside_300_review_refs() {
+    let r = roomy();
+    let m = base(&r).await;
+    for i in 0..300 {
+        review(&r, &format!("review/r{i:03}"), m, &["a"], "bea").await;
+    }
+    let mut head = m;
+    for i in 0..1000 {
+        head = commit(&r, &[head], &[(&format!("m/{i}"), Some("m\n"))], "m").await;
+    }
+    put_ref(&r, "main", head, "ada").await;
+    // The first answer reads main's line (up to 1,024 changesets) cold.
+    r.review_refs_for("a", None, None).await.unwrap();
+    settle(&r).await;
+    let t = std::time::Instant::now();
+    let n = r.review_refs_for("a", None, None).await.unwrap().refs.len();
+    println!(
+        "who (first after the refs were worked out): {:?}, {n} named",
+        t.elapsed()
+    );
+    let t = std::time::Instant::now();
+    r.review_refs_for("a", None, None).await.unwrap();
+    println!("who (again): {:?}", t.elapsed());
+    let mut tip = review(&r, "review/x", head, &["a"], "dan").await;
+    for round in ["first", "after main moved by one", "again"] {
+        if round != "again" {
+            head = commit(&r, &[head], &[("m/next", Some(round))], "m").await;
+            put_ref(&r, "main", head, "ada").await;
+        }
+        tip = commit(&r, &[tip], &[("a", Some(round))], "x").await;
+        let t = std::time::Instant::now();
+        r.land(tip, "review/x").await.unwrap();
+        let n = r
+            .review_overlap_notices("review/x", tip, Some("dan"))
+            .await
+            .len();
+        let took = t.elapsed();
+        println!("land ({round}): {took:?}, {n} notices");
+    }
 }

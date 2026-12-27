@@ -1135,6 +1135,10 @@ pub fn review_ref_lines(
             }
             out.push(format!("    {files}"));
         }
+        if let Some(c) = e.reworked {
+            // A claim, not a proof: the ref may hold more than the copy.
+            out.push(format!("    main has a reworked copy, {}", short(c)));
+        }
     }
     let were = |n: u64, one: &str, many: &str| match n {
         1 => format!("1 {one} was"),
@@ -1597,6 +1601,7 @@ mod tests {
             count,
             uncompared: 0,
             cut: false,
+            reworked: None,
         }
     }
 
@@ -1647,6 +1652,24 @@ mod tests {
         assert_eq!(
             review_ref_lines(&only_cut, "src", None, None, 0),
             ["1 large review ref was not looked at in full"]
+        );
+    }
+
+    /// A copy that main only claims reworks the tip is named under the ref.
+    #[test]
+    fn review_ref_lines_name_a_reworked_copy() {
+        let copy = leep_core::ChangesetId(leep_core::Hash::of_blob(b"copy"));
+        let refs = ReviewRefsResponse {
+            refs: vec![ReviewRefEntry {
+                reworked: Some(copy),
+                ..found("review/one", Some("bea"), &["a"], 1)
+            }],
+            ..Default::default()
+        };
+        let lines = review_ref_lines(&refs, "a", None, None, 1_000);
+        assert_eq!(
+            lines[2..],
+            [format!("    main has a reworked copy, {}", short(copy))]
         );
     }
 
