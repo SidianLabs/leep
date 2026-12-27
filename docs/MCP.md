@@ -461,12 +461,20 @@ and the squash is tried again after the checks.
 
 A squash lands under a request id made from the review ref's head and
 the target (or the `request_id` given), so after a lost answer the way on
-is to repeat the same call: it lands at most once. When the land id's
-record answers with an earlier land, or the target holds the whole review
-ref as an earlier squash, the status is `landed_earlier`, with that land:
-this call landed nothing, and the target has changed or undone the review
-ref's files since. A new `request_id` lands the work again, if that is
-wanted.
+is to repeat the same call: it lands at most once. The status is
+`landed_earlier`, with that land, in two cases; either way this call
+landed nothing, and the target has changed or undone the review ref's
+files since. One: the land answered with a changeset that the target's
+head, as this call read it before the land, already held (two calls with
+one request at the same moment both answer `landed`, which is right). A
+new `request_id` then lands the work again, if that is wanted. Two: the
+target holds the whole review ref as an earlier squash, and the plan
+refuses; a new `request_id` is refused the same way, and the way to bring
+the files back is to commit them again on the target's head with
+`leep_commit_and_land` on a review ref. When a check after a land cannot
+be made (whether an earlier call landed it, or whether an earlier squash
+under the same request holds the review ref), the answer is still
+`landed`, and `unchecked` says what was not checked.
 
 Where the target needs review, a refusal names the squash and sends the
 agent to a review request for the review ref (`leep_review_request`,

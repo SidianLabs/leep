@@ -171,15 +171,26 @@ impl Server {
             LandResponse::Landed {
                 landed, rebased, ..
             } => {
+                // What could not be checked after the land: the squash landed
+                // all the same, so it is said beside the answer, not instead.
+                let mut unchecked: Vec<String> = Vec::new();
                 // The land id landed an earlier squash: it counts only when it
                 // has the branch's head's files.
-                if sent != id
-                    && !self
-                        .client
-                        .diff(Some(&tip), &sent, None)?
-                        .entries
-                        .is_empty()
-                {
+                let other = match sent != id {
+                    true => match self.client.diff(Some(&tip), &sent, None) {
+                        Ok(d) => !d.entries.is_empty(),
+                        Err(e) => {
+                            unchecked.push(format!(
+                                "the squash {sent} landed under this request, and its files \
+                                 could not be compared with {branch}: {}",
+                                super::describe(&e)
+                            ));
+                            false
+                        }
+                    },
+                    false => false,
+                };
+                if other {
                     return Err(ToolError(format!(
                         "nothing was landed now: request_id `{request}` was used for an earlier \
                          squash, {sent}, which landed on {target} and does not hold {branch} at \
@@ -191,7 +202,17 @@ impl Server {
                 // which the target's head the plan read already holds. The
                 // plan found that head without the branch's files, so the
                 // target has changed or undone them since.
-                if contains(&self.client, plan.head, landed)? {
+                let earlier = match contains(&self.client, plan.head, landed) {
+                    Ok(held) => held,
+                    Err(e) => {
+                        unchecked.push(format!(
+                            "it could not be checked whether an earlier call landed it: {}",
+                            e.0
+                        ));
+                        false
+                    }
+                };
+                if earlier {
                     self.awaiting_review.lock().unwrap().forget(id);
                     let v = json!({
                         "status": "landed_earlier",
@@ -228,6 +249,10 @@ impl Server {
                     "rebased": rebased,
                     "files_changed": files,
                 });
+                let mut v = v;
+                if !unchecked.is_empty() {
+                    v["unchecked"] = json!(unchecked);
+                }
                 let mut out = ToolOutput::json(v);
                 if rebased && a.exact {
                     out.text = format!(
@@ -245,6 +270,9 @@ impl Server {
                          `exact: true` refuses instead.\n{}",
                         out.text
                     );
+                }
+                for u in &unchecked {
+                    out.text = format!("{}\nLanded, but {u}.", out.text);
                 }
                 if !said.borrow().is_empty() {
                     out.text = format!("{}{}", out.text, said_text(&said.borrow()));
@@ -383,7 +411,9 @@ fn plan_refused(
             out.text = format!(
                 "NOT LANDED NOW: {branch} at {} landed on {target} earlier{landed_as}, and \
                  {target} has changed or undone some of its files since. This call made and \
-                 landed nothing, and nothing needs merging.\n{}{also}",
+                 landed nothing, and nothing needs merging. A new request_id is refused the same \
+                 way. To bring the files back, commit them again on {target}'s head with \
+                 leep_commit_and_land on a review ref.\n{}{also}",
                 short(&tip),
                 out.text,
             );
@@ -416,15 +446,18 @@ fn held_in_part(
     let by = squash
         .map(|s| format!(" ({})", short(&s)))
         .unwrap_or_default();
-    let (upto, after) = match held {
+    let (holds, upto, after) = match held {
         Some(h) => (
+            "holds",
             format!(" up to {}", short(&h)),
             format!(" after {}", short(&h)),
         ),
-        None => (String::new(), String::new()),
+        // The trees alone could not tell which changeset it holds, nor
+        // that it holds one.
+        None => ("may hold part of", String::new(), String::new()),
     };
     format!(
-        "{target} holds {branch}{upto} as a squash{by}. leep_merge (ref \"{branch}\", from \
+        "{target} {holds} {branch}{upto} as a squash{by}. leep_merge (ref \"{branch}\", from \
          \"{target}\") merges against the older base, so it can bring back what {branch}'s \
          commits{after} undid of that part, and the squash would then land it again. If you \
          merge (resolving any conflicts with leep_resolve_and_land), check after it that every \
@@ -475,4 +508,31 @@ fn contains(
     b: ChangesetId,
 ) -> Result<bool, ToolError> {
     Ok(a == b || client.merge_base(&b, &a)?.base == Some(b))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn id(n: u8) -> ChangesetId {
+        ChangesetId(leep_core::Hash::of_blob(&[n]))
+    }
+
+    /// Without the changeset it holds, the check knows only that it may.
+    #[test]
+    fn held_in_part_says_may_when_nothing_is_known() {
+        let t = held_in_part("review/x", "main", None, None);
+        assert!(
+            t.starts_with("main may hold part of review/x as a squash."),
+            "{t}"
+        );
+        let t = held_in_part("review/x", "main", Some(id(1)), Some(id(2)));
+        let (held, squash) = (short(&id(1)), short(&id(2)));
+        assert!(
+            t.starts_with(&format!(
+                "main holds review/x up to {held} as a squash ({squash})."
+            )),
+            "{t}"
+        );
+    }
 }

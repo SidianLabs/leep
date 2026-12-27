@@ -507,6 +507,16 @@ fn a_squash_main_holds_whole_and_changed_since_landed_earlier() {
         assert_eq!(v["status"], "landed_earlier", "rows {rows}: {v}");
         assert_eq!(id(&v["landed"]), landed, "rows {rows}: {v}");
         assert_eq!(v.get("request_id").is_none(), rows, "rows {rows}: {v}");
+        if rows {
+            assert!(
+                t.contains("A new request_id is refused the same way"),
+                "{t}"
+            );
+            assert!(
+                t.contains("with leep_commit_and_land on a review ref"),
+                "{t}"
+            );
+        }
         assert_eq!(head(&r, "main"), moved);
     }
 }
@@ -705,4 +715,45 @@ fn a_lost_answer_is_finished_by_the_same_call() {
     armed.store(false, Ordering::SeqCst);
     let v = data(&squash(&s, json!({})));
     assert_eq!(v["status"], "nothing_to_land", "{v}");
+}
+
+/// The land went through, and the check of whether an earlier call landed
+/// it cannot be made: the answer is still `landed`, and says what was not
+/// checked.
+#[test]
+fn a_land_whose_check_fails_is_still_said_landed() {
+    use std::sync::atomic::AtomicBool;
+    let r = repo();
+    let landing = Arc::new(AtomicBool::new(false));
+    let seen = landing.clone();
+    let s = behind(&r, move |req| {
+        let path = req.uri().path();
+        if path == "/v1/land" {
+            seen.store(true, Ordering::SeqCst);
+        }
+        match path == "/v1/merge-base" && seen.load(Ordering::SeqCst) {
+            true => Way::Fail,
+            false => Way::Pass(req),
+        }
+    });
+    branch(&s);
+    landing.store(false, Ordering::SeqCst);
+    let out = squash(&s, json!({}));
+    let v = data(&out);
+    assert_eq!(v["status"], "landed", "{v}");
+    assert_eq!(head(&r, "main"), id(&v["landed"]));
+    let unchecked = v["unchecked"].as_array().unwrap();
+    assert_eq!(unchecked.len(), 1, "{v}");
+    assert!(
+        unchecked[0]
+            .as_str()
+            .unwrap()
+            .contains("could not be checked whether an earlier call landed it"),
+        "{v}"
+    );
+    assert!(
+        text(&out).contains("Landed, but it could not be checked"),
+        "{}",
+        text(&out)
+    );
 }
