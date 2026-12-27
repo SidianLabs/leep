@@ -1466,6 +1466,7 @@ fn branch_args(name: &str, rev: Option<&str>) -> BranchArgs {
         delete: false,
         force_delete: false,
         left: false,
+        forget: None,
     }
 }
 
@@ -1476,6 +1477,7 @@ fn delete_args(name: &str, force: bool) -> BranchArgs {
         delete: !force,
         force_delete: force,
         left: false,
+        forget: None,
     }
 }
 
@@ -1822,7 +1824,7 @@ fn switching_back_names_a_commit_left_behind_for_the_ref() {
     let (_, err) = run(&["switch", "topic"]);
     assert!(err.contains("\"second\", made for topic"), "{err}");
     run(&["switch", "main"]);
-    mock.seed_on(
+    let squash = mock.seed_on(
         "topic",
         Some(local),
         &[("y.txt", "y\n", FileKind::Regular)],
@@ -1831,6 +1833,113 @@ fn switching_back_names_a_commit_left_behind_for_the_ref() {
     let (_, err) = run(&["switch", "topic"]);
     assert!(!err.contains("made for"), "{err}");
     assert!(json(&["status"]).get("left_behind").is_none());
+    // Found held, both are marked (one by history, one by its tree), and
+    // not asked about again.
+    let state = || -> serde_json::Value {
+        serde_json::from_slice(&fs::read(wc_dir.path().join(".leep/state.json")).unwrap()).unwrap()
+    };
+    let st = state();
+    let held: Vec<_> = st["left_behind"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|l| l["held"] == true)
+        .collect();
+    assert_eq!(held.len(), 2, "{st}");
+
+    // One left on purpose is forgotten here, and named no more.
+    fs::write(wc_dir.path().join("z.txt"), "z\n").unwrap();
+    run(&["commit", "-m", "on purpose"]);
+    run(&["switch", "main"]);
+    let (_, err) = run(&["switch", "topic"]);
+    assert!(err.contains("\"on purpose\", made for topic"), "{err}");
+    let listed = json(&["branch", "--left"]);
+    let id = listed["left"][0]["id"].as_str().unwrap().to_string();
+    let (out, _) = run(&["branch", "--left", "--forget", &id[..10]]);
+    assert!(out.contains("Forgot"), "{out}");
+    assert!(!state().to_string().contains(&id), "dropped from the list");
+    run(&["switch", "main"]);
+    let (_, err) = run(&["switch", "topic"]);
+    assert!(!err.contains("made for"), "{err}");
+
+    // With changes the line says to commit first; while a merge is open,
+    // there is no line.
+    fs::write(wc_dir.path().join("w.txt"), "w\n").unwrap();
+    run(&["commit", "-m", "again"]);
+    run(&["switch", "main"]);
+    run(&["switch", "topic"]);
+    fs::write(wc_dir.path().join("dirty.txt"), "d\n").unwrap();
+    let (out, _) = run(&["status"]);
+    assert!(out.contains("\"again\", made for topic"), "{out}");
+    assert!(out.contains("after committing"), "{out}");
+    fs::remove_file(wc_dir.path().join("dirty.txt")).unwrap();
+    mock.seed_on(
+        "other",
+        Some(squash),
+        &[("a.txt", "theirs\n", FileKind::Regular)],
+        &[],
+    );
+    fs::write(wc_dir.path().join("a.txt"), "mine\n").unwrap();
+    run(&["commit", "-m", "mine"]);
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_leep"))
+        .current_dir(wc_dir.path())
+        .env("LEEP_SERVER", &mock.url)
+        .env("LEEP_NO_VERSION_CHECK", "1")
+        .args(["merge", "other"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(5), "{out:?}");
+    let (out, _) = run(&["status"]);
+    assert!(!out.contains("made for"), "{out}");
+    assert!(json(&["status"]).get("left_behind").is_none());
+}
+
+/// The look for a commit left behind takes 1 s at most in all, against a
+/// server that accepts and never answers as against one that is down, and
+/// then says nothing.
+#[test]
+fn a_silent_server_delays_the_left_behind_look_by_a_second_at_most() {
+    let mock = Mock::start();
+    let (wc_dir, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let base = mock.seed(None, &[("a.txt", "a\n", FileKind::Regular)], &[]);
+    init_wc(&mock, wc_dir.path(), cache.path(), &[]).unwrap();
+    let entries: Vec<_> = (0..5)
+        .map(|i| leep_cli::state::LeftBehind {
+            id: leep_core::ChangesetId(Hash::of_blob(format!("left {i}").as_bytes())),
+            target_ref: "main".into(),
+            timestamp: 1,
+            held: false,
+        })
+        .collect();
+    // Accepts every connection and never answers.
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let silent_url = format!("http://{}", silent.local_addr().unwrap());
+    std::thread::spawn(move || {
+        let mut kept = Vec::new();
+        for c in silent.incoming() {
+            kept.push(c);
+        }
+    });
+    let down = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        format!("http://{}", l.local_addr().unwrap())
+    };
+    let second = std::time::Duration::from_millis(1_800);
+    for url in [silent_url, down] {
+        let mut quiet = Ctx {
+            wc: WorkCopy::open(wc_dir.path()).unwrap(),
+            client: leep_cli::client::Client::new(&url),
+            cache: Cache::new(cache.path()),
+            json: false,
+        };
+        quiet.wc.state.left_behind = entries.clone();
+        let t = std::time::Instant::now();
+        assert_eq!(branch::left_for(&quiet, "main", None, None, 3), None);
+        assert!(t.elapsed() < second, "{url}: {:?}", t.elapsed());
+        let t = std::time::Instant::now();
+        assert_eq!(branch::left_for(&quiet, "main", Some(base), None, 3), None);
+        assert!(t.elapsed() < second, "{url}: {:?}", t.elapsed());
+    }
 }
 
 #[test]

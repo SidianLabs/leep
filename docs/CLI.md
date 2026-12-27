@@ -2512,15 +2512,24 @@ without a word. The note names the newest such commit with its subject,
 when it was left, how many more there are (`leep branch --left` lists
 them), and `leep merge ID` to bring it back. The merge works from `NAME`
 with a clean working copy, and fast-forwards when `NAME` has not moved.
-`leep status` on `NAME` prints the same in one line, and `--json` adds
+`leep status` on `NAME` prints the same in one line, ending in "after
+committing" when the working copy has changes, and leaves it out while a
+merge, pick, restack, land resolution or bisect is open. `--json` adds
 `left_behind` (`id`, `subject`, `left_at`, `more`); `leep --json switch`
-adds the same field. A commit counts as held when it is in `NAME`'s
-history, when a squash the server counts holds it (ADR 0129), when one of
-`NAME`'s newest 32 changesets has its tree (a squash), or when the server
-finds its landed copy (`landed-copies`, a write token). At most the newest
-8 are looked at; the rest count in `more`. Nothing more is asked of the
-server when nothing was left for `NAME`, and a server that cannot answer
-leaves the note out.
+adds the same field.
+
+A commit counts as held when it is in `NAME`'s history, when a squash the
+server counts holds it (ADR 0129), when one of `NAME`'s newest 32
+changesets has its tree (a squash), or when the server finds its landed
+copy (`landed-copies`, a write token). One found held is marked so in the
+working copy and not asked about again, and one the server no longer has
+is dropped. `status` asks about the newest entry only and `switch` about
+the newest 3; the rest count in `more`. The whole look takes 1 s at most:
+past it, or when the server is down, nothing is said. Nothing more is
+asked of the server when nothing was left for `NAME`. A commit left on
+purpose is named until `leep branch --left --forget ID` (a prefix of the
+id is enough) drops it from the working copy's list; nothing changes on
+the server.
 
 ## Conflict markers
 
