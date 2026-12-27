@@ -170,9 +170,11 @@ impl Repo {
         }
         // The newest kept line of a head below this one. Never a line of a
         // head above it: after the default ref moved back, that line holds
-        // copies this head does not.
+        // copies this head does not. Nor a full one, which would note none
+        // of the new copies.
         let mut from = None;
-        for l in lines.iter().filter(|l| l.seen.len() < MAX_KNOWN) {
+        let room = |l: &&Arc<MainLine>| l.seen.len() < MAX_KNOWN && l.noted() < MAX_NOTED;
+        for l in lines.iter().filter(room) {
             if let Some(old) = l.head {
                 if matches!(self.is_ancestor(old, head).await, Ok(true)) {
                     from = Some(l.clone());
@@ -262,5 +264,51 @@ impl Repo {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use leep_core::api::LandResponse;
+    use leep_core::{ChangesetId, Hash};
+
+    use super::{MainLine, OnLine, MAX_NOTED};
+    use crate::review_overlaps_tests::{base, put_ref, review, roomy};
+    use crate::tests::commit;
+
+    /// A kept line below the head that has noted all it may is not
+    /// extended, which would note none of the new copies: the head is read
+    /// anew, and a land's copy on it is found.
+    #[tokio::test]
+    async fn a_full_line_is_read_anew() {
+        let r = roomy();
+        let m = base(&r).await;
+        let one = review(&r, "review/one", m, &["a"], "bea").await;
+        let other = commit(&r, &[m], &[("c", Some("other\n"))], "other").await;
+        put_ref(&r, "main", other, "ada").await;
+        let mut full = MainLine {
+            head: Some(m),
+            seen: [m].into(),
+            ..MainLine::default()
+        };
+        for i in 0..MAX_NOTED as u64 {
+            let id = ChangesetId(Hash::of_blob(&i.to_le_bytes()));
+            full.copies.insert(id, id);
+        }
+        r.review_overlaps
+            .main_lines
+            .lock()
+            .await
+            .push_front(Arc::new(full));
+        let copy = match r.land(one, "main").await.unwrap() {
+            LandResponse::Landed { landed, .. } => landed,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            r.on_main_line(one, copy).await.unwrap(),
+            Some(OnLine::Copied(copy))
+        );
     }
 }
