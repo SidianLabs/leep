@@ -176,6 +176,12 @@ fn verdict(
     } else {
         Below::default()
     };
+    // Without a ref known for the range, only `id` itself was approved:
+    // what a land would add below it may still wait.
+    let left = match (v, whole_range && !known && resp.on_refs.is_empty()) {
+        (Verdict::Approve, true) => Left::of(r, id, &target),
+        _ => Left::NotAsked,
+    };
     let code = if below.failed.is_empty() { 0 } else { 1 };
     if r.json {
         let mut out =
@@ -183,6 +189,9 @@ fn verdict(
         if !below.is_empty() {
             out["range"] = serde_json::to_value(&below)
                 .map_err(|e| crate::error::CliError::user(e.to_string()))?;
+        }
+        if let Some(v) = left.json(&target) {
+            out["unapproved_below"] = v;
         }
         print_json(&out)?;
     } else {
@@ -208,7 +217,15 @@ fn verdict(
         }
         match r.client.review_status(&id, &target) {
             Ok(st) => {
-                for line in verdict_follow_up(&st) {
+                let lines = match &left {
+                    // Not "now approved": that would read as the branch.
+                    Left::Unapproved(_) if st.approved => Vec::new(),
+                    _ => verdict_follow_up(&st),
+                };
+                for line in lines {
+                    outln!("{line}");
+                }
+                for line in left.lines(id, &target) {
                     outln!("{line}");
                 }
             }
@@ -219,6 +236,115 @@ fn verdict(
         }
     }
     Ok(code)
+}
+
+/// What a land onto the ref adds below a changeset approved on its own,
+/// and is not approved there.
+pub(crate) enum Left {
+    /// Not looked at: not an approval of the tip alone, or the ref
+    /// requires no review.
+    NotAsked,
+    /// Newest first.
+    Unapproved(Vec<ChangesetId>),
+    /// The lookup failed, with why.
+    Unchecked(String),
+}
+
+impl Left {
+    fn of(r: &Remote, tip: ChangesetId, target: &str) -> Left {
+        let required = r
+            .client
+            .review_status(&tip, target)
+            .ok()
+            .and_then(|st| st.review_required);
+        if required == Some(false) {
+            return Left::NotAsked;
+        }
+        match unapproved(r, tip, target, false) {
+            Ok(ids) if ids.is_empty() => Left::NotAsked,
+            Ok(ids) => Left::Unapproved(ids),
+            Err(why) => Left::Unchecked(why),
+        }
+    }
+
+    fn lines(&self, tip: ChangesetId, target: &str) -> Vec<String> {
+        let target = one_line(target);
+        match self {
+            Left::NotAsked => Vec::new(),
+            Left::Unapproved(ids) => vec![
+                format!(
+                    "{} itself is now approved for {target}, not the changesets below it: {} \
+                     that a land onto {target} adds {} not approved: {}",
+                    short(tip),
+                    plural(ids.len(), "changeset"),
+                    if ids.len() == 1 { "is" } else { "are" },
+                    ids_text(ids)
+                ),
+                format!(
+                    "read them with `leep review show {} --ref {target}`; `leep review approve \
+                     {} --ref {target}` approves them too",
+                    short(tip),
+                    short(tip)
+                ),
+            ],
+            Left::Unchecked(why) => vec![format!(
+                "{} itself is approved; the changesets below it that a land onto {target} \
+                 adds were not checked ({})",
+                short(tip),
+                one_line(why)
+            )],
+        }
+    }
+
+    fn json(&self, target: &str) -> Option<serde_json::Value> {
+        match self {
+            Left::NotAsked => None,
+            Left::Unapproved(ids) => Some(serde_json::json!({
+                "ref": target, "changesets": ids, "count": ids.len(),
+            })),
+            Left::Unchecked(why) => Some(serde_json::json!({ "ref": target, "unchecked": why })),
+        }
+    }
+}
+
+/// The most ids [`ids_text`] shows.
+const IDS_SHOWN: usize = 5;
+
+/// `a, b, c (+2 more)` in short ids.
+pub(crate) fn ids_text(ids: &[ChangesetId]) -> String {
+    let shown: Vec<String> = ids.iter().take(IDS_SHOWN).map(|c| short(*c)).collect();
+    match ids.len().saturating_sub(IDS_SHOWN) {
+        0 => shown.join(", "),
+        n => format!("{} (+{n} more)", shown.join(", ")),
+    }
+}
+
+/// The changesets a land of `tip` onto `target` adds (with the tip itself
+/// when `with_tip`) that are not approved there, newest first; `Err` says
+/// why they could not be read.
+pub(crate) fn unapproved(
+    r: &Remote,
+    tip: ChangesetId,
+    target: &str,
+    with_tip: bool,
+) -> std::result::Result<Vec<ChangesetId>, String> {
+    let range =
+        super::review_range::landing_range(r, tip, target).map_err(|e| e.message().to_string())?;
+    if range.truncated {
+        return Err(format!(
+            "a land onto {target} would add more than {} changesets",
+            super::review_range::RANGE_CAP
+        ));
+    }
+    let mut out = Vec::new();
+    for e in range.entries.iter().filter(|e| with_tip || e.id != tip) {
+        match r.client.review_status(&e.id, target) {
+            Ok(st) if st.approved => {}
+            Ok(_) => out.push(e.id),
+            Err(err) => return Err(err.message().to_string()),
+        }
+    }
+    Ok(out)
 }
 
 /// What `review approve` did below the changeset it was given.

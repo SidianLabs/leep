@@ -790,9 +790,19 @@ since the land is refused until every one is
 changesets below it that a land onto REF adds: ID, ...` and `(N
 changesets below it already approved: ...)`. One the server refuses (your
 own change, say) is reported as `leep: could not approve ID: WHY`, and the
-command exits 1. With only the working copy's ref to go on, or more than
-64 changesets below, it approves `REV` alone and says why. `--tip-only`
-approves `REV` alone. `--json` adds `range: {approved, already, failed,
+command exits 1. With only the working copy's ref to go on (no `--ref`
+and no request; outside a working copy, `main`), it approves `REV` alone:
+that one changeset, not the branch. When a land of `REV` onto that ref
+would add changesets below it that are not approved, it says so instead
+of `now approved for REF`: `ID itself is now approved for REF, not the
+changesets below it: N changesets that a land onto REF adds are not
+approved: IDS` (five ids, then `(+N more)`), then `leep review show ID
+--ref REF` to read them and `leep review approve ID --ref REF` to approve
+them too. If they cannot be read, the approval stands and it says that
+they were not checked. Nothing is added on a ref that requires no
+review. `--json` adds `unapproved_below: {ref, changesets, count}`, or
+`{ref, unchecked}` with why. With more than 64 changesets below, it
+approves `REV` alone and says why. `--tip-only` approves `REV` alone. `--json` adds `range: {approved, already, failed,
 skipped?}`. `reject` and `withdraw` act on `REV` alone: a rejected or
 unapproved top changeset already stops the land.
 
@@ -1813,9 +1823,15 @@ if no file differs.
   `landed` though nothing landed.
 - **Reviews of the branch count.** On a ref that requires reviews, the
   squash is approved when every changeset of the branch that it holds
-  would be, for that ref (`leep review approve` on the branch's head
-  approves them all): `review`, `approve`, `land --squash` needs no second
-  round (ADR 0129, amendment of 2026-12-20). The server checks this from
+  would be, for that ref (`leep review approve HEAD --ref REF`, or an
+  approval through a request, approves them all; without either it
+  approves the head alone): `review`, `approve`, `land --squash` needs no
+  second round (ADR 0129, amendment of 2026-12-20). When the squash is
+  refused for review and changesets of the branch are not approved, the
+  refusal also names them (five ids at most) and `leep review approve
+  HEAD --ref REF`; `--json` adds `branch_unapproved: {ref, branch, tip,
+  changesets, count}` to the error. When all of them are approved, or
+  they cannot be read, the refusal is as before. The server checks this from
   the squash claim below, so a squash sent without one, a branch of more
   than 64 changesets, a branch only partly approved, or a reject or
   withdrawal on the squash itself still needs the squash approved; the

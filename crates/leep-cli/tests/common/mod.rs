@@ -330,6 +330,8 @@ pub struct Data {
     pub no_whoami: bool,
     /// Answer `GET /v1/merge-base` 500.
     pub fail_merge_base: bool,
+    /// Answer `GET /v1/changesets/{id}/review-status` 500.
+    pub fail_review_status: bool,
     /// Answer `GET /v1/file/{id}` 500.
     pub fail_file_reads: bool,
 }
@@ -1050,6 +1052,12 @@ async fn review_status(
         .parse()
         .map_err(|_| err(StatusCode::BAD_REQUEST, "bad id"))?;
     let d = s.lock().unwrap();
+    if d.fail_review_status {
+        return Err(err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "review status failed",
+        ));
+    }
     let cs = d
         .changesets
         .get(&id)

@@ -229,7 +229,10 @@ fn squash_and_land(
         eprintln!("landing {} on {target}", short(id));
     }
     let result = land_creating(ctx, id, target, false);
-    let (reply, _) = result.map_err(|e| review_guidance(ctx, e, target))?;
+    let (reply, _) = result.map_err(|e| {
+        let e = review_guidance(ctx, e, target);
+        branch_guidance(ctx, e, &branch, tip, target)
+    })?;
     let resp = reply.answer;
     match &resp {
         LandResponse::Landed {
@@ -290,6 +293,44 @@ fn squash_and_land(
             ))
         }
     }
+}
+
+/// A squash refused for review lands on the branch's own reviews once
+/// every changeset of the branch is approved (ADR 0129): name those that
+/// are not, and the approval that covers them. Today's text when there
+/// are none, or they cannot be read.
+fn branch_guidance(
+    ctx: &Ctx,
+    e: CliError,
+    branch: &str,
+    tip: ChangesetId,
+    target: &str,
+) -> CliError {
+    if !super::land::needs_review(&e) {
+        return e;
+    }
+    let ids = match super::review::unapproved(&ctx.remote(), tip, target, true) {
+        Ok(ids) if !ids.is_empty() => ids,
+        _ => return e,
+    };
+    let target_shown = crate::fmt::one_line(target);
+    let line = format!(
+        "{} of {} {} not approved for {target_shown}: {}; `leep review approve {} --ref \
+         {target_shown}` approves the branch, and the squash then lands on its reviews",
+        crate::fmt::plural(ids.len(), "changeset"),
+        crate::fmt::one_line(branch),
+        if ids.len() == 1 { "is" } else { "are" },
+        super::review::ids_text(&ids),
+        short(tip),
+    );
+    let text = match e.guidance() {
+        Some(g) => format!("{g}\n{line}"),
+        None => line,
+    };
+    let json = serde_json::json!({
+        "ref": target, "branch": branch, "tip": tip, "changesets": ids, "count": ids.len(),
+    });
+    e.with_guidance(text).with_branch_unapproved(json)
 }
 
 /// Whether `at` has every path in `changed` as `tip` has it: content, kind
