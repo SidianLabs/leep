@@ -267,6 +267,13 @@ fn objects(out: &mut Out) {
     batch.missing(&Hash::of_blob(b"gone"));
     batch.blob(&Hash::of_blob(b""), b"");
     out.add("blob_batch", "blobs-and-missing", batch.finish());
+    let mut batch = leep_core::blob_batch::Encoder::with_zstd();
+    let text = b"fn main() {}\n".repeat(40);
+    let frame = leep_core::blob_batch::pack(&text).expect("text packs");
+    batch.zstd(&Hash::of_blob(&text), text.len() as u64, &frame);
+    batch.blob(&Hash::of_blob(b"hello\n"), b"hello\n");
+    batch.missing(&Hash::of_blob(b"gone"));
+    out.add("blob_batch", "zstd-blob-and-missing", batch.finish());
     out.add(
         "blob_upload",
         "no-blobs",

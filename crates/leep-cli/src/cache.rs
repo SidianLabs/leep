@@ -16,14 +16,17 @@
 //! what working copies have checked out. An entry's mtime is its last use:
 //! reads refresh it at most once per [`TOUCH_EVERY`].
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
-use leep_core::api::{ChangesetInfo, FEATURE_BLOB_BATCH, MAX_BLOB_BATCH};
+use leep_core::api::{
+    ChangesetInfo, FEATURE_BLOB_BATCH, FEATURE_BLOB_BATCH_ZSTD, MAX_BLOB_BATCH,
+    MAX_BLOB_BATCH_BYTES,
+};
 use leep_core::{blob_batch, ChangesetId, Hash};
 
 use crate::client::Client;
@@ -53,6 +56,32 @@ pub const WORKTREES: &str = "worktrees";
 /// How stale an entry's mtime may get before a use refreshes it: the
 /// precision of "last used" that `leep cache prune --older-than` goes by.
 pub const TOUCH_EVERY: Duration = Duration::from_secs(3600);
+
+/// How [`Cache::prefetch`] asks for its batches.
+struct Ask<'a> {
+    /// Ask for zstd records (ADR 0148): the server names the feature.
+    zstd: bool,
+    /// The size each blob was listed with, which bounds what its zstd
+    /// record may unpack to.
+    sizes: &'a HashMap<Hash, u64>,
+}
+
+impl Ask<'_> {
+    /// The blob in a zstd record, or `None` to fetch it raw: a record that
+    /// says it unpacks past the size the blob was listed with (or past a
+    /// batch, for a size not known) is not unpacked at all.
+    fn unpack(&self, h: &Hash, n: u64, frame: &[u8]) -> Option<Vec<u8>> {
+        let most = self
+            .sizes
+            .get(h)
+            .copied()
+            .unwrap_or(0)
+            .max(MAX_BLOB_BATCH_BYTES);
+        (n <= most)
+            .then(|| blob_batch::unpack(frame, n).ok())
+            .flatten()
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct Cache {
@@ -304,23 +333,29 @@ impl Cache {
         stored: &(dyn Fn() + Sync),
     ) -> usize {
         self.in_use();
-        let mut seen = HashSet::new();
+        let mut sizes = HashMap::new();
         let mut bytes = 0u64;
-        let todo: Vec<Hash> = blobs
-            .into_iter()
-            .filter(|(h, _)| seen.insert(*h) && !self.path(h).exists())
-            .map(|(h, size)| {
+        let mut todo: Vec<Hash> = Vec::new();
+        for (h, size) in blobs {
+            if !sizes.contains_key(&h) && !self.path(&h).exists() {
+                sizes.insert(h, size);
                 bytes = bytes.saturating_add(size);
-                h
-            })
-            .collect();
+                todo.push(h);
+            }
+        }
         if todo.len() < 2 || !batch_enabled() {
             return 0;
         }
-        match client.known_features() {
-            Ok(f) if f.iter().any(|f| f == FEATURE_BLOB_BATCH) => {}
+        let zstd = match client.known_features() {
+            Ok(f) if f.iter().any(|f| f == FEATURE_BLOB_BATCH) => {
+                f.iter().any(|f| f == FEATURE_BLOB_BATCH_ZSTD)
+            }
             _ => return 0,
-        }
+        };
+        let ask = Ask {
+            zstd,
+            sizes: &sizes,
+        };
         let jobs = if bytes < ONE_REQUEST_BYTES && todo.len() <= ONE_REQUEST_BLOBS {
             1
         } else {
@@ -339,7 +374,7 @@ impl Cache {
                         let Some(list) = lists.get(next.fetch_add(1, Ordering::Relaxed)) else {
                             break;
                         };
-                        let n = self.fetch_batches(client, list, stored, &halt);
+                        let n = self.fetch_batches(client, list, &ask, stored, &halt);
                         kept.fetch_add(n, Ordering::Relaxed);
                     }
                 });
@@ -362,6 +397,7 @@ impl Cache {
         &self,
         client: &Client,
         list: &[Hash],
+        ask: &Ask<'_>,
         on_stored: &(dyn Fn() + Sync),
         halt: &AtomicBool,
     ) -> usize {
@@ -372,7 +408,7 @@ impl Cache {
             let mut answered = HashSet::new();
             let mut full = false;
             let mut decoder = blob_batch::Decoder::new();
-            let done = client.get_blobs(&left, None, &mut |piece| {
+            let done = client.get_blobs(&left, None, ask.zstd, &mut |piece| {
                 decoder
                     .feed(piece, &mut |e| {
                         if !asked.contains(e.hash()) {
@@ -380,7 +416,16 @@ impl Cache {
                         }
                         answered.insert(*e.hash());
                         // A bad blob is not kept; `fetch` asks again and says why.
-                        if let blob_batch::Entry::Blob(h, data) = e {
+                        let unpacked;
+                        let (h, data) = match e {
+                            blob_batch::Entry::Blob(h, data) => (h, Some(data)),
+                            blob_batch::Entry::Zstd(h, n, frame) => {
+                                unpacked = ask.unpack(&h, n, frame);
+                                (h, unpacked.as_deref())
+                            }
+                            blob_batch::Entry::Missing(h) => (h, None),
+                        };
+                        if let Some(data) = data {
                             match self.put(&h, data) {
                                 Ok(()) => {
                                     stored += 1;
