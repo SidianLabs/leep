@@ -490,6 +490,15 @@ pub(crate) struct ContentLive {
 
 #[cfg(test)]
 impl ContentLive {
+    /// A live set of just `keys`, in this order.
+    pub(crate) fn of(keys: Vec<Hash>) -> Self {
+        ContentLive {
+            seq: None,
+            all: false,
+            order: keys.into_iter().zip(0..).collect(),
+        }
+    }
+
     /// How many trees and files the pass found live.
     pub(crate) fn live_count(&self) -> usize {
         self.order.len()
