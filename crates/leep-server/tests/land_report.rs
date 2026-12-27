@@ -10,9 +10,11 @@ use std::time::Duration;
 use bytes::Bytes;
 use leep_core::api::{LandAnswer, LandRequest, LandSkip, LandSkipReason, RebaseResponse};
 use leep_core::memory::{MemoryBlobStore, MemoryMetaStore};
+use leep_core::review_request::{NewReviewRequest, ReviewRequestState};
 use leep_core::{Changeset, ChangesetId, FileChange, FileKind, MetaStore, RepoPath};
 use leep_derive::land_coord::{CoordinatorConfig, LandCoordinator};
 use leep_derive::Repo;
+use leep_testkit::{Fault, FaultPlan, FaultyMetaStore, Op};
 
 async fn commit(r: &Repo, parents: &[ChangesetId], path: &str, body: &str) -> ChangesetId {
     let content = r.put_blob(Bytes::from(body.to_string())).await.unwrap();
@@ -130,4 +132,78 @@ async fn a_forwarded_land_says_what_the_leader_left_out() {
             evidence: Some(a),
         }])
     );
+}
+
+/// A repository on `meta` whose ref log cannot be read: only the land itself
+/// can say which head it moved from.
+fn unlogged(meta: Arc<dyn MetaStore>) -> (Arc<dyn MetaStore>, Repo) {
+    let plan = FaultPlan::new(1);
+    plan.rate(&[Op::RefLog], 1000, Fault::Fail);
+    let meta: Arc<dyn MetaStore> = Arc::new(FaultyMetaStore::new(meta, plan));
+    let repo = Repo::new(Arc::new(MemoryBlobStore::new()), meta.clone());
+    (meta, repo)
+}
+
+/// Lands a client's resolution of a requested change with one more commit on
+/// top, through the server at `addr`, and waits for the request to close as
+/// the resolution. It is below the landed changeset and no server copy, so
+/// the closing task finds it only down from the head the land hands it.
+async fn a_resolution_below_the_tip_closes_its_request(addr: SocketAddr, r: &Repo) {
+    let base = commit(r, &[], "f", "1\n").await;
+    assert!(r.meta().cas_ref("main", None, Some(base)).await.unwrap());
+    let x = commit(r, &[base], "f", "2\n").await;
+    let ask = NewReviewRequest {
+        changeset: x,
+        target_ref: "main".into(),
+        requester: "ada".into(),
+        reviewers: vec!["rhea".into()],
+        message: String::new(),
+        created: leep_core::store::unix_now(),
+    };
+    let (q, _) = r.request_review(ask, None).await.unwrap();
+    let mut z = r.get_changeset(x).await.unwrap();
+    z.extra.insert(
+        leep_core::changeset::EXTRA_REBASED_FROM.into(),
+        x.to_string(),
+    );
+    let z = r.create_changeset(z).await.unwrap();
+    let top = commit(r, &[z], "g", "g\n").await;
+    let v = land(addr, top).await;
+    assert_eq!(v["landed"], top.to_string(), "{v}");
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let q = r.review_request(q.id).await.unwrap();
+        if q.state == ReviewRequestState::Landed {
+            assert_eq!(q.landed_as, Some(z));
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the land did not hand on the head it moved from: {q:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_land_hands_the_head_it_moved_from_to_the_review_requests() {
+    let (_, r) = unlogged(Arc::new(MemoryMetaStore::new()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = leep_server::router(r.clone());
+    tokio::spawn(leep_server::serve(listener, app, std::future::pending()));
+    a_resolution_below_the_tip_closes_its_request(addr, &r).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_coordinated_leader_hands_on_the_head_too() {
+    let origin = std::time::Instant::now();
+    let clock = Arc::new(move || origin.elapsed().as_millis() as i64);
+    let store = Arc::new(MemoryMetaStore::new().with_lease_clock(clock));
+    let (meta, r) = unlogged(store);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let leader = coordinated(listener, meta, r.clone(), "leader").await;
+    a_resolution_below_the_tip_closes_its_request(addr, &r).await;
+    assert_eq!(leader.held_epoch("main"), Some(1), "the coordinated path");
 }

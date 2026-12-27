@@ -14,7 +14,7 @@ use super::restore::{repo_spec, within};
 use super::{print_json, Ctx, Remote};
 use crate::error::{CliError, ErrorKind, Result};
 use crate::fmt::{file_stat, git_block, short, stat_text, stat_totals, FileStat};
-use crate::materialize::{fetch_file, fetch_into, name_failed_file};
+use crate::materialize::{fetch_into, name_failed_file};
 use crate::source_items;
 use crate::state::normalize_prefix;
 use crate::status::{read_content, status, working_renames, Change};
@@ -523,7 +523,7 @@ pub fn patch_text(items: &[Item], binary: bool) -> Result<String> {
 }
 
 fn working_copy(ctx: &Ctx, view: &View) -> Result<i32> {
-    let (items, renames, not_utf8) = working_items(ctx, view.threshold, &view.filter)?;
+    let (items, renames, not_utf8) = working_items(ctx, view.threshold, &view.filter, true)?;
     if let Some(line) = crate::status::not_utf8_line(&not_utf8, "the diff") {
         eprintln!("{line}");
     }
@@ -549,17 +549,36 @@ fn working_copy(ctx: &Ctx, view: &View) -> Result<i32> {
 /// Diff text of the working copy against its base, and the renames it
 /// folded in (`None` threshold: renames off).
 pub fn working_diff(ctx: &Ctx, threshold: Option<u8>) -> Result<(String, Vec<RenameEntry>)> {
-    let (items, renames, _) = working_items(ctx, threshold, &PathFilter::default())?;
+    let (items, renames, _) = working_items(ctx, threshold, &PathFilter::default(), false)?;
     Ok((items.iter().map(Item::text).collect(), renames))
 }
 
+/// The base's side of a working copy entry, before its content is read.
+enum Old {
+    Absent,
+    /// The same bytes as on disk, of this kind.
+    Same(Vec<u8>, FileKind),
+    /// The base's content, to download, at this path.
+    Base(String, leep_core::Hash, FileKind),
+}
+
+/// A working copy entry read before any download: its path, where it came
+/// from (path and similarity) when renamed, its base side and its content.
+type Row = (String, Option<(String, u8)>, Old, Content);
+
 /// The working copy's changes under `filter` as [`Item`]s, and the files
 /// under it left out for names that are not UTF-8. Renames are paired
-/// among the filtered paths only.
+/// among the filtered paths only. Everything is read from the disk and the
+/// state first; then, for `leep diff` (`release`), the working copy's lock
+/// is given up, so a download waiting out an outage keeps no command there
+/// waiting; then the base's content missing from the cache is downloaded,
+/// all at once on one outage clock ([`fetch_into`]). The rename search
+/// before that still reads base files under the lock, one try each.
 fn working_items(
     ctx: &Ctx,
     threshold: Option<u8>,
     filter: &PathFilter,
+    release: bool,
 ) -> Result<(Vec<Item>, Vec<RenameEntry>, Vec<String>)> {
     let mut st = status(&ctx.wc)?;
     st.entries.retain(|e| filter.matches(&e.path));
@@ -583,19 +602,19 @@ fn working_items(
     // The base's content, unless the block does not print it: the same
     // bytes as on disk (an exact rename, a change of mode only) are not
     // downloaded, unless a file became a link or a link a file.
-    let old_of = |path: &str, new: &Content, now: Option<leep_core::Hash>| -> Result<Content> {
+    let old_of = |path: &str, new: &Content, now: Option<leep_core::Hash>| -> Old {
         let Some(f) = ctx.wc.state.files.get(path) else {
-            return Ok(None);
+            return Old::Absent;
         };
         if let Some((bytes, kind)) = new {
             let link = |k: FileKind| k == FileKind::Symlink;
             if now == Some(f.content) && link(*kind) == link(f.kind) {
-                return Ok(Some((bytes.clone(), f.kind)));
+                return Old::Same(bytes.clone(), f.kind);
             }
         }
-        Ok(Some((fetch_file(ctx, path, &f.content)?, f.kind)))
+        Old::Base(path.to_string(), f.content, f.kind)
     };
-    let mut items = Vec::new();
+    let mut rows: Vec<Row> = Vec::new();
     for e in &st.entries {
         if moved_from.contains(&e.path.as_str()) && e.change == Change::Deleted {
             continue;
@@ -610,27 +629,47 @@ fn working_items(
             _ => None,
         };
         let now = e.now.as_ref().map(|n| n.content);
-        items.push(match moved_to.get(e.path.as_str()) {
+        rows.push(match moved_to.get(e.path.as_str()) {
             Some(r) if e.change == Change::Added => {
-                let old = old_of(r.from.as_str(), &new, now)?;
-                Item {
-                    path: e.path.clone(),
-                    from: Some((r.from.to_string(), r.similarity)),
-                    unchanged: same(&old, &new),
-                    old,
-                    new,
-                }
+                let old = old_of(r.from.as_str(), &new, now);
+                let from = Some((r.from.to_string(), r.similarity));
+                (e.path.clone(), from, old, new)
             }
-            _ => {
-                let old = old_of(&e.path, &new, now)?;
-                Item {
-                    path: e.path.clone(),
-                    from: None,
-                    unchanged: same(&old, &new),
-                    old,
-                    new,
-                }
-            }
+            _ => (e.path.clone(), None, old_of(&e.path, &new, now), new),
+        });
+    }
+    if release {
+        crate::wc_lock::release();
+    }
+    let base: Vec<(&str, leep_core::Hash)> = rows
+        .iter()
+        .filter_map(|(_, _, old, _)| match old {
+            Old::Base(path, h, _) => Some((path.as_str(), *h)),
+            _ => None,
+        })
+        .collect();
+    name_failed_file(
+        fetch_into(
+            &ctx.cache,
+            &ctx.client,
+            base.iter().map(|(_, h)| (*h, 0)),
+            &|| {},
+        ),
+        base.iter().copied(),
+    )?;
+    let mut items = Vec::with_capacity(rows.len());
+    for (path, from, old, new) in rows {
+        let old = match old {
+            Old::Absent => None,
+            Old::Same(bytes, kind) => Some((bytes, kind)),
+            Old::Base(_, h, kind) => Some((ctx.cache.fetch(&ctx.client, &h)?, kind)),
+        };
+        items.push(Item {
+            path,
+            from,
+            unchanged: same(&old, &new),
+            old,
+            new,
         });
     }
     Ok((items, found.renames, not_utf8))

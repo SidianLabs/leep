@@ -285,6 +285,8 @@ pub struct Data {
     pub ready_calls: usize,
     /// A gateway in front of the server, answering in its place.
     pub gateway: Option<Gateway>,
+    /// Blob reads the [`Gateway::BlobsPage`] gateway answered.
+    pub gateway_blob_pages: usize,
     /// How blob downloads (`GET /v1/blobs/{hash}`, `POST /v1/blobs/batch`)
     /// fail, like a server that is down, frozen or slow.
     pub blob_fault: Option<BlobFault>,
@@ -2747,6 +2749,8 @@ pub enum Gateway {
     /// Answer `GET /v1/blobs/{hash}` with this page and pass the rest on,
     /// as a proxy that routes only some paths.
     BlobsPage(GatewayPage),
+    /// Answer `POST /v1/blobs/missing` with this page and pass the rest on.
+    MissingPage(GatewayPage),
     /// Pass requests on; carry out the next `POST /v1/land` but answer it
     /// with this page, and every request after it (the server stopped
     /// right after the land).
@@ -2888,9 +2892,17 @@ async fn gateway(
             if req.method() == axum::http::Method::GET
                 && req.uri().path().starts_with("/v1/blobs/") =>
         {
+            s.lock().unwrap().gateway_blob_pages += 1;
             gateway_page(&p, id)
         }
         Some(Gateway::BlobsPage(_)) => next.run(req).await,
+        Some(Gateway::MissingPage(p))
+            if req.method() == axum::http::Method::POST
+                && req.uri().path() == "/v1/blobs/missing" =>
+        {
+            gateway_page(&p, id)
+        }
+        Some(Gateway::MissingPage(_)) => next.run(req).await,
         Some(Gateway::ReadyNotRouted(p)) if req.uri().path() == "/v1/ready" => gateway_page(&p, id),
         Some(Gateway::ReadyNotRouted(_)) => next.run(req).await,
         Some(Gateway::RebasePage(p))
