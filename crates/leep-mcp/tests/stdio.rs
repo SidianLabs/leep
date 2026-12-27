@@ -107,3 +107,96 @@ fn closed_stdout_ends_the_server_quietly() {
     assert!(!stderr.contains("panicked"), "{stderr}");
     assert_eq!(status.code(), Some(1), "{stderr}");
 }
+
+/// A tool that panics answers that call with a JSON-RPC internal error
+/// naming the tool, and the process goes on: the next calls work, though
+/// the panic held two of the server's locks. The panic's message is on
+/// stderr, and stdout carries answers only. The panic comes from a hook
+/// built into debug builds alone.
+#[cfg(debug_assertions)]
+#[test]
+fn a_tool_that_panics_answers_an_error_and_the_next_call_works() {
+    let url = common::start_server();
+    let cache = tempfile::tempdir().unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_leep-mcp"))
+        .env("LEEP_SERVER", &url)
+        .env("LEEP_AUTHOR", "panic-tester")
+        .env("LEEP_CACHE_DIR", cache.path())
+        .env("LEEP_DEBUG_PANIC_IN_TOOL", "leep_refs")
+        .env_remove("LEEP_TOKEN")
+        .env_remove("RUST_BACKTRACE")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut send = |v: Value| -> Value {
+        writeln!(stdin, "{v}").unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        stdout.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap_or_else(|e| panic!("{e}: {line:?}"))
+    };
+    let call = |id: u64, name: &str, args: Value| {
+        json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call",
+                "params": { "name": name, "arguments": args } })
+    };
+    send(
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+        "protocolVersion": "2025-06-18", "capabilities": {},
+        "clientInfo": { "name": "t", "version": "0" } } }),
+    );
+
+    let r = send(call(2, "leep_refs", json!({})));
+    assert_eq!(r["id"], 2, "{r}");
+    assert_eq!(r["error"]["code"], -32603, "{r}");
+    let m = r["error"]["message"].as_str().unwrap();
+    assert!(
+        m.contains("the tool leep_refs failed inside leep-mcp"),
+        "{m}"
+    );
+    assert!(
+        m.contains("call again with the same one") && m.contains("read the ref"),
+        "{m}"
+    );
+    assert!(!m.contains("other calls work"), "{m}");
+    assert!(
+        !m.contains("LEEP_DEBUG_PANIC_IN_TOOL"),
+        "the panic's own text: {m}"
+    );
+
+    // The next calls work, those that take the locks the panic held too.
+    let r = send(call(
+        3,
+        "leep_commit_and_land",
+        json!({ "message": "after a panic", "request_id": "after-panic",
+                "changes": [{ "path": "hi.txt", "content": "hi\n" }] }),
+    ));
+    assert_eq!(r["result"]["isError"], false, "{r}");
+    let r = send(call(4, "leep_log", json!({})));
+    assert_eq!(
+        r["result"]["structuredContent"]["entries"][0]["message"], "after a panic",
+        "{r}"
+    );
+    // And the same tool panics again, answered again.
+    let r = send(call(5, "leep_refs", json!({})));
+    assert_eq!(r["error"]["code"], -32603, "{r}");
+
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+    let mut rest = String::new();
+    std::io::Read::read_to_string(&mut stdout, &mut rest).unwrap();
+    assert!(rest.is_empty(), "stdout carried extra output: {rest:?}");
+    let mut err = String::new();
+    std::io::Read::read_to_string(&mut child.stderr.take().unwrap(), &mut err).unwrap();
+    assert!(
+        err.contains("LEEP_DEBUG_PANIC_IN_TOOL is leep_refs"),
+        "{err}"
+    );
+    assert!(
+        err.contains("leep-mcp: the tool leep_refs panicked"),
+        "{err}"
+    );
+}
