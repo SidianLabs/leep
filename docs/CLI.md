@@ -2720,10 +2720,14 @@ The record names the snapshot, and so do the refusal and a `checkout
 from it. No ref holds it, so the server may collect it after its grace time (7
 days by default); then the rerun and `--abort` say so and write nothing.
 Your edits are still in the files: each listed file holds them as before
-the command, or merged onto the new base (with markers where they
-conflict), and no other file was touched. `leep checkout --force BASE` keeps
+the command, or merged onto the new base, and no other file was touched.
+Where a text file conflicts, it holds markers with both sides; a binary
+file changed on both sides holds your side whole, and the other side is
+only recorded as the conflict. `leep checkout --force BASE` keeps
 a copy of each file it puts back (not of one over 64 MiB) and clears the
-record; `leep saved restore N` brings them back. A merge, cherry-pick or revert is
+record; `leep saved restore N` brings them back.
+
+A merge, cherry-pick or revert is
 recorded with the files before its first write, so one cut off this way is
 refused with `leep merge --abort` (or `cherry-pick`, `revert`) instead,
 which puts back only what it wrote and keeps every other change

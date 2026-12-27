@@ -617,3 +617,86 @@ fn a_snapshot_the_server_no_longer_has() {
     assert_eq!(wc.read("src/f03.txt"), "mine 3\n");
     assert_eq!(wc.read("src/new.txt"), "new\n");
 }
+
+/// A 404 that is not Leep's own (a proxy that routes only some paths) says
+/// nothing about the snapshot: the error is said as it is, and the record
+/// stays, to be finished once the server answers again.
+#[test]
+fn a_404_from_a_proxy_keeps_the_record() {
+    use common::{Gateway, GatewayPage};
+    let (want, _) = control(None);
+    let (mock, wc, _) = repo(None);
+    wc.killed_at(&["sync"], "src/f20.txt");
+    let before = wc.disk();
+    mock.data.lock().unwrap().gateway = Some(Gateway::RebasePage(GatewayPage::html(404)));
+    for args in [&["sync"][..], &["sync", "--abort"]] {
+        // With a token, a proxy's 404 reads as not found, not as a login.
+        let out = leep(wc.cache.path(), wc.dir.path())
+            .env("LEEP_TOKEN", "t")
+            .args(args)
+            .output()
+            .unwrap();
+        assert_ne!(out.status.code(), Some(0), "{args:?}");
+        let err = text(&out.stderr);
+        assert!(err.contains("without a Leep error"), "{args:?}: {err}");
+        assert!(
+            !err.contains("no longer has its snapshot"),
+            "{args:?}: {err}"
+        );
+        assert!(!err.contains("checkout --force"), "{args:?}: {err}");
+        assert_eq!(wc.disk(), before, "{args:?}");
+        let state: serde_json::Value =
+            serde_json::from_slice(&fs::read(wc.path(".leep/state.json")).unwrap()).unwrap();
+        assert!(
+            state["overlaying"]["resume"].is_object(),
+            "{args:?}: {state}"
+        );
+    }
+    mock.data.lock().unwrap().gateway = None;
+    wc.ok(&["sync"]);
+    assert_eq!(wc.disk(), want);
+}
+
+/// `sync --abort` after a listed file was deleted and another edited:
+/// the edit is kept, the deleted file is back as before the sync, and
+/// both are named, in text and in `--json`.
+#[test]
+fn an_abort_names_what_was_kept_and_what_came_back() {
+    for json in [false, true] {
+        let (_mock, wc, _) = repo(None);
+        let before = wc.disk();
+        wc.killed_at(&["sync"], "src/f20.txt");
+        wc.write("src/f11.txt", "late 11\n");
+        fs::remove_file(wc.path("src/f12.txt")).unwrap();
+        let args: &[&str] = match json {
+            true => &["--json", "sync", "--abort"],
+            false => &["sync", "--abort"],
+        };
+        let (out, _) = wc.ok(args);
+        if json {
+            let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(v["aborted"], "sync", "{v}");
+            assert!(v.get("finished").is_none(), "{v}");
+            assert_eq!(v["kept_edited"], serde_json::json!(["src/f11.txt"]), "{v}");
+            assert_eq!(v["saved"]["entry"], 1, "{v}");
+            assert_eq!(
+                v["deleted_and_back"],
+                serde_json::json!(["src/f12.txt"]),
+                "{v}"
+            );
+        } else {
+            assert!(out.contains("Put back"), "{out}");
+            assert!(
+                out.contains("src/f11.txt changed since the cut; kept a copy of 1"),
+                "{out}"
+            );
+            assert!(
+                out.contains("src/f12.txt was deleted since the cut and is back"),
+                "{out}"
+            );
+        }
+        assert_eq!(wc.disk(), before);
+        wc.ok(&["saved", "restore", "1", "--force"]);
+        assert_eq!(wc.read("src/f11.txt"), "late 11\n");
+    }
+}

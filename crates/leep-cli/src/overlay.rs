@@ -1779,8 +1779,10 @@ pub fn finish_cut_off(
     if o.aborting || o.sparse.is_some() {
         return Ok(None);
     }
-    let gone = |e: CliError| match e.kind() {
-        crate::error::ErrorKind::NotFound => snapshot_gone(&o, &r, abort),
+    // Only Leep's own 404 says the server lacks it: one from a proxy says
+    // nothing about the snapshot, and the record may still be finished.
+    let gone = |e: CliError| match (e.kind(), e.from_leep()) {
+        (crate::error::ErrorKind::NotFound, true) => snapshot_gone(&o, &r, abort),
         _ => e,
     };
     let labels = Labels::landed(&r.labels);
@@ -1859,9 +1861,11 @@ fn finish_to(
     meant: Option<BTreeMap<String, Option<(Hash, FileKind)>>>,
     command: &'static str,
 ) -> Result<Finished> {
-    // One look at the disk decides what to keep and is what the write
-    // expects: a file changed after it stops the write before it is
-    // written over.
+    // One look at the disk decides what to keep, and the writes are
+    // checked against it: apply_inner looks again only to find what
+    // differs, and a file changed between the two looks stops the write
+    // before it is written over. Deciding from the second look instead
+    // would write over an edit made after the keep.
     let st = status::status(&ctx.wc)?;
     let (disk, _) = disk_of(ctx, &st);
     let same = |now: Option<(Hash, FileKind)>, want: Option<(Hash, FileKind)>| match (now, want) {
