@@ -588,7 +588,11 @@ fn first_file_left(abs: &Path, path: &str, removed: &mut Going) -> Option<String
 type Disk = BTreeMap<String, Option<(Hash, FileKind)>>;
 
 fn disk_now(ctx: &Ctx) -> Result<(Disk, HashSet<String>)> {
-    let st = status::status(&ctx.wc)?;
+    Ok(disk_of(ctx, &status::status(&ctx.wc)?))
+}
+
+/// [`disk_now`] as `st` saw it.
+fn disk_of(ctx: &Ctx, st: &Status) -> (Disk, HashSet<String>) {
     // What is on disk now: the recorded files, except where status saw an edit.
     let mut disk: BTreeMap<String, Option<(Hash, FileKind)>> = ctx
         .wc
@@ -606,7 +610,7 @@ fn disk_now(ctx: &Ctx) -> Result<(Disk, HashSet<String>)> {
             (_, None) => None,
         };
     }
-    Ok((disk, dirty))
+    (disk, dirty)
 }
 
 /// The paths whose file must change, removals first: a file may take the
@@ -1714,9 +1718,44 @@ pub struct Finished {
     /// The command that was cut off, `sync` or `land`.
     pub by: String,
     /// The paths edited after the cut, kept in `leep saved` before they
-    /// were written: the entry's line.
-    pub kept: Option<String>,
+    /// were written, and the entry's line and `--json`.
     pub kept_paths: Vec<String>,
+    pub kept: Option<String>,
+    pub saved: Option<serde_json::Value>,
+    /// The paths deleted after the cut and written again.
+    pub back: Vec<String>,
+}
+
+impl Finished {
+    /// The `cut_off` part of the command's `--json`.
+    pub fn json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "finished": self.by, "base": self.plan.new_base,
+            "written": self.stats.written, "removed": self.stats.removed,
+            "kept_edited": self.kept_paths, "saved": self.saved,
+            "deleted_and_back": self.back,
+        })
+    }
+
+    /// The text lines for what changed since the cut.
+    pub fn lines(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Some(line) = &self.kept {
+            out.push(format!(
+                "{} changed since the cut; {line}",
+                crate::fmt::few(&self.kept_paths)
+            ));
+        }
+        if !self.back.is_empty() {
+            out.push(format!(
+                "{} {} deleted since the cut and {} back",
+                crate::fmt::few(&self.back),
+                if self.back.len() == 1 { "was" } else { "were" },
+                if self.back.len() == 1 { "is" } else { "are" },
+            ));
+        }
+        out
+    }
 }
 
 /// Finish the `sync` or `land` that was cut off while it carried
@@ -1744,14 +1783,18 @@ pub fn finish_cut_off(
     if o.aborting || o.sparse.is_some() {
         return Ok(None);
     }
+    let gone = |e: CliError| match e.kind() {
+        crate::error::ErrorKind::NotFound => snapshot_gone(&o, &r, abort),
+        _ => e,
+    };
     let labels = Labels::landed(&r.labels);
-    let forward = plan(ctx, r.snapshot, r.to, &labels)?;
+    let forward = plan(ctx, r.snapshot, r.to, &labels).map_err(gone)?;
     // Listed: the record is the old base's, not the snapshot's.
-    let before = crate::materialize::list_files(ctx, &r.snapshot)?;
+    let before = crate::materialize::list_files(ctx, &r.snapshot).map_err(gone)?;
     let target = match (abort, ctx.wc.state.base) {
         (false, _) => forward,
         (true, Some(base)) => {
-            let base_files = crate::materialize::list_files(ctx, &base)?;
+            let base_files = crate::materialize::list_files(ctx, &base).map_err(gone)?;
             let meant: BTreeMap<String, Option<(Hash, FileKind)>> = o
                 .paths
                 .iter()
@@ -1784,6 +1827,30 @@ pub fn finish_cut_off(
     finish_to(ctx, &o, &r, target, &before, None, command).map(Some)
 }
 
+/// The error for a cut-off carry whose snapshot, or a changeset it moves
+/// between, the server no longer has: no ref holds a snapshot, so the
+/// server's sweep collects it after its grace time.
+fn snapshot_gone(o: &Overlaying, r: &Resume, abort: bool) -> CliError {
+    let base = o.base.map_or_else(|| r.labels.clone(), |b| b.to_string());
+    CliError::user(format!(
+        "the {} that was cut off cannot be {}: the server no longer has its snapshot {} \
+         (a changeset no ref holds is collected after a grace time) or a changeset it \
+         moved between; nothing was written",
+        r.by,
+        if abort { "undone" } else { "finished" },
+        r.snapshot
+    ))
+    .with_hint(format!(
+        "your uncommitted changes are still in the files: each listed file holds your \
+         edits as before the {by}, or merged onto {to}. `leep checkout --force {base}` \
+         keeps a copy of each file it puts back with `leep saved` (not of one over 64 MiB) \
+         and clears the record; then `leep saved show N` and `leep saved restore N` bring \
+         them back",
+        by = r.by,
+        to = crate::fmt::short(r.to),
+    ))
+}
+
 /// Write `target` over the paths `o` lists. `meant`: what the cut-off run
 /// was putting at each, when `target` is not that run's own plan (an
 /// abort); `before`: what each held before it.
@@ -1796,13 +1863,18 @@ fn finish_to(
     meant: Option<BTreeMap<String, Option<(Hash, FileKind)>>>,
     command: &'static str,
 ) -> Result<Finished> {
-    let (disk, _) = disk_now(ctx)?;
+    // One look at the disk decides what to keep and is what the write
+    // expects: a file changed after it stops the write before it is
+    // written over.
+    let st = status::status(&ctx.wc)?;
+    let (disk, _) = disk_of(ctx, &st);
     let same = |now: Option<(Hash, FileKind)>, want: Option<(Hash, FileKind)>| match (now, want) {
         (None, None) => true,
         (Some((h, k)), Some((wh, wk))) => h == wh && same_kind(k, wk),
         _ => false,
     };
     let mut edited: Vec<&str> = Vec::new();
+    let mut back: Vec<String> = Vec::new();
     for p in &o.paths {
         let now = disk.get(p).copied().flatten();
         let was = before.get(p).map(|f| (f.content, f.kind));
@@ -1810,8 +1882,12 @@ fn finish_to(
             Some(m) => m.get(p).copied().flatten(),
             None => target.want.get(p).map(|w| (w.hash(), w.kind())),
         };
-        if !same(now, was) && !same(now, meant) {
-            edited.push(p.as_str());
+        if same(now, was) || same(now, meant) {
+            continue;
+        }
+        match now {
+            Some(_) => edited.push(p.as_str()),
+            None => back.push(p.clone()),
         }
     }
     let kept = if edited.is_empty() {
@@ -1851,8 +1927,8 @@ fn finish_to(
         }
         kept
     };
+    crate::materialize::test_hook::wait_at("finish-checked");
     let only: BTreeSet<String> = o.paths.iter().cloned().collect();
-    let st = status::status(&ctx.wc)?;
     let stats = apply_inner(
         ctx,
         &target,
@@ -1866,7 +1942,9 @@ fn finish_to(
         stats,
         by: r.by.clone(),
         kept: kept.line(),
+        saved: kept.entry.map(|_| kept.json()),
         kept_paths: edited.iter().map(|p| p.to_string()).collect(),
+        back,
     })
 }
 

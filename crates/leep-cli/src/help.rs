@@ -102,9 +102,10 @@ Examples:
   leep sync --no-rebase --discard       # move anyway, leaving local commits behind
   leep sync --abort                     # after a sync or land cut off: go back instead
 A sync or land cut off while it writes files is finished by running it
-again: each file it listed holds what it held before or what it was
-writing, so nothing of your uncommitted changes is lost, and a file you
-changed since is kept with `leep saved` before it is written.";
+again. Each file it listed holds your edits, as before or as it was
+writing them onto the new base. A file you changed since is kept with
+`leep saved` before it is written; one too large to keep stops it, with
+nothing written.";
 
 pub const BRANCH: &str = "\
 Examples:

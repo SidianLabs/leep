@@ -2697,16 +2697,33 @@ those changes and the new base), so running the same command again
 finishes it. It asks the server for the same plan again and writes only
 the files the killed run listed. Each of them must hold what it held
 before or what the run was writing there; one that holds anything else
-was changed since, and a copy of it is kept in `leep saved` before it is
-written, and named. Every other change made since is left as an
-uncommitted change. A `sync` then goes on to where the ref is now; a
+was changed since (other bytes, another exec bit, a link), and a copy of
+it is kept in `leep saved` before it is written, and named; one too large
+to keep stops the rerun with nothing written. One deleted since is written
+again and named; a folder in its place stops the rerun before any write.
+What to keep is decided from one look at the disk, and the writes are
+checked against it: a file changed after that look stops the rerun, and the
+next one keeps it. Every other change made since is left as an
+uncommitted change. With `--json`, the sync's answer has a `cut_off`
+object: `finished`, `base`, `written`, `removed`, `kept_edited`, `saved`
+(the `leep saved` entry, as `"saved"` elsewhere) and `deleted_and_back`. A `sync` then goes on to where the ref is now; a
 `land` stops, as its land was already done, and sends nothing. `leep sync
 --abort` goes back instead: the old base, with your uncommitted changes
 as they were, under the same rule. A sync of a clean copy, and the move
 after a land of one, is a checkout: running the command again finishes it
 too, and refuses where a file changed since. (`leep land --squash`, cut off
 while it moves the copy, still needs `leep checkout ID` as the refusal
-says.) A merge, cherry-pick or revert is
+says.)
+
+The record names the snapshot, and so do the refusal and a `checkout
+--force` that drops the record: `leep restore --source ID PATH` gets a file
+from it. No ref holds it, so the server may collect it after its grace time (7
+days by default); then the rerun and `--abort` say so and write nothing.
+Your edits are still in the files: each listed file holds them as before
+the command, or merged onto the new base (with markers where they
+conflict), and no other file was touched. `leep checkout --force BASE` keeps
+a copy of each file it puts back (not of one over 64 MiB) and clears the
+record; `leep saved restore N` brings them back. A merge, cherry-pick or revert is
 recorded with the files before its first write, so one cut off this way is
 refused with `leep merge --abort` (or `cherry-pick`, `revert`) instead,
 which puts back only what it wrote and keeps every other change

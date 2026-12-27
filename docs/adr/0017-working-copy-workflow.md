@@ -139,3 +139,37 @@ malicious server, could make a checkout write outside the working copy (for
 example through a symlink `A` and a file `a/...`), plant `.git/hooks`, or
 overwrite `.leep/config.json` with `--force`. The server still accepts these
 paths; the client is where files are written, so the check lives there.
+
+## Finishing a cut-off carry, 2026-12-27
+A `sync` or `land` killed while it writes the carried changes onto a new base
+used to leave a mix that only `checkout --force` could clear. It now records,
+before its first write and with the listed paths, a `resume` field on the
+`overlaying` record: the command, the new base, the snapshot and the label
+for markers (docs/FORMATS.md). Running the command again asks the server for
+the same plan and writes only the listed paths. `sync --abort` writes the old
+base with the snapshot's files over the same paths. The rule for each listed
+path, from one look at the disk that the write is then checked against:
+
+- It holds what the snapshot had there or what the run was writing: it is
+  written.
+- It holds anything else (other bytes, another exec bit, a link): a copy is
+  kept with `leep saved` before it is written, and named. One too large to
+  keep stops the rerun with nothing written.
+- It is gone: it is written again, and named.
+- A folder in its place stops the rerun before any write, naming it.
+- A change made after the look stops the write there, as any overlay write
+  does, and the next rerun keeps it.
+
+Paths not listed are never written: what is there is the user's. A rerun of
+`land` moves the copy and sends nothing. A state without `resume` (an older
+leep's) is refused as before, and an older leep refuses one with it, as it
+does not know the field. `land --squash` is not covered yet.
+
+The snapshot is held by no ref, so the changeset sweep may collect it after
+its grace time (7 days by default), and with it the rerun. Then the rerun and
+the abort say so and write nothing. The files still hold the user's edits:
+each listed file holds them as before the command or merged onto the new
+base (with markers where they conflicted), and every other file is
+untouched. `checkout --force` keeps a copy of each file it puts back, so the
+way out is that and `leep saved restore`. The refusal and `checkout --force`
+name the snapshot id, to fetch the edits by while the server has it.

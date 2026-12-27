@@ -205,9 +205,9 @@ pub fn sync(ctx: &mut Ctx, args: &SyncArgs) -> Result<i32> {
     if base == head {
         let kept = st.entries.len();
         if ctx.json {
-            print_json(&serde_json::json!({
+            print_json(&with_cut_off(serde_json::json!({
                 "base": head, "written": 0, "removed": 0, "kept": kept
-            }))?;
+            })))?;
         } else {
             outln!(
                 "Already at {} ({} kept)",
@@ -306,15 +306,18 @@ pub(crate) fn finish_cut_off(ctx: &mut Ctx, command: &'static str) -> Result<Opt
     let conflicted = !p.conflicts.is_empty() || !p.unmerged.is_empty();
     if ctx.json && (conflicted || command == "land") {
         let code = if conflicted { exit::CONFLICT } else { exit::OK };
-        let v = serde_json::json!({
-            "finished": done.by, "base": p.new_base, "written": done.stats.written,
-            "removed": done.stats.removed, "conflicts": p.conflicts, "unmerged": p.unmerged,
-            "kept_edited": done.kept_paths,
-        });
+        let mut v = done.json();
+        v["conflicts"] = serde_json::json!(p.conflicts);
+        v["unmerged"] = serde_json::json!(p.unmerged);
         print_answer(&v, code, &ctx.wc)?;
         return Ok(Some(code));
     }
-    if !ctx.json {
+    if ctx.json {
+        // The sync goes on and gives one answer: this goes in it.
+        if let Ok(mut c) = CUT_OFF.lock() {
+            *c = Some(done.json());
+        }
+    } else {
         eprintln!(
             "Finished the {} that was cut off: onto {} ({} written, {} removed), your \
              uncommitted changes carried",
@@ -323,11 +326,8 @@ pub(crate) fn finish_cut_off(ctx: &mut Ctx, command: &'static str) -> Result<Opt
             done.stats.written,
             done.stats.removed
         );
-        if let Some(line) = &done.kept {
-            eprintln!(
-                "{} changed since the cut; {line}",
-                crate::fmt::few(&done.kept_paths)
-            );
+        for line in done.lines() {
+            eprintln!("{line}");
         }
     }
     if conflicted {
@@ -350,6 +350,18 @@ pub(crate) fn finish_cut_off(ctx: &mut Ctx, command: &'static str) -> Result<Opt
     Ok(None)
 }
 
+/// What finishing a cut-off run did before this `sync` went on, for the
+/// `cut_off` field of its one `--json` answer ([`with_cut_off`]).
+static CUT_OFF: std::sync::Mutex<Option<serde_json::Value>> = std::sync::Mutex::new(None);
+
+/// `v` with the `cut_off` field, when this sync finished a cut-off one.
+fn with_cut_off(mut v: serde_json::Value) -> serde_json::Value {
+    if let Some(c) = CUT_OFF.lock().ok().and_then(|c| c.clone()) {
+        v["cut_off"] = c;
+    }
+    v
+}
+
 /// `sync --abort`: put back the base and the uncommitted changes a cut-off
 /// sync or land was carrying.
 fn abort_cut_off(ctx: &mut Ctx) -> Result<i32> {
@@ -361,10 +373,12 @@ fn abort_cut_off(ctx: &mut Ctx) -> Result<i32> {
     };
     let base = done.plan.new_base;
     if ctx.json {
-        print_json(&serde_json::json!({
-            "aborted": done.by, "base": base, "written": done.stats.written,
-            "removed": done.stats.removed, "kept_edited": done.kept_paths,
-        }))?;
+        let mut v = done.json();
+        if let Some(m) = v.as_object_mut() {
+            m.remove("finished");
+            m.insert("aborted".into(), serde_json::json!(done.by));
+        }
+        print_json(&v)?;
     } else {
         outln!(
             "Put back {} and your uncommitted changes, as before the {} ({} written, {} \
@@ -374,11 +388,8 @@ fn abort_cut_off(ctx: &mut Ctx) -> Result<i32> {
             done.stats.written,
             done.stats.removed
         );
-        if let Some(line) = &done.kept {
-            outln!(
-                "{} changed since the cut; {line}",
-                crate::fmt::few(&done.kept_paths)
-            );
+        for line in done.lines() {
+            outln!("{line}");
         }
     }
     Ok(exit::OK)
@@ -468,7 +479,7 @@ fn finish(
             "snapshot": snapshot, "conflicts": conflicts, "unmerged": unmerged,
         });
         add_followed(&mut v, followed);
-        print_answer(&v, code, &ctx.wc)?;
+        print_answer(&with_cut_off(v), code, &ctx.wc)?;
         return Ok(code);
     }
     if let Some((_, n, skipped)) = &moved {
@@ -741,7 +752,7 @@ fn report(
             "discarded": stats.discarded,
         });
         left_fields(&mut out, stats);
-        print_json(&out)
+        print_json(&with_cut_off(out))
     } else {
         for line in crate::fmt::discarded_lines(&stats.discarded) {
             outln!("{line}");

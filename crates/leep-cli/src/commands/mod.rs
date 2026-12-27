@@ -244,8 +244,10 @@ impl Ctx {
                 .with_hint(format!(
                     "`leep {}` run again finishes it and keeps your uncommitted changes; \
                      `leep sync --abort` puts back the base and your changes instead. A file \
-                     you changed since is kept with `leep saved` before it is written",
-                    r.by
+                     you changed since is kept with `leep saved` before it is written. Your \
+                     changes as they were before it are also on the server as snapshot {} \
+                     while the server keeps it (`leep restore --source {} PATH`)",
+                    r.by, r.snapshot, r.snapshot
                 )));
             }
             let (back, has) = match o.base {

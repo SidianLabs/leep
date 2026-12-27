@@ -415,3 +415,205 @@ fn a_killed_land_finishes_its_move_without_landing_again() {
     assert_eq!(wc.read("src/f02.txt"), "landing 2\n");
     assert_eq!(wc.read("src/f16.txt"), "two 16\n");
 }
+
+/// The rerun decides what to keep from one look at the disk, and writes
+/// against that same look: a file edited between the two is not written
+/// over, and the next rerun keeps it.
+#[test]
+fn an_edit_after_the_rerun_looked_is_not_written_over() {
+    use std::io::{BufRead, BufReader, Write};
+    let (_mock, wc, _) = repo(None);
+    wc.killed_at(&["sync"], "src/f20.txt");
+    let mut child = leep(wc.cache.path(), wc.dir.path())
+        .env("LEEP_DEBUG_WAIT_AT", "finish-checked")
+        .arg("sync")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut err = BufReader::new(child.stderr.take().unwrap());
+    let mut seen = Vec::new();
+    loop {
+        let mut l = String::new();
+        assert!(err.read_line(&mut l).unwrap() > 0, "never waited: {seen:?}");
+        let at = l.contains("waiting at finish-checked");
+        seen.push(l);
+        if at {
+            break;
+        }
+    }
+    // Written by the killed run, so it looked like the sync's own.
+    wc.write("src/f12.txt", "late 12\n");
+    child.stdin.take().unwrap().write_all(b"\n").unwrap();
+    let mut rest = String::new();
+    std::io::Read::read_to_string(&mut err, &mut rest).unwrap();
+    let status = child.wait().unwrap();
+    assert_eq!(status.code(), Some(1), "{seen:?} {rest}");
+    assert!(rest.contains("src/f12.txt"), "{rest}");
+    assert_eq!(wc.read("src/f12.txt"), "late 12\n");
+    let (_, said) = wc.ok(&["sync"]);
+    assert!(said.contains("src/f12.txt changed since the cut"), "{said}");
+    assert_eq!(wc.read("src/f12.txt"), "two 12\n");
+    wc.ok(&["saved", "restore", "1", "--force"]);
+    assert_eq!(wc.read("src/f12.txt"), "late 12\n");
+}
+
+/// A rerun killed in turn is finished by the next, and what the first
+/// rerun kept stays kept.
+#[test]
+fn a_rerun_that_is_killed_is_finished_by_the_next() {
+    let (want, want_changes) = control(None);
+    let (_mock, wc, _) = repo(None);
+    wc.killed_at(&["sync"], "src/f15.txt");
+    wc.write("src/f12.txt", "late 12\n");
+    wc.killed_at(&["sync"], "src/f25.txt");
+    let (_, said) = wc.ok(&["sync"]);
+    assert!(
+        said.contains("Finished the sync that was cut off"),
+        "{said}"
+    );
+    assert_eq!(wc.disk(), want);
+    assert_eq!(wc.status().1, want_changes);
+    wc.ok(&["saved", "restore", "1", "--force"]);
+    assert_eq!(wc.read("src/f12.txt"), "late 12\n");
+}
+
+#[test]
+fn an_exec_bit_changed_after_the_kill_is_kept() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_mock, wc, _) = repo(None);
+    wc.killed_at(&["sync"], "src/f20.txt");
+    let p = wc.path("src/f12.txt");
+    fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+    let (_, said) = wc.ok(&["sync"]);
+    assert!(said.contains("src/f12.txt changed since the cut"), "{said}");
+    let exec = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o111 != 0;
+    assert!(!exec(&p));
+    wc.ok(&["saved", "restore", "1", "--force"]);
+    assert!(exec(&p));
+    assert_eq!(wc.read("src/f12.txt"), "two 12\n");
+}
+
+/// A link put in a listed file's place is kept before it is written over.
+#[test]
+fn a_file_replaced_by_a_symlink_is_kept() {
+    let (_mock, wc, _) = repo(None);
+    wc.killed_at(&["sync"], "src/f20.txt");
+    fs::remove_file(wc.path("src/f25.txt")).unwrap();
+    std::os::unix::fs::symlink("elsewhere", wc.path("src/f25.txt")).unwrap();
+    let (_, said) = wc.ok(&["sync"]);
+    assert!(said.contains("src/f25.txt changed since the cut"), "{said}");
+    assert_eq!(wc.read("src/f25.txt"), "two 25\n");
+    wc.ok(&["saved", "restore", "1", "--force"]);
+    let link = fs::read_link(wc.path("src/f25.txt")).unwrap();
+    assert_eq!(link, Path::new("elsewhere"));
+}
+
+/// A folder put in a listed file's place stops the rerun before it writes
+/// anything, naming the file; moved away, the rerun finishes.
+#[test]
+fn a_file_replaced_by_a_folder_stops_the_rerun() {
+    let (want, _) = control(None);
+    let (_mock, wc, _) = repo(None);
+    wc.killed_at(&["sync"], "src/f20.txt");
+    fs::remove_file(wc.path("src/f25.txt")).unwrap();
+    wc.write("src/f25.txt/inner.txt", "inner\n");
+    let before = wc.disk();
+    let out = wc.run(&["sync"]);
+    assert_eq!(out.status.code(), Some(1));
+    let err = text(&out.stderr);
+    assert!(err.contains("src/f25.txt"), "{err}");
+    assert_eq!(wc.disk(), before);
+    fs::rename(wc.path("src/f25.txt"), wc.path("moved")).unwrap();
+    wc.ok(&["sync"]);
+    let mut now = wc.disk();
+    assert_eq!(now.remove("moved/inner.txt").as_deref(), Some("inner\n"));
+    assert_eq!(now, want);
+}
+
+#[test]
+fn a_file_deleted_after_the_kill_is_named_and_back() {
+    let (want, _) = control(None);
+    let (_mock, wc, _) = repo(None);
+    wc.killed_at(&["sync"], "src/f20.txt");
+    fs::remove_file(wc.path("src/f12.txt")).unwrap();
+    fs::remove_file(wc.path("src/f25.txt")).unwrap();
+    let (_, said) = wc.ok(&["sync"]);
+    assert!(
+        said.contains("src/f12.txt, src/f25.txt were deleted since the cut and are back"),
+        "{said}"
+    );
+    assert_eq!(wc.disk(), want);
+}
+
+/// With `--json` the one answer says what finishing the cut-off run did.
+#[test]
+fn the_json_answer_says_what_the_finish_kept() {
+    let (_mock, wc, head) = repo(None);
+    wc.killed_at(&["sync"], "src/f20.txt");
+    wc.write("src/f12.txt", "late 12\n");
+    fs::remove_file(wc.path("src/f25.txt")).unwrap();
+    let (out, _) = wc.ok(&["--json", "sync"]);
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["base"], head.to_string(), "{v}");
+    let c = &v["cut_off"];
+    assert_eq!(c["finished"], "sync", "{v}");
+    assert_eq!(c["kept_edited"], serde_json::json!(["src/f12.txt"]), "{v}");
+    assert_eq!(c["saved"]["entry"], 1, "{v}");
+    assert_eq!(
+        c["deleted_and_back"],
+        serde_json::json!(["src/f25.txt"]),
+        "{v}"
+    );
+}
+
+/// The snapshot is held by no ref, so the server may collect it. The
+/// rerun and the abort then say so and write nothing, and `checkout
+/// --force` keeps a copy of every file, each holding the user's edits.
+#[test]
+fn a_snapshot_the_server_no_longer_has() {
+    let (mock, wc, _) = repo(None);
+    let (old_base, _) = wc.status();
+    wc.killed_at(&["sync"], "src/f20.txt");
+    let state: serde_json::Value =
+        serde_json::from_slice(&fs::read(wc.path(".leep/state.json")).unwrap()).unwrap();
+    let snapshot = state["overlaying"]["resume"]["snapshot"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let err = text(&wc.run(&["status"]).stderr);
+    assert!(err.contains(&format!("snapshot {snapshot}")), "{err}");
+    let id: ChangesetId = snapshot.parse().unwrap();
+    {
+        let mut d = mock.data.lock().unwrap();
+        d.changesets.remove(&id);
+        d.files.remove(&id);
+    }
+    let before = wc.disk();
+    for args in [&["sync"][..], &["sync", "--abort"]] {
+        let out = wc.run(args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        let err = text(&out.stderr);
+        assert!(
+            err.contains("no longer has its snapshot"),
+            "{args:?}: {err}"
+        );
+        assert!(err.contains("nothing was written"), "{args:?}: {err}");
+        assert!(
+            err.contains(&format!("leep checkout --force {old_base}")),
+            "{args:?}: {err}"
+        );
+        assert_eq!(wc.disk(), before, "{args:?}");
+    }
+    let out = wc.run(&["checkout", "--force", &old_base]);
+    let (said, err) = ok(out);
+    assert!(err.contains(&format!("snapshot {snapshot}")), "{err}");
+    assert!(said.contains("leep saved restore 1"), "{said}");
+    wc.ok(&["saved", "restore", "1", "--force"]);
+    // Written by the cut-off run: the edits merged onto the new base.
+    assert_eq!(wc.read("src/f12.txt"), "two 12\n");
+    // Not written yet, and the user's own: as before the sync.
+    assert_eq!(wc.read("src/f03.txt"), "mine 3\n");
+    assert_eq!(wc.read("src/new.txt"), "new\n");
+}
