@@ -33,7 +33,9 @@ use leep_core::api::{
     ReviewsResponse,
 };
 use leep_core::changeset::EXTRA_REBASED_FROM;
-use leep_core::review::{DelegatedReviewer, Review, ReviewSource, Verdict, NEEDS_REVIEW_MARKER};
+use leep_core::review::{
+    DelegatedReviewer, Review, ReviewSource, Verdict, AWAITS_APPROVAL_TEXT, NEEDS_REVIEW_MARKER,
+};
 use leep_core::review_index::{Complete, Posted};
 use leep_core::{ChangesetId, Error, RepoPath, Result};
 use leep_derive::owners::{BadOwnersLine, OwnersResolver};
@@ -1175,8 +1177,8 @@ fn blocker_text(
             }
             parts.join("; ")
         }
-        _ if p.owners.is_empty() => "needs approval from any reviewer".to_string(),
-        _ => format!("needs approval from one of [{}]", p.owners.join(", ")),
+        _ if p.owners.is_empty() => format!("{AWAITS_APPROVAL_TEXT} any reviewer"),
+        _ => format!("{AWAITS_APPROVAL_TEXT} one of [{}]", p.owners.join(", ")),
     };
     let mut text = format!(
         "changeset {id} {NEEDS_REVIEW_MARKER}: path {} {why}",
