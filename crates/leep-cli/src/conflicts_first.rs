@@ -79,6 +79,10 @@ pub fn check(client: &Client, cs: ChangesetId, target: &str) -> Found {
                 }
                 _ => Found::Nothing,
             },
+            // Too busy or too slow to answer: said, like any failure.
+            Err(e) if matches!(e.http_status(), Some(408 | 429)) => {
+                Found::NotAnswered(e.message().to_string())
+            }
             // The refusal again: nothing more to say.
             Err(e) if e.http_status().is_some_and(|s| (400..500).contains(&s)) => Found::Nothing,
             Err(e) => Found::NotAnswered(e.message().to_string()),
@@ -95,6 +99,8 @@ pub fn check(client: &Client, cs: ChangesetId, target: &str) -> Found {
             Err(_) if asked => {
                 return Found::NotAnswered(format!("no answer within {}s", BOUND.as_secs()))
             }
+            // Still finding out whether the server answers the question at
+            // all: it may not, so nothing is said.
             Err(_) => return Found::Nothing,
         }
     }

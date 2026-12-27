@@ -158,10 +158,17 @@ fn a_refused_land_that_conflicts_says_both_and_writes_nothing() {
         err.contains("needs review before it can land on main"),
         "{err}"
     );
+    // On review/x, `leep sync` would bring in review/x: the hint merges
+    // the ref the land went to.
     assert!(
-        err.contains("hint: fix the conflicts first, then ask for review: `leep sync`"),
+        err.contains(
+            "hint: fix the conflicts first, then ask for review: `leep merge main` writes them \
+             in this working copy; resolve, commit, run the checks and `leep land --ref main` \
+             again; a review asked for now would not cover the fix"
+        ),
         "{err}"
     );
+    assert!(!err.contains("leep sync"), "{err}");
     assert!(!err.contains("review request"), "{err}");
     assert_eq!(env.files(), before, "the check wrote something");
     assert_eq!(env.head("main"), theirs);
@@ -182,6 +189,57 @@ fn a_refused_land_that_conflicts_says_both_and_writes_nothing() {
     assert_eq!(v["nothing_written"], true, "{v}");
     assert_eq!(v["conflicted_count"], 0, "{v}");
     assert_eq!(env.files(), before);
+
+    // The hinted command brings the conflicts into the working copy.
+    let out = env.run(&["merge", "main"]);
+    let said = format!("{}{}", text(&out.stdout), text(&out.stderr));
+    let a = std::fs::read_to_string(env.wc.path().join("a.txt")).unwrap();
+    assert!(a.contains("mine") && a.contains("theirs") && a.contains("<<<<<<<"), "{said}\n{a}");
+    let (_, st) = env.json(&["status"]);
+    assert!(
+        st.to_string().contains("a.txt") && st["merging"].is_object(),
+        "{st}"
+    );
+}
+
+/// A land onto the working copy's own target: `leep sync` is the way to
+/// bring the conflicts in, and the hint says so.
+#[test]
+fn a_refused_land_onto_its_own_target_is_told_to_sync() {
+    let mock = Mock::start();
+    {
+        let mut d = mock.data.lock().unwrap();
+        d.land_ids = true;
+        d.land_check = true;
+        d.land_check_first = true;
+    }
+    let root = mock.seed(None, &[("a.txt", "a\n", REG)], &[]);
+    let env = Env {
+        mock,
+        cache: tempfile::tempdir().unwrap(),
+        wc: tempfile::tempdir().unwrap(),
+    };
+    env.ok(&["--server", &env.mock.url, "init", "."]);
+    std::fs::write(env.wc.path().join("a.txt"), "mine\n").unwrap();
+    env.ok(&["commit", "-m", "one"]);
+    env.mock.seed(Some(root), &[("a.txt", "theirs\n", REG)], &[]);
+    env.mock
+        .data
+        .lock()
+        .unwrap()
+        .require_review
+        .insert("main".into());
+    let out = env.run(&["land"]);
+    assert_eq!(out.status.code(), Some(5), "{}", text(&out.stderr));
+    let err = text(&out.stderr);
+    assert!(
+        err.contains(
+            "hint: fix the conflicts first, then ask for review: `leep sync` writes them in \
+             this working copy to resolve, commit and land"
+        ),
+        "{err}"
+    );
+    assert!(!err.contains("leep merge"), "{err}");
 }
 
 /// Only one of the two facts, or a server that does not list the
@@ -215,20 +273,51 @@ fn with_one_fact_or_an_older_server_the_refusal_is_as_before() {
 /// as before and one line, without waiting past the bound.
 #[test]
 fn a_failed_or_slow_check_adds_one_line() {
+    use axum::http::StatusCode;
+    for status in [
+        StatusCode::INTERNAL_SERVER_ERROR,
+        StatusCode::REQUEST_TIMEOUT,
+        StatusCode::TOO_MANY_REQUESTS,
+    ] {
+        let env = Env::new(true, true);
+        env.mock.data.lock().unwrap().land_check_fail = Some(status);
+        let out = env.run(&LAND);
+        assert_eq!(out.status.code(), Some(1), "{status}");
+        let err = text(&out.stderr);
+        assert!(
+            err.contains("needs review before it can land on main"),
+            "{status}: {err}"
+        );
+        assert!(
+            err.contains("(whether it would also conflict was not checked: "),
+            "{status}: {err}"
+        );
+        assert!(!err.contains("conflicts with"), "{status}: {err}");
+    }
+    // Any other 4xx is the refusal again: nothing more is said.
     let env = Env::new(true, true);
-    env.mock.data.lock().unwrap().land_check_fail = true;
+    env.mock.data.lock().unwrap().land_check_fail = Some(StatusCode::FORBIDDEN);
     let out = env.run(&LAND);
     assert_eq!(out.status.code(), Some(1));
+    let err = text(&out.stderr);
+    assert!(!err.contains("not checked"), "{err}");
+
+    // A feature lookup that uses up the bound: the server may not know the
+    // question, so nothing is said, within the bound.
+    let env = Env::new(true, true);
+    env.mock.data.lock().unwrap().ready_delay = Some(Duration::from_secs(60));
+    let started = Instant::now();
+    let out = env.run(&LAND);
+    let took = started.elapsed();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(took < Duration::from_secs(20), "{took:?}");
     let err = text(&out.stderr);
     assert!(
         err.contains("needs review before it can land on main"),
         "{err}"
     );
-    assert!(
-        err.contains("(whether it would also conflict was not checked: "),
-        "{err}"
-    );
-    assert!(!err.contains("conflicts with"), "{err}");
+    assert!(!err.contains("not checked"), "{err}");
+    assert_eq!(env.asked(), 0);
 
     let env = Env::new(true, true);
     env.mock.data.lock().unwrap().land_check_delay = Some(Duration::from_secs(60));

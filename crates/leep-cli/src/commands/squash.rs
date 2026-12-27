@@ -238,7 +238,7 @@ fn squash_and_land(
                 let e = branch_guidance(ctx, e, &branch, tip, target);
                 return super::land::refused_with(ctx, e, found, &branch, target, "");
             }
-            let (t, b) = (crate::fmt::one_line(target), crate::fmt::one_line(&branch));
+            let (t, b) = (sh_word(target), sh_word(&branch));
             let hint = format!(
                 "fix the conflicts first, then ask for review: `leep merge {t}`, resolve, \
                  `leep land --ref {b}`, then `leep land --squash --ref {t}` again; a review \

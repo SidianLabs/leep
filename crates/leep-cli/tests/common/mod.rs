@@ -315,8 +315,10 @@ pub struct Data {
     pub land_check_first: bool,
     /// Hold every land check this long, like a slow server.
     pub land_check_delay: Option<std::time::Duration>,
-    /// Answer every land check 500.
-    pub land_check_fail: bool,
+    /// Answer every land check with this status.
+    pub land_check_fail: Option<StatusCode>,
+    /// Hold every `GET /v1/ready` this long, like a slow server.
+    pub ready_delay: Option<std::time::Duration>,
     /// Every land check body received, in order.
     pub land_checks: Vec<LandCheckRequest>,
     /// Fields added to a landed answer, as a newer server sends them
@@ -2002,8 +2004,8 @@ async fn land_check(
     if !d.land_check {
         return Err(err(StatusCode::NOT_FOUND, "no such route"));
     }
-    if d.land_check_fail {
-        return Err(err(StatusCode::INTERNAL_SERVER_ERROR, "check failed"));
+    if let Some(status) = d.land_check_fail {
+        return Err(err(status, "check failed"));
     }
     if let Some(sq) = &r.squash {
         if sq.changeset.id() != r.land.changeset {
@@ -3030,6 +3032,10 @@ async fn feature_headers(
 /// 404 unless `batch` or `land_ids` is on, like a server from before
 /// `/v1/ready` named features; with one, ready and naming it.
 async fn ready(State(s): State<Shared>) -> Resp<ReadyResponse> {
+    let delay = s.lock().unwrap().ready_delay;
+    if let Some(t) = delay {
+        tokio::time::sleep(t).await;
+    }
     let mut d = s.lock().unwrap();
     d.ready_calls += 1;
     let features = features_of(&d);

@@ -150,10 +150,8 @@ pub fn run(ctx: &mut Ctx, args: &LandArgs) -> Result<i32> {
         Err(e) => {
             let found = conflicts_too(ctx, &e, base, &target_ref);
             let e = review_guidance(ctx, e, &target_ref);
-            let hint = "fix the conflicts first, then ask for review: `leep sync` writes them \
-                        in this working copy to resolve, commit and land; a review asked for \
-                        now would not cover the fix";
-            return refused_with(ctx, e, found, &short(base), &target_ref, hint);
+            let hint = fix_first_hint(&target_ref, &ctx.wc.config.target_ref);
+            return refused_with(ctx, e, found, &short(base), &target_ref, &hint);
         }
     };
     let resp = reply.answer.clone();
@@ -1336,6 +1334,26 @@ pub(super) fn refused_with(
                 .with_guidance(text)
                 .with_hint(hint.to_string()))
         }
+    }
+}
+
+/// How a plain land refused for review and conflicting with `target` gets
+/// its conflicts fixed first. `leep sync` brings in the working copy's own
+/// target (`own`), so a land onto another ref names a merge of that one.
+fn fix_first_hint(target: &str, own: &str) -> String {
+    let then = "a review asked for now would not cover the fix";
+    if target == own {
+        format!(
+            "fix the conflicts first, then ask for review: `leep sync` writes them in this \
+             working copy to resolve, commit and land; {then}"
+        )
+    } else {
+        let t = crate::stacked::sh_word(target);
+        format!(
+            "fix the conflicts first, then ask for review: `leep merge {t}` writes them in this \
+             working copy; resolve, commit, run the checks and `leep land --ref {t}` again; \
+             {then}"
+        )
     }
 }
 
