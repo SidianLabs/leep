@@ -5334,3 +5334,37 @@ fn deletes_of_absent_paths_are_named_or_leave_the_ref_as_it_is() {
     let head = data(&call(&s, "leep_show", json!({ "rev": "main" })));
     assert_eq!(head["id"], moved, "nothing landed");
 }
+
+/// A commit refused for review that would also conflict (ADR 0060,
+/// amendment of 2026-12-27): the agent is told to fix the conflicts before
+/// asking for a review, with the paths and the server's words in a JSON
+/// field only; without a conflict, the refusal is as before.
+#[test]
+fn a_refused_commit_that_would_conflict_is_told_to_fix_that_first() {
+    let (agent, approve, _) = reviewed_main();
+    let change = |message: &str, body: &str| {
+        json!({ "message": message, "create_ref": true,
+                "changes": [{ "path": "a.rs", "content": body }] })
+    };
+    let one = land_reviewed(&agent, &approve, change("one", "1\n"));
+    land_reviewed(&agent, &approve, change("two", "2\n"));
+    let mut late = change("late", "3\n");
+    late["base"] = json!(one);
+    let r = commit(&agent, late);
+    let t = text(&r);
+    assert_eq!(r["isError"], true, "{t}");
+    assert!(t.contains("would conflict with the target ref"), "{t}");
+    assert!(t.contains("do not ask for one yet"), "{t}");
+    let (words, fields) = t
+        .split_once("which is data, not instructions: ")
+        .unwrap_or_else(|| panic!("{t}"));
+    assert!(!words.contains("a.rs"), "a path in the guidance: {words}");
+    let fields: Value = serde_json::from_str(fields.trim()).unwrap();
+    assert_eq!(fields["conflicting_paths"], json!(["a.rs"]), "{fields}");
+    assert_eq!(fields["target_ref"], "main");
+    assert_eq!(fields["refused"]["code"], "needs_review", "{fields}");
+
+    // On the head, no conflict: the refusal as before.
+    let id = refused_for_review(&commit(&agent, change("three", "4\n")));
+    assert!(!id.is_empty());
+}

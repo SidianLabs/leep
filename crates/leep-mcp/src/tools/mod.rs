@@ -3,6 +3,7 @@
 //! on them.
 
 mod commit;
+mod conflicts_first;
 pub mod hidden;
 mod history;
 mod notes;

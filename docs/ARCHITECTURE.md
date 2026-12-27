@@ -1229,7 +1229,7 @@ answer whether it would land: `Repo::land_check` runs `land_one`, the code
 each land of a batch runs, on a dry-run handle, and stores nothing. It is
 the `land_check` read class, and may carry the unstored squash of `leep
 land --squash --check`. Asked with `conflicts_first`, a check whose land
-is refused only because a path waits for an approval still replays it,
+is refused for review, whose first blocker waits for an approval, still replays it,
 and answers its conflicts, if any, with the refusal beside them, so one
 round fixes both ([ADR 0060](adr/0060-land-admission-and-read-limits.md),
 amendment of 2026-12-27); a land never does.

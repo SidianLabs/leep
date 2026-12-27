@@ -849,7 +849,17 @@ impl Server {
                     key: timeless(cs),
                 });
             }
-            land_error(*e, sent, target_ref)
+            // Fixing a conflict makes a new changeset that a review asked
+            // for now would not cover: first the conflicts (ADR 0060,
+            // amendment of 2026-12-27).
+            let found = needs_review(&e)
+                .then(|| leep_cli::conflicts_first::check(&self.client, sent, target_ref));
+            super::conflicts_first::land_error(
+                land_error(*e, sent, target_ref),
+                found,
+                sent,
+                target_ref,
+            )
         };
         match land(create) {
             Err((_, e)) if missing_ref(&e) => {

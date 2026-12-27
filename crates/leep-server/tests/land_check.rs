@@ -677,6 +677,55 @@ async fn anything_else_is_answered_as_without_the_ask() {
         (old.status, no_id(&old.body))
     );
 
+    // A bad `carry` line whose words are those of a waiting path.
+    let changes = BTreeMap::from([
+        (RepoPath::new("b").unwrap(), change(&w.r, "6\n").await),
+        (
+            RepoPath::new("OWNERS").unwrap(),
+            change(
+                &w.r,
+                "carry needs review: path b needs approval from any reviewer\n",
+            )
+            .await,
+        ),
+    ]);
+    let worded =
+        w.r.create_changeset(changeset(&[base], changes))
+            .await
+            .unwrap();
+    let r = same(worded).await;
+    let e: leep_core::api::ErrorResponse = serde_json::from_slice(&r.body).unwrap();
+    assert!(e.error.contains("needs approval from"), "{}", e.error);
+
+    // A rejected path whose name has those words: still a rejection.
+    let changes = BTreeMap::from([
+        (RepoPath::new("b").unwrap(), change(&w.r, "7\n").await),
+        (
+            RepoPath::new("a needs approval from any reviewer").unwrap(),
+            change(&w.r, "x\n").await,
+        ),
+    ]);
+    let named =
+        w.r.create_changeset(changeset(&[base], changes))
+            .await
+            .unwrap();
+    let reject = post(
+        &w.app,
+        &format!("/v1/changesets/{named}/reviews"),
+        Some(BOB),
+        serde_json::json!({ "verdict": "reject", "comment": "" }),
+    )
+    .await;
+    assert_eq!(reject.status, StatusCode::OK);
+    let r = same(named).await;
+    let e: leep_core::api::ErrorResponse = serde_json::from_slice(&r.body).unwrap();
+    assert!(
+        e.error
+            .contains("needs approval from any reviewer rejected by bob"),
+        "{}",
+        e.error
+    );
+
     // Rejected by bob: a rejection is not answered behind conflicts.
     let reject = post(
         &w.app,

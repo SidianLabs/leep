@@ -706,8 +706,11 @@ and the approval does not cover it, so review takes a second round.
   field lists `land-check-conflicts-first` in `GET /v1/ready`.
 - In a check asked this way, `land_step` replays the stack even though
   the policy refused it, when all of these hold:
-  - the refusal is a `needs review` refusal of a path that waits for an
-    approval (`AWAITS_APPROVAL_TEXT`);
+  - the refusal is a `needs review` refusal whose first blocker is a path
+    that waits for an approval, not a rejection. The review policy says
+    so by kind where it makes the refusal
+    (`leep_derive::first_blocker_awaits_approval`), not through the
+    refusal's words, which quote paths and `OWNERS` lines;
   - the ref has a head;
   - the land is not a fast-forward.
   If the replay answers conflicts, the check answers them, and the
@@ -726,15 +729,26 @@ and the approval does not cover it, so review takes a second round.
 - The policy names its first blocker only. So the refusal beside the
   conflicts names one changeset and path, and a rejection further down
   the stack shows only once the conflicts are fixed. It is the same
-  refusal the plain check gives.
+  refusal the plain check gives, and no worse than it: a client must not
+  say that an approval is all that is missing.
 
 **Cost.** Such a check replays once, which is the work a check of an
 approved land does anyway. It runs in the same `land_check` read class,
 under the same replay budget, and stores nothing.
 
-**Clients.** The CLI and `leep-mcp` ask for this in a later change, and
-only on a server that lists the feature. A client that does not know
-`refused` reads the conflicts as before.
+**Clients.** A client that does not know `refused` reads the conflicts as
+before. `leep land`, `leep land --squash` and `leep-mcp`'s
+`leep_commit_and_land` ask once after a land refused for review, and
+`leep land --check` and `leep land --squash --check` send the field. All
+of them ask only on a server that lists the feature.
+- The ask is bounded at 8 seconds and does not wait out a busy server.
+- No answer gives today's text plus one line.
+- Conflicts give both facts with exit 5 and the way to fix the conflicts
+  first, and no request for review is offered.
+- Nothing is written to the working copy.
+- `leep-mcp` keeps paths and the server's words out of its guidance and
+  puts them in a JSON object (`leep_cli::conflicts_first`; tests in
+  `crates/leep-cli/tests/conflicts_first.rs` and leep-mcp's e2e).
 
 **Tests.** `crates/leep-server/tests/land_check.rs` covers:
 - a request without the field is answered as before, for a refusal and
@@ -742,7 +756,8 @@ only on a server that lists the feature. A client that does not know
 - with the field, a refused land that conflicts answers the conflicts
   and the plain check's refusal, and nothing moves;
 - with the field, each of these is answered as without it: a clean
-  replay, a fast-forward, a bad `OWNERS` line, a replay whose blob reads
-  fail, and a rejected path.
+  replay, a fast-forward, a bad `OWNERS` line, one whose words are those
+  of a waiting path, a replay whose blob reads fail, a rejected path, and
+  a rejected path whose name has those words.
 
 `leep-core` checks that both fields are additive.

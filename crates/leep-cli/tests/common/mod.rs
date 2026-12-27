@@ -309,6 +309,14 @@ pub struct Data {
     /// Advertise `land-check` and answer `POST /v1/land/check` (ADR 0060
     /// section 3) as the land would, moving and storing nothing.
     pub land_check: bool,
+    /// Also advertise `land-check-conflicts-first` and honour the field:
+    /// a check refused for review that would conflict answers the
+    /// conflicts with `refused` (ADR 0060, amendment of 2026-12-27).
+    pub land_check_first: bool,
+    /// Hold every land check this long, like a slow server.
+    pub land_check_delay: Option<std::time::Duration>,
+    /// Answer every land check 500.
+    pub land_check_fail: bool,
     /// Every land check body received, in order.
     pub land_checks: Vec<LandCheckRequest>,
     /// Fields added to a landed answer, as a newer server sends them
@@ -1985,10 +1993,17 @@ async fn land_check(
     State(s): State<Shared>,
     Json(r): Json<LandCheckRequest>,
 ) -> Resp<serde_json::Value> {
+    let delay = s.lock().unwrap().land_check_delay;
+    if let Some(t) = delay {
+        tokio::time::sleep(t).await;
+    }
     let mut d = s.lock().unwrap();
     d.land_checks.push(r.clone());
     if !d.land_check {
         return Err(err(StatusCode::NOT_FOUND, "no such route"));
+    }
+    if d.land_check_fail {
+        return Err(err(StatusCode::INTERNAL_SERVER_ERROR, "check failed"));
     }
     if let Some(sq) = &r.squash {
         if sq.changeset.id() != r.land.changeset {
@@ -2003,9 +2018,33 @@ async fn land_check(
         }
     }
     let key = serde_json::to_string(&(&r.land.target_ref, &r.land.land_id)).unwrap();
+    let squash = r.squash.map(|s| s.changeset);
     let resp = match d.land_answers.get(&key).cloned() {
         Some(resp) if r.land.land_id.is_some() => Json(resp),
-        _ => land_in(&mut d, r.land, Some(r.squash.map(|s| s.changeset)))?,
+        _ => match land_in(&mut d, r.land.clone(), Some(squash.clone())) {
+            // Asked, and refused for review: the conflicts first, if any.
+            Err((status, Json(e)))
+                if r.conflicts_first
+                    && d.land_check_first
+                    && e.code.as_deref() == Some(error_code::NEEDS_REVIEW) =>
+            {
+                let target = r.land.target_ref.clone();
+                let had = d.require_review.remove(&target);
+                let again = land_in(&mut d, r.land, Some(squash));
+                if had {
+                    d.require_review.insert(target);
+                }
+                return match again {
+                    Ok(Json(c @ LandResponse::Conflicts { .. })) => {
+                        let mut v = serde_json::to_value(&c).unwrap();
+                        v["refused"] = serde_json::json!({ "code": e.code, "error": e.error });
+                        Ok(Json(v))
+                    }
+                    _ => Err((status, Json(e))),
+                };
+            }
+            other => other?,
+        },
     };
     let mut v = serde_json::to_value(&resp.0).unwrap();
     if let (LandResponse::Landed { .. }, Some(serde_json::Value::Object(extra))) =
@@ -2152,7 +2191,7 @@ fn land_in(d: &mut Data, r: LandRequest, check: Option<Option<Changeset>>) -> Re
         });
     }
     if !conflicts.is_empty() {
-        let theirs_files = d.files[&r.changeset].clone();
+        let theirs_files = d.files.get(&r.changeset).cloned().unwrap_or_default();
         name_renames(
             &mut conflicts,
             &base_files,
@@ -3031,6 +3070,9 @@ fn features_of(d: &Data) -> Vec<String> {
     }
     if d.land_check {
         features.push(FEATURE_LAND_CHECK.to_string());
+    }
+    if d.land_check && d.land_check_first {
+        features.push(leep_core::api::FEATURE_LAND_CHECK_CONFLICTS_FIRST.to_string());
     }
     if d.line_log.is_some() {
         features.push(FEATURE_LINE_LOG.to_string());

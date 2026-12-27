@@ -340,7 +340,13 @@ On a ref that requires review (ADR 0011), `leep_commit_and_land` fails with
 `changeset X needs review: path P needs approval from one of [...]` unless
 every path is approved by its owners or by an auto rule; nothing lands, and
 the error names the changeset, `leep_review_request` to ask for a review of it,
-and `leep_commit_and_land` with `changeset` to land it once approved. Repeating
+and `leep_commit_and_land` with `changeset` to land it once approved. When the
+land would also conflict, on a server that lists `land-check-conflicts-first`
+(asked once, within 8 seconds), the error says to fix the conflicts first, by
+calling `leep_commit_and_land` again with `base` set to the head it names,
+and to ask for a review only then. The paths, the ref and the server's
+refusal are in a JSON object at the end of the error, as data. A check that
+gets no answer adds one sentence saying so. Repeating
 the same call once it is approved lands it too: the MCP server remembers a
 changeset refused for review (the 64 newest, until it lands through this MCP
 server), and a call that gives the same changes, message, metadata and `base`

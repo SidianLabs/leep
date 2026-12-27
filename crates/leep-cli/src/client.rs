@@ -2875,6 +2875,7 @@ impl Client {
             moved: r.moved,
             skipped: r.skipped,
             raw_skipped,
+            refused: r.refused,
         })
     }
 
@@ -3024,6 +3025,8 @@ pub struct LandReply {
     /// `skipped` as it came, for `--json`: a reason this client does not
     /// know is passed on unchanged.
     pub raw_skipped: Option<serde_json::Value>,
+    /// A land check's refusal beside its conflicts (`conflicts_first`).
+    pub refused: Option<LandCheckRefused>,
 }
 
 /// What became of one [`Client::put_blob_batch`].

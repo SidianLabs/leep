@@ -2012,7 +2012,7 @@ check answers what sending it again would.
 |---|---|---|
 | It would land | 0 | `would land ID on REF; nothing landed`, with the head it would be rebased onto, and the members it would skip |
 | Nothing to land | 0 | the land's words; `--json` says `"would": "nothing"` |
-| A conflict | 5 | `would conflict with REF (now ID) in ...; nothing landed, no markers written` |
+| A conflict | 5 | `would conflict with REF (now ID) in ...; nothing landed, no markers written`; when the land would also be refused for review, `the land would also be refused: ...` after it |
 | Refused (review, signature, scope, tag, missing ref) | 1 or 4 | the land's message and guidance after `would be refused:` |
 | With `--squash`: a missing signature when `--sign` is given, or a claim the server will not record | 1 | `this check cannot tell ...`: the land would sign the squash first, or store it without the claim and go on |
 | The server cannot check | 1 | `this server cannot check a land without landing it; nothing was sent` |
@@ -2022,7 +2022,11 @@ check answers what sending it again would.
 when files are uncommitted; `attempts` is 0, and a landed id the server
 names is the copy the land would make, not stored. Refusals are the usual
 error JSON. A server without `land-check` in its features is never
-sent the land instead.
+sent the land instead. On a server that also lists
+`land-check-conflicts-first`, the check asks for conflicts before a
+refusal for review: a land refused for review whose first blocker waits for
+an approval, and that would also conflict, is answered as a conflict, with
+`refused: {code, error}` in `--json` (ADR 0060, amendment of 2026-12-27).
 
 With `--squash` the squash is made here as the land would make it and sent
 in the body, not stored (`"squashed": {"stored": false}`). Its id holds the
@@ -3700,6 +3704,24 @@ src/OWNERS)`), and the `hint:` with the commands to ask and wait, without
 the HTTP status or request id. With `--json` the error keeps the server's
 message (with its status), `server_code: "needs_review"`, `request_id` and
 the commands in `hint`.
+
+A land or `land --squash` refused for review that would also conflict
+says the conflict first, since a review asked for now would not cover its
+fix. On a server that lists `land-check-conflicts-first`, it asks once
+(`POST /v1/land/check` with `conflicts_first`, ADR 0060, amendment of
+2026-12-27), within 8 seconds and without waiting out a busy server. If
+the land would conflict, it exits 5 with `leep: ID conflicts with what
+landed on REF (now ID) in PATHS; nothing landed, nothing written`, then
+`it also needs review:` and the refusal, which names the first path that
+holds the land back, not all of them. The hint says how to fix the conflicts
+first: `leep sync` for a land, and `leep merge REF`, `leep land --ref BRANCH`
+and the squash again for `--squash`. No request for review is offered, and
+nothing is written to the working copy. `--json` prints the conflicts answer
+as the land would, with `refused: {code, error}`, `"nothing_written": true`
+and `conflicted_count`. If the check fails or does not answer in time, the
+refusal is printed as before, with one line: `(whether it would also
+conflict was not checked: WHY)`. On an older server, or with no conflict,
+the refusal is printed as before.
 
 ## JSON output
 
