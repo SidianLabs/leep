@@ -15,7 +15,7 @@ const MAX_PATHS: usize = 50;
 
 /// How the changeset a land refused gets the conflicts fixed: each caller
 /// says which, so that a new caller has to choose.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum WayOn {
     /// One parent, made by leep_commit_and_land (or leep_resolve_and_land)
     /// in this call or remembered from it: made again on the new head.
@@ -24,6 +24,9 @@ pub(super) enum WayOn {
     Merge,
     /// A changeset the agent only named: its author brings the target in.
     Named,
+    /// The squash leep_land_squash made of `branch`: the target is merged
+    /// into the branch, which `way` says how, then the squash made again.
+    Squash { branch: String, way: String },
 }
 
 /// `plain`, the refusal's usual error, unless `found` says the land would
@@ -59,7 +62,7 @@ pub(super) fn land_error(
                 "conflicting_count": paths.len(),
                 "refused": refused,
             });
-            let fix = match way {
+            let fix = match &way {
                 WayOn::Commit => format!(
                     "First call leep_commit_and_land again with base set to {onto} and ALL files \
                      you meant to change, keeping the target ref's edits to the conflicting \
@@ -75,14 +78,18 @@ pub(super) fn land_error(
                      merge, or the change made again on the target ref as it is now); then \
                      ask for a review of what that makes."
                     .to_string(),
+                WayOn::Squash { branch, way } => format!(
+                    "{way} Only then ask for a review of {branch} with leep_review_request \
+                     (rev \"{branch}\", ref \"{target_ref}\")."
+                ),
             };
-            let what = if way == WayOn::Merge {
-                "The merge"
-            } else {
-                "Changeset"
+            let what = match &way {
+                WayOn::Merge => format!("The merge {id}"),
+                WayOn::Squash { branch, .. } => format!("The squash {id} of {branch}"),
+                _ => format!("Changeset {id}"),
             };
             let mut text = format!(
-                "Nothing was landed. {what} {id} would conflict with the target ref as it is now \
+                "Nothing was landed. {what} would conflict with the target ref as it is now \
                  (at {onto}), and it also needs a review before it can land there; that review \
                  would not cover the fix, so do not ask for one yet. {fix} The refusal names \
                  only the first thing that holds it back; more may follow. The paths, the \
@@ -149,7 +156,7 @@ mod tests {
             "{commit}"
         );
         for way in [WayOn::Merge, WayOn::Named] {
-            let (t, _) = said(way, &one);
+            let (t, _) = said(way.clone(), &one);
             assert!(!t.contains("base set to"), "{way:?}: {t}");
             assert!(!t.contains("ALL files"), "{way:?}: {t}");
             assert!(!t.contains("leep_commit_and_land"), "{way:?}: {t}");
@@ -162,7 +169,11 @@ mod tests {
             named.contains("Its author has to bring the target ref into it first"),
             "{named}"
         );
-        for way in [WayOn::Commit, WayOn::Merge, WayOn::Named] {
+        let squash = WayOn::Squash {
+            branch: "review/x".into(),
+            way: "First call leep_merge.".into(),
+        };
+        for way in [WayOn::Commit, WayOn::Merge, WayOn::Named, squash] {
             let (t, _) = said(way, &one);
             assert!(t.contains("the first thing that holds it back"), "{t}");
             assert!(!t.contains("first path that waits"), "{t}");

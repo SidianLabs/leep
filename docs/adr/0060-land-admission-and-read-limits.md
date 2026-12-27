@@ -738,7 +738,8 @@ under the same replay budget, and stores nothing.
 
 **Clients.** A client that does not know `refused` reads the conflicts as
 before. `leep land`, `leep land --squash` and every `leep-mcp` tool that
-lands (`leep_commit_and_land`, `leep_resolve_and_land`, `leep_merge`) ask
+lands (`leep_commit_and_land`, `leep_resolve_and_land`, `leep_merge`,
+`leep_land_squash`) ask
 once after a land refused for review, and `leep land --check` and
 `leep land --squash --check` send the field. All of them ask only on a
 server that lists the feature.
@@ -754,7 +755,10 @@ server that lists the feature.
   caller says its way: a one-parent changeset the tool made (or
   remembers) is made again on the new head; a merge `leep_merge` made is
   merged again, keeping both parents; a changeset only named is its
-  author's to bring up to date. The texts say the refusal is the first
+  author's to bring up to date; a squash `leep_land_squash` refused is
+  brought up to date by merging the target into the review ref and
+  landing the squash again, keeping the warning where the target holds
+  part of the review ref as a squash. The texts say the refusal is the first
   thing that holds the land back, not that an approval is all that is
   missing.
 - Nothing is written to the working copy.
