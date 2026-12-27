@@ -1203,6 +1203,25 @@ revisions.
 `leep show REV` prints the header with a `Parent:` line
 per parent, the signers and the changed paths; `leep show -p REV` adds the
 patch, and with `--json` puts it in a `patch` field beside the changeset.
+`leep show --stat REV` adds, after that header, what `leep diff REV --stat`
+prints: one line per file with the lines added and removed, then the
+totals; with `--json` it puts `diff --json --stat`'s answer (`files`,
+`files_changed`, `insertions`, `deletions`) in a `stat` field. Both diff
+against the first parent, so a merge shows what it brought onto it.
+
+`leep cat REV PATH` prints a file as it is at a revision, and so does
+`leep cat REV:PATH`, as git writes it. The one argument is first tried as
+a revision, so a ref named before `:` was forbidden in names still works,
+and only a revision the server does not know is split, at its first `:`:
+`main:a:b.txt` is `a:b.txt` at `main`. The path is repository-relative in
+both forms, and a path missing at the revision gives the same error.
+`:PATH` names no revision and `REV:` no file; both are refused (exit 1),
+naming `@:PATH` and `leep files REV`. With a second argument the first is
+a revision as before; `leep cat main:a b` is refused as an unknown
+revision, with a hint that REV:PATH goes alone. Only `cat` reads this
+form: `leep blame [REV] PATH` takes one argument as a path, which may hold
+a colon, and `log`, `last-change`, `provenance`, `files` and `restore
+--source` take REV and PATH in other shapes.
 
 The patch of `leep diff`, `leep show -p` and `leep review show --diff` is
 what `git diff -M` prints, so `git apply` takes it as `leep apply` does;
