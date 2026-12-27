@@ -2182,6 +2182,82 @@ fn five_file_move(mock: &Mock) -> (leep_core::ChangesetId, leep_core::ChangesetI
     (from, to)
 }
 
+/// Only a blob's own failure (no such blob, content that does not match
+/// its hash) names the file it is the content of; a token that may not
+/// read it, or a cache that cannot be written, names neither blob nor file.
+#[test]
+fn only_a_blobs_own_failure_names_its_file() {
+    for case in ["404", "mismatch", "403", "cache"] {
+        let mock = Mock::start();
+        let (wc_dir, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (from, to) = five_file_move(&mock);
+        mock.data.lock().unwrap().refs.insert("main".into(), from);
+        let mut ctx = init_wc(&mock, wc_dir.path(), cache.path(), &[]).unwrap();
+        let c2 = Hash::of_blob(b"c2\n");
+        match case {
+            "404" => {
+                mock.data.lock().unwrap().blobs.remove(&c2);
+            }
+            "mismatch" => {
+                mock.data.lock().unwrap().corrupt.insert(c2);
+            }
+            "403" => {
+                mock.data.lock().unwrap().forbid_blobs.insert(c2);
+            }
+            _ => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    // The blob's shard and the cache above it, so the write
+                    // fails whether or not the shard was there already.
+                    let shard = cache.path().join(&c2.to_hex()[..2]);
+                    fs::create_dir_all(&shard).unwrap();
+                    for d in [shard.as_path(), cache.path()] {
+                        fs::set_permissions(d, fs::Permissions::from_mode(0o555)).unwrap();
+                    }
+                    // Root writes anyway: nothing to test.
+                    if fs::write(shard.join("probe"), "x").is_ok() {
+                        continue;
+                    }
+                }
+                #[cfg(not(unix))]
+                continue;
+            }
+        }
+        let args = CheckoutArgs {
+            rev: to.to_string(),
+            prefixes: vec![],
+            add_prefixes: vec![],
+            profile: None,
+            full: false,
+            force: false,
+        };
+        let e = checkout(&mut ctx, &args).unwrap_err();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let shard = cache.path().join(&c2.to_hex()[..2]);
+            for d in [cache.path(), shard.as_path()] {
+                let _ = fs::set_permissions(d, fs::Permissions::from_mode(0o755));
+            }
+        }
+        let j = e.to_json();
+        match case {
+            "404" | "mismatch" => {
+                assert_eq!(e.failed_blob(), Some(c2), "{case}: {e}");
+                assert_eq!(j["error"]["path"], "c.txt", "{case}: {j}");
+                assert!(e.message().contains("the content of c.txt"), "{case}: {e}");
+            }
+            _ => {
+                assert_eq!(e.failed_blob(), None, "{case}: {e}");
+                assert!(j["error"]["blob"].is_null(), "{case}: {j}");
+                assert!(j["error"]["path"].is_null(), "{case}: {j}");
+                assert!(!e.message().contains("the content of"), "{case}: {e}");
+            }
+        }
+    }
+}
+
 #[test]
 fn a_checkout_whose_third_blob_fails_moves_nothing() {
     let mock = Mock::start();

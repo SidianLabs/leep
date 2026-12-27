@@ -466,3 +466,74 @@ fn whoami_never_prints_a_password_in_the_server_url() {
     let v: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
     assert_eq!(v["local"]["server"], server.url.as_str(), "{out}");
 }
+
+/// A blob the server fails on at every try names the file it is the content
+/// of, how many more share it, and the operator's command to find the
+/// damage, in the text and in `--json`; the exit code stays 3.
+#[test]
+fn a_blob_the_server_always_fails_on_names_the_file() {
+    let leep = Leep::new();
+    let mock = Mock::start();
+    mock.seed(
+        None,
+        &[
+            ("docs/a.md", "same\n", FileKind::Regular),
+            ("docs/b.md", "same\n", FileKind::Regular),
+            ("src/c.rs", "other\n", FileKind::Regular),
+        ],
+        &[],
+    );
+    let bad = leep_core::Hash::of_blob(b"same\n");
+    mock.data.lock().unwrap().fail_blobs.insert(bad);
+    let dir = tempfile::tempdir().unwrap();
+    let out = leep
+        .cmd(dir.path(), &["--json", "clone", mock.url.as_str(), "wc"])
+        .env("LEEP_DEBUG_DOWNLOAD_BACKOFF_MS", "1")
+        .output()
+        .unwrap();
+    let err = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(3), "{err}");
+    assert!(
+        err.contains(&format!(
+            "(downloading blob {bad}, the content of docs/a.md and 1 more file with the \
+             same content)"
+        )),
+        "{err}"
+    );
+    assert!(err.contains("leep-server verify --rehash"), "{err}");
+    assert!(!err.contains("run the command again"), "{err}");
+    let j: serde_json::Value = serde_json::from_str(text(&out.stdout).trim()).unwrap();
+    let e = &j["error"];
+    assert_eq!(e["code"], "server");
+    assert_eq!(e["blob"], bad.to_string());
+    assert_eq!(e["path"], "docs/a.md");
+    assert_eq!(e["more_paths"], 1);
+    let id = e["request_id"].as_str().unwrap();
+    assert!(e["hint"].as_str().unwrap().contains(id), "{e}");
+    assert!(!dir.path().join("wc/src/c.rs").exists());
+
+    // A sync that brings a new file the server fails on names it too.
+    let mock = Mock::start();
+    let first = [("a.txt", "a\n", FileKind::Regular)];
+    let m1 = mock.seed(None, &first, &[]);
+    let wc = init(&leep, mock.url.as_str(), None);
+    let next = [
+        ("a.txt", "a\n", FileKind::Regular),
+        ("lib/new.rs", "new\n", FileKind::Regular),
+    ];
+    mock.seed(Some(m1), &next, &[]);
+    let bad = leep_core::Hash::of_blob(b"new\n");
+    mock.data.lock().unwrap().fail_blobs.insert(bad);
+    let out = leep
+        .cmd(wc.path(), &["--json", "sync"])
+        .env("LEEP_DEBUG_DOWNLOAD_BACKOFF_MS", "1")
+        .output()
+        .unwrap();
+    let err = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(3), "{err}");
+    assert!(err.contains("the content of lib/new.rs)"), "{err}");
+    let j: serde_json::Value = serde_json::from_str(text(&out.stdout).trim()).unwrap();
+    assert_eq!(j["error"]["path"], "lib/new.rs", "{j}");
+    assert_eq!(j["error"]["more_paths"], 0, "{j}");
+    assert!(!wc.path().join("lib/new.rs").exists());
+}

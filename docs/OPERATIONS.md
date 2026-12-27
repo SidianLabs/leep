@@ -2576,7 +2576,7 @@ in brackets shows each part.
 | Ancestry and skiplist caches (`ancestry`, `new-skiplists`) | entries, scaled with `--derive-cache-bytes` | about 117 MB and 26 MB |
 | Origins of unstored trees (ADR 0069) | entries, scaled the same way | a few MB |
 | Blob cache (`leep_blob_cache_bytes`) | `--cache-bytes`, which bounds what it keeps alive: it holds copies, never slices of a batch upload's body (ADR 0134) | 256 MiB |
-| Batch frame cache (`leep_batch_frame_cache_bytes`) | `--batch-frame-cache-bytes`, entries' keys and slots included (ADR 0148); a full cache measured up to 1.35 times this resident | 128 MiB (about 170 MB resident when full) |
+| Batch frame cache (`leep_batch_frame_cache_bytes`) | `--batch-frame-cache-bytes`, entries' keys and slots included (ADR 0148); resident, it measured up to 1.35 times what it holds | 128 MiB (about 170 MB resident when full, worked out from that) |
 | Decoded pack objects (`leep_pack_cache_bytes`) | fixed | 64 MiB |
 | Land fast path (ADR 0066), per ref this process leads | 4096 tips, 2^20 paths and directories | small unless a ref writes many distinct paths |
 | Repack's base objects | while a repack runs | up to 256 MiB |

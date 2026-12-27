@@ -130,6 +130,7 @@ pub const SHOW: &str = "\
 Examples:
   leep show main
   leep show -p main                     # with the patch
+  leep show --stat main                 # lines added and removed per file
   leep show 2a954d8ef7c7                # any unique prefix of 4+ hex digits
   leep show @                           # the working copy base
   leep show main~2                      # two first parents back
@@ -153,6 +154,15 @@ Examples:
   leep search -i -E 'fn\\s+main' --glob '**/*.rs'
   leep search retry --path src --rev release/1.0
 Exit 1 when nothing matches, like grep.";
+
+pub const CAT: &str = "\
+Examples:
+  leep cat main src/lib.rs
+  leep cat main:src/lib.rs              # the same, as git writes it
+  leep cat @~1:Cargo.toml               # the base's first parent
+  leep cat ab12 'a:b.txt'               # a path with a colon: give it apart
+REV:PATH is read only when the whole argument is not a revision; it splits
+at the first colon, so the path may hold more.";
 
 pub const BLAME: &str = "\
 Examples:
