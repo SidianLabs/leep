@@ -316,6 +316,9 @@ measured until the response head is ready, not until the body is streamed.
 | `leep_malloc_bytes` | gauge | `state` = `used`, `free` | Linux with glibc: what malloc has handed out (`used`) and what it holds freed (`free`, including pages already given back). Resident memory well above `used` is freed memory malloc keeps; see [Malloc arenas](#malloc-arenas). |
 | `leep_malloc_trims_total` | counter | none | Times freed memory was given back to the kernel (`--malloc-trim-bytes`). |
 | `leep_malloc_trim_seconds` | histogram | none | Time one of those took. Allocation waits while it runs. |
+| `leep_malloc_info_seconds` | histogram | none | Linux with glibc: time one `mallinfo2` took, the reading of malloc's figures every 10 s (and once per stall). It walks every arena under its lock, so allocation waits while it runs, as for a trim. |
+| `leep_tick_lateness_seconds` | histogram | `clock` = `runtime`, `thread` | How late a tick due every 100 ms came: `runtime` on a task of the async runtime, `thread` on a plain thread of the process that allocates nothing and takes no lock. Normally under a millisecond. See [Stalls](#stalls). |
+| `leep_stalls_total` | counter | `late` = `runtime`, `process`, `thread` | Stalls of 1 s or more, each also one WARN line: only the runtime late (`runtime`), both (`process`), or only the thread (`thread`). All three series exist from startup. |
 | `leep_requests_limited_total` | counter | `reason` = `rate`, `concurrency`, `size`; `token` | Requests refused by a request limit (ADR 0020). `token` is the token's name, `signed` for every signed token, `agents` for the budget the agents below one root share, `login` for GitHub logins, or `anonymous` for every client address when there is no tokens file. |
 | `leep_requests_in_flight` | gauge | `token` | Requests in progress, until their response body has been sent. Only tokens that have a limit are tracked. |
 | `leep_request_body_bytes_in_flight` | gauge | none | Body bytes the requests in flight hold of the `--max-inflight-bytes` budget: each request's `Content-Length`, or its route's cap when it declares none, from admission until its handler finishes. |
@@ -2652,6 +2655,49 @@ the mean land took 18.1 and 18.0 ms. jemalloc 5, loaded with `LD_PRELOAD`
 and no trim, ended at 772 MiB with a mean land of 15.4 ms (p90 under
 25 ms, against under 50 ms with glibc). It is not built in: it would be a
 new dependency, and one that does not build for Windows with MSVC.
+
+### Stalls
+
+A server that answers nothing for a while, its metrics listener included,
+shows it in two clocks that tick every 100 ms: a task on the async runtime,
+and a plain thread that allocates nothing and takes no lock, so neither a
+blocked runtime nor a busy allocator can hold it up.
+`leep_tick_lateness_seconds{clock}` is how late their ticks come; normally
+under a millisecond. Each stall of 1 s or more is one WARN line, written
+once it is over, and counted in `leep_stalls_total{late}`:
+
+```text
+WARN leep_server::stall: the async runtime stood still for 1.5 s while a plain thread of the process ran: its workers were blocked (a task that does not yield, or blocking work on a worker) late="runtime" stall_s=1.487 runtime_late_s=1.487 thread_late_s=0.0 runtime_silent_seen_by_thread_s=1.471 resident_bytes=55484416 malloc_used_bytes=2211504 malloc_free_bytes=86352 last_malloc_info_ago_s=5.274 last_malloc_info_us=9
+```
+
+Read `late` first:
+
+- `runtime`: the runtime was late and the plain thread was not, so the
+  process ran while the runtime's workers were blocked: a task that does
+  not yield, a blocking call on a worker, or a lock held across one.
+  `runtime_silent_seen_by_thread_s` is how long the thread saw the runtime
+  miss its ticks while it lasted.
+- `process`: both were late, so the process as a whole was not running:
+  stopped (`SIGSTOP`, a debugger), swapped out, or the machine or VM was
+  paused. A VM its host paused looks the same, and so may a suspended
+  laptop; on Linux and macOS the clock the watch reads does not count time
+  the machine was suspended, so a suspend to RAM shows less, or not at all.
+- `thread`: only the plain thread was late; the machine gave the process
+  too little CPU.
+
+The rest is what to look at next: resident memory and what malloc holds
+in use and freed at the end of the stall, and how long ago the last
+`malloc_trim` and `mallinfo2` ended and how long each took (absent when
+none ran yet). A trim or a `mallinfo2` that took about as long as the
+stall, and ended about when it did, held malloc's locks through it. The
+malloc figures and resident memory are known on Linux with glibc only, and
+left out elsewhere. A stall counts from the tick that was due, so it may
+have begun up to 100 ms earlier; the line comes about 300 ms after it ends,
+once the thread has had time to say whether it was late too. The watch
+costs about 1 ms of CPU a second (0.1% of one core): an idle release
+server used 720 and 800 ms of CPU in 120 s with it, 620 and 620 ms without.
+Under load (8 clients reading `/v1/refs` for 30 s) no difference showed:
+305 and 316 µs of CPU per request with it, 330 and 327 without.
 
 - **Pool.** A request or derivation job holds at most one connection at a
   time. Raise the pool with `--derive-jobs` or `rederive --jobs` past 16 on

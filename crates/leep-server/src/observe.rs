@@ -213,6 +213,52 @@ pub fn spawn_memory_upkeep(repo: leep_derive::Repo, trim_over: u64) {
     });
 }
 
+/// When something last ran and how long it took.
+#[derive(Clone, Copy, Debug)]
+pub struct Ran {
+    /// From when it ended until now.
+    pub ago: Duration,
+    pub took: Duration,
+}
+
+/// What a reader of a stall needs next about memory. Each is `None` where it
+/// cannot be read: malloc's figures and the resident size are known on
+/// Linux with glibc only.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MemoryFigures {
+    /// Resident bytes of the process.
+    pub resident: Option<u64>,
+    /// What malloc has handed out.
+    pub malloc_used: Option<u64>,
+    /// What malloc holds freed.
+    pub malloc_free: Option<u64>,
+    /// The last `malloc_trim`.
+    pub last_trim: Option<Ran>,
+    /// The last `mallinfo2` before this one.
+    pub last_info: Option<Ran>,
+}
+
+/// The figures now. Calls `mallinfo2`, which walks malloc's arenas under
+/// their locks: call it off the async workers.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub fn memory_figures() -> MemoryFigures {
+    let last_info = malloc::LAST_INFO.get();
+    let (used, free) = malloc::info();
+    MemoryFigures {
+        resident: malloc::resident(),
+        malloc_used: Some(used),
+        malloc_free: Some(free),
+        last_trim: malloc::LAST_TRIM.get(),
+        last_info,
+    }
+}
+
+/// Elsewhere none of the figures is known.
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+pub fn memory_figures() -> MemoryFigures {
+    MemoryFigures::default()
+}
+
 fn record_caches(repo: &leep_derive::Repo) {
     for u in repo.cache_usage() {
         metrics::gauge!("leep_derive_cache_bytes", "cache" => u.cache).set(u.bytes as f64);
@@ -229,11 +275,65 @@ fn record_caches(repo: &leep_derive::Repo) {
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 mod malloc {
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::Instant;
+    use std::sync::OnceLock;
+    use std::time::{Duration, Instant};
+
+    use super::Ran;
 
     pub(super) fn describe() {
         metrics::counter!("leep_malloc_trims_total").increment(0);
     }
+
+    /// When a call last ended, and how long it took, for a stall's report.
+    pub(super) struct Stamp {
+        /// Nanoseconds from [`epoch`] to its end, plus one; 0 is never.
+        end: AtomicU64,
+        took: AtomicU64,
+    }
+
+    fn epoch() -> Instant {
+        static EPOCH: OnceLock<Instant> = OnceLock::new();
+        *EPOCH.get_or_init(Instant::now)
+    }
+
+    fn nanos(d: Duration) -> u64 {
+        u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)
+    }
+
+    impl Stamp {
+        const fn new() -> Self {
+            Stamp {
+                end: AtomicU64::new(0),
+                took: AtomicU64::new(0),
+            }
+        }
+
+        /// Times `f`, and records the time in `histogram`.
+        fn time<T>(&self, histogram: &'static str, f: impl FnOnce() -> T) -> T {
+            let epoch = epoch();
+            let t0 = Instant::now();
+            let out = f();
+            let end = Instant::now();
+            let took = end - t0;
+            metrics::histogram!(histogram).record(took.as_secs_f64());
+            self.took.store(nanos(took), Ordering::Relaxed);
+            self.end
+                .store(nanos(end - epoch).saturating_add(1), Ordering::Relaxed);
+            out
+        }
+
+        pub(super) fn get(&self) -> Option<Ran> {
+            let end = self.end.load(Ordering::Relaxed).checked_sub(1)?;
+            let since = nanos(epoch().elapsed());
+            Some(Ran {
+                ago: Duration::from_nanos(since.saturating_sub(end)),
+                took: Duration::from_nanos(self.took.load(Ordering::Relaxed)),
+            })
+        }
+    }
+
+    pub(super) static LAST_TRIM: Stamp = Stamp::new();
+    pub(super) static LAST_INFO: Stamp = Stamp::new();
 
     /// What the last trim could not give back: pages that hold a live object
     /// stay, and so do thread stacks and the allocator's own. The next trim
@@ -251,10 +351,10 @@ mod malloc {
         if trim_over == 0 || spare <= kept + trim_over {
             return;
         }
-        let t0 = Instant::now();
         // SAFETY: returns free pages to the kernel; no memory in use moves.
-        unsafe { libc::malloc_trim(0) };
-        metrics::histogram!("leep_malloc_trim_seconds").record(t0.elapsed().as_secs_f64());
+        LAST_TRIM.time("leep_malloc_trim_seconds", || unsafe {
+            libc::malloc_trim(0)
+        });
         metrics::counter!("leep_malloc_trims_total").increment(1);
         if let Some(after) = resident_anon() {
             KEPT.store(after.saturating_sub(used), Ordering::Relaxed);
@@ -263,14 +363,29 @@ mod malloc {
 
     /// Set the gauges; returns the bytes in use.
     fn record() -> u64 {
-        // SAFETY: takes no argument and returns a struct by value.
-        let m = unsafe { libc::mallinfo2() };
-        // Mapped chunks are counted apart from the arenas, and all are in use.
-        let used = (m.uordblks + m.hblkhd) as u64;
+        let (used, free) = info();
         metrics::gauge!("leep_malloc_bytes", "state" => "used").set(used as f64);
-        // Counts trimmed pages too: they are free, though not resident.
-        metrics::gauge!("leep_malloc_bytes", "state" => "free").set(m.fordblks as f64);
+        metrics::gauge!("leep_malloc_bytes", "state" => "free").set(free as f64);
         used
+    }
+
+    /// Bytes malloc has handed out and holds freed, timed: `mallinfo2`
+    /// walks every arena under its lock, and allocation waits meanwhile.
+    pub(super) fn info() -> (u64, u64) {
+        // SAFETY: takes no argument and returns a struct by value.
+        let m = LAST_INFO.time("leep_malloc_info_seconds", || unsafe { libc::mallinfo2() });
+        // Mapped chunks are counted apart from the arenas, and all are in use.
+        // Free counts trimmed pages too: they are free, though not resident.
+        ((m.uordblks + m.hblkhd) as u64, m.fordblks as u64)
+    }
+
+    /// Resident bytes of the process.
+    pub(super) fn resident() -> Option<u64> {
+        let statm = std::fs::read_to_string("/proc/self/statm").ok()?;
+        let pages = statm.split(' ').nth(1)?.parse::<u64>().ok()?;
+        // SAFETY: reads a constant of the system.
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        Some(pages * u64::try_from(page).ok()?)
     }
 
     /// Resident bytes of this process that are no file's.

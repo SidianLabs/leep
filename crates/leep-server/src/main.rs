@@ -2291,6 +2291,10 @@ fn install_metrics() -> anyhow::Result<axum::Router> {
             Matcher::Full("leep_blob_miss_seconds".into()),
             MISS_SECONDS_BUCKETS,
         )?
+        .set_buckets_for_metric(
+            Matcher::Full("leep_tick_lateness_seconds".into()),
+            LATENESS_BUCKETS,
+        )?
         .install_recorder()
         .context("installing metrics recorder")?;
     leep_server::observe::record_build_info();
@@ -2304,6 +2308,11 @@ fn install_metrics() -> anyhow::Result<axum::Router> {
     Ok(leep_server::observe::metrics_app(move || handle.render()))
 }
 
+/// A tick is due every 100 ms and is normally late by under a millisecond;
+/// a stall can last minutes.
+const LATENESS_BUCKETS: &[f64] = &[
+    0.001, 0.005, 0.025, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 300.0,
+];
 const SECONDS_BUCKETS: &[f64] = &[
     0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0,
 ];
@@ -2962,6 +2971,7 @@ async fn run() -> anyhow::Result<()> {
         std::time::Duration::from_secs(60),
     );
     leep_server::observe::spawn_memory_upkeep(repo.clone(), args.malloc_trim_bytes);
+    leep_server::stall::spawn_stall_watch();
     let index_leases = index_policy(&args, &mut repo)?;
     // The same gates as the lease candidates and the search retention's
     // filter backfill (`warms_indexes`, `warms_search`).

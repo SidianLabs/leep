@@ -35,6 +35,7 @@ pub mod search_retention;
 pub mod sessions;
 pub mod signed;
 pub mod signing;
+pub mod stall;
 pub mod timing;
 
 use std::collections::BTreeMap;
