@@ -177,45 +177,39 @@ impl IdentityStore for SqliteIdentityStore {
         let i = &new.identity;
         // BEGIN IMMEDIATE: the count and the insert see no other writer.
         let _turn = self.writer.turn().await?;
-        let mut conn = self.pool.acquire().await.map_err(storage)?;
-        sqlx::query("BEGIN IMMEDIATE")
-            .execute(&mut *conn)
+        // A transaction of sqlx's, which rolls back when it is dropped: a
+        // caller may go away, or the commit fail, at any step.
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(storage)?;
-        let result = async {
-            let live: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM agent_identities \
-                 WHERE parent = ? AND expires > ? AND revoked IS NULL",
-            )
-            .bind(&i.parent)
-            .bind(i.created)
-            .fetch_one(&mut *conn)
-            .await
-            .map_err(storage)?;
-            if live as u64 >= MAX_LIVE_CHILDREN {
-                return Err(too_many_children(&i.parent));
-            }
-            let sql: String = insert_sql(&|_| "?".to_string());
-            let q = sqlx::query(sqlx::AssertSqlSafe(sql));
-            bind_new!(q, new, |b: bool| b as i64)
-                .execute(&mut *conn)
-                .await
-                .map_err(|e| {
-                    if is_unique_violation(&e) {
-                        name_taken(&i.name)
-                    } else {
-                        storage(e)
-                    }
-                })?;
-            Ok(())
+        let live: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM agent_identities \
+             WHERE parent = ? AND expires > ? AND revoked IS NULL",
+        )
+        .bind(&i.parent)
+        .bind(i.created)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(storage)?;
+        if live as u64 >= MAX_LIVE_CHILDREN {
+            return Err(too_many_children(&i.parent));
         }
-        .await;
-        let end = if result.is_ok() { "COMMIT" } else { "ROLLBACK" };
-        sqlx::query(end)
-            .execute(&mut *conn)
+        let sql: String = insert_sql(&|_| "?".to_string());
+        let q = sqlx::query(sqlx::AssertSqlSafe(sql));
+        bind_new!(q, new, |b: bool| b as i64)
+            .execute(&mut *tx)
             .await
-            .map_err(storage)?;
-        result.map(|()| i.clone())
+            .map_err(|e| {
+                if is_unique_violation(&e) {
+                    name_taken(&i.name)
+                } else {
+                    storage(e)
+                }
+            })?;
+        tx.commit().await.map_err(storage)?;
+        Ok(i.clone())
     }
 
     async fn identity_by_digest(&self, digest: &[u8; 32]) -> Result<Option<(Identity, [u8; 32])>> {
@@ -410,7 +404,9 @@ impl IdentityStore for PgIdentityStore {
 
 #[cfg(test)]
 mod tests {
-    use leep_core::agent::check_identity_contract;
+    use std::future::Future;
+
+    use leep_core::agent::{check_identity_contract, Grants, Identity, NewIdentity};
     use leep_core::MetaStore;
 
     use crate::{SqliteMetaStore, SQLITE_MIGRATIONS};
@@ -442,5 +438,88 @@ mod tests {
         .await
         .unwrap();
         assert!(s.identity_store().is_none());
+    }
+
+    fn new_identity(name: &str) -> NewIdentity {
+        NewIdentity {
+            identity: Identity {
+                name: format!("root/{name}"),
+                parent: "root".into(),
+                root: "root".into(),
+                grants: Grants {
+                    role: "read".into(),
+                    ..Default::default()
+                },
+                author: None,
+                github: None,
+                created: 10,
+                expires: 110,
+                revoked: None,
+                revoked_by: None,
+            },
+            digest: leep_core::Hash::of_blob(name.as_bytes()).0,
+        }
+    }
+
+    /// A store with one connection, so a write gets the one a create left.
+    async fn one_connection() -> (tempfile::TempDir, String, SqliteMetaStore) {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}?mode=rwc", dir.path().join("m.db").display());
+        let mode = crate::SchemaMode::Migrate;
+        let s = SqliteMetaStore::connect_with_max(&url, mode, SQLITE_MIGRATIONS, 1)
+            .await
+            .unwrap();
+        (dir, url, s)
+    }
+
+    /// A write `s` answers is there for others: no transaction was open on
+    /// its connection to swallow it.
+    async fn check_writes_stay(s: &SqliteMetaStore, url: &str) {
+        let key = leep_core::Hash::of_blob(b"k");
+        let value = bytes::Bytes::from_static(b"v");
+        assert!(s.cas_derived("k", &key, None, value.clone()).await.unwrap());
+        let other = SqliteMetaStore::connect(url).await.unwrap();
+        assert_eq!(other.get_derived("k", &key).await.unwrap(), Some(value));
+    }
+
+    #[tokio::test]
+    async fn a_create_that_cannot_commit_leaves_no_transaction_open() {
+        let (_dir, url, s) = one_connection().await;
+        let turn = s.writer.turn().await.unwrap();
+        // The insert breaks a foreign key that is checked at the commit.
+        sqlx::raw_sql(
+            "CREATE TABLE p (id INTEGER PRIMARY KEY); \
+             CREATE TABLE c (id INTEGER REFERENCES p DEFERRABLE INITIALLY DEFERRED); \
+             CREATE TRIGGER t AFTER INSERT ON agent_identities \
+             BEGIN INSERT INTO c VALUES (1); END",
+        )
+        .execute(&s.pool)
+        .await
+        .unwrap();
+        drop(turn);
+        let ids = s.identity_store().unwrap();
+        ids.create_identity(&new_identity("a")).await.unwrap_err();
+        check_writes_stay(&s, &url).await;
+    }
+
+    /// Whatever step a create is at when its caller goes away.
+    #[tokio::test]
+    async fn an_abandoned_create_leaves_no_transaction_open() {
+        let (_dir, url, s) = one_connection().await;
+        let ids = s.identity_store().unwrap();
+        for polls in 1..60 {
+            let new = new_identity(&format!("a{polls}"));
+            let mut create = std::pin::pin!(ids.create_identity(&new));
+            let mut polled = 0;
+            std::future::poll_fn(|cx| {
+                polled += 1;
+                match create.as_mut().poll(cx) {
+                    std::task::Poll::Pending if polled < polls => std::task::Poll::Pending,
+                    _ => std::task::Poll::Ready(()),
+                }
+            })
+            .await;
+        }
+        check_writes_stay(&s, &url).await;
     }
 }
