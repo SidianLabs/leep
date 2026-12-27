@@ -2951,7 +2951,8 @@ pub struct DiffResponse {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub renames: Vec<RenameEntry>,
     /// Similarity matching was skipped because there were too many candidate
-    /// pairs; exact renames are still reported. The same on every page.
+    /// pairs, candidate bytes, candidate lines or shared lines to compare
+    /// (ADR 0016); exact renames are still reported. The same on every page.
     #[serde(default, skip_serializing_if = "is_false")]
     pub renames_truncated: bool,
     /// Cursor for the next page (see "Pagination"); absent on the last page,

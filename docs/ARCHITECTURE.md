@@ -654,7 +654,9 @@ added files of a diff: exact (same hash and kind, always, linear), then
 same-bytes-with-a-mode-change, then line-multiset similarity for text files up
 to 1 MiB (`2 * common / total` by bytes, threshold 50 by default, greedy by
 score then path), symlinks exact only. Similarity is skipped, and reported as
-`renames_truncated`, past 1000 x 1000 candidate pairs. `GET /v1/diff` returns
+`renames_truncated`, past 1000 x 1000 candidate pairs, 256 MiB or 4 million
+distinct lines of candidates, or 200 million shared-line steps; the server
+runs all but small detections on the blocking pool. `GET /v1/diff` returns
 the pairs beside the unchanged `entries` when asked (`renames=true`), the CLI's
 working-copy `diff` and `status` run the same code, and `GET /v1/log` with
 `follow=true` continues a file's path log under its old name by detecting the

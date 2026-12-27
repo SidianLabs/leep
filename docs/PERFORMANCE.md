@@ -238,19 +238,49 @@ change of shape.
 ## Rename detection
 
 `cargo bench -p leep-derive --bench repo_ops -- detect_renames` times the pure
-pairing of 1000 deleted and 1000 added files of about 30 lines (ADR 0016), the
-default limit's worst case. Contents are in memory, so blob reads are not
-included. Same machine and profile as above, median of 10 samples.
+pairing of 1000 deleted and 1000 added files (ADR 0016), the default pair
+limit's worst case. Contents are in memory, so blob reads are not included.
+Same machine and profile as above, median of 10 samples.
 
 | Benchmark | Time |
 |---|---|
-| exact: every added file is an unchanged deleted file | 0.4 ms |
-| similar: every added file is an edit of one deleted file (1 000 000 pairs scored) | 122 ms |
+| exact: every added file is an unchanged deleted file | 0.5 ms |
+| similar: every added file is an edit of one deleted file, about 30 lines each | 7 ms |
+| shared: every file holds the same 200 lines and one of its own (200 million steps, the work limit) | 249 ms |
 
 Exact detection is a hash map pass, so it stays linear however many files move.
-Similarity is quadratic in the candidates, which is why it stops at 1000 x 1000
-pairs; a followed `log` pays it once per changeset that created the file, over
-that changeset's own deleted and added files only.
+Similarity scores line by line only the pairs that share a line, through an
+index from line to added files; a pair sharing none scores 0 (100 for two
+empty files) without it. Its cost is the fingerprints (linear in the
+candidates' bytes), two sorts of their distinct lines, and one step per line
+shared by a deleted and an added file. It stops at 1000 x 1000 pairs, 256 MiB
+or 4 million distinct lines of candidates, or 200 million steps. The last two
+were set by timing the worst diffs the limits allow with the same release
+code on an 8-core 2.6 GHz Xeon VM, 1000 x 1000 files of 2,000 distinct lines
+each (4 million lines):
+
+| Lines | Bytes | Steps | Fingerprints | Pairing | Peak memory of the pairing |
+|---|---|---|---|---|---|
+| 8 bytes, unshared | 32 MB | 0 | 0.15 s | 0.27 s | about 150 MB |
+| 8 bytes, 200 shared | 32 MB | 200 million | 0.15 s | 0.46 s | about 150 MB |
+| 48 bytes, 200 shared | 192 MB | 200 million | 0.42 s | 0.47 s | about 150 MB |
+
+Fingerprinting the full 256 MiB takes 0.57 s, so the worst diff within all
+the limits takes about a second. The pairing looks at its stop flag between
+its steps and before each deleted file; the longest stretch without a look
+was 0.12 s in these diffs and 0.25 s with 1 deleted and 1,000,000 added
+files, a shape whose setup (1.3 s), fingerprints (0.9 s) and pairing (0.7 s)
+grow with the number of files rather than lines. A followed `log` pays
+detection once per changeset that created the file, over that changeset's
+own deleted and added files only.
+
+On the server, at most 8 detections past the small ones are in progress at
+once, and their steps share as many CPU permits as a quarter of the cores,
+each step holding one only while it runs. A ninth detection waits for a
+slot. A conflict report's search for renames
+(500 ms for every read and the pairing) can spend its budget in that wait
+while 8 large detections run: it then marks the conflicts
+`rename_unsearched`, as it does when a search runs out of time.
 
 ## Squashes
 

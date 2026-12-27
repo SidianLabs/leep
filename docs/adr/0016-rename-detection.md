@@ -47,6 +47,23 @@ limit of 1000, expressed as a pair count: 1000 x 1000), or the candidates
 total more than 256 MiB, the stage is skipped and the result says
 `renames_truncated`. Exact detection always runs. The pair count is taken
 after exact pairing, so moving a large directory unchanged never truncates.
+*Amendment of 2026-12-27:* similarity no longer compares every pair line by
+line. An index from line hash to the added files holding the line adds each
+shared line's weight to its pair; a pair sharing no line scores 0 (100 for
+two empty files) without it, and every score is the one the pairwise
+comparison gave. Two more limits skip the stage the same way, both counted
+from the contents before any comparison, so the server and the CLI truncate
+the same diffs: more than 4 million distinct lines in the candidates (each
+content's distinct lines, each content counted once), which bounds the
+stage's memory and its two sorts, and more than 200 million steps of the
+index (one per line shared by a deleted and an added file). The worst diff
+within all the limits takes about a second in a release build
+(docs/PERFORMANCE.md). On the server all but small detections fingerprint
+and pair on the blocking pool, each step under one of a quarter of the
+cores' permits, and at most 8 such detections are in progress at once. A
+detection stops reading once its lines pass the limit, and stops its
+blocking work at the next file or sort when the request that asked for it
+goes away.
 A candidate's content is read once and reduced to a line multiset, so memory
 follows the number of distinct lines and not file size. Ties are not broken by
 file name similarity, as git does; sorted path order is used.
