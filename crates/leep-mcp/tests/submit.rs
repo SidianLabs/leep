@@ -10,6 +10,7 @@ use axum::extract::{Request, State};
 use axum::http::StatusCode;
 use axum::middleware::{from_fn_with_state, Next};
 use axum::response::{IntoResponse, Response};
+use axum::Json;
 use common::{call, config, serve, text};
 use leep_mcp::Server;
 use serde_json::{json, Value};
@@ -57,6 +58,9 @@ struct Net {
     shut: Option<&'static str>,
     /// Lands of their own request are done and their answers lost.
     land_lost: bool,
+    /// The server is older than the feature that stores a conflict's merged
+    /// files, and lacks every blob it is asked about.
+    lacks_blobs: bool,
     /// Pages of the ref's log asked for.
     log_pages: usize,
     /// The file another agent claims in the answer to every create.
@@ -162,6 +166,20 @@ async fn between(State(net): State<Shared>, req: Request, next: Next) -> Respons
         next.run(req).await;
         return gateway();
     }
+    if net.lock().unwrap().lacks_blobs {
+        if path == "/v1/ready" {
+            return changed(next.run(req).await, |mut v| {
+                v["features"] = json!([]);
+                v
+            })
+            .await;
+        }
+        if path == "/v1/blobs/missing" {
+            let body = axum::body::to_bytes(req.into_body(), 1 << 20).await;
+            let asked: Value = serde_json::from_slice(&body.unwrap()).unwrap();
+            return Json(json!({ "missing": asked["hashes"] })).into_response();
+        }
+    }
     if let Some(p) = claimed.filter(|_| path == "/v1/changesets") {
         return changed(next.run(req).await, |mut v| {
             v["notices"] = json!([{ "level": "claimed", "session": 99, "principal": "zed",
@@ -235,6 +253,7 @@ fn rig_on(repo: leep_derive::Repo) -> (Server, Shared, String) {
         busy: None,
         shut: None,
         land_lost: false,
+        lacks_blobs: false,
         log_pages: 0,
         claimed: None,
         gate: Arc::default(),
@@ -611,10 +630,9 @@ fn finishing_by_changeset_keeps_the_requests_land() {
     }
     let t = unsure(&commit(&s, "x", "b.txt", "b\n", more), "429");
     let finish = json!({ "changeset": named(&t) });
-    unsure(
-        &call(&s, "leep_commit_and_land", finish.clone()),
-        "429 again",
-    );
+    let r = call(&s, "leep_commit_and_land", finish.clone());
+    let t = unsure(&r, "429 again");
+    assert!(t.contains("request_id if it gave one"), "it gave none: {t}");
     {
         let mut n = net.lock().unwrap();
         (n.way, n.no_log, n.door) = (Way::Clear, false, None);
@@ -773,7 +791,7 @@ fn a_repeat_refused_before_its_land_says_what_the_first_may_have_done() {
         }
         let t = unsure(&calls(&s), busy);
         assert!(
-            t.contains("Repeat this same call with the same request_id"),
+            t.contains("Repeat this same call with the same request_id if it gave one"),
             "{t}"
         );
         if busy != "land" {
@@ -967,4 +985,250 @@ fn the_search_for_a_sent_land_goes_back_to_when_it_was_sent() {
     let r = commit(&ahead, "x", "c.txt", "c\n", json!({ "request_id": "r-1" }));
     unsure(&r, "not in the page");
     assert_eq!(net.lock().unwrap().log_pages, 1);
+}
+
+/// A conflict on `a.txt`, which main deleted: its `conflict_id`.
+fn deleted_there(s: &Server) -> Value {
+    let log = call(s, "leep_log", json!({}));
+    let base = log["structuredContent"]["entries"][0]["id"].clone();
+    let gone = call(
+        s,
+        "leep_commit_and_land",
+        json!({ "message": "gone", "changes": [{ "path": "a.txt", "delete": true }] }),
+    );
+    landed(s, &gone);
+    let r = commit(s, "mine", "a.txt", "mine\n", json!({ "base": base }));
+    assert_eq!(r["structuredContent"]["status"], "conflict", "{r}");
+    r["structuredContent"]["conflict_id"].clone()
+}
+
+/// A resolution that leaves everything as it is lands nothing, but one with
+/// other content sent before it may have: neither "nothing was landed" nor
+/// "your change is not in main" is said then, and the conflict stays until
+/// the other's fate is known.
+#[test]
+fn a_resolution_that_changes_nothing_tells_of_an_earlier_one() {
+    for lands in [false, true] {
+        let (s, net) = rig();
+        let conflict = deleted_there(&s);
+        let resolve = |resolution: Value| {
+            call(
+                &s,
+                "leep_resolve_and_land",
+                json!({ "conflict_id": conflict, "resolutions": [resolution] }),
+            )
+        };
+        let keep = json!({ "path": "a.txt", "content": "mine\n" });
+        let drop = json!({ "path": "a.txt", "delete": true });
+        {
+            let mut n = net.lock().unwrap();
+            n.land_lost = lands;
+            n.door = (!lands).then_some(StatusCode::CONFLICT);
+        }
+        unsure(&resolve(keep.clone()), "sent");
+        if lands {
+            let r = resolve(drop.clone());
+            let v = &r["structuredContent"];
+            assert_eq!(v["status"], "already_landed", "{r}");
+            assert_eq!(r["isError"], true, "{r}");
+            let refs = call(&s, "leep_refs", json!({}));
+            assert_eq!(refs["structuredContent"]["refs"]["main"], v["landed"]);
+        } else {
+            let edits = [
+                drop.clone(),
+                json!({ "path": "z.txt", "content": "z\n" }),
+                json!({ "path": "z.txt", "delete": true }),
+            ];
+            for resolution in edits {
+                let r = resolve(resolution.clone());
+                let t = text(&r);
+                assert_eq!(r["isError"], true, "{t}");
+                assert!(!t.contains("othing was landed"), "{resolution}: {t}");
+                assert!(t.contains("was not answered"), "{resolution}: {t}");
+            }
+            let r = resolve(drop.clone());
+            assert!(text(&r).contains("(changeset "), "{r}");
+            assert!(text(&r).contains("does not show it yet"), "{r}");
+            assert!(text(&r).contains("until 10 minutes after"), "{r}");
+            // The log not read is no answer either.
+            net.lock().unwrap().no_log = true;
+            let r = resolve(drop.clone());
+            assert_eq!(r["isError"], true);
+            assert!(text(&r).contains("could not be read now"), "{r}");
+            // Still remembered, so it can be finished as it was sent.
+            {
+                let mut n = net.lock().unwrap();
+                (n.door, n.no_log) = (None, false);
+            }
+            landed(&s, &resolve(keep));
+        }
+        assert_eq!(moves(&s), 3, "landed once");
+        let t = text(&resolve(drop)).to_string();
+        assert!(t.contains("not remembered"), "{t}");
+        assert!(!t.contains("Nothing was landed"), "{t}");
+    }
+    // With nothing sent before, it is as it was.
+    let (s, _) = rig();
+    let args = json!({
+        "conflict_id": deleted_there(&s),
+        "resolutions": [{ "path": "a.txt", "delete": true }],
+    });
+    let r = call(&s, "leep_resolve_and_land", args);
+    assert_eq!(r["structuredContent"]["status"], "unchanged", "{r}");
+}
+
+/// A resolution landed and its answer was lost. Calls refused for their input
+/// after that do not ask what became of it: they say so, and never that
+/// nothing has landed. The right call again is told, and lands nothing more.
+#[test]
+fn a_bad_resolution_after_one_that_landed_does_not_say_nothing_has() {
+    let (s, net) = rig();
+    let conflict = deleted_there(&s);
+    let resolve = |resolution: Value| {
+        call(
+            &s,
+            "leep_resolve_and_land",
+            json!({ "conflict_id": conflict, "resolutions": [resolution] }),
+        )
+    };
+    let keep = json!({ "path": "a.txt", "content": "mine\n" });
+    net.lock().unwrap().land_lost = true;
+    unsure(&resolve(keep.clone()), "sent");
+    assert_eq!(moves(&s), 3, "it landed");
+    for bad in [
+        json!({ "path": "z.txt", "content": "z\n" }),
+        json!({ "path": "z.txt", "delete": true }),
+    ] {
+        let r = resolve(bad.clone());
+        let t = text(&r);
+        assert_eq!(r["isError"], true, "{t}");
+        for wrong in ["has landed yet", "othing was landed"] {
+            assert!(!t.contains(wrong), "{bad}: {t}");
+        }
+        assert!(t.contains("this call landed nothing"), "{bad}: {t}");
+        assert!(t.contains("may have landed"), "{bad}: {t}");
+    }
+    net.lock().unwrap().land_lost = false;
+    landed(&s, &resolve(keep));
+    assert_eq!(moves(&s), 3, "landed once");
+}
+
+/// The same with a server that no longer has the merged files: the way on it
+/// names keeps the ref and the land id, so following it lands nothing twice,
+/// though the agent gave no `request_id`.
+#[test]
+fn a_change_made_again_after_a_lost_resolution_lands_once() {
+    let (s, net) = rig();
+    let there = json!({ "target_ref": "work", "create_ref": true });
+    let first = commit(&s, "first", "a.txt", "two\n", there.clone());
+    let base = first["structuredContent"]["landed"].clone();
+    commit(
+        &s,
+        "theirs",
+        "a.txt",
+        "theirs\n",
+        json!({ "target_ref": "work" }),
+    );
+    let change = |a: &str, more: Value| {
+        let mut args = json!({
+            "message": "mine",
+            "changes": [
+                { "path": "a.txt", "content": a },
+                { "path": "b.txt", "content": "b\n" },
+            ],
+        });
+        args.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        call(&s, "leep_commit_and_land", args)
+    };
+    let r = change("mine\n", json!({ "target_ref": "work", "base": base }));
+    let conflict = &r["structuredContent"];
+    assert_eq!(conflict["status"], "conflict", "{r}");
+    let resolve = || {
+        call(
+            &s,
+            "leep_resolve_and_land",
+            json!({
+                "conflict_id": conflict["conflict_id"],
+                "resolutions": [{ "path": "a.txt", "content": "both\n" }],
+            }),
+        )
+    };
+    net.lock().unwrap().land_lost = true;
+    unsure(&resolve(), "sent");
+    {
+        let mut n = net.lock().unwrap();
+        (n.land_lost, n.lacks_blobs) = (false, true);
+    }
+    let r = resolve();
+    let t = text(&r);
+    assert!(t.contains("merged content of b.txt"), "{t}");
+    assert!(t.contains("may have landed"), "{t}");
+    assert!(t.contains("target_ref \"work\""), "{t}");
+    let request = t
+        .split("request_id \"")
+        .nth(1)
+        .unwrap_or_else(|| panic!("{t}"));
+    let request = request.split('"').next().unwrap();
+    net.lock().unwrap().lacks_blobs = false;
+    let onto = &conflict["onto"];
+    let again = json!({ "target_ref": "work", "request_id": request, "base": onto });
+    let r = change("both\n", again);
+    assert_eq!(r["structuredContent"]["status"], "landed", "{r}");
+    assert_eq!(r["structuredContent"]["from_record"], true, "{r}");
+    let r = call(&s, "leep_reflog", json!({ "ref": "work" }));
+    let log = r["structuredContent"]["entries"].as_array().unwrap();
+    assert_eq!(log.len(), 3, "landed once: {r}");
+}
+
+/// A resolution landed, its answer was lost and the tools restarted: they no
+/// longer know the conflict. Where the error says to look, the change is.
+#[test]
+fn a_forgotten_conflict_says_where_its_landed_resolution_is_found() {
+    let (s, net, url) = rig_at();
+    let conflict = deleted_there(&s);
+    let args = json!({
+        "conflict_id": conflict,
+        "resolutions": [{ "path": "a.txt", "content": "mine\n" }],
+    });
+    net.lock().unwrap().land_lost = true;
+    unsure(&call(&s, "leep_resolve_and_land", args.clone()), "sent");
+    let s = Server::new(config(&url));
+    let r = call(&s, "leep_resolve_and_land", args);
+    let t = text(&r);
+    assert!(t.contains("not remembered"), "{t}");
+    // Its message is in the history of the ref, not in the ref's log.
+    let has = |tool: &str, args: Value| {
+        let r = call(&s, tool, args);
+        let entries = r["structuredContent"]["entries"].as_array().unwrap();
+        entries.iter().any(|e| e["message"] == "mine")
+    };
+    assert!(!has("leep_reflog", json!({ "ref": "main" })));
+    assert!(has("leep_log", json!({ "rev": "main", "fresh": true })));
+    assert!(!t.contains("leep_reflog"), "{t}");
+    assert!(t.contains("leep_log"), "{t}");
+}
+
+/// A merge whose land was given up on, called again and refused before its
+/// land: the first may have merged.
+#[test]
+fn a_repeated_merge_refused_early_says_the_first_may_have_applied() {
+    let (s, net) = rig();
+    let there = json!({ "target_ref": "review/w", "create_ref": true });
+    let r = commit(&s, "ours", "w.txt", "w\n", there);
+    assert_eq!(r["structuredContent"]["status"], "landed", "{r}");
+    landed(&s, &commit(&s, "theirs", "m.txt", "m\n", json!({})));
+    let merge = || call(&s, "leep_merge", json!({ "ref": "review/w" }));
+    net.lock().unwrap().door = Some(StatusCode::CONFLICT);
+    unsure(&merge(), "409");
+    for shut in ["/v1/merge-base", "/v1/merge"] {
+        net.lock().unwrap().shut = Some(shut);
+        unsure(&merge(), shut);
+    }
+    let mut n = net.lock().unwrap();
+    (n.shut, n.door) = (None, None);
+    drop(n);
+    let r = merge();
+    assert_eq!(r["structuredContent"]["status"], "merged", "{r}");
 }

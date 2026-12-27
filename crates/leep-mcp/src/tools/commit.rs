@@ -201,9 +201,9 @@ pub(super) enum Earlier {
 /// for a request this process remembers no land of: one sent before a
 /// restart may have.
 pub(super) struct Unsure {
-    sent: Vec<ChangesetId>,
+    pub(super) sent: Vec<ChangesetId>,
     /// The ref's log was read and does not have it.
-    log_read: bool,
+    pub(super) log_read: bool,
 }
 
 /// What a ref's log says of a land id.
@@ -2130,9 +2130,9 @@ fn may_have_landed_too(
 ) -> ToolError {
     let not_found = match own {
         Some(_) => format!(
-            " If that changeset is not found, nothing has landed yet, but it still may: wait \
-             and look again (leep_reflog, ref \"{target_ref}\") before you make the change anew \
-             without its request_id, or the work can land twice."
+            " If that changeset is not found, nothing has landed yet, but it still may: look \
+             again (leep_reflog, ref \"{target_ref}\") {LOOK_UNTIL} before you make the change \
+             anew without its request_id, or the work can land twice."
         ),
         None => String::new(),
     };
@@ -2167,13 +2167,15 @@ fn may_have_applied(
     let finish = match (request_id, by_id) {
         (None, Some(by_id)) => format!("C{by_id} to finish it"),
         (request, by_id) => {
-            // Not one the agent gave: the tool derives it again.
+            // Not one the agent gave: the tool derives it again. A call by
+            // `changeset` goes on under the request that made it and gives
+            // none itself.
             let given = request.is_some_and(|r| !derived_request(r));
             format!(
                 "Repeat this same call{}{} to finish it, which says so if the request landed \
                  other changes than this call's",
                 if given {
-                    " with the same request_id"
+                    " with the same request_id if it gave one"
                 } else {
                     ""
                 },
@@ -2220,8 +2222,13 @@ fn undecided(e: &CliError) -> bool {
             )
 }
 
-/// The words after "nothing" for a land the server refused, which leave room
-/// for one sent before it and not answered.
+/// Until when an unanswered land is worth waiting for.
+pub(super) const LOOK_UNTIL: &str = "until 10 minutes after it was sent (a server gives up on a \
+     land after 5, unless it is set otherwise)";
+
+/// The words after "nothing" for a land the server refused under the land id
+/// of one sent before it and not answered: had that one landed, the server
+/// would have said so, but it still may.
 pub(super) fn landed_yet(sent_before: bool) -> &'static str {
     match sent_before {
         true => "has landed yet, though an earlier try of this land was not answered",

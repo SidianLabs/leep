@@ -827,10 +827,21 @@ before answering, and its `clean` changes are used as they are.
 
 Conflicts are remembered in the MCP server process only (the last 64, one
 per request). If it restarted, `leep_resolve_and_land` fails with an error
-saying so and nothing lands: call `leep_commit_and_land` again with `base`
-set to `onto` and every file the change touches, the resolved content for
-the conflicting paths and the clean paths' content as they should end up,
-keeping the `request_id`.
+saying so and that call lands nothing. An earlier call for the conflict whose
+answer was lost may have landed: look for its message in the ref's history
+(`leep_log` with `rev` set to the ref and `fresh: true`), until 10 minutes
+after it was sent (a server gives up on a land after 5, unless
+`--request-timeout` says otherwise). If it is not there, call
+`leep_commit_and_land` again with `base` set to `onto` and every file the
+change touches, the resolved content for the conflicting paths and the clean
+paths' content as they should end up, keeping the `request_id`.
+
+A resolution that leaves every path as the ref has it lands nothing
+(`status: "unchanged"`) and finishes the conflict. When an earlier call sent
+another resolution of it and got no answer, the tool looks for that land first:
+if it landed, the answer is `already_landed` with its changeset; while it still
+may, an error says so and the conflict stays. A call refused for its input
+says that it landed nothing itself, and that an earlier one may have.
 
 For a 20-file change (files of about 2.4 KB) with one conflicting file, the
 agent's second call is 2,465 bytes with `leep_resolve_and_land` against

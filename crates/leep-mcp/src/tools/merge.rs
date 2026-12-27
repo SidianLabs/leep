@@ -110,7 +110,9 @@ impl Server {
             let request = non_empty(a.request_id.as_deref())
                 .map(str::to_string)
                 .unwrap_or_else(|| merge_request(&ours, &theirs));
-            let base = self.client.merge_base(&ours, &theirs)?.base;
+            // The same call before may have sent a merge that was not answered.
+            let told = |e| self.told(e, theirs, target, Some(&request));
+            let base = self.client.merge_base(&ours, &theirs).map_err(told)?.base;
             if ours == theirs || base == Some(theirs) {
                 return Ok(ToolOutput::json(json!({
                     "status": "unchanged",
@@ -152,7 +154,7 @@ impl Server {
                             },
                             extra: extra.clone(),
                         };
-                        match self.client.merge(&req)? {
+                        match self.client.merge(&req).map_err(told)? {
                             MergeResponse::Merged { id } => id,
                             MergeResponse::Conflicts { conflicts, clean } => {
                                 // A server older than `clean` sends none:

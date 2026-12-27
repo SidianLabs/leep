@@ -11,7 +11,7 @@ use leep_core::{Changeset, ChangesetId, FileChange, FileKind, Hash, RepoPath};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use super::commit::{non_empty, timeless, Edit, Lander};
+use super::commit::{non_empty, timeless, Earlier, Edit, Lander, LOOK_UNTIL};
 use super::{parse_args, ToolError, ToolOutput, ToolResult};
 use crate::Server;
 
@@ -215,8 +215,9 @@ impl Server {
             .collect();
         let named = self.report_limits.named.max(1);
         let mut out = format!(
-            "nothing was landed: resolutions must give the content (or delete:true) of every \
-             conflicting path; {} of the {} have none yet",
+            "{}: resolutions must give the content (or delete:true) of every conflicting path; {} \
+             of the {} have none yet",
+            self.landed_nothing(pending),
             open.len(),
             pending.conflicts.len()
         );
@@ -249,7 +250,10 @@ impl Server {
         let gone = |what: String| {
             ToolError(format!(
                 "{what} is not remembered by this MCP server: it may have restarted, or the \
-                 conflict was resolved or replaced by a newer one. Nothing was landed. Call \
+                 conflict was resolved or replaced by a newer one. This call landed nothing. An \
+                 earlier one for it whose answer was lost may have: first look for its message in \
+                 the history of the ref it was for (leep_log with rev set to that ref and fresh: \
+                 true), {LOOK_UNTIL}, and make the change again only if it is not there. Then call \
                  leep_commit_and_land again with base set to the conflict's `onto` id and ALL \
                  files you meant to change: the resolved content for the conflicting paths, and \
                  for the other paths the content they should end up with (where `onto` changed \
@@ -316,14 +320,14 @@ impl Server {
                 FileChange::Delete => None,
             })
             .collect();
-        let missing = self.missing(hashes)?;
+        let missing = self.missing(hashes, p)?;
         if missing.is_empty() {
             return Ok(());
         }
         // Its answer is not used: only the blobs it stores on the way. Should
         // it merge cleanly after all, it stores a merge changeset that no
         // ref names: an orphan that changeset GC (ADR 0059) may reclaim.
-        self.client.merge(&MergeRequest {
+        let merge = MergeRequest {
             parents: [p.onto, p.changeset],
             message: "leep-mcp: store merged files of a conflict".into(),
             authorship: Authorship {
@@ -331,8 +335,9 @@ impl Server {
                 timestamp: None,
             },
             extra: BTreeMap::new(),
-        })?;
-        let still: BTreeSet<Hash> = self.missing(missing)?.into_iter().collect();
+        };
+        self.client.merge(&merge).map_err(|e| self.told_of(e, p))?;
+        let still: BTreeSet<Hash> = self.missing(missing, p)?.into_iter().collect();
         if still.is_empty() {
             return Ok(());
         }
@@ -345,17 +350,22 @@ impl Server {
             .map(|(path, _)| path.to_string())
             .collect();
         Err(ToolError(format!(
-            "nothing was landed: the server does not hold the merged content of {}. Call \
-             leep_commit_and_land again with base set to {} and ALL files you meant to change.",
+            "{}: the server does not hold the merged content of {}. Call leep_commit_and_land \
+             with target_ref \"{}\", request_id \"{}\" (it lands at most once under that), base \
+             set to {} and ALL files you meant to change, the conflicting ones as resolved.",
+            self.landed_nothing(p),
             paths.join(", "),
+            p.target_ref,
+            p.request_id,
             p.onto
         )))
     }
 
-    fn missing(&self, hashes: Vec<Hash>) -> Result<Vec<Hash>, ToolError> {
+    fn missing(&self, hashes: Vec<Hash>, p: &PendingConflict) -> Result<Vec<Hash>, ToolError> {
         let mut out = Vec::new();
         for chunk in hashes.chunks(MAX_MISSING_BLOBS) {
-            out.extend(self.client.missing_blobs(chunk.to_vec())?);
+            let missing = self.client.missing_blobs(chunk.to_vec());
+            out.extend(missing.map_err(|e| self.told_of(e, p))?);
         }
         Ok(out)
     }
@@ -390,7 +400,8 @@ impl Server {
                         (Some(Some(k)), _) => *k,
                         (_, Some(FileChange::Modify { kind, .. })) => *kind,
                         _ => self
-                            .existing_kind(Some(pending.onto), &path)?
+                            .existing_kind(Some(pending.onto), &path)
+                            .map_err(|e| self.told_of(e, &pending))?
                             .unwrap_or(kind),
                     };
                     FileChange::Modify {
@@ -403,12 +414,19 @@ impl Server {
                 // or moved it) the delete asks for what is there, and for a
                 // path of the clean part it takes back the addition; so the
                 // path is left out. Any other path is a mistake, named.
-                FileChange::Delete if self.existing_kind(Some(pending.onto), &path)?.is_none() => {
+                FileChange::Delete
+                    if self
+                        .existing_kind(Some(pending.onto), &path)
+                        .map_err(|e| self.told_of(e, &pending))?
+                        .is_none() =>
+                {
                     if !pending.conflicts.contains_key(&path) && !changes.contains_key(&path) {
                         return Err(ToolError(format!(
-                            "nothing was landed: {} is not a file at `onto` {}, so it cannot be \
-                             deleted; check the path",
-                            e.path, pending.onto
+                            "{}: {} is not a file at `onto` {}, so it cannot be deleted; check \
+                             the path",
+                            self.landed_nothing(&pending),
+                            e.path,
+                            pending.onto
                         )));
                     }
                     changes.remove(&path);
@@ -436,6 +454,11 @@ impl Server {
         // Every path is as `onto` has it: the ref already holds this
         // resolution, and an empty changeset would land nothing.
         if changes.is_empty() {
+            // Unless an earlier call sent another resolution: that one is
+            // not taken back by sending nothing now.
+            if let Some(out) = self.resolved_otherwise(&pending)? {
+                return Ok(out);
+            }
             self.conflicts.lock().unwrap().forget(&pending.id);
             let note = format!(
                 "Nothing was landed, and nothing needs to be: with these resolutions every \
@@ -551,6 +574,68 @@ impl Server {
                 Ok(with_replaced(out, &pending, &again_note(created, &pending)))
             }
             _ => Ok(out),
+        }
+    }
+
+    /// For a call that would land nothing, what became of a land of another
+    /// resolution of `p` that an earlier call sent and that was not
+    /// answered: `None` when there is none, the answer when it landed, and an
+    /// error, which keeps the conflict, while it may still.
+    fn resolved_otherwise(&self, p: &PendingConflict) -> Result<Option<ToolOutput>, ToolError> {
+        let target = &p.target_ref;
+        match self.earlier_land(p.changeset, target, Some(&p.request_id)) {
+            Earlier::Answered => Ok(None),
+            Earlier::Landed(e) => {
+                self.conflicts.lock().unwrap().forget(&p.id);
+                let id = |c: Option<ChangesetId>| c.map(|c| c.to_string());
+                let mut out = ToolOutput::json(json!({
+                    "status": "already_landed",
+                    "changeset": id(e.land_changeset),
+                    "landed": id(e.new),
+                    "onto": p.onto.to_string(),
+                    "target_ref": target,
+                    "note": format!(
+                        "An earlier call for this conflict landed another resolution on \
+                         {target}. With these resolutions every path is as {target} had it at \
+                         {}, so this call landed nothing and took nothing back. The conflict is \
+                         finished. To undo what landed, make that change with \
+                         leep_commit_and_land on {target} as it is now, with a new request_id.",
+                        p.onto
+                    ),
+                }));
+                out.is_error = true;
+                Ok(Some(out))
+            }
+            Earlier::Unknown(u) => {
+                let sent: Vec<String> = u.sent.iter().map(|id| id.to_string()).collect();
+                let log = match u.log_read {
+                    true => "does not show it yet",
+                    false => "could not be read now",
+                };
+                Err(ToolError(format!(
+                    "this call landed nothing: with these resolutions every path is as {target} \
+                     has it at {}. An earlier call sent another resolution (changeset {}) and was \
+                     not answered. The log of {target} {log}, so it may have landed, or may \
+                     still, and this call cannot take it back. The conflict is still remembered: \
+                     repeat this same call to see whether the other landed (leep_reflog, ref \
+                     \"{target}\", names it too), {LOOK_UNTIL}. If the log was read and does not \
+                     show it by then, it was lost and nothing is left to do.",
+                    p.onto,
+                    sent.join(" or ")
+                )))
+            }
+        }
+    }
+
+    /// What a call that resolves `p` and stopped on its own landed. It asked
+    /// nobody what became of a land sent before it.
+    fn landed_nothing(&self, p: &PendingConflict) -> &'static str {
+        match self.unanswered_request(&p.target_ref, &p.request_id) {
+            Some(_) => {
+                "this call landed nothing; an earlier try for this conflict was not answered and \
+                 may have landed"
+            }
+            None => "nothing was landed",
         }
     }
 
