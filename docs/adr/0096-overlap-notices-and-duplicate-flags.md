@@ -136,9 +136,9 @@ only when it comes back at a higher level. The ones past the cap of 3
 come on a later answer. Only the 64 best-ranked overlaps are considered,
 and a said entry is never dropped before it expires, so a session with
 more overlaps than that hears the first 64 once, never in a loop.
-Sessions told nothing keep no entry; at 100,000 sessions the memory is
-purged of expired entries at most once a minute, and while it stays
-full nothing new is said. With several servers a notice can be said once
+Sessions told nothing keep no entry, and the memory is purged of expired
+entries every 5 minutes. At 100,000 sessions it is purged at most once a
+minute, and while it stays full nothing new is said. With several servers a notice can be said once
 per server.
 
 ### 3. Never an answer's cost or content

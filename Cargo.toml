@@ -74,5 +74,6 @@ tracing = "0.1"
 zstd = "0.14.3"
 # gzip answers (leep-server, ADR 0149) and release archives (leep-cli).
 flate2 = "1"
+log = "0.4"
 metrics = "0.24"
 metrics-exporter-prometheus = { version = "0.18", default-features = false }

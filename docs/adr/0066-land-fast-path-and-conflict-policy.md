@@ -66,8 +66,9 @@ and checked against the head each batch attempt reads; any other head
 `rebase-onto`) starts it again from that head. Every move a batch makes is
 followed down its first-parent chain to the previous head, at most 1,024
 changesets, or the map starts again at the new head. It holds the newest
-4,096 changesets and at most 2^20 paths and directories, dropping writes
-only lands based before its oldest changeset could need, or starting again.
+32,768 changesets (4,096 before ADR 0152) and at most 2^20 paths and
+directories, dropping writes only lands based before its oldest changeset
+could need, or starting again.
 A base the map does not hold (cold, out of its window, off the first-parent
 line: a stack on its own landed copy, a base reached through a merge), a
 root changeset, a stack with a merge (refused as before) or any overlap

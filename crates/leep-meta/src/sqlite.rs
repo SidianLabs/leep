@@ -225,11 +225,10 @@ impl SqliteMetaStore {
         let opts = connect_options(url)?
             .journal_mode(SqliteJournalMode::Delete)
             .busy_timeout(std::time::Duration::from_secs(30));
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(opts)
-            .await
-            .map_err(storage)?;
+        let pool = SqlitePoolOptions::new().max_connections(1);
+        #[cfg(test)]
+        let pool = pool.after_connect(|c, _| Box::pin(crate::sqlite_writer::check_turns(c)));
+        let pool = pool.connect_with(opts).await.map_err(storage)?;
         Self::run(&pool, MIGRATIONS, true).await?;
         Ok(Self::with_pool(pool, MIGRATIONS))
     }
@@ -330,9 +329,15 @@ fn ref_log_query(
 /// How long a writer waits for the database lock before giving up.
 pub(crate) const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// `SQLITE_BUSY`: another connection holds a lock this one needs.
+/// `SQLITE_BUSY`: another connection holds a lock this one needs. sqlx gives
+/// the extended code, which says why in its upper bits: 261 while another
+/// process recovers the write-ahead log, 517 when a read is too old to write.
 pub(crate) fn is_busy(e: &sqlx::Error) -> bool {
-    matches!(e, sqlx::Error::Database(d) if d.code().as_deref() == Some("5"))
+    let sqlx::Error::Database(d) = e else {
+        return false;
+    };
+    let code = d.code().and_then(|c| c.parse::<i32>().ok());
+    code.is_some_and(|c| c & 0xff == 5)
 }
 
 struct SqliteSession<'a>(&'a mut SqliteConnection);

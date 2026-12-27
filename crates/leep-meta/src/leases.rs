@@ -13,6 +13,7 @@ use leep_core::{Lease, LeaseClaim, LeaseKey, LeaseTiming, Result};
 use sqlx::{AssertSqlSafe, PgPool, Row, SqlitePool};
 
 use crate::storage;
+use crate::transaction::begin;
 
 fn ms(d: Duration) -> i64 {
     i64::try_from(d.as_millis()).unwrap_or(i64::MAX)
@@ -112,7 +113,7 @@ pub(crate) async fn pg_acquire(
     timing: LeaseTiming,
 ) -> Result<Lease> {
     let key = claim.key;
-    let mut tx = pool.begin().await.map_err(storage)?;
+    let mut tx = begin(pool).await.map_err(storage)?;
     // The data-modifying CTE runs whatever the outer query reads. The row is
     // locked from here to the commit, whether or not the claim updated it,
     // so the read below sees the version the claim judged.
@@ -256,6 +257,7 @@ pub(crate) async fn sqlite_get(
     Ok(row.map(|r| lease(key, &r, now_ms(), timing)))
 }
 
+#[allow(clippy::disallowed_methods)] // SQLite's own begin (transaction.rs)
 pub(crate) async fn sqlite_acquire(
     pool: &SqlitePool,
     claim: &LeaseClaim<'_>,
@@ -309,6 +311,7 @@ pub(crate) async fn sqlite_acquire(
     Ok(lease(key, &row, now, timing))
 }
 
+#[allow(clippy::disallowed_methods)] // SQLite's own begin (transaction.rs)
 pub(crate) async fn sqlite_renew(
     pool: &SqlitePool,
     holder: &str,
