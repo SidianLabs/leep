@@ -149,7 +149,7 @@ impl Ctx {
             let paths = st
                 .overlaying
                 .as_ref()
-                .map(|o| format!(" {}", o.paths.join(", ")))
+                .map(|o| format!(" {}", crate::fmt::few(&o.paths)))
                 .unwrap_or_default();
             return Err(CliError::conflict(format!(
                 "{stopped}, and it was cut off while writing{paths}; they may be a mix of \
@@ -198,7 +198,8 @@ impl Ctx {
             Some(id) => Err(CliError::user(format!(
                 "a checkout of {} was interrupted and the working copy is part-way \
                  there; run `leep checkout {id}` to finish it (`--force` to discard \
-                 changes made since)",
+                 changes made since), or run again the `leep sync` or `leep land` it \
+                 was part of",
                 crate::fmt::short(id)
             ))),
             None => Ok(()),
@@ -215,7 +216,7 @@ impl Ctx {
             if let (Some(op), true) = (op, o.aborting) {
                 return Err(CliError::user(format!(
                     "an abort of a {op} was cut off while putting back {}",
-                    o.paths.join(", ")
+                    crate::fmt::few(&o.paths)
                 ))
                 .with_hint(format!(
                     "`leep {op} --abort` runs it again to the end; it keeps any of them \
@@ -225,11 +226,26 @@ impl Ctx {
             if let Some(op) = op {
                 return Err(CliError::user(format!(
                     "a {op} was cut off while writing {}; they may be a mix of before and after",
-                    o.paths.join(", ")
+                    crate::fmt::few(&o.paths)
                 ))
                 .with_hint(format!(
                     "`leep {op} --abort` puts them back as the base has them and keeps every \
                      other change; then run the {op} again"
+                )));
+            }
+            if let Some(r) = &o.resume {
+                return Err(CliError::user(format!(
+                    "a `leep {}` was cut off while writing {}: each holds what it held \
+                     before or what the {} was writing there",
+                    r.by,
+                    crate::fmt::few(&o.paths),
+                    r.by
+                ))
+                .with_hint(format!(
+                    "`leep {}` run again finishes it and keeps your uncommitted changes; \
+                     `leep sync --abort` puts back the base and your changes instead. A file \
+                     you changed since is kept with `leep saved` before it is written",
+                    r.by
                 )));
             }
             let (back, has) = match o.base {
@@ -243,16 +259,16 @@ impl Ctx {
                 "a command that writes files (merge, rebase, cherry-pick, revert, stash \
                  apply, sync, land or apply) was cut off while writing {}; they may be a \
                  mix of before and after, and a merge or pick it made is not recorded",
-                o.paths.join(", ")
+                crate::fmt::few(&o.paths)
             ))
             .with_hint(format!(
                 "`leep checkout --force {back}` puts every file back as {has} it, \
                  and it also drops every other uncommitted edit in the working copy, \
-                 not only these files. To keep your edits, copy the files you changed \
-                 out of the folder first (`leep diff --stat` lists every file that \
-                 differs from the base, these included), and put them back after. \
-                 Files among these that the base does not have stay; delete them. \
-                 Then run the command again"
+                 not only these files; it keeps a copy of each first (not of a file over \
+                 64 MiB, which it names), which `leep saved` lists and `leep saved restore N` brings back (`leep diff \
+                 --stat` lists every file that differs from the base). Files among \
+                 these that the base does not have stay; delete them. Then run the \
+                 command again"
             )));
         }
         Ok(())

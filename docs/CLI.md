@@ -2685,12 +2685,28 @@ writing cannot undo them: the files it was about to write were recorded
 first, so until `leep checkout --force BASE` puts the base's files back,
 `leep status`, `leep commit`, `leep squash`, `leep checkout` without
 `--force`, `leep restore`, `leep resolve` and the commands that write
-files refuse and name them. That checkout also drops every other
-uncommitted edit in the working copy, not only these files: copy the files
-you changed out of the folder first (`leep diff --stat` lists them). Files
-among them the base does not have stay, and are yours to delete. If the
-command was a `leep sync` that had taken a snapshot of your edits, the
-refusal does not name the snapshot. A merge, cherry-pick or revert is
+files refuse and name them (ten at most, and how many more). That
+checkout also drops every other uncommitted edit in the working copy, not
+only these files, after keeping a copy of each (`leep saved` lists it;
+a file over 64 MiB is named instead). Files among them the base does not
+have stay, and are yours to delete.
+
+A `leep sync` or `leep land` that is killed while it carries uncommitted
+changes onto a new base records first where it is going (the snapshot of
+those changes and the new base), so running the same command again
+finishes it. It asks the server for the same plan again and writes only
+the files the killed run listed. Each of them must hold what it held
+before or what the run was writing there; one that holds anything else
+was changed since, and a copy of it is kept in `leep saved` before it is
+written, and named. Every other change made since is left as an
+uncommitted change. A `sync` then goes on to where the ref is now; a
+`land` stops, as its land was already done, and sends nothing. `leep sync
+--abort` goes back instead: the old base, with your uncommitted changes
+as they were, under the same rule. A sync of a clean copy, and the move
+after a land of one, is a checkout: running the command again finishes it
+too, and refuses where a file changed since. (`leep land --squash`, cut off
+while it moves the copy, still needs `leep checkout ID` as the refusal
+says.) A merge, cherry-pick or revert is
 recorded with the files before its first write, so one cut off this way is
 refused with `leep merge --abort` (or `cherry-pick`, `revert`) instead,
 which puts back only what it wrote and keeps every other change

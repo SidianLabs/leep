@@ -624,6 +624,28 @@ pub struct Overlaying {
     /// takes it for a write cut off and goes no further than an abort.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sparse: Option<SparseOpen>,
+    /// Set by a `sync` or a `land` that carries uncommitted changes: where
+    /// the write was going, so that running either again finishes it, and
+    /// `sync --abort` goes back. An older leep ignores it and refuses as
+    /// before; a state without it is refused as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume: Option<Resume>,
+}
+
+/// What a cut-off `sync` or `land` was writing: the snapshot of the
+/// uncommitted changes it carried (what each listed path held before) and
+/// the base it was carrying them onto, whose plan says what each was to
+/// hold after. Recorded before the first write.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Resume {
+    /// `sync` or `land`.
+    pub by: String,
+    /// The new base.
+    pub to: ChangesetId,
+    /// The uncommitted changes, stored on the server.
+    pub snapshot: ChangesetId,
+    /// The ref the conflict markers name, so the rerun writes the same text.
+    pub labels: String,
 }
 
 /// A merge, cherry-pick, revert or land resolution open in a sparse
@@ -1099,6 +1121,7 @@ impl WorkCopy {
                     discarded: Vec::new(),
                     unsure: false,
                     sparse: Some(open.clone()),
+                    resume: None,
                 });
                 serde_json::to_vec(&on_disk)?
             }

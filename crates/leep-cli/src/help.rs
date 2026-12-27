@@ -99,7 +99,12 @@ pub const SYNC: &str = "\
 Examples:
   leep sync                             # carry uncommitted work and local commits along
   leep sync --no-rebase                 # refuse instead if anything is uncommitted or unlanded
-  leep sync --no-rebase --discard       # move anyway, leaving local commits behind";
+  leep sync --no-rebase --discard       # move anyway, leaving local commits behind
+  leep sync --abort                     # after a sync or land cut off: go back instead
+A sync or land cut off while it writes files is finished by running it
+again: each file it listed holds what it held before or what it was
+writing, so nothing of your uncommitted changes is lost, and a file you
+changed since is kept with `leep saved` before it is written.";
 
 pub const BRANCH: &str = "\
 Examples:
@@ -372,7 +377,7 @@ patch is read up to --max-patch-mib (512) and binary content unpacked up to
 differ only in case are one file, and a patch naming both is refused. If it
 is killed while writing, commands refuse until `leep checkout --force` of the
 revision the refusal names, which also drops every other uncommitted edit,
-not only the files named: copy the files you changed out of the folder first.
+not only the files named, after keeping a copy of each (`leep saved`).
 Nothing is sent to the server.";
 
 pub const PRIVATE: &str = "\

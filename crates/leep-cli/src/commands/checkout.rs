@@ -169,11 +169,23 @@ pub struct SyncArgs {
     /// leaving them behind (their id is printed on stderr).
     #[arg(long, requires = "no_rebase")]
     pub discard: bool,
+    /// After a sync or land was cut off while it carried uncommitted
+    /// changes: put back the base and those changes instead of finishing.
+    #[arg(long, conflicts_with_all = ["no_rebase", "discard"])]
+    pub abort: bool,
 }
 
 /// Move to the current head of the target ref, carrying uncommitted changes
 /// and unlanded local commits along (see ADR 0017).
 pub fn sync(ctx: &mut Ctx, args: &SyncArgs) -> Result<i32> {
+    // A sync or land cut off part way: finished (or with --abort undone)
+    // first, so the rest goes on from a known state.
+    if args.abort {
+        return abort_cut_off(ctx);
+    }
+    if let Some(code) = finish_cut_off(ctx, "sync")? {
+        return Ok(code);
+    }
     ctx.refuse_in_progress()?;
     let name = ctx.wc.config.target_ref.clone();
     if args.no_rebase {
@@ -238,7 +250,13 @@ pub fn sync(ctx: &mut Ctx, args: &SyncArgs) -> Result<i32> {
     };
     let labels = crate::markers::Labels::landed(&ctx.wc.config.target_ref);
     let plan = overlay::plan(ctx, snapshot, new_base, &labels).map_err(kept_msg)?;
-    let stats = overlay::apply_with(ctx, &plan, Some(&st), Some(snapshot)).map_err(|e| {
+    let resume = crate::state::Resume {
+        by: "sync".into(),
+        to: new_base,
+        snapshot,
+        labels: ctx.wc.config.target_ref.clone(),
+    };
+    let stats = overlay::apply_carry(ctx, &plan, &st, resume).map_err(|e| {
         if e.left_partly() {
             overlay::left_part_way(e, &st, &plan, snapshot, "sync")
         } else {
@@ -246,6 +264,124 @@ pub fn sync(ctx: &mut Ctx, args: &SyncArgs) -> Result<i32> {
         }
     })?;
     finish(ctx, new_base, &stats, moved, Some(snapshot), Some(&plan))
+}
+
+/// Finish a `sync` or `land` that was cut off while it wrote files, before
+/// `command` does anything else. A carry of uncommitted changes is
+/// finished from its record; a checkout (a sync of a clean copy, a land's
+/// move) by running it again to its target, which refuses over a file
+/// changed since. `Some(code)`: stop there (the finished write left
+/// conflicts, or `command` is `land`, which must not land again).
+pub(crate) fn finish_cut_off(ctx: &mut Ctx, command: &'static str) -> Result<Option<i32>> {
+    if let Some(target) = ctx.wc.state.materializing {
+        if ctx.wc.state.overlaying.is_some() || ctx.wc.state.restack.is_some() {
+            return Ok(None);
+        }
+        let stats = materialize(ctx, target, false)?;
+        if ctx.json && command == "land" {
+            print_json(&serde_json::json!({
+                "finished": "checkout", "base": target,
+                "written": stats.written, "removed": stats.removed,
+            }))?;
+        } else if !ctx.json {
+            eprintln!(
+                "Finished the checkout of {} that was cut off ({} written, {} removed)",
+                short(target),
+                stats.written,
+                stats.removed
+            );
+        }
+        if command == "land" {
+            if !ctx.json {
+                outln!("Nothing was sent: run `leep land` again to land anything new");
+            }
+            return Ok(Some(exit::OK));
+        }
+        return Ok(None);
+    }
+    let Some(done) = overlay::finish_cut_off(ctx, false, command)? else {
+        return Ok(None);
+    };
+    let p = &done.plan;
+    let conflicted = !p.conflicts.is_empty() || !p.unmerged.is_empty();
+    if ctx.json && (conflicted || command == "land") {
+        let code = if conflicted { exit::CONFLICT } else { exit::OK };
+        let v = serde_json::json!({
+            "finished": done.by, "base": p.new_base, "written": done.stats.written,
+            "removed": done.stats.removed, "conflicts": p.conflicts, "unmerged": p.unmerged,
+            "kept_edited": done.kept_paths,
+        });
+        print_answer(&v, code, &ctx.wc)?;
+        return Ok(Some(code));
+    }
+    if !ctx.json {
+        eprintln!(
+            "Finished the {} that was cut off: onto {} ({} written, {} removed), your \
+             uncommitted changes carried",
+            done.by,
+            short(p.new_base),
+            done.stats.written,
+            done.stats.removed
+        );
+        if let Some(line) = &done.kept {
+            eprintln!(
+                "{} changed since the cut; {line}",
+                crate::fmt::few(&done.kept_paths)
+            );
+        }
+    }
+    if conflicted {
+        report_conflicts(
+            &ctx.wc,
+            p.new_base,
+            &p.conflicts,
+            &p.unmerged,
+            &ctx.wc.config.target_ref,
+            &ctx.wc.state.sides,
+        );
+        return Ok(Some(exit::CONFLICT));
+    }
+    if command == "land" {
+        if !ctx.json {
+            outln!("Nothing was sent: run `leep land` again to land anything new");
+        }
+        return Ok(Some(exit::OK));
+    }
+    Ok(None)
+}
+
+/// `sync --abort`: put back the base and the uncommitted changes a cut-off
+/// sync or land was carrying.
+fn abort_cut_off(ctx: &mut Ctx) -> Result<i32> {
+    let Some(done) = overlay::finish_cut_off(ctx, true, "sync --abort")? else {
+        return Err(CliError::user(
+            "no sync or land was cut off here while it carried uncommitted changes; nothing \
+             to abort",
+        ));
+    };
+    let base = done.plan.new_base;
+    if ctx.json {
+        print_json(&serde_json::json!({
+            "aborted": done.by, "base": base, "written": done.stats.written,
+            "removed": done.stats.removed, "kept_edited": done.kept_paths,
+        }))?;
+    } else {
+        outln!(
+            "Put back {} and your uncommitted changes, as before the {} ({} written, {} \
+             removed)",
+            short(base),
+            done.by,
+            done.stats.written,
+            done.stats.removed
+        );
+        if let Some(line) = &done.kept {
+            outln!(
+                "{} changed since the cut; {line}",
+                crate::fmt::few(&done.kept_paths)
+            );
+        }
+    }
+    Ok(exit::OK)
 }
 
 /// `sync --no-rebase`: move to `head` only when that leaves no local commit
