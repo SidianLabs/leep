@@ -348,7 +348,8 @@ fn team_inbox(r: &Remote, args: &InboxArgs) -> Result<i32> {
     if !args.all {
         base.push(("open", "true".into()));
     }
-    base.push(("limit", DEFAULT_INBOX.max(limit).to_string()));
+    let page_size = DEFAULT_INBOX.max(limit);
+    base.push(("limit", page_size.to_string()));
     let mut out = ReviewRequestsResponse {
         me: None,
         requests: Vec::new(),
@@ -356,11 +357,14 @@ fn team_inbox(r: &Remote, args: &InboxArgs) -> Result<i32> {
     };
     let mut older = false;
     let mut more = false;
+    // Stopped at the page limit with more to read, and how many it read.
+    let mut capped = false;
+    let mut read = 0;
     let mut before: Option<u64> = None;
     let mut pages = 0;
     'pages: loop {
         if pages == INBOX_PAGES {
-            more = before.is_some();
+            capped = before.is_some();
             break;
         }
         pages += 1;
@@ -370,6 +374,7 @@ fn team_inbox(r: &Remote, args: &InboxArgs) -> Result<i32> {
         }
         let page = r.client.review_requests(&query).map_err(unsupported)?;
         for e in page.requests {
+            read += 1;
             if cutoff.is_some_and(|c| e.request.created < c) {
                 older = true;
                 break 'pages;
@@ -388,7 +393,7 @@ fn team_inbox(r: &Remote, args: &InboxArgs) -> Result<i32> {
             None => break,
         }
     }
-    if more {
+    if more || capped {
         out.next = out.requests.last().map(|e| e.request.id).or(before);
     }
     if r.json {
@@ -404,7 +409,10 @@ fn team_inbox(r: &Remote, args: &InboxArgs) -> Result<i32> {
         } else {
             "open review requests"
         };
-        outln!("No {what}{who}.");
+        match capped {
+            true => outln!("No {what}{who} among the newest {read} read."),
+            false => outln!("No {what}{who}."),
+        }
     }
     for e in &out.requests {
         for line in entry_lines(e, None) {
@@ -416,6 +424,13 @@ fn team_inbox(r: &Remote, args: &InboxArgs) -> Result<i32> {
     }
     if more {
         outln!("(more requests may follow; run again with -n larger)");
+    } else if capped && page_size < SERVER_PAGE_MAX {
+        outln!(
+            "(older requests not read: {INBOX_PAGES} pages at most; a larger -n reads \
+             larger pages, up to {SERVER_PAGE_MAX})"
+        );
+    } else if capped {
+        outln!("(older requests not read: {INBOX_PAGES} pages at most)");
     }
     Ok(exit::OK)
 }
@@ -502,6 +517,9 @@ impl Me {
 pub const DEFAULT_INBOX: usize = 50;
 /// Pages an inbox reads looking for requests not yet answered.
 const INBOX_PAGES: usize = 10;
+
+/// The most requests the server sends in one page (its `MAX_LIMIT`).
+const SERVER_PAGE_MAX: usize = 500;
 
 /// Up to `limit` review requests for `me`: open ones naming it (`mine`:
 /// that it made; `all`: closed ones too), newest first. Unless `mine` or

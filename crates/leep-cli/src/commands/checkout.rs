@@ -176,8 +176,9 @@ pub struct SyncArgs {
 pub fn sync(ctx: &mut Ctx, args: &SyncArgs) -> Result<i32> {
     let code = sync_to_head(ctx, args)?;
     // Sync follows the target ref: on a branch, say when `main` has moved
-    // on, which only a merge brings in.
-    if let (false, Some(b)) = (ctx.json, ctx.wc.state.base) {
+    // on, which only a merge brings in. Not after conflicts: they come
+    // first.
+    if let (false, exit::OK, Some(b)) = (ctx.json, code, ctx.wc.state.base) {
         if let Some(n) = super::status::trunk_ahead(ctx, b) {
             outln!("{}", super::status::trunk_ahead_line(n));
         }

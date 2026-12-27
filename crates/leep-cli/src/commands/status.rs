@@ -432,8 +432,9 @@ pub(crate) fn trunk_ahead(ctx: &Ctx, base: ChangesetId) -> Option<Option<u64>> {
 }
 
 /// [`trunk_ahead`] from the merge base of `base` and the trunk's head `m`:
-/// nothing when the trunk holds the base (directly or by a squash) or has
-/// nothing new for it.
+/// nothing when the trunk holds the base by a squash or has nothing new for
+/// it. Said when the trunk holds the base directly (a new branch, or one
+/// landed plainly): `leep merge` then moves it forward.
 fn trunk_ahead_of(
     ctx: &Ctx,
     base: ChangesetId,
@@ -441,7 +442,7 @@ fn trunk_ahead_of(
     a: &leep_core::api::MergeBaseResponse,
 ) -> Option<Option<u64>> {
     let f = a.base?;
-    if f == m || f == base || a.bases.contains(&base) {
+    if f == m || a.bases.contains(&base) {
         return None;
     }
     Some(behind_by(ctx, f, m))

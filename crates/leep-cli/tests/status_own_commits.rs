@@ -379,8 +379,7 @@ fn commits_main_holds_through_a_squash_are_not_own() {
 
 /// On a branch whose base `main` moved on from, status and sync say so and
 /// name `leep merge main`, as sync follows the branch, not `main`. Nothing
-/// is said once the base holds `main`, when `main` holds the base, or on
-/// `main` itself.
+/// is said once the base holds `main`, or on `main` itself.
 #[test]
 fn main_moving_on_is_named_with_the_merge_that_brings_it() {
     let (leep, mock) = (Leep::new(), Mock::start());
@@ -405,13 +404,60 @@ fn main_moving_on_is_named_with_the_merge_that_brings_it() {
     let st = leep.json(wc.path(), &["status"]);
     assert!(st.get("main_ahead").is_none(), "{st}");
     assert!(!leep.ok(wc.path(), &["status"]).contains("brings them in"));
-    // Landed: main holds the base, and moved on since.
+    // Landed plainly: main holds the base, and moved on since. A merge
+    // only moves the branch forward, so the line stays true.
     let later = g.line(merged, 2);
     g.set("main", later);
     let st = leep.json(wc.path(), &["status"]);
-    assert!(st.get("main_ahead").is_none(), "{st}");
+    assert_eq!(st["main_ahead"], 2, "{st}");
     // On main itself.
     let wc = at(&leep, &mock, "main", root);
+    let st = leep.json(wc.path(), &["status"]);
+    assert!(st.get("main_ahead").is_none(), "{st}");
+}
+
+/// A new branch with no commits of its own, whose `main` moved on: the
+/// line is said, and `leep merge main` moves the branch forward to it.
+#[test]
+fn a_new_branch_behind_main_is_told_and_merge_moves_it_forward() {
+    let (leep, mock) = (Leep::new(), Mock::start());
+    let mut g = Graph::new(&mock);
+    let root = g.root();
+    let start = g.line(root, 1);
+    g.set("review/new", start);
+    let main = g.line(start, 3);
+    g.set("main", main);
+    let wc = at(&leep, &mock, "review/new", start);
+    let st = leep.json(wc.path(), &["status"]);
+    assert_eq!(st["main_ahead"], 3, "{st}");
+    let out = leep.ok(wc.path(), &["sync"]);
+    assert!(out.contains("main has 3 new commits"), "{out}");
+    let out = leep.ok(wc.path(), &["merge", "main"]);
+    assert!(out.contains("Fast-forwarded"), "{out}");
+    let st = leep.json(wc.path(), &["status"]);
+    assert_eq!(st["base"], main.to_string(), "{st}");
+    assert!(st.get("main_ahead").is_none(), "{st}");
+}
+
+/// Main holds the branch through a squash and moved on: nothing is said,
+/// as the branch's work is on main already.
+#[test]
+fn a_branch_main_holds_by_a_squash_is_not_told() {
+    let (leep, mock) = (Leep::new(), Mock::start());
+    let mut g = Graph::new(&mock);
+    let root = g.root();
+    let m = g.line(root, 2);
+    let pushed = g.line(root, 2);
+    let squash = g.commit(&[m]);
+    let later = g.line(squash, 2);
+    g.set("main", later);
+    g.set("review/s", pushed);
+    {
+        let mut d = mock.data.lock().unwrap();
+        d.squash_holds.push((squash, pushed));
+        d.count_squashes = true;
+    }
+    let wc = at(&leep, &mock, "review/s", pushed);
     let st = leep.json(wc.path(), &["status"]);
     assert!(st.get("main_ahead").is_none(), "{st}");
 }
