@@ -541,9 +541,15 @@ with the `conflict_id` and `resolutions`: the full resolved content (or
 `delete: true`) of every conflicting path. Where a conflict has `renamed`,
 the change belongs in `renamed.to`: send that file's new content and
 resolve the conflicting path in the same call, normally with
-`delete: true`. A resolution replaces the whole file, so start from
-`renamed.to`'s present content at `onto` (`leep_read_file`), not from
-the agent's own old copy. `delete: true` for a conflicting path `onto` no longer
+`delete: true`. A resolution replaces the whole file, so start from the
+right copy, which depends on the side that moved it. Where the ref moved
+it (`ours` is null), `renamed.to` is at `onto`: read it there
+(`leep_read_file` with `rev` set to `onto`), not from the agent's own old
+copy, and add the agent's edit. Where the agent's own change moved it
+(`theirs` is null), `renamed.to` is not at `onto`: start from the agent's
+own `renamed.to` (in the report's `changeset`) and add the ref's edit,
+which is `ours` against `base` (the old path at `onto`). The guidance
+names the files and revisions for each such conflict. `delete: true` for a conflicting path `onto` no longer
 has (the ref moved or deleted it) leaves it deleted, and for a path of the
 clean part it takes back the addition; for any other path `onto` lacks it
 is refused, naming the path. When every resolution is such a delete of

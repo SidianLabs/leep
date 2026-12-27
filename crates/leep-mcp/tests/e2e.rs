@@ -5006,11 +5006,18 @@ fn a_resolution_into_the_named_target_lands_with_both() {
     assert_eq!(c["path"], "a.txt", "{v}");
     assert_eq!(c["renamed"]["to"], "b.txt", "{v}");
     assert_eq!(c["renamed"]["exact"], true, "{v}");
+    // The guidance's own read: `b.txt` where main moved it, at `onto`.
+    let onto = v["onto"].as_str().unwrap();
+    let guidance = v["guidance"].as_str().unwrap();
     assert!(
-        v["guidance"].as_str().unwrap().contains("renamed.to"),
-        "{v}"
+        guidance.contains(&format!("leep_read_file with rev {onto} and path `b.txt`")),
+        "{guidance}"
     );
-    let present = text(&call(&s, "leep_read_file", json!({ "path": "b.txt" })));
+    let present = text(&call(
+        &s,
+        "leep_read_file",
+        json!({ "rev": onto, "path": "b.txt" }),
+    ));
     assert_eq!(present, body);
     let done = data(&call(
         &s,
@@ -5031,6 +5038,90 @@ fn a_resolution_into_the_named_target_lands_with_both() {
     assert_eq!(
         text(&call(&s, "leep_read_file", json!({ "path": "b.txt" }))),
         "one\ntwo\nthree\nfour\n"
+    );
+}
+
+/// The agent's change moved a file main edited: `renamed.to` is only in the
+/// agent's change, so the guidance points at it there and at main's edit at
+/// the old path; following it lands with both.
+#[test]
+fn a_move_of_its_own_is_resolved_from_its_own_copy() {
+    let s = Server::new(config(&start_server()));
+    let body = "one\ntwo\nthree\n";
+    let base = data(&commit(
+        &s,
+        json!({ "message": "base", "changes": [{ "path": "a.txt", "content": body }] }),
+    ))["landed"]
+        .clone();
+    data(&commit(
+        &s,
+        json!({ "base": base, "message": "edit a", "changes": [
+            { "path": "a.txt", "content": "zero\none\ntwo\nthree\n" } ] }),
+    ));
+    let r = commit(
+        &s,
+        json!({ "base": base, "message": "move a", "changes": [
+            { "path": "a.txt", "delete": true },
+            { "path": "b.txt", "content": "one\ntwo\nthree\nfour\n" } ] }),
+    );
+    let v = &r["structuredContent"];
+    assert_eq!(v["status"], "conflict", "{}", text(&r));
+    let c = &v["conflicts"][0];
+    assert_eq!(
+        (&c["path"], &c["theirs"]),
+        (&json!("a.txt"), &Value::Null),
+        "{v}"
+    );
+    assert_eq!(c["renamed"]["to"], "b.txt", "{v}");
+    let (onto, own) = (
+        v["onto"].as_str().unwrap(),
+        v["changeset"].as_str().unwrap(),
+    );
+    let guidance = v["guidance"].as_str().unwrap();
+    let own_read = format!("leep_read_file with rev {own} and path `b.txt`");
+    let ref_read = format!("`a.txt` at rev {onto}");
+    assert!(
+        guidance.contains(&own_read) && guidance.contains(&ref_read),
+        "{guidance}"
+    );
+    // What the old guidance sent it to read is not there.
+    let missing = call(
+        &s,
+        "leep_read_file",
+        json!({ "rev": onto, "path": "b.txt" }),
+    );
+    assert_eq!(missing["isError"], true, "{}", text(&missing));
+    let mine = text(&call(
+        &s,
+        "leep_read_file",
+        json!({ "rev": own, "path": "b.txt" }),
+    ));
+    let theirs = text(&call(
+        &s,
+        "leep_read_file",
+        json!({ "rev": onto, "path": "a.txt" }),
+    ));
+    assert_eq!(theirs, "zero\none\ntwo\nthree\n");
+    // Main's edit is the line it added at the top.
+    let done = data(&call(
+        &s,
+        "leep_resolve_and_land",
+        json!({ "conflict_id": v["conflict_id"], "resolutions": [
+            { "path": "a.txt", "delete": true },
+            { "path": "b.txt", "content": format!("zero\n{mine}") } ] }),
+    ));
+    assert_eq!(done["status"], "landed", "{done}");
+    let files = data(&call(&s, "leep_list_files", json!({})));
+    let paths: Vec<&str> = files["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(paths, ["b.txt"], "{files}");
+    assert_eq!(
+        text(&call(&s, "leep_read_file", json!({ "path": "b.txt" }))),
+        "zero\none\ntwo\nthree\nfour\n"
     );
 }
 

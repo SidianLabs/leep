@@ -777,8 +777,10 @@ pub fn definitions() -> Vec<Value> {
              change them too. Where a conflict has `renamed`, one side moved the file to \
              `renamed.to` and the other changed the old path: put that change into `renamed.to` \
              and resolve the conflicting path in the same call, normally with delete:true. A \
-             resolution replaces the whole file, so start from `renamed.to`'s present content at \
-             `onto` (leep_read_file), not from your own old copy. If the only resolutions are \
+             resolution replaces the whole file. If the ref moved it (`ours` is null), start \
+             from `renamed.to` at `onto` and add your edit; if your change moved it (`theirs` is \
+             null), `renamed.to` is not on `onto`: start from your own `renamed.to` and add the \
+             ref's edit (`ours` against `base`). The report's guidance names the files. If the only resolutions are \
              deletes of paths `onto` does not have and no clean change remains, nothing lands and \
              the answer is status `unchanged`. Lands one new changeset on the reported `onto` with your original \
              message and provenance, under the same request_id, so a retry lands at most once. \

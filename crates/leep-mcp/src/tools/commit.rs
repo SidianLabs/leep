@@ -4,7 +4,9 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use leep_cli::client::new_land_id;
 use leep_cli::error::{CliError, ErrorKind};
-use leep_core::api::{error_code, Conflict, FileInfo, LandRequest, LandResponse, Notice};
+use leep_core::api::{
+    error_code, Conflict, ConflictRename, FileInfo, LandRequest, LandResponse, Notice,
+};
 use leep_core::changeset::{
     EXTRA_AGENT_MODEL, EXTRA_AGENT_PROMPT, EXTRA_AGENT_REQUEST_ID, EXTRA_AGENT_SESSION,
     EXTRA_AGENT_TESTS,
@@ -982,17 +984,27 @@ impl Server {
              change, keeping {target_ref}'s edits to any of them."
             )
         };
-        let guidance = if conflicts.iter().any(|c| c.renamed.is_some()) {
+        let moves: Vec<String> = conflicts
+            .iter()
+            .filter_map(|c| {
+                Some(rename_step(
+                    c,
+                    c.renamed.as_ref()?,
+                    target_ref,
+                    onto,
+                    created,
+                ))
+            })
+            .collect();
+        let guidance = if moves.is_empty() {
+            guidance
+        } else {
             format!(
                 "{guidance} Where a conflict has `renamed`, one side deleted the path and moved \
                  the file to `renamed.to`, and the other side changed it at the old path: that \
-                 change is in neither file yet. Put it into `renamed.to` and resolve the old path \
-                 in the same call, normally with delete:true. A resolution replaces the whole \
-                 file, so start from `renamed.to`'s present content at `onto` (leep_read_file), \
-                 not from your own old copy."
+                 change is in neither file yet. A resolution replaces the whole file. {}",
+                moves.join(" ")
             )
-        } else {
-            guidance
         };
         let v = json!({
             "status": "conflict",
@@ -1041,6 +1053,38 @@ impl Server {
                 json!({ "text": shown, "size": f.size, "truncated": cut })
             }
         })
+    }
+}
+
+/// What to do for a conflict whose deleting side moved the file: which
+/// side moved it decides where the file to start from is. `ours` (the ref)
+/// absent: the ref moved it, so `renamed.to` is at `onto`. `theirs` (the
+/// agent) absent: the agent moved it, so `renamed.to` is only in its own
+/// change and the ref's edit is at the old path.
+fn rename_step(
+    c: &Conflict,
+    r: &ConflictRename,
+    target_ref: &str,
+    onto: ChangesetId,
+    created: ChangesetId,
+) -> String {
+    let (path, to) = (&c.path, &r.to);
+    if c.theirs.is_none() {
+        format!(
+            "`{path}`: your change moved it to `{to}`, and {target_ref} edited it at `{path}`. \
+             `{to}` is not on `onto`, so do not read it there: start from your own `{to}` \
+             (leep_read_file with rev {created} and path `{to}`), put into it {target_ref}'s \
+             edit (`ours` against `base`; `{path}` at rev {onto}), send it as the resolution \
+             for `{to}`, and resolve `{path}` with delete:true."
+        )
+    } else {
+        format!(
+            "`{path}`: {target_ref} moved it to `{to}`, and your change edited it at `{path}`. \
+             Start from `{to}` as it is at `onto` (leep_read_file with rev {onto} and path \
+             `{to}`), not from your own old copy, put into it your edit (`theirs` against \
+             `base`), send it as the resolution for `{to}`, and resolve `{path}` with \
+             delete:true."
+        )
     }
 }
 
