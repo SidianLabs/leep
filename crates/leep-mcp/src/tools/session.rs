@@ -612,7 +612,7 @@ fn waiting_lines(found: &Found, me: Option<(&str, &str)>) -> Vec<String> {
     }
     if found.list.len() > WAITING_SHOWN {
         out.push(format!(
-            "({} more wait for review, left out: leep_review_inbox lists the requests)",
+            "({} more wait for review, left out: a narrower `path`, `task_key` or `principal` shows them)",
             found.list.len() - WAITING_SHOWN
         ));
     }
@@ -685,6 +685,34 @@ mod tests {
             claims: vec![],
             touched: vec![],
         }
+    }
+
+    /// Past the ones shown, the rest are counted with what shows them.
+    #[test]
+    fn waiting_past_the_ones_shown_are_counted() {
+        let n = WAITING_SHOWN + 2;
+        let list = (0..n)
+            .map(|i| leep_cli::commands::session::Waiting {
+                session: entry(&format!("work {i}")),
+                request: serde_json::from_value(serde_json::json!({
+                    "id": i,
+                    "changeset": leep_core::ChangesetId(leep_core::Hash::of_blob(b"c")),
+                    "target_ref": "main",
+                    "requester": "bo",
+                    "reviewers": ["alice"],
+                    "created": 1,
+                    "state": "open"
+                }))
+                .unwrap(),
+                more_open: 0,
+            })
+            .collect();
+        let lines = waiting_lines(&Found { list, cut: false }, None);
+        assert_eq!(lines.len(), WAITING_SHOWN + 2, "{lines:?}");
+        assert_eq!(
+            lines.last().unwrap(),
+            "(2 more wait for review, left out: a narrower `path`, `task_key` or `principal` shows them)"
+        );
     }
 
     /// Injection strings stay inside the fence, under the fixed line, and
