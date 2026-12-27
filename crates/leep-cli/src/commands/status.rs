@@ -87,6 +87,12 @@ struct Report<'a> {
     /// [`behind_within`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     behind: Option<u64>,
+    /// On a branch: commits `main` gained since the base left its history,
+    /// which `leep merge main` brings in (`leep sync` does not: it follows
+    /// the target). Absent on `main`, when `main` holds the base or has
+    /// nothing new, and when the server could not say.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    main_ahead: Option<u64>,
     /// Deleted and added files that look like one moved file. `changes` still
     /// lists both paths, so readers that ignore this see what they always did.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -339,6 +345,9 @@ struct Counts {
     own: Option<u64>,
     /// The target ref does not exist on the server.
     target_missing: bool,
+    /// On a branch: commits `main` gained since the base left its history,
+    /// as `Some(None)` when the server did not say how many in time.
+    trunk_ahead: Option<Option<u64>>,
 }
 
 /// The first log page `status` reads for [`own_commits`], and the most the
@@ -397,6 +406,47 @@ fn behind_by(ctx: &Ctx, base: ChangesetId, head: ChangesetId) -> Option<u64> {
     Some(h?.saturating_sub(b?))
 }
 
+/// What `status` and `sync` say on a branch when `main` moved on since the
+/// branch left it: `sync` follows the target ref, so it never brings that.
+pub(crate) fn trunk_ahead_line(n: Option<u64>) -> String {
+    let what = match n {
+        Some(n) => format!(
+            "{TRUNK} has {} this base lacks",
+            plural(n as usize, "new commit")
+        ),
+        None => format!("{TRUNK} has new commits this base lacks"),
+    };
+    format!("{what}; `leep merge {TRUNK}` brings them in")
+}
+
+/// On a branch, how many commits `main` gained since `base` left it, as
+/// [`Counts::trunk_ahead`] says; `None` on `main`, or when it is not known
+/// or there are none. For `sync`, after it moved.
+pub(crate) fn trunk_ahead(ctx: &Ctx, base: ChangesetId) -> Option<Option<u64>> {
+    if ctx.wc.config.target_ref == TRUNK {
+        return None;
+    }
+    let m = ctx.client.get_ref(TRUNK).ok()?.target?;
+    let a = ctx.client.merge_base_counting(&base, &m).ok()?;
+    trunk_ahead_of(ctx, base, m, &a)
+}
+
+/// [`trunk_ahead`] from the merge base of `base` and the trunk's head `m`:
+/// nothing when the trunk holds the base (directly or by a squash) or has
+/// nothing new for it.
+fn trunk_ahead_of(
+    ctx: &Ctx,
+    base: ChangesetId,
+    m: ChangesetId,
+    a: &leep_core::api::MergeBaseResponse,
+) -> Option<Option<u64>> {
+    let f = a.base?;
+    if f == m || f == base || a.bases.contains(&base) {
+        return None;
+    }
+    Some(behind_by(ctx, f, m))
+}
+
 fn counts(ctx: &Ctx, base: ChangesetId) -> Counts {
     let mut out = Counts::default();
     let target = ctx.wc.config.target_ref.as_str();
@@ -421,6 +471,22 @@ fn counts(ctx: &Ctx, base: ChangesetId) -> Counts {
             None
         }
     };
+    let trunk = target != TRUNK;
+    // Asked first, as the answers below may end early: on a branch, the
+    // merge base with the trunk says whether the trunk moved on since.
+    // `None`: unknown; `Some(None)`: no common history with the trunk.
+    let trunk_answer = if trunk {
+        ctx.client
+            .get_ref(TRUNK)
+            .ok()
+            .and_then(|r| r.target)
+            .and_then(|m| Some((m, ctx.client.merge_base_counting(&base, &m).ok()?)))
+    } else {
+        None
+    };
+    if let Some((m, a)) = &trunk_answer {
+        out.trunk_ahead = trunk_ahead_of(ctx, base, *m, a);
+    }
     // The walk must get down to one of these; the trunk's may lie lower.
     let target_held = held.clone();
     match (target_fork, head) {
@@ -438,18 +504,12 @@ fn counts(ctx: &Ctx, base: ChangesetId) -> Counts {
         }
         _ => {}
     }
-    let trunk = target != TRUNK;
     // `None`: unknown; `Some(None)`: no common history with the trunk.
     let trunk_fork = if trunk {
-        ctx.client
-            .get_ref(TRUNK)
-            .ok()
-            .and_then(|r| r.target)
-            .and_then(|m| ctx.client.merge_base_counting(&base, &m).ok())
-            .map(|m| {
-                held.extend(m.base.iter().chain(&m.bases));
-                m.base
-            })
+        trunk_answer.map(|(_, m)| {
+            held.extend(m.base.iter().chain(&m.bases));
+            m.base
+        })
     } else {
         target_fork
     };
@@ -603,6 +663,7 @@ pub fn run(ctx: &Ctx) -> Result<i32> {
         not_on_trunk: own,
         own: ahead_own,
         target_missing,
+        trunk_ahead,
     } = ctx
         .wc
         .state
@@ -671,6 +732,7 @@ pub fn run(ctx: &Ctx) -> Result<i32> {
                 }
                 _ => None,
             },
+            main_ahead: trunk_ahead.flatten(),
             renames,
             notes: notes.notes.iter().map(StatusNote::from).collect(),
             review_overlaps_pending: overlaps.as_ref().is_some_and(|o| o.pending),
@@ -727,6 +789,9 @@ pub fn run(ctx: &Ctx) -> Result<i32> {
         }
         Some(Relation::Unrelated) => outln!("base shares no history with {target}"),
         _ => {}
+    }
+    if let Some(n) = trunk_ahead {
+        outln!("{}", trunk_ahead_line(n));
     }
     let overlap_notices = overlaps.map(|o| o.notices).unwrap_or_default();
     for line in super::session::notice_lines(&overlap_notices) {

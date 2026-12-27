@@ -174,6 +174,18 @@ pub struct SyncArgs {
 /// Move to the current head of the target ref, carrying uncommitted changes
 /// and unlanded local commits along (see ADR 0017).
 pub fn sync(ctx: &mut Ctx, args: &SyncArgs) -> Result<i32> {
+    let code = sync_to_head(ctx, args)?;
+    // Sync follows the target ref: on a branch, say when `main` has moved
+    // on, which only a merge brings in.
+    if let (false, Some(b)) = (ctx.json, ctx.wc.state.base) {
+        if let Some(n) = super::status::trunk_ahead(ctx, b) {
+            outln!("{}", super::status::trunk_ahead_line(n));
+        }
+    }
+    Ok(code)
+}
+
+fn sync_to_head(ctx: &mut Ctx, args: &SyncArgs) -> Result<i32> {
     ctx.refuse_in_progress()?;
     let name = ctx.wc.config.target_ref.clone();
     if args.no_rebase {

@@ -313,6 +313,8 @@ fn inbox(mine: bool, all: bool) -> InboxArgs {
     InboxArgs {
         mine,
         all,
+        open: false,
+        by: None,
         limit: None,
         since: None,
         wait: None,
@@ -717,4 +719,66 @@ fn request_wait_on_a_ref_that_requires_no_review_waits_for_the_verdict() {
     }
     assert_eq!(review_request::request(&r, &waiting(60)).unwrap(), 0);
     assert_eq!(data.lock().unwrap().status_asks, 2);
+}
+
+/// `--open` lists every open request, whoever made it; `--by NAME` those
+/// NAME and its agents made, and not those of a name that only starts the
+/// same (`adam`). Both ask the server for open requests by no name.
+#[test]
+fn open_and_by_list_the_teams_requests() {
+    let (url, data) = start(true);
+    let env = Env::new(&url);
+    let r = env.remote(false);
+    let who = ["ada", "ada/w1", "ada/w1/w2", "adam", "bo", "ada/w3"];
+    for n in 1..=who.len() as u8 {
+        review_request::request(&r, &ask(&id(n).to_string(), &["cy"], None)).unwrap();
+    }
+    {
+        let mut d = data.lock().unwrap();
+        for (req, name) in d.requests.iter_mut().zip(who) {
+            req.requester = name.into();
+        }
+        // Closed: left out unless --all.
+        d.requests[5].state = ReviewRequestState::Withdrawn;
+        d.queries.clear();
+    }
+    let requesters = |args: &[&str]| -> Vec<String> {
+        let mut all = vec!["--json", "review", "inbox"];
+        all.extend(args);
+        let out = leep(&url, &all);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        v["requests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["requester"].as_str().unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(
+        requesters(&["--open"]),
+        ["bo", "adam", "ada/w1/w2", "ada/w1", "ada"]
+    );
+    assert_eq!(requesters(&["--by", "ada"]), ["ada/w1/w2", "ada/w1", "ada"]);
+    assert_eq!(requesters(&["--by", "ada/w1"]), ["ada/w1/w2", "ada/w1"]);
+    assert_eq!(
+        requesters(&["--by", "ada", "--all"]),
+        ["ada/w3", "ada/w1/w2", "ada/w1", "ada"]
+    );
+    assert_eq!(requesters(&["--open", "-n", "2"]), ["bo", "adam"]);
+    for q in &data.lock().unwrap().queries {
+        assert!(
+            !q.iter().any(|(k, _)| k == "requester" || k == "reviewer"),
+            "{q:?}"
+        );
+    }
+    let out = leep(&url, &["review", "inbox", "--by", "cy"]);
+    assert!(String::from_utf8_lossy(&out.stdout)
+        .contains("No open review requests by cy or its agents."));
+    let out = leep(&url, &["review", "inbox", "--open", "--mine"]);
+    assert_eq!(out.status.code(), Some(2));
 }

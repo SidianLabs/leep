@@ -49,6 +49,14 @@ pub struct InboxArgs {
     /// Requests you made, instead of the ones waiting for you.
     #[arg(long)]
     pub mine: bool,
+    /// Every open request, whoever made it and whoever it waits for: what
+    /// is waiting for review across the team.
+    #[arg(long, conflicts_with_all = ["mine", "by", "wait"])]
+    pub open: bool,
+    /// The open requests NAME made, and those its agents made (`NAME/w1`,
+    /// `NAME/w1/w2`): what a person's agents are waiting on.
+    #[arg(long, value_name = "NAME", conflicts_with_all = ["mine", "wait"])]
+    pub by: Option<String>,
     /// Include closed requests (landed, withdrawn, superseded or expired)
     /// and, without --mine, the ones already answered.
     #[arg(long)]
@@ -248,6 +256,9 @@ fn window_text(secs: u64) -> String {
 }
 
 pub fn inbox(r: &Remote, args: &InboxArgs) -> Result<i32> {
+    if args.open || args.by.is_some() {
+        return team_inbox(r, args);
+    }
     let mut me = Me::of(r.client)?.ok_or_else(|| {
         CliError::new(
             crate::error::ErrorKind::Auth,
@@ -314,6 +325,99 @@ pub fn inbox(r: &Remote, args: &InboxArgs) -> Result<i32> {
         outln!("(more requests follow; run again with -n larger)");
     }
     Ok(code)
+}
+
+/// `inbox --open` and `--by NAME`: open requests (`--all`: any) of anyone,
+/// or of NAME and the agents below it, newest first. The server filters a
+/// requester by exact name, so the lineage is filtered here, reading at
+/// most [`INBOX_PAGES`] pages.
+fn team_inbox(r: &Remote, args: &InboxArgs) -> Result<i32> {
+    let limit = args.limit.unwrap_or(DEFAULT_INBOX).max(1);
+    let window = args.since.filter(|w| *w > 0);
+    let cutoff = window.map(|w| now_secs().saturating_sub(w as i64));
+    let by = args.by.as_deref();
+    let ours = |requester: &str| {
+        by.is_none_or(|n| {
+            requester == n
+                || requester
+                    .strip_prefix(n)
+                    .is_some_and(|t| t.starts_with('/'))
+        })
+    };
+    let mut base: Vec<(&str, String)> = Vec::new();
+    if !args.all {
+        base.push(("open", "true".into()));
+    }
+    base.push(("limit", DEFAULT_INBOX.max(limit).to_string()));
+    let mut out = ReviewRequestsResponse {
+        me: None,
+        requests: Vec::new(),
+        next: None,
+    };
+    let mut older = false;
+    let mut more = false;
+    let mut before: Option<u64> = None;
+    let mut pages = 0;
+    'pages: loop {
+        if pages == INBOX_PAGES {
+            more = before.is_some();
+            break;
+        }
+        pages += 1;
+        let mut query = base.clone();
+        if let Some(b) = before {
+            query.push(("before", b.to_string()));
+        }
+        let page = r.client.review_requests(&query).map_err(unsupported)?;
+        for e in page.requests {
+            if cutoff.is_some_and(|c| e.request.created < c) {
+                older = true;
+                break 'pages;
+            }
+            if !ours(&e.request.requester) {
+                continue;
+            }
+            if out.requests.len() == limit {
+                more = true;
+                break 'pages;
+            }
+            out.requests.push(e);
+        }
+        match page.next {
+            Some(n) => before = Some(n),
+            None => break,
+        }
+    }
+    if more {
+        out.next = out.requests.last().map(|e| e.request.id).or(before);
+    }
+    if r.json {
+        print_json(&out)?;
+        return Ok(exit::OK);
+    }
+    if out.requests.is_empty() {
+        let who = by.map_or(String::new(), |n| {
+            format!(" by {} or its agents", one_line(n))
+        });
+        let what = if args.all {
+            "review requests"
+        } else {
+            "open review requests"
+        };
+        outln!("No {what}{who}.");
+    }
+    for e in &out.requests {
+        for line in entry_lines(e, None) {
+            outln!("{line}");
+        }
+    }
+    if older {
+        outln!("(older requests not shown; a longer --since shows them)");
+    }
+    if more {
+        outln!("(more requests may follow; run again with -n larger)");
+    }
+    Ok(exit::OK)
 }
 
 fn now_secs() -> i64 {
@@ -813,6 +917,8 @@ mod tests {
         InboxArgs {
             mine,
             all,
+            open: false,
+            by: None,
             limit: None,
             since,
             wait: None,

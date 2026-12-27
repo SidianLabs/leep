@@ -376,3 +376,42 @@ fn commits_main_holds_through_a_squash_are_not_own() {
     let out = leep.ok(wc.path(), &["status"]);
     assert!(out.contains("(1 of its own)"), "{out}");
 }
+
+/// On a branch whose base `main` moved on from, status and sync say so and
+/// name `leep merge main`, as sync follows the branch, not `main`. Nothing
+/// is said once the base holds `main`, when `main` holds the base, or on
+/// `main` itself.
+#[test]
+fn main_moving_on_is_named_with_the_merge_that_brings_it() {
+    let (leep, mock) = (Leep::new(), Mock::start());
+    let mut g = Graph::new(&mock);
+    let root = g.root();
+    let mine = g.line(root, 2);
+    let main = g.line(root, 4);
+    g.set("main", main);
+    g.set("review/x", mine);
+    let wc = at(&leep, &mock, "review/x", mine);
+    let line = "main has 4 new commits this base lacks; `leep merge main` brings them in\n";
+    let st = leep.json(wc.path(), &["status"]);
+    assert_eq!(st["main_ahead"], 4, "{st}");
+    let out = leep.ok(wc.path(), &["status"]);
+    assert!(out.contains(line), "{out}");
+    let out = leep.ok(wc.path(), &["sync"]);
+    assert!(out.contains("Already at") && out.contains(line), "{out}");
+    // Merged: the base holds main.
+    let merged = g.commit(&[mine, main]);
+    g.set("review/x", merged);
+    leep.ok(wc.path(), &["sync"]);
+    let st = leep.json(wc.path(), &["status"]);
+    assert!(st.get("main_ahead").is_none(), "{st}");
+    assert!(!leep.ok(wc.path(), &["status"]).contains("brings them in"));
+    // Landed: main holds the base, and moved on since.
+    let later = g.line(merged, 2);
+    g.set("main", later);
+    let st = leep.json(wc.path(), &["status"]);
+    assert!(st.get("main_ahead").is_none(), "{st}");
+    // On main itself.
+    let wc = at(&leep, &mock, "main", root);
+    let st = leep.json(wc.path(), &["status"]);
+    assert!(st.get("main_ahead").is_none(), "{st}");
+}
