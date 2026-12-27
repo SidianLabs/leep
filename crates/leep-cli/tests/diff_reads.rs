@@ -1,0 +1,187 @@
+//! A diff downloads the content it prints as a checkout does: a blob that
+//! fails once is tried again and the diff is printed, one that always
+//! fails stops it with the file named and exit 3, and a server that is
+//! away costs one wait for the whole diff, not one per file.
+
+mod common;
+
+use std::path::Path;
+use std::process::{Command, Output};
+use std::time::{Duration, Instant};
+
+use common::{Gateway, GatewayPage, Mock};
+use leep_core::{FileKind, Hash};
+
+const REG: FileKind = FileKind::Regular;
+
+/// Runs `leep` with none of the caller's `LEEP_*` settings, with the
+/// cache it is given: a fresh one makes a command download what it reads.
+fn leep(dir: &Path, cache: &Path, env: &[(&str, &str)], args: &[&str]) -> Output {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_leep"));
+    for (k, _) in std::env::vars() {
+        if k.starts_with("LEEP_") {
+            c.env_remove(k);
+        }
+    }
+    c.current_dir(dir)
+        .env("LEEP_CACHE_DIR", cache)
+        .env("LEEP_AUTHOR", "tester")
+        .env("LEEP_DEBUG_DOWNLOAD_BACKOFF_MS", "1")
+        .env("NO_COLOR", "1")
+        .envs(env.iter().copied())
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn text(b: &[u8]) -> String {
+    String::from_utf8_lossy(b).into_owned()
+}
+
+/// `main` with a.txt and b.txt, `other` changing a.txt and adding n.txt,
+/// and a working copy of `main` whose cache is `cache`, with a.txt edited.
+fn setup(mock: &Mock, cache: &Path) -> tempfile::TempDir {
+    let base = mock.seed(None, &[("a.txt", "a\n", REG), ("b.txt", "b\n", REG)], &[]);
+    mock.seed_on(
+        "other",
+        Some(base),
+        &[("a.txt", "a-other\n", REG), ("n.txt", "n-other\n", REG)],
+        &[],
+    );
+    let wc = tempfile::tempdir().unwrap();
+    let out = leep(wc.path(), cache, &[], &["--server", &mock.url, "init", "."]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    std::fs::write(wc.path().join("a.txt"), "edited\n").unwrap();
+    wc
+}
+
+struct Case {
+    what: &'static str,
+    args: &'static [&'static str],
+    blob: &'static str,
+    /// What stdout holds once the command went through.
+    shows: &'static str,
+}
+
+#[test]
+fn a_diff_tries_its_downloads_again_and_names_the_file() {
+    let cases = [
+        Case {
+            what: "diff of two revisions",
+            args: &["diff", "main", "other"],
+            blob: "a\n",
+            shows: "+a-other",
+        },
+        Case {
+            what: "show --stat",
+            args: &["show", "--stat", "other"],
+            blob: "a-other\n",
+            shows: "a.txt | 2 +-",
+        },
+        Case {
+            what: "show -p",
+            args: &["show", "-p", "other"],
+            blob: "a-other\n",
+            shows: "+a-other",
+        },
+        Case {
+            what: "diff of the working copy",
+            args: &["diff"],
+            blob: "a\n",
+            shows: "+edited",
+        },
+    ];
+    for c in cases {
+        for flaky in [false, true] {
+            let mock = Mock::start();
+            let own = tempfile::tempdir().unwrap();
+            let wc = setup(&mock, own.path());
+            let h = Hash::of_blob(c.blob.as_bytes());
+            {
+                let mut d = mock.data.lock().unwrap();
+                d.blob_gets.clear();
+                match flaky {
+                    true => d.flaky_blobs.insert(h, 1).is_none(),
+                    false => d.fail_blobs.insert(h),
+                };
+            }
+            let fresh = tempfile::tempdir().unwrap();
+            let out = leep(wc.path(), fresh.path(), &[], c.args);
+            let (stdout, err) = (text(&out.stdout), text(&out.stderr));
+            let what = format!("{} ({})", c.what, if flaky { "once" } else { "always" });
+            let tries = mock
+                .data
+                .lock()
+                .unwrap()
+                .blob_gets
+                .iter()
+                .filter(|g| **g == h)
+                .count();
+            if flaky {
+                assert!(out.status.success(), "{what}: {err}");
+                assert_eq!(tries, 2, "{what}: tried again");
+                assert!(stdout.contains(c.shows), "{what}: {stdout}");
+            } else {
+                assert_eq!(out.status.code(), Some(3), "{what}: {err}");
+                assert_eq!(tries, 4, "{what}: all its tries");
+                assert!(
+                    err.contains(&format!("(downloading blob {h}, the content of a.txt)")),
+                    "{what}: {err}"
+                );
+                assert_eq!(stdout, "", "{what}: nothing printed");
+            }
+        }
+    }
+}
+
+/// Twelve changed files and a server that is away: the downloads share
+/// one outage clock, so the diff gives up once, not once per file.
+#[test]
+fn a_diff_of_many_files_waits_one_outage_in_all() {
+    let mock = Mock::start();
+    let names: Vec<String> = (0..12).map(|i| format!("f{i:02}.txt")).collect();
+    let olds: Vec<String> = (0..12).map(|i| format!("old {i}\n")).collect();
+    let news: Vec<String> = (0..12).map(|i| format!("new {i}\n")).collect();
+    fn files<'a>(names: &'a [String], bodies: &'a [String]) -> Vec<(&'a str, &'a str, FileKind)> {
+        names
+            .iter()
+            .zip(bodies)
+            .map(|(n, b)| (n.as_str(), b.as_str(), REG))
+            .collect()
+    }
+    let base = mock.seed(None, &files(&names, &olds), &[]);
+    mock.seed_on("other", Some(base), &files(&names, &news), &[]);
+    let own = tempfile::tempdir().unwrap();
+    let wc = tempfile::tempdir().unwrap();
+    let out = leep(
+        wc.path(),
+        own.path(),
+        &[],
+        &["--server", &mock.url, "init", "."],
+    );
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    mock.data.lock().unwrap().gateway = Some(Gateway::BlobsPage(GatewayPage::json(
+        502,
+        r#"{"message":"Bad Gateway"}"#,
+    )));
+    let limit = Duration::from_millis(1500);
+    let started = Instant::now();
+    let fresh = tempfile::tempdir().unwrap();
+    let out = leep(
+        wc.path(),
+        fresh.path(),
+        &[("LEEP_DEBUG_OUTAGE_MS", "1500")],
+        &["diff", "main", "other"],
+    );
+    let took = started.elapsed();
+    let err = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(3), "{err}");
+    assert_eq!(
+        err.matches("the server did not answer for").count(),
+        1,
+        "{err}"
+    );
+    assert!(took >= limit, "it waited the outage out: {took:?}");
+    // A wait per file would take twelve limits; a loaded runner may be slow.
+    assert!(took < limit * 12, "one wait, not one per file: {took:?}");
+}

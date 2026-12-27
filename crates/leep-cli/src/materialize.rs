@@ -12,7 +12,8 @@ use std::time::{Duration, Instant};
 use leep_core::api::FileInfo;
 use leep_core::{ChangesetId, FileKind, Hash};
 
-use crate::client::{jittered, seconds};
+use crate::cache::Cache;
+use crate::client::{jittered, seconds, Client};
 use crate::commands::Ctx;
 use crate::error::{naming_discarded, CliError, ErrorKind, Result, WriteTo};
 use crate::fmt::short;
@@ -1863,7 +1864,16 @@ pub(crate) fn fetch_all(
     blobs: impl IntoIterator<Item = (Hash, u64)>,
     downloaded: &(dyn Fn() + Sync),
 ) -> Result<()> {
-    let (cache, client) = (&ctx.cache, &ctx.client);
+    fetch_into(&ctx.cache, &ctx.client, blobs, downloaded)
+}
+
+/// [`fetch_all`] for a command that may run outside a working copy.
+pub(crate) fn fetch_into(
+    cache: &Cache,
+    client: &Client,
+    blobs: impl IntoIterator<Item = (Hash, u64)>,
+    downloaded: &(dyn Fn() + Sync),
+) -> Result<()> {
     let mut seen = HashSet::new();
     let all: Vec<Hash> = blobs
         .into_iter()
