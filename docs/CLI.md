@@ -3623,12 +3623,13 @@ When the server named the error (servers since error codes; see
 `server_code`, such as `not_signed`, `needs_review` or `ref_missing`. A
 `land_id_reused` refusal also carries `land`: the server's record of that
 land id (`land_id`, the `changeset` it was recorded for and the changeset
-the ref `landed` on), from servers that send it. A file whose content could
-not be downloaded is named by `blob` (its hash) and, where the command
-knows the files, `path` (the first file with that content) and
-`more_paths` (how many more share it). If the server answered 500 for that
-blob at every try, the hint names `leep-server verify --rehash` for the
-server's operator and the request id.
+the ref `landed` on), from servers that send it. When clone, init,
+checkout, switch or sync cannot download a file's content (no such blob,
+content that does not match its hash, or every try failed), the error
+carries `blob` (its hash), `path` (the first file with that content) and
+`more_paths` (how many more share it), and the text names the file. If
+leep-server answered 500 for that blob at every try, the hint names
+`leep-server verify --rehash` for the server's operator and the request id.
 
 Every request of one `leep` invocation carries the same random
 `X-Request-Id`. An error from a request carries it as `request_id` (the id

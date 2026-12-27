@@ -228,6 +228,8 @@ struct Origin {
     held_back: Vec<String>,
     /// The blob whose download failed, and the file it is the content of.
     blob: Option<FailedBlob>,
+    /// Whether the answer was leep-server's own, not a gateway's.
+    from_leep: bool,
 }
 
 /// A blob that could not be downloaded, named for `--json` and, once a
@@ -472,6 +474,18 @@ impl CliError {
         self
     }
 
+    /// Say whether the failed answer was leep-server's own (it echoed the
+    /// request id or sent a `Leep-` header, in a body that is not a page).
+    pub fn with_leep_answer(mut self, yes: bool) -> Self {
+        self.origin_mut().from_leep = yes;
+        self
+    }
+
+    /// Whether the failed answer was leep-server's own, not a gateway's.
+    pub fn from_leep(&self) -> bool {
+        self.origin.as_ref().is_some_and(|o| o.from_leep)
+    }
+
     /// Mark this as the failure to download blob `h` (`blob` in `--json`).
     pub fn with_failed_blob(mut self, h: &leep_core::Hash) -> Self {
         self.origin_mut().blob = Some(FailedBlob {
@@ -487,8 +501,9 @@ impl CliError {
     }
 
     /// Name `path` as the file the failed blob is the content of, and
-    /// `more` other files with the same content: in the message, and as
-    /// `path` and `more_paths` in `--json`.
+    /// `more` other files with the same content: in the message, made safe
+    /// to print ([`crate::fmt::one_line`]), and as it is in `path` and
+    /// `more_paths` in `--json`.
     pub fn with_failed_path(mut self, path: &str, more: usize) -> Self {
         let Some(b) = self.origin.as_mut().and_then(|o| o.blob.as_mut()) else {
             return self;
@@ -499,7 +514,11 @@ impl CliError {
             n => format!(" and {n} more files with the same content"),
         };
         let marker = format!("(downloading blob {})", b.hash);
-        let named = format!("(downloading blob {}, the content of {path}{also})", b.hash);
+        let named = format!(
+            "(downloading blob {}, the content of {}{also})",
+            b.hash,
+            crate::fmt::one_line(path)
+        );
         self.message = match self.message.contains(&marker) {
             true => self.message.replace(&marker, &named),
             false => format!("{} {named}", self.message),

@@ -1923,8 +1923,9 @@ fn fetch_retrying(
 ) -> Result<()> {
     let mut attempt = 1;
     let mut pauses = 1;
-    // Whether every try of this blob was answered 500: the server failing
-    // on this one object, which trying again will not mend.
+    // Whether every try of this blob was answered 500 by leep-server itself
+    // (not a gateway): the server failing on this one object, which trying
+    // again will not mend.
     let mut every_500 = true;
     loop {
         // Bytes of the blob coming in: the server answers, so the outage
@@ -1941,13 +1942,13 @@ fn fetch_retrying(
             }
             Err(e) => e,
         };
-        if stopped() {
+        // A failure that is the blob's own (a 404, content that does not
+        // match its hash) is marked where it is found, in `Cache::download`;
+        // a refused token, a full cache disk and the like are not the blob's.
+        if stopped() || !transient(&e) {
             return Err(e);
         }
-        if !transient(&e) {
-            return Err(e.with_failed_blob(h));
-        }
-        every_500 &= e.http_status() == Some(500);
+        every_500 &= e.http_status() == Some(500) && e.from_leep();
         // A try that got some of the blob and then failed is the blob's
         // own failure, counted in its tries: a server that always sends a
         // little and then stalls must not keep the command going for ever.
@@ -3024,11 +3025,23 @@ mod tests {
 
     /// A 500 at every try points at the stored object, not at trying
     /// again; anything else at one of the tries keeps the general hint.
+    /// A failure that is not the blob's own, such as a token refused, is
+    /// given back unmarked: no file is blamed for it.
+    #[test]
+    fn a_refusal_is_not_the_blobs_failure() {
+        let refused =
+            CliError::new(ErrorKind::Auth, "token may not read this").with_http_status(403);
+        let (r, tries, _) = retried(vec![Err(refused)]);
+        assert_eq!(tries, 1);
+        assert_eq!(r.unwrap_err().failed_blob(), None);
+    }
+
     #[test]
     fn a_500_at_every_try_names_the_blob_and_the_operators_check() {
         let five_hundred = || {
             Err(CliError::server("blob store failed")
                 .with_http_status(500)
+                .with_leep_answer(true)
                 .with_request_id(Some("rid-1".into())))
         };
         let (r, _, _) = retried((0..DOWNLOAD_ATTEMPTS).map(|_| five_hundred()).collect());
@@ -3043,6 +3056,18 @@ mod tests {
         let e = retried(answers).0.unwrap_err();
         assert_eq!(e.failed_blob(), Some(Hash::of_blob(b"x")));
         assert_eq!(e.hint(), None);
+
+        // A gateway's 500 at every try keeps its own hint: leep-server may
+        // be stopped, and no object is known to be damaged.
+        let gateway = || {
+            Err(CliError::server("HTTP 500 from something in front")
+                .with_http_status(500)
+                .with_hint("leep-server may be stopped or restarting"))
+        };
+        let e = retried((0..DOWNLOAD_ATTEMPTS).map(|_| gateway()).collect())
+            .0
+            .unwrap_err();
+        assert_eq!(e.hint(), Some("leep-server may be stopped or restarting"));
     }
 
     #[test]
@@ -3067,6 +3092,20 @@ mod tests {
             named.message(),
             format!("no such blob (downloading blob {other}, the content of a.txt)")
         );
+        // A path that could drive the terminal is escaped in the message
+        // and kept as it is in `--json`.
+        let odd = "a\nb\u{1b}[31m.txt";
+        let named = name_failed_file(Err(e().with_failed_blob(&h)), [(odd, h)]).unwrap_err();
+        assert!(
+            named
+                .message()
+                .contains(r"the content of a\nb\u{1b}[31m.txt)"),
+            "{}",
+            named.message()
+        );
+        assert!(!named.message().contains('\n') && !named.message().contains('\u{1b}'));
+        assert_eq!(named.to_json()["error"]["path"], odd);
+
         // An error that is not a blob's, or a blob no file has, is left as it is.
         assert_eq!(
             name_failed_file(Err(e()), files).unwrap_err().message(),
