@@ -720,7 +720,7 @@ fn precheck(
         match plan.want.get(*p) {
             Some(Want::File { content, .. }) => {
                 if fetch {
-                    ctx.cache.fetch(&ctx.client, content)?;
+                    crate::materialize::fetch_file(ctx, p, content)?;
                 }
                 if free {
                     check_not_in_the_way(&abs, p, content).map_err(|e| in_the_way(e, p, plan))?;
