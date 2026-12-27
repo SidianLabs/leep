@@ -222,13 +222,14 @@ fn take_side(ctx: &mut Ctx, picked: &[String], ours: bool, discard_unkept: bool)
                     s.theirs.clone()
                 },
             )),
-            None => unknown.push(p.as_str()),
+            None => unknown.push(crate::fmt::one_line(p)),
         }
     }
     if !unknown.is_empty() {
         return Err(CliError::user(format!(
-            "no record of the two sides of {} (the conflict was recorded by an older leep); \
-             edit the file and run `leep resolve PATH` without {flag}",
+            "no record of the two sides of {}: the conflict was recorded by an older leep, or \
+             by `resolve --into` when a side was never uploaded or the server could not be \
+             asked; edit the file and run `leep resolve PATH` without {flag}",
             unknown.join(", ")
         )));
     }
@@ -629,6 +630,7 @@ fn into(ctx: &mut Ctx, path: &str, target: &str, discard_unkept: bool) -> Result
     };
     // A conflict at TARGET can take a side whole when both versions can be
     // fetched again: TARGET's when it is a committed version.
+    let mut sides_unasked: Option<String> = None;
     let target_sides = if merged == Merged::Markers {
         let t_file = crate::state::SideFile {
             content: t_hash,
@@ -640,9 +642,27 @@ fn into(ctx: &mut Ctx, path: &str, target: &str, discard_unkept: bool) -> Result
             kind: c_kind,
             size: c_bytes.len() as u64,
         };
-        let fetchable =
-            |h: &leep_core::Hash| crate::materialize::fetch_file(ctx, target, h).is_ok();
-        (fetchable(&t_file.content) && fetchable(&c_file.content)).then(|| {
+        // Whether `--ours`/`--theirs` can have both later: from the cache
+        // while it holds them, else from the server, which is asked once and
+        // briefly for the rest. A cached working file may never have been
+        // uploaded, so the record then rests on the cache alone. The record
+        // is optional, so a server that cannot be asked leaves it out and
+        // says why; nothing else waits on it.
+        let mut ask: Vec<leep_core::Hash> = Vec::new();
+        for h in [t_file.content, c_file.content] {
+            if !ctx.cache.has(&h) && !ask.contains(&h) {
+                ask.push(h);
+            }
+        }
+        let fetchable = ask.is_empty()
+            || match ctx.client.missing_blobs_once(ask, SIDES_ASK_LIMIT) {
+                Ok(missing) => missing.is_empty(),
+                Err(e) => {
+                    sides_unasked = Some(e.to_string());
+                    false
+                }
+            };
+        fetchable.then(|| {
             let (o, th) = if changed_is_ours {
                 (c_file, t_file)
             } else {
@@ -816,6 +836,12 @@ fn into(ctx: &mut Ctx, path: &str, target: &str, discard_unkept: bool) -> Result
             "resolved": [path], "into": target, "merged": merged.name(),
             "removed": p_read.is_some(),
         });
+        if merged == Merged::Markers {
+            out["sides_recorded"] = serde_json::json!(target_sides.is_some());
+        }
+        if let Some(note) = sides_note(&sides_unasked, target) {
+            out["note"] = serde_json::json!(note);
+        }
         if kept.entry.is_some() || !kept.not_kept.is_empty() {
             out["saved"] = kept.json();
         }
@@ -846,5 +872,25 @@ fn into(ctx: &mut Ctx, path: &str, target: &str, discard_unkept: bool) -> Result
     if let Some(line) = kept.line() {
         outln!("{line}");
     }
+    if let Some(note) = sides_note(&sides_unasked, target) {
+        eprintln!("note: {note}");
+    }
     Ok(code)
+}
+
+/// How long `resolve --into` waits for the server to say whether it holds
+/// both versions of a conflicted TARGET.
+const SIDES_ASK_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Why a TARGET left with markers has no record of its two sides, when the
+/// server could not be asked (`error`, in the client's words).
+fn sides_note(error: &Option<String>, target: &str) -> Option<String> {
+    let e = crate::fmt::one_line(error.as_deref()?);
+    let (arg, where_) = super::checkout::path_arg(target);
+    let target = crate::fmt::one_line(target);
+    Some(format!(
+        "the server could not be asked whether it holds both versions of {target} ({e}), so \
+         their record was left out: `leep resolve --ours|--theirs {arg}` cannot take one whole; \
+         edit the markers, then `leep resolve {arg}`{where_}"
+    ))
 }

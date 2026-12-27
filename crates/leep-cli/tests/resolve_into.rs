@@ -8,7 +8,7 @@ mod common;
 use std::fs;
 use std::process::{Command, Output, Stdio};
 
-use common::Mock;
+use common::{Gateway, GatewayPage, Mock};
 use leep_core::{ChangesetId, FileKind};
 use serde_json::Value;
 #[cfg(unix)]
@@ -720,5 +720,82 @@ fn a_side_that_cannot_be_downloaded_writes_nothing() {
             assert_eq!(wc.has("a.txt").then(|| wc.read("a.txt")), a_before);
             assert_eq!(wc.conflicted_paths(), ["a.txt"]);
         }
+    }
+}
+
+/// A clash at b.txt, which holds a local edit: a version no server has.
+fn local_clash() -> (Mock, Wc) {
+    let moved = "one\ntwo\nthree\nfour\nfive\nSIX\n";
+    let main = "one\ntwo\nthree\nfour\nfive\nsix!\n";
+    let (mock, wc) = stopped(moved, main);
+    wc.write("b.txt", "one\ntwo\nthree\nfour\nfive\nSIX here\n");
+    (mock, wc)
+}
+
+/// TARGET's version is not on the server: its markers are written and its
+/// two sides are not recorded, without a note; `--theirs` then says what
+/// the missing record can mean.
+#[test]
+fn a_target_version_the_server_lacks_records_no_sides() {
+    let (_mock, wc) = local_clash();
+    let (code, v) = wc.json(&["resolve", "--into", "b.txt", "a.txt"]);
+    assert_eq!(code, Some(5), "{v}");
+    assert_eq!(v["merged"], "markers", "{v}");
+    assert_eq!(v["sides_recorded"], false, "{v}");
+    assert!(v.get("note").is_none(), "{v}");
+    assert!(wc.read("b.txt").contains("<<<<<<< yours"));
+    let out = wc.run(&["resolve", "--theirs", "b.txt"]);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    assert!(
+        text(&out).contains("never uploaded or the server could not be asked"),
+        "{}",
+        text(&out)
+    );
+}
+
+/// The server cannot be asked whether it holds both versions, because it
+/// is away or refuses: the markers are written all the same, without
+/// waiting out an outage, the sides are not recorded, and a note says why,
+/// on stderr or as `note` in the one JSON answer.
+#[test]
+fn a_server_that_cannot_be_asked_leaves_the_sides_out_and_says_why() {
+    let away = GatewayPage::json(502, r#"{"message":"Bad Gateway"}"#);
+    let refused = GatewayPage::json(
+        403,
+        r#"{"error":"token may not read blobs","code":"forbidden"}"#,
+    )
+    .echoing();
+    for (what, page, json) in [("away", away, false), ("refused", refused, true)] {
+        let (mock, wc) = local_clash();
+        mock.data.lock().unwrap().gateway = Some(Gateway::MissingPage(page));
+        let started = std::time::Instant::now();
+        let note = if json {
+            let (code, v) = wc.json(&["resolve", "--into", "b.txt", "a.txt"]);
+            assert_eq!(code, Some(5), "{what}: {v}");
+            assert_eq!(v["sides_recorded"], false, "{what}: {v}");
+            v["note"].as_str().unwrap_or_default().to_string()
+        } else {
+            let out = wc.run(&["resolve", "--into", "b.txt", "a.txt"]);
+            assert_eq!(out.status.code(), Some(5), "{what}: {}", text(&out));
+            String::from_utf8_lossy(&out.stderr).into_owned()
+        };
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "{what}: no outage wait"
+        );
+        assert!(
+            note.contains("could not be asked whether it holds both versions of b.txt"),
+            "{what}: {note}"
+        );
+        // In the client's own words.
+        let words = if json {
+            "token may not read blobs"
+        } else {
+            "502"
+        };
+        assert!(note.contains(words), "{what}: {note}");
+        assert!(wc.read("b.txt").contains("<<<<<<< yours"), "{what}");
+        assert!(!wc.has("a.txt"), "{what}");
+        assert_eq!(wc.conflicted_paths(), ["b.txt"], "{what}");
     }
 }

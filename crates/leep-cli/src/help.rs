@@ -99,7 +99,13 @@ pub const SYNC: &str = "\
 Examples:
   leep sync                             # carry uncommitted work and local commits along
   leep sync --no-rebase                 # refuse instead if anything is uncommitted or unlanded
-  leep sync --no-rebase --discard       # move anyway, leaving local commits behind";
+  leep sync --no-rebase --discard       # move anyway, leaving local commits behind
+  leep sync --abort                     # after a sync or land cut off: go back instead
+A sync or land cut off while it writes files is finished by running it
+again. Each file it listed holds your edits, as before or as it was
+writing them onto the new base. A file you changed since is kept with
+`leep saved` before it is written; one too large to keep stops it, with
+nothing written.";
 
 pub const BRANCH: &str = "\
 Examples:
@@ -266,6 +272,8 @@ Examples:
   leep review status @ --wait 600       # until approved (0), rejected (1) or time is up (7)
   leep review inbox                     # requests waiting for you (--mine: the ones you made)
   leep review inbox --wait 30m          # until one comes (0), or nothing yet (7)
+  leep review inbox --open              # every open request, whoever made it
+  leep review inbox --by alice          # open requests by alice and her agents (alice/w1)
   leep review show 4                    # request #4: message, files, status, stat (--diff)
   leep review approve '#4'              # approve request #4's changeset, judged on its ref
   leep review approve --ref review/x    # approve the head of review/x
@@ -372,7 +380,7 @@ patch is read up to --max-patch-mib (512) and binary content unpacked up to
 differ only in case are one file, and a patch naming both is refused. If it
 is killed while writing, commands refuse until `leep checkout --force` of the
 revision the refusal names, which also drops every other uncommitted edit,
-not only the files named: copy the files you changed out of the folder first.
+not only the files named, after keeping a copy of each (`leep saved`).
 Nothing is sent to the server.";
 
 pub const PRIVATE: &str = "\
