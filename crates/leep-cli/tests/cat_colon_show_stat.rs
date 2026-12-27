@@ -68,19 +68,26 @@ fn stdout(out: &Output) -> String {
 }
 
 fn seeded() -> (Mock, Env, String) {
+    seeded_with(true)
+}
+
+/// [`seeded`], with `dir/a:b.txt` only when `colon`: a test that checks
+/// main out (`leep init`) goes without it, since Windows refuses to write
+/// that name. The tests that read it need no working copy, so it stays
+/// covered on every system.
+fn seeded_with(colon: bool) -> (Mock, Env, String) {
     let mock = Mock::start();
     let base = mock.seed(None, &[("a.txt", "one\ntwo\n", REG)], &[]);
-    let id = mock.seed(
-        Some(base),
-        &[
-            ("a.txt", "one\ntwo\nthree\n", REG),
-            ("dir/a:b.txt", "colon\n", REG),
-            ("x~y.txt", "tilde\n", REG),
-            ("x^y.txt", "caret\n", REG),
-            ("x@{1}.txt", "reflog\n", REG),
-        ],
-        &[],
-    );
+    let mut files = vec![
+        ("a.txt", "one\ntwo\nthree\n", REG),
+        ("x~y.txt", "tilde\n", REG),
+        ("x^y.txt", "caret\n", REG),
+        ("x@{1}.txt", "reflog\n", REG),
+    ];
+    if colon {
+        files.push(("dir/a:b.txt", "colon\n", REG));
+    }
+    let id = mock.seed(Some(base), &files, &[]);
     let env = Env::new(&mock);
     (mock, env, id.to_string())
 }
@@ -105,7 +112,7 @@ fn rev_colon_path_reads_the_file() {
 /// or `@{`, which the server refuses as a revision (400) before the split.
 #[test]
 fn suffixes_and_revision_characters_in_the_path_split() {
-    let (_mock, env, _) = seeded();
+    let (_mock, env, _) = seeded_with(false);
     for (arg, want) in [
         ("main~1:a.txt", "one\ntwo\n"),
         ("main^:a.txt", "one\ntwo\n"),
@@ -196,7 +203,7 @@ fn incomplete_forms_are_refused() {
 /// `--json`, a `stat` field equal to `diff --json --stat`'s answer.
 #[test]
 fn show_stat_prints_the_diff_stat_after_the_header() {
-    let (_mock, env, id) = seeded();
+    let (_mock, env, id) = seeded_with(false);
     // `diff REV` reads a working copy's settings.
     stdout(&env.run(&["init"]));
     let shown = stdout(&env.run(&["show", "--stat", "main"]));
@@ -205,14 +212,14 @@ fn show_stat_prints_the_diff_stat_after_the_header() {
     assert!(!stat.is_empty());
     assert_eq!(shown, format!("{header}\n{stat}"), "{shown}");
     assert!(
-        stat.contains("a.txt") && stat.contains("5 files changed, 5 insertions(+)"),
+        stat.contains("a.txt") && stat.contains("4 files changed, 4 insertions(+)"),
         "{stat}"
     );
 
     let v = env.json(&["show", "--stat", "main"]);
     assert_eq!(v["id"], id, "{v}");
     assert_eq!(v["stat"], env.json(&["diff", "main", "--stat"]), "{v}");
-    assert_eq!(v["stat"]["insertions"], 5, "{v}");
+    assert_eq!(v["stat"]["insertions"], 4, "{v}");
 
     let out = env.run(&["show", "--stat", "-p", "main"]);
     assert_eq!(out.status.code(), Some(2), "{}", text(&out));
