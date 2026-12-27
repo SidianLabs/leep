@@ -13,6 +13,7 @@ use leep_core::store::check_close_state;
 use leep_core::{ChangesetId, Result};
 use sqlx::{PgPool, Postgres, QueryBuilder, Row, Sqlite, SqlitePool};
 
+use crate::transaction::begin;
 use crate::{storage, to_id};
 
 /// The schema version that added the tables.
@@ -82,7 +83,7 @@ fn states(f: &ReviewRequestFilter) -> Vec<&'static str> {
 // --- Postgres -----------------------------------------------------------------
 
 pub(crate) async fn pg_put(pool: &PgPool, req: &NewReviewRequest) -> Result<ReviewRequest> {
-    let mut tx = pool.begin().await.map_err(storage)?;
+    let mut tx = begin(pool).await.map_err(storage)?;
     let id: i64 = sqlx::query_scalar(
         "INSERT INTO review_requests (changeset, target_ref, requester, message, created) \
          VALUES ($1, $2, $3, $4, $5) RETURNING id",
@@ -213,6 +214,7 @@ pub(crate) async fn pg_close(
 
 // --- SQLite -------------------------------------------------------------------
 
+#[allow(clippy::disallowed_methods)] // SQLite's own begin (transaction.rs)
 pub(crate) async fn sqlite_put(pool: &SqlitePool, req: &NewReviewRequest) -> Result<ReviewRequest> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.map_err(storage)?;
     let id: i64 = sqlx::query_scalar(

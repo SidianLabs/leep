@@ -26,6 +26,7 @@ use std::ops::{Deref, DerefMut};
 use leep_core::changeset::EXTRA_REBASED_FROM;
 use leep_core::{ChangesetId, Error, Result};
 
+use crate::land_window::Window;
 use crate::signatures::{MAX_REBASE_CHAIN, REBASED_ORIGIN_KIND};
 use crate::Repo;
 
@@ -43,6 +44,8 @@ pub(crate) struct Origins {
     /// Changesets whose row does not decode, and what their claim names
     /// once read.
     damaged: HashMap<ChangesetId, Option<Vec<ChangesetId>>>,
+    /// The stretch of the head's line the last scan answered from.
+    pub(crate) window: Window,
 }
 
 impl Deref for Origins {
@@ -72,6 +75,7 @@ impl Origins {
     pub(crate) fn clear(&mut self) {
         self.rows.clear();
         self.damaged.clear();
+        self.window = Window::default();
     }
 }
 

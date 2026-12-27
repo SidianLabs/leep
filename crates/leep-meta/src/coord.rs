@@ -34,6 +34,7 @@ use leep_core::coord::{
 use leep_core::{ChangesetId, Error, Result};
 use sqlx::{PgPool, Postgres, QueryBuilder, Row, Sqlite, SqlitePool};
 
+use crate::transaction::begin;
 use crate::{storage, to_id};
 
 /// The schema version that added the tables.
@@ -675,7 +676,7 @@ async fn pg_paths(conn: &mut sqlx::PgConnection, sessions: Vec<Session>) -> Resu
 impl CoordStore for PgCoordStore {
     async fn upsert_session(&self, u: &SessionUpdate) -> Result<(Session, bool)> {
         u.check()?;
-        let mut tx = self.pool("session_upsert").begin().await.map_err(storage)?;
+        let mut tx = begin(self.pool("session_upsert")).await.map_err(storage)?;
         let lock = format!(
             "SELECT {COLUMNS} {FROM} WHERE s.repo_id = 1 AND s.principal = $1 \
              AND s.agent_session = $2 FOR UPDATE OF s"
@@ -1051,7 +1052,7 @@ impl CoordStore for PgCoordStore {
         }
         n.check()?;
         check_anchor_schema(n, self.note_anchors)?;
-        let mut tx = self.pool("note_add").begin().await.map_err(storage)?;
+        let mut tx = begin(self.pool("note_add")).await.map_err(storage)?;
         note_lock(&mut tx, &n.principal).await?;
         if let Some(old) = n.supersedes {
             let row: Option<(String, String)> = sqlx::query_as(
@@ -1192,7 +1193,7 @@ impl CoordStore for PgCoordStore {
         };
         // A report counts the reporter's hidden notes in the same
         // transaction as it hides one, so the cap holds.
-        let mut tx = self.pool("note_change").begin().await.map_err(storage)?;
+        let mut tx = begin(self.pool("note_change")).await.map_err(storage)?;
         note_lock(&mut tx, by).await?;
         let hid: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM (SELECT 1 FROM notes WHERE reported_by = $1 AND reported_at > $2 LIMIT $3) t",
@@ -1307,7 +1308,7 @@ impl CoordStore for PgCoordStore {
         // The lock makes the transactions that hand out `seq` commit one at
         // a time, in that order: a reader that has seen `seq` N has seen
         // every committed event below it, and none below it commits later.
-        let mut tx = self.pool("events_append").begin().await.map_err(storage)?;
+        let mut tx = begin(self.pool("events_append")).await.map_err(storage)?;
         events_lock(&mut tx, "pg_advisory_xact_lock").await?;
         let mut top = 0;
         for chunk in events.chunks(PG_EVENTS_PER_INSERT) {
@@ -1343,7 +1344,7 @@ impl CoordStore for PgCoordStore {
         }
         // Shared, so it waits for an append in flight: the sequence's value
         // read after it is committed, never a `seq` still to commit.
-        let mut tx = self.pool("events_bounds").begin().await.map_err(storage)?;
+        let mut tx = begin(self.pool("events_bounds")).await.map_err(storage)?;
         events_lock(&mut tx, "pg_advisory_xact_lock_shared").await?;
         let (oldest, newest, epoch): (Option<i64>, i64, String) = sqlx::query_as(
             "SELECT (SELECT MIN(seq) FROM events), \
@@ -1443,6 +1444,7 @@ async fn sqlite_paths(
     attach(sessions, rows)
 }
 
+#[allow(clippy::disallowed_methods)] // SQLite's own begin (transaction.rs)
 #[async_trait]
 impl CoordStore for SqliteCoordStore {
     async fn upsert_session(&self, u: &SessionUpdate) -> Result<(Session, bool)> {

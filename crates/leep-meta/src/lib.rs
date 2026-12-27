@@ -18,6 +18,7 @@ mod codec;
 pub mod compact;
 pub mod coord;
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)]
 mod coord_tests;
 mod drop;
 pub mod features;
@@ -30,8 +31,11 @@ mod postgres;
 mod review_requests;
 pub mod snapshot;
 pub mod space;
+#[allow(clippy::disallowed_methods)] // SQLite's own begin (transaction.rs)
 mod sqlite;
+#[allow(clippy::disallowed_methods)] // SQLite's own begin (transaction.rs)
 mod sqlite_writer;
+mod transaction;
 
 pub use migrate::{AppliedMigration, Migration, MigrationRef, MigrationReport};
 pub use postgres::{HeldConnections, PostgresMetaStore, MIGRATIONS as POSTGRES_MIGRATIONS};
@@ -433,8 +437,12 @@ fn log_entry(row: LogRow) -> Result<leep_core::RefLogEntry> {
 #[cfg(test)]
 mod compact_tests;
 #[cfg(test)]
+mod dropped_calls_tests;
+#[cfg(test)]
+#[allow(clippy::disallowed_methods)]
 mod migrate_tests;
 #[cfg(test)]
 mod snapshot_tests;
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)]
 mod tests;

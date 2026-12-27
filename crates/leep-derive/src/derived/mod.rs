@@ -394,6 +394,17 @@ fn staged_value(repo: &Repo, kind: &'static str, id: ChangesetId) -> Option<Byte
         .cloned()
 }
 
+/// The value of kind `K` for `id` if one is stored or staged: a hint for a
+/// caller with another way to its answer, so nothing is derived and a read
+/// that fails says nothing.
+pub(crate) async fn peek<K: DerivedKind>(repo: &Repo, id: ChangesetId) -> Option<Bytes> {
+    if let Some(v) = staged_value(repo, K::NAME, id) {
+        return Some(v);
+    }
+    let read = crate::read_stats::round(1, repo.meta().get_derived(K::NAME, &id.0));
+    read.await.ok().flatten()
+}
+
 /// Forget the staged values among `rows`, once stored or dropped.
 fn forget_staged_values(repo: &Repo, kind: &'static str, rows: &[DerivedRow]) {
     let mut values = repo.staged_values.lock().unwrap();

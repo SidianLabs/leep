@@ -18,7 +18,7 @@ use crate::Repo;
 /// First-parent changesets of the ref the map remembers writes for. A land
 /// based further back than this replays the slow way. Both bounds are small
 /// under test, so the tests reach them.
-pub(crate) const MAP_TIPS: usize = if cfg!(test) { 48 } else { 4096 };
+pub(crate) const MAP_TIPS: usize = if cfg!(test) { 48 } else { 32_768 };
 /// Paths and directories the map holds at most. Past it the map drops what
 /// only lands based before its oldest tip could need, and if that is not
 /// enough, starts again from the head.
