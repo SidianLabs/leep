@@ -11,6 +11,16 @@ use std::time::Duration;
 /// A hold at least this long is logged and counted.
 pub const HELD: Duration = Duration::from_secs(1);
 
+/// How late one tick of the watch thread must come before its lateness is
+/// taken off the holds in progress: half of [`HELD`]. A stop of the
+/// process that makes a hold on its own lasts a second or more, so it is
+/// still taken off whole; a shorter one needs a real hold, or several
+/// stops close together, to reach [`HELD`]. Ordinary wakes come late too,
+/// and each one taken off shortens a real hold: on macOS the thread was
+/// late by 80 ms a tick, up to 150 ms, over a 1.5 s hold, 2.63 s in 33
+/// ticks, and with the limit at one tick (100 ms) the hold read 1.036 s.
+pub const STOP_TAKEN_OFF: Duration = Duration::from_millis(500);
+
 /// One worker's figures at a sample.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Figures {
@@ -97,12 +107,25 @@ impl Holds {
         ended
     }
 
-    /// The thread's tick at `at` came `late`: the process (or the
-    /// machine) may have been stopped that long, and figures that did not
-    /// move while the thread did not run say nothing. So each hold in
-    /// progress is shortened by it, never past `at`: a stopped process gives
-    /// no hold, and a real one loses only the time in doubt.
+    /// The thread's tick at `at` came `late`. Late by [`STOP_TAKEN_OFF`]
+    /// or more, the process (or the machine) may have been stopped that
+    /// long, and figures that did not move while the thread did not run
+    /// say nothing: each hold in progress is shortened by it, never past
+    /// `at`, so a stopped process gives no hold and a real one loses only
+    /// the time in doubt. Less is kept: a busy machine wakes the thread
+    /// late at every tick, and taken off, that hid real holds.
+    ///
+    /// What this gets wrong: a stop of the whole process shorter than
+    /// [`STOP_TAKEN_OFF`] cannot be told from a hold and counts as held, so
+    /// a hold of 0.6 to 0.9 s with such a stop in it can be reported; the
+    /// thread clock of `leep_tick_lateness_seconds` shows the stop. That is
+    /// the lesser error: a missed hold leaves a freeze without a trace. And
+    /// a machine that wakes the thread that late many times during a hold
+    /// still shortens it.
     pub fn thread_late(&mut self, at: Duration, late: Duration) {
+        if late < STOP_TAKEN_OFF {
+            return;
+        }
         for worker in &mut self.workers {
             if let Some(since) = worker.since {
                 worker.since = Some((since + late).min(at));
@@ -207,10 +230,38 @@ mod tests {
 
     #[test]
     fn a_late_thread_takes_only_its_lateness_off_a_hold() {
-        // Held 1.65 s, the thread 150 ms late in the middle: about 1.5 s.
-        let hold = held_with_a_late_thread(1_650, 900, 150).unwrap();
-        assert_eq!((hold.start, hold.end), (ms(150), ms(1_650)));
+        // Held 2.1 s, the thread 600 ms late in the middle: 1.5 s.
+        let hold = held_with_a_late_thread(2_100, 900, 600).unwrap();
+        assert_eq!((hold.start, hold.end), (ms(600), ms(2_100)));
         assert_eq!(hold.length(), ms(1_500));
+    }
+
+    /// A tick late by less than [`STOP_TAKEN_OFF`] takes nothing off.
+    #[test]
+    fn a_tick_late_under_the_limit_keeps_the_hold() {
+        let hold = held_with_a_late_thread(1_650, 900, 450).unwrap();
+        assert_eq!((hold.start, hold.end), (ms(0), ms(1_650)));
+    }
+
+    /// A busy machine wakes the watch thread late at every tick, as macOS
+    /// did, 80 to 150 ms in turn; that is no stop of the process, and a
+    /// hold keeps its length.
+    #[test]
+    fn a_thread_late_at_every_tick_keeps_the_hold() {
+        let mut h = Holds::new(1);
+        let mut ended = None;
+        let mut t = 0;
+        let mut tick = 0;
+        while t < 1_500 {
+            ended = ended.or(h.sample(ms(t), 0, f(2, 0)));
+            let late = [80, 100, 120, 150][tick % 4];
+            tick += 1;
+            t += 100 + late;
+            h.thread_late(ms(t), ms(late));
+        }
+        let hold = ended.or(h.sample(ms(t), 0, f(2, t))).expect("a hold");
+        assert_eq!(hold.start, ms(0), "{hold:?}");
+        assert!(hold.length() >= ms(1_500), "{hold:?}");
     }
 
     #[test]
