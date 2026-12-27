@@ -8,7 +8,9 @@
 //! instructions (design F.2). Nothing in a tool description or a
 //! server-written hint quotes them.
 
+use leep_cli::commands::session::{start_waiting, Found, WaitingFilter, WAITING_SHOWN};
 use leep_core::api::{DeclareSessionRequest, Notice, SessionEntry, SessionsResponse};
+use leep_core::review_request::ReviewOutcome;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::borrow::Cow;
@@ -493,6 +495,17 @@ impl Server {
 
     pub(super) fn who(&self, args: Value) -> ToolResult {
         let a: WhoArgs = parse_args(args)?;
+        // Work that landed on its review ref and waits for a reviewer, as
+        // `leep who` finds it: started now, beside the sessions read.
+        let waits = start_waiting(
+            &self.client,
+            WaitingFilter {
+                path: non_empty(a.path.clone()),
+                task: non_empty(a.task_key.clone()),
+                principal: non_empty(a.principal.clone()),
+                mine: false,
+            },
+        );
         let mut q: Vec<(&str, String)> = Vec::new();
         if let Some(p) = non_empty(a.path) {
             q.push(("path", p));
@@ -508,22 +521,42 @@ impl Server {
         }
         q.push(("limit", a.limit.unwrap_or(20).clamp(1, 200).to_string()));
         let resp: SessionsResponse = self.client.sessions(&q).map_err(sessions_off)?;
+        let found = waits.get().unwrap_or_default();
         let me = self.agent_session().map(|k| (self.principal(), k));
-        let mut text = if resp.sessions.is_empty() {
+        let me = me.as_ref().map(|(p, k)| (p.as_str(), k.as_str()));
+        let shown = &found.list[..found.list.len().min(WAITING_SHOWN)];
+        // With `all` a landed session is listed already: once, in its group.
+        let listed: Vec<&SessionEntry> = resp
+            .sessions
+            .iter()
+            .filter(|s| !shown.iter().any(|w| w.session.id == s.id))
+            .collect();
+        let mut text = if listed.is_empty() {
             "No session works there.".to_string()
         } else {
-            format!("{} session(s):", resp.sessions.len())
+            format!("{} session(s):", listed.len())
         };
-        for s in &resp.sessions {
-            text.push_str(&format!(
-                "\n{}",
-                summary(s, me.as_ref().map(|(p, k)| (p.as_str(), k.as_str())))
-            ));
+        for s in &listed {
+            text.push_str(&format!("\n{}", summary(s, me)));
         }
-        if let Some(f) = fenced(&resp.sessions) {
+        for line in waiting_lines(&found, me) {
+            text.push_str(&format!("\n{line}"));
+        }
+        let rows: Vec<SessionEntry> = listed
+            .into_iter()
+            .cloned()
+            .chain(shown.iter().map(|w| w.session.clone()))
+            .collect();
+        if let Some(f) = fenced(&rows) {
             text.push_str(&format!("\n{f}"));
         }
-        let v = serde_json::to_value(&resp).map_err(|e| ToolError(e.to_string()))?;
+        let mut v = serde_json::to_value(&resp).map_err(|e| ToolError(e.to_string()))?;
+        if !found.list.is_empty() {
+            v["waiting_review"] =
+                serde_json::to_value(shown).map_err(|e| ToolError(e.to_string()))?;
+            v["waiting_review_more"] = json!(found.list.len() - shown.len());
+            v["waiting_review_cut"] = json!(found.cut);
+        }
         Ok(ToolOutput {
             text,
             structured: Some(v),
@@ -531,6 +564,62 @@ impl Server {
             items: Vec::new(),
         })
     }
+}
+
+/// The work that waits for review, after the sessions: what the server
+/// vouches for (ids, principals, the request's number, target, state and
+/// reviewers); the sessions' own words go in the fence. At most
+/// [`WAITING_SHOWN`], with what was left out.
+fn waiting_lines(found: &Found, me: Option<(&str, &str)>) -> Vec<String> {
+    if found.list.is_empty() {
+        return Vec::new();
+    }
+    let mut out = vec![format!(
+        "{}{} landed on its review ref and waits for review (the request is open):",
+        if found.cut { "at least " } else { "" },
+        if found.list.len() == 1 {
+            "1 session".to_string()
+        } else {
+            format!("{} sessions", found.list.len())
+        }
+    )];
+    for w in found.list.iter().take(WAITING_SHOWN) {
+        let q = &w.request.request;
+        let asked = if q.reviewers.is_empty() {
+            "any reviewer".to_string()
+        } else {
+            q.reviewers
+                .iter()
+                .map(|r| principal(r).into_owned())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let state = match w.request.outcome() {
+            ReviewOutcome::Approved => "approved, not landed yet",
+            ReviewOutcome::Rejected => "rejected",
+            _ => "open",
+        };
+        let more = match w.more_open {
+            0 => String::new(),
+            n => format!(", {n} more open"),
+        };
+        out.push(format!(
+            "{}; review request #{} for {} [{state}], asked of {asked}{more}",
+            summary(&w.session, me),
+            q.id,
+            ref_word(&q.target_ref),
+        ));
+    }
+    if found.list.len() > WAITING_SHOWN {
+        out.push(format!(
+            "({} more wait for review, left out: leep_review_inbox lists the requests)",
+            found.list.len() - WAITING_SHOWN
+        ));
+    }
+    if found.cut {
+        out.push("(older landed sessions or open review requests were not looked at)".to_string());
+    }
+    out
 }
 
 #[cfg(test)]

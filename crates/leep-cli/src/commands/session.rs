@@ -15,6 +15,7 @@ use leep_core::api::{
 use leep_core::outln;
 
 use super::{print_json, Remote};
+use crate::client::Client;
 use crate::error::{CliError, ErrorKind, Result};
 use crate::fmt::{one_line, plural, short, utc_time};
 use crate::state::WorkCopy;
@@ -621,7 +622,17 @@ pub fn who(r: &Remote, a: &WhoArgs, wc: Option<&WorkCopy>) -> Result<i32> {
     // land ended its session, so it is no longer live. Not with --quiet,
     // which lists live sessions that went quiet. Asked beside the review
     // refs, so the two bounds do not add up.
-    let waiting = (!a.quiet).then(|| waiting_review(r, a));
+    let waiting = (!a.quiet).then(|| {
+        start_waiting(
+            r.client,
+            WaitingFilter {
+                path: a.path.clone(),
+                task: a.task_key.clone(),
+                principal: a.principal.clone(),
+                mine: a.mine,
+            },
+        )
+    });
     let refs = review_refs(r, a);
     let waiting = waiting.and_then(Waits::get).unwrap_or_default();
     if r.json {
@@ -748,12 +759,12 @@ fn is_zero(n: &usize) -> bool {
     *n == 0
 }
 
-/// What [`waiting_review`] found.
-#[derive(Default)]
-struct Found {
-    list: Vec<Waiting>,
+/// What [`start_waiting`] found.
+#[derive(Default, Debug)]
+pub struct Found {
+    pub list: Vec<Waiting>,
     /// A full page of either read: older ones were not looked at.
-    cut: bool,
+    pub cut: bool,
 }
 
 /// How long `who` waits for the sessions that wait for review; past it,
@@ -765,7 +776,17 @@ const WAITING_LOOKED: usize = 500;
 /// Open review requests looked at, the newest: one page.
 const WAITING_REQUESTS: usize = 500;
 /// Waiting sessions listed; the rest are counted.
-const WAITING_SHOWN: usize = 10;
+pub const WAITING_SHOWN: usize = 10;
+
+/// Which sessions [`start_waiting`] looks at: the filters of `leep who`.
+#[derive(Clone, Debug, Default)]
+pub struct WaitingFilter {
+    pub path: Option<String>,
+    pub task: Option<String>,
+    pub principal: Option<String>,
+    /// Only the caller's own principal.
+    pub mine: bool,
+}
 
 /// The sessions that landed on their review ref and wait for review, with
 /// the same path, task, principal and `--mine` filters as the list.
@@ -774,19 +795,20 @@ const WAITING_SHOWN: usize = 10;
 /// without waiting out a busy server. Started at once; an older server,
 /// an error or no answer in time makes [`Waits::get`] `None`, and `who`
 /// prints what it printed before.
-fn waiting_review(r: &Remote, a: &WhoArgs) -> Waits {
-    let client = r.client.clone().with_refusal_retries(false);
+/// `leep who` and the MCP server's `leep_who` both call it.
+pub fn start_waiting(client: &Client, f: WaitingFilter) -> Waits {
+    let client = client.clone().with_refusal_retries(false);
     let mut landed: Vec<(&'static str, String)> = vec![("state", "landed".into())];
-    if let Some(p) = a.path.as_deref().filter(|p| !p.is_empty() && *p != ".") {
-        landed.push(("path", p.to_string()));
+    if let Some(p) = f.path.filter(|p| !p.is_empty() && p != ".") {
+        landed.push(("path", p));
     }
-    if let Some(t) = &a.task_key {
-        landed.push(("task", t.clone()));
+    if let Some(t) = f.task {
+        landed.push(("task", t));
     }
-    if let Some(p) = &a.principal {
-        landed.push(("principal", p.clone()));
+    if let Some(p) = f.principal {
+        landed.push(("principal", p));
     }
-    if a.mine {
+    if f.mine {
         landed.push(("mine", "true".into()));
     }
     landed.push(("limit", WAITING_LOOKED.to_string()));
@@ -825,14 +847,15 @@ fn waiting_review(r: &Remote, a: &WhoArgs) -> Waits {
     }
 }
 
-/// The lookup [`waiting_review`] started, answered by its deadline.
-struct Waits {
+/// The lookup [`start_waiting`] started, answered by its deadline.
+pub struct Waits {
     rx: std::sync::mpsc::Receiver<Option<Found>>,
     until: std::time::Instant,
 }
 
 impl Waits {
-    fn get(self) -> Option<Found> {
+    /// `None` for an older server, an error, or no answer in time.
+    pub fn get(self) -> Option<Found> {
         let left = self
             .until
             .saturating_duration_since(std::time::Instant::now());
