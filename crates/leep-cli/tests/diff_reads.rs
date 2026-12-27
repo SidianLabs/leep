@@ -208,16 +208,26 @@ fn a_working_copy_diff_waits_out_an_outage_without_the_lock() {
         r#"{"message":"Bad Gateway"}"#,
     )));
     let fresh = tempfile::tempdir().unwrap();
-    let diff = leep_cmd(
+    // Long enough that the diff still waits when the command below runs,
+    // however slow the runner.
+    let mut diff = leep_cmd(
         wc.path(),
         fresh.path(),
-        &[("LEEP_DEBUG_OUTAGE_MS", "4000")],
+        &[("LEEP_DEBUG_OUTAGE_MS", "15000")],
         &["diff"],
     )
     .spawn()
     .unwrap();
-    // The diff is waiting for the server by now.
-    std::thread::sleep(Duration::from_millis(1500));
+    // Once a blob read has been answered by the gateway the diff is in its
+    // download, waiting out the outage.
+    let started = Instant::now();
+    while mock.data.lock().unwrap().gateway_blob_pages == 0 {
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "the diff never asked for a blob"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
     let out = leep(
         wc.path(),
         own.path(),
@@ -225,8 +235,12 @@ fn a_working_copy_diff_waits_out_an_outage_without_the_lock() {
         &["config", "author", "Other <o@example.com>"],
     );
     assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(
+        diff.try_wait().unwrap().is_none(),
+        "the diff was not waiting"
+    );
     let d = diff.wait_with_output().unwrap();
     let err = text(&d.stderr);
     assert_eq!(d.status.code(), Some(3), "{err}");
-    assert!(err.contains("the server did not answer for 4s"), "{err}");
+    assert!(err.contains("the server did not answer for 15s"), "{err}");
 }

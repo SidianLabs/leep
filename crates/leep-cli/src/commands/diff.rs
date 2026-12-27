@@ -572,7 +572,8 @@ type Row = (String, Option<(String, u8)>, Old, Content);
 /// state first; then, for `leep diff` (`release`), the working copy's lock
 /// is given up, so a download waiting out an outage keeps no command there
 /// waiting; then the base's content missing from the cache is downloaded,
-/// all at once on one outage clock ([`fetch_into`]).
+/// all at once on one outage clock ([`fetch_into`]). The rename search
+/// before that still reads base files under the lock, one try each.
 fn working_items(
     ctx: &Ctx,
     threshold: Option<u8>,

@@ -222,7 +222,7 @@ fn take_side(ctx: &mut Ctx, picked: &[String], ours: bool, discard_unkept: bool)
                     s.theirs.clone()
                 },
             )),
-            None => unknown.push(p.as_str()),
+            None => unknown.push(crate::fmt::one_line(p)),
         }
     }
     if !unknown.is_empty() {
@@ -642,10 +642,12 @@ fn into(ctx: &mut Ctx, path: &str, target: &str, discard_unkept: bool) -> Result
             kind: c_kind,
             size: c_bytes.len() as u64,
         };
-        // Whether the server holds both, so `--ours`/`--theirs` can fetch
-        // either later: what the cache has came from it, the rest is asked
-        // once and briefly. The record is optional, so a server that cannot
-        // be asked leaves it out and says why; nothing else waits on it.
+        // Whether `--ours`/`--theirs` can have both later: from the cache
+        // while it holds them, else from the server, which is asked once and
+        // briefly for the rest. A cached working file may never have been
+        // uploaded, so the record then rests on the cache alone. The record
+        // is optional, so a server that cannot be asked leaves it out and
+        // says why; nothing else waits on it.
         let mut ask: Vec<leep_core::Hash> = Vec::new();
         for h in [t_file.content, c_file.content] {
             if !ctx.cache.has(&h) && !ask.contains(&h) {
@@ -883,11 +885,12 @@ const SIDES_ASK_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
 /// Why a TARGET left with markers has no record of its two sides, when the
 /// server could not be asked (`error`, in the client's words).
 fn sides_note(error: &Option<String>, target: &str) -> Option<String> {
-    let e = error.as_deref()?;
-    let (arg, _) = super::checkout::path_arg(target);
+    let e = crate::fmt::one_line(error.as_deref()?);
+    let (arg, where_) = super::checkout::path_arg(target);
+    let target = crate::fmt::one_line(target);
     Some(format!(
         "the server could not be asked whether it holds both versions of {target} ({e}), so \
          their record was left out: `leep resolve --ours|--theirs {arg}` cannot take one whole; \
-         edit the markers, then `leep resolve {arg}`"
+         edit the markers, then `leep resolve {arg}`{where_}"
     ))
 }

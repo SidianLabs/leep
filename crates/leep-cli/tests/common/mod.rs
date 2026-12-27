@@ -285,6 +285,8 @@ pub struct Data {
     pub ready_calls: usize,
     /// A gateway in front of the server, answering in its place.
     pub gateway: Option<Gateway>,
+    /// Blob reads the [`Gateway::BlobsPage`] gateway answered.
+    pub gateway_blob_pages: usize,
     /// How blob downloads (`GET /v1/blobs/{hash}`, `POST /v1/blobs/batch`)
     /// fail, like a server that is down, frozen or slow.
     pub blob_fault: Option<BlobFault>,
@@ -2887,6 +2889,7 @@ async fn gateway(
             if req.method() == axum::http::Method::GET
                 && req.uri().path().starts_with("/v1/blobs/") =>
         {
+            s.lock().unwrap().gateway_blob_pages += 1;
             gateway_page(&p, id)
         }
         Some(Gateway::BlobsPage(_)) => next.run(req).await,

@@ -2764,11 +2764,12 @@ was written, the error says so and how to finish. `--json` gives
 `{"resolved": [PATH], "into", "merged": "taken" | "clean" | "markers",
 "removed", "saved"?}`, with `conflicted_count` on exit 5 and
 `sides_recorded` on a clash. A clash records both sides of TARGET for a
-later `--ours`/`--theirs` only when the server holds both: the check
-waits at most 3 s, and when the server cannot be asked the record is
-left out, stderr says why in a `note:` line, and `--json` says
-`"sides_recorded": false` with a `"note"`; edit the markers and run
-`leep resolve TARGET` then. After `--into`,
+later `--ours`/`--theirs` only when each is in the local cache or on the
+server: the server is asked about the others, for at most 3 s. A side
+that is not there leaves the record out (`"sides_recorded": false`);
+edit the markers and run `leep resolve TARGET` then. When the server
+cannot be asked, stderr also says why in a `note:` line, and `--json`
+adds the same `"note"`. After `--into`,
 `merge --abort` puts back a TARGET the merge wrote or recorded as a
 conflict; a TARGET only your side had, merged cleanly, it keeps as your
 edit (`kept_paths`), and the copy `--into` kept holds what was there.
