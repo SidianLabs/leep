@@ -2214,9 +2214,13 @@ inbox. After a land answers `landed`, a spawned task closes the ref's open
 requests that the land satisfied (the landed changeset, its stack by the
 copies' server-written `rebased-origin-v1` rows, and anything else now on
 the head's first-parent chain). It also closes requests whose changeset a
-changeset the land added (from the ref log entry of the move down to the
-old head) names in `leep.rebased_from`, when that changeset lands the
-reviewed change (ADR 0085's content rule, with the policy's auto rules and
+changeset the land added names in `leep.rebased_from` (the added ones run
+from the landed changeset down to the head the land moved from, which its
+batch hands the task; the task reads that head from the ref log only when
+the land does not say: it moved nothing, its commit's outcome was unknown
+and the retry found the change on the ref, or its answer was rebuilt from a
+land id's record), when that changeset lands the reviewed change (ADR
+0085's content rule, with the policy's auto rules and
 ADR 0089's rebased and union rules) or the land's token made the request
 ([ADR 0087](adr/0087-review-requests-close-by-content.md)): the hint picks
 what to compare and content decides, so a forged hint closes nothing whose

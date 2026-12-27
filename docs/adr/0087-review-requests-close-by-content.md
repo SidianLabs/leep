@@ -64,17 +64,21 @@ the land added names X among its carry candidates
 
 **What the land added.** Z ranges over the land's new changesets only: the
 newest ref log entry that moved the ref to the landed changeset gives the
-head it moved from (one `ref_log` read of the ref's newest 64 entries), and
-the walk goes down the first-parent chain from the landed changeset to that
-head, at most 256 steps. The requester rule applies only when that entry's
-actor is the land's actor. A land can answer `landed` without writing an
-entry: the changeset was already on the ref (or already landed as a copy),
-or the land id was a replay. Then the newest entry naming the landed
-changeset, if any, is someone else's or an earlier one; when it is not the
-actor's, or there is none in reach (more than 64 moves since, or the log
-read failed), Z ranges over the landed changeset and the contiguous server
-copies directly below it (at most 256), which may be other agents' lands,
-and only the content rule and the server-copy row apply to them. So a
+head it moved from (one `ref_log` read of the ref's newest 64 entries).
+*Amended 2026-12-27:* a land that knows it moved the ref needs no read: its
+batch hands the hook that head, and its actor is the entry's. The log is
+read when the land moved nothing, when its commit's outcome was unknown and
+the retry found the change on the ref, and when its answer was rebuilt from
+a land id's record. The walk goes down the first-parent chain from the
+landed changeset to that head, at most 256 steps. The requester rule applies
+only when that entry's actor is the land's actor. A land can answer `landed`
+without writing an entry: the changeset was already on the ref (or already
+landed as a copy), or the land id was a replay. Then the newest entry naming
+the landed changeset, if any, is someone else's or an earlier one; when it
+is not the actor's, or there is none in reach (more than 64 moves since, or
+the log read failed), Z ranges over the landed changeset and the contiguous
+server copies directly below it (at most 256), which may be other agents'
+lands, and only the content rule and the server-copy row apply to them. So a
 requester who re-lands another agent's forged-hint changeset closes nothing
 by the hint (`a_re_land_by_the_requester_closes_nothing_by_hint`). Walking
 "while each changeset has a hint", as first planned, would not do: the
@@ -169,9 +173,10 @@ now names the original in `taken_back`, and the client can say so.
   paths in any auto-approved form, by anyone: such paths need no
   reviewer on the ref, so the forger could land them anyway, and
   `landed_as` names what landed. Without auto rules nothing is auto-only.
-- Cost: a land with open requests on its ref makes one more ref log read,
-  one changeset read per changeset it added and the carry-candidate walk of
-  each with a hint (bounded at 64 candidates), and one content check per
+- Cost: a land with open requests on its ref makes one changeset read per
+  changeset it added (*amended 2026-12-27:* and one ref log read only when
+  the land does not say which head it moved from), the carry-candidate walk
+  of each with a hint (bounded at 64 candidates), and one content check per
   matching open request. A listing with open requests left after the
   first-parent check reads up to 64 changesets of the ref and 256
   candidates, once per ref. `review-status` makes two more metadata calls
