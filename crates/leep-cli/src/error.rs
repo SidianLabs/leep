@@ -226,6 +226,19 @@ struct Origin {
     /// The kinds of credentials held back from this server
     /// ([`crate::credentials`]), for `--json`.
     held_back: Vec<String>,
+    /// The blob whose download failed, and the file it is the content of.
+    blob: Option<FailedBlob>,
+    /// Whether the answer was leep-server's own, not a gateway's.
+    from_leep: bool,
+}
+
+/// A blob that could not be downloaded, named for `--json` and, once a
+/// caller that knows the files names one, by the first file with that
+/// content and how many more share it.
+#[derive(Debug)]
+struct FailedBlob {
+    hash: leep_core::Hash,
+    path: Option<(String, usize)>,
 }
 
 pub type Result<T, E = CliError> = std::result::Result<T, E>;
@@ -461,6 +474,59 @@ impl CliError {
         self
     }
 
+    /// Say whether the failed answer was leep-server's own (it echoed the
+    /// request id or sent a `Leep-` header, in a body that is not a page).
+    pub fn with_leep_answer(mut self, yes: bool) -> Self {
+        self.origin_mut().from_leep = yes;
+        self
+    }
+
+    /// Whether the failed answer was leep-server's own, not a gateway's.
+    pub fn from_leep(&self) -> bool {
+        self.origin.as_ref().is_some_and(|o| o.from_leep)
+    }
+
+    /// Mark this as the failure to download blob `h` (`blob` in `--json`).
+    pub fn with_failed_blob(mut self, h: &leep_core::Hash) -> Self {
+        self.origin_mut().blob = Some(FailedBlob {
+            hash: *h,
+            path: None,
+        });
+        self
+    }
+
+    /// The blob whose download failed, if that is what this error is.
+    pub fn failed_blob(&self) -> Option<leep_core::Hash> {
+        Some(self.origin.as_ref()?.blob.as_ref()?.hash)
+    }
+
+    /// Name `path` as the file the failed blob is the content of, and
+    /// `more` other files with the same content: in the message, made safe
+    /// to print ([`crate::fmt::one_line`]), and as it is in `path` and
+    /// `more_paths` in `--json`.
+    pub fn with_failed_path(mut self, path: &str, more: usize) -> Self {
+        let Some(b) = self.origin.as_mut().and_then(|o| o.blob.as_mut()) else {
+            return self;
+        };
+        let also = match more {
+            0 => String::new(),
+            1 => " and 1 more file with the same content".to_string(),
+            n => format!(" and {n} more files with the same content"),
+        };
+        let marker = format!("(downloading blob {})", b.hash);
+        let named = format!(
+            "(downloading blob {}, the content of {}{also})",
+            b.hash,
+            crate::fmt::one_line(path)
+        );
+        self.message = match self.message.contains(&marker) {
+            true => self.message.replace(&marker, &named),
+            false => format!("{} {named}", self.message),
+        };
+        b.path = Some((path.to_string(), more));
+        self
+    }
+
     pub fn with_hint(mut self, hint: impl Into<String>) -> Self {
         self.hint = Some(hint.into());
         self
@@ -511,7 +577,8 @@ impl CliError {
     /// server named the error, `request_id` when a request failed, `land`
     /// for a reused land id, and `refused` for a request the server refused
     /// before doing any work, `held_back`, the kinds of credentials not
-    /// sent to this server, and `discarded`, the paths whose uncommitted
+    /// sent to this server, `blob`, `path` and `more_paths` for a download
+    /// that failed, and `discarded`, the paths whose uncommitted
     /// content the command threw away before it failed, and `saved`, the
     /// copy it kept of them first.
     pub fn to_json(&self) -> serde_json::Value {
@@ -541,6 +608,13 @@ impl CliError {
         }
         if let Some(h) = self.origin.as_ref().filter(|o| !o.held_back.is_empty()) {
             e["held_back"] = serde_json::json!(h.held_back);
+        }
+        if let Some(b) = self.origin.as_ref().and_then(|o| o.blob.as_ref()) {
+            e["blob"] = serde_json::json!(b.hash.to_string());
+            if let Some((path, more)) = &b.path {
+                e["path"] = serde_json::json!(path);
+                e["more_paths"] = serde_json::json!(more);
+            }
         }
         if !self.discarded().is_empty() {
             e["discarded"] = serde_json::json!(self.discarded());
