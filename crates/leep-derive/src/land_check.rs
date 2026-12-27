@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use leep_core::api::LandResponse;
-use leep_core::review::{AWAITS_APPROVAL_TEXT, NEEDS_REVIEW_MARKER};
+use leep_core::review::NEEDS_REVIEW_MARKER;
 use leep_core::{Changeset, ChangesetId, Error, LandId, LandKey, Result};
 
 use crate::land::{land_target_ok, Checked, OneLand, Step, REPLAY_BUDGET};
@@ -30,28 +30,51 @@ pub(crate) fn checking() -> bool {
     CHECKING.try_with(|_| ()).is_ok()
 }
 
+/// What a land check asked with `conflicts_first` carries through its land.
+#[derive(Default)]
+struct ConflictsFirst {
+    /// The review policy refused because its first blocker waits for an
+    /// approval, as it said by [`first_blocker_awaits_approval`].
+    awaits: bool,
+    /// The refusal a conflicts answer stands in front of.
+    refused: Option<Error>,
+}
+
 tokio::task_local! {
     /// Set while a land check asked with `conflicts_first` runs (ADR 0060,
-    /// amendment of 2026-12-27): the want-of-review refusal its land
-    /// stands behind a conflicts answer, once there is one. Never set for
-    /// a land, which refuses as before.
-    static CONFLICTS_FIRST: RefCell<Option<Error>>;
+    /// amendment of 2026-12-27). Never set for a land, which refuses as
+    /// before.
+    static CONFLICTS_FIRST: RefCell<ConflictsFirst>;
+}
+
+/// Said by a review policy as it refuses a land whose first blocker is a
+/// path waiting for an approval, not a rejection: by kind, where the
+/// refusal is made, since its words quote paths and `OWNERS` lines. Does
+/// nothing outside a land check asked with `conflicts_first`.
+pub fn first_blocker_awaits_approval() {
+    let _ = CONFLICTS_FIRST.try_with(|c| c.borrow_mut().awaits = true);
+}
+
+/// Forget an earlier policy's word, before the policy runs again.
+pub(crate) fn clear_awaits() {
+    let _ = CONFLICTS_FIRST.try_with(|c| c.borrow_mut().awaits = false);
 }
 
 /// Whether a refusal `e` of the current task's land may wait behind the
-/// conflicts its replay finds: only in a check asked so, and only for a
-/// path that waits for an approval, which is best given to what the
-/// conflicts' fix makes. A rejection, an `OWNERS` line or any other
-/// policy is answered as before.
+/// conflicts its replay finds: only in a check asked so, and only when the
+/// policy said its first blocker waits for an approval, which is best
+/// given to what the conflicts' fix makes. A rejection, an `OWNERS` line
+/// or any other policy is answered as before.
 pub(crate) fn conflicts_first(e: &Error) -> bool {
-    matches!(e, Error::Policy(m)
-        if m.contains(NEEDS_REVIEW_MARKER) && m.contains(&format!(" {AWAITS_APPROVAL_TEXT} ")))
-        && CONFLICTS_FIRST.try_with(|_| ()).is_ok()
+    matches!(e, Error::Policy(m) if m.contains(NEEDS_REVIEW_MARKER))
+        && CONFLICTS_FIRST
+            .try_with(|c| c.borrow().awaits)
+            .unwrap_or(false)
 }
 
 /// Hold `refused` for the check's answer, which answers conflicts.
 pub(crate) fn hold_refusal(refused: Error) {
-    let _ = CONFLICTS_FIRST.try_with(|c| *c.borrow_mut() = Some(refused));
+    let _ = CONFLICTS_FIRST.try_with(|c| c.borrow_mut().refused = Some(refused));
 }
 
 /// How a conflicts-first replay went, counted, so a replay that fails or
@@ -200,9 +223,9 @@ impl LandCheck {
             let (result, refused) = CHECKING
                 .scope((), async {
                     CONFLICTS_FIRST
-                        .scope(RefCell::new(None), async {
+                        .scope(RefCell::default(), async {
                             let result = run.await;
-                            (result, CONFLICTS_FIRST.with(|c| c.take()))
+                            (result, CONFLICTS_FIRST.with(|c| c.take().refused))
                         })
                         .await
                 })

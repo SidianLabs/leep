@@ -1152,6 +1152,7 @@ impl Repo {
                 .fork;
             Ok(Merged {
                 base: self.tree_or_empty(fork).await?,
+                base_at: fork,
                 ours: Side {
                     tree: self.root_tree(onto).await?,
                     at: onto,
@@ -2233,6 +2234,7 @@ impl Repo {
                 }
             }
         }
+        crate::land_check::clear_awaits();
         let refused = match self
             .enforce_land_policy(cs, head, target_ref, checked)
             .await

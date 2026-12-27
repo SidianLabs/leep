@@ -51,7 +51,7 @@
 //! | POST | `/v1/rebase` | [`RebaseRequest`] | [`RebaseResponse`] |
 //! | POST | `/v1/landed-copies` | [`LandedCopiesRequest`] | [`LandedCopiesResponse`] (for each changeset, the server's rebased copy of it that `onto`'s history already holds, found as a land finds one; needs a write token, like `/v1/rebase`; at most [`MAX_LANDED_COPIES`] changesets, else 400; 404 if `onto` or an asked changeset is unknown; 400 when a copy's chain of copies is too long to follow and 500 when a row on it is damaged, as for a land; advertised as [`FEATURE_LANDED_COPIES`]; ADR 0135) |
 //! | POST | `/v1/land` | [`LandRequest`] | [`LandResponse`], sent as [`LandAnswer`] with `notices` beside it (ADR 0096; on a `review/` ref also `review_ref` notices, with or without a session, ADR 0140), and `moved` and `skipped` from servers that report them (ADR 0135) (`create: false` refuses to create a missing `target_ref` with 404; absent creates it, as before; ADR 0036. `land_id` makes retries idempotent at any age; ADR 0057) |
-//! | POST | `/v1/land/check` | [`LandCheckRequest`] | [`LandAnswer`]: what a land of the same request onto the ref's head now would answer, landing, storing and moving nothing (ADR 0060 section 3). `attempts` is 0; a move names the copy the land would make, which is not stored, and a conflict's `clean` names merged text no store holds. `moved` and `skipped` as for a land; never `notices`. The same refusals as a land (scopes, policy, tag, `green/`, missing ref, reused land id); needs a write token and is the `land_check` read class (503 when full). With `squash`, the changeset to check is the squash in the body, not stored (ADR 0129). Advertised as [`FEATURE_LAND_CHECK`]. With `conflicts_first`, on a server advertising [`FEATURE_LAND_CHECK_CONFLICTS_FIRST`]: a land refused only because a path waits for an approval, that would also conflict, answers 200 with the conflicts and `refused`, the plain check's code and words; any other answer is as without it (ADR 0060, amendment of 2026-12-27) |
+//! | POST | `/v1/land/check` | [`LandCheckRequest`] | [`LandAnswer`]: what a land of the same request onto the ref's head now would answer, landing, storing and moving nothing (ADR 0060 section 3). `attempts` is 0; a move names the copy the land would make, which is not stored, and a conflict's `clean` names merged text no store holds. `moved` and `skipped` as for a land; never `notices`. The same refusals as a land (scopes, policy, tag, `green/`, missing ref, reused land id); needs a write token and is the `land_check` read class (503 when full). With `squash`, the changeset to check is the squash in the body, not stored (ADR 0129). Advertised as [`FEATURE_LAND_CHECK`]. With `conflicts_first`, on a server advertising [`FEATURE_LAND_CHECK_CONFLICTS_FIRST`]: a land refused for review whose first blocker is a path waiting for an approval, that would also conflict, answers 200 with the conflicts and `refused`, the plain check's code and words; any other answer is as without it (ADR 0060, amendment of 2026-12-27) |
 //! | POST | `/v1/refs/{name}/rebase-onto` | [`RebaseOntoRequest`] | [`RebaseOntoResponse`] (replays the ref's first-parent stack above `expected_base` onto `onto` and moves the ref once, ordered with lands; 409 if the merge base of the head and `onto` is not `expected_base`; 422 `not_forward` on a `--protect-ref` ref; needs a write token; ADR 0062) |
 //!
 //! ## Review
@@ -2337,8 +2337,10 @@ pub struct LandAnswer {
     pub skipped: Option<Vec<LandSkip>>,
     /// Only in a land check's conflicts answer, asked with
     /// [`LandCheckRequest::conflicts_first`]: the land would also be
-    /// refused for want of review, with the code and message the plain
-    /// check's refusal carries (ADR 0060, amendment of 2026-12-27).
+    /// refused for review, its first blocker a path waiting for an
+    /// approval, with the code and message the plain check's refusal
+    /// carries (ADR 0060, amendment of 2026-12-27). Other blockers may
+    /// follow it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refused: Option<LandCheckRefused>,
 }
@@ -3400,9 +3402,9 @@ pub struct LandCheckRequest {
     /// been created with the claim that it holds `tip` (ADR 0129).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub squash: Option<LandCheckSquash>,
-    /// When the land would be refused for want of review and would also
-    /// conflict, answer the conflicts, with the refusal in
-    /// [`LandAnswer::refused`], so one round fixes both. Any other
+    /// When the land would be refused for review, its first blocker a
+    /// path waiting for an approval, and would also conflict, answer the
+    /// conflicts, with the refusal in [`LandAnswer::refused`]. Any other
     /// refusal, and one whose replay is clean or fails, answers as without
     /// it. Asked only of a server naming
     /// [`FEATURE_LAND_CHECK_CONFLICTS_FIRST`]; an older one ignores it.

@@ -144,3 +144,43 @@ the bench now:
 The decision above stands: budgets are the primary guard, and the bench is
 for collapses and for costs only Postgres shows. PERFORMANCE.md, "Ratio
 bench in CI", gives what the new limits catch on those attempts.
+
+## Amendment: a p99 alarm is measured again before it fails
+Date: 2026-12-27
+
+On 27 December 2026 the perf job on `main` failed three times on one p99
+check each (runs 52077765891, 52083577342 and 52056355806), on runners
+whose two A runs alone differed by 2 to 6 times on that check; no other
+check failed, and the one rerun passed. Raising the factor would also let
+real slowdowns through on steady runners, so the limits stay and an alarm
+is measured again instead:
+
+- When the only failed checks of the first two pairs are p99s,
+  `leep-perf-compare` exits 3 and shows them as "alarm: measuring a third
+  pair". `scripts/perf-ratio.sh` then runs one more A and one more B (a3,
+  b3), about 80 s, and calls it again with `--extra-a` and `--extra-b`.
+- That pass judges only the alarmed checks, over all three pairs, by the
+  same rule: fail when every B run is above 1.5 times the largest A run.
+  An alarm the third pair does not confirm passes, shown as such, with a
+  GitHub warning annotation naming the check, so that repeated ones are
+  noticed. No A run is dropped and there is no new inconclusive verdict.
+- Every other check keeps its verdict from the first two pairs: a count
+  or work check that failed fails the job at once, with no third pair, and
+  a check that passed cannot fail in the second pass. A value missing from
+  the third pair fails. A second exit 3 stops the script with an error, so
+  a job runs at most one extra pair.
+
+The cost: a real slowdown whose third B run happens to be quick now
+passes. The saved readings hold only two pairs per attempt, so it is
+estimated, roughly, by drawing six whole runs at random (with replacement)
+from the four runs of each of the nine attempts in
+`perf_compare_readings.rs`, all of one build, and slowing the B draws.
+With every p99 twice as slow, the job fails in about 84% of draws where it
+failed in 93% before; with only swarm sync p99 twice as slow, 70% where it
+was 81%; at three times, 97% (was 99%) and 94% (was 96%). With no slowdown
+the share of draws failing falls from 7% to 2%; four of the nine attempts
+were picked as false alarms, so both rates are higher than on ordinary
+runs. Drawing with replacement from four runs understates how different a
+third pair can be, so treat these as the size of the effect, not its
+measure. The CI job takes about 12 of its 60 minutes, so the extra pair
+fits.

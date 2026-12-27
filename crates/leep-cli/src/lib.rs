@@ -15,6 +15,7 @@ pub mod cache_gc;
 pub mod cli;
 pub mod client;
 pub mod commands;
+pub mod conflicts_first;
 pub mod credentials;
 pub mod error;
 pub mod fmt;
