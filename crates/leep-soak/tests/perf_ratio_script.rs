@@ -48,7 +48,7 @@ impl Bench {
             &format!(
                 r#"#!/bin/sh
 set -e
-echo "$1" >> {root}/runs.log
+echo "$1 $3" >> {root}/runs.log
 v=$(grep "^$1 " {root}/values | cut -d' ' -f2)
 printf '[{{"lands_per_s": 100}}]' > "$2/land.json"
 printf '{{"lands_per_s": 50, "ops": {{"sync": {{"p99_ms": %s}}}}}}' "$v" > "$2/swarm.json"
@@ -59,7 +59,8 @@ printf '{{"lands_per_s": 50, "ops": {{"sync": {{"p99_ms": %s}}}}}}' "$v" > "$2/s
         Bench { dir }
     }
 
-    /// Runs the script; its exit status, the runs it made and its output.
+    /// Runs the script; its exit status, the runs it made (each with the
+    /// server it used: `base` or `pr`) and its output.
     fn run(&self) -> (i32, Vec<String>, String) {
         let out = Command::new("bash")
             .arg(SCRIPT)
@@ -80,11 +81,20 @@ printf '{{"lands_per_s": 50, "ops": {{"sync": {{"p99_ms": %s}}}}}}' "$v" > "$2/s
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
-        (
-            out.status.code().unwrap_or(-1),
-            runs.lines().map(str::to_owned).collect(),
-            text,
-        )
+        let (base, pr) = (self.dir.join("base"), self.dir.join("pr"));
+        let runs = runs
+            .lines()
+            .map(|l| {
+                let (name, bin) = l.split_once(' ').unwrap();
+                let side = match Path::new(bin) {
+                    b if b == base => "base",
+                    b if b == pr => "pr",
+                    b => panic!("{name} ran {}", b.display()),
+                };
+                format!("{name} {side}")
+            })
+            .collect();
+        (out.status.code().unwrap_or(-1), runs, text)
     }
 }
 
@@ -101,7 +111,10 @@ const FIRST: [(&str, f64); 5] = [
     ("a2", 4.0),
     ("b2", 10.0),
 ];
-const ALL: [&str; 7] = ["w0", "a1", "b1", "a2", "b2", "a3", "b3"];
+/// Each run and the server it must use: the base for the warm-up and A.
+const ALL: [&str; 7] = [
+    "w0 base", "a1 base", "b1 pr", "a2 base", "b2 pr", "a3 base", "b3 pr",
+];
 
 #[test]
 fn a_p99_alarm_runs_one_more_pair_and_a_calm_one_clears_it() {

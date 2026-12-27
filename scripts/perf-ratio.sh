@@ -51,8 +51,9 @@ die() { echo "error: $*" >&2; exit 2; }
 for b in leep-server leep-land-bench leep-swarm leep-perf-compare; do
   [ -x "$pr/$b" ] || die "no $b in --pr $pr"
 done
-# For tests of this script only: a command run as `CMD NAME DIR` in place
-# of each server run, which writes that run's results to DIR.
+# For tests of this script only: a command run as `CMD NAME DIR BIN` in
+# place of each server run, which writes that run's results to DIR; BIN is
+# the directory of the server the run would start.
 fake_run=${LEEP_PERF_RUN_CMD:-}
 [ -n "$fake_run" ] || command -v psql >/dev/null || die "psql is required"
 out=${out:-$(mktemp -d)}
@@ -90,7 +91,7 @@ run() {
   local dir=$out/$name
   rm -rf "$dir"; mkdir -p "$dir/blobs"
   if [ -n "$fake_run" ]; then
-    $fake_run "$name" "$dir"
+    $fake_run "$name" "$dir" "$bin"
     return
   fi
   db=leep_perf_${name}_$$

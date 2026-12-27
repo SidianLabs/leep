@@ -386,6 +386,9 @@ struct Row {
     b: Vec<f64>,
     verdict: Verdict,
     shown: String,
+    /// Failed because some run does not report the value: no third pair
+    /// can clear that.
+    missing: bool,
 }
 
 /// Judge every check over the readings `get` gives for it: the warm-up
@@ -419,7 +422,9 @@ fn judge_one(c: &'static Check, [w, a, b]: [Vec<Option<f64>>; 3]) -> Row {
         let flat = |v: &[Option<f64>]| v.iter().flatten().copied().collect::<Vec<_>>();
         judge(c.rule, &flat(&a), &flat(&b))
     };
+    let missing = verdict == Verdict::Fail && shown.starts_with("reported by ");
     Row {
+        missing,
         check: c,
         warmup: w.into_iter().flatten().collect(),
         a: a.into_iter().flatten().collect(),
@@ -430,12 +435,13 @@ fn judge_one(c: &'static Check, [w, a, b]: [Vec<Option<f64>>; 3]) -> Row {
 }
 
 /// Whether a first pass's rows call for a third pair: some p99 alarmed and
-/// no other check failed (one that did fails the job at once).
+/// no other check failed (one that did fails the job at once, as does a
+/// p99 some run does not report, which no third pair can clear).
 fn measure_again(rows: &[Row]) -> bool {
-    let failed = |p99: bool| {
-        rows.iter().any(|r| {
-            r.verdict == Verdict::Fail && matches!(r.check.rule, Rule::EveryBAbove(_)) == p99
-        })
+    let alarm = |r: &Row| matches!(r.check.rule, Rule::EveryBAbove(_)) && !r.missing;
+    let failed = |want_alarm: bool| {
+        rows.iter()
+            .any(|r| r.verdict == Verdict::Fail && alarm(r) == want_alarm)
     };
     failed(true) && !failed(false)
 }
@@ -1155,6 +1161,34 @@ mod tests {
         assert!(!measure_again(&judge_readings(&TYPICAL[0], |_, a, b| (
             a, b
         ))));
+    }
+
+    #[test]
+    fn a_p99_missing_from_a_first_run_fails_at_once() {
+        let (_, alarmed, readings) = SLOW_RUNNERS[0];
+        let rows = judge_all(|c| match readings.iter().find(|r| r.0 == c.name) {
+            Some(&(name, a, b)) if name == alarmed => {
+                [vec![], vec![Some(a[0]), None], b.map(Some).to_vec()]
+            }
+            Some(&(_, a, b)) => [vec![], a.map(Some).to_vec(), b.map(Some).to_vec()],
+            None => [vec![], vec![None, None], vec![None, None]],
+        });
+        assert_eq!(failed(&rows), vec![alarmed]);
+        assert!(
+            !measure_again(&rows),
+            "a missing value asked for a third pair"
+        );
+        // Beside a real alarm too: the job fails now, with no extra pair.
+        let other = "land-bench land p99";
+        let rows = judge_all(|c| match readings.iter().find(|r| r.0 == c.name) {
+            Some(&(name, a, _)) if name == other => {
+                [vec![], a.map(Some).to_vec(), vec![Some(1e6), None]]
+            }
+            Some(&(_, a, b)) => [vec![], a.map(Some).to_vec(), b.map(Some).to_vec()],
+            None => [vec![], vec![None, None], vec![None, None]],
+        });
+        assert_eq!(failed(&rows), vec![other, alarmed]);
+        assert!(!measure_again(&rows));
     }
 
     #[test]

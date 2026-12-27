@@ -116,7 +116,7 @@ attempt's mean (median), down to 0.47.
 | Counts | lands not admitted, 409s, stalled agents, CAS losses, discarded pipelined attempts, reads shed by the servers | both B runs exceed `factor x max(A) + slack` (2x and a small slack) |
 | Work per land | statements per land (all 1.15, land pool 1.3) from `leep_meta_statements_total`, write bytes (1.1) and database bytes (1.15) per land, batch mean (2x) | mean(B) / mean(A) above the limit |
 | Throughput | lands/s, land bench and swarm | mean(B) / mean(A) below 0.7 |
-| p99 | land bench land and create; swarm land, create and sync | both B runs above 1.5 x the slower A run, and a third B run above 1.5 x the slowest of three A runs (below) |
+| p99 | land bench land and create; swarm land, create and sync | both B runs above 1.5 x the slower A run; then, after one more pair (below), all three B runs above 1.5 x the slowest of the three A runs |
 | Shown only | most connections in use, land and data pool | never; marked "report only (not judged)" |
 
 A count or ratio check whose two A runs differ by as much as it allows is
