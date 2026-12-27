@@ -97,9 +97,15 @@ ref defaults to `main`, so the ref goes on each call):
    merge lands on the review ref; a conflict is resolved with
    `leep_resolve_and_land` (below, "Merging into a review ref").
 6. `leep_checks_status` with `ref` and `rev` the review ref, then
-   `leep_review_request` with `rev` the landed id, `ref` the ref it is
+   `leep_review_request` with `rev` the review ref, `ref` the ref it is
    meant for and `reviewers`; `leep_review_inbox` shows requests waiting
    for this agent.
+7. Once the checks pass and the review is approved, `leep_land_squash`
+   with `ref` the review ref and a `message`: it lands the review ref on
+   `main` as one changeset with exactly the review ref's tree (below,
+   "Landing a review ref as one changeset"). When `main` has moved, the
+   server rebases it and the answer says so first; with `exact: true`
+   it refuses instead, and step 5 comes again.
 
 **A land ends the session.** Once a land puts the session's newest
 commit on its ref, the session is `landed`: other agents stop seeing its
@@ -149,6 +155,7 @@ moves") from the CLI. `leep_reflog` shows the moves.
 | `leep_commit_and_land` | `message`, `changes[]`, `base?`, `target_ref?`, `create_ref?`, `prompt?`, `tests?`, `request_id?`, `force?`; or `changeset` (with `force?`) alone | landed id, a conflict report, or `stopped` by the pre-flight check (below) |
 | `leep_resolve_and_land` | `conflict_id` (or `onto`), `resolutions[]` (`{path, content}` or `{path, delete: true}`, `executable?`), `message?`, `force?` | finishes a conflict report sending only the conflicting files; same result shape as `leep_commit_and_land`, pre-flight check included |
 | `leep_merge` | `ref`, `from?` (default `main`), `message?`, `request_id?` | brings `from` into the review ref `ref` on the server: `merged` (a merge of both heads, landed on `ref`), `fast_forward`, `unchanged`, or a conflict report that `leep_resolve_and_land` finishes as a merge |
+| `leep_land_squash` | `ref`, `message`, `target_ref?` (default `main`), `exact?`, `request_id?` | lands the review ref on the target as one changeset with exactly its tree: `landed` (with `rebased`), `nothing_to_land`, or a refusal or conflict that names the way on |
 | `leep_session_start` | `title`, `approach?`, `task_key?`, `scope?[]`, `claims?[]`, `target_ref?`, `base?` | declares (or updates) this agent's session (ADR 0095); a field left out keeps its declared value (`target_ref` is `main` for a new session), so calling it again after a land revives the session as it was: `session`, `created`, `agent_session` (the key; one is made when `LEEP_AGENT_SESSION` is unset, and later commits record it) and `others_nearby`, the other live sessions on or near the scope and claims |
 | `leep_who` | `path?`, `task_key?`, `principal?`, `all?`, `limit?` (default 20, max 200) | the sessions working on, above or below `path` (or of a task key or principal), newest first, each with principal, agent session, state (`active`, `idle`; with `all` also `landed`, `abandoned`, `expired`), scope, claims and touched paths |
 | `leep_overlaps` | – | everything overlapping this agent's session now, highest level first (ADR 0096): `{session, overlaps: [Notice]}`; an error before `leep_session_start` or a commit |
@@ -418,6 +425,39 @@ approved, as `leep_commit_and_land` does.
 `from` may be a private review ref (a name under `private/`, ADR 0130):
 those are refused by name before anything is made, since a merge would
 copy their work to a ref others can read.
+
+### Landing a review ref as one changeset: `leep_land_squash`
+
+`leep_land_squash` does what `leep land --squash --ref TARGET` does on the
+review ref, with no working copy, and makes the same changeset: it uses
+the CLI's own plan of the squash (`leep_cli::commands::squash_plan`),
+which reads only the server. The squash is made from the server's diff
+between the review ref's head and where the review ref left the target,
+with that place as its parent, so it holds the review ref's own changes
+and nothing of what came in from the target; it keeps the branch's
+`Co-Authored-By` trailers, and is stored with the claim that it holds the
+review ref's head (ADR 0129). The same refusals apply as in the CLI: a
+review ref that shares no history with the target, one the target already
+holds (`nothing_to_land`), one that merged the target in a way its own
+changes cannot be told apart, and one whose earlier squash the target
+holds in part.
+
+`exact` is false by default, as in the CLI: when the target has moved
+since the review ref left it, the server rebases the squash, and the
+answer's first line says `LANDED, REBASED` with the target's new head;
+the landed files are then not the ones the checks ran on. `exact: true`
+refuses instead. A conflict lands nothing and names the paths (at most
+50, with `conflict_count`); `leep_merge` brings the target into the
+review ref, and the squash is tried again after the checks.
+
+Where the target needs review, a refusal names the squash and sends the
+agent to a review request for the review ref (`leep_review_request`,
+`rev` the review ref, `ref` the target). An approval of the review ref
+holds for its squash when every changeset of the review ref is approved
+for the target (`leep review approve` of the request approves them all);
+then the same call lands the squash that was refused, and makes no new
+one, and a new squash (after an MCP server restart) lands too. Private
+review refs are refused by name, as `ref` or `target_ref`.
 
 ### Writing: `leep_commit_and_land`
 

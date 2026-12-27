@@ -119,7 +119,7 @@ impl AwaitingReview {
     }
 
     /// Whether `id` was refused for review on `target_ref`, and its key.
-    fn find(&self, id: ChangesetId, target_ref: &str) -> Option<&Changeset> {
+    pub(super) fn find(&self, id: ChangesetId, target_ref: &str) -> Option<&Changeset> {
         self.0
             .iter()
             .find(|a| a.id == id && a.target_ref == target_ref)
