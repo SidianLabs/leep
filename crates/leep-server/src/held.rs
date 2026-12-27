@@ -97,13 +97,15 @@ impl Holds {
         ended
     }
 
-    /// The thread itself was late, so the process (or the machine) may
-    /// have been stopped: figures that did not move meanwhile say nothing,
-    /// so every worker is watched again from `at`.
-    pub fn thread_late(&mut self, at: Duration) {
+    /// The thread's tick at `at` came `late`: the process (or the
+    /// machine) may have been stopped that long, and figures that did not
+    /// move while the thread did not run say nothing. So each hold in
+    /// progress is shortened by it, never past `at`: a stopped process gives
+    /// no hold, and a real one loses only the time in doubt.
+    pub fn thread_late(&mut self, at: Duration, late: Duration) {
         for worker in &mut self.workers {
-            if worker.since.is_some() {
-                worker.since = Some(at);
+            if let Some(since) = worker.since {
+                worker.since = Some((since + late).min(at));
             }
         }
     }
@@ -186,16 +188,40 @@ mod tests {
         assert_eq!(h.sample(ms(1_000), 0, f(2, 900)), None);
     }
 
+    /// The ticks of a worker held from 0 until it moves at `end`, with the
+    /// thread's tick due at `due` coming `late`.
+    fn held_with_a_late_thread(end: u64, due: u64, late: u64) -> Option<Hold> {
+        let mut h = Holds::new(1);
+        let mut ended = None;
+        let mut t = 0;
+        while t < end {
+            if t == due {
+                t += late;
+                h.thread_late(ms(t), ms(late));
+            }
+            ended = ended.or(h.sample(ms(t), 0, f(2, 0)));
+            t += 100;
+        }
+        ended.or(h.sample(ms(t), 0, f(2, t)))
+    }
+
     #[test]
-    fn a_late_thread_restarts_the_watch() {
+    fn a_late_thread_takes_only_its_lateness_off_a_hold() {
+        // Held 1.65 s, the thread 150 ms late in the middle: about 1.5 s.
+        let hold = held_with_a_late_thread(1_650, 900, 150).unwrap();
+        assert_eq!((hold.start, hold.end), (ms(150), ms(1_650)));
+        assert_eq!(hold.length(), ms(1_500));
+    }
+
+    #[test]
+    fn a_stopped_process_is_no_hold() {
+        // An active worker whose figures did not move while the whole
+        // process was stopped 3 s.
+        assert_eq!(held_with_a_late_thread(3_400, 300, 3_000), None);
         let mut h = Holds::new(1);
         h.sample(ms(0), 0, f(2, 0));
-        h.sample(ms(100), 0, f(2, 50));
-        // The process was stopped 5 s; the figures did not move meanwhile.
-        h.thread_late(ms(5_200));
-        assert_eq!(h.sample(ms(5_200), 0, f(2, 50)), None);
-        assert_eq!(h.longest(ms(5_200)), Duration::ZERO);
-        assert_eq!(h.sample(ms(5_300), 0, f(2, 5_100)), None);
+        h.thread_late(ms(3_200), ms(3_000));
+        assert_eq!(h.longest(ms(3_200)), ms(200));
     }
 
     #[test]

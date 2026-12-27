@@ -304,9 +304,7 @@ fn watch_thread(s: &Arc<Shared>, m: &tokio::runtime::RuntimeMetrics, mut holds: 
         s.ring_late[i].store(late, Ordering::Relaxed);
         s.written.store(n + 1, Ordering::Release);
         let at = Duration::from_nanos(at);
-        if late >= nanos(TICK) {
-            holds.thread_late(at);
-        }
+        holds.thread_late(at, Duration::from_nanos(late));
         for w in 0..holds.workers() {
             let now = Figures {
                 park_unpark: m.worker_park_unpark_count(w),
@@ -315,6 +313,8 @@ fn watch_thread(s: &Arc<Shared>, m: &tokio::runtime::RuntimeMetrics, mut holds: 
             if let Some(hold) = holds.sample(at, w, now) {
                 let n = s.holds_written.load(Ordering::Relaxed);
                 let i = (n % HOLD_RING as u64) as usize;
+                // As for the ticks' ring above.
+                fence(Ordering::Release);
                 s.hold_worker[i].store(w as u64, Ordering::Relaxed);
                 s.hold_start[i].store(nanos(hold.start), Ordering::Relaxed);
                 s.hold_end[i].store(nanos(hold.end), Ordering::Relaxed);
