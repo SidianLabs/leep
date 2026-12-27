@@ -2744,6 +2744,9 @@ pub enum Gateway {
     /// Answer every request with this page, as while the server is stopped
     /// (502, 503, 530) or as a login page (200).
     Page(GatewayPage),
+    /// Answer `GET /v1/blobs/{hash}` with this page and pass the rest on,
+    /// as a proxy that routes only some paths.
+    BlobsPage(GatewayPage),
     /// Pass requests on; carry out the next `POST /v1/land` but answer it
     /// with this page, and every request after it (the server stopped
     /// right after the land).
@@ -2878,6 +2881,13 @@ async fn gateway(
     match g {
         None => next.run(req).await,
         Some(Gateway::Page(p)) => gateway_page(&p, id),
+        Some(Gateway::BlobsPage(p))
+            if req.method() == axum::http::Method::GET
+                && req.uri().path().starts_with("/v1/blobs/") =>
+        {
+            gateway_page(&p, id)
+        }
+        Some(Gateway::BlobsPage(_)) => next.run(req).await,
         Some(Gateway::ReadyNotRouted(p)) if req.uri().path() == "/v1/ready" => gateway_page(&p, id),
         Some(Gateway::ReadyNotRouted(_)) => next.run(req).await,
         Some(Gateway::LandPage(p)) if land => gateway_page(&p, id),

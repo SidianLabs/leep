@@ -2187,7 +2187,7 @@ fn five_file_move(mock: &Mock) -> (leep_core::ChangesetId, leep_core::ChangesetI
 /// read it, or a cache that cannot be written, names neither blob nor file.
 #[test]
 fn only_a_blobs_own_failure_names_its_file() {
-    for case in ["404", "mismatch", "403", "cache"] {
+    for case in ["404", "mismatch", "403", "gateway 404", "cache"] {
         let mock = Mock::start();
         let (wc_dir, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let (from, to) = five_file_move(&mock);
@@ -2203,6 +2203,12 @@ fn only_a_blobs_own_failure_names_its_file() {
             }
             "403" => {
                 mock.data.lock().unwrap().forbid_blobs.insert(c2);
+            }
+            // A proxy's own JSON 404, not leep-server's: no blob is blamed.
+            "gateway 404" => {
+                mock.data.lock().unwrap().gateway = Some(common::Gateway::BlobsPage(
+                    common::GatewayPage::json(404, r#"{"error":"no route"}"#),
+                ));
             }
             _ => {
                 #[cfg(unix)]
