@@ -277,8 +277,9 @@ the request's fence read. The invariant GC now relies on is therefore
     fence > request timeout + statement timeout + clock skew
 
 with the statement term on Postgres only (on SQLite a write can outlast its
-request too, but a collect cannot mark while one does: see "SQLite writes that
-outlast their request" below). With the defaults that is 5m + 5m 5s + skew, so the
+request too, but a collect cannot mark while one does, except a lone statement,
+which stores no changeset: see "SQLite writes that outlast their request"
+below). With the defaults that is 5m + 5m 5s + skew, so the
 default `--fence` is now **15m** (it was 10m, which held only for statements
 that finish within the request). `gc` evaluates the invariant with the
 `--request-timeout` and `--meta-statement-timeout` it is given (the flags are
@@ -375,17 +376,23 @@ The statement bound above took SQLite statements to end with their request.
 They do not quite: a statement handed to its connection's thread runs on when
 the request ends, and since ADR 0151 a create's rows are written by a commit
 that several requests share, which runs apart from them all. The invariant
-needs no term for this, for two reasons.
+needs no term for this, for three reasons.
 
 - A shared commit leaves out the writes whose requests have ended, once it has
   the write lock, on every try. So a write that waits, for a turn, a
   connection or the lock, however long, is not made after its request ended.
-- What is left is a transaction that already had the lock when its request
-  ended. A collect takes its lease (above) before it reads the clock and
-  marks, and the lease is a row of the same database. If the transaction had
-  the lock first, the lease is written, and the mark begins, only after it
-  ended: the mark reads its rows, and no blob they name is deleted. If the
-  lease came first, the transaction began within the request timeout of the
-  request's fence read, so that read came less than a request timeout before
-  the collect started. What the collect may delete was condemned a whole
-  fence before that, so the request saw it and was refused.
+- A transaction may already have had the lock when its request ended. A
+  collect takes its lease (above) before it reads the clock and marks, and the
+  lease is a row of the same database. If the transaction had the lock first,
+  the lease is written, and the mark begins, only after it ended: the mark
+  reads its rows, and no blob they name is deleted. If the lease came first,
+  the transaction began within the request timeout of the request's fence
+  read, so that read came less than a request timeout before the collect
+  started. What the collect may delete was condemned a whole fence before
+  that, so the request saw it and was refused.
+- A lone statement, which commits by itself (`cas_derived` is one), may still
+  wait for SQLite's lock when its request ends, and is made if it gets the
+  lock. SQLite gives up after 30 s, so it writes at most about that long after
+  its request ended. `gc` wants a fence longer than the request timeout by its
+  one minute for clock skew, which covers the wait and leaves the clocks half
+  of it. No lone statement stores a changeset.

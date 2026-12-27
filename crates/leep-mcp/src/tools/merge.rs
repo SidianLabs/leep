@@ -27,10 +27,6 @@ const MAX_TRIES: usize = 3;
 /// reach a ref others can read, nor theirs one, through a merge.
 pub(super) const PRIVATE_PREFIX: &str = "private/";
 
-/// Clean paths a merge's conflict report lists; the rest are counted. A
-/// merge of the default ref brings in everyone's work.
-const MAX_CLEAN_LISTED: usize = 200;
-
 /// What a conflicted merge keeps for its resolution, beyond what every
 /// remembered conflict keeps.
 #[derive(Clone)]
@@ -338,10 +334,7 @@ impl Server {
     ) -> ToolResult {
         let from = m.from.clone();
         let id = self.remember_merge_conflict(target, ours, theirs, conflicts, clean, request, m);
-        let (items, found, mut clean_paths) =
-            self.conflict_items(conflicts, clean, ours, theirs)?;
-        let clean_count = clean_paths.len();
-        clean_paths.truncate(MAX_CLEAN_LISTED);
+        let report = self.conflict_items(conflicts, clean, ours, theirs)?;
         let sides = format!(
             "`ours` (and `<<<<<<< ours`) is {target} as it is now, at {}; `theirs` (and \
              `>>>>>>> theirs`) is {from}, at {}; `base` (`||||||| original`) is the version \
@@ -372,17 +365,23 @@ impl Server {
             "from": from,
             "onto": ours.to_string(),
             "theirs": theirs.to_string(),
-            "conflicts": items,
-            "clean_paths": clean_paths,
+            "conflicts": report.items,
+            "clean_paths": report.clean_paths,
             "sides": sides,
-            "guidance": guidance,
         });
-        if clean_count > MAX_CLEAN_LISTED {
-            v["clean_count"] = json!(clean_count);
+        let cli = format!(
+            "in a new directory, `leep init DIR`, then in it `leep switch {target}` and `leep \
+             merge {theirs}`, edit each file with conflict markers, `leep resolve PATH`, `leep \
+             commit -m MESSAGE` and `leep land`"
+        );
+        if let Some(more) = report.limits_said(&mut v, conflicts.len(), self.report_limits, &cli) {
+            guidance = format!("{guidance} {more}");
         }
-        let mut out = ToolOutput::json(v).with_item(super::hidden::notice(&found));
+        v["guidance"] = json!(guidance);
+        let found = &report.found;
+        let mut out = ToolOutput::json(v).with_item(report.notice());
         if let (Some(s), false) = (out.structured.as_mut(), found.is_empty()) {
-            s["hidden"] = json!(super::hidden::notice_lines(&found));
+            s["hidden"] = json!(super::hidden::notice_lines(found));
         }
         out.is_error = true;
         out.text = format!("NOT MERGED: conflicts with {from}. {sides}\n{}", out.text);

@@ -183,11 +183,12 @@ pub struct Args {
     pub max_rss_slope_mib_h: Option<f64>,
     /// Fail when the server's RSS at the end of the run exceeds what its
     /// bounded parts may take by more than this many MiB. The bounds are
-    /// every derive cache's limit and the derived segment indexes, from the
-    /// server's gauges, plus `--cache-mib`, the 64 MiB pack cache and the
-    /// 64 MiB of freed memory the server's malloc trim leaves. The allowance
-    /// covers the rest: request bodies, connections, the pack index, and
-    /// what grows with history until its entry bounds fill. Hour-long runs
+    /// every derive cache's limit and the derived segment indexes (as far as
+    /// `--max-index-kib-per-land` lets them grow), from the server's gauges,
+    /// plus `--cache-mib`, the 64 MiB pack cache and the 64 MiB of freed
+    /// memory the server's malloc trim leaves. The allowance covers the
+    /// rest: request bodies, connections, the pack index, and what grows
+    /// with history until its entry bounds fill. Hour-long runs
     /// with the trim on ended 20 MiB under (default caches) to 270 MiB over
     /// (`--derive-cache-mib 64`).
     #[arg(long, default_value_t = 384.0)]
@@ -212,9 +213,23 @@ pub struct Args {
     /// with history (OPERATIONS, "Soak tests").
     #[arg(long, default_value_t = 160.0)]
     pub max_held_mib_h: f64,
-    /// Shortest second half (seconds) over which `--max-held-mib-h` is
-    /// judged: in a shorter run the caches bounded by entries are still
-    /// filling fast (a 30-minute run reads about 200 MiB/h).
+    /// Fail when what the server holds of its derived segments, a part of
+    /// that memory, grows by more than this many KiB per acknowledged land
+    /// over the second half. It grows with the repository by design, 2.1 in
+    /// an hour-long run; more says that rows take more memory, or that
+    /// segments are kept too long.
+    #[arg(long, default_value_t = 3.0)]
+    pub max_index_kib_per_land: f64,
+    /// Fail when the rest of it grows faster than this many MiB per hour
+    /// over the second half: a smaller leak shows once what grows by design
+    /// is taken out. Three hour-long runs at 50 agents, 3.7 lands a second,
+    /// read 77 to 93.
+    #[arg(long, default_value_t = 120.0)]
+    pub max_held_rest_mib_h: f64,
+    /// Shortest second half (seconds) over which `--max-held-mib-h` and
+    /// `--max-held-rest-mib-h` are judged: in a shorter run the caches
+    /// bounded by entries are still filling fast (a 30-minute run reads about
+    /// 200 MiB/h).
     #[arg(long, default_value_t = 1800)]
     pub held_slope_min_window_secs: u64,
     /// Fail when `leep_blob_store_size_ratio` (blob store bytes over the

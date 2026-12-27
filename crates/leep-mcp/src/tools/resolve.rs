@@ -19,6 +19,40 @@ use leep_core::api::FEATURE_LAND_CLEAN_BLOBS;
 /// Conflicts remembered per MCP process; the oldest is forgotten first.
 const MAX_REMEMBERED: usize = 64;
 
+/// Each conflict's sides in words: size, kind when not a regular file, or
+/// deleted.
+fn shapes(conflicts: &[Conflict]) -> BTreeMap<RepoPath, String> {
+    let side = |name: &str, f: &Option<leep_core::api::FileInfo>| match f {
+        None => format!("{name} deleted"),
+        Some(f) if f.kind == FileKind::Regular => format!("{name} {} bytes", f.size),
+        Some(f) => format!("{name} {} bytes, {:?}", f.size, f.kind).to_lowercase(),
+    };
+    // A deleting side that moved the file says where, escaped as the path
+    // is, so a path named only here is not resolved as a plain delete.
+    let gone =
+        |name: &str, c: &Conflict, f: &Option<leep_core::api::FileInfo>| match (f, &c.renamed) {
+            (None, Some(r)) => {
+                format!("{name} moved to {}", leep_cli::fmt::one_line(r.to.as_str()))
+            }
+            _ => side(name, f),
+        };
+    conflicts
+        .iter()
+        .map(|c| {
+            let base = match &c.base {
+                None => "no base".to_string(),
+                b => side("base", b),
+            };
+            let words = format!(
+                "{base}, {}, {}",
+                gone("ours", c, &c.ours),
+                gone("theirs", c, &c.theirs)
+            );
+            (c.path.clone(), words)
+        })
+        .collect()
+}
+
 /// What a conflict report left to finish: everything but the conflicting
 /// paths' content.
 #[derive(Clone)]
@@ -33,6 +67,9 @@ pub(crate) struct PendingConflict {
     /// Each conflicting path, with the kind the agent's side had (else the
     /// ref's), kept when a resolution does not set `executable`.
     pub conflicts: BTreeMap<RepoPath, Option<FileKind>>,
+    /// Each conflicting path's sides, as the refusal that names the paths
+    /// still unresolved shows them (`base 120 bytes, ours deleted, ...`).
+    pub shapes: BTreeMap<RepoPath, String>,
     /// The request the land belongs to; it keeps naming the land, so a
     /// resolution lands at most once (ADR 0057).
     pub request_id: String,
@@ -122,6 +159,7 @@ impl Server {
                     (c.path.clone(), kind)
                 })
                 .collect(),
+            shapes: shapes(conflicts),
             request_id: request_id.to_string(),
             create,
             merge: None,
@@ -155,11 +193,55 @@ impl Server {
                     (c.path.clone(), kind)
                 })
                 .collect(),
+            shapes: shapes(conflicts),
             request_id: request_id.to_string(),
             create: false,
             merge: Some(m),
         });
         id
+    }
+
+    /// The refusal for resolutions that leave conflicting paths out: the
+    /// first of them in path order, as many as a report names, with their
+    /// sides, and the count of the rest. Resolving these and calling again
+    /// names the next ones, so a report that named only some is finished
+    /// without resolving anything blind.
+    fn unresolved(&self, pending: &PendingConflict, seen: &BTreeSet<RepoPath>) -> ToolError {
+        let open: Vec<&RepoPath> = pending
+            .conflicts
+            .keys()
+            .filter(|p| !seen.contains(*p))
+            .collect();
+        let named = self.report_limits.named.max(1);
+        let mut out = format!(
+            "nothing was landed: resolutions must give the content (or delete:true) of every \
+             conflicting path; {} of the {} have none yet",
+            open.len(),
+            pending.conflicts.len()
+        );
+        if open.len() > named {
+            out.push_str(&format!(", the first {named} in path order:"));
+        } else {
+            out.push(':');
+        }
+        for p in open.iter().take(named) {
+            let shape = pending.shapes.get(*p).map(String::as_str).unwrap_or("");
+            out.push_str(&format!(
+                "\n- {} ({shape})",
+                leep_cli::fmt::one_line(p.as_str())
+            ));
+        }
+        if open.len() > named {
+            out.push_str(&format!(
+                "\nand {} more. Call leep_resolve_and_land again with every resolution so far \
+                 and these: it lands, or names the next ones. Read a side with leep_read_file \
+                 (`ours` at `onto`, `theirs` at the conflict's changeset); a side that moved the \
+                 file is read at the path it moved to, and its edit carried there before the old \
+                 path is resolved with delete:true.",
+                open.len() - named
+            ));
+        }
+        ToolError(out)
     }
 
     fn find_conflict(&self, a: &Args) -> Result<PendingConflict, ToolError> {
@@ -284,9 +366,7 @@ impl Server {
         // clashes with the head alone, while the stack merges as a whole)
         // needs nothing resolved: landing `clean` is the answer.
         if a.resolutions.is_empty() && !pending.conflicts.is_empty() {
-            return Err(ToolError::new(
-                "resolutions must give the content (or delete:true) of each conflicting path",
-            ));
+            return Err(self.unresolved(&pending, &BTreeSet::new()));
         }
         let mut changes = pending.clean.clone();
         let mut blobs: BTreeMap<Hash, Vec<u8>> = BTreeMap::new();
@@ -337,17 +417,8 @@ impl Server {
             };
             changes.insert(path, change);
         }
-        let missing: Vec<String> = pending
-            .conflicts
-            .keys()
-            .filter(|p| !seen.contains(*p))
-            .map(|p| p.to_string())
-            .collect();
-        if !missing.is_empty() {
-            return Err(ToolError(format!(
-                "nothing was landed: resolutions must cover every conflicting path; missing: {}",
-                missing.join(", ")
-            )));
+        if pending.conflicts.keys().any(|p| !seen.contains(p)) {
+            return Err(self.unresolved(&pending, &seen));
         }
         // A merge is made even when every path is as `onto` has it: it
         // records that `from` is merged.

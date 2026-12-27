@@ -3871,10 +3871,11 @@ mod path_history {
         let want = node_rows(&serial).await;
         let r = repo().with_derive_jobs(4);
         assert_eq!(wide_deep_history(&r).await, tip);
-        for ms in [5, 20, 80, 160] {
+        for ms in (1..20).chain([80, 160]) {
             let limit = std::time::Duration::from_millis(ms);
             let _ = tokio::time::timeout(limit, derived::derive::<HistoryTree>(&r, tip)).await;
             assert!(r.staged_values.lock().unwrap().is_empty());
+            nothing_staged(&r).await;
         }
         assert!(
             node_rows(&r).await.len() < want.len(),
@@ -3882,6 +3883,22 @@ mod path_history {
         );
         derived::derive::<HistoryTree>(&r, tip).await.unwrap();
         assert_eq!(node_rows(&r).await, want);
+    }
+
+    /// Waits until the tasks of dropped derivations, which end in the
+    /// background, have forgotten the history nodes they staged.
+    async fn nothing_staged(r: &Repo) {
+        let left = || {
+            let s = r.history_staged.lock().unwrap();
+            (s.nodes.len(), s.by_row.len())
+        };
+        for _ in 0..500 {
+            if left() == (0, 0) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("still staged: {:?} (nodes, rows)", left());
     }
 
     /// The bytes the same history would take in whole rows of 32-byte ids
@@ -4665,7 +4682,7 @@ mod warm {
 
     use leep_core::MetaStore;
 
-    use leep_testkit::{FaultPlan, FaultyMetaStore};
+    use leep_testkit::{Fault, FaultPlan, FaultyMetaStore, Op};
 
     use super::*;
     use crate::derived::{self, DerivedKind, HistoryTree};
@@ -4818,6 +4835,137 @@ mod warm {
             .list_derived(K::NAME, None, usize::MAX)
             .await
             .unwrap()
+    }
+
+    /// A write of staged rows that panics takes the derivation with it, and
+    /// leaves nothing that a later one would take for stored.
+    #[tokio::test]
+    async fn a_panic_in_a_staged_write_leaves_nothing_staged() {
+        async fn after_a_panic<K: DerivedKind>(names: usize) {
+            let plan = FaultPlan::new(7);
+            let blobs = Arc::new(MemoryBlobStore::new());
+            let meta = Arc::new(FaultyMetaStore::new(
+                Arc::new(MemoryMetaStore::new()),
+                plan.clone(),
+            ));
+            let first = Repo::new(blobs.clone(), meta.clone());
+            let mut tip = commit(&first, &[], &[("a/b", Some("0"))], "c").await;
+            for n in 1..40 {
+                let text = n.to_string();
+                tip = commit(&first, &[tip], &[("a/b", Some(&text))], "c").await;
+            }
+            // With the rows of the kinds it reads stored, a derivation
+            // writes its own staged rows alone.
+            derived::derive::<K>(&first, tip).await.unwrap();
+            for kind in [
+                K::NAME,
+                derived::LOG_FILTER_NAME_KIND,
+                derived::HISTORY_NODE_KIND,
+            ] {
+                meta.delete_derived_kind(kind).await.unwrap();
+            }
+
+            let r = Repo::new(blobs, meta);
+            plan.rate(&[Op::PutDerived], 1000, Fault::Panic);
+            let task = {
+                let r = r.clone();
+                tokio::spawn(async move { derived::derive::<K>(&r, tip).await })
+            };
+            assert!(task.await.unwrap_err().is_panic(), "{}", K::NAME);
+            plan.clear();
+            // The lock is free once the last task is gone.
+            drop(r.derive_lock(K::NAME).lock().await);
+            assert_eq!(r.history_staged.lock().unwrap().nodes.len(), 0);
+            assert!(r.staged_values.lock().unwrap().is_empty(), "{}", K::NAME);
+            derived::derive::<K>(&r, tip).await.unwrap();
+            assert_eq!(rows_of::<K>(&r).await.len(), 40, "{}", K::NAME);
+            let stored = r
+                .meta()
+                .list_derived(derived::LOG_FILTER_NAME_KIND, None, usize::MAX)
+                .await;
+            assert_eq!(stored.unwrap().len(), names, "{}", K::NAME);
+        }
+        after_a_panic::<derived::LogFilterIndex>(1).await;
+        after_a_panic::<HistoryTree>(0).await;
+    }
+
+    /// The next derivation of a kind starts when every task of a dropped one
+    /// that derives is gone, with what it staged.
+    #[tokio::test(start_paused = true)]
+    async fn a_dropped_derivation_holds_its_lock_until_its_tasks_end() {
+        let plan = FaultPlan::new(3);
+        let blobs = Arc::new(MemoryBlobStore::new());
+        let meta = Arc::new(FaultyMetaStore::new(
+            Arc::new(MemoryMetaStore::new()),
+            plan.clone(),
+        ));
+        let r = Repo::new(blobs.clone(), meta.clone());
+        let mut tip = commit(&r, &[], &[("a", Some("0"))], "c").await;
+        for n in 1..10 {
+            tip = commit(&r, &[tip], &[("a", Some(&n.to_string()))], "c").await;
+        }
+        // Its caches are empty, so its tasks read the store, and wait.
+        let r = Repo::new(blobs, meta);
+        plan.rate(Op::META, 1000, Fault::Delay(Duration::from_millis(2)));
+        let mut held = 0;
+        for ms in (5..1000).step_by(4) {
+            let derive = derived::derive::<HistoryTree>(&r, tip);
+            let cut = tokio::time::timeout(Duration::from_millis(ms), derive).await;
+            if cut.is_ok() {
+                break;
+            }
+            let lock = r.derive_lock(HistoryTree::NAME);
+            // This runtime has one thread: no task has ended yet.
+            held += lock.try_lock().is_err() as u32;
+            let free = tokio::time::timeout(Duration::from_secs(5), lock.lock()).await;
+            assert!(free.is_ok(), "never given back");
+            let staged = r.history_staged.lock().unwrap().nodes.len();
+            assert_eq!(staged, 0, "after {ms} ms");
+        }
+        assert!(held > 0, "no derivation was dropped with a task running");
+    }
+
+    /// The name of an author is stored although the first derivation to meet
+    /// it was dropped midway: that one marked it as written.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_dropped_derivation_loses_no_author_name() {
+        let plan = FaultPlan::new(5);
+        let r = Repo::new(
+            Arc::new(MemoryBlobStore::new()),
+            Arc::new(FaultyMetaStore::new(
+                Arc::new(MemoryMetaStore::new()),
+                plan.clone(),
+            )),
+        )
+        .with_derive_jobs(4);
+        let mut tip: Option<ChangesetId> = None;
+        for n in 0..300 {
+            let cs = Changeset {
+                parents: tip.into_iter().collect(),
+                author: format!("author {n}"),
+                timestamp: n,
+                message: String::new(),
+                changes: Default::default(),
+                extra: Default::default(),
+            };
+            tip = Some(r.create_changeset(cs).await.unwrap());
+        }
+        // So that a task waits often, and is dropped at a wait.
+        plan.jitter(16);
+        for ms in (5..400).step_by(10) {
+            let limit = std::time::Duration::from_millis(ms);
+            let derive = derived::derive::<derived::LogFilterIndex>(&r, tip.unwrap());
+            let _ = tokio::time::timeout(limit, derive).await;
+        }
+        derived::derive::<derived::LogFilterIndex>(&r, tip.unwrap())
+            .await
+            .unwrap();
+        let names = r
+            .meta()
+            .list_derived(derived::LOG_FILTER_NAME_KIND, None, usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(names.len(), 300);
     }
 
     /// Several heads derive as one range: each changeset once, and the same

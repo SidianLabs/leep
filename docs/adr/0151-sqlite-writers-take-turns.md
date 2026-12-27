@@ -67,5 +67,8 @@ rows are there.
   difference that showed.
 - A caller that goes away before its commit has the lock writes nothing.
   One that goes away after may find the rows stored, as on Postgres.
+- A runtime that shuts down during a shared commit answers its writes with
+  "the SQLite writer stopped", though the commit may still store them. That
+  is safe because they are upserts: made again, they store the same rows.
 - Reads never wait for a turn.
 - `leep_meta_sqlite_joined_writes` counts the writes of each such commit.
