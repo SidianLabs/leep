@@ -36,6 +36,9 @@ metrics-exporter-prometheus.workspace = true
 axum = "0.8"
 http-body = "1"
 http-body-util = "0.1"
+# Compressed JSON answers on named routes (src/compress.rs, ADR 0149).
+zstd.workspace = true
+flate2.workspace = true
 # Serving connections with timeouts and a cap (src/conn.rs).
 hyper = { version = "1", features = ["server", "http1", "http2"] }
 hyper-util = { version = "0.1", features = ["server-auto", "tokio", "http1", "http2"] }

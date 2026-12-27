@@ -836,7 +836,7 @@ impl Client {
     /// the server answers that its index is behind, for at most
     /// `LEEP_INDEX_WAIT` in all.
     fn indexed<T: DeserializeOwned>(&self, make: impl Fn() -> RequestBuilder) -> Result<T> {
-        self.indexed_send(make)?.json::<T>().map_err(bad_response)
+        read_json(self.indexed_send(make)?)
     }
 
     /// [`Client::indexed`], answering the response itself, for callers
@@ -1275,7 +1275,7 @@ impl Client {
 
     fn json<T: DeserializeOwned>(&self, req: RequestBuilder) -> Result<T> {
         let resp = self.send(req)?;
-        resp.json::<T>().map_err(bad_response)
+        read_json(resp)
     }
 
     /// The features `GET /v1/ready` advertises in a ready document, from a
@@ -1425,11 +1425,8 @@ impl Client {
             .body(body);
         match self.send(req) {
             Ok(resp) => {
-                let r: BlobUploadResponse = resp.json().map_err(|e| {
-                    CliError::server(format!(
-                        "the answer to a blob batch did not parse: {}",
-                        leep_core::redact::text(&e.to_string())
-                    ))
+                let r: BlobUploadResponse = read_json(resp).map_err(|e| {
+                    CliError::server(format!("the answer to a blob batch did not parse: {e}"))
                 })?;
                 Ok(BatchPut::Stored(r.stored))
             }
@@ -1714,7 +1711,7 @@ impl Client {
         if !status.is_success() {
             return Err(format!("it answered HTTP {}", status.as_u16()));
         }
-        resp.json::<ChangesetInfo>()
+        read_json::<ChangesetInfo>(resp)
             .map_err(|_| "it did not answer as a Leep server with this base".to_string())
     }
 
@@ -1993,8 +1990,8 @@ impl Client {
             .timeout(wait + NOTICE_TIMEOUT);
         let resp = self.send_once(req)?;
         match resp.status() {
-            StatusCode::OK => Ok(EventsRead::Page(resp.json().map_err(bad_response)?)),
-            StatusCode::GONE => Ok(EventsRead::Expired(resp.json().map_err(bad_response)?)),
+            StatusCode::OK => Ok(EventsRead::Page(read_json(resp)?)),
+            StatusCode::GONE => Ok(EventsRead::Expired(read_json(resp)?)),
             _ => Err(self.error_from(resp)),
         }
     }
@@ -2062,7 +2059,7 @@ impl Client {
         if !resp.status().is_success() {
             return Err(self.error_from(resp));
         }
-        resp.json().map_err(bad_response)
+        read_json(resp)
     }
 
     /// `GET /v1/notes/{id}`.
@@ -2213,7 +2210,7 @@ impl Client {
             ),
         )?;
         if resp.status().is_success() || resp.status() == StatusCode::CONFLICT {
-            return resp.json().map_err(bad_response);
+            return read_json(resp);
         }
         Err(self.error_from(resp))
     }
@@ -2447,7 +2444,7 @@ impl Client {
                 .query(&params)
         })?;
         let id = resolved_of(&resp);
-        Ok((resp.json::<T>().map_err(bad_response)?, id))
+        Ok((read_json::<T>(resp)?, id))
     }
 
     /// Up to `want` log entries, following page cursors past the server's
@@ -2711,7 +2708,7 @@ impl Client {
         if !resp.status().is_success() {
             return Err(self.error_from(resp));
         }
-        resp.json::<T>().map_err(bad_response)
+        read_json(resp)
     }
 
     pub fn blame(&self, id: &ChangesetId, path: &str) -> Result<BlameResponse> {
@@ -3278,10 +3275,50 @@ fn small_read(req: &reqwest::blocking::Request) -> bool {
     }
 }
 
-/// An answer that does not decode: a version mismatch or a broken proxy, so
-/// running the command again will not help.
-fn bad_response(e: reqwest::Error) -> CliError {
-    bad_answer(e)
+/// Most bytes of one JSON answer the client reads, counted unpacked: a
+/// named route's answer may come compressed (ADR 0149), and a small packed
+/// answer must not fill memory. Far above any answer a server sends.
+pub const MAX_JSON_ANSWER: u64 = 1 << 30;
+
+/// A JSON answer decoded as it is read, refused past [`MAX_JSON_ANSWER`]
+/// unpacked bytes.
+fn read_json<T: DeserializeOwned>(resp: Response) -> Result<T> {
+    read_json_within(resp, MAX_JSON_ANSWER)
+}
+
+/// [`read_json`] with the limit `max`.
+fn read_json_within<T: DeserializeOwned>(resp: Response, max: u64) -> Result<T> {
+    let mut capped = Capped {
+        inner: resp,
+        left: max,
+        over: false,
+    };
+    let parsed = serde_json::from_reader(std::io::BufReader::with_capacity(64 << 10, &mut capped));
+    if capped.over {
+        return Err(bad_answer(format_args!(
+            "the answer is larger than {max} bytes unpacked"
+        )));
+    }
+    parsed.map_err(bad_answer)
+}
+
+/// A reader that fails once more than `left` bytes come.
+struct Capped<R> {
+    inner: R,
+    left: u64,
+    over: bool,
+}
+
+impl<R: std::io::Read> std::io::Read for Capped<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n as u64 > self.left {
+            self.over = true;
+            return Err(std::io::Error::other("answer over its limit"));
+        }
+        self.left -= n as u64;
+        Ok(n)
+    }
 }
 
 /// An answer that does not decode as what was asked for.
@@ -5811,5 +5848,104 @@ mod tests {
         assert_eq!(e.kind(), ErrorKind::Server);
         assert_eq!(e.refused(), None);
         assert_eq!(e.retry_after_ms(), None);
+    }
+
+    /// One answer of `head` (its header lines) and `body`; the request's
+    /// head comes back on the channel.
+    fn serve_bytes(head: String, body: Vec<u8>) -> (String, std::sync::mpsc::Receiver<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let mut got = Vec::new();
+            while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = conn.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                got.extend_from_slice(&buf[..n]);
+            }
+            let _ = tx.send(String::from_utf8_lossy(&got).to_lowercase());
+            let _ = conn.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\n{head}content-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len()
+                )
+                .as_bytes(),
+            );
+            let _ = conn.write_all(&body);
+        });
+        (url, rx)
+    }
+
+    /// `[` and `n` spaces and `]`, packed as `coding` names, without the
+    /// whole of it in memory.
+    fn packed_spaces(coding: &str, n: usize) -> Vec<u8> {
+        fn fill(w: &mut dyn Write, n: usize) {
+            let chunk = vec![b' '; 1 << 20];
+            w.write_all(b"[").unwrap();
+            for _ in 0..n / chunk.len() {
+                w.write_all(&chunk).unwrap();
+            }
+            w.write_all(b"]").unwrap();
+        }
+        if coding == "zstd" {
+            let mut w = zstd::Encoder::new(Vec::new(), 1).unwrap();
+            fill(&mut w, n);
+            w.finish().unwrap()
+        } else {
+            let mut w = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            fill(&mut w, n);
+            w.finish().unwrap()
+        }
+    }
+
+    /// A client asks for both codings (ADR 0149), and an answer that
+    /// unpacks to far more than its limit is refused at the limit, read as
+    /// it comes: a small packed answer cannot fill memory.
+    #[test]
+    fn a_packed_answer_counts_its_unpacked_bytes() {
+        for coding in ["zstd", "gzip"] {
+            let body = packed_spaces(coding, 256 << 20);
+            assert!(body.len() * 100 < 256 << 20, "{coding}: {}", body.len());
+            let (url, rx) = serve_bytes(
+                format!("content-type: application/json\r\ncontent-encoding: {coding}\r\n"),
+                body,
+            );
+            let c = Client::new(&url);
+            let resp = c.send(c.http.get(c.url("/v1/refs"))).unwrap();
+            let asked = rx.recv().unwrap();
+            assert!(asked.contains("accept-encoding:"), "{asked}");
+            assert!(asked.contains("gzip") && asked.contains("zstd"), "{asked}");
+            let e = read_json_within::<serde_json::Value>(resp, 1 << 20).unwrap_err();
+            assert!(
+                e.to_string().contains("larger than 1048576 bytes unpacked"),
+                "{coding}: {e}"
+            );
+        }
+    }
+
+    /// Within the limit, a packed answer and a plain one (a server older
+    /// than ADR 0149) read the same through the client's own calls.
+    #[test]
+    fn packed_and_plain_answers_read_the_same() {
+        let json = br#"{"name":"main","target":null}"#.to_vec();
+        let z = zstd::bulk::compress(&json, 1).unwrap();
+        let mut g = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        g.write_all(&json).unwrap();
+        let g = g.finish().unwrap();
+        for (coding, body) in [("zstd", z), ("gzip", g), ("", json.clone())] {
+            let enc = if coding.is_empty() {
+                String::new()
+            } else {
+                format!("content-encoding: {coding}\r\n")
+            };
+            let (url, _rx) = serve_bytes(format!("content-type: application/json\r\n{enc}"), body);
+            let r = Client::new(&url).get_ref("main").unwrap();
+            assert_eq!(r.name, "main", "{coding}");
+            assert!(r.target.is_none(), "{coding}");
+        }
     }
 }
