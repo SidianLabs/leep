@@ -2284,6 +2284,10 @@ fn install_metrics() -> anyhow::Result<axum::Router> {
         .set_buckets_for_metric(Matcher::Full("leep_land_attempts".into()), ATTEMPT_BUCKETS)?
         .set_buckets_for_metric(Matcher::Full("leep_land_batch_size".into()), BATCH_BUCKETS)?
         .set_buckets_for_metric(
+            Matcher::Full("leep_meta_sqlite_joined_writes".into()),
+            JOINED_BUCKETS,
+        )?
+        .set_buckets_for_metric(
             Matcher::Full("leep_blob_miss_seconds".into()),
             MISS_SECONDS_BUCKETS,
         )?
@@ -2312,6 +2316,8 @@ const MISS_SECONDS_BUCKETS: &[f64] = &[
 const ATTEMPT_BUCKETS: &[f64] = &[1.0, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0, 16.0, 24.0, 32.0];
 /// Lands per group commit; a batch holds at most 64.
 const BATCH_BUCKETS: &[f64] = &[1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0];
+/// Plain writes per SQLite commit, which holds at most 256.
+const JOINED_BUCKETS: &[f64] = &[1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0, 256.0];
 
 async fn shutdown_signal() {
     let ctrl_c = async {

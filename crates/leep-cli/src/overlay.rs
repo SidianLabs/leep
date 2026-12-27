@@ -14,7 +14,7 @@ use std::path::Path;
 use leep_core::api::{Conflict, FileInfo, RebaseRequest, RebaseResponse};
 use leep_core::{ChangesetId, FileChange, FileKind, Hash, RepoPath};
 
-use crate::commands::Ctx;
+use crate::commands::{Ctx, Remote};
 use crate::error::{CliError, Result};
 use crate::fmt::one_line;
 use crate::markers::{relabel, Labels};
@@ -817,7 +817,7 @@ fn apply_inner(
         })
     };
     name_failed_file(
-        download(ctx, files().map(|(_, h, n)| (h, n))),
+        download(&ctx.remote(), files().map(|(_, h, n)| (h, n))),
         files().map(|(p, h, _)| (p, h)),
     )?;
     let expect = expectations(ctx, plan, &todo, seen);
@@ -1538,7 +1538,12 @@ pub(crate) fn left_part_way(
 
 /// Whether `a` is in the history of `b` (inclusive), by the merge base.
 pub fn contained_in(ctx: &Ctx, a: ChangesetId, b: ChangesetId) -> Result<bool> {
-    Ok(ctx.client.merge_base(&a, &b)?.base == Some(a))
+    contained_by(&ctx.remote(), a, b)
+}
+
+/// [`contained_in`] without a working copy.
+pub fn contained_by(r: &Remote, a: ChangesetId, b: ChangesetId) -> Result<bool> {
+    Ok(r.client.merge_base(&a, &b)?.base == Some(a))
 }
 
 /// What moving a stack of local commits did.
