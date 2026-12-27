@@ -1805,10 +1805,14 @@ async fn warm_pass(
     b.pass().await.unwrap()
 }
 
+/// A pass budget a stalled test machine cannot spend: the tests that
+/// expect one pass to do everything are not about the budget.
+const UNHURRIED: Duration = Duration::from_secs(3600);
+
 fn warmers(r: &Repo) -> (crate::warm::Warmer, crate::blame_warm::BlameWarmer) {
     (
         crate::warm::Warmer::new(r.clone(), false),
-        crate::blame_warm::BlameWarmer::new(r.clone()),
+        crate::blame_warm::BlameWarmer::new(r.clone()).with_pass_budget(UNHURRIED),
     )
 }
 
@@ -2160,7 +2164,9 @@ async fn the_blame_warmer_waits_for_its_gate() {
         })
     };
     let mut w = crate::warm::Warmer::new(r.clone(), false);
-    let mut b = crate::blame_warm::BlameWarmer::new(r.clone()).with_gate(gate);
+    let mut b = crate::blame_warm::BlameWarmer::new(r.clone())
+        .with_gate(gate)
+        .with_pass_budget(UNHURRIED);
     warm_pass(&mut w, &mut b).await;
     r.blame(head, &path).await.unwrap();
     for k in 1..=5 {
@@ -2182,6 +2188,64 @@ async fn the_blame_warmer_waits_for_its_gate() {
     // Nothing new: no permit taken.
     warm_pass(&mut w, &mut b).await;
     assert_eq!(taken.load(Ordering::Relaxed), 1);
+}
+
+/// A pass stops once its budget is spent and leaves the rest to the next:
+/// with none, it extends nothing and the ref stays where it was; the next
+/// pass with time extends every land, each from the one before.
+#[tokio::test]
+async fn a_blame_warmer_pass_out_of_budget_leaves_the_rest_to_the_next() {
+    use crate::blame::{cache_key, KIND};
+    let r = Repo::new(
+        Arc::new(MemoryBlobStore::new()),
+        Arc::new(MemoryMetaStore::new()),
+    );
+    let path = rp("f");
+    let mut text = String::from("0\n");
+    let mut head = commit(&r, &[], &[("f", Some(&text))]).await;
+    r.meta().cas_ref("main", None, Some(head)).await.unwrap();
+    let mut w = crate::warm::Warmer::new(r.clone(), false);
+    let mut b = crate::blame_warm::BlameWarmer::new(r.clone()).with_pass_budget(Duration::ZERO);
+    warm_pass(&mut w, &mut b).await;
+    r.blame(head, &path).await.unwrap();
+    let mut lands = Vec::new();
+    for k in 1..=5 {
+        text.push_str(&format!("{k}\n"));
+        let next = commit(&r, &[head], &[("f", Some(&text))]).await;
+        r.meta()
+            .cas_ref("main", Some(head), Some(next))
+            .await
+            .unwrap();
+        lands.push(next);
+        head = next;
+    }
+    let cached = |c: ChangesetId| {
+        let (r, path) = (r.clone(), path.clone());
+        async move {
+            r.meta()
+                .get_derived(KIND, &cache_key(c, &path))
+                .await
+                .unwrap()
+                .is_some()
+        }
+    };
+    for _ in 0..2 {
+        let report = warm_pass(&mut w, &mut b).await;
+        assert_eq!((report.changesets, report.written), (0, 0));
+    }
+    for &c in &lands {
+        assert!(!cached(c).await);
+    }
+    let mut b = b.with_pass_budget(UNHURRIED);
+    let report = warm_pass(&mut w, &mut b).await;
+    assert_eq!((report.changesets, report.written), (5, 5));
+    for &c in &lands {
+        assert!(cached(c).await);
+    }
+    // Each line is credited to the land that wrote it.
+    let blame = r.blame(head, &path).await.unwrap();
+    let by: Vec<ChangesetId> = blame.lines.iter().map(|l| l.changeset).collect();
+    assert_eq!(by[1..], lands[..]);
 }
 
 /// The tracked set is bounded, forgets the least recently blamed first,

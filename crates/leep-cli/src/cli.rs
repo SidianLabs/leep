@@ -154,7 +154,8 @@ pub enum Command {
     /// Show one changeset.
     #[command(after_help = help::SHOW)]
     Show(history::ShowArgs),
-    /// Print a file at a revision.
+    /// Print a file at a revision (`REV PATH` or `REV:PATH`).
+    #[command(after_help = help::CAT)]
     Cat(history::CatArgs),
     /// Search file contents at a revision on the server, like grep.
     #[command(after_help = help::SEARCH)]

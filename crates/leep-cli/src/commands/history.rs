@@ -159,14 +159,22 @@ pub struct ShowArgs {
     /// as `leep diff REV` shows it (with `--json`, a `patch` field).
     #[arg(short = 'p', long)]
     pub patch: bool,
+    /// Also print the changes per file, against the first parent, as
+    /// `leep diff REV --stat` prints them (with `--json`, a `stat` field
+    /// holding `diff --json --stat`'s answer).
+    #[arg(long, conflicts_with = "patch")]
+    pub stat: bool,
 }
 
 #[derive(Args, Debug)]
 pub struct CatArgs {
-    /// Ref or tag name, changeset id (full, or 4+ leading hex digits), or `@`.
+    /// Ref or tag name, changeset id (full, or 4+ leading hex digits), or
+    /// `@`; or REV:PATH as one argument, as git takes it.
+    #[arg(value_name = "REV")]
     pub rev: String,
-    /// Repository-relative path.
-    pub path: String,
+    /// Repository-relative path (left out with REV:PATH).
+    #[arg(value_name = "PATH")]
+    pub path: Option<String>,
     /// Write the file's bytes as they are even to a terminal: control
     /// characters and all, and a binary file too.
     #[arg(long)]
@@ -566,6 +574,24 @@ fn show_of(r: &Remote, args: &ShowArgs) -> Result<i32> {
             info
         }
     };
+    if args.stat {
+        let parent = info.changeset.parents.first().copied();
+        let resp = parent_diff(r, parent.as_ref(), &info.id, Some(DEFAULT_THRESHOLD))?;
+        let stats = super::diff::file_stats(&super::diff::diff_items(r, &resp)?);
+        if r.json {
+            let mut v = serde_json::to_value(&info)?;
+            v["stat"] = serde_json::to_value(super::diff::StatOut::new(&stats))?;
+            print_json(&v)?;
+            return Ok(0);
+        }
+        let mut out = show_text(r, &info)?;
+        if !stats.is_empty() {
+            out.push('\n');
+            out.push_str(&crate::fmt::stat_text(&stats, super::diff::STAT_WIDTH));
+        }
+        term::page(&out, false)?;
+        return Ok(0);
+    }
     if !args.patch {
         if r.json {
             print_json(&info)?;
@@ -642,17 +668,88 @@ pub fn signature_lines(resp: &SignaturesResponse) -> Vec<String> {
 }
 
 pub fn cat(r: &Remote, args: &CatArgs) -> Result<i32> {
-    let id = r.resolve(&args.rev)?;
-    let (data, _) = r.client.file(&id, &args.path)?;
+    let (id, path) = cat_target(r, &args.rev, args.path.as_deref())?;
+    let (data, _) = r.client.file(&id, &path)?;
     // Only a terminal: cat prints no colour, so `--color` and
     // CLICOLOR_FORCE change nothing, and `--json` keeps the bytes.
     let terminal = term::stdout_tty() && !r.json && !args.raw;
-    let (out, escaped) = cat_bytes(&args.path, data, terminal)?;
+    let (out, escaped) = cat_bytes(&path, data, terminal)?;
     if escaped {
         term::mark_escaped();
     }
     leep_core::stdout::write_all(&out)?;
     Ok(0)
+}
+
+/// The changeset and path `leep cat` reads: `REV PATH`, or `REV:PATH` as
+/// one argument. The whole argument is tried as a revision first (a ref
+/// older than the rule that forbids `:` in names keeps working), and split
+/// at its first `:` only when the server says it names no revision (404)
+/// or is no well-formed one (400, as `main~1:PATH` or `main:a~b` are), so
+/// a path may hold a colon and a revision cannot. Any other error stops.
+fn cat_target(
+    r: &Remote,
+    rev: &str,
+    path: Option<&str>,
+) -> Result<(leep_core::ChangesetId, String)> {
+    let not_one = |e: &CliError| e.kind() == ErrorKind::NotFound || e.http_status() == Some(400);
+    if let Some(path) = path {
+        return match r.resolve(rev) {
+            Err(e) if not_one(&e) && rev.contains(':') => Err(e.with_hint(format!(
+                "REV:PATH is one argument, read only when it is alone: `leep cat {}` or \
+                 `leep cat REV PATH`",
+                one_line(rev)
+            ))),
+            other => other.map(|id| (id, path.to_string())),
+        };
+    }
+    let Some((at, file)) = rev.split_once(':') else {
+        return Err(CliError::new(
+            ErrorKind::Usage,
+            format!(
+                "leep cat needs a path: `leep cat {} PATH`, or `leep cat {}:PATH`",
+                one_line(rev),
+                one_line(rev)
+            ),
+        ));
+    };
+    // `@` with a suffix is resolved here, not by the server, and is never
+    // a ref name: one that does not parse is not a revision, even outside
+    // a working copy, where asking would say there is no base.
+    let local = leep_core::revision::split(rev).0 == "@";
+    if !(local && leep_core::revision::parse(rev).is_err()) {
+        match r.resolve(rev) {
+            Ok(id) => {
+                return Err(CliError::new(
+                    ErrorKind::Usage,
+                    format!(
+                        "{} is a revision, so leep cat needs a path after it: `leep cat {} PATH`",
+                        one_line(rev),
+                        one_line(rev)
+                    ),
+                )
+                .with_hint(format!("it is {}", short(id))))
+            }
+            Err(e) if !not_one(&e) => return Err(e),
+            Err(_) => {}
+        }
+    }
+    if at.is_empty() {
+        return Err(CliError::user(format!(
+            "{} names no revision before the `:`; `leep cat @:{}` reads the working copy's \
+             base",
+            one_line(rev),
+            one_line(file)
+        )));
+    }
+    if file.is_empty() {
+        return Err(CliError::user(format!(
+            "{} names no file after the `:`; `leep files {}` lists them",
+            one_line(rev),
+            one_line(at)
+        )));
+    }
+    Ok((r.resolve(at)?, file.to_string()))
 }
 
 /// What `leep cat` writes: the bytes, or for a terminal a text file with

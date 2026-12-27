@@ -674,3 +674,51 @@ fn an_abort_after_into_a_file_you_moved() {
     assert!(!wc.has("a.txt"));
     assert_eq!(wc.saved_one(&into), MOVED);
 }
+
+/// The sides are downloaded as a checkout downloads them: a blob that
+/// fails once is tried again and the merge goes through; one that always
+/// fails stops it with a.txt named, nothing written and the conflict open.
+#[test]
+fn a_side_that_cannot_be_downloaded_writes_nothing() {
+    for flaky in [false, true] {
+        let (mock, wc) = stopped(MOVED, EDITED);
+        let h = leep_core::Hash::of_blob(TEXT.as_bytes());
+        {
+            let mut d = mock.data.lock().unwrap();
+            match flaky {
+                true => {
+                    d.flaky_blobs.insert(h, 1);
+                }
+                false => {
+                    d.fail_blobs.insert(h);
+                }
+            }
+        }
+        let a_before = wc.has("a.txt").then(|| wc.read("a.txt"));
+        let fresh = tempfile::tempdir().unwrap();
+        let out = wc
+            .command(&["resolve", "--into", "b.txt", "a.txt"])
+            .env("LEEP_CACHE_DIR", fresh.path())
+            .env("LEEP_DEBUG_DOWNLOAD_BACKOFF_MS", "1")
+            .output()
+            .unwrap();
+        if flaky {
+            ok(&out);
+            assert_eq!(
+                wc.read("b.txt"),
+                "zero\none\ntwo\nthree\nfour\nfive\nsix\nseven\n"
+            );
+            assert!(!wc.has("a.txt"));
+        } else {
+            assert_eq!(out.status.code(), Some(3), "{}", text(&out));
+            assert!(
+                text(&out).contains(&format!("(downloading blob {h}, the content of a.txt)")),
+                "{}",
+                text(&out)
+            );
+            assert_eq!(wc.read("b.txt"), MOVED);
+            assert_eq!(wc.has("a.txt").then(|| wc.read("a.txt")), a_before);
+            assert_eq!(wc.conflicted_paths(), ["a.txt"]);
+        }
+    }
+}

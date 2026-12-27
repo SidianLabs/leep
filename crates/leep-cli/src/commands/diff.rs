@@ -14,6 +14,7 @@ use super::restore::{repo_spec, within};
 use super::{print_json, Ctx, Remote};
 use crate::error::{CliError, ErrorKind, Result};
 use crate::fmt::{file_stat, git_block, short, stat_text, stat_totals, FileStat};
+use crate::materialize::{fetch_file, fetch_into, name_failed_file};
 use crate::source_items;
 use crate::state::normalize_prefix;
 use crate::status::{read_content, status, working_renames, Change};
@@ -438,6 +439,11 @@ impl Item {
     }
 }
 
+/// Each item's line of git's stat, in order.
+pub fn file_stats(items: &[Item]) -> Vec<FileStat> {
+    items.iter().map(Item::stat).collect()
+}
+
 /// `--json --stat`: each file, then git's totals.
 #[derive(Serialize)]
 pub struct StatOut<'a> {
@@ -467,7 +473,7 @@ fn print_items(json: bool, items: &[Item], view: &View) -> Result<i32> {
     crate::wc_lock::release();
     let functions = || -> Vec<FileItems> { files_items(items) };
     if view.stat {
-        let stats: Vec<FileStat> = items.iter().map(Item::stat).collect();
+        let stats = file_stats(items);
         if json {
             let mut v = serde_json::to_value(StatOut::new(&stats))?;
             if view.functions {
@@ -587,7 +593,7 @@ fn working_items(
                 return Ok(Some((bytes.clone(), f.kind)));
             }
         }
-        Ok(Some((ctx.cache.fetch(&ctx.client, &f.content)?, f.kind)))
+        Ok(Some((fetch_file(ctx, path, &f.content)?, f.kind)))
     };
     let mut items = Vec::new();
     for e in &st.entries {
@@ -682,6 +688,9 @@ pub fn view_diff(
 }
 
 fn print_diff(r: &Remote, resp: &DiffResponse, view: &View) -> Result<i32> {
+    // The revisions are resolved and nothing else here reads the working
+    // copy: a download waiting out an outage must not hold its commands up.
+    crate::wc_lock::release();
     if r.json && !view.stat {
         if view.patch || view.functions {
             let mut v = serde_json::to_value(resp)?;
@@ -726,9 +735,42 @@ pub fn diff_text(r: &Remote, resp: &DiffResponse) -> Result<String> {
     Ok(diff_items(r, resp)?.iter().map(Item::text).collect())
 }
 
-/// Every entry's [`Item`], fetching blobs through the cache.
+/// Every entry's [`Item`] ([`read_items`]).
 pub fn diff_items(r: &Remote, resp: &DiffResponse) -> Result<Vec<Item>> {
-    items(resp, |f| r.cache.fetch(r.client, &f.content))
+    read_items(r, resp, |_| true)
+}
+
+/// The entries' [`Item`]s, the `wanted` sides they print read and any
+/// other left empty. What is not in the cache is downloaded first, all of
+/// it at once with a checkout's tries and outage clock ([`fetch_into`]),
+/// so a server that is away costs one wait, not one per file, and the
+/// error names the file that could not be read.
+fn read_items(
+    r: &Remote,
+    resp: &DiffResponse,
+    wanted: impl Fn(&FileInfo) -> bool,
+) -> Result<Vec<Item>> {
+    let pending = pending(resp);
+    let files: Vec<&FileInfo> = pending
+        .iter()
+        .filter(|p| p.prints_content())
+        .flat_map(|p| [p.old, p.new])
+        .flatten()
+        .filter(|f| wanted(f))
+        .collect();
+    name_failed_file(
+        fetch_into(
+            r.cache,
+            r.client,
+            files.iter().map(|f| (f.content, f.size)),
+            &|| {},
+        ),
+        files.iter().map(|f| (f.path.as_str(), f.content)),
+    )?;
+    items(resp, |f| match wanted(f) {
+        true => r.cache.fetch(r.client, &f.content),
+        false => Ok(Vec::new()),
+    })
 }
 
 /// One file of a revision diff before its content is read. A rename's
@@ -780,13 +822,7 @@ impl Pending<'_> {
 /// downloaded; any other's sides are left empty, and it says `unknown`
 /// for them without looking.
 fn function_items(r: &Remote, resp: &DiffResponse) -> Result<Vec<Item>> {
-    items(resp, |f: &FileInfo| {
-        if source_items::known_language(f.path.as_str()) {
-            r.cache.fetch(r.client, &f.content)
-        } else {
-            Ok(Vec::new())
-        }
-    })
+    read_items(r, resp, |f| source_items::known_language(f.path.as_str()))
 }
 
 /// The files of `resp` in order, a rename's delete and add made one.

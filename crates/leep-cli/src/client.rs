@@ -3453,7 +3453,8 @@ fn error_from(resp: Response, has_token: bool, sent: &str) -> (CliError, bool) {
         } else {
             Delivery::Foreign
         });
-    (e, was_echoed && leep)
+    let own = was_echoed && leep;
+    (e.with_leep_answer(own), own)
 }
 
 /// Whether an answer carries a header only leep-server sends: `Leep-Version`

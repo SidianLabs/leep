@@ -1203,6 +1203,28 @@ revisions.
 `leep show REV` prints the header with a `Parent:` line
 per parent, the signers and the changed paths; `leep show -p REV` adds the
 patch, and with `--json` puts it in a `patch` field beside the changeset.
+`leep show --stat REV` adds, after that header, what `leep diff REV --stat`
+prints: one line per file with the lines added and removed, then the
+totals; with `--json` it puts `diff --json --stat`'s answer (`files`,
+`files_changed`, `insertions`, `deletions`) in a `stat` field. Both diff
+against the first parent, so a merge shows what it brought onto it.
+
+`leep cat REV PATH` prints a file as it is at a revision, and so does
+`leep cat REV:PATH`, as git writes it. The one argument is first tried as
+a revision, so a ref named before `:` was forbidden in names still works,
+and only one the server does not know, or refuses as no well-formed
+revision (`main~1:a.txt`, or `main:x~y` with `~`, `^` or `@{` in the
+path), is split, at its first `:`: `main:a:b.txt` is `a:b.txt` at
+`main`, and `main~1:a.txt` is `a.txt` at `main~1`. A revision before the
+colon that is wrong gives its own error, as `leep cat REV PATH` would. The path is repository-relative in
+both forms, and a path missing at the revision gives the same error.
+`:PATH` names no revision and `REV:` no file; both are refused (exit 1),
+naming `@:PATH` and `leep files REV`. With a second argument the first is
+a revision as before; `leep cat main:a b` is refused as an unknown
+revision, with a hint that REV:PATH goes alone. Only `cat` reads this
+form: `leep blame [REV] PATH` takes one argument as a path, which may hold
+a colon, and `log`, `last-change`, `provenance`, `files` and `restore
+--source` take REV and PATH in other shapes.
 
 The patch of `leep diff`, `leep show -p` and `leep review show --diff` is
 what `git diff -M` prints, so `git apply` takes it as `leep apply` does;
@@ -3623,7 +3645,18 @@ When the server named the error (servers since error codes; see
 `server_code`, such as `not_signed`, `needs_review` or `ref_missing`. A
 `land_id_reused` refusal also carries `land`: the server's record of that
 land id (`land_id`, the `changeset` it was recorded for and the changeset
-the ref `landed` on), from servers that send it.
+the ref `landed` on), from servers that send it. When a command that
+writes files from the server (clone, init, checkout, switch, sync, merge,
+cherry-pick, revert, stash apply and pop, reset, restack, squash, apply,
+bisect, land when it moves the working copy, restore, and resolve
+`--ours`, `--theirs` and `--into`), or that prints files' content in a
+diff (`diff`, `show -p` and `--stat`, `review show --diff`), cannot
+download a file's content (no such blob,
+content that does not match its hash, or every try failed), the error
+carries `blob` (its hash), `path` (the first file with that content) and
+`more_paths` (how many more share it), and the text names the file. If
+leep-server answered 500 for that blob at every try, the hint names
+`leep-server verify --rehash` for the server's operator and the request id.
 
 Every request of one `leep` invocation carries the same random
 `X-Request-Id`. An error from a request carries it as `request_id` (the id
@@ -3793,7 +3826,7 @@ changeset yet (exit 1: commit first, or name a ref).
   | `LEEP_LIST_BY_DIFF_LIMIT_MS` | For tests only: the limit in milliseconds on the two requests that prove a move's file list (default 10 s), after which the move lists all files. |
   | `LEEP_UPLOAD_BATCH_TIMEOUT_SCALE` | For tests only: a positive integer that divides each batch upload's timeout, so a test of a slow link times batches out in seconds. Never set it in real use: batches would time out and step down to single `PUT`s on a normal link. |
   | `LEEP_UPLOAD_JOBS` | Blob uploads in flight at once when `commit`, `amend`, `sync` or `stash` send new files (32). A server that caps a token's requests in flight lower answers some with `429`: each round of those halves the number, and the refused file is sent again after the stated pause (up to 8 tries; a pause over 10 s fails the command). |
-  | `LEEP_DOWNLOAD_JOBS` | Blob downloads in flight at once when `init`, `checkout`, `sync` or another command that moves the working copy fetches files missing from the cache (32). A download that gets no answer, stalls (60 s for the answer to start, 30 s between pieces) or gets a 502, 503 or 504 is tried again until the server has not answered for 60 s; any other 5xx up to four times, with jittered backoff; a 429 or a busy 503 is retried by the client after its `Retry-After`; a 4xx fails at once, and once one download has failed for good the others stop retrying. |
+  | `LEEP_DOWNLOAD_JOBS` | Blob downloads in flight at once when `init`, `checkout`, `sync` or another command that moves the working copy fetches files missing from the cache, or a diff of revisions the content it prints (32). A download that gets no answer, stalls (60 s for the answer to start, 30 s between pieces) or gets a 502, 503 or 504 is tried again until the server has not answered for 60 s; any other 5xx up to four times, with jittered backoff; a 429 or a busy 503 is retried by the client after its `Retry-After`; a 4xx fails at once, and once one download has failed for good the others stop retrying. |
   | `NO_COLOR`, `CLICOLOR_FORCE`, `CLICOLOR` | Colour, as above; output to a pipe is plain unless `CLICOLOR_FORCE` is set. |
   | `LEEP_PAGER`, `PAGER` | Pager for `log`, `diff` and `show` on a terminal; never used for a pipe. |
 

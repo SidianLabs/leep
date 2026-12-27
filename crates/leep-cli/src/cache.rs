@@ -30,7 +30,7 @@ use leep_core::api::{
 use leep_core::{blob_batch, ChangesetId, Hash};
 
 use crate::client::Client;
-use crate::error::{CliError, Result, WriteTo};
+use crate::error::{CliError, ErrorKind, Result, WriteTo};
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -478,16 +478,25 @@ impl Cache {
         let r = (|| {
             let mut f = File::create(&tmp).map_err(written)?;
             let mut hasher = Hash::blob_hasher();
-            client.get_blob_with(h, &mut |piece| {
-                heard();
-                hasher.update(piece);
-                std::io::Write::write_all(&mut f, piece).map_err(written)
-            })?;
+            client
+                .get_blob_with(h, &mut |piece| {
+                    heard();
+                    hasher.update(piece);
+                    std::io::Write::write_all(&mut f, piece).map_err(written)
+                })
+                // leep-server has no such blob: this blob's own failure, so
+                // the caller may name the file it is the content of. A 404
+                // from something in front (a wrong path prefix) is not.
+                .map_err(|e| match (e.http_status(), e.kind()) {
+                    (Some(404), ErrorKind::NotFound) if e.from_leep() => e.with_failed_blob(h),
+                    _ => e,
+                })?;
             if hasher.finish() != *h {
                 return Err(CliError::server(format!(
                     "blob content does not match hash {h}; refusing to cache"
                 ))
-                .retryable(false));
+                .retryable(false)
+                .with_failed_blob(h));
             }
             drop(f);
             fs::rename(&tmp, &path).map_err(written)

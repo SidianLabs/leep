@@ -348,6 +348,13 @@ impl BlameWarmer {
         self
     }
 
+    /// Work each pass does at most instead of [`PASS_BUDGET`] (tests: one
+    /// that cannot run out on a stalled machine, or none at all).
+    pub fn with_pass_budget(mut self, budget: Duration) -> Self {
+        self.budget = budget;
+        self
+    }
+
     /// Bring the tracked files' blames up to every moved ref's head, as far
     /// as the path-history index reaches and the pass's budget allows.
     pub async fn pass(&mut self) -> Result<BlameWarmReport> {

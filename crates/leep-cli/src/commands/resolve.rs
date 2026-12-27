@@ -234,9 +234,9 @@ fn take_side(ctx: &mut Ctx, picked: &[String], ours: bool, discard_unkept: bool)
     }
     // Fetch everything first, so a failed download writes nothing.
     let mut data = Vec::with_capacity(chosen.len());
-    for (_, side) in &chosen {
+    for (p, side) in &chosen {
         data.push(match &side.file {
-            Some(f) => Some(ctx.cache.fetch(&ctx.client, &f.content)?),
+            Some(f) => Some(crate::materialize::fetch_file(ctx, p, &f.content)?),
             None => None,
         });
     }
@@ -535,8 +535,8 @@ fn into(ctx: &mut Ctx, path: &str, target: &str, discard_unkept: bool) -> Result
     // Where the writes go, checked before anything is kept.
     ctx.wc.abs_for_write(target)?;
     // Fetched first: a failed download stops before anything is read.
-    let b_bytes = ctx.cache.fetch(&ctx.client, &base.content)?;
-    let changed_bytes = ctx.cache.fetch(&ctx.client, &changed.content)?;
+    let b_bytes = crate::materialize::fetch_file(ctx, path, &base.content)?;
+    let changed_bytes = crate::materialize::fetch_file(ctx, path, &changed.content)?;
     let t_read = match fs::symlink_metadata(&t_abs) {
         Ok(md) if md.is_file() || md.file_type().is_symlink() => Read::of(&t_abs, &md)?,
         _ => return Err(not_a_file()),
@@ -640,7 +640,8 @@ fn into(ctx: &mut Ctx, path: &str, target: &str, discard_unkept: bool) -> Result
             kind: c_kind,
             size: c_bytes.len() as u64,
         };
-        let fetchable = |h: &leep_core::Hash| ctx.cache.fetch(&ctx.client, h).is_ok();
+        let fetchable =
+            |h: &leep_core::Hash| crate::materialize::fetch_file(ctx, target, h).is_ok();
         (fetchable(&t_file.content) && fetchable(&c_file.content)).then(|| {
             let (o, th) = if changed_is_ours {
                 (c_file, t_file)
