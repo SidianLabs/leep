@@ -211,7 +211,9 @@ The server keeps what blobs pack to in memory, by blob hash
 (`--batch-frame-cache-bytes`, default 128 MiB, `0` turns it off). A hash
 names its bytes forever, so an entry is never stale. An entry holds the
 frame, or a mark that the blob stays raw, so an incompressible blob is not
-tried again. Blobs under the 128-byte minimum get no entry.
+tried again. Only the size and saving rules leave that mark: a blob whose
+compression failed (no zstd context, a failed call) is sent raw and gets
+no entry, so a later clone tries it again. Blobs under the 128-byte minimum get no entry.
 
 - The cache is asked only after `read_contents` has answered the blob, so
   every check of a read still runs. A blob that is gone, or that may not be
@@ -257,7 +259,7 @@ What a full cache costs in resident memory, measured in a fresh server for
 each case (glibc malloc, with the server's trim at its 64 MiB default), with
 86.0 MB in the cache:
 
-| B | cache full | cache off | difference |
+| B | cache on, 86.0 MB held | cache off | difference |
 |---|---|---|---|
 | 15 s after a warm clone, frames copied at their size | 467–471 MB | 386 MB (b) | about 85 MB |
 | the same, frames shrunk in place (the first version) | 484–504 MB | 389–399 MB | 95–105 MB |
@@ -269,10 +271,12 @@ and also derived the new ref's indexes.
 Straight after the 8 clients the server is at 0.7 to 0.85 GB with the cache
 off and 0.9 to 1.15 GB with it on: that is the answers in flight, and it is
 gone within a minute. A first measurement taken at that moment (1,008
-against 747 MB) compared that, not the cache. A full cache costs about 1 to 1.35 times what it holds, so
-about 170 MB at the 128 MiB default. Each packing task compresses into one
-scratch buffer with one zstd context, and copies the frame out at its exact
-size, so no kept frame sits in an allocation sized for the raw blob.
+against 747 MB) compared that, not the cache. The cache costs up to about
+1.35 times what it holds. The measured server held 86.0 MB, under the
+128 MiB default; the 170 MB of a full default cache is worked out from that
+ratio, not measured. Each packing task compresses into one scratch buffer
+with one zstd context, and copies the frame out at its exact size, so no
+kept frame sits in an allocation sized for the raw blob.
 ## Not chosen
 - **One zstd stream for each answer.** It is 15 to 30% smaller than a frame
   per blob (B at L3: 65 against 90 MB). But it cannot reuse stored frames
