@@ -440,6 +440,8 @@ pub(crate) async fn put_rows(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use bytes::Bytes;
     use leep_core::{Hash, MetaStore};
 
@@ -747,6 +749,85 @@ mod tests {
         held.rollback().await.unwrap();
         kept.await.unwrap().unwrap();
         assert_eq!(stored(&pool).await, ["kept"]);
+    }
+
+    /// When a refused write makes the others go one by one, those whose
+    /// callers have left by their turn are not made either.
+    #[tokio::test]
+    async fn a_write_abandoned_while_others_go_alone_is_not_made() {
+        let wait = Duration::from_secs(30);
+        let (_dir, pool, _other) = pools(wait).await;
+        // The trigger that refuses "bad" compares with this collation, which
+        // stops the second try, the one alone, until the test goes on.
+        let (at_second, mut second) = tokio::sync::mpsc::unbounded_channel();
+        let (go_on, wait_here) = std::sync::mpsc::channel::<()>();
+        let (tries, wait_here) = (AtomicUsize::new(0), Mutex::new(wait_here));
+        let options = pool.connect_options().as_ref().clone();
+        let options = options.collation("gate", move |a, b| {
+            if a == b && tries.fetch_add(1, Ordering::SeqCst) == 1 {
+                let _ = at_second.send(());
+                let _ = wait_here.lock().unwrap().recv();
+            }
+            a.cmp(b)
+        });
+        let pool = SqlitePool::connect_with(options).await.unwrap();
+        sqlx::query(
+            "CREATE TRIGGER no_bad BEFORE INSERT ON derived \
+             WHEN NEW.kind = 'bad' COLLATE gate \
+             BEGIN SELECT RAISE(ABORT, 'refused'); END",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let w = Writer::new(pool.clone(), true, wait);
+        let turn = w.turn().await.unwrap();
+        let mut puts = Vec::new();
+        for (i, kind) in ["bad", "gone", "kept"].into_iter().enumerate() {
+            puts.push(put_one(&w, row(kind, 0)));
+            waiting(&w, i + 1).await;
+        }
+        drop(turn);
+        second.recv().await.unwrap();
+        let (kept, gone) = (puts.pop().unwrap(), puts.pop().unwrap());
+        gone.abort();
+        let _ = gone.await;
+        go_on.send(()).unwrap();
+        let e = puts.pop().unwrap().await.unwrap().unwrap_err().to_string();
+        assert!(e.contains("refused"), "{e}");
+        kept.await.unwrap().unwrap();
+        assert_eq!(*w.batches.lock().unwrap(), [3]);
+        assert_eq!(stored(&pool).await, ["kept"]);
+    }
+
+    /// A lock another connection holds is told by the extended code too,
+    /// here 517: the row a transaction read has changed since.
+    #[tokio::test]
+    async fn every_kind_of_busy_is_busy() {
+        let code = |e: &sqlx::Error| match e {
+            sqlx::Error::Database(d) => d.code().map(|c| c.into_owned()),
+            _ => None,
+        };
+        let (_dir, pool, other) = pools(Duration::from_millis(50)).await;
+        let insert = "INSERT INTO derived VALUES ('k', x'00', x'00')";
+        let mut read = pool.begin().await.unwrap();
+        sqlx::query("SELECT * FROM derived")
+            .fetch_all(&mut *read)
+            .await
+            .unwrap();
+        sqlx::query(insert).execute(&other).await.unwrap();
+        let e = sqlx::query(insert).execute(&mut *read).await.unwrap_err();
+        assert_eq!(code(&e).as_deref(), Some("517"));
+        assert!(crate::sqlite::is_busy(&e), "{e}");
+        read.rollback().await.unwrap();
+
+        let held = other.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        let e = pool.begin_with("BEGIN IMMEDIATE").await.unwrap_err();
+        assert_eq!(code(&e).as_deref(), Some("5"));
+        assert!(crate::sqlite::is_busy(&e), "{e}");
+        held.rollback().await.unwrap();
+
+        let e = sqlx::query(insert).execute(&pool).await.unwrap_err();
+        assert!(!crate::sqlite::is_busy(&e), "{e}");
     }
 
     /// Writers that wait for their turn hold no connection, so reads go on.
