@@ -342,6 +342,15 @@ fn run(
     if !force {
         ctx.refuse_overlaying()?;
     }
+    let dropped = match force {
+        true => ctx
+            .wc
+            .state
+            .overlaying
+            .as_ref()
+            .and_then(|o| o.resume.clone()),
+        false => None,
+    };
     clear_tmp(&ctx.wc.root);
     let resuming = ctx.wc.state.materializing == Some(target);
     let stale: Vec<String> = ctx
@@ -799,6 +808,14 @@ fn run(
     ctx.wc.state.materializing = None;
     ctx.wc.state.overlaying = None;
     ctx.wc.state.base = Some(target);
+    if let Some(r) = dropped {
+        eprintln!(
+            "note: dropped the record of the `leep {}` that was cut off; your uncommitted \
+             changes as they were before it are on the server as snapshot {} while the \
+             server keeps it (`leep restore --source {} PATH`)",
+            r.by, r.snapshot, r.snapshot
+        );
+    }
     Ok(stats)
 }
 
@@ -1612,6 +1629,18 @@ pub mod test_hook {
     impl Drop for Guard {
         fn drop(&mut self) {
             BEFORE_WRITE.with(|h| *h.borrow_mut() = None);
+        }
+    }
+
+    /// For the tests, in debug builds only: wait for a line on stdin at
+    /// `point` when `LEEP_DEBUG_WAIT_AT` names it.
+    pub(crate) fn wait_at(point: &str) {
+        if cfg!(debug_assertions)
+            && std::env::var("LEEP_DEBUG_WAIT_AT").ok().as_deref() == Some(point)
+        {
+            eprintln!("leep: waiting at {point}");
+            let mut line = String::new();
+            let _ = std::io::stdin().read_line(&mut line);
         }
     }
 

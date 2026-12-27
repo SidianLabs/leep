@@ -4,7 +4,9 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use leep_cli::client::new_land_id;
 use leep_cli::error::{CliError, ErrorKind};
-use leep_core::api::{error_code, Conflict, FileInfo, LandRequest, LandResponse, Notice};
+use leep_core::api::{
+    error_code, Conflict, ConflictRename, FileInfo, LandRequest, LandResponse, Notice,
+};
 use leep_core::changeset::{
     EXTRA_AGENT_MODEL, EXTRA_AGENT_PROMPT, EXTRA_AGENT_REQUEST_ID, EXTRA_AGENT_SESSION,
     EXTRA_AGENT_TESTS,
@@ -84,7 +86,7 @@ impl StoppedLands {
         }
     }
 
-    fn forget(&mut self, id: ChangesetId) {
+    pub(super) fn forget(&mut self, id: ChangesetId) {
         self.0.retain(|s| s.id != id);
     }
 }
@@ -109,7 +111,7 @@ pub(crate) struct AwaitingReview(VecDeque<Awaiting>);
 impl AwaitingReview {
     /// The refused changeset a call whose key is `key` reuses on
     /// `target_ref`.
-    fn reusable(&self, key: &Changeset, target_ref: &str) -> Option<ChangesetId> {
+    pub(super) fn reusable(&self, key: &Changeset, target_ref: &str) -> Option<ChangesetId> {
         self.0
             .iter()
             .find(|a| a.target_ref == target_ref && a.key == *key)
@@ -132,7 +134,7 @@ impl AwaitingReview {
         }
     }
 
-    fn forget(&mut self, id: ChangesetId) {
+    pub(super) fn forget(&mut self, id: ChangesetId) {
         self.0.retain(|a| a.id != id);
     }
 }
@@ -581,6 +583,26 @@ impl Server {
         create: bool,
         lander: Lander,
     ) -> Result<Option<ToolOutput>, ToolError> {
+        self.preflight_paths(
+            id, target_ref, made, force, request_id, create, lander, None,
+        )
+    }
+
+    /// [`preflight`](Self::preflight) looking only at `only` of the
+    /// changeset's paths, when given: a merge's resolution is checked on
+    /// what the agent wrote, not on what came in from the other ref.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn preflight_paths(
+        &self,
+        id: ChangesetId,
+        target_ref: &str,
+        made: Option<&Changeset>,
+        force: bool,
+        request_id: Option<&str>,
+        create: bool,
+        lander: Lander,
+        only: Option<&BTreeSet<RepoPath>>,
+    ) -> Result<Option<ToolOutput>, ToolError> {
         if force {
             return Ok(None);
         }
@@ -596,7 +618,12 @@ impl Server {
             (Some(cs), None) => (timeless(cs), Vec::new(), false),
             (None, None) => return Ok(None),
         };
-        let changed: Vec<String> = content.changes.keys().map(|p| p.to_string()).collect();
+        let changed: Vec<String> = content
+            .changes
+            .keys()
+            .filter(|p| only.is_none_or(|o| o.contains(*p)))
+            .map(|p| p.to_string())
+            .collect();
         let mut fresh: Vec<Notice> = Vec::new();
         for n in self.client.pending_notices() {
             if n.stops_land(&changed) && !fresh.contains(&n) {
@@ -779,7 +806,7 @@ impl Server {
     /// landed: a land id the ref already recorded for another changeset
     /// (the same request, landed by an earlier call) is answered for that
     /// one.
-    fn land_creating(
+    pub(super) fn land_creating(
         &self,
         changeset: ChangesetId,
         target_ref: &str,
@@ -905,18 +932,19 @@ impl Server {
         Ok(None)
     }
 
-    fn conflict_report(
+    /// The parts of a conflict report every tool shares: each conflict's
+    /// sides as text (capped), with where to start a moved file from (the
+    /// revisions of the `ours` and `theirs` sides), the hidden text found in
+    /// them, and the paths that merged cleanly.
+    #[allow(clippy::type_complexity)]
+    pub(super) fn conflict_items(
         &self,
-        target_ref: &str,
-        created: ChangesetId,
-        onto: ChangesetId,
-        conflict_id: &str,
         conflicts: &[Conflict],
         clean: &BTreeMap<RepoPath, FileChange>,
-    ) -> ToolResult {
-        // The fields keep the merge's names, where `ours` is the ref and
-        // `theirs` the agent's own change; the report says so in words.
-        let sides = sides_text(target_ref, onto);
+        ours_at: ChangesetId,
+        theirs_at: ChangesetId,
+    ) -> Result<(Vec<Value>, Vec<super::hidden::Found>, Vec<Value>), ToolError> {
+        let conflicted: BTreeSet<&RepoPath> = conflicts.iter().map(|c| &c.path).collect();
         let mut items = Vec::new();
         for c in conflicts {
             let mut item = json!({
@@ -929,6 +957,7 @@ impl Server {
             // Where the deleting side moved the file (ADR 0147).
             if let Some(r) = &c.renamed {
                 item["renamed"] = json!(r);
+                rename_fields(&mut item, c, r, ours_at, theirs_at, &conflicted);
             }
             if c.rename_unsearched {
                 item["rename_unsearched"] = json!(true);
@@ -957,6 +986,23 @@ impl Server {
                 })
             })
             .collect();
+        Ok((items, found, clean_paths))
+    }
+
+    fn conflict_report(
+        &self,
+        target_ref: &str,
+        created: ChangesetId,
+        onto: ChangesetId,
+        conflict_id: &str,
+        conflicts: &[Conflict],
+        clean: &BTreeMap<RepoPath, FileChange>,
+    ) -> ToolResult {
+        // The fields keep the merge's names, where `ours` is the ref and
+        // `theirs` the agent's own change; the report says so in words.
+        let sides = sides_text(target_ref, onto);
+        let (items, found, clean_paths) = self.conflict_items(conflicts, clean, onto, created)?;
+        let conflicted: BTreeSet<&RepoPath> = conflicts.iter().map(|c| &c.path).collect();
         let guidance = if conflicts.is_empty() {
             format!(
                 "Nothing was landed: {target_ref} is unchanged. No path conflicts, but a \
@@ -982,17 +1028,9 @@ impl Server {
              change, keeping {target_ref}'s edits to any of them."
             )
         };
-        let guidance = if conflicts.iter().any(|c| c.renamed.is_some()) {
-            format!(
-                "{guidance} Where a conflict has `renamed`, one side deleted the path and moved \
-                 the file to `renamed.to`, and the other side changed it at the old path: that \
-                 change is in neither file yet. Put it into `renamed.to` and resolve the old path \
-                 in the same call, normally with delete:true. A resolution replaces the whole \
-                 file, so start from `renamed.to`'s present content at `onto` (leep_read_file), \
-                 not from your own old copy."
-            )
-        } else {
-            guidance
+        let guidance = match rename_guidance(conflicts, &conflicted, false) {
+            Some(rules) => format!("{guidance} {rules}"),
+            None => guidance,
         };
         let v = json!({
             "status": "conflict",
@@ -1042,6 +1080,96 @@ impl Server {
             }
         })
     }
+}
+
+/// Where to begin a conflict whose deleting side moved the file, and whose
+/// edit to carry over, as fields of its item. The names are the sides'
+/// own, chosen by whoever made them, so they stay in the data and out of
+/// the guidance's words. `ours` (the ref) absent: the ref moved the file,
+/// so its new file is at `onto` and the agent's edit is in its changeset.
+/// `theirs` (the agent) absent: the agent moved it, so its new file is in
+/// its changeset and the ref's edit is at `onto`.
+fn rename_fields(
+    item: &mut Value,
+    c: &Conflict,
+    r: &ConflictRename,
+    ours_at: ChangesetId,
+    theirs_at: ChangesetId,
+    conflicted: &BTreeSet<&RepoPath>,
+) {
+    let (start, edit, side) = if c.theirs.is_none() {
+        (theirs_at, ours_at, "ours")
+    } else {
+        (ours_at, theirs_at, "theirs")
+    };
+    item["start_from"] = json!({ "path": r.to.to_string(), "rev": start.to_string() });
+    item["add_edit_of"] = json!({
+        "path": c.path.to_string(),
+        "rev": edit.to_string(),
+        "side": side,
+    });
+    if conflicted.contains(&r.to) {
+        item["to_conflicted"] = json!(true);
+    }
+}
+
+/// The rules for conflicts with `renamed`, each said once whatever the
+/// number of such conflicts, naming fields and no path.
+/// `merge`: the sides are two refs (`leep_merge`), not the ref and the
+/// agent's change.
+pub(super) fn rename_guidance(
+    conflicts: &[Conflict],
+    conflicted: &BTreeSet<&RepoPath>,
+    merge: bool,
+) -> Option<String> {
+    let moved: Vec<(&Conflict, &ConflictRename)> = conflicts
+        .iter()
+        .filter_map(|c| Some((c, c.renamed.as_ref()?)))
+        .collect();
+    if moved.is_empty() {
+        return None;
+    }
+    let mut rules = vec![
+        "Where a conflict has `renamed`, one side deleted its `path` and the file looks moved \
+         to `renamed.to`, while the other side changed it at `path`: that change is in neither \
+         file yet. Read `start_from.path` at `start_from.rev` (leep_read_file), put into it the \
+         edit of the side `add_edit_of.side` names (its `add_edit_of.path` at \
+         `add_edit_of.rev`, against `base`), send the result as the resolution for \
+         `start_from.path`, and resolve `path` with delete:true. A resolution replaces the \
+         whole file.",
+    ];
+    if moved.iter().any(|(c, _)| c.ours.is_none()) {
+        rules.push(if merge {
+            "Where `ours` is null, `ref` moved the file: `start_from` is its new file there, \
+             and the edit to add is the one `from` made."
+        } else {
+            "Where `ours` is null the ref moved the file: `start_from` is its new file at \
+             `onto`, not your old copy, and the edit to add is yours."
+        });
+    }
+    if moved.iter().any(|(c, _)| c.theirs.is_none()) {
+        rules.push(if merge {
+            "Where `theirs` is null, `from` moved the file: `start_from` is its new file there, \
+             and the edit to add is the one `ref` made."
+        } else {
+            "Where `theirs` is null your change moved the file: `start_from` is your own new \
+             file, read at your changeset, and the edit to add is the ref's."
+        });
+    }
+    if moved.iter().any(|(_, r)| conflicted.contains(&r.to)) {
+        rules.push(
+            "Where a conflict has `to_conflicted`, its `renamed.to` is a conflict of its own: \
+             resolve that one first, keeping both sides' content of it, and put the edit on top \
+             of that resolution, not on `start_from` alone.",
+        );
+    }
+    if moved.iter().any(|(_, r)| !r.exact || r.also > 0) {
+        rules.push(
+            "Where `renamed.exact` is false or `renamed.also` is above 0, the file only looks \
+             moved: check that `start_from` is the same file before you put the edit there.",
+        );
+    }
+    Some(rules.join(" "))
 }
 
 /// A land the pre-flight check stopped.

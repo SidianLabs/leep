@@ -105,6 +105,10 @@ operator action, and their benchmarks are in `docs/PERFORMANCE.md`.
 - [x] `leep branch`, `leep switch` and immutable tags
 - [x] Rename detection in `diff` and `log --follow` (ADR 0016)
 - [x] `sync` that rebases uncommitted work, and `leep stash`
+  - [x] A `sync` or `land` cut off while it carries uncommitted changes is
+    finished by running it again, or undone with `sync --abort`
+    (ADR 0017, amendment of 2026-12-27)
+  - [ ] The same for `land --squash` cut off while it moves the copy
 - [x] `leep restore`, `leep amend` and `leep reset` for unlanded work
 - [x] `leep merge`, `leep rebase`, `leep revert` and `leep cherry-pick` (ADR 0019)
 - [x] Ref log (history of every ref move) and `leep undo` (ADR 0018)
@@ -223,6 +227,9 @@ upgrade it from the docs alone.
     (`leep private`; the stopgap in ADR 0130)
   - [ ] Private review refs (proposed:
     [ADR 0130](adr/0130-private-review-refs.md))
+- [ ] A conflict report from `leep-mcp` bounded in size: each side's text
+  is capped at 64 KiB, but the number of conflicts is not, so a moved
+  folder can make an answer of many megabytes
 - [x] An index from a changeset to its reviewers
   ([ADR 0128](adr/0128-index-from-a-changeset-to-its-reviewers.md);
   `leep-server index-reviews`)
