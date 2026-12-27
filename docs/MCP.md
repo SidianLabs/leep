@@ -535,6 +535,24 @@ for later calls that finish it, until one learns what became of it. A call
 with that `changeset` goes on under the land id of the request that made it,
 and lands it on the ref that request named unless it names one.
 
+This memory of unanswered lands lasts only while the MCP server runs (the
+last 256; of the last 1,024 `request_id`s, the changeset made for each; and of
+the last 1,024 unfinished lands without one, the land id). A land without a
+`request_id` whose id was forgotten gets a new one: the server then knows
+that it went through only while it is near the ref's head. Once an entry is
+dropped, no call says any more that its land may have happened.
+After a restart an error can again say that nothing was done although an
+earlier try landed, so give every call a `request_id`: its land id is the same
+in every process, and the server lands it at most once. Before a call with a
+`request_id` is stopped by a notice, that land id is looked up in the ref's
+log (the newest 10,000 moves when this process sent no land under it, else
+back to when it did, at most 100,000), so a repeat whose first try landed is answered with it
+and not stopped with "nothing was landed". If the log cannot be read, the stop
+says that this is not known (`may_have_landed: true`). Without a `request_id`
+a call made again after a restart is a new land: first look for its message in
+the ref's history (`leep_log` with `rev` set to the ref and `fresh: true`;
+`leep_reflog` shows a land's ids, not its message).
+
 **Notices addressed to the agent** (ADR 0096 amendment, "Notices
 addressed to you"). The same asks bring, under "Notices for you, and about
 other agents' work near yours", a `[review_request]` line for each open

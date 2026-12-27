@@ -6,6 +6,7 @@
 
 mod config;
 mod protocol;
+mod recent;
 pub mod tools;
 
 pub use config::Config;

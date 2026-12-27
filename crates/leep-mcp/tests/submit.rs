@@ -53,6 +53,10 @@ struct Net {
     no_upload: bool,
     /// Reads of paths that start with this are refused as too many.
     busy: Option<&'static str>,
+    /// Any request to exactly this path is refused as too many.
+    shut: Option<&'static str>,
+    /// Lands of their own request are done and their answers lost.
+    land_lost: bool,
     /// Pages of the ref's log asked for.
     log_pages: usize,
     /// The file another agent claims in the answer to every create.
@@ -138,6 +142,9 @@ async fn between(State(net): State<Shared>, req: Request, next: Next) -> Respons
             });
         }
         n.log_pages += usize::from(path.starts_with("/v1/reflog"));
+        if n.shut.is_some_and(|p| p == path) {
+            return refused_at_the_door(StatusCode::SERVICE_UNAVAILABLE);
+        }
         n.down = submit && n.way == Way::LostWithAll;
         n.way
     };
@@ -150,6 +157,10 @@ async fn between(State(net): State<Shared>, req: Request, next: Next) -> Respons
     }
     if let Some(status) = door.filter(|_| path == "/v1/land") {
         return refused_at_the_door(status);
+    }
+    if path == "/v1/land" && net.lock().unwrap().land_lost {
+        next.run(req).await;
+        return gateway();
     }
     if let Some(p) = claimed.filter(|_| path == "/v1/changesets") {
         return changed(next.run(req).await, |mut v| {
@@ -211,6 +222,10 @@ fn rig() -> (Server, Shared) {
 
 /// [`rig`], with the server's address.
 fn rig_at() -> (Server, Shared, String) {
+    rig_on(common::repo())
+}
+
+fn rig_on(repo: leep_derive::Repo) -> (Server, Shared, String) {
     let net = Arc::new(Mutex::new(Net {
         way: Way::Clear,
         down: false,
@@ -218,13 +233,15 @@ fn rig_at() -> (Server, Shared, String) {
         no_log: false,
         no_upload: false,
         busy: None,
+        shut: None,
+        land_lost: false,
         log_pages: 0,
         claimed: None,
         gate: Arc::default(),
         late: 0,
         seen: vec![],
     }));
-    let app = leep_server::router(common::repo()).layer(from_fn_with_state(net.clone(), between));
+    let app = leep_server::router(repo).layer(from_fn_with_state(net.clone(), between));
     let url = serve(app);
     let s = Server::new(config(&url));
     landed(&s, &commit(&s, "first", "a.txt", "one\n", json!({})));
@@ -857,4 +874,97 @@ fn a_stop_after_a_lost_submit_says_it_may_still_land() {
         assert_eq!(&v["changeset"], id);
         assert_eq!(moves(&s), i + 2, "landed once");
     }
+}
+
+/// After a restart the tools remember nothing, but a request's land id is
+/// the same: a notice does not stop a repeat whose first try landed, and
+/// the stop of another never says that it did not land unread.
+#[test]
+fn a_stop_after_a_restart_looks_for_the_request_in_the_log() {
+    let (s, net, url) = rig_at();
+    let r9 = json!({ "request_id": "r-9" });
+    let first = landed(&s, &commit(&s, "x", "c.txt", "c\n", r9.clone()));
+    let s = Server::new(config(&url));
+    {
+        let mut n = net.lock().unwrap();
+        (n.way, n.claimed) = (Way::TooLarge, Some("c.txt"));
+    }
+    let v = landed(&s, &commit(&s, "x", "c.txt", "c\n", r9.clone()));
+    assert_eq!(v["changeset"], first["changeset"], "{v}");
+    // Other changes under it: that is told, not a stop.
+    let s = Server::new(config(&url));
+    let r = commit(&s, "x", "c.txt", "other\n", r9.clone());
+    let v = &r["structuredContent"];
+    assert_eq!(v["status"], "already_landed", "{r}");
+    assert_eq!(v["differing_paths"], json!(["c.txt"]), "{r}");
+    assert_eq!(moves(&s), 2, "landed once");
+
+    // A request that did not land is stopped as ever.
+    let r = commit(&s, "y", "c.txt", "y\n", json!({ "request_id": "r-10" }));
+    assert_eq!(r["structuredContent"]["landed"], false, "{r}");
+    assert!(text(&r).contains("Nothing was landed: main is unchanged"));
+    // One whose log cannot be read: neither is said.
+    net.lock().unwrap().no_log = true;
+    let s = Server::new(config(&url));
+    let r = commit(&s, "x", "c.txt", "c\n", r9);
+    let v = &r["structuredContent"];
+    assert_eq!(v["status"], "stopped", "{r}");
+    assert_eq!(v["may_have_landed"], true, "{r}");
+    let t = text(&r);
+    assert!(t.contains("is not known"), "{t}");
+    assert!(t.contains("leep_log, rev \"main\", fresh: true"), "{t}");
+    for wrong in ["unchanged", "NOT LANDED", "The land of changeset"] {
+        assert!(!t.contains(wrong), "{wrong}: {t}");
+    }
+}
+
+/// Move `main` of `repo` back and forth `n` times, ending where it is.
+fn churn(repo: &leep_derive::Repo, n: usize) {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let head = repo.meta().get_ref("main").await.unwrap();
+        let below = repo.get_changeset(head.unwrap()).await.unwrap().parents[0];
+        for i in 0..n {
+            let (from, to) = match i % 2 {
+                0 => (head, Some(below)),
+                _ => (Some(below), head),
+            };
+            assert!(repo.meta().cas_ref("main", from, to).await.unwrap());
+        }
+    });
+}
+
+/// A land this process sent is looked for as far back as it was sent and no
+/// further, however many moves that is.
+#[test]
+fn the_search_for_a_sent_land_goes_back_to_when_it_was_sent() {
+    let repo = common::repo();
+    let (s, net, url) = rig_on(repo.clone());
+    let sent = |s: &Server| {
+        {
+            let mut n = net.lock().unwrap();
+            (n.way, n.no_log) = (Way::AnswerLost, true);
+            n.door = Some(StatusCode::TOO_MANY_REQUESTS);
+        }
+        unsure(
+            &commit(s, "x", "c.txt", "c\n", json!({ "request_id": "r-1" })),
+            "sent",
+        );
+        net.lock().unwrap().no_log = false;
+    };
+    sent(&s);
+    churn(&repo, 10_500);
+    net.lock().unwrap().log_pages = 0;
+    // No land is let through: only the log can say that it landed.
+    let r = commit(&s, "x", "c.txt", "c\n", json!({ "request_id": "r-1" }));
+    landed(&s, &r);
+    assert_eq!(net.lock().unwrap().log_pages, 11, "all of it was read");
+
+    // Sent now, by a clock past every move there is: one page tells.
+    let ahead = Server::new(config(&url)).with_clock(|| 1 << 40);
+    sent(&ahead);
+    net.lock().unwrap().log_pages = 0;
+    let r = commit(&ahead, "x", "c.txt", "c\n", json!({ "request_id": "r-1" }));
+    unsure(&r, "not in the page");
+    assert_eq!(net.lock().unwrap().log_pages, 1);
 }

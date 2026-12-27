@@ -1,12 +1,12 @@
 //! JSON-RPC 2.0 framing and the MCP methods this server implements.
 
-use std::collections::HashMap;
 use std::sync::Mutex;
 
 use leep_cli::client::Client;
 use leep_core::{ChangesetId, LandId};
 use serde_json::{json, Value};
 
+use crate::recent::Recent;
 use crate::tools::{self, ToolOutput};
 use crate::Config;
 
@@ -53,16 +53,20 @@ pub struct Server {
     pub(crate) cfg: Config,
     /// `request_id` → the changeset `leep_commit_and_land` made for it and
     /// the ref it was landing on, so a retried request lands that changeset
-    /// again instead of making a second one.
-    pub(crate) requests: Mutex<HashMap<String, (ChangesetId, String)>>,
+    /// again instead of making a second one. One forgotten is made again,
+    /// and the server's record still lands it at most once.
+    pub(crate) requests: Mutex<Recent<String, (ChangesetId, String), 1024>>,
     /// `(changeset, ref)` → the land id of a land of it that got no final
     /// answer, so the call that finishes it reuses the id and the server
     /// answers with the earlier result instead of landing twice (ADR 0057).
-    pub(crate) pending_lands: Mutex<HashMap<(ChangesetId, String), LandId>>,
+    /// One forgotten gets a new id: the server then knows a land that went
+    /// through only while it is near the ref's head (ADR 0021), and no call
+    /// says any more that it may have.
+    pub(crate) pending_lands: Mutex<Recent<(ChangesetId, String), LandId, 1024>>,
     /// Lands that were sent and whose last word leaves open whether they
     /// happened. Until one is answered, no call under its id says that
-    /// nothing landed.
-    pub(crate) unanswered: Mutex<HashMap<LandId, tools::Unanswered>>,
+    /// nothing landed. One forgotten is as one sent before a restart.
+    pub(crate) unanswered: Mutex<Recent<LandId, tools::Unanswered, 256>>,
     /// Conflict reports `leep_resolve_and_land` can still finish.
     pub(crate) conflicts: Mutex<tools::Conflicts>,
     /// Changesets made by calls the pre-flight check stopped, which a later

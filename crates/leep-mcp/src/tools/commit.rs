@@ -139,10 +139,17 @@ impl Report {
         })
     }
 }
-/// Ref log pages read, at most, to find which changeset a land id landed
-/// when the server's refusal does not name it.
+/// Ref log pages read, at most, to find a land id whose land this process
+/// did not send, so nothing says how far back it can be.
 const RECORD_SCAN_PAGES: usize = 10;
+/// The same for one it sent, where the search stops at the time of the send:
+/// only a very busy ref, asked long after, has more.
+const SENT_SCAN_PAGES: usize = 100;
 const RECORD_SCAN_PAGE: usize = 1000;
+/// How far the server's clock, which dates the log, may be behind this
+/// process's, in seconds. More only makes a land that is in the log read as
+/// one that may still come.
+const CLOCK_SLACK: i64 = 600;
 /// Text of a `land_id_reused` refusal from servers that send no code.
 const LAND_ID_REUSED_MARKER: &str = "; use a new land id";
 /// Changesets the pre-flight check stopped, remembered per MCP process;
@@ -176,10 +183,13 @@ pub(crate) struct Unanswered {
     /// The changesets sent to land under the id, of which at most one
     /// lands: one request can have been sent with other changes since.
     changesets: Vec<ChangesetId>,
+    /// When this process first sent it, by its own clock: the ref's log
+    /// has it no earlier.
+    first_sent: i64,
 }
 
 /// What is known of a land sent under a land id before.
-enum Earlier {
+pub(super) enum Earlier {
     /// None was, or it was answered.
     Answered,
     /// The ref's log has it.
@@ -187,11 +197,22 @@ enum Earlier {
     Unknown(Unsure),
 }
 
-/// A land of one of `sent` may have happened, or may still.
-struct Unsure {
+/// A land of one of `sent` may have happened, or may still. `sent` is empty
+/// for a request this process remembers no land of: one sent before a
+/// restart may have.
+pub(super) struct Unsure {
     sent: Vec<ChangesetId>,
     /// The ref's log was read and does not have it.
     log_read: bool,
+}
+
+/// What a ref's log says of a land id.
+enum Logged {
+    Found(Box<RefLogEntry>),
+    /// Not in the part of the log that could have it.
+    Absent,
+    /// Not in the pages read, and the log goes on.
+    Unread,
 }
 
 #[derive(Default)]
@@ -707,7 +728,7 @@ impl Server {
                 self.pending_lands.lock().unwrap().get(&key).cloned()?
             }
         };
-        let known = self.unanswered.lock().unwrap().contains_key(&land_id);
+        let known = self.unanswered.lock().unwrap().get(&land_id).is_some();
         known.then_some(land_id)
     }
 
@@ -725,19 +746,52 @@ impl Server {
     }
 
     /// What the ref's log says now of an unanswered land.
-    fn earlier_land(&self, id: ChangesetId, target_ref: &str, request_id: Option<&str>) -> Earlier {
+    pub(super) fn earlier_land(
+        &self,
+        id: ChangesetId,
+        target_ref: &str,
+        request_id: Option<&str>,
+    ) -> Earlier {
         let (Some(land_id), Some(sent)) = (
             self.unanswered_id(id, target_ref, request_id),
             self.unanswered_land(id, target_ref, request_id),
         ) else {
             return Earlier::Answered;
         };
-        match self.logged_land(target_ref, &land_id) {
-            Ok(Some(e)) => Earlier::Landed(Box::new(e)),
+        let since = (self.unanswered.lock().unwrap().get(&land_id)).map(|u| u.first_sent);
+        match self.logged_land(target_ref, &land_id, since) {
+            Ok(Logged::Found(e)) => Earlier::Landed(e),
             r => Earlier::Unknown(Unsure {
                 sent,
-                log_read: r.is_ok(),
+                log_read: matches!(r, Ok(Logged::Absent)),
             }),
+        }
+    }
+
+    /// [`earlier_land`](Self::earlier_land), also of a land this process
+    /// does not remember: one of `request_id` sent before a restart is
+    /// looked up under the land id the request always has.
+    fn earlier_land_or_logged(
+        &self,
+        id: ChangesetId,
+        target_ref: &str,
+        request_id: Option<&str>,
+    ) -> Earlier {
+        match (self.earlier_land(id, target_ref, request_id), request_id) {
+            (Earlier::Answered, Some(r)) => {
+                let land_id = self.request_land_id(target_ref, r);
+                match self.logged_land(target_ref, &land_id, None) {
+                    Ok(Logged::Found(e)) => Earlier::Landed(e),
+                    // Beyond the pages read nothing hints at a land: most
+                    // requests are new.
+                    Ok(_) => Earlier::Answered,
+                    Err(_) => Earlier::Unknown(Unsure {
+                        sent: Vec::new(),
+                        log_read: false,
+                    }),
+                }
+            }
+            (known, _) => known,
         }
     }
 
@@ -751,18 +805,19 @@ impl Server {
         create: bool,
         request_id: Option<&str>,
     ) {
+        let first_sent = (self.clock)();
         let mut unanswered = self.unanswered.lock().unwrap();
-        let u = unanswered
-            .entry(land_id.clone())
-            .or_insert_with(|| Unanswered {
-                target_ref: target_ref.to_string(),
-                create,
-                request_id: request_id.map(str::to_string),
-                changesets: Vec::new(),
-            });
+        let mut u = unanswered.remove(land_id).unwrap_or_else(|| Unanswered {
+            target_ref: target_ref.to_string(),
+            create,
+            request_id: request_id.map(str::to_string),
+            changesets: Vec::new(),
+            first_sent,
+        });
         if !u.changesets.contains(&id) {
             u.changesets.push(id);
         }
+        unanswered.insert(land_id.clone(), u);
     }
 
     /// Forget the random land id of `key`, unless a land sent under it is
@@ -902,13 +957,12 @@ impl Server {
     fn land_id_for(&self, key: &(ChangesetId, String), request_id: Option<&str>) -> LandId {
         match request_id {
             Some(r) => self.request_land_id(&key.1, r),
-            None => self
-                .pending_lands
-                .lock()
-                .unwrap()
-                .entry(key.clone())
-                .or_insert_with(new_land_id)
-                .clone(),
+            None => {
+                let mut pending = self.pending_lands.lock().unwrap();
+                let id = pending.get(key).cloned().unwrap_or_else(new_land_id);
+                pending.insert(key.clone(), id.clone());
+                id
+            }
         }
     }
 
@@ -1035,7 +1089,8 @@ impl Server {
     ///
     /// A land sent before and not answered may still go through, and the
     /// stop says so instead of that nothing landed; one the ref's log has is
-    /// not stopped, and the land finds it.
+    /// not stopped, and the land finds it. So is one of the same request that
+    /// another process sent, before a restart.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn preflight(
         &self,
@@ -1097,7 +1152,7 @@ impl Server {
         if fresh.is_empty() && !again {
             return Ok(None);
         }
-        let unsure = match self.earlier_land(id, target_ref, request_id) {
+        let unsure = match self.earlier_land_or_logged(id, target_ref, request_id) {
             Earlier::Landed(_) => return Ok(None),
             Earlier::Unknown(u) => Some(u),
             Earlier::Answered => None,
@@ -1498,37 +1553,47 @@ impl Server {
         if named.is_some() {
             return Ok(named);
         }
-        let logged = self.logged_land(target_ref, land_id)?;
-        Ok(logged.and_then(|e| e.land_changeset))
+        Ok(match self.logged_land(target_ref, land_id, None)? {
+            Logged::Found(e) => e.land_changeset,
+            Logged::Absent | Logged::Unread => None,
+        })
     }
 
-    /// The move the log of `target_ref` records for `land_id`.
+    /// The move the log of `target_ref` records for `land_id`, looked for
+    /// back to `since` when the land was not sent before then.
     fn logged_land(
         &self,
         target_ref: &str,
         land_id: &LandId,
-    ) -> Result<Option<RefLogEntry>, CliError> {
+        since: Option<i64>,
+    ) -> Result<Logged, CliError> {
+        let pages = match since {
+            Some(_) => SENT_SCAN_PAGES,
+            None => RECORD_SCAN_PAGES,
+        };
+        let oldest = since.map(|t| t.saturating_sub(CLOCK_SLACK));
         let mut after: Option<String> = None;
-        for _ in 0..RECORD_SCAN_PAGES {
+        for _ in 0..pages {
             let page = self.client.ref_log_page(
                 Some(target_ref),
                 None,
                 after.as_deref(),
                 RECORD_SCAN_PAGE,
             )?;
+            let past = (page.entries.last()).is_some_and(|e| oldest.is_some_and(|t| e.time < t));
             if let Some(e) = page
                 .entries
                 .into_iter()
                 .find(|e| e.land_id.as_ref() == Some(land_id))
             {
-                return Ok(Some(e));
+                return Ok(Logged::Found(Box::new(e)));
             }
             match page.next {
-                Some(n) => after = Some(n),
-                None => break,
+                Some(n) if !past => after = Some(n),
+                _ => return Ok(Logged::Absent),
             }
         }
-        Ok(None)
+        Ok(Logged::Unread)
     }
 
     /// The parts of a conflict report every tool shares: each conflict's
@@ -1929,6 +1994,17 @@ impl Stop<'_> {
             ids.join(" or ")
         };
         let (now, new_work) = match &self.unsure {
+            Some(Unsure { sent, .. }) if sent.is_empty() => (
+                format!(
+                    "Whether an earlier call with this request_id landed is not known: the log of \
+                     {target_ref} could not be read."
+                ),
+                format!(
+                    "Or change your work: if you sent this request before, first make sure that \
+                     its change is not in {target_ref} (look for its message with leep_log, rev \
+                     \"{target_ref}\", fresh: true), then {change_it}"
+                ),
+            ),
             Some(Unsure { sent, log_read }) => (
                 format!(
                     "The land of changeset {} was sent before and its answer was lost: {}.",
@@ -1979,6 +2055,9 @@ impl Stop<'_> {
         let title = match &self.unsure {
             Some(Unsure { log_read: true, .. }) => {
                 "STOPPED, but an earlier try MAY STILL LAND (pre-flight check)."
+            }
+            Some(Unsure { sent, .. }) if sent.is_empty() => {
+                "STOPPED; whether an earlier try landed is not known (pre-flight check)."
             }
             Some(_) => "STOPPED, but an earlier try MAY HAVE LANDED (pre-flight check).",
             None => "NOT LANDED: stopped before landing (pre-flight check).",
@@ -2317,6 +2396,24 @@ mod tests {
             "invalid input: land id {id} already landed {earlier}; use a new land id to land \
              {requested}"
         )
+    }
+
+    /// The ids of unfinished lands are bounded, and the ones last used stay.
+    #[test]
+    fn the_land_ids_last_used_are_kept() {
+        let s = Server::new(crate::Config {
+            server: "http://127.0.0.1:9".into(),
+            ..Default::default()
+        });
+        let key = |n: usize| (cs('a'), format!("work/{n}"));
+        let first = s.land_id_for(&key(0), None);
+        let second = s.land_id_for(&key(1), None);
+        for n in 2..1500 {
+            s.land_id_for(&key(n), None);
+            assert_eq!(s.land_id_for(&key(0), None), first, "used all the time");
+        }
+        assert_eq!(s.pending_lands.lock().unwrap().values().count(), 1024);
+        assert_ne!(s.land_id_for(&key(1), None), second, "forgotten");
     }
 
     fn stopped(n: usize, message: &str, request: Option<&str>) -> (Changeset, Stopped) {
