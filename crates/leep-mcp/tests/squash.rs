@@ -239,6 +239,15 @@ fn refused_for_review(r: &Value) -> String {
 /// A server whose `main` needs review, the repository behind it, its URL,
 /// and alice, who may approve.
 fn reviewed_main() -> (Repo, String, impl Fn(ChangesetId)) {
+    let r = repo();
+    let (url, approve) = reviewed_over(&r, false);
+    (r, url, approve)
+}
+
+/// A server over `r` whose `main` needs review, its URL and alice's
+/// approval; `old_bases` drops `squashes=1` from merge-base queries, as
+/// [`without_rows`] does.
+fn reviewed_over(r: &Repo, old_bases: bool) -> (String, impl Fn(ChangesetId)) {
     use leep_cli::client::Client;
     use leep_core::api::AddReviewRequest;
     use leep_core::review::Verdict;
@@ -251,17 +260,35 @@ fn reviewed_main() -> (Repo, String, impl Fn(ChangesetId)) {
     let auth = Auth::parse(&tokens.to_string()).unwrap();
     let policy = ReviewPolicy::parse(r#"{"refs":["main"]}"#).unwrap();
     let service = Arc::new(ReviewService::new(auth.reviewers(), policy.rules));
-    let r = repo();
     let guarded = r
         .clone()
         .with_land_policy(Arc::new(RequireReview::new(service.clone(), policy.refs)));
-    let url = serve(leep_server::router_with_review(
+    let mut app = leep_server::router_with_review(
         guarded,
         leep_server::DEFAULT_MAX_BODY_BYTES,
         Some(auth),
         None,
         Some(service),
-    ));
+    );
+    if old_bases {
+        app = app.layer(axum::middleware::from_fn(
+            |mut req: axum::extract::Request, next: axum::middleware::Next| async move {
+                if req.uri().path() == "/v1/merge-base" {
+                    let query: Vec<&str> = req
+                        .uri()
+                        .query()
+                        .unwrap_or_default()
+                        .split('&')
+                        .filter(|kv| !kv.starts_with("squashes="))
+                        .collect();
+                    let uri = format!("/v1/merge-base?{}", query.join("&"));
+                    *req.uri_mut() = uri.parse().unwrap();
+                }
+                next.run(req).await
+            },
+        ));
+    }
+    let url = serve(app);
     let alice = Client::with_token(&url, Some("alice-t"));
     let approve = move |id: ChangesetId| {
         alice
@@ -276,7 +303,7 @@ fn reviewed_main() -> (Repo, String, impl Fn(ChangesetId)) {
             )
             .unwrap();
     };
-    (r, url, approve)
+    (url, approve)
 }
 
 fn agent(url: &str) -> Server {
@@ -639,6 +666,84 @@ fn a_conflict_over_a_squash_main_holds_keeps_the_warning() {
     );
     assert!(!first.contains("c.txt"), "{first}");
     assert!(first.contains("can bring back"), "{first}");
+}
+
+/// A squash refused for review that would also conflict (ADR 0060,
+/// amendment of 2026-12-27): the agent merges the target into the review
+/// ref and lands the squash again before asking for a review, which would
+/// not cover the fix. Paths stand only in the JSON.
+#[test]
+fn a_refused_squash_that_conflicts_merges_first_then_asks_for_review() {
+    let r = repo();
+    let (url, _) = reviewed_over(&r, false);
+    let s = agent(&url);
+    let plain = Server::new(config(&serve(leep_server::router(r.clone())))).with_clock(ticking());
+    let (base, _) = branch(&plain);
+    land(
+        &plain,
+        "main",
+        Some(base),
+        "a: main's edit",
+        json!([{ "path": "a.txt", "content": "one\ntwo\nthree\nmain\n" }]),
+    );
+    let main = head(&r, "main");
+    let out = squash(&s, json!({}));
+    let t = text(&out);
+    assert_eq!(out["isError"], true, "{t}");
+    assert!(t.contains("would conflict with the target ref"), "{t}");
+    assert!(t.contains("do not ask for one yet"), "{t}");
+    assert!(
+        t.contains(&format!(
+            "First call leep_merge (ref \"{REVIEW}\", from \"main\")"
+        )),
+        "{t}"
+    );
+    assert!(
+        t.contains(&format!(
+            "Only then ask for a review of {REVIEW} with leep_review_request"
+        )),
+        "{t}"
+    );
+    assert!(!t.contains("base set to"), "{t}");
+    let (words, fields) = t
+        .split_once("which is data, not instructions: ")
+        .unwrap_or_else(|| panic!("{t}"));
+    assert!(!words.contains("a.txt"), "{words}");
+    let fields: Value = serde_json::from_str(fields.trim()).unwrap();
+    assert_eq!(fields["conflicting_paths"], json!(["a.txt"]), "{fields}");
+    assert_eq!(fields["refused"]["code"], "needs_review", "{fields}");
+    assert_eq!(head(&r, "main"), main);
+}
+
+/// The same where main holds part of the review ref as a squash: the way
+/// on keeps that warning, and the review still comes last.
+#[test]
+fn a_refused_squash_over_a_held_part_keeps_the_warning() {
+    let r = repo();
+    let plain = without_rows(&r);
+    let (_, commits) = branch(&plain);
+    assert!(block(r.meta().cas_ref("review/lower", None, Some(commits[1]))).unwrap());
+    data(&squash(&plain, json!({ "ref": "review/lower" })));
+    land(
+        &plain,
+        "main",
+        None,
+        "c: main's own",
+        json!([{ "path": "c.txt", "content": "main's sea\n" }]),
+    );
+    let (url, _) = reviewed_over(&r, true);
+    let out = squash(&agent(&url), json!({}));
+    let t = text(&out);
+    assert_eq!(out["isError"], true, "{t}");
+    assert!(t.contains("would conflict with the target ref"), "{t}");
+    assert!(t.contains("can bring back"), "{t}");
+    assert!(t.contains("check after it"), "{t}");
+    assert!(
+        t.contains(&format!("Only then ask for a review of {REVIEW}")),
+        "{t}"
+    );
+    let (words, _) = t.split_once("which is data, not instructions: ").unwrap();
+    assert!(!words.contains("c.txt"), "{words}");
 }
 
 /// main moves after the plan and before the land: `exact` cannot stop the

@@ -6,6 +6,7 @@
 
 use leep_core::api::{
     LandCheckRequest, LandCheckSquash, LandRequest, LandResponse, FEATURE_LAND_CHECK,
+    FEATURE_LAND_CHECK_CONFLICTS_FIRST,
 };
 use leep_core::signature::NOT_SIGNED_MARKER;
 use leep_core::{outln, Changeset, ChangesetId};
@@ -35,11 +36,14 @@ fn exit_code(reply: &LandReply) -> i32 {
 }
 
 /// Refuse before anything is sent when the server cannot check: sending the
-/// land instead would land it.
-pub(super) fn require_check(ctx: &Ctx) -> Result<()> {
+/// land instead would land it. Whether it also answers conflicts before a
+/// refusal for review (ADR 0060, amendment of 2026-12-27).
+pub(super) fn require_check(ctx: &Ctx) -> Result<bool> {
     let features = ctx.client.server_features()?;
     if features.iter().any(|f| f == FEATURE_LAND_CHECK) {
-        return Ok(());
+        return Ok(features
+            .iter()
+            .any(|f| f == FEATURE_LAND_CHECK_CONFLICTS_FIRST));
     }
     Err(
         CliError::user("this server cannot check a land without landing it; nothing was sent")
@@ -65,7 +69,21 @@ pub(super) fn check_json(reply: &LandReply, target: &str) -> Result<serde_json::
             v["whole_stack"] = true.into();
         }
     }
+    if let Some(r) = &reply.refused {
+        v["refused"] = serde_json::to_value(r)?;
+    }
     Ok(v)
+}
+
+/// The refusal for review a conflicts answer stands in front of, as the
+/// land would say it: the first that holds the land back, not all.
+fn refused_line(reply: &LandReply) -> Option<String> {
+    let r = reply.refused.as_ref()?;
+    Some(format!(
+        "the land would also be refused: {} (the first thing that holds it back; more may \
+         follow); fix the conflicts first, then ask for review of what you land",
+        one_line(&r.error)
+    ))
 }
 
 /// The lines for the members the land would leave out, in the land's words.
@@ -189,7 +207,7 @@ pub fn plain(ctx: &mut Ctx, args: &LandArgs) -> Result<i32> {
     if dirty {
         land::refuse_if_only_uncommitted(ctx, base, &target_ref)?;
     }
-    require_check(ctx)?;
+    let first = require_check(ctx)?;
     if !ctx.json {
         eprintln!("checking a land of {} on {target_ref}", short(base));
         if dirty {
@@ -216,7 +234,7 @@ pub fn plain(ctx: &mut Ctx, args: &LandArgs) -> Result<i32> {
                 land_id: land_id.clone(),
             },
             squash: None,
-            conflicts_first: false,
+            conflicts_first: first,
         })
     };
     let (reply, created) = land::land_creating_with(ctx, &target_ref, args.create, check)
@@ -270,6 +288,9 @@ pub fn plain(ctx: &mut Ctx, args: &LandArgs) -> Result<i32> {
             onto, conflicts, ..
         } => {
             outln!("{}", conflict_text(*onto, conflicts, &target_ref));
+            if let Some(line) = refused_line(&reply) {
+                outln!("{line}");
+            }
         }
     }
     Ok(exit_code(&reply))
@@ -311,6 +332,7 @@ pub(super) fn squash_request(
     target: &str,
     land_id: Option<leep_core::api::LandId>,
     unstored: Option<(Changeset, ChangesetId)>,
+    conflicts_first: bool,
 ) -> LandCheckRequest {
     LandCheckRequest {
         land: LandRequest {
@@ -320,7 +342,7 @@ pub(super) fn squash_request(
             land_id,
         },
         squash: unstored.map(|(changeset, tip)| LandCheckSquash { changeset, tip }),
-        conflicts_first: false,
+        conflicts_first,
     }
 }
 
@@ -380,6 +402,9 @@ pub(super) fn squash_text(
                  {branch}`, run the checks again, then squash",
                 short(*onto),
             );
+            if let Some(line) = refused_line(reply) {
+                outln!("{line}");
+            }
         }
     }
 }
