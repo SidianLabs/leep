@@ -108,7 +108,7 @@ leep config --global author "Alice Example <alice@example.com>"
 
 ```console
 $ leep clone $SERVER my-repo && cd my-repo
-Cloned main from http://127.0.0.1:8080 into /home/alice/my-repo at 9671620d0e61: downloaded all 2 files at main.
+Cloned main from http://127.0.0.1:8080 into /home/alice/my-repo at 9671620d0e61: wrote all 2 files at main.
 History stays on the server: `log`, `show`, `blame`, `commit`, `sync` and
 `land` read or write it there, so they need the server. With the server
 unreachable, `status`, `diff` of uncommitted changes and `restore` still work.
