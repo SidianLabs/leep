@@ -1842,7 +1842,8 @@ if no file differs.
   request HEAD --ref REF`, then a reviewer's `leep review approve HEAD
   --ref REF`. Changesets no approval clears (rejected, or refused by the
   ref whatever their reviews) are named apart, `stay blocked whatever is
-  approved`. `--json` adds `branch_unapproved: {ref, branch, tip,
+  approved`; the approval is then said to clear those named, and the
+  squash to land only once the blocked ones are cleared too. `--json` adds `branch_unapproved: {ref, branch, tip,
   changesets, count, blocked}` to the error. When all of them are
   approved, or they cannot be read within 4 seconds, the refusal is as
   before. The server checks this from

@@ -326,10 +326,16 @@ fn branch_guidance(
             if ids.len() == 1 { "is" } else { "are" },
             super::review::ids_text(ids),
         ));
+        let then = if u.blocked.is_empty() {
+            "approves the branch, and the squash then lands on its reviews"
+        } else {
+            "clears those named, and the squash lands only once the blocked ones below are \
+             cleared too"
+        };
         lines.push(format!(
             "a reviewer other than you approves {}: ask with `leep review request {} --ref \
              {target_shown}`; the reviewer's `leep review approve {} --ref {target_shown}` \
-             approves the branch, and the squash then lands on its reviews",
+             {then}",
             if ids.len() == 1 { "it" } else { "them" },
             short(tip),
             short(tip),

@@ -1540,6 +1540,15 @@ fn a_squash_refused_for_review_names_what_no_approval_clears() {
         err.contains("a reviewer other than you approves it: "),
         "{err}"
     );
+    // Not all of the branch: the approval clears what it names, no more.
+    assert!(
+        err.contains(
+            "--ref main` clears those named, and the squash lands only once the blocked ones \
+             below are cleared too"
+        ),
+        "{err}"
+    );
+    assert!(!err.contains("approves the branch"), "{err}");
     assert!(
         err.contains(&format!(
             "1 changeset of review/x stays blocked whatever is approved: {} (rejected by bob)",

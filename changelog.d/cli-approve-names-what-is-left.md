@@ -12,7 +12,7 @@
   branch's changesets that are not approved, the author's `leep review
   request HEAD --ref REF` and the reviewer's `leep review approve HEAD
   --ref REF`, after which the squash lands on the branch's reviews, and
-  apart those no approval clears. `--json` adds `branch_unapproved` to
+  apart those no approval clears (the squash then waits for them too). `--json` adds `branch_unapproved` to
   the error.
 - **Tests.** One and three commits; with `--ref`, with a request, on a
   ref that needs no review, with a failed lookup, a tip still waiting for
