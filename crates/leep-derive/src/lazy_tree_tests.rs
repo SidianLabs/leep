@@ -1696,3 +1696,109 @@ async fn a_cold_search_under_a_path_finds_the_directory_of_an_unstored_tree() {
     let found = f.search(parent, &under("a/b")).await.unwrap();
     assert_eq!(found.matches.len(), 2);
 }
+
+/// The only conflict of `conflicts`, which must name `to` as where its
+/// path went.
+fn names_rename(conflicts: &[leep_core::api::Conflict], to: &str) {
+    assert_eq!(conflicts.len(), 1, "{conflicts:?}");
+    let c = &conflicts[0];
+    assert!(!c.rename_unsearched, "{c:?}");
+    let renamed = c.renamed.as_ref().unwrap_or_else(|| panic!("{c:?}"));
+    assert_eq!(renamed.to.as_str(), to);
+}
+
+/// Two changesets with stored trees on `p`, whose tree is not stored: one
+/// moves `a/b/c/f` to `x/f`, the other edits it. Each is the server's copy
+/// of a client commit on `base`, so neither derives through `p`: the
+/// nodes only `p` holds (its `a/b/c`, with the `g` it added) are found
+/// only under `p`.
+async fn stored_move_and_edit_on(
+    r: &Repo,
+    base: ChangesetId,
+    p: ChangesetId,
+) -> (ChangesetId, ChangesetId) {
+    let proot = r.root_tree(p).await.unwrap();
+    assert!(r.read_tree_stored_opt(proot).await.unwrap().is_none());
+    let moved = [("a/b/c/f", None), ("x/f", Some("line f\n"))];
+    let edit = [("a/b/c/f", Some("line f\nedited\n"))];
+    let mut out = Vec::new();
+    for (files, msg) in [(&moved[..], "move f"), (&edit[..], "edit f")] {
+        let c = cs(&[base], changes(r, files).await, msg);
+        let c = r.create_changeset(c).await.unwrap();
+        let copy = match r.rebase(c, p).await.unwrap() {
+            leep_core::api::RebaseResponse::Rebased { id } => id,
+            other => panic!("{other:?}"),
+        };
+        let root = r.root_tree(copy).await.unwrap();
+        assert!(r.read_tree_stored_opt(root).await.unwrap().is_some());
+        out.push(copy);
+    }
+    (out[0], out[1])
+}
+
+/// A merge's conflict names where a side moved the file when only the
+/// merge base holds the directories the move left, its tree is not stored
+/// and the caches drop every node: the search diffs the base's tree under
+/// the base.
+#[tokio::test]
+async fn a_merge_names_a_rename_from_an_unstored_base_past_the_caches() {
+    let (blobs, r, base) = between_repo().await;
+    let (p, _) = unstored_parent_and_other(&r, base).await;
+    let (ours, theirs) = stored_move_and_edit_on(&r, base, p).await;
+    forget_always(&blobs, &r);
+    let req = MergeRequest {
+        parents: [ours, theirs],
+        message: "merge".into(),
+        authorship: Authorship {
+            author: "t".into(),
+            timestamp: Some(1),
+        },
+        extra: BTreeMap::new(),
+    };
+    let conflicts = match r.merge_by(req, None).await.unwrap() {
+        leep_core::api::MergeResponse::Conflicts { conflicts, .. } => conflicts,
+        other => panic!("{other:?}"),
+    };
+    names_rename(&conflicts, "x/f");
+}
+
+/// [`a_merge_names_a_rename_from_an_unstored_base_past_the_caches`] for a
+/// rebase, whose base is the rebased changeset's parent.
+#[tokio::test]
+async fn a_rebase_names_a_rename_from_an_unstored_parent_past_the_caches() {
+    let (blobs, r, base) = between_repo().await;
+    let (p, _) = unstored_parent_and_other(&r, base).await;
+    let (moved, onto) = stored_move_and_edit_on(&r, base, p).await;
+    forget_always(&blobs, &r);
+    let conflicts = match r.rebase_by(moved, onto, None).await.unwrap() {
+        leep_core::api::RebaseResponse::Conflicts { conflicts, .. } => conflicts,
+        other => panic!("{other:?}"),
+    };
+    names_rename(&conflicts, "x/f");
+}
+
+/// [`a_merge_names_a_rename_from_an_unstored_base_past_the_caches`] for a
+/// land, whose base is the stack's fork: here a changeset that landed as
+/// a copy, so its own tree is still not stored.
+#[tokio::test]
+async fn a_land_names_a_rename_from_an_unstored_fork_past_the_caches() {
+    let (blobs, r, base) = between_repo().await;
+    let (p, other) = unstored_parent_and_other(&r, base).await;
+    r.land(other, "main").await.unwrap();
+    let copy = match r.land(p, "main").await.unwrap() {
+        leep_core::api::LandResponse::Landed { landed, .. } => landed,
+        x => panic!("{x:?}"),
+    };
+    assert_ne!(copy, p);
+    let (moved, _) = stored_move_and_edit_on(&r, base, p).await;
+    let edit = [("a/b/c/f", Some("line f\nedited on main\n"))];
+    let main_edit = cs(&[copy], changes(&r, &edit).await, "edit f on main");
+    let main_edit = r.create_changeset(main_edit).await.unwrap();
+    r.land(main_edit, "main").await.unwrap();
+    forget_always(&blobs, &r);
+    let conflicts = match r.land(moved, "main").await.unwrap() {
+        leep_core::api::LandResponse::Conflicts { conflicts, .. } => conflicts,
+        other => panic!("{other:?}"),
+    };
+    names_rename(&conflicts, "x/f");
+}
