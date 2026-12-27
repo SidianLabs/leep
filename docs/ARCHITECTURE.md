@@ -1462,6 +1462,18 @@ which is also the only path against older servers. Only
 requested prefixes are materialized; other files are fetched on demand with
 `leep cat`.
 
+**Compressed JSON answers**
+([ADR 0149](adr/0149-compressed-json-answers.md)). The listing pages and
+the other large read answers (tree, log, diff, search, blame, the ref list)
+are compressed when the client offers it: zstd or gzip at level 1, chosen
+from `Accept-Encoding`, for a 200 `application/json` answer of a known size
+from 8 KiB to 64 MiB on a route named in `compress::ROUTES`. The middleware
+is the innermost layer, under the read permit and the request timeout;
+streamed answers are never buffered and no other route is compressed. The
+CLI asks for both codings, reads each JSON answer up to 1 GiB unpacked and
+refuses a larger one, and reads the text of an error answer up to 1 MiB.
+Requests are not compressed.
+
 **CLI contract** ([ADR 0034](adr/0034-cli-exit-codes-and-json-errors.md)).
 Every CLI failure is a `CliError` with a kind, and the kind alone decides the
 exit code: 1 generic, 2 usage, 3 server or network (retry may work), 4 not

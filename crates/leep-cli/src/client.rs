@@ -836,7 +836,7 @@ impl Client {
     /// the server answers that its index is behind, for at most
     /// `LEEP_INDEX_WAIT` in all.
     fn indexed<T: DeserializeOwned>(&self, make: impl Fn() -> RequestBuilder) -> Result<T> {
-        self.indexed_send(make)?.json::<T>().map_err(bad_response)
+        read_json(self.indexed_send(make)?)
     }
 
     /// [`Client::indexed`], answering the response itself, for callers
@@ -1275,7 +1275,7 @@ impl Client {
 
     fn json<T: DeserializeOwned>(&self, req: RequestBuilder) -> Result<T> {
         let resp = self.send(req)?;
-        resp.json::<T>().map_err(bad_response)
+        read_json(resp)
     }
 
     /// The features `GET /v1/ready` advertises in a ready document, from a
@@ -1310,7 +1310,7 @@ impl Client {
         let version = names_leep(resp.headers());
         let echoed = resp.headers().contains_key(REQUEST_ID_HEADER);
         let ct = content_type(resp.headers());
-        let body = resp.text().unwrap_or_default();
+        let body = read_text(resp);
         let html = is_html(&body, ct.as_deref());
         let leep = from_leep(version, echoed, html);
         if status != StatusCode::NOT_FOUND {
@@ -1425,11 +1425,8 @@ impl Client {
             .body(body);
         match self.send(req) {
             Ok(resp) => {
-                let r: BlobUploadResponse = resp.json().map_err(|e| {
-                    CliError::server(format!(
-                        "the answer to a blob batch did not parse: {}",
-                        leep_core::redact::text(&e.to_string())
-                    ))
+                let r: BlobUploadResponse = read_json(resp).map_err(|e| {
+                    CliError::server(format!("the answer to a blob batch did not parse: {e}"))
                 })?;
                 Ok(BatchPut::Stored(r.stored))
             }
@@ -1714,7 +1711,7 @@ impl Client {
         if !status.is_success() {
             return Err(format!("it answered HTTP {}", status.as_u16()));
         }
-        resp.json::<ChangesetInfo>()
+        read_json::<ChangesetInfo>(resp)
             .map_err(|_| "it did not answer as a Leep server with this base".to_string())
     }
 
@@ -1993,8 +1990,8 @@ impl Client {
             .timeout(wait + NOTICE_TIMEOUT);
         let resp = self.send_once(req)?;
         match resp.status() {
-            StatusCode::OK => Ok(EventsRead::Page(resp.json().map_err(bad_response)?)),
-            StatusCode::GONE => Ok(EventsRead::Expired(resp.json().map_err(bad_response)?)),
+            StatusCode::OK => Ok(EventsRead::Page(read_json(resp)?)),
+            StatusCode::GONE => Ok(EventsRead::Expired(read_json(resp)?)),
             _ => Err(self.error_from(resp)),
         }
     }
@@ -2062,7 +2059,7 @@ impl Client {
         if !resp.status().is_success() {
             return Err(self.error_from(resp));
         }
-        resp.json().map_err(bad_response)
+        read_json(resp)
     }
 
     /// `GET /v1/notes/{id}`.
@@ -2213,7 +2210,7 @@ impl Client {
             ),
         )?;
         if resp.status().is_success() || resp.status() == StatusCode::CONFLICT {
-            return resp.json().map_err(bad_response);
+            return read_json(resp);
         }
         Err(self.error_from(resp))
     }
@@ -2447,7 +2444,7 @@ impl Client {
                 .query(&params)
         })?;
         let id = resolved_of(&resp);
-        Ok((resp.json::<T>().map_err(bad_response)?, id))
+        Ok((read_json::<T>(resp)?, id))
     }
 
     /// Up to `want` log entries, following page cursors past the server's
@@ -2711,7 +2708,7 @@ impl Client {
         if !resp.status().is_success() {
             return Err(self.error_from(resp));
         }
-        resp.json::<T>().map_err(bad_response)
+        read_json(resp)
     }
 
     pub fn blame(&self, id: &ChangesetId, path: &str) -> Result<BlameResponse> {
@@ -3278,10 +3275,50 @@ fn small_read(req: &reqwest::blocking::Request) -> bool {
     }
 }
 
-/// An answer that does not decode: a version mismatch or a broken proxy, so
-/// running the command again will not help.
-fn bad_response(e: reqwest::Error) -> CliError {
-    bad_answer(e)
+/// Most bytes of one JSON answer the client reads, counted unpacked: a
+/// named route's answer may come compressed (ADR 0149), and a small packed
+/// answer must not fill memory. Far above any answer a server sends.
+pub const MAX_JSON_ANSWER: u64 = 1 << 30;
+
+/// A JSON answer read into memory up to [`MAX_JSON_ANSWER`] unpacked bytes,
+/// refused past it, then decoded: parsing a whole buffer is faster than
+/// parsing as it is read.
+fn read_json<T: DeserializeOwned>(resp: Response) -> Result<T> {
+    read_json_within(resp, MAX_JSON_ANSWER)
+}
+
+/// [`read_json`] with the limit `max`.
+fn read_json_within<T: DeserializeOwned>(resp: Response, max: u64) -> Result<T> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    resp.take(max + 1)
+        .read_to_end(&mut bytes)
+        .map_err(bad_answer)?;
+    if bytes.len() as u64 > max {
+        return Err(bad_answer(format_args!(
+            "the answer is larger than {max} bytes unpacked"
+        )));
+    }
+    serde_json::from_slice(&bytes).map_err(bad_answer)
+}
+
+/// Most bytes of an answer's text the client reads, counted unpacked: an
+/// error or a ready document is short, and a proxy's page is known by its
+/// start, so a small packed answer cannot fill memory (ADR 0149).
+pub const MAX_TEXT_ANSWER: u64 = 1 << 20;
+
+/// An answer's text, as much of it as [`MAX_TEXT_ANSWER`] allows, and what
+/// came before a read that failed.
+fn read_text(resp: Response) -> String {
+    read_text_within(resp, MAX_TEXT_ANSWER)
+}
+
+/// [`read_text`] with the limit `max`.
+fn read_text_within(resp: Response, max: u64) -> String {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    let _ = resp.take(max).read_to_end(&mut bytes);
+    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 /// An answer that does not decode as what was asked for.
@@ -3628,7 +3665,7 @@ fn classify(resp: Response, has_token: bool) -> (CliError, bool) {
     if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
         // A login that ran out at a gateway reads the same as the server's
         // own refusal, but only the server's says the request reached it.
-        let body = resp.text().unwrap_or_default();
+        let body = read_text(resp);
         let leep = from_leep(version, echoed, is_html(&body, ct.as_deref()));
         return (classify_auth(status, &body, has_token), leep);
     }
@@ -3649,7 +3686,7 @@ fn classify(resp: Response, has_token: bool) -> (CliError, bool) {
     .then(|| retry_after(&resp))
     .flatten()
     .map(|w| w.as_millis() as u64);
-    let body = resp.text().unwrap_or_default();
+    let body = read_text(resp);
     let html = is_html(&body, ct.as_deref());
     let leep = from_leep(version, echoed, html);
     if status == StatusCode::BAD_REQUEST {
@@ -5812,5 +5849,141 @@ mod tests {
         assert_eq!(e.kind(), ErrorKind::Server);
         assert_eq!(e.refused(), None);
         assert_eq!(e.retry_after_ms(), None);
+    }
+
+    /// One answer of `head` (its header lines) and `body`; the request's
+    /// head comes back on the channel.
+    fn serve_bytes(
+        status: &'static str,
+        head: String,
+        body: Vec<u8>,
+    ) -> (String, std::sync::mpsc::Receiver<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let mut got = Vec::new();
+            while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = conn.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                got.extend_from_slice(&buf[..n]);
+            }
+            let _ = tx.send(String::from_utf8_lossy(&got).to_lowercase());
+            let _ = conn.write_all(
+                format!(
+                    "HTTP/1.1 {status}\r\n{head}content-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len()
+                )
+                .as_bytes(),
+            );
+            let _ = conn.write_all(&body);
+        });
+        (url, rx)
+    }
+
+    /// `start`, `n` spaces and `]`, packed as `coding` names, without the
+    /// whole of it in memory.
+    fn packed_spaces(coding: &str, start: &str, n: usize) -> Vec<u8> {
+        let fill = |w: &mut dyn Write, n: usize| {
+            let chunk = vec![b' '; 1 << 20];
+            w.write_all(start.as_bytes()).unwrap();
+            for _ in 0..n / chunk.len() {
+                w.write_all(&chunk).unwrap();
+            }
+            w.write_all(b"]").unwrap();
+        };
+        if coding == "zstd" {
+            let mut w = zstd::Encoder::new(Vec::new(), 1).unwrap();
+            fill(&mut w, n);
+            w.finish().unwrap()
+        } else {
+            let mut w = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            fill(&mut w, n);
+            w.finish().unwrap()
+        }
+    }
+
+    /// A client asks for both codings (ADR 0149), and an answer that
+    /// unpacks to far more than its limit is refused at the limit, read as
+    /// it comes: a small packed answer cannot fill memory.
+    #[test]
+    fn a_packed_answer_counts_its_unpacked_bytes() {
+        for coding in ["zstd", "gzip"] {
+            let body = packed_spaces(coding, "[", 256 << 20);
+            assert!(body.len() * 100 < 256 << 20, "{coding}: {}", body.len());
+            let (url, rx) = serve_bytes(
+                "200 OK",
+                format!("content-type: application/json\r\ncontent-encoding: {coding}\r\n"),
+                body,
+            );
+            let c = Client::new(&url);
+            let resp = c.send(c.http.get(c.url("/v1/refs"))).unwrap();
+            let asked = rx.recv().unwrap();
+            assert!(asked.contains("accept-encoding:"), "{asked}");
+            assert!(asked.contains("gzip") && asked.contains("zstd"), "{asked}");
+            let e = read_json_within::<serde_json::Value>(resp, 1 << 20).unwrap_err();
+            assert!(
+                e.to_string().contains("larger than 1048576 bytes unpacked"),
+                "{coding}: {e}"
+            );
+        }
+    }
+
+    /// Within the limit, a packed answer and a plain one (a server older
+    /// than ADR 0149) read the same through the client's own calls.
+    #[test]
+    fn packed_and_plain_answers_read_the_same() {
+        let json = br#"{"name":"main","target":null}"#.to_vec();
+        let z = zstd::bulk::compress(&json, 1).unwrap();
+        let mut g = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        g.write_all(&json).unwrap();
+        let g = g.finish().unwrap();
+        for (coding, body) in [("zstd", z), ("gzip", g), ("", json.clone())] {
+            let enc = if coding.is_empty() {
+                String::new()
+            } else {
+                format!("content-encoding: {coding}\r\n")
+            };
+            let (url, _rx) = serve_bytes(
+                "200 OK",
+                format!("content-type: application/json\r\n{enc}"),
+                body,
+            );
+            let r = Client::new(&url).get_ref("main").unwrap();
+            assert_eq!(r.name, "main", "{coding}");
+            assert!(r.target.is_none(), "{coding}");
+        }
+    }
+
+    /// An error answer is read up to a small limit of unpacked bytes, and
+    /// what came is kept: a packed page from a proxy that unpacks to far
+    /// more is still known for what it is by its start (ADR 0149).
+    #[test]
+    fn a_packed_error_page_is_read_to_a_small_limit() {
+        for coding in ["zstd", "gzip"] {
+            let body = packed_spaces(coding, "<html><body>Bad gateway", 256 << 20);
+            let (url, _rx) = serve_bytes(
+                "502 Bad Gateway",
+                format!("content-encoding: {coding}\r\n"),
+                body.clone(),
+            );
+            let c = Client::new(&url);
+            let resp = c.send_once(c.http.get(c.url("/v1/ready"))).unwrap();
+            let text = read_text(resp);
+            assert_eq!(text.len() as u64, MAX_TEXT_ANSWER, "{coding}");
+            assert!(text.starts_with("<html><body>Bad gateway"), "{coding}");
+            let (url, _rx) = serve_bytes(
+                "502 Bad Gateway",
+                format!("content-encoding: {coding}\r\n"),
+                body,
+            );
+            let e = Client::new(&url).server_features().unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::Server, "{coding}: {e}");
+            assert!(e.message().contains("not from Leep"), "{coding}: {e}");
+        }
     }
 }
