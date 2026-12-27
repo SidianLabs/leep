@@ -1896,13 +1896,12 @@ fn switching_back_names_a_commit_left_behind_for_the_ref() {
 
 /// The look for a commit left behind takes 1 s at most in all, against a
 /// server that accepts and never answers as against one that is down, and
-/// then says nothing.
+/// then says nothing; a 404 passes an entry over and keeps it.
 #[test]
 fn a_silent_server_delays_the_left_behind_look_by_a_second_at_most() {
     let mock = Mock::start();
     let (wc_dir, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let base = mock.seed(None, &[("a.txt", "a\n", FileKind::Regular)], &[]);
-    init_wc(&mock, wc_dir.path(), cache.path(), &[]).unwrap();
     let entries: Vec<_> = (0..5)
         .map(|i| leep_cli::state::LeftBehind {
             id: leep_core::ChangesetId(Hash::of_blob(format!("left {i}").as_bytes())),
@@ -1924,6 +1923,13 @@ fn a_silent_server_delays_the_left_behind_look_by_a_second_at_most() {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         format!("http://{}", l.local_addr().unwrap())
     };
+    // Commits the server answers 404 for are passed over, and kept.
+    let mut ctx = init_wc(&mock, wc_dir.path(), cache.path(), &[]).unwrap();
+    ctx.wc.state.left_behind = entries.clone();
+    ctx.wc.save_state().unwrap();
+    assert_eq!(branch::left_for(&ctx, "main", None, None, 3), None);
+    let kept = WorkCopy::open(wc_dir.path()).unwrap().state.left_behind;
+    assert_eq!(kept, entries);
     let second = std::time::Duration::from_millis(1_800);
     for url in [silent_url, down] {
         let mut quiet = Ctx {

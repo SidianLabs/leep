@@ -2522,8 +2522,9 @@ A commit counts as held when it is in `NAME`'s history, when a squash the
 server counts holds it (ADR 0129), when one of `NAME`'s newest 32
 changesets has its tree (a squash), or when the server finds its landed
 copy (`landed-copies`, a write token). One found held is marked so in the
-working copy and not asked about again, and one the server no longer has
-is dropped. `status` asks about the newest entry only and `switch` about
+working copy and not asked about again; `leep branch --left` still lists
+it as before. One the server answers 404 for is passed over in that look
+and stays in the list. `status` asks about the newest entry only and `switch` about
 the newest 3; the rest count in `more`. The whole look takes 1 s at most:
 past it, or when the server is down, nothing is said. Nothing more is
 asked of the server when nothing was left for `NAME`. A commit left on

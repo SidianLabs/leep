@@ -449,21 +449,17 @@ impl LeftFor {
     }
 }
 
-/// What [`left_for`] found about one entry.
-enum Found {
-    Held,
-    Gone,
-}
-
 /// The newest commit left behind for `target` that its head (`head`, or
 /// the ref's own when `None`) does not hold, as far as a look within
 /// [`LEFT_WITHIN`] tells. Held: in its history, held by a squash the server
 /// counts, the tree of one of its newest [`LEFT_TREE_SCAN`] changesets (a
 /// squash), or a copy a land made. `skip` is not one. At most `look`
 /// entries are asked about, newest first; the rest count in `more`.
-/// Entries found held are marked, and those the server no longer has are
-/// dropped, so the next look does not ask again. No request when nothing
-/// was left for `target`; `None` when the server cannot say in time.
+/// Entries found held are marked, so the next look does not ask again. A
+/// 404 passes an entry over in this look only: it may come from a proxy or
+/// a missing head as well, and the list is all that still names the
+/// commit. No request when nothing was left for `target`; `None` when the
+/// server cannot say in time.
 pub fn left_for(
     ctx: &Ctx,
     target: &str,
@@ -486,7 +482,7 @@ pub fn left_for(
         let d = until.saturating_duration_since(std::time::Instant::now());
         (!d.is_zero()).then_some(d)
     };
-    let mut found: Vec<(ChangesetId, Found)> = Vec::new();
+    let mut held: Vec<ChangesetId> = Vec::new();
     let answer = (|| {
         let head = match head {
             Some(h) => h,
@@ -497,19 +493,16 @@ pub fn left_for(
         for l in asked {
             match ctx.client.merge_base_once(&l.id, &head, true, left()?) {
                 Ok(f) if f.base == Some(l.id) || f.bases.contains(&l.id) => {
-                    found.push((l.id, Found::Held));
+                    held.push(l.id);
                     continue;
                 }
                 Ok(_) => {}
-                Err(e) if e.kind() == ErrorKind::NotFound => {
-                    found.push((l.id, Found::Gone));
-                    continue;
-                }
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
                 Err(_) => return None,
             }
             match ctx.client.get_changeset_once(&l.id, left()?) {
                 Ok(info) => open.push((*l, info)),
-                Err(e) if e.kind() == ErrorKind::NotFound => found.push((l.id, Found::Gone)),
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
                 Err(_) => return None,
             }
         }
@@ -520,7 +513,7 @@ pub fn left_for(
             open.retain(|(l, info)| {
                 let same = trees.contains(&info.root_tree);
                 if same {
-                    found.push((l.id, Found::Held));
+                    held.push(l.id);
                 }
                 !same
             });
@@ -543,7 +536,7 @@ pub fn left_for(
                     open.retain(|(l, _)| {
                         let copied = copies.next().flatten().is_some();
                         if copied {
-                            found.push((l.id, Found::Held));
+                            held.push(l.id);
                         }
                         !copied
                     });
@@ -564,31 +557,22 @@ pub fn left_for(
             more: others.len() + rest.len(),
         })
     })();
-    if !found.is_empty() {
-        settle(ctx, &found);
+    if !held.is_empty() {
+        settle(ctx, &held);
     }
     answer
 }
 
-/// Keep what [`left_for`] found in the working copy's state, read again
-/// from disk. Best effort: only a later look pays if it is not kept.
-fn settle(ctx: &Ctx, found: &[(ChangesetId, Found)]) {
+/// Mark the entries [`left_for`] found held in the working copy's state,
+/// read again from disk. Best effort, and silent: only a later look pays if
+/// the mark is not kept. `status` writes here under the shared lock
+/// ([`crate::wc_lock`] says why that is safe).
+fn settle(ctx: &Ctx, held: &[ChangesetId]) {
     let Ok(mut wc) = WorkCopy::open(&ctx.wc.root) else {
         return;
     };
-    let gone = |id: ChangesetId| {
-        found
-            .iter()
-            .any(|(f, w)| *f == id && matches!(w, Found::Gone))
-    };
-    let held = |id: ChangesetId| {
-        found
-            .iter()
-            .any(|(f, w)| *f == id && matches!(w, Found::Held))
-    };
-    wc.state.left_behind.retain(|l| !gone(l.id));
     for l in wc.state.left_behind.iter_mut() {
-        l.held |= held(l.id);
+        l.held |= held.contains(&l.id);
     }
     let _ = wc.save_state();
 }
