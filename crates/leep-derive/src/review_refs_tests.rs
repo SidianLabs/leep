@@ -457,12 +457,117 @@ async fn a_main_line_read_cut_off_still_finishes() {
     let cut = r.on_main_line(one, other).now_or_never();
     assert!(cut.is_none(), "{cut:?}");
     for _ in 0..1000 {
-        if r.review_overlaps.main_line.lock().await.head() == Some(other) {
+        let lines = r.review_overlaps.main_lines.lock().await;
+        if lines.iter().any(|l| l.head() == Some(other)) {
             return;
         }
+        drop(lines);
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     panic!("the read did not finish");
+}
+
+/// `review/stack` holds three changesets on `p`, `q` and `s`, made on
+/// `main`'s base; `main` then moves on (`o`).
+async fn a_stack(r: &Repo) -> ([ChangesetId; 3], ChangesetId) {
+    let m = base(r).await;
+    let a = commit(r, &[m], &[("p", Some("p\n"))], "a").await;
+    let b = commit(r, &[a], &[("q", Some("q\n"))], "b").await;
+    let c = commit(r, &[b], &[("s", Some("s\n"))], "c").await;
+    put_ref(r, "review/stack", c, "bea").await;
+    let other = commit(r, &[m], &[("o", Some("o\n"))], "other").await;
+    put_ref(r, "main", other, "ada").await;
+    ([a, b, c], other)
+}
+
+/// `review/stack`'s entry, beside `review/two`'s once that is made.
+fn stack_entry(out: &ReviewRefsResponse) -> Option<&leep_core::api::ReviewRefEntry> {
+    out.refs.iter().find(|e| e.name == "review/stack")
+}
+
+/// Whether a notice for `review/two`, on `p`, names `review/stack`.
+async fn stack_in_notices(r: &Repo, on: ChangesetId) -> bool {
+    review(r, "review/two", on, &["p"], "dan").await;
+    r.review_overlaps_for("review/two", None)
+        .await
+        .unwrap()
+        .notices
+        .iter()
+        .any(|n| n.untrusted.title == "review/stack")
+}
+
+/// A clean cherry-pick of only the top of a stack copies one changeset:
+/// the ref stays named, with the copy beside it, and stays in the notices,
+/// since what its lower changesets change is not on `main`. The same once
+/// `main` changed their files again.
+#[tokio::test]
+async fn a_stack_with_only_its_top_picked_stays_named_and_in_the_notices() {
+    let r = roomy();
+    let ([_, _, c], other) = a_stack(&r).await;
+    let picked = match r.rebase(c, other).await.unwrap() {
+        leep_core::api::RebaseResponse::Rebased { id } => id,
+        conflicts => panic!("{conflicts:?}"),
+    };
+    put_ref(&r, "main", picked, "ada").await;
+    let out = warm(&r, "p").await;
+    let e = stack_entry(&out).unwrap_or_else(|| panic!("{out:?}"));
+    assert_eq!((e.paths.as_slice(), e.count), (&["p".to_string()][..], 1));
+    assert_eq!(e.reworked, Some(picked), "{out:?}");
+    assert!(stack_in_notices(&r, picked).await);
+    let later = commit(&r, &[picked], &[("p", Some("later\n"))], "later").await;
+    put_ref(&r, "main", later, "ada").await;
+    let out = warm(&r, "p").await;
+    let e = stack_entry(&out).unwrap_or_else(|| panic!("{out:?}"));
+    assert_eq!((e.paths.as_slice(), e.count), (&["p".to_string()][..], 1));
+    assert_eq!(e.reworked, Some(picked), "{out:?}");
+    assert!(stack_in_notices(&r, later).await);
+}
+
+/// A stack landed whole, rebased, is held: not named, not in the notices,
+/// also once `main` changed its files again.
+#[tokio::test]
+async fn a_stack_landed_whole_is_held_after_main_changes_its_files() {
+    let r = roomy();
+    let ([_, _, c], _) = a_stack(&r).await;
+    let landed = match r.land(c, "main").await.unwrap() {
+        leep_core::api::LandResponse::Landed {
+            landed, rebased, ..
+        } => {
+            assert!(rebased);
+            landed
+        }
+        other => panic!("{other:?}"),
+    };
+    let out = warm(&r, "p").await;
+    assert!(stack_entry(&out).is_none(), "{out:?}");
+    assert!(!stack_in_notices(&r, landed).await);
+    let later = commit(&r, &[landed], &[("p", Some("later\n"))], "later").await;
+    put_ref(&r, "main", later, "ada").await;
+    let out = warm(&r, "p").await;
+    assert!(stack_entry(&out).is_none(), "{out:?}");
+    assert!(!stack_in_notices(&r, later).await);
+}
+
+/// Around a land on `main`, requests with the old head come in beside
+/// those with the new one: each head is read once and answers from its own
+/// line, and the old head never replaces the new one's.
+#[tokio::test]
+async fn an_old_head_and_a_new_one_are_each_read_once() {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    let r = roomy();
+    let (_, one, old) = moved_on(&r).await;
+    let new = commit(&r, &[old], &[("d", Some("d\n"))], "new").await;
+    let reads = || r.review_overlaps.main_line_reads.load(SeqCst);
+    r.on_main_line(one, new).await.unwrap();
+    let after_new = reads();
+    assert!(after_new > 0);
+    r.on_main_line(one, old).await.unwrap();
+    let after_old = reads();
+    assert!(after_old > after_new, "the old head has its own line");
+    r.on_main_line(one, new).await.unwrap();
+    r.on_main_line(one, old).await.unwrap();
+    assert_eq!(reads(), after_old, "both lines are kept");
 }
 
 /// Not a check: how long a land on a review ref takes with 300 other open

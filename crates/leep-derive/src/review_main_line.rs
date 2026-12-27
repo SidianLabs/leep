@@ -1,14 +1,15 @@
-//! Which review ref tips the default ref's recent line holds as a copy,
-//! read once per head of the default ref, not per ref or per land.
+//! Which review refs the default ref's recent line holds as copies, read
+//! once per head of the default ref, not per ref or per land (ADR 0154).
 //!
-//! A land the server rebased stores a copy of the tip, with a
-//! `rebased-origin-v1` row that only the server writes: the default ref
-//! then holds the ref, though not as an ancestor. A changeset that only
-//! claims a tip in `leep.rebased_from` (a conflict resolved by hand and
-//! landed) proves nothing about the rest of the ref, so it holds nothing:
-//! `leep who` still names the ref, with the copy beside it, and the land
-//! notices leave it out, since what it overlaps is on the default ref
-//! already (ADR 0154).
+//! The server's rebase stores a copy of a changeset with a
+//! `rebased-origin-v1` row that only it writes. A land rebases a whole
+//! stack, but a cherry-pick copies one changeset, so a ref counts as held
+//! only when every changeset of it the default ref lacks as an ancestor has
+//! such a copy on the line. A changeset that only claims one in
+//! `leep.rebased_from` (a conflict resolved and landed) proves nothing.
+//! Either way `leep who` still names a ref not held, with the copy of its
+//! tip beside it, and the land notices leave it out only when every
+//! changeset of it is on the line by a row or a claim.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -23,6 +24,18 @@ use crate::Repo;
 const CHAIN: usize = 8;
 /// Changesets known before the line is read again from its head.
 const MAX_KNOWN: usize = 4 * LANDED_COPY_SCAN;
+/// Ids one `leep.rebased_from` may name; one that names more claims
+/// nothing. Any writer chooses that text.
+const MAX_CLAIMED: usize = 8;
+/// Originals one line keeps, by row and by claim; past it nothing more is
+/// noted, so a ref stays named and in the notices.
+const MAX_NOTED: usize = 2 * MAX_KNOWN;
+/// Lines kept, one per head: around a land on the default ref, requests
+/// that carry the old head come in beside those with the new one.
+const KEPT_LINES: usize = 4;
+/// Changesets of a review ref looked at below its tip; past them it is
+/// not judged held.
+const STACK_WALK: usize = 256;
 
 /// What the line of one head of the default ref copies.
 #[derive(Clone, Default)]
@@ -37,13 +50,26 @@ pub(crate) struct MainLine {
     claims: HashMap<ChangesetId, ChangesetId>,
 }
 
-/// How the default ref's line holds a tip that is not its ancestor.
+/// How the default ref's line holds one changeset that is not its ancestor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum OnLine {
-    /// The server's copy, by its rows: it holds the ref.
+    /// The server's copy, by its rows.
     Copied(ChangesetId),
     /// A changeset that names it, by a claim somewhere on the way.
     Reworked(ChangesetId),
+}
+
+/// How the default ref's line holds a review ref's tip.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Judged {
+    /// Every changeset of the ref the default ref lacks has the server's
+    /// copy on the line.
+    Held,
+    /// The tip is on the line as `copy`, but not all of the ref is held so;
+    /// `all` when every changeset of it is there by a row or a claim.
+    Reworked { copy: ChangesetId, all: bool },
+    /// The tip is not on the line.
+    Open,
 }
 
 impl MainLine {
@@ -53,33 +79,82 @@ impl MainLine {
         self.head
     }
 
-    fn find(&self, tip: ChangesetId) -> Option<OnLine> {
+    fn find(&self, id: ChangesetId) -> Option<OnLine> {
         self.copies
-            .get(&tip)
+            .get(&id)
             .map(|c| OnLine::Copied(*c))
-            .or_else(|| self.claims.get(&tip).map(|c| OnLine::Reworked(*c)))
+            .or_else(|| self.claims.get(&id).map(|c| OnLine::Reworked(*c)))
+    }
+
+    fn noted(&self) -> usize {
+        self.copies.len() + self.claims.len()
     }
 }
 
 impl Repo {
-    /// How the line of `default_head` holds `tip`, if by a copy.
+    /// How the line of `default_head` holds `id`, if by a copy.
+    #[cfg(test)]
     pub(crate) async fn on_main_line(
+        &self,
+        id: ChangesetId,
+        default_head: ChangesetId,
+    ) -> Result<Option<OnLine>> {
+        Ok(self.main_line(default_head).await?.find(id))
+    }
+
+    /// How the line of `default_head` holds the review ref at `tip`, which
+    /// is not its ancestor: its changesets are walked down from the tip, to
+    /// those `default_head` has, at most [`STACK_WALK`] of them. A merge
+    /// among them is not judged, and neither is a ref past the bound: both
+    /// count as missing.
+    pub(crate) async fn judge_on_main_line(
         &self,
         tip: ChangesetId,
         default_head: ChangesetId,
-    ) -> Result<Option<OnLine>> {
-        Ok(self.main_line(default_head).await?.find(tip))
+    ) -> Result<Judged> {
+        let line = self.main_line(default_head).await?;
+        let copy = match line.find(tip) {
+            Some(OnLine::Copied(c) | OnLine::Reworked(c)) => c,
+            None => return Ok(Judged::Open),
+        };
+        let (mut rows, mut all) = (true, true);
+        let mut seen = HashSet::from([tip]);
+        let mut next = vec![tip];
+        let mut walked = 0;
+        while let Some(id) = next.pop() {
+            if self.is_ancestor(id, default_head).await? {
+                continue;
+            }
+            walked += 1;
+            let parents = self.parents(id).await?;
+            let on = line.find(id);
+            if walked > STACK_WALK || parents.len() > 1 || on.is_none() {
+                (rows, all) = (false, false);
+                break;
+            }
+            if let Some(OnLine::Reworked(_)) = on {
+                rows = false;
+            }
+            next.extend(parents.iter().filter(|p| seen.insert(**p)));
+        }
+        Ok(if rows {
+            Judged::Held
+        } else {
+            Judged::Reworked { copy, all }
+        })
     }
 
-    /// The line of `head`, worked out once per head: from the last head's
-    /// when `head` is above it, only the changesets that are new, or else
-    /// from `head`, up to [`LANDED_COPY_SCAN`] changesets by hops. The read
-    /// runs in a task of its own: a land's notices wait 50 ms, and a read
-    /// they cut off would otherwise start again at every land.
+    /// The line of `head`, worked out once per head and kept for the last
+    /// [`KEPT_LINES`] heads: from a kept line of a head below it, only the
+    /// changesets that are new, or else from `head`, up to
+    /// [`LANDED_COPY_SCAN`] changesets by hops. A line extended head by
+    /// head knows up to about [`MAX_KNOWN`]. The read runs in a task of its
+    /// own: a land's notices wait 50 ms, and a read they cut off would
+    /// otherwise start again at every land.
     async fn main_line(&self, head: ChangesetId) -> Result<Arc<MainLine>> {
-        if let Ok(slot) = self.review_overlaps.main_line.try_lock() {
-            if slot.head == Some(head) {
-                return Ok(slot.clone());
+        if let Ok(lines) = self.review_overlaps.main_lines.try_lock() {
+            if let Some(l) = lines.iter().find(|l| l.head == Some(head)) {
+                return Ok(l.clone());
             }
         }
         let repo = self.clone();
@@ -89,22 +164,23 @@ impl Repo {
     }
 
     async fn read_main_line(&self, head: ChangesetId) -> Result<Arc<MainLine>> {
-        let mut slot = self.review_overlaps.main_line.lock().await;
-        if slot.head == Some(head) {
-            return Ok(slot.clone());
+        let mut lines = self.review_overlaps.main_lines.lock().await;
+        if let Some(l) = lines.iter().find(|l| l.head == Some(head)) {
+            return Ok(l.clone());
         }
-        let keep = match slot.head {
-            // A head moved back or away, or one not readable: read anew.
-            Some(old) if slot.seen.len() < MAX_KNOWN => {
-                matches!(self.is_ancestor(old, head).await, Ok(true))
+        // The newest kept line of a head below this one. Never a line of a
+        // head above it: after the default ref moved back, that line holds
+        // copies this head does not.
+        let mut from = None;
+        for l in lines.iter().filter(|l| l.seen.len() < MAX_KNOWN) {
+            if let Some(old) = l.head {
+                if matches!(self.is_ancestor(old, head).await, Ok(true)) {
+                    from = Some(l.clone());
+                    break;
+                }
             }
-            _ => false,
-        };
-        let mut line = if keep {
-            (**slot).clone()
-        } else {
-            MainLine::default()
-        };
+        }
+        let mut line = from.map(|l| (*l).clone()).unwrap_or_default();
         line.head = Some(head);
         let mut next = VecDeque::from([head]);
         let mut looked = 0;
@@ -124,8 +200,13 @@ impl Repo {
             }
         }
         metrics::counter!("leep_review_main_line_read_total").increment(looked as u64);
+        #[cfg(test)]
+        self.review_overlaps
+            .main_line_reads
+            .fetch_add(looked, std::sync::atomic::Ordering::SeqCst);
         let line = Arc::new(line);
-        *slot = line.clone();
+        lines.push_front(line.clone());
+        lines.truncate(KEPT_LINES);
         Ok(line)
     }
 
@@ -138,7 +219,7 @@ impl Repo {
         let mut next = vec![(id, true)];
         let mut links = 0;
         while let Some((cur, proven)) = next.pop() {
-            if links >= CHAIN {
+            if links >= CHAIN || line.noted() >= MAX_NOTED {
                 break;
             }
             links += 1;
@@ -165,7 +246,15 @@ impl Repo {
                     next.push((o, proven));
                 }
             }
-            for c in claim.split(',').filter_map(|s| s.trim().parse().ok()) {
+            let named: Vec<ChangesetId> = claim
+                .split(',')
+                .filter_map(|s| s.trim().parse().ok())
+                .take(MAX_CLAIMED + 1)
+                .collect();
+            if named.len() > MAX_CLAIMED {
+                continue;
+            }
+            for c in named {
                 if Some(c) != row && seen.insert(c) {
                     line.claims.entry(c).or_insert(id);
                     next.push((c, false));
