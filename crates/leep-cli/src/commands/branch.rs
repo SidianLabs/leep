@@ -510,8 +510,9 @@ impl LeftFor {
 /// The newest commit left behind for `target` that its head (`head`, or
 /// the ref's own when `None`) does not hold, as far as a look within
 /// [`LEFT_WITHIN`] tells. Held: in its history, held by a squash the server
-/// counts, the tree of one of its newest [`LEFT_TREE_SCAN`] changesets (a
-/// squash), or a copy a land made. `skip` is not one. At most `look`
+/// counts, the tree of one of its newest [`LEFT_TREE_SCAN`] changesets
+/// that came after the commit left its history (a squash; [`after_fork`]),
+/// or a copy a land made. `skip` is not one. At most `look`
 /// entries are asked about, newest first; the rest count in `more`.
 /// Entries found held are marked, so the next look does not ask again. A
 /// 404 passes an entry over in this look only: it may come from a proxy or
@@ -549,27 +550,27 @@ pub fn left_for(
         let (asked, rest) = mine.split_at(mine.len().min(look));
         let mut open = Vec::new();
         for l in asked {
-            match ctx.client.merge_base_once(&l.id, &head, true, left()?) {
+            let fork = match ctx.client.merge_base_once(&l.id, &head, true, left()?) {
                 Ok(f) if f.base == Some(l.id) || f.bases.contains(&l.id) => {
                     held.push(l.id);
                     continue;
                 }
-                Ok(_) => {}
+                Ok(f) => f,
                 Err(e) if e.kind() == ErrorKind::NotFound => continue,
                 Err(_) => return None,
-            }
+            };
             match ctx.client.get_changeset_once(&l.id, left()?) {
-                Ok(info) => open.push((*l, info)),
+                Ok(info) => open.push((*l, info, fork)),
                 Err(e) if e.kind() == ErrorKind::NotFound => {}
                 Err(_) => return None,
             }
         }
         if !open.is_empty() {
             let log = ctx.client.log_once(&head, LEFT_TREE_SCAN, left()?).ok()?;
-            let trees: std::collections::HashSet<_> =
-                log.entries.into_iter().map(|e| e.root_tree).collect();
-            open.retain(|(l, info)| {
-                let same = trees.contains(&info.root_tree);
+            open.retain(|(l, info, fork)| {
+                let same = after_fork(&log.entries, fork)
+                    .iter()
+                    .any(|e| e.root_tree == info.root_tree);
                 if same {
                     held.push(l.id);
                 }
@@ -585,13 +586,13 @@ pub fn left_for(
         if copies && !open.is_empty() {
             let req = leep_core::api::LandedCopiesRequest {
                 onto: head,
-                changesets: open.iter().map(|(l, _)| l.id).collect(),
+                changesets: open.iter().map(|(l, ..)| l.id).collect(),
             };
             // A read token may not ask; that is not knowing, not a copy.
             if let Ok(r) = ctx.client.landed_copies_once(&req, left()?) {
                 if r.copies.len() == open.len() {
                     let mut copies = r.copies.into_iter();
-                    open.retain(|(l, _)| {
+                    open.retain(|(l, ..)| {
                         let copied = copies.next().flatten().is_some();
                         if copied {
                             held.push(l.id);
@@ -601,7 +602,7 @@ pub fn left_for(
                 }
             }
         }
-        let ((l, info), others) = open.split_first()?;
+        let ((l, info, _), others) = open.split_first()?;
         Some(LeftFor {
             id: l.id,
             subject: info
@@ -619,6 +620,39 @@ pub fn left_for(
         settle(ctx, &held);
     }
     answer
+}
+
+/// The changesets of `log`, the head's newest, newest first, that came
+/// after `fork`, the merge base of a left commit with the head: those the
+/// commit does not hold, so that one with its tree may be its squash. A
+/// commit that undoes a change has the tree of a changeset from before it,
+/// which it holds itself. Only a plain line from the head down to the merge
+/// base is taken; when that is not sure (the base is not in the log, the
+/// line has a merge, the commit shares no history or has several bases with
+/// the head) none is, and the commit is named rather than taken for held.
+fn after_fork<'a>(
+    log: &'a [leep_core::api::ChangesetInfo],
+    fork: &leep_core::api::MergeBaseResponse,
+) -> &'a [leep_core::api::ChangesetInfo] {
+    let Some(base) = fork.base else {
+        return &[];
+    };
+    if fork.bases.iter().any(|b| *b != base) {
+        return &[];
+    }
+    let Some(at) = log.iter().position(|e| e.id == base) else {
+        return &[];
+    };
+    let line = &log[..at];
+    let plain = line
+        .iter()
+        .zip(&log[1..=at])
+        .all(|(e, below)| e.changeset.parents == [below.id]);
+    if plain {
+        line
+    } else {
+        &[]
+    }
 }
 
 /// Mark the entries [`left_for`] found held in the working copy's state,

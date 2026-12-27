@@ -1913,6 +1913,50 @@ fn switching_back_names_a_commit_left_behind_for_the_ref() {
     assert!(json(&["status"]).get("left_behind").is_none());
 }
 
+/// A left commit that undoes the ref's last change has the tree of the
+/// changeset before that change, which the commit holds itself: no squash
+/// of it, so switch and status still name it, and it is not marked held.
+#[test]
+fn a_left_revert_is_named_though_an_older_changeset_has_its_tree() {
+    let mock = Mock::start();
+    let (wc_dir, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let t0 = mock.seed(None, &[("a.txt", "a\n", FileKind::Regular)], &[]);
+    mock.seed_on(
+        "topic",
+        Some(t0),
+        &[("a.txt", "b\n", FileKind::Regular)],
+        &[],
+    );
+    init_wc(&mock, wc_dir.path(), cache.path(), &[]).unwrap();
+    let run = |args: &[&str]| -> (String, String) {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_leep"))
+            .current_dir(wc_dir.path())
+            .env("LEEP_SERVER", &mock.url)
+            .env("LEEP_AUTHOR", "tester")
+            .env("LEEP_NO_VERSION_CHECK", "1")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        (
+            String::from_utf8(out.stdout).unwrap(),
+            String::from_utf8(out.stderr).unwrap(),
+        )
+    };
+    run(&["switch", "topic"]);
+    fs::write(wc_dir.path().join("a.txt"), "a\n").unwrap();
+    run(&["commit", "-m", "undo b"]);
+    run(&["switch", "main"]);
+    let named = "\"undo b\", made for topic and left behind";
+    let (_, err) = run(&["switch", "topic"]);
+    assert!(err.contains(named), "{err}");
+    let (out, _) = run(&["status"]);
+    assert!(out.contains(named), "{out}");
+    let left = WorkCopy::open(wc_dir.path()).unwrap().state.left_behind;
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert!(!left[0].held, "{left:?}");
+}
+
 /// The look for a commit left behind takes 1 s at most in all, against a
 /// server that accepts and never answers as against one that is down, and
 /// then says nothing; a 404 passes an entry over and keeps it.

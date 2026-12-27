@@ -2541,8 +2541,12 @@ the line that says the branch was created comes before both.
 
 A commit counts as held when it is in `NAME`'s history, when a squash the
 server counts holds it (ADR 0129), when one of `NAME`'s newest 32
-changesets has its tree (a squash), or when the server finds its landed
-copy (`landed-copies`, a write token). One found held is marked so in the
+changesets that came after the commit left `NAME`'s history has its tree
+(a squash), or when the server finds its landed copy (`landed-copies`, a
+write token). A commit that undoes a change has the tree of a changeset
+from before it, which it holds itself, so only the changesets above the
+merge base of the commit and `NAME` count, and only when they are a plain
+line down to that base among the 32; otherwise the commit is named. One found held is marked so in the
 working copy and not asked about again; `leep branch --left` still lists
 it as before. One the server answers 404 for is passed over in that look
 and stays in the list. `status` asks about the newest entry only and `switch` about
