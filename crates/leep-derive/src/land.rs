@@ -2410,6 +2410,22 @@ impl Repo {
             Err(Error::NotFound(_)) if self.meta().get_changeset(&cs).await?.is_none() => None,
             Err(e) => return Err(e),
         };
+        if let Some(floor) = floor {
+            if let Some(found) = self.window_copy(cs, floor, head, origins).await {
+                return Ok(found);
+            }
+        }
+        self.scan_for_copy(cs, floor, head, origins).await
+    }
+
+    /// The scan [`Self::landed_copy`] describes, step by step.
+    pub(crate) async fn scan_for_copy(
+        &self,
+        cs: ChangesetId,
+        floor: Option<u64>,
+        head: ChangesetId,
+        origins: &mut crate::land_damaged_origin::Origins,
+    ) -> Result<Option<ChangesetId>> {
         let mut seen = HashSet::from([head]);
         let mut next = VecDeque::from([head]);
         let mut scanned = 0;
