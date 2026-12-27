@@ -32,7 +32,8 @@ ref's content at every path the ref changed.
     too). It stays `ancestor` when a revert of the tip stands since, with
     `revert` and `why` set; only the tip is looked for;
   - `squash`: a squash in the target holds the tip and no revert since
-    undoes it;
+    that is marked with `leep.revert_of` undoes it. An undo made by hand is
+    not seen, as for `branch -d`;
   - `copies`: the target holds the server's rebased copy of the tip, and
     no revert since undoes it (a copy is judged for reverts as a squash
     is);
@@ -40,8 +41,9 @@ ref's content at every path the ref changed.
   - `reverted`: a squash held it and a revert since undid it;
   - `not_known`: nothing shows that it landed, with `why` where there is
     more to say: no such ref, no common history, a squash reverted and put
-    back, a squash too old to scan for reverts, a server whose index of
-    squashes is not complete, copies not looked up, or a read that failed;
+    back, a squash too old to scan for reverts, squashes not counted (the
+    index of them is not complete, or could not be read), copies not
+    looked up, or a read that failed;
   - `not_checked`: not reached within the time limit.
   A ref that cannot be read answers `not_known` with why; the other refs
   still answer. Only a missing target (404) or too many refs (400) fail the
@@ -50,7 +52,13 @@ ref's content at every path the ref changed.
   above the fork's generation, at most 100 (`ahead`); commits a merge of
   the target brought in sit on second parents and are not its own. The
   review request is the newest, among the newest 1,000 requests, whose
-  changeset is one of them.
+  changeset is one of them. Its state is as stored, so a request whose
+  change has just landed can still read as open. The requests are read
+  once, under the time limit, and not at all for no refs; when the read
+  fails or is cut, `requests_read` is false and no ref names a request.
+- **Copy rows are read once.** Every ref's look for a landed copy scans the
+  target's line; the rows read are kept for the whole request, as a batch
+  land keeps them, so 256 refs do not read the line 256 times.
 - **Two passes.** The first pass does the cheap checks for every ref. The
   file comparison, two tree diffs per ref, runs only in a second pass and
   only for refs nothing holds (`not_known` with a fork), so a short time

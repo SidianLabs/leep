@@ -1706,7 +1706,8 @@ it landed whole; `not_known` says nothing shows that it did.
 pub enum HeldState {
     /// The tip is in the target's history.
     Ancestor,
-    /// A squash in the target holds the tip, and nothing since reverts it.
+    /// A squash in the target holds the tip, and no revert since marked
+    /// with `leep.revert_of` undoes it. An undo made by hand is not seen.
     Squash,
     /// The target holds the server's rebased copy of the tip.
     Copies,
@@ -2942,7 +2943,8 @@ pub struct RefStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub files: Option<FilesCompared>,
     /// The newest review request of one of the ref's own commits, among
-    /// the newest [`REF_STATUS_REQUESTS`] requests.
+    /// the newest [`REF_STATUS_REQUESTS`] requests. Its state is as stored,
+    /// so a request whose change has just landed can still read as open.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request: Option<RefRequest>,
     /// The ref's last move in the ref log.
@@ -2973,14 +2975,17 @@ pub struct RefStatusResponse {
     /// The target's head the answers were read at.
     pub head: ChangesetId,
     pub refs: Vec<RefStatus>,
-    /// Nothing was cut by the time limit: every ref was checked, and every
-    /// file comparison due was tried. A comparison skipped for too many
+    /// Nothing was cut by the time limit: the review requests were read,
+    /// every ref was checked, and every file comparison due was tried. A comparison skipped for too many
     /// paths, or one a read failed for, says so in its ref's `why` and
     /// leaves this true.
     pub complete: bool,
     /// Landed copies were looked for: only for a caller that may call
     /// `POST /v1/landed-copies`, which needs write access.
     pub copies_looked_up: bool,
+    /// The review requests were read. When false (the read failed, or the
+    /// time limit cut it) no ref names a request, though one may have one.
+    pub requests_read: bool,
 }
 ```
 

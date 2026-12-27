@@ -150,7 +150,7 @@ async fn a_landed_squash_holds_the_ref_and_a_revert_undoes_it() {
     let got = one(&w.r, "t").await;
     assert_eq!(got.held.state, HeldState::NotKnown, "{got:?}");
     let why = got.held.why.unwrap();
-    assert!(why.contains("does not count squashes"), "{why}");
+    assert!(why.contains("squashes not counted"), "{why}");
     assert_eq!(got.files.map(|f| f.differ), Some(0));
     w.r.index_squash_holds().await.unwrap();
 
@@ -356,4 +356,102 @@ async fn a_failed_read_keeps_its_text_out_of_the_answer() {
     let text = serde_json::to_string(&got).unwrap();
     assert!(!text.contains("injected fault"), "{text}");
     assert_eq!(plan.injected().total(), 1);
+}
+
+/// A repository on a store whose calls `plan` counts and can fail.
+fn faulty() -> (Repo, Arc<leep_testkit::FaultPlan>) {
+    let plan = leep_testkit::FaultPlan::new(1);
+    let r = Repo::new(
+        Arc::new(MemoryBlobStore::new()),
+        Arc::new(leep_testkit::FaultyMetaStore::new(
+            Arc::new(MemoryMetaStore::new()),
+            plan.clone(),
+        )),
+    );
+    (r, plan)
+}
+
+#[tokio::test]
+async fn copy_rows_are_read_once_for_all_refs() {
+    use leep_testkit::Op;
+    let (r, plan) = faulty();
+    r.index_squash_holds().await.unwrap();
+    let base = commit(&r, &[], &[("a", "a\n")]).await;
+    set(&r, "main", base).await;
+    for i in 0..30 {
+        let c = commit(&r, &[base], &[(&format!("m{i}"), "m\n")]).await;
+        landed(&r, c).await;
+    }
+    let mut names = Vec::new();
+    for i in 0..20 {
+        let c = commit(&r, &[base], &[(&format!("r{i}"), "r\n")]).await;
+        let name = format!("r{i}");
+        set(&r, &name, c).await;
+        names.push(name);
+    }
+    let names: Vec<&str> = names.iter().map(|n| n.as_str()).collect();
+    // The derived reads of the look for copies alone: with it, less
+    // without it.
+    let copy_reads = |n: usize| {
+        let (r, plan, names) = (&r, &plan, &names[..n]);
+        async move {
+            let mut reads = [0; 2];
+            for (i, copies) in [true, false].into_iter().enumerate() {
+                let before = plan.calls(Op::GetDerived);
+                let got = status_with(r, names, copies, Duration::from_secs(60)).await;
+                assert!(got.refs.iter().all(|s| s.held.state == HeldState::NotKnown));
+                reads[i] = plan.calls(Op::GetDerived) - before;
+            }
+            reads[0] - reads[1]
+        }
+    };
+    let (two, twenty) = (copy_reads(2).await, copy_reads(20).await);
+    assert!(two >= 30, "the scan reads the target's line: {two}");
+    assert_eq!(twenty, two, "2 refs: {two} reads, 20 refs: {twenty}");
+}
+
+#[tokio::test]
+async fn requests_not_read_are_said_and_none_are_read_for_no_refs() {
+    use leep_testkit::{Fault, Op};
+    let (r, plan) = faulty();
+    let base = commit(&r, &[], &[("a", "a\n")]).await;
+    set(&r, "main", base).await;
+    let t = commit(&r, &[base], &[("b", "b\n")]).await;
+    set(&r, "t", t).await;
+
+    let got = status(&r, &["t"]).await;
+    assert!(got.requests_read && got.complete);
+
+    plan.script(
+        Op::ReviewRequest,
+        plan.calls(Op::ReviewRequest) + 1,
+        Fault::Fail,
+    );
+    let got = status(&r, &["t"]).await;
+    assert!(!got.requests_read);
+    assert!(got.complete, "a failed read is not a cut one");
+    assert_eq!(got.refs[0].held.state, HeldState::NotKnown);
+
+    // No refs, no read.
+    let before = plan.calls(Op::ReviewRequest);
+    let got = status(&r, &[]).await;
+    assert!(got.requests_read && got.refs.is_empty());
+    assert_eq!(plan.calls(Op::ReviewRequest), before);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_slow_request_read_is_cut_by_the_time_limit() {
+    use leep_testkit::{Fault, Op};
+    let (r, plan) = faulty();
+    let base = commit(&r, &[], &[("a", "a\n")]).await;
+    set(&r, "main", base).await;
+    plan.script(
+        Op::ReviewRequest,
+        plan.calls(Op::ReviewRequest) + 1,
+        Fault::Delay(Duration::from_secs(120)),
+    );
+    let got = status_with(&r, &["main"], true, Duration::from_secs(5)).await;
+    assert!(!got.requests_read);
+    assert!(!got.complete);
+    assert_eq!(got.refs[0].held.state, HeldState::NotChecked);
 }

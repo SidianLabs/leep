@@ -43,6 +43,10 @@ struct Shared {
     head: ChangesetId,
     recent: Option<RecentLog>,
     requests: HashMap<ChangesetId, ReviewRequest>,
+    /// The target line's copy rows read so far: each ref's look for a
+    /// landed copy scans the same line, so it reads them once, as a batch
+    /// land does.
+    origins: crate::land_damaged_origin::Origins,
 }
 
 impl Repo {
@@ -60,12 +64,31 @@ impl Repo {
             .get_ref(ask.target)
             .await?
             .ok_or_else(|| Error::NotFound(format!("ref {:?}", ask.target)))?;
+        let mut complete = true;
+        // Under the time limit too: a slow read here must give a partial
+        // answer, not a request timeout.
+        let requests = if ask.refs.is_empty() {
+            Some(HashMap::new())
+        } else {
+            match tokio::time::timeout_at(ask.until, self.newest_requests()).await {
+                Ok(Ok(requests)) => Some(requests),
+                Ok(Err(e)) => {
+                    tracing::warn!(error = %e, "ref status: review requests not read");
+                    None
+                }
+                Err(_) => {
+                    complete = false;
+                    None
+                }
+            }
+        };
+        let requests_read = requests.is_some();
         let mut shared = Shared {
             head,
             recent: None,
-            requests: self.newest_requests().await,
+            requests: requests.unwrap_or_default(),
+            origins: Default::default(),
         };
-        let mut complete = true;
         let mut out = Vec::with_capacity(ask.refs.len());
         let mut open = Vec::new();
         for (at, name) in ask.refs.iter().enumerate() {
@@ -132,6 +155,7 @@ impl Repo {
             refs: out,
             complete,
             copies_looked_up: ask.copies,
+            requests_read,
         })
     }
 
@@ -255,13 +279,16 @@ impl Repo {
                 };
                 return Ok((with_ahead(held), own, None));
             }
-            Err(SquashedTip::NotCounted) => {
-                whys.push("this server does not count squashes yet".to_string())
-            }
+            Err(SquashedTip::NotCounted) => whys.push(
+                "squashes not counted: this server's index of them is not complete, or \
+                     it could not be read"
+                    .to_string(),
+            ),
             Err(_) => {}
         }
         if ask.copies {
-            if let Some(copy) = self.landed_copies(head, &[tip]).await?.pop().flatten() {
+            let copy = self.landed_copy(tip, head, &mut shared.origins).await?;
+            if let Some(copy) = copy {
                 // A copy is judged as a squash is: a revert since undoes it.
                 let held = match judge_squash(self.recent(shared).await?, copy) {
                     SquashedTip::Holds { squash } => Held {
@@ -336,29 +363,23 @@ impl Repo {
     }
 
     /// The newest [`REF_STATUS_REQUESTS`] review requests by changeset,
-    /// read as stored: a read closes none. Empty where the store keeps none
-    /// or the read fails; the refs then name no request.
-    async fn newest_requests(&self) -> HashMap<ChangesetId, ReviewRequest> {
+    /// read as stored: a read closes none. Empty where the store keeps none.
+    async fn newest_requests(&self) -> Result<HashMap<ChangesetId, ReviewRequest>> {
         if !self.meta().supports_review_requests() {
-            return HashMap::new();
+            return Ok(HashMap::new());
         }
         let filter = ReviewRequestFilter {
             limit: REF_STATUS_REQUESTS,
             ..ReviewRequestFilter::default()
         };
         let mut out: HashMap<ChangesetId, ReviewRequest> = HashMap::new();
-        match self.meta().list_review_requests(&filter).await {
-            Ok(reqs) => {
-                for r in reqs {
-                    let newer = out.get(&r.changeset).is_none_or(|o| o.id < r.id);
-                    if newer {
-                        out.insert(r.changeset, r);
-                    }
-                }
+        for r in self.meta().list_review_requests(&filter).await? {
+            let newer = out.get(&r.changeset).is_none_or(|o| o.id < r.id);
+            if newer {
+                out.insert(r.changeset, r);
             }
-            Err(e) => tracing::warn!(error = %e, "ref status: review requests not read"),
         }
-        out
+        Ok(out)
     }
 
     async fn last_move(&self, name: &str) -> Option<LastMove> {
