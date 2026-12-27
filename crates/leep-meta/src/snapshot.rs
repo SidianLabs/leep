@@ -490,7 +490,7 @@ pub struct ImportInfo {
 /// A scratch copy of a snapshot file that is deleted when dropped, so the
 /// original is never opened for writing (the media may be read-only, and
 /// opening would change the file the manifest hashed).
-struct Scratch(PathBuf);
+pub(crate) struct Scratch(pub(crate) PathBuf);
 
 impl Drop for Scratch {
     fn drop(&mut self) {
@@ -501,11 +501,23 @@ impl Drop for Scratch {
 }
 
 fn scratch_copy(src: &Path) -> Result<Scratch> {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.subsec_nanos());
-    let dir = std::env::temp_dir().join(format!("leep-snapshot-{}-{nanos}", std::process::id()));
-    std::fs::create_dir_all(&dir).map_err(storage)?;
+    let dir = leep_core::scratch::create_scratch_dir(&std::env::temp_dir(), "leep-snapshot")
+        .map_err(storage)?;
+    scratch_copy_into(src, dir)
+}
+
+/// [`scratch_copy`] with the clock value given, for tests.
+#[cfg(test)]
+pub(crate) fn scratch_copy_at(src: &Path, nanos: u128) -> Result<Scratch> {
+    let dir =
+        leep_core::scratch::create_scratch_dir_at(&std::env::temp_dir(), "leep-snapshot", nanos)
+            .map_err(storage)?;
+    scratch_copy_into(src, dir)
+}
+
+/// Copy `src` into `dir`, a new folder of the caller's own, which the
+/// returned guard removes.
+fn scratch_copy_into(src: &Path, dir: PathBuf) -> Result<Scratch> {
     let path = dir.join("meta.db");
     let scratch = Scratch(path.clone());
     std::fs::copy(src, &path).map_err(|e| {
@@ -574,6 +586,19 @@ pub async fn import_snapshot(
     force: bool,
     mode: SchemaMode,
 ) -> Result<ImportInfo> {
+    import_snapshot_expecting(src, dest_url, force, mode, None).await
+}
+
+/// [`import_snapshot`] that commits only if it copied the rows `expect`
+/// lists (a backup's manifest), so rows the manifest does not account for
+/// never reach the destination.
+pub async fn import_snapshot_expecting(
+    src: &Path,
+    dest_url: &str,
+    force: bool,
+    mode: SchemaMode,
+    expect: Option<&ImportInfo>,
+) -> Result<ImportInfo> {
     let opened = open_snapshot(src).await?;
     let source_store =
         SqliteMetaStore::connect_with(&opened.url, SchemaMode::RequireCurrent).await?;
@@ -602,6 +627,28 @@ pub async fn import_snapshot(
         sink.clear().await?;
     }
     let info = copy(&mut source, &mut *sink).await?;
+    let copied = ImportInfo {
+        changesets: info.changesets,
+        refs: info.refs.len() as u64,
+        derived: info.derived,
+        ref_log: info.ref_log,
+    };
+    if let Some(want) = expect.filter(|&w| *w != copied) {
+        // Dropping the transaction rolls back the copy, and the clearing
+        // with it.
+        return Err(Error::Storage(format!(
+            "the snapshot holds {}/{}/{}/{} changesets/refs/derived/ref log rows but the \
+             manifest lists {}/{}/{}/{}; nothing was restored",
+            copied.changesets,
+            copied.refs,
+            copied.derived,
+            copied.ref_log,
+            want.changesets,
+            want.refs,
+            want.derived,
+            want.ref_log
+        )));
+    }
     sink.commit().await?;
     // Every row arrived after the tables were last analyzed (ADR 0042). The
     // restore has committed, so a failure here is only worth a warning.
@@ -610,12 +657,7 @@ pub async fn import_snapshot(
             tracing::warn!(error = %e, "restore: ANALYZE after loading failed");
         }
     }
-    Ok(ImportInfo {
-        changesets: info.changesets,
-        refs: info.refs.len() as u64,
-        derived: info.derived,
-        ref_log: info.ref_log,
-    })
+    Ok(copied)
 }
 
 // --- SQLite -----------------------------------------------------------------

@@ -1041,3 +1041,86 @@ async fn postgres_snapshot_during_writes_is_one_point_in_time() {
     }
     drop(src);
 }
+
+/// Two restores in one process that read the same clock value each get a
+/// scratch folder of their own, holding their own snapshot's rows.
+#[tokio::test]
+async fn scratch_copies_made_at_one_clock_value_stay_apart() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut snaps = Vec::new();
+    for (name, i) in [("a", 1), ("b", 2)] {
+        let url = sqlite_url(dir.path(), &format!("{name}.db"));
+        let store = open_meta_store(&url).await.unwrap();
+        let id = store.put_changeset(&cs(i)).await.unwrap();
+        assert!(store
+            .cas_ref_logged(name, None, Some(id), &RefUpdateContext::new("land"))
+            .await
+            .unwrap());
+        drop(store);
+        let snap = dir.path().join(format!("{name}.snap"));
+        export_snapshot(&url, &snap).await.unwrap();
+        snaps.push((name, id, snap));
+    }
+    let copies: Vec<_> = snaps
+        .iter()
+        .map(|(_, _, snap)| scratch_copy_at(snap, 7).unwrap())
+        .collect();
+    assert_ne!(copies[0].0, copies[1].0, "two copies share one file");
+    for ((name, id, _), copy) in snaps.iter().zip(&copies) {
+        let url = sqlite_file_url(&copy.0, false);
+        let store = SqliteMetaStore::connect_with(&url, SchemaMode::RequireCurrent)
+            .await
+            .unwrap();
+        for other in ["a", "b"] {
+            let want = (other == *name).then_some(*id);
+            assert_eq!(store.get_ref(other).await.unwrap(), want, "copy of {name}");
+        }
+        store.pool.close().await;
+    }
+}
+
+/// Counts that differ from the ones a caller expects (a backup's manifest)
+/// fail the import before it commits: a forced restore leaves what was
+/// there, and the right counts then load.
+#[tokio::test]
+async fn an_import_that_copies_other_counts_than_expected_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let src_url = sqlite_url(dir.path(), "src.db");
+    let src = open_meta_store(&src_url).await.unwrap();
+    populate(&*src).await;
+    drop(src);
+    let snap = dir.path().join("snap.db");
+    let info = export_snapshot(&src_url, &snap).await.unwrap();
+
+    let dest_url = sqlite_url(dir.path(), "dest.db");
+    let dest = open_meta_store(&dest_url).await.unwrap();
+    let kept = dest.put_changeset(&cs(500)).await.unwrap();
+    assert!(dest
+        .cas_ref_logged("keep", None, Some(kept), &RefUpdateContext::new("land"))
+        .await
+        .unwrap());
+    let right = ImportInfo {
+        changesets: info.changesets,
+        refs: info.refs.len() as u64,
+        derived: info.derived,
+        ref_log: info.ref_log,
+    };
+    let wrong = ImportInfo {
+        changesets: right.changesets + 1,
+        ..right.clone()
+    };
+    let err = import_snapshot_expecting(&snap, &dest_url, true, SchemaMode::Migrate, Some(&wrong))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("nothing was restored"), "{err}");
+    assert_eq!(dest.get_ref("keep").await.unwrap(), Some(kept));
+    assert_eq!(dest.get_ref("main").await.unwrap(), None);
+
+    let imported =
+        import_snapshot_expecting(&snap, &dest_url, true, SchemaMode::Migrate, Some(&right))
+            .await
+            .unwrap();
+    assert_eq!(imported, right);
+    assert_eq!(dest.get_ref("keep").await.unwrap(), None);
+    assert!(dest.get_ref("main").await.unwrap().is_some());
+}
