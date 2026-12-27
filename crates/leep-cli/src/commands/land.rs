@@ -1029,7 +1029,9 @@ fn outcome_unknown(e: &CliError, kept: bool) -> bool {
 /// `leep land --squash` from its branch, which resends the squash it made.
 /// An id `kept` from an earlier run that this run's error keeps (something
 /// in front of the server refused it) says so too, beside the error's own
-/// hint.
+/// hint. A final 409 is no lost answer, but it answers one try alone: a
+/// server that gave up on the one coordinating the ref may have forwarded
+/// the land before (ADR 0059), so it says that and how to finish it.
 fn answer_lost(
     e: CliError,
     base: ChangesetId,
@@ -1049,10 +1051,19 @@ fn answer_lost(
     if still_kept {
         return still_kept_hint(e, base, target_ref, squash);
     }
+    let again = send_again(base, target_ref, squash);
+    if !lost && e.kind() == ErrorKind::Conflict && e.is_retryable() {
+        let own = e.hint().map(sentence).unwrap_or_default();
+        return e.with_hint(format!(
+            "{own}This answer speaks for the last try only: where several servers take lands, \
+             one before it may have been carried out. To finish it, {again} and the server \
+             answers with what the first one did, so it does not land twice. `leep reflog \
+             {target_ref}` shows `landed {base}` if it did"
+        ));
+    }
     if !lost {
         return e;
     }
-    let again = send_again(base, target_ref, squash);
     e.with_hint(format!(
         "the land may have been carried out before its answer was lost. Once the server \
          answers, {again} and the server answers with what the first one did, so it does not \
@@ -1902,6 +1913,34 @@ mod tests {
         assert!(
             msg.contains("`leep review status <changeset> --ref main --wait`"),
             "{msg}"
+        );
+    }
+
+    /// A final 409 answers the last try alone: with an id to send again, it
+    /// says that an earlier one may have landed and how to finish it, and
+    /// keeps its own hint. A 409 that sending again cannot change (the land
+    /// is settled, its id gone) is said as it is.
+    #[test]
+    fn a_final_409_says_the_land_may_have_been_carried_out() {
+        let base = ChangesetId(leep_core::Hash([7; 32]));
+        let e = CliError::lost_race("forwarding failed")
+            .with_delivery(Delivery::Leep)
+            .with_hint("run it again");
+        assert!(outcome_unknown(&e, false));
+        let e = answer_lost(e, base, "main", false, false);
+        let hint = e.hint().unwrap();
+        assert!(hint.starts_with("run it again. This answer"), "{hint}");
+        assert!(hint.contains("may have been carried out"), "{hint}");
+        assert!(hint.contains("does not land twice"), "{hint}");
+        assert!(hint.contains(&format!("`landed {base}`")), "{hint}");
+
+        let settled = CliError::lost_race("stale")
+            .with_delivery(Delivery::Leep)
+            .retryable(false);
+        assert!(!outcome_unknown(&settled, false));
+        assert_eq!(
+            answer_lost(settled, base, "main", false, false).hint(),
+            None
         );
     }
 }

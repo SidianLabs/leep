@@ -3833,6 +3833,8 @@ before it, and it lands once (a server without land ids makes it stop
 instead); from another working copy it is a new land. For `leep land
 --squash`, run it again from the same branch with no new commit and no
 uncommitted change: it sends the squash it made under the same id. A land
+that ends on a 409 (`conflict`, retryable) says the same: with several
+servers the 409 speaks for the last try only, and the id is kept. A land
 that never reached the server (the connection was refused) says only that.
 
 `code` values are stable; new ones may be added. `retryable` says whether
