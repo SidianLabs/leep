@@ -24,7 +24,7 @@ use leep_core::api::{DiffEntry, FileInfo, LogSummaryEntry};
 use leep_core::{ChangesetId, FileKind, Hash};
 
 use crate::client::{Client, LogQuery};
-use crate::commands::Ctx;
+use crate::commands::Remote;
 use crate::error::{CliError, ErrorKind, Result};
 use crate::fmt::{one_line, plural, short};
 
@@ -377,14 +377,14 @@ pub(crate) fn above(
 /// is then clear, since landing it again is what was asked for. (A server
 /// that counts squashes refuses that squash before it gets here.)
 pub fn check(
-    ctx: &Ctx,
+    r: &Remote,
     tip: ChangesetId,
     head: ChangesetId,
     base: ChangesetId,
     counted: Option<ChangesetId>,
     squashing: bool,
 ) -> Outcome {
-    match check_inner(ctx, tip, head, base, counted, squashing) {
+    match check_inner(r, tip, head, base, counted, squashing) {
         Ok(o) => o,
         Err(e) => Outcome::Unchecked(format!(
             "could not check for a squash of this branch on the target ({}); going on",
@@ -394,14 +394,14 @@ pub fn check(
 }
 
 fn check_inner(
-    ctx: &Ctx,
+    r: &Remote,
     tip: ChangesetId,
     head: ChangesetId,
     base: ChangesetId,
     counted: Option<ChangesetId>,
     squashing: bool,
 ) -> Result<Outcome> {
-    let client = &ctx.client;
+    let client = r.client;
     let unchecked = || {
         Outcome::Unchecked(
             "could not check for a squash of this branch on the target (too much history \
@@ -494,13 +494,13 @@ fn check_inner(
         read.extend(need.iter().copied());
     }
     crate::materialize::download(
-        ctx,
+        r,
         read.iter()
             .map(|h| (*h, sizes.get(h).copied().unwrap_or(0))),
     )?;
     let text = |h: &Hash| {
         if read.contains(h) {
-            ctx.cache.get(h)
+            r.cache.get(h)
         } else {
             None
         }

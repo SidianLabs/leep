@@ -31,6 +31,7 @@ mod review_requests;
 pub mod snapshot;
 pub mod space;
 mod sqlite;
+mod sqlite_writer;
 
 pub use migrate::{AppliedMigration, Migration, MigrationRef, MigrationReport};
 pub use postgres::{HeldConnections, PostgresMetaStore, MIGRATIONS as POSTGRES_MIGRATIONS};

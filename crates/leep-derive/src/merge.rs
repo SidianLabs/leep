@@ -668,9 +668,10 @@ impl Repo {
         if !m.conflicts.is_empty() {
             let mut conflicts = m.conflicts;
             let merged = async {
-                let bases = self.merge_bases(ours, theirs).await?;
+                let base_at = self.merge_bases(ours, theirs).await?.first().copied();
                 Ok(Merged {
-                    base: self.tree_or_empty(bases.first().copied()).await?,
+                    base: self.tree_or_empty(base_at).await?,
+                    base_at,
                     ours: Side {
                         tree: self.root_tree(ours).await?,
                         at: ours,
@@ -834,6 +835,7 @@ impl Repo {
             let parent = self.get_changeset(cs).await?.parents.first().copied();
             Ok(Merged {
                 base: self.tree_or_empty(parent).await?,
+                base_at: parent,
                 ours: Side {
                     tree: self.root_tree(onto).await?,
                     at: onto,
