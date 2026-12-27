@@ -177,13 +177,16 @@ fn verdict(
         Below::default()
     };
     // Without a ref known for the range, only `id` itself was approved:
-    // what a land would add below it may still wait.
-    let left = match (v, whole_range && !known && resp.on_refs.is_empty()) {
-        (Verdict::Approve, true) => Left::of(r, id, &target),
-        _ => Left::NotAsked,
-    };
+    // what a land would add below it may still wait. Looked up with the
+    // tip's own status, within one bound.
+    let look_below = v == Verdict::Approve && whole_range && !known && resp.on_refs.is_empty();
     let code = if below.failed.is_empty() { 0 } else { 1 };
     if r.json {
+        let left = if look_below {
+            follow_up(r, id, &target, &resp.reviewer).1
+        } else {
+            Left::NotAsked
+        };
         let mut out =
             serde_json::to_value(&resp).map_err(|e| crate::error::CliError::user(e.to_string()))?;
         if !below.is_empty() {
@@ -215,27 +218,101 @@ fn verdict(
         if resp.on_refs.contains(&target) {
             return Ok(code);
         }
-        match r.client.review_status(&id, &target) {
+        let (st, left) = if look_below {
+            follow_up(r, id, &target, &resp.reviewer)
+        } else {
+            (
+                r.client
+                    .review_status(&id, &target)
+                    .map_err(|e| e.message().to_string()),
+                Left::NotAsked,
+            )
+        };
+        match &st {
             Ok(st) => {
                 let lines = match &left {
                     // Not "now approved": that would read as the branch.
                     Left::Unapproved(_) if st.approved => Vec::new(),
-                    _ => verdict_follow_up(&st),
+                    _ => verdict_follow_up(st),
                 };
                 for line in lines {
                     outln!("{line}");
                 }
-                for line in left.lines(id, &target) {
-                    outln!("{line}");
-                }
             }
             Err(e) => eprintln!(
-                "(could not read the review status on {}: {e})",
-                one_line(&target)
+                "(could not read the review status on {}: {})",
+                one_line(&target),
+                one_line(e)
             ),
+        }
+        // What the tip is, only as its status says; nothing when unread.
+        for line in left.lines(id, &target, st.as_ref().ok().map(|st| st.approved)) {
+            outln!("{line}");
         }
     }
     Ok(code)
+}
+
+/// The most time the look below an approved tip, with the tip's own
+/// status, may take: it follows every plain approval and every squash
+/// refused for review, so a slow or failing server must not hold either
+/// up. Past it, the rest is "not checked".
+pub(crate) const LOOKUP_BOUND: Duration = Duration::from_secs(4);
+
+/// Status requests of a look below an approved tip that run at once.
+const LOOKUP_THREADS: usize = 8;
+
+/// `job` on its own thread, with a client that does not wait out a busy
+/// server, for at most [`LOOKUP_BOUND`]; `Err` past it. The thread is left
+/// to finish or die with the command: nothing waits for it.
+fn bounded<T: Send + 'static>(
+    r: &Remote,
+    job: impl FnOnce(&Remote) -> T + Send + 'static,
+) -> std::result::Result<T, String> {
+    let client = r.client.clone().with_refusal_retries(false);
+    let cache = r.cache.clone();
+    let (base, target_ref, json) = (r.base, r.target_ref.to_string(), r.json);
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let r = Remote {
+            client: &client,
+            cache: &cache,
+            base,
+            target_ref: &target_ref,
+            json,
+        };
+        let _ = tx.send(job(&r));
+    });
+    rx.recv_timeout(LOOKUP_BOUND)
+        .map_err(|_| format!("no answer within {}s", LOOKUP_BOUND.as_secs()))
+}
+
+/// After approving `tip` alone: its status on `target` and what a land
+/// there adds below it, within [`LOOKUP_BOUND`] together. `me` is the
+/// approver, whose own earlier rejection the approval replaced.
+fn follow_up(
+    r: &Remote,
+    tip: ChangesetId,
+    target: &str,
+    me: &str,
+) -> (std::result::Result<ReviewStatusResponse, String>, Left) {
+    let (target_owned, me) = (target.to_string(), me.to_string());
+    let looked = bounded(r, move |r| {
+        let st = r
+            .client
+            .review_status(&tip, &target_owned)
+            .map_err(|e| e.message().to_string());
+        if matches!(&st, Ok(st) if st.review_required == Some(false)) {
+            return (st, Left::NotAsked);
+        }
+        let left = match unapproved_in(r, tip, &target_owned, false, Some(&me)) {
+            Ok(u) if u.is_empty() => Left::NotAsked,
+            Ok(u) => Left::Unapproved(u),
+            Err(why) => Left::Unchecked(why),
+        };
+        (st, left)
+    });
+    looked.unwrap_or_else(|why| (Err(why.clone()), Left::Unchecked(why)))
 }
 
 /// What a land onto the ref adds below a changeset approved on its own,
@@ -244,66 +321,123 @@ pub(crate) enum Left {
     /// Not looked at: not an approval of the tip alone, or the ref
     /// requires no review.
     NotAsked,
-    /// Newest first.
-    Unapproved(Vec<ChangesetId>),
+    Unapproved(Unapproved),
     /// The lookup failed, with why.
     Unchecked(String),
 }
 
 impl Left {
-    fn of(r: &Remote, tip: ChangesetId, target: &str) -> Left {
-        let required = r
-            .client
-            .review_status(&tip, target)
-            .ok()
-            .and_then(|st| st.review_required);
-        if required == Some(false) {
-            return Left::NotAsked;
-        }
-        match unapproved(r, tip, target, false) {
-            Ok(ids) if ids.is_empty() => Left::NotAsked,
-            Ok(ids) => Left::Unapproved(ids),
-            Err(why) => Left::Unchecked(why),
-        }
-    }
-
-    fn lines(&self, tip: ChangesetId, target: &str) -> Vec<String> {
+    /// `tip_approved`: the tip's own status, `None` when it was not read;
+    /// the lines say the tip is approved only when it is.
+    fn lines(&self, tip: ChangesetId, target: &str, tip_approved: Option<bool>) -> Vec<String> {
         let target = one_line(target);
+        let approved = tip_approved == Some(true);
+        let below = if approved {
+            "below it".to_string()
+        } else {
+            format!("below {}", short(tip))
+        };
         match self {
             Left::NotAsked => Vec::new(),
-            Left::Unapproved(ids) => vec![
+            Left::Unapproved(u) => {
+                let mut out = Vec::new();
+                if approved {
+                    out.push(format!(
+                        "{} itself is now approved for {target}, not the changesets below it",
+                        short(tip)
+                    ));
+                }
+                if !u.waiting.is_empty() {
+                    let ids = &u.waiting;
+                    out.push(format!(
+                        "{} {below} that a land onto {target} adds {} not approved: {}",
+                        plural(ids.len(), "changeset"),
+                        if ids.len() == 1 { "is" } else { "are" },
+                        ids_text(ids)
+                    ));
+                    out.push(format!(
+                        "read them with `leep review show {} --ref {target}`; `leep review \
+                         approve {} --ref {target}` approves them too",
+                        short(tip),
+                        short(tip)
+                    ));
+                }
+                if !u.blocked.is_empty() {
+                    out.push(format!(
+                        "{} {below} that a land onto {target} adds {} blocked whatever is \
+                         approved: {}",
+                        plural(u.blocked.len(), "changeset"),
+                        if u.blocked.len() == 1 {
+                            "stays"
+                        } else {
+                            "stay"
+                        },
+                        blocked_text(&u.blocked)
+                    ));
+                }
+                out
+            }
+            Left::Unchecked(why) => vec![if approved {
                 format!(
-                    "{} itself is now approved for {target}, not the changesets below it: {} \
-                     that a land onto {target} adds {} not approved: {}",
+                    "{} itself is approved; the changesets below it that a land onto {target} \
+                     adds were not checked ({})",
                     short(tip),
-                    plural(ids.len(), "changeset"),
-                    if ids.len() == 1 { "is" } else { "are" },
-                    ids_text(ids)
-                ),
+                    one_line(why)
+                )
+            } else {
                 format!(
-                    "read them with `leep review show {} --ref {target}`; `leep review approve \
-                     {} --ref {target}` approves them too",
-                    short(tip),
-                    short(tip)
-                ),
-            ],
-            Left::Unchecked(why) => vec![format!(
-                "{} itself is approved; the changesets below it that a land onto {target} \
-                 adds were not checked ({})",
-                short(tip),
-                one_line(why)
-            )],
+                    "the changesets {below} that a land onto {target} adds were not checked ({})",
+                    one_line(why)
+                )
+            }],
         }
     }
 
     fn json(&self, target: &str) -> Option<serde_json::Value> {
         match self {
             Left::NotAsked => None,
-            Left::Unapproved(ids) => Some(serde_json::json!({
-                "ref": target, "changesets": ids, "count": ids.len(),
+            Left::Unapproved(u) => Some(serde_json::json!({
+                "ref": target,
+                "changesets": u.waiting,
+                "count": u.waiting.len(),
+                "blocked": u.blocked_json(),
             })),
             Left::Unchecked(why) => Some(serde_json::json!({ "ref": target, "unchecked": why })),
         }
+    }
+}
+
+/// Why a changeset stays blocked whatever is approved.
+pub(crate) enum Blocked {
+    /// A standing rejection by these reviewers.
+    Rejected(Vec<String>),
+    /// The ref refuses it whatever its reviews say (review status
+    /// `refused`).
+    Refused(String),
+}
+
+/// The changesets a land adds that are not approved, newest first.
+#[derive(Default)]
+pub(crate) struct Unapproved {
+    /// Those an approval clears.
+    pub waiting: Vec<ChangesetId>,
+    /// Those an approval does not clear.
+    pub blocked: Vec<(ChangesetId, Blocked)>,
+}
+
+impl Unapproved {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.waiting.is_empty() && self.blocked.is_empty()
+    }
+
+    pub(crate) fn blocked_json(&self) -> serde_json::Value {
+        self.blocked
+            .iter()
+            .map(|(c, b)| match b {
+                Blocked::Rejected(by) => serde_json::json!({ "changeset": c, "rejected_by": by }),
+                Blocked::Refused(why) => serde_json::json!({ "changeset": c, "refused": why }),
+            })
+            .collect()
     }
 }
 
@@ -319,15 +453,49 @@ pub(crate) fn ids_text(ids: &[ChangesetId]) -> String {
     }
 }
 
+/// `a (rejected by bob), b (refused: why)`, as [`ids_text`] bounds it.
+pub(crate) fn blocked_text(blocked: &[(ChangesetId, Blocked)]) -> String {
+    let shown: Vec<String> = blocked
+        .iter()
+        .take(IDS_SHOWN)
+        .map(|(c, b)| match b {
+            Blocked::Rejected(by) => {
+                format!("{} (rejected by {})", short(*c), one_line(&by.join(", ")))
+            }
+            Blocked::Refused(why) => format!("{} (refused: {})", short(*c), one_line(why)),
+        })
+        .collect();
+    match blocked.len().saturating_sub(IDS_SHOWN) {
+        0 => shown.join(", "),
+        n => format!("{} (+{n} more)", shown.join(", ")),
+    }
+}
+
 /// The changesets a land of `tip` onto `target` adds (with the tip itself
-/// when `with_tip`) that are not approved there, newest first; `Err` says
-/// why they could not be read.
+/// when `with_tip`) that are not approved there, within [`LOOKUP_BOUND`];
+/// `Err` says why they could not be read. A rejection by `me` does not
+/// block: an approval by `me` replaces it.
 pub(crate) fn unapproved(
     r: &Remote,
     tip: ChangesetId,
     target: &str,
     with_tip: bool,
-) -> std::result::Result<Vec<ChangesetId>, String> {
+    me: Option<&str>,
+) -> std::result::Result<Unapproved, String> {
+    let (target, me) = (target.to_string(), me.map(str::to_string));
+    bounded(r, move |r| {
+        unapproved_in(r, tip, &target, with_tip, me.as_deref())
+    })?
+}
+
+/// [`unapproved`] without the bound, the statuses asked in parallel.
+fn unapproved_in(
+    r: &Remote,
+    tip: ChangesetId,
+    target: &str,
+    with_tip: bool,
+    me: Option<&str>,
+) -> std::result::Result<Unapproved, String> {
     let range =
         super::review_range::landing_range(r, tip, target).map_err(|e| e.message().to_string())?;
     if range.truncated {
@@ -336,12 +504,53 @@ pub(crate) fn unapproved(
             super::review_range::RANGE_CAP
         ));
     }
-    let mut out = Vec::new();
-    for e in range.entries.iter().filter(|e| with_tip || e.id != tip) {
-        match r.client.review_status(&e.id, target) {
-            Ok(st) if st.approved => {}
-            Ok(_) => out.push(e.id),
-            Err(err) => return Err(err.message().to_string()),
+    let ids: Vec<ChangesetId> = range
+        .entries
+        .iter()
+        .filter(|e| with_tip || e.id != tip)
+        .map(|e| e.id)
+        .collect();
+    let per = ids.len().div_ceil(LOOKUP_THREADS).max(1);
+    let statuses: Vec<_> = std::thread::scope(|s| {
+        let running: Vec<_> = ids
+            .chunks(per)
+            .map(|chunk| {
+                s.spawn(move || {
+                    chunk
+                        .iter()
+                        .map(|id| r.client.review_status(id, target))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        running
+            .into_iter()
+            .flat_map(|h| h.join().expect("a status thread panicked"))
+            .collect()
+    });
+    let mut out = Unapproved::default();
+    for (id, st) in ids.into_iter().zip(statuses) {
+        let st = st.map_err(|e| e.message().to_string())?;
+        if st.approved {
+            continue;
+        }
+        if let Some(why) = st.refused {
+            out.blocked.push((id, Blocked::Refused(why)));
+            continue;
+        }
+        let mut by: Vec<String> = st
+            .paths
+            .iter()
+            .filter(|p| p.rule == "rejected")
+            .flat_map(|p| p.rejected_by.iter().cloned())
+            .filter(|n| Some(n.as_str()) != me)
+            .collect();
+        by.sort();
+        by.dedup();
+        if by.is_empty() {
+            out.waiting.push(id);
+        } else {
+            out.blocked.push((id, Blocked::Rejected(by)));
         }
     }
     Ok(out)

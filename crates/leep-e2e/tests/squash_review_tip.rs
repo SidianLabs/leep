@@ -1,8 +1,9 @@
 //! A reviewer who approves a branch's tip without `--ref` or a request
 //! approves that changeset alone; against the real server, the squash of
 //! a three-commit branch is then refused for review, and the refusal names
-//! the branch's other changesets and `leep review approve TIP --ref main`,
-//! which lets it land.
+//! the branch's other changesets, the author's `leep review request TIP
+//! --ref main` and the reviewer's `leep review approve TIP --ref main`,
+//! which, run as printed, let it land.
 
 mod common;
 
@@ -99,8 +100,8 @@ fn a_tip_approved_alone_leaves_the_squash_waiting_and_says_why() {
     let said = ok(&c, &b, root, &["review", "approve", &tip]);
     assert!(
         said.contains(&format!(
-            "{short} itself is now approved for main, not the changesets below it: 2 \
-             changesets that a land onto main adds are not approved"
+            "{short} itself is now approved for main, not the changesets below it\n2 \
+             changesets below it that a land onto main adds are not approved"
         )),
         "{said}"
     );
@@ -123,13 +124,35 @@ fn a_tip_approved_alone_leaves_the_squash_waiting_and_says_why() {
         err.contains("2 changesets of review/w are not approved for main: "),
         "{err}"
     );
-    assert!(
-        err.contains(&format!("`leep review approve {short} --ref main`")),
-        "{err}"
+    // The two commands as printed: the author's request, then the
+    // reviewer's approval, which lets the squash land on its reviews.
+    let quoted: Vec<&str> = err.split('`').skip(1).step_by(2).collect();
+    let request = quoted
+        .iter()
+        .find(|q| q.starts_with("leep review request "))
+        .unwrap_or_else(|| panic!("no request command in {err}"));
+    let approve = quoted
+        .iter()
+        .find(|q| q.starts_with("leep review approve "))
+        .unwrap_or_else(|| panic!("no approve command in {err}"));
+    assert_eq!(*request, format!("leep review request {short} --ref main"));
+    assert_eq!(*approve, format!("leep review approve {short} --ref main"));
+    let words =
+        |cmd: &str| -> Vec<String> { cmd.split_whitespace().skip(1).map(str::to_string).collect() };
+    let args = words(request);
+    ok(
+        &c,
+        &a,
+        &wc,
+        &args.iter().map(String::as_str).collect::<Vec<_>>(),
     );
-
-    // With the branch approved, the squash lands on its reviews.
-    ok(&c, &b, root, &["review", "approve", &tip, "--ref", "main"]);
+    let args = words(approve);
+    ok(
+        &c,
+        &b,
+        root,
+        &args.iter().map(String::as_str).collect::<Vec<_>>(),
+    );
     let out = run(&c, &a, &wc, &squash);
     assert_ok(&out, "the squash after the branch is approved");
 }

@@ -297,8 +297,9 @@ fn squash_and_land(
 
 /// A squash refused for review lands on the branch's own reviews once
 /// every changeset of the branch is approved (ADR 0129): name those that
-/// are not, and the approval that covers them. Today's text when there
-/// are none, or they cannot be read.
+/// are not, the author's request for review and the reviewer's approval
+/// that covers them, and apart those no approval clears. Today's text
+/// when there are none, or they cannot be read within the lookup's bound.
 fn branch_guidance(
     ctx: &Ctx,
     e: CliError,
@@ -309,26 +310,51 @@ fn branch_guidance(
     if !super::land::needs_review(&e) {
         return e;
     }
-    let ids = match super::review::unapproved(&ctx.remote(), tip, target, true) {
-        Ok(ids) if !ids.is_empty() => ids,
+    // The author cannot clear a rejection by approving: every one blocks.
+    let u = match super::review::unapproved(&ctx.remote(), tip, target, true, None) {
+        Ok(u) if !u.is_empty() => u,
         _ => return e,
     };
     let target_shown = crate::fmt::one_line(target);
-    let line = format!(
-        "{} of {} {} not approved for {target_shown}: {}; `leep review approve {} --ref \
-         {target_shown}` approves the branch, and the squash then lands on its reviews",
-        crate::fmt::plural(ids.len(), "changeset"),
-        crate::fmt::one_line(branch),
-        if ids.len() == 1 { "is" } else { "are" },
-        super::review::ids_text(&ids),
-        short(tip),
-    );
+    let branch_shown = crate::fmt::one_line(branch);
+    let mut lines = Vec::new();
+    if !u.waiting.is_empty() {
+        let ids = &u.waiting;
+        lines.push(format!(
+            "{} of {branch_shown} {} not approved for {target_shown}: {}",
+            crate::fmt::plural(ids.len(), "changeset"),
+            if ids.len() == 1 { "is" } else { "are" },
+            super::review::ids_text(ids),
+        ));
+        lines.push(format!(
+            "a reviewer other than you approves {}: ask with `leep review request {} --ref \
+             {target_shown}`; the reviewer's `leep review approve {} --ref {target_shown}` \
+             approves the branch, and the squash then lands on its reviews",
+            if ids.len() == 1 { "it" } else { "them" },
+            short(tip),
+            short(tip),
+        ));
+    }
+    if !u.blocked.is_empty() {
+        lines.push(format!(
+            "{} of {branch_shown} {} blocked whatever is approved: {}",
+            crate::fmt::plural(u.blocked.len(), "changeset"),
+            if u.blocked.len() == 1 {
+                "stays"
+            } else {
+                "stay"
+            },
+            super::review::blocked_text(&u.blocked),
+        ));
+    }
+    let line = lines.join("\n");
     let text = match e.guidance() {
         Some(g) => format!("{g}\n{line}"),
         None => line,
     };
     let json = serde_json::json!({
-        "ref": target, "branch": branch, "tip": tip, "changesets": ids, "count": ids.len(),
+        "ref": target, "branch": branch, "tip": tip,
+        "changesets": u.waiting, "count": u.waiting.len(), "blocked": u.blocked_json(),
     });
     e.with_guidance(text).with_branch_unapproved(json)
 }

@@ -1159,12 +1159,17 @@ fn approve_outside(env: &Env, args: &[&str]) -> Output {
 
 /// `review/x` with `n` commits of its own, landed on it; its tip.
 fn branch(env: &Env, n: usize) -> ChangesetId {
-    let mut tip = None;
-    for i in 0..n {
-        env.write("a.txt", &format!("a{i}\n"));
-        tip = Some(env.commit(&format!("x {i}")));
-    }
-    tip.unwrap()
+    *branch_ids(env, n).last().unwrap()
+}
+
+/// `review/x` with `n` commits of its own, landed on it, oldest first.
+fn branch_ids(env: &Env, n: usize) -> Vec<ChangesetId> {
+    (0..n)
+        .map(|i| {
+            env.write("a.txt", &format!("a{i}\n"));
+            env.commit(&format!("x {i}"))
+        })
+        .collect()
 }
 
 /// A tip approved without `--ref` or a request is approved alone: the
@@ -1186,8 +1191,8 @@ fn approving_a_tip_alone_names_what_is_left_below_it() {
         let short = &tip.to_string()[..12];
         assert!(
             said.contains(&format!(
-                "{short} itself is now approved for main, not the changesets below it: 2 \
-                 changesets that a land onto main adds are not approved: "
+                "{short} itself is now approved for main, not the changesets below it\n2 \
+                 changesets below it that a land onto main adds are not approved: "
             )),
             "{said}"
         );
@@ -1283,6 +1288,163 @@ fn approving_a_tip_alone_when_the_lookup_fails_says_so() {
     assert!(v["unapproved_below"]["unchecked"].is_string(), "{v}");
 }
 
+/// The tip's own status decides what is said of the tip: approved only
+/// when it is, and nothing when it cannot be read; what is below is said
+/// either way.
+#[test]
+fn approving_a_tip_alone_says_it_is_approved_only_when_it_is() {
+    // A path of the tip waits for a second owner.
+    let env = Env::new();
+    let tip = branch(&env, 3);
+    let short = &tip.to_string()[..12];
+    env.mock.data.lock().unwrap().review_pending.insert(tip);
+    let out = approve_outside(&env, &[&tip.to_string()]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let said = text(&out.stdout);
+    assert!(said.contains("not yet approved for main:"), "{said}");
+    assert!(!said.contains("itself"), "{said}");
+    assert!(
+        said.contains(&format!(
+            "2 changesets below {short} that a land onto main adds are not approved: "
+        )),
+        "{said}"
+    );
+    // And the look below fails: still nothing said of the tip but its status.
+    env.mock.data.lock().unwrap().fail_merge_base = true;
+    let said = text(&approve_outside(&env, &[&tip.to_string()]).stdout);
+    assert!(said.contains("not yet approved for main:"), "{said}");
+    assert!(!said.contains("itself"), "{said}");
+    assert!(
+        said.contains(&format!(
+            "the changesets below {short} that a land onto main adds were not checked"
+        )),
+        "{said}"
+    );
+
+    // Review status itself fails: neither approved nor not.
+    let env = Env::new();
+    let tip = branch(&env, 3);
+    env.mock.data.lock().unwrap().fail_review_status = true;
+    let out = approve_outside(&env, &[&tip.to_string()]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let (said, err) = (text(&out.stdout), text(&out.stderr));
+    assert!(
+        err.contains("could not read the review status on main"),
+        "{err}"
+    );
+    assert!(!said.contains("itself"), "{said}");
+    assert!(!said.contains("approved for main"), "{said}");
+    assert!(said.contains("were not checked"), "{said}");
+}
+
+/// A changeset another reviewer rejected, or that the ref refuses
+/// whatever its reviews, is not one the approval clears: it is named on
+/// a line of its own, and left out of "approves them too".
+#[test]
+fn approving_a_tip_alone_names_what_no_approval_clears() {
+    let env = Env::new();
+    let ids = branch_ids(&env, 4);
+    let (tip, short) = (ids[3], ids[3].to_string()[..12].to_string());
+    {
+        let mut d = env.mock.data.lock().unwrap();
+        d.review_rejected_by.insert(ids[0], "bob".into());
+        d.review_refused
+            .insert(ids[1], "more origins than a land reads".into());
+    }
+    let said = text(&approve_outside(&env, &[&tip.to_string()]).stdout);
+    let s = |c: ChangesetId| c.to_string()[..12].to_string();
+    assert!(
+        said.contains(&format!(
+            "1 changeset below it that a land onto main adds is not approved: {}\n",
+            s(ids[2])
+        )),
+        "{said}"
+    );
+    assert!(
+        said.contains(&format!(
+            "`leep review approve {short} --ref main` approves them too"
+        )),
+        "{said}"
+    );
+    assert!(
+        said.contains(&format!(
+            "2 changesets below it that a land onto main adds stay blocked whatever is \
+             approved: {} (refused: more origins than a land reads), {} (rejected by bob)",
+            s(ids[1]),
+            s(ids[0])
+        )),
+        "{said}"
+    );
+    let out = approve_outside(&env, &["--json", &tip.to_string()]);
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let u = &v["unapproved_below"];
+    assert_eq!(u["count"], 1, "{v}");
+    assert_eq!(
+        u["blocked"][0]["refused"], "more origins than a land reads",
+        "{v}"
+    );
+    assert_eq!(u["blocked"][1]["rejected_by"][0], "bob", "{v}");
+
+    // Only blocked ones: no approval is offered for them.
+    env.mock
+        .data
+        .lock()
+        .unwrap()
+        .review_refused
+        .insert(ids[2], "x".into());
+    let said = text(&approve_outside(&env, &[&tip.to_string()]).stdout);
+    assert!(!said.contains("approves them too"), "{said}");
+    assert!(said.contains("3 changesets below it"), "{said}");
+    assert!(said.contains("stay blocked"), "{said}");
+
+    // A rejection by the approver is one their approval replaces.
+    let env = Env::new();
+    let ids = branch_ids(&env, 2);
+    env.mock
+        .data
+        .lock()
+        .unwrap()
+        .reviews
+        .push((ids[0], leep_core::review::Verdict::Reject));
+    let said = text(&approve_outside(&env, &[&ids[1].to_string()]).stdout);
+    assert!(said.contains("is not approved"), "{said}");
+    assert!(!said.contains("blocked"), "{said}");
+}
+
+/// A slow server holds an approval up no longer than the look's bound:
+/// the approval stands, and the rest is "not checked".
+#[test]
+fn a_slow_server_does_not_hold_up_an_approval() {
+    let env = Env::new();
+    let tip = branch(&env, 3);
+    env.mock.data.lock().unwrap().review_status_delay = Some(std::time::Duration::from_secs(30));
+    for json in [false, true] {
+        let mut args = vec![];
+        if json {
+            args.push("--json");
+        }
+        let id = tip.to_string();
+        args.push(&id);
+        let started = std::time::Instant::now();
+        let out = approve_outside(&env, &args);
+        let took = started.elapsed();
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        // The bound is 4s; the rest is the command's own start and stop.
+        assert!(took < std::time::Duration::from_secs(12), "{took:?}");
+        let said = text(&out.stdout);
+        if json {
+            let v: serde_json::Value = serde_json::from_str(&said).unwrap();
+            assert!(v["unapproved_below"]["unchecked"].is_string(), "{v}");
+        } else {
+            assert!(
+                said.contains("were not checked (no answer within 4s)"),
+                "{said}"
+            );
+            assert!(!said.contains("itself"), "{said}");
+        }
+    }
+}
+
 /// The case found in a trial: three commits, the tip approved alone. The
 /// squash's review refusal names the branch's changesets that are not
 /// approved and the approval that covers them; once they are, or when
@@ -1312,7 +1474,9 @@ fn a_squash_refused_for_review_names_the_branch_changesets_not_approved() {
     );
     assert!(
         err.contains(&format!(
-            "`leep review approve {short} --ref main` approves the branch"
+            "a reviewer other than you approves them: ask with `leep review request {short} \
+             --ref main`; the reviewer's `leep review approve {short} --ref main` approves the \
+             branch"
         )),
         "{err}"
     );
@@ -1345,4 +1509,48 @@ fn a_squash_refused_for_review_names_the_branch_changesets_not_approved() {
         "{err}"
     );
     assert!(!err.contains("not approved for main"), "{err}");
+}
+
+/// A squash refused for review names apart the changesets of the branch
+/// that no approval clears, and offers the approval only for the rest.
+#[test]
+fn a_squash_refused_for_review_names_what_no_approval_clears() {
+    let env = Env::new();
+    let ids = branch_ids(&env, 3);
+    let s = |c: ChangesetId| c.to_string()[..12].to_string();
+    assert!(approve_outside(&env, &[&ids[2].to_string()])
+        .status
+        .success());
+    {
+        let mut d = env.mock.data.lock().unwrap();
+        d.require_review.insert("main".into());
+        d.review_rejected_by.insert(ids[0], "bob".into());
+    }
+    let out = env.run(&SQUASH);
+    assert_eq!(out.status.code(), Some(1));
+    let err = text(&out.stderr);
+    assert!(
+        err.contains(&format!(
+            "1 changeset of review/x is not approved for main: {}\n",
+            s(ids[1])
+        )),
+        "{err}"
+    );
+    assert!(
+        err.contains("a reviewer other than you approves it: "),
+        "{err}"
+    );
+    assert!(
+        err.contains(&format!(
+            "1 changeset of review/x stays blocked whatever is approved: {} (rejected by bob)",
+            s(ids[0])
+        )),
+        "{err}"
+    );
+    let mut json = vec!["--json"];
+    json.extend_from_slice(&SQUASH);
+    let v: serde_json::Value = serde_json::from_slice(&env.run(&json).stdout).unwrap();
+    let b = &v["error"]["branch_unapproved"];
+    assert_eq!(b["count"], 1, "{v}");
+    assert_eq!(b["blocked"][0]["rejected_by"][0], "bob", "{v}");
 }
