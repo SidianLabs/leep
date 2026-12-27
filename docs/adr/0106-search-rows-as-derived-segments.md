@@ -58,15 +58,21 @@ a per-segment dictionary, filters as residuals over their children) would
 each take a new column number later without re-encoding stored segments.
 
 ### 2. Order: the heads' walk
-Keys are numbered by a depth-first walk of the heads' trees (a directory,
-then its files in name order, then its subdirectories), each key at its
-first place; keys the walk does not reach (a keyframe of an old version, a
-row sealed while live) come last, in key order. A directory's filter and
+Keys are numbered depth first over the heads' trees: a directory, then its
+files in name order, then its subdirectories. A file or subdirectory that
+several directories hold (in one head at different depths, or in many
+heads) is numbered once, in the directory where a walk of all the heads'
+trees level by level finds it first; a head's root is numbered at that
+head's turn. (Amended 2026-12-27: a subdirectory was numbered at its first
+place in the depth-first walk itself. See Cost.) Keys the walk does not
+reach (a keyframe of an old version, a row sealed while live) come last, in
+key order. A directory's filter and
 its files' rows then sit in the same blocks of their columns, and a
 directory's filter beside its subdirectories', whose bits it holds: the
 blocks compress better (below). `search::retention` exports the walk with
-the live set (`Repo::content_live`), one batched read per level of trees,
-each distinct node once, through a handle that never fills the node cache.
+the live set (`Repo::content_live`), a level of trees at a time in reads of
+at most 64 nodes, each distinct node once, through a handle that never fills
+the node cache.
 
 ### 3. Only what retention keeps (amends ADR 0102)
 Accepted by the maintainer on 2026-11-15.
@@ -238,19 +244,48 @@ not fail a `generation` read. `estimate_derived` and `count_derived` count
 sealed keys from the indexes without building a set of them.
 
 ## Cost
-- A pass walks the live set when the ref log moved (one batched read per
-  level of distinct trees of the window's heads) and holds it while it
-  seals or merges: about 50 bytes a live blob or tree (the order map, sized
-  to its count). While walking it also holds, transiently, each distinct
-  tree node's subdirectories and the files first found in it (each distinct
-  file once), and the set of files seen, dropped before the order is built;
-  the previous set is released before a new walk, so one exists at a time.
+- A pass walks the live set when the ref log moved (a level of distinct
+  trees of the window's heads at a time) and holds it while it seals or
+  merges: 40 to 85 bytes a live blob or tree (the order map, sized
+  to its count). While walking it also holds, transiently, the files and
+  the subdirectories first found in each distinct tree node (each distinct
+  one once, under the first node that lists it; amended 2026-12-27, below),
+  the set of nodes queued and the set of files seen, dropped before the
+  order is built, up to about 300 bytes a live blob or tree in all, and the
+  decoded nodes of one batch: reads of at most 64 nodes until they hold
+  2^18 entries, so at most that and the 64 nodes of one read. At
+  150 bytes an entry that is 40 MB and one read; how wide a node is is known
+  only once it is read, so a read of 64 versions of a directory of 100,000
+  entries is still about 1 GB, and the reads after it ask for 2 nodes. That
+  bound is for trees that are stored. A head whose tree is not (a ref set
+  straight at a changeset that never landed) has it derived for the read,
+  which holds every node its chain of changesets rewrote until it ends, for
+  as many such heads as the read names, up to 64. The
+  previous set is released before a new walk, so one exists at a time.
   The walk covers every head of the window, so on a busy store its peak
   grows with the window's distinct content (bounded by the 14 days, and
   redone at most every `list_every`, 10 minutes, when the ref log moved).
   A first version kept every node's whole file list and two sets at once:
   an RSS A/B soak against 784bed6 showed its peak growing 45 -> 101 MiB
   across walks.
+- Amended 2026-12-27: the walk kept every node's whole list of
+  subdirectories, 32 bytes each. A land makes a new version of every
+  directory above its files, so that was the window's lands times how wide
+  those directories are, not its distinct content: after 60,000 lands under
+  directories of 300 and 200 subdirectories the lists were 953 MB of the
+  1,444 MB in use (heap profile), and a freshly started server's anonymous
+  memory peaked at 1,560 to 1,620 MiB in its first pass. Now the walk itself
+  takes 93 MB there and the server peaks at 630 to 730 MiB, against the 570
+  to 640 it settles at with its blob and pack caches full. A read also
+  asked for 1,024 nodes whatever their size: with 5,000 lands under one
+  directory of 5,000, 1,800 to 2,550 MiB before both changes and 520 to 580
+  after, nearly all of it the bounded blob and pack caches. The smaller
+  reads made the pass 7% longer on the first store (30.8 s against 28.7,
+  means of five) and no longer on the second. A subdirectory held in several
+  places (by several heads, or by one head at two depths) can now be
+  numbered at another of them than before, with everything first found below
+  it (section 2); the order is a locality key, and what is live does not
+  change.
 - `budget_tests`: a search on a new process makes 32 metadata calls, not
   31 (the first miss of a search row reads the three manifests in one
   batched read, at most once a minute); search land stays 11 and create
@@ -268,6 +303,8 @@ sealed keys from the indexes without building a set of them.
   walk (only heads new since the last walk, their changed subtrees) or a
   compact membership filter (as retention's Bloom filter) with a separate
   locality order would make its cost and peak proportional to lands.
+  (Since 2026-12-27 its peak is proportional to the window's lands, not
+  also to how wide their directories are; its cost is not.)
 - A cold process's first miss of a `content-v1` key waits for every live
   segment's index to load (8 at a time); with ranged reads of data blobs
   (needed before large object-store deployments retire this family) the

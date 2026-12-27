@@ -1177,3 +1177,50 @@ async fn tree_nodes_are_read_once_and_in_batches() {
     assert_eq!(blobs.batches.load(SeqCst), batches + 1);
     assert_eq!(blobs.gets.load(SeqCst), gets);
 }
+
+/// Lands on a few refs while another task keeps dropping whatever queue
+/// nobody holds are all answered and stored, on queues that come and go.
+/// That a held queue stays is
+/// `queues_of_refs_without_recent_lands_are_dropped`; this would pass without
+/// it, because the ref's compare-and-swap keeps two leaders safe.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dropping_idle_queues_loses_no_land() {
+    let r = plain_repo();
+    let base = create(&r, &[], &edits(&[("x", Some("x\n"))]), "base").await;
+    let refs = ["main", "a", "b"];
+    for name in refs {
+        r.land(base, name).await.unwrap();
+    }
+    let dropper = {
+        let r = r.clone();
+        tokio::spawn(async move {
+            loop {
+                r.land_queues.drop_idle();
+                tokio::task::yield_now().await;
+            }
+        })
+    };
+    let mut lands = tokio::task::JoinSet::new();
+    for i in 0..90 {
+        let name = refs[i % refs.len()];
+        let path = format!("{name}/{i}");
+        let c = create(&r, &[base], &edits(&[(&path, Some("v\n"))]), &path).await;
+        let r = r.clone();
+        lands.spawn(async move { r.land(c, name).await.unwrap() });
+    }
+    while let Some(land) = lands.join_next().await {
+        land.unwrap();
+    }
+    dropper.abort();
+    for name in refs {
+        let head = r.meta().get_ref(name).await.unwrap().unwrap();
+        for i in (0..90).filter(|i| refs[i % refs.len()] == name) {
+            let path = RepoPath::new(format!("{name}/{i}")).unwrap();
+            assert!(
+                r.lookup_file(head, &path).await.unwrap().is_some(),
+                "{path}"
+            );
+        }
+    }
+    super::land_batch_tests::wait_for(|| r.land_queues.drop_idle() == 0).await;
+}

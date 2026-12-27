@@ -22,6 +22,7 @@ pub mod errors;
 pub mod events;
 pub mod fingerprint;
 pub mod guard;
+pub mod held;
 pub mod limits;
 mod notes;
 pub mod observe;
@@ -35,6 +36,7 @@ pub mod search_retention;
 pub mod sessions;
 pub mod signed;
 pub mod signing;
+pub mod stall;
 pub mod timing;
 
 use std::collections::BTreeMap;

@@ -24,7 +24,7 @@ use leep_core::coord::{
 use leep_core::store::unix_now;
 use leep_core::{Changeset, ChangesetId, Error, Result};
 
-use crate::Repo;
+use crate::{Repo, Submitted};
 
 /// The principal of every request when the server has no tokens file.
 pub const ANONYMOUS: &str = "anonymous";
@@ -587,27 +587,26 @@ impl Repo {
         self.note_landed_with(submitted, landed, actor, None).await
     }
 
-    /// [`note_landed`](Self::note_landed) given the submitted changeset
-    /// when the land already read it, so it is not read again.
+    /// [`note_landed`](Self::note_landed) given what the land kept of the
+    /// submitted changeset, so it is not read again.
     pub async fn note_landed_with(
         &self,
         submitted: ChangesetId,
         landed: ChangesetId,
         actor: Option<&str>,
-        read: Option<&Changeset>,
+        read: Option<&Submitted>,
     ) -> Result<bool> {
         let Some(coord) = self.coord.as_ref() else {
             return Ok(false);
         };
-        let owned;
-        let cs = match read {
-            Some(cs) => cs,
+        let key = match read {
+            Some(cs) => cs.extra.get(EXTRA_AGENT_SESSION).cloned(),
             None => {
-                owned = self.get_changeset(submitted).await?;
-                &owned
+                let mut cs = self.get_changeset(submitted).await?;
+                cs.extra.remove(EXTRA_AGENT_SESSION)
             }
         };
-        let Some(key) = cs.extra.get(EXTRA_AGENT_SESSION) else {
+        let Some(key) = key else {
             return Ok(false);
         };
         let principal = match self.created_by(submitted).await? {
@@ -616,7 +615,7 @@ impl Repo {
         };
         let filter = SessionFilter {
             principal: Some(principal.clone()),
-            agent_session: Some(key.clone()),
+            agent_session: Some(key),
             states: vec![SessionState::Active],
             limit: 1,
             ..Default::default()

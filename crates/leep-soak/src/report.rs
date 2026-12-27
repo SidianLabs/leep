@@ -288,16 +288,10 @@ pub fn write(i: Inputs) -> Result<bool> {
     // ---- trends ----
     let fit = rss_slope(&tr.samples, run_secs, args.rss_min_window_secs as f64);
     let held = held_per_land(&tr.samples, run_secs, args.rss_min_window_secs as f64);
-    // The held slope over time, on its own window; `None` with the reason.
-    let held_slope_min = args.held_slope_min_window_secs as f64;
-    let held_slope = match (held.mib_per_hour, &held.why_not) {
-        (Some(m), _) if held.window_secs >= held_slope_min => Ok(m),
-        (Some(_), _) => Err(format!(
-            "second half {:.0}s; judged from {held_slope_min:.0}s",
-            held.window_secs
-        )),
-        (None, why) => Err(why.clone().unwrap_or_else(|| "no samples".into())),
-    };
+    let held_slope = held.over_time(
+        args.held_slope_min_window_secs as f64,
+        args.sample_interval.as_secs_f64(),
+    );
     // The bounds the gauges leave out: the blob cache, the pack cache and
     // the 64 MiB of freed memory the malloc trim waits for. That last is
     // where the next trim starts, above what the previous one could not
@@ -306,6 +300,7 @@ pub fn write(i: Inputs) -> Result<bool> {
         &tr.samples,
         run_secs,
         args.cache_mib as f64 + 64.0 + 64.0,
+        args.max_index_kib_per_land,
         3.0 * args.sample_interval.as_secs_f64(),
     );
     let server = server_side(&tr.scrapes);
@@ -393,6 +388,23 @@ pub fn write(i: Inputs) -> Result<bool> {
         }
         _ => thresholds.push(json!({ "name": "server memory outside caches (KiB per land)", "limit": args.max_held_kib_per_land, "value": held.kib_per_land, "pass": true, "note": held.why_not })),
     }
+    match (held.evaluated, held.index_kib_per_land) {
+        (true, Some(k)) => {
+            let pass = k <= args.max_index_kib_per_land;
+            thresholds.push(json!({ "name": "server segment indexes (KiB per land)", "limit": args.max_index_kib_per_land, "value": round2(k), "pass": pass }));
+            if !pass {
+                push_violation(
+                    sh, run_secs,
+                    "threshold_index_growth",
+                    format!(
+                        "what the server holds of its derived segments grows {k:.2} KiB per land over the second half (limit {}), to {:.0} MiB, over {:.0} lands",
+                        args.max_index_kib_per_land, held.index_end_mib.unwrap_or(0.0), held.lands
+                    ),
+                );
+            }
+        }
+        _ => thresholds.push(json!({ "name": "server segment indexes (KiB per land)", "limit": args.max_index_kib_per_land, "value": held.index_kib_per_land, "pass": true, "note": held.why_not })),
+    }
     match &held_slope {
         Ok(m) => {
             let pass = *m <= args.max_held_mib_h;
@@ -409,6 +421,24 @@ pub fn write(i: Inputs) -> Result<bool> {
             }
         }
         Err(why) => thresholds.push(json!({ "name": "server memory outside caches (MiB/h)", "limit": args.max_held_mib_h, "value": held.mib_per_hour.map(round2), "pass": true, "note": why })),
+    }
+    let name = "server memory outside caches and segment indexes (MiB/h)";
+    match (&held_slope, held.rest_mib_per_hour) {
+        (Ok(_), Some(m)) => {
+            let pass = m <= args.max_held_rest_mib_h;
+            thresholds.push(json!({ "name": name, "limit": args.max_held_rest_mib_h, "value": round2(m), "pass": pass }));
+            if !pass {
+                push_violation(
+                    sh, run_secs,
+                    "threshold_held_rest_slope",
+                    format!(
+                        "{name} grows {m:.1} over the second half (limit {})",
+                        args.max_held_rest_mib_h
+                    ),
+                );
+            }
+        }
+        (why, m) => thresholds.push(json!({ "name": name, "limit": args.max_held_rest_mib_h, "value": m.map(round2), "pass": true, "note": why.as_ref().err() })),
     }
     if let Some(p) = &tr.pg {
         let pass = p.deadlocks == 0;
@@ -717,6 +747,8 @@ pub fn write(i: Inputs) -> Result<bool> {
                 "max_rss_slope_mib_h": args.max_rss_slope_mib_h,
                 "max_held_kib_per_land": args.max_held_kib_per_land,
                 "max_held_mib_h": args.max_held_mib_h,
+                "max_index_kib_per_land": args.max_index_kib_per_land,
+                "max_held_rest_mib_h": args.max_held_rest_mib_h,
                 "max_rss_over_bounds_mib": args.max_rss_over_bounds_mib,
             },
         },
@@ -909,6 +941,15 @@ pub fn write(i: Inputs) -> Result<bool> {
         judged(held.evaluated, held.why_not.as_deref()),
         held.mib_per_hour.map_or("n/a".into(), |x| format!("{x:.1}")),
         judged(held_slope.is_ok(), held_slope.as_ref().err().map(String::as_str)),
+    ));
+    s.push_str(&format!(
+        "server  of that, segment indexes {} MiB at the end, {} KiB per land; the rest {} MiB/h\n",
+        held.index_end_mib
+            .map_or("n/a".into(), |x| format!("{x:.0}")),
+        held.index_kib_per_land
+            .map_or("n/a".into(), |x| format!("{x:.2}")),
+        held.rest_mib_per_hour
+            .map_or("n/a".into(), |x| format!("{x:.1}")),
     ));
     s.push_str(&format!(
         "server  RSS at the end {} MiB, bounds {} MiB, over by {} MiB (allowance {}; {})\n",

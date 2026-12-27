@@ -207,6 +207,12 @@ impl LandCoordinator {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Refs whose last read lease is remembered.
+    #[cfg(test)]
+    pub(crate) fn leases_seen(&self) -> usize {
+        self.lock().seen.len()
+    }
+
     fn valid_until(&self, sent: Instant, remaining: Duration) -> Instant {
         sent + remaining.saturating_sub(self.cfg.renew)
     }
@@ -235,7 +241,10 @@ impl LandCoordinator {
     async fn renew_all(&self) {
         let now = Instant::now();
         let (renew, idle): (Vec<HeldLease>, Vec<HeldLease>) = {
-            let s = self.lock();
+            let mut s = self.lock();
+            // No lease read longer ago can still be live, nor is one used.
+            s.seen
+                .retain(|_, seen| now.duration_since(seen.read_at) < self.cfg.ttl);
             let (idle, renew): (Vec<_>, Vec<_>) = s
                 .held
                 .iter()
