@@ -640,8 +640,10 @@ pub fn who(r: &Remote, a: &WhoArgs, wc: Option<&WorkCopy>) -> Result<i32> {
         return Ok(0);
     }
     // With --all a landed session is listed already: once, in its group.
+    // Only those the group prints leave the list; the rest it only counts.
+    let printed = &waiting.list[..waiting.list.len().min(WAITING_SHOWN)];
     resp.sessions
-        .retain(|s| !waiting.list.iter().any(|w| w.session.id == s.id));
+        .retain(|s| !printed.iter().any(|w| w.session.id == s.id));
     let refs = refs.filter(|f| !f.refs.is_empty() || f.cut > 0 || f.more > 0 || f.pending);
     let path = a.path.as_deref().unwrap_or_default();
     let mine = wc.map(|w| w.config.target_ref.as_str());
@@ -839,10 +841,9 @@ impl Waits {
 }
 
 /// Each landed session whose landed changeset (or its head, when the land
-/// kept it) has an open review request onto another ref than the one it
-/// landed on, with the newest such request (by time, then id). A session
-/// that landed on the request's own target is done, whatever the request
-/// says.
+/// kept it) has an open review request, with the newest such request (by
+/// time, then id). The request's target does not matter: while it is open,
+/// the work waits.
 fn join_waiting(sessions: Vec<SessionEntry>, requests: &[ReviewRequestEntry]) -> Vec<Waiting> {
     sessions
         .into_iter()
@@ -852,7 +853,6 @@ fn join_waiting(sessions: Vec<SessionEntry>, requests: &[ReviewRequestEntry]) ->
                 .iter()
                 .filter(|e| e.request.state == ReviewRequestState::Open)
                 .filter(|e| ids.contains(&Some(e.request.changeset)))
-                .filter(|e| s.target_ref.as_deref() != Some(e.request.target_ref.as_str()))
                 .collect();
             let request = (*open
                 .iter()
@@ -876,7 +876,7 @@ fn waiting_lines(found: &Found, me: Option<&str>, now: i64) -> Vec<String> {
         return Vec::new();
     }
     let mut out = vec![format!(
-        "waiting for review (landed on their review ref; the request is open): {}{}",
+        "waiting for review (landed, and the review request is open): {}{}",
         if found.cut { "at least " } else { "" },
         plural(waiting.len(), "session")
     )];
@@ -891,10 +891,15 @@ fn waiting_lines(found: &Found, me: Option<&str>, now: i64) -> Vec<String> {
             .ended
             .map(|t| format!(" {}", ago(now, t)))
             .unwrap_or_default();
-        let place = match (&s.target_ref, s.landed_as) {
-            (Some(t), _) if t.starts_with("review/") => format!("landed on {t:?}{at}"),
-            (_, Some(l)) => format!("landed as {}{at}", short(l)),
-            _ => format!("landed{at}"),
+        // The ref the session was declared for, which need not be where
+        // it landed: named as what it is.
+        let landed = match s.landed_as {
+            Some(l) => format!("landed as {}{at}", short(l)),
+            None => format!("landed{at}"),
+        };
+        let place = match &s.target_ref {
+            Some(t) => format!("{landed} (its ref: {t:?})"),
+            None => landed,
         };
         let asked = match q.reviewers.as_slice() {
             [] => "any reviewer".to_string(),
@@ -2261,8 +2266,8 @@ mod tests {
 
     /// A landed session waits on the newest open request for the changeset
     /// it landed (or its head), by time and then id, with the other open
-    /// ones counted; closed requests, other changesets and a session that
-    /// landed on the request's own target do not count.
+    /// ones counted; closed requests and other changesets do not count,
+    /// and the request's target does not matter.
     #[test]
     fn join_waiting_takes_the_newest_open_request_for_the_landed_changeset() {
         let landed = |id: u64, at: &[u8], on: &str| {
@@ -2275,7 +2280,7 @@ mod tests {
         let mut b = entry(2, "agent", "b", "landed");
         b.head = Some(cs(b"b"));
         let c = landed(3, b"c", "review/c");
-        // Landed straight on main, with a request for it not closed yet.
+        // Declared for main, with an open request onto main: it waits.
         let d = landed(4, b"d", "main");
         let requests = [
             request(10, b"a", "open", 5),
@@ -2292,7 +2297,7 @@ mod tests {
             .iter()
             .map(|w| (w.session.id, w.request.request.id, w.more_open))
             .collect();
-        assert_eq!(ids, [(1, 16, 2), (2, 13, 0)]);
+        assert_eq!(ids, [(1, 16, 2), (2, 13, 0), (4, 17, 0)]);
     }
 
     /// Other agents' text is escaped on every line, whom it asked is
@@ -2301,6 +2306,7 @@ mod tests {
     fn waiting_lines_escape_and_count() {
         let mut s = entry(1, "agent\u{1b}[2J", "key\nx", "landed");
         s.target_ref = Some("review/x\u{7}".into());
+        s.landed_as = Some(cs(b"landed"));
         s.ended = Some(1_000);
         let mut r = request(7, b"a", "open", 1_000);
         r.request.reviewers = vec!["bob\u{1b}".into(), "carol".into()];
@@ -2318,12 +2324,15 @@ mod tests {
         let lines = waiting_lines(&many, Some("key\nx"), 1_120);
         assert_eq!(
             lines[0],
-            "waiting for review (landed on their review ref; the request is open): 13 sessions"
+            "waiting for review (landed, and the review request is open): 13 sessions"
         );
         assert!(lines[1].ends_with("(this session)"), "{lines:?}");
         assert_eq!(
             lines[2],
-            r#"    landed on "review/x\u{7}" 2m ago; waits for review #7 on "main\u{1b}", asked of "bob\u{1b}", "carol" 2m ago, and 1 more open request for it"#
+            format!(
+                r#"    landed as {} 2m ago (its ref: "review/x\u{{7}}"); waits for review #7 on "main\u{{1b}}", asked of "bob\u{{1b}}", "carol" 2m ago, and 1 more open request for it"#,
+                short(cs(b"landed"))
+            )
         );
         for l in &lines {
             assert!(!l.chars().any(char::is_control), "{l:?}");
@@ -2338,7 +2347,7 @@ mod tests {
         let lines = waiting_lines(&many, None, 1_120);
         assert_eq!(
             lines[0],
-            "waiting for review (landed on their review ref; the request is open): at least 13 sessions"
+            "waiting for review (landed, and the review request is open): at least 13 sessions"
         );
         assert_eq!(
             lines.last().unwrap(),

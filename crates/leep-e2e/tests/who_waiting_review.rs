@@ -141,17 +141,17 @@ fn who_lists_work_waiting_for_review_until_it_lands_or_the_request_closes() {
     let who = alice.ok(root, &["who"]);
     assert!(who.contains("nobody is working there"), "{who}");
     assert!(
-        who.contains(
-            "waiting for review (landed on their review ref; the request is open): 2 sessions"
-        ),
+        who.contains("waiting for review (landed, and the review request is open): 2 sessions"),
         "{who}"
     );
+    assert_eq!(who.matches("\n    landed as ").count(), 2, "{who}");
     for (key, name, id) in [("agent-one", "one", req_one), ("agent-two", "two", req_two)] {
         assert!(who.contains(&format!(" agent {key} [landed]")), "{who}");
+        // The ref named as the session's own; where it landed, by id.
         assert!(
             who.contains(&format!(
-                "landed on \"review/{name}\" just now; waits for review #{id} on \"main\", asked of any reviewer"
-            )) || who.contains(&format!("landed on \"review/{name}\" 1m ago; waits for review #{id}")),
+                "(its ref: \"review/{name}\"); waits for review #{id} on \"main\", asked of any reviewer"
+            )),
             "{who}"
         );
     }
@@ -186,9 +186,7 @@ fn who_lists_work_waiting_for_review_until_it_lands_or_the_request_closes() {
     let who = alice.ok(root, &["who"]);
     assert!(!who.contains("agent-one"), "{who}");
     assert!(
-        who.contains(
-            "waiting for review (landed on their review ref; the request is open): 1 session"
-        ),
+        who.contains("waiting for review (landed, and the review request is open): 1 session"),
         "{who}"
     );
 

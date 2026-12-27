@@ -25,6 +25,18 @@ enum Plays {
     Slow,
     /// As `Current`, with more landed sessions than one page.
     Full,
+    /// As `Current`, with 12 sessions waiting.
+    Many,
+}
+
+/// The landed sessions that wait, as `plays` has them.
+fn waiters(plays: Plays) -> Vec<SessionEntry> {
+    match plays {
+        Plays::Many => (2..14)
+            .map(|i| session(i, &format!("w{i:02}"), "landed"))
+            .collect(),
+        _ => vec![session(2, "waiter", "landed")],
+    }
 }
 
 fn session(id: u64, key: &str, state: &str) -> SessionEntry {
@@ -54,12 +66,11 @@ fn start(plays: Plays) -> String {
             let has = |key: &str, value: &str| q.iter().any(|(k, v)| k == key && v == value);
             let landed_only = plays != Plays::Older && has("state", "landed");
             let sessions = if landed_only {
-                vec![session(2, "waiter", "landed")]
+                waiters(plays)
             } else if has("all", "true") {
-                vec![
-                    session(1, "worker", "active"),
-                    session(2, "waiter", "landed"),
-                ]
+                let mut all = vec![session(1, "worker", "active")];
+                all.extend(waiters(plays));
+                all
             } else {
                 vec![session(1, "worker", "active")]
             };
@@ -190,7 +201,7 @@ fn who_says_at_least_when_older_landed_sessions_were_not_looked_at() {
     let (out, _) = who(&url, &["who"]);
     let text = String::from_utf8(out.stdout).unwrap();
     assert!(
-        text.contains("the request is open): at least 1 session\n"),
+        text.contains("the review request is open): at least 1 session\n"),
         "{text}"
     );
     assert!(
@@ -200,4 +211,26 @@ fn who_says_at_least_when_older_landed_sessions_were_not_looked_at() {
     let (out, _) = who(&url, &["--json", "who"]);
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["waiting_review_cut"], true, "{v}");
+}
+
+/// With --all and more waiting sessions than the group prints, each is
+/// shown exactly once: the group's ten in the group, the rest in the list,
+/// and the group's count line still counts them.
+#[test]
+fn who_all_shows_each_of_many_waiting_sessions_once() {
+    let url = start(Plays::Many);
+    let (out, _) = who(&url, &["who", "--all"]);
+    let text = String::from_utf8(out.stdout).unwrap();
+    for i in 2..14 {
+        let key = format!(" w{i:02} [landed]");
+        assert_eq!(text.matches(&key).count(), 1, "{key}: {text}");
+    }
+    assert!(
+        text.contains("waiting for review (landed, and the review request is open): 12 sessions"),
+        "{text}"
+    );
+    assert!(
+        text.contains("(2 more waiting for review: `leep review inbox --open` lists the requests)"),
+        "{text}"
+    );
 }

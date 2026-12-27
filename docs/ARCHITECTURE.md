@@ -2457,9 +2457,10 @@ a second kind of mutable state beside refs, behind its own trait,
   sessions with a path equal to X, a directory above it, or below it: one
   range scan plus a probe per ancestor. Also by task key, principal, key and
   state. CLI `leep who`, MCP `leep_who`.
-  `leep who` also lists sessions that landed on their review ref and wait
-  for review, joined in the client: the newest 500 landed sessions, then
-  the open review requests, matched on the changeset the session landed.
+  `leep who` also lists sessions that landed and wait for review, joined
+  in the client: the newest 500 landed sessions, then the open review
+  requests, matched on the changeset the session landed, whatever ref the
+  request is onto.
   Within 2 s, and left out on any failure, so the server is unchanged.
 - **Untrusted text.** Titles and approaches are other agents' words, kept
   in an `untrusted` object on the wire and fenced in MCP results under a
