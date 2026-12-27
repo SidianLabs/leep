@@ -60,6 +60,40 @@ fn short_polls(until: Instant) -> Vec<tokio::task::JoinHandle<()>> {
         .collect()
 }
 
+/// Tasks that poll for 50 us and sleep 2 ms, until `until`: the workers
+/// stay in use and leave the machine's CPUs room, for the watch thread too.
+fn light_polls(until: Instant) -> Vec<tokio::task::JoinHandle<()>> {
+    (0..8)
+        .map(|_| {
+            tokio::spawn(async move {
+                while Instant::now() < until {
+                    spin(Duration::from_micros(50));
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            })
+        })
+        .collect()
+}
+
+/// The figures of a rendered summary or histogram `name{label}`: its sum,
+/// its count and its largest value (quantile 1), as rendered.
+fn summary(text: &str, name: &str, label: &str) -> String {
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|l| l.starts_with(name) && l.contains(label))
+        .filter(|l| l.contains("_sum") || l.contains("_count") || l.contains("quantile=\"1\""))
+        .collect();
+    lines.join("; ")
+}
+
+/// The largest value of the gauge `name` in a render.
+fn gauge(text: &str, name: &str) -> f64 {
+    text.lines()
+        .find_map(|l| l.strip_prefix(&format!("{name} ")))
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(0.0)
+}
+
 #[test]
 fn a_held_worker_is_one_warning_and_short_polls_or_parked_workers_none() {
     let log = Captured::default();
@@ -74,6 +108,22 @@ fn a_held_worker_is_one_warning_and_short_polls_or_parked_workers_none() {
     let prom = metrics_exporter_prometheus::PrometheusBuilder::new()
         .install_recorder()
         .unwrap();
+    // The longest hold in progress the gauge showed, sampled from a
+    // thread of its own while the runtime runs.
+    let longest_seen = Arc::new(Mutex::new(0f64));
+    let sampling = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let sampler = {
+        let (prom, longest, on) = (prom.clone(), longest_seen.clone(), sampling.clone());
+        std::thread::spawn(move || {
+            while on.load(std::sync::atomic::Ordering::Relaxed) {
+                let g = gauge(&prom.render(), "leep_worker_held_seconds");
+                let mut l = longest.lock().unwrap();
+                *l = l.max(g);
+                drop(l);
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        })
+    };
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
         .enable_all()
@@ -99,12 +149,14 @@ fn a_held_worker_is_one_warning_and_short_polls_or_parked_workers_none() {
         }
         assert!(quiet, "{:#?}", log.holds());
 
-        // One worker held 1.5 s while the others run short polls. A stop of
-        // the whole process during it shortens the hold: one more try.
+        let lateness_before = prom.render();
+        // One worker held 1.5 s while the others run light polls, which
+        // leave the watch thread a CPU. A stop of the whole process during
+        // it shortens the hold: one more try.
         let before = log.holds().len();
         for _ in 0..2 {
             let until = Instant::now() + Duration::from_millis(2_500);
-            let mut tasks = short_polls(until);
+            let mut tasks = light_polls(until);
             tokio::time::sleep(Duration::from_millis(200)).await;
             tasks.push(tokio::spawn(async { spin(Duration::from_millis(1_500)) }));
             for t in tasks {
@@ -115,15 +167,30 @@ fn a_held_worker_is_one_warning_and_short_polls_or_parked_workers_none() {
                 break;
             }
         }
-        before
+        (before, lateness_before)
     });
+    sampling.store(false, std::sync::atomic::Ordering::Relaxed);
+    sampler.join().unwrap();
+    let (before, lateness_before) = before;
     let all = log.holds();
     let said = &all[before..];
     // The held worker's line; a runner may add true ones of its own.
-    let line = said
-        .iter()
-        .find(|l| field(l, "held_s") >= 1.2)
-        .unwrap_or_else(|| panic!("{all:#?}"));
+    let line = said.iter().find(|l| field(l, "held_s") >= 1.2);
+    let line = line.unwrap_or_else(|| {
+        let after = prom.render();
+        let name = "leep_tick_lateness_seconds";
+        panic!(
+            "no hold of 1.2 s or more said: {all:#?}\n\
+             the thread's tick lateness before the held worker: {}\n\
+             and after it: {}\n\
+             CPUs available: {:?}\n\
+             longest leep_worker_held_seconds seen: {}",
+            summary(&lateness_before, name, "clock=\"thread\""),
+            summary(&after, name, "clock=\"thread\""),
+            std::thread::available_parallelism().map(|n| n.get()),
+            *longest_seen.lock().unwrap(),
+        )
+    });
     assert!(line.contains(" WARN "), "{line}");
     assert!(
         line.contains(" of 4 of the async runtime was held for "),

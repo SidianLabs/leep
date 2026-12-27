@@ -2769,10 +2769,14 @@ WARN leep_server::stall: worker 0 of 4 of the async runtime was held for 1.5 s: 
 
 Each end of a hold is known to 100 ms. Sixty-one polls that each take
 over 16 ms look the same as one, and are as much a problem. When the
-thread's own tick is late, the process may have been stopped, and figures
-that did not move while the thread did not run say nothing, so a hold in
-progress is shortened by that lateness: a stopped process gives no hold,
-and a real one loses only the time in doubt. A worker the operating
+thread's own tick is late by 100 ms or more, the process may have been
+stopped, and figures that did not move while the thread did not run say
+nothing, so a hold in progress is shortened by that lateness: a stopped
+process gives no hold, and a real one loses only the time in doubt. Less
+is a busy machine waking the thread late, which it does at every tick,
+and is not taken off: taken off, 60 ms at each tick hid a 1.5 s hold. So
+stops of the whole process shorter than 100 ms, one at each tick, count
+as held: a hold then reads at most twice its length. A worker the operating
 system did not run for a second while the process ran counts as held. In a test with four workers busy with polls of
 50 µs, no worker went 100 ms with its busy time unmoved, and one held for
 3 s was seen held for 2.9 s.
