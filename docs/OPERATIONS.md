@@ -317,6 +317,11 @@ measured until the response head is ready, not until the body is streamed.
 | `leep_malloc_bytes` | gauge | `state` = `used`, `free` | Linux with glibc: what malloc has handed out (`used`) and what it holds freed (`free`, including pages already given back). Resident memory well above `used` is freed memory malloc keeps; see [Malloc arenas](#malloc-arenas). |
 | `leep_malloc_trims_total` | counter | none | Times freed memory was given back to the kernel (`--malloc-trim-bytes`). |
 | `leep_malloc_trim_seconds` | histogram | none | Time one of those took. Allocation waits while it runs. |
+| `leep_malloc_info_seconds` | histogram | none | Linux with glibc: time one `mallinfo2` took, the reading of malloc's figures every 10 s (and once per stall). It walks every arena under its lock, so allocation waits while it runs, as for a trim. |
+| `leep_tick_lateness_seconds` | histogram | `clock` = `runtime`, `thread` | How late a tick due every 100 ms came: `runtime` on a task of the async runtime, `thread` on a plain thread of the process that allocates nothing and takes no lock. Normally under a millisecond. See [Stalls](#stalls). |
+| `leep_worker_holds_total` | counter | none | Times a worker of the async runtime was held for 1 s or more: it did not park and its busy time did not move, so one task kept it. Each is also one WARN line once it ends. See [Stalls](#stalls). |
+| `leep_worker_held_seconds` | gauge | none | The longest hold of a worker in progress, 0 when none. Set by the runtime every 100 ms, so it shows only while some worker still runs the runtime's clock. |
+| `leep_stalls_total` | counter | `late` = `runtime`, `process`, `thread` | Stalls of 1 s or more, each also one WARN line: only the runtime late (`runtime`), both (`process`), or only the thread (`thread`). All three series exist from startup. |
 | `leep_requests_limited_total` | counter | `reason` = `rate`, `concurrency`, `size`; `token` | Requests refused by a request limit (ADR 0020). `token` is the token's name, `signed` for every signed token, `agents` for the budget the agents below one root share, `login` for GitHub logins, or `anonymous` for every client address when there is no tokens file. |
 | `leep_requests_in_flight` | gauge | `token` | Requests in progress, until their response body has been sent. Only tokens that have a limit are tracked. |
 | `leep_request_body_bytes_in_flight` | gauge | none | Body bytes the requests in flight hold of the `--max-inflight-bytes` budget: each request's `Content-Length`, or its route's cap when it declares none, from admission until its handler finishes. |
@@ -2585,9 +2590,11 @@ in brackets shows each part.
 | Repack's walk, then its base objects | while a repack runs | the walk: tree nodes of heads whose trees are not stored (ADR 0069), up to 256 MiB as it counts them and about 1.25 times that in memory; then base objects, up to 256 MiB |
 | Request bodies (`leep_request_body_bytes_in_flight`) | `--max-inflight-bytes` | 1 GiB |
 | Pack and derived segment indexes | the repository's size | about 40 to 50 B per object or row |
-| Segment profiles (in `leep_derived_segment_state_bytes`) | the repository's size | 72 B per segmented search row (`content-v1`), about six a land of two files; with it at least 37 B per file and tree node that search retention keeps |
+| Segment profiles (in `leep_derived_segment_state_bytes`) | the repository's size | 72 B per segmented search row (`content-v1`), about six a land of two files; the gauge also counts the live walk's table of files and tree nodes (its own row below) |
 | Rows a derived segment pass has listed | the rows not yet in a segment, or in one and not yet deleted | 85 to 165 B per key while a pass runs |
 | Merged derived segment indexes (`leep_derived_segment_merged_bytes`) | the repository's size | about 18 B per segmented row, on top of the segment indexes |
+| Live walk of a derived segment pass (ADR 0106) | the blobs and tree nodes the heads of the search retention window hold (`--search-retention`, 14 days); a land adds about one per directory above its files and one per file | 40 to 85 B each between passes (in `leep_derived_segment_state_bytes`, which counts at least 37 B each), up to about 300 B each while it walks (at most every 10 minutes): 93 MB at the peak after 60,000 lands of two files. While it walks also the decoded tree nodes of one batch, about 150 B an entry: up to 262,144 entries (40 MB) and one read of at most 64 nodes, which directories of tens of thousands of entries make hundreds of MB; for a head whose tree is not stored (a ref set straight at a changeset that never landed) also every node its changesets rewrote, for up to 64 such heads at once |
+| Directory filter expiry (ADR 0109; about once a day) | the directories no head of the search retention window holds whose filters are still stored, times the subdirectories of each that are such too | 32 to 64 B for each such pair and at least 128 B for each directory with such a subdirectory, and the decoded tree nodes of one read, at most 64: about 1 GB for 64 versions of a directory of 100,000 entries |
 | Freed memory malloc keeps | `--malloc-trim-bytes` paces the trim; not a bound | 64 MiB above what the last trim could not give back |
 
 The caches fill over hours: the ancestry cache holds 2^19 changesets, and
@@ -2679,6 +2686,123 @@ the mean land took 18.1 and 18.0 ms. jemalloc 5, loaded with `LD_PRELOAD`
 and no trim, ended at 772 MiB with a mean land of 15.4 ms (p90 under
 25 ms, against under 50 ms with glibc). It is not built in: it would be a
 new dependency, and one that does not build for Windows with MSVC.
+
+### Stalls
+
+A server that answers nothing for a while, its metrics listener included,
+shows it in two clocks that tick every 100 ms: a task on the async runtime,
+and a plain thread that allocates nothing and takes no lock, so neither a
+blocked runtime nor a busy allocator can hold it up.
+`leep_tick_lateness_seconds{clock}` is how late their ticks come; normally
+under a millisecond. Each stall of 1 s or more is one WARN line, written
+once it is over, and counted in `leep_stalls_total{late}`:
+
+```text
+WARN leep_server::stall: the async runtime stood still for 1.5 s while a plain thread of the process ran: no worker ran its clock (every worker held, or one held while it drove timers and sockets and the others slept) late="runtime" stall_s=1.487 runtime_late_s=1.487 thread_late_s=0.0 runtime_silent_seen_by_thread_s=1.471 resident_bytes=55484416 malloc_used_bytes=2211504 malloc_free_bytes=86352 last_malloc_info_ago_s=5.274 last_malloc_info_us=9
+```
+
+Read `late` first:
+
+- `runtime`: the runtime was late and the plain thread was not, so the
+  process ran while no worker ran the runtime's clock. Either every worker
+  was held (by a task that does not yield, a blocking call, or a lock
+  waited for on a worker), or a single worker was held while it was the
+  one that drives timers and sockets and the others slept (below).
+  `runtime_silent_seen_by_thread_s` is how long the thread saw the runtime
+  miss its ticks while it lasted.
+- `process`: both were late, so the process as a whole was not running:
+  stopped (`SIGSTOP`, a debugger), swapped out, or the machine or VM was
+  paused. A VM its host paused looks the same, and so may a suspended
+  laptop; on Linux and macOS the clock the watch reads does not count time
+  the machine was suspended, so a suspend to RAM shows less, or not at all.
+- `thread`: only the plain thread was late; the machine gave the process
+  too little CPU.
+
+The rest is what to look at next: resident memory and what malloc holds
+in use and freed at the end of the stall, and how long ago the last
+`malloc_trim` and `mallinfo2` ended and how long each took (absent when
+none ran yet). A trim or a `mallinfo2` that took about as long as the
+stall, and ended about when it did, held malloc's locks through it. The
+malloc figures and resident memory are known on Linux with glibc only, and
+left out elsewhere. A stall counts from the tick that was due, so it may
+have begun up to 100 ms earlier; the line comes about 300 ms after it ends,
+once the other clock has had time to say whether it was late too, and the
+runtime's clock keeps ticking meanwhile, so a stall that follows at once
+is a line of its own. A late tick of the other clock that arrives after
+the line is counted as the same stall, not as a new one; when a stopped
+thread wakes that late, the line says `runtime` where it was `process`.
+
+One held worker, of several: the clock is one task, so it is late only
+when no worker runs it.
+
+- On a quiet server, one held worker can stop everything. The worker that
+  waits on timers and sockets wakes with a task, and when that task holds
+  it, it wakes no other worker; while the others sleep, nobody watches
+  timers or sockets until the task ends. The runtime clock is late then,
+  and the line says `runtime`: with four workers and nothing else running,
+  a task woken by a timer or a socket that held its worker for 3 s made
+  the tick 2.94 s late in 16 trials of 16.
+- On a busy server, the other workers are awake and run the clock, so one
+  held worker leaves the tick on time, while what waits on that worker
+  stands still: tasks queued behind it, and requests that wait for a lock
+  or an answer from it. With four workers busy with other tasks and one
+  held for 3 s, the tick was at most 2 ms late in 32 trials of 32.
+
+No stall line therefore does not prove that no request waited. Tasks the
+held one had just woken wait as long as the hold, since the newest of them
+sits in that worker's LIFO slot, which no other worker takes, while the
+runtime's clock may be on time: in a test with four workers, one held for
+3 s just after it woke 8 tasks, the slowest of them waited 3,000 ms in 16
+trials of 16.
+
+The workers are watched for that, from the same plain thread, with tokio's
+stable per-worker figures: whether a worker is parked, and how long it has
+been busy. tokio adds a worker's busy time when it parks and at its
+maintenance, every 61 polls, also when it never parks, so a busy worker
+running short polls moves it many times a second, and a worker inside one
+long poll cannot. A worker that stays unparked with its busy time unmoved
+is held; a hold of 1 s or more is one WARN line once it ends, counted in
+`leep_worker_holds_total`, and `leep_worker_held_seconds` is the longest
+hold in progress:
+
+```text
+WARN leep_server::stall: worker 0 of 4 of the async runtime was held for 1.5 s: it did not park and its busy time did not move, so one task (or a few very long polls) kept it; tasks queued on it waited as long, and on a quiet server so could every timer and socket worker=0 workers=4 held_s=1.502 ended_ago_s=0.054
+```
+
+Each end of a hold is known to 100 ms. Sixty-one polls that each take
+over 16 ms look the same as one, and are as much a problem. When the
+thread's own tick is late by 500 ms or more, half the 1 s a hold needs,
+the process may have been stopped, and figures that did not move while
+the thread did not run say nothing, so a hold in progress is shortened by
+that lateness: a stop long enough to make a hold on its own gives none,
+and a real hold loses only the time in doubt. Less is kept: a busy
+machine wakes the thread late at every tick, and on macOS a tick came 80
+ms late on average and up to 150 ms over a 1.5 s hold, which with a limit
+of 100 ms read 1.036 s. So a stop of the whole process shorter than 500
+ms cannot be told from a hold and counts as held: a hold of 0.6 to 0.9 s
+with such a stop in it can be reported, and the `thread` clock of
+`leep_tick_lateness_seconds` shows the stop. A missed hold would leave a
+freeze without a trace, so this is the lesser error. A machine that
+wakes the thread 500 ms or more late many times during a hold still
+shortens it. A worker the operating system did not run for a second
+while the process ran counts as held. In a test with four workers busy with polls of
+50 µs, no worker went 100 ms with its busy time unmoved, and one held for
+3 s was seen held for 2.9 s.
+
+A line is written by the runtime once a stall or a hold is over, so a
+runtime that never comes back writes none, and a hold that never ends
+gives none either: a server held for good, or killed while it stood
+still, leaves nothing here. When the held worker is the one that runs the
+runtime's clock, `leep_worker_held_seconds` also stays at the last value
+it was set to. An outside check finds those: probe `/v1/health` (it is
+answered by the runtime) from another host or the supervisor, and alert
+or restart when it stops answering. The watch
+costs about 1 ms of CPU a second (0.1% of one core): an idle release
+server used 720 and 800 ms of CPU in 120 s with it, 620 and 620 ms without.
+Under load (8 clients reading `/v1/refs` for 30 s) no difference showed:
+305 and 316 µs of CPU per request with it, 330 and 327 without. That was
+measured before the watch on the workers, which adds two atomic loads per
+worker to each tick of the thread.
 
 - **Pool.** A request or derivation job holds at most one connection at a
   time. Raise the pool with `--derive-jobs` or `rederive --jobs` past 16 on

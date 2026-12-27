@@ -15,6 +15,7 @@ use leep_core::api::{
 use leep_core::outln;
 
 use super::{print_json, Remote};
+use crate::client::Client;
 use crate::error::{CliError, ErrorKind, Result};
 use crate::fmt::{one_line, plural, short, utc_time};
 use crate::state::WorkCopy;
@@ -621,12 +622,29 @@ pub fn who(r: &Remote, a: &WhoArgs, wc: Option<&WorkCopy>) -> Result<i32> {
     // land ended its session, so it is no longer live. Not with --quiet,
     // which lists live sessions that went quiet. Asked beside the review
     // refs, so the two bounds do not add up.
-    let waiting = (!a.quiet).then(|| waiting_review(r, a));
+    let waiting = (!a.quiet).then(|| {
+        start_waiting(
+            r.client,
+            WaitingFilter {
+                path: a.path.clone(),
+                task: a.task_key.clone(),
+                principal: a.principal.clone(),
+                mine: a.mine,
+            },
+        )
+    });
     let refs = review_refs(r, a);
-    let waiting = waiting.and_then(Waits::get).unwrap_or_default();
+    let (waiting, waiting_failed) = match waiting.map(Waits::get) {
+        Some(Looked::Found(found)) => (found, None),
+        Some(Looked::Failed(why)) => {
+            eprintln!("note: {}", waiting_failed_line(&why));
+            (Found::default(), Some(why))
+        }
+        Some(Looked::NotKept) | None => (Found::default(), None),
+    };
     if r.json {
         // `sessions` stays as the server sent it, for scripts that read it.
-        if refs.is_none() && waiting.list.is_empty() {
+        if refs.is_none() && waiting.list.is_empty() && !waiting.cut && waiting_failed.is_none() {
             print_json(&resp)?;
         } else {
             let some = !waiting.list.is_empty();
@@ -634,7 +652,8 @@ pub fn who(r: &Remote, a: &WhoArgs, wc: Option<&WorkCopy>) -> Result<i32> {
                 sessions: &resp,
                 review_refs: refs.as_ref(),
                 waiting_review: some.then_some(&waiting.list),
-                waiting_review_cut: some && waiting.cut,
+                waiting_review_cut: waiting.cut,
+                waiting_review_failed: waiting_failed.as_deref(),
             })?;
         }
         return Ok(0);
@@ -730,6 +749,9 @@ struct WhoJson<'a> {
     /// `waiting_review` may miss some.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     waiting_review_cut: bool,
+    /// Why finished work waiting for review could not be looked up.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    waiting_review_failed: Option<&'a str>,
 }
 
 /// A session that ended by landing on its review ref, and the open review
@@ -748,12 +770,40 @@ fn is_zero(n: &usize) -> bool {
     *n == 0
 }
 
-/// What [`waiting_review`] found.
-#[derive(Default)]
-struct Found {
-    list: Vec<Waiting>,
+/// What [`Waits::get`] answers.
+#[derive(Debug)]
+pub enum Looked {
+    Found(Found),
+    /// The server keeps no review requests: there is nothing to look up.
+    NotKept,
+    /// The lookup failed, was refused or did not answer in time, so work
+    /// may wait for review unseen; why, on one line and at most
+    /// [`WHY_CHARS`] characters, as the server's text may be anything.
+    Failed(String),
+}
+
+/// The most characters [`Looked::Failed`] keeps of why.
+pub const WHY_CHARS: usize = 200;
+
+fn failed(why: &str) -> Looked {
+    let line = one_line(why);
+    Looked::Failed(match line.char_indices().nth(WHY_CHARS) {
+        Some((end, _)) => format!("{}...", &line[..end]),
+        None => line,
+    })
+}
+
+/// The line that says the lookup did not answer, for `why`.
+pub fn waiting_failed_line(why: &str) -> String {
+    format!("finished work waiting for review could not be looked up ({why})")
+}
+
+/// What [`start_waiting`] found.
+#[derive(Default, Debug)]
+pub struct Found {
+    pub list: Vec<Waiting>,
     /// A full page of either read: older ones were not looked at.
-    cut: bool,
+    pub cut: bool,
 }
 
 /// How long `who` waits for the sessions that wait for review; past it,
@@ -765,36 +815,50 @@ const WAITING_LOOKED: usize = 500;
 /// Open review requests looked at, the newest: one page.
 const WAITING_REQUESTS: usize = 500;
 /// Waiting sessions listed; the rest are counted.
-const WAITING_SHOWN: usize = 10;
+pub const WAITING_SHOWN: usize = 10;
+
+/// Which sessions [`start_waiting`] looks at: the filters of `leep who`.
+#[derive(Clone, Debug, Default)]
+pub struct WaitingFilter {
+    pub path: Option<String>,
+    pub task: Option<String>,
+    pub principal: Option<String>,
+    /// Only the caller's own principal.
+    pub mine: bool,
+}
 
 /// The sessions that landed on their review ref and wait for review, with
 /// the same path, task, principal and `--mine` filters as the list.
 /// Two reads (the landed sessions, then the open review requests, joined
 /// on the changeset the session landed), within [`WAITING_WITHIN`] and
-/// without waiting out a busy server. Started at once; an older server,
-/// an error or no answer in time makes [`Waits::get`] `None`, and `who`
-/// prints what it printed before.
-fn waiting_review(r: &Remote, a: &WhoArgs) -> Waits {
-    let client = r.client.clone().with_refusal_retries(false);
+/// without waiting out a busy server. Started at once; [`Waits::get`]
+/// tells an older server, which keeps no review requests, from a lookup
+/// that failed or did not answer in time.
+/// `leep who` and the MCP server's `leep_who` both call it.
+pub fn start_waiting(client: &Client, f: WaitingFilter) -> Waits {
+    let client = client.clone().with_refusal_retries(false);
     let mut landed: Vec<(&'static str, String)> = vec![("state", "landed".into())];
-    if let Some(p) = a.path.as_deref().filter(|p| !p.is_empty() && *p != ".") {
-        landed.push(("path", p.to_string()));
+    if let Some(p) = f.path.filter(|p| !p.is_empty() && p != ".") {
+        landed.push(("path", p));
     }
-    if let Some(t) = &a.task_key {
-        landed.push(("task", t.clone()));
+    if let Some(t) = f.task {
+        landed.push(("task", t));
     }
-    if let Some(p) = &a.principal {
-        landed.push(("principal", p.clone()));
+    if let Some(p) = f.principal {
+        landed.push(("principal", p));
     }
-    if a.mine {
+    if f.mine {
         landed.push(("mine", "true".into()));
     }
     landed.push(("limit", WAITING_LOOKED.to_string()));
     let (tx, rx) = std::sync::mpsc::channel();
     // Not waited for past the bound: it ends with the command.
     std::thread::spawn(move || {
-        let found = (|| {
-            let page = client.sessions(&landed).ok()?;
+        let looked = (|| {
+            let page = match client.sessions(&landed) {
+                Ok(p) => p,
+                Err(e) => return not_looked(e),
+            };
             let mut cut = page.next.is_some() || page.sessions.len() >= WAITING_LOOKED;
             // An older server may not filter by state: only landed ones.
             let sessions: Vec<SessionEntry> = page
@@ -803,21 +867,22 @@ fn waiting_review(r: &Remote, a: &WhoArgs) -> Waits {
                 .filter(|s| s.state == "landed")
                 .collect();
             if sessions.is_empty() {
-                return Some(Found::default());
+                return Looked::Found(Found { list: vec![], cut });
             }
-            let requests = client
-                .review_requests(&[
-                    ("open", "true".into()),
-                    ("limit", WAITING_REQUESTS.to_string()),
-                ])
-                .ok()?;
+            let requests = match client.review_requests(&[
+                ("open", "true".into()),
+                ("limit", WAITING_REQUESTS.to_string()),
+            ]) {
+                Ok(r) => r,
+                Err(e) => return not_looked(e),
+            };
             cut |= requests.next.is_some() || requests.requests.len() >= WAITING_REQUESTS;
-            Some(Found {
+            Looked::Found(Found {
                 list: join_waiting(sessions, &requests.requests),
                 cut,
             })
         })();
-        let _ = tx.send(found);
+        let _ = tx.send(looked);
     });
     Waits {
         rx,
@@ -825,18 +890,35 @@ fn waiting_review(r: &Remote, a: &WhoArgs) -> Waits {
     }
 }
 
-/// The lookup [`waiting_review`] started, answered by its deadline.
-struct Waits {
-    rx: std::sync::mpsc::Receiver<Option<Found>>,
+/// A read the lookup could not make: a route an older server lacks
+/// (404) means there is nothing to look up.
+fn not_looked(e: CliError) -> Looked {
+    if e.kind() == ErrorKind::NotFound {
+        Looked::NotKept
+    } else {
+        failed(e.message())
+    }
+}
+
+/// The lookup [`start_waiting`] started, answered by its deadline.
+pub struct Waits {
+    rx: std::sync::mpsc::Receiver<Looked>,
     until: std::time::Instant,
 }
 
 impl Waits {
-    fn get(self) -> Option<Found> {
+    /// What the lookup found, or why it found nothing.
+    pub fn get(self) -> Looked {
         let left = self
             .until
             .saturating_duration_since(std::time::Instant::now());
-        self.rx.recv_timeout(left).ok().flatten()
+        match self.rx.recv_timeout(left) {
+            Ok(looked) => looked,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                failed(&format!("no answer within {} s", WAITING_WITHIN.as_secs()))
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => failed("the lookup stopped"),
+        }
     }
 }
 
@@ -873,6 +955,11 @@ fn join_waiting(sessions: Vec<SessionEntry>, requests: &[ReviewRequestEntry]) ->
 fn waiting_lines(found: &Found, me: Option<&str>, now: i64) -> Vec<String> {
     let waiting = &found.list;
     if waiting.is_empty() {
+        if found.cut {
+            return vec![format!(
+                "(none found waiting for review, but older landed sessions or open review requests were not looked at: only the newest {WAITING_LOOKED} of each)"
+            )];
+        }
         return Vec::new();
     }
     let mut out = vec![format!(
@@ -2342,6 +2429,21 @@ mod tests {
             "(3 more waiting for review: `leep review inbox --open` lists the requests)"
         );
         assert!(waiting_lines(&Found::default(), None, 0).is_empty());
+        // The server's text for why: one line, cut to a bound.
+        let Looked::Failed(why) = failed(&format!("bad\n{}", "x".repeat(500))) else {
+            panic!("not a failure");
+        };
+        assert!(!why.contains('\n') && why.starts_with("bad\\n"), "{why}");
+        assert_eq!(why.chars().count(), WHY_CHARS + 3);
+        // None found in a page cut short: said, not left out.
+        let cut = Found {
+            list: vec![],
+            cut: true,
+        };
+        assert_eq!(
+            waiting_lines(&cut, None, 0),
+            [format!("(none found waiting for review, but older landed sessions or open review requests were not looked at: only the newest {WAITING_LOOKED} of each)")]
+        );
         // A full page of either read: a lower bound, and said so.
         many.cut = true;
         let lines = waiting_lines(&many, None, 1_120);
