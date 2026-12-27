@@ -1197,29 +1197,23 @@ pub async fn restore(opts: RestoreOptions, progress: Arc<dyn Progress>) -> Resul
     }
 
     progress.info("restore: loading metadata in one transaction");
-    let imported =
-        snapshot::import_snapshot(&file, &opts.meta_url, opts.force, opts.meta_mode).await?;
     let c = &manifest.counts;
-    if imported.changesets != c.changesets
-        || imported.refs != c.refs
-        || imported.derived != c.derived
-        || imported.ref_log != c.ref_log
-    {
-        // Cannot happen with an intact file (the digest matched); a mismatch
-        // means the manifest and the file disagree.
-        return Err(Error::Storage(format!(
-            "restored {}/{}/{}/{} changesets/refs/derived/ref log rows but the manifest lists \
-             {}/{}/{}/{}",
-            imported.changesets,
-            imported.refs,
-            imported.derived,
-            imported.ref_log,
-            c.changesets,
-            c.refs,
-            c.derived,
-            c.ref_log
-        )));
-    }
+    let listed = snapshot::ImportInfo {
+        changesets: c.changesets,
+        refs: c.refs,
+        derived: c.derived,
+        ref_log: c.ref_log,
+    };
+    // Cannot differ with an intact file (the digest matched); a mismatch
+    // means the manifest and the file disagree, and nothing is committed.
+    let imported = snapshot::import_snapshot_expecting(
+        &file,
+        &opts.meta_url,
+        opts.force,
+        opts.meta_mode,
+        Some(&listed),
+    )
+    .await?;
     progress.info(&format!(
         "restore: metadata loaded: {} changesets, {} refs, {} derived rows, {} ref log entries",
         imported.changesets, imported.refs, imported.derived, imported.ref_log

@@ -675,7 +675,8 @@ struct RowKey {
     /// Bit `c`: it has a row of column `c`.
     have: u64,
     /// Per column number, the position in the manifest's live list of its
-    /// newest holding segment, or [`NONE`].
+    /// newest holding segment, or [`NONE`]. Of a column it has no row of:
+    /// only where [`Pass::place_holders`] was asked for it, else `NONE`.
     holder: [u32; SLOTS],
 }
 
@@ -949,6 +950,9 @@ pub(crate) struct Pass<'a> {
     /// When this family's part of the pass started, on the state's clock.
     begun: Instant,
     report: PassReport,
+    /// See [`Pass::looked_at`].
+    #[cfg(test)]
+    looked: std::sync::atomic::AtomicU64,
 }
 
 impl<'a> Pass<'a> {
@@ -1027,6 +1031,8 @@ impl<'a> Pass<'a> {
             unnamed: HashSet::new(),
             begun: Instant::now(),
             report,
+            #[cfg(test)]
+            looked: Default::default(),
         };
         if !p.report.newer_manifest {
             p.load_segments().await?;
@@ -1652,7 +1658,9 @@ impl<'a> Pass<'a> {
     }
 
     /// The newest live segment holding `key`'s value of `col`, as its
-    /// position in the live list.
+    /// position in the live list. A search in every live segment when none
+    /// holds it: never call it for each of many keys, but through
+    /// [`Pass::place_holders`], which bounds it.
     fn holder(&self, key: &Hash, col: u8) -> u32 {
         self.man
             .live
@@ -1660,23 +1668,33 @@ impl<'a> Pass<'a> {
             .enumerate()
             .rev()
             .find_map(|(i, s)| {
+                self.looked_at(1);
                 let l = self.segs.get(&s.index)?;
                 (s.has(col) && l.idx.has(key, col)).then_some(i as u32)
             })
             .unwrap_or(NONE)
     }
 
-    /// Set every key's newest holder of each column it has a row of. Few
-    /// rows look each key up in every segment; many walk every segment's
-    /// keys once, newest first, so a backfill is linear in the keys, not
-    /// keys times segments.
-    fn place_holders(&self, rows: &mut HashMap<Hash, RowKey>) {
+    /// Counts keys and segments searched, so a test can bound the work of a
+    /// listing without a clock.
+    #[inline]
+    fn looked_at(&self, _n: usize) {
+        #[cfg(test)]
+        self.looked
+            .fetch_add(_n as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Set every key's newest holder of each column it has a row of, and of
+    /// each column in `also`, a row or not. Few rows look each key up in
+    /// every segment; many walk every segment's keys once, newest first, so
+    /// a backfill is linear in the keys, not keys times segments.
+    fn place_holders(&self, rows: &mut HashMap<Hash, RowKey>, also: u64) {
         let sealed: usize = self.man.live.iter().map(|s| s.rows as usize).sum();
         if rows.len().saturating_mul(self.man.live.len()) <= sealed {
             for (k, r) in rows.iter_mut() {
                 for c in self.fam.columns {
                     let col = c.id;
-                    r.holder[slot(col)] = if r.have & bit(col) != 0 {
+                    r.holder[slot(col)] = if (r.have | also) & bit(col) != 0 {
                         self.holder(k, col)
                     } else {
                         NONE
@@ -1697,9 +1715,10 @@ impl<'a> Pass<'a> {
                 if !s.has(col) {
                     continue;
                 }
+                self.looked_at(l.idx.len());
                 for k in l.idx.keys_with(col) {
                     if let Some(r) = rows.get_mut(k) {
-                        if r.have & bit(col) != 0 && r.holder[slot(col)] == NONE {
+                        if (r.have | also) & bit(col) != 0 && r.holder[slot(col)] == NONE {
                             r.holder[slot(col)] = i as u32;
                         }
                     }
@@ -1926,7 +1945,10 @@ impl<'a> Pass<'a> {
     fn seal_candidates(&mut self, state: &mut FamilyState) -> Vec<(Hash, u64)> {
         let now = Instant::now();
         let mut rows = self.rows.take().unwrap_or_default();
-        self.place_holders(&mut rows);
+        let expected = self.fam.expected;
+        // The columns a key is expected to have are placed too where it has
+        // no row of them: they may be sealed already.
+        self.place_holders(&mut rows, expected);
         // A row to seal again stays one only while it is listed and its
         // holder is still the segment it could not be resolved against (its
         // row deleted, gone dead, or its holder merged or dropped: forgotten).
@@ -1941,7 +1963,6 @@ impl<'a> Pass<'a> {
         let mut unsealed_rows = 0u64;
         let mut lone_now: HashSet<Hash> = HashSet::new();
         let mut cands: Vec<(Hash, u64)> = Vec::new();
-        let expected = self.fam.expected;
         let mut dead_now: Vec<Hash> = Vec::new();
         let mut resealing = false;
         for (k, r) in &rows {
@@ -1972,9 +1993,8 @@ impl<'a> Pass<'a> {
                 .iter()
                 .any(|c| open & bit(c.id) != 0 && state.reseal.contains(&(*k, c.id)));
             unsealed_rows += open.count_ones() as u64;
-            // Columns with no row may be sealed already.
             for c in self.fam.columns {
-                if present & bit(c.id) == 0 && self.holder(k, c.id) != NONE {
+                if r.holder[slot(c.id)] != NONE {
                     present |= bit(c.id);
                 }
             }
@@ -3398,7 +3418,7 @@ impl<'a> Pass<'a> {
     ) -> Result<RetireWork> {
         self.list_rows(state).await?;
         let mut rows = self.rows.take().unwrap_or_default();
-        self.place_holders(&mut rows);
+        self.place_holders(&mut rows, 0);
         let mut by_seg: HashMap<Hash, Vec<(Hash, u8)>> = HashMap::new();
         for (k, r) in &rows {
             for c in self.fam.columns {
@@ -3683,6 +3703,302 @@ mod stored_tests {
             let absent = Hash::of_blob(b"absent");
             let here = stored(&repo, &[id.0, absent]).await.unwrap();
             assert_eq!(here, [true, false], "store times: {times}");
+        }
+    }
+}
+
+/// Which rows a listing seals.
+#[cfg(test)]
+mod choice_tests {
+    use std::collections::BTreeSet;
+    use std::sync::atomic::Ordering::Relaxed;
+
+    use leep_core::memory::{MemoryBlobStore, MemoryMetaStore};
+
+    use super::codec::{
+        COL_BLOB_TRIGRAMS, COL_GENERATION, COL_LAST_MERGE, COL_ROOT_TREE, COL_SKIPLIST,
+        FAMILY_CHANGESET, FAMILY_CHANGESET_V2, FAMILY_CONTENT,
+    };
+    use super::*;
+    use crate::search::trigram::BlobRow;
+
+    /// A small generator of its own, so a failing seed runs again the same.
+    struct Rng(u64);
+    impl Rng {
+        fn below(&mut self, n: u64) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            (z ^ (z >> 31)) % n
+        }
+    }
+
+    fn key(n: u64) -> Hash {
+        Hash::of_blob(&n.to_be_bytes())
+    }
+
+    fn repo() -> Repo {
+        Repo::new(
+            Arc::new(MemoryBlobStore::new()),
+            Arc::new(MemoryMetaStore::new()),
+        )
+    }
+
+    /// A segment of `family` holding, of each key, the columns in its mask
+    /// that a plain value can be made for.
+    fn segment(family: u8, keys: &[(Hash, u64)], nonce: u64) -> Arc<Live> {
+        let value = |col: u8| match (family, col) {
+            (FAMILY_CHANGESET, COL_SKIPLIST) => Some(Bytes::new()),
+            (FAMILY_CHANGESET_V2, COL_GENERATION | COL_LAST_MERGE) => {
+                Some(Bytes::from(7u64.to_be_bytes().to_vec()))
+            }
+            (FAMILY_CHANGESET_V2, COL_ROOT_TREE) => Some(Bytes::from(vec![9u8; 32])),
+            (FAMILY_CONTENT, COL_BLOB_TRIGRAMS) => {
+                Some(Bytes::from(BlobRow::of(b"fn main() {}").encode()))
+            }
+            _ => None,
+        };
+        let rows: Vec<SealRow> = keys
+            .iter()
+            .map(|(k, mask)| SealRow {
+                key: *k,
+                order: 0,
+                values: (1..SLOTS as u8)
+                    .filter(|c| mask & bit(*c) != 0)
+                    .filter_map(|c| Some((c, value(c)?)))
+                    .collect(),
+            })
+            .collect();
+        let (enc, bad) = codec::encode(family, &rows, nonce).unwrap();
+        assert!(bad.is_empty(), "{bad:?}");
+        let idx = Arc::new(codec::decode_index(&enc.index.0, &enc.index.1).unwrap());
+        Arc::new(Live { r: enc.seg, idx })
+    }
+
+    /// The choice as it was made before the holders of missing columns were
+    /// placed in one walk: a search in every segment for each of them.
+    fn chosen_before(p: &Pass, rows: &HashMap<Hash, RowKey>, st: &FamilyState) -> Chosen {
+        let now = Instant::now();
+        let mut out = Chosen::default();
+        // Rows to seal again, while the segment they were found in holds them.
+        let again: HashSet<(Hash, u8)> = st
+            .reseal
+            .iter()
+            .filter(|(k, col)| {
+                let at = p.holder(k, *col);
+                rows.get(k).is_some_and(|r| r.have & bit(*col) != 0)
+                    && at != NONE
+                    && st.unresolved.get(&(*k, *col)) == Some(&p.man.live[at as usize].index)
+            })
+            .copied()
+            .collect();
+        out.reseal = again.iter().copied().collect();
+        for (k, r) in rows {
+            let (mut open, mut present) = (0u64, r.have);
+            for c in p.fam.columns {
+                let sealed = p.holder(k, c.id) != NONE;
+                if r.have & bit(c.id) != 0 && (!sealed || again.contains(&(*k, c.id))) {
+                    open |= bit(c.id);
+                }
+            }
+            let kept = open & p.keep_mask(k);
+            if open != 0 && kept == 0 {
+                out.reseal.retain(|(dead, _)| dead != k);
+            }
+            open = kept;
+            if open == 0 {
+                continue;
+            }
+            out.unsealed += open.count_ones() as u64;
+            for c in p.fam.columns {
+                if present & bit(c.id) == 0 && p.holder(k, c.id) != NONE {
+                    present |= bit(c.id);
+                }
+            }
+            if present & p.fam.expected == p.fam.expected {
+                out.seal.push((*k, open));
+                continue;
+            }
+            out.lone.push(*k);
+            let since = st.lone_since.get(k).copied().unwrap_or(now);
+            if now.duration_since(since) >= p.opts.lone_wait {
+                out.seal.push((*k, open));
+            }
+        }
+        out.seal.sort_unstable();
+        out.lone.sort_unstable();
+        out
+    }
+
+    #[derive(Default, Debug, PartialEq, Eq)]
+    struct Chosen {
+        seal: Vec<(Hash, u64)>,
+        lone: Vec<Hash>,
+        unsealed: u64,
+        reseal: BTreeSet<(Hash, u8)>,
+    }
+
+    /// Over random states of every family (columns with and without
+    /// a row, sealed or not, rows to seal again, lone keys new and old, rows
+    /// retention no longer keeps, an index not loaded), a listing chooses
+    /// the rows it chose before and reports the same.
+    #[tokio::test(start_paused = true)]
+    async fn a_listing_chooses_what_it_chose_before() {
+        let r = repo();
+        let none = None;
+        // Both ways of placing holders, and every outcome, are met.
+        let (mut walked, mut searched) = (0, 0);
+        let (mut sealed_now, mut waiting, mut aged) = (0, 0, 0);
+        let (mut again, mut forgotten) = (0, 0);
+        for seed in 0..600u64 {
+            let mut rng = Rng(seed);
+            let families = [FAMILY_CHANGESET, FAMILY_CHANGESET_V2, FAMILY_CONTENT];
+            let fam = codec::family(families[rng.below(3) as usize]).unwrap();
+            let opts = CompactOptions {
+                seal_rows: 0,
+                idle_rows: 0,
+                lone_wait: Duration::from_secs(60),
+                ..CompactOptions::small(Mode::Build)
+            };
+            let mut p = Pass::load(&r, fam, &opts, &none, None).await.unwrap();
+            let keys = 4 + rng.below(40);
+            let masks = 1 << (fam.columns.len() + 1);
+            for n in 0..rng.below(7) {
+                let mut of: Vec<(Hash, u64)> = (0..keys)
+                    .filter(|_| rng.below(3) == 0)
+                    .map(|k| (key(k), 0))
+                    .collect();
+                if of.is_empty() {
+                    continue;
+                }
+                for (_, mask) in &mut of {
+                    *mask = rng.below(masks);
+                }
+                let l = segment(fam.id, &of, seed * 100 + n);
+                p.man.live.push(l.r);
+                if rng.below(8) != 0 {
+                    p.segs.insert(l.r.index, l);
+                }
+            }
+            let mut st = FamilyState::default();
+            let old = Instant::now();
+            tokio::time::advance(opts.lone_wait + Duration::from_secs(1)).await;
+            let mut rows = HashMap::new();
+            for k in 0..keys {
+                let have = rng.below(masks) & fam.mask();
+                if have == 0 || rng.below(4) == 0 {
+                    continue;
+                }
+                let k = key(k);
+                rows.insert(
+                    k,
+                    RowKey {
+                        have,
+                        holder: [NONE; SLOTS],
+                    },
+                );
+                if rng.below(3) == 0 {
+                    st.lone_since.insert(k, old);
+                }
+                for c in fam.columns {
+                    // A row to seal again names the segment it was found in,
+                    // which may have been merged since.
+                    let at = p.holder(&k, c.id);
+                    if have & bit(c.id) != 0 && at != NONE && rng.below(4) == 0 {
+                        st.reseal.insert((k, c.id));
+                        let seg = match rng.below(4) {
+                            0 => key(u64::MAX),
+                            _ => p.man.live[at as usize].index,
+                        };
+                        st.unresolved.insert((k, c.id), seg);
+                    }
+                }
+            }
+            if fam.keys == Keys::Content && rng.below(2) == 0 {
+                let some: Vec<Hash> = (0..keys).filter(|_| rng.below(2) == 0).map(key).collect();
+                p.live = Some(Arc::new(ContentLive::of(some)));
+            }
+            let sealed: usize = p.man.live.iter().map(|s| s.rows as usize).sum();
+            if rows.len() * p.man.live.len() <= sealed {
+                searched += 1;
+            } else {
+                walked += 1;
+            }
+            let want = chosen_before(&p, &rows, &st);
+            again += want.reseal.len();
+            forgotten += st.reseal.len() - want.reseal.len();
+            p.rows = Some(rows);
+            let mut seal = p.seal_candidates(&mut st);
+            seal.sort_unstable();
+            let mut lone: Vec<Hash> = st.lone_since.keys().copied().collect();
+            lone.sort_unstable();
+            aged += lone
+                .iter()
+                .filter(|k| seal.iter().any(|(s, _)| s == *k))
+                .count();
+            waiting += lone
+                .iter()
+                .filter(|k| !seal.iter().any(|(s, _)| s == *k))
+                .count();
+            sealed_now += seal.len();
+            let got = Chosen {
+                seal,
+                lone,
+                unsealed: p.report.unsealed_rows,
+                reseal: st.reseal.iter().copied().collect(),
+            };
+            assert_eq!(got, want, "seed {seed}, family {}", fam.name);
+        }
+        for (what, n) in [
+            ("walked", walked),
+            ("searched", searched),
+            ("sealed", sealed_now),
+            ("waiting", waiting),
+            ("aged", aged),
+            ("sealed again", again),
+            ("forgotten", forgotten),
+        ] {
+            assert!(n > 20, "only {n} {what}");
+        }
+    }
+
+    /// Many unsealed rows over many segments cost about the keys there are,
+    /// not keys times segments: in `content-v1` each row lacks the other
+    /// columns, in a changeset family these rows are lone.
+    #[tokio::test]
+    async fn a_listing_looks_at_each_sealed_key_once() {
+        let r = repo();
+        let none = None;
+        let (segments, held, unsealed) = (60u64, 5u64, 3000u64);
+        for id in [FAMILY_CONTENT, FAMILY_CHANGESET_V2] {
+            let fam = codec::family(id).unwrap();
+            let opts = CompactOptions::small(Mode::Build);
+            let mut p = Pass::load(&r, fam, &opts, &none, None).await.unwrap();
+            for n in 0..segments {
+                let of: Vec<(Hash, u64)> = (0..held)
+                    .map(|k| (key(1_000_000 + n * held + k), bit(1)))
+                    .collect();
+                let l = segment(id, &of, n);
+                p.man.live.push(l.r);
+                p.segs.insert(l.r.index, l);
+            }
+            p.rows = Some(
+                (0..unsealed)
+                    .map(|k| {
+                        let row = RowKey {
+                            have: bit(1),
+                            holder: [NONE; SLOTS],
+                        };
+                        (key(k), row)
+                    })
+                    .collect(),
+            );
+            p.seal_candidates(&mut FamilyState::default());
+            assert_eq!(p.report.unsealed_rows, unsealed);
+            let looked = p.looked.load(Relaxed);
+            let most = segments * held * fam.columns.len() as u64;
+            assert!(looked <= most, "{}: {looked} looks, not {most}", fam.name);
         }
     }
 }

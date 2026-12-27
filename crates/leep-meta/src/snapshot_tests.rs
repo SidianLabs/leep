@@ -1041,3 +1041,217 @@ async fn postgres_snapshot_during_writes_is_one_point_in_time() {
     }
     drop(src);
 }
+
+/// Two restores in one process that read the same clock value each get a
+/// scratch folder of their own, holding their own snapshot's rows.
+#[tokio::test]
+async fn scratch_copies_made_at_one_clock_value_stay_apart() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut snaps = Vec::new();
+    for (name, i) in [("a", 1), ("b", 2)] {
+        let url = sqlite_url(dir.path(), &format!("{name}.db"));
+        let store = open_meta_store(&url).await.unwrap();
+        let id = store.put_changeset(&cs(i)).await.unwrap();
+        assert!(store
+            .cas_ref_logged(name, None, Some(id), &RefUpdateContext::new("land"))
+            .await
+            .unwrap());
+        drop(store);
+        let snap = dir.path().join(format!("{name}.snap"));
+        export_snapshot(&url, &snap).await.unwrap();
+        snaps.push((name, id, snap));
+    }
+    let copies: Vec<_> = snaps
+        .iter()
+        .map(|(_, _, snap)| scratch_copy_at(snap, 7).unwrap())
+        .collect();
+    assert_ne!(copies[0].0, copies[1].0, "two copies share one file");
+    for ((name, id, _), copy) in snaps.iter().zip(&copies) {
+        let url = sqlite_file_url(&copy.0, false);
+        let store = SqliteMetaStore::connect_with(&url, SchemaMode::RequireCurrent)
+            .await
+            .unwrap();
+        for other in ["a", "b"] {
+            let want = (other == *name).then_some(*id);
+            assert_eq!(store.get_ref(other).await.unwrap(), want, "copy of {name}");
+        }
+        store.pool.close().await;
+    }
+}
+
+/// Counts that differ from the ones a caller expects (a backup's manifest)
+/// fail the import before it commits: a forced restore leaves what was
+/// there, and the right counts then load.
+#[tokio::test]
+async fn an_import_that_copies_other_counts_than_expected_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let src_url = sqlite_url(dir.path(), "src.db");
+    let src = open_meta_store(&src_url).await.unwrap();
+    populate(&*src).await;
+    drop(src);
+    let snap = dir.path().join("snap.db");
+    let info = export_snapshot(&src_url, &snap).await.unwrap();
+
+    let dest_url = sqlite_url(dir.path(), "dest.db");
+    let dest = open_meta_store(&dest_url).await.unwrap();
+    let kept = dest.put_changeset(&cs(500)).await.unwrap();
+    assert!(dest
+        .cas_ref_logged("keep", None, Some(kept), &RefUpdateContext::new("land"))
+        .await
+        .unwrap());
+    let right = ImportInfo {
+        changesets: info.changesets,
+        refs: info.refs.len() as u64,
+        derived: info.derived,
+        ref_log: info.ref_log,
+    };
+    let wrong = ImportInfo {
+        changesets: right.changesets + 1,
+        ..right.clone()
+    };
+    let err = import_snapshot_expecting(&snap, &dest_url, true, SchemaMode::Migrate, Some(&wrong))
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("no metadata was restored"),
+        "{err}"
+    );
+    assert_eq!(dest.get_ref("keep").await.unwrap(), Some(kept));
+    assert_eq!(dest.get_ref("main").await.unwrap(), None);
+
+    let imported =
+        import_snapshot_expecting(&snap, &dest_url, true, SchemaMode::Migrate, Some(&right))
+            .await
+            .unwrap();
+    assert_eq!(imported, right);
+    assert_eq!(dest.get_ref("keep").await.unwrap(), None);
+    assert!(dest.get_ref("main").await.unwrap().is_some());
+}
+
+/// A forced restore into PostgreSQL that stops before it commits leaves the
+/// destination's rows as they were, and its counters above them: `setval`
+/// is not undone by the rollback, so a counter the snapshot lowered would
+/// hand out the ids of rows that are back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn postgres_a_stopped_forced_import_leaves_the_counters_above_the_rows() {
+    let Some(d) = TestDb::create("leep_test_snap_counters") else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    // A snapshot with one of each, below what the destination has.
+    let src_url = sqlite_url(dir.path(), "small.db");
+    let src = open_meta_store(&src_url).await.unwrap();
+    let id = src.put_changeset(&cs(1)).await.unwrap();
+    assert!(src.cas_ref("main", None, Some(id)).await.unwrap());
+    one_note(&*src).await;
+    src.put_review_request(&leep_core::review_request::NewReviewRequest {
+        changeset: id,
+        target_ref: "main".into(),
+        requester: "small".into(),
+        reviewers: vec![],
+        message: String::new(),
+        created: 1,
+    })
+    .await
+    .unwrap();
+    drop(src);
+    let snap = dir.path().join("small.snap");
+    let info = export_snapshot(&src_url, &snap).await.unwrap();
+
+    let dest = open_meta_store(&d.url).await.unwrap();
+    populate(&*dest).await;
+    let wrong = ImportInfo {
+        changesets: info.changesets + 1,
+        refs: info.refs.len() as u64,
+        derived: info.derived,
+        ref_log: info.ref_log,
+    };
+    let err = import_snapshot_expecting(&snap, &d.url, true, SchemaMode::Migrate, Some(&wrong))
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("no metadata was restored"),
+        "{err}"
+    );
+    let id = dest.put_changeset(&cs(900)).await.unwrap();
+    assert!(dest.cas_ref("fresh", None, Some(id)).await.unwrap());
+    next_note_id_is_fresh(&*dest).await;
+    next_request_id_is_fresh(&*dest).await;
+    drop(dest);
+}
+
+async fn one_note(store: &dyn MetaStore) {
+    use leep_core::coord::{AnchorType, NewNote, NoteKind, NoteTrust};
+    store
+        .coord_store()
+        .unwrap()
+        .add_note(&NewNote {
+            kind: NoteKind::Finding,
+            anchor_type: AnchorType::Path,
+            anchor: "small".into(),
+            at_changeset: None,
+            at_blob: None,
+            lines: None,
+            title: "small".into(),
+            body: String::new(),
+            principal: "small".into(),
+            agent_model: None,
+            session_id: None,
+            trust: NoteTrust::Agent,
+            supersedes: None,
+            created: 1,
+            expires: None,
+            max_open: 10,
+            max_per_hour: 10,
+            max_per_day: 10,
+        })
+        .await
+        .unwrap();
+}
+
+/// A read-only snapshot, as on read-only media, gives a scratch copy its
+/// owner may write: an older schema is migrated in it.
+#[tokio::test]
+#[allow(clippy::permissions_set_readonly_false)]
+async fn a_read_only_older_snapshot_is_migrated_and_restored() {
+    let dir = tempfile::tempdir().unwrap();
+    let src_url = sqlite_url(dir.path(), "src.db");
+    let src = open_meta_store(&src_url).await.unwrap();
+    populate(&*src).await;
+    let snap = dir.path().join("snap.db");
+    export_snapshot(&src_url, &snap).await.unwrap();
+    // The schema before migration 2 and 3, as in schema_version_rules_follow_adr_0023.
+    let mut c = sqlx::SqliteConnection::connect(&sqlite_file_url(&snap, false))
+        .await
+        .unwrap();
+    let v1 = "DROP TABLE agent_identities; DROP TABLE events; DROP TABLE events_epoch; DROP TABLE notes; DROP TABLE sessions; DROP TABLE session_paths; DROP TABLE session_beats; \
+         DROP TABLE review_requests; DROP TABLE review_request_reviewers; DROP TABLE changeset_dicts; DROP TABLE store_features; DROP TABLE leases; DROP INDEX ref_log_land_id; ALTER TABLE ref_log DROP COLUMN land_changeset; \
+         ALTER TABLE ref_log DROP COLUMN land_id; ALTER TABLE changesets DROP COLUMN stored_at; \
+         DELETE FROM schema_migrations WHERE version > 1";
+    for stmt in v1.split(';') {
+        sqlx::query(sqlx::AssertSqlSafe(stmt))
+            .execute(&mut c)
+            .await
+            .unwrap();
+    }
+    c.close().await.unwrap();
+    let mut perms = std::fs::metadata(&snap).unwrap().permissions();
+    perms.set_readonly(true);
+    std::fs::set_permissions(&snap, perms).unwrap();
+
+    let copy = scratch_copy_at(&snap, 7).unwrap();
+    assert!(!std::fs::metadata(&copy.0).unwrap().permissions().readonly());
+    drop(copy);
+    let dest_url = sqlite_url(dir.path(), "dest.db");
+    import_snapshot(&snap, &dest_url, false, SchemaMode::Migrate)
+        .await
+        .unwrap();
+    let dest = open_meta_store(&dest_url).await.unwrap();
+    assert_eq!(
+        dest.schema_version().await.unwrap(),
+        Some(latest_schema_version())
+    );
+    let mut perms = std::fs::metadata(&snap).unwrap().permissions();
+    perms.set_readonly(false);
+    std::fs::set_permissions(&snap, perms).unwrap();
+}

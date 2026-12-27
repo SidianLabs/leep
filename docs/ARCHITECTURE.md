@@ -281,8 +281,11 @@ unsealed (or 64 after 10 quiet minutes), merges segments by tiers of four
 up to 16,384 keys and 4 MiB, and in mode `retire` deletes a row equal to
 its segment's value once the segment has been live for 10 minutes, after
 recording the store feature `derived-segments`, the one-way door. Every
-failure reads as a missing row, which derives again. `Repo::row_meta` is
-the store without the view: the compactor's and blob GC's.
+failure reads as a missing row, which derives again. Passes run on a
+blocking thread: parts of one compute, or read rows, for longer the larger
+the store, and one runtime worker held that long can stop every request.
+`Repo::row_meta` is the store without the view: the compactor's and blob
+GC's.
 
 Segments come in **families** ([ADR 0105](adr/0105-derived-segment-families.md)),
 each with its own manifest row, columns and store feature, driven by one
@@ -654,7 +657,9 @@ added files of a diff: exact (same hash and kind, always, linear), then
 same-bytes-with-a-mode-change, then line-multiset similarity for text files up
 to 1 MiB (`2 * common / total` by bytes, threshold 50 by default, greedy by
 score then path), symlinks exact only. Similarity is skipped, and reported as
-`renames_truncated`, past 1000 x 1000 candidate pairs. `GET /v1/diff` returns
+`renames_truncated`, past 1000 x 1000 candidate pairs, 256 MiB or 4 million
+distinct lines of candidates, or 200 million shared-line steps; the server
+runs all but small detections on the blocking pool. `GET /v1/diff` returns
 the pairs beside the unchanged `entries` when asked (`renames=true`), the CLI's
 working-copy `diff` and `status` run the same code, and `GET /v1/log` with
 `follow=true` continues a file's path log under its old name by detecting the
