@@ -1228,7 +1228,11 @@ staging layer that is never flushed, outside the queue and the lease, to
 answer whether it would land: `Repo::land_check` runs `land_one`, the code
 each land of a batch runs, on a dry-run handle, and stores nothing. It is
 the `land_check` read class, and may carry the unstored squash of `leep
-land --squash --check`.
+land --squash --check`. Asked with `conflicts_first`, a check whose land
+is refused only because a path waits for an approval still replays it,
+and answers its conflicts, if any, with the refusal beside them, so one
+round fixes both ([ADR 0060](adr/0060-land-admission-and-read-limits.md),
+amendment of 2026-12-27); a land never does.
 
 **Branches and tags** ([ADR 0015](adr/0015-branches-and-tags.md)). Refs are
 branches, except those under `tags/`, which are tags. `cas_ref_checked` and
