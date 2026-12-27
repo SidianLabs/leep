@@ -14,3 +14,7 @@
   (ADR 0105).
 - **Changed.** What a listing seals is chosen in one walk over the sealed
   keys. The rows sealed are the same.
+- **Changed.** Passes run on a blocking thread, not on the runtime's
+  workers, so their other long stretches (reading a page of rows, walking
+  the heads' trees) hold up no request either. A server that ends stops its
+  pass before it exits and waits for it, a fraction of a second.

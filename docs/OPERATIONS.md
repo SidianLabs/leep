@@ -2789,6 +2789,10 @@ while the process ran counts as held. In a test with four workers busy with poll
 50 µs, no worker went 100 ms with its busy time unmoved, and one held for
 3 s was seen held for 2.9 s.
 
+Only the runtime's workers are watched. The derived segment passes run on a
+thread of the blocking pool, where a long computation holds up no request,
+so they show in neither figure.
+
 A line is written by the runtime once a stall or a hold is over, so a
 runtime that never comes back writes none, and a hold that never ends
 gives none either: a server held for good, or killed while it stood

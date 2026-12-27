@@ -281,8 +281,11 @@ unsealed (or 64 after 10 quiet minutes), merges segments by tiers of four
 up to 16,384 keys and 4 MiB, and in mode `retire` deletes a row equal to
 its segment's value once the segment has been live for 10 minutes, after
 recording the store feature `derived-segments`, the one-way door. Every
-failure reads as a missing row, which derives again. `Repo::row_meta` is
-the store without the view: the compactor's and blob GC's.
+failure reads as a missing row, which derives again. Passes run on a
+blocking thread: parts of one compute, or read rows, for longer the larger
+the store, and one runtime worker held that long can stop every request.
+`Repo::row_meta` is the store without the view: the compactor's and blob
+GC's.
 
 Segments come in **families** ([ADR 0105](adr/0105-derived-segment-families.md)),
 each with its own manifest row, columns and store feature, driven by one
