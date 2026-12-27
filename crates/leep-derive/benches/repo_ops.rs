@@ -668,18 +668,25 @@ fn derive_history_index(c: &mut Criterion) {
 }
 
 /// Pure pairing of n deleted and n added text files of about 30 lines. In the
-/// similar case every added file is an edit of one deleted file, so all n x n
-/// pairs are scored (the worst case for the default 1000 x 1000 limit).
+/// similar case every added file is an edit of one deleted file. In the
+/// shared case every file holds the same 200 lines and one of its own, so
+/// every pair shares 200 lines: 200 x 1000 x 1000 steps, the default work
+/// limit exactly.
 fn detect_renames(c: &mut Criterion) {
     use leep_core::api::FileInfo;
     use leep_core::rename::{detect_renames, RenameOptions};
     use leep_core::Hash;
     use std::collections::HashMap;
 
-    let body = |i: usize, edit: bool| -> Vec<u8> {
-        let mut t: String = (0..30).map(|l| format!("file {i} line {l}\n")).collect();
-        if edit {
-            t.push_str("added line\n");
+    let body = |i: usize, case: &str, new: bool| -> Vec<u8> {
+        let mut t: String = match case {
+            "shared" => (0..200).map(|l| format!("common line {l}\n")).collect(),
+            _ => (0..30).map(|l| format!("file {i} line {l}\n")).collect(),
+        };
+        match (case, new) {
+            ("similar", true) => t.push_str("added line\n"),
+            ("shared", _) => t.push_str(&format!("file {i} new {new}\n")),
+            _ => {}
         }
         t.into_bytes()
     };
@@ -691,12 +698,12 @@ fn detect_renames(c: &mut Criterion) {
     };
     let mut g = c.benchmark_group("detect_renames");
     g.sample_size(10);
-    for (name, edit) in [("exact", false), ("similar", true)] {
+    for name in ["exact", "similar", "shared"] {
         let n = 1000;
         let mut bodies = HashMap::new();
         let (mut del, mut add) = (Vec::new(), Vec::new());
         for i in 0..n {
-            let (old, new) = (body(i, false), body(i, edit));
+            let (old, new) = (body(i, name, false), body(i, name, true));
             del.push(info(format!("old/f{i}"), &old));
             add.push(info(format!("new/f{i}"), &new));
             bodies.insert(Hash::of_blob(&old), old);

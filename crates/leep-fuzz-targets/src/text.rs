@@ -157,6 +157,8 @@ pub fn rename_detection(data: &[u8]) {
         threshold,
         max_pairs,
         max_bytes: u64::MAX,
+        max_lines: u64::MAX,
+        max_work: u64::MAX,
     };
     let mut asked: HashMap<Hash, u32> = HashMap::new();
     let run = |del: Vec<FileInfo>, add: Vec<FileInfo>, asked: &mut HashMap<Hash, u32>| {
