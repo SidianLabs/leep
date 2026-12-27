@@ -3645,8 +3645,11 @@ When the server named the error (servers since error codes; see
 `server_code`, such as `not_signed`, `needs_review` or `ref_missing`. A
 `land_id_reused` refusal also carries `land`: the server's record of that
 land id (`land_id`, the `changeset` it was recorded for and the changeset
-the ref `landed` on), from servers that send it. When clone, init,
-checkout, switch or sync cannot download a file's content (no such blob,
+the ref `landed` on), from servers that send it. When a command that
+writes files from the server (clone, init, checkout, switch, sync, merge,
+cherry-pick, revert, stash apply and pop, reset, restack, squash, apply,
+bisect, land when it moves the working copy, restore, and resolve
+`--ours`/`--theirs`) cannot download a file's content (no such blob,
 content that does not match its hash, or every try failed), the error
 carries `blob` (its hash), `path` (the first file with that content) and
 `more_paths` (how many more share it), and the text names the file. If

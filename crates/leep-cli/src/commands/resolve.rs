@@ -234,9 +234,9 @@ fn take_side(ctx: &mut Ctx, picked: &[String], ours: bool, discard_unkept: bool)
     }
     // Fetch everything first, so a failed download writes nothing.
     let mut data = Vec::with_capacity(chosen.len());
-    for (_, side) in &chosen {
+    for (p, side) in &chosen {
         data.push(match &side.file {
-            Some(f) => Some(ctx.cache.fetch(&ctx.client, &f.content)?),
+            Some(f) => Some(crate::materialize::fetch_file(ctx, p, &f.content)?),
             None => None,
         });
     }

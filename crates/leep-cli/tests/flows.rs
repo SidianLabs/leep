@@ -2208,9 +2208,15 @@ fn only_a_blobs_own_failure_names_its_file() {
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
-                    fs::set_permissions(cache.path(), fs::Permissions::from_mode(0o555)).unwrap();
+                    // The blob's shard and the cache above it, so the write
+                    // fails whether or not the shard was there already.
+                    let shard = cache.path().join(&c2.to_hex()[..2]);
+                    fs::create_dir_all(&shard).unwrap();
+                    for d in [shard.as_path(), cache.path()] {
+                        fs::set_permissions(d, fs::Permissions::from_mode(0o555)).unwrap();
+                    }
                     // Root writes anyway: nothing to test.
-                    if fs::write(cache.path().join("probe"), "x").is_ok() {
+                    if fs::write(shard.join("probe"), "x").is_ok() {
                         continue;
                     }
                 }
@@ -2230,7 +2236,10 @@ fn only_a_blobs_own_failure_names_its_file() {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(cache.path(), fs::Permissions::from_mode(0o755)).unwrap();
+            let shard = cache.path().join(&c2.to_hex()[..2]);
+            for d in [cache.path(), shard.as_path()] {
+                let _ = fs::set_permissions(d, fs::Permissions::from_mode(0o755));
+            }
         }
         let j = e.to_json();
         match case {

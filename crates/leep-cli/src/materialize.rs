@@ -722,7 +722,7 @@ fn run(
         let progress = Progress::new("checking out", todo.len(), std::io::stderr().is_terminal());
         for (path, info) in todo {
             let abs = ctx.wc.abs_for_write(path)?;
-            let data = ctx.cache.fetch(&ctx.client, &info.content)?;
+            let data = fetch_file(ctx, path, &info.content)?;
             test_hook::before_write(path);
             if changed(ctx, &own, path) {
                 let edits = edits_at_stop(ctx, &listing, &expect, &own);
@@ -1907,6 +1907,19 @@ pub(crate) fn fetch_all(
     })
 }
 
+/// The content of the file at `path` (blob `h`): from the cache, or
+/// downloaded with the tries, outage clock and error of a checkout
+/// ([`fetch_all`]), naming the file when it cannot be. For the commands
+/// that read a file at a time (restore, resolve, restack and the
+/// fallbacks of a checkout), which write nothing when it fails.
+pub(crate) fn fetch_file(ctx: &Ctx, path: &str, h: &Hash) -> Result<Vec<u8>> {
+    if let Some(d) = ctx.cache.get(h) {
+        return Ok(d);
+    }
+    name_failed_file(fetch_all(ctx, [(*h, 0)], &|| {}), [(path, *h)])?;
+    ctx.cache.fetch(&ctx.client, h)
+}
+
 /// Run `fetch` until it succeeds, sleeping [`backoff`] between tries,
 /// while it fails [`transient`]ly: through an outage ([`CliError::is_outage`])
 /// until the shared clock runs out, otherwise up to [`DOWNLOAD_ATTEMPTS`]
@@ -3023,8 +3036,6 @@ mod tests {
         assert!(pauses.windows(2).all(|w| w[0] < w[1]), "{pauses:?}");
     }
 
-    /// A 500 at every try points at the stored object, not at trying
-    /// again; anything else at one of the tries keeps the general hint.
     /// A failure that is not the blob's own, such as a token refused, is
     /// given back unmarked: no file is blamed for it.
     #[test]
@@ -3036,6 +3047,8 @@ mod tests {
         assert_eq!(r.unwrap_err().failed_blob(), None);
     }
 
+    /// A 500 at every try points at the stored object, not at trying
+    /// again; anything else at one of the tries keeps the general hint.
     #[test]
     fn a_500_at_every_try_names_the_blob_and_the_operators_check() {
         let five_hundred = || {
