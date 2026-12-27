@@ -690,3 +690,59 @@ differs from the text above as follows, each for the reason given.
     sent unstored and refused for review, local merges left unmoved, and
     nothing to land; every one with the refs, changesets, writes and
     `.leep` unchanged.
+
+## Amendment of 2026-12-27: conflicts first
+
+**Context.** A check of a land that is refused for want of review answers
+only the refusal, because the policy runs before the replay. When the land
+would also conflict, the author learns of the conflict only after a
+reviewer has approved. The fix of the conflict is then a new changeset,
+and the approval does not cover it, so review takes a second round.
+
+**Decision.**
+- `LandCheckRequest` gains `conflicts_first` (default false, left out of
+  the body when false). `LandAnswer` gains `refused: {code, error}`, which
+  is left out of the body unless it is set. A server that honours the
+  field lists `land-check-conflicts-first` in `GET /v1/ready`.
+- In a check asked this way, `land_step` replays the stack even though
+  the policy refused it, when all of these hold:
+  - the refusal is a `needs review` refusal of a path that waits for an
+    approval (`AWAITS_APPROVAL_TEXT`);
+  - the ref has a head;
+  - the land is not a fast-forward.
+  If the replay answers conflicts, the check answers them, and the
+  refusal goes in `refused` with the code and message the plain check
+  would answer.
+- In every other case the answer is the refusal exactly as before. That
+  covers a clean replay, a replay that fails or runs out of
+  `REPLAY_BUDGET`, a rejected path, a bad `OWNERS` line, any other policy,
+  a fast-forward and a new ref.
+- `leep_land_check_conflicts_first_total{outcome}` counts each such
+  replay as `conflicts`, `clean` or `failed`. A failure is also logged at
+  warn. `leep_land_check_total` counts the conflicts answer as
+  `refused_conflicts`.
+- A land never does this. The state that carries the ask is a task-local
+  that only the check sets, inside its own `CHECKING` scope.
+- The policy names its first blocker only. So the refusal beside the
+  conflicts names one changeset and path, and a rejection further down
+  the stack shows only once the conflicts are fixed. It is the same
+  refusal the plain check gives.
+
+**Cost.** Such a check replays once, which is the work a check of an
+approved land does anyway. It runs in the same `land_check` read class,
+under the same replay budget, and stores nothing.
+
+**Clients.** The CLI and `leep-mcp` ask for this in a later change, and
+only on a server that lists the feature. A client that does not know
+`refused` reads the conflicts as before.
+
+**Tests.** `crates/leep-server/tests/land_check.rs` covers:
+- a request without the field is answered as before, for a refusal and
+  for a conflict, with the request id as the only difference;
+- with the field, a refused land that conflicts answers the conflicts
+  and the plain check's refusal, and nothing moves;
+- with the field, each of these is answered as without it: a clean
+  replay, a fast-forward, a bad `OWNERS` line, a replay whose blob reads
+  fail, and a rejected path.
+
+`leep-core` checks that both fields are additive.

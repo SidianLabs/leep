@@ -131,7 +131,7 @@ pub fn run(ctx: &mut Ctx, args: &MergeArgs) -> Result<i32> {
     if let (Some(fork), false) = (fork, args.against_old_base) {
         let what = format!("merging {}", crate::fmt::one_line(name));
         let branch = ctx.wc.config.target_ref.clone();
-        match crate::stacked::check(ctx, base, other, fork, counted, false) {
+        match crate::stacked::check(&ctx.remote(), base, other, fork, counted, false) {
             crate::stacked::Outcome::Clear | crate::stacked::Outcome::Held { .. } => {}
             crate::stacked::Outcome::Unchecked(line) => eprintln!("warning: {line}"),
             o => {
@@ -167,7 +167,7 @@ pub fn run(ctx: &mut Ctx, args: &MergeArgs) -> Result<i32> {
     // a merge can be undone, so nothing here stops it.
     let reverted = counted.and_then(|_| {
         let budget = crate::held_squash::Budget::start();
-        crate::held_squash::reverted_squash(ctx, &found, base, other, budget)
+        crate::held_squash::reverted_squash(&ctx.remote(), &found, base, other, budget)
     });
     let say_reverted = |v: &mut serde_json::Value| {
         if let Some(r) = &reverted {

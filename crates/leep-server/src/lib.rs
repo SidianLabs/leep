@@ -2339,7 +2339,7 @@ async fn land_check(
         return Ok(refused);
     }
     let repo = repo.with_land_policy_replaced(config.land_policy.clone());
-    let check = repo.land_check();
+    let check = repo.land_check().with_conflicts_first(req.conflicts_first);
     if let Some(squash) = req.squash {
         if squash.changeset.id() != land.changeset {
             return Err(leep_core::Error::Invalid(format!(
@@ -2383,6 +2383,14 @@ async fn land_check(
         notices: Vec::new(),
         moved: None,
         skipped: None,
+        // With the code and words the plain check's refusal has.
+        refused: facts
+            .refused
+            .as_ref()
+            .map(|e| leep_core::api::LandCheckRefused {
+                code: errors::code_of(e).to_string(),
+                error: e.to_string(),
+            }),
     };
     reported(&mut answer, &facts);
     Ok(Json(answer).into_response())

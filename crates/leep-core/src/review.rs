@@ -26,6 +26,11 @@ pub const OWNERS_FILE: &str = "OWNERS";
 /// Error text shared by the server's policy and the CLI's hint.
 pub const NEEDS_REVIEW_MARKER: &str = "needs review";
 
+/// In a [`NEEDS_REVIEW_MARKER`] refusal, the words for a path that waits
+/// for an approval rather than one rejected: only such a refusal may wait
+/// behind a land check's conflicts (ADR 0060, amendment of 2026-12-27).
+pub const AWAITS_APPROVAL_TEXT: &str = "needs approval from";
+
 /// Longest accepted review comment, in bytes.
 pub const MAX_COMMENT_BYTES: usize = 64 * 1024;
 

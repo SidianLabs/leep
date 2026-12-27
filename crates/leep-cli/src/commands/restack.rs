@@ -232,7 +232,7 @@ fn plan(ctx: &Ctx, args: &RestackArgs) -> Result<Plan> {
     let tip = ctx.wc.state.base.ok_or_else(|| {
         CliError::user("nothing to restack: this working copy has no commits yet")
     })?;
-    super::squash::check_at_branch_head(ctx, &branch, tip)?;
+    super::squash_plan::check_at_branch_head(&ctx.remote(), &branch, tip)?;
     let target = args.onto.clone().unwrap_or_else(|| TRUNK.to_string());
     if target == branch {
         return Err(CliError::user(format!(
@@ -551,7 +551,9 @@ fn plan(ctx: &Ctx, args: &RestackArgs) -> Result<Plan> {
     let reverted = squashes
         .into_iter()
         .filter(|(_, h)| squash_commit_left_out(&below(*h), &below_held, &on_target))
-        .find_map(|(s, _)| crate::held_squash::reverted_squash_of(ctx, s, tip, head, budget));
+        .find_map(|(s, _)| {
+            crate::held_squash::reverted_squash_of(&ctx.remote(), s, tip, head, budget)
+        });
     let taken_ids = branch_log
         .iter()
         .map(|e| e.id)
