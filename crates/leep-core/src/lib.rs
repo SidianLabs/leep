@@ -32,6 +32,7 @@ pub mod review;
 pub mod review_index;
 pub mod review_request;
 pub mod revision;
+pub mod scratch;
 pub mod signature;
 pub mod squash_of;
 pub mod stdout;
