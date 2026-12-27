@@ -92,7 +92,11 @@ ref defaults to `main`, so the ref goes on each call):
    then `force: true` or change the work (below).
 4. `leep_overlaps` and `leep_notes` while working; `leep_note_add` for a
    trap or a decision the next agent on the file should know.
-5. `leep_checks_status` with `ref` and `rev` the review ref, then
+5. When `main` moved and the review should see the change against it,
+   `leep_merge` with `ref` the review ref (`from` is `main`): a clean
+   merge lands on the review ref; a conflict is resolved with
+   `leep_resolve_and_land` (below, "Merging into a review ref").
+6. `leep_checks_status` with `ref` and `rev` the review ref, then
    `leep_review_request` with `rev` the landed id, `ref` the ref it is
    meant for and `reviewers`; `leep_review_inbox` shows requests waiting
    for this agent.
@@ -144,6 +148,7 @@ moves") from the CLI. `leep_reflog` shows the moves.
 | `leep_provenance` | `rev?`, `path?`, `limit?` (changesets scanned, default 1000, max 10000), `top?` (rows per group, default 10, max 100) | per agent model and session, and per human author: changesets, distinct files touched, first and last timestamps; `agent_changesets` / `human_changesets` totals, `*_omitted` counts past `top`, `scanned` and `truncated` |
 | `leep_commit_and_land` | `message`, `changes[]`, `base?`, `target_ref?`, `create_ref?`, `prompt?`, `tests?`, `request_id?`, `force?`; or `changeset` (with `force?`) alone | landed id, a conflict report, or `stopped` by the pre-flight check (below) |
 | `leep_resolve_and_land` | `conflict_id` (or `onto`), `resolutions[]` (`{path, content}` or `{path, delete: true}`, `executable?`), `message?`, `force?` | finishes a conflict report sending only the conflicting files; same result shape as `leep_commit_and_land`, pre-flight check included |
+| `leep_merge` | `ref`, `from?` (default `main`), `message?`, `request_id?` | brings `from` into the review ref `ref` on the server: `merged` (a merge of both heads, landed on `ref`), `fast_forward`, `unchanged`, or a conflict report that `leep_resolve_and_land` finishes as a merge |
 | `leep_session_start` | `title`, `approach?`, `task_key?`, `scope?[]`, `claims?[]`, `target_ref?`, `base?` | declares (or updates) this agent's session (ADR 0095); a field left out keeps its declared value (`target_ref` is `main` for a new session), so calling it again after a land revives the session as it was: `session`, `created`, `agent_session` (the key; one is made when `LEEP_AGENT_SESSION` is unset, and later commits record it) and `others_nearby`, the other live sessions on or near the scope and claims |
 | `leep_who` | `path?`, `task_key?`, `principal?`, `all?`, `limit?` (default 20, max 200) | the sessions working on, above or below `path` (or of a task key or principal), newest first, each with principal, agent session, state (`active`, `idle`; with `all` also `landed`, `abandoned`, `expired`), scope, claims and touched paths |
 | `leep_overlaps` | – | everything overlapping this agent's session now, highest level first (ADR 0096): `{session, overlaps: [Notice]}`; an error before `leep_session_start` or a commit |
@@ -367,6 +372,52 @@ rejected changeset; the reviewer who rejected it can withdraw the rejection
 or approve later. Otherwise change the code, land it, and ask for a review
 of the new changeset. Approving needs a human or CI token: an agent with a `read`
 token cannot review, and an agent should not approve its own change.
+
+### Merging into a review ref: `leep_merge`
+
+`leep_merge` does what `leep merge main` followed by `leep land --ref
+REF` does, with no working copy. It reads the heads of `ref` and `from`,
+asks the server to merge them (`POST /v1/merge`), and lands the merge on
+`ref`. The merge has two parents, the review ref's head first, so the
+review ref's own changes stay the agent's and what came in from `from`
+stays others': nothing is copied in as the agent's work. When `ref` is
+below `from` it moves up to it (`fast_forward`), by a ref update that
+expects the head it read, never by a land, which would copy `from`'s
+changesets onto a ref that moved meanwhile; the server applies the ref's
+land policy and path scopes to that update as to a land. When `ref`
+already holds `from` nothing changes (`unchanged`). A clean merge and a
+fast-forward have no pre-flight check: everything in them came from the
+two heads, and nothing was written by the agent.
+
+A conflict lands nothing and answers a report shaped like
+`leep_commit_and_land`'s (`NOT MERGED` first), where `ours` is `ref` and
+`theirs` is `from`; conflicts over a moved file carry `start_from` and
+`add_edit_of` as there. At most 200 `clean_paths` are listed, with
+`clean_count` when there are more. `leep_resolve_and_land` with the
+report's `conflict_id` makes the merge of the same two heads with the
+resolutions and lands it; its pre-flight check looks only at the paths
+the agent resolved or added, not at what came in from `from`, so other
+agents' work on files `main` changed does not stop it. After an MCP
+server restart the conflict is not remembered: `leep_merge` again with
+the same arguments gives the same report and `conflict_id`.
+
+If the review ref moves between the merge and its land, the land refuses
+to replay a merge rather than flatten it: `leep_merge` reads the ref again
+and makes the merge on its new head, up to three times, and says so in
+`note`; a resolution whose ref moved since its report is refused, and
+`leep_merge` is called again. When the answer to a land is lost, the
+merge is looked for in the ref's history: there, it is `merged`; when
+the ref cannot be read, the answer says the outcome is not known, and
+the same call is safe to repeat. A `request_id` names one merge: used
+again for a merge of a newer `from`, the call merges nothing and says
+so. Where `ref` needs review, a merge refused for review is remembered
+while both heads stay the same, and the same call lands it once it is
+approved, as `leep_commit_and_land` does.
+
+`ref` may not be `main`: work reaches `main` by a land. Neither `ref` nor
+`from` may be a private review ref (a name under `private/`, ADR 0130):
+those are refused by name before anything is made, since a merge would
+copy their work to a ref others can read.
 
 ### Writing: `leep_commit_and_land`
 
