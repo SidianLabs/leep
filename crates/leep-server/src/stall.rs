@@ -30,7 +30,8 @@ const REPORTED_KEPT: usize = 16;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Late {
     /// The runtime was late and the thread was not: no worker ran the
-    /// runtime's clock while the process ran.
+    /// runtime's clock while the process ran. Every worker was held, or the
+    /// one driving timers and sockets was, while the others slept.
     Runtime,
     /// Both were late: the process or the machine was stopped.
     Process,
@@ -346,8 +347,8 @@ async fn report(stall: Stall) {
     let message = match stall.late {
         Late::Runtime => format!(
             "the async runtime stood still for {length:.1} s while a plain thread of the process \
-             ran: no worker ran its clock (every worker held by a task that does not yield, or \
-             by blocking work)"
+             ran: no worker ran its clock (every worker held, or one held while it drove \
+             timers and sockets and the others slept)"
         ),
         Late::Process => format!(
             "the whole process stood still for {length:.1} s, the async runtime and a plain \
