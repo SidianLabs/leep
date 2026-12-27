@@ -10,6 +10,17 @@
 //! command waits up to [`LOCK_WAIT_ENV`] seconds (default
 //! [`DEFAULT_WAIT`]) for it, then fails with the conflict exit code.
 //!
+//! **One write under the shared lock.** `status` marks the commits left
+//! behind that it found held (`commands::branch::left_for`) in
+//! `.leep/state.json`. Beside it can run only another `status` or a
+//! `diff`, never a command that holds the lock exclusive, so the state it
+//! writes is the one it read plus its marks. The write goes through
+//! [`crate::state::atomic_write`]: a temporary file named for the process,
+//! made new, then renamed over the state whole, which replaces it on
+//! Windows too (std opens files with delete sharing). Two such writes at
+//! once can lose one's marks, and the next look asks again. A write that
+//! fails is ignored, and the command says nothing and exits as it would.
+//!
 //! **Order.** The working copy lock is always taken before the cache lock
 //! ([`crate::cache`]): a command takes it before its first use of the
 //! cache, and `leep cache prune`, which holds the cache lock exclusive,

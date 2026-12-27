@@ -116,6 +116,13 @@ struct Report<'a> {
     /// when there are none, and in a full working copy.
     #[serde(skip_serializing_if = "Option::is_none")]
     untracked_outside: Option<Outside>,
+    /// The newest commit a switch or checkout here left behind for the
+    /// target ref that the ref does not hold, with how many more there
+    /// are (`leep branch --left` lists them). Absent when there is none,
+    /// when the server could not say within 1 s, and while a merge, pick,
+    /// restack, land resolution or bisect is open.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    left_behind: Option<super::branch::LeftFor>,
 }
 
 #[derive(Serialize)]
@@ -684,6 +691,15 @@ pub fn run(ctx: &Ctx) -> Result<i32> {
     let overlaps = review_overlaps(ctx);
     let outside = untracked_outside(ctx, if ctx.json { OUTSIDE_JSON } else { OUTSIDE_TEXT });
     let outside = (!outside.is_empty()).then_some(outside);
+    // Asks the server only when something was left behind for the target,
+    // and not while a merge, pick, restack, land resolution or bisect is
+    // open: `leep merge` would refuse then.
+    let busy = bisect.is_some() || ctx.refuse_in_progress().is_err();
+    let left_here = (!busy)
+        .then(|| {
+            super::branch::left_for(ctx, &ctx.wc.config.target_ref, None, ctx.wc.state.base, 1)
+        })
+        .flatten();
     if ctx.json {
         print_json(&Report {
             base: ctx.wc.state.base.map(|b| b.to_string()),
@@ -739,6 +755,7 @@ pub fn run(ctx: &Ctx) -> Result<i32> {
             review_overlaps_pending: overlaps.as_ref().is_some_and(|o| o.pending),
             review_overlaps: overlaps.map(|o| o.notices),
             untracked_outside: outside,
+            left_behind: left_here,
         })?;
         return Ok(0);
     }
@@ -793,6 +810,9 @@ pub fn run(ctx: &Ctx) -> Result<i32> {
     }
     if let Some(n) = trunk_ahead {
         outln!("{}", trunk_ahead_line(n));
+    }
+    if let Some(l) = &left_here {
+        outln!("{}", l.line(target, !st.entries.is_empty()));
     }
     let overlap_notices = overlaps.map(|o| o.notices).unwrap_or_default();
     for line in super::session::notice_lines(&overlap_notices) {
