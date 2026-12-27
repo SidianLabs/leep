@@ -2717,7 +2717,13 @@ when no worker runs it.
   or an answer from it. With four workers busy with other tasks and one
   held for 3 s, the tick was at most 2 ms late in 32 trials of 32.
 
-No stall line therefore does not prove that no request waited. The watch
+No stall line therefore does not prove that no request waited.
+
+A line is written by the runtime once a stall is over, so a runtime that
+never comes back writes none: a server held for good, or killed while it
+stood still, leaves nothing here. An outside check finds those: probe
+`/v1/health` (it is answered by the runtime) from another host or the
+supervisor, and alert or restart when it stops answering. The watch
 costs about 1 ms of CPU a second (0.1% of one core): an idle release
 server used 720 and 800 ms of CPU in 120 s with it, 620 and 620 ms without.
 Under load (8 clients reading `/v1/refs` for 30 s) no difference showed:
