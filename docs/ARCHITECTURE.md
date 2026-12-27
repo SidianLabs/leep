@@ -2068,7 +2068,8 @@ written into the budget. On pull requests and on each push to `main` a
 `perf` job runs the base's server (the merge base, or on `main` the head the push moved from) and
 the change's in turn on one runner and fails on counts
 (lands not admitted, 409s, CAS losses, shed reads, pool connections,
-statements per land) and on collapses of throughput or p99.
+statements per land) and on collapses of throughput or p99; a p99 alarm
+fails only if one more pair of runs confirms it.
 
 Observability: libraries emit `tracing` events and `metrics` facade calls
 (no-ops without a recorder); only `leep-server` installs a recorder and
