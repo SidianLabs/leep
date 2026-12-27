@@ -64,7 +64,12 @@ pub fn added_paths(plan: &Plan) -> Vec<String> {
 
 /// List the conflicts a plan wrote. `other` is the changeset whose side was
 /// not kept, so `leep cat` can show it.
-pub fn print_conflicts(plan: &Plan, other: ChangesetId, labels: &Labels) {
+pub fn print_conflicts(
+    wc: &crate::state::WorkCopy,
+    plan: &Plan,
+    other: ChangesetId,
+    labels: &Labels,
+) {
     use super::checkout::{conflict_line, followed_line, path_arg};
     for f in &plan.followed {
         outln!("{}", followed_line(f));
@@ -81,7 +86,9 @@ pub fn print_conflicts(plan: &Plan, other: ChangesetId, labels: &Labels) {
             "no text merge: kept your version; `leep cat {other} {arg}` shows the other side, \
              `leep restore --source {other} {arg}` takes it{where_}"
         );
-        let note = super::checkout::with_deleted_words(plan.sides.get(p), note);
+        let can_into =
+            super::checkout::into_works(wc, plan.sides.get(p), &[&plan.conflicts, &plan.unmerged]);
+        let note = super::checkout::with_deleted_words(plan.sides.get(p), p, can_into, note);
         outln!("{}", conflict_line(p, &note));
     }
 }

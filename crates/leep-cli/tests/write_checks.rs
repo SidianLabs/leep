@@ -1463,6 +1463,7 @@ fn restore_and_resolve_refuse_while_a_write_is_cut_off() {
             ours: false,
             theirs: false,
             discard_unkept: false,
+            into: None,
         },
     )
     .unwrap_err();

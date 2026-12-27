@@ -1479,6 +1479,7 @@ fn resolve_args(paths: &[&str], force: bool) -> ResolveArgs {
         ours: false,
         theirs: false,
         discard_unkept: false,
+        into: None,
     }
 }
 
@@ -1489,6 +1490,7 @@ fn side_args(paths: &[&str], ours: bool) -> ResolveArgs {
         ours,
         theirs: !ours,
         discard_unkept: false,
+        into: None,
     }
 }
 

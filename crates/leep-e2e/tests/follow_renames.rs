@@ -1,7 +1,8 @@
 //! A change made to a file that the other side moved unchanged follows the
 //! move, against the real server's rename detection (ADR 0147, step 2):
 //! the commit that ends the merge or the land records the change at the new
-//! path and nothing at the old one.
+//! path and nothing at the old one. A move with an edit is named, and
+//! `leep resolve --into` puts the change there.
 #![cfg(unix)]
 
 mod common;
@@ -130,4 +131,37 @@ fn a_land_records_the_change_at_the_new_path() {
     assert_eq!(s.cat(&a, "main", "g.txt").as_deref(), Some(EDITED));
     assert_eq!(s.cat(&a, "main", "f.txt"), None);
     assert_eq!(s.cat(&a, "main", "other.txt").as_deref(), Some("other\n"));
+}
+
+/// A move with an edit of its own is named (similar), not followed; the
+/// line names `leep resolve --into`, which merges both edits at the new
+/// path, and the land records them there.
+#[test]
+fn a_move_with_an_edit_is_resolved_into_the_new_path() {
+    let s = Setup::new();
+    let a = s.wc("a");
+    fs::rename(a.join("f.txt"), a.join("g.txt")).unwrap();
+    write(&a, "g.txt", &format!("zero\n{BODY}"));
+    s.client.ok(&a, &["commit", "-m", "move and edit f"]);
+    let b = s.wc("b");
+    write(&b, "f.txt", EDITED);
+    s.client.ok(&b, &["commit", "-m", "edit f"]);
+    s.client.ok(&b, &["land"]);
+
+    let out = s.client.run(&a, &["land"]);
+    assert_eq!(out.status.code(), Some(5), "{}", stderr(&out));
+    let all = format!("{}{}", String::from_utf8_lossy(&out.stdout), stderr(&out));
+    assert!(
+        all.contains("(`leep resolve --into g.txt f.txt` merges it there)"),
+        "{all}"
+    );
+    let v = s.client.json(&a, &["resolve", "--into", "g.txt", "f.txt"]);
+    assert_eq!(v["merged"], "clean", "{v}");
+    let both = format!("zero\n{EDITED}");
+    assert_eq!(fs::read_to_string(a.join("g.txt")).unwrap(), both);
+    assert!(!a.join("f.txt").exists());
+    s.client.ok(&a, &["commit", "-m", "move and edit f"]);
+    s.client.ok(&a, &["land"]);
+    assert_eq!(s.cat(&a, "main", "g.txt").as_deref(), Some(both.as_str()));
+    assert_eq!(s.cat(&a, "main", "f.txt"), None);
 }

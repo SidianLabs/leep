@@ -2716,6 +2716,35 @@ brought it back, plain `leep resolve PATH` takes it. A refusal marks none
 of the paths named in that call. `--force` does not get past it: it only
 lets markers through.
 
+`leep resolve --into TARGET PATH` puts such a change where the file went:
+it merges the file both sides started from, TARGET as it is on disk and
+the changed version (PATH as it is on disk, if anything is there) into
+TARGET, removes PATH and marks it resolved. The conflict line names the
+command when the server found where the file went (`leep resolve --into
+b.txt a.txt` merges it there), but TARGET may be any other file. Where
+TARGET still holds the file both started from, it takes the change whole;
+a clash leaves markers in TARGET, which is then a conflict of its own
+(`leep resolve TARGET` once they are gone, or `--ours`/`--theirs`), and
+the command exits 5. The file's kind (the executable bit, a link) merges
+the same way: a kind one side changed is kept, and two different changes
+are refused. A file that is not text is refused, as are a merge too large
+to make here, TARGET being PATH itself (also spelled otherwise, on a disk
+that ignores case), a missing file, an untracked file the ignore rules
+keep out, a file outside a sparse checkout's prefixes, a conflicted one,
+and a conflict an older leep recorded (it kept no base): write TARGET by
+hand, delete PATH and run `leep resolve --ours|--theirs PATH` (the side
+that deleted it) instead. The conflict line names `--into` only where
+it can work. Everything is fetched and read first; then a copy of what
+TARGET and PATH held is kept (`leep saved`, as for `--ours`/`--theirs`),
+and the command stops, writing nothing, if that copy is not what it read.
+`--discard-unkept` works as there. If PATH cannot be removed after TARGET
+was written, the error says so and how to finish. `--json` gives
+`{"resolved": [PATH], "into", "merged": "taken" | "clean" | "markers",
+"removed", "saved"?}`, with `conflicted_count` on exit 5. After `--into`,
+`merge --abort` puts back a TARGET the merge wrote or recorded as a
+conflict; a TARGET only your side had, merged cleanly, it keeps as your
+edit (`kept_paths`), and the copy `--into` kept holds what was there.
+
 Where one side moved the file unchanged and the other changed it, the
 change is followed: it is written at the new path and the old one is
 removed, so the move and the change both stand, and the path is no longer

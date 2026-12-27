@@ -180,6 +180,10 @@ pub struct DeletedConflict {
     /// The server's search for `renamed` did not finish.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unsearched: bool,
+    /// The file both sides started from, which `leep resolve --into`
+    /// merges with. Absent for a conflict an older leep recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<SideFile>,
 }
 
 /// A side of the conflict markers: `ours` is `<<<<<<<`, `theirs` is
@@ -1568,6 +1572,11 @@ mod tests {
                 also: 1,
             }),
             unsearched: false,
+            base: Some(SideFile {
+                content: Hash::of_blob(b"base\n"),
+                kind: FileKind::Regular,
+                size: 5,
+            }),
         }));
         let json = serde_json::to_string(&new).unwrap();
         assert!(
@@ -1575,6 +1584,7 @@ mod tests {
             "{json}"
         );
         assert!(!json.contains("unsearched"), "{json}");
+        assert!(json.contains(r#""base":{"content":"#), "{json}");
         let old: OlderSides = serde_json::from_str(&json).unwrap();
         assert_eq!(old.ours, new.ours);
         assert_eq!(old.theirs, new.theirs);
@@ -1601,8 +1611,12 @@ mod tests {
             kept: MarkerSide::Theirs,
             renamed: None,
             unsearched: true,
+            base: None,
         };
         let json = serde_json::to_string(&unsearched).unwrap();
         assert_eq!(json, r#"{"kept":"theirs","unsearched":true}"#);
+        // One recorded before `base` existed reads without it.
+        let read: DeletedConflict = serde_json::from_str(&json).unwrap();
+        assert_eq!(read, unsearched);
     }
 }

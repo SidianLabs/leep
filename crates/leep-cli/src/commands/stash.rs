@@ -288,7 +288,12 @@ fn apply(ctx: &mut Ctx, target: Option<&str>, pop: bool) -> Result<i32> {
         let note = format!(
             "no text merge: kept the stashed version; `leep cat @ {arg}` shows the other side{where_}"
         );
-        let note = super::checkout::with_deleted_words(plan.sides.get(p), note);
+        let can_into = super::checkout::into_works(
+            &ctx.wc,
+            plan.sides.get(p),
+            &[&plan.conflicts, &plan.unmerged],
+        );
+        let note = super::checkout::with_deleted_words(plan.sides.get(p), p, can_into, note);
         outln!("{}", conflict_line(p, &note));
     }
     if conflicted {
