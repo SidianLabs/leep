@@ -2667,16 +2667,16 @@ under a millisecond. Each stall of 1 s or more is one WARN line, written
 once it is over, and counted in `leep_stalls_total{late}`:
 
 ```text
-WARN leep_server::stall: the async runtime stood still for 1.5 s while a plain thread of the process ran: its workers were blocked (a task that does not yield, or blocking work on a worker) late="runtime" stall_s=1.487 runtime_late_s=1.487 thread_late_s=0.0 runtime_silent_seen_by_thread_s=1.471 resident_bytes=55484416 malloc_used_bytes=2211504 malloc_free_bytes=86352 last_malloc_info_ago_s=5.274 last_malloc_info_us=9
+WARN leep_server::stall: the async runtime stood still for 1.5 s while a plain thread of the process ran: no worker ran its clock (every worker held by a task that does not yield, or by blocking work) late="runtime" stall_s=1.487 runtime_late_s=1.487 thread_late_s=0.0 runtime_silent_seen_by_thread_s=1.471 resident_bytes=55484416 malloc_used_bytes=2211504 malloc_free_bytes=86352 last_malloc_info_ago_s=5.274 last_malloc_info_us=9
 ```
 
 Read `late` first:
 
 - `runtime`: the runtime was late and the plain thread was not, so the
-  process ran while the runtime's workers were blocked: a task that does
-  not yield, a blocking call on a worker, or a lock held across one.
-  `runtime_silent_seen_by_thread_s` is how long the thread saw the runtime
-  miss its ticks while it lasted.
+  process ran while no worker ran the runtime's clock: every worker was
+  held by a task that does not yield, a blocking call, or a lock waited
+  for on a worker. `runtime_silent_seen_by_thread_s` is how long the
+  thread saw the runtime miss its ticks while it lasted.
 - `process`: both were late, so the process as a whole was not running:
   stopped (`SIGSTOP`, a debugger), swapped out, or the machine or VM was
   paused. A VM its host paused looks the same, and so may a suspended
@@ -2693,7 +2693,20 @@ stall, and ended about when it did, held malloc's locks through it. The
 malloc figures and resident memory are known on Linux with glibc only, and
 left out elsewhere. A stall counts from the tick that was due, so it may
 have begun up to 100 ms earlier; the line comes about 300 ms after it ends,
-once the thread has had time to say whether it was late too. The watch
+once the other clock has had time to say whether it was late too, and the
+runtime's clock keeps ticking meanwhile, so a stall that follows at once
+is a line of its own. A late tick of the other clock that arrives after
+the line is counted as the same stall, not as a new one; when a stopped
+thread wakes that late, the line says `runtime` where it was `process`.
+
+What the runtime clock cannot see: it is one task, so it is late only when
+no worker runs it. On a server with several workers, one worker held by a
+long computation leaves the tick on time, while what waits on that worker
+stands still: tasks queued behind it, and requests that wait for a lock or
+an answer from it. In a test with four workers and one held for 3 s, the
+tick was at most 2 ms late in 32 trials. No stall line therefore does not
+prove that no request waited. The segment compactor holding one worker of
+eight for up to 60 s, while nothing answered, was such a case. The watch
 costs about 1 ms of CPU a second (0.1% of one core): an idle release
 server used 720 and 800 ms of CPU in 120 s with it, 620 and 620 ms without.
 Under load (8 clients reading `/v1/refs` for 30 s) no difference showed:
