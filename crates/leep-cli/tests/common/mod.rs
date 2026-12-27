@@ -198,6 +198,13 @@ pub struct Data {
     pub review_required: Option<bool>,
     /// Hold every review status this long, like a slow server.
     pub review_status_delay: Option<std::time::Duration>,
+    /// Changesets whose review status stays pending whatever their
+    /// reviews, like a path that waits for a second owner.
+    pub review_pending: HashSet<ChangesetId>,
+    /// A standing rejection by another reviewer, by changeset.
+    pub review_rejected_by: HashMap<ChangesetId, String>,
+    /// `refused` of these changesets' review status.
+    pub review_refused: HashMap<ChangesetId, String>,
     /// Review requests `GET /v1/review-requests` lists (by `changeset`
     /// only) and `GET /v1/review-requests/{id}` answers.
     pub review_requests: Vec<ReviewRequestEntry>,
@@ -332,6 +339,8 @@ pub struct Data {
     pub no_whoami: bool,
     /// Answer `GET /v1/merge-base` 500.
     pub fail_merge_base: bool,
+    /// Answer `GET /v1/changesets/{id}/review-status` 500.
+    pub fail_review_status: bool,
     /// Answer `GET /v1/file/{id}` 500.
     pub fail_file_reads: bool,
 }
@@ -1052,6 +1061,12 @@ async fn review_status(
         .parse()
         .map_err(|_| err(StatusCode::BAD_REQUEST, "bad id"))?;
     let d = s.lock().unwrap();
+    if d.fail_review_status {
+        return Err(err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "review status failed",
+        ));
+    }
     let cs = d
         .changesets
         .get(&id)
@@ -1063,11 +1078,18 @@ async fn review_status(
         .find(|(c, _)| *c == id)
         .map(|(_, v)| *v);
     let (owners, owners_files) = d.review_owners.clone();
-    let (rule, ok, no) = match last {
+    let (mut rule, ok, mut no) = match last {
         Some(Verdict::Approve) => ("owner", vec!["mock".to_string()], vec![]),
         Some(Verdict::Reject) => ("rejected", vec![], vec!["mock".to_string()]),
         _ => ("pending", vec![], vec![]),
     };
+    if let Some(by) = d.review_rejected_by.get(&id) {
+        rule = "rejected";
+        no.push(by.clone());
+    } else if d.review_pending.contains(&id) && rule == "owner" {
+        rule = "pending";
+    }
+    let refused = d.review_refused.get(&id).cloned();
     let paths: Vec<PathReview> = cs
         .changes
         .keys()
@@ -1090,10 +1112,10 @@ async fn review_status(
         review_required: d.review_required,
         changeset: id,
         target_ref: q.get("ref").cloned().unwrap_or_else(|| "main".into()),
-        approved: rule == "owner" || paths.is_empty(),
+        approved: refused.is_none() && (rule == "owner" || paths.is_empty()),
         paths,
         on_refs: on_refs(&d, id),
-        refused: None,
+        refused,
         origins: Vec::new(),
     }))
 }

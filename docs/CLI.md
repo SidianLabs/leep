@@ -790,9 +790,28 @@ since the land is refused until every one is
 changesets below it that a land onto REF adds: ID, ...` and `(N
 changesets below it already approved: ...)`. One the server refuses (your
 own change, say) is reported as `leep: could not approve ID: WHY`, and the
-command exits 1. With only the working copy's ref to go on, or more than
-64 changesets below, it approves `REV` alone and says why. `--tip-only`
-approves `REV` alone. `--json` adds `range: {approved, already, failed,
+command exits 1. With only the working copy's ref to go on (no `--ref`
+and no request; outside a working copy, `main`), it approves `REV` alone:
+that one changeset, not the branch. When a land of `REV` onto that ref
+would add changesets below it that are not approved, it says so. If `REV`
+itself is now approved, instead of `now approved for REF` it prints `ID
+itself is now approved for REF, not the changesets below it`; if it is
+not (a path waits for another owner), the usual `not yet approved for
+REF:` lines; if its status cannot be read, neither. Then `N changesets
+below it (or below ID) that a land onto REF adds are not approved: IDS`
+(five ids, then `(+N more)`), `leep review show ID --ref REF` to read
+them and `leep review approve ID --ref REF` to approve them too. Those no
+approval clears, one another reviewer rejected or one the ref refuses
+whatever its reviews, are left out of that and named on a line of their
+own: `N changesets below it ... stay blocked whatever is approved: ID
+(rejected by NAME), ID (refused: WHY)`. The look below, with the tip's
+own status, takes at most 4 seconds and does not wait out a busy server;
+if it fails or runs out, the approval stands and it says that they were
+not checked. Nothing is added on a ref that requires no review. `--json`
+adds `unapproved_below: {ref, changesets, count, blocked}` (`changesets`
+those an approval clears; `blocked` items `{changeset, rejected_by}` or
+`{changeset, refused}`), or `{ref, unchecked}` with why. With more than 64 changesets below, it
+approves `REV` alone and says why. `--tip-only` approves `REV` alone. `--json` adds `range: {approved, already, failed,
 skipped?}`. `reject` and `withdraw` act on `REV` alone: a rejected or
 unapproved top changeset already stops the land.
 
@@ -1813,9 +1832,21 @@ if no file differs.
   `landed` though nothing landed.
 - **Reviews of the branch count.** On a ref that requires reviews, the
   squash is approved when every changeset of the branch that it holds
-  would be, for that ref (`leep review approve` on the branch's head
-  approves them all): `review`, `approve`, `land --squash` needs no second
-  round (ADR 0129, amendment of 2026-12-20). The server checks this from
+  would be, for that ref (`leep review approve HEAD --ref REF`, or an
+  approval through a request, approves them all; without either it
+  approves the head alone): `review`, `approve`, `land --squash` needs no
+  second round (ADR 0129, amendment of 2026-12-20). When the squash is
+  refused for review and changesets of the branch are not approved, the
+  refusal also names them (five ids at most) and the two steps, since the
+  author cannot approve their own work: the author's `leep review
+  request HEAD --ref REF`, then a reviewer's `leep review approve HEAD
+  --ref REF`. Changesets no approval clears (rejected, or refused by the
+  ref whatever their reviews) are named apart, `stay blocked whatever is
+  approved`; the approval is then said to clear those named, and the
+  squash to land only once the blocked ones are cleared too. `--json` adds `branch_unapproved: {ref, branch, tip,
+  changesets, count, blocked}` to the error. When all of them are
+  approved, or they cannot be read within 4 seconds, the refusal is as
+  before. The server checks this from
   the squash claim below, so a squash sent without one, a branch of more
   than 64 changesets, a branch only partly approved, or a reject or
   withdrawal on the squash itself still needs the squash approved; the
