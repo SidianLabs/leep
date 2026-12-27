@@ -8,6 +8,8 @@
 
 use std::time::Duration;
 
+use crate::stall::TICK;
+
 /// A hold at least this long is logged and counted.
 pub const HELD: Duration = Duration::from_secs(1);
 
@@ -97,12 +99,25 @@ impl Holds {
         ended
     }
 
-    /// The thread's tick at `at` came `late`: the process (or the
-    /// machine) may have been stopped that long, and figures that did not
-    /// move while the thread did not run say nothing. So each hold in
-    /// progress is shortened by it, never past `at`: a stopped process gives
-    /// no hold, and a real one loses only the time in doubt.
+    /// The thread's tick at `at` came `late`. Late by a tick ([`TICK`]) or
+    /// more, the process (or the machine) may have been stopped that long,
+    /// and figures that did not move while the thread did not run say
+    /// nothing: each hold in progress is shortened by it, never past `at`,
+    /// so a stopped process gives no hold and a real one loses only the
+    /// time in doubt. Less is a busy machine waking the thread late, which
+    /// it does at every tick there; taken off, it made a 1.5 s hold under a
+    /// thread 60 ms late a tick look shorter than [`HELD`].
+    ///
+    /// What this gets wrong: a stop of the whole process shorter than a
+    /// tick cannot be told from a hold and counts as held (one that starts
+    /// and ends between two wakes makes no tick late at all). And a
+    /// machine that wakes the thread a tick or more late many times during
+    /// a hold still shortens it, so a hold just over a second can be
+    /// missed there.
     pub fn thread_late(&mut self, at: Duration, late: Duration) {
+        if late < TICK {
+            return;
+        }
         for worker in &mut self.workers {
             if let Some(since) = worker.since {
                 worker.since = Some((since + late).min(at));
@@ -211,6 +226,26 @@ mod tests {
         let hold = held_with_a_late_thread(1_650, 900, 150).unwrap();
         assert_eq!((hold.start, hold.end), (ms(150), ms(1_650)));
         assert_eq!(hold.length(), ms(1_500));
+    }
+
+    /// A busy machine wakes the watch thread a little late at every tick;
+    /// that is no stop of the process, and a hold keeps its length.
+    #[test]
+    fn a_thread_a_little_late_at_every_tick_keeps_the_hold() {
+        let mut h = Holds::new(1);
+        let mut ended = None;
+        let mut t = 0;
+        let mut tick = 0;
+        while t < 1_500 {
+            ended = ended.or(h.sample(ms(t), 0, f(2, 0)));
+            let late = 60 + (tick % 3) * 10;
+            tick += 1;
+            t += 100 + late;
+            h.thread_late(ms(t), ms(late));
+        }
+        let hold = ended.or(h.sample(ms(t), 0, f(2, t))).expect("a hold");
+        assert_eq!(hold.start, ms(0), "{hold:?}");
+        assert!(hold.length() >= ms(1_500), "{hold:?}");
     }
 
     #[test]
