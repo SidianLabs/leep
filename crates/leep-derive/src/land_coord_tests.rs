@@ -809,6 +809,10 @@ async fn leases_are_released_on_shutdown_and_when_idle() {
     };
     assert_eq!(land(a.clone(), "a1").await, "here");
     assert_eq!(land(b.clone(), "b1").await, "forwarded");
+    // The lease `b` read is forgotten once it can no longer be live.
+    assert_eq!(b.coord.leases_seen(), 1);
+    tokio::time::sleep(b.coord.config().ttl + b.coord.config().renew).await;
+    assert_eq!(b.coord.leases_seen(), 0);
     let t = Instant::now();
     a.coord.shutdown().await;
     // A server that gave its lease up never batches a land itself again; the

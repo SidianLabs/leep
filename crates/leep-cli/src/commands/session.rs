@@ -9,7 +9,8 @@
 
 use clap::{Args, Subcommand};
 use leep_core::api::{
-    DeclareSessionRequest, ReviewRefEntry, ReviewRefsResponse, SessionEntry, FEATURE_REVIEW_REFS,
+    DeclareSessionRequest, ReviewOutcome, ReviewRefEntry, ReviewRefsResponse, ReviewRequestEntry,
+    ReviewRequestState, SessionEntry, FEATURE_REVIEW_REFS,
 };
 use leep_core::outln;
 
@@ -616,26 +617,46 @@ pub fn who(r: &Remote, a: &WhoArgs, wc: Option<&WorkCopy>) -> Result<i32> {
         resp.sessions.truncate(shown);
         resp.next = None;
     }
+    // Work that landed on its review ref and waits for a reviewer: that
+    // land ended its session, so it is no longer live. Not with --quiet,
+    // which lists live sessions that went quiet. Asked beside the review
+    // refs, so the two bounds do not add up.
+    let waiting = (!a.quiet).then(|| waiting_review(r, a));
     let refs = review_refs(r, a);
+    let waiting = waiting.and_then(Waits::get).unwrap_or_default();
     if r.json {
-        match &refs {
-            Some(refs) => print_json(&WhoJson {
+        // `sessions` stays as the server sent it, for scripts that read it.
+        if refs.is_none() && waiting.list.is_empty() {
+            print_json(&resp)?;
+        } else {
+            let some = !waiting.list.is_empty();
+            print_json(&WhoJson {
                 sessions: &resp,
-                review_refs: refs,
-            })?,
-            None => print_json(&resp)?,
+                review_refs: refs.as_ref(),
+                waiting_review: some.then_some(&waiting.list),
+                waiting_review_cut: some && waiting.cut,
+            })?;
         }
         return Ok(0);
     }
+    // With --all a landed session is listed already: once, in its group.
+    // Only those the group prints leave the list; the rest it only counts.
+    let printed = &waiting.list[..waiting.list.len().min(WAITING_SHOWN)];
+    resp.sessions
+        .retain(|s| !printed.iter().any(|w| w.session.id == s.id));
     let refs = refs.filter(|f| !f.refs.is_empty() || f.cut > 0 || f.more > 0 || f.pending);
     let path = a.path.as_deref().unwrap_or_default();
     let mine = wc.map(|w| w.config.target_ref.as_str());
     let named = refs.as_ref().is_some_and(|f| !f.refs.is_empty());
+    let me = r.client.session();
     if resp.sessions.is_empty() && !named {
         if a.quiet {
             outln!("nobody went quiet there (no live session unheard from for 10 minutes)");
         } else {
             outln!("nobody is working there");
+        }
+        for line in waiting_lines(&waiting, me.as_deref(), now_secs()) {
+            outln!("{line}");
         }
         if let Some(refs) = refs {
             for line in review_ref_lines(&refs, path, mine, None, now_secs()) {
@@ -644,7 +665,6 @@ pub fn who(r: &Remote, a: &WhoArgs, wc: Option<&WorkCopy>) -> Result<i32> {
         }
         return Ok(0);
     }
-    let me = r.client.session();
     // My principal, when the list shows it: the principal of my own
     // session, or of every session with --mine.
     let my_principal = resp
@@ -683,6 +703,9 @@ pub fn who(r: &Remote, a: &WhoArgs, wc: Option<&WorkCopy>) -> Result<i32> {
     } else if let Some(n) = resp.next {
         outln!("(more: run again with -n larger, or use --json and `before={n}`)");
     }
+    for line in waiting_lines(&waiting, me.as_deref(), now) {
+        outln!("{line}");
+    }
     if let Some(refs) = refs {
         for line in review_ref_lines(&refs, path, mine, my_principal.as_deref(), now) {
             outln!("{line}");
@@ -697,7 +720,244 @@ pub fn who(r: &Remote, a: &WhoArgs, wc: Option<&WorkCopy>) -> Result<i32> {
 struct WhoJson<'a> {
     #[serde(flatten)]
     sessions: &'a leep_core::api::SessionsResponse,
-    review_refs: &'a ReviewRefsResponse,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    review_refs: Option<&'a ReviewRefsResponse>,
+    /// Sessions whose work landed on their review ref and waits for
+    /// review, when there are any and the server answered in time.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    waiting_review: Option<&'a Vec<Waiting>>,
+    /// Older landed sessions or open review requests were not looked at:
+    /// `waiting_review` may miss some.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    waiting_review_cut: bool,
+}
+
+/// A session that ended by landing on its review ref, and the open review
+/// request for what it landed.
+#[derive(serde::Serialize, Clone, Debug)]
+pub struct Waiting {
+    pub session: SessionEntry,
+    /// The newest open request for what it landed.
+    pub request: ReviewRequestEntry,
+    /// Other open requests for it, which may hold an approval.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub more_open: usize,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
+/// What [`waiting_review`] found.
+#[derive(Default)]
+struct Found {
+    list: Vec<Waiting>,
+    /// A full page of either read: older ones were not looked at.
+    cut: bool,
+}
+
+/// How long `who` waits for the sessions that wait for review; past it,
+/// it prints what it printed before.
+const WAITING_WITHIN: std::time::Duration = std::time::Duration::from_secs(2);
+/// Landed sessions looked at, the newest: the server's cap, as the
+/// reviews that waited longest are the ones to see.
+const WAITING_LOOKED: usize = 500;
+/// Open review requests looked at, the newest: one page.
+const WAITING_REQUESTS: usize = 500;
+/// Waiting sessions listed; the rest are counted.
+const WAITING_SHOWN: usize = 10;
+
+/// The sessions that landed on their review ref and wait for review, with
+/// the same path, task, principal and `--mine` filters as the list.
+/// Two reads (the landed sessions, then the open review requests, joined
+/// on the changeset the session landed), within [`WAITING_WITHIN`] and
+/// without waiting out a busy server. Started at once; an older server,
+/// an error or no answer in time makes [`Waits::get`] `None`, and `who`
+/// prints what it printed before.
+fn waiting_review(r: &Remote, a: &WhoArgs) -> Waits {
+    let client = r.client.clone().with_refusal_retries(false);
+    let mut landed: Vec<(&'static str, String)> = vec![("state", "landed".into())];
+    if let Some(p) = a.path.as_deref().filter(|p| !p.is_empty() && *p != ".") {
+        landed.push(("path", p.to_string()));
+    }
+    if let Some(t) = &a.task_key {
+        landed.push(("task", t.clone()));
+    }
+    if let Some(p) = &a.principal {
+        landed.push(("principal", p.clone()));
+    }
+    if a.mine {
+        landed.push(("mine", "true".into()));
+    }
+    landed.push(("limit", WAITING_LOOKED.to_string()));
+    let (tx, rx) = std::sync::mpsc::channel();
+    // Not waited for past the bound: it ends with the command.
+    std::thread::spawn(move || {
+        let found = (|| {
+            let page = client.sessions(&landed).ok()?;
+            let mut cut = page.next.is_some() || page.sessions.len() >= WAITING_LOOKED;
+            // An older server may not filter by state: only landed ones.
+            let sessions: Vec<SessionEntry> = page
+                .sessions
+                .into_iter()
+                .filter(|s| s.state == "landed")
+                .collect();
+            if sessions.is_empty() {
+                return Some(Found::default());
+            }
+            let requests = client
+                .review_requests(&[
+                    ("open", "true".into()),
+                    ("limit", WAITING_REQUESTS.to_string()),
+                ])
+                .ok()?;
+            cut |= requests.next.is_some() || requests.requests.len() >= WAITING_REQUESTS;
+            Some(Found {
+                list: join_waiting(sessions, &requests.requests),
+                cut,
+            })
+        })();
+        let _ = tx.send(found);
+    });
+    Waits {
+        rx,
+        until: std::time::Instant::now() + WAITING_WITHIN,
+    }
+}
+
+/// The lookup [`waiting_review`] started, answered by its deadline.
+struct Waits {
+    rx: std::sync::mpsc::Receiver<Option<Found>>,
+    until: std::time::Instant,
+}
+
+impl Waits {
+    fn get(self) -> Option<Found> {
+        let left = self
+            .until
+            .saturating_duration_since(std::time::Instant::now());
+        self.rx.recv_timeout(left).ok().flatten()
+    }
+}
+
+/// Each landed session whose landed changeset (or its head, when the land
+/// kept it) has an open review request, with the newest such request (by
+/// time, then id). The request's target does not matter: while it is open,
+/// the work waits.
+fn join_waiting(sessions: Vec<SessionEntry>, requests: &[ReviewRequestEntry]) -> Vec<Waiting> {
+    sessions
+        .into_iter()
+        .filter_map(|s| {
+            let ids = [s.landed_as, s.head];
+            let open: Vec<&ReviewRequestEntry> = requests
+                .iter()
+                .filter(|e| e.request.state == ReviewRequestState::Open)
+                .filter(|e| ids.contains(&Some(e.request.changeset)))
+                .collect();
+            let request = (*open
+                .iter()
+                .max_by_key(|e| (e.request.created, e.request.id))?)
+            .clone();
+            Some(Waiting {
+                session: s,
+                request,
+                more_open: open.len() - 1,
+            })
+        })
+        .collect()
+}
+
+/// The group of sessions waiting for review, after the live ones: each
+/// with the ref it landed on, the request, whom it asked and since when.
+/// Names, refs and titles are other agents' text: quoted or escaped.
+fn waiting_lines(found: &Found, me: Option<&str>, now: i64) -> Vec<String> {
+    let waiting = &found.list;
+    if waiting.is_empty() {
+        return Vec::new();
+    }
+    let mut out = vec![format!(
+        "waiting for review (landed, and the review request is open): {}{}",
+        if found.cut { "at least " } else { "" },
+        plural(waiting.len(), "session")
+    )];
+    for w in waiting.iter().take(WAITING_SHOWN) {
+        let s = &w.session;
+        let q = &w.request.request;
+        let mut lines = entry_lines_at(s, false, Some(now));
+        if me == Some(s.session.as_str()) {
+            lines[0].push_str("  (this session)");
+        }
+        let at = s
+            .ended
+            .map(|t| format!(" {}", ago(now, t)))
+            .unwrap_or_default();
+        // The ref the session was declared for, which need not be where
+        // it landed: named as what it is.
+        let landed = match s.landed_as {
+            Some(l) => format!("landed as {}{at}", short(l)),
+            None => format!("landed{at}"),
+        };
+        let place = match &s.target_ref {
+            Some(t) => format!("{landed} (its ref: {t:?})"),
+            None => landed,
+        };
+        let asked = match q.reviewers.as_slice() {
+            [] => "any reviewer".to_string(),
+            names => names
+                .iter()
+                .map(|n| format!("{n:?}"))
+                .collect::<Vec<_>>()
+                .join(", "),
+        };
+        let more = match w.more_open {
+            0 => String::new(),
+            1 => ", and 1 more open request for it".to_string(),
+            n => format!(", and {n} more open requests for it"),
+        };
+        lines.insert(
+            1,
+            format!(
+                "    {place}; waits for review #{} on {:?}, asked of {asked} {}{more}",
+                q.id,
+                q.target_ref,
+                ago(now, q.created)
+            ),
+        );
+        let named = |v: &[String]| {
+            v.iter()
+                .map(|n| format!("{n:?}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        match w.request.outcome() {
+            ReviewOutcome::Approved => lines.insert(
+                2,
+                format!(
+                    "    approved by {}; not landed on {:?} yet",
+                    named(&w.request.approved_by),
+                    q.target_ref
+                ),
+            ),
+            ReviewOutcome::Rejected => lines.insert(
+                2,
+                format!("    rejected by {}", named(&w.request.rejected_by)),
+            ),
+            _ => {}
+        }
+        out.extend(lines.iter().map(|l| one_line(l)));
+    }
+    if waiting.len() > WAITING_SHOWN {
+        out.push(format!(
+            "({} more waiting for review: `leep review inbox --open` lists the requests)",
+            waiting.len() - WAITING_SHOWN
+        ));
+    }
+    if found.cut {
+        out.push(format!(
+            "(older landed sessions or open review requests were not looked at: only the newest {WAITING_LOOKED} of each)"
+        ));
+    }
+    out
 }
 
 /// Review refs `leep who <path>` asks for: a few, the newest.
@@ -1985,6 +2245,113 @@ mod tests {
         assert!(
             head.ends_with("[idle] 1970-01-01 00:00:01 (seen 10m ago)"),
             "{head}"
+        );
+    }
+
+    fn cs(b: &[u8]) -> leep_core::ChangesetId {
+        leep_core::ChangesetId(leep_core::Hash::of_blob(b))
+    }
+
+    fn request(id: u64, changeset: &[u8], state: &str, created: i64) -> ReviewRequestEntry {
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "changeset": cs(changeset),
+            "target_ref": "main",
+            "requester": "agent",
+            "created": created,
+            "state": state,
+        }))
+        .unwrap()
+    }
+
+    /// A landed session waits on the newest open request for the changeset
+    /// it landed (or its head), by time and then id, with the other open
+    /// ones counted; closed requests and other changesets do not count,
+    /// and the request's target does not matter.
+    #[test]
+    fn join_waiting_takes_the_newest_open_request_for_the_landed_changeset() {
+        let landed = |id: u64, at: &[u8], on: &str| {
+            let mut s = entry(id, "agent", "k", "landed");
+            s.landed_as = Some(cs(at));
+            s.target_ref = Some(on.into());
+            s
+        };
+        let a = landed(1, b"a", "review/a");
+        let mut b = entry(2, "agent", "b", "landed");
+        b.head = Some(cs(b"b"));
+        let c = landed(3, b"c", "review/c");
+        // Declared for main, with an open request onto main: it waits.
+        let d = landed(4, b"d", "main");
+        let requests = [
+            request(10, b"a", "open", 5),
+            request(11, b"a", "open", 9),
+            request(16, b"a", "open", 9),
+            request(12, b"a", "withdrawn", 20),
+            request(13, b"b", "open", 7),
+            request(14, b"c", "landed", 8),
+            request(15, b"zzz", "open", 8),
+            request(17, b"d", "open", 8),
+        ];
+        let got = join_waiting(vec![a, b, c, d], &requests);
+        let ids: Vec<(u64, u64, usize)> = got
+            .iter()
+            .map(|w| (w.session.id, w.request.request.id, w.more_open))
+            .collect();
+        assert_eq!(ids, [(1, 16, 2), (2, 13, 0), (4, 17, 0)]);
+    }
+
+    /// Other agents' text is escaped on every line, whom it asked is
+    /// quoted, and past the shown rows the rest are counted.
+    #[test]
+    fn waiting_lines_escape_and_count() {
+        let mut s = entry(1, "agent\u{1b}[2J", "key\nx", "landed");
+        s.target_ref = Some("review/x\u{7}".into());
+        s.landed_as = Some(cs(b"landed"));
+        s.ended = Some(1_000);
+        let mut r = request(7, b"a", "open", 1_000);
+        r.request.reviewers = vec!["bob\u{1b}".into(), "carol".into()];
+        r.request.target_ref = "main\u{1b}".into();
+        let w = Waiting {
+            session: s,
+            request: r,
+            more_open: 0,
+        };
+        let mut many = Found {
+            list: vec![w; WAITING_SHOWN + 3],
+            cut: false,
+        };
+        many.list[0].more_open = 1;
+        let lines = waiting_lines(&many, Some("key\nx"), 1_120);
+        assert_eq!(
+            lines[0],
+            "waiting for review (landed, and the review request is open): 13 sessions"
+        );
+        assert!(lines[1].ends_with("(this session)"), "{lines:?}");
+        assert_eq!(
+            lines[2],
+            format!(
+                r#"    landed as {} 2m ago (its ref: "review/x\u{{7}}"); waits for review #7 on "main\u{{1b}}", asked of "bob\u{{1b}}", "carol" 2m ago, and 1 more open request for it"#,
+                short(cs(b"landed"))
+            )
+        );
+        for l in &lines {
+            assert!(!l.chars().any(char::is_control), "{l:?}");
+        }
+        assert_eq!(
+            lines.last().unwrap(),
+            "(3 more waiting for review: `leep review inbox --open` lists the requests)"
+        );
+        assert!(waiting_lines(&Found::default(), None, 0).is_empty());
+        // A full page of either read: a lower bound, and said so.
+        many.cut = true;
+        let lines = waiting_lines(&many, None, 1_120);
+        assert_eq!(
+            lines[0],
+            "waiting for review (landed, and the review request is open): at least 13 sessions"
+        );
+        assert_eq!(
+            lines.last().unwrap(),
+            "(older landed sessions or open review requests were not looked at: only the newest 500 of each)"
         );
     }
 }

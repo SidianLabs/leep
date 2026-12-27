@@ -113,14 +113,36 @@ tokio::task_local! {
     /// itself. A kind is listed once more for each derivation of it nested in
     /// another ([`nested`]). A task spawned without `wavefront::scoped` loses
     /// this, and would wait on the lock its own derivation holds.
-    static HELD: std::cell::RefCell<Vec<&'static str>>;
+    static HELD: std::cell::RefCell<Vec<Held>>;
+}
+
+/// A held derive lock, free once the derivation and every task of it that
+/// derives are gone. Tasks of a dropped derivation end in the background,
+/// and what they staged goes with them (author names marked as written,
+/// history nodes): the next derivation of the kind must neither rely on that
+/// nor lose what it staged to it. The task that writes staged rows holds no
+/// copy: its rows are forgotten before the lock goes, and what it may still
+/// store are the rows the next derivation writes too.
+type LockGuard = Arc<tokio::sync::OwnedMutexGuard<()>>;
+
+/// A kind this task derives.
+#[derive(Clone)]
+struct Held {
+    kind: &'static str,
+    /// Its lock, in the derivation that took it.
+    lock: Option<LockGuard>,
+}
+
+/// Whether this task is inside a derivation of `kind`.
+fn holds(kind: &str) -> bool {
+    depth(kind) > 0
 }
 
 /// How many derivations of `kind` this task is inside: 0 when it does not
 /// hold `kind`'s derive lock, 1 in the derivation that took it, one more
 /// for each [`nested`] in that one. Spawned wave tasks carry the count.
 pub(crate) fn depth(kind: &str) -> usize {
-    HELD.try_with(|h| h.borrow().iter().filter(|k| **k == kind).count())
+    HELD.try_with(|h| h.borrow().iter().filter(|k| k.kind == kind).count())
         .unwrap_or(0)
 }
 
@@ -128,7 +150,7 @@ pub(crate) fn depth(kind: &str) -> usize {
 /// lock, counted one deeper ([`depth`]).
 pub(crate) async fn nested<T>(kind: &'static str, work: impl std::future::Future<Output = T>) -> T {
     let mut kinds = HELD.try_with(|h| h.borrow().clone()).unwrap_or_default();
-    kinds.push(kind);
+    kinds.push(Held { kind, lock: None });
     HELD.scope(std::cell::RefCell::new(kinds), work).await
 }
 
@@ -158,27 +180,29 @@ pub async fn derive<K: DerivedKind>(repo: &Repo, id: ChangesetId) -> Result<Byte
         return Ok(v);
     }
     refuse_in_bounded_query(repo, K::NAME)?;
-    let held = HELD
-        .try_with(|h| h.borrow().contains(&K::NAME))
-        .unwrap_or(false);
-    if held {
+    if holds(K::NAME) {
         return derive_missing::<K>(repo, id).await;
     }
-    let lock = repo.derive_lock(K::NAME);
-    let _guard = lock.lock().await;
+    let lock = Arc::new(repo.derive_lock(K::NAME).lock_owned().await);
     if let Some(v) = staged_value(repo, K::NAME, id) {
         return Ok(v);
     }
     if let Some(v) = repo.meta().get_derived(K::NAME, &id.0).await? {
         return Ok(v);
     }
-    holding::<K, _>(derive_missing::<K>(repo, id)).await
+    holding::<K, _>(lock, derive_missing::<K>(repo, id)).await
 }
 
-/// Run `work` as the holder of `K`'s derive lock, which the caller took.
-async fn holding<K: DerivedKind, T>(work: impl std::future::Future<Output = T>) -> T {
+/// Run `work` as the holder of `lock`, `K`'s derive lock.
+async fn holding<K: DerivedKind, T>(
+    lock: LockGuard,
+    work: impl std::future::Future<Output = T>,
+) -> T {
     let mut kinds = HELD.try_with(|h| h.borrow().clone()).unwrap_or_default();
-    kinds.push(K::NAME);
+    kinds.push(Held {
+        kind: K::NAME,
+        lock: Some(lock),
+    });
     let reads = crate::ancestry::skiplist_reads_for(K::KEEP_SKIPLIST_READS);
     HELD.scope(
         std::cell::RefCell::new(kinds),
@@ -213,20 +237,18 @@ async fn derive_heads_with<K: DerivedKind>(
         return Ok((0, 0));
     }
     refuse_in_bounded_query(repo, K::NAME)?;
-    let held = HELD
-        .try_with(|h| h.borrow().contains(&K::NAME))
-        .unwrap_or(false);
-    if held {
+    if holds(K::NAME) {
         let (_, n) = derive_range::<K>(repo, &missing).await?;
         return Ok((missing.len(), n));
     }
-    let lock = repo.derive_lock(K::NAME);
-    let _guard = lock.lock().await;
+    let lock = Arc::new(repo.derive_lock(K::NAME).lock_owned().await);
     // Another derivation may have stored some while this one waited.
     let missing = missing_heads::<K>(repo, &missing).await?;
     let mut n = 0;
     if !missing.is_empty() {
-        n = holding::<K, _>(derive_range::<K>(repo, &missing)).await?.1;
+        n = holding::<K, _>(lock, derive_range::<K>(repo, &missing))
+            .await?
+            .1;
     }
     Ok((missing.len(), n))
 }
@@ -426,6 +448,8 @@ type StagedWrite = tokio::task::JoinHandle<Result<()>>;
 /// task, after its parents' values.
 struct DeriveWave<K: DerivedKind> {
     repo: Repo,
+    /// `K`'s derive lock, for the tasks.
+    lock: Option<LockGuard>,
     /// Values of finished changesets with children still to start, and how
     /// many: memory follows the width of history, not its length.
     computed: HashMap<u32, (Bytes, u32)>,
@@ -442,8 +466,14 @@ struct DeriveWave<K: DerivedKind> {
 
 impl<K: DerivedKind> DeriveWave<K> {
     fn new(repo: &Repo, dag: &wavefront::Dag) -> Self {
+        let lock = |h: &std::cell::RefCell<Vec<Held>>| {
+            let held = h.borrow();
+            let mut locks = held.iter().filter(|h| h.kind == K::NAME);
+            locks.find_map(|h| h.lock.clone())
+        };
         DeriveWave {
             repo: repo.clone(),
+            lock: HELD.try_with(lock).ok().flatten(),
             computed: HashMap::new(),
             pending: Vec::new(),
             since_write: 0,
@@ -456,20 +486,22 @@ impl<K: DerivedKind> DeriveWave<K> {
 
     /// Wait for the write in flight, then forget what it staged.
     async fn settle(&mut self) -> Result<()> {
-        let Some((handle, rows)) = self.writing.take() else {
+        let Some((handle, _)) = &mut self.writing else {
             return Ok(());
         };
-        let result = match handle.await {
+        // Taken only once it ended: dropped while it waits, `drop` needs it.
+        let ended = handle.await;
+        let (_, rows) = self.writing.take().expect("just awaited");
+        K::unstage(&self.repo, &rows);
+        forget_staged_values(&self.repo, K::NAME, &rows);
+        if !matches!(ended, Ok(Ok(()))) {
+            K::dropped(&self.repo, &rows);
+        }
+        match ended {
             Ok(r) => r,
             Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
             Err(e) => Err(Error::Other(format!("staged write failed: {e}"))),
-        };
-        K::unstage(&self.repo, &rows);
-        forget_staged_values(&self.repo, K::NAME, &rows);
-        if result.is_err() {
-            K::dropped(&self.repo, &rows);
         }
-        result
     }
 
     /// Hand the pending rows to a write, after the one in flight; with
@@ -533,10 +565,35 @@ impl<K: DerivedKind> Drop for DeriveWave<K> {
     }
 }
 
-/// What one task of a [`DeriveWave`] returns.
-struct Derived {
-    value: Bytes,
+/// What one task of a [`DeriveWave`] derives. Dropped before
+/// [`DeriveWave::finish`] takes it, in the task or after it, it forgets what
+/// the task staged.
+struct Derived<K: DerivedKind> {
+    repo: Repo,
+    id: ChangesetId,
+    value: Option<Bytes>,
     rows: Vec<DerivedRow>,
+    /// Given back after `drop`: a task's own copy goes when the task ends,
+    /// which is before a result nobody waits for is dropped.
+    _lock: Option<LockGuard>,
+    _kind: std::marker::PhantomData<fn() -> K>,
+}
+
+impl<K: DerivedKind> Drop for Derived<K> {
+    fn drop(&mut self) {
+        if !K::STAGED {
+            return;
+        }
+        let mut rows = std::mem::take(&mut self.rows);
+        // The value's own row, which stages nodes as the others do.
+        if let Some(value) = self.value.take() {
+            rows.push(DerivedRow::new(K::NAME, self.id.0, value));
+        }
+        if !rows.is_empty() {
+            K::unstage(&self.repo, &rows);
+            K::dropped(&self.repo, &rows);
+        }
+    }
 }
 
 /// The error for a parent the range walk left outside as derived whose
@@ -563,7 +620,7 @@ fn outside_parent_missing(kind: &str, parent: ChangesetId, child: ChangesetId) -
 
 #[async_trait]
 impl<K: DerivedKind> wavefront::Wave for DeriveWave<K> {
-    type Out = Derived;
+    type Out = Box<Derived<K>>;
 
     fn preparer(&self) -> wavefront::Preparer {
         Arc::new(|repo: Repo, window: wavefront::Window| {
@@ -580,7 +637,7 @@ impl<K: DerivedKind> wavefront::Wave for DeriveWave<K> {
         dag: &wavefront::Dag,
         i: usize,
         cs: Arc<Changeset>,
-    ) -> Result<BoxFuture<'static, Result<Derived>>> {
+    ) -> Result<BoxFuture<'static, Result<Box<Derived<K>>>>> {
         let mut known: Vec<Option<Bytes>> = Vec::with_capacity(cs.parents.len());
         for &p in dag.parents(i) {
             if p == wavefront::OUTSIDE {
@@ -594,9 +651,17 @@ impl<K: DerivedKind> wavefront::Wave for DeriveWave<K> {
                 self.computed.remove(&p);
             }
         }
-        let repo = self.repo.clone();
         let id = dag.id(i);
+        let mut out = Box::new(Derived {
+            repo: self.repo.clone(),
+            id,
+            value: None,
+            rows: Vec::new(),
+            _lock: self.lock.clone(),
+            _kind: std::marker::PhantomData,
+        });
         Ok(Box::pin(async move {
+            let Derived { repo, rows, .. } = &mut *out;
             let meta = repo.meta();
             let mut pv = Vec::with_capacity(known.len());
             for (p, v) in cs.parents.iter().zip(known) {
@@ -607,7 +672,7 @@ impl<K: DerivedKind> wavefront::Wave for DeriveWave<K> {
                             .get_derived(K::NAME, &p.0)
                             .await?
                             .ok_or_else(|| outside_parent_missing(K::NAME, *p, id))?;
-                        K::check_input(&repo, *p, &v).await?;
+                        K::check_input(repo, *p, &v).await?;
                         v
                     }
                 });
@@ -615,29 +680,28 @@ impl<K: DerivedKind> wavefront::Wave for DeriveWave<K> {
             let started = std::time::Instant::now();
             repo.derive_calls
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let mut rows = Vec::new();
             let value = if K::STAGED {
-                match K::derive_staged(&repo, id, &cs, &pv, &mut rows).await {
-                    Ok(v) => v,
-                    Err(e) => {
-                        K::unstage(&repo, &rows);
-                        K::dropped(&repo, &rows);
-                        return Err(e);
-                    }
-                }
+                K::derive_staged(repo, id, &cs, &pv, rows).await?
             } else {
-                let v = K::derive(&repo, id, &cs, &pv).await?;
+                let v = K::derive(repo, id, &cs, &pv).await?;
                 meta.put_derived(K::NAME, &id.0, v.clone()).await?;
                 v
             };
+            out.value = Some(value);
             record_derivation(K::NAME, started);
-            Ok(Derived { value, rows })
+            Ok(out)
         }))
     }
 
-    async fn finish(&mut self, dag: &wavefront::Dag, i: usize, out: Derived) -> Result<()> {
+    async fn finish(
+        &mut self,
+        dag: &wavefront::Dag,
+        i: usize,
+        mut out: Box<Derived<K>>,
+    ) -> Result<()> {
         let id = dag.id(i);
-        let Derived { value, mut rows } = out;
+        let value = out.value.take().expect("set when the task ends");
+        let mut rows = std::mem::take(&mut out.rows);
         if K::STAGED {
             self.repo
                 .staged_values
@@ -660,11 +724,6 @@ impl<K: DerivedKind> wavefront::Wave for DeriveWave<K> {
             self.last = Some(value);
         }
         Ok(())
-    }
-
-    fn discard(&mut self, out: Derived) {
-        K::unstage(&self.repo, &out.rows);
-        K::dropped(&self.repo, &out.rows);
     }
 }
 

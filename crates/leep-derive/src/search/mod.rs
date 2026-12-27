@@ -16,6 +16,7 @@ pub(crate) mod index;
 #[doc(hidden)]
 pub mod plan;
 pub mod retention;
+pub(crate) mod tree_reads;
 pub mod trigram;
 
 #[cfg(test)]
