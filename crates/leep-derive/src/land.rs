@@ -1152,6 +1152,7 @@ impl Repo {
                 .fork;
             Ok(Merged {
                 base: self.tree_or_empty(fork).await?,
+                base_at: fork,
                 ours: Side {
                     tree: self.root_tree(onto).await?,
                     at: onto,
