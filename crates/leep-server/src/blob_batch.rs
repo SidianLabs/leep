@@ -1,6 +1,8 @@
 //! The answer to `POST /v1/blobs/batch` (ADR 0111), with its blobs as zstd
 //! frames when the client asked for them (ADR 0148), and the cache of what
-//! blobs pack to, so the clones of one tree compress it once.
+//! blobs pack to, so clones after the first take a tree's frames from it.
+//! Clones that start at the same moment may each compress a miss: there is
+//! no waiting for work in flight.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -8,7 +10,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use leep_core::blob_batch::{pack, Encoder, ZSTD_MIN_LEN};
+use leep_core::blob_batch::{Encoder, Packer, ZSTD_MIN_LEN};
 use leep_core::{Error, Hash, Result};
 use leep_derive::Repo;
 use tokio::sync::Semaphore;
@@ -136,6 +138,9 @@ impl FrameCache {
                 let Some((&tick, &(old, used))) = lru.order.first_key_value() else {
                     break;
                 };
+                // The idle entries already pushed out stay out even when
+                // this stops the loop and the new entry is not kept: they
+                // were past the keep time, the next to go either way.
                 if now.saturating_duration_since(used) < self.keep {
                     break;
                 }
@@ -232,13 +237,12 @@ pub(crate) async fn answer(
                     .collect();
                 let made = tokio::task::spawn_blocking(move || {
                     let _permit = permit;
+                    let mut packer = Packer::new();
                     blobs
                         .iter()
                         .map(|b| {
-                            pack(b).map(|mut f| {
-                                f.shrink_to_fit();
-                                Bytes::from(f)
-                            })
+                            let p = packer.as_mut()?;
+                            p.pack(b).map(Bytes::copy_from_slice)
                         })
                         .collect::<Vec<_>>()
                 })

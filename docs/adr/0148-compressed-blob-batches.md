@@ -217,7 +217,10 @@ tried again. Blobs under the 128-byte minimum get no entry.
   every check of a read still runs. A blob that is gone, or that may not be
   read, is never answered from the cache.
 - A hit needs no compression permit. Only misses are compressed, under a
-  permit as in step 1, and kept.
+  permit as in step 1, and kept. A miss is compressed by whoever asks:
+  clones that start together on a cold cache may each compress the same
+  blobs. Clones after the first take them from the cache. We did not add a
+  wait for work in flight.
 - An entry is charged its frame plus 160 bytes for its key and slots, so
   many stays-raw entries are bounded too. A frame over an eighth of the
   cache is not kept.
@@ -226,7 +229,9 @@ tried again. Blobs under the 128-byte minimum get no entry.
   With a plain LRU, a tree that packs to more than the cache is read in the
   same order by every clone, and each clone pushes out what the next one
   reads first: no hits at all. With the 5-minute rule the cache keeps the
-  part it holds.
+  part it holds. Its limit: while one tree that fills the cache is cloned
+  at least every 5 minutes, another tree gets no room. The misses counter
+  shows it, and a larger cache is the answer.
 - Frames are handed out as `Bytes`. The lock is never held while a frame
   is made or copied.
 
@@ -246,8 +251,28 @@ deriving the new ref's indexes (8.4 s); the 44 MiB runs show what a first
 clone costs.
 
 Clone wall time was 3.9 to 4.2 s with a warm cache, against 4.4 s with it
-off. The server's resident memory after the 8 clients was 1,008 MB with the
-cache full, and 747 MB with it off.
+off.
+
+What a full cache costs in resident memory, measured in a fresh server for
+each case (glibc malloc, with the server's trim at its 64 MiB default), with
+86.0 MB in the cache:
+
+| B | cache full | cache off | difference |
+|---|---|---|---|
+| 15 s after a warm clone, frames copied at their size | 467–471 MB | 386 MB (b) | about 85 MB |
+| the same, frames shrunk in place (the first version) | 484–504 MB | 389–399 MB | 95–105 MB |
+| idle 1 to 3 minutes after the 8 clients | 490–517 MB | 396–437 MB | 60–117 MB |
+
+(b) A second run gave 414 MB, but that server was the first after the load
+and also derived the new ref's indexes.
+
+Straight after the 8 clients the server is at 0.7 to 0.85 GB with the cache
+off and 0.9 to 1.15 GB with it on: that is the answers in flight, and it is
+gone within a minute. A first measurement taken at that moment (1,008
+against 747 MB) compared that, not the cache. A full cache costs about 1 to 1.35 times what it holds, so
+about 170 MB at the 128 MiB default. Each packing task compresses into one
+scratch buffer with one zstd context, and copies the frame out at its exact
+size, so no kept frame sits in an allocation sized for the raw blob.
 ## Not chosen
 - **One zstd stream for each answer.** It is 15 to 30% smaller than a frame
   per blob (B at L3: 65 against 90 MB). But it cannot reuse stored frames
@@ -272,8 +297,9 @@ cache full, and 747 MB with it off.
   raw records when they are busy. Under 8 clients at once and no frame
   cache, more than half the answers went raw.
 - With the frame cache, a tree is compressed once per server process while
-  it fits: later clones cost about the server CPU of before step 1, and 8
+  it fits (clones that start at the same moment may each compress it): later clones cost about the server CPU of before step 1, and 8
   clients at once all get packed answers. It holds up to
-  `--batch-frame-cache-bytes` (128 MiB) more memory per process.
+  `--batch-frame-cache-bytes` (128 MiB) in the cache, and about 1.35 times
+  that resident when full (about 170 MB).
 - Uploads are still raw. Compressing them, and storing the client's frames
   as they are, would need its own ADR.

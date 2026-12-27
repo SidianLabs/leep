@@ -1451,8 +1451,8 @@ features read from the `Leep-Features` header of an earlier answer, ADR
 rather than one per file. A server that also lists `blob-batch-zstd` is
 asked for zstd records, and sends each blob that shrinks as its own level-1
 frame, compressed on the fly under a semaphore of half its cores, raw when
-that is busy, and kept in a bounded cache of frames by blob hash, so the
-clones of one tree compress it once
+that is busy, and kept in a bounded cache of frames by blob hash, so
+clones after the first take a tree's frames from it
 ([ADR 0148](adr/0148-compressed-blob-batches.md)); the client
 unpacks each one within its stated length. The client verifies each blob
 against its hash and

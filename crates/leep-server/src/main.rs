@@ -102,9 +102,9 @@ struct Args {
     #[arg(long, default_value_t = 256 * 1024 * 1024)]
     cache_bytes: usize,
     /// Bytes of zstd frames kept in memory for blob batches (ADR 0148), so
-    /// the clones of one tree compress it once. Least recently used first,
-    /// but entries used in the last 5 minutes stay; a frame over an eighth
-    /// of it is not kept. 0 turns it off.
+    /// clones after the first are not compressed again. Least recently
+    /// used first, but entries used in the last 5 minutes stay; a frame
+    /// over an eighth of it is not kept. 0 turns it off.
     #[arg(
         long,
         env = "LEEP_BATCH_FRAME_CACHE_BYTES",
