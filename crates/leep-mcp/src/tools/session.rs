@@ -8,7 +8,9 @@
 //! instructions (design F.2). Nothing in a tool description or a
 //! server-written hint quotes them.
 
-use leep_cli::commands::session::{start_waiting, Found, WaitingFilter, WAITING_SHOWN};
+use leep_cli::commands::session::{
+    start_waiting, waiting_failed_line, Found, Looked, WaitingFilter, WAITING_SHOWN,
+};
 use leep_core::api::{DeclareSessionRequest, Notice, SessionEntry, SessionsResponse};
 use leep_core::review_request::ReviewOutcome;
 use serde::Deserialize;
@@ -521,7 +523,11 @@ impl Server {
         }
         q.push(("limit", a.limit.unwrap_or(20).clamp(1, 200).to_string()));
         let resp: SessionsResponse = self.client.sessions(&q).map_err(sessions_off)?;
-        let found = waits.get().unwrap_or_default();
+        let (found, failed) = match waits.get() {
+            Looked::Found(found) => (found, None),
+            Looked::NotKept => (Found::default(), None),
+            Looked::Failed(why) => (Found::default(), Some(why)),
+        };
         let me = self.agent_session().map(|k| (self.principal(), k));
         let me = me.as_ref().map(|(p, k)| (p.as_str(), k.as_str()));
         let shown = &found.list[..found.list.len().min(WAITING_SHOWN)];
@@ -531,8 +537,10 @@ impl Server {
             .iter()
             .filter(|s| !shown.iter().any(|w| w.session.id == s.id))
             .collect();
-        let mut text = if listed.is_empty() {
+        let mut text = if listed.is_empty() && shown.is_empty() {
             "No session works there.".to_string()
+        } else if listed.is_empty() {
+            "No live session works there.".to_string()
         } else {
             format!("{} session(s):", listed.len())
         };
@@ -541,6 +549,9 @@ impl Server {
         }
         for line in waiting_lines(&found, me) {
             text.push_str(&format!("\n{line}"));
+        }
+        if let Some(why) = &failed {
+            text.push_str(&format!("\n({})", waiting_failed_line(why)));
         }
         let rows: Vec<SessionEntry> = listed
             .into_iter()
@@ -555,7 +566,12 @@ impl Server {
             v["waiting_review"] =
                 serde_json::to_value(shown).map_err(|e| ToolError(e.to_string()))?;
             v["waiting_review_more"] = json!(found.list.len() - shown.len());
+        }
+        if !found.list.is_empty() || found.cut {
             v["waiting_review_cut"] = json!(found.cut);
+        }
+        if let Some(why) = failed {
+            v["waiting_review_failed"] = json!(why);
         }
         Ok(ToolOutput {
             text,
@@ -572,6 +588,9 @@ impl Server {
 /// [`WAITING_SHOWN`], with what was left out.
 fn waiting_lines(found: &Found, me: Option<(&str, &str)>) -> Vec<String> {
     if found.list.is_empty() {
+        if found.cut {
+            return vec!["(none found waiting for review, but older landed sessions or open review requests were not looked at)".to_string()];
+        }
         return Vec::new();
     }
     let mut out = vec![format!(

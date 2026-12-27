@@ -91,6 +91,8 @@ fn who_lists_waiting_work_until_its_request_lands_or_closes() {
     };
     let who = waiting(&one, 2);
     let t = text(&who);
+    // Every session ended with its land: none is live, two wait.
+    assert!(t.starts_with("No live session works there."), "{t}");
     let (outside, fenced) = t.split_once(leep_mcp::tools::UNTRUSTED_NOTE).unwrap();
     assert!(
         outside.contains("2 sessions landed on its review ref and waits for review"),

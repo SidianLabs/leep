@@ -634,10 +634,17 @@ pub fn who(r: &Remote, a: &WhoArgs, wc: Option<&WorkCopy>) -> Result<i32> {
         )
     });
     let refs = review_refs(r, a);
-    let waiting = waiting.and_then(Waits::get).unwrap_or_default();
+    let waiting = match waiting.map(Waits::get) {
+        Some(Looked::Found(found)) => found,
+        Some(Looked::Failed(why)) => {
+            eprintln!("note: {}", waiting_failed_line(&why));
+            Found::default()
+        }
+        Some(Looked::NotKept) | None => Found::default(),
+    };
     if r.json {
         // `sessions` stays as the server sent it, for scripts that read it.
-        if refs.is_none() && waiting.list.is_empty() {
+        if refs.is_none() && waiting.list.is_empty() && !waiting.cut {
             print_json(&resp)?;
         } else {
             let some = !waiting.list.is_empty();
@@ -645,7 +652,7 @@ pub fn who(r: &Remote, a: &WhoArgs, wc: Option<&WorkCopy>) -> Result<i32> {
                 sessions: &resp,
                 review_refs: refs.as_ref(),
                 waiting_review: some.then_some(&waiting.list),
-                waiting_review_cut: some && waiting.cut,
+                waiting_review_cut: waiting.cut,
             })?;
         }
         return Ok(0);
@@ -759,6 +766,25 @@ fn is_zero(n: &usize) -> bool {
     *n == 0
 }
 
+/// What [`Waits::get`] answers.
+#[derive(Debug)]
+pub enum Looked {
+    Found(Found),
+    /// The server keeps no review requests: there is nothing to look up.
+    NotKept,
+    /// The lookup failed, was refused or did not answer in time, so work
+    /// may wait for review unseen; why, in a few words.
+    Failed(String),
+}
+
+/// The line that says the lookup did not answer, for `why`.
+pub fn waiting_failed_line(why: &str) -> String {
+    format!(
+        "finished work waiting for review could not be looked up ({})",
+        one_line(why)
+    )
+}
+
 /// What [`start_waiting`] found.
 #[derive(Default, Debug)]
 pub struct Found {
@@ -792,9 +818,9 @@ pub struct WaitingFilter {
 /// the same path, task, principal and `--mine` filters as the list.
 /// Two reads (the landed sessions, then the open review requests, joined
 /// on the changeset the session landed), within [`WAITING_WITHIN`] and
-/// without waiting out a busy server. Started at once; an older server,
-/// an error or no answer in time makes [`Waits::get`] `None`, and `who`
-/// prints what it printed before.
+/// without waiting out a busy server. Started at once; [`Waits::get`]
+/// tells an older server, which keeps no review requests, from a lookup
+/// that failed or did not answer in time.
 /// `leep who` and the MCP server's `leep_who` both call it.
 pub fn start_waiting(client: &Client, f: WaitingFilter) -> Waits {
     let client = client.clone().with_refusal_retries(false);
@@ -815,8 +841,11 @@ pub fn start_waiting(client: &Client, f: WaitingFilter) -> Waits {
     let (tx, rx) = std::sync::mpsc::channel();
     // Not waited for past the bound: it ends with the command.
     std::thread::spawn(move || {
-        let found = (|| {
-            let page = client.sessions(&landed).ok()?;
+        let looked = (|| {
+            let page = match client.sessions(&landed) {
+                Ok(p) => p,
+                Err(e) => return not_looked(e),
+            };
             let mut cut = page.next.is_some() || page.sessions.len() >= WAITING_LOOKED;
             // An older server may not filter by state: only landed ones.
             let sessions: Vec<SessionEntry> = page
@@ -825,21 +854,22 @@ pub fn start_waiting(client: &Client, f: WaitingFilter) -> Waits {
                 .filter(|s| s.state == "landed")
                 .collect();
             if sessions.is_empty() {
-                return Some(Found::default());
+                return Looked::Found(Found { list: vec![], cut });
             }
-            let requests = client
-                .review_requests(&[
-                    ("open", "true".into()),
-                    ("limit", WAITING_REQUESTS.to_string()),
-                ])
-                .ok()?;
+            let requests = match client.review_requests(&[
+                ("open", "true".into()),
+                ("limit", WAITING_REQUESTS.to_string()),
+            ]) {
+                Ok(r) => r,
+                Err(e) => return not_looked(e),
+            };
             cut |= requests.next.is_some() || requests.requests.len() >= WAITING_REQUESTS;
-            Some(Found {
+            Looked::Found(Found {
                 list: join_waiting(sessions, &requests.requests),
                 cut,
             })
         })();
-        let _ = tx.send(found);
+        let _ = tx.send(looked);
     });
     Waits {
         rx,
@@ -847,19 +877,37 @@ pub fn start_waiting(client: &Client, f: WaitingFilter) -> Waits {
     }
 }
 
+/// A read the lookup could not make: a route an older server lacks
+/// (404) means there is nothing to look up.
+fn not_looked(e: CliError) -> Looked {
+    if e.kind() == ErrorKind::NotFound {
+        Looked::NotKept
+    } else {
+        Looked::Failed(e.message().to_string())
+    }
+}
+
 /// The lookup [`start_waiting`] started, answered by its deadline.
 pub struct Waits {
-    rx: std::sync::mpsc::Receiver<Option<Found>>,
+    rx: std::sync::mpsc::Receiver<Looked>,
     until: std::time::Instant,
 }
 
 impl Waits {
-    /// `None` for an older server, an error, or no answer in time.
-    pub fn get(self) -> Option<Found> {
+    /// What the lookup found, or why it found nothing.
+    pub fn get(self) -> Looked {
         let left = self
             .until
             .saturating_duration_since(std::time::Instant::now());
-        self.rx.recv_timeout(left).ok().flatten()
+        match self.rx.recv_timeout(left) {
+            Ok(looked) => looked,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                Looked::Failed(format!("no answer within {} s", WAITING_WITHIN.as_secs()))
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                Looked::Failed("the lookup stopped".into())
+            }
+        }
     }
 }
 
@@ -896,6 +944,11 @@ fn join_waiting(sessions: Vec<SessionEntry>, requests: &[ReviewRequestEntry]) ->
 fn waiting_lines(found: &Found, me: Option<&str>, now: i64) -> Vec<String> {
     let waiting = &found.list;
     if waiting.is_empty() {
+        if found.cut {
+            return vec![format!(
+                "(none found waiting for review, but older landed sessions or open review requests were not looked at: only the newest {WAITING_LOOKED} of each)"
+            )];
+        }
         return Vec::new();
     }
     let mut out = vec![format!(
@@ -2365,6 +2418,15 @@ mod tests {
             "(3 more waiting for review: `leep review inbox --open` lists the requests)"
         );
         assert!(waiting_lines(&Found::default(), None, 0).is_empty());
+        // None found in a page cut short: said, not left out.
+        let cut = Found {
+            list: vec![],
+            cut: true,
+        };
+        assert_eq!(
+            waiting_lines(&cut, None, 0),
+            [format!("(none found waiting for review, but older landed sessions or open review requests were not looked at: only the newest {WAITING_LOOKED} of each)")]
+        );
         // A full page of either read: a lower bound, and said so.
         many.cut = true;
         let lines = waiting_lines(&many, None, 1_120);
