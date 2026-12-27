@@ -424,6 +424,7 @@ impl Staging {
     /// The staging below counts as staged too: its batch may not land.
     pub(crate) fn retain_stored(&self, origins: &mut crate::land_damaged_origin::Origins) {
         origins.retain(|id, _| !self.staged_origin(id));
+        origins.window = Default::default();
     }
 
     /// Copies of the blobs among `hashes` that this attempt staged; blobs a

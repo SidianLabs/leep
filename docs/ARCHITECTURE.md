@@ -970,7 +970,9 @@ the same transaction as the single ref update. Batching is what removed the
 cost of contention: lands on one ref in one process never race the CAS (they
 were serialized by a per-ref lock before), but each paid a ref read, a commit
 and a landed-copy scan as long as the number of agents ahead of it; a batch
-pays the read and commit once and its scans share the rows they read.
+pays the read and commit once and its scans share the rows they read, and
+where the head's line has no merge the lands of a batch share one window on
+it instead of walking it each (`land_window.rs`, ADR 0152).
 Batches overlap ([ADR 0072](adr/0072-pipelined-land-batches.md)): while
 one batch stores its writes and swaps the ref (a pack fsync and a
 Postgres transaction, about half of a batch's time under load), the leader
@@ -1546,7 +1548,11 @@ first by (generation, id) with the side or sides that reach them and stops at
 the first one both reach, or when either side runs out; parents and
 generations come from `Repo`'s ancestry cache or are read ahead in batches as
 the log walk does (ADR 0030). `is_ancestor` rides the skiplist and falls back
-to the same walk.
+to the same walk, but only below the newest merge on the descendant's
+first-parent chain (`last_merge-v1`), and not at all when that merge is at or
+below the ancestor's generation: above it there is only the chain the
+skiplist already answered for
+([ADR 0152](adr/0152-lands-far-behind-their-head.md)).
 
 **Git mirror** (`leep-git mirror run`, [ADR 0046](adr/0046-live-git-mirror.md)).
 A daemon outside the server, one per git remote, on the `/v1` API and the
@@ -2037,7 +2043,7 @@ except where noted.
 |---|---|---|---|
 | `MemoryMetaStore`, `MemoryBlobStore` | One call, under a lock; a ref and its log entry share the lock | Not durable | Cannot happen |
 | SQLite (WAL, synchronous FULL) | One transaction per call, which plain upserts that wait together share (ADR 0151); `cas_ref_logged` changes the ref and appends its log entry in one | The open transaction rolls back (the next writer sees nothing of it); a committed one is durable | Only when the error is raised while `COMMIT` is in flight; the caller must treat any `cas_ref` error as unknown |
-| Postgres | Same, one transaction per call, plus an advisory lock for log order | The server drops the connection, Postgres rolls the transaction back; committed work stays | Connection lost after `COMMIT` was sent: the commit may have applied |
+| Postgres | Same, one transaction per call, plus an advisory lock for log order | Killed: the connection ends and Postgres rolls the transaction back. Cancelled: the call's transaction is rolled back before its connection is used again (`leep-meta/src/transaction.rs`), unless its `COMMIT` was already sent; then it may have applied. Committed work stays | Connection lost after `COMMIT` was sent: the commit may have applied |
 | Filesystem blobs | Write a temp file, fsync it (or, for puts that arrive together, one `syncfs` for the batch, ADR 0076), rename it into place. The shard directory (and the root, for a shard this process has not synced it for) is synced by a later flush that covers the blob: every changeset write first flushes the nodes it wrote and the contents it references, and a backup flushes everything (ADR 0044, ADR 0048) | A blob is never visible partly written; a crash before the rename leaves a `.tmp-*` file that is never listed, read or counted as the blob and never removed (safe to delete when older than the request timeout). A power loss can drop a blob whose put was answered but that no stored changeset names yet; never one a stored changeset names | A put that errors after the rename leaves a whole blob; repeating it is a no-op |
 | Filesystem packs | A pack is published by renaming its fsynced index into place after its fsynced pack file, fsyncing `packs/` after each; a delete of a packed object is one fsynced tombstone line | Nothing partial is ever read: an unpublished pack has no index, and a torn tombstone line is ignored, then cut off under the lock by the next append so it cannot swallow that append's first line. Loose copies and replaced packs are deleted only after the fence, so a reader that listed the old layout still finds every object | A delete that errors after its tombstone was written has deleted; repeating it is a no-op |
 | Object store (S3) | One PUT | No partial objects | Same as above |
@@ -2457,6 +2463,11 @@ a second kind of mutable state beside refs, behind its own trait,
   sessions with a path equal to X, a directory above it, or below it: one
   range scan plus a probe per ancestor. Also by task key, principal, key and
   state. CLI `leep who`, MCP `leep_who`.
+  `leep who` also lists sessions that landed and wait for review, joined
+  in the client: the newest 500 landed sessions, then the open review
+  requests, matched on the changeset the session landed, whatever ref the
+  request is onto.
+  Within 2 s, and left out on any failure, so the server is unchanged.
 - **Untrusted text.** Titles and approaches are other agents' words, kept
   in an `untrusted` object on the wire and fenced in MCP results under a
   line saying they are data, not instructions.

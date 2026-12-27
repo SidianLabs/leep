@@ -13,6 +13,7 @@ use leep_core::{Error, Result};
 use sqlx::{PgPool, Row, SqlitePool};
 
 use crate::storage;
+use crate::transaction::begin;
 
 /// The schema version that added the table.
 pub(crate) const IDENTITIES_SCHEMA_VERSION: i64 = 12;
@@ -179,6 +180,7 @@ impl IdentityStore for SqliteIdentityStore {
         let _turn = self.writer.turn().await?;
         // A transaction of sqlx's, which rolls back when it is dropped: a
         // caller may go away, or the commit fail, at any step.
+        #[allow(clippy::disallowed_methods)] // SQLite's own begin (transaction.rs)
         let mut tx = self
             .pool
             .begin_with("BEGIN IMMEDIATE")
@@ -298,7 +300,7 @@ impl IdentityStore for PgIdentityStore {
     async fn create_identity(&self, new: &NewIdentity) -> Result<Identity> {
         check_new(new)?;
         let i = &new.identity;
-        let mut tx = self.pool.begin().await.map_err(storage)?;
+        let mut tx = begin(&self.pool).await.map_err(storage)?;
         // Serialize spawns under one parent, so the count below holds until
         // the insert commits.
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 112))")

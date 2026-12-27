@@ -66,8 +66,8 @@ struct CreateInputs {
     parent_generations: Vec<Option<u64>>,
     base_tree: Option<Hash>,
     parent_skiplist: Option<Arc<[SkipEntry]>>,
-    /// The first parent's changeset, when it was read.
-    first_parent: Option<Changeset>,
+    /// The first parent's own parents, when it was read.
+    first_parent: Option<Vec<ChangesetId>>,
     /// The `last_merge-v1` values of the first parent and of its first
     /// parent, when stored.
     last_merges: [Option<u64>; 2],
@@ -330,6 +330,8 @@ struct AncestryEntry {
     /// read ahead for path-history derivation (see
     /// `Repo::root_tree_prefetched`).
     root: Option<Hash>,
+    /// `last_merge-v1` plus one, which fits an `Option` in eight bytes.
+    last_merge: Option<std::num::NonZeroU64>,
 }
 
 /// Entries per map; two maps at most, so about 2 * this many changesets.
@@ -338,7 +340,7 @@ const ANCESTRY_CACHE_ENTRIES: usize = 1 << 18;
 /// About what one entry takes: key, entry and spare map slots (about 140 to
 /// 240 bytes as the map fills and grows), and the list of parents on the
 /// heap (64 bytes for one parent). A heap profile read 205 on average.
-const ANCESTRY_ENTRY_BYTES: usize = 224;
+const ANCESTRY_ENTRY_BYTES: usize = 232;
 
 impl AncestryCache {
     fn scaled(s: CacheScale) -> Self {
@@ -1548,6 +1550,9 @@ impl Repo {
             e.parents = Some(parents);
             e.generation = Some(generation);
         });
+        if let Some(v) = last_merge {
+            self.remember_last_merge(id, v);
+        }
         self.remember_root(id, tree);
         Ok(id)
     }
@@ -1574,8 +1579,7 @@ impl Repo {
         if let Some(v) = pre.last_merges[0] {
             return Some(v);
         }
-        let parent = pre.first_parent.as_ref()?;
-        match parent.parents.len() {
+        match pre.first_parent.as_ref()?.len() {
             0 => Some(0),
             1 => pre.last_merges[1],
             _ => Some(parent_generations[0]),
@@ -1629,6 +1633,13 @@ impl Repo {
         } else {
             meta.get_changesets(&cs.parents).await
         };
+        // Only what is used below is kept: a parent names every file it
+        // changed, and each create of a burst on it held them all until its
+        // own write was done.
+        let stored: Result<Vec<Option<Vec<ChangesetId>>>> = stored.map(|found| {
+            let parents_of = |c: Option<Changeset>| c.map(|c| c.parents);
+            found.into_iter().map(parents_of).collect()
+        });
         let none: &[Hash] = &[];
         let first_key: Vec<Hash> = first.map(|p| p.0).into_iter().collect();
         // The parents of each parent whose generation row is read, in the
@@ -1642,7 +1653,7 @@ impl Repo {
                     .zip(s)
                     .filter(|(g, _)| g.is_none())
                     .filter_map(|(_, c)| c.as_ref())
-                    .flat_map(|c| c.parents.iter().copied())
+                    .flat_map(|parents| parents.iter().copied())
                     .filter(|g| self.cached_generation(*g).is_none() && seen.insert(*g))
                     .collect()
             }
@@ -1721,11 +1732,10 @@ impl Repo {
             for (((p, g), was_read), c) in
                 cs.parents.iter().zip(&parent_generations).zip(&read).zip(s)
             {
-                let (Some(g), true, Some(c)) = (g, was_read, c) else {
+                let (Some(g), true, Some(parents)) = (g, was_read, c) else {
                     continue;
                 };
-                let gps: Vec<Option<u64>> = c
-                    .parents
+                let gps: Vec<Option<u64>> = parents
                     .iter()
                     .map(|q| {
                         self.cached_generation(*q)
@@ -1991,6 +2001,17 @@ impl Repo {
     pub(crate) fn remember_generation(&self, id: ChangesetId, generation: u64) {
         self.ancestry
             .update(id, |e| e.generation = Some(generation));
+    }
+
+    /// `last_merge-v1` of `id` if this process has seen it, without a read.
+    pub(crate) fn cached_last_merge(&self, id: ChangesetId) -> Option<u64> {
+        self.ancestry
+            .get(&id, |e| e.last_merge.map(|v| v.get() - 1))
+    }
+
+    pub(crate) fn remember_last_merge(&self, id: ChangesetId, generation: u64) {
+        let v = std::num::NonZeroU64::new(generation.saturating_add(1));
+        self.ancestry.update(id, |e| e.last_merge = v);
     }
 
     pub(crate) fn derive_lock(&self, kind: &'static str) -> DeriveLock {
