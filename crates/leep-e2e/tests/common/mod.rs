@@ -648,9 +648,9 @@ pub fn post_json(addr: SocketAddr, path: &str, body: &str) -> (u16, String) {
 /// what the server answered (or that it did not). Returns the status and the
 /// response body; any transport failure is an `Err`, as it is for a client
 /// whose server was just killed.
-/// What the server requires a body of `method` to declare.
-fn content_type(method: &str) -> &'static str {
-    if method == "PUT" {
+/// What the server requires a body of `method` on `path` to declare.
+fn content_type(method: &str, path: &str) -> &'static str {
+    if method == "PUT" || path == "/v1/submit" {
         "application/octet-stream"
     } else {
         "application/json"
@@ -669,7 +669,7 @@ pub fn http(
     let head = format!(
         "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\
          Content-Type: {}\r\nContent-Length: {}\r\n\r\n",
-        content_type(method),
+        content_type(method, path),
         body.len()
     );
     s.write_all(head.as_bytes())?;
@@ -709,7 +709,7 @@ pub fn http_abandon(addr: SocketAddr, method: &str, path: &str, body: &[u8], aft
     let head = format!(
         "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\
          Content-Type: {}\r\nContent-Length: {}\r\n\r\n",
-        content_type(method),
+        content_type(method, path),
         body.len()
     );
     if s.write_all(head.as_bytes()).is_ok() && s.write_all(body).is_ok() {

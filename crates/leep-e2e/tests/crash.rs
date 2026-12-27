@@ -25,8 +25,10 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use common::*;
-use leep_core::api::{CreateChangesetResponse, LandRequest, LandResponse, RefResponse};
-use leep_core::{Changeset, ChangesetId, FileChange, FileKind, Hash, RepoPath};
+use leep_core::api::{
+    CreateChangesetResponse, LandRequest, LandResponse, RefResponse, SubmitResponse,
+};
+use leep_core::{Changeset, ChangesetId, FileChange, FileKind, Hash, LandId, RepoPath};
 use leep_derive::Repo;
 use leep_testkit::Rng;
 
@@ -205,6 +207,17 @@ fn expect(what: &str, got: (u16, Vec<u8>), ok: &[u16]) -> Result<Vec<u8>, String
     }
 }
 
+/// A land that was sent and whose answer never came.
+struct Pending {
+    tip: ChangesetId,
+    /// Whether the land has an id: a repeat is then answered from the
+    /// ref's record (ADR 0057), and without one from its history.
+    keyed: bool,
+    /// The `POST /v1/submit` body it was sent in (ADR 0150): sent again
+    /// whole, as it may have been lost before anything of it was stored.
+    submit: Option<Vec<u8>>,
+}
+
 /// Upload, commit a stack on today's head and land it. Uploads and commits
 /// are idempotent, so a failure before the land is answered by doing them
 /// again. Once a land is sent, `pending` holds its changeset and later
@@ -213,11 +226,14 @@ fn expect(what: &str, got: (u16, Vec<u8>), ok: &[u16]) -> Result<Vec<u8>, String
 /// server see that it did. Rebuilding on the new head would land it twice.
 /// With `hang_up` set, the numbered request is abandoned a few microseconds
 /// after it is sent, like a client timing out, and the attempt reports failure.
+/// With `submit`, the last step goes with its file and its land in one request;
+/// with `keyed`, the land has an id.
 fn http_attempt(
     addr: SocketAddr,
     steps: &[Step],
     hang_up: Option<(usize, Duration)>,
-    pending: &mut Option<ChangesetId>,
+    Way { submit, keyed }: Way,
+    pending: &mut Option<Pending>,
 ) -> Result<ChangesetId, String> {
     let sent = std::cell::Cell::new(0);
     let req = |m: &str, p: &str, b: &[u8]| {
@@ -229,8 +245,8 @@ fn http_attempt(
         }
         http(addr, m, p, b).map_err(|e| format!("{p}: {e}"))
     };
-    if let Some(tip) = *pending {
-        return land_once(&req, tip, pending);
+    if pending.is_some() {
+        return land_once(&req, pending);
     }
     let head: RefResponse = serde_json::from_slice(&expect(
         "get ref",
@@ -239,13 +255,16 @@ fn http_attempt(
     )?)
     .map_err(|e| e.to_string())?;
     let mut parent = head.target;
-    for s in steps {
+    for (i, s) in steps.iter().enumerate() {
         let h = Hash::of_blob(s.body.as_bytes());
-        expect(
-            "put blob",
-            req("PUT", &format!("/v1/blobs/{h}"), s.body.as_bytes())?,
-            &[204],
-        )?;
+        let whole = submit && i + 1 == steps.len();
+        if !whole {
+            expect(
+                "put blob",
+                req("PUT", &format!("/v1/blobs/{h}"), s.body.as_bytes())?,
+                &[204],
+            )?;
+        }
         let cs = Changeset {
             parents: parent.into_iter().collect(),
             author: "e2e-http".into(),
@@ -261,6 +280,23 @@ fn http_attempt(
             )]),
             extra: BTreeMap::new(),
         };
+        if whole {
+            let tip = cs.id();
+            let mut files = leep_core::blob_batch::Encoder::new();
+            files.blob(&h, s.body.as_bytes());
+            let body = leep_core::submit::encode(&leep_core::submit::Parts {
+                changeset: &serde_json::to_vec(&cs).unwrap(),
+                land: Some(&serde_json::to_vec(&land_of(tip, keyed)).unwrap()),
+                files: &files.finish(),
+            })
+            .unwrap();
+            *pending = Some(Pending {
+                tip,
+                keyed,
+                submit: Some(body),
+            });
+            return land_once(&req, pending);
+        }
         let made: CreateChangesetResponse = serde_json::from_slice(&expect(
             "create changeset",
             req("POST", "/v1/changesets", &serde_json::to_vec(&cs).unwrap())?,
@@ -270,22 +306,54 @@ fn http_attempt(
         parent = Some(made.id);
     }
     let tip = parent.expect("a stack has a step");
-    *pending = Some(tip);
-    land_once(&req, tip, pending)
+    *pending = Some(Pending {
+        tip,
+        keyed,
+        submit: None,
+    });
+    land_once(&req, pending)
+}
+
+fn land_of(tip: ChangesetId, keyed: bool) -> LandRequest {
+    LandRequest {
+        changeset: tip,
+        target_ref: "main".into(),
+        create: None,
+        land_id: keyed
+            .then(|| LandId::from_bytes(&tip.0.as_bytes()[..LandId::MIN_LEN]).expect("16 bytes")),
+    }
+}
+
+/// How an agent lands: whether whole (ADR 0150), and whether under a land id.
+/// Four agents in a row land in the four ways.
+#[derive(Clone, Copy)]
+struct Way {
+    submit: bool,
+    keyed: bool,
+}
+
+impl Way {
+    fn of(agent: usize) -> Way {
+        Way {
+            submit: agent % 2 == 1,
+            keyed: agent % 4 >= 2,
+        }
+    }
 }
 
 fn land_once(
     req: &impl Fn(&str, &str, &[u8]) -> Result<(u16, Vec<u8>), String>,
-    tip: ChangesetId,
-    pending: &mut Option<ChangesetId>,
+    pending: &mut Option<Pending>,
 ) -> Result<ChangesetId, String> {
-    let land = LandRequest {
-        changeset: tip,
-        target_ref: "main".into(),
-        create: None,
-        land_id: None,
+    let sent = pending.as_ref().expect("a land to send");
+    let got = match &sent.submit {
+        Some(body) => req("POST", "/v1/submit", body)?,
+        None => {
+            let land = serde_json::to_vec(&land_of(sent.tip, sent.keyed)).unwrap();
+            req("POST", "/v1/land", &land)?
+        }
     };
-    let got = req("POST", "/v1/land", &serde_json::to_vec(&land).unwrap())?;
+    let whole = sent.submit.is_some();
     let body = expect("land", got, &[200]).inspect_err(|why| {
         // The stack never landed (a landed copy keeps its blobs alive), so
         // its blobs may be collected: upload and commit it again.
@@ -293,7 +361,12 @@ fn land_once(
             *pending = None;
         }
     })?;
-    let resp: LandResponse = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
+    let resp: LandResponse = match whole {
+        true => serde_json::from_slice::<SubmitResponse>(&body)
+            .map(|r| r.land.expect("a submit with a land answers it").answer),
+        false => serde_json::from_slice(&body),
+    }
+    .map_err(|e| e.to_string())?;
     match resp {
         LandResponse::Landed { landed, .. } => Ok(landed),
         LandResponse::Conflicts { .. } => panic!("agents write disjoint files, yet: {resp:?}"),
@@ -314,13 +387,15 @@ fn http_agent(n: usize, seed: u64, addr: SocketAddr, shared: &Shared) {
             .collect();
         let deadline = Instant::now() + Duration::from_secs(120);
         let mut pending = None;
+        let way = Way::of(n);
         let landed = loop {
             // One attempt in four hangs up on a request of its own.
             let hang_up = (rng.below(4) == 0).then(|| {
-                let at = 1 + rng.below(1 + 2 * steps.len() + 1);
+                let requests = 2 * (steps.len() - usize::from(way.submit));
+                let at = 1 + rng.below(1 + requests + 1);
                 (at, Duration::from_micros(rng.below(8000) as u64))
             });
-            match http_attempt(addr, &steps, hang_up, &mut pending) {
+            match http_attempt(addr, &steps, hang_up, way, &mut pending) {
                 Ok(id) => break id,
                 Err(why) => {
                     shared.note_retry(&why);
@@ -2089,8 +2164,9 @@ fn failover_agent(
             .collect();
         let deadline = Instant::now() + Duration::from_secs(120);
         let mut pending = None;
+        let way = Way::of(n);
         let landed = loop {
-            match http_attempt(addrs[at % addrs.len()], &steps, None, &mut pending) {
+            match http_attempt(addrs[at % addrs.len()], &steps, None, way, &mut pending) {
                 Ok(id) => break id,
                 Err(why) => {
                     shared.note_retry(&why);
