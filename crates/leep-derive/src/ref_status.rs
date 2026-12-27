@@ -107,14 +107,22 @@ impl Repo {
                 ),
             )
             .await;
-            let held = &mut out[o.at].held;
+            let entry = &mut out[o.at];
             match compared {
-                Ok(Ok(Some(files))) => out[o.at].files = Some(files),
-                Ok(Ok(None)) => add_why(held, "too many changed files to compare"),
-                Ok(Err(e)) => add_why(held, &format!("files not compared: {e}")),
+                Ok(Ok(Some(files))) => entry.files = Some(files),
+                Ok(Ok(None)) => add_why(&mut entry.held, "too many changed files to compare"),
+                Ok(Err(e)) => {
+                    // The error's text stays in the log: it may name a
+                    // database or a path.
+                    tracing::warn!(r#ref = %entry.name, error = %e, "ref status: files not compared");
+                    add_why(
+                        &mut entry.held,
+                        "files not compared: a read failed (the server log has the error)",
+                    )
+                }
                 Err(_) => {
                     complete = false;
-                    add_why(held, "files not compared within the time limit");
+                    add_why(&mut entry.held, "files not compared within the time limit");
                 }
             }
         }
@@ -148,7 +156,7 @@ impl Repo {
             Ok(Some(tip)) => tip,
             Ok(None) => return (status, None),
             Err(e) => {
-                status.held = not_known(&format!("could not be read: {e}"));
+                status.held = unreadable(name, &e);
                 return (status, None);
             }
         };
@@ -164,7 +172,7 @@ impl Repo {
                 (status, fork.map(|f| (f, tip)))
             }
             Err(e) => {
-                status.held = not_known(&format!("could not be read: {e}"));
+                status.held = unreadable(name, &e);
                 (status, None)
             }
         }
@@ -199,16 +207,25 @@ impl Repo {
             held
         };
         if fork == tip {
-            return Ok((with_ahead(plain(HeldState::Ancestor)), own, None));
+            // In the history, so held whatever came since; but say so when
+            // a revert of the tip itself stands. Only the tip is looked at.
+            let mut held = plain(HeldState::Ancestor);
+            match judge_squash(self.recent(shared).await?, tip) {
+                SquashedTip::Reverted { revert, .. } => {
+                    held.revert = Some(revert);
+                    held.why = Some("in the history, and reverted since".into());
+                }
+                SquashedTip::Tangled { .. } => {
+                    held.why = Some("in the history, reverted and put back since".into());
+                }
+                _ => {}
+            }
+            return Ok((with_ahead(held), own, None));
         }
         let mut whys = Vec::new();
         match held_by(&found, tip) {
             Ok(squash) => {
-                let recent = match &shared.recent {
-                    Some(r) => r,
-                    None => shared.recent.insert(self.recent_log(head).await?),
-                };
-                let held = match judge_squash(recent, squash) {
+                let held = match judge_squash(self.recent(shared).await?, squash) {
                     SquashedTip::Holds { squash } => Held {
                         squash: Some(squash),
                         ..plain(HeldState::Squash)
@@ -224,10 +241,7 @@ impl Repo {
                     },
                     SquashedTip::TooOld { squash } => Held {
                         squash: Some(squash),
-                        ..not_known(&format!(
-                            "its squash is more than {REVERT_SCAN} changesets back, too far to \
-                             check for a revert"
-                        ))
+                        ..not_known(&too_old("squash"))
                     },
                     other => not_known(&format!("{other:?}")),
                 };
@@ -248,9 +262,29 @@ impl Repo {
         }
         if ask.copies {
             if let Some(copy) = self.landed_copies(head, &[tip]).await?.pop().flatten() {
-                let held = Held {
-                    copy: Some(copy),
-                    ..plain(HeldState::Copies)
+                // A copy is judged as a squash is: a revert since undoes it.
+                let held = match judge_squash(self.recent(shared).await?, copy) {
+                    SquashedTip::Holds { squash } => Held {
+                        copy: Some(squash),
+                        ..plain(HeldState::Copies)
+                    },
+                    SquashedTip::Reverted { squash, revert } => Held {
+                        copy: Some(squash),
+                        revert: Some(revert),
+                        ..plain(HeldState::Reverted)
+                    },
+                    SquashedTip::Tangled { squash } => Held {
+                        copy: Some(squash),
+                        ..not_known("its landed copy was reverted and put back since")
+                    },
+                    SquashedTip::TooOld { squash } => Held {
+                        copy: Some(squash),
+                        ..not_known(&too_old("landed copy"))
+                    },
+                    other => Held {
+                        copy: Some(copy),
+                        ..not_known(&format!("{other:?}"))
+                    },
                 };
                 return Ok((with_ahead(held), own, None));
             }
@@ -262,6 +296,14 @@ impl Repo {
             add_why(&mut held, &w);
         }
         Ok((with_ahead(held), own, Some(fork)))
+    }
+
+    /// The target head's recent log, read once per request.
+    async fn recent<'s>(&self, shared: &'s mut Shared) -> Result<&'s RecentLog> {
+        if shared.recent.is_none() {
+            shared.recent = Some(self.recent_log(shared.head).await?);
+        }
+        Ok(shared.recent.as_ref().expect("just read"))
     }
 
     /// The ref's own commits, newest first: its first-parent line from `tip`
@@ -358,6 +400,18 @@ impl Repo {
             differ: differ as u64,
         }))
     }
+}
+
+/// `not_known` for a ref a read failed for. The error's text stays in the
+/// server log, as an [`Error`] answer's does: it may name a database or a
+/// path.
+fn unreadable(name: &str, e: &Error) -> Held {
+    tracing::warn!(r#ref = %name, error = %e, "ref status: ref not read");
+    not_known("could not be read (the server log has the error)")
+}
+
+fn too_old(what: &str) -> String {
+    format!("its {what} is more than {REVERT_SCAN} changesets back, too far to check for a revert")
 }
 
 fn plain(state: HeldState) -> Held {

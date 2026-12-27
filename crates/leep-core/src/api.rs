@@ -3359,7 +3359,10 @@ pub struct RefStatusResponse {
     /// The target's head the answers were read at.
     pub head: ChangesetId,
     pub refs: Vec<RefStatus>,
-    /// Every ref was checked, and every file comparison made.
+    /// Nothing was cut by the time limit: every ref was checked, and every
+    /// file comparison due was tried. A comparison skipped for too many
+    /// paths, or one a read failed for, says so in its ref's `why` and
+    /// leaves this true.
     pub complete: bool,
     /// Landed copies were looked for: only for a caller that may call
     /// `POST /v1/landed-copies`, which needs write access.

@@ -28,10 +28,14 @@ ref's content at every path the ref changed.
 - **Held states**, judged with the rules `leep branch -d` uses (the squash
   judgement moved to `leep_core::squash_hold`, which both the CLI and the
   server call):
-  - `ancestor`: the tip is in the target's history (the target itself too);
+  - `ancestor`: the tip is in the target's history (the target itself
+    too). It stays `ancestor` when a revert of the tip stands since, with
+    `revert` and `why` set; only the tip is looked for;
   - `squash`: a squash in the target holds the tip and no revert since
     undoes it;
-  - `copies`: the target holds the server's rebased copy of the tip;
+  - `copies`: the target holds the server's rebased copy of the tip, and
+    no revert since undoes it (a copy is judged for reverts as a squash
+    is);
   - `earlier`: a squash holds the ref only up to an earlier commit;
   - `reverted`: a squash held it and a revert since undid it;
   - `not_known`: nothing shows that it landed, with `why` where there is
@@ -55,7 +59,12 @@ ref's content at every path the ref changed.
   request field.
 - **Time limit**: half the request timeout, at most 5 s. Refs not reached
   answer `not_checked`, comparisons not made say so in `why`, and
-  `complete` is false. Nothing is guessed under the limit.
+  `complete` is false. Nothing is guessed under the limit. `complete`
+  says only that nothing was cut by time: a comparison skipped for too many
+  paths says so in its ref's `why`.
+- **Errors stay in the log.** A read that fails for one ref answers
+  `not_known` with a fixed text; the error itself, which may name a
+  database or a path, goes to the server log with the ref's name.
 - **Who may ask.** A read token may call it: it is a query, like
   `POST /v1/context`. This adds the path to the auth layer's list of POST
   queries. Landed copies are looked up only for a caller who may call

@@ -285,3 +285,75 @@ async fn the_last_move_is_the_refs_newest_log_entry() {
     let moved = s.last_move.unwrap();
     assert!(!moved.operation.is_empty());
 }
+
+/// Land on `main` a change that reverts `of`, as `leep revert` marks it.
+async fn revert(r: &Repo, of: ChangesetId, path: &str) -> ChangesetId {
+    let head = r.meta().get_ref("main").await.unwrap().unwrap();
+    let mut cs = changeset(r, &[head], &[(path, "reverted\n")]).await;
+    cs.extra.insert(EXTRA_REVERT_OF.into(), of.to_string());
+    let id = r.create_changeset(cs).await.unwrap();
+    landed(r, id).await
+}
+
+#[tokio::test]
+async fn a_reverted_copy_is_reverted_and_one_put_back_is_not_known() {
+    let w = world().await;
+    let copy = landed(&w.r, w.t1).await;
+    set(&w.r, "t", w.t1).await;
+    let undo = revert(&w.r, copy, "b").await;
+    let got = one(&w.r, "t").await;
+    assert_eq!(got.held.state, HeldState::Reverted, "{got:?}");
+    assert_eq!(got.held.copy, Some(copy));
+    assert_eq!(got.held.revert, Some(undo));
+    assert!(got.files.is_none());
+
+    revert(&w.r, undo, "b").await;
+    let got = one(&w.r, "t").await;
+    assert_eq!(got.held.state, HeldState::NotKnown, "{got:?}");
+    assert_eq!(got.held.copy, Some(copy));
+    let why = got.held.why.unwrap();
+    assert!(why.contains("reverted and put back"), "{why}");
+}
+
+#[tokio::test]
+async fn an_ancestor_reverted_since_stays_an_ancestor_and_says_so() {
+    let w = world().await;
+    let head = w.r.meta().get_ref("main").await.unwrap().unwrap();
+    set(&w.r, "done", head).await;
+    let got = one(&w.r, "done").await;
+    assert_eq!(got.held.state, HeldState::Ancestor);
+    assert_eq!((got.held.revert, got.held.why), (None, None));
+
+    let undo = revert(&w.r, head, "m").await;
+    let got = one(&w.r, "done").await;
+    assert_eq!(got.held.state, HeldState::Ancestor, "{got:?}");
+    assert_eq!(got.held.revert, Some(undo));
+    assert!(got.held.why.unwrap().contains("reverted since"));
+}
+
+#[tokio::test]
+async fn a_failed_read_keeps_its_text_out_of_the_answer() {
+    use leep_testkit::{Fault, FaultPlan, FaultyMetaStore, Op};
+    let plan = FaultPlan::new(1);
+    let r = Repo::new(
+        Arc::new(MemoryBlobStore::new()),
+        Arc::new(FaultyMetaStore::new(
+            Arc::new(MemoryMetaStore::new()),
+            plan.clone(),
+        )),
+    );
+    let base = commit(&r, &[], &[("a", "a\n")]).await;
+    set(&r, "main", base).await;
+    let t = commit(&r, &[base], &[("b", "b\n")]).await;
+    set(&r, "t", t).await;
+    // The target's head is the next ref read; the ref's own is the one after.
+    plan.script(Op::GetRef, plan.calls(Op::GetRef) + 2, Fault::Fail);
+    let got = status(&r, &["t"]).await;
+    let s = &got.refs[0];
+    assert_eq!(s.held.state, HeldState::NotKnown, "{s:?}");
+    let why = s.held.why.clone().unwrap();
+    assert!(why.contains("could not be read"), "{why}");
+    let text = serde_json::to_string(&got).unwrap();
+    assert!(!text.contains("injected fault"), "{text}");
+    assert_eq!(plan.injected().total(), 1);
+}
