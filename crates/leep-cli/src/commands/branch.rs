@@ -23,13 +23,16 @@ use crate::state::{LeftBehind, WorkCopy, MAX_LEFT_BEHIND};
 #[derive(Args, Debug)]
 pub struct BranchArgs {
     /// Branch to create (or delete with `-d`/`-D`); omit to list branches.
+    /// Branches are refs on the server: creating or deleting one does it
+    /// for everyone, at once.
     pub name: Option<String>,
     /// Revision to create the branch at (default: the working copy base).
     pub rev: Option<String>,
-    /// Delete the branch if its head is already in the target ref's history.
+    /// Delete the branch on the server if its head is already in the target
+    /// ref's history.
     #[arg(short = 'd', long = "delete", conflicts_with = "force_delete")]
     pub delete: bool,
-    /// Delete the branch even if it is not merged.
+    /// Delete the branch on the server even if it is not merged.
     #[arg(short = 'D')]
     pub force_delete: bool,
     /// List the local commits a switch or checkout left on no branch, with
@@ -45,7 +48,7 @@ pub struct SwitchArgs {
     /// With `-c`: revision to create the branch at (default: the base).
     #[arg(requires = "create")]
     pub rev: Option<String>,
-    /// Create the branch first.
+    /// Create the branch first, on the server, for everyone.
     #[arg(short = 'c', long = "create")]
     pub create: bool,
 }
@@ -85,8 +88,23 @@ pub fn branch(ctx: &mut Ctx, args: &BranchArgs) -> Result<i32> {
         print_json(&serde_json::json!({ "name": name, "target": id }))?;
     } else {
         outln!("Created branch {name} at {}", short(id));
+        eprintln!("{}", created_note(name));
     }
     Ok(0)
+}
+
+/// Branches are server refs, which an agent used to git can take for local
+/// ones: a delete and a create to "move" one deletes it for everyone.
+fn created_note(name: &str) -> String {
+    format!(
+        "{name} is a ref on the server, seen by everyone; `leep branch -d {name}` deletes it there"
+    )
+}
+
+fn deleted_note(name: &str, head: ChangesetId) -> String {
+    format!(
+        "{name} is deleted on the server, for everyone; `leep branch {name} {head}` makes it again at the head it had"
+    )
 }
 
 /// Switch, and remember a switch that failed: the target is then still the
@@ -156,7 +174,8 @@ fn switch_to(ctx: &mut Ctx, args: &SwitchArgs) -> Result<i32> {
     if ctx.json {
         return print_json(&serde_json::json!({
             "target_ref": name, "base": head,
-            "written": stats.written, "removed": stats.removed
+            "written": stats.written, "removed": stats.removed,
+            "created": args.create,
         }))
         .map(|()| 0);
     }
@@ -166,6 +185,11 @@ fn switch_to(ctx: &mut Ctx, args: &SwitchArgs) -> Result<i32> {
         stats.written,
         stats.removed
     );
+    if args.create {
+        eprintln!(
+            "Created branch {name} on the server, seen by everyone; `leep branch -d {name}` deletes it there"
+        );
+    }
     if stays {
         // Best effort: the switch is done whatever the scan says.
         let kept = crate::status::status(&ctx.wc).map_or(0, |s| s.entries.len());
@@ -482,6 +506,7 @@ fn delete_branch(ctx: &mut Ctx, name: &str, force: bool) -> Result<i32> {
             ),
             None => outln!("Deleted branch {name} (was {})", short(head)),
         }
+        eprintln!("{}", deleted_note(name, head));
     }
     Ok(0)
 }

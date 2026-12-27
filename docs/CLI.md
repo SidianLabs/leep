@@ -651,6 +651,17 @@ The git commands `fetch`, `pull`, `push`, `clone` and `add` do not exist;
 each prints what to run instead (exit 2). There is nothing to fetch: refs
 are read from the server each time.
 
+## Branches are on the server
+
+A branch is a ref on the server, not a local name: `leep branch NAME` and
+`leep switch -c NAME` create it for everyone at once, and `leep branch -d`
+or `-D` deletes it for everyone. So deleting a branch and creating it again
+does not move it locally; it deletes it on the server in between. Each
+says so on stderr in a line of its own: a create that the ref is on the
+server and how to delete it, a delete the head it had and the command that
+makes it again there (`leep branch NAME ID`, with the full id). `--json`
+of `switch` has `created`; that of `branch -d` has `deleted`, the head.
+
 ## Committing part of the working copy
 
 `leep commit PATH... -m MESSAGE` records only the changes to those files and
