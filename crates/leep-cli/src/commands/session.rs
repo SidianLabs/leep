@@ -634,17 +634,17 @@ pub fn who(r: &Remote, a: &WhoArgs, wc: Option<&WorkCopy>) -> Result<i32> {
         )
     });
     let refs = review_refs(r, a);
-    let waiting = match waiting.map(Waits::get) {
-        Some(Looked::Found(found)) => found,
+    let (waiting, waiting_failed) = match waiting.map(Waits::get) {
+        Some(Looked::Found(found)) => (found, None),
         Some(Looked::Failed(why)) => {
             eprintln!("note: {}", waiting_failed_line(&why));
-            Found::default()
+            (Found::default(), Some(why))
         }
-        Some(Looked::NotKept) | None => Found::default(),
+        Some(Looked::NotKept) | None => (Found::default(), None),
     };
     if r.json {
         // `sessions` stays as the server sent it, for scripts that read it.
-        if refs.is_none() && waiting.list.is_empty() && !waiting.cut {
+        if refs.is_none() && waiting.list.is_empty() && !waiting.cut && waiting_failed.is_none() {
             print_json(&resp)?;
         } else {
             let some = !waiting.list.is_empty();
@@ -653,6 +653,7 @@ pub fn who(r: &Remote, a: &WhoArgs, wc: Option<&WorkCopy>) -> Result<i32> {
                 review_refs: refs.as_ref(),
                 waiting_review: some.then_some(&waiting.list),
                 waiting_review_cut: waiting.cut,
+                waiting_review_failed: waiting_failed.as_deref(),
             })?;
         }
         return Ok(0);
@@ -748,6 +749,9 @@ struct WhoJson<'a> {
     /// `waiting_review` may miss some.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     waiting_review_cut: bool,
+    /// Why finished work waiting for review could not be looked up.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    waiting_review_failed: Option<&'a str>,
 }
 
 /// A session that ended by landing on its review ref, and the open review
@@ -773,16 +777,25 @@ pub enum Looked {
     /// The server keeps no review requests: there is nothing to look up.
     NotKept,
     /// The lookup failed, was refused or did not answer in time, so work
-    /// may wait for review unseen; why, in a few words.
+    /// may wait for review unseen; why, on one line and at most
+    /// [`WHY_CHARS`] characters, as the server's text may be anything.
     Failed(String),
+}
+
+/// The most characters [`Looked::Failed`] keeps of why.
+pub const WHY_CHARS: usize = 200;
+
+fn failed(why: &str) -> Looked {
+    let line = one_line(why);
+    Looked::Failed(match line.char_indices().nth(WHY_CHARS) {
+        Some((end, _)) => format!("{}...", &line[..end]),
+        None => line,
+    })
 }
 
 /// The line that says the lookup did not answer, for `why`.
 pub fn waiting_failed_line(why: &str) -> String {
-    format!(
-        "finished work waiting for review could not be looked up ({})",
-        one_line(why)
-    )
+    format!("finished work waiting for review could not be looked up ({why})")
 }
 
 /// What [`start_waiting`] found.
@@ -883,7 +896,7 @@ fn not_looked(e: CliError) -> Looked {
     if e.kind() == ErrorKind::NotFound {
         Looked::NotKept
     } else {
-        Looked::Failed(e.message().to_string())
+        failed(e.message())
     }
 }
 
@@ -902,11 +915,9 @@ impl Waits {
         match self.rx.recv_timeout(left) {
             Ok(looked) => looked,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                Looked::Failed(format!("no answer within {} s", WAITING_WITHIN.as_secs()))
+                failed(&format!("no answer within {} s", WAITING_WITHIN.as_secs()))
             }
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                Looked::Failed("the lookup stopped".into())
-            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => failed("the lookup stopped"),
         }
     }
 }
@@ -2418,6 +2429,12 @@ mod tests {
             "(3 more waiting for review: `leep review inbox --open` lists the requests)"
         );
         assert!(waiting_lines(&Found::default(), None, 0).is_empty());
+        // The server's text for why: one line, cut to a bound.
+        let Looked::Failed(why) = failed(&format!("bad\n{}", "x".repeat(500))) else {
+            panic!("not a failure");
+        };
+        assert!(!why.contains('\n') && why.starts_with("bad\\n"), "{why}");
+        assert_eq!(why.chars().count(), WHY_CHARS + 3);
         // None found in a page cut short: said, not left out.
         let cut = Found {
             list: vec![],
