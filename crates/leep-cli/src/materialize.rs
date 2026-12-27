@@ -539,7 +539,10 @@ fn run(
     // Both count towards the one progress line.
     ctx.cache
         .prefetch(&ctx.client, missing.iter().copied(), &|| downloads.bump());
-    fetch_all(ctx, missing, &|| downloads.bump())?;
+    name_failed_file(
+        fetch_all(ctx, missing, &|| downloads.bump()),
+        todo.iter().map(|(p, info)| (p.as_str(), info.content)),
+    )?;
     drop(downloads);
     // The checks above ran before the downloads, which can take minutes:
     // a file edited meanwhile would be overwritten. Look at every file
@@ -1920,6 +1923,9 @@ fn fetch_retrying(
 ) -> Result<()> {
     let mut attempt = 1;
     let mut pauses = 1;
+    // Whether every try of this blob was answered 500: the server failing
+    // on this one object, which trying again will not mend.
+    let mut every_500 = true;
     loop {
         // Bytes of the blob coming in: the server answers, so the outage
         // clock stops, for every download.
@@ -1935,9 +1941,13 @@ fn fetch_retrying(
             }
             Err(e) => e,
         };
-        if stopped() || !transient(&e) {
+        if stopped() {
             return Err(e);
         }
+        if !transient(&e) {
+            return Err(e.with_failed_blob(h));
+        }
+        every_500 &= e.http_status() == Some(500);
         // A try that got some of the blob and then failed is the blob's
         // own failure, counted in its tries: a server that always sends a
         // little and then stalls must not keep the command going for ever.
@@ -1950,7 +1960,18 @@ fn fetch_retrying(
             return Err(match down {
                 true => e,
                 // The blob's own failure: say which blob.
-                false => e.map_message(|m| format!("{m} (downloading blob {h})")),
+                false => {
+                    let e = e
+                        .map_message(|m| format!("{m} (downloading blob {h})"))
+                        .with_failed_blob(h);
+                    match every_500 {
+                        true => {
+                            let hint = damaged_hint(e.request_id());
+                            e.with_hint(hint)
+                        }
+                        false => e,
+                    }
+                }
             });
         };
         if !down {
@@ -1970,6 +1991,35 @@ fn fetch_retrying(
         attempt += u32::from(!down);
         pauses += 1;
     }
+}
+
+/// The hint for a blob the server failed on at every try: running the
+/// command again will not help, the server's operator can find the damage.
+fn damaged_hint(request_id: Option<&str>) -> String {
+    let id = request_id.map_or(String::new(), |id| format!(" (request id {id})"));
+    format!(
+        "the server failed on this blob at every try, as it does when the object it stores \
+         is damaged; its operator can find damaged objects with `leep-server verify \
+         --rehash`, and its log has the details{id}"
+    )
+}
+
+/// `r` with the file named whose content could not be downloaded: the
+/// first of `files` with that content, and how many more share it.
+pub(crate) fn name_failed_file<'a>(
+    r: Result<()>,
+    files: impl IntoIterator<Item = (&'a str, Hash)>,
+) -> Result<()> {
+    r.map_err(|e| {
+        let Some(h) = e.failed_blob() else {
+            return e;
+        };
+        let mut paths = files.into_iter().filter(|(_, c)| *c == h).map(|(p, _)| p);
+        match paths.next() {
+            Some(first) => e.with_failed_path(first, paths.count()),
+            None => e,
+        }
+    })
 }
 
 /// A failure another try may not repeat: no answer, a timeout (including
@@ -2970,6 +3020,62 @@ mod tests {
         assert_eq!(tries, DOWNLOAD_ATTEMPTS as usize);
         assert_eq!(pauses.len(), DOWNLOAD_ATTEMPTS as usize - 1);
         assert!(pauses.windows(2).all(|w| w[0] < w[1]), "{pauses:?}");
+    }
+
+    /// A 500 at every try points at the stored object, not at trying
+    /// again; anything else at one of the tries keeps the general hint.
+    #[test]
+    fn a_500_at_every_try_names_the_blob_and_the_operators_check() {
+        let five_hundred = || {
+            Err(CliError::server("blob store failed")
+                .with_http_status(500)
+                .with_request_id(Some("rid-1".into())))
+        };
+        let (r, _, _) = retried((0..DOWNLOAD_ATTEMPTS).map(|_| five_hundred()).collect());
+        let e = r.unwrap_err();
+        assert_eq!(e.failed_blob(), Some(Hash::of_blob(b"x")));
+        let hint = e.hint().unwrap();
+        assert!(hint.contains("leep-server verify --rehash"), "{hint}");
+        assert!(hint.contains("rid-1"), "{hint}");
+
+        let mut answers = vec![err(ErrorKind::Server)];
+        answers.extend((1..DOWNLOAD_ATTEMPTS).map(|_| five_hundred()));
+        let e = retried(answers).0.unwrap_err();
+        assert_eq!(e.failed_blob(), Some(Hash::of_blob(b"x")));
+        assert_eq!(e.hint(), None);
+    }
+
+    #[test]
+    fn the_failed_file_is_named_with_how_many_share_its_content() {
+        let (h, other) = (Hash::of_blob(b"x"), Hash::of_blob(b"y"));
+        let files = [("a.txt", other), ("b.txt", h), ("c.txt", h), ("d.txt", h)];
+        let e = || CliError::server("boom (downloading blob ".to_string() + &h.to_string() + ")");
+        let named = name_failed_file(Err(e().with_failed_blob(&h)), files).unwrap_err();
+        assert_eq!(
+            named.message(),
+            format!("boom (downloading blob {h}, the content of b.txt and 2 more files with the same content)")
+        );
+        let j = named.to_json();
+        assert_eq!(j["error"]["blob"], h.to_string());
+        assert_eq!(j["error"]["path"], "b.txt");
+        assert_eq!(j["error"]["more_paths"], 2);
+
+        // A refusal that names no blob in its message gets the file added.
+        let gone = CliError::not_found("no such blob").with_failed_blob(&other);
+        let named = name_failed_file(Err(gone), files).unwrap_err();
+        assert_eq!(
+            named.message(),
+            format!("no such blob (downloading blob {other}, the content of a.txt)")
+        );
+        // An error that is not a blob's, or a blob no file has, is left as it is.
+        assert_eq!(
+            name_failed_file(Err(e()), files).unwrap_err().message(),
+            e().message()
+        );
+        let stray = e().with_failed_blob(&Hash::of_blob(b"z"));
+        assert!(
+            name_failed_file(Err(stray), files).unwrap_err().to_json()["error"]["path"].is_null()
+        );
     }
 
     #[test]
