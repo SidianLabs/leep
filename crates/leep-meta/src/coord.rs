@@ -1406,6 +1406,8 @@ fn near_rows<R: SessionRow>(rows: &[R]) -> Result<Vec<NearRow>> {
 /// Sessions in the meta store's SQLite database.
 pub struct SqliteCoordStore {
     pub(crate) pool: SqlitePool,
+    /// The meta store's turns at the write lock.
+    pub(crate) writer: std::sync::Arc<crate::sqlite_writer::Writer>,
     /// Whether the schema has `notes` (migration 0010).
     pub(crate) notes: bool,
     /// Whether the schema has `events` (migration 0011).
@@ -1447,6 +1449,7 @@ impl CoordStore for SqliteCoordStore {
         u.check()?;
         // IMMEDIATE takes the write lock first, so the read below is of the
         // row as this transaction leaves it.
+        let _turn = self.writer.turn().await?;
         let mut tx = self
             .pool("session_upsert")
             .begin_with("BEGIN IMMEDIATE")
@@ -1631,6 +1634,7 @@ impl CoordStore for SqliteCoordStore {
 
     async fn end_session(&self, id: u64, end: &SessionEnd) -> Result<bool> {
         check_end(end)?;
+        let _turn = self.writer.turn().await?;
         let n = sqlx::query(
             "UPDATE sessions SET state = ?, ended = ?, landed_as = ? \
              WHERE id = ? AND repo_id = 1 AND state = 'active' \
@@ -1654,6 +1658,7 @@ impl CoordStore for SqliteCoordStore {
         // SQLite has one writer, which lands need too: hold it for at most
         // this many beats at a time.
         for chunk in newest(beats).chunks(BEATS_PER_TRANSACTION) {
+            let _turn = self.writer.turn().await?;
             let mut tx = self
                 .pool("session_beat")
                 .begin_with("BEGIN IMMEDIATE")
@@ -1702,6 +1707,7 @@ impl CoordStore for SqliteCoordStore {
         {
             // A beat for every active session that lacks one, so a lost
             // beat never expires a live session.
+            let _turn = self.writer.turn().await?;
             sqlx::query(
                 "INSERT INTO session_beats (session_id, at) \
                  SELECT s.id, ? FROM sessions s WHERE s.repo_id = 1 AND s.state = 'active' \
@@ -1721,6 +1727,7 @@ impl CoordStore for SqliteCoordStore {
         )
         .await?
         {
+            let _turn = self.writer.turn().await?;
             r.expired = sqlx::query(
                 "UPDATE sessions SET state = 'expired', ended = ? WHERE state = 'active' AND id IN \
                  (SELECT b.session_id FROM session_beats b JOIN sessions s \
@@ -1742,6 +1749,7 @@ impl CoordStore for SqliteCoordStore {
         )
         .await?
         {
+            let _turn = self.writer.turn().await?;
             r.paths_deleted = sqlx::query(
                 "DELETE FROM session_paths WHERE rowid IN \
                  (SELECT p.rowid FROM session_paths p JOIN sessions s ON s.id = p.session_id \
@@ -1761,6 +1769,7 @@ impl CoordStore for SqliteCoordStore {
         )
         .await?
         {
+            let _turn = self.writer.turn().await?;
             r.beats_deleted = sqlx::query(
                 "DELETE FROM session_beats WHERE session_id IN \
                  (SELECT b.session_id FROM session_beats b JOIN sessions s \
@@ -1785,6 +1794,7 @@ impl CoordStore for SqliteCoordStore {
         if ids.is_empty() {
             return Ok(r);
         }
+        let _turn = self.writer.turn().await?;
         let mut tx = self
             .pool("session_sweep")
             .begin_with("BEGIN IMMEDIATE")
@@ -1878,6 +1888,7 @@ impl CoordStore for SqliteCoordStore {
         n.check()?;
         check_anchor_schema(n, self.note_anchors)?;
         // IMMEDIATE takes the write lock first: the counts below are exact.
+        let _turn = self.writer.turn().await?;
         let mut tx = self
             .pool("note_add")
             .begin_with("BEGIN IMMEDIATE")
@@ -2011,6 +2022,7 @@ impl CoordStore for SqliteCoordStore {
             by, max_per_hour, ..
         } = change
         else {
+            let _turn = self.writer.turn().await?;
             let n = change_note!(Sqlite, id, change, at)
                 .build()
                 .execute(self.pool("note_change"))
@@ -2021,6 +2033,7 @@ impl CoordStore for SqliteCoordStore {
         };
         // A report counts the reporter's hidden notes in the same
         // transaction as it hides one, so the cap holds.
+        let _turn = self.writer.turn().await?;
         let mut tx = self
             .pool("note_change")
             .begin_with("BEGIN IMMEDIATE")
@@ -2052,6 +2065,7 @@ impl CoordStore for SqliteCoordStore {
         if !self.notes {
             return Err(no_notes());
         }
+        let _turn = self.writer.turn().await?;
         Ok(sqlx::query(
             "UPDATE notes SET state = 'retracted', \
              expires = CASE WHEN expires IS NOT NULL AND expires < ?1 THEN expires ELSE ?1 END \
@@ -2069,6 +2083,7 @@ impl CoordStore for SqliteCoordStore {
         if !self.notes {
             return Err(no_notes());
         }
+        let _turn = self.writer.turn().await?;
         Ok(sqlx::query(
             "UPDATE notes SET state = 'open', reported_by = NULL, reported_at = NULL, \
              expires = CASE WHEN endorsed_by IS NOT NULL THEN endorsed_at + ?5 \
@@ -2090,6 +2105,7 @@ impl CoordStore for SqliteCoordStore {
         if !self.notes {
             return Err(no_notes());
         }
+        let _turn = self.writer.turn().await?;
         Ok(sqlx::query(
             "UPDATE notes SET endorsed_by = NULL, endorsed_at = NULL, \
              expires = CASE WHEN state <> 'open' THEN expires \
@@ -2125,6 +2141,7 @@ impl CoordStore for SqliteCoordStore {
             if any.is_none() {
                 continue;
             }
+            let _turn = self.writer.turn().await?;
             *slot = sqlx::query(sqlx::AssertSqlSafe(format!(
                 "DELETE FROM notes WHERE id IN (SELECT id FROM notes WHERE expires < ? \
                  AND state {op} 'open' LIMIT ?)"
@@ -2147,6 +2164,7 @@ impl CoordStore for SqliteCoordStore {
             return Ok(0);
         }
         // One writer at a time (IMMEDIATE), so `seq` order is commit order.
+        let _turn = self.writer.turn().await?;
         let mut tx = self
             .pool("events_append")
             .begin_with("BEGIN IMMEDIATE")
@@ -2214,6 +2232,7 @@ impl CoordStore for SqliteCoordStore {
         let Some((_, last)) = sweep_prefix(&rows, cutoff) else {
             return Ok(0);
         };
+        let _turn = self.writer.turn().await?;
         Ok(sqlx::query("DELETE FROM events WHERE seq <= ?")
             .bind(last)
             .execute(self.pool("events_sweep"))
