@@ -330,6 +330,8 @@ struct AncestryEntry {
     /// read ahead for path-history derivation (see
     /// `Repo::root_tree_prefetched`).
     root: Option<Hash>,
+    /// `last_merge-v1` plus one, which fits an `Option` in eight bytes.
+    last_merge: Option<std::num::NonZeroU64>,
 }
 
 /// Entries per map; two maps at most, so about 2 * this many changesets.
@@ -338,7 +340,7 @@ const ANCESTRY_CACHE_ENTRIES: usize = 1 << 18;
 /// About what one entry takes: key, entry and spare map slots (about 140 to
 /// 240 bytes as the map fills and grows), and the list of parents on the
 /// heap (64 bytes for one parent). A heap profile read 205 on average.
-const ANCESTRY_ENTRY_BYTES: usize = 224;
+const ANCESTRY_ENTRY_BYTES: usize = 232;
 
 impl AncestryCache {
     fn scaled(s: CacheScale) -> Self {
@@ -1548,6 +1550,9 @@ impl Repo {
             e.parents = Some(parents);
             e.generation = Some(generation);
         });
+        if let Some(v) = last_merge {
+            self.remember_last_merge(id, v);
+        }
         self.remember_root(id, tree);
         Ok(id)
     }
@@ -1991,6 +1996,17 @@ impl Repo {
     pub(crate) fn remember_generation(&self, id: ChangesetId, generation: u64) {
         self.ancestry
             .update(id, |e| e.generation = Some(generation));
+    }
+
+    /// `last_merge-v1` of `id` if this process has seen it, without a read.
+    pub(crate) fn cached_last_merge(&self, id: ChangesetId) -> Option<u64> {
+        self.ancestry
+            .get(&id, |e| e.last_merge.map(|v| v.get() - 1))
+    }
+
+    pub(crate) fn remember_last_merge(&self, id: ChangesetId, generation: u64) {
+        let v = std::num::NonZeroU64::new(generation.saturating_add(1));
+        self.ancestry.update(id, |e| e.last_merge = v);
     }
 
     pub(crate) fn derive_lock(&self, kind: &'static str) -> DeriveLock {

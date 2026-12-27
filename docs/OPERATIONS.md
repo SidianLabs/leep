@@ -299,7 +299,7 @@ measured until the response head is ready, not until the body is streamed.
 | `leep_search_total` | counter | `indexed` = `true`, `false` | Searches served; `false` means the query had no required trigram and scanned files directly. |
 | `leep_search_duration_seconds` | histogram | none | Whole search call, including any index rows it derived. |
 | `leep_blob_cache_hits_total` | counter | none | Blob reads served from the in-memory cache. |
-| `leep_meta_pool_connections` | gauge | `pool` = `data`, `land`, `index`; `state` = `in_use`, `idle` | Open Postgres metadata connections per pool, as of that pool's last call (ADR 0067, 0073). `data` at `in_use` = `--meta-pool-size` with lands slow means request handlers are queueing for connections; `land` is the reserve of `--meta-land-pool-size`, `index` the warmer's reserve of `--meta-index-pool-size`. |
+| `leep_meta_pool_connections` | gauge | `pool` = `data`, `land`, `index`; `state` = `in_use`, `idle` | Open Postgres metadata connections per pool, as of that pool's last call (ADR 0067, 0073). `data` at `in_use` = `--meta-pool-size` with lands slow means request handlers are queueing for connections; each that waited over 2 s is logged at debug level only (`RUST_LOG=info,sqlx::pool::acquire=debug` brings the lines back), while a slow wait on the other pools is a warning. `land` is the reserve of `--meta-land-pool-size`, `index` the warmer's reserve of `--meta-index-pool-size`. |
 | `leep_meta_statements_total` | counter | `op` = the `MetaStore` method (`get_ref`, `get_derived_many`, `cas_ref_logged_chain`, ...) or an internal read (`load_dicts`, `walk_step`, ...); `pool` = `data`, `land`, `index` | Queries and transactions the Postgres and SQLite metadata stores sent, one per call (a transaction counts once; lease calls are not counted). Divided by lands, it is the work per land independent of the hardware: the CI ratio bench fails when it grows by more than 15% (30% on the land pool; ADR 0081). A rate that rises while lands per second stay flat means some path makes more calls per request. SQLite reports every call under `data`. |
 | `leep_meta_sqlite_joined_writes` | histogram | none | Plain writes that one SQLite commit held (ADR 0151). They join while an earlier write runs, so a mean well above 1 means writers wait for the disk. SQLite only. |
 | `leep_blob_cache_misses_total` | counter | none | Blob reads that went to the durable store. |
@@ -2579,7 +2579,7 @@ in brackets shows each part.
 | Blob cache (`leep_blob_cache_bytes`) | `--cache-bytes`, which bounds what it keeps alive: it holds copies, never slices of a batch upload's body (ADR 0134) | 256 MiB |
 | Batch frame cache (`leep_batch_frame_cache_bytes`) | `--batch-frame-cache-bytes`, entries' keys and slots included (ADR 0148); resident, it measured up to 1.35 times what it holds | 128 MiB (about 170 MB resident when full, worked out from that) |
 | Decoded pack objects (`leep_pack_cache_bytes`) | fixed | 64 MiB |
-| Land fast path (ADR 0066), per ref this process leads | 4096 tips, 2^20 paths and directories | small unless a ref writes many distinct paths |
+| Land fast path (ADR 0066), per ref this process leads | 32,768 tips (a few MB), 2^20 paths and directories | small unless a ref writes many distinct paths |
 | Repack's base objects | while a repack runs | up to 256 MiB |
 | Request bodies (`leep_request_body_bytes_in_flight`) | `--max-inflight-bytes` | 1 GiB |
 | Pack and derived segment indexes, segment profiles | the repository's size | about 40 to 50 B per object or row |

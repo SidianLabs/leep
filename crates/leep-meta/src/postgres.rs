@@ -573,7 +573,11 @@ impl PostgresMetaStore {
         // fail it for a floor short of its goal; one connection proves the
         // database is there, and the floor is opened with the others.
         let own_plans = sets_plan_mode(&opts);
+        // Hundreds of requests at once may wait for this pool, and a warning
+        // for each is a cost of its own. On the small reserves a slow wait
+        // is rare and matters, so it stays a warning there.
         let pool = Self::options(schema, max, min, statement_timeout, TOUCH_DATA, own_plans)
+            .acquire_slow_level(log::LevelFilter::Debug)
             .connect_lazy_with(opts);
         drop(pool.acquire().await.map_err(storage)?);
         Ok(pool)
