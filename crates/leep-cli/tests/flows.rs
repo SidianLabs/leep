@@ -1728,6 +1728,111 @@ fn switch_notes_only_a_base_nothing_reaches() {
     assert!(!list(false).contains(&local.to_string()));
 }
 
+/// A commit made for a ref and left behind by a switch is named when the
+/// working copy switches back to that ref, and by `status` there, with a
+/// command that brings it back; not once the ref holds it, by history or
+/// as a squash with its tree. With nothing left for the target, switch and
+/// status ask the server nothing more.
+#[test]
+fn switching_back_names_a_commit_left_behind_for_the_ref() {
+    let mock = Mock::start();
+    let (wc_dir, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let base = mock.seed(None, &[("a.txt", "a\n", FileKind::Regular)], &[]);
+    mock.data
+        .lock()
+        .unwrap()
+        .set_ref("topic", Some(base), "create", None);
+    init_wc(&mock, wc_dir.path(), cache.path(), &[]).unwrap();
+    let run = |args: &[&str]| -> (String, String) {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_leep"))
+            .current_dir(wc_dir.path())
+            .env("LEEP_SERVER", &mock.url)
+            .env("LEEP_AUTHOR", "tester")
+            .env("LEEP_NO_VERSION_CHECK", "1")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        (
+            String::from_utf8(out.stdout).unwrap(),
+            String::from_utf8(out.stderr).unwrap(),
+        )
+    };
+    let asked = |args: &[&str]| {
+        mock.data.lock().unwrap().requests.clear();
+        run(args);
+        mock.data.lock().unwrap().requests.clone()
+    };
+    let json = |args: &[&str]| -> serde_json::Value {
+        let mut all = vec!["--json"];
+        all.extend_from_slice(args);
+        serde_json::from_str(&run(&all).0).unwrap()
+    };
+
+    // What a switch to main and a status there ask with nothing left.
+    run(&["switch", "topic"]);
+    let switch_plain = asked(&["switch", "main"]);
+    let status_plain = asked(&["status"]);
+
+    // The steps that lost a merge: a commit on topic, a switch away and
+    // back.
+    run(&["switch", "topic"]);
+    fs::write(wc_dir.path().join("x.txt"), "x\n").unwrap();
+    run(&["commit", "-m", "unlanded on topic"]);
+    let local: leep_core::ChangesetId =
+        json(&["status"])["base"].as_str().unwrap().parse().unwrap();
+    let (_, err) = run(&["switch", "main"]);
+    assert!(err.contains("on no branch"), "{err}");
+    assert!(
+        !err.contains("made for"),
+        "nothing was left for main: {err}"
+    );
+    assert_eq!(asked(&["status"]), status_plain);
+    let (_, err) = run(&["switch", "topic"]);
+    let named = format!(
+        "note: {} \"unlanded on topic\", made for topic and left behind",
+        &local.to_string()[..12]
+    );
+    assert!(err.contains(&named), "{err}");
+    assert!(err.contains(&format!("`leep merge {local}`")), "{err}");
+    let (out, _) = run(&["status"]);
+    assert!(out.contains(&named[6..]), "{out}");
+    let v = json(&["status"]);
+    assert_eq!(v["left_behind"]["id"], local.to_string(), "{v}");
+    assert_eq!(v["left_behind"]["more"], 0, "{v}");
+    assert_eq!(asked(&["switch", "main"]), switch_plain);
+
+    // Brought back as it says, and landed: the ref holds it.
+    run(&["switch", "topic"]);
+    let (out, _) = run(&["merge", &local.to_string()]);
+    assert!(out.contains("Fast-forwarded"), "{out}");
+    mock.data
+        .lock()
+        .unwrap()
+        .set_ref("topic", Some(local), "land", None);
+    run(&["switch", "main"]);
+    let (_, err) = run(&["switch", "topic"]);
+    assert!(!err.contains("made for"), "{err}");
+    assert!(json(&["status"]).get("left_behind").is_none());
+
+    // Left behind again, then landed as a squash with its tree.
+    fs::write(wc_dir.path().join("y.txt"), "y\n").unwrap();
+    run(&["commit", "-m", "second"]);
+    run(&["switch", "main"]);
+    let (_, err) = run(&["switch", "topic"]);
+    assert!(err.contains("\"second\", made for topic"), "{err}");
+    run(&["switch", "main"]);
+    mock.seed_on(
+        "topic",
+        Some(local),
+        &[("y.txt", "y\n", FileKind::Regular)],
+        &[],
+    );
+    let (_, err) = run(&["switch", "topic"]);
+    assert!(!err.contains("made for"), "{err}");
+    assert!(json(&["status"]).get("left_behind").is_none());
+}
+
 #[test]
 fn init_refuses_a_changeset_id_as_its_ref() {
     let mock = Mock::start();

@@ -153,12 +153,16 @@ fn switch_to(ctx: &mut Ctx, args: &SwitchArgs) -> Result<i32> {
     ctx.wc.config.target_ref = name.to_string();
     crate::error::naming_discarded(ctx.wc.save_config(), &stats.discarded)?;
     let note = left.and_then(|l| leave_behind(ctx, l, head, name, &old_target));
+    let left_here = left_for(ctx, name, Some(head), left);
     if ctx.json {
-        return print_json(&serde_json::json!({
+        let mut v = serde_json::json!({
             "target_ref": name, "base": head,
             "written": stats.written, "removed": stats.removed
-        }))
-        .map(|()| 0);
+        });
+        if let Some(l) = &left_here {
+            v["left_behind"] = serde_json::to_value(l)?;
+        }
+        return print_json(&v).map(|()| 0);
     }
     outln!(
         "Switched to branch {name} at {} ({} written, {} removed)",
@@ -175,6 +179,9 @@ fn switch_to(ctx: &mut Ctx, args: &SwitchArgs) -> Result<i32> {
     }
     if let Some(note) = note {
         eprintln!("{note}");
+    }
+    if let Some(l) = left_here {
+        eprintln!("note: {}", l.line(name));
     }
     Ok(0)
 }
@@ -344,6 +351,128 @@ pub fn left_behind_note(
          `leep checkout {left}` or keep it with `leep branch <name> {left}`",
         short(left)
     ))
+}
+
+/// Commits left behind for one ref that [`left_for`] reads, newest first;
+/// the rest are counted, not looked at.
+const LEFT_CHECKED: usize = 8;
+
+/// Changesets of the ref's history whose trees [`left_for`] compares: a
+/// squash of a left commit has its tree.
+const LEFT_TREE_SCAN: u32 = 32;
+
+/// A commit made for a ref and left behind, that the ref does not hold.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct LeftFor {
+    /// The newest such commit.
+    pub id: ChangesetId,
+    pub subject: String,
+    /// Unix seconds when a switch or checkout left it.
+    pub left_at: i64,
+    /// How many more were left for the ref: those it does not hold, and
+    /// past [`LEFT_CHECKED`] those not looked at.
+    pub more: usize,
+}
+
+impl LeftFor {
+    /// The line `switch` and `status` print, with a command that works
+    /// from the ref with a clean working copy: a merge, which
+    /// fast-forwards when the ref has not moved since.
+    pub fn line(&self, target: &str) -> String {
+        let more = match self.more {
+            0 => String::new(),
+            n => format!(" ({n} more: `leep branch --left`)"),
+        };
+        format!(
+            "{} \"{}\", made for {} and left behind {}, is not on it{more}; \
+             bring it back with `leep merge {}`",
+            short(self.id),
+            prose_line(&self.subject),
+            one_line(target),
+            super::session::ago(now_secs(), self.left_at),
+            self.id
+        )
+    }
+}
+
+/// The newest commit left behind for `target` that its head (`head`, or
+/// the ref's own when `None`) does not hold, as far as a quick look tells:
+/// not in its history, not held by a squash the server counts, no
+/// changeset among its newest [`LEFT_TREE_SCAN`] with the same tree (a
+/// squash), and no copy of it a land made. `skip` is not one, nor is a
+/// commit the server no longer has. No request when nothing was left for
+/// `target`; `None` when the server cannot say.
+pub fn left_for(
+    ctx: &Ctx,
+    target: &str,
+    head: Option<ChangesetId>,
+    skip: Option<ChangesetId>,
+) -> Option<LeftFor> {
+    let mine: Vec<&LeftBehind> = ctx
+        .wc
+        .state
+        .left_behind
+        .iter()
+        .filter(|l| l.target_ref == target && Some(l.id) != skip && Some(l.id) != head)
+        .collect();
+    if mine.is_empty() {
+        return None;
+    }
+    let head = match head {
+        Some(h) => h,
+        None => ctx.client.get_ref(target).ok()?.target?,
+    };
+    let (look, rest) = mine.split_at(mine.len().min(LEFT_CHECKED));
+    let mut open = Vec::new();
+    for l in look {
+        match ctx.client.merge_base_counting(&l.id, &head) {
+            Ok(f) if f.base == Some(l.id) || f.bases.contains(&l.id) => continue,
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(_) => return None,
+        }
+        match ctx.client.get_changeset(&l.id) {
+            Ok(info) => open.push((*l, info)),
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(_) => return None,
+        }
+    }
+    if !open.is_empty() {
+        let q = crate::client::LogQuery {
+            limit: Some(LEFT_TREE_SCAN),
+            ..Default::default()
+        };
+        let trees: std::collections::HashSet<_> = ctx
+            .client
+            .log(&head, &q)
+            .ok()?
+            .entries
+            .into_iter()
+            .map(|e| e.root_tree)
+            .collect();
+        open.retain(|(_, info)| !trees.contains(&info.root_tree));
+    }
+    if !open.is_empty() {
+        let ids: Vec<ChangesetId> = open.iter().map(|(l, _)| l.id).collect();
+        // A read token may not ask; that is not knowing, not a copy.
+        if let Ok(Some(copies)) = crate::landed::copies_if_known(ctx, head, &ids) {
+            let mut copies = copies.into_iter();
+            open.retain(|_| copies.next().flatten().is_none());
+        }
+    }
+    let ((l, info), others) = open.split_first()?;
+    Some(LeftFor {
+        id: l.id,
+        subject: info
+            .changeset
+            .message
+            .lines()
+            .next()
+            .unwrap_or("")
+            .to_string(),
+        left_at: l.timestamp,
+        more: others.len() + rest.len(),
+    })
 }
 
 pub fn tag(ctx: &Ctx, args: &TagArgs) -> Result<i32> {

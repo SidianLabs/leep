@@ -2506,6 +2506,22 @@ that returns to it (`--json`: `left`, with `id`, `target_ref`, `timestamp` and
 `subject`). A commit that `leep reset` or `sync --discard` dropped is not
 listed.
 
+`leep switch NAME` then says when one of them was made for `NAME` and
+`NAME` does not hold it, so switching back after the note does not lose it
+without a word. The note names the newest such commit with its subject,
+when it was left, how many more there are (`leep branch --left` lists
+them), and `leep merge ID` to bring it back. The merge works from `NAME`
+with a clean working copy, and fast-forwards when `NAME` has not moved.
+`leep status` on `NAME` prints the same in one line, and `--json` adds
+`left_behind` (`id`, `subject`, `left_at`, `more`); `leep --json switch`
+adds the same field. A commit counts as held when it is in `NAME`'s
+history, when a squash the server counts holds it (ADR 0129), when one of
+`NAME`'s newest 32 changesets has its tree (a squash), or when the server
+finds its landed copy (`landed-copies`, a write token). At most the newest
+8 are looked at; the rest count in `more`. Nothing more is asked of the
+server when nothing was left for `NAME`, and a server that cannot answer
+leaves the note out.
+
 ## Conflict markers
 
 When a land, sync, merge, cherry-pick, revert or stash apply cannot merge a
