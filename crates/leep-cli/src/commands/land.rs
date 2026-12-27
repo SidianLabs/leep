@@ -95,6 +95,10 @@ pub(super) fn land_json(resp: &LandResponse, target_ref: &str) -> Result<serde_j
 }
 
 pub fn run(ctx: &mut Ctx, args: &LandArgs) -> Result<i32> {
+    // The move after a land that was cut off: finished, and nothing sent.
+    if let Some(code) = super::checkout::finish_cut_off(ctx, "land")? {
+        return Ok(code);
+    }
     match (&args.target_ref, &ctx.wc.state.failed_switch) {
         (None, Some(wanted)) => {
             return Err(refuse_after_failed_switch(
@@ -560,7 +564,13 @@ fn carry(
 ) -> Result<overlay::Plan> {
     let snapshot = crate::snapshot::create(ctx, st, "leep: land snapshot".into(), "land")?;
     let plan = overlay::plan(ctx, snapshot, landed, &Labels::landed(target_ref))?;
-    overlay::apply_with(ctx, &plan, Some(st), Some(snapshot)).map_err(|e| {
+    let resume = crate::state::Resume {
+        by: "land".into(),
+        to: landed,
+        snapshot,
+        labels: target_ref.to_string(),
+    };
+    overlay::apply_carry(ctx, &plan, st, resume).map_err(|e| {
         if e.left_partly() {
             overlay::left_part_way(e, st, &plan, snapshot, "land")
         } else {

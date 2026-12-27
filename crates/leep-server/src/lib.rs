@@ -2203,6 +2203,7 @@ async fn land(
         let mut answer =
             sessions::land_answer(&repo, req.changeset, actor, &headers, resp, &facts).await;
         reported(&mut answer, &facts);
+        let before = facts.before;
         sessions::after_land(
             &repo,
             req.changeset,
@@ -2218,6 +2219,7 @@ async fn land(
             req.changeset,
             actor,
             &answer.answer,
+            before,
         );
         // Last: a client gone during its wait drops only these notices.
         review_overlaps(&repo, &req.target_ref, actor, &headers, &mut answer).await;
@@ -2242,14 +2244,12 @@ async fn land(
         )
         .await?
         {
-            Coordinated::Landed((r, landed)) => {
+            Coordinated::Landed((r, facts)) => {
                 // Notices first: the hook below ends the landing session.
-                // The hooks run as before, without this land's facts; only
-                // what it reports goes into the answer.
-                let facts = leep_derive::LandFacts::default();
                 let mut answer =
                     sessions::land_answer(&repo, req.changeset, actor, &headers, r, &facts).await;
-                reported(&mut answer, &landed);
+                reported(&mut answer, &facts);
+                let before = facts.before;
                 sessions::after_land(
                     &repo,
                     req.changeset,
@@ -2265,6 +2265,7 @@ async fn land(
                     req.changeset,
                     actor,
                     &answer.answer,
+                    before,
                 );
                 // Last: a client gone during its wait drops only these.
                 review_overlaps(&repo, &req.target_ref, actor, &headers, &mut answer).await;

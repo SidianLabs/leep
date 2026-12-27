@@ -11,8 +11,11 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use leep_core::api::LandResponse;
 use leep_core::memory::{MemoryBlobStore, MemoryMetaStore};
+use leep_core::review_request::{
+    NewReviewRequest, ReviewRequest, ReviewRequestFilter, ReviewRequestState,
+};
 use leep_core::{
-    Changeset, ChangesetId, FileChange, FileKind, Hash, MetaStore, RefLogEntry, RefStep,
+    Changeset, ChangesetId, FileChange, FileKind, Hash, LandId, MetaStore, RefLogEntry, RefStep,
     RefUpdateContext, RepoPath, Result,
 };
 use tokio::sync::watch;
@@ -253,6 +256,32 @@ impl MetaStore for Gate {
             }
         }
         self.inner.cas_derived(kind, key, expected, new).await
+    }
+    fn supports_review_requests(&self) -> bool {
+        self.inner.supports_review_requests()
+    }
+    async fn put_review_request(&self, req: &NewReviewRequest) -> Result<ReviewRequest> {
+        self.inner.put_review_request(req).await
+    }
+    async fn get_review_request(&self, id: u64) -> Result<Option<ReviewRequest>> {
+        self.inner.get_review_request(id).await
+    }
+    async fn list_review_requests(
+        &self,
+        filter: &ReviewRequestFilter,
+    ) -> Result<Vec<ReviewRequest>> {
+        self.inner.list_review_requests(filter).await
+    }
+    async fn close_review_request(
+        &self,
+        id: u64,
+        state: ReviewRequestState,
+        landed_as: Option<ChangesetId>,
+        closed: i64,
+    ) -> Result<bool> {
+        self.inner
+            .close_review_request(id, state, landed_as, closed)
+            .await
     }
 }
 
@@ -1964,13 +1993,21 @@ async fn a_batch_on_a_deep_history_reads_skiplists_a_level_at_a_time() {
     );
 }
 
+/// A land to queue: its changeset, who runs it, and its land id.
+pub(crate) type FactsLand = (ChangesetId, Option<&'static str>, Option<LandId>);
+
+/// Lands of `ids` by nobody, with no land id.
+fn unkeyed(ids: &[ChangesetId]) -> Vec<FactsLand> {
+    ids.iter().map(|&id| (id, None, None)).collect()
+}
+
 /// Queue `lands` behind a held head read, as [`queue_in_order`] does, each
 /// asking for the facts its hooks reuse.
-async fn queue_with_facts(
+pub(crate) async fn queue_with_facts(
     r: &Repo,
     gate: &Gate,
     base: ChangesetId,
-    lands: &[ChangesetId],
+    lands: &[FactsLand],
 ) -> (
     Pending,
     Vec<tokio::task::JoinHandle<(Result<LandResponse>, crate::LandFacts)>>,
@@ -1984,10 +2021,10 @@ async fn queue_with_facts(
     };
     wait_for(|| gate.waiting_reads.load(Ordering::SeqCst) == 1).await;
     let mut tasks = Vec::new();
-    for (i, &cs) in lands.iter().enumerate() {
+    for (i, (cs, actor, id)) in lands.iter().cloned().enumerate() {
         let r2 = r.clone();
         tasks.push(tokio::spawn(async move {
-            r2.land_keyed_facts(cs, "main", None, true, None).await
+            r2.land_keyed_facts(cs, "main", actor, true, id).await
         }));
         wait_for(|| r.land_queues.pending("main") == i + 1).await;
     }
@@ -2008,7 +2045,7 @@ async fn each_land_of_a_batch_names_the_head_its_own_move_started_from() {
     let (r, gate) = gated_repo();
     let (base, ids) = build(&r, &script).await;
     let order = [ids[0], ids[1], ids[2], ids[0]];
-    let (blocker, tasks) = queue_with_facts(&r, &gate, base, &order).await;
+    let (blocker, tasks) = queue_with_facts(&r, &gate, base, &unkeyed(&order)).await;
     release(&gate);
     blocker.await.unwrap().unwrap();
     let mut got = Vec::new();
@@ -2049,7 +2086,7 @@ async fn a_redone_batch_names_the_heads_of_the_attempt_that_moved() {
     ];
     let (r, gate) = gated_repo();
     let (base, ids) = build(&r, &script).await;
-    let (blocker, tasks) = queue_with_facts(&r, &gate, base, &ids[..2]).await;
+    let (blocker, tasks) = queue_with_facts(&r, &gate, base, &unkeyed(&ids[..2])).await;
     *gate.intruder.lock().unwrap() = Some((Some(base), ids[2]));
     release(&gate);
     blocker.await.unwrap().unwrap();
@@ -2088,7 +2125,7 @@ async fn a_redone_land_reports_what_its_last_attempt_left_out() {
     let RebaseResponse::Rebased { id: c } = r.rebase(a, base).await.unwrap() else {
         panic!("conflicts")
     };
-    let (blocker, tasks) = queue_with_facts(&r, &gate, base, &[c]).await;
+    let (blocker, tasks) = queue_with_facts(&r, &gate, base, &unkeyed(&[c])).await;
     // The other server lands `a` just before the first attempt's swap.
     *gate.intruder.lock().unwrap() = Some((Some(y), a));
     release(&gate);

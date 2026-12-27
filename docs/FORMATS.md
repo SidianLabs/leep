@@ -2753,6 +2753,27 @@ revert stored, so the commit asks the server with the same changeset.
 Absent (an older leep, or a cherry-pick), the commit uses `from`, and for
 a revert makes an equal inverse again.
 
+## Finishing a cut-off sync or land (optional client state field, no server change)
+
+`.leep/state.json`'s `overlaying` gains the optional `resume`, written by a
+`sync` or `land` that carries uncommitted changes onto a new base, in the
+same save as `paths`, before its first write: `{by, to, snapshot, labels}`,
+the command (`sync` or `land`), the new base, the changeset the
+uncommitted changes were stored as, and the ref the conflict markers name.
+Running `sync` or `land` again asks the server for the plan from `snapshot`
+onto `to` again and writes only the listed `paths`; `sync --abort` writes
+`snapshot`'s files over them on the old base. Each listed path must hold
+`snapshot`'s file or the plan's (or be absent where that one is); any
+other content is kept with `leep saved` before it is written. A run that
+finishes a cut-off one keeps that one's `paths` with its own on record
+until it is done.
+
+Absent (a state an older leep wrote) means the write cannot be finished:
+the refusal and `checkout --force` are as before. An older leep ignores
+the field, so it reads such a state as any cut-off write and refuses as
+before; one that rewrites the file drops `resume`, which only takes away
+the rerun.
+
 ## Ignore files outside a sparse copy (new client file, no server change)
 
 In a sparse working copy, `leep status` and `leep commit` read the root
