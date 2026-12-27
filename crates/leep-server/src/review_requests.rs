@@ -478,6 +478,7 @@ pub(crate) fn after_land(
     submitted: ChangesetId,
     actor: Option<&str>,
     resp: &LandResponse,
+    before: Option<Option<ChangesetId>>,
 ) {
     let LandResponse::Landed { landed, .. } = resp else {
         return;
@@ -489,12 +490,13 @@ pub(crate) fn after_land(
     let actor = actor.map(str::to_string);
     let rules = config.review.as_ref().map(|s| s.rules().clone());
     tokio::spawn(async move {
-        let closing = repo.close_landed_review_requests(
+        let closing = repo.close_landed_review_requests_with(
             &target_ref,
             submitted,
             landed,
             actor.as_deref(),
             rules.as_ref(),
+            before,
         );
         match tokio::time::timeout(CLOSE_TIMEOUT, closing).await {
             Ok(Ok(_)) => {}

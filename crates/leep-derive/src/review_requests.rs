@@ -37,7 +37,8 @@ const LAND_CLOSE_LIMIT: usize = 500;
 /// it added (its copies, a client's resolving commit).
 const COPY_WALK_LIMIT: usize = 256;
 
-/// Newest ref log entries a land reads to find the head it moved from.
+/// Newest ref log entries read to find the head a land moved from, when the
+/// land does not say ([`LandFacts::before`](crate::LandFacts::before)).
 const LAND_LOG_LOOKBACK: usize = 64;
 
 /// First-parent steps a listing walks from a ref's head looking for
@@ -595,6 +596,25 @@ impl Repo {
         actor: Option<&str>,
         rules: Option<&ReviewRules>,
     ) -> Result<u64> {
+        self.close_landed_review_requests_with(target_ref, submitted, landed, actor, rules, None)
+            .await
+    }
+
+    /// [`close_landed_review_requests`](Self::close_landed_review_requests)
+    /// given the head the land moved from, as
+    /// [`LandFacts::before`](crate::LandFacts::before) has it: a land that
+    /// moved the ref itself is the ref log entry of that move, made by
+    /// `actor`, so the log is not read for it. `None` (the land moved
+    /// nothing, or does not know that it did) reads the log.
+    pub async fn close_landed_review_requests_with(
+        &self,
+        target_ref: &str,
+        submitted: ChangesetId,
+        landed: ChangesetId,
+        actor: Option<&str>,
+        rules: Option<&ReviewRules>,
+        before: Option<Option<ChangesetId>>,
+    ) -> Result<u64> {
         if !self.meta().supports_review_requests() {
             return Ok(0);
         }
@@ -619,7 +639,7 @@ impl Repo {
         // did not close.
         let mut added_with_origin = Vec::new();
         let mut squashes: Option<SquashRules> = None;
-        let (added, logged_by, from) = self.land_added(target_ref, landed).await?;
+        let (added, logged_by, from) = self.land_added(target_ref, landed, before, actor).await?;
         // The requester rule needs the move to be this actor's own: an
         // older entry by someone else (a re-land of their changeset) or no
         // entry at all grants nothing beyond content.
@@ -823,24 +843,31 @@ impl Repo {
     /// [`LAND_LOG_LOOKBACK`] (the land moved nothing, or the log is out of
     /// reach), `landed` and the server copies directly below it, with no
     /// actor. Also the head the entry moved from (`Some(None)` for a ref the
-    /// land created), `None` without an entry.
+    /// land created), `None` without an entry. With `before`, the land made
+    /// the move itself as `actor`, which is what its entry says.
     async fn land_added(
         &self,
         target_ref: &str,
         landed: ChangesetId,
+        before: Option<Option<ChangesetId>>,
+        actor: Option<&str>,
     ) -> Result<(
         Vec<ChangesetId>,
         Option<String>,
         Option<Option<ChangesetId>>,
     )> {
-        let log = self
-            .meta()
-            .ref_log(Some(target_ref), None, LAND_LOG_LOOKBACK)
-            .await
-            .unwrap_or_default();
-        let entry = log.iter().find(|e| e.new == Some(landed));
-        let from = entry.map(|e| e.old);
-        let logged_by = entry.and_then(|e| e.actor.clone());
+        let (from, logged_by) = match before {
+            Some(old) => (Some(old), actor.map(str::to_string)),
+            None => {
+                let log = self
+                    .meta()
+                    .ref_log(Some(target_ref), None, LAND_LOG_LOOKBACK)
+                    .await
+                    .unwrap_or_default();
+                let entry = log.iter().find(|e| e.new == Some(landed));
+                (entry.map(|e| e.old), entry.and_then(|e| e.actor.clone()))
+            }
+        };
         let mut out = Vec::new();
         let mut seen = HashSet::new();
         let mut cur = Some(landed);
@@ -1070,8 +1097,10 @@ mod tests {
     use leep_core::{FileChange, FileKind, Hash, RepoPath};
 
     use super::*;
+    use crate::land_batch_tests::{gated_repo, queue_with_facts, release};
     use crate::review::AutoRule;
     use crate::tests::{commit as files_commit, repo};
+    use crate::LandFacts;
 
     async fn commit(r: &Repo, parent: Option<ChangesetId>, n: u8) -> ChangesetId {
         let body = vec![n; 3];
@@ -1634,6 +1663,234 @@ mod tests {
         }
     }
 
+    /// The land's own move stands for its ref log entry: the requester rule
+    /// holds for the requester's land and not for another agent's, as with
+    /// the entry, and still once the entry is past the lookback.
+    #[tokio::test]
+    async fn a_lands_facts_stand_for_its_ref_log_entry() {
+        for (actor, closes) in [("ada", 2), ("bo", 0)] {
+            let r = repo();
+            let (_, _, z) = resolved_stack(&r).await;
+            let (answer, facts) = r.land_keyed_facts(z, "main", Some(actor), true, None).await;
+            answer.unwrap();
+            let entry = r.meta().ref_log(Some("main"), None, 1).await.unwrap();
+            assert_eq!(facts.before, Some(entry[0].old));
+            assert_eq!(entry[0].actor.as_deref(), Some(actor));
+            let mut head = z;
+            for n in 0..LAND_LOG_LOOKBACK + 2 {
+                let (path, body) = (format!("n{n}.txt"), format!("{n}\n"));
+                head =
+                    files_commit(&r, &[head], &[(path.as_str(), Some(body.as_str()))], &path).await;
+                r.land(head, "main").await.unwrap();
+            }
+            let close = |before| {
+                let r = r.clone();
+                async move {
+                    let docs = docs();
+                    r.close_landed_review_requests_with(
+                        "main",
+                        z,
+                        z,
+                        Some(actor),
+                        Some(&docs),
+                        before,
+                    )
+                    .await
+                    .unwrap()
+                }
+            };
+            assert_eq!(close(None).await, 0, "{actor}: log out of reach");
+            assert_eq!(close(facts.before).await, closes, "{actor}");
+        }
+    }
+
+    /// A repository whose ref log cannot be read, so what a close needs of
+    /// a land's move comes from the land's facts or not at all.
+    fn unlogged() -> Repo {
+        let plan = leep_testkit::FaultPlan::new(1);
+        plan.rate(&[leep_testkit::Op::RefLog], 1000, leep_testkit::Fault::Fail);
+        Repo::new(
+            std::sync::Arc::new(leep_core::memory::MemoryBlobStore::new()),
+            std::sync::Arc::new(leep_testkit::FaultyMetaStore::new(
+                std::sync::Arc::new(leep_core::memory::MemoryMetaStore::new()),
+                plan,
+            )),
+        )
+    }
+
+    fn landed_of(resp: Result<leep_core::api::LandResponse>) -> ChangesetId {
+        match resp.unwrap() {
+            leep_core::api::LandResponse::Landed { landed, .. } => landed,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    async fn land_facts(
+        r: &Repo,
+        cs: ChangesetId,
+        actor: &str,
+        id: Option<leep_core::LandId>,
+    ) -> (ChangesetId, LandFacts) {
+        let (resp, facts) = r.land_keyed_facts(cs, "main", Some(actor), true, id).await;
+        (landed_of(resp), facts)
+    }
+
+    /// What `actor`'s land of `submitted` as `landed` closes, given `before`.
+    async fn closes(
+        r: &Repo,
+        submitted: ChangesetId,
+        landed: ChangesetId,
+        actor: &str,
+        before: Option<Option<ChangesetId>>,
+    ) -> u64 {
+        r.close_landed_review_requests_with(
+            "main",
+            submitted,
+            landed,
+            Some(actor),
+            Some(&all_auto()),
+            before,
+        )
+        .await
+        .unwrap()
+    }
+
+    /// The base, on `main`; ada's request for a changeset on it that never
+    /// lands; bo's changeset that names that one and has other content; and
+    /// an unrelated one of ada's.
+    async fn forged_beside(r: &Repo) -> (ChangesetId, ReviewRequest, ChangesetId, ChangesetId) {
+        let base = commit(r, None, 1).await;
+        r.meta().cas_ref("main", None, Some(base)).await.unwrap();
+        let x = commit(r, Some(base), 2).await;
+        let (q, _) = r
+            .request_review(ask(x, "ada", &["rhea"]), None)
+            .await
+            .unwrap();
+        let forged = naming(r, base, &[("bo.rs", Some("bo\n"))], &[x]).await;
+        let own = commit(r, Some(base), 3).await;
+        (base, q, forged, own)
+    }
+
+    /// Two agents' lands in one batch: bo's names ada's request with a
+    /// forged hint, ada's is beside it. Ada's land closes nothing by bo's
+    /// change, as its move started above it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_batch_neighbours_forged_hint_closes_nothing() {
+        let (r, gate) = gated_repo();
+        let (base, q, forged, own) = forged_beside(&r).await;
+        let lands = [(forged, Some("bo"), None), (own, Some("ada"), None)];
+        let (blocker, tasks) = queue_with_facts(&r, &gate, base, &lands).await;
+        release(&gate);
+        blocker.await.unwrap().unwrap();
+        let mut got = Vec::new();
+        for t in tasks {
+            let (resp, facts) = t.await.unwrap();
+            got.push((landed_of(resp), facts.before));
+        }
+        let batches = r.land_queues.batches.lock().unwrap().clone();
+        assert_eq!(batches, vec![vec![base], vec![forged, own]], "one batch");
+        let [(bos, bo_before), (adas, ada_before)] = got[..] else {
+            panic!("two lands")
+        };
+        // Each names the head its own move started from: with the log in
+        // reach the closes below would come out the same without them.
+        assert_eq!(bo_before, Some(Some(base)));
+        assert_eq!(ada_before, Some(Some(bos)));
+        assert_eq!(closes(&r, forged, bos, "bo", bo_before).await, 0);
+        assert_eq!(closes(&r, own, adas, "ada", ada_before).await, 0);
+        assert_eq!(state(&r, &q).await, (ReviewRequestState::Open, None));
+        // The head the batch started from, taken for ada's own, would have
+        // counted bo's change as hers.
+        assert_eq!(closes(&r, own, adas, "ada", Some(Some(base))).await, 1);
+    }
+
+    /// One land id sent by two agents in one batch: only the first moved
+    /// the ref, so ada, answered from bo's land, names no head and closes
+    /// nothing by the hint bo's changeset carries.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_land_id_repeated_in_its_batch_is_not_the_second_senders_move() {
+        let (r, gate) = gated_repo();
+        let (base, q, forged, _) = forged_beside(&r).await;
+        let id = leep_core::LandId::from_bytes(&[9; 16]).unwrap();
+        let lands = [
+            (forged, Some("bo"), Some(id.clone())),
+            (forged, Some("ada"), Some(id)),
+        ];
+        let (blocker, tasks) = queue_with_facts(&r, &gate, base, &lands).await;
+        release(&gate);
+        blocker.await.unwrap().unwrap();
+        let mut got = Vec::new();
+        for t in tasks {
+            let (resp, facts) = t.await.unwrap();
+            got.push((landed_of(resp), facts.before));
+        }
+        let batches = r.land_queues.batches.lock().unwrap().clone();
+        assert_eq!(batches, vec![vec![base], vec![forged, forged]], "one batch");
+        assert_eq!(got, [(forged, Some(Some(base))), (forged, None)]);
+        assert_eq!(closes(&r, forged, forged, "ada", None).await, 0);
+        assert_eq!(state(&r, &q).await, (ReviewRequestState::Open, None));
+        // Had the second land claimed the move, it would have closed it.
+        assert_eq!(closes(&r, forged, forged, "ada", Some(Some(base))).await, 1);
+    }
+
+    /// A stack replayed onto a moved ref closes the requests for its
+    /// members, as their copies, and the one its lower member names, by the
+    /// requester rule; not the one named by bo's change it was replayed onto.
+    #[tokio::test]
+    async fn a_rebased_stack_closes_what_it_added_and_nothing_below() {
+        let r = unlogged();
+        let (base, below, forged, _) = forged_beside(&r).await;
+        let x = commit(&r, Some(base), 4).await;
+        let low = naming(&r, base, &[("low.rs", Some("low\n"))], &[x]).await;
+        let top = files_commit(&r, &[low], &[("top.rs", Some("top\n"))], "top").await;
+        let mut asked = Vec::new();
+        for (cs, by) in [(x, "ada"), (low, "cy"), (top, "cy")] {
+            let (q, _) = r
+                .request_review(ask(cs, by, &["rhea"]), None)
+                .await
+                .unwrap();
+            asked.push(q);
+        }
+        assert_eq!(land_facts(&r, forged, "bo", None).await.0, forged);
+        let (top_copy, facts) = land_facts(&r, top, "ada", None).await;
+        assert_ne!(top_copy, top);
+        assert_eq!(facts.before, Some(Some(forged)));
+        let low_copy = r.get_changeset(top_copy).await.unwrap().parents[0];
+        assert_eq!(r.get_changeset(low_copy).await.unwrap().parents, [forged]);
+        assert_eq!(closes(&r, top, top_copy, "ada", facts.before).await, 3);
+        for (q, landed_as) in asked.iter().zip([low_copy, low_copy, top_copy]) {
+            assert_eq!(
+                state(&r, q).await,
+                (ReviewRequestState::Landed, Some(landed_as))
+            );
+        }
+        assert_eq!(state(&r, &below).await, (ReviewRequestState::Open, None));
+    }
+
+    /// A land that creates its ref added everything down to the root:
+    /// `Some(None)` is a known head, not an unknown one.
+    #[tokio::test]
+    async fn a_land_that_creates_its_ref_closes_by_its_facts() {
+        for (actor, want) in [("ada", 1), ("bo", 0)] {
+            let r = unlogged();
+            let base = commit(&r, None, 1).await;
+            let x = commit(&r, Some(base), 2).await;
+            // As on a protected ref, whose first change is reviewed too.
+            let q = r
+                .meta()
+                .put_review_request(&ask(x, "ada", &["rhea"]))
+                .await
+                .unwrap();
+            let low = naming(&r, base, &[("low.rs", Some("low\n"))], &[x]).await;
+            let top = files_commit(&r, &[low], &[("top.rs", Some("top\n"))], "top").await;
+            let (landed, facts) = land_facts(&r, top, actor, None).await;
+            assert_eq!((landed, facts.before), (top, Some(None)));
+            assert_eq!(closes(&r, top, top, actor, facts.before).await, want);
+            let landed_as = (want == 1).then_some(low);
+            assert_eq!(state(&r, &q).await.1, landed_as, "{actor}");
+        }
+    }
+
     #[tokio::test]
     async fn another_agents_land_naming_it_does_not() {
         let r = repo();
@@ -2155,46 +2412,26 @@ mod tests {
             .insert(EXTRA_REBASED_FROM.into(), x.to_string());
         let y = r.create_changeset(forged).await.unwrap();
         let id = leep_core::store::LandId::from_bytes(&[7; 16]).unwrap();
-        let landed_of = |resp| match resp {
-            leep_core::api::LandResponse::Landed { landed, .. } => landed,
-            other => panic!("{other:?}"),
-        };
-        let copy = landed_of(
-            r.land_keyed(y, "main", Some("bo"), true, Some(id.clone()))
-                .await
-                .unwrap(),
-        );
+        let (copy, facts) = land_facts(&r, y, "bo", Some(id.clone())).await;
+        assert_eq!(facts.before, Some(Some(m)));
         assert_ne!(copy, y);
         assert!(r.carry_candidates(copy).await.unwrap().contains(&x));
-        let rules = all_auto();
-        let closes = |submitted, landed| {
+        // Ada's land of `cs`, answered with the copy, and what it closes
+        // given its own facts: it moved nothing, so they name no head.
+        let ada_lands = |cs, id| {
             let r = r.clone();
-            let rules = rules.clone();
             async move {
-                r.close_landed_review_requests("main", submitted, landed, Some("ada"), Some(&rules))
-                    .await
-                    .unwrap()
+                let (landed, facts) = land_facts(&r, cs, "ada", id).await;
+                assert_eq!((landed, facts.before), (copy, None));
+                closes(&r, cs, copy, "ada", facts.before).await
             }
         };
         // Ada re-lands the copy (already the head) and the original (already
         // landed as the copy), and replays bo's land id: bo's entry is the
         // newest naming the copy, so nothing is hers.
-        assert_eq!(
-            landed_of(r.land_as(copy, "main", Some("ada")).await.unwrap()),
-            copy
-        );
-        assert_eq!(closes(copy, copy).await, 0);
-        assert_eq!(
-            landed_of(r.land_as(y, "main", Some("ada")).await.unwrap()),
-            copy
-        );
-        assert_eq!(closes(y, copy).await, 0);
-        let replay = r
-            .land_keyed(y, "main", Some("ada"), true, Some(id))
-            .await
-            .unwrap();
-        assert_eq!(landed_of(replay), copy);
-        assert_eq!(closes(y, copy).await, 0);
+        assert_eq!(ada_lands(copy, None).await, 0);
+        assert_eq!(ada_lands(y, None).await, 0);
+        assert_eq!(ada_lands(y, Some(id)).await, 0);
         // With the entry out of reach, the fallback checks the copy by
         // content only.
         let a = commit(&r, Some(copy), 5).await;
@@ -2207,11 +2444,7 @@ mod tests {
                 .await
                 .unwrap();
         }
-        assert_eq!(
-            landed_of(r.land_as(copy, "main", Some("ada")).await.unwrap()),
-            copy
-        );
-        assert_eq!(closes(copy, copy).await, 0);
+        assert_eq!(ada_lands(copy, None).await, 0);
         assert_eq!(
             r.review_request(qa.id).await.unwrap().state,
             ReviewRequestState::Open
