@@ -518,6 +518,30 @@ struct FamilyState {
     known: HashMap<Hash, u64>,
 }
 
+/// Bytes of a table with room for `room` entries of type `T`.
+fn table<T>(room: usize) -> usize {
+    room * (std::mem::size_of::<T>() + 1)
+}
+
+impl FamilyState {
+    /// About the bytes held between passes. All of it is bounded by the
+    /// live segments' rows, or by rows waiting to be sealed or retired.
+    fn memory(&self) -> usize {
+        let profiles = self.profiles.values();
+        let left = self.retire_left.iter().flatten();
+        profiles
+            .map(|p| p.values.capacity() * std::mem::size_of::<Valued>())
+            .chain(left.map(|(_, rows)| rows.capacity() * std::mem::size_of::<(Hash, u8)>()))
+            .chain(self.backfill.iter().map(Backfill::memory))
+            .sum::<usize>()
+            + table::<((u8, Hash), Instant)>(self.unnamed_since.capacity())
+            + table::<(Hash, Instant)>(self.lone_since.capacity())
+            + table::<((Hash, u8), Hash)>(self.mismatched.capacity() + self.unresolved.capacity())
+            + table::<(Hash, u8)>(self.reseal.capacity() + self.bad.capacity())
+            + table::<Hash>(self.unstored.capacity())
+    }
+}
+
 /// A `content-v1` segment's values as an expiry judges them.
 #[derive(Debug, Default)]
 pub(crate) struct Profile {
@@ -610,6 +634,11 @@ struct Backfill {
 }
 
 impl Backfill {
+    fn memory(&self) -> usize {
+        self.pending.capacity() * std::mem::size_of::<(Hash, u64)>()
+            + self.order.capacity() * std::mem::size_of::<(u64, Hash, u64)>()
+    }
+
     fn rows_left(&self) -> u64 {
         let pending = self.pending.iter().map(|(_, m)| m.count_ones() as u64);
         let order = self.order[self.next.min(self.order.len())..]
@@ -664,6 +693,8 @@ pub struct PassReport {
     /// Bytes of live segments' data blobs held by dead values, about, when
     /// the pass knew what is live (`content-v1`).
     pub dead_bytes: u64,
+    /// About the bytes this process holds of the families between passes.
+    pub state_bytes: u64,
     /// Dead directory filters removed root first (`content-v1`, ADR 0109):
     /// rows deleted, and values left out of segments.
     pub filter_rows_expired: u64,
@@ -718,6 +749,7 @@ impl PassReport {
         self.retired_rows += r.retired_rows;
         self.expired += r.expired;
         self.dead_bytes += r.dead_bytes;
+        self.state_bytes += r.state_bytes;
         self.filter_rows_expired += r.filter_rows_expired;
         self.filter_values_expired += r.filter_values_expired;
         self.filter_rounds_aborted += r.filter_rounds_aborted;
@@ -1066,6 +1098,9 @@ impl<'a> Pass<'a> {
         let fam_state = state.families.entry(self.fam.id).or_default();
         let r = self.run_family(fam_state).await;
         fam_state.last_pass_end = Some(Instant::now());
+        self.report.state_bytes = fam_state.memory() as u64;
+        metrics::gauge!("leep_derived_segment_state_bytes", "family" => self.fam.name)
+            .set(self.report.state_bytes as f64);
         self.budget.retired_rows += self.report.retired_rows;
         state.budget = self.budget;
         r

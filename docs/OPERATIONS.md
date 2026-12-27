@@ -194,6 +194,7 @@ measured until the response head is ready, not until the body is streamed.
 | `leep_derived_segment_unsealed_rows` | gauge | `family` | Rows of the family's kinds no live segment held when the last pass looked; seals start at 1,024 changesets (or 64 after 10 quiet minutes). |
 | `leep_derived_segment_index_bytes` | gauge | `family` | Bytes the family's live segment indexes hold in memory. |
 | `leep_derived_segment_merged_bytes` | gauge | `family` | Bytes the family's merged segment index holds in memory on top of the segment indexes, about 18 a key. |
+| `leep_derived_segment_state_bytes` | gauge | `family` | About the bytes this server's compactor holds of the family between passes: mostly 72 for each value of a live `content-v1` segment, and the rows it listed and has not sealed or retired yet. Set by each pass this server ran. |
 | `leep_derived_segment_reads_total` | counter | `outcome` = `hit`; `family` | Values a read found in a segment because the row was missing. |
 | `leep_derived_segment_errors_total` | counter | `what` = `manifest`, `index`, `segment`, `missing`; `family` | A manifest row that does not decode; a segment index not stored or damaged; segment data that does not decode; a data blob not stored. Each reads as missing rows, which derive again. Anything but rare: run `leep-server verify --derived`. |
 | `leep_derived_segment_mismatch_total` | counter | `kind`, `family` | Rows a `retire` pass kept because they differ from their segment's value (rows win). Should stay 0: run `verify --full --derived <kind>`. |
@@ -335,7 +336,7 @@ measured until the response head is ready, not until the body is streamed.
 | `leep_lazy_tree_materialized_total` | counter | | Unstored trees a land stored because it moved a ref to the changeset as it is (a fast-forward or a first land). |
 | `leep_search_pred_unreadable_total` | counter | | Search filter derivations whose predecessor's tree (the first parent's, which rows are patched on) could not be derived, so the rows were derived whole (ADR 0069 section 5). The answer is right, the rows larger. A warning names the predecessor's changeset (once per tree, until the remembered set of 4096 is cleared). Other read errors, such as a corrupt node, still fail the derivation. Causes and actions: (1) a node lost from a stored tree on the line: `leep-server verify` reports `missing_tree`, and `leep-server repair rederive --kind root_tree` restores it; (2) no stored tree within 64 first parents: a lazy create stores a tree at least every 8, so this means stored roots were lost (as in 1) or the line was written under a longer bound, and no tool stores such a line's trees yet; (3) a parent's row in a derived segment this process has not loaded yet, which clears by itself within the segment view's refresh, so a rate that stops needs nothing; (4) a read under changesets that do not lead to the tree, which `verify` cannot see: a bug in Leep, worth reporting with the logged changeset. |
 | `leep_land_replay_seconds` | histogram | `path` | Time one land's replay took, by path. |
-| `leep_land_fast_map_total` | counter | `result` = `hit`, `overlap`, `cold`, `window`, `ineligible` | What the leader's write map said about a replayed land: `hit` took the fast path; `overlap` touches a path the ref changed since its base; `cold` is based on a head older than what the map has seen since this server started leading the ref (or since another server moved it); `window` is based further back than the map's 4,096 changesets; `ineligible` has no base on the ref's first-parent line (a stack on its own landed copy, a root). All but `hit` replay the slow way. |
+| `leep_land_fast_map_total` | counter | `result` = `hit`, `overlap`, `cold`, `window`, `ineligible` | What the leader's write map said about a replayed land: `hit` took the fast path; `overlap` touches a path the ref changed since its base; `cold` is based on a head older than what the map has seen since this server started leading the ref (or since another server moved it, or the ref went 10 minutes without a land and the map was dropped); `window` is based further back than the map's 4,096 changesets; `ineligible` has no base on the ref's first-parent line (a stack on its own landed copy, a root). All but `hit` replay the slow way. |
 | `leep_land_fast_map_resets_total` | counter | none | Times a write map started again from the current head: another server moved the ref, a swap was lost, a fast-forward was too long to follow, or the map outgrew its bound. |
 | `leep_land_batch_replay_seconds` | histogram | none | Time one batch attempt spent replaying its lands, before storing them and moving the ref. |
 | `leep_land_batch_tree_seconds` | histogram | none | The part of that time spent building the copies' trees. |
@@ -2579,20 +2580,46 @@ in brackets shows each part.
 | Blob cache (`leep_blob_cache_bytes`) | `--cache-bytes`, which bounds what it keeps alive: it holds copies, never slices of a batch upload's body (ADR 0134) | 256 MiB |
 | Batch frame cache (`leep_batch_frame_cache_bytes`) | `--batch-frame-cache-bytes`, entries' keys and slots included (ADR 0148); resident, it measured up to 1.35 times what it holds | 128 MiB (about 170 MB resident when full, worked out from that) |
 | Decoded pack objects (`leep_pack_cache_bytes`) | fixed | 64 MiB |
-| Land fast path (ADR 0066), per ref this process leads | 32,768 tips (a few MB), 2^20 paths and directories | small unless a ref writes many distinct paths |
-| Repack's base objects | while a repack runs | up to 256 MiB |
+| Land queues and the land fast path (ADR 0066), per ref with a land here | refs with a land in the 20 minutes before the server's last land; a server that stops landing keeps its last ones. Per ref 32,768 tips (a few MB), 2^20 paths and directories | about 4 KB a ref (100,000 refs measured 373 MiB), and about 60 to 90 B per path and directory the ref wrote |
+| Notices said to each session (ADR 0096) | sessions that heard one in the last 35 minutes, counted when notices were last looked for, never over 100,000 | about 0.6 KB a session with one or two notices |
+| Repack's walk, then its base objects | while a repack runs | the walk: tree nodes of heads whose trees are not stored (ADR 0069), up to 256 MiB as it counts them and about 1.25 times that in memory; then base objects, up to 256 MiB |
 | Request bodies (`leep_request_body_bytes_in_flight`) | `--max-inflight-bytes` | 1 GiB |
-| Pack and derived segment indexes, segment profiles | the repository's size | about 40 to 50 B per object or row |
+| Pack and derived segment indexes | the repository's size | about 40 to 50 B per object or row |
+| Segment profiles (in `leep_derived_segment_state_bytes`) | the repository's size | 72 B per segmented search row (`content-v1`), about six a land of two files |
+| Rows a derived segment pass has listed | the rows not yet in a segment, or in one and not yet deleted | 85 to 165 B per key while a pass runs |
 | Merged derived segment indexes (`leep_derived_segment_merged_bytes`) | the repository's size | about 18 B per segmented row, on top of the segment indexes |
 | Freed memory malloc keeps | `--malloc-trim-bytes` paces the trim; not a bound | 64 MiB above what the last trim could not give back |
 
 The caches fill over hours: the ancestry cache holds 2^19 changesets, and
-the byte-bounded caches fill as reads reach older history. A process that
-has run a day at the defaults with no large uploads in flight sits at 0.9
-to 1.2 GB resident, and up to about 170 MB more once clones fill the batch
-frame cache (1.05 to 1.4 GB). The indexes grow with the repository, not with time;
-a compaction or repack does not shrink them, because it keeps the same
-rows and objects. Only expiry and GC remove rows.
+the byte-bounded caches fill as reads reach older history. How much a
+process holds depends more on how many lands the store has than on how long
+it ran. Measured with leep-soak (50 agents, its usual mix of lands and
+reads, no large uploads) on 8 CPUs with PostgreSQL, two malloc arenas and
+the caches at their defaults, landing about 30 a second:
+
+| Lands in the store | In use, caches included | Resident |
+|---|---|---|
+| 34,000 | 0.9 GB | 1.2 GB |
+| 71,000 | 1.3 GB | 1.7 GB |
+| 100,000 | 1.5 GB | 1.9 GB |
+| 131,000 | 2.0 GB | 2.4 GB (2.5 GB at its highest) |
+
+The indexes explain little of the last step: they grow by about 1.7 KB a
+land, some 50 MB there. In another run with heap profiles the repack's walk
+and base objects held 270 to 470 MiB most of the time from 76,000 lands on,
+at that rate of lands. The last step itself was not profiled, so the rest of
+it is not explained.
+
+**So 2 GB is not enough for the defaults** once a store has tens of
+thousands of lands. There, start with `--derive-cache-bytes 67108864
+--cache-bytes 33554432 --batch-frame-cache-bytes 16777216` and lower
+`--max-inflight-bytes` (1 GiB) to what is left for uploads. By their limits
+the three take about 0.5 GB off the table; a long run with all three was not
+measured. 4 GB fits the defaults at the sizes above, with 1 GiB of uploads
+in progress.
+
+Indexes do not shrink with a compaction or repack, which keep the same rows
+and objects. Only expiry and GC remove rows.
 
 On a host with many small repositories, one process each, size the caches
 to the repositories, not to the defaults: `--derive-cache-bytes 67108864`

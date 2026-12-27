@@ -385,15 +385,22 @@ async fn sealed_and_retired_search_answers_as_rows_did() {
     let before = rows(&r).await;
     let log = Arc::new(Mutex::new(Vec::new()));
     let hook = feature_hook(log.clone());
-    let report = settle(
-        &r,
-        &opts(Mode::Retire),
-        &mut CompactState::default(),
-        Some(&hook),
-    )
-    .await;
+    let mut state = CompactState::default();
+    let report = settle(&r, &opts(Mode::Retire), &mut state, Some(&hook)).await;
     assert!(report.retired_rows > 0, "{report:?}");
     assert_eq!(report.mismatched, 0);
+    // The profiles alone keep 72 bytes a value.
+    let mut values = 0;
+    for col in [
+        COL_BLOB_TRIGRAMS,
+        COL_BLOB_KEYFRAME,
+        COL_TREE_TRIGRAMS,
+        COL_TREE_KEYFRAME,
+    ] {
+        values += sealed(&r, col).await.len() as u64;
+    }
+    let last = pass(&r, &opts(Mode::Retire), &mut state, Some(&hook)).await;
+    assert!(values > 0 && last.state_bytes >= 72 * values, "{last:?}");
     assert!(log.lock().unwrap().contains(&FEATURE_3), "{log:?}");
     let l = live(&r).await;
     let after = rows(&r).await;
