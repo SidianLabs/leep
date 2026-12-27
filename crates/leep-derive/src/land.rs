@@ -166,16 +166,31 @@ struct LandStats {
     facts: LandFacts,
 }
 
+/// What the hooks of a land need of the changeset it was asked to land.
+/// Each queued land holds one until its hooks are done, so not the whole
+/// changeset: that names every file it changes.
+#[derive(Clone, Debug)]
+pub struct Submitted {
+    pub id: ChangesetId,
+    pub extra: BTreeMap<String, String>,
+}
+
+impl Submitted {
+    pub(crate) fn of(id: ChangesetId, cs: leep_core::Changeset) -> Submitted {
+        Submitted {
+            id,
+            extra: cs.extra,
+        }
+    }
+}
+
 /// What a land read or did that its answer does not say, for the hooks
 /// that run after it (sessions, events and review requests, ADR 0096, 0099
-/// and 0087): they need not read it again. It holds the submitted
-/// changeset from before the land queues until the hooks are done, so each
-/// queued land keeps one changeset in memory; the queue bound bounds how
-/// many there are.
+/// and 0087): they need not read it again.
 #[derive(Debug, Default)]
 pub struct LandFacts {
     /// The submitted changeset, as the land read it before queueing.
-    pub submitted: Option<leep_core::Changeset>,
+    pub submitted: Option<Submitted>,
     /// The ref's head just before this land's own move (`Some(None)`: the
     /// land created the ref), when this server's batch moved the ref for
     /// it. `None` for every other answer: already landed, answered from a
@@ -1274,7 +1289,7 @@ impl Repo {
             }
         };
         match self.get_changeset(cs).await {
-            Ok(submitted) => stats.facts.submitted = Some(submitted),
+            Ok(c) => stats.facts.submitted = Some(Submitted::of(cs, c)),
             // A keyed retry whose original was garbage collected (ADR 0059
             // section 5): its record answers it. Present changesets, the
             // usual case, read nothing more.
