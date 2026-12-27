@@ -36,6 +36,15 @@ pub struct BranchArgs {
     /// the command that returns to each.
     #[arg(long, conflicts_with_all = ["name", "rev", "delete", "force_delete"])]
     pub left: bool,
+    /// For every branch, whether the target ref holds it (as an ancestor,
+    /// a squash or landed copies), its review request and its last move.
+    /// Reads only; `-d` checks again before it deletes.
+    #[arg(long, conflicts_with_all = ["name", "rev", "delete", "force_delete", "left"])]
+    pub status: bool,
+    /// With `--status`: the ref to check against (default: the working
+    /// copy's target).
+    #[arg(long, value_name = "REF", requires = "status")]
+    pub target: Option<String>,
 }
 
 #[derive(Args, Debug)]
@@ -65,6 +74,9 @@ pub struct TagArgs {
 pub fn branch(ctx: &mut Ctx, args: &BranchArgs) -> Result<i32> {
     if args.left {
         return list_left(ctx);
+    }
+    if args.status {
+        return super::branch_status::branch_status(ctx, args.target.as_deref());
     }
     let Some(name) = args.name.as_deref() else {
         if args.delete || args.force_delete || args.rev.is_some() {

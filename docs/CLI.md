@@ -1655,6 +1655,49 @@ out because their names are not UTF-8. `--stat` is for people: its names are esc
 terminal and a rename's `{old => new}` can read two ways, so a script
 reads `--json --stat` instead.
 
+## Which branches landed
+
+`leep branch --status` lists every branch (tags left out) with how the
+target ref holds it, its newest review request and its last move. The
+target is the working copy's target ref, or `--target REF`. It only reads:
+it never deletes and never says a branch may be deleted, and the summary
+line points at `leep branch -d NAME`, which checks again.
+
+```text
+landed    review/cli-split   squash 2bd656bcbef4                                       request #41 landed          agent-1  2026-12-27 11:52Z land
+partly    review/old-fix     up to 5d2a7c90e1f3 by squash 9c1e04b7aa02                no request                  agent-2  2026-12-24 09:10Z land
+maybe     review/resolved    not known to be landed; its 4 changed files match main    request #39 open, any reviewer  agent-3  2026-12-21 16:02Z land
+open      review/mcp-squash  3 commits not in main; 2 of 5 changed files differ from main  request #44 open, for bob  agent-1  2026-12-27 11:53Z land
+
+4 branches against main: 1 landed, 1 partly, 1 maybe landed, 1 open. `leep branch -d NAME` checks again before it deletes.
+```
+
+The first column, sorted in this order:
+
+- `landed`: the tip is in the target's history, a squash in the target
+  holds it, or the target holds the server's rebased copy of it. A squash
+  or copy counts only while no revert marked with `leep.revert_of` stands
+  since, as for `branch -d`; an undo made by hand is not seen.
+- `partly`: a squash holds the branch only up to an earlier commit.
+- `reverted`: what held it was reverted since (named).
+- `maybe`: nothing shows that it landed, but at every path the branch
+  changed against its fork, the target has the branch's content. That is
+  not proof: someone may have made the same change.
+- `open`: nothing shows that it landed; it says how many commits are not in
+  the target and how many changed files differ, or why it could not tell.
+- `unchecked`: the server ran out of time (half its request timeout, at
+  most 5 s). Such branches are asked once more; run again for the rest.
+
+A request's state is as the server stores it, so one whose change has just
+landed can still read `open`. With a read token, landed copies are not
+looked up (that needs write access) and the output says so. A state a newer
+server sends that this `leep` does not know is shown as `open`, never as
+landed. `--json` prints `{target, head, complete, copies_looked_up,
+requests_read, branches}`, each branch as the server answered it
+(`POST /v1/ref-status`, [ADR 0153](adr/0153-ref-status.md)). A server
+without that endpoint is too old: the command says so, lists nothing, exits
+1 and names `leep branch -d NAME`.
+
 ## Landing onto a new ref
 
 `leep land` moves the working copy's target ref, or the ref given with

@@ -2842,6 +2842,17 @@ impl Client {
         self.json(self.http.post(self.url("/v1/landed-copies")).json(req))
     }
 
+    /// `POST /v1/ref-status` (ADR 0153), as JSON: `leep branch --status`
+    /// reads each ref on its own, so one a newer server words in a way this
+    /// build cannot read does not fail the list. Only on a server whose
+    /// features name `ref-status`. A full `ref_status` class is asked
+    /// again as a busy read is.
+    pub fn ref_status(&self, req: &leep_core::api::RefStatusRequest) -> Result<serde_json::Value> {
+        self.read_resending("reading branch states", || {
+            self.json(self.http.post(self.url("/v1/ref-status")).json(req))
+        })
+    }
+
     pub fn land(&self, req: &LandRequest) -> Result<LandResponse> {
         self.land_reply(req).map(|r| r.answer)
     }

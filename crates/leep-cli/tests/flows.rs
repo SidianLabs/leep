@@ -1466,6 +1466,8 @@ fn branch_args(name: &str, rev: Option<&str>) -> BranchArgs {
         delete: false,
         force_delete: false,
         left: false,
+        status: false,
+        target: None,
     }
 }
 
@@ -1476,6 +1478,8 @@ fn delete_args(name: &str, force: bool) -> BranchArgs {
         delete: !force,
         force_delete: force,
         left: false,
+        status: false,
+        target: None,
     }
 }
 

@@ -7,6 +7,7 @@ pub mod auth;
 pub mod auth_device;
 pub mod bisect;
 pub mod branch;
+pub mod branch_status;
 pub mod cache;
 pub mod checkout;
 pub mod checks;
