@@ -281,8 +281,11 @@ unsealed (or 64 after 10 quiet minutes), merges segments by tiers of four
 up to 16,384 keys and 4 MiB, and in mode `retire` deletes a row equal to
 its segment's value once the segment has been live for 10 minutes, after
 recording the store feature `derived-segments`, the one-way door. Every
-failure reads as a missing row, which derives again. `Repo::row_meta` is
-the store without the view: the compactor's and blob GC's.
+failure reads as a missing row, which derives again. Passes run on a
+blocking thread: parts of one compute, or read rows, for longer the larger
+the store, and one runtime worker held that long can stop every request.
+`Repo::row_meta` is the store without the view: the compactor's and blob
+GC's.
 
 Segments come in **families** ([ADR 0105](adr/0105-derived-segment-families.md)),
 each with its own manifest row, columns and store feature, driven by one
@@ -306,8 +309,9 @@ batched read, or (for a single-row read) one single-row read per family.
 
 Family `content-v1` ([ADR 0106](adr/0106-search-rows-as-derived-segments.md))
 holds the code search rows and their keyframes, verbatim, keyed by blob and
-tree node and numbered by a depth-first walk of the heads' trees (a
-directory, its files, its subdirectories), in blocks of 512 KiB and data
+tree node and numbered depth first over the heads' trees (a directory, its
+files, its subdirectories; one that several directories hold counts where a
+walk level by level finds it first), in blocks of 512 KiB and data
 blobs of at most 1 MiB. It seals a blob or directory row only while search
 row retention keeps it live (a head now or within the window; keyframes
 always; superseded directory filters stay rows), leaves out at merge the
@@ -653,7 +657,9 @@ added files of a diff: exact (same hash and kind, always, linear), then
 same-bytes-with-a-mode-change, then line-multiset similarity for text files up
 to 1 MiB (`2 * common / total` by bytes, threshold 50 by default, greedy by
 score then path), symlinks exact only. Similarity is skipped, and reported as
-`renames_truncated`, past 1000 x 1000 candidate pairs. `GET /v1/diff` returns
+`renames_truncated`, past 1000 x 1000 candidate pairs, 256 MiB or 4 million
+distinct lines of candidates, or 200 million shared-line steps; the server
+runs all but small detections on the blocking pool. `GET /v1/diff` returns
 the pairs beside the unchanged `entries` when asked (`renames=true`), the CLI's
 working-copy `diff` and `status` run the same code, and `GET /v1/log` with
 `follow=true` continues a file's path log under its old name by detecting the
@@ -2530,6 +2536,15 @@ a second kind of mutable state beside refs, behind its own trait,
   to 1,000 files, counting the refs it could not name (past its limit,
   not reached in 500 ms, or failed) and the large refs whose cut may hide
   files there.
+  A ref is held when the default ref's recent line holds every changeset
+  of it the default ref lacks as an ancestor by the server's rebased
+  copies (walked from the tip, at most 256). A ref whose tip is copied
+  there but not all of it (a pick of the top of a stack, or a claim in
+  `leep.rebased_from`) is named with `reworked`, and left out of the
+  notices only when every changeset of it is there by a row or a claim
+  ([ADR 0154](adr/0154-review-refs-landed-as-copies.md)). The line is
+  read once per head, up to 1,024 changesets, extended head by head to
+  about 4,096, and kept for the last 4 heads.
 - **Context packs** ([ADR 0097](adr/0097-context-pack.md)). `POST
   /v1/context {task, paths?, ref?, session?, task_key?, budget_bytes?}`
   answers, with no model, what the server already has on a task: files

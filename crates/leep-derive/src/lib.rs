@@ -67,6 +67,7 @@ mod renames;
 mod repo;
 pub mod review;
 mod review_index;
+mod review_main_line;
 pub mod review_overlaps;
 mod review_requests;
 mod reviews;
@@ -204,6 +205,7 @@ pub use land::{
 };
 pub use land_check::{first_blocker_awaits_approval, LandCheck};
 pub use land_fast::{ConflictPolicy, LandConflicts};
+pub use renames::{rename_permits, rename_slots};
 pub use repo::{
     default_derive_jobs, CacheUsage, PrefixMatch, Repo, DEFAULT_CACHE_BYTES,
     MAX_DEFAULT_DERIVE_JOBS, MAX_PREFIX_CANDIDATES,

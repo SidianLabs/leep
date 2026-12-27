@@ -25,7 +25,7 @@ pub(crate) fn rp(s: &str) -> RepoPath {
     RepoPath::new(s).unwrap()
 }
 
-async fn modify(r: &Repo, data: &[u8]) -> FileChange {
+pub(crate) async fn modify(r: &Repo, data: &[u8]) -> FileChange {
     let content = r.blobs().put(Bytes::copy_from_slice(data)).await.unwrap();
     FileChange::Modify {
         content,

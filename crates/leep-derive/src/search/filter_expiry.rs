@@ -32,10 +32,8 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use leep_core::{Hash, Result, TreeEntry};
 
+use super::tree_reads::TreeReads;
 use crate::Repo;
-
-/// Tree nodes one read asks for.
-const TREE_BATCH: usize = 1024;
 
 /// Where a dead filter is stored.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -83,8 +81,13 @@ pub(crate) async fn children(
     let walker = repo.without_node_caching();
     let keys: Vec<Hash> = dead.iter().copied().collect();
     let mut out = HashMap::new();
-    for chunk in keys.chunks(TREE_BATCH) {
-        for (tree, node) in walker.read_trees_stored(chunk).await? {
+    let mut reads = TreeReads::new(&keys);
+    while let Some(trees) = reads.ask() {
+        // Nodes in memory are read without waiting: do not hold the worker.
+        tokio::task::yield_now().await;
+        let nodes = walker.read_trees_stored(trees).await?;
+        reads.found(nodes.values());
+        for (tree, node) in nodes {
             let mut dirs: Vec<Hash> = node
                 .entries
                 .values()
@@ -373,6 +376,37 @@ mod tests {
             seg,
             pinned: false,
         }
+    }
+
+    /// The edges of more dead trees than one read asks for: every dead
+    /// subdirectory once, none that is not dead, and no entry for a tree
+    /// that is not stored.
+    #[tokio::test]
+    async fn children_of_more_trees_than_one_read_are_whole() {
+        use leep_core::memory::{MemoryBlobStore, MemoryMetaStore};
+        use leep_core::{BlobStore, TreeNode};
+        use std::sync::Arc;
+
+        let blobs = Arc::new(MemoryBlobStore::new());
+        let (lost, live) = (h(1), h(2));
+        let mut dead = HashSet::from([lost]);
+        let mut want: HashMap<Hash, Vec<Hash>> = HashMap::new();
+        let mut below = lost;
+        for i in 0..200 {
+            let mut node = TreeNode::default();
+            for (name, tree) in [("a", below), ("b", below), ("c", live)] {
+                node.entries
+                    .insert(format!("{name}{i}"), TreeEntry::Dir { tree });
+            }
+            let bytes = node.encode();
+            let tree = Hash::of_object(TreeNode::KIND, &bytes);
+            blobs.put_with_hash(tree, bytes.into()).await.unwrap();
+            dead.insert(tree);
+            want.insert(tree, vec![below]);
+            below = tree;
+        }
+        let repo = Repo::new(blobs, Arc::new(MemoryMetaStore::new()));
+        assert_eq!(children(&repo, &dead).await.unwrap(), want);
     }
 
     /// Every removal order the plan allows keeps "a stored filter means its

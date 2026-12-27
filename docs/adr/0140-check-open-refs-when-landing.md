@@ -2,6 +2,9 @@
 Status: Accepted. Amended 2026-12-25: `count` holds how many files the
 refs share ("Decision"). Amended 2026-12-26: `GET /v1/review-refs` names
 the open refs that change a path ("Which refs change a path").
+Amended 2026-12-27: a ref whose tip the default ref holds as the server's
+copy is held; one it only claims to rework is named with `reworked` and
+left out of the notices (ADR 0154).
 Date: 2026-12-24
 
 ## Context

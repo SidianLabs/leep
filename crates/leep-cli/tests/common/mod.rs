@@ -89,6 +89,10 @@ pub struct Data {
     /// a squash in [`Data::squash_holds`] holds what it names. Off, the
     /// mock answers like an older server, without `bases`.
     pub count_squashes: bool,
+    /// With [`Data::count_squashes`] off, answer `squashes=1` merge-base
+    /// requests with `squashes_counted: false`, as a server whose store
+    /// marker is not set; off, the mock says nothing, as an older server.
+    pub squashes_not_counted: bool,
     /// `(squash, held)`: the squash holds `held` and its ancestors.
     pub squash_holds: Vec<(ChangesetId, ChangesetId)>,
     /// Advertise `review-overlaps` and answer `GET /v1/refs/{name}/overlaps`
@@ -1533,7 +1537,12 @@ async fn merge_base(
         base,
         bases,
         squash,
-        squashes_counted: counting.then_some(true),
+        squashes_counted: if counting {
+            Some(true)
+        } else {
+            (d.squashes_not_counted && matches!(q.squashes.as_deref(), Some("1" | "true")))
+                .then_some(false)
+        },
     }))
 }
 

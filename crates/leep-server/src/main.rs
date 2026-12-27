@@ -1639,8 +1639,12 @@ async fn run_gc(
     Ok(())
 }
 
-/// Start the derived segments task (ADR 0104, 0105) as the flags say.
-fn start_derived_segments(args: &Args, repo: &Repo) {
+/// Start the derived segments task (ADR 0104, 0105) as the flags say. The
+/// server stops it before it ends.
+fn start_derived_segments(
+    args: &Args,
+    repo: &Repo,
+) -> Option<leep_server::derived_segments::Passes> {
     use leep_derive::derived_segments::{self as ds, CompactOptions, Mode, PauseHook};
     let mode = args.derived_segments;
     // Load the live segments' indexes now, not on the first miss.
@@ -1721,7 +1725,12 @@ fn start_derived_segments(args: &Args, repo: &Repo) {
             Box::pin(async move {
                 if stop {
                     outln!("leep-derived-segments: paused at {point}");
-                    std::future::pending::<()>().await;
+                    // Stretches of work without an await, as a pass has, so
+                    // a server told to stop meets one.
+                    loop {
+                        std::thread::sleep(std::time::Duration::from_millis(500));
+                        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                    }
                 }
             })
         })));
@@ -1759,7 +1768,8 @@ fn start_derived_segments(args: &Args, repo: &Repo) {
         schedule.first = first;
         schedule.jitter = std::time::Duration::ZERO;
     }
-    match leep_server::derived_segments::spawn(repo.clone(), schedule) {
+    let passes = leep_server::derived_segments::spawn(repo.clone(), schedule);
+    match &passes {
         Some(_) => tracing::info!(
             mode = %mode,
             interval_s = args.derived_segments_interval.as_secs_f64(),
@@ -1770,6 +1780,7 @@ fn start_derived_segments(args: &Args, repo: &Repo) {
         }
         None => {}
     }
+    passes
 }
 
 /// `gc --retire-mark-rows` (ADR 0103): import the rows into a segment, then
@@ -2291,6 +2302,10 @@ fn install_metrics() -> anyhow::Result<axum::Router> {
             Matcher::Full("leep_blob_miss_seconds".into()),
             MISS_SECONDS_BUCKETS,
         )?
+        .set_buckets_for_metric(
+            Matcher::Full("leep_tick_lateness_seconds".into()),
+            LATENESS_BUCKETS,
+        )?
         .install_recorder()
         .context("installing metrics recorder")?;
     leep_server::observe::record_build_info();
@@ -2304,6 +2319,11 @@ fn install_metrics() -> anyhow::Result<axum::Router> {
     Ok(leep_server::observe::metrics_app(move || handle.render()))
 }
 
+/// A tick is due every 100 ms and is normally late by under a millisecond;
+/// a stall can last minutes.
+const LATENESS_BUCKETS: &[f64] = &[
+    0.001, 0.005, 0.025, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 300.0,
+];
 const SECONDS_BUCKETS: &[f64] = &[
     0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0,
 ];
@@ -2962,6 +2982,7 @@ async fn run() -> anyhow::Result<()> {
         std::time::Duration::from_secs(60),
     );
     leep_server::observe::spawn_memory_upkeep(repo.clone(), args.malloc_trim_bytes);
+    leep_server::stall::spawn_stall_watch();
     let index_leases = index_policy(&args, &mut repo)?;
     // The same gates as the lease candidates and the search retention's
     // filter backfill (`warms_indexes`, `warms_search`).
@@ -3165,7 +3186,12 @@ async fn run() -> anyhow::Result<()> {
             tracing::info!("search row retention off (--search-retention off)")
         }
     }
-    start_derived_segments(&args, &repo);
+    let segment_passes = start_derived_segments(&args, &repo);
+    let stop_passes = async move {
+        if let Some(passes) = segment_passes {
+            passes.stop().await;
+        }
+    };
     let coordination = match args.land_coordination {
         Coordination::Off => None,
         Coordination::On => Some(land_coordination(&args, repo.meta().clone())?),
@@ -3245,7 +3271,7 @@ async fn run() -> anyhow::Result<()> {
     // server takes the groups at once.
     let releasing = index_leases.clone();
     let Some((coordinator, http)) = coordination else {
-        leep_server::conn::serve_with(
+        let served = leep_server::conn::serve_with(
             listener,
             app,
             async move {
@@ -3259,8 +3285,9 @@ async fn run() -> anyhow::Result<()> {
             },
             serve_options,
         )
-        .await?;
-        return Ok(());
+        .await;
+        stop_passes.await;
+        return Ok(served?);
     };
     // Leases are given up as soon as shutdown starts, so another server
     // takes the refs at once; lands still in flight here are handed back.
@@ -3290,7 +3317,9 @@ async fn run() -> anyhow::Result<()> {
         holder = %coordinator.config().holder,
         "coordinating lands with other servers"
     );
-    server.await.context("server task")??;
+    let served = server.await;
+    stop_passes.await;
+    served.context("server task")??;
     Ok(())
 }
 
