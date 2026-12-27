@@ -10,7 +10,7 @@ use leep_core::{Changeset, ChangesetId, FileChange, FileKind, Hash, RepoPath};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use super::commit::{non_empty, Edit, Lander};
+use super::commit::{non_empty, timeless, Edit, Lander};
 use super::{parse_args, ToolError, ToolOutput, ToolResult};
 use crate::Server;
 
@@ -360,7 +360,8 @@ impl Server {
             changes,
             extra,
         };
-        let (created, made) = self.create_or_reuse(&cs, &pending.target_ref, false)?;
+        let key = timeless(&cs);
+        let (created, made) = self.create_or_reuse(&cs, &key, &pending.target_ref, false)?;
         let request = pending.request_id.as_str();
         if !request.starts_with("conflict:") {
             self.requests
@@ -391,7 +392,7 @@ impl Server {
                 pending.create,
                 cs.changes.len(),
                 Some(request),
-                Some(&cs),
+                Some(&key),
             )
             .map_err(|e| ToolError(format!("{}\n\n{replaced}", e.0)))?;
         let field = |k: &str| {

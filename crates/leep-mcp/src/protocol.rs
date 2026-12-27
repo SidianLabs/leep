@@ -287,6 +287,30 @@ fn error(id: Value, code: i64, message: &str) -> String {
 mod tests {
     use super::INSTRUCTIONS;
 
+    /// Every string of a tool definition, its schema's descriptions included,
+    /// and the instructions: a lost `\` at a line's end in the source leaves
+    /// the next line's indent in the text.
+    #[test]
+    fn no_description_holds_two_spaces_in_a_row() {
+        fn strings<'a>(v: &'a serde_json::Value, out: &mut Vec<&'a str>) {
+            match v {
+                serde_json::Value::String(s) => out.push(s),
+                serde_json::Value::Array(a) => a.iter().for_each(|v| strings(v, out)),
+                serde_json::Value::Object(o) => o.values().for_each(|v| strings(v, out)),
+                _ => {}
+            }
+        }
+        let defs = crate::tools::definitions();
+        let mut all = vec![INSTRUCTIONS];
+        for d in &defs {
+            strings(d, &mut all);
+        }
+        assert!(all.len() > defs.len() * 3, "{} strings", all.len());
+        for s in all {
+            assert!(!s.contains("  "), "two spaces in a row: {s}");
+        }
+    }
+
     #[test]
     fn instructions_name_only_real_tools() {
         let defined: Vec<String> = crate::tools::definitions()

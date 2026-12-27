@@ -342,14 +342,22 @@ every path is approved by its owners or by an auto rule; nothing lands, and
 the error names the changeset, `leep_review_request` to ask for a review of it,
 and `leep_commit_and_land` with `changeset` to land it once approved. Repeating
 the same call once it is approved lands it too: the MCP server remembers a
-changeset refused for review (the 64 newest, until it lands), and a call that
-makes the same changes, message, base and metadata for the same ref lands it
-instead of making another with a new timestamp, which nobody approved. That
+changeset refused for review (the 64 newest, until it lands through this MCP
+server), and a call that gives the same changes, message, metadata and `base`
+for the same ref lands it instead of making another with a new timestamp,
+which nobody approved. A call without `base` matches whatever head the ref
+has by then: the repeat lands the changeset the first call made, and the
+server rebases it onto the head, or reports a conflict where the head changed
+the same files, rather than writing whole files over what landed since. That
 call needs no `force`, and is stopped only by the notices about its files the
 server has now, as a new changeset's would be. The same holds for
-`leep_resolve_and_land`. After the MCP server restarts it remembers none: the
-same call makes a new changeset, which is refused for review again under a new
-id, so land the approved one by its id. Or land
+`leep_resolve_and_land`, for the same resolution of the same conflict. A call
+with a `request_id` the MCP server has seen lands the changeset that request
+made whenever its files are the same, whatever `message` or `base` it gives,
+refused for review or not; after a refusal for review it too is checked on
+the notices the server has now. After the MCP server restarts it remembers
+none: the same call makes a new changeset, which is refused for review again
+under a new id, so land the approved one by its id. Or land
 on another ref (`target_ref`), then use `leep_review_status` with `rev` set to
 the landed id and `ref` set to the protected ref to see which paths are blocked
 and who can approve them. A refusal that is a rejection points to

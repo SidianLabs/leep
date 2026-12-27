@@ -96,8 +96,9 @@ impl StoppedLands {
 pub(crate) struct Awaiting {
     id: ChangesetId,
     target_ref: String,
-    /// What was created, with its timestamp zeroed.
-    content: Changeset,
+    /// What a repeat of the call matches ([`refusal_key`]; for
+    /// `leep_resolve_and_land`, the changeset without its timestamp).
+    key: Changeset,
 }
 
 /// The changesets refused for review, remembered per MCP process; the
@@ -106,14 +107,21 @@ pub(crate) struct Awaiting {
 pub(crate) struct AwaitingReview(VecDeque<Awaiting>);
 
 impl AwaitingReview {
-    /// The refused changeset a call making `cs` for `target_ref` reuses,
-    /// as [`StoppedLands::reusable`] finds a stopped one.
-    fn reusable(&self, cs: &Changeset, target_ref: &str) -> Option<ChangesetId> {
-        let content = timeless(cs);
+    /// The refused changeset a call whose key is `key` reuses on
+    /// `target_ref`.
+    fn reusable(&self, key: &Changeset, target_ref: &str) -> Option<ChangesetId> {
         self.0
             .iter()
-            .find(|a| a.target_ref == target_ref && a.content == content)
+            .find(|a| a.target_ref == target_ref && a.key == *key)
             .map(|a| a.id)
+    }
+
+    /// Whether `id` was refused for review on `target_ref`, and its key.
+    fn find(&self, id: ChangesetId, target_ref: &str) -> Option<&Changeset> {
+        self.0
+            .iter()
+            .find(|a| a.id == id && a.target_ref == target_ref)
+            .map(|a| &a.key)
     }
 
     fn remember(&mut self, a: Awaiting) {
@@ -129,8 +137,28 @@ impl AwaitingReview {
     }
 }
 
+/// What identifies a `leep_commit_and_land` call to its repeat after a
+/// refusal for review: `cs` without its timestamp, with the changes as the
+/// caller gave them. Without `base` (`based` false) the parent is the ref's
+/// head at the time of the call, which moves while a review waits, so it is
+/// left out, and with it the kinds read there: the repeat lands the
+/// changeset the first call made, which the server rebases onto the head,
+/// where whole files made anew would write over what landed since.
+fn refusal_key(cs: &Changeset, given: BTreeMap<RepoPath, FileChange>, based: bool) -> Changeset {
+    Changeset {
+        parents: if based {
+            cs.parents.clone()
+        } else {
+            Vec::new()
+        },
+        timestamp: 0,
+        changes: given,
+        ..cs.clone()
+    }
+}
+
 /// `cs` without its timestamp: what two calls making the same changes share.
-fn timeless(cs: &Changeset) -> Changeset {
+pub(super) fn timeless(cs: &Changeset) -> Changeset {
     Changeset {
         timestamp: 0,
         ..cs.clone()
@@ -289,6 +317,36 @@ impl Server {
                     )));
                 }
                 if a.changes.is_empty() || self.same_changes(id, &a.changes)? {
+                    // Refused for review before: checked on the notices the
+                    // server has now, as the same call without request_id is.
+                    let refused = self
+                        .awaiting_review
+                        .lock()
+                        .unwrap()
+                        .find(id, &target_ref)
+                        .cloned();
+                    if let Some(key) = refused {
+                        self.read_notices_now();
+                        if let Some(stop) = self.preflight(
+                            id,
+                            &target_ref,
+                            Some(&key),
+                            a.force,
+                            Some(r.as_str()),
+                            a.create_ref,
+                            Lander::Commit,
+                        )? {
+                            return Ok(stop);
+                        }
+                        return self.land_and_report(
+                            id,
+                            &target_ref,
+                            a.create_ref,
+                            key.changes.len(),
+                            Some(r.as_str()),
+                            None,
+                        );
+                    }
                     return self.land_existing(
                         id,
                         &target_ref,
@@ -327,6 +385,10 @@ impl Server {
             }
         }
 
+        // What a repeat of this call after a refusal for review must match
+        // (`refusal_key`): the changes as given, before kinds are inherited.
+        let given = changes.clone();
+        let based = a.base.as_deref().is_some_and(|b| !b.trim().is_empty());
         let parent: Option<ChangesetId> = match a.base.as_deref().filter(|b| !b.trim().is_empty()) {
             Some(b) => Some(self.resolve_rev(Some(b))?),
             // An absent target ref is an empty repository: this becomes a root.
@@ -367,7 +429,8 @@ impl Server {
             changes,
             extra,
         };
-        let (created, made) = self.create_or_reuse(&cs, &target_ref, true)?;
+        let key = refusal_key(&cs, given, based);
+        let (created, made) = self.create_or_reuse(&cs, &key, &target_ref, true)?;
         if let Some(r) = &request_id {
             self.requests
                 .lock()
@@ -392,7 +455,7 @@ impl Server {
             a.create_ref,
             files,
             request_id.as_deref(),
-            Some(&cs),
+            Some(&key),
         )
     }
 
@@ -467,6 +530,7 @@ impl Server {
     pub(super) fn create_or_reuse(
         &self,
         cs: &Changeset,
+        key: &Changeset,
         target_ref: &str,
         send_target: bool,
     ) -> Result<(ChangesetId, bool), ToolError> {
@@ -478,13 +542,10 @@ impl Server {
             .awaiting_review
             .lock()
             .unwrap()
-            .reusable(cs, target_ref);
+            .reusable(key, target_ref);
         if let Some(id) = refused {
-            // Best effort, like every notice read: the create's answer
-            // would have carried them.
-            if self.client.notices_now().is_ok() {
-                self.notice_poll.lock().unwrap().last = Some(std::time::Instant::now());
-            }
+            // The create's answer would have carried them.
+            self.read_notices_now();
             return Ok((id, true));
         }
         let id = if send_target {
@@ -527,11 +588,7 @@ impl Server {
         let (content, mut stops, again) = match (made, earlier) {
             (Some(cs), _) => (timeless(cs), Vec::new(), false),
             (None, Some(s)) => {
-                // Best effort, like every notice read: what the server
-                // cannot say now is said on a later answer.
-                if self.client.notices_now().is_ok() {
-                    self.notice_poll.lock().unwrap().last = Some(std::time::Instant::now());
-                }
+                self.read_notices_now();
                 (s.content, s.notices, true)
             }
             (None, None) => return Ok(None),
@@ -575,11 +632,20 @@ impl Server {
         Ok(Some(stop.report()))
     }
 
+    /// Ask the server for the notices it has now. Best effort, like every
+    /// notice read: what it cannot say now is said on a later answer.
+    fn read_notices_now(&self) {
+        if self.client.notices_now().is_ok() {
+            self.notice_poll.lock().unwrap().last = Some(std::time::Instant::now());
+        }
+    }
+
     /// Land `created` and report the outcome. A conflict forgets the
     /// changeset made for `request_id`, since the retry that resolves it
     /// carries new content, and is remembered for `leep_resolve_and_land`.
-    /// `made` is what the call asked to create: refused for review, the
-    /// changeset is remembered for the same call to land once approved.
+    /// `made` is the key of the call that made it ([`refusal_key`]): refused
+    /// for review, the changeset is remembered for the same call to land
+    /// once approved.
     pub(super) fn land_and_report(
         &self,
         created: ChangesetId,
@@ -775,7 +841,7 @@ impl Server {
                 self.awaiting_review.lock().unwrap().remember(Awaiting {
                     id: changeset,
                     target_ref: target_ref.to_string(),
-                    content: timeless(cs),
+                    key: timeless(cs),
                 });
             }
             land_error(*e, sent, target_ref)

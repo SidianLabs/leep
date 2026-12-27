@@ -724,7 +724,13 @@ pub fn definitions() -> Vec<Value> {
              another). Calling again without force stops again. A new changeset is stopped again \
              by every notice about the files it changes; a possible duplicate of your task \
              stops once. Notices about nearby files (`near`), a \
-             directory someone scoped, or a file only related to your task never stop. On a ref              that requires review, a land refused for review names the changeset it made; once              it is approved, repeat the same call (or call with `changeset` set to its id): it              lands that changeset and makes no new one, until the MCP server restarts.",
+             directory someone scoped, or a file only related to your task never stop. On a ref \
+             that requires review, a land refused for review names the changeset it made; once \
+             it is approved, repeat the same call (or call with `changeset` set to its id): it \
+             lands that changeset and makes no new one, until the MCP server restarts. Without \
+             `base` the repeat matches whatever ref head it finds, and the server rebases that \
+             changeset onto it. With the same `request_id` the repeat lands what that request \
+             made, whatever `message` or `base` it gives; only changed files make another.",
             json!({
                 "type": "object",
                 "properties": {
