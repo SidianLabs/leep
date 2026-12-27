@@ -413,15 +413,19 @@ impl RevertedSquash {
     }
 }
 
-/// The line a conflicted merge adds when the server says merges there do
-/// not count what squashes hold: work that landed as a squash conflicts
-/// with itself until they do.
+/// The line a conflicted merge adds when the server did not say that its
+/// merges count what squashes hold: work that landed as a squash then
+/// conflicts with itself, and the CLI.md section says the way on.
 pub fn not_counted_line(found: &MergeBaseResponse) -> Option<String> {
-    (found.squashes_counted == Some(false)).then(|| {
-        "note: this server's merges do not count what squashes hold yet (ADR 0129), so \
-         changes that landed as a squash can conflict with themselves"
-            .to_string()
-    })
+    let said = match found.squashes_counted {
+        Some(true) => return None,
+        Some(false) => "this server's merges do not count what squashes hold yet",
+        None => "the server did not say that its merges count what squashes hold",
+    };
+    Some(format!(
+        "note: {said} (ADR 0129), so changes that landed as a squash can conflict with \
+         themselves; see \"A branch stacked on a squashed branch\" in docs/CLI.md"
+    ))
 }
 
 /// Changesets of one other review ref that a squash lands.
