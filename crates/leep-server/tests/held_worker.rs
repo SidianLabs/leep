@@ -163,7 +163,11 @@ fn a_held_worker_is_one_warning_and_short_polls_or_parked_workers_none() {
                 t.await.unwrap();
             }
             tokio::time::sleep(Duration::from_millis(500)).await;
-            if log.holds().len() > before {
+            // A first reading short of 1.2 s gets the second try too.
+            if log.holds()[before..]
+                .iter()
+                .any(|l| field(l, "held_s") >= 1.2)
+            {
                 break;
             }
         }

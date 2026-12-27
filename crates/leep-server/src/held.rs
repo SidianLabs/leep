@@ -108,10 +108,12 @@ impl Holds {
     /// it does at every tick there; taken off, it made a 1.5 s hold under a
     /// thread 60 ms late a tick look shorter than [`HELD`].
     ///
-    /// What this gets wrong: stops of the whole process shorter than a
-    /// tick, one at each of a hold's ticks, are counted as held. Each adds
-    /// under a tick, so a hold reads at most twice its length, and only a
-    /// hold of half a second or more can be reported for that.
+    /// What this gets wrong: a stop of the whole process shorter than a
+    /// tick cannot be told from a hold and counts as held (one that starts
+    /// and ends between two wakes makes no tick late at all). And a
+    /// machine that wakes the thread a tick or more late many times during
+    /// a hold still shortens it, so a hold just over a second can be
+    /// missed there.
     pub fn thread_late(&mut self, at: Duration, late: Duration) {
         if late < TICK {
             return;
