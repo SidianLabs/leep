@@ -295,6 +295,7 @@ async fn a_search_cut_short_marks_the_conflicts() {
     }
     let merged = Merged {
         base: r.root_tree(base).await.unwrap(),
+        base_at: Some(base),
         ours: Side {
             tree: r.root_tree(ours).await.unwrap(),
             at: ours,
@@ -496,6 +497,7 @@ async fn many_equal_files_moved_are_counted_once_a_group() {
     }
     let merged = Merged {
         base: r.root_tree(ids[0]).await.unwrap(),
+        base_at: Some(ids[0]),
         ours: Side {
             tree: r.root_tree(ids[1]).await.unwrap(),
             at: ids[1],

@@ -29,8 +29,9 @@ pub struct ServerBounds {
 /// fence is safe. SQLite has no such timeout, and the skew allowance covers
 /// what a dropped request had handed to its thread. That rests on WAL mode,
 /// where a `COMMIT` takes no lock its transaction lacks, so it waits only for
-/// the disk, and on the 30 s busy timeout, after which a lone statement still
-/// waiting for the write lock fails. A disk stall of half a minute or more
+/// the disk, on the 30 s busy timeout, after which a lone statement still
+/// waiting for the write lock fails, and on joined commits leaving out the
+/// writes of requests that ended before they had the lock (ADR 0151). A disk stall of half a minute or more
 /// on top of that is not covered.
 fn statement_term(b: &ServerBounds) -> Result<Duration, String> {
     match (b.postgres, b.statement_timeout) {

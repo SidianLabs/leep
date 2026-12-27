@@ -467,6 +467,7 @@ impl Rows for SqliteMetaStore {
     }
 
     async fn insert_dict(&self, id: i64, data: &[u8]) -> Result<bool> {
+        let _turn = self.writer.turn().await?;
         let r = sqlx::query(
             "INSERT INTO changeset_dicts (id, created_at, data) VALUES (?, ?, ?) \
              ON CONFLICT DO NOTHING",
@@ -494,6 +495,7 @@ impl Rows for SqliteMetaStore {
             for (id, data) in chunk {
                 q = q.bind(id.as_slice()).bind(data.as_slice());
             }
+            let _turn = self.writer.turn().await?;
             q.execute(&self.pool).await.map_err(storage)?;
         }
         Ok(())

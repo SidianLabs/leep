@@ -39,10 +39,14 @@ pub(crate) struct Side {
 }
 
 /// The trees a conflict answer was merged from: `base` is the merge base's
-/// tree (the empty tree for none).
+/// tree (the empty tree for none), and `base_at` the changeset it is the
+/// tree of. The search reads the base's tree under `base_at`: the holders
+/// a caller names are the two sides, and a node only the base holds (the
+/// directory of a file a side moved away) is in neither of their trees.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Merged {
     pub base: Hash,
+    pub base_at: Option<ChangesetId>,
     pub ours: Side,
     pub theirs: Side,
 }
@@ -94,7 +98,10 @@ impl Repo {
                 if wanted.is_empty() {
                     continue;
                 }
-                let found = self.renames_on(merged.base, side.tree, &wanted).await?;
+                let read_at: Vec<ChangesetId> =
+                    merged.base_at.into_iter().chain([side.at]).collect();
+                let found =
+                    Repo::under(&read_at, self.renames_on(merged.base, side.tree, &wanted)).await?;
                 out.push((theirs_deleted, side.at, found));
             }
             Ok::<_, leep_core::Error>(out)
