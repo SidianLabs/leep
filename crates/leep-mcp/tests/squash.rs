@@ -382,6 +382,8 @@ enum Way {
     Lose(axum::extract::Request),
     /// Answer 502 without running it.
     Fail,
+    /// Answer as leep-server does when it does not admit a request.
+    Refuse,
 }
 
 /// A server for `r` behind `layer`, with the ticking clock.
@@ -402,6 +404,16 @@ fn behind(
                         lost
                     }
                     Way::Fail => lost,
+                    Way::Refuse => (
+                        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                        [
+                            ("leep-refused", "admission"),
+                            ("retry-after", "4"),
+                            ("leep-version", env!("CARGO_PKG_VERSION")),
+                        ],
+                        axum::Json(json!({ "error": "not now" })),
+                    )
+                        .into_response(),
                 }
             }
         },
@@ -820,6 +832,37 @@ fn a_lost_answer_is_finished_by_the_same_call() {
     armed.store(false, Ordering::SeqCst);
     let v = data(&squash(&s, json!({})));
     assert_eq!(v["status"], "nothing_to_land", "{v}");
+}
+
+/// The land got no answer, and the same call again is refused, at the
+/// squash it makes or at its land: it does not say that nothing was done.
+#[test]
+fn a_repeat_refused_after_an_unanswered_land_says_it_may_have_applied() {
+    for refused in ["/v1/changesets", "/v1/land"] {
+        let r = repo();
+        let at = Arc::new(std::sync::Mutex::new((None, false)));
+        let now = at.clone();
+        let s = behind(&r, move |req| match *now.lock().unwrap() {
+            (Some(p), refuse) if req.uri().path() == p => match refuse {
+                true => Way::Refuse,
+                false => Way::Fail,
+            },
+            _ => Way::Pass(req),
+        });
+        branch(&s);
+        for how in [(Some("/v1/land"), false), (Some(refused), true)] {
+            *at.lock().unwrap() = how;
+            let out = squash(&s, json!({}));
+            let t = text(&out);
+            assert_eq!(out["isError"], true, "{t}");
+            assert!(t.contains("may have applied"), "{refused}: {t}");
+            assert!(t.contains("Repeat this same leep_land_squash call"), "{t}");
+            assert!(!t.contains("Nothing was"), "{refused}: {t}");
+        }
+        *at.lock().unwrap() = (None, false);
+        let v = data(&squash(&s, json!({})));
+        assert_eq!(v["status"], "landed", "{v}");
+    }
 }
 
 /// The land went through, and the check of whether an earlier call landed

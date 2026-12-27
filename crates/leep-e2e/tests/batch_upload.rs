@@ -1,7 +1,7 @@
 //! Batched blob uploads (ADR 0134) with the real `leep` and `leep-server`:
-//! a commit of many files sends them in batches, a large file and a
-//! one-file commit still go as single PUTs, and a fresh checkout reads back
-//! every byte. On SQLite and, when `LEEP_TEST_POSTGRES_URL` is set,
+//! a commit of many files sends them in batches, a large file still goes as
+//! a single PUT, a small change goes with its changeset in one request
+//! (ADR 0150), and a fresh checkout reads back every byte. On SQLite and, when `LEEP_TEST_POSTGRES_URL` is set,
 //! Postgres.
 #![cfg_attr(not(unix), allow(dead_code))]
 
@@ -45,22 +45,36 @@ fn commits_in_batches(stores: &Stores, tmp: &std::path::Path) {
     assert_eq!(uploads("/v1/blobs/upload"), 1, "{}", server.log_text());
     assert_eq!(puts(), 1, "only the file over 1 MiB went alone");
 
-    // One changed file: one PUT, no batch.
+    // One changed file: it goes with its changeset, and alone without that.
+    let creates = uploads("/v1/changesets");
+    write(&wc, "src/f0.txt", "changing\n");
+    client.ok(&wc, &["commit", "-m", "one file, one request"]);
+    assert_eq!((uploads("/v1/submit"), puts()), (1, 1));
+    assert_eq!(uploads("/v1/changesets"), creates);
     write(&wc, "src/f0.txt", "changed\n");
-    client.ok(&wc, &["commit", "-m", "one file"]);
+    let out = client
+        .cmd(&wc)
+        .env("LEEP_SUBMIT", "0")
+        .args(["commit", "-m", "one file"])
+        .output()
+        .unwrap();
+    assert_ok(&out, "commit without a submit");
     assert_eq!((uploads("/v1/blobs/upload"), puts()), (1, 2));
+    assert_eq!(uploads("/v1/changesets"), creates + 1);
 
     // Turned off: single PUTs only.
     write(&wc, "src/f1.txt", "changed 1\n");
     write(&wc, "src/f2.txt", "changed 2\n");
     let out = client
         .cmd(&wc)
+        .env("LEEP_SUBMIT", "0")
         .env("LEEP_BLOB_UPLOAD_BATCH", "0")
         .args(["commit", "-m", "two files"])
         .output()
         .unwrap();
     assert_ok(&out, "commit without batches");
     assert_eq!((uploads("/v1/blobs/upload"), puts()), (1, 4));
+    assert_eq!(uploads("/v1/submit"), 1);
     client.ok(&wc, &["land", "--ref", "main"]);
 
     // A cold checkout elsewhere reads back every byte.

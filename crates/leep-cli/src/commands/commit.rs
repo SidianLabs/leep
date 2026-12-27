@@ -323,7 +323,7 @@ fn make(ctx: &mut Ctx, args: &CommitArgs, say: bool) -> Result<(ChangesetId, Vec
         );
     }
 
-    let mut changes = snapshot::upload_changes(ctx, &st)?;
+    let (mut changes, held) = snapshot::hold_small_changes(ctx, &st)?;
     changes.extend(outside);
 
     let mut parents: Vec<_> = ctx.wc.state.base.into_iter().collect();
@@ -351,7 +351,7 @@ fn make(ctx: &mut Ctx, args: &CommitArgs, say: bool) -> Result<(ChangesetId, Vec
         changes,
         extra,
     };
-    let id = ctx.client.create_changeset(&cs)?;
+    let id = snapshot::create_with(ctx, &cs, held)?;
     let checked = key
         .as_ref()
         .map(|_| crate::sign::check_made(&cs, id))

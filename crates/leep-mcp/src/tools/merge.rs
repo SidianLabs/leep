@@ -281,9 +281,8 @@ impl Server {
         request: &str,
         made: Option<&Changeset>,
     ) -> Result<Option<ChangesetId>, ToolError> {
-        let id = self.request_land_id(target, request);
         let way = super::conflicts_first::WayOn::Merge;
-        match self.land_creating(cs, target, false, Some((request, id)), made, way) {
+        match self.land_creating(cs, target, false, Some(request), made, None, way) {
             Ok((sent, LandResponse::Landed { landed, .. })) => {
                 if sent != cs && self.client.merge_base(&theirs, &landed)?.base != Some(theirs) {
                     return Err(ToolError(format!(

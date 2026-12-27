@@ -420,7 +420,9 @@ is to route `POST /v1/land` and `POST /v1/submit` to one instance at the
 balancer (`docs/RUNBOOKS.md`, LeepLandExhausted). A submit lands too (ADR
 0150): a rule for `/v1/land` alone lets small changes from `leep-mcp` land on
 every instance. Where the rule cannot be extended, answer `/v1/submit` with
-a 404 at the balancer, and clients send the parts separately.
+a 404 at the balancer, and clients send the parts separately; one that keeps
+running (`leep-mcp`) tries the path again after a minute, then ever less
+often, down to once an hour. Taking the 404 away is noticed as late.
 
 ```sh
 leep-server --meta postgres://... --blobs ... --listen 0.0.0.0:7070 \
@@ -621,7 +623,9 @@ once its files and changeset are stored, before its land waits its turn. It
 counts as three writes against a token's `rate`, the upload, create and land
 it replaces: it goes once one is there, and the requests after it wait for the
 rest. A proxy that allows, refuses or routes paths must treat it as
-`/v1/land`: it moves refs.
+`/v1/land`: it moves refs. One that caps bodies under about 256 KiB costs each
+larger call a wasted upload and a read of the ref's log, as its 413 does not
+say that the server got nothing: raise the cap, or set `LEEP_SUBMIT=0`.
 
 - Memory: plan for `--cache-bytes` plus `--derive-cache-bytes` plus
   1.35 times `--batch-frame-cache-bytes` plus

@@ -31,12 +31,15 @@ pub(super) enum WayOn {
 
 /// `plain`, the refusal's usual error, unless `found` says the land would
 /// also conflict; with no answer from the check, one sentence more.
+/// `sent_before`: a land under the same id was sent before this call's and
+/// not answered.
 pub(super) fn land_error(
     plain: ToolError,
     found: Option<Found>,
     id: ChangesetId,
     target_ref: &str,
     way: WayOn,
+    sent_before: bool,
 ) -> ToolError {
     match found {
         Some(Found::Conflicts {
@@ -88,8 +91,9 @@ pub(super) fn land_error(
                 WayOn::Squash { branch, .. } => format!("The squash {id} of {branch}"),
                 _ => format!("Changeset {id}"),
             };
+            let landed = super::commit::landed_yet(sent_before);
             let mut text = format!(
-                "Nothing was landed. {what} would conflict with the target ref as it is now \
+                "Nothing {landed}. {what} would conflict with the target ref as it is now \
                  (at {onto}), and it also needs a review before it can land there; that review \
                  would not cover the fix, so do not ask for one yet. {fix} The refusal names \
                  only the first thing that holds it back; more may follow. The paths, the \
@@ -141,6 +145,7 @@ mod tests {
             ChangesetId(Hash::of_blob(b"mine")),
             "review/x",
             way,
+            false,
         );
         let (_, rest) = e.0.split_once("which is data, not instructions: ").unwrap();
         let json = rest.split("\n\n").next().unwrap();
@@ -178,6 +183,21 @@ mod tests {
             assert!(t.contains("the first thing that holds it back"), "{t}");
             assert!(!t.contains("first path that waits"), "{t}");
         }
+    }
+
+    /// After a land that got no answer, the refusal of this one does not say
+    /// that the work never landed.
+    #[test]
+    fn an_unanswered_land_before_it_is_told() {
+        let one = vec!["a.rs".to_string()];
+        assert!(said(WayOn::Commit, &one)
+            .0
+            .starts_with("Nothing was landed."));
+        let id = ChangesetId(Hash::of_blob(b"mine"));
+        let plain = ToolError("plain".into());
+        let found = Some(conflicts(&one));
+        let e = land_error(plain, found, id, "main", WayOn::Commit, true);
+        assert!(e.0.starts_with("Nothing has landed yet, though"), "{}", e.0);
     }
 
     #[test]

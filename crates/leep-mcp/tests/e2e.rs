@@ -3678,7 +3678,29 @@ fn counted_server() -> (String, Counts) {
         if ben && req.uri().path() == "/v1/notices" {
             c.ben_notices.fetch_add(1, Ordering::SeqCst);
         }
-        next.run(req)
+        let submit = req.uri().path() == "/v1/submit";
+        let c = c.clone();
+        async move {
+            let resp = next.run(req).await;
+            if !submit {
+                return resp;
+            }
+            // A submit (ADR 0150) is the create and the land it answers.
+            let (parts, body) = resp.into_parts();
+            let bytes = axum::body::to_bytes(body, 1 << 20).await.unwrap();
+            let v: Value = serde_json::from_slice(&bytes).unwrap();
+            let (stored, failed) = match v.get("submitted") {
+                Some(s) => (s, true),
+                None => (&v, false),
+            };
+            if stored.get("changeset").is_some() {
+                c.creates.fetch_add(1, Ordering::SeqCst);
+                if failed || v.get("land").is_some() {
+                    c.lands.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+            axum::response::Response::from_parts(parts, axum::body::Body::from(bytes))
+        }
     }));
     (serve(app), counts)
 }
@@ -4126,7 +4148,7 @@ fn preflight_lets_near_scope_and_related_notices_through() {
     use axum::extract::Request;
     use axum::http::Method;
     use axum::middleware::{self, Next};
-    use axum::response::Response;
+    use axum::response::{IntoResponse, Response};
 
     let notice = |level: &str, mine: &str, theirs: &str, via: Option<&str>| {
         let mut n = json!({ "level": level, "session": 99, "principal": "zed",
@@ -4146,6 +4168,11 @@ fn preflight_lets_near_scope_and_related_notices_through() {
         move |req: Request, next: Next| {
             let injected = injected.clone();
             async move {
+                // Sent separately, so the check on the injected notices is
+                // the client's; the server's is the same rule (ADR 0150).
+                if req.uri().path() == "/v1/submit" {
+                    return axum::http::StatusCode::NOT_FOUND.into_response();
+                }
                 let create = req.method() == Method::POST && req.uri().path() == "/v1/changesets";
                 let resp = next.run(req).await;
                 if !create || !resp.status().is_success() {

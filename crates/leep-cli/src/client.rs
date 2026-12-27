@@ -25,6 +25,7 @@
 //! With `--stale-ok` they send `stale-ok` and take an answer at an older
 //! changeset instead.
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -134,6 +135,42 @@ pub struct Client {
     /// When a request last failed to connect, cleared by any answer;
     /// shared by clones. See [`Client::refused_lately`].
     refused_at: Arc<Mutex<Option<std::time::Instant>>>,
+    /// Whether something in front of the server refuses `/v1/submit`;
+    /// shared by clones.
+    submit_path: Arc<Mutex<PathRefused>>,
+}
+
+/// A path that something in front of the server answered with 404 or 405.
+/// It is not tried for a while: that is how an operator turns it off at a
+/// balancer (ADR 0150), and each try would cost the upload and a look for
+/// what it did. Never for good, since the same answer comes from an outage
+/// that passes: a minute, twice as long each time it is refused again up to
+/// an hour, and all forgotten once the server answers there itself.
+#[derive(Default)]
+struct PathRefused {
+    until: Option<std::time::Instant>,
+    pause: Duration,
+}
+
+impl PathRefused {
+    const FIRST: Duration = Duration::from_secs(60);
+    const LONGEST: Duration = Duration::from_secs(60 * 60);
+
+    fn holds(&self, now: std::time::Instant) -> bool {
+        self.until.is_some_and(|t| now < t)
+    }
+
+    fn refused(&mut self, now: std::time::Instant) {
+        // Requests at the same moment are one refusal.
+        if !self.holds(now) {
+            self.pause = (2 * self.pause).clamp(Self::FIRST, Self::LONGEST);
+            self.until = Some(now + self.pause);
+        }
+    }
+
+    fn answered(&mut self) {
+        *self = Self::default();
+    }
 }
 
 /// The environment variable a client sends as `Leep-Notices` (ADR 0096):
@@ -722,6 +759,7 @@ impl Client {
             focus: Arc::default(),
             notices_asked: Arc::default(),
             refused_at: Arc::default(),
+            submit_path: Arc::default(),
             notice_stops: false,
             notice_level: std::env::var(NOTICE_LEVEL_ENV)
                 .ok()
@@ -1080,10 +1118,11 @@ impl Client {
     }
 
     fn send(&self, req: RequestBuilder) -> Result<Response> {
-        self.usable()?;
+        self.usable().map_err(unsent)?;
         let (http, built) = self.named(req).build_split();
         let mut built = built
-            .map_err(|e| CliError::user(leep_core::redact::text(&format!("bad request: {e}"))))?;
+            .map_err(|e| CliError::user(leep_core::redact::text(&format!("bad request: {e}"))))
+            .map_err(unsent)?;
         let limit = limit_of(&mut built);
         let read = built.method() == reqwest::Method::GET;
         // `POST /v1/context` is a query (ADR 0097): sent again on a shed
@@ -1110,7 +1149,9 @@ impl Client {
         let mut waited = Duration::ZERO;
         loop {
             // Each pass: a mark set during a back-off stops the resend.
-            self.guard(&current)?;
+            let first = attempt == 1 && drops == 0;
+            self.guard(&current)
+                .map_err(|e| if first { unsent(e) } else { e })?;
             let spare = if repeatable {
                 current.try_clone()
             } else {
@@ -1241,7 +1282,8 @@ impl Client {
                 "cannot reach {}: the HTTPS proxy {what}",
                 self.shown
             ))
-            .with_hint(hint);
+            .with_hint(hint)
+            .with_delivery(Delivery::NotSent);
         }
         let kind = if e.is_timeout() {
             ErrorKind::Timeout
@@ -1695,6 +1737,123 @@ impl Client {
         self.notices_about(cs.changes.keys().map(|p| p.as_str().to_string()));
         self.gather(std::mem::take(&mut r.notices));
         Ok(r)
+    }
+
+    /// Whether a change whose files are `bytes` in all goes with
+    /// [`Client::submit`]: small, to a server that named the feature in an
+    /// answer this process already had, and not turned off with
+    /// `LEEP_SUBMIT=0` or, lately, in front of the server
+    /// ([`PathRefused`]). Never a request of its own: every server with the
+    /// feature names it on each answer (ADR 0120).
+    pub fn submits(&self, files: usize, bytes: u64) -> bool {
+        files <= leep_core::api::MAX_BLOB_UPLOAD_BATCH
+            && bytes <= SUBMIT_FILES_MAX
+            && std::env::var("LEEP_SUBMIT").map_or(true, |v| v.trim() != "0")
+            && crate::skew::seen().is_some_and(|i| i.features.iter().any(|f| f == FEATURE_SUBMIT))
+            && !self.submit_path().holds(std::time::Instant::now())
+    }
+
+    fn submit_path(&self) -> std::sync::MutexGuard<'_, PathRefused> {
+        self.submit_path.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// `POST /v1/submit` (ADR 0150): store `files` and `cs`, and land it if
+    /// `land` is given, in one request, sent once. Whatever keeps the answer
+    /// from settling it is [`Submitted::Separately`], not an error: the
+    /// separate requests then do the same work, finding what was stored, and
+    /// the land's id keeps a land that did happen from happening twice.
+    /// Without `target_ref` the client's is named, as for a create.
+    pub fn submit(
+        &self,
+        cs: &Changeset,
+        files: &BTreeMap<Hash, Vec<u8>>,
+        target_ref: Option<&str>,
+        land: Option<&SubmitLand>,
+    ) -> Result<Submitted> {
+        let json = |e: serde_json::Error| CliError::user(format!("bad request: {e}"));
+        let mut batch = leep_core::blob_batch::Encoder::new();
+        for (hash, data) in files {
+            batch.blob(hash, data);
+        }
+        let changeset = serde_json::to_vec(cs).map_err(json)?;
+        let land = land.map(serde_json::to_vec).transpose().map_err(json)?;
+        let body = leep_core::submit::encode(&leep_core::submit::Parts {
+            changeset: &changeset,
+            land: land.as_deref(),
+            files: &batch.finish(),
+        })?;
+        // A long message or many paths can outgrow the server's cap.
+        if body.len() as u64 > leep_core::api::MAX_SUBMIT_BYTES {
+            return Ok(Submitted::Separately {
+                may_have_landed: false,
+            });
+        }
+        let mut req = self
+            .http
+            .post(self.url("/v1/submit"))
+            .header(CONTENT_TYPE, "application/octet-stream")
+            .body(body);
+        if let Some(t) = target_ref
+            .or(self.target_ref.as_deref())
+            .filter(|t| HeaderValue::from_str(t).is_ok())
+        {
+            req = req.header(TARGET_REF_HEADER, t);
+        }
+        let keep = |stored: SubmitStored| {
+            self.notices_about(cs.changes.keys().map(|p| p.as_str().to_string()));
+            self.gather(stored.notices);
+        };
+        let may_have_landed = land.is_some();
+        let id = cs.id();
+        match self.json::<serde_json::Value>(req) {
+            Ok(mut v) => {
+                let answer = v.get_mut("land").map(serde_json::Value::take);
+                let Ok(r) = serde_json::from_value::<SubmitResponse>(v) else {
+                    return Ok(Submitted::Separately { may_have_landed });
+                };
+                // An answer about another changeset is not this one's.
+                if r.stored.changeset != Some(id) {
+                    return Ok(Submitted::Separately { may_have_landed });
+                }
+                self.submit_path().answered();
+                let land = match answer.filter(|a| !a.is_null()) {
+                    Some(a) => match self.land_answer(a) {
+                        Ok(reply) => Some(Ok(reply)),
+                        Err(_) => return Ok(Submitted::Separately { may_have_landed }),
+                    },
+                    None => None,
+                };
+                keep(r.stored);
+                Ok(Submitted::Stored {
+                    id,
+                    stopped: r.stopped,
+                    land: land.map(Box::new),
+                })
+            }
+            Err(e) => {
+                match (e.delivery(), e.http_status()) {
+                    (Delivery::Foreign, Some(404 | 405)) => {
+                        self.submit_path().refused(std::time::Instant::now())
+                    }
+                    (Delivery::Leep, _) => self.submit_path().answered(),
+                    _ => {}
+                }
+                match after_submit(&e, id) {
+                    AfterSubmit::Landing(stored) => {
+                        keep(stored);
+                        Ok(Submitted::Stored {
+                            id,
+                            stopped: false,
+                            land: Some(Box::new(Err(e))),
+                        })
+                    }
+                    AfterSubmit::Separately { reached } => Ok(Submitted::Separately {
+                        may_have_landed: may_have_landed && reached,
+                    }),
+                    AfterSubmit::Final => Err(e),
+                }
+            }
+        }
     }
 
     /// `GET /v1/changesets/{id}` for `leep config server`'s probe of an
@@ -2944,17 +3103,37 @@ impl Client {
     /// to [`ADMISSION_WAIT`] of waiting, one stderr line per resend; a
     /// client built without refusal retries (the MCP server) reports it at
     /// once instead.
+    ///
+    /// An error after an attempt that may have reached the server, and that
+    /// says nothing of it (a refusal to admit, a 429, a 401 or a 403, all
+    /// given before the land id is looked up, or an answer from in front of
+    /// the server), is [`Delivery::Lost`]: the land may have been carried
+    /// out.
     pub fn land_resending(&self, req: &LandRequest) -> Result<LandResponse> {
-        self.land_reply_resending(req).map(|r| r.answer)
+        self.land_resending_after(req, false)
+    }
+
+    /// [`land_resending`](Self::land_resending) for a land that, with
+    /// `maybe_sent`, a request before this one (a [`Client::submit`] whose
+    /// answer was lost) may have carried to the server already.
+    pub fn land_resending_after(
+        &self,
+        req: &LandRequest,
+        maybe_sent: bool,
+    ) -> Result<LandResponse> {
+        self.resend_lands(req, maybe_sent).map(|r| r.answer)
     }
 
     /// [`land_resending`](Self::land_resending) with the whole answer.
     pub fn land_reply_resending(&self, req: &LandRequest) -> Result<LandReply> {
+        self.resend_lands(req, false)
+    }
+
+    /// `maybe_sent`: whether an attempt may have reached the server. The
+    /// last error alone (a refused connection) would say nothing was sent.
+    fn resend_lands(&self, req: &LandRequest, mut maybe_sent: bool) -> Result<LandReply> {
         let mut resends = 0;
         let mut waited = Duration::ZERO;
-        // Whether an attempt may have reached the server: the last error
-        // alone (a refused connection) would say nothing was sent.
-        let mut maybe_sent = false;
         loop {
             let r = self.land_reply(req);
             // Whether this run's earlier attempts may have reached the server
@@ -2970,7 +3149,8 @@ impl Client {
             let r = match r {
                 Err(e)
                     if sent_before
-                        && matches!(e.delivery(), Delivery::NotSent | Delivery::Foreign) =>
+                        && (matches!(e.delivery(), Delivery::NotSent | Delivery::Foreign)
+                            || refused_unread(&e)) =>
                 {
                     Err(e.with_delivery(Delivery::Lost))
                 }
@@ -2983,7 +3163,7 @@ impl Client {
                             .max(ADMISSION_MIN_PAUSE),
                     );
                     if !self.refusal_retries || waited + wait > self.admission_wait {
-                        return Err(if waited.is_zero() {
+                        return Err(if waited.is_zero() || sent_before {
                             e
                         } else {
                             let hint = format!(
@@ -3029,6 +3209,79 @@ pub struct LandReply {
     pub refused: Option<LandCheckRefused>,
 }
 
+/// Largest total of a change's files sent with [`Client::submit`]. Past
+/// this the round trips saved are a small part of the time, and files the
+/// server has already would be sent for nothing.
+const SUBMIT_FILES_MAX: u64 = 256 * 1024;
+
+/// What became of one [`Client::submit`].
+#[derive(Debug)]
+pub enum Submitted {
+    /// The files and the changeset are stored.
+    Stored {
+        id: ChangesetId,
+        /// Not landed, because of a notice ([`SubmitLand::stop_on_notices`]).
+        stopped: bool,
+        /// The land's answer or its refusal, as the land's own request
+        /// would have given it; `None` if none was asked for or it stopped.
+        land: Option<Box<Result<LandReply>>>,
+    },
+    /// Do it with the separate requests.
+    Separately {
+        /// No answer said what came of the land: send the same land id.
+        may_have_landed: bool,
+    },
+}
+
+/// What a failed submit leaves to do.
+enum AfterSubmit {
+    /// Its changeset is stored and the error is the land's.
+    Landing(SubmitStored),
+    /// `reached`: the server may have worked on it.
+    Separately { reached: bool },
+    /// The server's own refusal of the change: the separate requests would
+    /// get it too.
+    Final,
+}
+
+fn after_submit(e: &CliError, sent: ChangesetId) -> AfterSubmit {
+    let status = e.http_status();
+    let failing = status.is_some_and(|s| s == 408 || s >= 500);
+    match e.submitted() {
+        // Another's answer: it says nothing of this one.
+        Some(s) if s.changeset.is_some_and(|id| id != sent) => {
+            return AfterSubmit::Separately { reached: true }
+        }
+        Some(s) if s.changeset.is_some() => return AfterSubmit::Landing(s.clone()),
+        // The create failed: its own request asks again, or is refused too.
+        Some(_) if failing => return AfterSubmit::Separately { reached: false },
+        Some(_) => return AfterSubmit::Final,
+        None => {}
+    }
+    match e.delivery() {
+        Delivery::NotSent => AfterSubmit::Final,
+        // An older server without the route. One that names the feature was
+        // there before ([`Client::submits`]), so in a rolling update a proxy
+        // may have asked that one first and sent the request on when it did
+        // not answer.
+        Delivery::Leep if matches!(status, Some(404 | 405)) => {
+            AfterSubmit::Separately { reached: true }
+        }
+        // The body is refused, or nothing was admitted.
+        Delivery::Leep if matches!(status, Some(411 | 413 | 415)) => {
+            AfterSubmit::Separately { reached: false }
+        }
+        Delivery::Leep if e.refused().is_some() => AfterSubmit::Separately { reached: false },
+        Delivery::Leep if !failing => AfterSubmit::Final,
+        // No status of something in front of the server says that it kept
+        // the request: nginx answers a request it passed on and got no
+        // answer to with the 404 of its missing error page, the 405 of a
+        // fallback that takes no POST, or the 413 of a location with a
+        // smaller limit.
+        _ => AfterSubmit::Separately { reached: true },
+    }
+}
+
 /// What became of one [`Client::put_blob_batch`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BatchPut {
@@ -3037,6 +3290,11 @@ pub enum BatchPut {
     /// The server or something before it refused the path or the body's
     /// size, with this status: send the blobs one at a time.
     Refused(u16),
+}
+
+/// `e`, met before the request was sent.
+fn unsent(e: CliError) -> CliError {
+    e.with_delivery(Delivery::NotSent)
 }
 
 /// Whether a request was lost with its connection: the server was there, so
@@ -3140,6 +3398,12 @@ fn land_refused_line(target: &str, wait: Duration, waited: Duration, budget: Dur
         waited.as_secs_f64(),
         budget.as_secs()
     )
+}
+
+/// Whether the server refused a land before looking up its id: such an
+/// answer says nothing of an attempt before it.
+pub fn refused_unread(e: &CliError) -> bool {
+    e.refused().is_some() || matches!(e.http_status(), Some(401 | 403 | 429))
 }
 
 /// An error after which the land may or may not have happened, or may
@@ -3682,7 +3946,8 @@ fn classify(resp: Response, has_token: bool) -> (CliError, bool) {
         // own refusal, but only the server's says the request reached it.
         let body = read_text(resp);
         let leep = from_leep(version, echoed, is_html(&body, ct.as_deref()));
-        return (classify_auth(status, &body, has_token), leep);
+        let e = classify_auth(status, &body, has_token);
+        return (e.with_submitted(submitted_in(leep, &body)), leep);
     }
     // Only a 503 promises with this header that nothing was done.
     let refused = (status == StatusCode::SERVICE_UNAVAILABLE)
@@ -3822,8 +4087,23 @@ fn classify(resp: Response, has_token: bool) -> (CliError, bool) {
     let e = e
         .with_server_code(code)
         .with_land_refusal(land)
-        .with_refused(refused);
+        .with_refused(refused)
+        .with_submitted(submitted_in(leep, &body));
     (e, leep)
+}
+
+/// What Leep's own error `body` says a submit stored before it failed.
+fn submitted_in(leep: bool, body: &str) -> Option<Box<SubmitStored>> {
+    #[derive(serde::Deserialize)]
+    struct Failed {
+        submitted: Box<SubmitStored>,
+    }
+    if !leep {
+        return None;
+    }
+    serde_json::from_str::<Failed>(body)
+        .ok()
+        .map(|f| f.submitted)
 }
 
 /// The error of an answer from in front of the server: the kind its status
@@ -5288,6 +5568,174 @@ mod tests {
         assert!(jittered_from(&pauses, Duration::from_secs(1)), "{pauses:?}");
     }
 
+    /// `client`'s submit of a change with one file and its land, and the
+    /// changeset's id.
+    fn submitted(client: &Client) -> (ChangesetId, Result<Submitted>) {
+        let data = b"x\n".to_vec();
+        let hash = Hash::of_blob(&data);
+        let cs = Changeset {
+            parents: vec![],
+            author: "a".into(),
+            timestamp: 1,
+            message: "m".into(),
+            changes: BTreeMap::from([(
+                leep_core::RepoPath::new("x").unwrap(),
+                leep_core::FileChange::Modify {
+                    content: hash,
+                    kind: leep_core::FileKind::Regular,
+                    size: 2,
+                },
+            )]),
+            extra: BTreeMap::new(),
+        };
+        let land = SubmitLand {
+            land: LandRequest {
+                changeset: cs.id(),
+                ..land_request(true)
+            },
+            stop_on_notices: false,
+        };
+        let files = BTreeMap::from([(hash, data)]);
+        (cs.id(), client.submit(&cs, &files, None, Some(&land)))
+    }
+
+    /// A submit this client refused to send, or could not build, is an error
+    /// and no land that may have happened.
+    #[test]
+    fn a_submit_that_never_left_landed_nothing() {
+        let mut client = Client::new("http://127.0.0.1:9");
+        client.bad_extra_headers = Some("bad LEEP_EXTRA_HEADERS".into());
+        let unbuilt = Client::new("http://[not-an-address");
+        for (what, client) in [("extra headers", client), ("no request", unbuilt)] {
+            let e = match submitted(&client).1 {
+                Err(e) => e,
+                Ok(s) => panic!("{what}: {s:?}"),
+            };
+            assert_eq!(e.delivery(), Delivery::NotSent, "{what}: {e:?}");
+            assert_eq!(e.kind(), ErrorKind::User, "{what}: {e:?}");
+        }
+    }
+
+    /// An answer from something in front of the server leaves the submit's
+    /// land open, whatever its status. The server's own says that nothing was
+    /// done, except a missing route: only an older server than the one that
+    /// named the feature lacks it, and this may not be the first one asked.
+    #[test]
+    fn a_gateways_answer_to_a_submit_settles_nothing() {
+        let version = "leep-version: 0.0.1\r\n";
+        for (status, leeps) in [
+            ("404 Not Found", Some(true)),
+            ("405 Method Not Allowed", Some(true)),
+            ("411 Length Required", Some(false)),
+            ("413 Content Too Large", Some(false)),
+            ("415 Unsupported Media Type", Some(false)),
+            ("400 Bad Request", None),
+            ("401 Unauthorized", None),
+            ("403 Forbidden", None),
+            ("409 Conflict", None),
+            ("422 Unprocessable Content", None),
+            ("429 Too Many Requests", None),
+            ("502 Bad Gateway", Some(true)),
+        ] {
+            for (from, headers, want) in
+                [("a gateway", NO_ECHO, Some(true)), ("leep", version, leeps)]
+            {
+                let (url, _) = body_stub(vec![reply(status, headers, r#"{"error":"no"}"#)]);
+                let got = match submitted(&Client::new(&url)).1 {
+                    Ok(Submitted::Separately { may_have_landed }) => Some(may_have_landed),
+                    Ok(r) => panic!("{status} from {from}: {r:?}"),
+                    // Final: the server's own refusal of the change.
+                    Err(_) => None,
+                };
+                assert_eq!(got, want, "{status} from {from}");
+            }
+        }
+    }
+
+    /// A path refused in front of the server is left alone for longer each
+    /// time, never for good, and tried as ever once the server answers.
+    #[test]
+    fn a_submit_refused_in_front_is_tried_again_later() {
+        let version = "leep-version: 0.0.1\r\n";
+        let error = r#"{"error":"no"}"#;
+        let now = std::time::Instant::now;
+        for (status, headers, left_alone) in [
+            ("404 Not Found", NO_ECHO, true),
+            ("405 Method Not Allowed", NO_ECHO, true),
+            ("413 Content Too Large", NO_ECHO, false),
+            ("502 Bad Gateway", NO_ECHO, false),
+            ("404 Not Found", version, false),
+        ] {
+            let (url, _) = body_stub(vec![
+                reply(status, headers, error),
+                reply("403 Forbidden", version, error),
+            ]);
+            let client = Client::new(&url);
+            let _ = submitted(&client);
+            assert_eq!(
+                client.clone().submit_path().holds(now()),
+                left_alone,
+                "{status}"
+            );
+            let later = now() + PathRefused::FIRST;
+            assert!(!client.submit_path().holds(later), "{status}");
+            // Tried again and answered by the server: nothing is left of it.
+            let _ = submitted(&client);
+            assert!(!client.submit_path().holds(now()), "{status}");
+            assert_eq!(client.submit_path().pause, Duration::ZERO, "{status}");
+        }
+
+        let mut path = PathRefused::default();
+        let mut at = now();
+        let mut minutes = Vec::new();
+        for _ in 0..8 {
+            path.refused(at);
+            // One more that was under way counts as the same refusal.
+            path.refused(at + Duration::from_secs(1));
+            minutes.push(path.pause.as_secs() / 60);
+            assert!(path.holds(at + path.pause - Duration::from_secs(1)));
+            at += path.pause;
+            assert!(!path.holds(at));
+        }
+        assert_eq!(minutes, [1, 2, 4, 8, 16, 32, 60, 60]);
+    }
+
+    /// An answer that names another changeset than the one sent is not this
+    /// submit's: nothing in it is used, and the land stays open.
+    #[test]
+    fn a_submit_answered_for_another_changeset_settles_nothing() {
+        let other = "c".repeat(64);
+        let version = "leep-version: 0.0.1\r\n";
+        let land =
+            format!(r#"{{"status":"landed","landed":"{other}","rebased":false,"attempts":1}}"#);
+        let done = format!(r#"{{"files":1,"changeset":"{other}","land":{land}}}"#);
+        let stopped = format!(r#"{{"files":1,"changeset":"{other}","stopped":true}}"#);
+        let refused = format!(
+            r#"{{"error":"no","code":"forbidden","submitted":{{"files":1,"changeset":"{other}"}}}}"#
+        );
+        for (status, body) in [
+            ("200 OK", done),
+            ("200 OK", stopped),
+            ("403 Forbidden", refused),
+        ] {
+            let (url, _) = body_stub(vec![reply(status, version, &body)]);
+            match submitted(&Client::new(&url)).1 {
+                Ok(Submitted::Separately { may_have_landed }) => assert!(may_have_landed, "{body}"),
+                r => panic!("{body}: {r:?}"),
+            }
+        }
+        // The same answers for the one sent are used.
+        let (id, _) = submitted(&Client::new("http://127.0.0.1:9"));
+        let body = format!(r#"{{"files":1,"changeset":"{id}","stopped":true}}"#);
+        let (url, _) = body_stub(vec![reply("200 OK", version, &body)]);
+        match submitted(&Client::new(&url)).1 {
+            Ok(Submitted::Stored {
+                id: got, stopped, ..
+            }) => assert!(got == id && stopped),
+            r => panic!("{r:?}"),
+        }
+    }
+
     /// A gateway that refuses a resend says nothing of the attempt before
     /// it, which may have reached the server: the land stays lost. A
     /// refusal of the first attempt is only the gateway's.
@@ -5321,6 +5769,52 @@ mod tests {
         let e = client.land_resending(&req).unwrap_err();
         assert_eq!(seen.lock().unwrap().len(), 2);
         assert_eq!(e.delivery(), Delivery::Lost, "{e:?}");
+    }
+
+    /// Leep's own refusals before it looks at the land id (over a rate, no
+    /// valid token, outside its scopes, not admitted) say nothing of an
+    /// attempt before them: after one that may have reached the server the
+    /// land stays lost, and never reads as "nothing landed". On their own
+    /// they are final.
+    #[test]
+    fn leeps_refusal_after_a_lost_attempt_leaves_the_land_lost() {
+        let req = land_request(true);
+        let lost = reply("502 Bad Gateway", NO_ECHO, "");
+        let version = "leep-version: 0.0.1\r\n";
+        let refused = format!("{version}retry-after: 4\r\nleep-refused: admission\r\n");
+        for (status, head) in [
+            ("429 Too Many Requests", version),
+            ("401 Unauthorized", version),
+            ("403 Forbidden", version),
+            ("503 Service Unavailable", refused.as_str()),
+        ] {
+            let no = reply(status, head, r#"{"error":"no"}"#);
+            let (url, seen) = body_stub(vec![lost.clone(), no.clone()]);
+            let (client, _) = recording(Client::new(&url));
+            let client = client.with_refusal_retries(false);
+            let e = client.land_resending(&req).unwrap_err();
+            assert_eq!(seen.lock().unwrap().len(), 2, "{status}");
+            assert_eq!(e.delivery(), Delivery::Lost, "{status}: {e:?}");
+
+            // The lost attempt was another request, a submit.
+            let (url, _) = body_stub(vec![no.clone()]);
+            let client = Client::new(&url).with_refusal_retries(false);
+            let e = client.land_resending_after(&req, true).unwrap_err();
+            assert_eq!(e.delivery(), Delivery::Lost, "{status}: {e:?}");
+
+            let (url, _) = body_stub(vec![no]);
+            let client = Client::new(&url).with_refusal_retries(false);
+            let e = client.land_resending(&req).unwrap_err();
+            assert_eq!(e.delivery(), Delivery::Leep, "{status}: {e:?}");
+        }
+
+        // Refused until the wait is used up: the same.
+        let (url, _) = body_stub(vec![lost, not_admitted(1)]);
+        let (client, _) = recording(Client::new(&url));
+        let e = client.land_resending(&req).unwrap_err();
+        assert_eq!(e.delivery(), Delivery::Lost, "{e:?}");
+        let hint = e.hint().unwrap_or_default();
+        assert!(!hint.contains("nothing landed"), "{hint}");
     }
 
     /// The header says nothing was queued, so even a land without an id is
@@ -5702,6 +6196,7 @@ mod tests {
             assert_eq!(e.kind(), ErrorKind::User, "{status}: {e}");
             assert_eq!(e.exit_code(), 1);
             assert!(!e.is_retryable());
+            assert_eq!(e.delivery(), Delivery::NotSent, "{status}: {e:?}");
             let text = e.to_string();
             assert!(text.contains(said) && text.contains("leep.test"), "{text}");
             let hint = e.hint().unwrap_or_default();

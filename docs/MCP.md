@@ -520,7 +520,20 @@ review refs are refused by name, as `ref` or `target_ref`.
 revision the agent read the files from (default: head of `target_ref`, which
 defaults to `main`). The tool uploads missing blobs, creates one changeset
 with `agent.*` provenance, and lands it. If `main` moved and the edits do not
-overlap, the server rebases automatically (`rebased: true`).
+overlap, the server rebases automatically (`rebased: true`). To a server
+that lists the `submit` feature, a change of at most 256 KiB goes as one
+request (ADR 0150); the results, the pre-flight check and what to do after an
+error are the same. When the answer to that request is lost, the call goes on
+with separate requests under the same land id, and never says that nothing
+landed while the first may have: an error then says that the land may have
+applied and how to finish it: with a `request_id`, by the same call again,
+which lands its changes once or answers `already_landed` with the paths that
+differ. It names a changeset, with its `target_ref`, only when that holds this
+call's own changes, not those of an earlier call of the request. That holds for every land
+without a final answer (a 409 is not one: it speaks for one attempt only), and
+for later calls that finish it, until one learns what became of it. A call
+with that `changeset` goes on under the land id of the request that made it,
+and lands it on the ref that request named unless it names one.
 
 **Notices addressed to the agent** (ADR 0096 amendment, "Notices
 addressed to you"). The same asks bring, under "Notices for you, and about
@@ -554,7 +567,10 @@ A stopped call has created the changeset but not landed it. Unlike a
 conflict report (`isError: true`, below), its result is not an error
 (`isError: false`; nothing failed and nothing needs fixing first), starts `NOT LANDED: stopped before landing`, and carries
 `{status: "stopped", landed: false, changeset, target_ref, files_changed,
-stopped_by: [Notice], guidance}`; the text lists every notice that stopped
+stopped_by: [Notice], guidance}` (`landed: null` and `may_have_landed: true`,
+and text that starts `STOPPED`, if an earlier try of the same call lost its
+answer and may still land, or may have landed if the ref's log could not be
+read); the text lists every notice that stopped
 it under "Notices about other agents' work near yours that stopped this
 land", with other agents' words in the usual fence, and the other notices
 end the result as usual. The guidance says how to go on: land it as it

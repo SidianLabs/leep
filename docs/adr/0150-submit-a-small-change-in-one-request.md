@@ -92,9 +92,22 @@ body, and answers with the land's result. Feature `submit`.
    change, `leep commit` for files and changeset. Anything that keeps the
    answer from settling the change (an older server behind a balancer, a
    proxy's refusal, a 5xx, a lost connection) falls back to the separate
-   requests under the same land id. A land that may have been carried out
+   requests under the same land id. No answer from something in front of
+   the server says that the server did not get the request, not even a 404,
+   405 or 413: nginx gives those for a request it passed on when its page for
+   a failed upstream is missing, takes no POST or has a smaller limit. After
+   such a 404 or 405 a client leaves the path alone for a minute, for twice as
+   long each time up to an hour, and as before once the server answers there.
+   Nor does the 404 of an older leep-server: in a rolling update a proxy may
+   have asked a newer one first. A server that never named the feature is not
+   asked at all.
+   A land that may have been carried out
    already is said to be so in whatever the call then answers, a refusal of
-   the resent land or a new notice included. `LEEP_SUBMIT=0` turns it off.
+   the resent land or a new notice included, and in the answers of later calls
+   under its land id until one settles it. Every 409 counts as such a land: it
+   speaks for one attempt, and a server that gave up on the one coordinating
+   the ref may have forwarded the land before (ADR 0056, 0059).
+   `LEEP_SUBMIT=0` turns it off.
 
 `leep land`, `leep_resolve_and_land`, merges, squash claims and signatures
 keep their own requests.
@@ -137,5 +150,6 @@ keep their own requests.
   treats `/v1/land`, above all a balancer that sends lands to one instance
   (OPERATIONS.md, "Several servers on one ref"). A server flag to turn it off
   would add nothing: a 404 for the path at that same balancer sends clients
-  back to the separate requests. Alerts on the land route now count both.
+  back to the separate requests, and one that keeps running soon tries the
+  path only once an hour. Alerts on the land route now count both.
 - Additive only: nothing stored and no existing endpoint or field changed.

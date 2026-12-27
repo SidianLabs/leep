@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+use leep_cli::error::CliError;
 use leep_core::api::{Authorship, Conflict, MergeRequest, MAX_MISSING_BLOBS};
 use leep_core::changeset::{EXTRA_AGENT_REQUEST_ID, EXTRA_REBASED_FROM};
 use leep_core::{Changeset, ChangesetId, FileChange, FileKind, Hash, RepoPath};
@@ -450,10 +451,14 @@ impl Server {
                 "note": note,
             })));
         }
-        self.upload(blobs)?;
+        self.upload(blobs).map_err(|e| self.told_of(e, &pending))?;
         self.ensure_clean_blobs(&pending)?;
 
-        let original = self.client.get_changeset(&pending.changeset)?.changeset;
+        let original = self
+            .client
+            .get_changeset(&pending.changeset)
+            .map_err(|e| self.told_of(e, &pending))?
+            .changeset;
         let message = non_empty(a.message.as_deref())
             .map(str::to_string)
             .unwrap_or(original.message);
@@ -485,7 +490,9 @@ impl Server {
             extra,
         };
         let key = timeless(&cs);
-        let (created, made) = self.create_or_reuse(&cs, &key, &pending.target_ref, false)?;
+        let (created, made) = self
+            .create_or_reuse(&cs, &key, &pending.target_ref, false)
+            .map_err(|e| self.told_of(e, &pending))?;
         let request = pending.request_id.as_str();
         if !request.starts_with("conflict:") {
             self.requests
@@ -547,6 +554,12 @@ impl Server {
         }
     }
 
+    /// [`told`](Self::told) of a resolution of `p`, whose earlier call may
+    /// have sent a land that was not answered.
+    fn told_of(&self, e: CliError, p: &PendingConflict) -> ToolError {
+        self.told(e, p.changeset, &p.target_ref, Some(&p.request_id))
+    }
+
     /// Finish a conflicted `leep_merge`: the merge of `onto` and the head
     /// merged in, with the clean paths and `changes`' resolutions, landed on
     /// the ref. The pre-flight check looks only at the paths the agent
@@ -564,7 +577,7 @@ impl Server {
             return Err(ToolError::new("not a merge"));
         };
         let target = pending.target_ref.as_str();
-        self.upload(blobs)?;
+        self.upload(blobs).map_err(|e| self.told_of(e, pending))?;
         let cs = Changeset {
             parents: vec![pending.onto, pending.changeset],
             author: self.cfg.author.clone(),
@@ -576,7 +589,9 @@ impl Server {
             extra: m.extra.clone(),
         };
         let key = timeless(&cs);
-        let (created, made) = self.create_or_reuse(&cs, &key, target, true)?;
+        let (created, made) = self
+            .create_or_reuse(&cs, &key, target, true)
+            .map_err(|e| self.told_of(e, pending))?;
         let request = pending.request_id.as_str();
         if let Some(stop) = self.preflight_paths(
             created,

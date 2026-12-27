@@ -39,7 +39,7 @@ target_ref on every call. There is no working copy: leep_commit_and_land sends c
 contents, creates one changeset and lands it on target_ref (a ref that does not exist yet needs \
 create_ref:true); give each change its own request_id so a retry never lands twice. If it reports conflicts, nothing landed; call \
 leep_resolve_and_land with the report's conflict_id and resolved content for the conflicting \
-paths only. If it reports `stopped`, nothing landed either: another agent's work meets your \
+paths only. If it reports `stopped`, nothing landed either (unless it says `may_have_landed`): another agent's work meets your \
 change; read the notices, then land the named changeset with force:true or change your work. \
 Without force, the same call stops again. A land of your session's newest commit ends the \
 session. To keep working, declare it again, and what you landed becomes the new base: \
@@ -59,6 +59,10 @@ pub struct Server {
     /// answer, so the call that finishes it reuses the id and the server
     /// answers with the earlier result instead of landing twice (ADR 0057).
     pub(crate) pending_lands: Mutex<HashMap<(ChangesetId, String), LandId>>,
+    /// Lands that were sent and whose last word leaves open whether they
+    /// happened. Until one is answered, no call under its id says that
+    /// nothing landed.
+    pub(crate) unanswered: Mutex<HashMap<LandId, tools::Unanswered>>,
     /// Conflict reports `leep_resolve_and_land` can still finish.
     pub(crate) conflicts: Mutex<tools::Conflicts>,
     /// Changesets made by calls the pre-flight check stopped, which a later
@@ -103,6 +107,7 @@ impl Server {
             cfg,
             requests: Mutex::default(),
             pending_lands: Mutex::default(),
+            unanswered: Mutex::default(),
             conflicts: Mutex::default(),
             stopped: Mutex::default(),
             awaiting_review: Mutex::default(),
@@ -277,6 +282,7 @@ impl Server {
     fn clear_poison(&self) {
         self.requests.clear_poison();
         self.pending_lands.clear_poison();
+        self.unanswered.clear_poison();
         self.conflicts.clear_poison();
         self.stopped.clear_poison();
         self.notice_poll.clear_poison();

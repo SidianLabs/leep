@@ -3502,7 +3502,9 @@ server, and 152 s one blob at a time as CLIs before parallel downloads did.
 
 Commits are batched the same way: to a server that lists
 `blob-upload-batch`, new files up to 1 MiB go up to 1024 to a request,
-four requests in flight (ADR 0111's framing, ADR 0134).
+four requests in flight (ADR 0111's framing, ADR 0134). A small commit
+(new files of at most 256 KiB in all) goes to a server that lists `submit`
+with its changeset in one request (ADR 0150).
 
 ## How files are written
 
@@ -3960,6 +3962,7 @@ changeset yet (exit 1: commit first, or name a ref).
   | `LEEP_LIST_BY_DIFF` | `0` makes every move to another changeset (switch, checkout, sync, the checkout after a land, reset, and the conflict paths of merge, cherry-pick, revert and land) list all of the target's files, as before ADR 0137, instead of building the list from the working copy's record and one diff, proven against the target's root tree. |
   | `LEEP_BLOB_BATCH` | `0` turns off batched blob downloads (`POST /v1/blobs/batch`, ADR 0111): a checkout then fetches each missing blob with its own request, as against a server without the `blob-batch` feature. |
   | `LEEP_BLOB_UPLOAD_BATCH` | `0` turns off batched blob uploads (`POST /v1/blobs/upload`, ADR 0134): a commit then sends each new file with its own `PUT`, as to a server without the `blob-upload-batch` feature. |
+  | `LEEP_SUBMIT` | `0` turns off sending a small change in one request (`POST /v1/submit`, ADR 0150): `leep commit` and `leep-mcp` then send its files, changeset and land separately, as to a server without the `submit` feature. |
   | `LEEP_LIST_BY_DIFF_LIMIT_MS` | For tests only: the limit in milliseconds on the two requests that prove a move's file list (default 10 s), after which the move lists all files. |
   | `LEEP_UPLOAD_BATCH_TIMEOUT_SCALE` | For tests only: a positive integer that divides each batch upload's timeout, so a test of a slow link times batches out in seconds. Never set it in real use: batches would time out and step down to single `PUT`s on a normal link. |
   | `LEEP_UPLOAD_JOBS` | Blob uploads in flight at once when `commit`, `amend`, `sync` or `stash` send new files (32). A server that caps a token's requests in flight lower answers some with `429`: each round of those halves the number, and the refused file is sent again after the stated pause (up to 8 tries; a pause over 10 s fails the command). |
