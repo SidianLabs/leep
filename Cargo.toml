@@ -72,5 +72,7 @@ thiserror = "2"
 tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 zstd = "0.14.3"
+# gzip answers (leep-server, ADR 0149) and release archives (leep-cli).
+flate2 = "1"
 metrics = "0.24"
 metrics-exporter-prometheus = { version = "0.18", default-features = false }
