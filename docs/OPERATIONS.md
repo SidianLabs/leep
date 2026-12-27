@@ -2576,7 +2576,7 @@ in brackets shows each part.
 | Ancestry and skiplist caches (`ancestry`, `new-skiplists`) | entries, scaled with `--derive-cache-bytes` | about 117 MB and 26 MB |
 | Origins of unstored trees (ADR 0069) | entries, scaled the same way | a few MB |
 | Blob cache (`leep_blob_cache_bytes`) | `--cache-bytes`, which bounds what it keeps alive: it holds copies, never slices of a batch upload's body (ADR 0134) | 256 MiB |
-| Batch frame cache (`leep_batch_frame_cache_bytes`) | `--batch-frame-cache-bytes`, entries' keys and slots included (ADR 0148); a full cache measured up to 1.35 times this resident | 128 MiB (about 170 MB resident when full) |
+| Batch frame cache (`leep_batch_frame_cache_bytes`) | `--batch-frame-cache-bytes`, entries' keys and slots included (ADR 0148); resident, it measured up to 1.35 times what it holds | 128 MiB (about 170 MB resident when full, worked out from that) |
 | Decoded pack objects (`leep_pack_cache_bytes`) | fixed | 64 MiB |
 | Land fast path (ADR 0066), per ref this process leads | 4096 tips, 2^20 paths and directories | small unless a ref writes many distinct paths |
 | Repack's base objects | while a repack runs | up to 256 MiB |
@@ -2716,6 +2716,14 @@ new dependency, and one that does not build for Windows with MSVC.
   batches of milliseconds to seconds. A statement that hits the bound fails
   with `canceling statement due to statement timeout` in the ERROR log; if a
   legitimate one does, raise the flag rather than turning it off.
+- **Plans.** The server sets `plan_cache_mode = force_custom_plan` on every
+  connection it opens. Left alone, Postgres may keep one generic plan for a
+  statement after five runs, and a plan made while a table was small reads
+  all of it as it grows. The server's setting wins over one made with
+  `ALTER ROLE` or `ALTER DATABASE`. To choose yourself, set it in the
+  `--meta` URL: `?options=-c%20plan_cache_mode%3Dauto`. PgBouncer refuses a
+  connection with `options` unless its `ignore_startup_parameters` names
+  them, and then drops them.
 - **Derive caches.** Every cache gets its default share of the budget
   times `budget / 468 MiB`. More helps derivation of very wide histories
   and filtered logs over long ranges: `history-tree-v4` derivation re-reads

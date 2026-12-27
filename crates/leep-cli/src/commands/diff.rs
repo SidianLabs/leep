@@ -438,6 +438,11 @@ impl Item {
     }
 }
 
+/// Each item's line of git's stat, in order.
+pub fn file_stats(items: &[Item]) -> Vec<FileStat> {
+    items.iter().map(Item::stat).collect()
+}
+
 /// `--json --stat`: each file, then git's totals.
 #[derive(Serialize)]
 pub struct StatOut<'a> {
@@ -467,7 +472,7 @@ fn print_items(json: bool, items: &[Item], view: &View) -> Result<i32> {
     crate::wc_lock::release();
     let functions = || -> Vec<FileItems> { files_items(items) };
     if view.stat {
-        let stats: Vec<FileStat> = items.iter().map(Item::stat).collect();
+        let stats = file_stats(items);
         if json {
             let mut v = serde_json::to_value(StatOut::new(&stats))?;
             if view.functions {
