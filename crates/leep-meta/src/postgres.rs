@@ -448,6 +448,7 @@ impl PostgresMetaStore {
         // Never bounded: a renewal that waits on a busy database should be
         // late, not cancelled, and the lease TTL already bounds it.
         let opts = PgConnectOptions::from_str(url).map_err(storage)?;
+        let own_plans = sets_plan_mode(&opts);
         // Bounded like the data pool: the leader's statements were on it
         // before, and the same runaway statement would hold a connection.
         let land_pool = (pools.land > 0).then(|| {
@@ -457,6 +458,7 @@ impl PostgresMetaStore {
                 floor.land,
                 statement_timeout,
                 TOUCH_DATA,
+                own_plans,
             )
             .connect_lazy_with(opts.clone())
         });
@@ -468,11 +470,19 @@ impl PostgresMetaStore {
                 floor.index,
                 statement_timeout,
                 TOUCH_DATA,
+                own_plans,
             )
             .connect_lazy_with(opts.clone())
         });
-        let lease_pool = Self::options(schema, LEASE_POOL_SIZE, floor.lease, None, TOUCH_LEASES)
-            .connect_lazy_with(opts);
+        let lease_pool = Self::options(
+            schema,
+            LEASE_POOL_SIZE,
+            floor.lease,
+            None,
+            TOUCH_LEASES,
+            own_plans,
+        )
+        .connect_lazy_with(opts);
         let mut store = Self::with_pool(pool, lease_pool, migrations);
         store.land_pool = land_pool;
         store.index_pool = index_pool;
@@ -561,8 +571,9 @@ impl PostgresMetaStore {
         // `connect_with` would open a floor of `min` as part of the open and
         // fail it for a floor short of its goal; one connection proves the
         // database is there, and the floor is opened with the others.
-        let pool =
-            Self::options(schema, max, min, statement_timeout, TOUCH_DATA).connect_lazy_with(opts);
+        let own_plans = sets_plan_mode(&opts);
+        let pool = Self::options(schema, max, min, statement_timeout, TOUCH_DATA, own_plans)
+            .connect_lazy_with(opts);
         drop(pool.acquire().await.map_err(storage)?);
         Ok(pool)
     }
@@ -576,12 +587,21 @@ impl PostgresMetaStore {
     /// connection: a backend loads a table's catalog entries on its first
     /// statement on it, 1-2 ms a table, and the floor's connections would
     /// otherwise each pay that inside a request (ADR 0084).
+    ///
+    /// Statements are planned for their own parameters unless the URL picks
+    /// a `plan_cache_mode` itself (`own_plans`). After five runs of a
+    /// prepared statement Postgres may keep one generic plan. It cannot use
+    /// an index for a filter like `$1 IS NULL OR name = $1`, and one made
+    /// while a table was small goes on reading all of it as it grows. Set
+    /// here and not in the startup packet: PgBouncer refuses a connection
+    /// with startup `options`.
     fn options(
         schema: Option<String>,
         max: u32,
         min: u32,
         statement_timeout: Option<Duration>,
         touch: &'static str,
+        own_plans: bool,
     ) -> PgPoolOptions {
         let timeout = statement_timeout
             .filter(|t| !t.is_zero())
@@ -602,6 +622,11 @@ impl PostgresMetaStore {
                     }
                     if let Some(timeout) = timeout {
                         sqlx::query(AssertSqlSafe(timeout))
+                            .execute(&mut *conn)
+                            .await?;
+                    }
+                    if !own_plans {
+                        sqlx::query("SET plan_cache_mode = force_custom_plan")
                             .execute(&mut *conn)
                             .await?;
                     }
@@ -758,6 +783,44 @@ impl Session for PgSession<'_> {
         .await
         .map_err(storage)?;
         Ok(())
+    }
+}
+
+/// Whether the URL's `options` (or `PGOPTIONS`) set `plan_cache_mode`, in
+/// either spelling Postgres takes.
+fn sets_plan_mode(opts: &PgConnectOptions) -> bool {
+    opts.get_options().is_some_and(|o| {
+        o.replace('-', "_")
+            .to_ascii_lowercase()
+            .contains("plan_cache_mode")
+    })
+}
+
+/// The ref log's statement, one per filter. Not `$1 IS NULL OR name = $1`:
+/// under a generic plan that form cannot use `ref_log_name` and reads the
+/// log of every ref. A page of one ref's log compares `(name, seq)`, which
+/// only that index serves, for the same reason.
+pub(crate) fn ref_log_sql(by_name: bool, before: bool) -> &'static str {
+    match (by_name, before) {
+        (true, true) => {
+            "SELECT seq, name, old_target, new_target, time, actor, operation, message, \
+             land_id, land_changeset FROM ref_log \
+             WHERE name = $1 AND (name, seq) < ($1, $2) ORDER BY seq DESC LIMIT $3"
+        }
+        (true, false) => {
+            "SELECT seq, name, old_target, new_target, time, actor, operation, message, \
+             land_id, land_changeset FROM ref_log \
+             WHERE name = $1 ORDER BY seq DESC LIMIT $2"
+        }
+        (false, true) => {
+            "SELECT seq, name, old_target, new_target, time, actor, operation, message, \
+             land_id, land_changeset FROM ref_log \
+             WHERE seq < $1 ORDER BY seq DESC LIMIT $2"
+        }
+        (false, false) => {
+            "SELECT seq, name, old_target, new_target, time, actor, operation, message, \
+             land_id, land_changeset FROM ref_log ORDER BY seq DESC LIMIT $1"
+        }
     }
 }
 
@@ -1600,17 +1663,18 @@ impl MetaStore for PostgresMetaStore {
         limit: usize,
     ) -> Result<Vec<RefLogEntry>> {
         let before = before_seq.map(|s| i64::try_from(s).unwrap_or(i64::MAX));
-        let rows: Vec<LogRow> = sqlx::query_as(
-            "SELECT seq, name, old_target, new_target, time, actor, operation, message, \
-             land_id, land_changeset FROM ref_log WHERE ($1::text IS NULL OR name = $1) \
-             AND ($2::bigint IS NULL OR seq < $2) ORDER BY seq DESC LIMIT $3",
-        )
-        .bind(name)
-        .bind(before)
-        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
-        .fetch_all(self.db_for("ref_log"))
-        .await
-        .map_err(storage)?;
+        let mut query = sqlx::query_as(ref_log_sql(name.is_some(), before.is_some()));
+        if let Some(name) = name {
+            query = query.bind(name);
+        }
+        if let Some(before) = before {
+            query = query.bind(before);
+        }
+        let rows: Vec<LogRow> = query
+            .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+            .fetch_all(self.db_for("ref_log"))
+            .await
+            .map_err(storage)?;
         rows.into_iter().map(log_entry).collect()
     }
 

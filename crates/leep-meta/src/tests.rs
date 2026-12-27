@@ -365,6 +365,90 @@ async fn postgres_walk_plan_ignores_stale_estimates() {
     assert_eq!(s.count_derived("wp-old").await.unwrap(), 2000);
 }
 
+/// Every pool plans each statement for its own parameters: a cached generic
+/// plan turns `$1 IS NULL OR` filters into whole-table scans. A URL that sets
+/// `plan_cache_mode`, in either spelling, keeps its own value.
+#[tokio::test]
+async fn postgres_connections_force_custom_plans() {
+    let Some((_s, schema)) = pg_store("plan_mode").await else {
+        return;
+    };
+    async fn modes(url: &str, schema: &str) -> Vec<String> {
+        let s = PostgresMetaStore::connect_with_schema_and_pools(url, schema, 2, 1, 1)
+            .await
+            .unwrap();
+        let mut modes = Vec::new();
+        for pool in [
+            Some(&s.pool),
+            Some(&s.lease_pool),
+            s.land_pool.as_ref(),
+            s.index_pool.as_ref(),
+        ] {
+            modes.push(
+                sqlx::query_scalar("SHOW plan_cache_mode")
+                    .fetch_one(pool.expect("the store has this pool"))
+                    .await
+                    .unwrap(),
+            );
+        }
+        modes
+    }
+    assert_eq!(
+        modes(&schema.url, &schema.name).await,
+        ["force_custom_plan"; 4]
+    );
+    let sep = if schema.url.contains('?') { '&' } else { '?' };
+    for own in [
+        "-c%20plan_cache_mode%3Dauto",
+        "-c%20Plan_Cache_Mode%3Dauto",
+        "--plan-cache-mode%3Dauto",
+    ] {
+        let url = format!("{}{sep}options={own}", schema.url);
+        assert_eq!(modes(&url, &schema.name).await, ["auto"; 4], "{own}");
+    }
+}
+
+/// Reading one ref's log uses the index by name even under a generic plan,
+/// which an operator's own setting can bring back. The ref is a rare one with
+/// old entries, where walking the log by `seq` reads nearly all of it.
+#[tokio::test]
+async fn postgres_ref_log_by_name_uses_its_index_under_a_generic_plan() {
+    let Some((s, _schema)) = pg_store("ref_log_plan").await else {
+        return;
+    };
+    let mut conn = s.pool.acquire().await.unwrap();
+    for sql in [
+        "INSERT INTO ref_log (name, time, operation) \
+         SELECT CASE WHEN n <= 20 THEN 'rare' ELSE 'r' || (n % 50) END, 0, 'test' \
+         FROM generate_series(1, 20000) n",
+        "ANALYZE ref_log",
+        "SET plan_cache_mode = force_generic_plan",
+    ] {
+        sqlx::query(sql).execute(&mut *conn).await.unwrap();
+    }
+    for (before, types, args) in [
+        (false, "text, int8", "'rare', 5"),
+        (true, "text, int8, int8", "'rare', 19000, 5"),
+    ] {
+        let sql = crate::postgres::ref_log_sql(true, before);
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "PREPARE log_{before} ({types}) AS {sql}"
+        )))
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+        let plan: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN EXECUTE log_{before} ({args})"
+        )))
+        .fetch_all(&mut *conn)
+        .await
+        .unwrap();
+        let plan = plan.join("\n");
+        assert!(plan.contains("ref_log_name"), "{plan}");
+        assert!(plan.contains("$1"), "the plan is generic:\n{plan}");
+    }
+}
+
 async fn check_batched_writes_are_atomic(store: &dyn MetaStore) {
     use bytes::Bytes;
     use leep_core::{DerivedRow, Hash};
