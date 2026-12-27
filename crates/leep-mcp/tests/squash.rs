@@ -191,6 +191,13 @@ fn a_conflict_lands_nothing_and_sends_the_agent_to_leep_merge() {
     assert_eq!(out["isError"], true, "{}", text(&out));
     assert!(text(&out).starts_with("NOT LANDED"), "{}", text(&out));
     assert!(text(&out).contains("leep_merge"), "{}", text(&out));
+    let first = text(&out).lines().next().unwrap().to_string();
+    assert!(
+        first.contains("in 1 path, listed in `conflicts`"),
+        "{first}"
+    );
+    assert!(!first.contains("a.txt"), "{first}");
+    assert_eq!(out["structuredContent"]["conflicts"], json!(["a.txt"]));
     assert_eq!(head(&r, "main"), moved);
 }
 
@@ -299,6 +306,11 @@ fn a_squash_lands_once_every_commit_of_the_review_ref_is_approved() {
         "{}",
         text(&out)
     );
+    assert!(
+        text(&out).contains("While this leep-mcp runs, the repeat lands"),
+        "{}",
+        text(&out)
+    );
     assert_eq!(refused_for_review(&squash(&s, json!({}))), refused);
     for c in &commits[..2] {
         approve(*c);
@@ -334,4 +346,363 @@ fn an_approved_review_ref_carries_to_a_new_squash() {
     assert_eq!(v["status"], "landed", "{v}");
     assert_ne!(v["squash"], refused.as_str(), "{v}");
     assert_eq!(head(&r, "main"), id(&v["landed"]));
+}
+
+/// What [`behind`]'s layer does with a request.
+enum Way {
+    Pass(axum::extract::Request),
+    /// Run it, and answer 502 as if the answer were lost.
+    Lose(axum::extract::Request),
+    /// Answer 502 without running it.
+    Fail,
+}
+
+/// A server for `r` behind `layer`, with the ticking clock.
+fn behind(
+    r: &Repo,
+    layer: impl Fn(axum::extract::Request) -> Way + Clone + Send + Sync + 'static,
+) -> Server {
+    let app = leep_server::router(r.clone()).layer(axum::middleware::from_fn(
+        move |req: axum::extract::Request, next: axum::middleware::Next| {
+            let layer = layer.clone();
+            async move {
+                use axum::response::IntoResponse;
+                let lost = axum::http::StatusCode::BAD_GATEWAY.into_response();
+                match layer(req) {
+                    Way::Pass(req) => next.run(req).await,
+                    Way::Lose(req) => {
+                        next.run(req).await;
+                        lost
+                    }
+                    Way::Fail => lost,
+                }
+            }
+        },
+    ));
+    Server::new(config(&serve(app))).with_clock(ticking())
+}
+
+/// A repository whose merges count what squashes hold (ADR 0129): its
+/// marker is set, as `leep-server index-squash-holds` sets it.
+fn counted() -> Repo {
+    let r = repo();
+    block(r.index_squash_holds()).unwrap();
+    r
+}
+
+/// A server whose merge bases count no squash, as one from before ADR 0129
+/// answers: `squashes=1` is dropped from the query, so the plan knows a
+/// squash only by an equal tree.
+fn without_rows(r: &Repo) -> Server {
+    behind(r, |mut req| {
+        if req.uri().path() == "/v1/merge-base" {
+            let query: Vec<&str> = req
+                .uri()
+                .query()
+                .unwrap_or_default()
+                .split('&')
+                .filter(|kv| !kv.starts_with("squashes="))
+                .collect();
+            let uri = format!("/v1/merge-base?{}", query.join("&"));
+            *req.uri_mut() = uri.parse().unwrap();
+        }
+        Way::Pass(req)
+    })
+}
+
+/// The review ref's squash landed, rebased (so no tree on main equals the
+/// review ref's head), and main then undid it. The same call again: its
+/// request's land id answers the earlier land, which must not be said as
+/// this call's. Answers what main is at and the earlier land.
+fn repeat_after_a_revert(s: &Server, r: &Repo) -> (Value, ChangesetId, ChangesetId) {
+    let (base, _) = branch(s);
+    land(
+        s,
+        "main",
+        Some(base),
+        "b: edit",
+        json!([{ "path": "b.txt", "content": "bee two\n" }]),
+    );
+    let first = data(&squash(s, json!({})));
+    assert_eq!(first["rebased"], true, "{first}");
+    let earlier = id(&first["landed"]);
+    land(
+        s,
+        "main",
+        None,
+        "revert the squash",
+        json!([
+            { "path": "a.txt", "content": "one\ntwo\nthree\n" },
+            { "path": "c.txt", "delete": true } ]),
+    );
+    let reverted = head(r, "main");
+    (squash(s, json!({})), reverted, earlier)
+}
+
+/// Whichever way it is found, the answer is the earlier land, not a new
+/// one, and main stays. `by_plan` when the plan finds it (the answer then
+/// names no request); otherwise the land's record answered.
+fn said_landed_earlier(
+    out: &Value,
+    r: &Repo,
+    reverted: ChangesetId,
+    earlier: ChangesetId,
+    by_plan: bool,
+) {
+    let t = text(out);
+    assert_eq!(out["isError"], true, "{t}");
+    assert!(t.starts_with("NOT LANDED NOW"), "{t}");
+    assert!(!t.contains("leep_merge"), "{t}");
+    let v = &out["structuredContent"];
+    assert_eq!(v["status"], "landed_earlier", "{v}");
+    assert_eq!(id(&v["landed"]), earlier, "{v}");
+    assert_eq!(v.get("request_id").is_none(), by_plan, "{v}");
+    assert_eq!(head(r, "main"), reverted);
+}
+
+#[test]
+fn a_repeat_after_main_undid_the_squash_says_it_landed_earlier() {
+    // With squash rows counted, the plan finds main held all of it.
+    let r = counted();
+    let s = Server::new(config(&serve(leep_server::router(r.clone())))).with_clock(ticking());
+    let (out, reverted, earlier) = repeat_after_a_revert(&s, &r);
+    said_landed_earlier(&out, &r, reverted, earlier, true);
+    // Without them the plan makes a squash, and the land's record answers.
+    let r = repo();
+    let s = without_rows(&r);
+    let (out, reverted, earlier) = repeat_after_a_revert(&s, &r);
+    said_landed_earlier(&out, &r, reverted, earlier, false);
+    assert!(text(&out).contains("new request_id"), "{}", text(&out));
+}
+
+/// The squash landed, and main changed one of its files since (as after an
+/// answer that was lost): the work landed, so there is nothing to merge.
+/// With squash rows the plan finds it; without them, the land's record.
+#[test]
+fn a_squash_main_holds_whole_and_changed_since_landed_earlier() {
+    for rows in [true, false] {
+        let r = if rows { counted() } else { repo() };
+        let s = match rows {
+            true => {
+                Server::new(config(&serve(leep_server::router(r.clone())))).with_clock(ticking())
+            }
+            false => without_rows(&r),
+        };
+        branch(&s);
+        let landed = id(&data(&squash(&s, json!({})))["landed"]);
+        land(
+            &s,
+            "main",
+            None,
+            "a: main's later edit",
+            json!([{ "path": "a.txt", "content": "main\n" }]),
+        );
+        let moved = head(&r, "main");
+        let out = squash(&s, json!({}));
+        let t = text(&out);
+        assert_eq!(out["isError"], true, "rows {rows}: {t}");
+        assert!(t.starts_with("NOT LANDED NOW"), "rows {rows}: {t}");
+        assert!(!t.contains("leep_merge"), "rows {rows}: {t}");
+        let v = &out["structuredContent"];
+        assert_eq!(v["status"], "landed_earlier", "rows {rows}: {v}");
+        assert_eq!(id(&v["landed"]), landed, "rows {rows}: {v}");
+        assert_eq!(v.get("request_id").is_none(), rows, "rows {rows}: {v}");
+        assert_eq!(head(&r, "main"), moved);
+    }
+}
+
+/// Only a refusal a merge resolves sends the agent to leep_merge.
+#[test]
+fn only_what_a_merge_resolves_is_sent_to_leep_merge() {
+    let (s, r) = start();
+    let (base, _) = branch(&s);
+    let main = head(&r, "main");
+    for args in [
+        json!({ "target_ref": "no-such-ref" }),
+        json!({ "ref": "review/no-change" }),
+    ] {
+        if args.get("ref").is_some() {
+            land(
+                &s,
+                "review/no-change",
+                Some(main),
+                "x: add",
+                json!([{ "path": "x.txt", "content": "x\n" }]),
+            );
+            land(
+                &s,
+                "review/no-change",
+                None,
+                "x: remove",
+                json!([{ "path": "x.txt", "delete": true }]),
+            );
+        }
+        let out = squash(&s, args.clone());
+        let t = text(&out);
+        assert_eq!(out["isError"], true, "{args}: {t}");
+        assert!(t.contains("Nothing was landed."), "{args}: {t}");
+        assert!(!t.contains("leep_merge"), "{args}: {t}");
+    }
+    // main moved and `exact`: a merge is the way on.
+    land(
+        &s,
+        "main",
+        Some(base),
+        "b: edit",
+        json!([{ "path": "b.txt", "content": "bee two\n" }]),
+    );
+    let t = text(&squash(&s, json!({ "exact": true })));
+    assert!(t.contains("leep_merge (ref \"review/test-squash\""), "{t}");
+}
+
+/// main holds the review ref up to its second commit as a squash, and the
+/// review ref undid part of that since: a merge of main can bring it back.
+/// The answer says so, with no CLI command for a way on: the plan's refusal
+/// with squash rows, the land's conflict without them.
+#[test]
+fn a_review_ref_main_holds_in_part_is_warned_of_what_a_merge_brings_back() {
+    for rows in [true, false] {
+        held_in_part_is_warned(rows);
+    }
+}
+
+fn held_in_part_is_warned(rows: bool) {
+    let r = if rows { counted() } else { repo() };
+    let s = match rows {
+        true => Server::new(config(&serve(leep_server::router(r.clone())))).with_clock(ticking()),
+        false => without_rows(&r),
+    };
+    let (_, commits) = branch(&s);
+    assert!(block(r.meta().cas_ref("review/lower", None, Some(commits[1]))).unwrap());
+    let lower = data(&squash(&s, json!({ "ref": "review/lower" })));
+    assert_eq!(lower["status"], "landed", "{lower}");
+    land(
+        &s,
+        REVIEW,
+        None,
+        "a: drop five",
+        json!([{ "path": "a.txt", "content": "one\ntwo\nthree\nfour\n" }]),
+    );
+    let main = head(&r, "main");
+    let out = squash(&s, json!({}));
+    let t = text(&out);
+    assert_eq!(out["isError"], true, "{t}");
+    assert!(t.contains("leep_merge"), "{t}");
+    assert!(t.contains("can bring back"), "{t}");
+    assert!(t.contains("check after it"), "{t}");
+    for cli in ["leep switch", "leep restack", "`leep merge", "leep land"] {
+        assert!(!t.contains(cli), "{cli}: {t}");
+    }
+    assert_eq!(head(&r, "main"), main);
+}
+
+/// The same, when the plan knows the squash only by its tree and the land
+/// conflicts: the conflict's way on keeps the warning. The paths stand
+/// only in `conflicts`, not in the words.
+#[test]
+fn a_conflict_over_a_squash_main_holds_keeps_the_warning() {
+    let r = repo();
+    let s = without_rows(&r);
+    let (_, commits) = branch(&s);
+    assert!(block(r.meta().cas_ref("review/lower", None, Some(commits[1]))).unwrap());
+    data(&squash(&s, json!({ "ref": "review/lower" })));
+    land(
+        &s,
+        "main",
+        None,
+        "c: main's own",
+        json!([{ "path": "c.txt", "content": "main's sea\n" }]),
+    );
+    let out = squash(&s, json!({}));
+    let t = text(&out);
+    assert_eq!(out["isError"], true, "{t}");
+    assert_eq!(out["structuredContent"]["status"], "conflict", "{t}");
+    assert_eq!(
+        out["structuredContent"]["conflicts"],
+        json!(["c.txt"]),
+        "{t}"
+    );
+    let first = t.lines().next().unwrap();
+    assert!(
+        first.contains("in 1 path, listed in `conflicts`"),
+        "{first}"
+    );
+    assert!(!first.contains("c.txt"), "{first}");
+    assert!(first.contains("can bring back"), "{first}");
+}
+
+/// main moves after the plan and before the land: `exact` cannot stop the
+/// server's rebase, and the answer says so first.
+#[test]
+fn exact_says_when_the_target_moved_during_the_call() {
+    use std::sync::atomic::AtomicBool;
+    let r = repo();
+    let armed = Arc::new(AtomicBool::new(false));
+    let to = Arc::new(std::sync::Mutex::new(None::<(ChangesetId, ChangesetId)>));
+    let (meta, arm, moving) = (r.meta().clone(), armed.clone(), to.clone());
+    let s = behind(&r, move |req| {
+        if req.uri().path() == "/v1/land" && arm.swap(false, Ordering::SeqCst) {
+            let (from, to) = moving.lock().unwrap().take().unwrap();
+            let meta = meta.clone();
+            let moved =
+                std::thread::spawn(move || block(meta.cas_ref("main", Some(from), Some(to))))
+                    .join()
+                    .unwrap()
+                    .unwrap();
+            assert!(moved);
+        }
+        Way::Pass(req)
+    });
+    branch(&s);
+    let main = head(&r, "main");
+    let side = land(
+        &s,
+        "review/side",
+        Some(main),
+        "b: edit",
+        json!([{ "path": "b.txt", "content": "bee two\n" }]),
+    );
+    *to.lock().unwrap() = Some((main, side));
+    armed.store(true, Ordering::SeqCst);
+    let out = squash(&s, json!({ "exact": true }));
+    let v = data(&out);
+    assert_eq!(v["rebased"], true, "{v}");
+    let first = text(&out).lines().next().unwrap().to_string();
+    assert!(
+        first.starts_with("LANDED, REBASED although exact"),
+        "{first}"
+    );
+    assert!(first.contains("moved during this call"), "{first}");
+    assert_eq!(changeset(&r, id(&v["landed"])).parents, [side]);
+}
+
+/// The land's answer is lost: the way on is this same call, which then
+/// finds main has the files.
+#[test]
+fn a_lost_answer_is_finished_by_the_same_call() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+    let r = repo();
+    let armed = Arc::new(AtomicBool::new(false));
+    let seen = Arc::new(AtomicUsize::new(0));
+    let (arm, count) = (armed.clone(), seen.clone());
+    // The first land runs and its answer is lost; every resend fails.
+    let s = behind(&r, move |req| {
+        if req.uri().path() != "/v1/land" || !arm.load(Ordering::SeqCst) {
+            return Way::Pass(req);
+        }
+        match count.fetch_add(1, Ordering::SeqCst) {
+            0 => Way::Lose(req),
+            _ => Way::Fail,
+        }
+    });
+    branch(&s);
+    armed.store(true, Ordering::SeqCst);
+    let out = squash(&s, json!({}));
+    let t = text(&out);
+    assert_eq!(out["isError"], true, "{t}");
+    assert!(t.contains("Repeat this same leep_land_squash call"), "{t}");
+    assert!(!t.contains("leep_commit_and_land"), "{t}");
+    armed.store(false, Ordering::SeqCst);
+    let v = data(&squash(&s, json!({})));
+    assert_eq!(v["status"], "nothing_to_land", "{v}");
 }

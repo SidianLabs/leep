@@ -814,6 +814,23 @@ impl Server {
         fixed: Option<(&str, LandId)>,
         made: Option<&Changeset>,
     ) -> Result<(ChangesetId, LandResponse), ToolError> {
+        self.land_creating_failing(changeset, target_ref, create, fixed, made)
+            .map_err(|f| match f {
+                LandFailed::Land { sent, error } => land_error(*error, sent, target_ref),
+                LandFailed::Said(e) => e,
+            })
+    }
+
+    /// [`Server::land_creating`], with a failed land's error as the server
+    /// gave it, for a tool that words its own way on.
+    pub(super) fn land_creating_failing(
+        &self,
+        changeset: ChangesetId,
+        target_ref: &str,
+        create: bool,
+        fixed: Option<(&str, LandId)>,
+        made: Option<&Changeset>,
+    ) -> Result<(ChangesetId, LandResponse), LandFailed> {
         let key = (changeset, target_ref.to_string());
         let land_id = match &fixed {
             Some((_, id)) => id.clone(),
@@ -874,12 +891,16 @@ impl Server {
                     key: timeless(cs),
                 });
             }
-            land_error(*e, sent, target_ref)
+            LandFailed::Land { sent, error: e }
         };
         match land(create) {
             Err((_, e)) if missing_ref(&e) => {
                 if target_ref == DEFAULT_REF {
-                    let refs = self.client.refs()?.refs;
+                    let refs = self
+                        .client
+                        .refs()
+                        .map_err(|e| LandFailed::Said(e.into()))?
+                        .refs;
                     if refs.is_empty() {
                         return land(true).map_err(fail);
                     }
@@ -888,10 +909,10 @@ impl Server {
                         return land(false).map_err(fail);
                     }
                 }
-                Err(ToolError(format!(
+                Err(LandFailed::Said(ToolError(format!(
                     "ref `{target_ref}` does not exist and nothing was landed. Check the name \
                      with leep_refs, or call again with create_ref:true to create it."
-                )))
+                ))))
             }
             other => other.map_err(fail),
         }
@@ -1286,44 +1307,81 @@ fn differing_paths(
         .collect()
 }
 
-/// A failed land, with how to finish it safely when it may have applied: the
-/// server's timeout can cancel a land after it moved the ref.
-fn land_error(e: CliError, changeset: ChangesetId, target_ref: &str) -> ToolError {
-    // Not admitted (ADR 0060): nothing was queued, so the land certainly
-    // did not apply; the agent calls again after `retry_after`.
+/// How [`Server::land_creating_failing`] failed.
+pub(super) enum LandFailed {
+    /// The land of `sent` (the changeset last sent) failed as the server
+    /// said.
+    Land {
+        sent: ChangesetId,
+        error: Box<CliError>,
+    },
+    /// Before any land was sent, in the tool's own words.
+    Said(ToolError),
+}
+
+/// What a failed land means for the agent's next call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LandFailure {
+    /// Not admitted (ADR 0060): nothing was queued, so the land certainly
+    /// did not apply; the agent calls again after `retry_after`.
+    NotAdmitted,
+    /// Refused for review of `id`. `rejected` when a rejection stands (or
+    /// a stored review that cannot be read, which counts as one): asking
+    /// again would not help.
+    Review {
+        id: ChangesetId,
+        rejected: bool,
+    },
+    /// A timeout, a lost connection or a server error: the server's
+    /// timeout can cancel a land after it moved the ref.
+    MayHaveApplied,
+    Other,
+}
+
+/// The [`LandFailure`] of the land of `changeset`.
+pub(super) fn land_failure(e: &CliError, changeset: ChangesetId) -> LandFailure {
     if e.refused().is_some() {
-        return e.into();
+        return LandFailure::NotAdmitted;
     }
-    if needs_review(&e) {
+    if needs_review(e) {
         let id = review_refused(e.message()).unwrap_or(changeset);
-        // The server's words for a rejection, and for a stored review it
-        // cannot read (which counts as one): asking again would not help.
+        // The server's words for both.
         let m = e.message();
-        if m.contains("rejected by ") || m.contains("that cannot be read") {
-            return ToolError(format!(
-                "{}. Nothing was landed. Changeset {id} has a rejection that stands for \
-                 {target_ref}: call leep_review_status (rev \"{id}\", ref \"{target_ref}\") \
-                 for who rejected it and what to do next.",
-                super::describe(&e)
-            ));
+        let rejected = m.contains("rejected by ") || m.contains("that cannot be read");
+        return LandFailure::Review { id, rejected };
+    }
+    match e.kind() {
+        ErrorKind::Timeout | ErrorKind::Unreachable | ErrorKind::Server => {
+            LandFailure::MayHaveApplied
         }
-        return ToolError(format!(
+        _ => LandFailure::Other,
+    }
+}
+
+/// A failed land, with how to finish it safely when it may have applied.
+pub(super) fn land_error(e: CliError, changeset: ChangesetId, target_ref: &str) -> ToolError {
+    match land_failure(&e, changeset) {
+        LandFailure::NotAdmitted | LandFailure::Other => e.into(),
+        LandFailure::Review { id, rejected: true } => ToolError(format!(
+            "{}. Nothing was landed. Changeset {id} has a rejection that stands for \
+             {target_ref}: call leep_review_status (rev \"{id}\", ref \"{target_ref}\") for \
+             who rejected it and what to do next.",
+            super::describe(&e)
+        )),
+        LandFailure::Review { id, .. } => ToolError(format!(
             "{}. Nothing was landed. Changeset {id} needs a review before it can land on \
              {target_ref}: ask for one with leep_review_request (rev \"{id}\", ref \
              \"{target_ref}\"); leep_review_status shows what each path waits for. Once it is \
              approved, repeat this same call, or land it with leep_commit_and_land (changeset \
              \"{id}\", target_ref \"{target_ref}\"); neither makes a new changeset.",
             super::describe(&e)
-        ));
-    }
-    match e.kind() {
-        ErrorKind::Timeout | ErrorKind::Unreachable | ErrorKind::Server => ToolError(format!(
+        )),
+        LandFailure::MayHaveApplied => ToolError(format!(
             "{}. The land of changeset {changeset} may have applied. Call \
              leep_commit_and_land again with changeset: \"{changeset}\" (or the same \
              request_id) to finish it; a changeset that already landed is not landed twice.",
             super::describe(&e)
         )),
-        _ => e.into(),
     }
 }
 

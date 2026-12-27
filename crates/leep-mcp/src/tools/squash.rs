@@ -9,16 +9,17 @@ use std::collections::BTreeMap;
 
 use leep_cli::cache::Cache;
 use leep_cli::commands::commit::with_trailers;
-use leep_cli::commands::squash_plan::{self, Already, Plan, Want};
+use leep_cli::commands::squash_plan::{self, Already, Plan, Refusal, Refused, Want};
 use leep_cli::commands::Remote;
-use leep_cli::fmt::one_line;
+use leep_cli::error::CliError;
+use leep_cli::fmt::{one_line, plural};
 use leep_core::api::LandResponse;
 use leep_core::changeset::{EXTRA_AGENT_MODEL, EXTRA_AGENT_REQUEST_ID, EXTRA_AGENT_SESSION};
 use leep_core::{Changeset, ChangesetId};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use super::commit::{non_empty, timeless};
+use super::commit::{land_error, land_failure, non_empty, timeless, LandFailed, LandFailure};
 use super::merge::refuse_private;
 use super::{parse_args, short, ToolError, ToolOutput, ToolResult, DEFAULT_REF};
 use crate::Server;
@@ -97,7 +98,7 @@ impl Server {
             exact: a.exact,
             against_old_base: false,
         };
-        let plan = match squash_plan::plan(&r, &say, &want) {
+        let plan = match squash_plan::plan_why(&r, &say, &want) {
             Ok(Plan::Squash(p)) => *p,
             Ok(Plan::Already { head, why }) => {
                 let (reason, landed_as) = match why {
@@ -118,14 +119,10 @@ impl Server {
                     },
                 })));
             }
-            Err(e) => {
-                return Err(ToolError(format!(
-                    "NOT LANDED: {}. Nothing was made or landed. With leep-mcp, leep_merge \
-                     (ref \"{branch}\", from \"{target}\") brings {target} into {branch}; land \
-                     that, run the checks, then call leep_land_squash again.{}",
-                    super::describe(&e),
-                    said_text(&said.borrow())
-                )))
+            Err(f) => {
+                let Refusal { why, error } = *f;
+                let also = said_text(&said.borrow());
+                return plan_refused(why, &error, branch, tip, target, &also);
             }
         };
         let request = non_empty(a.request_id.as_deref())
@@ -140,6 +137,7 @@ impl Server {
             changes: plan.changes,
             extra: self.squash_extra(&request),
         };
+        let files = cs.changes.len();
         // A repeat of this call after a refusal for review lands the squash
         // that was refused, which an approval may now carry: a new one would
         // need its own.
@@ -161,20 +159,13 @@ impl Server {
             }
         };
         let fixed = Some((request.as_str(), self.request_land_id(target, &request)));
-        let landing = self.land_creating(id, target, false, fixed, Some(&key));
+        let landing = self.land_creating_failing(id, target, false, fixed, Some(&key));
         let (sent, resp) = match landing {
             Ok(x) => x,
-            Err(e)
-                if self
-                    .awaiting_review
-                    .lock()
-                    .unwrap()
-                    .find(id, target)
-                    .is_some() =>
-            {
-                return Err(review_text(e, id, branch, target));
+            Err(LandFailed::Said(e)) => return Err(e),
+            Err(LandFailed::Land { sent, error }) => {
+                return Err(self.land_failed(*error, sent, branch, target));
             }
-            Err(e) => return Err(e),
         };
         match resp {
             LandResponse::Landed {
@@ -196,6 +187,35 @@ impl Server {
                         short(&tip)
                     )));
                 }
+                // The land id's record answered: an earlier call's land,
+                // which the target's head the plan read already holds. The
+                // plan found that head without the branch's files, so the
+                // target has changed or undone them since.
+                if contains(&self.client, plan.head, landed)? {
+                    self.awaiting_review.lock().unwrap().forget(id);
+                    let v = json!({
+                        "status": "landed_earlier",
+                        "landed": landed.to_string(),
+                        "squash": sent.to_string(),
+                        "ref": branch,
+                        "head": tip.to_string(),
+                        "target_ref": target,
+                        "target_head": plan.head.to_string(),
+                        "request_id": request,
+                    });
+                    let mut out = ToolOutput::json(v);
+                    out.is_error = true;
+                    out.text = format!(
+                        "NOT LANDED NOW: this call landed nothing. Its request (request_id \
+                         `{request}`) landed the squash {sent} on {target} earlier, as {landed}, \
+                         and {target} did not have {branch}'s files when this call looked (at \
+                         {}): it has changed or undone them since. To land {branch} again, call \
+                         leep_land_squash with a new request_id.\n{}",
+                        short(&plan.head),
+                        out.text
+                    );
+                    return Ok(out);
+                }
                 self.awaiting_review.lock().unwrap().forget(id);
                 *self.position.lock().unwrap() = Some((landed, target.to_string()));
                 let v = json!({
@@ -206,10 +226,18 @@ impl Server {
                     "head": tip.to_string(),
                     "target_ref": target,
                     "rebased": rebased,
-                    "files_changed": cs.changes.len(),
+                    "files_changed": files,
                 });
                 let mut out = ToolOutput::json(v);
-                if rebased {
+                if rebased && a.exact {
+                    out.text = format!(
+                        "LANDED, REBASED although exact: {target} moved during this call, after \
+                         the check `exact: true` makes and before the land, and exact could not \
+                         stop the server's rebase; {target} is now at {landed}. Its files are not \
+                         the ones your checks ran on: run them on {landed}.\n{}",
+                        out.text
+                    );
+                } else if rebased {
                     out.text = format!(
                         "LANDED, REBASED: {target} had moved since {branch} left it, so the \
                          server rebased the squash onto it; {target} is now at {landed}. Its \
@@ -232,10 +260,6 @@ impl Server {
                     .collect();
                 let n = paths.len();
                 paths.truncate(MAX_PATHS_LISTED);
-                let more = match n > MAX_PATHS_LISTED {
-                    true => format!(" and {} more", n - MAX_PATHS_LISTED),
-                    false => String::new(),
-                };
                 let mut out = ToolOutput::json(json!({
                     "status": "conflict",
                     "ref": branch,
@@ -246,17 +270,52 @@ impl Server {
                     "conflict_count": n,
                 }));
                 out.is_error = true;
+                // The paths are names others chose: only their count stands
+                // in the words that tell the agent what to do.
+                let way = match &plan.shown {
+                    Some(s) => held_in_part(branch, target, Some(s.held()), s.squash()),
+                    None => format!(
+                        "Call leep_merge (ref \"{branch}\", from \"{target}\"), resolve its \
+                         conflicts with leep_resolve_and_land, run the checks, then call \
+                         leep_land_squash again."
+                    ),
+                };
                 out.text = format!(
-                    "NOT LANDED: {branch} conflicts with what landed on {target} (now {}) in \
-                     {}{more}. Nothing was landed. Call leep_merge (ref \"{branch}\", from \
-                     \"{target}\"), resolve its conflicts with leep_resolve_and_land, run the \
-                     checks, then call leep_land_squash again.\n{}",
+                    "NOT LANDED: {branch} conflicts with what landed on {target} (now {}) in {}, \
+                     listed in `conflicts`. Nothing was landed. {way}\n{}",
                     short(&onto),
-                    paths.join(", "),
+                    plural(n, "path"),
                     out.text
                 );
                 Ok(out)
             }
+        }
+    }
+
+    /// A failed land of the squash `sent`, with this tool's way on.
+    fn land_failed(&self, e: CliError, sent: ChangesetId, branch: &str, target: &str) -> ToolError {
+        match land_failure(&e, sent) {
+            LandFailure::Review {
+                id,
+                rejected: false,
+            } => {
+                let kept = self
+                    .awaiting_review
+                    .lock()
+                    .unwrap()
+                    .find(id, target)
+                    .is_some();
+                review_text(&e, id, kept, branch, target)
+            }
+            LandFailure::MayHaveApplied => ToolError(format!(
+                "{}. The land of the squash {sent} on {target} may have applied. Repeat this \
+                 same leep_land_squash call to finish it: it lands at most once, and says so \
+                 when {target} has the squash already.",
+                super::describe(&e)
+            )),
+            // A rejection keeps the land's own words: asking again would not
+            // help.
+            _ => land_error(e, sent, target),
         }
     }
 
@@ -278,23 +337,100 @@ impl Server {
 
 /// A refusal for review of the squash `id`: it is the review ref that is
 /// asked for, since an approval of every changeset of it carries to the
-/// squash (ADR 0129), and the repeat lands this same squash. A rejection
-/// keeps the land's own words: asking again would not help.
-fn review_text(e: ToolError, id: ChangesetId, branch: &str, target: &str) -> ToolError {
-    let Some((said, _)) = e.0.split_once(". Nothing was landed.") else {
-        return e;
+/// squash (ADR 0129). `kept` when this server remembers the squash, so the
+/// repeat lands it rather than a new one.
+fn review_text(e: &CliError, id: ChangesetId, kept: bool, branch: &str, target: &str) -> ToolError {
+    let repeat = match kept {
+        true => format!(
+            " While this leep-mcp runs, the repeat lands {id} itself and makes no new squash; \
+             after a restart it makes a new one, which the same approvals carry."
+        ),
+        false => String::new(),
     };
-    if e.0.contains("has a rejection that stands") {
-        return e;
-    }
     ToolError(format!(
-        "{said}. Nothing was landed. Changeset {id} needs a review before it can land on \
-         {target}; it is the squash of {branch}. Ask for a review of {branch} with \
-         leep_review_request (rev \"{branch}\", ref \"{target}\"): the squash is approved for \
-         {target} when every changeset of {branch} is, and `leep review approve` of that \
-         request approves them all. Once it is approved, repeat this same call: it lands {id} \
-         and makes no new squash."
+        "{}. Nothing was landed. Changeset {id} needs a review before it can land on {target}; \
+         it is the squash of {branch}. Ask for a review of {branch} with leep_review_request \
+         (rev \"{branch}\", ref \"{target}\"): the squash is approved for {target} when every \
+         changeset of {branch} is, and `leep review approve` of that request approves them all. \
+         Once it is approved, repeat this same call.{repeat}",
+        super::describe(e)
     ))
+}
+
+/// A plan's refusal, with this tool's way on: an agent here has no working
+/// copy for the CLI's commands.
+fn plan_refused(
+    why: Refused,
+    e: &CliError,
+    branch: &str,
+    tip: ChangesetId,
+    target: &str,
+    also: &str,
+) -> ToolResult {
+    let said = super::describe(e);
+    let way = match why {
+        Refused::HeldWhole { squash } => {
+            let v = json!({
+                "status": "landed_earlier",
+                "landed": squash.map(|s| s.to_string()),
+                "ref": branch,
+                "head": tip.to_string(),
+                "target_ref": target,
+            });
+            let mut out = ToolOutput::json(v);
+            out.is_error = true;
+            let landed_as = squash.map(|s| format!(" as {s}")).unwrap_or_default();
+            out.text = format!(
+                "NOT LANDED NOW: {branch} at {} landed on {target} earlier{landed_as}, and \
+                 {target} has changed or undone some of its files since. This call made and \
+                 landed nothing, and nothing needs merging.\n{}{also}",
+                short(&tip),
+                out.text,
+            );
+            return Ok(out);
+        }
+        Refused::HeldInPart { held, squash } => held_in_part(branch, target, held, squash),
+        Refused::MergeFirst => format!(
+            "leep_merge (ref \"{branch}\", from \"{target}\") brings {target} into {branch}; \
+             land that, run the checks, then call leep_land_squash again."
+        ),
+        Refused::Other => {
+            return Err(ToolError(format!(
+                "NOT LANDED: {said}. Nothing was landed.{also}"
+            )))
+        }
+    };
+    Err(ToolError(format!(
+        "NOT LANDED: {said}. Nothing was made or landed. {way}{also}"
+    )))
+}
+
+/// The way on when the target holds part of the branch as a squash: a
+/// merge of the target is the way an agent here has, and what it risks.
+fn held_in_part(
+    branch: &str,
+    target: &str,
+    held: Option<ChangesetId>,
+    squash: Option<ChangesetId>,
+) -> String {
+    let by = squash
+        .map(|s| format!(" ({})", short(&s)))
+        .unwrap_or_default();
+    let (upto, after) = match held {
+        Some(h) => (
+            format!(" up to {}", short(&h)),
+            format!(" after {}", short(&h)),
+        ),
+        None => (String::new(), String::new()),
+    };
+    format!(
+        "{target} holds {branch}{upto} as a squash{by}. leep_merge (ref \"{branch}\", from \
+         \"{target}\") merges against the older base, so it can bring back what {branch}'s \
+         commits{after} undid of that part, and the squash would then land it again. If you \
+         merge (resolving any conflicts with leep_resolve_and_land), check after it that every \
+         file {branch}'s commits{after} undid is still as they left it, run the checks, then \
+         call leep_land_squash again."
+    )
 }
 
 /// What the plan said along the way, after the answer.
@@ -330,4 +466,13 @@ impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.dir);
     }
+}
+
+/// Whether `a` has `b` in its history (or is `b`).
+fn contains(
+    client: &leep_cli::client::Client,
+    a: ChangesetId,
+    b: ChangesetId,
+) -> Result<bool, ToolError> {
+    Ok(a == b || client.merge_base(&b, &a)?.base == Some(b))
 }

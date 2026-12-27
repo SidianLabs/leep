@@ -806,20 +806,25 @@ pub fn definitions() -> Vec<Value> {
              and `message`; the branch's Co-Authored-By trailers are kept. When the target has \
              moved, the server rebases the squash and the answer says so first, with the \
              target's new head: the landed files are then not the ones your checks ran on. \
-             `exact: true` refuses instead. A conflict, or a review ref that merged the target \
-             in a way its own changes cannot be told apart, lands nothing: bring the target in \
-             with leep_merge, run the checks, and call again. Where the target needs review, a \
-             refusal names the squash: ask for a review of the review ref with \
-             leep_review_request (rev the review ref, ref the target); once every changeset of \
-             the review ref is approved, repeat the same call, which lands that squash and makes \
-             no new one. Private review refs (`private/`) are refused.",
+             `exact: true` refuses instead, but only when the target has moved before the \
+             call looks: a move during the call is still rebased, and the answer says so. A \
+             conflict, or a review ref that merged the target in a way its own changes cannot \
+             be told apart, lands nothing: bring the target in with leep_merge, run the checks, \
+             and call again. Where the target needs review, a refusal names the squash: ask for \
+             a review of the review ref with leep_review_request (rev the review ref, ref the \
+             target); once every changeset of the review ref is approved, repeat the same call, \
+             which lands that squash and makes no new one while this MCP server runs (after a \
+             restart it makes a new squash, which the same approvals carry). When an answer is \
+             lost, repeat the same call: it lands at most once, and answers `landed_earlier` \
+             when an earlier call landed the squash and the target has changed its files since. \
+             Private review refs (`private/`) are refused.",
             json!({
                 "type": "object",
                 "properties": {
                     "ref": { "type": "string", "description": "The review ref to land (required)." },
                     "target_ref": { "type": "string", "description": "Ref to land on (default `main`)." },
                     "message": { "type": "string", "description": "The squash's message: `area: what` and why (required)." },
-                    "exact": { "type": "boolean", "description": "Refuse when the target has moved past what the review ref holds, instead of letting the server rebase the squash (default false)." },
+                    "exact": { "type": "boolean", "description": "Refuse when the target has moved past what the review ref holds, instead of letting the server rebase the squash (default false). Checked when the call looks: a move during the call is still rebased." },
                     "request_id": { "type": "string", "description": "Names this land, so a retry lands at most once (default: from the review ref's head and the target)." }
                 },
                 "required": ["ref", "message"],
