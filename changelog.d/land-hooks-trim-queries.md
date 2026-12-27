@@ -5,8 +5,8 @@
   land, not again by the notices and the session hook) and the head the
   land moved from (the event no longer reads up to 64 ref log rows to find
   it). Up to 3 fewer statements per land on SQLite and Postgres; answers
-  and events are unchanged. A land coordinated by another server reads as
-  before.
+  and events are unchanged. With land coordination the server that
+  runs the land runs its hooks, with the same savings.
 - **Tests.** A land returns the head its move started from (each land of
   a batch its own, and a redone batch those of the attempt that moved) and
   the changeset it read; the event made from them lists the same paths as the
