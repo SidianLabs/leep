@@ -1231,7 +1231,7 @@ answer whether it would land: `Repo::land_check` runs `land_one`, the code
 each land of a batch runs, on a dry-run handle, and stores nothing. It is
 the `land_check` read class, and may carry the unstored squash of `leep
 land --squash --check`. Asked with `conflicts_first`, a check whose land
-is refused only because a path waits for an approval still replays it,
+is refused for review, whose first blocker waits for an approval, still replays it,
 and answers its conflicts, if any, with the refusal beside them, so one
 round fixes both ([ADR 0060](adr/0060-land-admission-and-read-limits.md),
 amendment of 2026-12-27); a land never does.
@@ -2043,7 +2043,7 @@ except where noted.
 |---|---|---|---|
 | `MemoryMetaStore`, `MemoryBlobStore` | One call, under a lock; a ref and its log entry share the lock | Not durable | Cannot happen |
 | SQLite (WAL, synchronous FULL) | One transaction per call, which plain upserts that wait together share (ADR 0151); `cas_ref_logged` changes the ref and appends its log entry in one | The open transaction rolls back (the next writer sees nothing of it); a committed one is durable | Only when the error is raised while `COMMIT` is in flight; the caller must treat any `cas_ref` error as unknown |
-| Postgres | Same, one transaction per call, plus an advisory lock for log order | The server drops the connection, Postgres rolls the transaction back; committed work stays | Connection lost after `COMMIT` was sent: the commit may have applied |
+| Postgres | Same, one transaction per call, plus an advisory lock for log order | Killed: the connection ends and Postgres rolls the transaction back. Cancelled: the call's transaction is rolled back before its connection is used again (`leep-meta/src/transaction.rs`), unless its `COMMIT` was already sent; then it may have applied. Committed work stays | Connection lost after `COMMIT` was sent: the commit may have applied |
 | Filesystem blobs | Write a temp file, fsync it (or, for puts that arrive together, one `syncfs` for the batch, ADR 0076), rename it into place. The shard directory (and the root, for a shard this process has not synced it for) is synced by a later flush that covers the blob: every changeset write first flushes the nodes it wrote and the contents it references, and a backup flushes everything (ADR 0044, ADR 0048) | A blob is never visible partly written; a crash before the rename leaves a `.tmp-*` file that is never listed, read or counted as the blob and never removed (safe to delete when older than the request timeout). A power loss can drop a blob whose put was answered but that no stored changeset names yet; never one a stored changeset names | A put that errors after the rename leaves a whole blob; repeating it is a no-op |
 | Filesystem packs | A pack is published by renaming its fsynced index into place after its fsynced pack file, fsyncing `packs/` after each; a delete of a packed object is one fsynced tombstone line | Nothing partial is ever read: an unpublished pack has no index, and a torn tombstone line is ignored, then cut off under the lock by the next append so it cannot swallow that append's first line. Loose copies and replaced packs are deleted only after the fence, so a reader that listed the old layout still finds every object | A delete that errors after its tombstone was written has deleted; repeating it is a no-op |
 | Object store (S3) | One PUT | No partial objects | Same as above |
@@ -2074,7 +2074,8 @@ written into the budget. On pull requests and on each push to `main` a
 `perf` job runs the base's server (the merge base, or on `main` the head the push moved from) and
 the change's in turn on one runner and fails on counts
 (lands not admitted, 409s, CAS losses, shed reads, pool connections,
-statements per land) and on collapses of throughput or p99.
+statements per land) and on collapses of throughput or p99; a p99 alarm
+fails only if one more pair of runs confirms it.
 
 Observability: libraries emit `tracing` events and `metrics` facade calls
 (no-ops without a recorder); only `leep-server` installs a recorder and

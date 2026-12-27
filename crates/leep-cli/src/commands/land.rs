@@ -145,8 +145,15 @@ pub fn run(ctx: &mut Ctx, args: &LandArgs) -> Result<i32> {
             eprintln!("{}", not_landing_line(&st));
         }
     }
-    let (reply, created) = land_creating(ctx, base, &target_ref, args.create)
-        .map_err(|e| review_guidance(ctx, e, &target_ref))?;
+    let (reply, created) = match land_creating(ctx, base, &target_ref, args.create) {
+        Ok(r) => r,
+        Err(e) => {
+            let found = conflicts_too(ctx, &e, base, &target_ref);
+            let e = review_guidance(ctx, e, &target_ref);
+            let hint = fix_first_hint(&target_ref, &ctx.wc.config.target_ref);
+            return refused_with(ctx, e, found, &short(base), &target_ref, &hint);
+        }
+    };
     let resp = reply.answer.clone();
     if created {
         eprintln!("created ref {target_ref}");
@@ -1250,6 +1257,109 @@ pub(super) fn hint_policy(e: CliError, target_ref: &str) -> CliError {
 pub(super) fn needs_review(e: &CliError) -> bool {
     e.kind() == ErrorKind::User && e.is_server(error_code::NEEDS_REVIEW, NEEDS_REVIEW_MARKER)
 }
+
+/// For a land refused for review: whether it would also conflict, asked of
+/// a server that answers it (ADR 0060, amendment of 2026-12-27). Nothing
+/// for any other refusal.
+pub(super) fn conflicts_too(
+    ctx: &Ctx,
+    e: &CliError,
+    id: ChangesetId,
+    target: &str,
+) -> crate::conflicts_first::Found {
+    if !needs_review(e) {
+        return crate::conflicts_first::Found::Nothing;
+    }
+    crate::conflicts_first::check(&ctx.client, id, target)
+}
+
+/// A refused land's error `e` (with its guidance), and what
+/// [`conflicts_too`] found. Conflicts as well: both facts, exit 5, and
+/// `hint`, the way to fix the conflicts before a review; nothing written.
+/// No answer: the refusal and one line saying so. Else the refusal.
+pub(super) fn refused_with(
+    ctx: &Ctx,
+    e: CliError,
+    found: crate::conflicts_first::Found,
+    what: &str,
+    target: &str,
+    hint: &str,
+) -> Result<i32> {
+    use crate::conflicts_first::Found;
+    match found {
+        Found::Nothing => Err(e),
+        Found::NotAnswered(why) => {
+            let line = crate::conflicts_first::not_answered_line(&why);
+            let g = e.guidance().unwrap_or(e.message()).to_string();
+            Err(e.with_guidance(format!("{g}\n{line}")))
+        }
+        Found::Conflicts { answer, refused } => {
+            if ctx.json {
+                let mut v = land_json(&answer, target)?;
+                v["refused"] = serde_json::to_value(&refused)?;
+                v["nothing_written"] = true.into();
+                print_answer(&v, exit::CONFLICT, &ctx.wc)?;
+                return Ok(exit::CONFLICT);
+            }
+            let LandResponse::Conflicts {
+                onto, conflicts, ..
+            } = &answer
+            else {
+                return Err(e);
+            };
+            let paths: Vec<String> = conflicts
+                .iter()
+                .map(|c| one_line(c.path.as_str()))
+                .collect();
+            let place = match paths.len() {
+                0 => String::new(),
+                n if n <= PATHS_NAMED => format!(" in {}", paths.join(", ")),
+                n => format!(
+                    " in {} and {} more",
+                    paths[..PATHS_NAMED].join(", "),
+                    n - PATHS_NAMED
+                ),
+            };
+            // The refusal as the land gave it, with its paths and owners:
+            // the first that holds it back, not all that may.
+            let review = e.guidance().unwrap_or(e.message()).to_string();
+            let text = format!(
+                "{} conflicts with what landed on {} (now {}){place}; nothing landed, nothing \
+                 written\nit also needs review: {review}\n(that is the first thing that holds it \
+                 back; more may follow)",
+                one_line(what),
+                one_line(target),
+                short(*onto)
+            );
+            Err(CliError::conflict(text.clone())
+                .with_guidance(text)
+                .with_hint(hint.to_string()))
+        }
+    }
+}
+
+/// How a plain land refused for review and conflicting with `target` gets
+/// its conflicts fixed first. `leep sync` brings in the working copy's own
+/// target (`own`), so a land onto another ref names a merge of that one.
+fn fix_first_hint(target: &str, own: &str) -> String {
+    let then = "a review asked for now would not cover the fix";
+    if target == own {
+        format!(
+            "fix the conflicts first, then ask for review: `leep sync` writes them in this \
+             working copy to resolve, commit and land; {then}"
+        )
+    } else {
+        let t = crate::stacked::sh_word(target);
+        format!(
+            "fix the conflicts first, then ask for review: `leep merge {t}` writes them in this \
+             working copy; resolve, commit, run the checks and `leep land --ref {t}` again; \
+             {then}"
+        )
+    }
+}
+
+/// The most conflicting paths a refused land names.
+const PATHS_NAMED: usize = 10;
 
 /// A land that needs review is a normal step, not a failure: say which
 /// paths wait for whom and which `OWNERS` files named them, without the

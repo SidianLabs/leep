@@ -33,9 +33,7 @@ use leep_core::api::{
     ReviewsResponse,
 };
 use leep_core::changeset::EXTRA_REBASED_FROM;
-use leep_core::review::{
-    DelegatedReviewer, Review, ReviewSource, Verdict, AWAITS_APPROVAL_TEXT, NEEDS_REVIEW_MARKER,
-};
+use leep_core::review::{DelegatedReviewer, Review, ReviewSource, Verdict, NEEDS_REVIEW_MARKER};
 use leep_core::review_index::{Complete, Posted};
 use leep_core::{ChangesetId, Error, RepoPath, Result};
 use leep_derive::owners::{BadOwnersLine, OwnersResolver};
@@ -1177,8 +1175,8 @@ fn blocker_text(
             }
             parts.join("; ")
         }
-        _ if p.owners.is_empty() => format!("{AWAITS_APPROVAL_TEXT} any reviewer"),
-        _ => format!("{AWAITS_APPROVAL_TEXT} one of [{}]", p.owners.join(", ")),
+        _ if p.owners.is_empty() => "needs approval from any reviewer".to_string(),
+        _ => format!("needs approval from one of [{}]", p.owners.join(", ")),
     };
     let mut text = format!(
         "changeset {id} {NEEDS_REVIEW_MARKER}: path {} {why}",
@@ -1271,6 +1269,12 @@ impl LandPolicy for RequireReview {
                     continue;
                 }
                 tracing::info!(%id, target_ref, path = %p.path, "land refused: needs review");
+                // Said by kind, not by the words, which quote paths: a
+                // land check may answer conflicts before this (ADR 0060,
+                // amendment of 2026-12-27); never a rejection.
+                if p.rule != PathRule::Rejected {
+                    leep_derive::first_blocker_awaits_approval();
+                }
                 return Err(Error::Policy(blocker_text(
                     *id,
                     p,

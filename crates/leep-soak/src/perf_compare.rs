@@ -16,8 +16,17 @@
 //! between runs of one build. A count or ratio check is *inconclusive*,
 //! not failed, when the two A runs differ by as much as it allows.
 //!
-//! Exits 1 if any check failed, else 0; writes a Markdown table to stdout
-//! and, when `GITHUB_STEP_SUMMARY` is set, to that file too.
+//! A p99 alarm is measured again before it fails the job: when the only
+//! failed checks are p99s, the first pass exits 3 and `perf-ratio.sh` runs
+//! one more A and one more B, then calls this again with `--extra-a` and
+//! `--extra-b`. That pass judges only the alarmed p99s, over all three
+//! pairs, by the same rule; every other check keeps its verdict from the
+//! first two pairs. An alarm the third pair does not confirm passes with a
+//! warning (ADR 0081, amendment of 2026-12-27).
+//!
+//! Exits 1 if any check failed, 3 if only p99s alarmed and no third pair
+//! was given, else 0; writes a Markdown table to stdout and, when
+//! `GITHUB_STEP_SUMMARY` is set, to that file too.
 
 use std::fmt::Write as _;
 use std::path::PathBuf;
@@ -39,7 +48,18 @@ struct Args {
     /// A warm-up run's directory, in the same form: shown, never judged.
     #[arg(long)]
     warmup: Option<PathBuf>,
+    /// A third base run, made after a first pass exited 3; judges only the
+    /// p99s that alarmed, with `--extra-b`.
+    #[arg(long, requires = "extra_b")]
+    extra_a: Option<PathBuf>,
+    /// The third changed run, made after `--extra-a`.
+    #[arg(long, requires = "extra_a")]
+    extra_b: Option<PathBuf>,
 }
+
+/// The exit status of a first pass whose only failures are p99 alarms: run
+/// one more pair and judge again.
+const EXIT_MEASURE_AGAIN: i32 = 3;
 
 /// Where a value comes from: a file of the run and a path into its JSON
 /// (`land.json` is an array of rows; the first row is read).
@@ -237,6 +257,10 @@ enum Verdict {
     Skipped,
     /// A check that is shown and not judged.
     Reported,
+    /// A p99 that alarmed on the first two pairs, before the third is run.
+    Alarm,
+    /// A p99 alarm the third pair did not confirm: passes, with a warning.
+    Unconfirmed,
 }
 
 /// The verdict of one check over the A and B values, and the number shown
@@ -362,46 +386,92 @@ struct Row {
     b: Vec<f64>,
     verdict: Verdict,
     shown: String,
+    /// Failed because some run does not report the value: no third pair
+    /// can clear that.
+    missing: bool,
 }
 
 /// Judge every check over the readings `get` gives for it: the warm-up
 /// run's, the A runs' and the B runs' values, in run order. A value only
 /// some A or B runs report reads as missing everywhere.
 fn judge_all(get: impl Fn(&Check) -> [Vec<Option<f64>>; 3]) -> Vec<Row> {
-    CHECKS
-        .iter()
-        .map(|c| {
-            let [w, a, b] = get(c);
-            let reported = |v: &[Option<f64>]| v.iter().filter(|x| x.is_some()).count();
-            let (na, nb) = (reported(&a), reported(&b));
-            let missing = |n: usize, side: &str, of: usize| {
-                (
-                    Verdict::Fail,
-                    format!("reported by {n} of {of} {side} runs"),
-                )
-            };
-            let (verdict, shown) = if matches!(c.rule, Rule::Report) {
-                (Verdict::Reported, "-".into())
-            } else if na == 0 {
-                // Only a value no A run reports may be skipped: an older base
-                // does not know it.
-                (Verdict::Skipped, "-".into())
-            } else if na < a.len() {
-                missing(na, "A", a.len())
-            } else if nb < b.len() {
-                missing(nb, "B", b.len())
-            } else {
-                let flat = |v: &[Option<f64>]| v.iter().flatten().copied().collect::<Vec<_>>();
-                judge(c.rule, &flat(&a), &flat(&b))
-            };
-            Row {
-                check: c,
-                warmup: w.into_iter().flatten().collect(),
-                a: a.into_iter().flatten().collect(),
-                b: b.into_iter().flatten().collect(),
-                verdict,
-                shown,
+    CHECKS.iter().map(|c| judge_one(c, get(c))).collect()
+}
+
+/// One check's row over its warm-up, A and B values.
+fn judge_one(c: &'static Check, [w, a, b]: [Vec<Option<f64>>; 3]) -> Row {
+    let reported = |v: &[Option<f64>]| v.iter().filter(|x| x.is_some()).count();
+    let (na, nb) = (reported(&a), reported(&b));
+    let missing = |n: usize, side: &str, of: usize| {
+        (
+            Verdict::Fail,
+            format!("reported by {n} of {of} {side} runs"),
+        )
+    };
+    let (verdict, shown) = if matches!(c.rule, Rule::Report) {
+        (Verdict::Reported, "-".into())
+    } else if na == 0 {
+        // Only a value no A run reports may be skipped: an older base
+        // does not know it.
+        (Verdict::Skipped, "-".into())
+    } else if na < a.len() {
+        missing(na, "A", a.len())
+    } else if nb < b.len() {
+        missing(nb, "B", b.len())
+    } else {
+        let flat = |v: &[Option<f64>]| v.iter().flatten().copied().collect::<Vec<_>>();
+        judge(c.rule, &flat(&a), &flat(&b))
+    };
+    let missing = verdict == Verdict::Fail && shown.starts_with("reported by ");
+    Row {
+        missing,
+        check: c,
+        warmup: w.into_iter().flatten().collect(),
+        a: a.into_iter().flatten().collect(),
+        b: b.into_iter().flatten().collect(),
+        verdict,
+        shown,
+    }
+}
+
+/// Whether a first pass's rows call for a third pair: some p99 alarmed and
+/// no other check failed (one that did fails the job at once, as does a
+/// p99 some run does not report, which no third pair can clear).
+fn measure_again(rows: &[Row]) -> bool {
+    let alarm = |r: &Row| matches!(r.check.rule, Rule::EveryBAbove(_)) && !r.missing;
+    let failed = |want_alarm: bool| {
+        rows.iter()
+            .any(|r| r.verdict == Verdict::Fail && alarm(r) == want_alarm)
+    };
+    failed(true) && !failed(false)
+}
+
+/// The final pass: each p99 that failed on the first two pairs is judged
+/// again over all three (`third` gives a check's values for them), and
+/// fails only if the third pair confirms it. Every other row is kept, so a
+/// check that passed the first time cannot fail now.
+fn confirm(first: Vec<Row>, third: impl Fn(&Check) -> [Vec<Option<f64>>; 3]) -> Vec<Row> {
+    first
+        .into_iter()
+        .map(|r| {
+            if r.verdict != Verdict::Fail || !matches!(r.check.rule, Rule::EveryBAbove(_)) {
+                return r;
             }
+            let values = third(r.check);
+            let complete = values.iter().skip(1).flatten().all(Option::is_some);
+            let mut again = judge_one(r.check, values);
+            match again.verdict {
+                // A missing value fails as it says, not as confirmed.
+                Verdict::Fail if !complete => {}
+                Verdict::Fail => {
+                    again.shown = format!("{}; confirmed by a third pair", again.shown)
+                }
+                _ => {
+                    again.verdict = Verdict::Unconfirmed;
+                    again.shown = format!("{}; the first two pairs alarmed", again.shown);
+                }
+            }
+            again
         })
         .collect()
 }
@@ -434,6 +504,8 @@ fn render(rows: &[Row]) -> String {
                 Verdict::Inconclusive => "inconclusive (A/A too far apart)",
                 Verdict::Skipped => "skipped (the base does not report it)",
                 Verdict::Reported => "report only (not judged)",
+                Verdict::Alarm => "alarm: measuring a third pair",
+                Verdict::Unconfirmed => "pass (alarm not confirmed by a third pair)",
             }
         );
     }
@@ -485,29 +557,67 @@ fn main() -> Result<()> {
     let read = |dirs: &[PathBuf], file: &str| -> Result<Vec<Value>> {
         dirs.iter().map(|d| load(d, file)).collect()
     };
-    let warm: Vec<PathBuf> = args.warmup.iter().cloned().collect();
     let runs = |dirs: &[PathBuf]| -> Result<(Vec<Value>, Vec<Value>)> {
         Ok((read(dirs, "land.json")?, read(dirs, "swarm.json")?))
     };
+    let warm: Vec<PathBuf> = args.warmup.iter().cloned().collect();
     let (w, a, b) = (runs(&warm)?, runs(&args.a)?, runs(&args.b)?);
-    let rows = judge_all(|c| {
-        let pick = |(land, swarm): &(Vec<Value>, Vec<Value>)| {
-            let runs = if c.source.file == "land.json" {
-                land
-            } else {
-                swarm
-            };
-            runs.iter().map(|r| value(r, c.source)).collect()
+    let pick = |c: &Check, (land, swarm): &(Vec<Value>, Vec<Value>)| -> Vec<Option<f64>> {
+        let runs = if c.source.file == "land.json" {
+            land
+        } else {
+            swarm
         };
-        [pick(&w), pick(&a), pick(&b)]
-    });
-    let out = render(&rows);
+        runs.iter().map(|r| value(r, c.source)).collect()
+    };
+    let mut rows = judge_all(|c| [pick(c, &w), pick(c, &a), pick(c, &b)]);
+    let again = measure_again(&rows);
+    let mut exit = 0;
+    match (&args.extra_a, &args.extra_b) {
+        (Some(ea), Some(eb)) if again => {
+            let (a3, b3) = (
+                runs(&args.a.iter().chain([ea]).cloned().collect::<Vec<_>>())?,
+                runs(&args.b.iter().chain([eb]).cloned().collect::<Vec<_>>())?,
+            );
+            rows = confirm(rows, |c| [pick(c, &w), pick(c, &a3), pick(c, &b3)]);
+        }
+        (Some(_), _) => {}
+        _ if again => {
+            for r in rows.iter_mut().filter(|r| r.verdict == Verdict::Fail) {
+                r.verdict = Verdict::Alarm;
+            }
+            exit = EXIT_MEASURE_AGAIN;
+        }
+        _ => {}
+    }
+    let mut out = render(&rows);
+    if exit == EXIT_MEASURE_AGAIN {
+        out.push_str(
+            "\nOnly p99 checks alarmed: one more A and B run will confirm or clear them.\n",
+        );
+    }
     print!("{out}");
+    if std::env::var_os("GITHUB_ACTIONS").is_some() {
+        for r in rows.iter().filter(|r| r.verdict == Verdict::Unconfirmed) {
+            println!(
+                "::warning title=Ratio bench::{}: the first two pairs alarmed and a third pair \
+                 did not confirm it (docs/PERFORMANCE.md, \"Ratio bench in CI\")",
+                r.check.name
+            );
+        }
+    }
     if let Ok(path) = std::env::var("GITHUB_STEP_SUMMARY") {
         let mut summary = std::fs::read_to_string(&path).unwrap_or_default();
-        summary.push_str("## Ratio bench\n\n");
+        summary.push_str(if exit == EXIT_MEASURE_AGAIN {
+            "## Ratio bench, first two pairs\n\n"
+        } else {
+            "## Ratio bench\n\n"
+        });
         summary.push_str(&out);
         std::fs::write(&path, summary)?;
+    }
+    if exit != 0 {
+        std::process::exit(exit);
     }
     let failed = rows.iter().filter(|r| r.verdict == Verdict::Fail).count();
     if failed > 0 {
@@ -889,5 +999,237 @@ mod tests {
             Some(40.0)
         );
         assert_eq!(value(&swarm, super::swarm(&["missing"])), None);
+    }
+
+    type Readings = [(&'static str, [f64; 2], [f64; 2])];
+
+    /// The first pass over readings given as (check, A, B); checks not
+    /// given read as missing everywhere (skipped).
+    fn first_pass(readings: &Readings) -> Vec<Row> {
+        judge_all(|c| match readings.iter().find(|r| r.0 == c.name) {
+            Some(&(_, a, b)) => [vec![], a.map(Some).to_vec(), b.map(Some).to_vec()],
+            None => [vec![], vec![None, None], vec![None, None]],
+        })
+    }
+
+    /// The final pass, with `third` giving each check's third A and B.
+    fn final_pass(
+        readings: &Readings,
+        third: impl Fn(&str, [f64; 2], [f64; 2]) -> (Option<f64>, Option<f64>),
+    ) -> Vec<Row> {
+        confirm(first_pass(readings), |c| {
+            let &(_, a, b) = readings.iter().find(|r| r.0 == c.name).expect(c.name);
+            let (a3, b3) = third(c.name, a, b);
+            [
+                vec![],
+                vec![Some(a[0]), Some(a[1]), a3],
+                vec![Some(b[0]), Some(b[1]), b3],
+            ]
+        })
+    }
+
+    fn verdicts(rows: &[Row], v: Verdict) -> Vec<&'static str> {
+        rows.iter()
+            .filter(|r| r.verdict == v)
+            .map(|r| r.check.name)
+            .collect()
+    }
+
+    /// The p99s of three CI attempts on main (27 December 2026) that failed
+    /// on one check each, warm-up left out: runs 52077765891, 52083577342
+    /// and 52056355806, all on runners whose A runs moved by 2 to 6 times.
+    const SLOW_RUNNERS: [(&str, &str, &Readings); 3] = [
+        (
+            "83531244",
+            "swarm sync p99",
+            &[
+                ("land-bench land p99", [152.7, 52.9], [70.7, 73.3]),
+                ("land-bench create p99", [115.6, 44.5], [40.4, 60.3]),
+                ("swarm land p99", [211.7, 231.4], [71.8, 247.1]),
+                ("swarm create p99", [15.9, 23.7], [23.9, 16.9]),
+                ("swarm sync p99", [3.1, 6.3], [64.9, 12.5]),
+            ],
+        ),
+        (
+            "70612413",
+            "swarm sync p99",
+            &[
+                ("land-bench land p99", [325.2, 248.3], [183.7, 189.6]),
+                ("land-bench create p99", [413.1, 228.4], [122.6, 128.4]),
+                ("swarm land p99", [410.2, 207.3], [383.8, 296.1]),
+                ("swarm create p99", [193.6, 29.0], [195.4, 296.1]),
+                ("swarm sync p99", [75.8, 13.0], [142.1, 147.7]),
+            ],
+        ),
+        (
+            "cb26a55b",
+            "swarm create p99",
+            &[
+                ("land-bench land p99", [68.4, 199.8], [116.3, 302.0]),
+                ("land-bench create p99", [345.6, 109.5], [50.0, 245.8]),
+                ("swarm land p99", [225.8, 45.3], [246.3, 209.6]),
+                ("swarm create p99", [29.2, 7.3], [233.7, 124.1]),
+                ("swarm sync p99", [3.2, 2.4], [230.7, 3.8]),
+            ],
+        ),
+    ];
+
+    #[test]
+    fn a_p99_alarm_on_a_slow_runner_is_measured_again_before_it_fails() {
+        for (head, alarmed, readings) in SLOW_RUNNERS {
+            let first = first_pass(readings);
+            assert_eq!(failed(&first), vec![alarmed], "{head}");
+            assert!(measure_again(&first), "{head}");
+            // A calm third pair: the A as its slower run, the B as quick.
+            let calm = final_pass(readings, |_, a, _| {
+                (Some(a[0].max(a[1])), Some(a[0].min(a[1])))
+            });
+            assert_eq!(failed(&calm), Vec::<&str>::new(), "{head}");
+            assert_eq!(
+                verdicts(&calm, Verdict::Unconfirmed),
+                vec![alarmed],
+                "{head}"
+            );
+            let out = render(&calm);
+            assert!(
+                out.contains("pass (alarm not confirmed by a third pair)"),
+                "{out}"
+            );
+            // A third B just past the limit, against the largest of three A.
+            let slow = final_pass(readings, |_, a, _| {
+                let a3 = a[0].min(a[1]);
+                (Some(a3), Some(1.5 * a[0].max(a[1]) + 0.1))
+            });
+            assert_eq!(failed(&slow), vec![alarmed], "{head}");
+            let shown = &slow.iter().find(|r| r.check.name == alarmed).unwrap().shown;
+            assert!(shown.ends_with("confirmed by a third pair"), "{shown}");
+            // A slow third A run raises the bar for all three B runs.
+            let slow_a = final_pass(readings, |_, a, b| {
+                let top = b[0].max(b[1]);
+                (Some(top), Some(1.5 * a[0].max(a[1]) + 0.1))
+            });
+            assert_eq!(failed(&slow_a), Vec::<&str>::new(), "{head}");
+        }
+    }
+
+    #[test]
+    fn a_three_times_slowdown_still_alarms_and_fails_with_a_third_pair_alike() {
+        for at in TYPICAL {
+            let slower = |c: &Check, b: [f64; 2]| match c.rule {
+                Rule::EveryBAbove(_) => b.map(|x| x * 3.0),
+                _ => b,
+            };
+            let rows = judge_readings(at, |c, a, b| (a, slower(c, b)));
+            assert!(measure_again(&rows), "{}", at.head);
+            let alarmed = failed(&rows);
+            // The third pair repeats the first one's runs, B three times as
+            // long: four runs per attempt are all the saved data holds.
+            let fin = confirm(rows, |c| {
+                let &(_, a, b) = at.readings.iter().find(|r| r.0 == c.name).unwrap();
+                let b = slower(c, b);
+                [
+                    vec![],
+                    vec![Some(a[0]), Some(a[1]), Some(a[0])],
+                    vec![Some(b[0]), Some(b[1]), Some(b[0])],
+                ]
+            });
+            assert_eq!(failed(&fin), alarmed, "{}", at.head);
+        }
+    }
+
+    #[test]
+    fn a_failed_count_or_work_check_fails_at_once_without_a_third_pair() {
+        let (_, alarmed, readings) = SLOW_RUNNERS[0];
+        let mut with_work: Vec<_> = readings.to_vec();
+        with_work.push(("swarm statements per land", [30.0, 30.0], [40.0, 40.0]));
+        let rows = first_pass(&with_work);
+        assert_eq!(failed(&rows), vec!["swarm statements per land", alarmed]);
+        assert!(!measure_again(&rows));
+        let mut with_count: Vec<_> = readings.to_vec();
+        with_count.push(("swarm 409s", [0.0, 0.0], [500.0, 600.0]));
+        assert!(!measure_again(&first_pass(&with_count)));
+        // A uniform slowdown fails lands/s too, so it needs no third pair.
+        for at in TYPICAL {
+            let rows = judge_readings(at, |c, a, b| match c.rule {
+                Rule::EveryBAbove(_) => (a, b.map(|x| x * 3.0)),
+                _ if c.name.ends_with("lands/s") => (a, b.map(|x| x / 3.0)),
+                _ => (a, b),
+            });
+            assert!(!measure_again(&rows), "{}", at.head);
+        }
+        // Nothing failed: nothing to measure again.
+        assert!(!measure_again(&judge_readings(&TYPICAL[0], |_, a, b| (
+            a, b
+        ))));
+    }
+
+    #[test]
+    fn a_p99_missing_from_a_first_run_fails_at_once() {
+        let (_, alarmed, readings) = SLOW_RUNNERS[0];
+        let rows = judge_all(|c| match readings.iter().find(|r| r.0 == c.name) {
+            Some(&(name, a, b)) if name == alarmed => {
+                [vec![], vec![Some(a[0]), None], b.map(Some).to_vec()]
+            }
+            Some(&(_, a, b)) => [vec![], a.map(Some).to_vec(), b.map(Some).to_vec()],
+            None => [vec![], vec![None, None], vec![None, None]],
+        });
+        assert_eq!(failed(&rows), vec![alarmed]);
+        assert!(
+            !measure_again(&rows),
+            "a missing value asked for a third pair"
+        );
+        // Beside a real alarm too: the job fails now, with no extra pair.
+        let other = "land-bench land p99";
+        let rows = judge_all(|c| match readings.iter().find(|r| r.0 == c.name) {
+            Some(&(name, a, _)) if name == other => {
+                [vec![], a.map(Some).to_vec(), vec![Some(1e6), None]]
+            }
+            Some(&(_, a, b)) => [vec![], a.map(Some).to_vec(), b.map(Some).to_vec()],
+            None => [vec![], vec![None, None], vec![None, None]],
+        });
+        assert_eq!(failed(&rows), vec![other, alarmed]);
+        assert!(!measure_again(&rows));
+    }
+
+    #[test]
+    fn a_value_missing_from_the_third_pair_fails() {
+        for (head, alarmed, readings) in SLOW_RUNNERS {
+            for third in [(None, Some(1.0)), (Some(1.0), None)] {
+                let rows = final_pass(readings, |_, _, _| third);
+                assert_eq!(failed(&rows), vec![alarmed], "{head}");
+                let shown = &rows.iter().find(|r| r.check.name == alarmed).unwrap().shown;
+                assert!(shown.starts_with("reported by 2 of 3"), "{head}: {shown}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_final_pass_judges_only_the_alarmed_checks() {
+        let (head, alarmed, readings) = SLOW_RUNNERS[0];
+        // A third pair that would fail every p99 on its own reading.
+        let rows = final_pass(readings, |_, a, _| (Some(a[0]), Some(1e6)));
+        assert_eq!(failed(&rows), vec![alarmed], "{head}");
+        for r in &rows {
+            if r.check.name != alarmed && !matches!(r.verdict, Verdict::Skipped | Verdict::Reported)
+            {
+                assert_eq!(r.a.len(), 2, "{}: kept from the first pass", r.check.name);
+            }
+        }
+    }
+
+    #[test]
+    fn a_first_pass_alarm_is_shown_as_such() {
+        let (_, alarmed, readings) = SLOW_RUNNERS[1];
+        let mut rows = first_pass(readings);
+        for r in rows.iter_mut().filter(|r| r.verdict == Verdict::Fail) {
+            r.verdict = Verdict::Alarm;
+        }
+        let out = render(&rows);
+        assert!(
+            out.contains(&format!("| {alarmed} |"))
+                && out.contains("alarm: measuring a third pair"),
+            "{out}"
+        );
+        assert!(out.contains("0 failed,"), "{out}");
     }
 }

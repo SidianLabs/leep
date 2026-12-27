@@ -446,6 +446,7 @@ impl Server {
                 cs.changes.len(),
                 Some(request),
                 Some(&key),
+                super::conflicts_first::WayOn::Commit,
             )
             .map_err(|e| ToolError(format!("{}\n\n{replaced}", e.0)))?;
         let field = |k: &str| {

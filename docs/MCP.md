@@ -97,9 +97,15 @@ ref defaults to `main`, so the ref goes on each call):
    merge lands on the review ref; a conflict is resolved with
    `leep_resolve_and_land` (below, "Merging into a review ref").
 6. `leep_checks_status` with `ref` and `rev` the review ref, then
-   `leep_review_request` with `rev` the landed id, `ref` the ref it is
+   `leep_review_request` with `rev` the review ref, `ref` the ref it is
    meant for and `reviewers`; `leep_review_inbox` shows requests waiting
    for this agent.
+7. Once the checks pass and the review is approved, `leep_land_squash`
+   with `ref` the review ref and a `message`: it lands the review ref on
+   `main` as one changeset with exactly the review ref's tree (below,
+   "Landing a review ref as one changeset"). When `main` has moved, the
+   server rebases it and the answer says so first; with `exact: true`
+   it refuses instead, and step 5 comes again.
 
 **A land ends the session.** Once a land puts the session's newest
 commit on its ref, the session is `landed`: other agents stop seeing its
@@ -149,6 +155,7 @@ moves") from the CLI. `leep_reflog` shows the moves.
 | `leep_commit_and_land` | `message`, `changes[]`, `base?`, `target_ref?`, `create_ref?`, `prompt?`, `tests?`, `request_id?`, `force?`; or `changeset` (with `force?`) alone | landed id, a conflict report, or `stopped` by the pre-flight check (below) |
 | `leep_resolve_and_land` | `conflict_id` (or `onto`), `resolutions[]` (`{path, content}` or `{path, delete: true}`, `executable?`), `message?`, `force?` | finishes a conflict report sending only the conflicting files; same result shape as `leep_commit_and_land`, pre-flight check included |
 | `leep_merge` | `ref`, `from?` (default `main`), `message?`, `request_id?` | brings `from` into the review ref `ref` on the server: `merged` (a merge of both heads, landed on `ref`), `fast_forward`, `unchanged`, or a conflict report that `leep_resolve_and_land` finishes as a merge |
+| `leep_land_squash` | `ref`, `message`, `target_ref?` (default `main`), `exact?`, `request_id?` | lands the review ref on the target as one changeset with exactly its tree: `landed` (with `rebased`), `nothing_to_land`, `landed_earlier` (an earlier call's land), or a refusal or conflict that names the way on |
 | `leep_session_start` | `title`, `approach?`, `task_key?`, `scope?[]`, `claims?[]`, `target_ref?`, `base?` | declares (or updates) this agent's session (ADR 0095); a field left out keeps its declared value (`target_ref` is `main` for a new session), so calling it again after a land revives the session as it was: `session`, `created`, `agent_session` (the key; one is made when `LEEP_AGENT_SESSION` is unset, and later commits record it) and `others_nearby`, the other live sessions on or near the scope and claims |
 | `leep_who` | `path?`, `task_key?`, `principal?`, `all?`, `limit?` (default 20, max 200) | the sessions working on, above or below `path` (or of a task key or principal), newest first, each with principal, agent session, state (`active`, `idle`; with `all` also `landed`, `abandoned`, `expired`), scope, claims and touched paths |
 | `leep_overlaps` | – | everything overlapping this agent's session now, highest level first (ADR 0096): `{session, overlaps: [Notice]}`; an error before `leep_session_start` or a commit |
@@ -345,7 +352,21 @@ On a ref that requires review (ADR 0011), `leep_commit_and_land` fails with
 `changeset X needs review: path P needs approval from one of [...]` unless
 every path is approved by its owners or by an auto rule; nothing lands, and
 the error names the changeset, `leep_review_request` to ask for a review of it,
-and `leep_commit_and_land` with `changeset` to land it once approved. Repeating
+and `leep_commit_and_land` with `changeset` to land it once approved. When the
+land would also conflict, on a server that lists `land-check-conflicts-first`
+(asked once, within 8 seconds), the error says to fix the conflicts first
+and to ask for a review only then. How depends on the changeset: one that
+`leep_commit_and_land` or `leep_resolve_and_land` made in that call, or
+remembers from an earlier one, is made again with `base` set to the head the
+error names and all files; a merge `leep_merge` made is merged again with
+`leep_merge`, keeping both parents; a changeset only named (`changeset`
+alone) needs its author to bring the target in first. The refusal names the
+first thing that holds the land back; more may follow. The changeset, the
+ref, the head, up to 50 conflicting paths (`conflicting_count` has them
+all) and the server's refusal are in a JSON object at the end of the error,
+as data; a path holding characters most viewers do not show is listed in
+the note after it, as for a conflict report. A check that was sent and
+failed or got no answer in time adds one sentence saying so. Repeating
 the same call once it is approved lands it too: the MCP server remembers a
 changeset refused for review (the 64 newest, until it lands through this MCP
 server), and a call that gives the same changes, message, metadata and `base`
@@ -418,6 +439,76 @@ approved, as `leep_commit_and_land` does.
 `from` may be a private review ref (a name under `private/`, ADR 0130):
 those are refused by name before anything is made, since a merge would
 copy their work to a ref others can read.
+
+### Landing a review ref as one changeset: `leep_land_squash`
+
+`leep_land_squash` does what `leep land --squash --ref TARGET` does on the
+review ref, with no working copy, and makes the same changeset: it uses
+the CLI's own plan of the squash (`leep_cli::commands::squash_plan`),
+which reads only the server. The squash is made from the server's diff
+between the review ref's head and where the review ref left the target,
+with that place as its parent, so it holds the review ref's own changes
+and nothing of what came in from the target; it keeps the branch's
+`Co-Authored-By` trailers, and is stored with the claim that it holds the
+review ref's head (ADR 0129). The same refusals apply as in the CLI: a
+review ref that shares no history with the target, one the target already
+holds (`nothing_to_land`), one that merged the target in a way its own
+changes cannot be told apart, and one whose earlier squash the target
+holds in part. Only a refusal that a merge resolves sends the agent to
+`leep_merge`. Where the target holds part of the review ref as a squash,
+the answer also says what a merge risks: it merges against the older
+base, so it can bring back what the review ref's later commits undid of
+that part, and those files must be checked after it. The CLI's way on
+there, a copy of the commits onto a new ref, needs a working copy.
+
+`exact` is false by default, as in the CLI: when the target has moved
+since the review ref left it, the server rebases the squash, and the
+answer's first line says `LANDED, REBASED` with the target's new head;
+the landed files are then not the ones the checks ran on. `exact: true`
+refuses instead, but only for a move before the call looks: until the
+server checks the expected head itself, a move between the look and the
+land is still rebased, and the first line then says `LANDED, REBASED
+although exact`. A conflict lands nothing; the answer's words give only
+the number of paths, which are in `conflicts` (at most 50, with
+`conflict_count`). `leep_merge` brings the target into the review ref,
+and the squash is tried again after the checks.
+
+A squash refused for review that would also conflict, on a server that
+lists `land-check-conflicts-first`, says the conflict first (ADR 0060,
+amendment of 2026-12-27): `leep_merge` (ref the review ref, from the
+target) lands the merge on the review ref, then the checks and
+`leep_land_squash` again, and only then a review of the review ref, since
+one asked for now would not cover the fix. Where the target holds part of
+the review ref as a squash, that warning is kept in the way on. The paths
+and the refusal are in the JSON object at the end, as for
+`leep_commit_and_land`.
+
+A squash lands under a request id made from the review ref's head and
+the target (or the `request_id` given), so after a lost answer the way on
+is to repeat the same call: it lands at most once. The status is
+`landed_earlier`, with that land, in two cases; either way this call
+landed nothing, and the target has changed or undone the review ref's
+files since. One: the land answered with a changeset that the target's
+head, as this call read it before the land, already held (two calls with
+one request at the same moment both answer `landed`, which is right). A
+new `request_id` then lands the work again, if that is wanted. Two: the
+target holds the whole review ref as an earlier squash, and the plan
+refuses; a new `request_id` is refused the same way, and the way to bring
+the files back is to commit them again on the target's head with
+`leep_commit_and_land` on a review ref. When a check after a land cannot
+be made (whether an earlier call landed it, or whether an earlier squash
+under the same request holds the review ref), the answer is still
+`landed`, and `unchecked` says what was not checked.
+
+Where the target needs review, a refusal names the squash and sends the
+agent to a review request for the review ref (`leep_review_request`,
+`rev` the review ref, `ref` the target). An approval of the review ref
+holds for its squash when every changeset of the review ref is approved
+for the target (`leep review approve` of the request approves them all);
+then the same call lands the squash that was refused, and makes no new
+one, while this MCP server runs; after a restart it makes a new squash,
+which lands on the same approvals. Private
+review refs are refused by name, as `ref` or `target_ref`.
 
 ### Writing: `leep_commit_and_land`
 
