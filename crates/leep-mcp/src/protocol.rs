@@ -64,6 +64,11 @@ pub struct Server {
     /// Changesets made by calls the pre-flight check stopped, which a later
     /// call lands instead of making them again (ADR 0096 amendment).
     pub(crate) stopped: Mutex<tools::StoppedLands>,
+    /// Changesets made by calls whose land was refused for review, which
+    /// the same call lands once approved instead of making another.
+    pub(crate) awaiting_review: Mutex<tools::AwaitingReview>,
+    /// Seconds since the epoch, the timestamp of the changesets it makes.
+    pub(crate) clock: Box<dyn Fn() -> i64 + Send + Sync>,
     /// The token's name, once asked (`leep_who` marks your own session).
     pub(crate) principal: std::sync::OnceLock<String>,
     /// Where this server is in the events it reads to decide when to ask
@@ -98,11 +103,26 @@ impl Server {
             pending_lands: Mutex::default(),
             conflicts: Mutex::default(),
             stopped: Mutex::default(),
+            awaiting_review: Mutex::default(),
+            clock: Box::new(|| {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0)
+            }),
             principal: std::sync::OnceLock::new(),
             notice_poll: Mutex::default(),
             position: Mutex::default(),
             addressed: Mutex::default(),
         }
+    }
+
+    /// Use `clock` for the timestamps of the changesets it makes (tests:
+    /// two calls a second apart without sleeping).
+    #[doc(hidden)]
+    pub fn with_clock(mut self, clock: impl Fn() -> i64 + Send + Sync + 'static) -> Self {
+        self.clock = Box::new(clock);
+        self
     }
 
     /// Handle one newline-delimited message. `None` means no reply is due

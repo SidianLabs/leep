@@ -340,7 +340,16 @@ On a ref that requires review (ADR 0011), `leep_commit_and_land` fails with
 `changeset X needs review: path P needs approval from one of [...]` unless
 every path is approved by its owners or by an auto rule; nothing lands, and
 the error names the changeset, `leep_review_request` to ask for a review of it,
-and `leep_commit_and_land` with `changeset` to land it once approved. Or land
+and `leep_commit_and_land` with `changeset` to land it once approved. Repeating
+the same call once it is approved lands it too: the MCP server remembers a
+changeset refused for review (the 64 newest, until it lands), and a call that
+makes the same changes, message, base and metadata for the same ref lands it
+instead of making another with a new timestamp, which nobody approved. That
+call needs no `force`, and is stopped only by the notices about its files the
+server has now, as a new changeset's would be. The same holds for
+`leep_resolve_and_land`. After the MCP server restarts it remembers none: the
+same call makes a new changeset, which is refused for review again under a new
+id, so land the approved one by its id. Or land
 on another ref (`target_ref`), then use `leep_review_status` with `rev` set to
 the landed id and `ref` set to the protected ref to see which paths are blocked
 and who can approve them. A refusal that is a rejection points to

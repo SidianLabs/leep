@@ -7,6 +7,27 @@ use leep_mcp::Server;
 use leep_server::auth::{self, Auth};
 use serde_json::{json, Value};
 
+/// A clock a second later at every reading: two calls never share a
+/// timestamp, as they need not on a real clock.
+fn ticking() -> impl Fn() -> i64 + Send + Sync + 'static {
+    let now = std::sync::atomic::AtomicI64::new(1_700_000_000);
+    move || now.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The changeset a refusal for review names (`Changeset ID needs a review`).
+fn refused_for_review(r: &Value) -> String {
+    let t = text(r);
+    assert_eq!(r["isError"], true, "{t}");
+    assert!(t.contains("needs a review"), "{t}");
+    t.split("Changeset ")
+        .nth(1)
+        .unwrap_or_else(|| panic!("{t}"))
+        .split(' ')
+        .next()
+        .unwrap()
+        .to_string()
+}
+
 fn data(r: &Value) -> Value {
     assert_eq!(r["isError"], false, "{}", text(r));
     r["structuredContent"].clone()
@@ -600,7 +621,8 @@ fn a_resolution_on_a_reviewed_ref_needs_its_own_review() {
     ));
     let mut c = config(&url);
     c.token = Some("agent-t".to_string());
-    let agent = Server::new(c);
+    // The same call made a second later must not make a new changeset.
+    let agent = Server::new(c).with_clock(ticking());
     let alice = Client::with_token(&url, Some("alice-t"));
     let approve = |id: &str| {
         alice
@@ -703,6 +725,67 @@ fn a_resolution_on_a_reviewed_ref_needs_its_own_review() {
     // The text is the same JSON, for clients that read only the text.
     let again: Value = serde_json::from_str(&text(&r)).unwrap();
     assert_eq!(again["replaces"], ours);
+}
+
+/// A `leep_commit_and_land` refused for review, repeated once approved and
+/// a second later, lands the changeset it made, without `force`; a call
+/// with another message makes another changeset, which is refused.
+#[test]
+fn a_commit_refused_for_review_lands_its_changeset_when_repeated() {
+    use leep_cli::client::Client;
+    use leep_core::api::AddReviewRequest;
+    use leep_core::review::Verdict;
+    use leep_server::review::{RequireReview, ReviewPolicy, ReviewService};
+
+    let tokens = json!({ "tokens": [
+        { "name": "agent", "role": "write", "hash": auth::hash_token("agent-t") },
+        { "name": "alice", "role": "write", "hash": auth::hash_token("alice-t") } ] });
+    let auth = Auth::parse(&tokens.to_string()).unwrap();
+    let policy = ReviewPolicy::parse(r#"{"refs":["main"]}"#).unwrap();
+    let service = std::sync::Arc::new(ReviewService::new(auth.reviewers(), policy.rules));
+    let repo = common::repo().with_land_policy(std::sync::Arc::new(RequireReview::new(
+        service.clone(),
+        policy.refs,
+    )));
+    let url = serve(leep_server::router_with_review(
+        repo,
+        leep_server::DEFAULT_MAX_BODY_BYTES,
+        Some(auth),
+        None,
+        Some(service),
+    ));
+    let mut c = config(&url);
+    c.token = Some("agent-t".to_string());
+    let agent = Server::new(c).with_clock(ticking());
+    let alice = Client::with_token(&url, Some("alice-t"));
+    let args = |message: &str| {
+        json!({ "message": message, "create_ref": true,
+                "changes": [{ "path": "a.rs", "content": "fn a() {}\n" }] })
+    };
+    let first = refused_for_review(&commit(&agent, args("one")));
+    let other = refused_for_review(&commit(&agent, args("two")));
+    assert_ne!(first, other, "another message is another changeset");
+    // Not approved yet: the same call is refused again, for the same one.
+    assert_eq!(refused_for_review(&commit(&agent, args("one"))), first);
+    alice
+        .add_review(
+            &first.parse().unwrap(),
+            &AddReviewRequest {
+                verdict: Verdict::Approve,
+                comment: String::new(),
+                reviewer: None,
+                source: None,
+            },
+        )
+        .unwrap();
+    let r = commit(&agent, args("one"));
+    let v = data(&r);
+    assert_eq!(v["status"], "landed", "{}", text(&r));
+    assert_eq!(v["changeset"], first.as_str());
+    // Landed, it is forgotten: the same call now makes a new changeset
+    // on the new head, which needs its own review.
+    let again = refused_for_review(&commit(&agent, args("one")));
+    assert_ne!(again, first);
 }
 
 #[test]
