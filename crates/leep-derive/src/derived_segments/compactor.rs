@@ -518,6 +518,23 @@ struct FamilyState {
     known: HashMap<Hash, u64>,
 }
 
+#[cfg(test)]
+impl CompactState {
+    /// How many files and tree nodes it holds as kept by retention, and the
+    /// bytes [`FamilyState::memory`] counts for them.
+    pub(super) fn kept_content(&mut self) -> (u64, u64) {
+        let mut kept = (0, 0);
+        for f in self.families.values_mut() {
+            let whole = f.memory();
+            let content = f.content.take();
+            kept.0 += content.as_ref().map_or(0, |(c, _)| c.live_count()) as u64;
+            kept.1 += (whole - f.memory()) as u64;
+            f.content = content;
+        }
+        kept
+    }
+}
+
 /// Bytes of a table with room for `room` entries of type `T`.
 fn table<T>(room: usize) -> usize {
     room * (std::mem::size_of::<T>() + 1)
@@ -525,7 +542,8 @@ fn table<T>(room: usize) -> usize {
 
 impl FamilyState {
     /// About the bytes held between passes. All of it is bounded by the
-    /// live segments' rows, or by rows waiting to be sealed or retired.
+    /// live segments' rows, by the content retention keeps, or by rows
+    /// waiting to be sealed or retired.
     fn memory(&self) -> usize {
         let profiles = self.profiles.values();
         let left = self.retire_left.iter().flatten();
@@ -533,7 +551,10 @@ impl FamilyState {
             .map(|p| p.values.capacity() * std::mem::size_of::<Valued>())
             .chain(left.map(|(_, rows)| rows.capacity() * std::mem::size_of::<(Hash, u8)>()))
             .chain(self.backfill.iter().map(Backfill::memory))
+            .chain(self.content.iter().map(|(live, _)| live.memory()))
             .sum::<usize>()
+            + table::<(Hash, Arc<Profile>)>(self.profiles.capacity())
+            + table::<(Hash, Instant)>(self.dead_since.capacity())
             + table::<((u8, Hash), Instant)>(self.unnamed_since.capacity())
             + table::<(Hash, Instant)>(self.lone_since.capacity())
             + table::<((Hash, u8), Hash)>(self.mismatched.capacity() + self.unresolved.capacity())

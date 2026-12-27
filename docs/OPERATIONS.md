@@ -194,7 +194,7 @@ measured until the response head is ready, not until the body is streamed.
 | `leep_derived_segment_unsealed_rows` | gauge | `family` | Rows of the family's kinds no live segment held when the last pass looked; seals start at 1,024 changesets (or 64 after 10 quiet minutes). |
 | `leep_derived_segment_index_bytes` | gauge | `family` | Bytes the family's live segment indexes hold in memory. |
 | `leep_derived_segment_merged_bytes` | gauge | `family` | Bytes the family's merged segment index holds in memory on top of the segment indexes, about 18 a key. |
-| `leep_derived_segment_state_bytes` | gauge | `family` | About the bytes this server's compactor holds of the family between passes: mostly 72 for each value of a live `content-v1` segment, and the rows it listed and has not sealed or retired yet. Set by each pass this server ran. |
+| `leep_derived_segment_state_bytes` | gauge | `family` | About the bytes this server's compactor holds of the family between passes: mostly 72 for each value of a live `content-v1` segment, 37 or more for each file and tree node that search retention keeps, and the rows it listed and has not sealed or retired yet. Set by each pass this server ran. |
 | `leep_derived_segment_reads_total` | counter | `outcome` = `hit`; `family` | Values a read found in a segment because the row was missing. |
 | `leep_derived_segment_errors_total` | counter | `what` = `manifest`, `index`, `segment`, `missing`; `family` | A manifest row that does not decode; a segment index not stored or damaged; segment data that does not decode; a data blob not stored. Each reads as missing rows, which derive again. Anything but rare: run `leep-server verify --derived`. |
 | `leep_derived_segment_mismatch_total` | counter | `kind`, `family` | Rows a `retire` pass kept because they differ from their segment's value (rows win). Should stay 0: run `verify --full --derived <kind>`. |
@@ -336,7 +336,7 @@ measured until the response head is ready, not until the body is streamed.
 | `leep_lazy_tree_materialized_total` | counter | | Unstored trees a land stored because it moved a ref to the changeset as it is (a fast-forward or a first land). |
 | `leep_search_pred_unreadable_total` | counter | | Search filter derivations whose predecessor's tree (the first parent's, which rows are patched on) could not be derived, so the rows were derived whole (ADR 0069 section 5). The answer is right, the rows larger. A warning names the predecessor's changeset (once per tree, until the remembered set of 4096 is cleared). Other read errors, such as a corrupt node, still fail the derivation. Causes and actions: (1) a node lost from a stored tree on the line: `leep-server verify` reports `missing_tree`, and `leep-server repair rederive --kind root_tree` restores it; (2) no stored tree within 64 first parents: a lazy create stores a tree at least every 8, so this means stored roots were lost (as in 1) or the line was written under a longer bound, and no tool stores such a line's trees yet; (3) a parent's row in a derived segment this process has not loaded yet, which clears by itself within the segment view's refresh, so a rate that stops needs nothing; (4) a read under changesets that do not lead to the tree, which `verify` cannot see: a bug in Leep, worth reporting with the logged changeset. |
 | `leep_land_replay_seconds` | histogram | `path` | Time one land's replay took, by path. |
-| `leep_land_fast_map_total` | counter | `result` = `hit`, `overlap`, `cold`, `window`, `ineligible` | What the leader's write map said about a replayed land: `hit` took the fast path; `overlap` touches a path the ref changed since its base; `cold` is based on a head older than what the map has seen since this server started leading the ref (or since another server moved it, or the ref went 10 minutes without a land and the map was dropped); `window` is based further back than the map's 4,096 changesets; `ineligible` has no base on the ref's first-parent line (a stack on its own landed copy, a root). All but `hit` replay the slow way. |
+| `leep_land_fast_map_total` | counter | `result` = `hit`, `overlap`, `cold`, `window`, `ineligible` | What the leader's write map said about a replayed land: `hit` took the fast path; `overlap` touches a path the ref changed since its base; `cold` is based on a head older than what the map has seen since this server started leading the ref (or since another server moved it, or the ref went 10 minutes without a land and the map was dropped); `window` is based further back than the map's 32,768 changesets; `ineligible` has no base on the ref's first-parent line (a stack on its own landed copy, a root). All but `hit` replay the slow way. |
 | `leep_land_fast_map_resets_total` | counter | none | Times a write map started again from the current head: another server moved the ref, a swap was lost, a fast-forward was too long to follow, or the map outgrew its bound. |
 | `leep_land_batch_replay_seconds` | histogram | none | Time one batch attempt spent replaying its lands, before storing them and moving the ref. |
 | `leep_land_batch_tree_seconds` | histogram | none | The part of that time spent building the copies' trees. |
@@ -2585,7 +2585,7 @@ in brackets shows each part.
 | Repack's walk, then its base objects | while a repack runs | the walk: tree nodes of heads whose trees are not stored (ADR 0069), up to 256 MiB as it counts them and about 1.25 times that in memory; then base objects, up to 256 MiB |
 | Request bodies (`leep_request_body_bytes_in_flight`) | `--max-inflight-bytes` | 1 GiB |
 | Pack and derived segment indexes | the repository's size | about 40 to 50 B per object or row |
-| Segment profiles (in `leep_derived_segment_state_bytes`) | the repository's size | 72 B per segmented search row (`content-v1`), about six a land of two files |
+| Segment profiles (in `leep_derived_segment_state_bytes`) | the repository's size | 72 B per segmented search row (`content-v1`), about six a land of two files; with it at least 37 B per file and tree node that search retention keeps |
 | Rows a derived segment pass has listed | the rows not yet in a segment, or in one and not yet deleted | 85 to 165 B per key while a pass runs |
 | Merged derived segment indexes (`leep_derived_segment_merged_bytes`) | the repository's size | about 18 B per segmented row, on top of the segment indexes |
 | Freed memory malloc keeps | `--malloc-trim-bytes` paces the trim; not a bound | 64 MiB above what the last trim could not give back |
@@ -4638,9 +4638,11 @@ history's depth.
 | `--stall-timeout` | 120s | An agent with no progress for this long is a deadlock |
 | `--max-land-p99` | 5s | Client-side p99 of land requests |
 | `--max-rss-slope-mib-h`, `--rss-min-window-secs` | not judged, 300 | The RSS slope over the second half is reported; it fails the run only when this is set. The window is also the shortest the held-memory bound is judged over |
-| `--max-rss-over-bounds-mib` | 384 | Most the server's RSS at the end may exceed its bounded parts: every derive cache's limit and the derived segment indexes from its gauges, plus `--cache-mib`, the 64 MiB pack cache and the 64 MiB the malloc trim waits for (a pace, not a bound: fragmentation can hold more). Judged on a sample from the last three sample intervals of the run; not judged against a server without the cache limit gauges, and the summary says so |
+| `--max-rss-over-bounds-mib` | 384 | Most the server's RSS at the end may exceed its bounded parts: every derive cache's limit and the derived segment indexes from its gauges (what they held at the start, and no more than `--max-index-kib-per-land` for each land since), plus `--cache-mib`, the 64 MiB pack cache and the 64 MiB the malloc trim waits for (a pace, not a bound: fragmentation can hold more). Judged on a sample from the last three sample intervals of the run; not judged against a server without the cache limit gauges, and the summary says so |
 | `--max-held-kib-per-land` | 24 | Leak bound on what the server holds outside its bounded caches (`leep_malloc_bytes{state="used"}` less the derive, blob and pack caches), per acknowledged land over the second half. Per land because indexes of history grow with it. Not judged without the malloc gauge (Linux with glibc only), and the summary says "NOT JUDGED" with the reason |
-| `--max-held-mib-h`, `--held-slope-min-window-secs` | 160, 1800 | The same memory's growth per hour over the second half, judged when that half is at least 30 minutes long. Hour-long runs at 50 agents read 110 to 130 MiB/h |
+| `--max-held-mib-h`, `--held-slope-min-window-secs` | 160, 1800 | The same memory's growth per hour over the second half, judged when that half is at least 30 minutes long, as an hour-long run's is. Hour-long runs at 50 agents read 110 to 130 MiB/h |
+| `--max-index-kib-per-land` | 3 | Most the part of that memory that is derived segments (`leep_derived_segment_index_bytes`, `_merged_bytes` and `_state_bytes`) may grow per acknowledged land over the second half. It grows with the repository by design: an hour-long run read 2.1. The figure swings with the table of files and tree nodes that search retention keeps, whose memory doubles at once when it is full: 1.4 to 2.2 over shorter stretches of that run |
+| `--max-held-rest-mib-h` | 120 | Most the rest of it may grow per hour over the second half, judged when `--max-held-mib-h` is. Three hour-long runs with `--think 10s` read 77 to 93 MiB/h |
 | `--max-blob-store-ratio`, `--auto-repack-max-age` | 0.9, 2m | Most `leep_blob_store_size_ratio` (blob store bytes over the bytes they hold) in the second half, after the server's first automatic delta repack (not judged if none ran): the repack keeps up (ADR 0101). The second is passed to the server so the repack runs within a short soak |
 | `--baseline`, `--max-regression` | none, 1.5 | Compare p99 and throughput with an earlier `report.json` |
 | `--no-fail-fast` | off | Keep running after the first violation: the agents go on, and so do the invariant rounds, each checking again |
@@ -4670,7 +4672,8 @@ the old bound of 64 MiB/h failed every such run without a leak. Two checks
 replace it, on memory outside the caches (malloc in use less what the
 caches count, so neither caches filling nor freed memory malloc keeps moves
 it): its growth per land (`--max-held-kib-per-land`) and per hour
-(`--max-held-mib-h`); and RSS at the end against the sum of the bounds
+(`--max-held-mib-h`, and `--max-held-rest-mib-h` without the segment
+indexes, which have a limit per land); and RSS at the end against the sum of the bounds
 (`--max-rss-over-bounds-mib`), which catches memory the caches' own
 accounting misses. Set `--max-rss-slope-mib-h` to judge the RSS slope
 again, for a run long enough that the caches are full.
@@ -4682,15 +4685,24 @@ about 13,000 lands an hour), from hour-long runs:
 |---|---|---|---|
 | Held per land | 8 to 10 KiB | 24 KiB | about 180 to 200 MiB/h |
 | Held per hour | 110 to 130 MiB/h | 160 MiB/h | about 30 to 50 MiB/h |
-| RSS over the bounds at the end | -20 (default caches) to 270 MiB (`--derive-cache-mib 64`) | 384 MiB | about 115 MiB/h in an hour with the small caches; the leak times the run's length must pass the headroom |
+| The same without segment indexes | 77 to 93 MiB/h | 120 MiB/h | about 25 to 45 MiB/h |
+| Segment indexes per land | 2.1 KiB | 3 KiB | about 10 MiB/h, in those indexes |
+| RSS over the bounds at the end | -20 (default caches) to 315 MiB (`--derive-cache-mib 64`) | 384 MiB | about 70 to 115 MiB/h in an hour with the small caches; the leak times the run's length must pass the headroom |
 
 Most of the 110 to 130 MiB/h is caches bounded by entries filling and
-indexes that grow with history (Memory per process). Over a run of hours
-the first part flattens, so the per-hour check gets tighter in effect; but
-the indexes keep growing, and RSS over the bounds with them. A run much
-longer than an hour can therefore approach the 384 MiB allowance without a
-leak. Read `held_fit.mib_per_hour` and `rss_ceiling` in such a run before
-changing either limit.
+indexes that grow with history (Memory per process). That did not end
+within three hours: the one run of that length (`--think 6s`, 21,600 lands
+an hour) grew by 214, 152 and 148 MiB/h in its first, second and third hour,
+9.7, 7.3 and 6.8 KiB a land. It failed the limit per hour, with 176 MiB/h
+over its second half, and ended 789 MiB over its RSS bounds of 272 MiB. A
+second run, of the same load on a server without one of the first's changes,
+stopped at 9,371 s for another reason and had grown alike: 179 MiB/h and
+8.6 KiB a land over its second half, against 176 and 8.2. Both servers,
+builds of 27 December 2026, still kept the land queue of every ref and up to
+100,000 sessions' notices, which explains part of it; no run that long has
+been made since. A longer run than an hour, or a faster one than the
+workflow's, may therefore fail these limits: read `held_fit` and
+`rss_ceiling` in its report before changing one.
 
 ### Reading the report
 

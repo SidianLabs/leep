@@ -118,6 +118,8 @@ pub enum Fault {
     /// Flip one seeded bit in the bytes a read returns (a bad disk or row).
     /// Treated as `Fail` for calls that return no bytes.
     Corrupt,
+    /// Panic before the call, as a bug in a store would.
+    Panic,
 }
 
 /// Injection counts so far, to assert a test really exercised its faults.
@@ -128,11 +130,12 @@ pub struct Injected {
     pub delay: u64,
     pub stall: u64,
     pub corrupt: u64,
+    pub panic: u64,
 }
 
 impl Injected {
     pub fn total(&self) -> u64 {
-        self.fail + self.fail_after + self.delay + self.stall + self.corrupt
+        self.fail + self.fail_after + self.delay + self.stall + self.corrupt + self.panic
     }
 }
 
@@ -268,6 +271,7 @@ impl FaultPlan {
             Fault::Delay(_) => s.injected.delay += 1,
             Fault::Stall(_) => s.injected.stall += 1,
             Fault::Corrupt => s.injected.corrupt += 1,
+            Fault::Panic => s.injected.panic += 1,
         }
         Some(fault)
     }
@@ -314,6 +318,7 @@ impl FaultPlan {
                 Err(injected(op, "failed after applying"))
             }
             Some(Fault::Corrupt) => call.await.map(|v| damage(self, v)),
+            Some(Fault::Panic) => panic!("{PREFIX}: {op:?} panicked"),
         }
     }
 }
