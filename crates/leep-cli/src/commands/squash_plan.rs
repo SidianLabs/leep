@@ -55,10 +55,60 @@ pub struct Squash {
     pub shown: Option<Shown>,
 }
 
+/// Why [`plan_why`] refused, for a client that words its own way on (an
+/// agent through leep-mcp has no working copy for the CLI's commands). The
+/// CLI's words stay in `error`.
+pub struct Refusal {
+    pub why: Refused,
+    pub error: CliError,
+}
+
+/// The kinds of [`Refusal`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refused {
+    /// The target holds all of the branch as a squash (`squash`, when it is
+    /// known): the branch landed before, and the target has changed or
+    /// undone some of its files since.
+    HeldWhole { squash: Option<ChangesetId> },
+    /// The target holds the branch up to `held` as `squash` (each when it
+    /// is known): a merge of the target can bring back what the branch has
+    /// undone of that part since.
+    HeldInPart {
+        held: Option<ChangesetId>,
+        squash: Option<ChangesetId>,
+    },
+    /// The branch must take in the target first, by a merge.
+    MergeFirst,
+    /// Anything else: a missing ref, no shared history, no change, a
+    /// failed read.
+    Other,
+}
+
+impl From<CliError> for Box<Refusal> {
+    fn from(error: CliError) -> Self {
+        Refused::Other.with(error)
+    }
+}
+
+impl Refused {
+    fn with(self, error: CliError) -> Box<Refusal> {
+        Box::new(Refusal { why: self, error })
+    }
+}
+
 /// Every check a squash needs before it is made, so a refusal leaves
 /// nothing behind. The branch's head on the server is checked apart, by
 /// [`check_at_branch_head`].
 pub fn plan(r: &Remote, say: &dyn Fn(&str), want: &Want) -> Result<Plan> {
+    plan_why(r, say, want).map_err(|f| f.error)
+}
+
+/// [`plan`], with the kind of a refusal.
+pub fn plan_why(
+    r: &Remote,
+    say: &dyn Fn(&str),
+    want: &Want,
+) -> std::result::Result<Plan, Box<Refusal>> {
     let Want {
         branch,
         tip,
@@ -95,9 +145,9 @@ pub fn plan(r: &Remote, say: &dyn Fn(&str), want: &Want) -> Result<Plan> {
     };
     let base = fork(r, say, branch, tip, target, head, base, exact, shown)?;
     if diff.entries.is_empty() {
-        return Err(CliError::nothing_to_do(format!(
-            "nothing to land: {branch} changes no file"
-        )));
+        return Err(
+            CliError::nothing_to_do(format!("nothing to land: {branch} changes no file")).into(),
+        );
     }
     let range = landing_range(r, tip, target)?;
     Ok(Plan::Squash(Box::new(Squash {
@@ -287,6 +337,16 @@ pub struct Shown {
 }
 
 impl Shown {
+    /// The branch's changeset the target holds as a squash.
+    pub fn held(&self) -> ChangesetId {
+        self.held
+    }
+
+    /// The squash that holds it, when known.
+    pub fn squash(&self) -> Option<ChangesetId> {
+        self.squash
+    }
+
     /// What the target held, said as of `at` when the target is at `now`
     /// no longer (the conflict refusal, after a land the server rebased).
     fn said(&self, target: &str, branch: &str, now: ChangesetId) -> String {
@@ -322,7 +382,7 @@ fn squashed_below(
     base: ChangesetId,
     branch: &str,
     target: &str,
-) -> Result<Option<Shown>> {
+) -> std::result::Result<Option<Shown>, Box<Refusal>> {
     if let [held] = found.bases.as_slice() {
         if *held != base {
             // Held whole, the branch is the squashed one, not one on it: a
@@ -332,7 +392,10 @@ fn squashed_below(
                     .squash
                     .map(|s| format!(" as {}", short(s)))
                     .unwrap_or_default();
-                return Err(merge_first(
+                return Err(Refused::HeldWhole {
+                    squash: found.squash,
+                }
+                .with(merge_first(
                     &format!(
                         "{} holds all of {}{by} (a squash), and a squash of {} would start \
                          from before it; `leep merge {}` first",
@@ -343,7 +406,7 @@ fn squashed_below(
                     ),
                     target,
                     branch,
-                ));
+                )));
             }
             let shown = Shown {
                 held: *held,
@@ -357,7 +420,11 @@ fn squashed_below(
                 one_line(branch),
                 one_line(target)
             );
-            return Err(restack_first(r, say, &why, shown, target, branch, head));
+            let kind = Refused::HeldInPart {
+                held: Some(shown.held),
+                squash: shown.squash,
+            };
+            return Err(kind.with(restack_first(r, say, &why, shown, target, branch, head)));
         }
     }
     let what = format!("squashing {} onto {}", one_line(branch), one_line(target));
@@ -401,7 +468,12 @@ fn squashed_below(
                         one_line(branch),
                         one_line(target)
                     );
-                    return Err(reverted_refusal(r, &why, shown, &rev, target, branch, head));
+                    let kind = Refused::HeldInPart {
+                        held: Some(shown.held),
+                        squash: shown.squash,
+                    };
+                    let e = reverted_refusal(r, &why, shown, &rev, target, branch, head);
+                    return Err(kind.with(e));
                 }
                 None => {}
             }
@@ -409,7 +481,25 @@ fn squashed_below(
         _ => {}
     }
     let out = crate::stacked::WayOut::find(r.client, branch, Some(target), head);
-    Err(crate::stacked::refusal(&o, &what, branch, target, &out))
+    let kind = match &o {
+        crate::stacked::Outcome::Risk {
+            squash,
+            whole: true,
+            ..
+        } => Refused::HeldWhole {
+            squash: Some(*squash),
+        },
+        crate::stacked::Outcome::Risk { squash, held, .. } => Refused::HeldInPart {
+            held: Some(*held),
+            squash: Some(*squash),
+        },
+        crate::stacked::Outcome::Ambiguous => Refused::HeldInPart {
+            held: None,
+            squash: None,
+        },
+        _ => Refused::Other,
+    };
+    Err(kind.with(crate::stacked::refusal(&o, &what, branch, target, &out)))
 }
 
 /// The refusal of a squash that the branch must catch up with the target
@@ -425,9 +515,26 @@ pub fn way_on(
     branch: &str,
     head: ChangesetId,
 ) -> CliError {
+    way_on_why(r, say, why, shown, target, branch, head).error
+}
+
+/// [`way_on`], with its kind.
+fn way_on_why(
+    r: &Remote,
+    say: &dyn Fn(&str),
+    why: &str,
+    shown: Option<Shown>,
+    target: &str,
+    branch: &str,
+    head: ChangesetId,
+) -> Box<Refusal> {
     match shown {
-        Some(s) => restack_first(r, say, why, s, target, branch, head),
-        None => merge_first(why, target, branch),
+        Some(s) => Refused::HeldInPart {
+            held: Some(s.held),
+            squash: s.squash,
+        }
+        .with(restack_first(r, say, why, s, target, branch, head)),
+        None => Refused::MergeFirst.with(merge_first(why, target, branch)),
     }
 }
 
@@ -579,7 +686,7 @@ fn fork(
     base: ChangesetId,
     exact: bool,
     shown: Option<Shown>,
-) -> Result<ChangesetId> {
+) -> std::result::Result<ChangesetId, Box<Refusal>> {
     if base == head {
         return Ok(base);
     }
@@ -589,7 +696,7 @@ fn fork(
             short(head),
             short(base)
         );
-        return Err(way_on(r, say, &why, shown, target, branch, head));
+        return Err(way_on_why(r, say, &why, shown, target, branch, head));
     }
     let range = landing_range(r, tip, target)?;
     let own: BTreeSet<ChangesetId> = range.entries.iter().map(|e| e.id).collect();
@@ -617,7 +724,7 @@ fn fork(
              cannot be told from {target}'s"
         )
     };
-    Err(way_on(r, say, &why, shown, target, branch, head))
+    Err(way_on_why(r, say, &why, shown, target, branch, head))
 }
 
 /// After a server rebase: what landed is not what was checked, so name all
