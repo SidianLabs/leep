@@ -24,6 +24,7 @@ use leep_core::api::{
 use leep_core::{ChangesetId, Error, FileKind, Hash, RepoPath, Result};
 
 use crate::blame_warm::WarmGate;
+use crate::review_main_line::OnLine;
 use crate::Repo;
 
 /// The refs compared: their names start with this.
@@ -117,6 +118,9 @@ pub struct ReviewOverlaps {
     /// Taken for each background computation; none free means foreground
     /// reads fill the server, and the background stops until asked again.
     gate: Mutex<Option<WarmGate>>,
+    /// The default ref's recent line, for one head at a time; a lock others
+    /// wait on, so a new head is read once.
+    pub(crate) main_line: tokio::sync::Mutex<Arc<crate::review_main_line::MainLine>>,
     /// Diff entries the last computation read, for tests that bound it.
     #[cfg(test)]
     pub(crate) last_read: std::sync::atomic::AtomicUsize,
@@ -176,11 +180,24 @@ enum Still {
     Held,
 }
 
+/// The changeset `on` names as the tip reworked, if a claim.
+fn reworked(on: Option<OnLine>) -> Option<ChangesetId> {
+    match on {
+        Some(OnLine::Reworked(c)) => Some(c),
+        _ => None,
+    }
+}
+
 /// What [`Repo::changes_path`] found about one ref.
 enum Checked {
     /// Open, with these files there that the caller may read and the
     /// default ref has otherwise, `uncompared` of them not compared.
-    Open { files: Vec<String>, uncompared: u64 },
+    Open {
+        files: Vec<String>,
+        uncompared: u64,
+        /// The default ref's changeset that claims to rework the tip.
+        reworked: Option<ChangesetId>,
+    },
     /// Every file there is as on the default ref.
     Same,
     /// The default ref holds it.
@@ -221,6 +238,7 @@ impl ReviewOverlaps {
             settings,
             state: Mutex::default(),
             gate: Mutex::default(),
+            main_line: Default::default(),
             #[cfg(test)]
             last_read: Default::default(),
         }
@@ -568,7 +586,11 @@ impl Repo {
             // A check whose answer is known (cached) is taken even past the
             // time: polled once before the deadline is looked at.
             match tokio::time::timeout_at(until, check).await {
-                Ok(Checked::Open { files, uncompared }) => {
+                Ok(Checked::Open {
+                    files,
+                    uncompared,
+                    reworked,
+                }) => {
                     out.cut += u64::from(hides);
                     if out.refs.len() < limit {
                         out.refs.push(ReviewRefEntry {
@@ -580,6 +602,7 @@ impl Repo {
                             paths: files.into_iter().take(PATHS_PER_NOTICE).collect(),
                             uncompared,
                             cut: hides,
+                            reworked,
                         });
                     } else {
                         out.more += 1;
@@ -620,7 +643,7 @@ impl Repo {
         compare: &mut Compare,
     ) -> Checked {
         let cache = &self.review_overlaps;
-        let shown = |files: &[String], not: &[String]| -> Checked {
+        let shown = |files: &[String], not: &[String], reworked| -> Checked {
             let readable =
                 |p: &String| crate::reads::may_read(principal, crate::reads::ReadAt::Ref(r), p);
             if !under.iter().any(readable) {
@@ -635,20 +658,33 @@ impl Repo {
             Checked::Open {
                 files,
                 uncompared: u64::try_from(uncompared).unwrap_or(u64::MAX),
+                reworked,
             }
         };
         let Some(d) = default_head else {
-            return shown(&under, &under);
+            return shown(&under, &under, None);
+        };
+        let failed = |err: Error| {
+            if cache.first_failure(r, h) {
+                tracing::warn!(target: "leep::review_overlaps", name = %r, error = %err, "ref left out");
+            }
+            Checked::Failed
         };
         let key = (path.to_string(), h, d);
         if let Some(known) = cache.named(&key) {
             return match known {
                 None => Checked::Held,
-                Some(files) => shown(&files, &[]),
+                Some(files) => match self.on_main_line(h, d).await {
+                    Ok(on) => shown(&files, &[], reworked(on)),
+                    Err(err) => failed(err),
+                },
             };
         }
-        match self.held_or_moved(r, h, Some(d)).await {
-            Ok(Still::Open) => {}
+        let on = match self.held_or_moved(r, h, Some(d)).await {
+            Ok(Still::Open) => match self.on_main_line(h, d).await {
+                Ok(on) => on,
+                Err(err) => return failed(err),
+            },
             Ok(Still::Skip) => return Checked::Moved,
             Ok(Still::Held) => {
                 cache.insert(
@@ -661,18 +697,13 @@ impl Repo {
                 cache.remember(key, None);
                 return Checked::Held;
             }
-            Err(err) => {
-                if cache.first_failure(r, h) {
-                    tracing::warn!(target: "leep::review_overlaps", name = %r, error = %err, "ref left out");
-                }
-                return Checked::Failed;
-            }
-        }
+            Err(err) => return failed(err),
+        };
         let (files, not) = self.not_on_default(under.clone(), h, d, compare).await;
         if not.is_empty() && files.len() <= MAX_NAMED_FILES {
             cache.remember(key, Some(files.clone().into()));
         }
-        shown(&files, &not)
+        shown(&files, &not, reworked(on))
     }
 
     /// The notices for `name` at `head`, and whether some refs were not
@@ -952,12 +983,21 @@ impl Repo {
         if self.is_ancestor(h, head).await? || self.is_ancestor(head, h).await? {
             return Ok(Still::Skip);
         }
-        self.held_or_moved(r, h, default_head).await
+        let still = self.held_or_moved(r, h, default_head).await?;
+        // What a reworked copy overlaps is on the default ref already: the
+        // notice would name a land the default ref has taken.
+        if let (Still::Open, Some(d)) = (&still, default_head) {
+            if let Some(OnLine::Reworked(_)) = self.on_main_line(h, d).await? {
+                return Ok(Still::Skip);
+            }
+        }
+        Ok(still)
     }
 
-    /// Whether `r`, cached at `h`, is held by the default ref (directly
-    /// or, once the store knows every squash's holds, by a squash: ADR
-    /// 0129), has moved since, or is still open.
+    /// Whether `r`, cached at `h`, is held by the default ref (directly;
+    /// once the store knows every squash's holds, by a squash: ADR 0129;
+    /// or by the server's copy of `h` on its recent line: ADR 0154), has
+    /// moved since, or is still open.
     async fn held_or_moved(
         &self,
         r: &str,
@@ -966,6 +1006,9 @@ impl Repo {
     ) -> Result<Still> {
         if let Some(d) = default_head {
             if self.merge_bases(d, h).await?.contains(&h) {
+                return Ok(Still::Held);
+            }
+            if let Some(OnLine::Copied(_)) = self.on_main_line(h, d).await? {
                 return Ok(Still::Held);
             }
         }

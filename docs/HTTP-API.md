@@ -3029,6 +3029,11 @@ pub struct ReviewRefEntry {
     /// files at or below the asked path (also counted in `cut`).
     #[serde(default, skip_serializing_if = "is_false")]
     pub cut: bool,
+    /// A changeset in the default ref's recent line that claims, with
+    /// `leep.rebased_from`, to be a reworked copy of `head` (a conflict
+    /// resolved by hand). A claim is not proof, so the ref is still named.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reworked: Option<ChangesetId>,
 }
 ```
 
