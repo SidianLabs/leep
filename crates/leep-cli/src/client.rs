@@ -1310,7 +1310,7 @@ impl Client {
         let version = names_leep(resp.headers());
         let echoed = resp.headers().contains_key(REQUEST_ID_HEADER);
         let ct = content_type(resp.headers());
-        let body = resp.text().unwrap_or_default();
+        let body = read_text(resp);
         let html = is_html(&body, ct.as_deref());
         let leep = from_leep(version, echoed, html);
         if status != StatusCode::NOT_FOUND {
@@ -3280,45 +3280,45 @@ fn small_read(req: &reqwest::blocking::Request) -> bool {
 /// answer must not fill memory. Far above any answer a server sends.
 pub const MAX_JSON_ANSWER: u64 = 1 << 30;
 
-/// A JSON answer decoded as it is read, refused past [`MAX_JSON_ANSWER`]
-/// unpacked bytes.
+/// A JSON answer read into memory up to [`MAX_JSON_ANSWER`] unpacked bytes,
+/// refused past it, then decoded: parsing a whole buffer is faster than
+/// parsing as it is read.
 fn read_json<T: DeserializeOwned>(resp: Response) -> Result<T> {
     read_json_within(resp, MAX_JSON_ANSWER)
 }
 
 /// [`read_json`] with the limit `max`.
 fn read_json_within<T: DeserializeOwned>(resp: Response, max: u64) -> Result<T> {
-    let mut capped = Capped {
-        inner: resp,
-        left: max,
-        over: false,
-    };
-    let parsed = serde_json::from_reader(std::io::BufReader::with_capacity(64 << 10, &mut capped));
-    if capped.over {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    resp.take(max + 1)
+        .read_to_end(&mut bytes)
+        .map_err(bad_answer)?;
+    if bytes.len() as u64 > max {
         return Err(bad_answer(format_args!(
             "the answer is larger than {max} bytes unpacked"
         )));
     }
-    parsed.map_err(bad_answer)
+    serde_json::from_slice(&bytes).map_err(bad_answer)
 }
 
-/// A reader that fails once more than `left` bytes come.
-struct Capped<R> {
-    inner: R,
-    left: u64,
-    over: bool,
+/// Most bytes of an answer's text the client reads, counted unpacked: an
+/// error or a ready document is short, and a proxy's page is known by its
+/// start, so a small packed answer cannot fill memory (ADR 0149).
+pub const MAX_TEXT_ANSWER: u64 = 1 << 20;
+
+/// An answer's text, as much of it as [`MAX_TEXT_ANSWER`] allows, and what
+/// came before a read that failed.
+fn read_text(resp: Response) -> String {
+    read_text_within(resp, MAX_TEXT_ANSWER)
 }
 
-impl<R: std::io::Read> std::io::Read for Capped<R> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let n = self.inner.read(buf)?;
-        if n as u64 > self.left {
-            self.over = true;
-            return Err(std::io::Error::other("answer over its limit"));
-        }
-        self.left -= n as u64;
-        Ok(n)
-    }
+/// [`read_text`] with the limit `max`.
+fn read_text_within(resp: Response, max: u64) -> String {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    let _ = resp.take(max).read_to_end(&mut bytes);
+    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 /// An answer that does not decode as what was asked for.
@@ -3664,7 +3664,7 @@ fn classify(resp: Response, has_token: bool) -> (CliError, bool) {
     if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
         // A login that ran out at a gateway reads the same as the server's
         // own refusal, but only the server's says the request reached it.
-        let body = resp.text().unwrap_or_default();
+        let body = read_text(resp);
         let leep = from_leep(version, echoed, is_html(&body, ct.as_deref()));
         return (classify_auth(status, &body, has_token), leep);
     }
@@ -3685,7 +3685,7 @@ fn classify(resp: Response, has_token: bool) -> (CliError, bool) {
     .then(|| retry_after(&resp))
     .flatten()
     .map(|w| w.as_millis() as u64);
-    let body = resp.text().unwrap_or_default();
+    let body = read_text(resp);
     let html = is_html(&body, ct.as_deref());
     let leep = from_leep(version, echoed, html);
     if status == StatusCode::BAD_REQUEST {
@@ -5852,7 +5852,11 @@ mod tests {
 
     /// One answer of `head` (its header lines) and `body`; the request's
     /// head comes back on the channel.
-    fn serve_bytes(head: String, body: Vec<u8>) -> (String, std::sync::mpsc::Receiver<String>) {
+    fn serve_bytes(
+        status: &'static str,
+        head: String,
+        body: Vec<u8>,
+    ) -> (String, std::sync::mpsc::Receiver<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let (tx, rx) = std::sync::mpsc::channel();
@@ -5870,7 +5874,7 @@ mod tests {
             let _ = tx.send(String::from_utf8_lossy(&got).to_lowercase());
             let _ = conn.write_all(
                 format!(
-                    "HTTP/1.1 200 OK\r\n{head}content-length: {}\r\nconnection: close\r\n\r\n",
+                    "HTTP/1.1 {status}\r\n{head}content-length: {}\r\nconnection: close\r\n\r\n",
                     body.len()
                 )
                 .as_bytes(),
@@ -5880,17 +5884,17 @@ mod tests {
         (url, rx)
     }
 
-    /// `[` and `n` spaces and `]`, packed as `coding` names, without the
+    /// `start`, `n` spaces and `]`, packed as `coding` names, without the
     /// whole of it in memory.
-    fn packed_spaces(coding: &str, n: usize) -> Vec<u8> {
-        fn fill(w: &mut dyn Write, n: usize) {
+    fn packed_spaces(coding: &str, start: &str, n: usize) -> Vec<u8> {
+        let fill = |w: &mut dyn Write, n: usize| {
             let chunk = vec![b' '; 1 << 20];
-            w.write_all(b"[").unwrap();
+            w.write_all(start.as_bytes()).unwrap();
             for _ in 0..n / chunk.len() {
                 w.write_all(&chunk).unwrap();
             }
             w.write_all(b"]").unwrap();
-        }
+        };
         if coding == "zstd" {
             let mut w = zstd::Encoder::new(Vec::new(), 1).unwrap();
             fill(&mut w, n);
@@ -5908,9 +5912,10 @@ mod tests {
     #[test]
     fn a_packed_answer_counts_its_unpacked_bytes() {
         for coding in ["zstd", "gzip"] {
-            let body = packed_spaces(coding, 256 << 20);
+            let body = packed_spaces(coding, "[", 256 << 20);
             assert!(body.len() * 100 < 256 << 20, "{coding}: {}", body.len());
             let (url, rx) = serve_bytes(
+                "200 OK",
                 format!("content-type: application/json\r\ncontent-encoding: {coding}\r\n"),
                 body,
             );
@@ -5942,10 +5947,42 @@ mod tests {
             } else {
                 format!("content-encoding: {coding}\r\n")
             };
-            let (url, _rx) = serve_bytes(format!("content-type: application/json\r\n{enc}"), body);
+            let (url, _rx) = serve_bytes(
+                "200 OK",
+                format!("content-type: application/json\r\n{enc}"),
+                body,
+            );
             let r = Client::new(&url).get_ref("main").unwrap();
             assert_eq!(r.name, "main", "{coding}");
             assert!(r.target.is_none(), "{coding}");
+        }
+    }
+
+    /// An error answer is read up to a small limit of unpacked bytes, and
+    /// what came is kept: a packed page from a proxy that unpacks to far
+    /// more is still known for what it is by its start (ADR 0149).
+    #[test]
+    fn a_packed_error_page_is_read_to_a_small_limit() {
+        for coding in ["zstd", "gzip"] {
+            let body = packed_spaces(coding, "<html><body>Bad gateway", 256 << 20);
+            let (url, _rx) = serve_bytes(
+                "502 Bad Gateway",
+                format!("content-encoding: {coding}\r\n"),
+                body.clone(),
+            );
+            let c = Client::new(&url);
+            let resp = c.send_once(c.http.get(c.url("/v1/ready"))).unwrap();
+            let text = read_text(resp);
+            assert_eq!(text.len() as u64, MAX_TEXT_ANSWER, "{coding}");
+            assert!(text.starts_with("<html><body>Bad gateway"), "{coding}");
+            let (url, _rx) = serve_bytes(
+                "502 Bad Gateway",
+                format!("content-encoding: {coding}\r\n"),
+                body,
+            );
+            let e = Client::new(&url).server_features().unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::Server, "{coding}: {e}");
+            assert!(e.message().contains("not from Leep"), "{coding}: {e}");
         }
     }
 }

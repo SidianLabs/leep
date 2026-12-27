@@ -5,6 +5,7 @@
   more; `Vary: Accept-Encoding` is set on those routes. No other route,
   error or streamed answer is compressed, and requests are not
   ([ADR 0149](../docs/adr/0149-compressed-json-answers.md)).
-- **Changed.** The CLI asks for zstd and gzip, and reads each JSON answer as
-  it comes, refusing one past 1 GiB unpacked. Old clients and old servers
-  work as before: without `Accept-Encoding` nothing is compressed.
+- **Changed.** The CLI asks for zstd and gzip, reads each JSON answer up to
+  1 GiB unpacked and refuses a larger one, and reads at most 1 MiB of an
+  error answer. Old clients and old servers work as before: without
+  `Accept-Encoding` nothing is compressed.

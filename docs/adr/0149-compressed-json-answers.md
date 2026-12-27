@@ -30,22 +30,33 @@ none.
    the router, read from its source, and fails when a route outside the
    list answers compressed.
 2. **zstd and gzip, both at level 1.** zstd when the client offers it, gzip
-   when it offers only that, nothing otherwise; a coding with `q=0` is
-   refused and `*` is not taken as an offer. `Vary: Accept-Encoding` is on
+   when it offers only that, nothing otherwise; every `Accept-Encoding`
+   line counts, joined as one list, a coding with `q=0` is refused and `*`
+   is not taken as an offer. `Vary: Accept-Encoding` is on
    every answer of a named route, compressed or not. An answer that does
    not get smaller goes as it was.
 3. **Where it runs.** The middleware is the innermost layer, so it runs
    under the read class permit (ADR 0060) and inside the request timeout.
    An answer from 128 KiB up is compressed on a blocking thread, since at
    level 1 that is about a millisecond of work or more. The body it reads
-   is already whole in memory; the most one compression adds is the packed
-   copy, below the 64 MiB ceiling.
+   is already whole in memory. While it packs, the encoder holds a buffer
+   of about the plain answer's size (zstd reserves its compress bound), so
+   one compression holds up to about twice the answer, at most twice the
+   64 MiB ceiling; the packed buffer is shrunk to its length before it
+   becomes the body, so a slow client holds only the packed bytes. A
+   compression on a blocking thread runs to its end even after the request
+   has timed out, outside the read permit, which the timeout gives back.
 4. **The client asks for both** (reqwest's `gzip` and `zstd` features), and
-   reqwest unpacks what comes. Every JSON answer is decoded as it is read
-   and refused past `MAX_JSON_ANSWER` (1 GiB) of unpacked bytes, so a small
-   packed answer cannot fill memory; the client's other limits on an
+   reqwest unpacks what comes. Every JSON answer is read up to
+   `MAX_JSON_ANSWER` (1 GiB) of unpacked bytes and refused past it, then
+   parsed whole (faster than parsing as it is read), so a small packed
+   answer cannot fill memory; the client's other limits on an
    answer (`file_quick`) count the bytes read, which are unpacked bytes.
-   Error bodies are read as before; the server never compresses them.
+   The text of an error or ready answer is read up to `MAX_TEXT_ANSWER`
+   (1 MiB) unpacked and what came is kept, so a long page from a proxy is
+   still known by its start; the server never compresses errors, but a
+   proxy or a broken server may. The device login's own reads are left as
+   they are.
 5. **No change to `/v1`.** No field, endpoint or feature name is added:
    `Accept-Encoding` is the whole negotiation. An old client sends none and
    gets the answers it always got; a new client against an old server gets

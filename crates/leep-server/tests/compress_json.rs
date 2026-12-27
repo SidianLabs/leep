@@ -140,8 +140,9 @@ struct Answer {
 
 async fn ask(app: &Router, method: Method, uri: &str, accept: Option<&str>, min: usize) -> Answer {
     let mut b = Request::builder().method(method).uri(uri);
-    if let Some(a) = accept {
-        b = b.header(header::ACCEPT_ENCODING, a);
+    // One Accept-Encoding line for each line of `accept`.
+    for line in accept.into_iter().flat_map(|a| a.split('\n')) {
+        b = b.header(header::ACCEPT_ENCODING, line);
     }
     let req = b.body(Body::empty()).unwrap();
     let app = app.clone().layer(Extension(MinBytes(min)));
@@ -233,6 +234,12 @@ async fn coding_follows_accept_encoding_and_size() {
     let plain = ask(&app, Method::GET, &uri, None, 1).await;
     assert_eq!(plain.encoding, None, "no Accept-Encoding: as before");
     assert!(plain.vary.iter().any(|v| v.contains("accept-encoding")));
+    // Every line counts: a later line refuses what an earlier one offered.
+    let refused = ask(&app, Method::GET, &uri, Some("gzip\ngzip;q=0"), 1).await;
+    assert_eq!(refused.encoding, None);
+    let second = ask(&app, Method::GET, &uri, Some("identity\nzstd"), 1).await;
+    assert_eq!(second.encoding.as_deref(), Some("zstd"));
+    assert_eq!(unpack("zstd", &second.body), plain.body);
     let gz = ask(&app, Method::GET, &uri, Some("gzip"), 1).await;
     assert_eq!(gz.encoding.as_deref(), Some("gzip"));
     assert_eq!(unpack("gzip", &gz.body), plain.body);

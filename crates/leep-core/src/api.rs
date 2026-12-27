@@ -238,9 +238,11 @@
 //!
 //! A `GET` of `/v1/files/{id}`, `/v1/tree/{id}`, `/v1/log/{id}`, `/v1/diff`,
 //! `/v1/search/{rev}`, `/v1/blame/{id}` or `/v1/refs` whose `Accept-Encoding`
-//! offers `zstd` or `gzip` may be answered with that `Content-Encoding`
-//! (zstd when both are offered), when the answer is 200 JSON of 8 KiB or
-//! more; those routes always send `Vary: Accept-Encoding`. No other route,
+//! offers `zstd` or `gzip` (every `Accept-Encoding` line counts) may be
+//! answered with that `Content-Encoding` (zstd when both are offered), when
+//! the answer is 200 JSON of 8 KiB to 64 MiB; larger answers go as they
+//! are. Every `GET` answer of those routes carries `Vary: Accept-Encoding`,
+//! compressed or not. No other route,
 //! no error and no streamed answer is compressed, and request bodies must
 //! not be (ADR 0149). A client that sends no `Accept-Encoding` gets every
 //! answer as before.

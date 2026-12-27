@@ -89,19 +89,23 @@ pub fn choose(accept: &str) -> Option<Coding> {
     }
 }
 
-/// `bytes` packed at level 1.
+/// `bytes` packed at level 1, in a buffer no larger than what it holds:
+/// the encoders reserve about the plain size, and the body keeps its buffer
+/// while a slow client reads it.
 pub fn pack(coding: Coding, bytes: &[u8]) -> std::io::Result<Vec<u8>> {
-    match coding {
-        Coding::Zstd => zstd::bulk::compress(bytes, 1),
+    let mut packed = match coding {
+        Coding::Zstd => zstd::bulk::compress(bytes, 1)?,
         Coding::Gzip => {
             let mut e = flate2::write::GzEncoder::new(
                 Vec::with_capacity(bytes.len() / 4),
                 flate2::Compression::new(1),
             );
             e.write_all(bytes)?;
-            e.finish()
+            e.finish()?
         }
-    }
+    };
+    packed.shrink_to_fit();
+    Ok(packed)
 }
 
 /// The middleware: innermost, so it runs under the read permit and the
@@ -119,11 +123,14 @@ pub async fn answer(req: Request, next: Next) -> Response {
         .extensions()
         .get::<MinBytes>()
         .map_or(MIN_BYTES, |m| m.0);
-    let coding = req
+    // Every Accept-Encoding line, as one list (RFC 9110, 5.3).
+    let accept: Vec<&str> = req
         .headers()
-        .get(header::ACCEPT_ENCODING)
-        .and_then(|v| v.to_str().ok())
-        .and_then(choose);
+        .get_all(header::ACCEPT_ENCODING)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .collect();
+    let coding = choose(&accept.join(","));
     let mut resp = next.run(req).await;
     resp.headers_mut()
         .append(header::VARY, HeaderValue::from_static("accept-encoding"));
@@ -194,6 +201,8 @@ mod tests {
         assert_eq!(choose("br, deflate, *"), None);
         assert_eq!(choose("identity"), None);
         assert_eq!(choose(""), None);
+        // Lines are joined before choosing; a later line can refuse.
+        assert_eq!(choose(&["gzip", "gzip;q=0"].join(",")), None);
     }
 
     #[test]
@@ -206,5 +215,8 @@ mod tests {
         std::io::Read::read_to_end(&mut flate2::read::GzDecoder::new(&g[..]), &mut out).unwrap();
         assert_eq!(out, raw);
         assert!(z.len() < raw.len() / 10 && g.len() < raw.len() / 10);
+        // Shrunk: unshrunk, the buffers hold about the plain size.
+        assert!(z.capacity() < raw.len() / 5, "{}", z.capacity());
+        assert!(g.capacity() < raw.len() / 5, "{}", g.capacity());
     }
 }
