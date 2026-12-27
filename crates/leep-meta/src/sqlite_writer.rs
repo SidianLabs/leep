@@ -97,9 +97,15 @@ pub(crate) fn turn_of(pool: &SqlitePool) -> Arc<Turn> {
     turn
 }
 
+/// The file of a test that drops calls while they commit: the turn is free
+/// then, and the commit still runs on the connection's thread.
+#[cfg(test)]
+pub(crate) const COMMITS_DROPPED: &str = "commits-dropped.db";
+
 /// In this crate's unit tests, a commit made while nobody holds the file's
 /// turn is refused, on every connection of every store: a new write that
-/// forgets to take one fails the first test that makes it alone.
+/// forgets to take one fails the first test that makes it alone. Not in a
+/// file of the name [`COMMITS_DROPPED`].
 #[cfg(test)]
 pub(crate) async fn check_turns(conn: &mut SqliteConnection) -> sqlx::Result<()> {
     let file: Option<String> =
@@ -109,6 +115,9 @@ pub(crate) async fn check_turns(conn: &mut SqliteConnection) -> sqlx::Result<()>
     let Some(file) = file.and_then(|f| std::fs::canonicalize(f).ok()) else {
         return Ok(());
     };
+    if file.ends_with(COMMITS_DROPPED) {
+        return Ok(());
+    }
     conn.lock_handle().await?.set_commit_hook(move || {
         let turn = TURNS.get().and_then(|t| {
             let t = t.lock().unwrap_or_else(|e| e.into_inner());

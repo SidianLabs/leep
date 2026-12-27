@@ -234,10 +234,27 @@ fn squash_and_land(
         eprintln!("landing {} on {target}", short(id));
     }
     let result = land_creating(ctx, id, target, false);
-    let (reply, _) = result.map_err(|e| {
-        let e = review_guidance(ctx, e, target);
-        branch_guidance(ctx, e, &branch, tip, target)
-    })?;
+    let (reply, _) = match result {
+        Ok(r) => r,
+        Err(e) => {
+            let found = super::land::conflicts_too(ctx, &e, id, target);
+            let e = review_guidance(ctx, e, target);
+            if !matches!(found, crate::conflicts_first::Found::Conflicts { .. }) {
+                let e = branch_guidance(ctx, e, &branch, tip, target);
+                return super::land::refused_with(ctx, e, found, &branch, target, "");
+            }
+            let (t, b) = (
+                crate::stacked::sh_word(target),
+                crate::stacked::sh_word(&branch),
+            );
+            let hint = format!(
+                "fix the conflicts first, then ask for review: `leep merge {t}`, resolve, \
+                 `leep land --ref {b}`, then `leep land --squash --ref {t}` again; a review \
+                 asked for now would not cover the fix"
+            );
+            return super::land::refused_with(ctx, e, found, &branch, target, &hint);
+        }
+    };
     let resp = reply.answer;
     match &resp {
         LandResponse::Landed {
@@ -711,7 +728,7 @@ pub fn check(ctx: &mut Ctx, target: Option<&str>, args: &SquashArgs) -> Result<i
         ctx.wc.state.base.ok_or_else(|| {
             CliError::user("nothing to land: this working copy has no commits yet")
         })?;
-    land_check::require_check(ctx)?;
+    let first = land_check::require_check(ctx)?;
     let merges = clean_merges(ctx, &branch, tip, target)?;
     let moved = merges.map(|(from, _)| (branch.as_str(), from, tip));
     if let (Some((from, n)), false) = (merges, ctx.json) {
@@ -761,7 +778,7 @@ pub fn check(ctx: &mut Ctx, target: Option<&str>, args: &SquashArgs) -> Result<i
         CliError::not_found(format!("ref {target} does not exist"))
             .with_hint("`leep refs` lists the refs there are")
     })?;
-    let req = land_check::squash_request(id, target, land_id, unstored.map(|cs| (cs, tip)));
+    let req = land_check::squash_request(id, target, land_id, unstored.map(|cs| (cs, tip)), first);
     let why = land_check::Unstored {
         id,
         branch: &branch,

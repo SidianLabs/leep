@@ -19,6 +19,7 @@ use async_trait::async_trait;
 use leep_core::{ChangesetId, Error, Result};
 use sqlx::{AssertSqlSafe, PgPool, Postgres, QueryBuilder, Row, Sqlite, SqlitePool, Transaction};
 
+use crate::transaction::{begin, begin_with};
 use crate::{
     migrate, storage, to_id, PostgresMetaStore, SchemaMode, SqliteMetaStore, POSTGRES_MIGRATIONS,
     SQLITE_MIGRATIONS,
@@ -621,6 +622,7 @@ pub async fn import_snapshot(
 
 struct SqliteSource(Transaction<'static, Sqlite>);
 
+#[allow(clippy::disallowed_methods)] // SQLite's own begin (transaction.rs)
 impl SqliteSource {
     /// A deferred transaction takes its snapshot at its first read, so the
     /// first statement is the schema version.
@@ -773,6 +775,7 @@ struct SqliteSink(
     #[allow(dead_code)] tokio::sync::OwnedMutexGuard<()>,
 );
 
+#[allow(clippy::disallowed_methods)] // SQLite's own begin (transaction.rs)
 impl SqliteSink {
     async fn begin(pool: &SqlitePool) -> Result<Self> {
         // The write lock is taken now, so a destination another process is
@@ -1000,8 +1003,7 @@ impl PgSource {
     /// `REPEATABLE READ` takes its snapshot at the first statement, and every
     /// later read sees exactly that state.
     async fn begin(pool: &PgPool) -> Result<Self> {
-        let tx = pool
-            .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        let tx = begin_with(pool, "BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY")
             .await
             .map_err(storage)?;
         let mut s = PgSource(tx);
@@ -1159,7 +1161,7 @@ struct PgSink(Transaction<'static, Postgres>);
 
 impl PgSink {
     async fn begin(pool: &PgPool) -> Result<Self> {
-        Ok(PgSink(pool.begin().await.map_err(storage)?))
+        Ok(PgSink(begin(pool).await.map_err(storage)?))
     }
 }
 

@@ -20,6 +20,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::commit::{land_error, land_failure, non_empty, timeless, LandFailed, LandFailure};
+use super::conflicts_first::WayOn;
 use super::merge::refuse_private;
 use super::{parse_args, short, ToolError, ToolOutput, ToolResult, DEFAULT_REF};
 use crate::Server;
@@ -164,7 +165,13 @@ impl Server {
             Ok(x) => x,
             Err(LandFailed::Said(e)) => return Err(e),
             Err(LandFailed::Land { sent, error }) => {
-                return Err(self.land_failed(*error, sent, branch, target));
+                // Where the target holds part of the branch as a squash,
+                // the way on keeps that warning.
+                let held = plan
+                    .shown
+                    .as_ref()
+                    .map(|s| held_in_part(branch, target, Some(s.held()), s.squash()));
+                return Err(self.land_failed(*error, sent, branch, target, held));
             }
         };
         match resp {
@@ -320,8 +327,17 @@ impl Server {
         }
     }
 
-    /// A failed land of the squash `sent`, with this tool's way on.
-    fn land_failed(&self, e: CliError, sent: ChangesetId, branch: &str, target: &str) -> ToolError {
+    /// A failed land of the squash `sent`, with this tool's way on. `held`
+    /// is the warning for a target that holds part of the branch as a
+    /// squash.
+    fn land_failed(
+        &self,
+        e: CliError,
+        sent: ChangesetId,
+        branch: &str,
+        target: &str,
+        held: Option<String>,
+    ) -> ToolError {
         match land_failure(&e, sent) {
             LandFailure::Review {
                 id,
@@ -333,7 +349,28 @@ impl Server {
                     .unwrap()
                     .find(id, target)
                     .is_some();
-                review_text(&e, id, kept, branch, target)
+                // A review asked for now would not cover the fix of a
+                // conflict: first the conflicts (ADR 0060, amendment of
+                // 2026-12-27).
+                let found = leep_cli::conflicts_first::check(&self.client, id, target);
+                let way = held.unwrap_or_else(|| {
+                    format!(
+                        "First call leep_merge (ref \"{branch}\", from \"{target}\"), which \
+                         lands the merge on {branch}, resolving its conflicts with \
+                         leep_resolve_and_land, run the checks, then call leep_land_squash \
+                         again."
+                    )
+                });
+                super::conflicts_first::land_error(
+                    review_text(&e, id, kept, branch, target),
+                    Some(found),
+                    id,
+                    target,
+                    WayOn::Squash {
+                        branch: branch.to_string(),
+                        way,
+                    },
+                )
             }
             LandFailure::MayHaveApplied => ToolError(format!(
                 "{}. The land of the squash {sent} on {target} may have applied. Repeat this \

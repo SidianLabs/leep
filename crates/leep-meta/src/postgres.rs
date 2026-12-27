@@ -20,6 +20,7 @@ use sqlx::{AssertSqlSafe, PgConnection, PgPool, Row};
 use crate::codec::Codec;
 use crate::drop::{self, nothing_left, Cursor, KEY_BATCH};
 use crate::migrate::{self, AppliedMigration, Migration, MigrationReport, Session};
+use crate::transaction::{begin, outside_transaction};
 use crate::{
     changesets_in_order, derived_columns, land_columns, lands_in_order, log_entry,
     log_insert_error, storage, to_hash, to_id, unique, values_in_order, LandRow, LogRow,
@@ -181,7 +182,7 @@ pub struct PostgresMetaStore {
     pub(crate) data_label: &'static str,
     /// The connection holding the automatic compaction's advisory lock
     /// (ADR 0101), from the lease pool, while a step runs.
-    pub(crate) compact_lock: tokio::sync::Mutex<Option<sqlx::pool::PoolConnection<sqlx::Postgres>>>,
+    pub(crate) compact_lock: tokio::sync::Mutex<Option<crate::transaction::SessionLock>>,
 }
 
 impl PostgresMetaStore {
@@ -611,6 +612,8 @@ impl PostgresMetaStore {
         PgPoolOptions::new()
             .max_connections(max.max(1))
             .min_connections(min.min(max.max(1)))
+            .test_before_acquire(false)
+            .before_acquire(|conn, _| Box::pin(outside_transaction(conn)))
             .after_connect(move |conn, _| {
                 let set = schema
                     .as_ref()
@@ -643,7 +646,7 @@ impl PostgresMetaStore {
     /// One transaction under the advisory lock, so servers starting together
     /// migrate once and the rest find it done. A read-only look takes no lock.
     async fn run(pool: &PgPool, migrations: &[Migration], write: bool) -> Result<MigrationReport> {
-        let mut tx = pool.begin().await.map_err(storage)?;
+        let mut tx = begin(pool).await.map_err(storage)?;
         // A migration may rewrite a large table, and waits for another
         // server's; the data pool's statement bound is not meant for it.
         sqlx::query("SET LOCAL statement_timeout = 0")
@@ -1118,7 +1121,7 @@ impl PostgresMetaStore {
         // Block numbers are 32 bits; the last range ends past every block.
         let end = (at + span).min(u64::from(u32::MAX));
         let started = std::time::Instant::now();
-        let mut tx = self.db_for("walk_step").begin().await.map_err(storage)?;
+        let mut tx = begin(self.db_for("walk_step")).await.map_err(storage)?;
         sqlx::query(NO_INDEX_PATHS)
             .execute(&mut *tx)
             .await
@@ -1423,9 +1426,7 @@ impl MetaStore for PostgresMetaStore {
         let exp = expected.map(|i| i.0 .0.to_vec());
         let new = new.map(|i| i.0 .0.to_vec());
         let (land_id, land_changeset) = land_columns(ctx);
-        let mut tx = self
-            .db_for("cas_ref_logged")
-            .begin()
+        let mut tx = begin(self.db_for("cas_ref_logged"))
             .await
             .map_err(storage)?;
         let q = match (&exp, &new) {
@@ -1574,9 +1575,7 @@ impl MetaStore for PostgresMetaStore {
         let last = steps.last().and_then(|s| s.new).map(|i| i.0 .0.to_vec());
         // The ref update is the transaction's first statement, as in
         // `cas_ref_logged`.
-        let mut tx = self
-            .db_for("cas_ref_logged_chain")
-            .begin()
+        let mut tx = begin(self.db_for("cas_ref_logged_chain"))
             .await
             .map_err(storage)?;
         let q = match (&exp, &last) {
@@ -1946,9 +1945,7 @@ impl MetaStore for PostgresMetaStore {
     /// The insert waits for a racing insert of the same key to commit or
     /// roll back, and the select that follows sees the winner.
     async fn put_derived_if_absent(&self, kind: &str, key: &Hash, value: Bytes) -> Result<Bytes> {
-        let mut tx = self
-            .db_for("put_derived_if_absent")
-            .begin()
+        let mut tx = begin(self.db_for("put_derived_if_absent"))
             .await
             .map_err(storage)?;
         sqlx::query(
@@ -2082,9 +2079,7 @@ impl MetaStore for PostgresMetaStore {
             return Ok(0);
         }
         let keys: Vec<&[u8]> = unique(ids.iter().map(|i| i.0.as_bytes().as_slice()));
-        let mut tx = self
-            .db_for("delete_changesets")
-            .begin()
+        let mut tx = begin(self.db_for("delete_changesets"))
             .await
             .map_err(storage)?;
         if !kinds.is_empty() {
@@ -2193,9 +2188,7 @@ impl MetaStore for PostgresMetaStore {
         // Removal always takes the lock: write_guard does not see a
         // disabled trigger.
         if !on || self.write_guard(kind).await? != WriteGuard::Set {
-            let mut tx = self
-                .db_for("set_write_guard")
-                .begin()
+            let mut tx = begin(self.db_for("set_write_guard"))
                 .await
                 .map_err(storage)?;
             sqlx::query(AssertSqlSafe(format!(

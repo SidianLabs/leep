@@ -200,7 +200,7 @@ pub use land::{
     LandFacts, LandQueueBound, GIT_MIRROR_OPERATION, MAX_BATCH, MAX_BATCH_LIFETIME,
     MAX_BATCH_REPLAY, MAX_MOVE_TIME, MIN_QUEUE_BATCHES,
 };
-pub use land_check::LandCheck;
+pub use land_check::{first_blocker_awaits_approval, LandCheck};
 pub use land_fast::{ConflictPolicy, LandConflicts};
 pub use ref_status::RefStatusAsk;
 pub use repo::{
