@@ -297,6 +297,9 @@ fn watch_thread(s: &Arc<Shared>, m: &tokio::runtime::RuntimeMetrics, mut holds: 
         }
         let n = s.written.load(Ordering::Relaxed);
         let i = (n % RING as u64) as usize;
+        // Pairs with the reader's acquire fence: a reader that sees this
+        // slot's new data also sees `written` past its old index.
+        fence(Ordering::Release);
         s.ring_at[i].store(at, Ordering::Relaxed);
         s.ring_late[i].store(late, Ordering::Relaxed);
         s.written.store(n + 1, Ordering::Release);

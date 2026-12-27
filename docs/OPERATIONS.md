@@ -2743,11 +2743,21 @@ WARN leep_server::stall: worker 0 of 4 of the async runtime was held for 1.5 s: 
 Each end of a hold is known to 100 ms. Sixty-one polls that each take
 over 16 ms look the same as one, and are as much a problem. When the
 thread's own tick is late, the process may have been stopped, and figures
-that did not move meanwhile say nothing, so the watch starts again; a
-worker the operating system did not run for a second while the process
-ran would count as held. In a test with four workers busy with polls of
+that did not move while the thread did not run say nothing, so a hold in
+progress is shortened by that lateness: a stopped process gives no hold,
+and a real one loses only the time in doubt. A worker the operating
+system did not run for a second while the process ran counts as held. In a test with four workers busy with polls of
 50 µs, no worker went 100 ms with its busy time unmoved, and one held for
-3 s was seen held for 2.9 s. The watch
+3 s was seen held for 2.9 s.
+
+A line is written by the runtime once a stall or a hold is over, so a
+runtime that never comes back writes none, and a hold that never ends
+gives none either: a server held for good, or killed while it stood
+still, leaves nothing here. When the held worker is the one that runs the
+runtime's clock, `leep_worker_held_seconds` also stays at the last value
+it was set to. An outside check finds those: probe `/v1/health` (it is
+answered by the runtime) from another host or the supervisor, and alert
+or restart when it stops answering. The watch
 costs about 1 ms of CPU a second (0.1% of one core): an idle release
 server used 720 and 800 ms of CPU in 120 s with it, 620 and 620 ms without.
 Under load (8 clients reading `/v1/refs` for 30 s) no difference showed:
