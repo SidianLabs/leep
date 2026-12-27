@@ -2284,8 +2284,16 @@ fn install_metrics() -> anyhow::Result<axum::Router> {
         .set_buckets_for_metric(Matcher::Full("leep_land_attempts".into()), ATTEMPT_BUCKETS)?
         .set_buckets_for_metric(Matcher::Full("leep_land_batch_size".into()), BATCH_BUCKETS)?
         .set_buckets_for_metric(
+            Matcher::Full("leep_meta_sqlite_joined_writes".into()),
+            JOINED_BUCKETS,
+        )?
+        .set_buckets_for_metric(
             Matcher::Full("leep_blob_miss_seconds".into()),
             MISS_SECONDS_BUCKETS,
+        )?
+        .set_buckets_for_metric(
+            Matcher::Full("leep_tick_lateness_seconds".into()),
+            LATENESS_BUCKETS,
         )?
         .install_recorder()
         .context("installing metrics recorder")?;
@@ -2300,6 +2308,11 @@ fn install_metrics() -> anyhow::Result<axum::Router> {
     Ok(leep_server::observe::metrics_app(move || handle.render()))
 }
 
+/// A tick is due every 100 ms and is normally late by under a millisecond;
+/// a stall can last minutes.
+const LATENESS_BUCKETS: &[f64] = &[
+    0.001, 0.005, 0.025, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 300.0,
+];
 const SECONDS_BUCKETS: &[f64] = &[
     0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0,
 ];
@@ -2312,6 +2325,8 @@ const MISS_SECONDS_BUCKETS: &[f64] = &[
 const ATTEMPT_BUCKETS: &[f64] = &[1.0, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0, 16.0, 24.0, 32.0];
 /// Lands per group commit; a batch holds at most 64.
 const BATCH_BUCKETS: &[f64] = &[1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0];
+/// Plain writes per SQLite commit, which holds at most 256.
+const JOINED_BUCKETS: &[f64] = &[1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0, 256.0];
 
 async fn shutdown_signal() {
     let ctrl_c = async {
@@ -2956,6 +2971,7 @@ async fn run() -> anyhow::Result<()> {
         std::time::Duration::from_secs(60),
     );
     leep_server::observe::spawn_memory_upkeep(repo.clone(), args.malloc_trim_bytes);
+    leep_server::stall::spawn_stall_watch();
     let index_leases = index_policy(&args, &mut repo)?;
     // The same gates as the lease candidates and the search retention's
     // filter backfill (`warms_indexes`, `warms_search`).

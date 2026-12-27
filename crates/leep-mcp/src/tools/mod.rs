@@ -3,15 +3,18 @@
 //! on them.
 
 mod commit;
+mod conflicts_first;
 pub mod hidden;
 mod history;
+mod merge;
 mod notes;
 mod read;
 mod resolve;
 mod session;
+mod squash;
 mod work;
 
-pub use commit::request_land_id;
+pub use commit::{request_land_id, ReportLimits};
 pub(crate) use commit::{AwaitingReview, StoppedLands};
 pub use read::REASONS_NOTE;
 pub(crate) use resolve::Conflicts;
@@ -371,6 +374,8 @@ impl Server {
             "leep_provenance" => self.provenance(args),
             "leep_commit_and_land" => self.commit_and_land(args),
             "leep_resolve_and_land" => self.resolve_and_land(args),
+            "leep_land_squash" => self.land_squash(args),
+            "leep_merge" => self.merge_ref(args),
             "leep_session_start" => self.session_start(args),
             "leep_who" => self.who(args),
             "leep_overlaps" => self.overlaps(args),
@@ -768,10 +773,72 @@ pub fn definitions() -> Vec<Value> {
             false,
         ),
         tool(
+            "leep_merge",
+            "Merge another ref into a review ref",
+            "Bring another ref (by default `main`) into your review ref on the server, as `leep \
+             merge main` and a land on the review ref do: call it before landing a review ref's \
+             work when `main` moved. A clean merge lands on `ref` at once (`merged`, or \
+             `fast_forward` when `ref` was below it, or `unchanged` when `ref` already holds it). \
+             Conflicts land nothing and come as a report like leep_commit_and_land's, where \
+             `ours` is `ref` and `theirs` is `from`: resolve it with leep_resolve_and_land, \
+             which makes the merge with your resolutions and lands it on `ref`. If the MCP \
+             server restarted, call leep_merge again with the same arguments. `ref` may not be \
+             `main` or a private ref, and `from` may not be a private ref.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "ref": { "type": "string", "description": "Your review ref, e.g. `review/mcp-merge-tool`, which the merge lands on." },
+                    "from": { "type": "string", "description": "The ref or revision to bring in (default `main`)." },
+                    "message": { "type": "string", "description": "The merge's message (default `Merge FROM (ID) into REF`)." },
+                    "request_id": { "type": "string", "description": "Your own id for this merge: a retry with the same id lands at most once." }
+                },
+                "required": ["ref"],
+                "additionalProperties": false
+            }),
+            false,
+        ),
+        tool(
+            "leep_land_squash",
+            "Land a review ref as one changeset",
+            "Land a review ref on its target (default main) as one changeset holding exactly the \
+             tree the review ref's head has, as `leep land --squash` does: made from the \
+             server's diff between the head and where the review ref left the target, so it \
+             holds the review ref's own changes and nothing else. Give `ref` (the review ref) \
+             and `message`; the branch's Co-Authored-By trailers are kept. When the target has \
+             moved, the server rebases the squash and the answer says so first, with the \
+             target's new head: the landed files are then not the ones your checks ran on. \
+             `exact: true` refuses instead, but only when the target has moved before the \
+             call looks: a move during the call is still rebased, and the answer says so. A \
+             conflict, or a review ref that merged the target in a way its own changes cannot \
+             be told apart, lands nothing: bring the target in with leep_merge, run the checks, \
+             and call again. Where the target needs review, a refusal names the squash: ask for \
+             a review of the review ref with leep_review_request (rev the review ref, ref the \
+             target); once every changeset of the review ref is approved, repeat the same call, \
+             which lands that squash and makes no new one while this MCP server runs (after a \
+             restart it makes a new squash, which the same approvals carry). When an answer is \
+             lost, repeat the same call: it lands at most once, and answers `landed_earlier` \
+             when an earlier call landed the squash and the target has changed its files since. \
+             Private review refs (`private/`) are refused.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "ref": { "type": "string", "description": "The review ref to land (required)." },
+                    "target_ref": { "type": "string", "description": "Ref to land on (default `main`)." },
+                    "message": { "type": "string", "description": "The squash's message: `area: what` and why (required)." },
+                    "exact": { "type": "boolean", "description": "Refuse when the target has moved past what the review ref holds, instead of letting the server rebase the squash (default false). Checked when the call looks: a move during the call is still rebased." },
+                    "request_id": { "type": "string", "description": "Names this land, so a retry lands at most once (default: from the review ref's head and the target)." }
+                },
+                "required": ["ref", "message"],
+                "additionalProperties": false
+            }),
+            false,
+        ),
+        tool(
             "leep_resolve_and_land",
             "Resolve a conflict and land",
-            "Finish a leep_commit_and_land (or leep_resolve_and_land) that reported conflicts, \
-             sending only the conflicting files. Give the report's `conflict_id` and, for EVERY \
+            "Finish a leep_commit_and_land, leep_merge (or leep_resolve_and_land) that reported \
+             conflicts, sending only the conflicting files. Give the report's `conflict_id` and, \
+             for EVERY \
              conflicting path, its full resolved content or delete:true. The clean part of your \
              change is kept by the MCP server, so do not resend it; you may add other paths to \
              change them too. Where a conflict has `renamed`, one side moved the file to \

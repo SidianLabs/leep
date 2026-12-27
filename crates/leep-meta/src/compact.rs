@@ -15,6 +15,7 @@ use sqlx::Row;
 
 use crate::codec::{self, Codec};
 use crate::features::CHANGESET_ZSTD_DICT;
+use crate::transaction::SessionLock;
 use crate::{storage, to_id, PostgresMetaStore, SchemaMode, SqliteMetaStore};
 
 /// The schema version that adds `changeset_dicts`.
@@ -401,27 +402,30 @@ impl Rows for PostgresMetaStore {
         if held.is_some() {
             return Ok(true);
         }
-        let mut conn = self.lease_pool.acquire().await.map_err(storage)?;
+        let mut lock = SessionLock::on(self.lease_pool.acquire().await.map_err(storage)?);
         let got: bool = sqlx::query_scalar(
             "SELECT pg_try_advisory_lock(518586625, hashtext(current_schema()::text))",
         )
-        .fetch_one(&mut *conn)
+        .fetch_one(lock.conn())
         .await
         .map_err(storage)?;
         if got {
-            *held = Some(conn);
+            *held = Some(lock);
+        } else {
+            lock.released();
         }
         Ok(got)
     }
 
     async fn unlock(&self) -> Result<()> {
-        let Some(mut conn) = self.compact_lock.lock().await.take() else {
+        let Some(mut lock) = self.compact_lock.lock().await.take() else {
             return Ok(());
         };
         sqlx::query("SELECT pg_advisory_unlock(518586625, hashtext(current_schema()::text))")
-            .execute(&mut *conn)
+            .execute(lock.conn())
             .await
             .map_err(storage)?;
+        lock.released();
         Ok(())
     }
 
@@ -467,6 +471,7 @@ impl Rows for SqliteMetaStore {
     }
 
     async fn insert_dict(&self, id: i64, data: &[u8]) -> Result<bool> {
+        let _turn = self.writer.turn().await?;
         let r = sqlx::query(
             "INSERT INTO changeset_dicts (id, created_at, data) VALUES (?, ?, ?) \
              ON CONFLICT DO NOTHING",
@@ -494,6 +499,7 @@ impl Rows for SqliteMetaStore {
             for (id, data) in chunk {
                 q = q.bind(id.as_slice()).bind(data.as_slice());
             }
+            let _turn = self.writer.turn().await?;
             q.execute(&self.pool).await.map_err(storage)?;
         }
         Ok(())

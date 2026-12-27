@@ -8,15 +8,17 @@
 //! store. It takes no queue place, batch, lease or rescue, and runs on the
 //! server that receives it.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use leep_core::api::LandResponse;
+use leep_core::review::NEEDS_REVIEW_MARKER;
 use leep_core::{Changeset, ChangesetId, Error, LandId, LandKey, Result};
 
 use crate::land::{land_target_ok, Checked, OneLand, Step, REPLAY_BUDGET};
 use crate::land_stage::Staging;
-use crate::{LandFacts, Repo};
+use crate::{LandFacts, Repo, Submitted};
 
 tokio::task_local! {
     /// Set while a land check runs: the metrics of lands count lands only.
@@ -28,12 +30,66 @@ pub(crate) fn checking() -> bool {
     CHECKING.try_with(|_| ()).is_ok()
 }
 
+/// What a land check asked with `conflicts_first` carries through its land.
+#[derive(Default)]
+struct ConflictsFirst {
+    /// The review policy refused because its first blocker waits for an
+    /// approval, as it said by [`first_blocker_awaits_approval`].
+    awaits: bool,
+    /// The refusal a conflicts answer stands in front of.
+    refused: Option<Error>,
+}
+
+tokio::task_local! {
+    /// Set while a land check asked with `conflicts_first` runs (ADR 0060,
+    /// amendment of 2026-12-27). Never set for a land, which refuses as
+    /// before.
+    static CONFLICTS_FIRST: RefCell<ConflictsFirst>;
+}
+
+/// Said by a review policy as it refuses a land whose first blocker is a
+/// path waiting for an approval, not a rejection: by kind, where the
+/// refusal is made, since its words quote paths and `OWNERS` lines. Does
+/// nothing outside a land check asked with `conflicts_first`.
+pub fn first_blocker_awaits_approval() {
+    let _ = CONFLICTS_FIRST.try_with(|c| c.borrow_mut().awaits = true);
+}
+
+/// Forget an earlier policy's word, before the policy runs again.
+pub(crate) fn clear_awaits() {
+    let _ = CONFLICTS_FIRST.try_with(|c| c.borrow_mut().awaits = false);
+}
+
+/// Whether a refusal `e` of the current task's land may wait behind the
+/// conflicts its replay finds: only in a check asked so, and only when the
+/// policy said its first blocker waits for an approval, which is best
+/// given to what the conflicts' fix makes. A rejection, an `OWNERS` line
+/// or any other policy is answered as before.
+pub(crate) fn conflicts_first(e: &Error) -> bool {
+    matches!(e, Error::Policy(m) if m.contains(NEEDS_REVIEW_MARKER))
+        && CONFLICTS_FIRST
+            .try_with(|c| c.borrow().awaits)
+            .unwrap_or(false)
+}
+
+/// Hold `refused` for the check's answer, which answers conflicts.
+pub(crate) fn hold_refusal(refused: Error) {
+    let _ = CONFLICTS_FIRST.try_with(|c| c.borrow_mut().refused = Some(refused));
+}
+
+/// How a conflicts-first replay went, counted, so a replay that fails or
+/// runs out of time, and is then answered with the refusal alone, shows.
+pub(crate) fn count_conflicts_first(outcome: &'static str) {
+    metrics::counter!("leep_land_check_conflicts_first_total", "outcome" => outcome).increment(1);
+}
+
 /// One land check: a dry-run handle on the stores and the staging its
 /// replay writes to, which may first hold a squash the check is about
 /// (`leep land --squash --check`). Dropped, never flushed.
 pub struct LandCheck {
     dry: Repo,
     staging: Arc<Staging>,
+    conflicts_first: bool,
 }
 
 impl Repo {
@@ -42,6 +98,7 @@ impl Repo {
         LandCheck {
             dry: self.dry_run(),
             staging: Arc::default(),
+            conflicts_first: false,
         }
     }
 
@@ -60,6 +117,14 @@ impl Repo {
 }
 
 impl LandCheck {
+    /// Answer a land refused for want of review that would also conflict
+    /// with the conflicts, the refusal in [`LandFacts::refused`]
+    /// (`conflicts_first` of the request).
+    pub fn with_conflicts_first(mut self, on: bool) -> Self {
+        self.conflicts_first = on;
+        self
+    }
+
     /// The stores as the check sees them, what it staged included: what
     /// the server's scope checks read a staged squash through (ADR 0112).
     pub fn repo(&self) -> Repo {
@@ -143,22 +208,40 @@ impl LandCheck {
         principal: Option<&str>,
     ) -> (Result<LandResponse>, LandFacts) {
         let mut facts = LandFacts::default();
-        let result = CHECKING
-            .scope((), async {
-                let result = self
-                    .land_check_inner(cs, target_ref, create, land_id, &mut facts)
-                    .await;
-                // As the land does once it has answered (ADR 0147).
-                Box::pin(
-                    self.repo()
-                        .name_land_renames(cs, target_ref, principal, result),
-                )
-                .await
-            })
-            .await;
+        let run = async {
+            let result = self
+                .land_check_inner(cs, target_ref, create, land_id, &mut facts)
+                .await;
+            // As the land does once it has answered (ADR 0147).
+            Box::pin(
+                self.repo()
+                    .name_land_renames(cs, target_ref, principal, result),
+            )
+            .await
+        };
+        let result = if self.conflicts_first {
+            let (result, refused) = CHECKING
+                .scope((), async {
+                    CONFLICTS_FIRST
+                        .scope(RefCell::default(), async {
+                            let result = run.await;
+                            (result, CONFLICTS_FIRST.with(|c| c.take().refused))
+                        })
+                        .await
+                })
+                .await;
+            // Only beside the conflicts it stood behind.
+            if matches!(result, Ok(LandResponse::Conflicts { .. })) {
+                facts.refused = refused;
+            }
+            result
+        } else {
+            CHECKING.scope((), run).await
+        };
         let outcome = match &result {
             Ok(LandResponse::Landed { .. }) if facts.moved == Some(false) => "nothing",
             Ok(LandResponse::Landed { .. }) => "landed",
+            Ok(LandResponse::Conflicts { .. }) if facts.refused.is_some() => "refused_conflicts",
             Ok(LandResponse::Conflicts { .. }) => "conflicts",
             Err(Error::Policy(_)) => "refused",
             Err(_) => "error",
@@ -197,7 +280,7 @@ impl LandCheck {
             None => Ok(HashMap::new()),
         };
         match staged.get_changeset(cs).await {
-            Ok(submitted) => facts.submitted = Some(submitted),
+            Ok(c) => facts.submitted = Some(Submitted::of(cs, c)),
             // A keyed land whose original was swept is answered from its
             // record alone, as a land is (ADR 0059 section 5).
             Err(Error::NotFound(_)) if recorded.as_ref().is_ok_and(|r| !r.is_empty()) => {}

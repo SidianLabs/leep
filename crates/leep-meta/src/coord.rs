@@ -34,6 +34,7 @@ use leep_core::coord::{
 use leep_core::{ChangesetId, Error, Result};
 use sqlx::{PgPool, Postgres, QueryBuilder, Row, Sqlite, SqlitePool};
 
+use crate::transaction::begin;
 use crate::{storage, to_id};
 
 /// The schema version that added the tables.
@@ -675,7 +676,7 @@ async fn pg_paths(conn: &mut sqlx::PgConnection, sessions: Vec<Session>) -> Resu
 impl CoordStore for PgCoordStore {
     async fn upsert_session(&self, u: &SessionUpdate) -> Result<(Session, bool)> {
         u.check()?;
-        let mut tx = self.pool("session_upsert").begin().await.map_err(storage)?;
+        let mut tx = begin(self.pool("session_upsert")).await.map_err(storage)?;
         let lock = format!(
             "SELECT {COLUMNS} {FROM} WHERE s.repo_id = 1 AND s.principal = $1 \
              AND s.agent_session = $2 FOR UPDATE OF s"
@@ -1051,7 +1052,7 @@ impl CoordStore for PgCoordStore {
         }
         n.check()?;
         check_anchor_schema(n, self.note_anchors)?;
-        let mut tx = self.pool("note_add").begin().await.map_err(storage)?;
+        let mut tx = begin(self.pool("note_add")).await.map_err(storage)?;
         note_lock(&mut tx, &n.principal).await?;
         if let Some(old) = n.supersedes {
             let row: Option<(String, String)> = sqlx::query_as(
@@ -1192,7 +1193,7 @@ impl CoordStore for PgCoordStore {
         };
         // A report counts the reporter's hidden notes in the same
         // transaction as it hides one, so the cap holds.
-        let mut tx = self.pool("note_change").begin().await.map_err(storage)?;
+        let mut tx = begin(self.pool("note_change")).await.map_err(storage)?;
         note_lock(&mut tx, by).await?;
         let hid: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM (SELECT 1 FROM notes WHERE reported_by = $1 AND reported_at > $2 LIMIT $3) t",
@@ -1307,7 +1308,7 @@ impl CoordStore for PgCoordStore {
         // The lock makes the transactions that hand out `seq` commit one at
         // a time, in that order: a reader that has seen `seq` N has seen
         // every committed event below it, and none below it commits later.
-        let mut tx = self.pool("events_append").begin().await.map_err(storage)?;
+        let mut tx = begin(self.pool("events_append")).await.map_err(storage)?;
         events_lock(&mut tx, "pg_advisory_xact_lock").await?;
         let mut top = 0;
         for chunk in events.chunks(PG_EVENTS_PER_INSERT) {
@@ -1343,7 +1344,7 @@ impl CoordStore for PgCoordStore {
         }
         // Shared, so it waits for an append in flight: the sequence's value
         // read after it is committed, never a `seq` still to commit.
-        let mut tx = self.pool("events_bounds").begin().await.map_err(storage)?;
+        let mut tx = begin(self.pool("events_bounds")).await.map_err(storage)?;
         events_lock(&mut tx, "pg_advisory_xact_lock_shared").await?;
         let (oldest, newest, epoch): (Option<i64>, i64, String) = sqlx::query_as(
             "SELECT (SELECT MIN(seq) FROM events), \
@@ -1406,6 +1407,8 @@ fn near_rows<R: SessionRow>(rows: &[R]) -> Result<Vec<NearRow>> {
 /// Sessions in the meta store's SQLite database.
 pub struct SqliteCoordStore {
     pub(crate) pool: SqlitePool,
+    /// The meta store's turns at the write lock.
+    pub(crate) writer: std::sync::Arc<crate::sqlite_writer::Writer>,
     /// Whether the schema has `notes` (migration 0010).
     pub(crate) notes: bool,
     /// Whether the schema has `events` (migration 0011).
@@ -1441,12 +1444,14 @@ async fn sqlite_paths(
     attach(sessions, rows)
 }
 
+#[allow(clippy::disallowed_methods)] // SQLite's own begin (transaction.rs)
 #[async_trait]
 impl CoordStore for SqliteCoordStore {
     async fn upsert_session(&self, u: &SessionUpdate) -> Result<(Session, bool)> {
         u.check()?;
         // IMMEDIATE takes the write lock first, so the read below is of the
         // row as this transaction leaves it.
+        let _turn = self.writer.turn().await?;
         let mut tx = self
             .pool("session_upsert")
             .begin_with("BEGIN IMMEDIATE")
@@ -1631,6 +1636,7 @@ impl CoordStore for SqliteCoordStore {
 
     async fn end_session(&self, id: u64, end: &SessionEnd) -> Result<bool> {
         check_end(end)?;
+        let _turn = self.writer.turn().await?;
         let n = sqlx::query(
             "UPDATE sessions SET state = ?, ended = ?, landed_as = ? \
              WHERE id = ? AND repo_id = 1 AND state = 'active' \
@@ -1654,6 +1660,7 @@ impl CoordStore for SqliteCoordStore {
         // SQLite has one writer, which lands need too: hold it for at most
         // this many beats at a time.
         for chunk in newest(beats).chunks(BEATS_PER_TRANSACTION) {
+            let _turn = self.writer.turn().await?;
             let mut tx = self
                 .pool("session_beat")
                 .begin_with("BEGIN IMMEDIATE")
@@ -1702,6 +1709,7 @@ impl CoordStore for SqliteCoordStore {
         {
             // A beat for every active session that lacks one, so a lost
             // beat never expires a live session.
+            let _turn = self.writer.turn().await?;
             sqlx::query(
                 "INSERT INTO session_beats (session_id, at) \
                  SELECT s.id, ? FROM sessions s WHERE s.repo_id = 1 AND s.state = 'active' \
@@ -1721,6 +1729,7 @@ impl CoordStore for SqliteCoordStore {
         )
         .await?
         {
+            let _turn = self.writer.turn().await?;
             r.expired = sqlx::query(
                 "UPDATE sessions SET state = 'expired', ended = ? WHERE state = 'active' AND id IN \
                  (SELECT b.session_id FROM session_beats b JOIN sessions s \
@@ -1742,6 +1751,7 @@ impl CoordStore for SqliteCoordStore {
         )
         .await?
         {
+            let _turn = self.writer.turn().await?;
             r.paths_deleted = sqlx::query(
                 "DELETE FROM session_paths WHERE rowid IN \
                  (SELECT p.rowid FROM session_paths p JOIN sessions s ON s.id = p.session_id \
@@ -1761,6 +1771,7 @@ impl CoordStore for SqliteCoordStore {
         )
         .await?
         {
+            let _turn = self.writer.turn().await?;
             r.beats_deleted = sqlx::query(
                 "DELETE FROM session_beats WHERE session_id IN \
                  (SELECT b.session_id FROM session_beats b JOIN sessions s \
@@ -1785,6 +1796,7 @@ impl CoordStore for SqliteCoordStore {
         if ids.is_empty() {
             return Ok(r);
         }
+        let _turn = self.writer.turn().await?;
         let mut tx = self
             .pool("session_sweep")
             .begin_with("BEGIN IMMEDIATE")
@@ -1878,6 +1890,7 @@ impl CoordStore for SqliteCoordStore {
         n.check()?;
         check_anchor_schema(n, self.note_anchors)?;
         // IMMEDIATE takes the write lock first: the counts below are exact.
+        let _turn = self.writer.turn().await?;
         let mut tx = self
             .pool("note_add")
             .begin_with("BEGIN IMMEDIATE")
@@ -2011,6 +2024,7 @@ impl CoordStore for SqliteCoordStore {
             by, max_per_hour, ..
         } = change
         else {
+            let _turn = self.writer.turn().await?;
             let n = change_note!(Sqlite, id, change, at)
                 .build()
                 .execute(self.pool("note_change"))
@@ -2021,6 +2035,7 @@ impl CoordStore for SqliteCoordStore {
         };
         // A report counts the reporter's hidden notes in the same
         // transaction as it hides one, so the cap holds.
+        let _turn = self.writer.turn().await?;
         let mut tx = self
             .pool("note_change")
             .begin_with("BEGIN IMMEDIATE")
@@ -2052,6 +2067,7 @@ impl CoordStore for SqliteCoordStore {
         if !self.notes {
             return Err(no_notes());
         }
+        let _turn = self.writer.turn().await?;
         Ok(sqlx::query(
             "UPDATE notes SET state = 'retracted', \
              expires = CASE WHEN expires IS NOT NULL AND expires < ?1 THEN expires ELSE ?1 END \
@@ -2069,6 +2085,7 @@ impl CoordStore for SqliteCoordStore {
         if !self.notes {
             return Err(no_notes());
         }
+        let _turn = self.writer.turn().await?;
         Ok(sqlx::query(
             "UPDATE notes SET state = 'open', reported_by = NULL, reported_at = NULL, \
              expires = CASE WHEN endorsed_by IS NOT NULL THEN endorsed_at + ?5 \
@@ -2090,6 +2107,7 @@ impl CoordStore for SqliteCoordStore {
         if !self.notes {
             return Err(no_notes());
         }
+        let _turn = self.writer.turn().await?;
         Ok(sqlx::query(
             "UPDATE notes SET endorsed_by = NULL, endorsed_at = NULL, \
              expires = CASE WHEN state <> 'open' THEN expires \
@@ -2125,6 +2143,7 @@ impl CoordStore for SqliteCoordStore {
             if any.is_none() {
                 continue;
             }
+            let _turn = self.writer.turn().await?;
             *slot = sqlx::query(sqlx::AssertSqlSafe(format!(
                 "DELETE FROM notes WHERE id IN (SELECT id FROM notes WHERE expires < ? \
                  AND state {op} 'open' LIMIT ?)"
@@ -2147,6 +2166,7 @@ impl CoordStore for SqliteCoordStore {
             return Ok(0);
         }
         // One writer at a time (IMMEDIATE), so `seq` order is commit order.
+        let _turn = self.writer.turn().await?;
         let mut tx = self
             .pool("events_append")
             .begin_with("BEGIN IMMEDIATE")
@@ -2214,6 +2234,7 @@ impl CoordStore for SqliteCoordStore {
         let Some((_, last)) = sweep_prefix(&rows, cutoff) else {
             return Ok(0);
         };
+        let _turn = self.writer.turn().await?;
         Ok(sqlx::query("DELETE FROM events WHERE seq <= ?")
             .bind(last)
             .execute(self.pool("events_sweep"))

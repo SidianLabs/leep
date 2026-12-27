@@ -16,6 +16,7 @@ use leep_core::{ChangesetId, FileChange, RepoPath};
 use super::checkout::{add_followed, all_followed, followed_count, nothing_left};
 use super::integrate::{abort, added_paths, load_key, print_conflicts, sign};
 use super::{print_answer, print_json, Ctx};
+use crate::client::Client;
 use crate::error::{exit, CliError, Result};
 use crate::fmt::short;
 use crate::markers::Labels;
@@ -130,7 +131,7 @@ pub fn run(ctx: &mut Ctx, args: &MergeArgs) -> Result<i32> {
     if let (Some(fork), false) = (fork, args.against_old_base) {
         let what = format!("merging {}", crate::fmt::one_line(name));
         let branch = ctx.wc.config.target_ref.clone();
-        match crate::stacked::check(ctx, base, other, fork, counted, false) {
+        match crate::stacked::check(&ctx.remote(), base, other, fork, counted, false) {
             crate::stacked::Outcome::Clear | crate::stacked::Outcome::Held { .. } => {}
             crate::stacked::Outcome::Unchecked(line) => eprintln!("warning: {line}"),
             o => {
@@ -166,7 +167,7 @@ pub fn run(ctx: &mut Ctx, args: &MergeArgs) -> Result<i32> {
     // a merge can be undone, so nothing here stops it.
     let reverted = counted.and_then(|_| {
         let budget = crate::held_squash::Budget::start();
-        crate::held_squash::reverted_squash(ctx, &found, base, other, budget)
+        crate::held_squash::reverted_squash(&ctx.remote(), &found, base, other, budget)
     });
     let say_reverted = |v: &mut serde_json::Value| {
         if let Some(r) = &reverted {
@@ -230,7 +231,7 @@ pub fn run(ctx: &mut Ctx, args: &MergeArgs) -> Result<i32> {
             Ok(0)
         }
         MergeResponse::Conflicts { conflicts, clean } => {
-            check_clean_reported(ctx, merged_from, other, base, &conflicts, &clean)?;
+            check_clean_reported(&ctx.client, merged_from, other, base, &conflicts, &clean)?;
             let base_files = crate::materialize::target_files(ctx, &base)?;
             let mut plan = overlay::plan_conflicts(
                 ctx,
@@ -324,9 +325,10 @@ fn default_message(rev: &str, other: ChangesetId, target_ref: &str) -> String {
 /// the merge commit without a word, so check that every path the other side
 /// changed since the base the server merged against (`from`) is accounted
 /// for: reported as clean or conflicting, or already identical in the base.
-/// Nothing local has changed when this fails.
-fn check_clean_reported(
-    ctx: &Ctx,
+/// Nothing local has changed when this fails. leep-mcp's merge checks the
+/// same.
+pub fn check_clean_reported(
+    client: &Client,
     from: Option<ChangesetId>,
     other: ChangesetId,
     base: ChangesetId,
@@ -338,12 +340,11 @@ fn check_clean_reported(
         .map(|c| &c.path)
         .chain(clean.keys())
         .collect();
-    for e in ctx.client.diff(from.as_ref(), &other, None)?.entries {
+    for e in client.diff(from.as_ref(), &other, None)?.entries {
         if known.contains(&e.path) {
             continue;
         }
-        let ours = ctx
-            .client
+        let ours = client
             .files(&base, e.path.as_str())?
             .files
             .into_iter()

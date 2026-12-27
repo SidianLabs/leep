@@ -260,6 +260,7 @@ pub fn abort(ctx: &mut Ctx, what: &'static str, discard_unkept: bool) -> Result<
             discarded: planned,
             unsure: !sure,
             sparse: None,
+            resume: None,
         });
         let left: BTreeMap<String, Option<Hash>> = back
             .iter()

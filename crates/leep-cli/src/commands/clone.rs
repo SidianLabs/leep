@@ -123,7 +123,7 @@ pub fn run(
     }
     match base {
         Some(id) => outln!(
-            "Cloned {target_ref} from {server} into {} at {}: downloaded all {} at \
+            "Cloned {target_ref} from {server} into {} at {}: wrote all {} at \
              {target_ref}{}.",
             root.display(),
             short(id),

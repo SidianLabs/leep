@@ -230,6 +230,9 @@ struct Origin {
     blob: Option<FailedBlob>,
     /// Whether the answer was leep-server's own, not a gateway's.
     from_leep: bool,
+    /// The branch changesets a squash's review refusal found unapproved
+    /// (`branch_unapproved` in `--json`).
+    branch_unapproved: Option<serde_json::Value>,
 }
 
 /// A blob that could not be downloaded, named for `--json` and, once a
@@ -481,6 +484,13 @@ impl CliError {
         self
     }
 
+    /// Name, for `--json`, the changesets of a squashed branch that are
+    /// not approved.
+    pub fn with_branch_unapproved(mut self, v: serde_json::Value) -> Self {
+        self.origin_mut().branch_unapproved = Some(v);
+        self
+    }
+
     /// Whether the failed answer was leep-server's own, not a gateway's.
     pub fn from_leep(&self) -> bool {
         self.origin.as_ref().is_some_and(|o| o.from_leep)
@@ -621,6 +631,13 @@ impl CliError {
         }
         if let Some(saved) = self.saved() {
             e["saved"] = saved.0.clone();
+        }
+        if let Some(b) = self
+            .origin
+            .as_ref()
+            .and_then(|o| o.branch_unapproved.as_ref())
+        {
+            e["branch_unapproved"] = b.clone();
         }
         serde_json::json!({ "error": e })
     }

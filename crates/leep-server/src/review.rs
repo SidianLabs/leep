@@ -1269,6 +1269,12 @@ impl LandPolicy for RequireReview {
                     continue;
                 }
                 tracing::info!(%id, target_ref, path = %p.path, "land refused: needs review");
+                // Said by kind, not by the words, which quote paths: a
+                // land check may answer conflicts before this (ADR 0060,
+                // amendment of 2026-12-27); never a rejection.
+                if p.rule != PathRule::Rejected {
+                    leep_derive::first_blocker_awaits_approval();
+                }
                 return Err(Error::Policy(blocker_text(
                     *id,
                     p,

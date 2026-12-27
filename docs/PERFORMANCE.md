@@ -116,13 +116,24 @@ attempt's mean (median), down to 0.47.
 | Counts | lands not admitted, 409s, stalled agents, CAS losses, discarded pipelined attempts, reads shed by the servers | both B runs exceed `factor x max(A) + slack` (2x and a small slack) |
 | Work per land | statements per land (all 1.15, land pool 1.3) from `leep_meta_statements_total`, write bytes (1.1) and database bytes (1.15) per land, batch mean (2x) | mean(B) / mean(A) above the limit |
 | Throughput | lands/s, land bench and swarm | mean(B) / mean(A) below 0.7 |
-| p99 | land bench land and create; swarm land, create and sync | both B runs above 1.5 x the slower A run |
+| p99 | land bench land and create; swarm land, create and sync | both B runs above 1.5 x the slower A run; then, after one more pair (below), all three B runs above 1.5 x the slowest of the three A runs |
 | Shown only | most connections in use, land and data pool | never; marked "report only (not judged)" |
 
 A count or ratio check whose two A runs differ by as much as it allows is
 reported inconclusive and does not fail: the runner was too noisy to tell.
 The p99 rule has no such gate, since the slower A run already takes a
-noisy pair in. A value that no A run reports (statements, before ADR 0081)
+noisy pair in. Instead, a p99 alarm is measured again: when the only failed
+checks of the first two pairs are p99s, `leep-perf-compare` exits 3 and
+marks them "alarm: measuring a third pair", and `scripts/perf-ratio.sh`
+runs one more A and B (a3, b3, about 80 s) and calls it again with
+`--extra-a` and `--extra-b`. That pass judges only the alarmed checks, over
+all three pairs, by the same rule; every other check keeps its first
+verdict, so a failed count or work check fails at once and a passed check
+cannot fail later. An alarm the third pair does not confirm passes,
+marked "alarm not confirmed by a third pair", with a GitHub warning
+annotation naming the check: several of those in a row on one check are
+worth a look. A value missing from the third pair fails, and the script
+runs at most one extra pair (ADR 0081, amendment of 2026-12-27). A value that no A run reports (statements, before ADR 0081)
 is skipped, and the totals name it and leave it out of the judged checks.
 A value that some runs of one side report and others do not, or that A
 reports and B does not, fails, as does a results file with no rows and
@@ -150,6 +161,19 @@ on, so the false-alarm rate on new runs is probably somewhat higher than
   20 s, is caught less often or not at all. Every p99 alarm in the 46 but
   2b06beeb's was a single outlying B run, which this rule passes. The factor stays 1.5
   until about 30 runs with the warm-up show how calm the A side has become.
+- The third pair: a real slowdown whose third B run happens to be quick
+  passes. The saved readings have only two pairs per attempt, so this is
+  estimated by drawing six whole runs, with replacement, from the four runs
+  of each of the nine attempts in `perf_compare_readings.rs` (one build per
+  attempt) and slowing the B draws. With every p99 2x slower, 84% of draws
+  fail where 93% did with two pairs; with only swarm sync p99 2x slower, 70%
+  where 81% did; at 3x, 97% (99%) and 94% (96%). With no slowdown, 2% of
+  draws fail where 7% did; four of the nine attempts were chosen as false
+  alarms, so both are higher than on ordinary runs. Drawing from four runs
+  understates how far a third pair can stray: take these as the size of
+  the effect. On 27 December 2026 three attempts on `main` failed on one p99
+  each on runners whose A runs alone differed 2 to 6x on that check; their
+  readings are in the tests, and each passes with a calm third pair.
 - Work per land: two figures, from the 46 attempts. The ratio the check
   judges, mean(B) / mean(A), reached at most 1.08x for statements per land
   (land bench 1.07x), 1.01x for write bytes and 1.04x for database bytes,

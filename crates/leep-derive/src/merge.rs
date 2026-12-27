@@ -668,9 +668,10 @@ impl Repo {
         if !m.conflicts.is_empty() {
             let mut conflicts = m.conflicts;
             let merged = async {
-                let bases = self.merge_bases(ours, theirs).await?;
+                let base_at = self.merge_bases(ours, theirs).await?.first().copied();
                 Ok(Merged {
-                    base: self.tree_or_empty(bases.first().copied()).await?,
+                    base: self.tree_or_empty(base_at).await?,
+                    base_at,
                     ours: Side {
                         tree: self.root_tree(ours).await?,
                         at: ours,
@@ -834,6 +835,7 @@ impl Repo {
             let parent = self.get_changeset(cs).await?.parents.first().copied();
             Ok(Merged {
                 base: self.tree_or_empty(parent).await?,
+                base_at: parent,
                 ours: Side {
                     tree: self.root_tree(onto).await?,
                     at: onto,
@@ -881,19 +883,21 @@ impl Repo {
         // The copy's link names `cs`, and its parent is `onto`.
         self.rescue_changesets(&[cs, onto], RescueBy::Create)
             .await?;
-        let orig = self.get_changeset(cs).await?;
-        if orig.parents.len() > 1 {
+        // Not the rest of it: it names every file it changes, and the merge
+        // below can take long.
+        let parents = self.get_changeset(cs).await?.parents;
+        if parents.len() > 1 {
             return Err(Error::Invalid("cannot rebase a merge changeset".into()));
         }
-        if orig.parents.first() == Some(&onto) {
+        if parents.first() == Some(&onto) {
             return Ok(RebaseResponse::Rebased { id: cs });
         }
         self.get_changeset(onto).await?;
         let mut under = vec![cs, onto];
-        under.extend(orig.parents.first());
+        under.extend(parents.first());
         let merge = async {
             self.merge_trees_as(
-                self.tree_or_empty(orig.parents.first().copied()).await?,
+                self.tree_or_empty(parents.first().copied()).await?,
                 self.root_tree(onto).await?,
                 self.root_tree(cs).await?,
                 policy,
@@ -925,14 +929,19 @@ impl Repo {
         changes: BTreeMap<RepoPath, FileChange>,
         squash: Option<SquashOf>,
     ) -> Result<ChangesetId> {
-        let orig = self.get_changeset(cs).await?;
-        let mut extra = orig.extra;
+        let Changeset {
+            author,
+            timestamp,
+            message,
+            mut extra,
+            ..
+        } = self.get_changeset(cs).await?;
         extra.insert(EXTRA_REBASED_FROM.into(), cs.to_string());
         let copy = Changeset {
             parents: vec![onto],
-            author: orig.author,
-            timestamp: orig.timestamp,
-            message: orig.message,
+            author,
+            timestamp,
+            message,
             changes,
             extra,
         };

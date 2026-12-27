@@ -19,6 +19,40 @@ use leep_core::api::FEATURE_LAND_CLEAN_BLOBS;
 /// Conflicts remembered per MCP process; the oldest is forgotten first.
 const MAX_REMEMBERED: usize = 64;
 
+/// Each conflict's sides in words: size, kind when not a regular file, or
+/// deleted.
+fn shapes(conflicts: &[Conflict]) -> BTreeMap<RepoPath, String> {
+    let side = |name: &str, f: &Option<leep_core::api::FileInfo>| match f {
+        None => format!("{name} deleted"),
+        Some(f) if f.kind == FileKind::Regular => format!("{name} {} bytes", f.size),
+        Some(f) => format!("{name} {} bytes, {:?}", f.size, f.kind).to_lowercase(),
+    };
+    // A deleting side that moved the file says where, escaped as the path
+    // is, so a path named only here is not resolved as a plain delete.
+    let gone =
+        |name: &str, c: &Conflict, f: &Option<leep_core::api::FileInfo>| match (f, &c.renamed) {
+            (None, Some(r)) => {
+                format!("{name} moved to {}", leep_cli::fmt::one_line(r.to.as_str()))
+            }
+            _ => side(name, f),
+        };
+    conflicts
+        .iter()
+        .map(|c| {
+            let base = match &c.base {
+                None => "no base".to_string(),
+                b => side("base", b),
+            };
+            let words = format!(
+                "{base}, {}, {}",
+                gone("ours", c, &c.ours),
+                gone("theirs", c, &c.theirs)
+            );
+            (c.path.clone(), words)
+        })
+        .collect()
+}
+
 /// What a conflict report left to finish: everything but the conflicting
 /// paths' content.
 #[derive(Clone)]
@@ -33,10 +67,16 @@ pub(crate) struct PendingConflict {
     /// Each conflicting path, with the kind the agent's side had (else the
     /// ref's), kept when a resolution does not set `executable`.
     pub conflicts: BTreeMap<RepoPath, Option<FileKind>>,
+    /// Each conflicting path's sides, as the refusal that names the paths
+    /// still unresolved shows them (`base 120 bytes, ours deleted, ...`).
+    pub shapes: BTreeMap<RepoPath, String>,
     /// The request the land belongs to; it keeps naming the land, so a
     /// resolution lands at most once (ADR 0057).
     pub request_id: String,
     pub create: bool,
+    /// A conflicted `leep_merge`: `changeset` is the head merged in, and the
+    /// resolution is a merge of `onto` and it.
+    pub merge: Option<super::merge::MergeFrom>,
 }
 
 #[derive(Default)]
@@ -119,10 +159,89 @@ impl Server {
                     (c.path.clone(), kind)
                 })
                 .collect(),
+            shapes: shapes(conflicts),
             request_id: request_id.to_string(),
             create,
+            merge: None,
         });
         id
+    }
+
+    /// Remember a conflicted merge of `theirs` into `target` at `ours`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn remember_merge_conflict(
+        &self,
+        target: &str,
+        ours: ChangesetId,
+        theirs: ChangesetId,
+        conflicts: &[Conflict],
+        clean: &BTreeMap<RepoPath, FileChange>,
+        request_id: &str,
+        m: super::merge::MergeFrom,
+    ) -> String {
+        let id = super::merge::merge_conflict_id(&ours, &theirs);
+        self.conflicts.lock().unwrap().remember(PendingConflict {
+            id: id.clone(),
+            target_ref: target.to_string(),
+            onto: ours,
+            changeset: theirs,
+            clean: clean.clone(),
+            conflicts: conflicts
+                .iter()
+                .map(|c| {
+                    let kind = c.theirs.as_ref().or(c.ours.as_ref()).map(|f| f.kind);
+                    (c.path.clone(), kind)
+                })
+                .collect(),
+            shapes: shapes(conflicts),
+            request_id: request_id.to_string(),
+            create: false,
+            merge: Some(m),
+        });
+        id
+    }
+
+    /// The refusal for resolutions that leave conflicting paths out: the
+    /// first of them in path order, as many as a report names, with their
+    /// sides, and the count of the rest. Resolving these and calling again
+    /// names the next ones, so a report that named only some is finished
+    /// without resolving anything blind.
+    fn unresolved(&self, pending: &PendingConflict, seen: &BTreeSet<RepoPath>) -> ToolError {
+        let open: Vec<&RepoPath> = pending
+            .conflicts
+            .keys()
+            .filter(|p| !seen.contains(*p))
+            .collect();
+        let named = self.report_limits.named.max(1);
+        let mut out = format!(
+            "nothing was landed: resolutions must give the content (or delete:true) of every \
+             conflicting path; {} of the {} have none yet",
+            open.len(),
+            pending.conflicts.len()
+        );
+        if open.len() > named {
+            out.push_str(&format!(", the first {named} in path order:"));
+        } else {
+            out.push(':');
+        }
+        for p in open.iter().take(named) {
+            let shape = pending.shapes.get(*p).map(String::as_str).unwrap_or("");
+            out.push_str(&format!(
+                "\n- {} ({shape})",
+                leep_cli::fmt::one_line(p.as_str())
+            ));
+        }
+        if open.len() > named {
+            out.push_str(&format!(
+                "\nand {} more. Call leep_resolve_and_land again with every resolution so far \
+                 and these: it lands, or names the next ones. Read a side with leep_read_file \
+                 (`ours` at `onto`, `theirs` at the conflict's changeset); a side that moved the \
+                 file is read at the path it moved to, and its edit carried there before the old \
+                 path is resolved with delete:true.",
+                open.len() - named
+            ));
+        }
+        ToolError(out)
     }
 
     fn find_conflict(&self, a: &Args) -> Result<PendingConflict, ToolError> {
@@ -134,7 +253,8 @@ impl Server {
                  files you meant to change: the resolved content for the conflicting paths, and \
                  for the other paths the content they should end up with (where `onto` changed \
                  one too, read it there and keep its edits). Keep the same request_id if you had \
-                 one."
+                 one. For a conflict leep_merge reported, call leep_merge again with the same \
+                 arguments instead."
             ))
         };
         let remembered = self.conflicts.lock().unwrap();
@@ -155,6 +275,9 @@ impl Server {
         let found: Vec<&PendingConflict> = remembered
             .0
             .iter()
+            // A merge's conflict is resolved by its conflict_id only: by `onto`
+            // a commit's resolution could land as a merge with the same head.
+            .filter(|p| p.merge.is_none())
             .filter(|p| onto.len() >= 4 && p.onto.to_string().starts_with(&onto))
             .collect();
         match found.as_slice() {
@@ -243,9 +366,7 @@ impl Server {
         // clashes with the head alone, while the stack merges as a whole)
         // needs nothing resolved: landing `clean` is the answer.
         if a.resolutions.is_empty() && !pending.conflicts.is_empty() {
-            return Err(ToolError::new(
-                "resolutions must give the content (or delete:true) of each conflicting path",
-            ));
+            return Err(self.unresolved(&pending, &BTreeSet::new()));
         }
         let mut changes = pending.clean.clone();
         let mut blobs: BTreeMap<Hash, Vec<u8>> = BTreeMap::new();
@@ -296,17 +417,20 @@ impl Server {
             };
             changes.insert(path, change);
         }
-        let missing: Vec<String> = pending
-            .conflicts
-            .keys()
-            .filter(|p| !seen.contains(*p))
-            .map(|p| p.to_string())
-            .collect();
-        if !missing.is_empty() {
-            return Err(ToolError(format!(
-                "nothing was landed: resolutions must cover every conflicting path; missing: {}",
-                missing.join(", ")
-            )));
+        if pending.conflicts.keys().any(|p| !seen.contains(p)) {
+            return Err(self.unresolved(&pending, &seen));
+        }
+        // A merge is made even when every path is as `onto` has it: it
+        // records that `from` is merged.
+        if pending.merge.is_some() {
+            return self.land_merge_resolution(
+                &pending,
+                changes,
+                blobs,
+                &seen,
+                a.message.as_deref(),
+                a.force,
+            );
         }
         // Every path is as `onto` has it: the ref already holds this
         // resolution, and an empty changeset would land nothing.
@@ -393,6 +517,7 @@ impl Server {
                 cs.changes.len(),
                 Some(request),
                 Some(&key),
+                super::conflicts_first::WayOn::Commit,
             )
             .map_err(|e| ToolError(format!("{}\n\n{replaced}", e.0)))?;
         let field = |k: &str| {
@@ -419,6 +544,79 @@ impl Server {
                 Ok(with_replaced(out, &pending, &again_note(created, &pending)))
             }
             _ => Ok(out),
+        }
+    }
+
+    /// Finish a conflicted `leep_merge`: the merge of `onto` and the head
+    /// merged in, with the clean paths and `changes`' resolutions, landed on
+    /// the ref. The pre-flight check looks only at the paths the agent
+    /// resolved: the rest came in from the other ref, others' work.
+    fn land_merge_resolution(
+        &self,
+        pending: &PendingConflict,
+        changes: BTreeMap<RepoPath, FileChange>,
+        blobs: BTreeMap<Hash, Vec<u8>>,
+        resolved: &BTreeSet<RepoPath>,
+        message: Option<&str>,
+        force: bool,
+    ) -> ToolResult {
+        let Some(m) = pending.merge.as_ref() else {
+            return Err(ToolError::new("not a merge"));
+        };
+        let target = pending.target_ref.as_str();
+        self.upload(blobs)?;
+        let cs = Changeset {
+            parents: vec![pending.onto, pending.changeset],
+            author: self.cfg.author.clone(),
+            timestamp: (self.clock)(),
+            message: non_empty(message)
+                .map(str::to_string)
+                .unwrap_or_else(|| m.message.clone()),
+            changes,
+            extra: m.extra.clone(),
+        };
+        let key = timeless(&cs);
+        let (created, made) = self.create_or_reuse(&cs, &key, target, true)?;
+        let request = pending.request_id.as_str();
+        if let Some(stop) = self.preflight_paths(
+            created,
+            target,
+            made.then_some(&cs),
+            force,
+            Some(request),
+            false,
+            Lander::Resolve,
+            Some(resolved),
+        )? {
+            return Ok(stop);
+        }
+        let theirs = pending.changeset;
+        match self.land_merge(created, pending.onto, theirs, target, request, Some(&cs))? {
+            Some(landed) => {
+                self.conflicts.lock().unwrap().forget(&pending.id);
+                self.stopped.lock().unwrap().forget(created);
+                *self.position.lock().unwrap() = Some((landed, target.to_string()));
+                Ok(ToolOutput::json(json!({
+                    "status": "merged",
+                    "ref": target,
+                    "from": m.from,
+                    "landed": landed.to_string(),
+                    "ours": pending.onto.to_string(),
+                    "theirs": pending.changeset.to_string(),
+                    "resolved": resolved.iter().map(|p| p.to_string()).collect::<Vec<_>>(),
+                })))
+            }
+            None => {
+                self.conflicts.lock().unwrap().forget(&pending.id);
+                Err(ToolError(format!(
+                    "nothing was merged: {target} moved after the conflict was reported, so this \
+                     merge (made on {onto}) cannot land without replaying it, which would flatten \
+                     it. The conflict is finished. Call leep_merge again for {target} and {from}, \
+                     and resolve the new report.",
+                    onto = pending.onto,
+                    from = m.from,
+                )))
+            }
         }
     }
 }

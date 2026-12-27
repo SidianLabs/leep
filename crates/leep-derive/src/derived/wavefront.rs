@@ -147,10 +147,6 @@ pub(crate) trait Wave: Send {
     /// Work started for `i` is done. Called one at a time, parents before
     /// children, before any child of `i` starts.
     async fn finish(&mut self, dag: &Dag, i: usize, out: Self::Out) -> Result<()>;
-
-    /// Work that finished after another failed, and is not passed to
-    /// [`Wave::finish`].
-    fn discard(&mut self, _out: Self::Out) {}
 }
 
 enum Event<T> {
@@ -286,10 +282,8 @@ pub(crate) async fn run<W: Wave>(repo: &Repo, dag: &Dag, jobs: usize, wave: &mut
                 running -= 1;
                 let out = match out {
                     Ok(out) if error.is_none() => out,
-                    Ok(out) => {
-                        wave.discard(out);
-                        continue;
-                    }
+                    // Another failed: dropped.
+                    Ok(_) => continue,
                     Err(e) => {
                         error.get_or_insert(e);
                         continue;

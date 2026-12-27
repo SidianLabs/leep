@@ -13,7 +13,7 @@ use leep_core::ChangesetId;
 use serde::Serialize;
 
 use crate::commands::review_range::Range;
-use crate::commands::Ctx;
+use crate::commands::Remote;
 use crate::fmt::{one_line, prose_line, short};
 use crate::landed::{copied_from, look, Entry, RecentLog, Reverts, REVERT_SCAN};
 
@@ -73,25 +73,25 @@ pub enum RevertedSquash {
 /// which no lookup could tell for certain, so the note says only what the
 /// merged files lack.
 pub fn reverted_squash(
-    ctx: &Ctx,
+    r: &Remote,
     found: &MergeBaseResponse,
     ours: ChangesetId,
     other: ChangesetId,
     budget: Budget,
 ) -> Option<RevertedSquash> {
-    reverted_squash_of(ctx, found.squash?, ours, other, budget)
+    reverted_squash_of(r, found.squash?, ours, other, budget)
 }
 
 /// [`reverted_squash`] for a squash found another way (an equal tree).
 pub fn reverted_squash_of(
-    ctx: &Ctx,
+    r: &Remote,
     squash: ChangesetId,
     ours: ChangesetId,
     other: ChangesetId,
     budget: Budget,
 ) -> Option<RevertedSquash> {
     let failed = Some(RevertedSquash::Failed { squash });
-    let Some((recent, subjects)) = recent_log(ctx, other, budget) else {
+    let Some((recent, subjects)) = recent_log(r, other, budget) else {
         return failed;
     };
     let squash_subject = subjects.get(&squash).cloned();
@@ -104,7 +104,7 @@ pub fn reverted_squash_of(
         Reverts::Standing(revert) => {
             let held = budget
                 .left()
-                .and_then(|t| ctx.client.merge_base_once(&revert, &ours, false, t).ok());
+                .and_then(|t| r.client.merge_base_once(&revert, &ours, false, t).ok());
             match held {
                 // Ours already had the revert: the merge brought nothing new.
                 Some(r) if r.base == Some(revert) => None,
@@ -123,13 +123,13 @@ pub fn reverted_squash_of(
 /// `head`'s last [`REVERT_SCAN`] changesets for a revert lookup, with
 /// each one's subject; None when the read failed or the budget is spent.
 fn recent_log(
-    ctx: &Ctx,
+    r: &Remote,
     head: ChangesetId,
     budget: Budget,
 ) -> Option<(RecentLog, BTreeMap<ChangesetId, String>)> {
     let log = budget
         .left()
-        .and_then(|t| ctx.client.log_once(&head, REVERT_SCAN, t).ok())?;
+        .and_then(|t| r.client.log_once(&head, REVERT_SCAN, t).ok())?;
     let mut subjects: BTreeMap<ChangesetId, String> = BTreeMap::new();
     let entries: Vec<Entry> = log
         .entries
@@ -191,11 +191,11 @@ pub enum SquashedTip {
 /// What [`SquashedTip`] `head` (a ref's head) holds of `tip`: one
 /// `merge-base?squashes=1`, then, when a squash holds the tip, `head`'s
 /// last [`REVERT_SCAN`] changesets for a revert of it.
-pub fn squashed_tip(ctx: &Ctx, tip: ChangesetId, head: ChangesetId) -> SquashedTip {
+pub fn squashed_tip(r: &Remote, tip: ChangesetId, head: ChangesetId) -> SquashedTip {
     let budget = Budget::start();
     let Some(found) = budget
         .left()
-        .and_then(|t| ctx.client.merge_base_once(&tip, &head, true, t).ok())
+        .and_then(|t| r.client.merge_base_once(&tip, &head, true, t).ok())
     else {
         return SquashedTip::Failed;
     };
@@ -207,7 +207,7 @@ pub fn squashed_tip(ctx: &Ctx, tip: ChangesetId, head: ChangesetId) -> SquashedT
         ([b], Some(squash)) => return SquashedTip::Earlier { base: *b, squash },
         _ => return SquashedTip::NotHeld,
     };
-    let Some((recent, _)) = recent_log(ctx, head, budget) else {
+    let Some((recent, _)) = recent_log(r, head, budget) else {
         return SquashedTip::Failed;
     };
     judge_squash(&recent, squash)
@@ -457,7 +457,7 @@ pub struct Others {
 /// Nothing is asked when the server does not count squashes (`counted`),
 /// when the range is one changeset, or when it was cut short.
 pub fn other_refs(
-    ctx: &Ctx,
+    r: &Remote,
     branch: &str,
     target: &str,
     head: ChangesetId,
@@ -470,7 +470,7 @@ pub fn other_refs(
         return out;
     }
     let ids: HashSet<ChangesetId> = range.entries.iter().map(|e| e.id).collect();
-    let refs = match budget.left().map(|t| ctx.client.refs_once(t)) {
+    let refs = match budget.left().map(|t| r.client.refs_once(t)) {
         Some(Ok(r)) => r.refs,
         _ => {
             out.list_failed = true;
@@ -489,7 +489,7 @@ pub fn other_refs(
         // target counts. Its history in the range is on the target already.
         let asked = budget
             .left()
-            .map(|t| ctx.client.merge_base_once(&at, &head, true, t));
+            .map(|t| r.client.merge_base_once(&at, &head, true, t));
         let landed = match asked {
             Some(Ok(r)) if r.squashes_counted == Some(true) => {
                 if r.bases.is_empty() {
@@ -503,11 +503,11 @@ pub fn other_refs(
                 continue;
             }
         };
-        let Some(held) = within(ctx, &ids, &[at]) else {
+        let Some(held) = within(r, &ids, &[at]) else {
             out.failed = true;
             continue;
         };
-        let Some(gone) = within(ctx, &ids, &landed) else {
+        let Some(gone) = within(r, &ids, &landed) else {
             out.failed = true;
             continue;
         };
@@ -531,7 +531,7 @@ pub fn other_refs(
 /// `from` and their ancestors, as far as they stay in `ids`. None if a
 /// changeset could not be read.
 fn within(
-    ctx: &Ctx,
+    r: &Remote,
     ids: &HashSet<ChangesetId>,
     from: &[ChangesetId],
 ) -> Option<HashSet<ChangesetId>> {
@@ -542,7 +542,7 @@ fn within(
         if !seen.insert(c) {
             continue;
         }
-        let info = ctx.cache.changeset(&ctx.client, &c).ok()?;
+        let info = r.cache.changeset(r.client, &c).ok()?;
         todo.extend(info.changeset.parents.iter().filter(|p| ids.contains(p)));
     }
     Some(seen)

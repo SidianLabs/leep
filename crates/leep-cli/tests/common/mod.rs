@@ -198,6 +198,13 @@ pub struct Data {
     pub review_required: Option<bool>,
     /// Hold every review status this long, like a slow server.
     pub review_status_delay: Option<std::time::Duration>,
+    /// Changesets whose review status stays pending whatever their
+    /// reviews, like a path that waits for a second owner.
+    pub review_pending: HashSet<ChangesetId>,
+    /// A standing rejection by another reviewer, by changeset.
+    pub review_rejected_by: HashMap<ChangesetId, String>,
+    /// `refused` of these changesets' review status.
+    pub review_refused: HashMap<ChangesetId, String>,
     /// Review requests `GET /v1/review-requests` lists (by `changeset`
     /// only) and `GET /v1/review-requests/{id}` answers.
     pub review_requests: Vec<ReviewRequestEntry>,
@@ -285,6 +292,8 @@ pub struct Data {
     pub ready_calls: usize,
     /// A gateway in front of the server, answering in its place.
     pub gateway: Option<Gateway>,
+    /// Blob reads the [`Gateway::BlobsPage`] gateway answered.
+    pub gateway_blob_pages: usize,
     /// How blob downloads (`GET /v1/blobs/{hash}`, `POST /v1/blobs/batch`)
     /// fail, like a server that is down, frozen or slow.
     pub blob_fault: Option<BlobFault>,
@@ -300,6 +309,16 @@ pub struct Data {
     /// Advertise `land-check` and answer `POST /v1/land/check` (ADR 0060
     /// section 3) as the land would, moving and storing nothing.
     pub land_check: bool,
+    /// Also advertise `land-check-conflicts-first` and honour the field:
+    /// a check refused for review that would conflict answers the
+    /// conflicts with `refused` (ADR 0060, amendment of 2026-12-27).
+    pub land_check_first: bool,
+    /// Hold every land check this long, like a slow server.
+    pub land_check_delay: Option<std::time::Duration>,
+    /// Answer every land check with this status.
+    pub land_check_fail: Option<StatusCode>,
+    /// Hold every `GET /v1/ready` this long, like a slow server.
+    pub ready_delay: Option<std::time::Duration>,
     /// Every land check body received, in order.
     pub land_checks: Vec<LandCheckRequest>,
     /// Fields added to a landed answer, as a newer server sends them
@@ -330,6 +349,8 @@ pub struct Data {
     pub no_whoami: bool,
     /// Answer `GET /v1/merge-base` 500.
     pub fail_merge_base: bool,
+    /// Answer `GET /v1/changesets/{id}/review-status` 500.
+    pub fail_review_status: bool,
     /// Answer `GET /v1/file/{id}` 500.
     pub fail_file_reads: bool,
 }
@@ -1050,6 +1071,12 @@ async fn review_status(
         .parse()
         .map_err(|_| err(StatusCode::BAD_REQUEST, "bad id"))?;
     let d = s.lock().unwrap();
+    if d.fail_review_status {
+        return Err(err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "review status failed",
+        ));
+    }
     let cs = d
         .changesets
         .get(&id)
@@ -1061,11 +1088,18 @@ async fn review_status(
         .find(|(c, _)| *c == id)
         .map(|(_, v)| *v);
     let (owners, owners_files) = d.review_owners.clone();
-    let (rule, ok, no) = match last {
+    let (mut rule, ok, mut no) = match last {
         Some(Verdict::Approve) => ("owner", vec!["mock".to_string()], vec![]),
         Some(Verdict::Reject) => ("rejected", vec![], vec!["mock".to_string()]),
         _ => ("pending", vec![], vec![]),
     };
+    if let Some(by) = d.review_rejected_by.get(&id) {
+        rule = "rejected";
+        no.push(by.clone());
+    } else if d.review_pending.contains(&id) && rule == "owner" {
+        rule = "pending";
+    }
+    let refused = d.review_refused.get(&id).cloned();
     let paths: Vec<PathReview> = cs
         .changes
         .keys()
@@ -1088,10 +1122,10 @@ async fn review_status(
         review_required: d.review_required,
         changeset: id,
         target_ref: q.get("ref").cloned().unwrap_or_else(|| "main".into()),
-        approved: rule == "owner" || paths.is_empty(),
+        approved: refused.is_none() && (rule == "owner" || paths.is_empty()),
         paths,
         on_refs: on_refs(&d, id),
-        refused: None,
+        refused,
         origins: Vec::new(),
     }))
 }
@@ -1961,10 +1995,17 @@ async fn land_check(
     State(s): State<Shared>,
     Json(r): Json<LandCheckRequest>,
 ) -> Resp<serde_json::Value> {
+    let delay = s.lock().unwrap().land_check_delay;
+    if let Some(t) = delay {
+        tokio::time::sleep(t).await;
+    }
     let mut d = s.lock().unwrap();
     d.land_checks.push(r.clone());
     if !d.land_check {
         return Err(err(StatusCode::NOT_FOUND, "no such route"));
+    }
+    if let Some(status) = d.land_check_fail {
+        return Err(err(status, "check failed"));
     }
     if let Some(sq) = &r.squash {
         if sq.changeset.id() != r.land.changeset {
@@ -1979,9 +2020,33 @@ async fn land_check(
         }
     }
     let key = serde_json::to_string(&(&r.land.target_ref, &r.land.land_id)).unwrap();
+    let squash = r.squash.map(|s| s.changeset);
     let resp = match d.land_answers.get(&key).cloned() {
         Some(resp) if r.land.land_id.is_some() => Json(resp),
-        _ => land_in(&mut d, r.land, Some(r.squash.map(|s| s.changeset)))?,
+        _ => match land_in(&mut d, r.land.clone(), Some(squash.clone())) {
+            // Asked, and refused for review: the conflicts first, if any.
+            Err((status, Json(e)))
+                if r.conflicts_first
+                    && d.land_check_first
+                    && e.code.as_deref() == Some(error_code::NEEDS_REVIEW) =>
+            {
+                let target = r.land.target_ref.clone();
+                let had = d.require_review.remove(&target);
+                let again = land_in(&mut d, r.land, Some(squash));
+                if had {
+                    d.require_review.insert(target);
+                }
+                return match again {
+                    Ok(Json(c @ LandResponse::Conflicts { .. })) => {
+                        let mut v = serde_json::to_value(&c).unwrap();
+                        v["refused"] = serde_json::json!({ "code": e.code, "error": e.error });
+                        Ok(Json(v))
+                    }
+                    _ => Err((status, Json(e))),
+                };
+            }
+            other => other?,
+        },
     };
     let mut v = serde_json::to_value(&resp.0).unwrap();
     if let (LandResponse::Landed { .. }, Some(serde_json::Value::Object(extra))) =
@@ -2128,7 +2193,7 @@ fn land_in(d: &mut Data, r: LandRequest, check: Option<Option<Changeset>>) -> Re
         });
     }
     if !conflicts.is_empty() {
-        let theirs_files = d.files[&r.changeset].clone();
+        let theirs_files = d.files.get(&r.changeset).cloned().unwrap_or_default();
         name_renames(
             &mut conflicts,
             &base_files,
@@ -2747,6 +2812,8 @@ pub enum Gateway {
     /// Answer `GET /v1/blobs/{hash}` with this page and pass the rest on,
     /// as a proxy that routes only some paths.
     BlobsPage(GatewayPage),
+    /// Answer `POST /v1/blobs/missing` with this page and pass the rest on.
+    MissingPage(GatewayPage),
     /// Pass requests on; carry out the next `POST /v1/land` but answer it
     /// with this page, and every request after it (the server stopped
     /// right after the land).
@@ -2757,6 +2824,9 @@ pub enum Gateway {
     /// Pass every request on but `GET /v1/ready`, which gets this page: a
     /// proxy that does not route the path.
     ReadyNotRouted(GatewayPage),
+    /// Answer `POST /v1/rebase` with this page and pass the rest on, as a
+    /// proxy that routes only some paths.
+    RebasePage(GatewayPage),
     /// Pass every request on but `POST /v1/land`, which gets this page and
     /// is not carried out: a gateway whose rule for writes refuses it.
     LandPage(GatewayPage),
@@ -2885,11 +2955,25 @@ async fn gateway(
             if req.method() == axum::http::Method::GET
                 && req.uri().path().starts_with("/v1/blobs/") =>
         {
+            s.lock().unwrap().gateway_blob_pages += 1;
             gateway_page(&p, id)
         }
         Some(Gateway::BlobsPage(_)) => next.run(req).await,
+        Some(Gateway::MissingPage(p))
+            if req.method() == axum::http::Method::POST
+                && req.uri().path() == "/v1/blobs/missing" =>
+        {
+            gateway_page(&p, id)
+        }
+        Some(Gateway::MissingPage(_)) => next.run(req).await,
         Some(Gateway::ReadyNotRouted(p)) if req.uri().path() == "/v1/ready" => gateway_page(&p, id),
         Some(Gateway::ReadyNotRouted(_)) => next.run(req).await,
+        Some(Gateway::RebasePage(p))
+            if req.method() == axum::http::Method::POST && req.uri().path() == "/v1/rebase" =>
+        {
+            gateway_page(&p, id)
+        }
+        Some(Gateway::RebasePage(_)) => next.run(req).await,
         Some(Gateway::LandPage(p)) if land => gateway_page(&p, id),
         Some(Gateway::LandPage(_)) => next.run(req).await,
         Some(Gateway::LandThen(first, then)) if land => {
@@ -2948,6 +3032,10 @@ async fn feature_headers(
 /// 404 unless `batch` or `land_ids` is on, like a server from before
 /// `/v1/ready` named features; with one, ready and naming it.
 async fn ready(State(s): State<Shared>) -> Resp<ReadyResponse> {
+    let delay = s.lock().unwrap().ready_delay;
+    if let Some(t) = delay {
+        tokio::time::sleep(t).await;
+    }
     let mut d = s.lock().unwrap();
     d.ready_calls += 1;
     let features = features_of(&d);
@@ -2988,6 +3076,9 @@ fn features_of(d: &Data) -> Vec<String> {
     }
     if d.land_check {
         features.push(FEATURE_LAND_CHECK.to_string());
+    }
+    if d.land_check && d.land_check_first {
+        features.push(leep_core::api::FEATURE_LAND_CHECK_CONFLICTS_FIRST.to_string());
     }
     if d.line_log.is_some() {
         features.push(FEATURE_LINE_LOG.to_string());

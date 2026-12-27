@@ -110,7 +110,7 @@ fn a_clone_makes_a_new_folder_with_every_file_and_says_history_stays_on_the_serv
         "fn f() {}\n"
     );
     assert!(wc.join(".leep").is_dir());
-    assert!(out.contains("downloaded all 3 files at main"), "{out}");
+    assert!(out.contains("wrote all 3 files at main"), "{out}");
     assert!(out.contains("History stays on the server"), "{out}");
     assert!(!out.to_lowercase().contains("offline"), "{out}");
     // The staging folder became `wc`; nothing else is left beside it.

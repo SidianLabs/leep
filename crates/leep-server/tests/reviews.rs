@@ -3663,3 +3663,133 @@ async fn a_landed_squash_closes_its_branchs_requests_and_judges_nothing() {
         serde_json::to_value(&after).unwrap()
     );
 }
+
+/// A squash with deletes: `None` deletes the path.
+async fn squash_files(
+    api: &Api,
+    parent: ChangesetId,
+    tip: ChangesetId,
+    files: &[(&str, Option<&str>)],
+) -> ChangesetId {
+    let mut changes = BTreeMap::new();
+    for (path, text) in files {
+        let change = match text {
+            Some(t) => FileChange::Modify {
+                content: api
+                    .repo
+                    .blobs()
+                    .put(Bytes::copy_from_slice(t.as_bytes()))
+                    .await
+                    .unwrap(),
+                kind: FileKind::Regular,
+                size: t.len() as u64,
+            },
+            None => FileChange::Delete,
+        };
+        changes.insert(RepoPath::new(*path).unwrap(), change);
+    }
+    let cs = Changeset {
+        parents: vec![parent],
+        author: "t".into(),
+        timestamp: 1,
+        message: "squash".into(),
+        changes,
+        extra: BTreeMap::new(),
+    };
+    api.repo.create_squash(cs, tip, None).await.unwrap().0
+}
+
+/// ADR 0129's squash rule once main has moved past the branch's fork, on
+/// a file the branch does not touch or on the file it renames: the squash
+/// (on the fork, with the tip's tree) is approved by the branch's reviews
+/// when every changeset of the branch is approved, and lands or answers
+/// the conflict; with only the tip of a longer branch approved, every
+/// path of it waits.
+#[tokio::test]
+async fn a_squash_of_a_branch_main_moved_past_is_approved_by_all_of_its_reviews() {
+    for commits in [1usize, 3] {
+        for all in [true, false] {
+            for related in [false, true] {
+                let case = format!("commits={commits} all={all} related={related}");
+                let api = Api::with(POLICY);
+                let base = api
+                    .seed_main(&[
+                        ("OWNERS", Some("alice\n")),
+                        ("docs/guide.md", Some("g0\n")),
+                        ("a", Some("0\n")),
+                    ])
+                    .await;
+                let mut chain = vec![
+                    api.commit(
+                        &[base],
+                        &[("docs/guide.md", None), ("docs/fuzz.md", Some("g0\n"))],
+                    )
+                    .await,
+                ];
+                for n in 1..commits {
+                    let t = *chain.last().unwrap();
+                    let body = format!("{n}\n");
+                    chain.push(api.commit(&[t], &[("a", Some(body.as_str()))]).await);
+                }
+                let tip = *chain.last().unwrap();
+                let moved = match related {
+                    true => {
+                        api.commit(&[base], &[("docs/guide.md", Some("g1\n"))])
+                            .await
+                    }
+                    false => api.commit(&[base], &[("c", Some("c\n"))]).await,
+                };
+                assert!(api
+                    .repo
+                    .meta()
+                    .cas_ref("main", Some(base), Some(moved))
+                    .await
+                    .unwrap());
+                let last_a = format!("{}\n", commits - 1);
+                let mut files: Vec<(&str, Option<&str>)> =
+                    vec![("docs/guide.md", None), ("docs/fuzz.md", Some("g0\n"))];
+                if commits > 1 {
+                    files.push(("a", Some(last_a.as_str())));
+                }
+                let s = squash_files(&api, base, tip, &files).await;
+                match all {
+                    true => {
+                        for c in &chain {
+                            api.approve(*c, "alice").await;
+                        }
+                    }
+                    false => api.approve(tip, "alice").await,
+                }
+                let st = api.status(s).await;
+                let land = api.land(s, "bob").await;
+                let body = String::from_utf8_lossy(&land.body).to_string();
+                if all || commits == 1 {
+                    assert!(st.approved, "{case}: {st:?}");
+                    assert!(
+                        rules(&st).iter().all(|(_, r)| *r == "squash"),
+                        "{case}: {st:?}"
+                    );
+                    assert_eq!(land.status, StatusCode::OK, "{case}: {body}");
+                    let want = if related {
+                        "\"conflicts\""
+                    } else {
+                        "\"landed\""
+                    };
+                    assert!(body.contains(want), "{case}: {body}");
+                } else {
+                    assert!(!st.approved, "{case}: {st:?}");
+                    assert!(
+                        rules(&st).iter().all(|(_, r)| *r == "pending"),
+                        "{case}: {st:?}"
+                    );
+                    assert_eq!(
+                        land.status,
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "{case}: {body}"
+                    );
+                    assert!(body.contains(NEEDS_REVIEW_MARKER), "{case}: {body}");
+                }
+            }
+        }
+    }
+}

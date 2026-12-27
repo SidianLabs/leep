@@ -1992,6 +1992,13 @@ with `Retry-After` and `Leep-Refused: read-class` when the class is full.
 existing endpoint or field changed; a client checks only on a server that
 lists the feature, and never lands instead.
 
+Additive, ADR 0060 amendment of 2026-12-27: the request may carry
+`conflicts_first: true` (absent when false), and a conflicts answer to
+such a request may carry `refused: {code, error}` (absent otherwise).
+`GET /v1/ready` then lists `land-check-conflicts-first`. A request
+without the field gets the answer it got before, byte for byte; an older
+server ignores the field and answers the plain check.
+
 ## Landed copies (new endpoint, ADR 0135)
 
 `POST /v1/landed-copies` takes JSON `LandedCopiesRequest { onto, changesets }`
@@ -2745,6 +2752,27 @@ never commits the operation without the changes outside. This leep reads
 revert stored, so the commit asks the server with the same changeset.
 Absent (an older leep, or a cherry-pick), the commit uses `from`, and for
 a revert makes an equal inverse again.
+
+## Finishing a cut-off sync or land (optional client state field, no server change)
+
+`.leep/state.json`'s `overlaying` gains the optional `resume`, written by a
+`sync` or `land` that carries uncommitted changes onto a new base, in the
+same save as `paths`, before its first write: `{by, to, snapshot, labels}`,
+the command (`sync` or `land`), the new base, the changeset the
+uncommitted changes were stored as, and the ref the conflict markers name.
+Running `sync` or `land` again asks the server for the plan from `snapshot`
+onto `to` again and writes only the listed `paths`; `sync --abort` writes
+`snapshot`'s files over them on the old base. Each listed path must hold
+`snapshot`'s file or the plan's (or be absent where that one is); any
+other content is kept with `leep saved` before it is written. A run that
+finishes a cut-off one keeps that one's `paths` with its own on record
+until it is done.
+
+Absent (a state an older leep wrote) means the write cannot be finished:
+the refusal and `checkout --force` are as before. An older leep ignores
+the field, so it reads such a state as any cut-off write and refuses as
+before; one that rewrites the file drops `resume`, which only takes away
+the rerun.
 
 ## Ignore files outside a sparse copy (new client file, no server change)
 

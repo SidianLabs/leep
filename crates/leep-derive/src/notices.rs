@@ -221,8 +221,10 @@ pub const NOTICE_TITLE_BYTES: usize = 80;
 /// Sessions whose said notices are remembered, and notices per session.
 const MAX_SEEN_SESSIONS: usize = 100_000;
 const MAX_SEEN_PER_SESSION: usize = 64;
-/// A full memory is purged of expired entries at most this often.
-const PURGE_EVERY_SECS: i64 = 60;
+/// The memory is purged of expired entries this often, and when it is full
+/// at most once per the second time.
+const PURGE_EVERY_SECS: i64 = 300;
+const PURGE_FULL_EVERY_SECS: i64 = 60;
 /// Sessions whose `landed` answer is kept until the ref or head moves.
 const MAX_LANDED_CACHE: usize = 10_000;
 
@@ -353,12 +355,40 @@ struct Seen {
     followed: bool,
 }
 
+impl Seen {
+    fn fresh(&self, now: i64) -> bool {
+        now - self.at < SEEN_TTL_SECS
+    }
+}
+
+/// The notices said, by session id.
+#[derive(Default)]
+struct SeenSessions {
+    by_id: HashMap<u64, Vec<Seen>>,
+    /// When it was last purged of expired entries.
+    purged: i64,
+}
+
+impl SeenSessions {
+    /// Forget what expired at `now` if the last purge is `every` seconds
+    /// old, and give the room back. A purge walks every entry under the lock.
+    fn purge(&mut self, now: i64, every: i64) {
+        if now - self.purged < every {
+            return;
+        }
+        self.purged = now;
+        self.by_id.retain(|_, v| {
+            v.retain(|s| s.fresh(now));
+            !v.is_empty()
+        });
+        self.by_id.shrink_to(2 * self.by_id.len());
+    }
+}
+
 /// What a server remembers about notices, shared by a repository's clones.
 #[derive(Default)]
 pub struct NoticeState {
-    seen: Mutex<HashMap<u64, Vec<Seen>>>,
-    /// When the full memory was last purged of expired entries.
-    purged: Mutex<i64>,
+    seen: Mutex<SeenSessions>,
     /// Session id to (target head, session head, `landed` found).
     landed: Mutex<HashMap<u64, LandedWalk>>,
 }
@@ -370,9 +400,9 @@ impl NoticeState {
     /// hears every reason to stop in one answer.
     fn pick(&self, session: u64, found: Vec<Found>, max: usize, now: i64) -> Vec<Found> {
         let mut all = self.seen.lock().unwrap();
-        let fresh = |s: &Seen| now - s.at < SEEN_TTL_SECS;
-        let mut seen = all.remove(&session).unwrap_or_default();
-        seen.retain(fresh);
+        all.purge(now, PURGE_EVERY_SECS);
+        let mut seen = all.by_id.remove(&session).unwrap_or_default();
+        seen.retain(|s| s.fresh(now));
         let mut out = Vec::new();
         // Only the best-ranked overlaps are ever considered, and an
         // unexpired entry is never dropped: a session with more overlaps
@@ -421,24 +451,16 @@ impl NoticeState {
             // Nothing to remember: no entry, so quiet sessions cost nothing.
             return out;
         }
-        if all.len() >= MAX_SEEN_SESSIONS {
-            // Full: forget what expired, at most once a minute (a purge
-            // walks every entry under the lock); if still full, say
-            // nothing new rather than repeat on every call.
-            let mut last = self.purged.lock().unwrap();
-            if now - *last >= PURGE_EVERY_SECS {
-                *last = now;
-                all.retain(|_, v| {
-                    v.retain(fresh);
-                    !v.is_empty()
-                });
-            }
-            if all.len() >= MAX_SEEN_SESSIONS {
+        if all.by_id.len() >= MAX_SEEN_SESSIONS {
+            // Full: forget what expired, at most once a minute; if still
+            // full, say nothing new rather than repeat on every call.
+            all.purge(now, PURGE_FULL_EVERY_SECS);
+            if all.by_id.len() >= MAX_SEEN_SESSIONS {
                 metrics::counter!("leep_notices_omitted_total", "reason" => "full").increment(1);
                 return Vec::new();
             }
         }
-        all.insert(session, seen);
+        all.by_id.insert(session, seen);
         out
     }
 
@@ -448,7 +470,7 @@ impl NoticeState {
     /// [`FOLLOW_WINDOW_SECS`] of the notice. Answers how many.
     fn followed(&self, session: u64, declared: Option<&[String]>, now: i64) -> usize {
         let mut all = self.seen.lock().unwrap();
-        let Some(seen) = all.get_mut(&session) else {
+        let Some(seen) = all.by_id.get_mut(&session) else {
             return 0;
         };
         let mut n = 0;
@@ -1821,10 +1843,38 @@ mod tests {
         assert!(st
             .pick(7, vec![found(NoticeLevel::SameFile, "s")], 3, 1001)
             .is_empty());
-        assert_eq!(st.seen.lock().unwrap().len(), 1);
+        assert_eq!(st.seen.lock().unwrap().by_id.len(), 1);
         // Once its notices expire, the session's entry goes too.
         st.pick(7, Vec::new(), 3, 1000 + SEEN_TTL_SECS);
-        assert!(st.seen.lock().unwrap().is_empty());
+        assert!(st.seen.lock().unwrap().by_id.is_empty());
+    }
+
+    /// Sessions that heard a notice and went away are forgotten once it
+    /// expires, long before the memory is full, and nothing said within
+    /// [`SEEN_TTL_SECS`] is said again.
+    #[test]
+    fn expired_sessions_are_forgotten_before_the_memory_is_full() {
+        let st = NoticeState::default();
+        let say = |id, now| st.pick(id, vec![found(NoticeLevel::SameFile, "s")], 3, now);
+        // Two sessions a second, each heard once: 3,600 are unexpired.
+        let live = 2 * SEEN_TTL_SECS as u64;
+        let mut most = 0;
+        for id in 0..10 * live {
+            let now = 1000 + id as i64 / 2;
+            assert_eq!(say(id, now).len(), 1, "{id}");
+            if id >= 1000 {
+                assert!(say(id - 1000, now).is_empty(), "{id}: said again");
+            }
+            most = most.max(st.seen.lock().unwrap().by_id.len());
+        }
+        assert!(most as u64 > live, "{most}");
+        let between = 2 * PURGE_EVERY_SECS as u64;
+        assert!(most as u64 <= live + between + 2, "{most} sessions held");
+        // Once the sessions stop, one answer to anybody frees the rest.
+        let end = 1000 + 5 * live as i64 + SEEN_TTL_SECS;
+        st.pick(1, Vec::new(), 3, end);
+        let all = st.seen.lock().unwrap();
+        assert_eq!((all.by_id.len(), all.by_id.capacity()), (0, 0));
     }
 
     #[test]

@@ -446,6 +446,7 @@ pub(crate) async fn land_answer(
             notices: Vec::new(),
             moved: None,
             skipped: None,
+            refused: None,
         };
     };
     let principal = actor.unwrap_or(ANONYMOUS).to_string();
@@ -482,6 +483,7 @@ pub(crate) async fn land_answer(
         notices,
         moved: None,
         skipped: None,
+        refused: None,
     }
 }
 
@@ -746,7 +748,10 @@ mod tests {
         let tasks = tokio::runtime::Handle::current().metrics();
         for (submitted, hooks) in [(Some(plain), 1), (Some(named), 2), (None, 2)] {
             let facts = leep_derive::LandFacts {
-                submitted,
+                submitted: submitted.map(|c| leep_derive::Submitted {
+                    id: c.id(),
+                    extra: c.extra,
+                }),
                 ..Default::default()
             };
             // This runtime has one thread, so the hooks cannot end before

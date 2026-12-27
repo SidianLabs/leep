@@ -17,6 +17,7 @@ use leep_core::{Changeset, ChangesetId, FileChange, FileKind, Hash, LandId, Repo
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use super::conflicts_first::WayOn;
 use super::resolve::conflict_request;
 use super::session::notices_text;
 use super::{as_text, parse_args, truncate, ToolError, ToolOutput, ToolResult, DEFAULT_REF};
@@ -24,6 +25,119 @@ use crate::Server;
 
 /// Per-side cap for text shown in a conflict report.
 const MAX_CONFLICT_TEXT: usize = 64 * 1024;
+
+/// What a conflict report may return, so an agent's context does not pay
+/// for every conflicting file in full.
+#[derive(Clone, Copy, Debug)]
+pub struct ReportLimits {
+    /// Bytes the conflicts with their text take in the report, counted
+    /// as serialised (escaping can make text up to six times as long).
+    /// The first conflict always has its text; one that does not fit after
+    /// it is still named, with its sizes, and its sides are read with
+    /// `leep_read_file`.
+    pub text: usize,
+    /// Conflicting paths named, in a report and in the refusal of
+    /// `leep_resolve_and_land` that names the paths still unresolved.
+    pub named: usize,
+}
+
+impl Default for ReportLimits {
+    fn default() -> Self {
+        ReportLimits {
+            text: 128 * 1024,
+            named: 1_000,
+        }
+    }
+}
+
+/// A conflict report's parts, bounded by [`ReportLimits`].
+pub(super) struct Report {
+    /// The conflicts named, each with its sides' text unless `text_left_out`.
+    pub items: Vec<Value>,
+    /// Hidden characters in the text returned (and only there).
+    pub found: Vec<super::hidden::Found>,
+    /// At most `MAX_CLEAN_LISTED` of the cleanly merged paths.
+    pub clean_paths: Vec<Value>,
+    pub clean_count: usize,
+    /// Conflicts named without their text.
+    pub left_out: usize,
+    /// Conflicts past the names limit, only counted.
+    pub unnamed: usize,
+    /// Where `leep_read_file` reads each side, when some text was left out.
+    pub read_sides: Option<Value>,
+}
+
+/// Cleanly merged paths a report lists; the rest are counted. A merge of
+/// the default ref brings in everyone's work.
+pub(super) const MAX_CLEAN_LISTED: usize = 200;
+
+impl Report {
+    /// The report's counts of what it cut, added to `v` (none for a report
+    /// that cut nothing, which stays as it was), and the guidance that
+    /// says how to get the rest. `cli` is how to do it in a working copy.
+    pub(super) fn limits_said(
+        &self,
+        v: &mut Value,
+        total: usize,
+        limits: ReportLimits,
+        cli: &str,
+    ) -> Option<String> {
+        let mut said = Vec::new();
+        if self.clean_count > MAX_CLEAN_LISTED {
+            v["clean_count"] = json!(self.clean_count);
+            said.push(format!(
+                "`clean_paths` lists only the first {MAX_CLEAN_LISTED} of the {} cleanly merged \
+                 paths, in path order; `clean_count` gives the total, and all of them are kept.",
+                self.clean_count
+            ));
+        }
+        if self.left_out > 0 || self.unnamed > 0 {
+            v["conflict_count"] = json!(total);
+        }
+        if let Some(r) = &self.read_sides {
+            v["read_sides"] = r.clone();
+            said.push(format!(
+                "To keep this answer small, the text of {} conflicting paths was left out: each \
+                 has `text_left_out` and its sides' sizes, and no merge with markers. Read a side \
+                 with leep_read_file, `path` the conflict's path and `rev` that side's revision in \
+                 `read_sides` (if `base` is null, leep_merge_base of `ours` and `theirs` gives \
+                 it). Where such a conflict has `start_from`, the side that is null moved the \
+                 file: read its new file at `start_from.path` and `start_from.rev`, and the other \
+                 side's edit at `add_edit_of.path` and `add_edit_of.rev`. The hidden character \
+                 notice covers only the text returned here.",
+                self.left_out
+            ));
+        }
+        if self.unnamed > 0 {
+            v["conflicts_not_named"] = json!(self.unnamed);
+            said.push(format!(
+                "Only the first {named} of the {total} conflicting paths are named, in path \
+                 order; {rest} more are counted in `conflicts_not_named`. Resolve the ones named \
+                 and call leep_resolve_and_land: it refuses, naming in path order up to {named} \
+                 paths that still have no resolution, with their sizes. Call it again with all \
+                 your resolutions so far plus those, until it lands. A change with this many \
+                 conflicts is better split into smaller changes, or merged with the CLI in a \
+                 working copy: {cli}.",
+                named = limits.named,
+                rest = self.unnamed,
+            ));
+        }
+        (!said.is_empty()).then(|| said.join(" "))
+    }
+
+    /// The hidden character notice for the text returned, saying that text
+    /// left out was not looked at.
+    pub(super) fn notice(&self) -> Option<String> {
+        let n = super::hidden::notice(&self.found)?;
+        Some(match self.left_out {
+            0 => n,
+            _ => format!(
+                "{n}\n(Only the text returned was looked at; the text left out of this report \
+                 (`text_left_out`) was not.)"
+            ),
+        })
+    }
+}
 /// Ref log pages read, at most, to find which changeset a land id landed
 /// when the server's refusal does not name it.
 const RECORD_SCAN_PAGES: usize = 10;
@@ -86,7 +200,7 @@ impl StoppedLands {
         }
     }
 
-    fn forget(&mut self, id: ChangesetId) {
+    pub(super) fn forget(&mut self, id: ChangesetId) {
         self.0.retain(|s| s.id != id);
     }
 }
@@ -111,7 +225,7 @@ pub(crate) struct AwaitingReview(VecDeque<Awaiting>);
 impl AwaitingReview {
     /// The refused changeset a call whose key is `key` reuses on
     /// `target_ref`.
-    fn reusable(&self, key: &Changeset, target_ref: &str) -> Option<ChangesetId> {
+    pub(super) fn reusable(&self, key: &Changeset, target_ref: &str) -> Option<ChangesetId> {
         self.0
             .iter()
             .find(|a| a.target_ref == target_ref && a.key == *key)
@@ -119,7 +233,7 @@ impl AwaitingReview {
     }
 
     /// Whether `id` was refused for review on `target_ref`, and its key.
-    fn find(&self, id: ChangesetId, target_ref: &str) -> Option<&Changeset> {
+    pub(super) fn find(&self, id: ChangesetId, target_ref: &str) -> Option<&Changeset> {
         self.0
             .iter()
             .find(|a| a.id == id && a.target_ref == target_ref)
@@ -134,7 +248,7 @@ impl AwaitingReview {
         }
     }
 
-    fn forget(&mut self, id: ChangesetId) {
+    pub(super) fn forget(&mut self, id: ChangesetId) {
         self.0.retain(|a| a.id != id);
     }
 }
@@ -347,6 +461,7 @@ impl Server {
                             key.changes.len(),
                             Some(r.as_str()),
                             None,
+                            WayOn::Commit,
                         );
                     }
                     return self.land_existing(
@@ -458,6 +573,7 @@ impl Server {
             files,
             request_id.as_deref(),
             Some(&key),
+            WayOn::Commit,
         )
     }
 
@@ -517,7 +633,15 @@ impl Server {
         )? {
             return Ok(stop);
         }
-        self.land_and_report(id, target_ref, create, files, request_id, None)
+        self.land_and_report(
+            id,
+            target_ref,
+            create,
+            files,
+            request_id,
+            None,
+            WayOn::Named,
+        )
     }
 
     /// Store `cs`, or reuse the changeset an earlier call made with the
@@ -583,6 +707,26 @@ impl Server {
         create: bool,
         lander: Lander,
     ) -> Result<Option<ToolOutput>, ToolError> {
+        self.preflight_paths(
+            id, target_ref, made, force, request_id, create, lander, None,
+        )
+    }
+
+    /// [`preflight`](Self::preflight) looking only at `only` of the
+    /// changeset's paths, when given: a merge's resolution is checked on
+    /// what the agent wrote, not on what came in from the other ref.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn preflight_paths(
+        &self,
+        id: ChangesetId,
+        target_ref: &str,
+        made: Option<&Changeset>,
+        force: bool,
+        request_id: Option<&str>,
+        create: bool,
+        lander: Lander,
+        only: Option<&BTreeSet<RepoPath>>,
+    ) -> Result<Option<ToolOutput>, ToolError> {
         if force {
             return Ok(None);
         }
@@ -598,7 +742,12 @@ impl Server {
             (Some(cs), None) => (timeless(cs), Vec::new(), false),
             (None, None) => return Ok(None),
         };
-        let changed: Vec<String> = content.changes.keys().map(|p| p.to_string()).collect();
+        let changed: Vec<String> = content
+            .changes
+            .keys()
+            .filter(|p| only.is_none_or(|o| o.contains(*p)))
+            .map(|p| p.to_string())
+            .collect();
         let mut fresh: Vec<Notice> = Vec::new();
         for n in self.client.pending_notices() {
             if n.stops_land(&changed) && !fresh.contains(&n) {
@@ -650,7 +799,9 @@ impl Server {
     /// carries new content, and is remembered for `leep_resolve_and_land`.
     /// `made` is the key of the call that made it ([`refusal_key`]): refused
     /// for review, the changeset is remembered for the same call to land
-    /// once approved.
+    /// once approved. `way` is how its conflicts get fixed, for a refusal
+    /// that would also conflict.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn land_and_report(
         &self,
         created: ChangesetId,
@@ -659,9 +810,11 @@ impl Server {
         files_changed: usize,
         request_id: Option<&str>,
         made: Option<&Changeset>,
+        way: WayOn,
     ) -> ToolResult {
         let fixed = request_id.map(|r| (r, self.request_land_id(target_ref, r)));
-        let (landed_cs, resp) = self.land_creating(created, target_ref, create, fixed, made)?;
+        let (landed_cs, resp) =
+            self.land_creating(created, target_ref, create, fixed, made, way)?;
         match resp {
             LandResponse::Landed {
                 landed,
@@ -780,15 +933,54 @@ impl Server {
     /// random id kept until it is answered. Answers the changeset that
     /// landed: a land id the ref already recorded for another changeset
     /// (the same request, landed by an earlier call) is answered for that
-    /// one.
-    fn land_creating(
+    /// one. `way` is how the caller's changeset gets its conflicts fixed
+    /// when the land is refused for review and would also conflict.
+    pub(super) fn land_creating(
         &self,
         changeset: ChangesetId,
         target_ref: &str,
         create: bool,
         fixed: Option<(&str, LandId)>,
         made: Option<&Changeset>,
+        way: WayOn,
     ) -> Result<(ChangesetId, LandResponse), ToolError> {
+        self.land_creating_failing(changeset, target_ref, create, fixed, made)
+            .map_err(|f| match f {
+                LandFailed::Land { sent, error } => {
+                    // Fixing a conflict makes a new changeset that a review
+                    // asked for now would not cover: first the conflicts
+                    // (ADR 0060, amendment of 2026-12-27).
+                    let found = needs_review(&error)
+                        .then(|| leep_cli::conflicts_first::check(&self.client, sent, target_ref));
+                    // An earlier land of the same request, or a commit with
+                    // more than one parent, is not the caller's to make again.
+                    let way = match (&way, made) {
+                        _ if sent != changeset => WayOn::Named,
+                        (WayOn::Commit, Some(cs)) if cs.parents.len() != 1 => WayOn::Named,
+                        _ => way,
+                    };
+                    super::conflicts_first::land_error(
+                        land_error(*error, sent, target_ref),
+                        found,
+                        sent,
+                        target_ref,
+                        way,
+                    )
+                }
+                LandFailed::Said(e) => e,
+            })
+    }
+
+    /// [`Server::land_creating`], with a failed land's error as the server
+    /// gave it, for a tool that words its own way on.
+    pub(super) fn land_creating_failing(
+        &self,
+        changeset: ChangesetId,
+        target_ref: &str,
+        create: bool,
+        fixed: Option<(&str, LandId)>,
+        made: Option<&Changeset>,
+    ) -> Result<(ChangesetId, LandResponse), LandFailed> {
         let key = (changeset, target_ref.to_string());
         let land_id = match &fixed {
             Some((_, id)) => id.clone(),
@@ -849,12 +1041,16 @@ impl Server {
                     key: timeless(cs),
                 });
             }
-            land_error(*e, sent, target_ref)
+            LandFailed::Land { sent, error: e }
         };
         match land(create) {
             Err((_, e)) if missing_ref(&e) => {
                 if target_ref == DEFAULT_REF {
-                    let refs = self.client.refs()?.refs;
+                    let refs = self
+                        .client
+                        .refs()
+                        .map_err(|e| LandFailed::Said(e.into()))?
+                        .refs;
                     if refs.is_empty() {
                         return land(true).map_err(fail);
                     }
@@ -863,10 +1059,10 @@ impl Server {
                         return land(false).map_err(fail);
                     }
                 }
-                Err(ToolError(format!(
+                Err(LandFailed::Said(ToolError(format!(
                     "ref `{target_ref}` does not exist and nothing was landed. Check the name \
                      with leep_refs, or call again with create_ref:true to create it."
-                )))
+                ))))
             }
             other => other.map_err(fail),
         }
@@ -907,32 +1103,77 @@ impl Server {
         Ok(None)
     }
 
-    fn conflict_report(
+    /// The parts of a conflict report every tool shares: each conflict's
+    /// sides as text (capped), with where to start a moved file from (the
+    /// revisions of the `ours` and `theirs` sides), the hidden text found in
+    /// them, and the paths that merged cleanly. Bounded by the server's
+    /// [`ReportLimits`]: a conflict whose text does not fit the budget is
+    /// named with its sizes and `text_left_out`, and past the names limit
+    /// the first ones in path order are named and the rest counted. A small
+    /// report is as it was before the limits.
+    pub(super) fn conflict_items(
         &self,
-        target_ref: &str,
-        created: ChangesetId,
-        onto: ChangesetId,
-        conflict_id: &str,
         conflicts: &[Conflict],
         clean: &BTreeMap<RepoPath, FileChange>,
-    ) -> ToolResult {
-        // The fields keep the merge's names, where `ours` is the ref and
-        // `theirs` the agent's own change; the report says so in words.
-        let sides = sides_text(target_ref, onto);
+        ours_at: ChangesetId,
+        theirs_at: ChangesetId,
+    ) -> Result<Report, ToolError> {
+        let limits = self.report_limits;
         let conflicted: BTreeSet<&RepoPath> = conflicts.iter().map(|c| &c.path).collect();
+        // Past the limit, the first in path order: the order in which the
+        // refusal of leep_resolve_and_land names the rest.
+        let mut named: Vec<&Conflict> = conflicts.iter().collect();
+        if named.len() > limits.named {
+            named.sort_by(|a, b| a.path.cmp(&b.path));
+            named.truncate(limits.named);
+        }
         let mut items = Vec::new();
-        for c in conflicts {
-            let mut item = json!({
-                "path": c.path.to_string(),
-                "base": self.side_view(c.base.as_ref())?,
-                "ours": self.side_view(c.ours.as_ref())?,
-                "theirs": self.side_view(c.theirs.as_ref())?,
-                "merged_with_markers": c.merged_with_markers,
-            });
+        let mut used = 0usize;
+        let mut left_out = 0usize;
+        for (i, c) in named.iter().enumerate() {
+            // What its text would take at least, from the sizes alone, so
+            // the sides of a conflict that cannot fit are not read at all.
+            // The first always has its text, so one large conflict stays
+            // whole.
+            let cost: usize = [&c.base, &c.ours, &c.theirs]
+                .iter()
+                .filter_map(|f| f.as_ref())
+                .map(|f| (f.size as usize).min(MAX_CONFLICT_TEXT))
+                .sum::<usize>()
+                + c.merged_with_markers.as_ref().map_or(0, String::len);
+            let mut item = None;
+            if i == 0 || used + cost <= limits.text {
+                let full = json!({
+                    "path": c.path.to_string(),
+                    "base": self.side_view(c.base.as_ref())?,
+                    "ours": self.side_view(c.ours.as_ref())?,
+                    "theirs": self.side_view(c.theirs.as_ref())?,
+                    "merged_with_markers": c.merged_with_markers,
+                });
+                // What it takes once escaped, which the sizes do not say.
+                let took = serde_json::to_string(&full).map_or(usize::MAX, |t| t.len());
+                if i == 0 || used.saturating_add(took) <= limits.text {
+                    used = used.saturating_add(took);
+                    item = Some(full);
+                }
+            }
+            let mut item = match item {
+                Some(full) => full,
+                None => {
+                    left_out += 1;
+                    json!({
+                        "path": c.path.to_string(),
+                        "base": side_shape(c.base.as_ref()),
+                        "ours": side_shape(c.ours.as_ref()),
+                        "theirs": side_shape(c.theirs.as_ref()),
+                        "text_left_out": true,
+                    })
+                }
+            };
             // Where the deleting side moved the file (ADR 0147).
             if let Some(r) = &c.renamed {
                 item["renamed"] = json!(r);
-                rename_fields(&mut item, c, r, onto, created, &conflicted);
+                rename_fields(&mut item, c, r, ours_at, theirs_at, &conflicted);
             }
             if c.rename_unsearched {
                 item["rename_unsearched"] = json!(true);
@@ -952,8 +1193,10 @@ impl Server {
                 found.extend(super::hidden::scan_labelled(&format!("{path} (merged)"), m));
             }
         }
+        let clean_count = clean.len();
         let clean_paths: Vec<Value> = clean
             .iter()
+            .take(MAX_CLEAN_LISTED)
             .map(|(p, ch)| {
                 json!({
                     "path": p.to_string(),
@@ -961,12 +1204,60 @@ impl Server {
                 })
             })
             .collect();
+        let read_sides = (left_out > 0).then(|| {
+            // The base as the merge took it; without it, the agent asks
+            // leep_merge_base, so the report still names the way.
+            let base = self
+                .client
+                .merge_base(&ours_at, &theirs_at)
+                .ok()
+                .and_then(|m| m.base);
+            json!({
+                "tool": "leep_read_file",
+                "ours": ours_at.to_string(),
+                "theirs": theirs_at.to_string(),
+                "base": base.map(|b| b.to_string()),
+            })
+        });
+        Ok(Report {
+            items,
+            found,
+            clean_paths,
+            clean_count,
+            left_out,
+            unnamed: conflicts.len() - named.len(),
+            read_sides,
+        })
+    }
+
+    fn conflict_report(
+        &self,
+        target_ref: &str,
+        created: ChangesetId,
+        onto: ChangesetId,
+        conflict_id: &str,
+        conflicts: &[Conflict],
+        clean: &BTreeMap<RepoPath, FileChange>,
+    ) -> ToolResult {
+        // The fields keep the merge's names, where `ours` is the ref and
+        // `theirs` the agent's own change; the report says so in words.
+        let sides = sides_text(target_ref, onto);
+        let report = self.conflict_items(conflicts, clean, onto, created)?;
+        let conflicted: BTreeSet<&RepoPath> = conflicts.iter().map(|c| &c.path).collect();
+        let listed = if clean.len() > MAX_CLEAN_LISTED {
+            format!(
+                " (the first {MAX_CLEAN_LISTED} of its {} paths; the rest are kept too)",
+                clean.len()
+            )
+        } else {
+            String::new()
+        };
         let guidance = if conflicts.is_empty() {
             format!(
                 "Nothing was landed: {target_ref} is unchanged. No path conflicts, but a \
                  changeset of your stack clashes with {target_ref} (at {onto}) on its own, \
                  while the stack merges as a whole, so it cannot land one changeset at a time. \
-                 `clean_paths` hold the stack's combined change. To land it as one changeset, \
+                 `clean_paths` hold the stack's combined change{listed}. To land it as one changeset, \
                  call leep_resolve_and_land with conflict_id \"{conflict_id}\", an empty \
                  `resolutions` list and a `message` describing the whole change. If \
                  leep_resolve_and_land says the conflict is not remembered (the MCP server \
@@ -986,31 +1277,39 @@ impl Server {
              change, keeping {target_ref}'s edits to any of them."
             )
         };
-        let guidance = match rename_guidance(conflicts, &conflicted) {
+        let mut guidance = match rename_guidance(conflicts, &conflicted, false) {
             Some(rules) => format!("{guidance} {rules}"),
             None => guidance,
         };
-        let v = json!({
+        let cli = format!(
+            "in a new directory, `leep init DIR`, then in it `leep switch {target_ref}` and \
+             `leep merge {created}`, edit each file with conflict markers, `leep resolve PATH`, \
+             `leep commit -m MESSAGE` and `leep land`"
+        );
+        let mut v = json!({
             "status": "conflict",
             "conflict_id": conflict_id,
             "target_ref": target_ref,
             "onto": onto.to_string(),
             "changeset": created.to_string(),
-            "conflicts": items,
-            "clean_paths": clean_paths,
-            "guidance": guidance,
+            "conflicts": report.items,
+            "clean_paths": report.clean_paths,
         });
-        let mut v = v;
+        if let Some(more) = report.limits_said(&mut v, conflicts.len(), self.report_limits, &cli) {
+            guidance = format!("{guidance} {more}");
+        }
+        v["guidance"] = json!(guidance);
         if conflicts.is_empty() {
             v["whole_stack"] = json!(true);
         } else {
             v["sides"] = json!(sides);
         }
-        let mut out = ToolOutput::json(v).with_item(super::hidden::notice(&found));
+        let found = &report.found;
+        let mut out = ToolOutput::json(v).with_item(report.notice());
         // For clients that read only `structuredContent`; not in the text,
         // which stays the report as it was.
         if let (Some(s), false) = (out.structured.as_mut(), found.is_empty()) {
-            s["hidden"] = json!(super::hidden::notice_lines(&found));
+            s["hidden"] = json!(super::hidden::notice_lines(found));
         }
         out.is_error = true;
         out.text = if conflicts.is_empty() {
@@ -1040,6 +1339,16 @@ impl Server {
     }
 }
 
+/// One side of a conflict whose text was left out: its size, and its kind
+/// when it is not a regular file; absent is `null`.
+fn side_shape(f: Option<&FileInfo>) -> Value {
+    match f {
+        None => Value::Null,
+        Some(f) if f.kind == FileKind::Regular => json!({ "size": f.size }),
+        Some(f) => json!({ "size": f.size, "kind": f.kind }),
+    }
+}
+
 /// Where to begin a conflict whose deleting side moved the file, and whose
 /// edit to carry over, as fields of its item. The names are the sides'
 /// own, chosen by whoever made them, so they stay in the data and out of
@@ -1051,14 +1360,14 @@ fn rename_fields(
     item: &mut Value,
     c: &Conflict,
     r: &ConflictRename,
-    onto: ChangesetId,
-    created: ChangesetId,
+    ours_at: ChangesetId,
+    theirs_at: ChangesetId,
     conflicted: &BTreeSet<&RepoPath>,
 ) {
     let (start, edit, side) = if c.theirs.is_none() {
-        (created, onto, "ours")
+        (theirs_at, ours_at, "ours")
     } else {
-        (onto, created, "theirs")
+        (ours_at, theirs_at, "theirs")
     };
     item["start_from"] = json!({ "path": r.to.to_string(), "rev": start.to_string() });
     item["add_edit_of"] = json!({
@@ -1073,7 +1382,13 @@ fn rename_fields(
 
 /// The rules for conflicts with `renamed`, each said once whatever the
 /// number of such conflicts, naming fields and no path.
-fn rename_guidance(conflicts: &[Conflict], conflicted: &BTreeSet<&RepoPath>) -> Option<String> {
+/// `merge`: the sides are two refs (`leep_merge`), not the ref and the
+/// agent's change.
+pub(super) fn rename_guidance(
+    conflicts: &[Conflict],
+    conflicted: &BTreeSet<&RepoPath>,
+    merge: bool,
+) -> Option<String> {
     let moved: Vec<(&Conflict, &ConflictRename)> = conflicts
         .iter()
         .filter_map(|c| Some((c, c.renamed.as_ref()?)))
@@ -1091,16 +1406,22 @@ fn rename_guidance(conflicts: &[Conflict], conflicted: &BTreeSet<&RepoPath>) -> 
          whole file.",
     ];
     if moved.iter().any(|(c, _)| c.ours.is_none()) {
-        rules.push(
+        rules.push(if merge {
+            "Where `ours` is null, `ref` moved the file: `start_from` is its new file there, \
+             and the edit to add is the one `from` made."
+        } else {
             "Where `ours` is null the ref moved the file: `start_from` is its new file at \
-             `onto`, not your old copy, and the edit to add is yours.",
-        );
+             `onto`, not your old copy, and the edit to add is yours."
+        });
     }
     if moved.iter().any(|(c, _)| c.theirs.is_none()) {
-        rules.push(
+        rules.push(if merge {
+            "Where `theirs` is null, `from` moved the file: `start_from` is its new file there, \
+             and the edit to add is the one `ref` made."
+        } else {
             "Where `theirs` is null your change moved the file: `start_from` is your own new \
-             file, read at your changeset, and the edit to add is the ref's.",
-        );
+             file, read at your changeset, and the edit to add is the ref's."
+        });
     }
     if moved.iter().any(|(_, r)| conflicted.contains(&r.to)) {
         rules.push(
@@ -1232,44 +1553,81 @@ fn differing_paths(
         .collect()
 }
 
-/// A failed land, with how to finish it safely when it may have applied: the
-/// server's timeout can cancel a land after it moved the ref.
-fn land_error(e: CliError, changeset: ChangesetId, target_ref: &str) -> ToolError {
-    // Not admitted (ADR 0060): nothing was queued, so the land certainly
-    // did not apply; the agent calls again after `retry_after`.
+/// How [`Server::land_creating_failing`] failed.
+pub(super) enum LandFailed {
+    /// The land of `sent` (the changeset last sent) failed as the server
+    /// said.
+    Land {
+        sent: ChangesetId,
+        error: Box<CliError>,
+    },
+    /// Before any land was sent, in the tool's own words.
+    Said(ToolError),
+}
+
+/// What a failed land means for the agent's next call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LandFailure {
+    /// Not admitted (ADR 0060): nothing was queued, so the land certainly
+    /// did not apply; the agent calls again after `retry_after`.
+    NotAdmitted,
+    /// Refused for review of `id`. `rejected` when a rejection stands (or
+    /// a stored review that cannot be read, which counts as one): asking
+    /// again would not help.
+    Review {
+        id: ChangesetId,
+        rejected: bool,
+    },
+    /// A timeout, a lost connection or a server error: the server's
+    /// timeout can cancel a land after it moved the ref.
+    MayHaveApplied,
+    Other,
+}
+
+/// The [`LandFailure`] of the land of `changeset`.
+pub(super) fn land_failure(e: &CliError, changeset: ChangesetId) -> LandFailure {
     if e.refused().is_some() {
-        return e.into();
+        return LandFailure::NotAdmitted;
     }
-    if needs_review(&e) {
+    if needs_review(e) {
         let id = review_refused(e.message()).unwrap_or(changeset);
-        // The server's words for a rejection, and for a stored review it
-        // cannot read (which counts as one): asking again would not help.
+        // The server's words for both.
         let m = e.message();
-        if m.contains("rejected by ") || m.contains("that cannot be read") {
-            return ToolError(format!(
-                "{}. Nothing was landed. Changeset {id} has a rejection that stands for \
-                 {target_ref}: call leep_review_status (rev \"{id}\", ref \"{target_ref}\") \
-                 for who rejected it and what to do next.",
-                super::describe(&e)
-            ));
+        let rejected = m.contains("rejected by ") || m.contains("that cannot be read");
+        return LandFailure::Review { id, rejected };
+    }
+    match e.kind() {
+        ErrorKind::Timeout | ErrorKind::Unreachable | ErrorKind::Server => {
+            LandFailure::MayHaveApplied
         }
-        return ToolError(format!(
+        _ => LandFailure::Other,
+    }
+}
+
+/// A failed land, with how to finish it safely when it may have applied.
+pub(super) fn land_error(e: CliError, changeset: ChangesetId, target_ref: &str) -> ToolError {
+    match land_failure(&e, changeset) {
+        LandFailure::NotAdmitted | LandFailure::Other => e.into(),
+        LandFailure::Review { id, rejected: true } => ToolError(format!(
+            "{}. Nothing was landed. Changeset {id} has a rejection that stands for \
+             {target_ref}: call leep_review_status (rev \"{id}\", ref \"{target_ref}\") for \
+             who rejected it and what to do next.",
+            super::describe(&e)
+        )),
+        LandFailure::Review { id, .. } => ToolError(format!(
             "{}. Nothing was landed. Changeset {id} needs a review before it can land on \
              {target_ref}: ask for one with leep_review_request (rev \"{id}\", ref \
              \"{target_ref}\"); leep_review_status shows what each path waits for. Once it is \
              approved, repeat this same call, or land it with leep_commit_and_land (changeset \
              \"{id}\", target_ref \"{target_ref}\"); neither makes a new changeset.",
             super::describe(&e)
-        ));
-    }
-    match e.kind() {
-        ErrorKind::Timeout | ErrorKind::Unreachable | ErrorKind::Server => ToolError(format!(
+        )),
+        LandFailure::MayHaveApplied => ToolError(format!(
             "{}. The land of changeset {changeset} may have applied. Call \
              leep_commit_and_land again with changeset: \"{changeset}\" (or the same \
              request_id) to finish it; a changeset that already landed is not landed twice.",
             super::describe(&e)
         )),
-        _ => e.into(),
     }
 }
 

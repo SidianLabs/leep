@@ -92,10 +92,20 @@ ref defaults to `main`, so the ref goes on each call):
    then `force: true` or change the work (below).
 4. `leep_overlaps` and `leep_notes` while working; `leep_note_add` for a
    trap or a decision the next agent on the file should know.
-5. `leep_checks_status` with `ref` and `rev` the review ref, then
-   `leep_review_request` with `rev` the landed id, `ref` the ref it is
+5. When `main` moved and the review should see the change against it,
+   `leep_merge` with `ref` the review ref (`from` is `main`): a clean
+   merge lands on the review ref; a conflict is resolved with
+   `leep_resolve_and_land` (below, "Merging into a review ref").
+6. `leep_checks_status` with `ref` and `rev` the review ref, then
+   `leep_review_request` with `rev` the review ref, `ref` the ref it is
    meant for and `reviewers`; `leep_review_inbox` shows requests waiting
    for this agent.
+7. Once the checks pass and the review is approved, `leep_land_squash`
+   with `ref` the review ref and a `message`: it lands the review ref on
+   `main` as one changeset with exactly the review ref's tree (below,
+   "Landing a review ref as one changeset"). When `main` has moved, the
+   server rebases it and the answer says so first; with `exact: true`
+   it refuses instead, and step 5 comes again.
 
 **A land ends the session.** Once a land puts the session's newest
 commit on its ref, the session is `landed`: other agents stop seeing its
@@ -144,6 +154,8 @@ moves") from the CLI. `leep_reflog` shows the moves.
 | `leep_provenance` | `rev?`, `path?`, `limit?` (changesets scanned, default 1000, max 10000), `top?` (rows per group, default 10, max 100) | per agent model and session, and per human author: changesets, distinct files touched, first and last timestamps; `agent_changesets` / `human_changesets` totals, `*_omitted` counts past `top`, `scanned` and `truncated` |
 | `leep_commit_and_land` | `message`, `changes[]`, `base?`, `target_ref?`, `create_ref?`, `prompt?`, `tests?`, `request_id?`, `force?`; or `changeset` (with `force?`) alone | landed id, a conflict report, or `stopped` by the pre-flight check (below) |
 | `leep_resolve_and_land` | `conflict_id` (or `onto`), `resolutions[]` (`{path, content}` or `{path, delete: true}`, `executable?`), `message?`, `force?` | finishes a conflict report sending only the conflicting files; same result shape as `leep_commit_and_land`, pre-flight check included |
+| `leep_merge` | `ref`, `from?` (default `main`), `message?`, `request_id?` | brings `from` into the review ref `ref` on the server: `merged` (a merge of both heads, landed on `ref`), `fast_forward`, `unchanged`, or a conflict report that `leep_resolve_and_land` finishes as a merge |
+| `leep_land_squash` | `ref`, `message`, `target_ref?` (default `main`), `exact?`, `request_id?` | lands the review ref on the target as one changeset with exactly its tree: `landed` (with `rebased`), `nothing_to_land`, `landed_earlier` (an earlier call's land), or a refusal or conflict that names the way on |
 | `leep_session_start` | `title`, `approach?`, `task_key?`, `scope?[]`, `claims?[]`, `target_ref?`, `base?` | declares (or updates) this agent's session (ADR 0095); a field left out keeps its declared value (`target_ref` is `main` for a new session), so calling it again after a land revives the session as it was: `session`, `created`, `agent_session` (the key; one is made when `LEEP_AGENT_SESSION` is unset, and later commits record it) and `others_nearby`, the other live sessions on or near the scope and claims |
 | `leep_who` | `path?`, `task_key?`, `principal?`, `all?`, `limit?` (default 20, max 200) | the sessions working on, above or below `path` (or of a task key or principal), newest first, each with principal, agent session, state (`active`, `idle`; with `all` also `landed`, `abandoned`, `expired`), scope, claims and touched paths |
 | `leep_overlaps` | – | everything overlapping this agent's session now, highest level first (ADR 0096): `{session, overlaps: [Notice]}`; an error before `leep_session_start` or a commit |
@@ -302,7 +314,9 @@ and the direction marks are kept as ordinary text.
 When `leep_read_file`, `leep_diff` or `leep_blame` return text that holds
 any of them, or a conflict report from `leep_commit_and_land` or
 `leep_resolve_and_land` does in a side or in `merged_with_markers`, the
-result has a second content item after the text. It is a note, never part
+result has a second content item after the text. For a conflict report it
+covers only the text returned: when some was left out (`text_left_out`) it
+ends saying so, and `leep_read_file` of a side gives that side's own note. It is a note, never part
 of the text, and the text itself is unchanged; a truncation note that is
 inside the text today stays there. Words like the note's inside the text
 belong to the file. The note names each line in the file's own numbering
@@ -340,7 +354,21 @@ On a ref that requires review (ADR 0011), `leep_commit_and_land` fails with
 `changeset X needs review: path P needs approval from one of [...]` unless
 every path is approved by its owners or by an auto rule; nothing lands, and
 the error names the changeset, `leep_review_request` to ask for a review of it,
-and `leep_commit_and_land` with `changeset` to land it once approved. Repeating
+and `leep_commit_and_land` with `changeset` to land it once approved. When the
+land would also conflict, on a server that lists `land-check-conflicts-first`
+(asked once, within 8 seconds), the error says to fix the conflicts first
+and to ask for a review only then. How depends on the changeset: one that
+`leep_commit_and_land` or `leep_resolve_and_land` made in that call, or
+remembers from an earlier one, is made again with `base` set to the head the
+error names and all files; a merge `leep_merge` made is merged again with
+`leep_merge`, keeping both parents; a changeset only named (`changeset`
+alone) needs its author to bring the target in first. The refusal names the
+first thing that holds the land back; more may follow. The changeset, the
+ref, the head, up to 50 conflicting paths (`conflicting_count` has them
+all) and the server's refusal are in a JSON object at the end of the error,
+as data; a path holding characters most viewers do not show is listed in
+the note after it, as for a conflict report. A check that was sent and
+failed or got no answer in time adds one sentence saying so. Repeating
 the same call once it is approved lands it too: the MCP server remembers a
 changeset refused for review (the 64 newest, until it lands through this MCP
 server), and a call that gives the same changes, message, metadata and `base`
@@ -367,6 +395,123 @@ rejected changeset; the reviewer who rejected it can withdraw the rejection
 or approve later. Otherwise change the code, land it, and ask for a review
 of the new changeset. Approving needs a human or CI token: an agent with a `read`
 token cannot review, and an agent should not approve its own change.
+
+### Merging into a review ref: `leep_merge`
+
+`leep_merge` does what `leep merge main` followed by `leep land --ref
+REF` does, with no working copy. It reads the heads of `ref` and `from`,
+asks the server to merge them (`POST /v1/merge`), and lands the merge on
+`ref`. The merge has two parents, the review ref's head first, so the
+review ref's own changes stay the agent's and what came in from `from`
+stays others': nothing is copied in as the agent's work. When `ref` is
+below `from` it moves up to it (`fast_forward`), by a ref update that
+expects the head it read, never by a land, which would copy `from`'s
+changesets onto a ref that moved meanwhile; the server applies the ref's
+land policy and path scopes to that update as to a land. When `ref`
+already holds `from` nothing changes (`unchanged`). A clean merge and a
+fast-forward have no pre-flight check: everything in them came from the
+two heads, and nothing was written by the agent.
+
+A conflict lands nothing and answers a report shaped like
+`leep_commit_and_land`'s (`NOT MERGED` first), where `ours` is `ref` and
+`theirs` is `from`; conflicts over a moved file carry `start_from` and
+`add_edit_of` as there, and it is bounded as that report is. At most 200
+`clean_paths` are listed, the first in path order, with `clean_count` and a
+sentence in the guidance when there are more. `leep_resolve_and_land` with the
+report's `conflict_id` makes the merge of the same two heads with the
+resolutions and lands it; its pre-flight check looks only at the paths
+the agent resolved or added, not at what came in from `from`, so other
+agents' work on files `main` changed does not stop it. After an MCP
+server restart the conflict is not remembered: `leep_merge` again with
+the same arguments gives the same report and `conflict_id`.
+
+If the review ref moves between the merge and its land, the land refuses
+to replay a merge rather than flatten it: `leep_merge` reads the ref again
+and makes the merge on its new head, up to three times, and says so in
+`note`; a resolution whose ref moved since its report is refused, and
+`leep_merge` is called again. When the answer to a land is lost, the
+merge is looked for in the ref's history: there, it is `merged`; when
+the ref cannot be read, the answer says the outcome is not known, and
+the same call is safe to repeat. A `request_id` names one merge: used
+again for a merge of a newer `from`, the call merges nothing and says
+so. Where `ref` needs review, a merge refused for review is remembered
+while both heads stay the same, and the same call lands it once it is
+approved, as `leep_commit_and_land` does.
+
+`ref` may not be `main`: work reaches `main` by a land. Neither `ref` nor
+`from` may be a private review ref (a name under `private/`, ADR 0130):
+those are refused by name before anything is made, since a merge would
+copy their work to a ref others can read.
+
+### Landing a review ref as one changeset: `leep_land_squash`
+
+`leep_land_squash` does what `leep land --squash --ref TARGET` does on the
+review ref, with no working copy, and makes the same changeset: it uses
+the CLI's own plan of the squash (`leep_cli::commands::squash_plan`),
+which reads only the server. The squash is made from the server's diff
+between the review ref's head and where the review ref left the target,
+with that place as its parent, so it holds the review ref's own changes
+and nothing of what came in from the target; it keeps the branch's
+`Co-Authored-By` trailers, and is stored with the claim that it holds the
+review ref's head (ADR 0129). The same refusals apply as in the CLI: a
+review ref that shares no history with the target, one the target already
+holds (`nothing_to_land`), one that merged the target in a way its own
+changes cannot be told apart, and one whose earlier squash the target
+holds in part. Only a refusal that a merge resolves sends the agent to
+`leep_merge`. Where the target holds part of the review ref as a squash,
+the answer also says what a merge risks: it merges against the older
+base, so it can bring back what the review ref's later commits undid of
+that part, and those files must be checked after it. The CLI's way on
+there, a copy of the commits onto a new ref, needs a working copy.
+
+`exact` is false by default, as in the CLI: when the target has moved
+since the review ref left it, the server rebases the squash, and the
+answer's first line says `LANDED, REBASED` with the target's new head;
+the landed files are then not the ones the checks ran on. `exact: true`
+refuses instead, but only for a move before the call looks: until the
+server checks the expected head itself, a move between the look and the
+land is still rebased, and the first line then says `LANDED, REBASED
+although exact`. A conflict lands nothing; the answer's words give only
+the number of paths, which are in `conflicts` (at most 50, with
+`conflict_count`). `leep_merge` brings the target into the review ref,
+and the squash is tried again after the checks.
+
+A squash refused for review that would also conflict, on a server that
+lists `land-check-conflicts-first`, says the conflict first (ADR 0060,
+amendment of 2026-12-27): `leep_merge` (ref the review ref, from the
+target) lands the merge on the review ref, then the checks and
+`leep_land_squash` again, and only then a review of the review ref, since
+one asked for now would not cover the fix. Where the target holds part of
+the review ref as a squash, that warning is kept in the way on. The paths
+and the refusal are in the JSON object at the end, as for
+`leep_commit_and_land`.
+
+A squash lands under a request id made from the review ref's head and
+the target (or the `request_id` given), so after a lost answer the way on
+is to repeat the same call: it lands at most once. The status is
+`landed_earlier`, with that land, in two cases; either way this call
+landed nothing, and the target has changed or undone the review ref's
+files since. One: the land answered with a changeset that the target's
+head, as this call read it before the land, already held (two calls with
+one request at the same moment both answer `landed`, which is right). A
+new `request_id` then lands the work again, if that is wanted. Two: the
+target holds the whole review ref as an earlier squash, and the plan
+refuses; a new `request_id` is refused the same way, and the way to bring
+the files back is to commit them again on the target's head with
+`leep_commit_and_land` on a review ref. When a check after a land cannot
+be made (whether an earlier call landed it, or whether an earlier squash
+under the same request holds the review ref), the answer is still
+`landed`, and `unchecked` says what was not checked.
+
+Where the target needs review, a refusal names the squash and sends the
+agent to a review request for the review ref (`leep_review_request`,
+`rev` the review ref, `ref` the target). An approval of the review ref
+holds for its squash when every changeset of the review ref is approved
+for the target (`leep review approve` of the request approves them all);
+then the same call lands the squash that was refused, and makes no new
+one, while this MCP server runs; after a restart it makes a new squash,
+which lands on the same approvals. Private
+review refs are refused by name, as `ref` or `target_ref`.
 
 ### Writing: `leep_commit_and_land`
 
@@ -533,8 +678,49 @@ On overlapping edits nothing lands, `main` is unchanged, and the result
   finish ([ADR 0147](adr/0147-conflicts-name-where-a-deleted-file-went.md));
 - `sides`: which side is which, in words (the first line of the text says it
   too);
-- `clean_paths`: paths that merged cleanly;
+- `clean_paths`: paths that merged cleanly, the first 200 in path order;
+  when there are more, `clean_count` gives the total and the guidance says
+  the list is cut (as `leep_merge`'s report has them). All of them are
+  kept;
 - `guidance`.
+
+A report is bounded, so an agent's context does not pay for every
+conflicting file in full. Each side's text is cut at 64 KiB (`truncated`),
+and the conflicts with their text at 128 KiB, counted as they are sent:
+escaping can make text up to six times as long, so a conflict is first
+checked by its sides' sizes (sides that cannot fit are not read) and then
+by its serialised length. The first conflict, in the report's order,
+always has its text, whatever it costs, so a single large conflict stays
+whole. After it, conflicts are given their text in order while it fits;
+one whose text does not fit is still named, with `text_left_out: true` and
+its sides' `size` (and `kind` when not a regular file), and without
+`merged_with_markers`. The report then has `conflict_count` and
+`read_sides` (`tool: "leep_read_file"` and the `ours`, `theirs` and `base`
+revisions; `base` null when the merge base could not be read, which
+`leep_merge_base` of the other two gives): `leep_read_file` with that rev
+and the conflict's `path` reads each side. Where such a conflict has
+`start_from`, the side that is null moved the file, and the guidance says
+to read its new file at `start_from.path` and `start_from.rev`, and the
+other side's edit at `add_edit_of`. At most 1,000 conflicting paths
+are named, the first in path order, and `conflicts_not_named` counts the
+rest. `leep_resolve_and_land` then refuses, landing nothing, and names in
+path order up to 1,000 paths that still have no resolution, with their
+sides' sizes, or where a side moved the file (`ours moved to PATH`, the
+path escaped as the conflict's is), and the count of the rest; called
+again with every resolution so far plus those, it lands or names the next
+ones. Past the limit the guidance also says that a change with so many
+conflicts is better split, or merged with the CLI in a working copy
+(`leep init DIR`, `leep switch REF`, `leep merge CHANGESET`, resolve,
+`leep commit`, `leep land`). A report with at most 200 clean paths whose
+conflicts all fit is as it was before the limits. The bound is on the
+report's text; `structuredContent` repeats the same data, so the whole
+answer is about twice as long. Measured with files of 200 lines (8 KiB)
+changed on one line by each side, the report's text is 44,034 bytes for 1
+conflict (as before), 133,559 for 20 (859,269 before) and 236,281 for
+500 (21,957,829 before); with files of 1,500 lines (60 KiB) it is 282,340
+for 1 (as before), 287,323 for 20 (5,631,699 before) and 390,045 for
+500 (141,672,419 before). A conflict named without its text takes about
+215 bytes.
 
 The agent resolves each conflict itself and calls `leep_resolve_and_land`
 with the `conflict_id` and `resolutions`: the full resolved content (or

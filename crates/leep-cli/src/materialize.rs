@@ -14,7 +14,7 @@ use leep_core::{ChangesetId, FileKind, Hash};
 
 use crate::cache::Cache;
 use crate::client::{jittered, seconds, Client};
-use crate::commands::Ctx;
+use crate::commands::{Ctx, Remote};
 use crate::error::{naming_discarded, CliError, ErrorKind, Result, WriteTo};
 use crate::fmt::short;
 use crate::snapshot::{for_each_parallel_stoppable, jobs_from_env};
@@ -342,6 +342,15 @@ fn run(
     if !force {
         ctx.refuse_overlaying()?;
     }
+    let dropped = match force {
+        true => ctx
+            .wc
+            .state
+            .overlaying
+            .as_ref()
+            .and_then(|o| o.resume.clone()),
+        false => None,
+    };
     clear_tmp(&ctx.wc.root);
     let resuming = ctx.wc.state.materializing == Some(target);
     let stale: Vec<String> = ctx
@@ -799,6 +808,14 @@ fn run(
     ctx.wc.state.materializing = None;
     ctx.wc.state.overlaying = None;
     ctx.wc.state.base = Some(target);
+    if let Some(r) = dropped {
+        eprintln!(
+            "note: dropped the record of the `leep {}` that was cut off; your uncommitted \
+             changes as they were before it are on the server as snapshot {} while the \
+             server keeps it (`leep restore --source {} PATH`)",
+            r.by, r.snapshot, r.snapshot
+        );
+    }
     Ok(stats)
 }
 
@@ -1615,6 +1632,18 @@ pub mod test_hook {
         }
     }
 
+    /// For the tests, in debug builds only: wait for a line on stdin at
+    /// `point` when `LEEP_DEBUG_WAIT_AT` names it.
+    pub(crate) fn wait_at(point: &str) {
+        if cfg!(debug_assertions)
+            && std::env::var("LEEP_DEBUG_WAIT_AT").ok().as_deref() == Some(point)
+        {
+            eprintln!("leep: waiting at {point}");
+            let mut line = String::new();
+            let _ = std::io::stdin().read_line(&mut line);
+        }
+    }
+
     pub(crate) fn before_write(path: &str) {
         // For the crash tests, in debug builds only: wait to be killed
         // just before `LEEP_DEBUG_PAUSE_BEFORE_WRITE` is written.
@@ -1832,11 +1861,11 @@ impl Outage {
 /// written: in batches where the server can (ADR 0111), the rest one by one
 /// in parallel, with the progress line a checkout shows. A failure leaves
 /// the working copy untouched.
-pub(crate) fn download(ctx: &Ctx, blobs: impl IntoIterator<Item = (Hash, u64)>) -> Result<()> {
+pub(crate) fn download(r: &Remote, blobs: impl IntoIterator<Item = (Hash, u64)>) -> Result<()> {
     let mut seen = HashSet::new();
     let missing: Vec<(Hash, u64)> = blobs
         .into_iter()
-        .filter(|(h, _)| seen.insert(*h) && !ctx.cache.has(h))
+        .filter(|(h, _)| seen.insert(*h) && !r.cache.has(h))
         .collect();
     if missing.is_empty() {
         return Ok(());
@@ -1846,9 +1875,9 @@ pub(crate) fn download(ctx: &Ctx, blobs: impl IntoIterator<Item = (Hash, u64)>) 
         missing.len(),
         std::io::stderr().is_terminal(),
     );
-    ctx.cache
-        .prefetch(&ctx.client, missing.iter().copied(), &|| downloads.bump());
-    fetch_all(ctx, missing, &|| downloads.bump())
+    r.cache
+        .prefetch(r.client, missing.iter().copied(), &|| downloads.bump());
+    fetch_into(r.cache, r.client, missing, &|| downloads.bump())
 }
 
 /// Bring every blob of `blobs` (hash and size) into the cache, verified,

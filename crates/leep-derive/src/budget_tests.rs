@@ -63,14 +63,15 @@ const BUDGETS: &[Limit] = &[
     Limit::fixed("land batch", "blob calls", 6),
     Limit::fixed("land batch", "land lane in flight", 4),
     // A land onto a head with k copies of other changes in its scan window.
-    // Cold (a new process): the scan reads each copy's row, one call each as
-    // no generation is cached, then one batched read of their originals'
-    // rows. Warm, with 1,024 copies: the prefetch reads the window's rows in
-    // one call and the walk its originals' in one more (main before ADR 0129:
-    // 19 calls, 2 of them rows); no changeset is read but those the land
-    // itself reads. Both include the copy's squash-of-v1 read (ADR 0129).
-    Limit::linear("land among copies", "cold meta calls", 39, 1),
-    Limit::linear("land among copies", "cold rebased-origin calls", 1, 1),
+    // Cold (a new process): the window reads the line ahead in batches that
+    // grow, then its rows in one call and their originals' in one more
+    // (ADR 0152; one call per copy before). Warm, with 1,024 copies: the
+    // prefetch reads the window's rows in one call and the walk its
+    // originals' in one more (main before ADR 0129: 19 calls, 2 of them
+    // rows); no changeset is read but those the land itself reads. Both
+    // include the copy's squash-of-v1 read (ADR 0129).
+    Limit::fixed("land among copies", "cold meta calls", 40),
+    Limit::fixed("land among copies", "cold rebased-origin calls", 3),
     Limit::fixed("land among copies", "warm meta calls", 21),
     Limit::fixed("land among copies", "warm rebased-origin calls", 3),
     Limit::fixed("land among copies", "warm changesets read", 4),

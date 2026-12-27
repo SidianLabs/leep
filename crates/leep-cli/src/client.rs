@@ -1633,6 +1633,18 @@ impl Client {
         Ok(missing)
     }
 
+    /// [`Client::missing_blobs`] for a few hashes, asked once within
+    /// `limit`: for a question whose answer is optional, where waiting
+    /// for the usual timeout or trying again would only hold the command.
+    pub fn missing_blobs_once(&self, hashes: Vec<Hash>, limit: Duration) -> Result<Vec<Hash>> {
+        let req = self
+            .http
+            .post(self.url("/v1/blobs/missing"))
+            .json(&MissingBlobsRequest { hashes });
+        let r: MissingBlobsResponse = self.json_once(req, limit)?;
+        Ok(r.missing)
+    }
+
     /// Store `cs`, naming the client's target ref (if set) as where the
     /// work is meant to land.
     pub fn create_changeset(&self, cs: &Changeset) -> Result<ChangesetId> {
@@ -2863,6 +2875,7 @@ impl Client {
             moved: r.moved,
             skipped: r.skipped,
             raw_skipped,
+            refused: r.refused,
         })
     }
 
@@ -3012,6 +3025,8 @@ pub struct LandReply {
     /// `skipped` as it came, for `--json`: a reason this client does not
     /// know is passed on unchanged.
     pub raw_skipped: Option<serde_json::Value>,
+    /// A land check's refusal beside its conflicts (`conflicts_first`).
+    pub refused: Option<LandCheckRefused>,
 }
 
 /// What became of one [`Client::put_blob_batch`].
