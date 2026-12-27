@@ -17,6 +17,10 @@ const REG: FileKind = FileKind::Regular;
 /// Runs `leep` with none of the caller's `LEEP_*` settings, with the
 /// cache it is given: a fresh one makes a command download what it reads.
 fn leep(dir: &Path, cache: &Path, env: &[(&str, &str)], args: &[&str]) -> Output {
+    leep_cmd(dir, cache, env, args).output().unwrap()
+}
+
+fn leep_cmd(dir: &Path, cache: &Path, env: &[(&str, &str)], args: &[&str]) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_leep"));
     for (k, _) in std::env::vars() {
         if k.starts_with("LEEP_") {
@@ -30,8 +34,9 @@ fn leep(dir: &Path, cache: &Path, env: &[(&str, &str)], args: &[&str]) -> Output
         .env("NO_COLOR", "1")
         .envs(env.iter().copied())
         .args(args)
-        .output()
-        .unwrap()
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    c
 }
 
 fn text(b: &[u8]) -> String {
@@ -170,7 +175,11 @@ fn a_diff_of_many_files_waits_one_outage_in_all() {
     let out = leep(
         wc.path(),
         fresh.path(),
-        &[("LEEP_DEBUG_OUTAGE_MS", "1500")],
+        // One at a time: twelve clocks would then wait one after another.
+        &[
+            ("LEEP_DEBUG_OUTAGE_MS", "1500"),
+            ("LEEP_DOWNLOAD_JOBS", "1"),
+        ],
         &["diff", "main", "other"],
     );
     let took = started.elapsed();
@@ -184,4 +193,40 @@ fn a_diff_of_many_files_waits_one_outage_in_all() {
     assert!(took >= limit, "it waited the outage out: {took:?}");
     // A wait per file would take twelve limits; a loaded runner may be slow.
     assert!(took < limit * 12, "one wait, not one per file: {took:?}");
+}
+
+/// A diff of the working copy reads the disk and the state under the
+/// working copy's lock and gives it up before it downloads: while it waits
+/// out an outage, a command that writes there goes ahead at once.
+#[test]
+fn a_working_copy_diff_waits_out_an_outage_without_the_lock() {
+    let mock = Mock::start();
+    let own = tempfile::tempdir().unwrap();
+    let wc = setup(&mock, own.path());
+    mock.data.lock().unwrap().gateway = Some(Gateway::BlobsPage(GatewayPage::json(
+        502,
+        r#"{"message":"Bad Gateway"}"#,
+    )));
+    let fresh = tempfile::tempdir().unwrap();
+    let diff = leep_cmd(
+        wc.path(),
+        fresh.path(),
+        &[("LEEP_DEBUG_OUTAGE_MS", "4000")],
+        &["diff"],
+    )
+    .spawn()
+    .unwrap();
+    // The diff is waiting for the server by now.
+    std::thread::sleep(Duration::from_millis(1500));
+    let out = leep(
+        wc.path(),
+        own.path(),
+        &[("LEEP_LOCK_WAIT", "0")],
+        &["config", "author", "Other <o@example.com>"],
+    );
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let d = diff.wait_with_output().unwrap();
+    let err = text(&d.stderr);
+    assert_eq!(d.status.code(), Some(3), "{err}");
+    assert!(err.contains("the server did not answer for 4s"), "{err}");
 }

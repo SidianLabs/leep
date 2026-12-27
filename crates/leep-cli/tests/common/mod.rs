@@ -2747,6 +2747,8 @@ pub enum Gateway {
     /// Answer `GET /v1/blobs/{hash}` with this page and pass the rest on,
     /// as a proxy that routes only some paths.
     BlobsPage(GatewayPage),
+    /// Answer `POST /v1/blobs/missing` with this page and pass the rest on.
+    MissingPage(GatewayPage),
     /// Pass requests on; carry out the next `POST /v1/land` but answer it
     /// with this page, and every request after it (the server stopped
     /// right after the land).
@@ -2888,6 +2890,13 @@ async fn gateway(
             gateway_page(&p, id)
         }
         Some(Gateway::BlobsPage(_)) => next.run(req).await,
+        Some(Gateway::MissingPage(p))
+            if req.method() == axum::http::Method::POST
+                && req.uri().path() == "/v1/blobs/missing" =>
+        {
+            gateway_page(&p, id)
+        }
+        Some(Gateway::MissingPage(_)) => next.run(req).await,
         Some(Gateway::ReadyNotRouted(p)) if req.uri().path() == "/v1/ready" => gateway_page(&p, id),
         Some(Gateway::ReadyNotRouted(_)) => next.run(req).await,
         Some(Gateway::LandPage(p)) if land => gateway_page(&p, id),
