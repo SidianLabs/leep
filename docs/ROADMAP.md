@@ -223,6 +223,9 @@ upgrade it from the docs alone.
     (`leep private`; the stopgap in ADR 0130)
   - [ ] Private review refs (proposed:
     [ADR 0130](adr/0130-private-review-refs.md))
+- [ ] A conflict report from `leep-mcp` bounded in size: each side's text
+  is capped at 64 KiB, but the number of conflicts is not, so a moved
+  folder can make an answer of many megabytes
 - [x] An index from a changeset to its reviewers
   ([ADR 0128](adr/0128-index-from-a-changeset-to-its-reviewers.md);
   `leep-server index-reviews`)
