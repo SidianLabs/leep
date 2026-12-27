@@ -30,6 +30,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use leep_core::api::*;
+use leep_core::check::PROMOTION_ONLY_MARKER;
+use leep_core::refname::MISSING_REF_MARKER;
+use leep_core::review::NEEDS_REVIEW_MARKER;
+use leep_core::signature::NOT_SIGNED_MARKER;
 use leep_core::{Changeset, ChangesetId, FileKind, Hash};
 use reqwest::blocking::{Client as Http, RequestBuilder, Response};
 use reqwest::header::{
@@ -3106,9 +3110,9 @@ impl Client {
     ///
     /// An error after an attempt that may have reached the server, and that
     /// says nothing of it (a refusal to admit, a 429, a 401 or a 403, all
-    /// given before the land id is looked up, or an answer from in front of
-    /// the server), is [`Delivery::Lost`]: the land may have been carried
-    /// out.
+    /// given before the land id is looked up), is [`Delivery::Lost`]: the
+    /// land may have been carried out. So is any answer from in front of the
+    /// server, whatever its status (`from_in_front`).
     pub fn land_resending(&self, req: &LandRequest) -> Result<LandResponse> {
         self.land_resending_after(req, false)
     }
@@ -3135,13 +3139,17 @@ impl Client {
         let mut resends = 0;
         let mut waited = Duration::ZERO;
         loop {
-            let r = self.land_reply(req);
+            let r = self.land_reply(req).map_err(|e| match e.delivery() {
+                Delivery::Foreign => from_in_front(e),
+                _ => e,
+            });
             // Whether this run's earlier attempts may have reached the server
             // decides what a last error that says nothing of it means.
             let sent_before = maybe_sent;
             if let Err(e) = &r {
                 maybe_sent |= match e.delivery() {
                     Delivery::NotSent => false,
+                    // Only a refusal for good keeps this one.
                     Delivery::Foreign => e.is_retryable(),
                     _ => e.refused().is_none(),
                 };
@@ -3290,6 +3298,42 @@ pub enum BatchPut {
     /// The server or something before it refused the path or the body's
     /// size, with this status: send the blobs one at a time.
     Refused(u16),
+}
+
+/// `e`, an answer to a land that no `Leep-` header shows to be the
+/// server's. Something in front of it can answer after it passed the land
+/// on: nginx answers a request it got no answer to with the 404 of its
+/// missing error page, say. So the land is lost, and `e` says who answered
+/// where its message does not, as a login page there reads like the
+/// server's own refusal. An older server's refusal of the land is known by
+/// its reason, and stays what it is.
+fn from_in_front(e: CliError) -> CliError {
+    const FRONT: &str = "something in front of the Leep server, not from Leep";
+    let refused = [
+        (error_code::NEEDS_REVIEW, NEEDS_REVIEW_MARKER),
+        (error_code::NOT_SIGNED, NOT_SIGNED_MARKER),
+        (error_code::PROMOTION_ONLY, PROMOTION_ONLY_MARKER),
+        (error_code::REF_MISSING, MISSING_REF_MARKER),
+    ];
+    if e.from_leep()
+        && refused
+            .iter()
+            .any(|(code, marker)| e.is_server(code, marker))
+    {
+        return e;
+    }
+    let who = if e.from_leep() {
+        "an older Leep server or something in front of it"
+    } else {
+        FRONT
+    };
+    let e = e.with_delivery(Delivery::Lost);
+    match e.http_status() {
+        Some(status) if !e.message().contains(FRONT) => {
+            e.map_message(|m| format!("{m} (HTTP {status} from {who})"))
+        }
+        _ => e,
+    }
 }
 
 /// `e`, met before the request was sent.
@@ -4407,7 +4451,6 @@ mod tests {
     /// exit 1 and `land`'s hint, keyed on code and marker, still applies.
     #[test]
     fn a_policy_422_is_a_user_error_with_its_code() {
-        use leep_core::review::NEEDS_REVIEW_MARKER;
         let c = "c".repeat(64);
         let req = LandRequest {
             changeset: c.parse().unwrap(),
@@ -5736,11 +5779,11 @@ mod tests {
         }
     }
 
-    /// A gateway that refuses a resend says nothing of the attempt before
-    /// it, which may have reached the server: the land stays lost. A
-    /// refusal of the first attempt is only the gateway's.
+    /// A gateway's answer to a land leaves it lost, whatever its status and
+    /// also for the first attempt: it may have passed the land on before.
+    /// One that asks for a login says that it was not Leep that did.
     #[test]
-    fn a_gateways_refusal_after_a_lost_attempt_leaves_the_land_lost() {
+    fn a_gateways_answer_leaves_the_land_lost() {
         let req = land_request(true);
         let gateway = |status: &str| reply(status, NO_ECHO, r#"{"error":"sign in"}"#);
         let (url, seen) = body_stub(vec![gateway("502 Bad Gateway"), gateway("403 Forbidden")]);
@@ -5749,9 +5792,29 @@ mod tests {
         assert_eq!(seen.lock().unwrap().len(), 2);
         assert_eq!(e.delivery(), Delivery::Lost, "{e:?}");
 
-        let (url, _) = body_stub(vec![gateway("403 Forbidden")]);
-        let e = Client::new(&url).land_resending(&req).unwrap_err();
-        assert_eq!(e.delivery(), Delivery::Foreign, "{e:?}");
+        for (status, login) in [
+            ("401 Unauthorized", true),
+            ("403 Forbidden", true),
+            ("404 Not Found", false),
+            ("405 Method Not Allowed", false),
+            ("413 Content Too Large", false),
+            ("422 Unprocessable Content", false),
+            ("429 Too Many Requests", false),
+        ] {
+            let (url, seen) = body_stub(vec![gateway(status)]);
+            let e = Client::with_token(&url, Some("t"))
+                .land_resending(&req)
+                .unwrap_err();
+            assert_eq!(seen.lock().unwrap().len(), 1, "{status}: sent once");
+            assert_eq!(e.delivery(), Delivery::Lost, "{status}: {e:?}");
+            let text = e.to_string();
+            assert!(text.contains(&status[..3]), "{status}: {text}");
+            assert!(
+                text.contains("something in front of the Leep server"),
+                "{status}: {text}"
+            );
+            assert_eq!(e.kind() == ErrorKind::Auth, login, "{status}: {e:?}");
+        }
         let (url, _) = body_stub(vec![reply(
             "403 Forbidden",
             "leep-version: 0.0.1\r\n",
@@ -5765,6 +5828,34 @@ mod tests {
         // the land, which stays lost.
         let echoing_gateway = reply("403 Forbidden", "", r#"{"error":"sign in"}"#);
         let (url, seen) = body_stub(vec![gateway("504 Gateway Timeout"), echoing_gateway]);
+        let (client, _) = recording(Client::new(&url));
+        let e = client.land_resending(&req).unwrap_err();
+        assert_eq!(seen.lock().unwrap().len(), 2);
+        assert_eq!(e.delivery(), Delivery::Lost, "{e:?}");
+    }
+
+    /// An answer without a `Leep-` header that echoes the request id and
+    /// names Leep's own reason is an older server's refusal, not a
+    /// gateway's: on its own nothing landed. After an attempt that may have
+    /// reached the server it says nothing of that one, and the land is lost.
+    #[test]
+    fn an_older_servers_refusal_is_final_only_on_a_first_try() {
+        let req = land_request(true);
+        let refusal = || {
+            reply(
+                "422 Unprocessable Entity",
+                "",
+                r#"{"error":"changeset c needs review: path a needs approval"}"#,
+            )
+        };
+        let (url, seen) = body_stub(vec![refusal()]);
+        let e = Client::new(&url).land_resending(&req).unwrap_err();
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        assert_eq!(e.delivery(), Delivery::Foreign, "{e:?}");
+        assert!(!e.to_string().contains("in front of"), "{e}");
+
+        let lost = reply("502 Bad Gateway", NO_ECHO, "");
+        let (url, seen) = body_stub(vec![lost, refusal()]);
         let (client, _) = recording(Client::new(&url));
         let e = client.land_resending(&req).unwrap_err();
         assert_eq!(seen.lock().unwrap().len(), 2);

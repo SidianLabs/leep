@@ -530,7 +530,9 @@ applied and how to finish it: with a `request_id`, by the same call again,
 which lands its changes once or answers `already_landed` with the paths that
 differ. It names a changeset, with its `target_ref`, only when that holds this
 call's own changes, not those of an earlier call of the request. That holds for every land
-without a final answer (a 409 is not one: it speaks for one attempt only), and
+without a final answer (a 409 is not one: it speaks for one attempt only; nor
+is any answer from a gateway, a login page included, which can come after it
+passed the land on: the error says what the gateway answered), and
 for later calls that finish it, until one learns what became of it. A call
 with that `changeset` goes on under the land id of the request that made it,
 and lands it on the ref that request named unless it names one.

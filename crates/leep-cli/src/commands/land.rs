@@ -1003,12 +1003,13 @@ pub(super) fn land_creating(
 }
 
 /// Whether a failed land may have been carried out: an error that sending
-/// again can change, an answer that came but could not be read, or one
-/// after an attempt that may have reached the server. When the id was
-/// `kept` from an earlier run, also any error that is not leep-server's
-/// own answer (a gateway's login page, a refused connection): only the
-/// server can say what came of that run's land. A new id may go on such
-/// an error, as this run's land did not reach the server.
+/// again can change, an answer that came but could not be read, one after
+/// an attempt that may have reached the server, or any answer to the land
+/// from something in front of the server. When the id was `kept` from an
+/// earlier run, also any error that is not leep-server's own answer (a
+/// refused connection, a gateway's page to a read before the land): only
+/// the server can say what came of that run's land. A new id may go on
+/// such an error, as this run's land did not reach the server.
 fn outcome_unknown(e: &CliError, kept: bool) -> bool {
     match e.delivery() {
         Delivery::Unreadable | Delivery::Lost => true,
@@ -1028,10 +1029,13 @@ fn outcome_unknown(e: &CliError, kept: bool) -> bool {
 /// working copy, or a new base, has no such id. A squash is sent again by
 /// `leep land --squash` from its branch, which resends the squash it made.
 /// An id `kept` from an earlier run that this run's error keeps (something
-/// in front of the server refused it) says so too, beside the error's own
-/// hint. A final 409 is no lost answer, but it answers one try alone: a
-/// server that gave up on the one coordinating the ref may have forwarded
-/// the land before (ADR 0059), so it says that and how to finish it.
+/// in front of the server refused it) says so too, and an answer that is
+/// not worth sending again for (a gateway's login page, which may still
+/// have passed the land on) says what may have happened, each beside the
+/// error's own hint. A final 409 is no lost answer, but it answers one try
+/// alone: a server that gave up on the one coordinating the ref may have
+/// forwarded the land before (ADR 0059), so it says that and how to finish
+/// it.
 fn answer_lost(
     e: CliError,
     base: ChangesetId,
@@ -1047,7 +1051,10 @@ fn answer_lost(
                 e.kind(),
                 ErrorKind::Timeout | ErrorKind::Server | ErrorKind::Unreachable
             ));
-    let still_kept = !lost && kept && outcome_unknown(&e, kept);
+    // This run's last answer refused the land, whoever gave it, and says
+    // nothing of a try that may have been carried out.
+    let refused = e.delivery() == Delivery::Lost && !e.is_retryable();
+    let still_kept = kept && (refused || !lost && outcome_unknown(&e, kept));
     if still_kept {
         return still_kept_hint(e, base, target_ref, squash);
     }
@@ -1064,8 +1071,16 @@ fn answer_lost(
     if !lost {
         return e;
     }
+    let what = match e.hint().filter(|_| refused) {
+        Some(own) => format!(
+            "{}The land may have been carried out all the same",
+            sentence(own)
+        ),
+        None if refused => "the land may have been carried out all the same".into(),
+        None => "the land may have been carried out before its answer was lost".into(),
+    };
     e.with_hint(format!(
-        "the land may have been carried out before its answer was lost. Once the server \
+        "{what}. Once the server \
          answers, {again} and the server answers with what the first one did, so it does not \
          land twice (a server that does not record land ids makes it stop instead). From \
          another working copy it would be a new land: `leep reflog {target_ref}` shows \

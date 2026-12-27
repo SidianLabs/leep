@@ -100,8 +100,8 @@ body, and answers with the land's result. Feature `submit`.
    long each time up to an hour, and as before once the server answers there.
    Nor does the 404 of an older leep-server: in a rolling update a proxy may
    have asked a newer one first. A server that never named the feature is not
-   asked at all.
-   A land that may have been carried out
+   asked at all. Nor does a gateway's answer to a land of its own request say
+   that the server did not get it. A land that may have been carried out
    already is said to be so in whatever the call then answers, a refusal of
    the resent land or a new notice included, and in the answers of later calls
    under its land id until one settles it. Every 409 counts as such a land: it

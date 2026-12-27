@@ -611,30 +611,47 @@ fn an_older_servers_refusal_of_a_kept_land_does_not_stick() {
     assert!(!keeps_land_id(wc.path()));
 }
 
-/// A gateway's answer that can come after it passed the land on (a 408, a
-/// 504, Cloudflare's 524) keeps a new id; one it gives before passing it on
-/// (a 403, a 413) does not.
+/// Any answer of a gateway can come after it passed the land on, so each
+/// keeps a new id and says so, and still says what the gateway answered.
 #[test]
-fn a_new_id_is_kept_on_answers_that_can_follow_a_passed_on_land() {
-    for (status, kept) in [
-        (408, true),
-        (504, true),
-        (524, true),
-        (403, false),
-        (413, false),
-    ] {
+fn a_new_id_is_kept_on_any_answer_of_a_gateway() {
+    for status in [401, 403, 404, 405, 408, 413, 504, 524] {
         let leep = Leep::new();
         let (mock, wc) = setup(&leep, true);
         set_gateway(&mock, Some(Gateway::LandPage(GatewayPage::html(status))));
         let out = leep.run(wc.path(), &["land", "--ref", "main"]);
+        let stderr = text(&out.stderr);
         assert_ne!(out.status.code(), Some(0), "{status}");
-        assert_eq!(
-            keeps_land_id(wc.path()),
-            kept,
-            "{status}: {}",
-            text(&out.stderr)
+        assert!(keeps_land_id(wc.path()), "{status}: {stderr}");
+        assert!(stderr.contains("may have been carried out"), "{stderr}");
+        assert!(stderr.contains(&status.to_string()), "{status}: {stderr}");
+        assert!(
+            stderr.contains("something in front of"),
+            "{status}: {stderr}"
         );
     }
+}
+
+/// The land is carried out and the gateway answers it with a 404, as when
+/// the page for its own error is missing. Run again, it lands once.
+#[test]
+fn a_gateways_404_after_the_land_lands_once_when_run_again() {
+    let leep = Leep::new();
+    let (mock, wc) = setup(&leep, true);
+    let page = |status| GatewayPage::html(status);
+    set_gateway(&mock, Some(Gateway::LandThen(page(404), page(404))));
+    let out = leep.run(wc.path(), &["land", "--ref", "main"]);
+    let stderr = text(&out.stderr);
+    assert_ne!(out.status.code(), Some(0), "{stderr}");
+    assert!(stderr.contains("may have been carried out"), "{stderr}");
+    let landed = main_head(&mock);
+
+    set_gateway(&mock, None);
+    let out = leep.ok(wc.path(), &["--json", "land", "--ref", "main"]);
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["landed"], landed.to_string(), "{out}");
+    assert_eq!(main_head(&mock), landed, "landed once");
+    assert_eq!(mock.data.lock().unwrap().land_answers.len(), 1);
 }
 
 /// The hint of a run whose error keeps an earlier run's id is the error's

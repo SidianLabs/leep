@@ -56,8 +56,9 @@ struct Net {
     busy: Option<&'static str>,
     /// Any request to exactly this path is refused as too many.
     shut: Option<&'static str>,
-    /// Lands of their own request are done and their answers lost.
-    land_lost: bool,
+    /// Lands of their own request are done and answered by the gateway with
+    /// this status.
+    land_lost: Option<StatusCode>,
     /// The server is older than the feature that stores a conflict's merged
     /// files, and lacks every blob it is asked about.
     lacks_blobs: bool,
@@ -162,9 +163,10 @@ async fn between(State(net): State<Shared>, req: Request, next: Next) -> Respons
     if let Some(status) = door.filter(|_| path == "/v1/land") {
         return refused_at_the_door(status);
     }
-    if path == "/v1/land" && net.lock().unwrap().land_lost {
+    let land_lost = net.lock().unwrap().land_lost;
+    if let Some(status) = land_lost.filter(|_| path == "/v1/land") {
         next.run(req).await;
-        return gateway();
+        return (status, "<html>gateway</html>").into_response();
     }
     if net.lock().unwrap().lacks_blobs {
         if path == "/v1/ready" {
@@ -252,7 +254,7 @@ fn rig_on(repo: leep_derive::Repo) -> (Server, Shared, String) {
         no_upload: false,
         busy: None,
         shut: None,
-        land_lost: false,
+        land_lost: None,
         lacks_blobs: false,
         log_pages: 0,
         claimed: None,
@@ -405,6 +407,36 @@ fn a_404_after_the_land_does_not_say_nothing_landed() {
         assert!(!text(&r).contains("Nothing was"), "{way:?}: {r}");
         landed(&s, &r);
         assert_eq!(moves(&s), 2, "{way:?}: landed once");
+    }
+}
+
+/// While submit is left alone, the land of its own request can get the same
+/// answer after it landed: it is not told as a land that did not happen, a
+/// notice does not hide it, and the call that finishes it lands nothing more.
+#[test]
+fn a_gateways_answer_to_a_land_does_not_say_nothing_landed() {
+    for status in [404, 405, 413, 403, 401] {
+        let status = StatusCode::from_u16(status).unwrap();
+        let (s, net) = rig();
+        {
+            let mut n = net.lock().unwrap();
+            n.way = Way::Refused(StatusCode::NOT_FOUND);
+            n.no_log = true;
+        }
+        landed(&s, &commit(&s, "x", "b.txt", "b\n", json!({})));
+        net.lock().unwrap().land_lost = Some(status);
+        let r = commit(&s, "x", "c.txt", "c\n", json!({}));
+        let t = unsure(&r, status.as_str());
+        assert!(t.contains(status.as_str()), "{t}");
+        assert!(t.contains("something in front of"), "{status}: {t}");
+        {
+            let mut n = net.lock().unwrap();
+            (n.land_lost, n.no_log) = (None, false);
+        }
+        assert_eq!(moves(&s), 3, "{status}: it did land");
+        let finish = json!({ "changeset": named(&t) });
+        landed(&s, &call(&s, "leep_commit_and_land", finish));
+        assert_eq!(moves(&s), 3, "{status}: landed once");
     }
 }
 
@@ -1022,7 +1054,7 @@ fn a_resolution_that_changes_nothing_tells_of_an_earlier_one() {
         let drop = json!({ "path": "a.txt", "delete": true });
         {
             let mut n = net.lock().unwrap();
-            n.land_lost = lands;
+            n.land_lost = lands.then_some(StatusCode::BAD_GATEWAY);
             n.door = (!lands).then_some(StatusCode::CONFLICT);
         }
         unsure(&resolve(keep.clone()), "sent");
@@ -1092,7 +1124,7 @@ fn a_bad_resolution_after_one_that_landed_does_not_say_nothing_has() {
         )
     };
     let keep = json!({ "path": "a.txt", "content": "mine\n" });
-    net.lock().unwrap().land_lost = true;
+    net.lock().unwrap().land_lost = Some(StatusCode::BAD_GATEWAY);
     unsure(&resolve(keep.clone()), "sent");
     assert_eq!(moves(&s), 3, "it landed");
     for bad in [
@@ -1108,7 +1140,7 @@ fn a_bad_resolution_after_one_that_landed_does_not_say_nothing_has() {
         assert!(t.contains("this call landed nothing"), "{bad}: {t}");
         assert!(t.contains("may have landed"), "{bad}: {t}");
     }
-    net.lock().unwrap().land_lost = false;
+    net.lock().unwrap().land_lost = None;
     landed(&s, &resolve(keep));
     assert_eq!(moves(&s), 3, "landed once");
 }
@@ -1155,11 +1187,11 @@ fn a_change_made_again_after_a_lost_resolution_lands_once() {
             }),
         )
     };
-    net.lock().unwrap().land_lost = true;
+    net.lock().unwrap().land_lost = Some(StatusCode::BAD_GATEWAY);
     unsure(&resolve(), "sent");
     {
         let mut n = net.lock().unwrap();
-        (n.land_lost, n.lacks_blobs) = (false, true);
+        (n.land_lost, n.lacks_blobs) = (None, true);
     }
     let r = resolve();
     let t = text(&r);
@@ -1192,7 +1224,7 @@ fn a_forgotten_conflict_says_where_its_landed_resolution_is_found() {
         "conflict_id": conflict,
         "resolutions": [{ "path": "a.txt", "content": "mine\n" }],
     });
-    net.lock().unwrap().land_lost = true;
+    net.lock().unwrap().land_lost = Some(StatusCode::BAD_GATEWAY);
     unsure(&call(&s, "leep_resolve_and_land", args.clone()), "sent");
     let s = Server::new(config(&url));
     let r = call(&s, "leep_resolve_and_land", args);

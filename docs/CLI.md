@@ -3826,8 +3826,10 @@ carried out; it says so, and keeps the land id it sent. Only
 leep-server's own answer to a later run ends that id, and for that only an
 answer with a `Leep-` header counts, as some gateways echo the request id:
 a gateway's page or JSON, such as a login that ran out, leaves it kept, and
-the run says so. A gateway's 408 and every 5xx can come after it passed the
-land on, so they keep even a new id. Run the same `leep
+the run says so. Whatever its status, it can come after the gateway passed
+the land on (a 404 for its own missing error page, say), so it keeps even a
+new id: the run says what the gateway answered, that the land may have been
+carried out, and how to finish it. Run the same `leep
 land` again from the same working copy, with no commit, amend or sync
 before it, and it lands once (a server without land ids makes it stop
 instead); from another working copy it is a new land. For `leep land
