@@ -484,10 +484,11 @@ impl Cache {
                     hasher.update(piece);
                     std::io::Write::write_all(&mut f, piece).map_err(written)
                 })
-                // The server has no such blob: this blob's own failure, so
-                // the caller may name the file it is the content of.
+                // leep-server has no such blob: this blob's own failure, so
+                // the caller may name the file it is the content of. A 404
+                // from something in front (a wrong path prefix) is not.
                 .map_err(|e| match (e.http_status(), e.kind()) {
-                    (Some(404), ErrorKind::NotFound) => e.with_failed_blob(h),
+                    (Some(404), ErrorKind::NotFound) if e.from_leep() => e.with_failed_blob(h),
                     _ => e,
                 })?;
             if hasher.finish() != *h {

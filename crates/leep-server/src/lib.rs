@@ -13,6 +13,7 @@ pub mod backup;
 mod blob_batch;
 pub use blob_batch::{set_frame_cache_bytes, DEFAULT_FRAME_CACHE_BYTES};
 pub mod checks;
+pub mod compress;
 pub mod conn;
 mod context;
 pub mod coord;
@@ -393,7 +394,10 @@ pub fn router_with_read_classes(
         .route("/v1/land", post(land))
         .route("/v1/land/check", post(land_check))
         .fallback(no_such_endpoint);
-    // Innermost: a request that reached its handler is a heartbeat of the
+    // Innermost of all: a named route's JSON answer is compressed under the
+    // read permit and the request timeout of the layers outside (ADR 0149).
+    let router = router.layer(middleware::from_fn(compress::answer));
+    // Next: a request that reached its handler is a heartbeat of the
     // caller's session (ADR 0095); memory only.
     let router = router.layer(middleware::from_fn_with_state(
         repo.clone(),

@@ -3682,7 +3682,9 @@ the ref `landed` on), from servers that send it. When a command that
 writes files from the server (clone, init, checkout, switch, sync, merge,
 cherry-pick, revert, stash apply and pop, reset, restack, squash, apply,
 bisect, land when it moves the working copy, restore, and resolve
-`--ours`/`--theirs`) cannot download a file's content (no such blob,
+`--ours`, `--theirs` and `--into`), or that prints files' content in a
+diff (`diff`, `show -p` and `--stat`, `review show --diff`), cannot
+download a file's content (no such blob,
 content that does not match its hash, or every try failed), the error
 carries `blob` (its hash), `path` (the first file with that content) and
 `more_paths` (how many more share it), and the text names the file. If
@@ -3857,7 +3859,7 @@ changeset yet (exit 1: commit first, or name a ref).
   | `LEEP_LIST_BY_DIFF_LIMIT_MS` | For tests only: the limit in milliseconds on the two requests that prove a move's file list (default 10 s), after which the move lists all files. |
   | `LEEP_UPLOAD_BATCH_TIMEOUT_SCALE` | For tests only: a positive integer that divides each batch upload's timeout, so a test of a slow link times batches out in seconds. Never set it in real use: batches would time out and step down to single `PUT`s on a normal link. |
   | `LEEP_UPLOAD_JOBS` | Blob uploads in flight at once when `commit`, `amend`, `sync` or `stash` send new files (32). A server that caps a token's requests in flight lower answers some with `429`: each round of those halves the number, and the refused file is sent again after the stated pause (up to 8 tries; a pause over 10 s fails the command). |
-  | `LEEP_DOWNLOAD_JOBS` | Blob downloads in flight at once when `init`, `checkout`, `sync` or another command that moves the working copy fetches files missing from the cache (32). A download that gets no answer, stalls (60 s for the answer to start, 30 s between pieces) or gets a 502, 503 or 504 is tried again until the server has not answered for 60 s; any other 5xx up to four times, with jittered backoff; a 429 or a busy 503 is retried by the client after its `Retry-After`; a 4xx fails at once, and once one download has failed for good the others stop retrying. |
+  | `LEEP_DOWNLOAD_JOBS` | Blob downloads in flight at once when `init`, `checkout`, `sync` or another command that moves the working copy fetches files missing from the cache, or a diff of revisions the content it prints (32). A download that gets no answer, stalls (60 s for the answer to start, 30 s between pieces) or gets a 502, 503 or 504 is tried again until the server has not answered for 60 s; any other 5xx up to four times, with jittered backoff; a 429 or a busy 503 is retried by the client after its `Retry-After`; a 4xx fails at once, and once one download has failed for good the others stop retrying. |
   | `NO_COLOR`, `CLICOLOR_FORCE`, `CLICOLOR` | Colour, as above; output to a pipe is plain unless `CLICOLOR_FORCE` is set. |
   | `LEEP_PAGER`, `PAGER` | Pager for `log`, `diff` and `show` on a terminal; never used for a pipe. |
 

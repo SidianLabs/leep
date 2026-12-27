@@ -2716,6 +2716,14 @@ new dependency, and one that does not build for Windows with MSVC.
   batches of milliseconds to seconds. A statement that hits the bound fails
   with `canceling statement due to statement timeout` in the ERROR log; if a
   legitimate one does, raise the flag rather than turning it off.
+- **Plans.** The server sets `plan_cache_mode = force_custom_plan` on every
+  connection it opens. Left alone, Postgres may keep one generic plan for a
+  statement after five runs, and a plan made while a table was small reads
+  all of it as it grows. The server's setting wins over one made with
+  `ALTER ROLE` or `ALTER DATABASE`. To choose yourself, set it in the
+  `--meta` URL: `?options=-c%20plan_cache_mode%3Dauto`. PgBouncer refuses a
+  connection with `options` unless its `ignore_startup_parameters` names
+  them, and then drops them.
 - **Derive caches.** Every cache gets its default share of the budget
   times `budget / 468 MiB`. More helps derivation of very wide histories
   and filtered logs over long ranges: `history-tree-v4` derivation re-reads

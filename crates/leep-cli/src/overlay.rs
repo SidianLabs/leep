@@ -641,7 +641,7 @@ pub fn check(ctx: &Ctx, plan: &Plan) -> Result<()> {
     let (disk, _) = disk_now(ctx)?;
     let todo = todo_of(plan, &disk);
     let renamed = renamed_in(ctx, plan, &todo);
-    precheck(ctx, plan, &disk, &todo, &renamed, false)
+    precheck(ctx, plan, &disk, &todo, &renamed)
 }
 
 /// The paths in `todo` that a rename changing only case writes where
@@ -663,15 +663,14 @@ fn renamed_in(ctx: &Ctx, plan: &Plan, todo: &[&String]) -> HashSet<String> {
         .collect()
 }
 
-/// Everything that can fail without touching the disk; with `fetch`, the
-/// contents to write are fetched into the cache.
+/// Everything that can fail without touching the disk. The contents to
+/// write are downloaded after it, by [`apply_with`].
 fn precheck(
     ctx: &Ctx,
     plan: &Plan,
     disk: &Disk,
     todo: &[&String],
     renamed: &HashSet<String>,
-    fetch: bool,
 ) -> Result<()> {
     let removed = |a: &str| todo.iter().any(|t| t.as_str() == a) && !plan.want.contains_key(a);
     // The same, also where the disk folds case and spells one of them
@@ -723,9 +722,6 @@ fn precheck(
             && !renamed.contains(*p);
         match plan.want.get(*p) {
             Some(Want::File { content, .. }) => {
-                if fetch {
-                    crate::materialize::fetch_file(ctx, p, content)?;
-                }
                 if free {
                     check_not_in_the_way(&abs, p, content).map_err(|e| in_the_way(e, p, plan))?;
                 }
@@ -812,7 +808,7 @@ fn apply_inner(
         .map(|p| p.as_str())
         .collect();
     let renamed = renamed_in(ctx, plan, &todo);
-    precheck(ctx, plan, &disk, &todo, &renamed, false)?;
+    precheck(ctx, plan, &disk, &todo, &renamed)?;
     // Every blob before the first write, batched where the server can.
     let files = || {
         todo.iter().filter_map(|p| match plan.want.get(p.as_str()) {
