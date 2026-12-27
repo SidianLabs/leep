@@ -14,7 +14,7 @@ use leep_core::{ChangesetId, FileKind, Hash};
 
 use crate::cache::Cache;
 use crate::client::{jittered, seconds, Client};
-use crate::commands::Ctx;
+use crate::commands::{Ctx, Remote};
 use crate::error::{naming_discarded, CliError, ErrorKind, Result, WriteTo};
 use crate::fmt::short;
 use crate::snapshot::{for_each_parallel_stoppable, jobs_from_env};
@@ -1832,11 +1832,11 @@ impl Outage {
 /// written: in batches where the server can (ADR 0111), the rest one by one
 /// in parallel, with the progress line a checkout shows. A failure leaves
 /// the working copy untouched.
-pub(crate) fn download(ctx: &Ctx, blobs: impl IntoIterator<Item = (Hash, u64)>) -> Result<()> {
+pub(crate) fn download(r: &Remote, blobs: impl IntoIterator<Item = (Hash, u64)>) -> Result<()> {
     let mut seen = HashSet::new();
     let missing: Vec<(Hash, u64)> = blobs
         .into_iter()
-        .filter(|(h, _)| seen.insert(*h) && !ctx.cache.has(h))
+        .filter(|(h, _)| seen.insert(*h) && !r.cache.has(h))
         .collect();
     if missing.is_empty() {
         return Ok(());
@@ -1846,9 +1846,9 @@ pub(crate) fn download(ctx: &Ctx, blobs: impl IntoIterator<Item = (Hash, u64)>) 
         missing.len(),
         std::io::stderr().is_terminal(),
     );
-    ctx.cache
-        .prefetch(&ctx.client, missing.iter().copied(), &|| downloads.bump());
-    fetch_all(ctx, missing, &|| downloads.bump())
+    r.cache
+        .prefetch(r.client, missing.iter().copied(), &|| downloads.bump());
+    fetch_into(r.cache, r.client, missing, &|| downloads.bump())
 }
 
 /// Bring every blob of `blobs` (hash and size) into the cache, verified,

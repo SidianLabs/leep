@@ -110,7 +110,7 @@ pub(super) fn refused(
         if land::needs_review(&e) {
             return unstored_needs_review(e, u, target);
         }
-        if super::squash::claim_refused(&e) {
+        if super::squash_plan::claim_refused(&e) {
             return e
                 .map_message(|m| {
                     format!(

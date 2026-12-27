@@ -43,6 +43,7 @@ pub mod saved;
 pub mod search;
 pub mod session;
 pub mod squash;
+pub mod squash_plan;
 pub mod stash;
 pub mod status;
 pub mod upgrade;
