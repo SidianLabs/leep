@@ -174,6 +174,21 @@ pub fn blob_batch(data: &[u8]) {
     assert_eq!(e.finish(), data, "one encoding per answer");
 }
 
+/// A `POST /v1/submit` body (ADR 0150): its three parts are cut out of the
+/// input, never past it, and what decodes re-encodes to the same bytes.
+pub fn submit_body(data: &[u8]) {
+    use leep_core::submit::{decode, encode, OVERHEAD};
+    let Ok(parts) = decode(data) else {
+        return;
+    };
+    let land = parts.land.map_or(0, <[u8]>::len);
+    assert_eq!(
+        OVERHEAD + parts.changeset.len() + land + parts.files.len(),
+        data.len()
+    );
+    assert_eq!(encode(&parts).unwrap(), data);
+}
+
 /// A `POST /v1/blobs/upload` body (ADR 0134): the server decodes bytes
 /// from any writer. Only blob records decode, each hash once, within the
 /// record cap, and what decodes re-encodes to the same bytes; a lower cap

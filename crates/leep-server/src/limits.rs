@@ -139,8 +139,16 @@ impl TokenBucket {
 
     /// Take one request's worth, or say how long until one is available.
     pub fn try_take(&mut self, now: Duration) -> Result<(), Duration> {
+        self.try_take_many(1, now)
+    }
+
+    /// Take `cost` requests' worth once one is available. What is not there
+    /// is owed: the requests after it wait until it is earned, so the rate
+    /// holds. Waiting for all of `cost` instead, a request that costs more
+    /// would never go in a bucket others keep near empty one at a time.
+    fn try_take_many(&mut self, cost: u32, now: Duration) -> Result<(), Duration> {
         self.check(now)?;
-        self.tokens -= 1.0;
+        self.tokens -= f64::from(cost);
         Ok(())
     }
 
@@ -413,17 +421,22 @@ impl Slot {
     }
 
     fn take(&self, write: bool, now: Duration) -> Result<(), Duration> {
+        self.take_many(write, 1, now)
+    }
+
+    /// Take `cost` requests' worth ([`TokenBucket::try_take_many`]).
+    fn take_many(&self, write: bool, cost: u32, now: Duration) -> Result<(), Duration> {
         match if write { &self.write } else { &self.read } {
-            Some(b) => lock(b).try_take(now),
+            Some(b) => lock(b).try_take_many(cost, now),
             None => Ok(()),
         }
     }
 
     /// Undo a [`take`](Self::take) for a request refused after it.
-    fn give_back(&self, write: bool) {
+    fn give_back(&self, write: bool, cost: u32) {
         if let Some(b) = if write { &self.write } else { &self.read } {
             let mut b = lock(b);
-            b.tokens = (b.tokens + 1.0).min(f64::from(b.rate.burst));
+            b.tokens = (b.tokens + f64::from(cost)).min(f64::from(b.rate.burst));
         }
     }
 
@@ -849,13 +862,13 @@ impl LoginGate {
         if let Some(a) = &address {
             a.take(true, now).map_err(|wait| over_rate(a, wait))?;
         }
-        let give_back = || address.iter().for_each(|a| a.give_back(true));
+        let give_back = || address.iter().for_each(|a| a.give_back(true, 1));
         if let Err(wait) = all.take(true, now) {
             give_back();
             return Err(over_rate(&all, wait));
         }
         InFlight::enter(&all).map(LoginPermit).ok_or_else(|| {
-            all.give_back(true);
+            all.give_back(true, 1);
             give_back();
             all.limited("concurrency");
             Box::new(too_many_logins(1))
@@ -955,12 +968,14 @@ pub async fn enforce(req: Request, next: Next) -> Response {
     let Some(budget) = budget else {
         return limit_principal(req, next, usize::MAX).await;
     };
-    let (req, charge, class, cap) = match budget.admit(req) {
+    let (mut req, charge, class, cap) = match budget.admit(req) {
         Ok(admitted) => admitted,
         Err(refused) => return refused,
     };
+    let hold = BodyHold(Arc::new(Mutex::new(charge)));
+    req.extensions_mut().insert(hold.clone());
     let resp = limit_principal(req, next, cap).await;
-    drop(charge);
+    hold.release();
     // A 413 that is not ours already is the route cap, which the body
     // extractor reports as plain text.
     if resp.status() == StatusCode::PAYLOAD_TOO_LARGE && !crate::errors::is_json(&resp) {
@@ -994,6 +1009,13 @@ fn over_concurrency(slot: &Slot) -> Response {
     )
 }
 
+const SUBMIT_PATH: &str = "/v1/submit";
+
+/// What a submit (ADR 0150) takes of its token's write rate: the upload, the
+/// create and the land it stands for, so a rate limit bounds lands a second
+/// as it did when they were three requests.
+const SUBMIT_COST: u32 = 3;
+
 /// The per-principal half of [`enforce`]. `route_cap` is the server-wide
 /// cap of the route, which wins over a larger token `max_body`.
 async fn limit_principal(req: Request, next: Next, route_cap: usize) -> Response {
@@ -1002,6 +1024,10 @@ async fn limit_principal(req: Request, next: Next, route_cap: usize) -> Response
         return next.run(req).await;
     };
     let write = auth::needs_write(req.method(), req.uri().path());
+    let cost = match req.uri().path() {
+        SUBMIT_PATH => SUBMIT_COST,
+        _ => 1,
+    };
     let now = limiter.clock.now();
     // Looked at before the caller's own state is made, so that a root past
     // its budget adds no names to the table.
@@ -1036,29 +1062,29 @@ async fn limit_principal(req: Request, next: Next, route_cap: usize) -> Response
     // All of the caller's own first, then the shared one; what was taken is
     // given back on a refusal, which did no work and so costs nothing.
     let mut guard = Vec::with_capacity(2);
-    if let Err(wait) = slot.take(write, now) {
+    if let Err(wait) = slot.take_many(write, cost, now) {
         return over_rate(&slot, wait);
     }
     if counted {
         match InFlight::enter(&slot) {
             Some(held) => guard.push(held),
             None => {
-                slot.give_back(write);
+                slot.give_back(write, cost);
                 return over_concurrency(&slot);
             }
         }
     }
     if let Some(s) = &shared {
-        if let Err(wait) = s.take(write, now) {
-            slot.give_back(write);
+        if let Err(wait) = s.take_many(write, cost, now) {
+            slot.give_back(write, cost);
             return over_rate(s, wait);
         }
         if counted {
             match InFlight::enter(s) {
                 Some(held) => guard.push(held),
                 None => {
-                    s.give_back(write);
-                    slot.give_back(write);
+                    s.give_back(write, cost);
+                    slot.give_back(write, cost);
                     return over_concurrency(s);
                 }
             }
@@ -1200,7 +1226,20 @@ impl Drop for BodyCharge {
     }
 }
 
-const BODY_CLASSES: [&str; 3] = ["blob", "blob-batch", "json"];
+/// The admitted request's [`BodyCharge`], in its extensions: a handler that
+/// has dropped the body and goes on waiting (a submit whose land is queued)
+/// gives it back early.
+#[derive(Clone)]
+pub(crate) struct BodyHold(Arc<Mutex<Option<BodyCharge>>>);
+
+impl BodyHold {
+    pub(crate) fn release(&self) {
+        let charge = lock(&self.0).take();
+        drop(charge);
+    }
+}
+
+const BODY_CLASSES: [&str; 4] = ["blob", "blob-batch", "json", "submit"];
 const BODY_REFUSALS: [&str; 3] = ["budget", "principal", "size"];
 
 impl BodyBudget {
@@ -1272,6 +1311,15 @@ impl BodyBudget {
                 (leep_core::api::MAX_BLOB_UPLOAD_BATCH_BYTES as usize)
                     .min(self.limits.max_blob_bytes),
             )
+        } else if req.method() == axum::http::Method::POST && path == SUBMIT_PATH {
+            // Files and JSON in one body (ADR 0150): under both caps, so
+            // neither part can be larger than its own request allows.
+            (
+                "submit",
+                (leep_core::api::MAX_SUBMIT_BYTES as usize)
+                    .min(self.limits.max_blob_bytes)
+                    .min(self.limits.max_json_bytes),
+            )
         } else {
             ("json", self.limits.max_json_bytes)
         }
@@ -1291,7 +1339,7 @@ impl BodyBudget {
             return Err(route_too_large(class, cap));
         }
         let undeclared = match class {
-            "blob" | "blob-batch" => cap as u64,
+            "blob" | "blob-batch" | "submit" => cap as u64,
             _ => UNDECLARED_JSON_CHARGE,
         };
         let bytes = match declared {
@@ -1361,6 +1409,10 @@ fn route_too_large(class: &'static str, cap: usize) -> Response {
     let (what, flag) = match class {
         "blob" => ("a blob upload", "--max-blob-bytes"),
         "blob-batch" => ("a batch of blobs", "--max-blob-bytes, at most 8 MiB"),
+        "submit" => (
+            "a submit",
+            "--max-blob-bytes and --max-json-body-bytes, at most 1 MiB",
+        ),
         _ => ("this request", "--max-json-body-bytes"),
     };
     refuse(

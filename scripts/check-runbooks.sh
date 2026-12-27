@@ -3,10 +3,12 @@
 # runbooks in docs/RUNBOOKS.md ("## <AlertName>") do not match one to one, if a
 # rule's runbook_url does not point at its own section, if a link into
 # RUNBOOKS.md (or out of it, into the other docs) names a heading that does not
-# exist, or if a doc carries its own copy of the rules (they live only in the
-# file). When python3 with PyYAML is available it also checks that the rules
+# exist, if a doc carries its own copy of the rules (they live only in the
+# file), or if a doc sends lands to one instance without the submits, which land
+# too (ADR 0150). When python3 with PyYAML is available it also checks that the rules
 # parse and every rule has a severity, a summary and a runbook_url; when
-# promtool is on the PATH, it runs `promtool check rules` on the file.
+# promtool is on the PATH, it runs `promtool check rules` on the file and
+# `promtool test rules` on the tests beside it.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -33,6 +35,13 @@ fi
 while IFS= read -r f; do
   fail "$f has a copy of an alert rule; the rules live only in $RULES"
 done < <(grep -lE '^[[:space:]]*-[[:space:]]+alert:[[:space:]]*Leep' README.md CONTRIBUTING.md docs/*.md 2>/dev/null || true)
+
+# A balancer rule for /v1/land alone lets every submit go around it.
+for f in docs/*.md; do
+  awk -v RS= -v f="$f" '/\/v1\/land/ && /to[ \n]+(one|a[ \n]+single)[ \n]+instance/ && !/\/v1\/submit/ {
+    print f ": " substr($0, 1, 80); bad = 1 } END { exit bad }' "$f" >&2 ||
+    fail "$f sends POST /v1/land to one instance but not POST /v1/submit"
+done
 
 alerts=$(printf '%s\n' "$rules" | sed -nE 's/^[[:space:]]*-[[:space:]]+alert:[[:space:]]*([A-Za-z0-9_]+).*/\1/p')
 sections=$(sed -nE 's/^## (Leep[A-Za-z0-9]*)[[:space:]]*$/\1/p' "$RB")
@@ -135,7 +144,9 @@ fi
 
 if command -v promtool >/dev/null 2>&1; then
   out=$(promtool check rules "$RULES" 2>&1) || { printf '%s\n' "$out" >&2; fail "promtool check rules $RULES failed"; }
-  yaml_note="$yaml_note; promtool check rules passed"
+  tests=${RULES%.yml}.test.yml
+  out=$(promtool test rules "$tests" 2>&1) || { printf '%s\n' "$out" >&2; fail "promtool test rules $tests failed"; }
+  yaml_note="$yaml_note; promtool check rules and test rules passed"
 fi
 
 if [ "$status" -eq 0 ]; then

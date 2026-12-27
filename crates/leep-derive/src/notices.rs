@@ -241,8 +241,12 @@ pub struct NoticeAsk {
     /// Also every notice that stops a land of a `focus` file, said before
     /// or not (`Leep-Notice-Stops: all`): a client deciding a land on them
     /// must not miss one because a context pack or an earlier answer
-    /// already listed its session.
+    /// already listed its session. One that stops whatever the files (a
+    /// duplicate) is said once, and again for the `changeset` it was said
+    /// for: a create that is repeated must not lose its stop.
     pub stops: bool,
+    /// The changeset the request created, if any.
+    pub changeset: Option<ChangesetId>,
 }
 
 impl Default for NoticeAsk {
@@ -253,6 +257,7 @@ impl Default for NoticeAsk {
             focus: Vec::new(),
             duplicates: false,
             stops: false,
+            changeset: None,
         }
     }
 }
@@ -350,6 +355,8 @@ struct Seen {
     level: NoticeLevel,
     /// Files it was said to stop a land of.
     stopped_on: Vec<String>,
+    /// The changeset it was first said to stop whatever its files.
+    stopped: Option<ChangesetId>,
     at: i64,
     mine: Option<(String, bool)>,
     followed: bool,
@@ -383,25 +390,37 @@ impl SeenSessions {
         });
         self.by_id.shrink_to(2 * self.by_id.len());
     }
-}
 
-/// What a server remembers about notices, shared by a repository's clones.
-#[derive(Default)]
-pub struct NoticeState {
-    seen: Mutex<SeenSessions>,
-    /// Session id to (target head, session head, `landed` found).
-    landed: Mutex<HashMap<u64, LandedWalk>>,
-}
+    /// Remember that those of `picked` that stop whatever the files were
+    /// said to `session` for `made`.
+    fn say_for(&mut self, session: u64, made: Option<ChangesetId>, picked: &[Found]) {
+        let whole = |f: &&Found| f.stops_on.iter().any(String::is_empty);
+        if made.is_none() || !picked.iter().any(|f| whole(&f)) {
+            return;
+        }
+        for s in self.by_id.get_mut(&session).into_iter().flatten() {
+            if s.stopped.is_none() && picked.iter().filter(whole).any(|f| f.key == s.key) {
+                s.stopped = made;
+            }
+        }
+    }
 
-impl NoticeState {
+    /// The keys of the notices said to `session` to stop `made` whatever
+    /// its files.
+    fn said_for(&self, session: u64, made: Option<ChangesetId>) -> Vec<String> {
+        let seen = self.by_id.get(&session).into_iter().flatten();
+        seen.filter(|s| made.is_some() && s.stopped == made)
+            .map(|s| s.key.clone())
+            .collect()
+    }
+
     /// The first `max` of `found` (ranked) not said to `session` lately,
     /// marked said at `now`, and beyond `max` every one that stops a land
     /// of a file it did not stop before (`stops_on`): a pre-flight check
     /// hears every reason to stop in one answer.
-    fn pick(&self, session: u64, found: Vec<Found>, max: usize, now: i64) -> Vec<Found> {
-        let mut all = self.seen.lock().unwrap();
-        all.purge(now, PURGE_EVERY_SECS);
-        let mut seen = all.by_id.remove(&session).unwrap_or_default();
+    fn pick(&mut self, session: u64, found: Vec<Found>, max: usize, now: i64) -> Vec<Found> {
+        self.purge(now, PURGE_EVERY_SECS);
+        let mut seen = self.by_id.remove(&session).unwrap_or_default();
         seen.retain(|s| s.fresh(now));
         let mut out = Vec::new();
         // Only the best-ranked overlaps are ever considered, and an
@@ -421,13 +440,13 @@ impl NoticeState {
             // comes back higher (near, then a claim on my file), or comes
             // to stop a land of another file (a scope it was said at, then
             // my file).
-            let (mut level, mut stopped_on) = (f.level, Vec::new());
+            let (mut level, mut stopped_on, mut stopped) = (f.level, Vec::new(), None);
             match earlier {
                 Some(i) if seen[i].level >= f.level && !stops_anew => continue,
                 Some(i) => {
                     let e = seen.remove(i);
                     level = level.max(e.level);
-                    stopped_on = e.stopped_on;
+                    (stopped_on, stopped) = (e.stopped_on, e.stopped);
                 }
                 None if seen.len() >= MAX_SEEN_PER_SESSION => continue,
                 None => {}
@@ -441,6 +460,7 @@ impl NoticeState {
                 key: f.key.clone(),
                 level,
                 stopped_on,
+                stopped,
                 at: now,
                 mine: f.mine.clone(),
                 followed: false,
@@ -451,17 +471,61 @@ impl NoticeState {
             // Nothing to remember: no entry, so quiet sessions cost nothing.
             return out;
         }
-        if all.by_id.len() >= MAX_SEEN_SESSIONS {
+        if self.by_id.len() >= MAX_SEEN_SESSIONS {
             // Full: forget what expired, at most once a minute; if still
             // full, say nothing new rather than repeat on every call.
-            all.purge(now, PURGE_FULL_EVERY_SECS);
-            if all.by_id.len() >= MAX_SEEN_SESSIONS {
+            self.purge(now, PURGE_FULL_EVERY_SECS);
+            if self.by_id.len() >= MAX_SEEN_SESSIONS {
                 metrics::counter!("leep_notices_omitted_total", "reason" => "full").increment(1);
                 return Vec::new();
             }
         }
-        all.by_id.insert(session, seen);
+        self.by_id.insert(session, seen);
         out
+    }
+}
+
+/// What a server remembers about notices, shared by a repository's clones.
+#[derive(Default)]
+pub struct NoticeState {
+    seen: Mutex<SeenSessions>,
+    /// Session id to (target head, session head, `landed` found).
+    landed: Mutex<HashMap<u64, LandedWalk>>,
+}
+
+impl NoticeState {
+    /// What of `found` (ranked) to say to `session` now, marked said:
+    /// [`pick`](SeenSessions::pick)'s, and for a client that decides a land
+    /// on them (`ask.stops`) every one that stops it, said before or not.
+    /// One lock for all of it: of two creates of a changeset at the same
+    /// moment, the second must find the stop said to the first as said for
+    /// it.
+    fn say(&self, session: u64, found: Vec<Found>, ask: &NoticeAsk, now: i64) -> Vec<Found> {
+        // Before the lock, which every session shares: the files of a
+        // request can be many.
+        let by_file = |f: &Found| f.stops_on.iter().any(|p| ask.focus.contains(p));
+        let whole = |f: &Found| f.stops_on.iter().any(String::is_empty);
+        let stops: Vec<(Found, bool)> = found
+            .iter()
+            .filter(|_| ask.stops)
+            .map(|f| (f, by_file(f)))
+            .filter(|(f, by_file)| *by_file || whole(f))
+            .map(|(f, by_file)| (f.clone(), by_file))
+            .collect();
+        let mut all = self.seen.lock().unwrap();
+        let made = all.said_for(session, ask.changeset);
+        let again = stops
+            .into_iter()
+            .filter(|(f, by_file)| *by_file || made.contains(&f.key))
+            .map(|(f, _)| f);
+        let mut picked = all.pick(session, found, MAX_NOTICES, now);
+        all.say_for(session, ask.changeset, &picked);
+        for f in again {
+            if !picked.iter().any(|p| p.key == f.key && p.level == f.level) {
+                picked.push(f);
+            }
+        }
+        picked
     }
 
     /// Count the notices `session` followed: a declared path a notice was
@@ -1620,21 +1684,7 @@ impl Repo {
             .find_overlaps(s, &ask.focus, ask.duplicates, NOTICE_BOUND)
             .await;
         let found: Vec<Found> = found.into_iter().filter(|f| f.level >= ask.min).collect();
-        let again: Vec<Found> = if ask.stops {
-            found
-                .iter()
-                .filter(|f| f.stops_on.iter().any(|p| ask.focus.contains(p)))
-                .cloned()
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let mut picked = self.notices.pick(s.id, found, MAX_NOTICES, unix_now());
-        for f in again {
-            if !picked.iter().any(|p| p.key == f.key && p.level == f.level) {
-                picked.push(f);
-            }
-        }
+        let picked = self.notices.say(s.id, found, ask, unix_now());
         picked
             .into_iter()
             .map(|f| {
@@ -1749,6 +1799,13 @@ mod tests {
         );
     }
 
+    impl NoticeState {
+        fn pick(&self, session: u64, found: Vec<Found>, max: usize, now: i64) -> Vec<Found> {
+            let mut all = self.seen.lock().unwrap();
+            all.pick(session, found, max, now)
+        }
+    }
+
     fn found(level: NoticeLevel, key: &str) -> Found {
         Found {
             level,
@@ -1847,6 +1904,37 @@ mod tests {
         // Once its notices expire, the session's entry goes too.
         st.pick(7, Vec::new(), 3, 1000 + SEEN_TTL_SECS);
         assert!(st.seen.lock().unwrap().by_id.is_empty());
+    }
+
+    /// Creates of one changeset at the same moment, as of a request sent
+    /// twice, all hear the duplicate that stops it.
+    #[test]
+    fn creates_of_one_changeset_at_once_all_hear_its_stop() {
+        let st = NoticeState::default();
+        let ask = NoticeAsk {
+            stops: true,
+            changeset: Some(ChangesetId(leep_core::Hash::of_blob(b"c"))),
+            ..Default::default()
+        };
+        let duplicate = Found {
+            stops_on: vec![String::new()],
+            ..found(NoticeLevel::PossibleDuplicate, "session:9")
+        };
+        let at_once = std::sync::Barrier::new(4);
+        let missed: usize = std::thread::scope(|t| {
+            let run = || {
+                (0..5000)
+                    .filter(|&session| {
+                        at_once.wait();
+                        st.say(session, vec![duplicate.clone()], &ask, 1000)
+                            .is_empty()
+                    })
+                    .count()
+            };
+            let all: Vec<_> = (0..4).map(|_| t.spawn(run)).collect();
+            all.into_iter().map(|h| h.join().unwrap()).sum()
+        });
+        assert_eq!(missed, 0, "of 20,000");
     }
 
     /// Sessions that heard a notice and went away are forgotten once it

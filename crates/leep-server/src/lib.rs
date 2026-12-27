@@ -37,6 +37,7 @@ pub mod sessions;
 pub mod signed;
 pub mod signing;
 pub mod stall;
+mod submit;
 pub mod timing;
 
 use std::collections::BTreeMap;
@@ -395,6 +396,7 @@ pub fn router_with_read_classes(
         .route("/v1/landed-copies", post(landed_copies))
         .route("/v1/land", post(land))
         .route("/v1/land/check", post(land_check))
+        .route("/v1/submit", post(submit::submit))
         .fallback(no_such_endpoint);
     // Innermost of all: a named route's JSON answer is compressed under the
     // read permit and the request timeout of the layers outside (ADR 0149).

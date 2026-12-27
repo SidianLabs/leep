@@ -1972,6 +1972,34 @@ whole batch before anything is stored. The answer is JSON
 endpoint or field changed; older clients never call it and the CLI sends
 batches only to servers listing the feature.
 
+## Submit (new endpoint, ADR 0150)
+
+`POST /v1/submit` takes a body declared `application/octet-stream` (another
+type is 415), framed by `leep_core::submit`, version 1:
+
+| Bytes | What |
+|---|---|
+| 1 | version, `0x01` |
+| 4 | length of the changeset, big-endian `u32` |
+| that many | the changeset as JSON, as `POST /v1/changesets` takes it |
+| 4 | length of the land, big-endian `u32`; 0 lands nothing |
+| that many | the land as JSON: the fields of `LandRequest`, and `stop_on_notices` (optional, default false) |
+| the rest | the files, as `POST /v1/blobs/upload` takes them (above); a batch with no records is valid |
+
+At most `MAX_SUBMIT_BYTES` (1 MiB), `--max-blob-bytes` or
+`--max-json-body-bytes` in all, whichever is smallest. The land's
+`changeset` must be the id of the body's changeset, and every file must be
+content it names, else 400 with nothing stored. Files the server has
+already may be left out. The answer is JSON `SubmitResponse { files,
+changeset, notices, stopped, land }`, `land` being the `LandAnswer` of
+`POST /v1/land`, absent when nothing was to land or a notice stopped it. A
+refusal after something was stored has the status, code, headers and body
+of the request it stands for, and `submitted { files, changeset, notices }`
+beside them; older clients of the separate endpoints never see it. Golden
+bytes are asserted in `submit::tests::golden_bytes`. `GET /v1/ready` lists
+`submit` in `features`. Nothing stored and no existing endpoint or field
+changed; a client submits only to a server that lists the feature.
+
 ## Land check (new endpoint, ADR 0060 section 3)
 
 `POST /v1/land/check` takes JSON `LandCheckRequest`: the fields of

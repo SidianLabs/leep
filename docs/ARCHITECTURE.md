@@ -884,6 +884,16 @@ OPERATIONS.md.
    its tree and returns the id.
 Nothing mutable has changed yet; the changeset is just an addressable object.
 
+A small change (files of at most 256 KiB in all) goes to a server that lists
+the `submit` feature in one `POST /v1/submit` instead of steps 2 and 3, and
+from `leep_commit_and_land` without step 1 and with its land
+([ADR 0150](adr/0150-submit-a-small-change-in-one-request.md)). The server
+runs the handlers of the upload, the create and the land in that order, so
+the files are durable before the changeset and the changeset before the ref,
+and every check below is the same one. A refusal says what was stored; a
+client whose submit was refused on the way or lost goes on with the separate
+requests, under the same land id.
+
 Storing a changeset (ADR 0031) costs one round of reads and one write. The
 server reads, concurrently and in batches, whether the parents exist, their
 generations, the first parent's root tree and skiplist, and the contents'
@@ -2496,7 +2506,10 @@ a second kind of mutable state beside refs, behind its own trait,
   crowded path of theirs is one count. `Leep-Notices` picks the lowest level
   (default `same_file`) or `off`; `Leep-Notice-Stops: all` (sent by
   `leep-mcp`) adds every notice that stops a land of the request's own
-  files, said before or not, so the MCP pre-flight check never misses one. They are computed after the answer is decided, each part
+  files, said before or not, so the MCP pre-flight check never misses one; a
+  submit with `stop_on_notices` asks for the same whatever its headers say,
+  and a duplicate is said again to a create of the changeset it was said for
+  (ADR 0150). They are computed after the answer is decided, each part
   within 150 ms or left out, and never change it; the land answer travels as
   `LandAnswer`, the same object with `notices` beside it. `GET
   /v1/notices` answers only the notices, `GET /v1/sessions/{id}/overlaps`

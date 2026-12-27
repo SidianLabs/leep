@@ -155,6 +155,7 @@ async fn create(r: &Repo, parents: &[ChangesetId], edits: &Edits, agent: usize) 
         min: leep_core::coord::NoticeLevel::Near,
         duplicates: false,
         stops: false,
+        changeset: None,
     };
     if let Ok(Some(s)) = r.note_created_session(seed, id, AGENTS[agent].0).await {
         let n = r.notices_for_session(&s, &ask).await;

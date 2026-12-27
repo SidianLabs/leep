@@ -561,6 +561,22 @@ fn rows(out: &mut Out) {
     );
 }
 
+/// The fixture's first changeset with a file of it, landed on `main`.
+fn submit_seed(f: &crate::api::Fixture) -> Vec<u8> {
+    let mut files = leep_core::blob_batch::Encoder::new();
+    files.blob(&Hash::of_blob(f.blobs[0]), f.blobs[0]);
+    leep_core::submit::encode(&leep_core::submit::Parts {
+        changeset: &serde_json::to_vec(&f.root).unwrap(),
+        land: Some(
+            json!({ "changeset": f.root.id().to_string(), "target_ref": "main" })
+                .to_string()
+                .as_bytes(),
+        ),
+        files: &files.finish(),
+    })
+    .unwrap()
+}
+
 fn api(out: &mut Out) {
     let f = fixture();
     let (tip, root) = (f.tip.id().to_string(), f.root.id().to_string());
@@ -719,6 +735,7 @@ fn api(out: &mut Out) {
         ("POST", "/v1/land"),
         ("POST", "/v1/landed-copies"),
         ("POST", "/v1/blobs/upload"),
+        ("POST", "/v1/submit"),
     ];
     for (method, tpl) in routes {
         let mut v = vec![route_index(method, tpl) as u8, 0xFF];
@@ -729,6 +746,11 @@ fn api(out: &mut Out) {
                 let mut e = leep_core::blob_batch::Encoder::new();
                 e.blob(&Hash::of_blob(f.blobs[0]), f.blobs[0]);
                 v.extend_from_slice(&e.finish());
+            }
+            (_, None) if tpl == "/v1/submit" => {
+                let body = submit_seed(&f);
+                out.add("submit_body", "land", body.clone());
+                v.extend_from_slice(&body);
             }
             _ => {}
         }
