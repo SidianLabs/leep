@@ -221,10 +221,46 @@ pub enum LandQueueBound {
     Seconds(Duration),
 }
 
-/// The land queues of one process, one per target ref.
+/// How long after its last land a ref's queue is kept: its next land finds
+/// the ref's write map (ADR 0066) and batch time warm. Idle queues are looked
+/// for this often, when a land asks for any queue.
+const QUEUE_KEEP: Duration = Duration::from_secs(10 * 60);
+
+/// A ref's queue and when a land last asked for it.
+type Used = (Arc<Mutex<RefQueue>>, Instant);
+
+/// The queues by target ref.
+#[derive(Default)]
+struct ByRef {
+    queues: HashMap<String, Used>,
+    /// When [`ByRef::take_idle`] last looked, or the first queue was made.
+    looked: Option<Instant>,
+}
+
+impl ByRef {
+    /// Take out the queues nobody holds that no land asked for within `keep`
+    /// of `now`, for the caller to drop once it let go of the lock. A
+    /// waiting land, a leader and a batch each hold their queue, and a new
+    /// holder needs this map's lock, so a queue taken out is empty and a ref
+    /// never has two. Its next land starts a queue as a restart does, with a
+    /// cold write map.
+    fn take_idle(&mut self, now: Instant, keep: Duration) -> Vec<(String, Used)> {
+        self.looked = Some(now);
+        let idle = self
+            .queues
+            .extract_if(|_, (q, used)| {
+                now.saturating_duration_since(*used) >= keep && Arc::get_mut(q).is_some()
+            })
+            .collect();
+        self.queues.shrink_to(2 * self.queues.len());
+        idle
+    }
+}
+
+/// The land queues of one process, one per target ref with recent lands.
 #[derive(Default)]
 pub(crate) struct LandQueues {
-    queues: Mutex<HashMap<String, Arc<Mutex<RefQueue>>>>,
+    queues: Mutex<ByRef>,
     /// Lands per batch, for queues made from now on; 0 is [`MAX_BATCH`].
     pub(crate) max_batch: std::sync::atomic::AtomicUsize,
     /// Batches are not pipelined (ADR 0072): each starts once the one
@@ -271,14 +307,38 @@ impl LandQueues {
     }
 
     fn queue(&self, target_ref: &str) -> Arc<Mutex<RefQueue>> {
-        let mut queues = self.queues.lock().unwrap_or_else(|e| e.into_inner());
-        let max_batch = self.max_batch.load(std::sync::atomic::Ordering::Relaxed);
-        Arc::clone(queues.entry(target_ref.to_string()).or_insert_with(|| {
-            Arc::new(Mutex::new(RefQueue {
-                max_batch,
-                ..RefQueue::default()
-            }))
-        }))
+        self.queue_at(target_ref, Instant::now())
+    }
+
+    fn queue_at(&self, target_ref: &str, now: Instant) -> Arc<Mutex<RefQueue>> {
+        // Declared before the lock, so freed after it.
+        let _idle;
+        let mut by_ref = self.queues.lock().unwrap_or_else(|e| e.into_inner());
+        let looked = *by_ref.looked.get_or_insert(now);
+        if now.saturating_duration_since(looked) >= QUEUE_KEEP {
+            _idle = by_ref.take_idle(now, QUEUE_KEEP);
+        }
+        if let Some((q, used)) = by_ref.queues.get_mut(target_ref) {
+            *used = now;
+            return Arc::clone(q);
+        }
+        let q = Arc::new(Mutex::new(RefQueue {
+            max_batch: self.max_batch.load(std::sync::atomic::Ordering::Relaxed),
+            ..RefQueue::default()
+        }));
+        by_ref
+            .queues
+            .insert(target_ref.to_string(), (Arc::clone(&q), now));
+        q
+    }
+
+    /// Drop every queue nobody holds, as if long idle; answers how many are
+    /// left.
+    #[cfg(test)]
+    pub(crate) fn drop_idle(&self) -> usize {
+        let mut by_ref = self.queues.lock().unwrap();
+        drop(by_ref.take_idle(Instant::now(), Duration::ZERO));
+        by_ref.queues.len()
     }
 
     #[cfg(test)]
@@ -3498,6 +3558,43 @@ mod tests {
             q.record_batch(secs(0.5));
         }
         assert!((q.batch_secs.unwrap() - 0.5).abs() < 1e-6, "converges");
+    }
+
+    /// A server that lands on one new ref after another (a branch or a
+    /// review ref per agent) keeps queues for the recent ones, and never
+    /// drops one a land holds.
+    #[test]
+    fn queues_of_refs_without_recent_lands_are_dropped() {
+        let queues = LandQueues::default();
+        let start = Instant::now();
+        let held = queues.queue_at("held", start);
+        let mark = Some(0.25);
+        queues.queue_at("main", start).lock().unwrap().batch_secs = mark;
+        let len = || queues.queues.lock().unwrap().queues.len();
+        // Ten refs a second, for ten times as long as a queue is kept; the
+        // idle ones go once per that time, so two such times are held.
+        let recent = 10 * QUEUE_KEEP.as_secs() as usize;
+        let mut most = 0;
+        for i in 0..10 * recent {
+            let now = start + secs(i as f64 / 10.0);
+            queues.queue_at(&format!("feature/{i}"), now);
+            if i % 100 == 0 {
+                queues.queue_at("main", now);
+            }
+            most = most.max(len());
+        }
+        assert!(most >= recent, "{most}: recent ones are kept");
+        assert!(most <= 2 * recent + 4, "{most} queues held");
+        let end = start + 10 * QUEUE_KEEP;
+        assert!(Arc::ptr_eq(&held, &queues.queue_at("held", end)));
+        let main = queues.queue_at("main", end);
+        assert_eq!(main.lock().unwrap().batch_secs, mark, "still warm");
+        // After a rush, one land on any ref frees them all.
+        let later = end + 2 * QUEUE_KEEP;
+        queues.queue_at("one", later);
+        assert_eq!(len(), 3, "held, main and one");
+        drop((held, main));
+        assert_eq!(queues.drop_idle(), 0);
     }
 
     #[test]

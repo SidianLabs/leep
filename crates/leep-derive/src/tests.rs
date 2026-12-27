@@ -3871,10 +3871,11 @@ mod path_history {
         let want = node_rows(&serial).await;
         let r = repo().with_derive_jobs(4);
         assert_eq!(wide_deep_history(&r).await, tip);
-        for ms in [5, 20, 80, 160] {
+        for ms in (1..20).chain([80, 160]) {
             let limit = std::time::Duration::from_millis(ms);
             let _ = tokio::time::timeout(limit, derived::derive::<HistoryTree>(&r, tip)).await;
             assert!(r.staged_values.lock().unwrap().is_empty());
+            nothing_staged(&r).await;
         }
         assert!(
             node_rows(&r).await.len() < want.len(),
@@ -3882,6 +3883,22 @@ mod path_history {
         );
         derived::derive::<HistoryTree>(&r, tip).await.unwrap();
         assert_eq!(node_rows(&r).await, want);
+    }
+
+    /// Waits until the tasks of dropped derivations, which end in the
+    /// background, have forgotten the history nodes they staged.
+    async fn nothing_staged(r: &Repo) {
+        let left = || {
+            let s = r.history_staged.lock().unwrap();
+            (s.nodes.len(), s.by_row.len())
+        };
+        for _ in 0..500 {
+            if left() == (0, 0) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("still staged: {:?} (nodes, rows)", left());
     }
 
     /// The bytes the same history would take in whole rows of 32-byte ids
@@ -4818,6 +4835,49 @@ mod warm {
             .list_derived(K::NAME, None, usize::MAX)
             .await
             .unwrap()
+    }
+
+    /// The name of an author is stored although the first derivation to meet
+    /// it was dropped midway: that one marked it as written.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_dropped_derivation_loses_no_author_name() {
+        let plan = FaultPlan::new(5);
+        let r = Repo::new(
+            Arc::new(MemoryBlobStore::new()),
+            Arc::new(FaultyMetaStore::new(
+                Arc::new(MemoryMetaStore::new()),
+                plan.clone(),
+            )),
+        )
+        .with_derive_jobs(4);
+        let mut tip: Option<ChangesetId> = None;
+        for n in 0..300 {
+            let cs = Changeset {
+                parents: tip.into_iter().collect(),
+                author: format!("author {n}"),
+                timestamp: n,
+                message: String::new(),
+                changes: Default::default(),
+                extra: Default::default(),
+            };
+            tip = Some(r.create_changeset(cs).await.unwrap());
+        }
+        // So that a task waits often, and is dropped at a wait.
+        plan.jitter(16);
+        for ms in (5..400).step_by(10) {
+            let limit = std::time::Duration::from_millis(ms);
+            let derive = derived::derive::<derived::LogFilterIndex>(&r, tip.unwrap());
+            let _ = tokio::time::timeout(limit, derive).await;
+        }
+        derived::derive::<derived::LogFilterIndex>(&r, tip.unwrap())
+            .await
+            .unwrap();
+        let names = r
+            .meta()
+            .list_derived(derived::LOG_FILTER_NAME_KIND, None, usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(names.len(), 300);
     }
 
     /// Several heads derive as one range: each changeset once, and the same

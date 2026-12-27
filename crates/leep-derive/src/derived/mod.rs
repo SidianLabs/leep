@@ -456,10 +456,13 @@ impl<K: DerivedKind> DeriveWave<K> {
 
     /// Wait for the write in flight, then forget what it staged.
     async fn settle(&mut self) -> Result<()> {
-        let Some((handle, rows)) = self.writing.take() else {
+        let Some((handle, _)) = &mut self.writing else {
             return Ok(());
         };
-        let result = match handle.await {
+        // Taken only once it ended: dropped while it waits, `drop` needs it.
+        let ended = handle.await;
+        let (_, rows) = self.writing.take().expect("just awaited");
+        let result = match ended {
             Ok(r) => r,
             Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
             Err(e) => Err(Error::Other(format!("staged write failed: {e}"))),
@@ -533,10 +536,32 @@ impl<K: DerivedKind> Drop for DeriveWave<K> {
     }
 }
 
-/// What one task of a [`DeriveWave`] returns.
-struct Derived {
-    value: Bytes,
+/// What one task of a [`DeriveWave`] derives. Dropped before
+/// [`DeriveWave::finish`] takes it, in the task or after it, it forgets what
+/// the task staged.
+struct Derived<K: DerivedKind> {
+    repo: Repo,
+    id: ChangesetId,
+    value: Option<Bytes>,
     rows: Vec<DerivedRow>,
+    _kind: std::marker::PhantomData<fn() -> K>,
+}
+
+impl<K: DerivedKind> Drop for Derived<K> {
+    fn drop(&mut self) {
+        if !K::STAGED {
+            return;
+        }
+        let mut rows = std::mem::take(&mut self.rows);
+        // The value's own row, which stages nodes as the others do.
+        if let Some(value) = self.value.take() {
+            rows.push(DerivedRow::new(K::NAME, self.id.0, value));
+        }
+        if !rows.is_empty() {
+            K::unstage(&self.repo, &rows);
+            K::dropped(&self.repo, &rows);
+        }
+    }
 }
 
 /// The error for a parent the range walk left outside as derived whose
@@ -563,7 +588,7 @@ fn outside_parent_missing(kind: &str, parent: ChangesetId, child: ChangesetId) -
 
 #[async_trait]
 impl<K: DerivedKind> wavefront::Wave for DeriveWave<K> {
-    type Out = Derived;
+    type Out = Box<Derived<K>>;
 
     fn preparer(&self) -> wavefront::Preparer {
         Arc::new(|repo: Repo, window: wavefront::Window| {
@@ -580,7 +605,7 @@ impl<K: DerivedKind> wavefront::Wave for DeriveWave<K> {
         dag: &wavefront::Dag,
         i: usize,
         cs: Arc<Changeset>,
-    ) -> Result<BoxFuture<'static, Result<Derived>>> {
+    ) -> Result<BoxFuture<'static, Result<Box<Derived<K>>>>> {
         let mut known: Vec<Option<Bytes>> = Vec::with_capacity(cs.parents.len());
         for &p in dag.parents(i) {
             if p == wavefront::OUTSIDE {
@@ -594,9 +619,16 @@ impl<K: DerivedKind> wavefront::Wave for DeriveWave<K> {
                 self.computed.remove(&p);
             }
         }
-        let repo = self.repo.clone();
         let id = dag.id(i);
+        let mut out = Box::new(Derived {
+            repo: self.repo.clone(),
+            id,
+            value: None,
+            rows: Vec::new(),
+            _kind: std::marker::PhantomData,
+        });
         Ok(Box::pin(async move {
+            let Derived { repo, rows, .. } = &mut *out;
             let meta = repo.meta();
             let mut pv = Vec::with_capacity(known.len());
             for (p, v) in cs.parents.iter().zip(known) {
@@ -607,7 +639,7 @@ impl<K: DerivedKind> wavefront::Wave for DeriveWave<K> {
                             .get_derived(K::NAME, &p.0)
                             .await?
                             .ok_or_else(|| outside_parent_missing(K::NAME, *p, id))?;
-                        K::check_input(&repo, *p, &v).await?;
+                        K::check_input(repo, *p, &v).await?;
                         v
                     }
                 });
@@ -615,29 +647,28 @@ impl<K: DerivedKind> wavefront::Wave for DeriveWave<K> {
             let started = std::time::Instant::now();
             repo.derive_calls
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let mut rows = Vec::new();
             let value = if K::STAGED {
-                match K::derive_staged(&repo, id, &cs, &pv, &mut rows).await {
-                    Ok(v) => v,
-                    Err(e) => {
-                        K::unstage(&repo, &rows);
-                        K::dropped(&repo, &rows);
-                        return Err(e);
-                    }
-                }
+                K::derive_staged(repo, id, &cs, &pv, rows).await?
             } else {
-                let v = K::derive(&repo, id, &cs, &pv).await?;
+                let v = K::derive(repo, id, &cs, &pv).await?;
                 meta.put_derived(K::NAME, &id.0, v.clone()).await?;
                 v
             };
+            out.value = Some(value);
             record_derivation(K::NAME, started);
-            Ok(Derived { value, rows })
+            Ok(out)
         }))
     }
 
-    async fn finish(&mut self, dag: &wavefront::Dag, i: usize, out: Derived) -> Result<()> {
+    async fn finish(
+        &mut self,
+        dag: &wavefront::Dag,
+        i: usize,
+        mut out: Box<Derived<K>>,
+    ) -> Result<()> {
         let id = dag.id(i);
-        let Derived { value, mut rows } = out;
+        let value = out.value.take().expect("set when the task ends");
+        let mut rows = std::mem::take(&mut out.rows);
         if K::STAGED {
             self.repo
                 .staged_values
@@ -660,11 +691,6 @@ impl<K: DerivedKind> wavefront::Wave for DeriveWave<K> {
             self.last = Some(value);
         }
         Ok(())
-    }
-
-    fn discard(&mut self, out: Derived) {
-        K::unstage(&self.repo, &out.rows);
-        K::dropped(&self.repo, &out.rows);
     }
 }
 
