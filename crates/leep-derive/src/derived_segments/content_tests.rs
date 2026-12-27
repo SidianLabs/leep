@@ -389,7 +389,7 @@ async fn sealed_and_retired_search_answers_as_rows_did() {
     let report = settle(&r, &opts(Mode::Retire), &mut state, Some(&hook)).await;
     assert!(report.retired_rows > 0, "{report:?}");
     assert_eq!(report.mismatched, 0);
-    // The profiles alone keep 72 bytes a value.
+    // The profiles keep 72 bytes a value, what retention keeps 37 a node.
     let mut values = 0;
     for col in [
         COL_BLOB_TRIGRAMS,
@@ -400,7 +400,10 @@ async fn sealed_and_retired_search_answers_as_rows_did() {
         values += sealed(&r, col).await.len() as u64;
     }
     let last = pass(&r, &opts(Mode::Retire), &mut state, Some(&hook)).await;
-    assert!(values > 0 && last.state_bytes >= 72 * values, "{last:?}");
+    let (kept, bytes) = state.kept_content();
+    assert!(values > 0 && kept > 0, "{values} {kept}");
+    assert!(bytes >= 37 * kept, "{bytes} bytes for {kept}");
+    assert!(last.state_bytes >= 72 * values + bytes, "{last:?}");
     assert!(log.lock().unwrap().contains(&FEATURE_3), "{log:?}");
     let l = live(&r).await;
     let after = rows(&r).await;

@@ -497,6 +497,11 @@ impl ContentLive {
         self.all || self.order.contains_key(key)
     }
 
+    /// About the bytes it holds.
+    pub fn memory(&self) -> usize {
+        self.order.capacity() * (std::mem::size_of::<(Hash, u32)>() + 1)
+    }
+
     /// `key`'s place in the walk, if a head holds it.
     pub fn order(&self, key: &Hash) -> Option<u32> {
         self.order.get(key).copied()
