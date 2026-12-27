@@ -62,8 +62,8 @@ fn conflicted(s: &Server, n: usize, clean: usize, theirs: impl Fn(usize) -> Stri
 #[test]
 fn text_past_the_budget_is_named_and_read_back_with_leep_read_file() {
     let s = Server::new(config(&start_server())).with_report_limits(ReportLimits {
-        // The first conflict's three sides and its merge (about 110 bytes)
-        // fit, the second's not.
+        // The first conflict always has its text; the second's sides and
+        // merge (about 110 bytes) do not fit what is left.
         text: 150,
         named: 1_000,
     });
@@ -116,6 +116,133 @@ fn text_past_the_budget_is_named_and_read_back_with_leep_read_file() {
     // Clean paths as the merge's report has them.
     assert_eq!(v["clean_paths"].as_array().unwrap().len(), 200, "{v}");
     assert_eq!(v["clean_count"], 205, "{v}");
+    assert!(
+        v["guidance"]
+            .as_str()
+            .unwrap()
+            .contains("`clean_paths` lists only the first 200 of the 205 cleanly merged paths"),
+        "{v}"
+    );
+}
+
+/// The budget counts text as it is sent, escaped: a conflict whose sides
+/// fit by their sizes but not once escaped is named without its text. The
+/// first conflict has its text, whatever it costs.
+#[test]
+fn text_is_counted_escaped_and_the_first_conflict_is_always_whole() {
+    let s = Server::new(config(&start_server())).with_report_limits(ReportLimits {
+        text: 1_600,
+        named: 1_000,
+    });
+    // f0 large, f1 about 900 bytes of quotes, each sent as two.
+    let quotes = "\"".repeat(400);
+    let r = conflicted(&s, 2, 0, |i| match i {
+        0 => side(0, &"x".repeat(5_000)),
+        _ => side(1, &quotes),
+    });
+    let v = &r["structuredContent"];
+    let items = v["conflicts"].as_array().unwrap();
+    assert_eq!(items[0]["path"], "f0.txt", "{v}");
+    assert_eq!(
+        items[0]["theirs"]["text"],
+        side(0, &"x".repeat(5_000)),
+        "{v}"
+    );
+    assert!(items[0].get("text_left_out").is_none(), "{v}");
+    assert_eq!(items[1]["text_left_out"], true, "{v}");
+
+    // By sizes alone f1 fits what is left after a small f0: it is the
+    // escaping that leaves it out.
+    let s = Server::new(config(&start_server())).with_report_limits(ReportLimits {
+        text: 1_600,
+        named: 1_000,
+    });
+    let r = conflicted(&s, 2, 0, |i| match i {
+        0 => side(0, "theirs"),
+        _ => side(1, &quotes),
+    });
+    let v = &r["structuredContent"];
+    let items = v["conflicts"].as_array().unwrap();
+    assert!(items[0].get("text_left_out").is_none(), "{v}");
+    assert_eq!(items[1]["text_left_out"], true, "{v}");
+    assert_eq!(items[1]["theirs"]["size"], 406, "{v}");
+}
+
+/// A moved file whose text was left out: `start_from` reads the moved
+/// side's new file, the guidance says to read it there, and the refusal
+/// that names unresolved paths says the side moved it, and where.
+#[test]
+fn a_moved_file_left_out_is_read_at_start_from_and_named_as_moved() {
+    let s = Server::new(config(&start_server())).with_report_limits(ReportLimits {
+        text: 10,
+        named: 1_000,
+    });
+    let body = "one\ntwo\nthree\n";
+    let to = "m/new\nname.txt";
+    let base = data(&call(
+        &s,
+        "leep_commit_and_land",
+        json!({ "message": "base", "changes": [
+            { "path": "a.txt", "content": side(0, "b") },
+            { "path": "m/old.txt", "content": body } ] }),
+    ))["landed"]
+        .clone();
+    data(&call(
+        &s,
+        "leep_commit_and_land",
+        json!({ "base": base, "message": "ours", "changes": [
+            { "path": "a.txt", "content": side(0, "ours") },
+            { "path": "m/old.txt", "delete": true },
+            { "path": to, "content": body } ] }),
+    ));
+    let r = call(
+        &s,
+        "leep_commit_and_land",
+        json!({ "base": base, "message": "theirs", "changes": [
+            { "path": "a.txt", "content": side(0, "theirs") },
+            { "path": "m/old.txt", "content": "one\ntwo\nthree\nfour\n" } ] }),
+    );
+    let v = &r["structuredContent"];
+    assert_eq!(v["status"], "conflict", "{}", text(&r));
+    let c = &v["conflicts"][1];
+    assert_eq!(c["path"], "m/old.txt", "{v}");
+    assert_eq!(c["text_left_out"], true, "{v}");
+    assert!(c["ours"].is_null(), "{v}");
+    assert_eq!(c["renamed"]["to"], to, "{v}");
+    assert_eq!(
+        c["start_from"],
+        json!({ "path": to, "rev": v["onto"] }),
+        "{v}"
+    );
+    let guidance = v["guidance"].as_str().unwrap();
+    assert!(
+        guidance.contains("read its new file at `start_from.path` and `start_from.rev`"),
+        "{guidance}"
+    );
+    let moved = call(
+        &s,
+        "leep_read_file",
+        json!({ "rev": c["start_from"]["rev"], "path": c["start_from"]["path"] }),
+    );
+    assert_eq!(text(&moved), body);
+    let edit = call(
+        &s,
+        "leep_read_file",
+        json!({ "rev": c["add_edit_of"]["rev"], "path": c["add_edit_of"]["path"] }),
+    );
+    assert_eq!(text(&edit), "one\ntwo\nthree\nfour\n");
+
+    let t = text(&call(
+        &s,
+        "leep_resolve_and_land",
+        json!({ "conflict_id": v["conflict_id"], "resolutions": [] }),
+    ));
+    assert!(
+        t.contains(
+            "\n- m/old.txt (base 14 bytes, ours moved to m/new\\nname.txt, theirs 19 bytes)"
+        ),
+        "{t}"
+    );
 }
 
 /// Past the names limit the report names the first paths in path order and

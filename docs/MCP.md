@@ -416,7 +416,8 @@ A conflict lands nothing and answers a report shaped like
 `leep_commit_and_land`'s (`NOT MERGED` first), where `ours` is `ref` and
 `theirs` is `from`; conflicts over a moved file carry `start_from` and
 `add_edit_of` as there, and it is bounded as that report is. At most 200
-`clean_paths` are listed, with `clean_count` when there are more. `leep_resolve_and_land` with the
+`clean_paths` are listed, the first in path order, with `clean_count` and a
+sentence in the guidance when there are more. `leep_resolve_and_land` with the
 report's `conflict_id` makes the merge of the same two heads with the
 resolutions and lands it; its pre-flight check looks only at the paths
 the agent resolved or added, not at what came in from `from`, so other
@@ -677,36 +678,49 @@ On overlapping edits nothing lands, `main` is unchanged, and the result
   finish ([ADR 0147](adr/0147-conflicts-name-where-a-deleted-file-went.md));
 - `sides`: which side is which, in words (the first line of the text says it
   too);
-- `clean_paths`: paths that merged cleanly, at most 200, with
-  `clean_count` when there are more (as `leep_merge`'s report has them);
+- `clean_paths`: paths that merged cleanly, the first 200 in path order;
+  when there are more, `clean_count` gives the total and the guidance says
+  the list is cut (as `leep_merge`'s report has them). All of them are
+  kept;
 - `guidance`.
 
 A report is bounded, so an agent's context does not pay for every
 conflicting file in full. Each side's text is cut at 64 KiB (`truncated`),
-and the file text of the whole report (the sides and `merged_with_markers`)
-at 512 KiB. Conflicts are given their text in order while it fits; one
-whose text does not fit is still named, with `text_left_out: true` and its
-sides' `size` (and `kind` when not a regular file), and without
+and the conflicts with their text at 128 KiB, counted as they are sent:
+escaping can make text up to six times as long, so a conflict is first
+checked by its sides' sizes (sides that cannot fit are not read) and then
+by its serialised length. The first conflict, in the report's order,
+always has its text, whatever it costs, so a single large conflict stays
+whole. After it, conflicts are given their text in order while it fits;
+one whose text does not fit is still named, with `text_left_out: true` and
+its sides' `size` (and `kind` when not a regular file), and without
 `merged_with_markers`. The report then has `conflict_count` and
 `read_sides` (`tool: "leep_read_file"` and the `ours`, `theirs` and `base`
 revisions; `base` null when the merge base could not be read, which
 `leep_merge_base` of the other two gives): `leep_read_file` with that rev
-and the conflict's `path` reads each side. At most 1,000 conflicting paths
+and the conflict's `path` reads each side. Where such a conflict has
+`start_from`, the side that is null moved the file, and the guidance says
+to read its new file at `start_from.path` and `start_from.rev`, and the
+other side's edit at `add_edit_of`. At most 1,000 conflicting paths
 are named, the first in path order, and `conflicts_not_named` counts the
 rest. `leep_resolve_and_land` then refuses, landing nothing, and names in
 path order up to 1,000 paths that still have no resolution, with their
-sides' sizes, and the count of the rest; called again with every
-resolution so far plus those, it lands or names the next ones. Past the
-limit the guidance also says that a change with so many conflicts is
-better split, or merged with the CLI in a working copy (`leep init DIR`,
-`leep switch REF`, `leep merge CHANGESET`, resolve, `leep commit`, `leep
-land`). A report within the limits is as it was before them. Measured with
-files of 200 lines (8 KiB) changed on one line by each side, the report's
-text is 44,034 bytes for 1 conflict (as before), 515,391 for 20 (859,269
-before) and 618,114 for 500 (21,957,829 before); with files of 1,500 lines
-(60 KiB) it is 282,340 for 1 (as before), 287,113 for 20 (5,631,699
-before) and 389,835 for 500 (141,672,419 before). A conflict named without
-its text takes about 250 bytes.
+sides' sizes, or where a side moved the file (`ours moved to PATH`, the
+path escaped as the conflict's is), and the count of the rest; called
+again with every resolution so far plus those, it lands or names the next
+ones. Past the limit the guidance also says that a change with so many
+conflicts is better split, or merged with the CLI in a working copy
+(`leep init DIR`, `leep switch REF`, `leep merge CHANGESET`, resolve,
+`leep commit`, `leep land`). A report with at most 200 clean paths whose
+conflicts all fit is as it was before the limits. The bound is on the
+report's text; `structuredContent` repeats the same data, so the whole
+answer is about twice as long. Measured with files of 200 lines (8 KiB)
+changed on one line by each side, the report's text is 44,034 bytes for 1
+conflict (as before), 133,559 for 20 (859,269 before) and 236,281 for
+500 (21,957,829 before); with files of 1,500 lines (60 KiB) it is 282,340
+for 1 (as before), 287,323 for 20 (5,631,699 before) and 390,045 for
+500 (141,672,419 before). A conflict named without its text takes about
+215 bytes.
 
 The agent resolves each conflict itself and calls `leep_resolve_and_land`
 with the `conflict_id` and `resolutions`: the full resolved content (or

@@ -30,9 +30,11 @@ const MAX_CONFLICT_TEXT: usize = 64 * 1024;
 /// for every conflicting file in full.
 #[derive(Clone, Copy, Debug)]
 pub struct ReportLimits {
-    /// Bytes of file text (the sides and the merge with markers) of the
-    /// whole report. A conflict whose text does not fit is still named,
-    /// with its sizes, and its sides are read with `leep_read_file`.
+    /// Bytes the conflicts with their text take in the report, counted
+    /// as serialised (escaping can make text up to six times as long).
+    /// The first conflict always has its text; one that does not fit after
+    /// it is still named, with its sizes, and its sides are read with
+    /// `leep_read_file`.
     pub text: usize,
     /// Conflicting paths named, in a report and in the refusal of
     /// `leep_resolve_and_land` that names the paths still unresolved.
@@ -42,7 +44,7 @@ pub struct ReportLimits {
 impl Default for ReportLimits {
     fn default() -> Self {
         ReportLimits {
-            text: 512 * 1024,
+            text: 128 * 1024,
             named: 1_000,
         }
     }
@@ -80,14 +82,18 @@ impl Report {
         limits: ReportLimits,
         cli: &str,
     ) -> Option<String> {
+        let mut said = Vec::new();
         if self.clean_count > MAX_CLEAN_LISTED {
             v["clean_count"] = json!(self.clean_count);
+            said.push(format!(
+                "`clean_paths` lists only the first {MAX_CLEAN_LISTED} of the {} cleanly merged \
+                 paths, in path order; `clean_count` gives the total, and all of them are kept.",
+                self.clean_count
+            ));
         }
-        if self.left_out == 0 && self.unnamed == 0 {
-            return None;
+        if self.left_out > 0 || self.unnamed > 0 {
+            v["conflict_count"] = json!(total);
         }
-        v["conflict_count"] = json!(total);
-        let mut said = Vec::new();
         if let Some(r) = &self.read_sides {
             v["read_sides"] = r.clone();
             said.push(format!(
@@ -95,7 +101,10 @@ impl Report {
                  has `text_left_out` and its sides' sizes, and no merge with markers. Read a side \
                  with leep_read_file, `path` the conflict's path and `rev` that side's revision in \
                  `read_sides` (if `base` is null, leep_merge_base of `ours` and `theirs` gives \
-                 it). The hidden character notice covers only the text returned here.",
+                 it). Where such a conflict has `start_from`, the side that is null moved the \
+                 file: read its new file at `start_from.path` and `start_from.rev`, and the other \
+                 side's edit at `add_edit_of.path` and `add_edit_of.rev`. The hidden character \
+                 notice covers only the text returned here.",
                 self.left_out
             ));
         }
@@ -113,7 +122,7 @@ impl Report {
                 rest = self.unnamed,
             ));
         }
-        Some(said.join(" "))
+        (!said.is_empty()).then(|| said.join(" "))
     }
 
     /// The hidden character notice for the text returned, saying that text
@@ -1121,33 +1130,45 @@ impl Server {
         let mut items = Vec::new();
         let mut used = 0usize;
         let mut left_out = 0usize;
-        for c in &named {
-            // What its text would take, from the sizes alone, so the sides
-            // of a conflict left out are not read at all.
+        for (i, c) in named.iter().enumerate() {
+            // What its text would take at least, from the sizes alone, so
+            // the sides of a conflict that cannot fit are not read at all.
+            // The first always has its text, so one large conflict stays
+            // whole.
             let cost: usize = [&c.base, &c.ours, &c.theirs]
                 .iter()
                 .filter_map(|f| f.as_ref())
                 .map(|f| (f.size as usize).min(MAX_CONFLICT_TEXT))
                 .sum::<usize>()
                 + c.merged_with_markers.as_ref().map_or(0, String::len);
-            let mut item = if used + cost <= limits.text {
-                used += cost;
-                json!({
+            let mut item = None;
+            if i == 0 || used + cost <= limits.text {
+                let full = json!({
                     "path": c.path.to_string(),
                     "base": self.side_view(c.base.as_ref())?,
                     "ours": self.side_view(c.ours.as_ref())?,
                     "theirs": self.side_view(c.theirs.as_ref())?,
                     "merged_with_markers": c.merged_with_markers,
-                })
-            } else {
-                left_out += 1;
-                json!({
-                    "path": c.path.to_string(),
-                    "base": side_shape(c.base.as_ref()),
-                    "ours": side_shape(c.ours.as_ref()),
-                    "theirs": side_shape(c.theirs.as_ref()),
-                    "text_left_out": true,
-                })
+                });
+                // What it takes once escaped, which the sizes do not say.
+                let took = serde_json::to_string(&full).map_or(usize::MAX, |t| t.len());
+                if i == 0 || used.saturating_add(took) <= limits.text {
+                    used = used.saturating_add(took);
+                    item = Some(full);
+                }
+            }
+            let mut item = match item {
+                Some(full) => full,
+                None => {
+                    left_out += 1;
+                    json!({
+                        "path": c.path.to_string(),
+                        "base": side_shape(c.base.as_ref()),
+                        "ours": side_shape(c.ours.as_ref()),
+                        "theirs": side_shape(c.theirs.as_ref()),
+                        "text_left_out": true,
+                    })
+                }
             };
             // Where the deleting side moved the file (ADR 0147).
             if let Some(r) = &c.renamed {
@@ -1223,12 +1244,20 @@ impl Server {
         let sides = sides_text(target_ref, onto);
         let report = self.conflict_items(conflicts, clean, onto, created)?;
         let conflicted: BTreeSet<&RepoPath> = conflicts.iter().map(|c| &c.path).collect();
+        let listed = if clean.len() > MAX_CLEAN_LISTED {
+            format!(
+                " (the first {MAX_CLEAN_LISTED} of its {} paths; the rest are kept too)",
+                clean.len()
+            )
+        } else {
+            String::new()
+        };
         let guidance = if conflicts.is_empty() {
             format!(
                 "Nothing was landed: {target_ref} is unchanged. No path conflicts, but a \
                  changeset of your stack clashes with {target_ref} (at {onto}) on its own, \
                  while the stack merges as a whole, so it cannot land one changeset at a time. \
-                 `clean_paths` hold the stack's combined change. To land it as one changeset, \
+                 `clean_paths` hold the stack's combined change{listed}. To land it as one changeset, \
                  call leep_resolve_and_land with conflict_id \"{conflict_id}\", an empty \
                  `resolutions` list and a `message` describing the whole change. If \
                  leep_resolve_and_land says the conflict is not remembered (the MCP server \

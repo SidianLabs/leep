@@ -27,6 +27,15 @@ fn shapes(conflicts: &[Conflict]) -> BTreeMap<RepoPath, String> {
         Some(f) if f.kind == FileKind::Regular => format!("{name} {} bytes", f.size),
         Some(f) => format!("{name} {} bytes, {:?}", f.size, f.kind).to_lowercase(),
     };
+    // A deleting side that moved the file says where, escaped as the path
+    // is, so a path named only here is not resolved as a plain delete.
+    let gone =
+        |name: &str, c: &Conflict, f: &Option<leep_core::api::FileInfo>| match (f, &c.renamed) {
+            (None, Some(r)) => {
+                format!("{name} moved to {}", leep_cli::fmt::one_line(r.to.as_str()))
+            }
+            _ => side(name, f),
+        };
     conflicts
         .iter()
         .map(|c| {
@@ -36,8 +45,8 @@ fn shapes(conflicts: &[Conflict]) -> BTreeMap<RepoPath, String> {
             };
             let words = format!(
                 "{base}, {}, {}",
-                side("ours", &c.ours),
-                side("theirs", &c.theirs)
+                gone("ours", c, &c.ours),
+                gone("theirs", c, &c.theirs)
             );
             (c.path.clone(), words)
         })
@@ -226,7 +235,9 @@ impl Server {
             out.push_str(&format!(
                 "\nand {} more. Call leep_resolve_and_land again with every resolution so far \
                  and these: it lands, or names the next ones. Read a side with leep_read_file \
-                 (`ours` at `onto`, `theirs` at the conflict's changeset).",
+                 (`ours` at `onto`, `theirs` at the conflict's changeset); a side that moved the \
+                 file is read at the path it moved to, and its edit carried there before the old \
+                 path is resolved with delete:true.",
                 open.len() - named
             ));
         }
