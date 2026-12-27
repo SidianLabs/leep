@@ -40,8 +40,8 @@ pub const FAMILY_CHANGESET_NAME: &str = "changeset-v1";
 pub const FAMILY_CHANGESET_V2: u8 = 2;
 pub const FAMILY_CHANGESET_V2_NAME: &str = "changeset-v2";
 /// Family `content-v1` (ADR 0106): keys are blob and tree node hashes, the
-/// code search rows; ordered by a depth-first walk of the heads' trees,
-/// and holding only rows of what retention keeps live.
+/// code search rows; ordered by a walk of the heads' trees (ADR 0106,
+/// section 2), and holding only rows of what retention keeps live.
 pub const FAMILY_CONTENT: u8 = 3;
 pub const FAMILY_CONTENT_NAME: &str = "content-v1";
 
@@ -182,8 +182,9 @@ pub enum Keys {
     /// Changeset ids, ordered by generation; a key whose changeset is no
     /// longer stored is left out.
     Changesets,
-    /// Content hashes, ordered by a depth-first walk of the heads' trees;
-    /// patch and whole rows only of what retention keeps live (ADR 0106).
+    /// Content hashes, ordered by a walk of the heads' trees that places
+    /// each where it is first found, a level at a time; patch and whole rows
+    /// only of what retention keeps live (ADR 0106).
     Content,
 }
 

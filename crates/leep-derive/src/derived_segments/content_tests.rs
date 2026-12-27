@@ -2874,3 +2874,235 @@ async fn a_file_shared_across_directories_is_numbered_once() {
         assert_eq!(l.order(&a).unwrap() + 1, at);
     }
 }
+
+/// Every land makes a new version of each directory above its files. The
+/// walk of a window of them keeps a subdirectory once, where it is first
+/// found, not in every version of its parent: that cost the lands times how
+/// wide the directory is (a gigabyte for 60,000 lands of two files under
+/// directories of a few hundred). What it finds live is every tree and file
+/// of every head all the same.
+#[tokio::test]
+async fn the_live_walk_keeps_a_subdirectory_once_however_many_versions_hold_it() {
+    const WIDE: usize = 60;
+    const LANDS: usize = 40;
+    let r = repo();
+    let files: Files = (0..WIDE)
+        .map(|d| (format!("agents/a{d}/f"), file(format!("agent {d}\n"))))
+        .collect();
+    let mut ids = vec![commit_files(&r, &[], &files).await];
+    r.meta().cas_ref("main", None, Some(ids[0])).await.unwrap();
+    for i in 0..LANDS {
+        let one = Files::from([(format!("agents/a{i}/f"), file(format!("land {i}\n")))]);
+        let id = commit_files(&r, &ids[i..], &one).await;
+        r.meta()
+            .cas_ref("main", Some(ids[i]), Some(id))
+            .await
+            .unwrap();
+        ids.push(id);
+    }
+
+    let held = live_is_what_each_head_holds(&r, &ids).await;
+    let listed = r.live_walk_listed(&ids).await.unwrap();
+    assert!(
+        listed <= held.len(),
+        "the walk keeps {listed} hashes of the {} its {} heads hold",
+        held.len(),
+        ids.len()
+    );
+}
+
+/// Asserts that the live walk of the window finds every tree and file of
+/// each head of `ids` (all its heads), walked one head at a time, and
+/// nothing else, and numbers them without a gap; returns them.
+async fn live_is_what_each_head_holds(r: &Repo, ids: &[ChangesetId]) -> HashSet<Hash> {
+    let mut held: HashSet<Hash> = HashSet::new();
+    for id in ids {
+        let mut dirs = vec![r.root_tree(*id).await.unwrap()];
+        while let Some(d) = dirs.pop() {
+            held.insert(d);
+            for e in r.read_tree(d).await.unwrap().entries.values() {
+                match *e {
+                    leep_core::TreeEntry::Dir { tree } => dirs.push(tree),
+                    leep_core::TreeEntry::File { content, .. } => {
+                        held.insert(content);
+                    }
+                }
+            }
+        }
+    }
+    let live = r
+        .content_live(Some(Duration::from_secs(3600)), Duration::ZERO, now())
+        .await
+        .unwrap();
+    let mut places: Vec<u32> = held
+        .iter()
+        .map(|k| live.order(k).expect("held by a head, so live"))
+        .collect();
+    places.sort_unstable();
+    assert_eq!(places, (0..live.live_count() as u32).collect::<Vec<_>>());
+    held
+}
+
+/// A subdirectory `t` with one of its own, under `at`.
+fn shared_dir(at: &str) -> Files {
+    Files::from([
+        (format!("{at}f"), file("shared f\n".into())),
+        (format!("{at}t/g"), file("shared g\n".into())),
+        (format!("{at}t/u/h"), file("shared h\n".into())),
+    ])
+}
+
+/// One subdirectory held at several depths, by one head and by several,
+/// whichever of them the walk meets first.
+#[tokio::test]
+async fn a_subdirectory_at_several_depths_is_live_with_all_below_it() {
+    let one_head: Files = ["a/b/c/s/", "m/s/", "z/y/s/"]
+        .iter()
+        .flat_map(|at| shared_dir(at))
+        .collect();
+    let deep = shared_dir("a/b/c/s/");
+    let shallow = shared_dir("s/");
+    for heads in [
+        vec![&one_head],
+        vec![&deep, &shallow],
+        vec![&shallow, &deep],
+        vec![&deep, &one_head, &shallow],
+    ] {
+        let r = repo();
+        let mut ids = Vec::new();
+        for (i, files) in heads.into_iter().enumerate() {
+            let id = commit_files(&r, &[], files).await;
+            r.meta()
+                .cas_ref(&format!("h{i}"), None, Some(id))
+                .await
+                .unwrap();
+            ids.push(id);
+        }
+        live_is_what_each_head_holds(&r, &ids).await;
+    }
+}
+
+/// The root of one head is a subdirectory of another, met before it or
+/// after it.
+#[tokio::test]
+async fn a_root_that_is_another_heads_subdirectory_is_live_with_all_below_it() {
+    let root = shared_dir("");
+    let mut above = shared_dir("d/s/");
+    above.insert("d/own".into(), file("own\n".into()));
+    for heads in [[&root, &above], [&above, &root]] {
+        let r = repo();
+        let mut ids = Vec::new();
+        for (i, files) in heads.into_iter().enumerate() {
+            let id = commit_files(&r, &[], files).await;
+            r.meta()
+                .cas_ref(&format!("h{i}"), None, Some(id))
+                .await
+                .unwrap();
+            ids.push(id);
+        }
+
+        live_is_what_each_head_holds(&r, &ids).await;
+    }
+}
+
+/// A level of over a thousand narrow directories, then versions of a wide
+/// one: several batches and reads of the walk.
+#[tokio::test]
+async fn a_level_of_narrow_then_wide_directories_is_live_whole() {
+    let r = repo();
+    let mut files: Files = (0..1100)
+        .map(|d| (format!("n{d:04}/f"), file(format!("narrow {d}\n"))))
+        .collect();
+    files.extend((0..300).map(|f| (format!("wide/f{f}"), file(format!("wide {f}\n")))));
+    let mut ids = vec![commit_files(&r, &[], &files).await];
+    r.meta().cas_ref("main", None, Some(ids[0])).await.unwrap();
+    for i in 0..5 {
+        let one = Files::from([(format!("wide/f{i}"), file(format!("again {i}\n")))]);
+        let id = commit_files(&r, &ids[i..], &one).await;
+        r.meta()
+            .cas_ref("main", Some(ids[i]), Some(id))
+            .await
+            .unwrap();
+        ids.push(id);
+    }
+    live_is_what_each_head_holds(&r, &ids).await;
+}
+
+/// Random heads that share subtrees at random depths (a head's root may be
+/// another head's subdirectory, and one subtree may sit at several depths
+/// of one head), with new versions of some heads: the live walk finds
+/// every tree and file a plain walk of each head finds, and nothing else.
+#[tokio::test]
+async fn random_shared_trees_are_live_whole() {
+    use crate::land_fast_tests::Rng;
+    const SEEDS: u64 = 40;
+    for seed in 0..SEEDS {
+        let mut rng = Rng::new(seed);
+        let name = |rng: &mut Rng| ["a", "b", "c", "d", "e"][rng.below(5)].to_string();
+        let path = |rng: &mut Rng, depth: usize| -> String {
+            (0..depth).map(|_| format!("{}/", name(rng))).collect()
+        };
+        // Subtrees to share, each a few files up to three deep.
+        let shared: Vec<Files> = (0..1 + rng.below(4))
+            .map(|s| {
+                (0..1 + rng.below(5))
+                    .map(|f| {
+                        let at = {
+                            let d = rng.below(3);
+                            path(&mut rng, d)
+                        };
+                        (format!("{at}s{s}f{f}"), file(format!("shared {s} {f}\n")))
+                    })
+                    .collect()
+            })
+            .collect();
+        let r = repo();
+        let mut ids = Vec::new();
+        for h in 0..2 + rng.below(4) {
+            // Mounted at the root, a shared subtree is the whole head.
+            let mut files = Files::new();
+            for _ in 0..rng.below(4) {
+                let at = {
+                    let d = rng.below(5);
+                    path(&mut rng, d)
+                };
+                let s = &shared[rng.below(shared.len())];
+                files.extend(s.iter().map(|(p, f)| (format!("{at}{p}"), f.clone())));
+            }
+            for f in 0..rng.below(4) {
+                let at = {
+                    let d = rng.below(4);
+                    path(&mut rng, d)
+                };
+                let body = format!("head {h} file {f} {}\n", rng.below(3));
+                files.insert(format!("{at}own{f}"), file(body));
+            }
+            if files.is_empty() {
+                files = shared[0].clone();
+            }
+            let mut id = commit_files(&r, &[], &files).await;
+            r.meta()
+                .cas_ref(&format!("h{h}"), None, Some(id))
+                .await
+                .unwrap();
+            ids.push(id);
+            // New versions of the head: each rewrites the directories above
+            // one file, and keeps the rest of the tree.
+            for v in 0..rng.below(3) {
+                let at = {
+                    let d = rng.below(4);
+                    path(&mut rng, d)
+                };
+                let one = Files::from([(format!("{at}v"), file(format!("{h} {v}\n")))]);
+                let next = commit_files(&r, &[id], &one).await;
+                r.meta()
+                    .cas_ref(&format!("h{h}"), Some(id), Some(next))
+                    .await
+                    .unwrap();
+                ids.push(next);
+                id = next;
+            }
+        }
+        live_is_what_each_head_holds(&r, &ids).await;
+    }
+}

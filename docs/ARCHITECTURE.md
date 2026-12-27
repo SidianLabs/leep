@@ -306,8 +306,9 @@ batched read, or (for a single-row read) one single-row read per family.
 
 Family `content-v1` ([ADR 0106](adr/0106-search-rows-as-derived-segments.md))
 holds the code search rows and their keyframes, verbatim, keyed by blob and
-tree node and numbered by a depth-first walk of the heads' trees (a
-directory, its files, its subdirectories), in blocks of 512 KiB and data
+tree node and numbered depth first over the heads' trees (a directory, its
+files, its subdirectories; one that several directories hold counts where a
+walk level by level finds it first), in blocks of 512 KiB and data
 blobs of at most 1 MiB. It seals a blob or directory row only while search
 row retention keeps it live (a head now or within the window; keyframes
 always; superseded directory filters stay rows), leaves out at merge the

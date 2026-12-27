@@ -2583,6 +2583,8 @@ in brackets shows each part.
 | Request bodies (`leep_request_body_bytes_in_flight`) | `--max-inflight-bytes` | 1 GiB |
 | Pack and derived segment indexes, segment profiles | the repository's size | about 40 to 50 B per object or row |
 | Merged derived segment indexes (`leep_derived_segment_merged_bytes`) | the repository's size | about 18 B per segmented row, on top of the segment indexes |
+| Live walk of a derived segment pass (ADR 0106) | the blobs and tree nodes the heads of the search retention window hold (`--search-retention`, 14 days); a land adds about one per directory above its files and one per file | 40 to 85 B each between passes, up to about 300 B each while it walks (at most every 10 minutes): 93 MB at the peak after 60,000 lands of two files. While it walks also the decoded tree nodes of one batch, about 150 B an entry: up to 262,144 entries (40 MB) and one read of at most 64 nodes, which directories of tens of thousands of entries make hundreds of MB; for a head whose tree is not stored (a ref set straight at a changeset that never landed) also every node its changesets rewrote, for up to 64 such heads at once |
+| Directory filter expiry (ADR 0109; about once a day) | the directories no head of the search retention window holds whose filters are still stored, times the subdirectories of each that are such too | 32 to 64 B for each such pair and at least 128 B for each directory with such a subdirectory, and the decoded tree nodes of one read, at most 64: about 1 GB for 64 versions of a directory of 100,000 entries |
 | Freed memory malloc keeps | `--malloc-trim-bytes` paces the trim; not a bound | 64 MiB above what the last trim could not give back |
 
 The caches fill over hours: the ancestry cache holds 2^19 changesets, and
