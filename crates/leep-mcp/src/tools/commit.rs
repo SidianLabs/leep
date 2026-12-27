@@ -1,7 +1,6 @@
 //! `leep_commit_and_land`: the agent write path, with no working copy.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use leep_cli::client::new_land_id;
 use leep_cli::error::{CliError, ErrorKind};
@@ -90,8 +89,76 @@ impl StoppedLands {
     }
 }
 
+/// A changeset a call made whose land the server refused for review: a
+/// later call making the same changes lands it, once approved, instead of
+/// making another that nobody approved. Not a pre-flight stop: that call
+/// needs no `force`.
+pub(crate) struct Awaiting {
+    id: ChangesetId,
+    target_ref: String,
+    /// What a repeat of the call matches ([`refusal_key`]; for
+    /// `leep_resolve_and_land`, the changeset without its timestamp).
+    key: Changeset,
+}
+
+/// The changesets refused for review, remembered per MCP process; the
+/// oldest is forgotten first, and one is forgotten when it lands.
+#[derive(Default)]
+pub(crate) struct AwaitingReview(VecDeque<Awaiting>);
+
+impl AwaitingReview {
+    /// The refused changeset a call whose key is `key` reuses on
+    /// `target_ref`.
+    fn reusable(&self, key: &Changeset, target_ref: &str) -> Option<ChangesetId> {
+        self.0
+            .iter()
+            .find(|a| a.target_ref == target_ref && a.key == *key)
+            .map(|a| a.id)
+    }
+
+    /// Whether `id` was refused for review on `target_ref`, and its key.
+    fn find(&self, id: ChangesetId, target_ref: &str) -> Option<&Changeset> {
+        self.0
+            .iter()
+            .find(|a| a.id == id && a.target_ref == target_ref)
+            .map(|a| &a.key)
+    }
+
+    fn remember(&mut self, a: Awaiting) {
+        self.forget(a.id);
+        self.0.push_back(a);
+        while self.0.len() > MAX_STOPPED {
+            self.0.pop_front();
+        }
+    }
+
+    fn forget(&mut self, id: ChangesetId) {
+        self.0.retain(|a| a.id != id);
+    }
+}
+
+/// What identifies a `leep_commit_and_land` call to its repeat after a
+/// refusal for review: `cs` without its timestamp, with the changes as the
+/// caller gave them. Without `base` (`based` false) the parent is the ref's
+/// head at the time of the call, which moves while a review waits, so it is
+/// left out, and with it the kinds read there: the repeat lands the
+/// changeset the first call made, which the server rebases onto the head,
+/// where whole files made anew would write over what landed since.
+fn refusal_key(cs: &Changeset, given: BTreeMap<RepoPath, FileChange>, based: bool) -> Changeset {
+    Changeset {
+        parents: if based {
+            cs.parents.clone()
+        } else {
+            Vec::new()
+        },
+        timestamp: 0,
+        changes: given,
+        ..cs.clone()
+    }
+}
+
 /// `cs` without its timestamp: what two calls making the same changes share.
-fn timeless(cs: &Changeset) -> Changeset {
+pub(super) fn timeless(cs: &Changeset) -> Changeset {
     Changeset {
         timestamp: 0,
         ..cs.clone()
@@ -250,6 +317,36 @@ impl Server {
                     )));
                 }
                 if a.changes.is_empty() || self.same_changes(id, &a.changes)? {
+                    // Refused for review before: checked on the notices the
+                    // server has now, as the same call without request_id is.
+                    let refused = self
+                        .awaiting_review
+                        .lock()
+                        .unwrap()
+                        .find(id, &target_ref)
+                        .cloned();
+                    if let Some(key) = refused {
+                        self.read_notices_now();
+                        if let Some(stop) = self.preflight(
+                            id,
+                            &target_ref,
+                            Some(&key),
+                            a.force,
+                            Some(r.as_str()),
+                            a.create_ref,
+                            Lander::Commit,
+                        )? {
+                            return Ok(stop);
+                        }
+                        return self.land_and_report(
+                            id,
+                            &target_ref,
+                            a.create_ref,
+                            key.changes.len(),
+                            Some(r.as_str()),
+                            None,
+                        );
+                    }
                     return self.land_existing(
                         id,
                         &target_ref,
@@ -288,6 +385,10 @@ impl Server {
             }
         }
 
+        // What a repeat of this call after a refusal for review must match
+        // (`refusal_key`): the changes as given, before kinds are inherited.
+        let given = changes.clone();
+        let based = a.base.as_deref().is_some_and(|b| !b.trim().is_empty());
         let parent: Option<ChangesetId> = match a.base.as_deref().filter(|b| !b.trim().is_empty()) {
             Some(b) => Some(self.resolve_rev(Some(b))?),
             // An absent target ref is an empty repository: this becomes a root.
@@ -323,15 +424,13 @@ impl Server {
         let cs = Changeset {
             parents: parent.into_iter().collect(),
             author: self.cfg.author.clone(),
-            timestamp: SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_secs() as i64)
-                .unwrap_or(0),
+            timestamp: (self.clock)(),
             message: a.message,
             changes,
             extra,
         };
-        let (created, made) = self.create_or_reuse(&cs, &target_ref, true)?;
+        let key = refusal_key(&cs, given, based);
+        let (created, made) = self.create_or_reuse(&cs, &key, &target_ref, true)?;
         if let Some(r) = &request_id {
             self.requests
                 .lock()
@@ -356,6 +455,7 @@ impl Server {
             a.create_ref,
             files,
             request_id.as_deref(),
+            Some(&key),
         )
     }
 
@@ -415,24 +515,38 @@ impl Server {
         )? {
             return Ok(stop);
         }
-        self.land_and_report(id, target_ref, create, files, request_id)
+        self.land_and_report(id, target_ref, create, files, request_id, None)
     }
 
-    /// Store `cs`, or reuse the changeset a stopped call made with the same
-    /// changes, message, parents and metadata for `target_ref`, so calling
-    /// again (with `force` or not) never makes a second one; without
-    /// `force`, that call is stopped again. Answers the id
-    /// and whether this call made it. `send_target` names the ref to the
-    /// server (`Leep-Target-Ref`) as `leep_commit_and_land` does.
+    /// Store `cs`, or reuse the changeset an earlier call made with the
+    /// same changes, message, parents and metadata for `target_ref`, so
+    /// calling again never makes a second one. After a pre-flight stop
+    /// (with `force` or not), without `force` that call is stopped again.
+    /// After a refusal for review, the changeset is checked as a new one
+    /// would be, on the notices the server has now, and lands once approved.
+    /// Answers the id and whether to check it as new (made by this call, or
+    /// reused after a refusal for review). `send_target` names the ref to
+    /// the server (`Leep-Target-Ref`) as `leep_commit_and_land` does.
     pub(super) fn create_or_reuse(
         &self,
         cs: &Changeset,
+        key: &Changeset,
         target_ref: &str,
         send_target: bool,
     ) -> Result<(ChangesetId, bool), ToolError> {
         let reused = self.stopped.lock().unwrap().reusable(cs, target_ref);
         if let Some(id) = reused {
             return Ok((id, false));
+        }
+        let refused = self
+            .awaiting_review
+            .lock()
+            .unwrap()
+            .reusable(key, target_ref);
+        if let Some(id) = refused {
+            // The create's answer would have carried them.
+            self.read_notices_now();
+            return Ok((id, true));
         }
         let id = if send_target {
             self.client.create_changeset_for(cs, Some(target_ref))?
@@ -445,7 +559,8 @@ impl Server {
     /// The pre-flight check (ADR 0096 amendment), before landing `id` on
     /// `target_ref`: a stop answer, or `None` and the land goes ahead.
     ///
-    /// `made` is the changeset when this call just created it. Its create's
+    /// `made` is the changeset when this call just created it (or reuses
+    /// one refused for review, with the notices read again). Its create's
     /// answer carries the notices for the session (ADR 0096), every one
     /// that stops a land of its files included and each said once, so a
     /// clean check costs no request: the call stops when one of them stops
@@ -470,16 +585,15 @@ impl Server {
             return Ok(None);
         }
         let earlier = self.stopped.lock().unwrap().find(id, target_ref).cloned();
+        // A changeset stopped before is stopped again until `force`, also
+        // when a call reuses it after a refusal for review (`made` given):
+        // its notices were said then, and none of them is fresh now.
         let (content, mut stops, again) = match (made, earlier) {
-            (Some(cs), _) => (timeless(cs), Vec::new(), false),
-            (None, Some(s)) => {
-                // Best effort, like every notice read: what the server
-                // cannot say now is said on a later answer.
-                if self.client.notices_now().is_ok() {
-                    self.notice_poll.lock().unwrap().last = Some(std::time::Instant::now());
-                }
+            (_, Some(s)) => {
+                self.read_notices_now();
                 (s.content, s.notices, true)
             }
+            (Some(cs), None) => (timeless(cs), Vec::new(), false),
             (None, None) => return Ok(None),
         };
         let changed: Vec<String> = content.changes.keys().map(|p| p.to_string()).collect();
@@ -521,9 +635,20 @@ impl Server {
         Ok(Some(stop.report()))
     }
 
+    /// Ask the server for the notices it has now. Best effort, like every
+    /// notice read: what it cannot say now is said on a later answer.
+    fn read_notices_now(&self) {
+        if self.client.notices_now().is_ok() {
+            self.notice_poll.lock().unwrap().last = Some(std::time::Instant::now());
+        }
+    }
+
     /// Land `created` and report the outcome. A conflict forgets the
     /// changeset made for `request_id`, since the retry that resolves it
     /// carries new content, and is remembered for `leep_resolve_and_land`.
+    /// `made` is the key of the call that made it ([`refusal_key`]): refused
+    /// for review, the changeset is remembered for the same call to land
+    /// once approved.
     pub(super) fn land_and_report(
         &self,
         created: ChangesetId,
@@ -531,9 +656,10 @@ impl Server {
         create: bool,
         files_changed: usize,
         request_id: Option<&str>,
+        made: Option<&Changeset>,
     ) -> ToolResult {
         let fixed = request_id.map(|r| (r, self.request_land_id(target_ref, r)));
-        let (landed_cs, resp) = self.land_creating(created, target_ref, create, fixed)?;
+        let (landed_cs, resp) = self.land_creating(created, target_ref, create, fixed, made)?;
         match resp {
             LandResponse::Landed {
                 landed,
@@ -543,6 +669,7 @@ impl Server {
                 // Landed (now, or before by this request): nothing stopped
                 // is left to land.
                 self.stopped.lock().unwrap().forget(created);
+                self.awaiting_review.lock().unwrap().forget(created);
                 *self.position.lock().unwrap() = Some((landed, target_ref.to_string()));
                 let mut v = json!({
                     "status": "landed",
@@ -658,6 +785,7 @@ impl Server {
         target_ref: &str,
         create: bool,
         fixed: Option<(&str, LandId)>,
+        made: Option<&Changeset>,
     ) -> Result<(ChangesetId, LandResponse), ToolError> {
         let key = (changeset, target_ref.to_string());
         let land_id = match &fixed {
@@ -711,7 +839,16 @@ impl Server {
             }
             r.map(|resp| (sent, resp)).map_err(|e| (sent, Box::new(e)))
         };
-        let fail = |(sent, e): (ChangesetId, Box<CliError>)| land_error(*e, sent, target_ref);
+        let fail = |(sent, e): (ChangesetId, Box<CliError>)| {
+            if let Some(cs) = made.filter(|_| sent == changeset && needs_review(&e)) {
+                self.awaiting_review.lock().unwrap().remember(Awaiting {
+                    id: changeset,
+                    target_ref: target_ref.to_string(),
+                    key: timeless(cs),
+                });
+            }
+            land_error(*e, sent, target_ref)
+        };
         match land(create) {
             Err((_, e)) if missing_ref(&e) => {
                 if target_ref == DEFAULT_REF {
@@ -1029,7 +1166,7 @@ fn land_error(e: CliError, changeset: ChangesetId, target_ref: &str) -> ToolErro
     if e.refused().is_some() {
         return e.into();
     }
-    if e.kind() == ErrorKind::User && e.is_server(error_code::NEEDS_REVIEW, NEEDS_REVIEW_MARKER) {
+    if needs_review(&e) {
         let id = review_refused(e.message()).unwrap_or(changeset);
         // The server's words for a rejection, and for a stored review it
         // cannot read (which counts as one): asking again would not help.
@@ -1046,8 +1183,8 @@ fn land_error(e: CliError, changeset: ChangesetId, target_ref: &str) -> ToolErro
             "{}. Nothing was landed. Changeset {id} needs a review before it can land on \
              {target_ref}: ask for one with leep_review_request (rev \"{id}\", ref \
              \"{target_ref}\"); leep_review_status shows what each path waits for. Once it is \
-             approved, land it with leep_commit_and_land (changeset \"{id}\", target_ref \
-             \"{target_ref}\"), which makes no new changeset.",
+             approved, repeat this same call, or land it with leep_commit_and_land (changeset \
+             \"{id}\", target_ref \"{target_ref}\"); neither makes a new changeset.",
             super::describe(&e)
         ));
     }
@@ -1060,6 +1197,13 @@ fn land_error(e: CliError, changeset: ChangesetId, target_ref: &str) -> ToolErro
         )),
         _ => e.into(),
     }
+}
+
+/// A land the server refused for review: one an approval can lift, so the
+/// same changeset is worth landing again. A rejection is refused the same
+/// way and stands until withdrawn.
+fn needs_review(e: &CliError) -> bool {
+    e.kind() == ErrorKind::User && e.is_server(error_code::NEEDS_REVIEW, NEEDS_REVIEW_MARKER)
 }
 
 /// Which side of a conflict is which, in words: the report's fields and

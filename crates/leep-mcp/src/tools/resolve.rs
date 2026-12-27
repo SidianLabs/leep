@@ -3,7 +3,6 @@
 //! map the server returned with the conflict, whose blobs it already holds.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use leep_core::api::{Authorship, Conflict, MergeRequest, MAX_MISSING_BLOBS};
 use leep_core::changeset::{EXTRA_AGENT_REQUEST_ID, EXTRA_REBASED_FROM};
@@ -11,7 +10,7 @@ use leep_core::{Changeset, ChangesetId, FileChange, FileKind, Hash, RepoPath};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use super::commit::{non_empty, Edit, Lander};
+use super::commit::{non_empty, timeless, Edit, Lander};
 use super::{parse_args, ToolError, ToolOutput, ToolResult};
 use crate::Server;
 
@@ -356,15 +355,13 @@ impl Server {
         let cs = Changeset {
             parents: vec![pending.onto],
             author: self.cfg.author.clone(),
-            timestamp: SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_secs() as i64)
-                .unwrap_or(0),
+            timestamp: (self.clock)(),
             message,
             changes,
             extra,
         };
-        let (created, made) = self.create_or_reuse(&cs, &pending.target_ref, false)?;
+        let key = timeless(&cs);
+        let (created, made) = self.create_or_reuse(&cs, &key, &pending.target_ref, false)?;
         let request = pending.request_id.as_str();
         if !request.starts_with("conflict:") {
             self.requests
@@ -395,6 +392,7 @@ impl Server {
                 pending.create,
                 cs.changes.len(),
                 Some(request),
+                Some(&key),
             )
             .map_err(|e| ToolError(format!("{}\n\n{replaced}", e.0)))?;
         let field = |k: &str| {
