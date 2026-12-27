@@ -1,5 +1,5 @@
 # 0147. Conflicts name where a deleted file went
-Status: Accepted (step 1 built; step 2: the follow built, `resolve --into` decided, not built)
+Status: Accepted (step 1 built; step 2: the follow and `resolve --into` built)
 Date: 2026-12-26
 
 ## Context
@@ -107,11 +107,42 @@ write of the stop, so an abort undoes a follow, and a file in the way at
 is one file there, and the overlay writes it as it writes any such rename.
 Every other match is named as in step 1, not followed.
 
-Step 2, `leep resolve --into TARGET PATH` (decided, not built): writes the
-merge of PATH's base, TARGET as it is on disk and the changing side's file
-at TARGET (markers make it an ordinary text conflict there), removes
-PATH, and keeps a copy of both first (ADR 0146). The hint that names it
-comes with it.
+Step 2, `leep resolve --into TARGET PATH` (built): for one recorded
+delete-against-change conflict (`sides.deleted`), and a TARGET that is
+another file on disk, in scope, not itself conflicted, and not PATH under
+another spelling on a disk that ignores case. It merges three versions:
+PATH's base (`sides.deleted.base`, recorded from the conflict's `base`),
+TARGET as it is on disk, and the changed side's file (PATH as it is on
+disk when something is there, an edit of it included, else the recorded
+side, fetched by hash):
+- TARGET holds the base: TARGET becomes the changed file (`taken`);
+- the change is the base: TARGET stays (`clean`, nothing written);
+- otherwise, when all three are text: `leep_core::text_merge::merge`,
+  clean (`clean`) or with markers labelled as the conflict's sides
+  (`markers`), TARGET then recorded as an ordinary text conflict whose
+  sides (TARGET for the moving side, the change for the other) are kept
+  when both can be fetched again, so `--ours`/`--theirs` work there too;
+- otherwise (binary, a link, or a merge over `MAX_FILE_STEPS`) it
+  refuses and names the hand way; nothing is written.
+The kind merges as the follow merges it: TARGET's kind where the change
+kept the base's, the change's where TARGET kept it, the one kind where
+both changed it alike; two different changes are refused. Markers exit 5
+(`conflicted_count` in `--json`).
+Blobs are fetched and both files read before a copy of what TARGET and
+PATH held is kept (ADR 0146); the copy's hashes (or the disk, for a file
+too large to copy) must equal what was read, else nothing is written.
+Each path is looked at again before its write. TARGET with markers is
+recorded as a conflict before they are written; PATH is removed last,
+and a failure there says that TARGET was written and how to finish (delete
+PATH, then take the deleting side). Then PATH is marked resolved.
+`merge --abort` afterwards puts back a TARGET the merge wrote or recorded
+as a conflict; a TARGET only the person's side changed, merged cleanly,
+is kept as their edit, its old content in the copy `--into` kept. A conflict recorded without the base is refused with the hand
+way. `--json`: `{resolved: [PATH], into, merged, removed, saved?}`. The
+conflict line of a rename that was named but not followed gives the
+command (`leep resolve --into b.txt a.txt` merges it there) where it can
+work (the base recorded, the new path in scope and not conflicted), and the plain
+resolve's refusal names `--into` in its hint.
 
 Two sides renaming one file to different names (merged today as two
 copies) gets its own ADR.

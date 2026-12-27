@@ -403,6 +403,7 @@ impl Run<'_> {
             ours: false,
             theirs: false,
             discard_unkept: false,
+            into: None,
         };
         let r = capture::output(|| resolve::run(&mut self.ctx, &a)).0;
         r.unwrap_or_else(|e| panic!("{}: resolve: {e}", self.what));

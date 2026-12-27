@@ -990,7 +990,7 @@ fn stop(
             j.copied.len() + 1,
             j.copied.len() + j.left.len(),
         );
-        print_conflicts(&plan, c, &labels);
+        print_conflicts(&ctx.wc, &plan, c, &labels);
         if left == 0 {
             outln!(
                 "{} No ref is made until the last copy.",

@@ -133,6 +133,10 @@ fn a_merge_names_your_move_and_plain_resolve_keeps_the_change() {
         )),
         "{l}"
     );
+    assert!(
+        l.contains("(`leep resolve --into b.txt a.txt` merges it there)"),
+        "{l}"
+    );
     assert!(l.contains("no text merge: kept your version"), "{l}");
     let st = ok(&wc.run(&["status"]));
     assert!(

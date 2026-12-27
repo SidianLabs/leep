@@ -291,6 +291,20 @@ fn load_ignore(root: &Path, tracked: &BTreeMap<String, FileState>) -> Result<Git
     })
 }
 
+/// Whether the root ignore rules keep the untracked file `path` out, as
+/// `status` would: such a file is not the working copy's to merge into.
+pub(crate) fn ignores_untracked(
+    root: &Path,
+    tracked: &BTreeMap<String, FileState>,
+    path: &str,
+) -> Result<bool> {
+    if tracked.contains_key(path) {
+        return Ok(false);
+    }
+    let ignore = load_ignore(root, tracked)?;
+    Ok(ignore.matched_path_or_any_parents(path, false).is_ignore())
+}
+
 /// The error for a root ignore file that is there but cannot be read.
 fn unreadable_ignore(name: &str, why: &str, tracked: bool) -> crate::error::CliError {
     crate::error::CliError::user(format!(
