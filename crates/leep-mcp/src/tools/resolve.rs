@@ -193,6 +193,9 @@ impl Server {
         let found: Vec<&PendingConflict> = remembered
             .0
             .iter()
+            // A merge's conflict is resolved by its conflict_id only: by `onto`
+            // a commit's resolution could land as a merge with the same head.
+            .filter(|p| p.merge.is_none())
             .filter(|p| onto.len() >= 4 && p.onto.to_string().starts_with(&onto))
             .collect();
         match found.as_slice() {
@@ -515,7 +518,8 @@ impl Server {
         )? {
             return Ok(stop);
         }
-        match self.land_merge(created, pending.onto, target, request)? {
+        let theirs = pending.changeset;
+        match self.land_merge(created, pending.onto, theirs, target, request, Some(&cs))? {
             Some(landed) => {
                 self.conflicts.lock().unwrap().forget(&pending.id);
                 self.stopped.lock().unwrap().forget(created);

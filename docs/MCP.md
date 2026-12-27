@@ -381,8 +381,13 @@ asks the server to merge them (`POST /v1/merge`), and lands the merge on
 `ref`. The merge has two parents, the review ref's head first, so the
 review ref's own changes stay the agent's and what came in from `from`
 stays others': nothing is copied in as the agent's work. When `ref` is
-below `from` it moves up to it (`fast_forward`); when it already holds
-`from` nothing changes (`unchanged`).
+below `from` it moves up to it (`fast_forward`), by a ref update that
+expects the head it read, never by a land, which would copy `from`'s
+changesets onto a ref that moved meanwhile; the server applies the ref's
+land policy and path scopes to that update as to a land. When `ref`
+already holds `from` nothing changes (`unchanged`). A clean merge and a
+fast-forward have no pre-flight check: everything in them came from the
+two heads, and nothing was written by the agent.
 
 A conflict lands nothing and answers a report shaped like
 `leep_commit_and_land`'s (`NOT MERGED` first), where `ours` is `ref` and
@@ -400,7 +405,14 @@ If the review ref moves between the merge and its land, the land refuses
 to replay a merge rather than flatten it: `leep_merge` reads the ref again
 and makes the merge on its new head, up to three times, and says so in
 `note`; a resolution whose ref moved since its report is refused, and
-`leep_merge` is called again.
+`leep_merge` is called again. When the answer to a land is lost, the
+merge is looked for in the ref's history: there, it is `merged`; when
+the ref cannot be read, the answer says the outcome is not known, and
+the same call is safe to repeat. A `request_id` names one merge: used
+again for a merge of a newer `from`, the call merges nothing and says
+so. Where `ref` needs review, a merge refused for review is remembered
+while both heads stay the same, and the same call lands it once it is
+approved, as `leep_commit_and_land` does.
 
 `ref` may not be `main`: work reaches `main` by a land. Neither `ref` nor
 `from` may be a private review ref (a name under `private/`, ADR 0130):

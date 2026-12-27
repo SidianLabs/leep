@@ -358,3 +358,353 @@ fn a_merge_resolution_is_checked_on_what_was_resolved() {
         }
     }
 }
+
+/// A server whose answers to the requests `hit` picks are replaced while
+/// `armed`: the first such request reaches the server and its answer is
+/// lost, the later ones are lost before they reach it. `before` runs first
+/// on every picked request.
+fn lossy(
+    r: &Repo,
+    hit: fn(&axum::extract::Request) -> bool,
+    before: Arc<Mutex<Option<(ChangesetId, ChangesetId)>>>,
+) -> (Server, Arc<AtomicBool>) {
+    use std::sync::atomic::AtomicUsize;
+    let armed = Arc::new(AtomicBool::new(false));
+    let seen = Arc::new(AtomicUsize::new(0));
+    let (meta, arm) = (r.meta().clone(), armed.clone());
+    let app = leep_server::router(r.clone()).layer(axum::middleware::from_fn(
+        move |req: axum::extract::Request, next: axum::middleware::Next| {
+            let (meta, arm, seen, before) =
+                (meta.clone(), arm.clone(), seen.clone(), before.clone());
+            async move {
+                use axum::response::IntoResponse;
+                if !hit(&req) {
+                    return next.run(req).await;
+                }
+                let moving = before.lock().unwrap().take();
+                if let Some((from, to)) = moving {
+                    assert!(meta.cas_ref(REVIEW, Some(from), Some(to)).await.unwrap());
+                }
+                if !arm.load(Ordering::SeqCst) {
+                    return next.run(req).await;
+                }
+                if seen.fetch_add(1, Ordering::SeqCst) == 0 {
+                    next.run(req).await;
+                }
+                axum::http::StatusCode::BAD_GATEWAY.into_response()
+            }
+        },
+    ));
+    (Server::new(config(&serve(app))), armed)
+}
+
+fn is_land(req: &axum::extract::Request) -> bool {
+    req.uri().path() == "/v1/land"
+}
+
+fn is_ref_update(req: &axum::extract::Request) -> bool {
+    req.method() == axum::http::Method::POST && req.uri().path().starts_with("/v1/refs/")
+}
+
+/// The review ref moves just before the fast-forward's ref update: the
+/// update expects the old head, so nothing moves and main's changesets are
+/// not copied onto the ref; the tool starts over and makes a merge.
+#[test]
+fn a_fast_forward_onto_a_moved_ref_starts_over() {
+    let r = repo();
+    let moving: Arc<Mutex<Option<(ChangesetId, ChangesetId)>>> = Arc::default();
+    let (s, _) = lossy(&r, is_ref_update, moving.clone());
+    let base = land(
+        &s,
+        "main",
+        None,
+        json!([{ "path": "a.txt", "content": "1\n" }]),
+    );
+    let base = id(&base["landed"]);
+    assert!(block(r.meta().cas_ref(REVIEW, None, Some(base))).unwrap());
+    land(
+        &s,
+        "main",
+        None,
+        json!([{ "path": "c.txt", "content": "c\n" }]),
+    );
+    let x = intruder(&r);
+    *moving.lock().unwrap() = Some((base, x));
+    let v = data(&call(&s, "leep_merge", json!({ "ref": REVIEW })));
+    assert!(moving.lock().unwrap().is_none(), "the ref was not moved");
+    assert_eq!(v["status"], "merged", "{v}");
+    let landed = id(&v["landed"]);
+    assert_eq!(head(&r, REVIEW), landed);
+    assert_eq!(parents(&r, landed), [x, head(&r, "main")], "{v}");
+    assert_eq!(parents(&r, x), [base]);
+    assert!(v["note"].as_str().unwrap().contains("moved"), "{v}");
+}
+
+/// The answer to the land of a clean merge is lost, and so are the resends:
+/// the merge is in the ref's history, so the tool says it merged.
+#[test]
+fn a_merge_whose_answer_was_lost_is_merged() {
+    let r = repo();
+    let (s, armed) = lossy(&r, is_land, Arc::default());
+    forked(&s, "b.txt", "bee two\n");
+    let (ours, theirs) = (head(&r, REVIEW), head(&r, "main"));
+    armed.store(true, Ordering::SeqCst);
+    let v = data(&call(&s, "leep_merge", json!({ "ref": REVIEW })));
+    assert_eq!(v["status"], "merged", "{v}");
+    let landed = id(&v["landed"]);
+    assert_eq!(head(&r, REVIEW), landed);
+    assert_eq!(parents(&r, landed), [ours, theirs]);
+}
+
+/// The same for a resolution: it merged, and the conflict is finished.
+#[test]
+fn a_resolution_whose_answer_was_lost_is_merged() {
+    let r = repo();
+    let (s, armed) = lossy(&r, is_land, Arc::default());
+    forked(&s, "a.txt", "one\ntwo\nthree\nmain\n");
+    let (ours, theirs) = (head(&r, REVIEW), head(&r, "main"));
+    let c = call(&s, "leep_merge", json!({ "ref": REVIEW }));
+    let v = c["structuredContent"].clone();
+    assert_eq!(v["status"], "conflict", "{}", text(&c));
+    armed.store(true, Ordering::SeqCst);
+    let args = json!({ "conflict_id": v["conflict_id"], "resolutions": [
+        { "path": "a.txt", "content": "one\ntwo\nthree\nmine\nmain\n" } ] });
+    let out = data(&call(&s, "leep_resolve_and_land", args.clone()));
+    assert_eq!(out["status"], "merged", "{out}");
+    let landed = id(&out["landed"]);
+    assert_eq!(head(&r, REVIEW), landed);
+    assert_eq!(parents(&r, landed), [ours, theirs]);
+    let again = call(&s, "leep_resolve_and_land", args);
+    assert_eq!(again["isError"], true, "{}", text(&again));
+    assert!(text(&again).contains("not remembered"), "{}", text(&again));
+}
+
+/// A request_id that merged main once does not stand for a later merge of
+/// a newer main: nothing is merged, and the tool says why.
+#[test]
+fn a_request_id_used_for_an_earlier_merge_merges_nothing() {
+    let (s, r, _) = start();
+    forked(&s, "b.txt", "bee two\n");
+    let args = json!({ "ref": REVIEW, "request_id": "merge-main" });
+    let first = data(&call(&s, "leep_merge", args.clone()));
+    assert_eq!(first["status"], "merged", "{first}");
+    land(
+        &s,
+        "main",
+        None,
+        json!([{ "path": "c.txt", "content": "c\n" }]),
+    );
+    let before = head(&r, REVIEW);
+    let out = call(&s, "leep_merge", args);
+    assert_eq!(out["isError"], true, "{}", text(&out));
+    assert!(
+        text(&out).contains("was used for an earlier merge"),
+        "{}",
+        text(&out)
+    );
+    assert_eq!(head(&r, REVIEW), before);
+}
+
+/// By `onto`, a resolution finds only a commit's conflict: a merge's is
+/// resolved by its conflict_id, so a commit's resolution never lands as a
+/// merge with the same head.
+#[test]
+fn a_merge_conflict_is_not_found_by_onto() {
+    let (s, r, _) = start();
+    forked(&s, "a.txt", "one\ntwo\nthree\nmain\n");
+    let c = call(&s, "leep_merge", json!({ "ref": REVIEW }));
+    let v = c["structuredContent"].clone();
+    assert_eq!(v["status"], "conflict", "{}", text(&c));
+    let before = head(&r, REVIEW);
+    let out = call(
+        &s,
+        "leep_resolve_and_land",
+        json!({ "onto": v["onto"], "resolutions": [
+            { "path": "a.txt", "content": "one\ntwo\nthree\nmine\nmain\n" } ] }),
+    );
+    assert_eq!(out["isError"], true, "{}", text(&out));
+    assert!(text(&out).contains("not remembered"), "{}", text(&out));
+    assert_eq!(head(&r, REVIEW), before);
+}
+
+/// A server that leaves `clean` out of a merge's conflicts (one older than
+/// the field) is refused: resolving only the conflicts would drop main's
+/// clean changes and still record main as merged.
+#[test]
+fn a_conflict_without_its_clean_changes_is_refused() {
+    let r = repo();
+    let app = leep_server::router(r.clone()).layer(axum::middleware::from_fn(
+        |req: axum::extract::Request, next: axum::middleware::Next| async move {
+            use axum::response::IntoResponse;
+            let merge = req.uri().path() == "/v1/merge";
+            let resp = next.run(req).await;
+            if !merge {
+                return resp;
+            }
+            let (parts, body) = resp.into_parts();
+            let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+            let mut v: Value = serde_json::from_slice(&bytes).unwrap();
+            if let Some(o) = v.as_object_mut() {
+                o.remove("clean");
+            }
+            let mut out = axum::Json(v).into_response();
+            *out.status_mut() = parts.status;
+            out
+        },
+    ));
+    let s = Server::new(config(&serve(app)));
+    forked(&s, "a.txt", "one\ntwo\nthree\nmain\n");
+    land(
+        &s,
+        "main",
+        None,
+        json!([{ "path": "b.txt", "content": "bee two\n" }]),
+    );
+    let before = head(&r, REVIEW);
+    let out = call(&s, "leep_merge", json!({ "ref": REVIEW }));
+    assert_eq!(out["isError"], true, "{}", text(&out));
+    assert!(
+        text(&out).starts_with("nothing was merged")
+            && text(&out).contains("did not report the cleanly merged files"),
+        "{}",
+        text(&out)
+    );
+    assert_eq!(head(&r, REVIEW), before);
+}
+
+/// The changeset a refusal for review names (`Changeset ID needs a review`).
+fn refused_for_review(r: &Value) -> String {
+    let t = text(r);
+    assert_eq!(r["isError"], true, "{t}");
+    assert!(t.contains("needs a review"), "{t}");
+    t.split("Changeset ")
+        .nth(1)
+        .unwrap_or_else(|| panic!("{t}"))
+        .split(' ')
+        .next()
+        .unwrap()
+        .to_string()
+}
+
+/// A plain server to set the refs up with, the same repository behind one
+/// where `REVIEW` needs review, an agent on that one, and alice, who may
+/// approve.
+fn reviewed_review_ref() -> (
+    Server,
+    Server,
+    Repo,
+    impl Fn(&str),
+    Arc<std::sync::atomic::AtomicUsize>,
+) {
+    use leep_cli::client::Client;
+    use leep_core::api::AddReviewRequest;
+    use leep_core::review::Verdict;
+    use leep_server::auth::{self, Auth};
+    use leep_server::review::{RequireReview, ReviewPolicy, ReviewService};
+
+    let tokens = json!({ "tokens": [
+        { "name": "agent", "role": "write", "hash": auth::hash_token("agent-t") },
+        { "name": "alice", "role": "write", "hash": auth::hash_token("alice-t") } ] });
+    let auth = Auth::parse(&tokens.to_string()).unwrap();
+    let policy = ReviewPolicy::parse(&json!({ "refs": [REVIEW] }).to_string()).unwrap();
+    let service = Arc::new(ReviewService::new(auth.reviewers(), policy.rules));
+    let r = repo();
+    let plain = Server::new(config(&serve(leep_server::router(r.clone()))));
+    let guarded = r
+        .clone()
+        .with_land_policy(Arc::new(RequireReview::new(service.clone(), policy.refs)));
+    let merges = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = merges.clone();
+    let url = serve(
+        leep_server::router_with_review(
+            guarded,
+            leep_server::DEFAULT_MAX_BODY_BYTES,
+            Some(auth),
+            None,
+            Some(service),
+        )
+        .layer(axum::middleware::from_fn(
+            move |req: axum::extract::Request, next: axum::middleware::Next| {
+                if req.uri().path() == "/v1/merge" {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                }
+                next.run(req)
+            },
+        )),
+    );
+    let mut c = config(&url);
+    c.token = Some("agent-t".to_string());
+    let tick = std::sync::atomic::AtomicI64::new(1_700_000_000);
+    let agent = Server::new(c).with_clock(move || tick.fetch_add(1, Ordering::Relaxed));
+    let alice = Client::with_token(&url, Some("alice-t"));
+    let approve = move |id: &str| {
+        alice
+            .add_review(
+                &id.parse().unwrap(),
+                &AddReviewRequest {
+                    verdict: Verdict::Approve,
+                    comment: String::new(),
+                    reviewer: None,
+                    source: None,
+                },
+            )
+            .unwrap();
+    };
+    (plain, agent, r, approve, merges)
+}
+
+/// On a review ref that needs review, a merge refused for review is the
+/// one that lands once approved: the same call does not make another. A
+/// clean merge is refused for main's change, which nobody approved yet; a
+/// resolution for its own.
+#[test]
+fn an_approved_merge_lands_when_the_call_is_repeated() {
+    for conflicted in [false, true] {
+        let (plain, agent, r, approve, merges) = reviewed_review_ref();
+        let (path, body) = match conflicted {
+            true => ("a.txt", "one\ntwo\nthree\nmain\n"),
+            false => ("b.txt", "bee two\n"),
+        };
+        forked(&plain, path, body);
+        let (ours, theirs) = (head(&r, REVIEW), head(&r, "main"));
+        let (tool, args) = if conflicted {
+            // Main's own work was reviewed where it landed; here, by alice.
+            approve(&theirs.to_string());
+            let c = call(&agent, "leep_merge", json!({ "ref": REVIEW }));
+            let v = &c["structuredContent"];
+            assert_eq!(v["status"], "conflict", "{}", text(&c));
+            let args = json!({ "conflict_id": v["conflict_id"], "resolutions": [
+                { "path": "a.txt", "content": "one\ntwo\nthree\nmine\nmain\n" } ] });
+            ("leep_resolve_and_land", args)
+        } else {
+            ("leep_merge", json!({ "ref": REVIEW }))
+        };
+        let refused = refused_for_review(&call(&agent, tool, args.clone()));
+        let waits_for = if conflicted {
+            parents(&r, refused.parse().unwrap())
+        } else {
+            vec![refused.parse().unwrap()]
+        };
+        assert_eq!(
+            waits_for,
+            [ours, theirs][usize::from(!conflicted)..],
+            "{conflicted}"
+        );
+        // Not approved yet: refused again, for the same changeset.
+        assert_eq!(
+            refused_for_review(&call(&agent, tool, args.clone())),
+            refused,
+            "{conflicted}"
+        );
+        approve(&refused);
+        let v = data(&call(&agent, tool, args));
+        assert_eq!(v["status"], "merged", "{conflicted}: {v}");
+        let landed = id(&v["landed"]);
+        assert_eq!(parents(&r, landed), [ours, theirs]);
+        if conflicted {
+            assert_eq!(landed.to_string(), refused);
+        }
+        // One merge was made, and it is the one that landed.
+        assert_eq!(merges.load(Ordering::SeqCst), 1, "{conflicted}");
+    }
+}

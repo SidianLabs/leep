@@ -111,7 +111,7 @@ pub(crate) struct AwaitingReview(VecDeque<Awaiting>);
 impl AwaitingReview {
     /// The refused changeset a call whose key is `key` reuses on
     /// `target_ref`.
-    fn reusable(&self, key: &Changeset, target_ref: &str) -> Option<ChangesetId> {
+    pub(super) fn reusable(&self, key: &Changeset, target_ref: &str) -> Option<ChangesetId> {
         self.0
             .iter()
             .find(|a| a.target_ref == target_ref && a.key == *key)
@@ -134,7 +134,7 @@ impl AwaitingReview {
         }
     }
 
-    fn forget(&mut self, id: ChangesetId) {
+    pub(super) fn forget(&mut self, id: ChangesetId) {
         self.0.retain(|a| a.id != id);
     }
 }

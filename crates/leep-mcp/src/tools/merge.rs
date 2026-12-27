@@ -6,9 +6,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use leep_core::api::{Authorship, Conflict, LandResponse, MergeRequest, MergeResponse};
+use leep_core::api::{
+    Authorship, CasRefRequest, Conflict, LandResponse, MergeRequest, MergeResponse,
+};
 use leep_core::changeset::{EXTRA_AGENT_MODEL, EXTRA_AGENT_REQUEST_ID, EXTRA_AGENT_SESSION};
-use leep_core::{ChangesetId, FileChange, RepoPath};
+use leep_core::{Changeset, ChangesetId, FileChange, RepoPath};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -74,8 +76,10 @@ pub(crate) fn merge_conflict_id(ours: &ChangesetId, theirs: &ChangesetId) -> Str
         .collect()
 }
 
-/// The request a merge without `request_id` is named by: the same two heads
-/// make the same merge, so a retry after a lost answer lands at most once.
+/// The request a merge without `request_id` is named by. The same two heads
+/// give the same name, and with it the same land id: a retry after a lost
+/// answer makes the merge again (with a new timestamp, so a new changeset),
+/// and the server answers its land with the one the first try landed.
 fn merge_request(ours: &ChangesetId, theirs: &ChangesetId) -> String {
     format!("merge:{}", merge_conflict_id(ours, theirs))
 }
@@ -123,39 +127,70 @@ impl Server {
             let (landed, how) = if base == Some(ours) {
                 // The ref is below `from`: it moves up to it, as `leep merge`
                 // fast-forwards.
-                (
-                    self.land_merge(theirs, ours, target, &request)?,
-                    "fast_forward",
-                )
+                (self.fast_forward(target, ours, theirs)?, "fast_forward")
             } else {
                 let message = non_empty(a.message.as_deref())
                     .map(str::to_string)
                     .unwrap_or_else(|| format!("Merge {from} ({}) into {target}", short(&theirs)));
                 let extra = self.merge_extra(&request);
-                let req = MergeRequest {
-                    parents: [ours, theirs],
+                // What a repeat of this call matches after a refusal for
+                // review: the same heads, message and metadata.
+                let key = Changeset {
+                    parents: vec![ours, theirs],
+                    author: self.cfg.author.clone(),
+                    timestamp: 0,
                     message: message.clone(),
-                    authorship: Authorship {
-                        author: self.cfg.author.clone(),
-                        timestamp: Some((self.clock)()),
-                    },
+                    changes: BTreeMap::new(),
                     extra: extra.clone(),
                 };
-                match self.client.merge(&req)? {
-                    MergeResponse::Merged { id } => {
-                        (self.land_merge(id, ours, target, &request)?, "merged")
-                    }
-                    MergeResponse::Conflicts { conflicts, clean } => {
-                        let m = MergeFrom {
-                            from: from.to_string(),
-                            message,
-                            extra,
+                let refused = self.awaiting_review.lock().unwrap().reusable(&key, target);
+                let made = match refused {
+                    Some(id) => id,
+                    None => {
+                        let req = MergeRequest {
+                            parents: [ours, theirs],
+                            message: message.clone(),
+                            authorship: Authorship {
+                                author: self.cfg.author.clone(),
+                                timestamp: Some((self.clock)()),
+                            },
+                            extra: extra.clone(),
                         };
-                        return self.merge_conflict_report(
-                            target, ours, theirs, &conflicts, &clean, &request, m,
-                        );
+                        match self.client.merge(&req)? {
+                            MergeResponse::Merged { id } => id,
+                            MergeResponse::Conflicts { conflicts, clean } => {
+                                // A server older than `clean` sends none:
+                                // resolving only the conflicts would then
+                                // drop the clean changes of `from` and still
+                                // record it as merged.
+                                leep_cli::commands::merge::check_clean_reported(
+                                    &self.client,
+                                    base,
+                                    theirs,
+                                    ours,
+                                    &conflicts,
+                                    &clean,
+                                )
+                                .map_err(|e| {
+                                    ToolError(format!(
+                                        "nothing was merged: {}",
+                                        super::describe(&e)
+                                    ))
+                                })?;
+                                let m = MergeFrom {
+                                    from: from.to_string(),
+                                    message,
+                                    extra,
+                                };
+                                return self.merge_conflict_report(
+                                    target, ours, theirs, &conflicts, &clean, &request, m,
+                                );
+                            }
+                        }
                     }
-                }
+                };
+                let landed = self.land_merge(made, ours, theirs, target, &request, Some(&key))?;
+                (landed, "merged")
             };
             match landed {
                 Some(landed) => {
@@ -202,31 +237,88 @@ impl Server {
         extra
     }
 
-    /// Land `cs` (a merge whose first parent is `expected`, the ref's head
-    /// it was made on, or a changeset above that head) on `target`. `None`
-    /// when the ref is no longer at `expected`: the land refuses to replay a
-    /// merge (it never flattens one), so the caller starts over from the new
-    /// head. Any other failure is the error.
+    /// Move `target` from `ours` up to `theirs`, which holds it, by a ref
+    /// update that expects `ours`. Never a land: on a ref that moved, a land
+    /// would copy the changesets of `theirs` onto it as new ones. The server
+    /// applies the ref's land policy and path scopes to the update as to a
+    /// land. `None` when the ref moved: the caller starts over.
+    fn fast_forward(
+        &self,
+        target: &str,
+        ours: ChangesetId,
+        theirs: ChangesetId,
+    ) -> Result<Option<ChangesetId>, ToolError> {
+        let req = CasRefRequest {
+            expected: Some(ours),
+            new: Some(theirs),
+            message: Some(format!("leep_merge: fast-forward to {}", short(&theirs))),
+            ..CasRefRequest::default()
+        };
+        match self.client.cas_ref(target, &req) {
+            Ok(r) if r.ok => Ok(Some(theirs)),
+            Ok(_) => Ok(None),
+            // The answer may be lost after the move: the ref says which.
+            Err(e) => match self.client.get_ref(target) {
+                Ok(r) if r.target == Some(theirs) => Ok(Some(theirs)),
+                Ok(r) if r.target == Some(ours) => Err(e.into()),
+                Ok(_) => Ok(None),
+                Err(_) => Err(not_known(target, &super::describe(&e))),
+            },
+        }
+    }
+
+    /// Land `cs`, a merge whose first parent is `expected` (the ref's head
+    /// it was made on) and which holds `theirs`, on `target`. `None` when
+    /// the ref is no longer at `expected` and does not hold `cs`: the land
+    /// refuses to replay a merge (it never flattens one), so the caller
+    /// starts over from the new head. A land whose answer was lost is found
+    /// in the ref's history. When the land id of `request` landed an earlier
+    /// changeset, that one must hold `theirs`, or nothing was merged now.
+    /// `made` is what a repeat of the call matches after a refusal for
+    /// review, which lands the refused changeset once it is approved.
     pub(super) fn land_merge(
         &self,
         cs: ChangesetId,
         expected: ChangesetId,
+        theirs: ChangesetId,
         target: &str,
         request: &str,
+        made: Option<&Changeset>,
     ) -> Result<Option<ChangesetId>, ToolError> {
         let id = self.request_land_id(target, request);
-        let result = self.land_creating(cs, target, false, Some((request, id)), None);
-        match result {
-            Ok((_, LandResponse::Landed { landed, .. })) => Ok(Some(landed)),
+        match self.land_creating(cs, target, false, Some((request, id)), made) {
+            Ok((sent, LandResponse::Landed { landed, .. })) => {
+                if sent != cs && self.client.merge_base(&theirs, &landed)?.base != Some(theirs) {
+                    return Err(ToolError(format!(
+                        "nothing was merged now: request_id `{request}` was used for an earlier \
+                         merge, which landed {landed} on {target}, and that one does not hold \
+                         {}. Use a new request_id for this merge.",
+                        short(&theirs)
+                    )));
+                }
+                self.awaiting_review.lock().unwrap().forget(cs);
+                Ok(Some(landed))
+            }
             // Not for a merge (it is refused first), but a moved ref all the
             // same.
             Ok((_, LandResponse::Conflicts { .. })) => Ok(None),
             Err(e) => {
                 // A moved ref is read, not guessed from the error's words.
-                if self.client.get_ref(target)?.target != Some(expected) {
-                    Ok(None)
-                } else {
-                    Err(e)
+                let now = match self.client.get_ref(target) {
+                    Ok(r) => r.target,
+                    Err(_) => return Err(not_known(target, &e.0)),
+                };
+                let Some(now) = now.filter(|h| *h != expected) else {
+                    return Err(e);
+                };
+                match self.client.merge_base(&cs, &now) {
+                    // It landed and only the answer was lost.
+                    Ok(m) if m.base == Some(cs) => {
+                        self.awaiting_review.lock().unwrap().forget(cs);
+                        Ok(Some(cs))
+                    }
+                    Ok(_) => Ok(None),
+                    Err(_) => Err(not_known(target, &e.0)),
                 }
             }
         }
@@ -295,4 +387,13 @@ impl Server {
         out.text = format!("NOT MERGED: conflicts with {from}. {sides}\n{}", out.text);
         Ok(out)
     }
+}
+
+/// A move of `target` whose answer was lost, and the ref could not be read
+/// to tell whether it applied.
+fn not_known(target: &str, why: &str) -> ToolError {
+    ToolError(format!(
+        "whether {target} moved is not known: the answer was lost ({why}) and {target} could \
+         not be read after it. The same call is safe to repeat: it merges once."
+    ))
 }
