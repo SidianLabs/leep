@@ -2234,6 +2234,7 @@ impl Repo {
                 }
             }
         }
+        crate::land_check::clear_awaits();
         let refused = match self
             .enforce_land_policy(cs, head, target_ref, checked)
             .await
