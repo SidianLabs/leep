@@ -251,7 +251,11 @@ pub fn run(ctx: &mut Ctx, args: &MergeArgs) -> Result<i32> {
                 wrote_kinds: Default::default(),
             }));
             let stats = overlay::apply(ctx, &plan, None)?;
-            let not_counted = crate::held_squash::not_counted_line(&found);
+            // Only while conflicts are left: a merge that followed them all
+            // did not conflict for the user.
+            let not_counted = (plan.conflicts.len() + plan.unmerged.len() > 0)
+                .then(|| crate::held_squash::not_counted_line(&found))
+                .flatten();
             if ctx.json {
                 let mut v = serde_json::json!({
                     "status": "conflicts", "base": base, "other": other, "message": message,
@@ -260,7 +264,9 @@ pub fn run(ctx: &mut Ctx, args: &MergeArgs) -> Result<i32> {
                 });
                 say_reverted(&mut v);
                 if not_counted.is_some() {
-                    v["squashes_counted"] = false.into();
+                    // false when the server says it does not count, null
+                    // when it did not say.
+                    v["squashes_counted"] = serde_json::json!(found.squashes_counted);
                 }
                 add_followed(&mut v, &plan.followed);
                 print_answer(&v, exit::CONFLICT, &ctx.wc)?;

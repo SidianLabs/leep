@@ -1961,8 +1961,12 @@ Two notes come after the fact and never stop anything:
   such, with no command. If the lookup fails, it says so, and the merge
   stands. `--json` adds `reverted_squash: {squash, revert}` (`revert` null
   in that tangled case, `checked: false` when the lookup failed). When a
-  merge conflicts on a server whose merges do not count what squashes hold
-  yet, one line says so, and `--json` adds `squashes_counted: false`.
+  merge leaves conflicts and the server did not say that its merges count
+  what squashes hold (its store marker is not set yet, or it is older),
+  one line on stderr says so and points to "A branch stacked on a squashed
+  branch", and `--json` adds `squashes_counted`: `false` when the server
+  says it does not count, `null` when it did not say. A clean merge adds
+  neither.
 - `leep land --squash`, on a server that counts squashes, names the
   changesets it lands that belong to another review ref and that the target
   does not hold: those the lower ref got after it landed, or that were left
