@@ -80,8 +80,8 @@ pub(super) fn check_json(reply: &LandReply, target: &str) -> Result<serde_json::
 fn refused_line(reply: &LandReply) -> Option<String> {
     let r = reply.refused.as_ref()?;
     Some(format!(
-        "the land would also be refused: {}; fix the conflicts first, then ask for review \
-         of what you land",
+        "the land would also be refused: {} (the first thing that holds it back; more may \
+         follow); fix the conflicts first, then ask for review of what you land",
         one_line(&r.error)
     ))
 }

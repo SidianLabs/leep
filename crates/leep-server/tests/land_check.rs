@@ -744,3 +744,64 @@ async fn anything_else_is_answered_as_without_the_ask() {
     let e: leep_core::api::ErrorResponse = serde_json::from_slice(&r.body).unwrap();
     assert!(e.error.contains("rejected by bob"), "{}", e.error);
 }
+
+/// The refusal names its first blocker only (ADR 0060, amendment of
+/// 2026-12-27). A stack is judged newest first: one whose newer changeset
+/// waits for an approval and whose older one is rejected is answered with
+/// the conflicts first, and the rejection stays unseen until the newer one
+/// is approved. Accepted, and fixed here on purpose.
+#[tokio::test]
+async fn a_waiting_blocker_before_a_rejected_one_answers_the_conflicts_first() {
+    let w = reviewed().await;
+    let waiting = commit(&w.r, &[w.clash], "c", "c\n").await;
+    let review = |id: ChangesetId, verdict: &'static str| {
+        let app = w.app.clone();
+        async move {
+            let r = post(
+                &app,
+                &format!("/v1/changesets/{id}/reviews"),
+                Some(BOB),
+                serde_json::json!({ "verdict": verdict, "comment": "" }),
+            )
+            .await;
+            assert_eq!(
+                r.status,
+                StatusCode::OK,
+                "{}",
+                String::from_utf8_lossy(&r.body)
+            );
+        }
+    };
+    review(w.clash, "reject").await;
+    let asked = post(
+        &w.app,
+        "/v1/land/check",
+        Some(WRITE),
+        first_body(waiting, "main"),
+    )
+    .await;
+    let a = asked.answer();
+    assert!(
+        matches!(a.answer, LandResponse::Conflicts { .. }),
+        "{:?}",
+        a.answer
+    );
+    let refused = a.refused.expect("the first blocker's refusal");
+    assert_eq!(refused.code, "needs_review");
+    assert!(
+        refused.error.contains(&waiting.to_string()) && !refused.error.contains("rejected by"),
+        "{}",
+        refused.error
+    );
+    // Approved, the rejection below is what holds it back.
+    review(waiting, "approve").await;
+    let plain = post(
+        &w.app,
+        "/v1/land/check",
+        Some(WRITE),
+        first_body(waiting, "main"),
+    )
+    .await;
+    let e: leep_core::api::ErrorResponse = serde_json::from_slice(&plain.body).unwrap();
+    assert!(e.error.contains("rejected by bob"), "{}", e.error);
+}

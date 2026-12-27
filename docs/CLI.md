@@ -3712,16 +3712,25 @@ fix. On a server that lists `land-check-conflicts-first`, it asks once
 2026-12-27), within 8 seconds and without waiting out a busy server. If
 the land would conflict, it exits 5 with `leep: ID conflicts with what
 landed on REF (now ID) in PATHS; nothing landed, nothing written`, then
-`it also needs review:` and the refusal, which names the first path that
-holds the land back, not all of them. The hint says how to fix the conflicts
-first: `leep sync` for a land, and `leep merge REF`, `leep land --ref BRANCH`
-and the squash again for `--squash`. No request for review is offered, and
-nothing is written to the working copy. `--json` prints the conflicts answer
-as the land would, with `refused: {code, error}`, `"nothing_written": true`
-and `conflicted_count`. If the check fails or does not answer in time, the
-refusal is printed as before, with one line: `(whether it would also
-conflict was not checked: WHY)`. On an older server, or with no conflict,
-the refusal is printed as before.
+`it also needs review:` and the refusal, which names the first thing that
+holds the land back; more may follow, a rejection among them. The hint says
+how to fix the conflicts first: for a land onto the working copy's own
+target, `leep sync`; onto another ref (`--ref REF`), `leep merge REF`, then
+resolve, commit, run the checks and `leep land --ref REF` again, since
+`leep sync` brings in only the working copy's target; for `--squash`,
+`leep merge REF`, `leep land --ref BRANCH` and the squash again. No request
+for review is offered, and nothing is written to the working copy. `--json`
+prints the conflicts answer as the land would, with `refused: {code,
+error}`, `"nothing_written": true` and `conflicted_count`.
+
+The refusal is printed as before, with one line more, `(whether it would
+also conflict was not checked: WHY)`, when the check was sent and failed
+(a 5xx, 408 or 429, or no connection) or got no answer within the 8
+seconds. Any other 4xx answer to the check is the refusal again and adds
+nothing. Before the check is sent, the CLI finds out whether the server
+lists the feature; if that lookup fails or uses up the 8 seconds, nothing
+is added, since the server may not know the question. On an older server,
+or with no conflict, the refusal is printed as before.
 
 ## JSON output
 

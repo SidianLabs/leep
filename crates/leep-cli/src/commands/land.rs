@@ -1325,7 +1325,8 @@ pub(super) fn refused_with(
             let review = e.guidance().unwrap_or(e.message()).to_string();
             let text = format!(
                 "{} conflicts with what landed on {} (now {}){place}; nothing landed, nothing \
-                 written\nit also needs review: {review}",
+                 written\nit also needs review: {review}\n(that is the first thing that holds it \
+                 back; more may follow)",
                 one_line(what),
                 one_line(target),
                 short(*onto)

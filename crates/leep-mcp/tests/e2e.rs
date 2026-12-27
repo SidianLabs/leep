@@ -792,6 +792,11 @@ fn a_commit_refused_for_review_lands_its_changeset_when_repeated() {
 /// a second later at every reading, alice, who may approve, and the
 /// server's URL (ben's token is `ben-t`).
 fn reviewed_main() -> (Server, impl Fn(&str), String) {
+    reviewed(r#"{"refs":["main"]}"#)
+}
+
+/// As [`reviewed_main`], for the refs `policy` names.
+fn reviewed(policy: &str) -> (Server, impl Fn(&str), String) {
     use leep_cli::client::Client;
     use leep_core::api::AddReviewRequest;
     use leep_core::review::Verdict;
@@ -802,7 +807,7 @@ fn reviewed_main() -> (Server, impl Fn(&str), String) {
         { "name": "alice", "role": "write", "hash": auth::hash_token("alice-t") },
         { "name": "ben", "role": "write", "hash": auth::hash_token("ben-t") } ] });
     let auth = Auth::parse(&tokens.to_string()).unwrap();
-    let policy = ReviewPolicy::parse(r#"{"refs":["main"]}"#).unwrap();
+    let policy = ReviewPolicy::parse(policy).unwrap();
     let service = std::sync::Arc::new(ReviewService::new(auth.reviewers(), policy.rules));
     let repo = common::repo().with_land_policy(std::sync::Arc::new(RequireReview::new(
         service.clone(),
@@ -5367,4 +5372,66 @@ fn a_refused_commit_that_would_conflict_is_told_to_fix_that_first() {
     // On the head, no conflict: the refusal as before.
     let id = refused_for_review(&commit(&agent, change("three", "4\n")));
     assert!(!id.is_empty());
+}
+
+/// A merge leep_merge made and a review refused is never told to make a
+/// one-parent changeset: the way it is told keeps both parents.
+#[test]
+fn a_refused_merge_is_told_a_way_that_keeps_both_parents() {
+    use leep_cli::client::Client;
+    let (agent, approve, url) = reviewed(r#"{"refs":["review/m"]}"#);
+    let on = |target: &str, base: Option<&str>, path: &str, body: &str| {
+        let mut args = json!({ "message": path, "target_ref": target, "create_ref": true,
+                               "changes": [{ "path": path, "content": body }] });
+        if let Some(b) = base {
+            args["base"] = json!(b);
+        }
+        commit(&agent, args)
+    };
+    let root = data(&on("main", None, "a.rs", "1\n"))["landed"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let id = refused_for_review(&on("review/m", Some(&root), "b.rs", "mine\n"));
+    // The new ref's land brings `main`'s root along: both need a review.
+    approve(&root);
+    approve(&id);
+    let r = commit(
+        &agent,
+        json!({ "changeset": id, "target_ref": "review/m", "create_ref": true }),
+    );
+    let ours = data(&r)["landed"].as_str().unwrap().to_string();
+    let theirs = data(&on("main", Some(&root), "c.rs", "theirs\n"))["landed"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let args = json!({ "ref": "review/m", "from": "main" });
+    // Each refusal names one changeset of the merge's stack (`main`'s
+    // change, then the merge): approved, the advice is followed.
+    let mut r = call(&agent, "leep_merge", args.clone());
+    for _ in 0..3 {
+        if r["isError"] != true {
+            break;
+        }
+        let t = text(&r);
+        let blocker = refused_for_review(&r);
+        assert!(!t.contains("base set to"), "{t}");
+        assert!(!t.contains("ALL files"), "{t}");
+        assert!(t.contains("repeat this same call"), "{t}");
+        approve(&blocker);
+        r = call(&agent, "leep_merge", args.clone());
+    }
+    let v = data(&r);
+    assert_eq!(v["status"], "merged", "{v}");
+    let landed: leep_core::ChangesetId = v["landed"].as_str().unwrap().parse().unwrap();
+    let parents = Client::with_token(&url, Some("alice-t"))
+        .get_changeset(&landed)
+        .unwrap()
+        .changeset
+        .parents;
+    assert_eq!(
+        parents.iter().map(|p| p.to_string()).collect::<Vec<_>>(),
+        [ours, theirs]
+    );
 }

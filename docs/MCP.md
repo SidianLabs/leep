@@ -347,11 +347,19 @@ every path is approved by its owners or by an auto rule; nothing lands, and
 the error names the changeset, `leep_review_request` to ask for a review of it,
 and `leep_commit_and_land` with `changeset` to land it once approved. When the
 land would also conflict, on a server that lists `land-check-conflicts-first`
-(asked once, within 8 seconds), the error says to fix the conflicts first, by
-calling `leep_commit_and_land` again with `base` set to the head it names,
-and to ask for a review only then. The paths, the ref and the server's
-refusal are in a JSON object at the end of the error, as data. A check that
-gets no answer adds one sentence saying so. Repeating
+(asked once, within 8 seconds), the error says to fix the conflicts first
+and to ask for a review only then. How depends on the changeset: one that
+`leep_commit_and_land` or `leep_resolve_and_land` made in that call, or
+remembers from an earlier one, is made again with `base` set to the head the
+error names and all files; a merge `leep_merge` made is merged again with
+`leep_merge`, keeping both parents; a changeset only named (`changeset`
+alone) needs its author to bring the target in first. The refusal names the
+first thing that holds the land back; more may follow. The changeset, the
+ref, the head, up to 50 conflicting paths (`conflicting_count` has them
+all) and the server's refusal are in a JSON object at the end of the error,
+as data; a path holding characters most viewers do not show is listed in
+the note after it, as for a conflict report. A check that was sent and
+failed or got no answer in time adds one sentence saying so. Repeating
 the same call once it is approved lands it too: the MCP server remembers a
 changeset refused for review (the 64 newest, until it lands through this MCP
 server), and a call that gives the same changes, message, metadata and `base`

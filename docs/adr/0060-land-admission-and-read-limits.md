@@ -737,17 +737,31 @@ approved land does anyway. It runs in the same `land_check` read class,
 under the same replay budget, and stores nothing.
 
 **Clients.** A client that does not know `refused` reads the conflicts as
-before. `leep land`, `leep land --squash` and `leep-mcp`'s
-`leep_commit_and_land` ask once after a land refused for review, and
-`leep land --check` and `leep land --squash --check` send the field. All
-of them ask only on a server that lists the feature.
+before. `leep land`, `leep land --squash` and every `leep-mcp` tool that
+lands (`leep_commit_and_land`, `leep_resolve_and_land`, `leep_merge`) ask
+once after a land refused for review, and `leep land --check` and
+`leep land --squash --check` send the field. All of them ask only on a
+server that lists the feature.
 - The ask is bounded at 8 seconds and does not wait out a busy server.
-- No answer gives today's text plus one line.
+- A check that was sent and failed (5xx, 408, 429, no connection) or got
+  no answer in time gives today's text plus one line. Any other 4xx is
+  the refusal again and adds nothing, and so does a feature lookup that
+  fails or uses up the bound: the server may not know the question.
 - Conflicts give both facts with exit 5 and the way to fix the conflicts
-  first, and no request for review is offered.
+  first, and no request for review is offered. The way names what brings
+  the target in: `leep sync` for a land onto the working copy's own
+  target, `leep merge REF` for one onto another ref. In `leep-mcp` each
+  caller says its way: a one-parent changeset the tool made (or
+  remembers) is made again on the new head; a merge `leep_merge` made is
+  merged again, keeping both parents; a changeset only named is its
+  author's to bring up to date. The texts say the refusal is the first
+  thing that holds the land back, not that an approval is all that is
+  missing.
 - Nothing is written to the working copy.
 - `leep-mcp` keeps paths and the server's words out of its guidance and
-  puts them in a JSON object (`leep_cli::conflicts_first`; tests in
+  puts them in a JSON object, at most 50 paths with their full count, and
+  marks hidden characters in them as its conflict report does
+  (`leep_cli::conflicts_first`; tests in
   `crates/leep-cli/tests/conflicts_first.rs` and leep-mcp's e2e).
 
 **Tests.** `crates/leep-server/tests/land_check.rs` covers:
@@ -758,6 +772,9 @@ of them ask only on a server that lists the feature.
 - with the field, each of these is answered as without it: a clean
   replay, a fast-forward, a bad `OWNERS` line, one whose words are those
   of a waiting path, a replay whose blob reads fail, a rejected path, and
-  a rejected path whose name has those words.
+  a rejected path whose name has those words;
+- a stack whose newer changeset waits and whose older one is rejected is
+  answered with the conflicts first, and shows the rejection once the
+  newer one is approved (the first-blocker limit above, on purpose).
 
 `leep-core` checks that both fields are additive.

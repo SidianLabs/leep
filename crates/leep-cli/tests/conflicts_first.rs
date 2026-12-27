@@ -158,6 +158,10 @@ fn a_refused_land_that_conflicts_says_both_and_writes_nothing() {
         err.contains("needs review before it can land on main"),
         "{err}"
     );
+    assert!(
+        err.contains("(that is the first thing that holds it back; more may follow)"),
+        "{err}"
+    );
     // On review/x, `leep sync` would bring in review/x: the hint merges
     // the ref the land went to.
     assert!(
@@ -194,10 +198,15 @@ fn a_refused_land_that_conflicts_says_both_and_writes_nothing() {
     let out = env.run(&["merge", "main"]);
     let said = format!("{}{}", text(&out.stdout), text(&out.stderr));
     let a = std::fs::read_to_string(env.wc.path().join("a.txt")).unwrap();
-    assert!(a.contains("mine") && a.contains("theirs") && a.contains("<<<<<<<"), "{said}\n{a}");
-    let (_, st) = env.json(&["status"]);
     assert!(
-        st.to_string().contains("a.txt") && st["merging"].is_object(),
+        a.contains("mine") && a.contains("theirs") && a.contains("<<<<<<<"),
+        "{said}\n{a}"
+    );
+    let (_, st) = env.json(&["status"]);
+    assert_eq!(st["merging"], theirs.to_string(), "{st}");
+    assert_eq!(
+        st["changes"],
+        serde_json::json!([{ "path": "a.txt", "status": "conflicted" }]),
         "{st}"
     );
 }
@@ -222,7 +231,8 @@ fn a_refused_land_onto_its_own_target_is_told_to_sync() {
     env.ok(&["--server", &env.mock.url, "init", "."]);
     std::fs::write(env.wc.path().join("a.txt"), "mine\n").unwrap();
     env.ok(&["commit", "-m", "one"]);
-    env.mock.seed(Some(root), &[("a.txt", "theirs\n", REG)], &[]);
+    env.mock
+        .seed(Some(root), &[("a.txt", "theirs\n", REG)], &[]);
     env.mock
         .data
         .lock()

@@ -17,6 +17,7 @@ use leep_core::{Changeset, ChangesetId, FileChange, FileKind, Hash, LandId, Repo
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use super::conflicts_first::WayOn;
 use super::resolve::conflict_request;
 use super::session::notices_text;
 use super::{as_text, parse_args, truncate, ToolError, ToolOutput, ToolResult, DEFAULT_REF};
@@ -347,6 +348,7 @@ impl Server {
                             key.changes.len(),
                             Some(r.as_str()),
                             None,
+                            WayOn::Commit,
                         );
                     }
                     return self.land_existing(
@@ -458,6 +460,7 @@ impl Server {
             files,
             request_id.as_deref(),
             Some(&key),
+            WayOn::Commit,
         )
     }
 
@@ -517,7 +520,15 @@ impl Server {
         )? {
             return Ok(stop);
         }
-        self.land_and_report(id, target_ref, create, files, request_id, None)
+        self.land_and_report(
+            id,
+            target_ref,
+            create,
+            files,
+            request_id,
+            None,
+            WayOn::Named,
+        )
     }
 
     /// Store `cs`, or reuse the changeset an earlier call made with the
@@ -675,7 +686,9 @@ impl Server {
     /// carries new content, and is remembered for `leep_resolve_and_land`.
     /// `made` is the key of the call that made it ([`refusal_key`]): refused
     /// for review, the changeset is remembered for the same call to land
-    /// once approved.
+    /// once approved. `way` is how its conflicts get fixed, for a refusal
+    /// that would also conflict.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn land_and_report(
         &self,
         created: ChangesetId,
@@ -684,9 +697,11 @@ impl Server {
         files_changed: usize,
         request_id: Option<&str>,
         made: Option<&Changeset>,
+        way: WayOn,
     ) -> ToolResult {
         let fixed = request_id.map(|r| (r, self.request_land_id(target_ref, r)));
-        let (landed_cs, resp) = self.land_creating(created, target_ref, create, fixed, made)?;
+        let (landed_cs, resp) =
+            self.land_creating(created, target_ref, create, fixed, made, way)?;
         match resp {
             LandResponse::Landed {
                 landed,
@@ -805,7 +820,8 @@ impl Server {
     /// random id kept until it is answered. Answers the changeset that
     /// landed: a land id the ref already recorded for another changeset
     /// (the same request, landed by an earlier call) is answered for that
-    /// one.
+    /// one. `way` is how the caller's changeset gets its conflicts fixed
+    /// when the land is refused for review and would also conflict.
     pub(super) fn land_creating(
         &self,
         changeset: ChangesetId,
@@ -813,6 +829,7 @@ impl Server {
         create: bool,
         fixed: Option<(&str, LandId)>,
         made: Option<&Changeset>,
+        way: WayOn,
     ) -> Result<(ChangesetId, LandResponse), ToolError> {
         let key = (changeset, target_ref.to_string());
         let land_id = match &fixed {
@@ -879,11 +896,19 @@ impl Server {
             // amendment of 2026-12-27).
             let found = needs_review(&e)
                 .then(|| leep_cli::conflicts_first::check(&self.client, sent, target_ref));
+            // An earlier land of the same request, or a commit with more
+            // than one parent, is not the caller's to make again.
+            let way = match (way, made) {
+                _ if sent != changeset => WayOn::Named,
+                (WayOn::Commit, Some(cs)) if cs.parents.len() != 1 => WayOn::Named,
+                _ => way,
+            };
             super::conflicts_first::land_error(
                 land_error(*e, sent, target_ref),
                 found,
                 sent,
                 target_ref,
+                way,
             )
         };
         match land(create) {
