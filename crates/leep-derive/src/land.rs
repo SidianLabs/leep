@@ -188,6 +188,9 @@ pub struct LandFacts {
     /// What the land's replay left out, for a landed answer it computed;
     /// `None` for one rebuilt from a record, or not known.
     pub skipped: Option<Vec<LandSkip>>,
+    /// A land check's only, asked with `conflicts_first`: the want-of-review
+    /// refusal its conflicts answer stands in front of.
+    pub refused: Option<Error>,
 }
 
 impl LandStats {
@@ -2230,8 +2233,18 @@ impl Repo {
                 }
             }
         }
-        self.enforce_land_policy(cs, head, target_ref, checked)
-            .await?;
+        let refused = match self
+            .enforce_land_policy(cs, head, target_ref, checked)
+            .await
+        {
+            Ok(()) => None,
+            // A check asked to: the conflicts, if any, first (ADR 0060,
+            // amendment of 2026-12-27).
+            Err(e) if head.is_some() && !fast_forward && crate::land_check::conflicts_first(&e) => {
+                Some(e)
+            }
+            Err(e) => return Err(e),
+        };
         match head {
             Some(h) if !fast_forward => match self
                 .replay_stack(
@@ -2246,17 +2259,38 @@ impl Repo {
                     },
                     skips,
                 )
-                .await?
+                .await
             {
+                Ok(Err(resp @ LandResponse::Conflicts { .. })) if refused.is_some() => {
+                    crate::land_check::count_conflicts_first("conflicts");
+                    crate::land_check::hold_refusal(refused.expect("checked"));
+                    Ok(Step::Done(resp))
+                }
+                // Anything else answers the refusal, as without the ask.
+                Ok(_) if refused.is_some() => {
+                    crate::land_check::count_conflicts_first("clean");
+                    Err(refused.expect("checked"))
+                }
+                Err(e) if refused.is_some() => {
+                    crate::land_check::count_conflicts_first("failed");
+                    tracing::warn!(
+                        changeset = %cs,
+                        target_ref,
+                        error = %e,
+                        "a land check's conflicts-first replay failed; answering its refusal"
+                    );
+                    Err(refused.expect("checked"))
+                }
+                Err(e) => Err(e),
                 // Every member was a copy of a changeset `h` already has:
                 // nothing is new, and the ref stays.
-                Ok(pairs) if pairs.is_empty() => Ok(Step::Done(LandResponse::Landed {
+                Ok(Ok(pairs)) if pairs.is_empty() => Ok(Step::Done(LandResponse::Landed {
                     landed: h,
                     rebased: true,
                     attempts: attempt,
                 })),
-                Ok(pairs) => Ok(Step::Move(pairs.last().map_or(cs, |p| p.1))),
-                Err(resp) => Ok(Step::Done(resp)),
+                Ok(Ok(pairs)) => Ok(Step::Move(pairs.last().map_or(cs, |p| p.1))),
+                Ok(Err(resp)) => Ok(Step::Done(resp)),
             },
             _ => Ok(Step::Move(cs)),
         }
