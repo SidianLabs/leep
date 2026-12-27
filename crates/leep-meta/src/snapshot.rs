@@ -767,15 +767,20 @@ impl Source for SqliteSource {
     }
 }
 
-struct SqliteSink(Transaction<'static, Sqlite>);
+/// One transaction, and the turn at the database it writes.
+struct SqliteSink(
+    Transaction<'static, Sqlite>,
+    #[allow(dead_code)] tokio::sync::OwnedMutexGuard<()>,
+);
 
 impl SqliteSink {
     async fn begin(pool: &SqlitePool) -> Result<Self> {
         // The write lock is taken now, so a destination another process is
         // writing to is reported before any row is read.
-        Ok(SqliteSink(
-            pool.begin_with("BEGIN IMMEDIATE").await.map_err(storage)?,
-        ))
+        let turn = crate::sqlite_writer::turn_of(pool);
+        let turn = crate::sqlite_writer::take_owned(turn, crate::sqlite::BUSY_TIMEOUT).await?;
+        let tx = pool.begin_with("BEGIN IMMEDIATE").await.map_err(storage)?;
+        Ok(SqliteSink(tx, turn))
     }
 }
 
@@ -982,7 +987,8 @@ impl Sink for SqliteSink {
     }
 
     async fn commit(self: Box<Self>) -> Result<()> {
-        self.0.commit().await.map_err(storage)
+        let SqliteSink(tx, _turn) = *self;
+        tx.commit().await.map_err(storage)
     }
 }
 
