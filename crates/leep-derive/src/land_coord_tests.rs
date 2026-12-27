@@ -247,6 +247,10 @@ impl LandForward<Result<LandResponse>> for NoForward {
     async fn forward(&self, _: &Lease) -> Forwarded<Result<LandResponse>> {
         panic!("a land forwarded to this server was forwarded again");
     }
+
+    fn after_unanswered(&self, answer: Result<LandResponse>) -> Result<LandResponse> {
+        answer
+    }
 }
 
 #[async_trait]
@@ -289,6 +293,10 @@ impl LandForward<Result<LandResponse>> for Fwd {
             Some(Ok(Coordinated::Forwarded(_))) => unreachable!("NoForward panics"),
             Some(Err(e)) => Forwarded::Answered(Err(e)),
         }
+    }
+
+    fn after_unanswered(&self, answer: Result<LandResponse>) -> Result<LandResponse> {
+        answer.map_err(Error::after_unanswered)
     }
 }
 

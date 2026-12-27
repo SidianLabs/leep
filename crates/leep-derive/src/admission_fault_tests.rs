@@ -366,6 +366,13 @@ impl LandForward<leep_core::Result<LandResponse>> for Counting {
         self.sent.fetch_add(1, Ordering::SeqCst);
         self.inner.forward(lease).await
     }
+
+    fn after_unanswered(
+        &self,
+        answer: leep_core::Result<LandResponse>,
+    ) -> leep_core::Result<LandResponse> {
+        self.inner.after_unanswered(answer)
+    }
 }
 
 /// A forwarded land counts against the leader's bound. The follower relays
@@ -456,6 +463,186 @@ async fn forwarded_land_refused_by_full_leader() {
     assert_ref_log_replays(seed, &*w.meta).await;
 }
 
+/// What becomes of the first forward in the tests below.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum First {
+    /// It reached the leader and its answer was lost.
+    Lost,
+    /// It was in flight when the lease changed hands.
+    CutOff,
+    /// It never left the follower.
+    NotSent,
+}
+
+/// A follower's forward whose first try goes as `first` says, with `then`
+/// done meanwhile; later tries go through.
+struct FirstTry {
+    inner: Counting,
+    first: First,
+    then: Box<dyn Fn() -> futures_util::future::BoxFuture<'static, ()> + Send + Sync>,
+}
+
+#[async_trait]
+impl LandForward<leep_core::Result<LandResponse>> for FirstTry {
+    async fn forward(&self, lease: &Lease) -> Forwarded<leep_core::Result<LandResponse>> {
+        if self.inner.sent.load(Ordering::SeqCst) != 0 {
+            return self.inner.forward(lease).await;
+        }
+        self.inner.sent.fetch_add(1, Ordering::SeqCst);
+        (self.then)().await;
+        match self.first {
+            First::Lost => Forwarded::failed("reset", "answer lost"),
+            First::NotSent => Forwarded::failed("connect", "refused"),
+            First::CutOff => std::future::pending().await,
+        }
+    }
+
+    fn after_unanswered(
+        &self,
+        answer: leep_core::Result<LandResponse>,
+    ) -> leep_core::Result<LandResponse> {
+        self.inner.after_unanswered(answer)
+    }
+}
+
+/// Land `cs` on `node` in the background, and wait until its batch is in a
+/// ref swap that takes 5 s, so the queue is full at a bound of 1.
+async fn fill_queue(
+    w_plan: Arc<leep_testkit::FaultPlan>,
+    node: Arc<Node>,
+    cs: ChangesetId,
+    from_peer: bool,
+) {
+    let swaps = w_plan.calls(Op::CasRef);
+    w_plan.script(Op::CasRef, swaps + 1, Fault::Delay(Duration::from_secs(5)));
+    let there = node.clone();
+    tokio::spawn(async move {
+        there
+            .repo
+            .land_coordinated(cs, REF, None, true, None, from_peer, &NoForward)
+            .await
+            .unwrap();
+    });
+    wait_until("a full queue", Duration::from_millis(1), || {
+        node.repo.land_queues.batches(REF) != 0 && w_plan.calls(Op::CasRef) != swaps
+    })
+    .await;
+}
+
+/// Two servers bounded at one batch, whose first leads, and three
+/// changesets of which the first landed there.
+async fn full_soon(seed: u64) -> (World, Arc<Net>, Vec<ChangesetId>) {
+    let w = world(seed);
+    let ids = lands_to_make(&w, 3).await;
+    let nodes: Vec<_> = (0..2)
+        .map(|i| bounded_node(&w, &w.plan, i, format!("node-{i}"), |_| {}, Some(1)))
+        .collect();
+    let net = net(nodes, seed, 0, 0);
+    let first = net.nodes[0]
+        .repo
+        .land_coordinated(ids[0], REF, None, true, None, false, &NoForward)
+        .await
+        .unwrap();
+    assert!(matches!(first, Coordinated::Landed(_)));
+    (w, net, ids)
+}
+
+/// A forward reaches the leader, loses its answer and fills the queue: the
+/// follower's next try is refused, but the first lands. The follower must
+/// not pass on that nothing was done: an agent whose land names no id would
+/// make its change again and land it twice. A forward that never left the
+/// follower changes nothing, and the refusal is relayed as it is.
+#[tokio::test(start_paused = true)]
+async fn a_refusal_after_a_lost_forward_does_not_say_nothing_was_done() {
+    for first in [First::Lost, First::NotSent] {
+        let (w, net, ids) = full_soon(11).await;
+        // The land itself fills the queue when it arrives, else another.
+        let fills = match first {
+            First::NotSent => ids[1],
+            _ => ids[2],
+        };
+        let (plan, leader) = (w.plan.clone(), net.nodes[0].clone());
+        let fwd = FirstTry {
+            inner: Counting {
+                inner: Fwd {
+                    net: net.clone(),
+                    cs: ids[2],
+                    land_id: None,
+                },
+                sent: AtomicUsize::new(0),
+            },
+            first,
+            then: Box::new(move || Box::pin(fill_queue(plan.clone(), leader.clone(), fills, true))),
+        };
+        let before = w.meta.get_ref(REF).await.unwrap();
+        let r = net.nodes[1]
+            .repo
+            .land_coordinated(ids[2], REF, None, true, None, false, &fwd)
+            .await
+            .unwrap();
+        let Coordinated::Forwarded(Err(e)) = r else {
+            panic!("{first:?}: not relayed as the leader's refusal");
+        };
+        assert_eq!(fwd.inner.sent.load(Ordering::SeqCst), 2, "{first:?}");
+        assert_eq!(w.meta.get_ref(REF).await.unwrap(), before, "still landing");
+        if first == First::NotSent {
+            assert!(refused_wait(&e).is_some(), "{first:?}: {e}");
+            continue;
+        }
+        assert!(
+            matches!(e, Error::Unanswered { retry_after_ms } if retry_after_ms >= 1_000),
+            "{first:?}: {e:?}"
+        );
+        assert!(e.to_string().contains("may still land"), "{e}");
+        assert!(!e.to_string().contains("nothing was done"), "{e}");
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        assert_ne!(w.meta.get_ref(REF).await.unwrap(), before, "it landed");
+    }
+}
+
+/// The same, when the follower takes the lease over before it tries again
+/// and refuses the land itself.
+#[tokio::test(start_paused = true)]
+async fn a_new_leaders_own_refusal_after_a_lost_forward_does_not_either() {
+    for first in [First::Lost, First::CutOff, First::NotSent] {
+        let (w, net, ids) = full_soon(12).await;
+        let (plan, old, new) = (w.plan.clone(), net.nodes[0].clone(), net.nodes[1].clone());
+        let other = ids[1];
+        let fwd = FirstTry {
+            inner: Counting {
+                inner: Fwd {
+                    net: net.clone(),
+                    cs: ids[2],
+                    land_id: None,
+                },
+                sent: AtomicUsize::new(0),
+            },
+            first,
+            then: Box::new(move || {
+                let (plan, old, new) = (plan.clone(), old.clone(), new.clone());
+                Box::pin(async move {
+                    old.coord.shutdown().await;
+                    new.coord.forget(REF);
+                    fill_queue(plan, new, other, false).await;
+                })
+            }),
+        };
+        let e = match net.nodes[1]
+            .repo
+            .land_coordinated(ids[2], REF, None, true, None, false, &fwd)
+            .await
+        {
+            Err(e) => e,
+            Ok(_) => panic!("{first:?}: not refused"),
+        };
+        assert_eq!(fwd.inner.sent.load(Ordering::SeqCst), 1, "{first:?}");
+        match first {
+            First::NotSent => assert!(refused_wait(&e).is_some(), "{e}"),
+            _ => assert!(matches!(e, Error::Unanswered { .. }), "{first:?}: {e:?}"),
+        }
+    }
+}
+
 /// What a coordinated agent saw.
 #[derive(Default)]
 struct Seen {
@@ -524,6 +711,10 @@ async fn coordinated_agent(seed: u64, net: Arc<Net>, w_clean: Repo, n: usize) ->
                 );
             }
             Ok(LandResponse::Conflicts { .. }) => panic!("seed {seed}: disjoint files conflict"),
+            // Refused after a forward that got no answer.
+            Err(Error::Unanswered { retry_after_ms }) => {
+                tokio::time::sleep(jittered(Duration::from_millis(retry_after_ms), &mut rng)).await
+            }
             Err(e) => match refused_wait(&e) {
                 Some(wait) => {
                     seen.refusals += 1;

@@ -558,6 +558,12 @@ pub mod error_code {
 /// coordinating its ref (ADR 0056); the server maps it to
 /// [`error_code::FORWARD_FAILED`].
 pub const FORWARD_FAILED_MARKER: &str = "could not reach the server coordinating that ref";
+/// The text of a land refused for load after an earlier forward of it got no
+/// answer (ADR 0060): `503` `unavailable` without [`REFUSED_HEADER`].
+pub const UNANSWERED_FORWARD: &str =
+    "land not admitted this time: the server is busy. The land was sent before to the server \
+     coordinating its ref and the answer was lost, so it may have landed, or may still land. \
+     Send it again under the same land id; without one, read the ref first";
 
 /// Stable end of the 400 for a page that would end at a path too long for a
 /// cursor; the server maps it to [`error_code::CURSOR_UNREPRESENTABLE`]. The

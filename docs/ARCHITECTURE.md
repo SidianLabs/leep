@@ -1232,7 +1232,9 @@ holds a place in the queue while it reads its changeset, so concurrent
 arrivals cannot all pass the check. Queued lands are never dropped; lands a
 lost lease reroutes go through the new leader's admission. Forwarded lands
 count against the leader's bound, and the follower relays the refusal with
-its headers. A land sent with a `human` token may wait behind
+its headers, except after a forward of the same land that got no answer:
+then the land may be in, and the refusal goes out as `Error::Unanswered`,
+without `Leep-Refused`. A land sent with a `human` token may wait behind
 `PRIORITY_HEADROOM` (1) batch more than the bound, so a person still lands
 while agents keep the queue full: the server sets it per request through
 `leep_derive::land_priority::scope`, `RefUpdateContext::priority` carries it

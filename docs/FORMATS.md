@@ -2453,7 +2453,10 @@ new response header `Leep-Refused: <reason>`.
   Clients should treat any value as "refused before any work" and must
   not depend on the list being closed.
 - A follower that relays a forwarded land's answer (ADR 0056) copies
-  `Leep-Refused` along with `Content-Type` and `Retry-After`.
+  `Leep-Refused` along with `Content-Type` and `Retry-After`, unless an
+  earlier forward of the same land got no answer: that one may have landed,
+  so the refusal comes without the header (ADR 0060, amendment of
+  2026-12-27).
 - `leep` retries a `GET` answered this way like a `429`: at most four tries,
   waiting `Retry-After` plus up to 50% jitter, and reporting a wait over
   10 s instead of sleeping. Older clients report the `503` as a server
@@ -2497,7 +2500,9 @@ its ref's queue, its own included: `503`, code `unavailable`, the usual
   `land_id_reused`) instead of being refused.
 - Only the server that batches the ref's lands refuses: the land lease
   holder under `--land-coordination on`. A follower relays the leader's
-  `503` with its `Retry-After` and `Leep-Refused`.
+  `503` with its `Retry-After` and `Leep-Refused`. After a forward that got
+  no answer, a refusal keeps `Retry-After`, has no `Leep-Refused`, and says
+  that the land may have landed.
 - `leep land` sends the land again after `Retry-After` (at least 100 ms, so
   a `Retry-After: 0` does not resend at once) plus up to 50% jitter, under
   the same land id, until it has waited 60 s in all.

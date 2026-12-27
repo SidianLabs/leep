@@ -419,6 +419,13 @@ async fn a_replay_is_forwarded_to_the_lease_holder() {
                 Err(e) => Forwarded::Answered(Err(e)),
             }
         }
+
+        fn after_unanswered(
+            &self,
+            answer: Result<RebaseOntoResponse>,
+        ) -> Result<RebaseOntoResponse> {
+            answer.map_err(Error::after_unanswered)
+        }
     }
     let r = follower
         .rebase_onto_coordinated(
@@ -449,6 +456,10 @@ struct Never;
 impl<A: Send> LandForward<A> for Never {
     async fn forward(&self, _: &Lease) -> Forwarded<A> {
         panic!("nothing is forwarded from here")
+    }
+
+    fn after_unanswered(&self, answer: A) -> A {
+        answer
     }
 }
 

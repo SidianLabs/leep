@@ -260,6 +260,17 @@ impl Api {
                                 .clamp(Duration::from_millis(20), Duration::from_secs(2));
                             self.pause(wait).await?;
                         }
+                        // The same refusal after a forward of the land that
+                        // got no answer: load as well, and the land is sent
+                        // again as after any lost answer.
+                        503 if r.text().contains(leep_core::api::UNANSWERED_FORWARD) => {
+                            self.sh.stats.inc("admission_503");
+                            let wait = r
+                                .retry_after
+                                .unwrap_or(Duration::from_millis(100))
+                                .clamp(Duration::from_millis(20), Duration::from_secs(2));
+                            self.pause(wait).await?;
+                        }
                         408 => {
                             self.sh.stats.inc("timeouts_408");
                             self.pause(Duration::from_millis(200)).await?;

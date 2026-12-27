@@ -423,7 +423,11 @@ their ref's queue was full (503 with `Leep-Refused: admission`, ADR 0060)
 are subtracted: nothing was done, and clients send them again (see
 [LeepLandAdmissionRefusing](#leeplandadmissionrefusing)). So are submits
 refused because the in-flight body budget was spent (see
-[LeepBodyBudgetExhausted](#leepbodybudgetexhausted)).
+[LeepBodyBudgetExhausted](#leepbodybudgetexhausted)). With several servers, a
+`429` of the server that holds a ref's land lease is answered as `503` by the
+one that forwarded the land, when an earlier forward of it got no answer
+(ADR 0060, amendment of 2026-12-27): that `503` counts here, though no store
+failed. `leep_land_forwarded_total` shows the forwards that failed.
 
 **Impact.** The agent's land fails (CLI exit 3). `land` already retries a failed
 commit from a fresh read up to three times in a row before it gives up, and the

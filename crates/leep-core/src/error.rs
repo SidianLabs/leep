@@ -70,6 +70,13 @@ pub enum Error {
         retry_after_ms: u64,
         message: String,
     },
+    /// A land refused as [`Error::Refused`] is, after an earlier forward of
+    /// it was sent to its ref's coordinator and got no answer (ADR 0056):
+    /// this try did nothing, but that one may have landed it or still may.
+    /// Maps to HTTP 503, code `unavailable`, with `Retry-After` and without
+    /// `Leep-Refused`, which would promise that nothing was done.
+    #[error("{}", crate::api::UNANSWERED_FORWARD)]
+    Unanswered { retry_after_ms: u64 },
     #[error("encoding error: {0}")]
     Encoding(String),
     #[error("storage error: {0}")]
@@ -90,6 +97,15 @@ const NO_STORED_TREE: &str = "is missing: not stored, and no stored tree is";
 const ROW_NOT_LOADED: &str = "the walk took it as derived, but its row is in neither";
 
 impl Error {
+    /// This error as the answer to a land one of whose earlier forwards got
+    /// no answer: a refusal turns into [`Error::Unanswered`].
+    pub fn after_unanswered(self) -> Error {
+        match self {
+            Error::Refused { retry_after_ms, .. } => Error::Unanswered { retry_after_ms },
+            e => e,
+        }
+    }
+
     /// A tree node missing below a changeset that exists. No route takes a
     /// tree hash, so this is never about what a client named.
     pub fn missing_tree(tree: impl std::fmt::Display) -> Error {

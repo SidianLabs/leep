@@ -112,12 +112,24 @@ impl<A> Forwarded<A> {
             detail: detail.into(),
         }
     }
+
+    /// Whether the holder may have the land although it gave no answer:
+    /// not when the request never left this server.
+    fn unanswered(&self) -> bool {
+        matches!(self, Forwarded::Failed { reason, .. }
+            if !matches!(*reason, "not_allowed" | "connect"))
+    }
 }
 
 /// Sends one land to the server named by a lease.
 #[async_trait]
 pub trait LandForward<A>: Send + Sync {
     async fn forward(&self, lease: &Lease) -> Forwarded<A>;
+
+    /// `answer`, for a land one of whose earlier forwards may have reached
+    /// its server and got no answer: a refusal for load must not say any
+    /// more that nothing was done, since that forward may have landed.
+    fn after_unanswered(&self, answer: A) -> A;
 }
 
 /// The outcome of [`Repo::land_coordinated`] (`R` a [`LandResponse`]) or
@@ -686,6 +698,13 @@ impl Repo {
             )?));
         };
         let started = Instant::now();
+        // An earlier forward may be landing: a refusal of a later try, here
+        // or by a holder, speaks for that try alone (ADR 0060).
+        let mut unanswered = false;
+        let told = |r: Result<R>, unanswered: bool| match r {
+            Err(e) if unanswered => Err(e.after_unanswered()),
+            r => r.map(Coordinated::Landed),
+        };
         loop {
             match coord.route(target_ref).await {
                 // Only the holder takes a forwarded land; the sender routes
@@ -698,12 +717,13 @@ impl Repo {
                     coord.uncoordinated.fetch_add(1, Ordering::Relaxed);
                     metrics::counter!("leep_land_routed_total", "route" => "uncoordinated")
                         .increment(1);
-                    return Ok(Coordinated::Landed(here(false).await.unwrap_or_else(
-                        || Err(Error::Other("handed back unexpectedly; retry".into())),
-                    )?));
+                    let r = here(false).await.unwrap_or_else(|| {
+                        Err(Error::Other("handed back unexpectedly; retry".into()))
+                    });
+                    return told(r, unanswered);
                 }
                 Route::Lead(_) => match here(true).await {
-                    Some(r) => return r.map(Coordinated::Landed),
+                    Some(r) => return told(r, unanswered),
                     None => {
                         metrics::counter!("leep_land_rerouted_total").increment(1);
                         if from_peer {
@@ -719,11 +739,17 @@ impl Repo {
                         o = forward.forward(&lease) => Some(o),
                         () = coord.lease_changed(target_ref, &lease) => None,
                     };
+                    let sent_before = unanswered;
+                    // Cut off by a lease change, it may have arrived too.
+                    unanswered |= outcome.as_ref().is_none_or(Forwarded::unanswered);
                     let label = match outcome {
                         Some(Forwarded::Answered(a)) => {
                             metrics::counter!("leep_land_forwarded_total", "outcome" => "answered")
                                 .increment(1);
-                            return Ok(Coordinated::Forwarded(a));
+                            return Ok(Coordinated::Forwarded(match sent_before {
+                                true => forward.after_unanswered(a),
+                                false => a,
+                            }));
                         }
                         Some(Forwarded::NotLeader) => "not_leader",
                         Some(Forwarded::Failed { reason, detail }) => {

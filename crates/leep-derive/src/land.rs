@@ -868,6 +868,9 @@ fn duplicate(e: &Error) -> Error {
             retry_after_ms: *retry_after_ms,
             message: message.clone(),
         },
+        Error::Unanswered { retry_after_ms } => Error::Unanswered {
+            retry_after_ms: *retry_after_ms,
+        },
     }
 }
 

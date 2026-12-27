@@ -782,3 +782,39 @@ server that lists the feature.
   newer one is approved (the first-blocker limit above, on purpose).
 
 `leep-core` checks that both fields are additive.
+
+## Amendment of 2026-12-27: a refusal after a lost forward
+
+"Nothing was done" held per request (section 2 of the implementation
+notes): a follower whose forward got no answer sends the land again, and
+the leader could refuse that second copy with `Leep-Refused` while the
+first was still in its queue. The client read the header as a promise about
+its land. An agent that named no land id then made its change again as a
+new changeset, which neither a record nor the landed-copy scan ties to the
+first, and the work landed twice.
+
+- Once a forward of a land may have reached its server and got no answer
+  (it failed after connecting, or a lease change cut it off), a refusal for
+  load of any later try of the same request is `503` `unavailable` with
+  `Retry-After` and **without** `Leep-Refused`, and its text says that the
+  land may have landed (`leep_core::api::UNANSWERED_FORWARD`,
+  `Error::Unanswered`). Clients already treat a `503` without the header as
+  an answer that may have been lost.
+- It holds whoever refuses: the leader, whose answer the follower relays
+  (its `429` too, which clients also take as "nothing was done"), or this
+  server when it took the lease over in between.
+- A forward that never left the follower (the address is not allowed, or
+  the connection was refused) changes nothing, and neither does a holder's
+  "not the leader": the refusal is relayed as it came.
+- Every other answer is relayed unchanged. Known limit: a later try
+  answered `401` or `403` (the token was revoked, or the policy changed,
+  between the tries) reads as a refusal of the land, though the first copy
+  may still land. An agent that gave a `request_id` lands once whatever it
+  does next under it; one that gave none has to look in the ref's history
+  before it makes the change again.
+
+**Tests.** `fault_tests::admission`:
+`a_refusal_after_a_lost_forward_does_not_say_nothing_was_done` (the first
+forward fills the leader's queue, loses its answer and lands later) and
+`a_new_leaders_own_refusal_after_a_lost_forward_does_not_either`;
+`coord::tests::a_refusal_after_an_unanswered_forward_promises_nothing`.
