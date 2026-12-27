@@ -8,6 +8,7 @@ use leep_core::api::{
 use leep_core::outln;
 use leep_core::refname::is_tag;
 
+use super::clone::DEFAULT_REF;
 use super::{print_json, Ctx};
 use crate::error::{CliError, Result};
 use crate::fmt::{one_line, plural, short, utc_time};
@@ -60,6 +61,8 @@ struct Row {
     name: String,
     status: Option<RefStatus>,
     raw: serde_json::Value,
+    /// The time limit cut this entry (its state or its file comparison).
+    cut: bool,
 }
 
 /// The answers for all the branches asked, merged over pages.
@@ -68,7 +71,12 @@ struct Answer {
     complete: bool,
     copies_looked_up: bool,
     requests_read: bool,
+    /// A page whose review requests the time limit cut: `complete` false
+    /// with no entry cut.
+    requests_cut: bool,
     rows: Vec<Row>,
+    /// Said under the summary, such as why a second ask failed.
+    notes: Vec<String>,
 }
 
 pub fn branch_status(ctx: &Ctx, target: Option<&str>) -> Result<i32> {
@@ -79,33 +87,21 @@ pub fn branch_status(ctx: &Ctx, target: Option<&str>) -> Result<i32> {
         )
         .with_hint("`leep branch -d NAME` checks one branch and deletes it only if it landed"));
     }
-    let target = target.unwrap_or(&ctx.wc.config.target_ref).to_string();
-    let names: Vec<String> = ctx
-        .client
-        .refs()?
-        .refs
+    let refs = ctx.client.refs()?.refs;
+    // `main` when the server has it, as `leep clone` takes; else the
+    // working copy's target.
+    let target = match target {
+        Some(t) => t.to_string(),
+        None if refs.contains_key(DEFAULT_REF) => DEFAULT_REF.to_string(),
+        None => ctx.wc.config.target_ref.clone(),
+    };
+    let names: Vec<String> = refs
         .into_keys()
         .filter(|n| !is_tag(n) && *n != target)
         .collect();
     let mut answer = ask(ctx, &target, &names)?;
-    // Refs the time limit cut are asked once more; what is still cut is
-    // shown as not checked.
-    let cut: Vec<String> = answer
-        .rows
-        .iter()
-        .filter(|r| state(r) == Some(HeldState::NotChecked))
-        .map(|r| r.name.clone())
-        .collect();
-    if !cut.is_empty() {
-        let again = ask(ctx, &target, &cut)?;
-        answer.complete = again.complete;
-        answer.requests_read &= again.requests_read;
-        for row in again.rows {
-            if let Some(old) = answer.rows.iter_mut().find(|r| r.name == row.name) {
-                *old = row;
-            }
-        }
-    }
+    again(ctx, &target, &mut answer);
+    answer.complete = !answer.requests_cut && !answer.rows.iter().any(|r| r.cut);
     if ctx.json {
         print_json(&serde_json::json!({
             "target": target,
@@ -114,17 +110,58 @@ pub fn branch_status(ctx: &Ctx, target: Option<&str>) -> Result<i32> {
             "copies_looked_up": answer.copies_looked_up,
             "requests_read": answer.requests_read,
             "branches": answer.rows.iter().map(|r| &r.raw).collect::<Vec<_>>(),
+            "notes": answer.notes,
         }))?;
         return Ok(0);
     }
-    for line in lines(&answer, &target) {
+    for line in lines(&answer, &target, &ctx.wc.config.target_ref) {
         outln!("{line}");
     }
     Ok(0)
 }
 
+/// Asks once more for exactly the entries the time limit cut. When that
+/// fails the first answer stands, those entries stay cut (shown as not
+/// checked), and a note says why.
+fn again(ctx: &Ctx, target: &str, answer: &mut Answer) {
+    let cut: Vec<String> = answer
+        .rows
+        .iter()
+        .filter(|r| r.cut)
+        .map(|r| r.name.clone())
+        .collect();
+    if cut.is_empty() {
+        return;
+    }
+    match ask(ctx, target, &cut) {
+        Ok(again) => {
+            answer.requests_read &= again.requests_read;
+            answer.requests_cut |= again.requests_cut;
+            for row in again.rows {
+                if let Some(old) = answer.rows.iter_mut().find(|r| r.name == row.name) {
+                    *old = row;
+                }
+            }
+        }
+        Err(e) => answer.notes.push(format!(
+            "Asking again for the {} the time limit cut failed, so {} shown as not checked: {}",
+            branches(cut.len()),
+            if cut.len() == 1 { "it is" } else { "they are" },
+            one_line(&e.to_string())
+        )),
+    }
+}
+
 fn state(row: &Row) -> Option<HeldState> {
     row.status.as_ref().map(|s| s.held.state)
+}
+
+fn branches(n: usize) -> String {
+    if n == 1 {
+        "1 branch".to_string()
+    } else {
+        format!("{n} branches")
+    }
 }
 
 /// `names` in pages of [`MAX_REF_STATUS`].
@@ -134,7 +171,9 @@ fn ask(ctx: &Ctx, target: &str, names: &[String]) -> Result<Answer> {
         complete: true,
         copies_looked_up: true,
         requests_read: true,
+        requests_cut: false,
         rows: Vec::with_capacity(names.len()),
+        notes: Vec::new(),
     };
     for page in names.chunks(MAX_REF_STATUS) {
         let v = ctx.client.ref_status(&RefStatusRequest {
@@ -152,22 +191,48 @@ fn ask(ctx: &Ctx, target: &str, names: &[String]) -> Result<Answer> {
         let refs = refs.ok_or_else(|| {
             CliError::server("the server's ref-status answer has no refs list; nothing was listed")
         })?;
-        for (i, raw) in refs.into_iter().enumerate() {
+        // One entry per ref asked, in order: anything else is the server's
+        // fault, never a shorter list.
+        let names: Vec<Option<&str>> = refs
+            .iter()
+            .map(|r| r.get("name").and_then(|n| n.as_str()))
+            .collect();
+        if names.len() != page.len() || names.iter().zip(page).any(|(n, p)| *n != Some(p.as_str()))
+        {
+            return Err(CliError::server(format!(
+                "the server's ref-status answer has {} for the {} refs asked, \
+                 not one entry for each in order; nothing was listed",
+                match refs.len() {
+                    1 => "1 entry".to_string(),
+                    n => format!("{n} entries"),
+                },
+                page.len()
+            )));
+        }
+        let mut page_cut = false;
+        for (raw, name) in refs.into_iter().zip(page) {
             let status: Option<RefStatus> = serde_json::from_value(raw.clone()).ok();
-            let name = raw
-                .get("name")
-                .and_then(|n| n.as_str())
-                .map(str::to_string)
-                .or_else(|| page.get(i).cloned())
-                .unwrap_or_default();
-            out.rows.push(Row { name, status, raw });
+            let cut = raw.get("cut").and_then(|c| c.as_bool()).unwrap_or(false)
+                || status.as_ref().map(|s| s.held.state) == Some(HeldState::NotChecked);
+            page_cut |= cut;
+            out.rows.push(Row {
+                name: name.clone(),
+                status,
+                raw,
+                cut,
+            });
+        }
+        if !flag("complete") && !page_cut {
+            out.requests_cut = true;
         }
     }
     Ok(out)
 }
 
 /// The list, sorted by state then name, and its summary.
-fn lines(answer: &Answer, target: &str) -> Vec<String> {
+/// `wc_target` is the working copy's target, which `leep branch -d` checks
+/// against.
+fn lines(answer: &Answer, target: &str, wc_target: &str) -> Vec<String> {
     let mut rows: Vec<(Class, &Row, String)> = answer
         .rows
         .iter()
@@ -205,18 +270,22 @@ fn lines(answer: &Answer, target: &str) -> Vec<String> {
             (k > 0).then(|| format!("{k} {}", c.summary()))
         })
         .collect();
-    let branches = if n == 1 {
-        "1 branch".to_string()
-    } else {
-        format!("{n} branches")
-    };
     let counts = if counts.is_empty() {
         String::new()
     } else {
         format!(": {}", counts.join(", "))
     };
+    let delete = if wc_target == target {
+        "`leep branch -d NAME` checks again before it deletes.".to_string()
+    } else {
+        format!(
+            "`leep branch -d NAME` checks against {}, the target of the working copy it is run from, before it deletes.",
+            one_line(wc_target)
+        )
+    };
     out.push(format!(
-        "{branches} against {}{counts}. `leep branch -d NAME` checks again before it deletes.",
+        "{} against {}{counts}. {delete}",
+        branches(n),
         one_line(target)
     ));
     if !answer.copies_looked_up {
@@ -225,22 +294,43 @@ fn lines(answer: &Answer, target: &str) -> Vec<String> {
     if !answer.requests_read {
         out.push("The review requests could not be read, so no branch names one.".into());
     }
-    let unchecked = rows.iter().filter(|(c, ..)| *c == Class::Unchecked).count();
-    if unchecked > 0 {
+    let cut_state = answer
+        .rows
+        .iter()
+        .filter(|r| r.cut && state(r) == Some(HeldState::NotChecked))
+        .count();
+    if cut_state > 0 {
         out.push(format!(
             "The server ran out of time for {}; run again.",
-            if unchecked == 1 {
-                "1 branch".to_string()
-            } else {
-                format!("{unchecked} branches")
-            }
+            branches(cut_state)
         ));
     }
+    let cut_files = answer
+        .rows
+        .iter()
+        .filter(|r| r.cut && state(r) != Some(HeldState::NotChecked))
+        .count();
+    if cut_files > 0 {
+        out.push(format!(
+            "Files were not compared in time for {}; run again.",
+            branches(cut_files)
+        ));
+    }
+    out.extend(answer.notes.iter().cloned());
     out
 }
 
 /// The state column and the held text of one row.
 fn held(row: &Row, target: &str) -> (Class, String) {
+    let (class, text) = held_text(row, target);
+    // A files-cut entry was not judged in full: never `open` or `maybe`.
+    if row.cut {
+        return (Class::Unchecked, text);
+    }
+    (class, text)
+}
+
+fn held_text(row: &Row, target: &str) -> (Class, String) {
     let Some(s) = &row.status else {
         return (
             Class::Open,
@@ -258,9 +348,9 @@ fn held(row: &Row, target: &str) -> (Class, String) {
                 format!("in {target}'s history, reverted since by {}", id(&h.revert)),
             ),
             (None, Some(why)) if s.head.is_some() && why != "the target itself" => {
-                (Class::Landed, format!("in {target}'s history; {why}"))
+                (Class::Landed, format!("{}; {why}", ancestor(h, &target)))
             }
-            _ => (Class::Landed, format!("in {target}'s history")),
+            _ => (Class::Landed, ancestor(h, &target)),
         },
         HeldState::Squash => (Class::Landed, format!("squash {}", id(&h.squash))),
         HeldState::Copies => (Class::Landed, format!("landed copy {}", id(&h.copy))),
@@ -283,6 +373,17 @@ fn held(row: &Row, target: &str) -> (Class, String) {
             "not checked (the server ran out of time; run again)".into(),
         ),
         HeldState::NotKnown => not_known(s, &target, why),
+    }
+}
+
+/// An ancestor with no commits of its own above its fork (every ancestor,
+/// and a branch just made from the target) adds nothing: say so rather
+/// than suggest it landed work.
+fn ancestor(h: &leep_core::api::Held, target: &str) -> String {
+    if h.ahead == Some(0) {
+        format!("nothing that {target} lacks")
+    } else {
+        format!("in {target}'s history")
     }
 }
 
@@ -396,6 +497,7 @@ mod tests {
     }
 
     fn row(name: &str, held: Held, files: Option<FilesCompared>) -> Row {
+        let cut = held.state == HeldState::NotChecked;
         let s = RefStatus {
             name: name.into(),
             head: Some(id(name)),
@@ -403,10 +505,12 @@ mod tests {
             files,
             request: None,
             last_move: None,
+            cut,
         };
         Row {
             name: name.into(),
             raw: serde_json::to_value(&s).unwrap(),
+            cut: s.cut,
             status: Some(s),
         }
     }
@@ -449,6 +553,17 @@ mod tests {
             text,
             "2 commits not in main; 2 of 4 changed files differ from main"
         );
+        let ancestor = |ahead| Held {
+            ahead,
+            ..held_as(HeldState::Ancestor)
+        };
+        let (c, text) = held(&row("a", ancestor(Some(0)), None), "main");
+        assert_eq!(
+            (c, text.as_str()),
+            (Class::Landed, "nothing that main lacks")
+        );
+        let (c, text) = held(&row("a", ancestor(None), None), "main");
+        assert_eq!((c, text.as_str()), (Class::Landed, "in main's history"));
         let (c, _) = held(&row("a", held_as(HeldState::Earlier), None), "main");
         assert_eq!(c, Class::Partly);
         let (c, _) = held(&row("a", held_as(HeldState::NotChecked), None), "main");
@@ -466,6 +581,7 @@ mod tests {
             name: "x".into(),
             status: serde_json::from_value(raw.clone()).ok(),
             raw,
+            cut: false,
         };
         assert!(r.status.is_none());
         let (c, text) = held(&r, "main");
@@ -475,27 +591,63 @@ mod tests {
 
     #[test]
     fn the_summary_counts_and_notes() {
+        let mut files_cut = row("c", held_as(HeldState::NotKnown), None);
+        files_cut.cut = true;
         let answer = Answer {
             head: None,
             complete: false,
             copies_looked_up: false,
             requests_read: false,
+            requests_cut: false,
             rows: vec![
                 row("b", held_as(HeldState::Ancestor), None),
                 row("a", held_as(HeldState::NotChecked), None),
+                files_cut,
             ],
+            notes: vec!["Asking again failed.".into()],
         };
-        let out = lines(&answer, "main");
+        let out = lines(&answer, "main", "main");
         assert!(out[0].starts_with("landed    b"), "{out:?}");
         assert!(out[1].starts_with("unchecked a"), "{out:?}");
+        assert!(out[2].starts_with("unchecked c"), "{out:?}");
         assert!(out[0].contains("requests not read"), "{out:?}");
         assert_eq!(
-            out[3],
-            "2 branches against main: 1 landed, 1 not checked. \
+            out[4],
+            "3 branches against main: 1 landed, 2 not checked. \
              `leep branch -d NAME` checks again before it deletes."
         );
-        assert!(out[4].contains("write access"));
-        assert!(out[5].contains("review requests could not be read"));
-        assert!(out[6].contains("ran out of time for 1 branch"));
+        assert!(out[5].contains("write access"));
+        assert!(out[6].contains("review requests could not be read"));
+        assert_eq!(
+            out[7],
+            "The server ran out of time for 1 branch; run again."
+        );
+        assert_eq!(
+            out[8],
+            "Files were not compared in time for 1 branch; run again."
+        );
+        assert_eq!(out[9], "Asking again failed.");
+        assert_eq!(out.len(), 10);
+    }
+
+    /// Listed against another ref than the working copy's target, the
+    /// summary does not promise `-d` checks against it.
+    #[test]
+    fn the_summary_names_what_d_checks_against() {
+        let answer = Answer {
+            head: None,
+            complete: true,
+            copies_looked_up: true,
+            requests_read: true,
+            requests_cut: false,
+            rows: vec![row("b", held_as(HeldState::Ancestor), None)],
+            notes: Vec::new(),
+        };
+        let out = lines(&answer, "main", "review/x");
+        assert_eq!(
+            out.last().unwrap(),
+            "1 branch against main: 1 landed. `leep branch -d NAME` checks against \
+             review/x, the target of the working copy it is run from, before it deletes."
+        );
     }
 }

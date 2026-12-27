@@ -50,7 +50,7 @@
 //! | POST | `/v1/merge` | [`MergeRequest`] | [`MergeResponse`] |
 //! | POST | `/v1/rebase` | [`RebaseRequest`] | [`RebaseResponse`] |
 //! | POST | `/v1/landed-copies` | [`LandedCopiesRequest`] | [`LandedCopiesResponse`] (for each changeset, the server's rebased copy of it that `onto`'s history already holds, found as a land finds one; needs a write token, like `/v1/rebase`; at most [`MAX_LANDED_COPIES`] changesets, else 400; 404 if `onto` or an asked changeset is unknown; 400 when a copy's chain of copies is too long to follow and 500 when a row on it is damaged, as for a land; advertised as [`FEATURE_LANDED_COPIES`]; ADR 0135) |
-//! | POST | `/v1/ref-status` | [`RefStatusRequest`] | [`RefStatusResponse`] (what `target` holds of each of at most [`MAX_REF_STATUS`] refs: as an ancestor, a standing squash, a landed copy, up to an earlier commit, reverted, or not known; for a ref nothing holds, whether the target's head has its content at every path it changed; its newest review request and last move. A read token may call it; landed copies are looked for only for a caller with write access, as `/v1/landed-copies` needs, and `copies_looked_up` says which. Its own read class `ref_status` (503 when full). Within its time limit: refs not reached answer `not_checked` and `complete` is false. 404 when `target` does not exist; one ref that cannot be read answers `not_known` with why, never an error for the rest. Advertised as [`FEATURE_REF_STATUS`]; ADR 0153) |
+//! | POST | `/v1/ref-status` | [`RefStatusRequest`] | [`RefStatusResponse`] (what `target` holds of each of at most [`MAX_REF_STATUS`] refs: as an ancestor, a standing squash, a landed copy, up to an earlier commit, reverted, or not known; for a ref nothing holds, whether the target's head has its content at every path it changed; its newest review request and last move. A read token may call it; landed copies are looked for only for a caller with write access, as `/v1/landed-copies` needs, and `copies_looked_up` says which. Its own read class `ref_status` (503 when full). Within its time limit: refs not reached answer `not_checked` and `complete` is false; each entry the limit cut has `cut: true`. 404 when `target` does not exist; one ref that cannot be read answers `not_known` with why, never an error for the rest. Advertised as [`FEATURE_REF_STATUS`]; ADR 0153) |
 //! | POST | `/v1/land` | [`LandRequest`] | [`LandResponse`], sent as [`LandAnswer`] with `notices` beside it (ADR 0096; on a `review/` ref also `review_ref` notices, with or without a session, ADR 0140), and `moved` and `skipped` from servers that report them (ADR 0135) (`create: false` refuses to create a missing `target_ref` with 404; absent creates it, as before; ADR 0036. `land_id` makes retries idempotent at any age; ADR 0057) |
 //! | POST | `/v1/land/check` | [`LandCheckRequest`] | [`LandAnswer`]: what a land of the same request onto the ref's head now would answer, landing, storing and moving nothing (ADR 0060 section 3). `attempts` is 0; a move names the copy the land would make, which is not stored, and a conflict's `clean` names merged text no store holds. `moved` and `skipped` as for a land; never `notices`. The same refusals as a land (scopes, policy, tag, `green/`, missing ref, reused land id); needs a write token and is the `land_check` read class (503 when full). With `squash`, the changeset to check is the squash in the body, not stored (ADR 0129). Advertised as [`FEATURE_LAND_CHECK`]. With `conflicts_first`, on a server advertising [`FEATURE_LAND_CHECK_CONFLICTS_FIRST`]: a land refused only because a path waits for an approval, that would also conflict, answers 200 with the conflicts and `refused`, the plain check's code and words; any other answer is as without it (ADR 0060, amendment of 2026-12-27) |
 //! | POST | `/v1/refs/{name}/rebase-onto` | [`RebaseOntoRequest`] | [`RebaseOntoResponse`] (replays the ref's first-parent stack above `expected_base` onto `onto` and moves the ref once, ordered with lands; 409 if the merge base of the head and `onto` is not `expected_base`; 422 `not_forward` on a `--protect-ref` ref; needs a write token; ADR 0062) |
@@ -3392,6 +3392,11 @@ pub struct RefStatus {
     /// The ref's last move in the ref log.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_move: Option<LastMove>,
+    /// The time limit cut this entry: it is `not_checked`, or its files
+    /// were not compared. Asked again, it may answer in full. Left out when
+    /// false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cut: bool,
 }
 
 /// How the target holds a ref. Only `ancestor`, `squash` and `copies` say
@@ -4008,6 +4013,7 @@ mod tests {
                     files: None,
                     request: None,
                     last_move: None,
+                    cut: false,
                 },
                 RefStatus {
                     name: "y".into(),
@@ -4023,6 +4029,7 @@ mod tests {
                         time: 7,
                         operation: "land".into(),
                     }),
+                    cut: true,
                 },
             ],
             complete: false,
@@ -4040,7 +4047,8 @@ mod tests {
                      "held": {"state": "squash", "squash": a.to_string(), "ahead": 2}},
                     {"name": "y", "head": null, "held": {"state": "not_known"},
                      "files": {"changed": 3, "differ": 0},
-                     "last_move": {"actor": null, "time": 7, "operation": "land"}},
+                     "last_move": {"actor": null, "time": 7, "operation": "land"},
+                     "cut": true},
                 ]
             })
         );

@@ -41,8 +41,8 @@ pub struct BranchArgs {
     /// Reads only; `-d` checks again before it deletes.
     #[arg(long, conflicts_with_all = ["name", "rev", "delete", "force_delete", "left"])]
     pub status: bool,
-    /// With `--status`: the ref to check against (default: the working
-    /// copy's target).
+    /// With `--status`: the ref to check against (default: `main` when the
+    /// server has it, else the working copy's target).
     #[arg(long, value_name = "REF", requires = "status")]
     pub target: Option<String>,
 }

@@ -275,6 +275,7 @@ async fn past_the_time_limit_refs_are_not_checked() {
     for s in &got.refs {
         assert_eq!(s.held.state, HeldState::NotChecked, "{s:?}");
         assert!(s.files.is_none());
+        assert!(s.cut);
     }
 }
 
@@ -454,4 +455,42 @@ async fn a_slow_request_read_is_cut_by_the_time_limit() {
     assert!(!got.requests_read);
     assert!(!got.complete);
     assert_eq!(got.refs[0].held.state, HeldState::NotChecked);
+}
+
+/// A comparison the limit cuts marks its entry, as a ref not reached is;
+/// the entries it did not cut are not marked.
+#[tokio::test(start_paused = true)]
+async fn a_comparison_the_limit_cuts_marks_its_entry() {
+    use leep_testkit::{Fault, FaultPlan, FaultyBlobStore, Op};
+    let plan = FaultPlan::new(1);
+    let r = Repo::new(
+        Arc::new(FaultyBlobStore::new(
+            Arc::new(MemoryBlobStore::new()),
+            plan.clone(),
+        )),
+        Arc::new(MemoryMetaStore::new()),
+    );
+    let base = commit(&r, &[], &[("a", "a\n")]).await;
+    set(&r, "main", base).await;
+    let t = commit(&r, &[base], &[("b", "b\n")]).await;
+    set(&r, "t", t).await;
+    set(&r, "old", base).await;
+    // From here every blob read waits two minutes: only the comparison
+    // reads trees.
+    plan.rate(&[Op::Get], 1000, Fault::Delay(Duration::from_secs(120)));
+    let got = status_with(&r, &["old", "t"], true, Duration::from_secs(5)).await;
+    assert!(!got.complete);
+    assert_eq!(got.refs[0].held.state, HeldState::Ancestor);
+    assert!(!got.refs[0].cut);
+    let s = &got.refs[1];
+    assert_eq!(s.held.state, HeldState::NotKnown, "{s:?}");
+    assert!(s.cut && s.files.is_none(), "{s:?}");
+    assert!(s
+        .held
+        .why
+        .as_deref()
+        .unwrap()
+        .contains("not compared within the time limit"));
+    let text = serde_json::to_value(&got.refs[0]).unwrap();
+    assert!(text.get("cut").is_none(), "left out when false: {text}");
 }

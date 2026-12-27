@@ -9,7 +9,6 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use common::*;
@@ -112,7 +111,13 @@ fn each_branch_says_how_main_holds_it() {
         sq.starts_with("landed ") && sq.contains(&format!("squash {}", &squash[..12])),
         "{sq}"
     );
-    assert!(line("review/old").contains("in main's history"), "{out}");
+    // In main's history with no commits of its own, as a branch just made
+    // from main.
+    assert!(
+        line("review/old").starts_with("landed ")
+            && line("review/old").contains("nothing that main lacks"),
+        "{out}"
+    );
     let open = line("review/open");
     assert!(
         open.starts_with("open ") && open.contains("1 commit not in main"),
@@ -162,6 +167,34 @@ fn each_branch_says_how_main_holds_it() {
         .json(&wc, &["branch", "--status", "--target", "review/open"]);
     assert_eq!(v["target"], "review/open");
     assert_eq!(of_list(&v, "review/old")["held"]["state"], "ancestor");
+
+    // From a working copy on a review ref the target is still main, and
+    // the summary says what `-d` checks against from there.
+    w.ok(&wc, &["switch", "review/open"]);
+    let v = w.leep.json(&wc, &["branch", "--status"]);
+    assert_eq!(v["target"], "main", "{v}");
+    assert!(of_list_has(&v, "review/open"), "{v}");
+    let out = w.ok(&wc, &["branch", "--status"]);
+    assert!(
+        out.contains(
+            "`leep branch -d NAME` checks against review/open, the target of the \
+             working copy it is run from, before it deletes."
+        ),
+        "{out}"
+    );
+    let out = w.ok(&wc, &["branch", "--status", "--target", "review/open"]);
+    assert!(
+        out.contains("`leep branch -d NAME` checks again before it deletes."),
+        "{out}"
+    );
+}
+
+fn of_list_has(v: &serde_json::Value, name: &str) -> bool {
+    v["branches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|x| x["name"] == name)
 }
 
 fn of_list(v: &serde_json::Value, name: &str) -> serde_json::Value {
@@ -241,34 +274,34 @@ fn a_server_too_old_for_it_is_named_and_nothing_is_listed() {
     assert!(stdout(&out).is_empty());
 }
 
-#[test]
-fn refs_the_time_limit_cut_are_asked_again_once_then_shown_not_checked() {
+/// Runs `leep branch --status` (with `args`) against a fake server with
+/// refs `main`, `review/a` and `review/b`, whose n-th `POST /v1/ref-status`
+/// (from 0) is answered by `answer(n, body)`. Returns the output and the
+/// bodies posted.
+fn against_fake(
+    args: &[&str],
+    answer: impl Fn(usize, &str, &str) -> (u16, String) + Send + Sync + 'static,
+) -> (std::process::Output, Vec<String>) {
     let _g = serial();
     let w = world();
     let wc = w.wc();
     let head = w.head(&wc, "main");
-    let posts = Arc::new(AtomicUsize::new(0));
+    let posts = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let seen = posts.clone();
-    let url = fake(move |method, path, _| match (method, path) {
+    let h = head.clone();
+    let url = fake(move |method, path, body| match (method, path) {
         ("GET", "/v1/ready") => (
             200,
             r#"{"status":"ready","features":["land-id","ref-status"]}"#.into(),
         ),
         ("GET", "/v1/refs") => (
             200,
-            format!(r#"{{"refs":{{"main":"{head}","review/x":"{head}"}}}}"#),
+            format!(r#"{{"refs":{{"main":"{h}","review/a":"{h}","review/b":"{h}"}}}}"#),
         ),
         ("POST", "/v1/ref-status") => {
-            seen.fetch_add(1, Ordering::SeqCst);
-            (
-                200,
-                format!(
-                    r#"{{"target":"main","head":"{head}","complete":false,
-                    "copies_looked_up":true,"requests_read":true,
-                    "refs":[{{"name":"review/x","head":null,
-                    "held":{{"state":"not_checked"}}}}]}}"#
-                ),
-            )
+            let mut seen = seen.lock().unwrap();
+            seen.push(body.to_string());
+            answer(seen.len() - 1, body, &h)
         }
         _ => not_found(),
     });
@@ -276,18 +309,152 @@ fn refs_the_time_limit_cut_are_asked_again_once_then_shown_not_checked() {
     let out = cmd
         .env("LEEP_SERVER", &url)
         .args(["branch", "--status"])
+        .args(args)
         .output()
         .unwrap();
+    let posts = posts.lock().unwrap().clone();
+    (out, posts)
+}
+
+fn answer(head: &str, complete: bool, refs: &[String]) -> (u16, String) {
+    (
+        200,
+        format!(
+            r#"{{"target":"main","head":"{head}","complete":{complete},
+            "copies_looked_up":true,"requests_read":true,"refs":[{}]}}"#,
+            refs.join(",")
+        ),
+    )
+}
+
+/// Cut in its state.
+fn not_checked(name: &str) -> String {
+    format!(r#"{{"name":"{name}","head":null,"held":{{"state":"not_checked"}},"cut":true}}"#)
+}
+
+/// Cut in its files.
+fn files_cut(name: &str, head: &str) -> String {
+    format!(
+        r#"{{"name":"{name}","head":"{head}","held":{{"state":"not_known","ahead":1,
+        "why":"nothing shows that it landed; files not compared within the time limit"}},
+        "cut":true}}"#
+    )
+}
+
+fn open(name: &str, head: &str) -> String {
+    format!(
+        r#"{{"name":"{name}","head":"{head}","held":{{"state":"not_known","ahead":1}},
+        "files":{{"changed":1,"differ":1}}}}"#
+    )
+}
+
+fn names(body: &str) -> Vec<String> {
+    let v: serde_json::Value = serde_json::from_str(body).unwrap();
+    serde_json::from_value(v["refs"].clone()).unwrap()
+}
+
+/// One ref cut in its state and one in its files are asked again, both
+/// and only those, and the second answer makes the list complete.
+#[test]
+fn refs_the_time_limit_cut_are_asked_again_and_then_complete() {
+    let (out, posts) = against_fake(&["--json"], |n, _, head| match n {
+        0 => answer(
+            head,
+            false,
+            &[not_checked("review/a"), files_cut("review/b", head)],
+        ),
+        _ => answer(
+            head,
+            true,
+            &[open("review/a", head), open("review/b", head)],
+        ),
+    });
+    assert_ok(&out, "branch --status --json against a server out of time");
+    assert_eq!(posts.len(), 2, "asked once, then again: {posts:?}");
+    assert_eq!(names(&posts[1]), ["review/a", "review/b"]);
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["complete"], true, "{v}");
+    assert_eq!(of_list(&v, "review/b")["files"]["differ"], 1, "{v}");
+}
+
+/// What the second ask still cuts shows as not checked, each kind with
+/// its note, and the answer is not complete.
+#[test]
+fn refs_still_cut_are_shown_not_checked_with_their_notes() {
+    let (out, posts) = against_fake(&[], |_, _, head| {
+        answer(
+            head,
+            false,
+            &[not_checked("review/a"), files_cut("review/b", head)],
+        )
+    });
     assert_ok(&out, "branch --status against a server out of time");
-    assert_eq!(posts.load(Ordering::SeqCst), 2, "asked once, then again");
+    assert_eq!(posts.len(), 2, "asked once, then again: {posts:?}");
     let text = stdout(&out);
-    assert!(
-        text.lines()
-            .any(|l| l.starts_with("unchecked review/x") && l.contains("run again")),
-        "{text}"
-    );
+    for name in ["review/a", "review/b"] {
+        assert!(
+            text.lines()
+                .any(|l| l.starts_with(&format!("unchecked {name}"))),
+            "{text}"
+        );
+    }
+    assert!(text.contains("2 not checked."), "{text}");
     assert!(
         text.contains("The server ran out of time for 1 branch; run again."),
         "{text}"
     );
+    assert!(
+        text.contains("Files were not compared in time for 1 branch; run again."),
+        "{text}"
+    );
+}
+
+/// A second ask that fails keeps the first answer and says why.
+#[test]
+fn a_failed_second_ask_keeps_the_first_answer() {
+    let (out, posts) = against_fake(&["--json"], |n, _, head| match n {
+        0 => answer(
+            head,
+            false,
+            &[not_checked("review/a"), open("review/b", head)],
+        ),
+        _ => (500, r#"{"error":"boom"}"#.into()),
+    });
+    assert_ok(&out, "branch --status --json, second ask failing");
+    assert!(posts.len() >= 2, "{posts:?}");
+    assert_eq!(names(&posts[1]), ["review/a"]);
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["complete"], false, "{v}");
+    assert_eq!(of_list(&v, "review/a")["held"]["state"], "not_checked");
+    assert_eq!(of_list(&v, "review/b")["files"]["differ"], 1);
+    let note = v["notes"][0].as_str().unwrap();
+    assert!(
+        note.starts_with("Asking again for the 1 branch the time limit cut failed"),
+        "{note}"
+    );
+}
+
+/// An answer that does not hold one entry per ref asked, in order, is the
+/// server's fault: nothing is listed.
+#[test]
+fn an_answer_with_other_entries_is_a_server_error() {
+    let (out, _) = against_fake(&[], |_, _, head| {
+        answer(head, true, &[open("review/a", head)])
+    });
+    assert!(!out.status.success(), "{}", stdout(&out));
+    let e = stderr(&out);
+    assert!(
+        e.contains("has 1 entry for the 2 refs asked") && e.contains("nothing was listed"),
+        "{e}"
+    );
+    assert!(stdout(&out).is_empty());
+    let (out, _) = against_fake(&[], |_, _, head| {
+        answer(
+            head,
+            true,
+            &[open("review/b", head), open("review/a", head)],
+        )
+    });
+    assert!(!out.status.success(), "{}", stdout(&out));
+    assert!(stdout(&out).is_empty());
 }

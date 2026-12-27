@@ -116,6 +116,7 @@ impl Repo {
         for o in open {
             if Instant::now() >= ask.until {
                 complete = false;
+                out[o.at].cut = true;
                 add_why(
                     &mut out[o.at].held,
                     "files not compared within the time limit",
@@ -145,6 +146,7 @@ impl Repo {
                 }
                 Err(_) => {
                     complete = false;
+                    entry.cut = true;
                     add_why(&mut entry.held, "files not compared within the time limit");
                 }
             }
@@ -175,6 +177,7 @@ impl Repo {
             files: None,
             request: None,
             last_move,
+            cut: false,
         };
         let tip = match self.meta().get_ref(name).await {
             Ok(Some(tip)) => tip,
@@ -267,7 +270,7 @@ impl Repo {
                         squash: Some(squash),
                         ..not_known(&too_old("squash"))
                     },
-                    other => not_known(&format!("{other:?}")),
+                    _ => not_known("its squash could not be judged"),
                 };
                 return Ok((with_ahead(held), own, None));
             }
@@ -308,9 +311,9 @@ impl Repo {
                         copy: Some(squash),
                         ..not_known(&too_old("landed copy"))
                     },
-                    other => Held {
+                    _ => Held {
                         copy: Some(copy),
-                        ..not_known(&format!("{other:?}"))
+                        ..not_known("its landed copy could not be judged")
                     },
                 };
                 return Ok((with_ahead(held), own, None));
@@ -472,6 +475,7 @@ fn unchecked(name: &str) -> RefStatus {
         files: None,
         request: None,
         last_move: None,
+        cut: true,
     }
 }
 

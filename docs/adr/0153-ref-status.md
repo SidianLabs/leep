@@ -30,7 +30,9 @@ ref's content at every path the ref changed.
   server call):
   - `ancestor`: the tip is in the target's history (the target itself
     too). It stays `ancestor` when a revert of the tip stands since, with
-    `revert` and `why` set; only the tip is looked for;
+    `revert` and `why` set. Only a revert of the tip itself is looked
+    for: a revert of an earlier commit of the ref is not noticed. Its
+    `ahead` is 0, as the tip is its own fork;
   - `squash`: a squash in the target holds the tip and no revert since
     that is marked with `leep.revert_of` undoes it. An undo made by hand is
     not seen, as for `branch -d`;
@@ -67,9 +69,12 @@ ref's content at every path the ref changed.
   request field.
 - **Time limit**: half the request timeout, at most 5 s. Refs not reached
   answer `not_checked`, comparisons not made say so in `why`, and
-  `complete` is false. Nothing is guessed under the limit. `complete`
-  says only that nothing was cut by time: a comparison skipped for too many
-  paths says so in its ref's `why`.
+  `complete` is false. Each entry the limit cut (`not_checked`, or its
+  files not compared) has `cut: true`, left out when false, so a client
+  can ask again for exactly those; `complete` false with no entry cut
+  means the review requests were cut. Nothing is guessed under the limit.
+  `complete` says only that nothing was cut by time: a comparison skipped
+  for too many paths says so in its ref's `why`.
 - **Errors stay in the log.** A read that fails for one ref answers
   `not_known` with a fixed text; the error itself, which may name a
   database or a path, goes to the server log with the ref's name.
