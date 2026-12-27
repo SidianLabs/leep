@@ -318,6 +318,8 @@ measured until the response head is ready, not until the body is streamed.
 | `leep_malloc_trim_seconds` | histogram | none | Time one of those took. Allocation waits while it runs. |
 | `leep_malloc_info_seconds` | histogram | none | Linux with glibc: time one `mallinfo2` took, the reading of malloc's figures every 10 s (and once per stall). It walks every arena under its lock, so allocation waits while it runs, as for a trim. |
 | `leep_tick_lateness_seconds` | histogram | `clock` = `runtime`, `thread` | How late a tick due every 100 ms came: `runtime` on a task of the async runtime, `thread` on a plain thread of the process that allocates nothing and takes no lock. Normally under a millisecond. See [Stalls](#stalls). |
+| `leep_worker_holds_total` | counter | none | Times a worker of the async runtime was held for 1 s or more: it did not park and its busy time did not move, so one task kept it. Each is also one WARN line once it ends. See [Stalls](#stalls). |
+| `leep_worker_held_seconds` | gauge | none | The longest hold of a worker in progress, 0 when none. Set by the runtime every 100 ms, so it shows only while some worker still runs the runtime's clock. |
 | `leep_stalls_total` | counter | `late` = `runtime`, `process`, `thread` | Stalls of 1 s or more, each also one WARN line: only the runtime late (`runtime`), both (`process`), or only the thread (`thread`). All three series exist from startup. |
 | `leep_requests_limited_total` | counter | `reason` = `rate`, `concurrency`, `size`; `token` | Requests refused by a request limit (ADR 0020). `token` is the token's name, `signed` for every signed token, `agents` for the budget the agents below one root share, `login` for GitHub logins, or `anonymous` for every client address when there is no tokens file. |
 | `leep_requests_in_flight` | gauge | `token` | Requests in progress, until their response body has been sent. Only tokens that have a limit are tracked. |
@@ -2717,11 +2719,41 @@ when no worker runs it.
   or an answer from it. With four workers busy with other tasks and one
   held for 3 s, the tick was at most 2 ms late in 32 trials of 32.
 
-No stall line therefore does not prove that no request waited. The watch
+No stall line therefore does not prove that no request waited. Tasks the
+held one had just woken wait as long as the hold, since the newest of them
+sits in that worker's LIFO slot, which no other worker takes, while the
+runtime's clock may be on time: in a test with four workers, one held for
+3 s just after it woke 8 tasks, the slowest of them waited 3,000 ms in 16
+trials of 16.
+
+The workers are watched for that, from the same plain thread, with tokio's
+stable per-worker figures: whether a worker is parked, and how long it has
+been busy. tokio adds a worker's busy time when it parks and at its
+maintenance, every 61 polls, also when it never parks, so a busy worker
+running short polls moves it many times a second, and a worker inside one
+long poll cannot. A worker that stays unparked with its busy time unmoved
+is held; a hold of 1 s or more is one WARN line once it ends, counted in
+`leep_worker_holds_total`, and `leep_worker_held_seconds` is the longest
+hold in progress:
+
+```text
+WARN leep_server::stall: worker 0 of 4 of the async runtime was held for 1.5 s: it did not park and its busy time did not move, so one task (or a few very long polls) kept it; tasks queued on it waited as long, and on a quiet server so could every timer and socket worker=0 workers=4 held_s=1.502 ended_ago_s=0.054
+```
+
+Each end of a hold is known to 100 ms. Sixty-one polls that each take
+over 16 ms look the same as one, and are as much a problem. When the
+thread's own tick is late, the process may have been stopped, and figures
+that did not move meanwhile say nothing, so the watch starts again; a
+worker the operating system did not run for a second while the process
+ran would count as held. In a test with four workers busy with polls of
+50 µs, no worker went 100 ms with its busy time unmoved, and one held for
+3 s was seen held for 2.9 s. The watch
 costs about 1 ms of CPU a second (0.1% of one core): an idle release
 server used 720 and 800 ms of CPU in 120 s with it, 620 and 620 ms without.
 Under load (8 clients reading `/v1/refs` for 30 s) no difference showed:
-305 and 316 µs of CPU per request with it, 330 and 327 without.
+305 and 316 µs of CPU per request with it, 330 and 327 without. That was
+measured before the watch on the workers, which adds two atomic loads per
+worker to each tick of the thread.
 
 - **Pool.** A request or derivation job holds at most one connection at a
   time. Raise the pool with `--derive-jobs` or `rederive --jobs` past 16 on

@@ -11,6 +11,8 @@ use std::sync::atomic::{fence, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::held::{Figures, Hold, Holds};
+
 /// How often both clocks tick. A tick costs a timer wake on the runtime and
 /// a `nanosleep` on the thread, each a few microseconds: about 1 ms of CPU a
 /// second for both, and it still sees a stall of a second well.
@@ -22,6 +24,8 @@ const RING: usize = 1024;
 /// How long a stall waits to be reported after the tick that found it, so
 /// the other clock's late tick, if it was stopped too, is counted with it.
 pub const SETTLE: Duration = Duration::from_millis(300);
+/// Ended holds of a worker the runtime has not yet taken.
+const HOLD_RING: usize = 64;
 /// Stalls reported that a late tick of the other clock arriving after its
 /// settle time is still matched against, so it is not reported again.
 const REPORTED_KEPT: usize = 16;
@@ -219,14 +223,22 @@ struct Shared {
     ring_late: [AtomicU64; RING],
     /// Ticks the thread has written to the ring.
     written: AtomicU64,
+    /// Holds of a worker that ended ([`crate::held`]), for the runtime to
+    /// log: the worker, and its start and end in nanoseconds from `epoch`.
+    hold_worker: [AtomicU64; HOLD_RING],
+    hold_start: [AtomicU64; HOLD_RING],
+    hold_end: [AtomicU64; HOLD_RING],
+    holds_written: AtomicU64,
+    /// The longest hold of a worker in progress, in nanoseconds.
+    longest_hold: AtomicU64,
 }
 
 fn nanos(d: Duration) -> u64 {
     u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)
 }
 
-/// Start both clocks, for the life of the runtime it is called on. The
-/// thread ends after the runtime's task is gone.
+/// Start both clocks, for the life of the runtime it is called on, and the
+/// watch on its workers. The thread ends after the runtime's task is gone.
 pub fn spawn_stall_watch() {
     describe();
     let shared = Arc::new(Shared {
@@ -236,11 +248,18 @@ pub fn spawn_stall_watch() {
         ring_at: std::array::from_fn(|_| AtomicU64::new(0)),
         ring_late: std::array::from_fn(|_| AtomicU64::new(0)),
         written: AtomicU64::new(0),
+        hold_worker: std::array::from_fn(|_| AtomicU64::new(0)),
+        hold_start: std::array::from_fn(|_| AtomicU64::new(0)),
+        hold_end: std::array::from_fn(|_| AtomicU64::new(0)),
+        holds_written: AtomicU64::new(0),
+        longest_hold: AtomicU64::new(0),
     });
     let thread = shared.clone();
+    let metrics = tokio::runtime::Handle::current().metrics();
+    let holds = Holds::new(metrics.num_workers());
     let started = std::thread::Builder::new()
         .name("leep-stall-watch".into())
-        .spawn(move || watch_thread(&thread));
+        .spawn(move || watch_thread(&thread, &metrics, holds));
     if let Err(e) = started {
         tracing::warn!(error = %e, "could not start the stall watch thread; only the runtime is watched");
     }
@@ -251,12 +270,14 @@ fn describe() {
     for late in [Late::Runtime, Late::Process, Late::Thread] {
         metrics::counter!("leep_stalls_total", "late" => late.label()).increment(0);
     }
+    metrics::counter!("leep_worker_holds_total").increment(0);
+    metrics::gauge!("leep_worker_held_seconds").set(0.0);
 }
 
 /// The plain thread's loop. It allocates nothing and takes no lock, so a
 /// runtime or an allocator that is stuck cannot hold it up: only the
-/// process being stopped can.
-fn watch_thread(s: &Arc<Shared>) {
+/// process being stopped can. tokio's per-worker figures are atomic loads.
+fn watch_thread(s: &Arc<Shared>, m: &tokio::runtime::RuntimeMetrics, mut holds: Holds) {
     let mut due = Instant::now() + TICK;
     // The runtime's task holds the other reference while it runs.
     while Arc::strong_count(s) > 1 {
@@ -279,6 +300,26 @@ fn watch_thread(s: &Arc<Shared>) {
         s.ring_at[i].store(at, Ordering::Relaxed);
         s.ring_late[i].store(late, Ordering::Relaxed);
         s.written.store(n + 1, Ordering::Release);
+        let at = Duration::from_nanos(at);
+        if late >= nanos(TICK) {
+            holds.thread_late(at);
+        }
+        for w in 0..holds.workers() {
+            let now = Figures {
+                park_unpark: m.worker_park_unpark_count(w),
+                busy: m.worker_total_busy_duration(w),
+            };
+            if let Some(hold) = holds.sample(at, w, now) {
+                let n = s.holds_written.load(Ordering::Relaxed);
+                let i = (n % HOLD_RING as u64) as usize;
+                s.hold_worker[i].store(w as u64, Ordering::Relaxed);
+                s.hold_start[i].store(nanos(hold.start), Ordering::Relaxed);
+                s.hold_end[i].store(nanos(hold.end), Ordering::Relaxed);
+                s.holds_written.store(n + 1, Ordering::Release);
+            }
+        }
+        s.longest_hold
+            .store(nanos(holds.longest(at)), Ordering::Relaxed);
         due = now + TICK;
     }
 }
@@ -288,8 +329,11 @@ fn watch_thread(s: &Arc<Shared>) {
 async fn watch_runtime(s: Arc<Shared>) {
     let runtime = metrics::histogram!("leep_tick_lateness_seconds", "clock" => "runtime");
     let thread = metrics::histogram!("leep_tick_lateness_seconds", "clock" => "thread");
+    let held = metrics::gauge!("leep_worker_held_seconds");
+    let workers = tokio::runtime::Handle::current().metrics().num_workers();
     let mut judge = Judge::default();
     let mut read = 0u64;
+    let mut holds_read = 0u64;
     let mut due = Instant::now() + TICK;
     loop {
         tokio::time::sleep_until(due.into()).await;
@@ -316,6 +360,23 @@ async fn watch_runtime(s: Arc<Shared>) {
             judge.thread_tick(tick_at, tick_late);
         }
         read = written;
+        let written = s.holds_written.load(Ordering::Acquire);
+        for n in holds_read.max(written.saturating_sub(HOLD_RING as u64))..written {
+            let i = (n % HOLD_RING as u64) as usize;
+            let hold = Hold {
+                worker: s.hold_worker[i].load(Ordering::Relaxed) as usize,
+                start: Duration::from_nanos(s.hold_start[i].load(Ordering::Relaxed)),
+                end: Duration::from_nanos(s.hold_end[i].load(Ordering::Relaxed)),
+            };
+            fence(Ordering::Acquire);
+            if s.holds_written.load(Ordering::Relaxed) >= n + HOLD_RING as u64 {
+                continue;
+            }
+            metrics::counter!("leep_worker_holds_total").increment(1);
+            report_hold(hold, workers, at);
+        }
+        holds_read = written;
+        held.set(Duration::from_nanos(s.longest_hold.load(Ordering::Relaxed)).as_secs_f64());
         for stall in judge.due(at) {
             metrics::counter!("leep_stalls_total", "late" => stall.late.label()).increment(1);
             tokio::spawn(report(stall));
@@ -333,6 +394,22 @@ fn secs(d: Duration) -> f64 {
 /// millisecond.
 fn micros(d: Duration) -> u64 {
     u64::try_from(d.as_micros()).unwrap_or(u64::MAX)
+}
+
+/// The WARN line of a worker's hold, once it has ended.
+fn report_hold(hold: Hold, workers: usize, now: Duration) {
+    let length = hold.length().as_secs_f64();
+    tracing::warn!(
+        worker = hold.worker,
+        workers,
+        held_s = secs(hold.length()),
+        ended_ago_s = secs(now.saturating_sub(hold.end)),
+        "worker {} of {workers} of the async runtime was held for {length:.1} s: it did not \
+         park and its busy time did not move, so one task (or a few very long polls) kept it; \
+         tasks queued on it waited as long, and on a quiet server so could every timer and \
+         socket",
+        hold.worker
+    );
 }
 
 /// The WARN line of one stall, with the memory figures now.

@@ -22,6 +22,7 @@ pub mod errors;
 pub mod events;
 pub mod fingerprint;
 pub mod guard;
+pub mod held;
 pub mod limits;
 mod notes;
 pub mod observe;
