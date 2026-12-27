@@ -110,7 +110,7 @@ pub(super) fn refused(
         if land::needs_review(&e) {
             return unstored_needs_review(e, u, target);
         }
-        if super::squash::claim_refused(&e) {
+        if super::squash_plan::claim_refused(&e) {
             return e
                 .map_message(|m| {
                     format!(
@@ -216,6 +216,7 @@ pub fn plain(ctx: &mut Ctx, args: &LandArgs) -> Result<i32> {
                 land_id: land_id.clone(),
             },
             squash: None,
+            conflicts_first: false,
         })
     };
     let (reply, created) = land::land_creating_with(ctx, &target_ref, args.create, check)
@@ -319,6 +320,7 @@ pub(super) fn squash_request(
             land_id,
         },
         squash: unstored.map(|(changeset, tip)| LandCheckSquash { changeset, tip }),
+        conflicts_first: false,
     }
 }
 

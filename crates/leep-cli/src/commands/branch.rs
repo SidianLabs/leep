@@ -451,7 +451,7 @@ fn delete_branch(ctx: &mut Ctx, name: &str, force: bool) -> Result<i32> {
         };
         if !merged {
             let held = match target_head {
-                Some(t) => crate::held_squash::squashed_tip(ctx, head, t),
+                Some(t) => crate::held_squash::squashed_tip(&ctx.remote(), head, t),
                 None => crate::held_squash::SquashedTip::NotHeld,
             };
             if let Some(why) = held.refusal(name, target) {
