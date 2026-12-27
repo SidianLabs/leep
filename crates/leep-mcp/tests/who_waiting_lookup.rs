@@ -23,7 +23,8 @@ enum Mode {
     Refused,
     /// Review requests answered only once the test lets them.
     Slow,
-    /// No review requests at all (404), as an older server.
+    /// No review requests at all: the server's 404 for a route it lacks,
+    /// as an older server answers.
     Older,
     /// No landed session in a page cut short.
     Cut,
@@ -60,8 +61,10 @@ fn landed() -> SessionEntry {
 /// A server whose answers about landed sessions and review requests are
 /// set by `mode`; the rest are a real server's. `gate` holds a slow answer.
 fn server(mode: Mode, gate: Arc<Semaphore>) -> Server {
-    let app = leep_server::router(common::repo()).layer(middleware::from_fn(
-        move |req: Request, next: Next| {
+    // Around the whole server, so a rewritten path is routed anew.
+    let app = axum::Router::new()
+        .fallback_service(leep_server::router(common::repo()))
+        .layer(middleware::from_fn(move |mut req: Request, next: Next| {
             let gate = gate.clone();
             async move {
                 let path = req.uri().path().to_string();
@@ -86,7 +89,10 @@ fn server(mode: Mode, gate: Arc<Semaphore>) -> Server {
                         Mode::Refused => {
                             return (StatusCode::TOO_MANY_REQUESTS, "busy").into_response()
                         }
-                        Mode::Older => return (StatusCode::NOT_FOUND, "no route").into_response(),
+                        Mode::Older => {
+                            // The server's own answer for a route it lacks.
+                            *req.uri_mut() = "/v1/no-such-route".parse().unwrap();
+                        }
                         Mode::Slow => {
                             let _held = gate.acquire().await;
                         }
@@ -95,8 +101,7 @@ fn server(mode: Mode, gate: Arc<Semaphore>) -> Server {
                 }
                 next.run(req).await
             }
-        },
-    ));
+        }));
     Server::new(config(&serve(app)))
 }
 
