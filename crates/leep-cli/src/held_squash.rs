@@ -8,14 +8,15 @@ use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use leep_core::api::MergeBaseResponse;
-use leep_core::changeset::EXTRA_REVERT_OF;
 use leep_core::ChangesetId;
 use serde::Serialize;
 
 use crate::commands::review_range::Range;
 use crate::commands::Remote;
 use crate::fmt::{one_line, prose_line, short};
-use crate::landed::{copied_from, look, Entry, RecentLog, Reverts, REVERT_SCAN};
+use crate::landed::{look, Entry, RecentLog, Reverts, REVERT_SCAN};
+pub use leep_core::squash_hold::SquashedTip;
+use leep_core::squash_hold::{held_by, judge_squash};
 
 /// The prefix of review refs, as the server's review-overlap notices use it
 /// (ADR 0140).
@@ -133,59 +134,14 @@ fn recent_log(
     let mut subjects: BTreeMap<ChangesetId, String> = BTreeMap::new();
     let entries: Vec<Entry> = log
         .entries
-        .into_iter()
+        .iter()
         .map(|e| {
             let subject = crate::commands::history::subject(&e.changeset.message);
             subjects.insert(e.id, subject.to_string());
-            Entry {
-                id: e.id,
-                revert_of: e
-                    .changeset
-                    .extra
-                    .get(EXTRA_REVERT_OF)
-                    .and_then(|id| id.trim().parse().ok()),
-                copied_from: copied_from(&e.changeset.extra),
-            }
+            Entry::of(e.id, &e.changeset)
         })
         .collect();
-    let recent = RecentLog {
-        whole: entries.len() < REVERT_SCAN as usize,
-        entries,
-    };
-    Some((recent, subjects))
-}
-
-/// Whether a ref holds a branch's tip through a squash, for `leep branch
-/// -d` on a branch whose tip is not in the ref's history. Only
-/// [`SquashedTip::Holds`] lets it delete: anything less than certain keeps
-/// the branch.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum SquashedTip {
-    /// `squash` is in the ref's history, holds the tip itself, and nothing
-    /// in the ref's history since reverts it.
-    Holds { squash: ChangesetId },
-    /// The ref holds the branch only up to `base`, an earlier commit, by
-    /// `squash`.
-    Earlier {
-        base: ChangesetId,
-        squash: ChangesetId,
-    },
-    /// No squash in the ref holds the tip.
-    NotHeld,
-    /// The server's merges do not count squashes (ADR 0129), or it is too
-    /// old to say: it cannot tell.
-    NotCounted,
-    /// `revert` in the ref's history reverts `squash`.
-    Reverted {
-        squash: ChangesetId,
-        revert: ChangesetId,
-    },
-    /// The squash was reverted and put back, or reverted twice.
-    Tangled { squash: ChangesetId },
-    /// The squash is older than the changesets read for reverts.
-    TooOld { squash: ChangesetId },
-    /// A lookup failed or ran out of time.
-    Failed,
+    Some((RecentLog::new(entries), subjects))
 }
 
 /// What [`SquashedTip`] `head` (a ref's head) holds of `tip`: one
@@ -199,13 +155,9 @@ pub fn squashed_tip(r: &Remote, tip: ChangesetId, head: ChangesetId) -> Squashed
     else {
         return SquashedTip::Failed;
     };
-    if found.squashes_counted != Some(true) {
-        return SquashedTip::NotCounted;
-    }
-    let squash = match (found.bases.as_slice(), found.squash) {
-        ([b], Some(squash)) if *b == tip => squash,
-        ([b], Some(squash)) => return SquashedTip::Earlier { base: *b, squash },
-        _ => return SquashedTip::NotHeld,
+    let squash = match held_by(&found, tip) {
+        Ok(squash) => squash,
+        Err(t) => return t,
     };
     let Some((recent, _)) = recent_log(r, head, budget) else {
         return SquashedTip::Failed;
@@ -213,51 +165,13 @@ pub fn squashed_tip(r: &Remote, tip: ChangesetId, head: ChangesetId) -> Squashed
     judge_squash(&recent, squash)
 }
 
-/// What `recent` (a head's last changesets) says of `squash`, which the
-/// head holds. `-d` deletes only on [`SquashedTip::Holds`], and
-/// `leep.rebased_from` is a claim any client can write, so a claim may
-/// only ever turn Holds into a refusal: only the squash's own id shows
-/// that the read reached it, and a revert newer than the squash keeps the
-/// branch even when [`look`] counted it out through a claim.
-fn judge_squash(recent: &RecentLog, squash: ChangesetId) -> SquashedTip {
-    let at = recent.entries.iter().position(|e| e.id == squash);
-    if at.is_none() && !recent.whole {
-        return SquashedTip::TooOld { squash };
-    }
-    let looked = look(recent, &[squash], &[], true);
-    match looked.reverts {
-        Reverts::NoneFound => {
-            // Newer changesets that say they are copies of it count as it
-            // too, oldest first so a copy of a copy is found.
-            let newer = &recent.entries[..at.unwrap_or(recent.entries.len())];
-            let mut known: HashSet<ChangesetId> = looked.ids.iter().copied().collect();
-            known.insert(squash);
-            for e in newer.iter().rev() {
-                if e.copied_from.iter().any(|f| known.contains(f)) {
-                    known.insert(e.id);
-                }
-            }
-            let reverted = newer
-                .iter()
-                .any(|e| e.revert_of.is_some_and(|of| known.contains(&of)));
-            if reverted {
-                SquashedTip::Tangled { squash }
-            } else {
-                SquashedTip::Holds { squash }
-            }
-        }
-        Reverts::Standing(revert) => SquashedTip::Reverted { squash, revert },
-        Reverts::Other => SquashedTip::Tangled { squash },
-    }
-}
-
-impl SquashedTip {
-    /// Why `branch -d` keeps `name` when `target` does not hold its tip
-    /// plainly, and what to run; None for [`SquashedTip::Holds`].
-    pub fn refusal(&self, name: &str, target: &str) -> Option<String> {
+/// Why `branch -d` keeps `name` when `target` does not hold its tip
+/// plainly (`held`), and what to run; None for [`SquashedTip::Holds`].
+pub fn refusal(held: &SquashedTip, name: &str, target: &str) -> Option<String> {
+    {
         let (name_l, target_l) = (one_line(name), one_line(target));
         let anyway = format!("use `leep branch -D {name}` to delete it anyway");
-        let why = match self {
+        let why = match held {
             SquashedTip::Holds { .. } => return None,
             SquashedTip::NotHeld => String::new(),
             SquashedTip::Earlier { base, squash } => format!(
@@ -602,77 +516,11 @@ mod tests {
         ChangesetId(Hash::of_blob(n.as_bytes()))
     }
 
-    /// A history, newest first: (id, revert of, copied from).
-    fn history(
-        entries: &[(ChangesetId, Option<ChangesetId>, &[ChangesetId])],
-        whole: bool,
-    ) -> RecentLog {
-        RecentLog {
-            entries: entries
-                .iter()
-                .map(|(id, of, from)| Entry {
-                    id: *id,
-                    revert_of: *of,
-                    copied_from: from.to_vec(),
-                })
-                .collect(),
-            whole,
-        }
-    }
-
-    /// `leep.rebased_from` is a claim: one naming the squash, on the squash
-    /// or on a revert, can make `branch -d` keep a branch, never delete
-    /// one.
-    #[test]
-    fn a_false_rebased_from_never_lets_branch_delete_through() {
-        let (s, x, r, c, y) = (id("squash"), id("x"), id("revert"), id("claims"), id("y"));
-        // Plain cases.
-        assert_eq!(
-            judge_squash(&history(&[(x, None, &[]), (s, None, &[])], false), s),
-            SquashedTip::Holds { squash: s }
-        );
-        assert_eq!(
-            judge_squash(&history(&[(r, Some(s), &[]), (s, None, &[])], false), s),
-            SquashedTip::Reverted {
-                squash: s,
-                revert: r
-            }
-        );
-        // The squash is older than the read: a changeset that names it as
-        // its origin does not make the read reach it.
-        assert_eq!(
-            judge_squash(&history(&[(x, None, &[]), (c, None, &[s])], false), s),
-            SquashedTip::TooOld { squash: s }
-        );
-        // A claim on the squash naming a newer changeset would hide the
-        // revert between them from `look`; the branch is still kept.
-        let hidden = history(&[(y, None, &[]), (r, Some(s), &[]), (s, None, &[y])], false);
-        assert_eq!(
-            look(&hidden, &[s], &[], true).reverts,
-            Reverts::NoneFound,
-            "the case this guards"
-        );
-        assert_eq!(judge_squash(&hidden, s), SquashedTip::Tangled { squash: s });
-        // A newer changeset that says it is a copy of the squash: alone it
-        // changes nothing, and a revert of it keeps the branch.
-        assert_eq!(
-            judge_squash(&history(&[(c, None, &[s]), (s, None, &[])], true), s),
-            SquashedTip::Holds { squash: s }
-        );
-        assert_eq!(
-            judge_squash(
-                &history(&[(r, Some(c), &[]), (c, None, &[s]), (s, None, &[])], true),
-                s
-            ),
-            SquashedTip::Tangled { squash: s }
-        );
-    }
-
     #[test]
     fn branch_delete_says_why_it_keeps_a_squashed_branch() {
         let (s, r) = (id("squash"), id("revert"));
         let anyway = "; use `leep branch -D review/x` to delete it anyway";
-        let says = |t: SquashedTip| t.refusal("review/x", "main");
+        let says = |t: SquashedTip| refusal(&t, "review/x", "main");
         assert_eq!(says(SquashedTip::Holds { squash: s }), None);
         assert_eq!(
             says(SquashedTip::NotHeld).unwrap(),

@@ -454,7 +454,7 @@ fn delete_branch(ctx: &mut Ctx, name: &str, force: bool) -> Result<i32> {
                 Some(t) => crate::held_squash::squashed_tip(&ctx.remote(), head, t),
                 None => crate::held_squash::SquashedTip::NotHeld,
             };
-            if let Some(why) = held.refusal(name, target) {
+            if let Some(why) = crate::held_squash::refusal(&held, name, target) {
                 return Err(CliError::user(why));
             }
             if let crate::held_squash::SquashedTip::Holds { squash: s } = held {
