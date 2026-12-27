@@ -13,6 +13,7 @@ pub mod backup;
 mod blob_batch;
 pub use blob_batch::{set_frame_cache_bytes, DEFAULT_FRAME_CACHE_BYTES};
 pub mod checks;
+pub mod compress;
 pub mod conn;
 mod context;
 pub mod coord;
@@ -393,7 +394,10 @@ pub fn router_with_read_classes(
         .route("/v1/land", post(land))
         .route("/v1/land/check", post(land_check))
         .fallback(no_such_endpoint);
-    // Innermost: a request that reached its handler is a heartbeat of the
+    // Innermost of all: a named route's JSON answer is compressed under the
+    // read permit and the request timeout of the layers outside (ADR 0149).
+    let router = router.layer(middleware::from_fn(compress::answer));
+    // Next: a request that reached its handler is a heartbeat of the
     // caller's session (ADR 0095); memory only.
     let router = router.layer(middleware::from_fn_with_state(
         repo.clone(),
@@ -2199,6 +2203,7 @@ async fn land(
         let mut answer =
             sessions::land_answer(&repo, req.changeset, actor, &headers, resp, &facts).await;
         reported(&mut answer, &facts);
+        let before = facts.before;
         sessions::after_land(
             &repo,
             req.changeset,
@@ -2214,6 +2219,7 @@ async fn land(
             req.changeset,
             actor,
             &answer.answer,
+            before,
         );
         // Last: a client gone during its wait drops only these notices.
         review_overlaps(&repo, &req.target_ref, actor, &headers, &mut answer).await;
@@ -2238,14 +2244,12 @@ async fn land(
         )
         .await?
         {
-            Coordinated::Landed((r, landed)) => {
+            Coordinated::Landed((r, facts)) => {
                 // Notices first: the hook below ends the landing session.
-                // The hooks run as before, without this land's facts; only
-                // what it reports goes into the answer.
-                let facts = leep_derive::LandFacts::default();
                 let mut answer =
                     sessions::land_answer(&repo, req.changeset, actor, &headers, r, &facts).await;
-                reported(&mut answer, &landed);
+                reported(&mut answer, &facts);
+                let before = facts.before;
                 sessions::after_land(
                     &repo,
                     req.changeset,
@@ -2261,6 +2265,7 @@ async fn land(
                     req.changeset,
                     actor,
                     &answer.answer,
+                    before,
                 );
                 // Last: a client gone during its wait drops only these.
                 review_overlaps(&repo, &req.target_ref, actor, &headers, &mut answer).await;

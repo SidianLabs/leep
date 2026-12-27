@@ -1462,6 +1462,18 @@ which is also the only path against older servers. Only
 requested prefixes are materialized; other files are fetched on demand with
 `leep cat`.
 
+**Compressed JSON answers**
+([ADR 0149](adr/0149-compressed-json-answers.md)). The listing pages and
+the other large read answers (tree, log, diff, search, blame, the ref list)
+are compressed when the client offers it: zstd or gzip at level 1, chosen
+from `Accept-Encoding`, for a 200 `application/json` answer of a known size
+from 8 KiB to 64 MiB on a route named in `compress::ROUTES`. The middleware
+is the innermost layer, under the read permit and the request timeout;
+streamed answers are never buffered and no other route is compressed. The
+CLI asks for both codings, reads each JSON answer up to 1 GiB unpacked and
+refuses a larger one, and reads the text of an error answer up to 1 MiB.
+Requests are not compressed.
+
 **CLI contract** ([ADR 0034](adr/0034-cli-exit-codes-and-json-errors.md)).
 Every CLI failure is a `CliError` with a kind, and the kind alone decides the
 exit code: 1 generic, 2 usage, 3 server or network (retry may work), 4 not
@@ -2202,9 +2214,13 @@ inbox. After a land answers `landed`, a spawned task closes the ref's open
 requests that the land satisfied (the landed changeset, its stack by the
 copies' server-written `rebased-origin-v1` rows, and anything else now on
 the head's first-parent chain). It also closes requests whose changeset a
-changeset the land added (from the ref log entry of the move down to the
-old head) names in `leep.rebased_from`, when that changeset lands the
-reviewed change (ADR 0085's content rule, with the policy's auto rules and
+changeset the land added names in `leep.rebased_from` (the added ones run
+from the landed changeset down to the head the land moved from, which its
+batch hands the task; the task reads that head from the ref log only when
+the land does not say: it moved nothing, its commit's outcome was unknown
+and the retry found the change on the ref, or its answer was rebuilt from a
+land id's record), when that changeset lands the reviewed change (ADR
+0085's content rule, with the policy's auto rules and
 ADR 0089's rebased and union rules) or the land's token made the request
 ([ADR 0087](adr/0087-review-requests-close-by-content.md)): the hint picks
 what to compare and content decides, so a forged hint closes nothing whose
