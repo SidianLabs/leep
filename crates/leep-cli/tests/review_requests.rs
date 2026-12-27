@@ -186,10 +186,13 @@ async fn list(
         })
         .collect();
     let get = |k: &str| q.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
-    let requests = d
+    let limit: usize = get("limit").map_or(50, |l| l.parse().unwrap());
+    let before: Option<u64> = get("before").map(|b| b.parse().unwrap());
+    let mut requests: Vec<ReviewRequestEntry> = d
         .requests
         .iter()
         .rev()
+        .filter(|r| before.is_none_or(|b| r.id < b))
         .filter(|r| get("reviewer").is_none_or(|x| r.reviewers.contains(&x)))
         .filter(|r| get("requester").is_none_or(|x| r.requester == x))
         .filter(|r| get("open").is_none() || r.state == ReviewRequestState::Open)
@@ -198,11 +201,10 @@ async fn list(
             ..entry(r)
         })
         .collect();
-    Json(ReviewRequestsResponse {
-        me,
-        requests,
-        next: None,
-    })
+    // Paged as the server pages, newest first.
+    let next = (requests.len() > limit).then(|| requests[limit - 1].request.id);
+    requests.truncate(limit);
+    Json(ReviewRequestsResponse { me, requests, next })
 }
 
 /// Every changeset is approved here, unless `verdict_at` plays a ref that
@@ -313,6 +315,8 @@ fn inbox(mine: bool, all: bool) -> InboxArgs {
     InboxArgs {
         mine,
         all,
+        open: false,
+        by: None,
         limit: None,
         since: None,
         wait: None,
@@ -717,4 +721,101 @@ fn request_wait_on_a_ref_that_requires_no_review_waits_for_the_verdict() {
     }
     assert_eq!(review_request::request(&r, &waiting(60)).unwrap(), 0);
     assert_eq!(data.lock().unwrap().status_asks, 2);
+}
+
+/// `--open` lists every open request, whoever made it; `--by NAME` those
+/// NAME and its agents made, and not those of a name that only starts the
+/// same (`adam`). Both ask the server for open requests by no name.
+#[test]
+fn open_and_by_list_the_teams_requests() {
+    let (url, data) = start(true);
+    let env = Env::new(&url);
+    let r = env.remote(false);
+    let who = ["ada", "ada/w1", "ada/w1/w2", "adam", "bo", "ada/w3"];
+    for n in 1..=who.len() as u8 {
+        review_request::request(&r, &ask(&id(n).to_string(), &["cy"], None)).unwrap();
+    }
+    {
+        let mut d = data.lock().unwrap();
+        for (req, name) in d.requests.iter_mut().zip(who) {
+            req.requester = name.into();
+        }
+        // Closed: left out unless --all.
+        d.requests[5].state = ReviewRequestState::Withdrawn;
+        d.queries.clear();
+    }
+    let requesters = |args: &[&str]| -> Vec<String> {
+        let mut all = vec!["--json", "review", "inbox"];
+        all.extend(args);
+        let out = leep(&url, &all);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        v["requests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["requester"].as_str().unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(
+        requesters(&["--open"]),
+        ["bo", "adam", "ada/w1/w2", "ada/w1", "ada"]
+    );
+    assert_eq!(requesters(&["--by", "ada"]), ["ada/w1/w2", "ada/w1", "ada"]);
+    assert_eq!(requesters(&["--by", "ada/w1"]), ["ada/w1/w2", "ada/w1"]);
+    assert_eq!(
+        requesters(&["--by", "ada", "--all"]),
+        ["ada/w3", "ada/w1/w2", "ada/w1", "ada"]
+    );
+    assert_eq!(requesters(&["--open", "-n", "2"]), ["bo", "adam"]);
+    for q in &data.lock().unwrap().queries {
+        assert!(
+            !q.iter().any(|(k, _)| k == "requester" || k == "reviewer"),
+            "{q:?}"
+        );
+    }
+    let out = leep(&url, &["review", "inbox", "--by", "cy"]);
+    assert!(String::from_utf8_lossy(&out.stdout)
+        .contains("No open review requests by cy or its agents."));
+    let out = leep(&url, &["review", "inbox", "--open", "--mine"]);
+    assert_eq!(out.status.code(), Some(2));
+}
+
+/// `--by` reads ten pages at most: finding none there, it says how many it
+/// read, not that there are none.
+#[test]
+fn by_that_stops_at_its_page_limit_says_what_it_read() {
+    let (url, data) = start(true);
+    let env = Env::new(&url);
+    let r = env.remote(false);
+    review_request::request(&r, &ask(&id(1).to_string(), &["cy"], None)).unwrap();
+    {
+        let mut d = data.lock().unwrap();
+        d.requests[0].requester = "ada".into();
+        let first = d.requests[0].clone();
+        for n in 2..=520u64 {
+            let mut r = first.clone();
+            r.id = n;
+            r.requester = "bo".into();
+            d.requests.push(r);
+        }
+    }
+    let out = leep(&url, &["review", "inbox", "--by", "ada"]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("No open review requests by ada or its agents among the newest 500 read."),
+        "{text}"
+    );
+    assert!(text.contains("a larger -n reads larger pages"), "{text}");
+    let out = leep(&url, &["review", "inbox", "--by", "ada", "-n", "60"]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("ada"), "{text}");
+    assert!(!text.contains("No open"), "{text}");
+    let out = leep(&url, &["review", "inbox", "--by", "ada", "-n", "500"]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(!text.contains("No open"), "{text}");
 }
