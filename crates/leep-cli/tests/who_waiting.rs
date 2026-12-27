@@ -1,6 +1,7 @@
 //! `leep who` and the sessions that wait for review, against a small mock:
-//! an older server, an error or a server that does not answer in time
-//! prints exactly what `who` printed before.
+//! an older server prints exactly what `who` printed before; an error or a
+//! server that does not answer in time prints the same, says so on stderr
+//! and adds `waiting_review_failed` to `--json`.
 
 use std::net::TcpListener;
 use std::process::{Command, Output};
@@ -154,15 +155,35 @@ fn who_prints_as_before_when_the_review_lookup_is_missing_fails_or_is_slow() {
     assert!(before.contains("worker"), "{before}");
     assert!(!before.contains("waiting for review"), "{before}");
     let (json_before, _) = who(&older, &["--json", "who"]);
+    assert!(String::from_utf8_lossy(&json_before.stderr).is_empty());
+    let json_before: serde_json::Value = serde_json::from_slice(&json_before.stdout).unwrap();
+    assert!(json_before.get("waiting_review_failed").is_none());
 
-    for plays in [Plays::Failing, Plays::Slow] {
+    for (plays, why) in [
+        (Plays::Failing, "500"),
+        (Plays::Slow, "no answer within 2 s"),
+    ] {
         let url = start(plays);
         let (out, took) = who(&url, &["who"]);
         assert_eq!(String::from_utf8(out.stdout).unwrap(), before);
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            err.contains("note: finished work waiting for review could not be looked up (")
+                && err.contains(why),
+            "{err}"
+        );
         // Within the 2 s bound, not the server's 5 s.
         assert!(took < Duration::from_millis(4_500), "{took:?}");
         let (json, _) = who(&url, &["--json", "who"]);
-        assert_eq!(json.stdout, json_before.stdout);
+        let mut json: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+        let failed = json
+            .as_object_mut()
+            .unwrap()
+            .remove("waiting_review_failed")
+            .unwrap_or_else(|| panic!("no waiting_review_failed: {json}"));
+        let failed = failed.as_str().unwrap();
+        assert!(failed.contains(why) && !failed.contains('\n'), "{failed}");
+        assert_eq!(json, json_before);
     }
 }
 

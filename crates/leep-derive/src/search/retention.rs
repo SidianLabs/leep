@@ -56,6 +56,7 @@
 //! Nothing here is on the land path: the server runs passes in the index
 //! lane (`leep-server`, `search_retention`).
 
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -67,6 +68,7 @@ use super::filter_expiry::{self, Held};
 use super::index::{
     keyframe_cache_key, Counters, BLOB_KIND, KEYFRAME_KIND, RETIRED_BLOB_KIND, TREE_KIND,
 };
+use super::tree_reads::{TreeReads, BATCH, BATCH_ENTRIES};
 use super::trigram::{BlobRow, TreeRow};
 use crate::gc_lease::{self, GcLease};
 use crate::Repo;
@@ -85,8 +87,8 @@ pub const DEFAULT_SKEW: Duration = Duration::from_secs(300);
 
 /// Ref log entries one read asks for.
 const REF_LOG_PAGE: usize = 256;
-/// Tree nodes one batched read asks for.
-const TREE_BATCH: usize = 1024;
+/// Changesets whose root trees, or roots whose filters, one read asks for.
+const KEY_BATCH: usize = 1024;
 /// A pass runs at least this often even when nothing moved, so heads that
 /// left the window have their rows deleted.
 const FORCE_EVERY: Duration = Duration::from_secs(24 * 3600);
@@ -462,16 +464,19 @@ struct Live {
     added: usize,
 }
 
-/// A tree node as the live walk keeps it: the files first found in it and
-/// its subdirectories.
+/// A tree node as the live walk keeps it: the files and the subdirectories
+/// first found in it.
 type WalkedNode = (Box<[Hash]>, Box<[Hash]>);
 
 /// What retention keeps live, as a derived segment pass of family
 /// `content-v1` needs it (ADR 0106): every blob and tree node below a head
-/// current now or within the window, each numbered by its first place in a
-/// depth-first walk of those heads' trees (a directory, then its files, then
-/// its subdirectories), so a directory's filter and its files' rows sit in
-/// the same blocks of a segment.
+/// current now or within the window, each numbered once, so that a
+/// directory's filter and its files' rows sit in the same blocks of a
+/// segment: depth first, a directory, then its files, then its
+/// subdirectories, counting a file or subdirectory that several nodes hold
+/// only in the node where a walk of the heads' trees level by level finds it
+/// first (a head's root comes at that head's turn). The numbers are a
+/// locality key; nothing else depends on them.
 #[derive(Debug)]
 pub(crate) struct ContentLive {
     /// The newest ref log entry read before the refs were listed: a pass
@@ -542,57 +547,10 @@ impl Repo {
         seq: Option<u64>,
         all: bool,
     ) -> Result<ContentLive> {
-        let walker = self;
         let (owners, roots): (Vec<ChangesetId>, Vec<Hash>) =
-            walker.heads_and_roots(heads).await?.into_iter().unzip();
-        // Each node's subdirectories, and the files first found in it (a
-        // file under many directories, or many versions of one, is kept
-        // once: the order is a locality key, so where a shared file lands
-        // does not matter). Every list sized exactly; the files seen are
-        // dropped before the order is built, so the peak is one of them.
-        let mut nodes: HashMap<Hash, WalkedNode> = HashMap::new();
-        // Each queued node with the head whose tree reached it first (an
-        // index into `owners`), whose tree holds it.
-        let mut queued: HashMap<Hash, u32> = HashMap::new();
-        let mut seen_files: HashSet<Hash> = HashSet::new();
-        let mut level: Vec<Hash> = Vec::new();
-        for (i, r) in roots.iter().enumerate() {
-            if let std::collections::hash_map::Entry::Vacant(e) = queued.entry(*r) {
-                e.insert(i as u32);
-                level.push(*r);
-            }
-        }
-        while !level.is_empty() {
-            let mut next = Vec::new();
-            for chunk in level.chunks(TREE_BATCH) {
-                let read = walker.read_owned(chunk, &queued, &owners).await?;
-                for (tree, node) in chunk.iter().zip(read) {
-                    let owner = queued[tree];
-                    let (mut files, mut dirs) = (Vec::new(), Vec::new());
-                    for entry in node.entries.values() {
-                        match *entry {
-                            TreeEntry::Dir { tree } => dirs.push(tree),
-                            TreeEntry::File { content, .. } => {
-                                if seen_files.insert(content) {
-                                    files.push(content);
-                                }
-                            }
-                        }
-                    }
-                    for d in &dirs {
-                        if let std::collections::hash_map::Entry::Vacant(e) = queued.entry(*d) {
-                            e.insert(owner);
-                            next.push(*d);
-                        }
-                    }
-                    nodes.insert(*tree, (files.into_boxed_slice(), dirs.into_boxed_slice()));
-                }
-            }
-            level = next;
-        }
-        let total = nodes.len() + seen_files.len();
-        drop(seen_files);
-        drop(queued);
+            self.heads_and_roots(heads).await?.into_iter().unzip();
+        let mut nodes = self.walk_first_found(&roots, &owners).await?;
+        let total = nodes.values().map(|(files, _)| 1 + files.len()).sum();
         let mut order: HashMap<Hash, u32> = HashMap::with_capacity(total);
         let mut stack: Vec<Hash> = Vec::new();
         for root in roots {
@@ -616,6 +574,93 @@ impl Repo {
         drop(nodes);
         order.shrink_to_fit();
         Ok(ContentLive { seq, all, order })
+    }
+
+    /// Every tree node below `roots` (each the tree of the head at the same
+    /// place in `owners`), a level at a time.
+    async fn walk_first_found(
+        &self,
+        roots: &[Hash],
+        owners: &[ChangesetId],
+    ) -> Result<HashMap<Hash, WalkedNode>> {
+        // The files and subdirectories first found in each node: one under
+        // many directories, or many versions of one, is kept once (the
+        // order is a locality key, so where a shared one lands does not
+        // matter). Every land makes new versions of the directories above
+        // its files, so listing all a version holds would cost the window's
+        // heads times how wide those directories are. Every list sized
+        // exactly.
+        let mut nodes: HashMap<Hash, WalkedNode> = HashMap::new();
+        // Each queued node with the head whose tree reached it first (an
+        // index into `owners`), whose tree holds it.
+        let mut queued: HashMap<Hash, u32> = HashMap::new();
+        let mut seen_files: HashSet<Hash> = HashSet::new();
+        let mut level: Vec<Hash> = Vec::new();
+        for (i, r) in roots.iter().enumerate() {
+            if let Entry::Vacant(e) = queued.entry(*r) {
+                e.insert(i as u32);
+                level.push(*r);
+            }
+        }
+        while !level.is_empty() {
+            let mut next = Vec::new();
+            let mut reads = TreeReads::new(&level);
+            while let Some((chunk, read)) = self.read_batch(&mut reads, &queued, owners).await? {
+                for (tree, node) in chunk.iter().zip(read) {
+                    let owner = queued[tree];
+                    let (mut files, mut dirs) = (Vec::new(), Vec::new());
+                    for entry in node.entries.values() {
+                        match *entry {
+                            TreeEntry::Dir { tree } => {
+                                if let Entry::Vacant(e) = queued.entry(tree) {
+                                    e.insert(owner);
+                                    dirs.push(tree);
+                                }
+                            }
+                            TreeEntry::File { content, .. } => {
+                                if seen_files.insert(content) {
+                                    files.push(content);
+                                }
+                            }
+                        }
+                    }
+                    next.extend_from_slice(&dirs);
+                    nodes.insert(*tree, (files.into_boxed_slice(), dirs.into_boxed_slice()));
+                }
+            }
+            level = next;
+        }
+        Ok(nodes)
+    }
+
+    /// How many files and subdirectories the live walk of `heads` keeps
+    /// listed at once.
+    #[cfg(test)]
+    pub(crate) async fn live_walk_listed(&self, heads: &[ChangesetId]) -> Result<usize> {
+        let (owners, roots): (Vec<ChangesetId>, Vec<Hash>) =
+            self.heads_and_roots(heads).await?.into_iter().unzip();
+        let nodes = self.walk_first_found(&roots, &owners).await?;
+        Ok(nodes.values().map(|(f, d)| f.len() + d.len()).sum())
+    }
+
+    /// The next nodes of `reads` and which they are, in order, read until
+    /// they are [`BATCH`] or hold [`BATCH_ENTRIES`] entries: never more than
+    /// that and one read of [`TreeReads`]. `None` at the end.
+    pub(super) async fn read_batch<'a>(
+        &self,
+        reads: &mut TreeReads<'a>,
+        owner: &HashMap<Hash, u32>,
+        owners: &[ChangesetId],
+    ) -> Result<Option<(&'a [Hash], Vec<Arc<TreeNode>>)>> {
+        let from = reads.rest();
+        let (mut nodes, mut entries) = (Vec::new(), 0);
+        while nodes.len() < BATCH && entries < BATCH_ENTRIES {
+            let Some(trees) = reads.ask() else { break };
+            let read = self.read_owned(trees, owner, owners).await?;
+            entries += reads.found(&read);
+            nodes.extend(read);
+        }
+        Ok((!nodes.is_empty()).then(|| (&from[..nodes.len()], nodes)))
     }
 
     /// The nodes `chunk`, in order. The first read sets no changeset: an
@@ -974,7 +1019,7 @@ impl Repo {
     /// left out.
     async fn heads_and_roots(&self, ids: &[ChangesetId]) -> Result<Vec<(ChangesetId, Hash)>> {
         let mut out = Vec::new();
-        for chunk in ids.chunks(TREE_BATCH) {
+        for chunk in ids.chunks(KEY_BATCH) {
             match self.root_trees(chunk).await {
                 Ok(roots) => out.extend(chunk.iter().copied().zip(roots)),
                 Err(_) => {
@@ -1015,8 +1060,8 @@ impl Repo {
         let mut added = HashSet::new();
         while !level.is_empty() {
             let mut next = Vec::new();
-            for chunk in level.chunks(TREE_BATCH) {
-                let read = self.read_owned(chunk, &owner, &owners).await?;
+            let mut reads = TreeReads::new(&level);
+            while let Some((chunk, read)) = self.read_batch(&mut reads, &owner, &owners).await? {
                 for (at, node) in chunk.iter().zip(read) {
                     let o = owner[at];
                     for entry in node.entries.values() {
@@ -1141,8 +1186,8 @@ impl Repo {
         while !level.is_empty() {
             let mut this_level = Vec::new();
             let mut next = Vec::new();
-            for chunk in level.chunks(TREE_BATCH) {
-                let nodes = self.read_owned(chunk, &owner, &owners).await?;
+            let mut reads = TreeReads::new(&level);
+            while let Some((chunk, nodes)) = self.read_batch(&mut reads, &owner, &owners).await? {
                 let mut lacking: Vec<Hash> = chunk
                     .iter()
                     .filter(|t| missing_roots.contains(t))
@@ -1347,7 +1392,7 @@ impl Repo {
     ) -> Result<HashSet<Hash>> {
         let roots: Vec<Hash> = roots.collect::<HashSet<_>>().into_iter().collect();
         let mut missing = HashSet::new();
-        for chunk in roots.chunks(TREE_BATCH) {
+        for chunk in roots.chunks(KEY_BATCH) {
             let have = self.filters_resolve(chunk).await?;
             missing.extend(chunk.iter().zip(have).filter(|(_, h)| !h).map(|(r, _)| *r));
         }

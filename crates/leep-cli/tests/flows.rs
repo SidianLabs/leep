@@ -1804,6 +1804,25 @@ fn switching_back_names_a_commit_left_behind_for_the_ref() {
     assert_eq!(v["left_behind"]["more"], 0, "{v}");
     assert_eq!(asked(&["switch", "main"]), switch_plain);
 
+    // Made again under that name after a delete: the create is said first,
+    // before any file is written, and the commit left for the ref after
+    // the switch; `--json` has both.
+    run(&["branch", "-D", "topic"]);
+    let (out, err) = run(&["switch", "-c", "topic"]);
+    assert!(out.starts_with("Switched to branch topic at "), "{out}");
+    let created = err.find("Created branch topic on the server");
+    let left = err.find(&named);
+    assert!(
+        matches!((created, left), (Some(c), Some(l)) if c < l),
+        "{err}"
+    );
+    run(&["switch", "main"]);
+    run(&["branch", "-D", "topic"]);
+    let v = json(&["switch", "-c", "topic"]);
+    assert_eq!(v["created"], true, "{v}");
+    assert_eq!(v["left_behind"]["id"], local.to_string(), "{v}");
+    run(&["switch", "main"]);
+
     // Brought back as it says, and landed: the ref holds it.
     run(&["switch", "topic"]);
     let (out, _) = run(&["merge", &local.to_string()]);
