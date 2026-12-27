@@ -412,6 +412,91 @@ fn a_bad_batch_answer_falls_back_to_verified_single_downloads() {
     assert_eq!(read(&ctx, "a.txt"), "a\n");
 }
 
+/// Files that pack: long enough, and repetitive.
+fn packable(n: usize) -> String {
+    format!("line {n} of a file that compresses well\n").repeat(40)
+}
+
+#[test]
+fn zstd_records_are_asked_only_of_a_server_that_names_them() {
+    let mock = Mock::start();
+    let files: Vec<(String, String)> = (0..4)
+        .map(|i| (format!("f{i}.txt"), packable(i)))
+        .chain([("tiny.txt".to_string(), "t\n".to_string())])
+        .collect();
+    let seed: Vec<(&str, &str, FileKind)> = files
+        .iter()
+        .map(|(p, b)| (p.as_str(), b.as_str(), FileKind::Regular))
+        .collect();
+    mock.seed(None, &seed, &[]);
+    mock.data.lock().unwrap().batch = true;
+    // A server without the feature: never asked, as before.
+    let (wc, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let ctx = init_wc(&mock, wc.path(), cache.path(), &[]).unwrap();
+    for (p, b) in &files {
+        assert_eq!(read(&ctx, p), *b);
+    }
+    {
+        let mut d = mock.data.lock().unwrap();
+        assert!(!d.batch_encodings.is_empty());
+        assert!(
+            d.batch_encodings.iter().all(Vec::is_empty),
+            "{:?}",
+            d.batch_encodings
+        );
+        d.batch_encodings.clear();
+        d.batch_zstd = true;
+    }
+    // A server with it: asked, and the zstd records unpack to the files.
+    let (wc, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let ctx = init_wc(&mock, wc.path(), cache.path(), &[]).unwrap();
+    for (p, b) in &files {
+        assert_eq!(read(&ctx, p), *b);
+    }
+    let d = mock.data.lock().unwrap();
+    assert!(!d.batch_encodings.is_empty());
+    assert!(
+        d.batch_encodings.iter().all(|e| e == &["zstd".to_string()]),
+        "{:?}",
+        d.batch_encodings
+    );
+    assert!(d.blob_gets.is_empty(), "{:?}", d.blob_gets);
+}
+
+#[test]
+fn a_bad_zstd_record_drops_only_its_blob_which_is_fetched_raw() {
+    let mock = Mock::start();
+    let files: Vec<(String, String)> = (0..4).map(|i| (format!("f{i}.txt"), packable(i))).collect();
+    let seed: Vec<(&str, &str, FileKind)> = files
+        .iter()
+        .map(|(p, b)| (p.as_str(), b.as_str(), FileKind::Regular))
+        .collect();
+    mock.seed(None, &seed, &[]);
+    let (damaged, long) = (
+        Hash::of_blob(files[1].1.as_bytes()),
+        Hash::of_blob(files[2].1.as_bytes()),
+    );
+    {
+        let mut d = mock.data.lock().unwrap();
+        d.batch = true;
+        d.batch_zstd = true;
+        d.zstd_damaged.insert(damaged);
+        d.zstd_long.insert(long);
+    }
+    let (wc, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let ctx = init_wc(&mock, wc.path(), cache.path(), &[]).unwrap();
+    for (p, b) in &files {
+        assert_eq!(read(&ctx, p), *b);
+    }
+    let d = mock.data.lock().unwrap();
+    let got: HashSet<Hash> = d.blob_gets.iter().copied().collect();
+    assert_eq!(
+        got,
+        HashSet::from([damaged, long]),
+        "only the bad records, raw"
+    );
+}
+
 #[test]
 fn blobs_already_in_the_cache_are_never_asked_for() {
     let mock = Mock::start();

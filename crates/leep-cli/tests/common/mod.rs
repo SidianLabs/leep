@@ -234,6 +234,16 @@ pub struct Data {
     pub batch: bool,
     /// Most blobs one batch answer carries, to make the client ask again.
     pub batch_cap: Option<usize>,
+    /// With `batch`, also advertise `blob-batch-zstd` and answer a request
+    /// that names `zstd` in version 2, every blob that packs as a zstd
+    /// record (ADR 0148).
+    pub batch_zstd: bool,
+    /// The `encodings` of every batch request received.
+    pub batch_encodings: Vec<Vec<String>>,
+    /// Blobs whose zstd frame is damaged inside, its framing intact.
+    pub zstd_damaged: HashSet<Hash>,
+    /// Blobs whose zstd frame unpacks past the length its record states.
+    pub zstd_long: HashSet<Hash>,
     /// The hashes of every batch request received.
     pub batches: Vec<Vec<Hash>>,
     /// Advertise `blob-upload-batch` in `GET /v1/ready` and take `POST
@@ -2949,6 +2959,9 @@ fn features_of(d: &Data) -> Vec<String> {
     if d.batch {
         features.push(FEATURE_BLOB_BATCH.to_string());
     }
+    if d.batch && d.batch_zstd {
+        features.push(FEATURE_BLOB_BATCH_ZSTD.to_string());
+    }
     if d.upload_batch {
         features.push(FEATURE_BLOB_UPLOAD_BATCH.to_string());
     }
@@ -3007,15 +3020,37 @@ async fn blob_batch(
         return Err(err(StatusCode::NOT_FOUND, "no such route"));
     }
     d.batches.push(req.hashes.clone());
-    let mut out = leep_core::blob_batch::Encoder::new();
+    d.batch_encodings.push(req.encodings.clone());
+    let zstd = d.batch_zstd && req.encodings.iter().any(|e| e == ENCODING_ZSTD);
+    let mut out = match zstd {
+        true => leep_core::blob_batch::Encoder::with_zstd(),
+        false => leep_core::blob_batch::Encoder::new(),
+    };
     for (sent, h) in req.hashes.iter().enumerate() {
         if d.batch_cap.is_some_and(|c| sent >= c) {
             break;
         }
-        match d.blobs.get(h) {
-            None => out.missing(h),
-            Some(_) if d.corrupt.contains(h) => out.blob(h, b"definitely not the right bytes"),
-            Some(b) => out.blob(h, b),
+        let packed = d
+            .blobs
+            .get(h)
+            .filter(|_| zstd)
+            .and_then(|b| leep_core::blob_batch::pack(b));
+        match (d.blobs.get(h), packed) {
+            (None, _) => out.missing(h),
+            (Some(_), _) if d.corrupt.contains(h) => out.blob(h, b"definitely not the right bytes"),
+            (Some(b), Some(mut f)) if d.zstd_damaged.contains(h) => {
+                let mid = f.len() / 2;
+                f[mid] ^= 0xff;
+                out.zstd(h, b.len() as u64, &f)
+            }
+            (Some(b), Some(_)) if d.zstd_long.contains(h) => {
+                let mut longer = b.clone();
+                longer.extend_from_slice(b"and more");
+                let f = leep_core::blob_batch::pack(&longer).unwrap();
+                out.zstd(h, b.len() as u64, &f)
+            }
+            (Some(b), Some(f)) => out.zstd(h, b.len() as u64, &f),
+            (Some(b), None) => out.blob(h, b),
         }
     }
     Ok(out.finish())

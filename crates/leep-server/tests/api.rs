@@ -213,8 +213,58 @@ fn batch_entries(r: &Reply) -> Vec<(Hash, Option<Vec<u8>>)> {
         .map(|e| match e {
             leep_core::blob_batch::Entry::Blob(h, d) => (h, Some(d.to_vec())),
             leep_core::blob_batch::Entry::Missing(h) => (h, None),
+            leep_core::blob_batch::Entry::Zstd(h, n, f) => {
+                (h, Some(leep_core::blob_batch::unpack(f, n).unwrap()))
+            }
         })
         .collect()
+}
+
+/// An old client names no encodings and reads version 1, as before; a new
+/// one that names `zstd` gets version 2, with what packs as zstd records
+/// (ADR 0148). Names the server does not know are ignored.
+#[tokio::test]
+async fn blob_batch_packs_only_for_a_client_that_asks() {
+    use leep_core::blob_batch::{decode, Entry, VERSION, VERSION_ZSTD};
+    let c = Client::new();
+    let text = "a line that repeats\n".repeat(500);
+    let a = c.put_blob(text.as_bytes()).await;
+    let b = c.put_blob(b"short").await;
+    let ask = |encodings: &[&str]| BlobBatchRequest {
+        hashes: vec![a, b],
+        max_bytes: None,
+        encodings: encodings.iter().map(|e| e.to_string()).collect(),
+    };
+    // The body an old client sends has no `encodings` at all.
+    let old = serde_json::json!({ "hashes": [a, b] });
+    let r = c.post("/v1/blobs/batch", &old).await;
+    assert_eq!(r.body[0], VERSION);
+    assert_eq!(
+        batch_entries(&r),
+        [
+            (a, Some(text.clone().into_bytes())),
+            (b, Some(b"short".to_vec()))
+        ]
+    );
+    for unknown in [&["br"][..], &["ZSTD"]] {
+        let r = c.post("/v1/blobs/batch", &ask(unknown)).await;
+        assert_eq!(r.body[0], VERSION, "{unknown:?}");
+    }
+    let r = c.post("/v1/blobs/batch", &ask(&["br", "zstd"])).await;
+    assert_eq!(r.body[0], VERSION_ZSTD);
+    assert!(r.body.len() < text.len() / 5, "{}", r.body.len());
+    let got = decode(&r.body).unwrap();
+    assert!(matches!(got[0], Entry::Zstd(h, _, _) if h == a));
+    assert_eq!(got[1], Entry::Blob(b, b"short"));
+    assert_eq!(
+        batch_entries(&r),
+        [(a, Some(text.into_bytes())), (b, Some(b"short".to_vec()))]
+    );
+    let r = c.get("/v1/ready").await;
+    assert!(r
+        .json::<ReadyResponse>()
+        .features
+        .contains(&FEATURE_BLOB_BATCH_ZSTD.to_string()));
 }
 
 #[tokio::test]
@@ -227,6 +277,7 @@ async fn blob_batch_answers_in_order_and_marks_missing() {
         // A repeated hash is answered once.
         hashes: vec![a, absent, b, a],
         max_bytes: None,
+        encodings: vec![],
     };
     let r = c.post("/v1/blobs/batch", &req).await;
     assert_eq!(
@@ -243,6 +294,7 @@ async fn blob_batch_answers_in_order_and_marks_missing() {
             &BlobBatchRequest {
                 hashes: vec![],
                 max_bytes: None,
+                encodings: vec![],
             },
         )
         .await;
@@ -264,6 +316,7 @@ async fn blob_batch_stops_at_the_byte_budget() {
     let ask = |max_bytes| BlobBatchRequest {
         hashes: hashes.clone(),
         max_bytes,
+        encodings: vec![],
     };
     // 25 bytes hold two 10-byte blobs; the third would pass the budget.
     let got = batch_entries(&c.post("/v1/blobs/batch", &ask(Some(25))).await);
@@ -425,6 +478,7 @@ async fn blob_batch_caps_the_list() {
     let ask = |hashes: &[Hash]| BlobBatchRequest {
         hashes: hashes.to_vec(),
         max_bytes: None,
+        encodings: vec![],
     };
     let r = c.post("/v1/blobs/batch", &ask(&hashes)).await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);

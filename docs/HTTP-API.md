@@ -18,7 +18,7 @@ Blobs, changesets, and reads of the history they make.
 | PUT  | `/v1/blobs/{hash}` | raw bytes | 204; 400 unless `hash` is the body's blob hash (BLAKE3 of the raw bytes, docs/FORMATS.md, "Hashing") |
 | GET  | `/v1/blobs/{hash}` | – | raw bytes, or 404 |
 | POST | `/v1/blobs/missing` | [`MissingBlobsRequest`](#missingblobsrequest) | [`MissingBlobsResponse`](#missingblobsresponse); 400 if over `100000` hashes |
-| POST | `/v1/blobs/batch` | [`BlobBatchRequest`](#blobbatchrequest) | many blobs in one `application/octet-stream` answer, framed as docs/FORMATS.md, "Batched blob download", says: the asked blobs in order, each once, a missing one as a `missing` record, stopping before the blob that would take the answer past `max_bytes` (default and cap `8388608`) unless it is the first; 400 if over `1024` hashes; advertised as `blob-batch`; a query, so a read token may call it (ADR 0111) |
+| POST | `/v1/blobs/batch` | [`BlobBatchRequest`](#blobbatchrequest) | many blobs in one `application/octet-stream` answer, framed as docs/FORMATS.md, "Batched blob download", says: the asked blobs in order, each once, a missing one as a `missing` record, stopping before the blob that would take the answer past `max_bytes` (default and cap `8388608`) unless it is the first; 400 if over `1024` hashes; advertised as `blob-batch`; with `encodings: ["zstd"]`, a version 2 answer whose blobs may come as zstd frames, advertised as `blob-batch-zstd` (ADR 0148); a query, so a read token may call it (ADR 0111) |
 | POST | `/v1/blobs/upload` | many blobs in one `application/octet-stream` body, framed as docs/FORMATS.md, "Batched blob upload", says: at most `1024` blob records, each hash once, the body at most `8388608` (and `--max-blob-bytes`) | [`BlobUploadResponse`](#blobuploadresponse); 400 (nothing stored) if the framing is bad, a record is not a blob, a hash is repeated or a blob's bytes do not hash to its hash; 413 if the body is over the cap; 200 means every blob is stored and claimed as a `PUT` stores and claims it; advertised as `blob-upload-batch`; a write (ADR 0134) |
 | POST | `/v1/changesets?squash_of=T` | [`Changeset`](#changeset) | [`CreateChangesetResponse`](#createchangesetresponse) (with `notices` for the creator's session, ADR 0096). `squash_of` (optional, [`CreateChangesetQuery`](#createchangesetquery)) claims the changeset is a squash of `T`: one parent P, `T`'s tree, P in `T`'s history. A claim that fails, or whose list of held changesets would pass `1000`, is 400 and stores nothing; one that holds is kept in a `squash-of-v1` row written only if this write inserts the changeset, and named in `squash_of` (ADR 0129) |
 | GET  | `/v1/changesets/{id}` | – | [`ChangesetInfo`](#changesetinfo) (`id` may also be a revision as for `/v1/resolve/{rev}`, with `/` sent as `%2F`; the answer then carries `leep-resolved`; ADR 0082) |
@@ -612,6 +612,12 @@ pub struct BlobBatchRequest {
     /// smaller of this and [`MAX_BLOB_BATCH_BYTES`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_bytes: Option<u64>,
+    /// Record encodings the client reads besides raw, such as
+    /// [`ENCODING_ZSTD`] (ADR 0148). A client names them only to a server
+    /// that names [`FEATURE_BLOB_BATCH_ZSTD`]; a server ignores names it does
+    /// not know and answers version 1 unless it uses one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub encodings: Vec<String>,
 }
 ```
 

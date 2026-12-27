@@ -1471,16 +1471,22 @@ impl Client {
     /// One `POST /v1/blobs/batch` (ADR 0111), its answer framed as
     /// [`leep_core::blob_batch`] says and handed to `chunk` as it comes,
     /// not yet verified. Only for a server whose features name
-    /// [`FEATURE_BLOB_BATCH`].
+    /// [`FEATURE_BLOB_BATCH`]; `zstd` asks for zstd records (ADR 0148), only
+    /// of a server that names [`leep_core::api::FEATURE_BLOB_BATCH_ZSTD`].
     pub fn get_blobs(
         &self,
         hashes: &[Hash],
         max_bytes: Option<u64>,
+        zstd: bool,
         chunk: &mut dyn FnMut(&[u8]) -> Result<()>,
     ) -> Result<()> {
         let req = BlobBatchRequest {
             hashes: hashes.to_vec(),
             max_bytes,
+            encodings: match zstd {
+                true => vec![leep_core::api::ENCODING_ZSTD.to_string()],
+                false => Vec::new(),
+            },
         };
         self.download(
             self.http.post(self.url("/v1/blobs/batch")).json(&req),

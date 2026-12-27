@@ -12,7 +12,7 @@
 //! | PUT  | `/v1/blobs/{hash}` | raw bytes | 204; 400 unless `hash` is the body's blob hash (BLAKE3 of the raw bytes, docs/FORMATS.md, "Hashing") |
 //! | GET  | `/v1/blobs/{hash}` | – | raw bytes, or 404 |
 //! | POST | `/v1/blobs/missing` | [`MissingBlobsRequest`] | [`MissingBlobsResponse`]; 400 if over [`MAX_MISSING_BLOBS`] hashes |
-//! | POST | `/v1/blobs/batch` | [`BlobBatchRequest`] | many blobs in one `application/octet-stream` answer, framed as docs/FORMATS.md, "Batched blob download", says: the asked blobs in order, each once, a missing one as a `missing` record, stopping before the blob that would take the answer past `max_bytes` (default and cap [`MAX_BLOB_BATCH_BYTES`]) unless it is the first; 400 if over [`MAX_BLOB_BATCH`] hashes; advertised as [`FEATURE_BLOB_BATCH`]; a query, so a read token may call it (ADR 0111) |
+//! | POST | `/v1/blobs/batch` | [`BlobBatchRequest`] | many blobs in one `application/octet-stream` answer, framed as docs/FORMATS.md, "Batched blob download", says: the asked blobs in order, each once, a missing one as a `missing` record, stopping before the blob that would take the answer past `max_bytes` (default and cap [`MAX_BLOB_BATCH_BYTES`]) unless it is the first; 400 if over [`MAX_BLOB_BATCH`] hashes; advertised as [`FEATURE_BLOB_BATCH`]; with `encodings: ["zstd"]`, a version 2 answer whose blobs may come as zstd frames, advertised as [`FEATURE_BLOB_BATCH_ZSTD`] (ADR 0148); a query, so a read token may call it (ADR 0111) |
 //! | POST | `/v1/blobs/upload` | many blobs in one `application/octet-stream` body, framed as docs/FORMATS.md, "Batched blob upload", says: at most [`MAX_BLOB_UPLOAD_BATCH`] blob records, each hash once, the body at most [`MAX_BLOB_UPLOAD_BATCH_BYTES`] (and `--max-blob-bytes`) | [`BlobUploadResponse`]; 400 (nothing stored) if the framing is bad, a record is not a blob, a hash is repeated or a blob's bytes do not hash to its hash; 413 if the body is over the cap; 200 means every blob is stored and claimed as a `PUT` stores and claims it; advertised as [`FEATURE_BLOB_UPLOAD_BATCH`]; a write (ADR 0134) |
 //! | POST | `/v1/changesets?squash_of=T` | [`Changeset`] | [`CreateChangesetResponse`] (with `notices` for the creator's session, ADR 0096). `squash_of` (optional, [`CreateChangesetQuery`]) claims the changeset is a squash of `T`: one parent P, `T`'s tree, P in `T`'s history. A claim that fails, or whose list of held changesets would pass [`crate::squash_of::MAX_SQUASH_HOLDS`], is 400 and stores nothing; one that holds is kept in a `squash-of-v1` row written only if this write inserts the changeset, and named in `squash_of` (ADR 0129) |
 //! | GET  | `/v1/changesets/{id}` | – | [`ChangesetInfo`] (`id` may also be a revision as for `/v1/resolve/{rev}`, with `/` sent as `%2F`; the answer then carries [`RESOLVED_HEADER`]; ADR 0082) |
@@ -886,6 +886,12 @@ pub const FEATURE_LAND_CLEAN_BLOBS: &str = "land-clean-blobs";
 /// and fetches blob by blob from any other.
 pub const FEATURE_BLOB_BATCH: &str = "blob-batch";
 
+/// In [`ReadyResponse::features`]: `POST /v1/blobs/batch` reads
+/// [`BlobBatchRequest::encodings`] and may answer [`ENCODING_ZSTD`] records
+/// (ADR 0148). A client names the encoding only to a server that names
+/// this, so an older server is never asked.
+pub const FEATURE_BLOB_BATCH_ZSTD: &str = "blob-batch-zstd";
+
 /// In [`ReadyResponse::features`]: the server answers `POST
 /// /v1/blobs/upload` (ADR 0134). A client sends batches only to a server
 /// that names it, and one `PUT` per blob to any other.
@@ -966,7 +972,17 @@ pub struct BlobBatchRequest {
     /// smaller of this and [`MAX_BLOB_BATCH_BYTES`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_bytes: Option<u64>,
+    /// Record encodings the client reads besides raw, such as
+    /// [`ENCODING_ZSTD`] (ADR 0148). A client names them only to a server
+    /// that names [`FEATURE_BLOB_BATCH_ZSTD`]; a server ignores names it does
+    /// not know and answers version 1 unless it uses one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub encodings: Vec<String>,
 }
+
+/// In [`BlobBatchRequest::encodings`]: blobs may come as zstd frames, in a
+/// version 2 answer ([`crate::blob_batch::VERSION_ZSTD`], ADR 0148).
+pub const ENCODING_ZSTD: &str = "zstd";
 
 /// Most blob records one `POST /v1/blobs/upload` body may hold (ADR 0134).
 pub const MAX_BLOB_UPLOAD_BATCH: usize = 1024;
@@ -3544,6 +3560,33 @@ mod tests {
         }
     }
     use super::*;
+
+    /// An old client's body has no `encodings`, and a new client leaves it
+    /// out when it names none (ADR 0148).
+    #[test]
+    fn blob_batch_request_encodings_are_optional() {
+        let h = crate::Hash([1; 32]);
+        let old: BlobBatchRequest =
+            serde_json::from_value(serde_json::json!({ "hashes": [h] })).unwrap();
+        assert!(old.encodings.is_empty());
+        let none = BlobBatchRequest {
+            hashes: vec![h],
+            max_bytes: None,
+            encodings: vec![],
+        };
+        assert_eq!(
+            serde_json::to_value(&none).unwrap(),
+            serde_json::json!({ "hashes": [h] })
+        );
+        let zstd = BlobBatchRequest {
+            encodings: vec![ENCODING_ZSTD.into()],
+            ..none
+        };
+        assert_eq!(
+            serde_json::to_value(&zstd).unwrap(),
+            serde_json::json!({ "hashes": [h], "encodings": ["zstd"] })
+        );
+    }
 
     #[test]
     fn which_notices_stop_a_land() {
