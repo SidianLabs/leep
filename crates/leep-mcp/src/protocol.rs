@@ -82,6 +82,8 @@ pub struct Server {
     /// The notices addressed to the agent (review requests, notes) shown
     /// so far, so each is said once (ADR 0096 amendment).
     pub(crate) addressed: Mutex<leep_cli::notices::Memory>,
+    /// How much a conflict report returns.
+    pub(crate) report_limits: tools::ReportLimits,
 }
 
 impl Server {
@@ -114,6 +116,7 @@ impl Server {
             notice_poll: Mutex::default(),
             position: Mutex::default(),
             addressed: Mutex::default(),
+            report_limits: tools::ReportLimits::default(),
         }
     }
 
@@ -122,6 +125,14 @@ impl Server {
     #[doc(hidden)]
     pub fn with_clock(mut self, clock: impl Fn() -> i64 + Send + Sync + 'static) -> Self {
         self.clock = Box::new(clock);
+        self
+    }
+
+    /// Bound conflict reports by `limits` instead of the defaults (tests:
+    /// a report cut at a few paths).
+    #[doc(hidden)]
+    pub fn with_report_limits(mut self, limits: tools::ReportLimits) -> Self {
+        self.report_limits = limits;
         self
     }
 
