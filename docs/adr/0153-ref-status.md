@@ -58,6 +58,7 @@ ref's content at every path the ref changed.
   change has just landed can still read as open. The requests are read
   once, under the time limit, and not at all for no refs; when the read
   fails or is cut, `requests_read` is false and no ref names a request.
+  A failed read leaves `complete` true; a cut one makes it false.
 - **Copy rows are read once.** Every ref's look for a landed copy scans the
   target's line; the rows read are kept for the whole request, as a batch
   land keeps them, so 256 refs do not read the line 256 times.
@@ -74,7 +75,13 @@ ref's content at every path the ref changed.
   can ask again for exactly those; `complete` false with no entry cut
   means the review requests were cut. Nothing is guessed under the limit.
   `complete` says only that nothing was cut by time: a comparison skipped
-  for too many paths says so in its ref's `why`.
+  for too many paths says so in its ref's `why`, and a failed read of the
+  requests only makes `requests_read` false. A client reads both: where
+  entries were cut too, it cannot tell a cut read of the requests from a
+  failed one.
+- **`revert` over `state`.** A state with `revert` set was undone since;
+  an `ancestor` stays `ancestor` then, so a client that reads `state`
+  alone would take it for landed.
 - **Errors stay in the log.** A read that fails for one ref answers
   `not_known` with a fixed text; the error itself, which may name a
   database or a path, goes to the server log with the ref's name.

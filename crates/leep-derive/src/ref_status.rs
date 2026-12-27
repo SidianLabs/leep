@@ -41,7 +41,9 @@ struct Open {
 /// What one call reads once for all its refs.
 struct Shared {
     head: ChangesetId,
-    recent: Option<RecentLog>,
+    /// Read once: a failed read is kept too, so later refs do not read the
+    /// log again only to fail again.
+    recent: Option<std::result::Result<RecentLog, String>>,
     requests: HashMap<ChangesetId, ReviewRequest>,
     /// The target line's copy rows read so far: each ref's look for a
     /// landed copy scans the same line, so it reads them once, as a batch
@@ -328,12 +330,17 @@ impl Repo {
         Ok((with_ahead(held), own, Some(fork)))
     }
 
-    /// The target head's recent log, read once per request.
+    /// The target head's recent log, read once per request, whether the
+    /// read succeeds or fails. A read the time limit cuts is not kept.
     async fn recent<'s>(&self, shared: &'s mut Shared) -> Result<&'s RecentLog> {
         if shared.recent.is_none() {
-            shared.recent = Some(self.recent_log(shared.head).await?);
+            let read = self.recent_log(shared.head).await;
+            shared.recent = Some(read.map_err(|e| e.to_string()));
         }
-        Ok(shared.recent.as_ref().expect("just read"))
+        match shared.recent.as_ref().expect("just read") {
+            Ok(log) => Ok(log),
+            Err(e) => Err(Error::Storage(format!("the target's recent log: {e}"))),
+        }
     }
 
     /// The ref's own commits, newest first: its first-parent line from `tip`

@@ -1703,9 +1703,14 @@ looked up (that needs write access) and the output says so. A state a newer
 server sends that this `leep` does not know is shown as `open`, never as
 landed. `--json` prints `{target, head, complete, copies_looked_up,
 requests_read, branches, notes}`, each branch as the server answered it
-(`POST /v1/ref-status`, [ADR 0153](adr/0153-ref-status.md)); `complete`
-is true only when no branch is left cut and the review requests were read
-in time. The command asks in pages of 256 branches; if a page fails, or an
+(`POST /v1/ref-status`, [ADR 0153](adr/0153-ref-status.md)). `complete`
+says only that the time limit cut nothing: no branch is left cut, and no
+page's review requests were cut. `requests_read` says whether the requests
+were read; a failed read makes it false and leaves `complete` true, so read
+both. Where a page was cut and its requests not read, the answer cannot
+tell a cut read from a failed one, and `complete` stays false. A `revert`
+set on a branch means its work was undone since, whatever its `state`
+(an `ancestor` stays `ancestor`). The command asks in pages of 256 branches; if a page fails, or an
 answer does not hold one entry per branch asked, it fails and nothing is
 listed. A server without that endpoint is too old: the command says so,
 lists nothing, exits 1 and names `leep branch -d NAME`.

@@ -317,11 +317,15 @@ fn against_fake(
 }
 
 fn answer(head: &str, complete: bool, refs: &[String]) -> (u16, String) {
+    answer_read(head, complete, true, refs)
+}
+
+fn answer_read(head: &str, complete: bool, read: bool, refs: &[String]) -> (u16, String) {
     (
         200,
         format!(
             r#"{{"target":"main","head":"{head}","complete":{complete},
-            "copies_looked_up":true,"requests_read":true,"refs":[{}]}}"#,
+            "copies_looked_up":true,"requests_read":{read},"refs":[{}]}}"#,
             refs.join(",")
         ),
     )
@@ -457,4 +461,27 @@ fn an_answer_with_other_entries_is_a_server_error() {
     });
     assert!(!out.status.success(), "{}", stdout(&out));
     assert!(stdout(&out).is_empty());
+}
+
+/// A page whose requests were cut, and which had a cut entry too, stays
+/// not complete after the second ask answers that entry in full: its
+/// other branches' requests were never read.
+#[test]
+fn cut_requests_are_not_forgotten_beside_a_cut_entry() {
+    let (out, posts) = against_fake(&["--json"], |n, _, head| match n {
+        0 => answer_read(
+            head,
+            false,
+            false,
+            &[not_checked("review/a"), open("review/b", head)],
+        ),
+        _ => answer(head, true, &[open("review/a", head)]),
+    });
+    assert_ok(&out, "branch --status --json, requests cut");
+    assert_eq!(posts.len(), 2, "{posts:?}");
+    assert_eq!(names(&posts[1]), ["review/a"]);
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["complete"], false, "{v}");
+    assert_eq!(v["requests_read"], false, "{v}");
+    assert_eq!(of_list(&v, "review/a")["held"]["state"], "not_known");
 }

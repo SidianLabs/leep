@@ -3361,10 +3361,12 @@ pub struct RefStatusResponse {
     /// The target's head the answers were read at.
     pub head: ChangesetId,
     pub refs: Vec<RefStatus>,
-    /// Nothing was cut by the time limit: the review requests were read,
-    /// every ref was checked, and every file comparison due was tried. A comparison skipped for too many
-    /// paths, or one a read failed for, says so in its ref's `why` and
-    /// leaves this true.
+    /// Nothing was cut by the time limit: every ref was checked, every file
+    /// comparison due was tried, and the read of the review requests was
+    /// not cut. A read that failed leaves this true: a comparison skipped
+    /// for too many paths or a failed read says so in its ref's `why`, and
+    /// a failed read of the requests only makes `requests_read` false. So
+    /// read `requests_read` as well.
     pub complete: bool,
     /// Landed copies were looked for: only for a caller that may call
     /// `POST /v1/landed-copies`, which needs write access.
@@ -3401,12 +3403,17 @@ pub struct RefStatus {
     pub cut: bool,
 }
 
-/// How the target holds a ref. Only `ancestor`, `squash` and `copies` say
-/// it landed whole; `not_known` says nothing shows that it did.
+/// How the target holds a ref. Only `ancestor`, `squash` and `copies`
+/// without [`Held::revert`] say it landed whole and stands: a state with
+/// `revert` set was undone since. An `ancestor` stays `ancestor` then, so
+/// a client must read `revert` as well as `state`. `not_known` says
+/// nothing shows that it landed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HeldState {
-    /// The tip is in the target's history.
+    /// The tip is in the target's history. With [`Held::revert`] set, a
+    /// revert of the tip stands since: it was undone, not landed. Only a
+    /// revert of the tip itself is looked for.
     Ancestor,
     /// A squash in the target holds the tip, and no revert since marked
     /// with `leep.revert_of` undoes it. An undo made by hand is not seen.
@@ -3434,6 +3441,8 @@ pub struct Held {
     pub base: Option<ChangesetId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub copy: Option<ChangesetId>,
+    /// A revert in the target, since, of what held the ref: whatever the
+    /// state, the ref's work was undone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revert: Option<ChangesetId>,
     /// The ref's own commits: those on its first-parent line above the

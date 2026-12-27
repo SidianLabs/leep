@@ -1,7 +1,7 @@
 //! `POST /v1/ref-status` (ADR 0153): each held state, each edge case the
 //! ADR defines, and the time limit.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,6 +12,7 @@ use leep_core::memory::{MemoryBlobStore, MemoryMetaStore};
 use leep_core::{Changeset, ChangesetId, Error, FileChange, FileKind, RepoPath};
 use tokio::time::Instant;
 
+use super::Shared;
 use crate::{RefStatusAsk, Repo};
 
 fn repo() -> Repo {
@@ -493,4 +494,49 @@ async fn a_comparison_the_limit_cuts_marks_its_entry() {
         .contains("not compared within the time limit"));
     let text = serde_json::to_value(&got.refs[0]).unwrap();
     assert!(text.get("cut").is_none(), "left out when false: {text}");
+}
+
+/// A limit, not a wish: for an ancestor only a revert of the tip itself
+/// is looked for (as `branch -d` does). A revert of an earlier commit of
+/// the branch is not seen, and the branch still reads as an ancestor with
+/// no revert. Should that change, change ADR 0153 and docs/CLI.md too.
+#[tokio::test]
+async fn a_revert_of_an_earlier_commit_of_an_ancestor_is_not_seen() {
+    let w = world().await;
+    let head = w.r.meta().get_ref("main").await.unwrap().unwrap();
+    let x1 = commit(&w.r, &[head], &[("x1", "x1\n")]).await;
+    let x2 = commit(&w.r, &[x1], &[("x2", "x2\n")]).await;
+    let tip = landed(&w.r, x2).await;
+    set(&w.r, "x", tip).await;
+    let undo = revert(&w.r, x1, "x1").await;
+    assert_ne!(undo, tip);
+    let got = one(&w.r, "x").await;
+    assert_eq!(got.held.state, HeldState::Ancestor, "{got:?}");
+    assert_eq!((got.held.revert, got.held.why), (None, None), "not seen");
+}
+
+/// A failed read of the target's recent log is kept for the request: the
+/// next ref that needs it is answered from the failure, not read again.
+#[tokio::test]
+async fn a_failed_recent_log_read_is_not_tried_again() {
+    use leep_testkit::{Fault, Op};
+    let (r, plan) = faulty();
+    let base = commit(&r, &[], &[("a", "a\n")]).await;
+    let head = commit(&r, &[base], &[("m", "m\n")]).await;
+    set(&r, "main", head).await;
+    let mut shared = Shared {
+        head,
+        recent: None,
+        requests: HashMap::new(),
+        origins: Default::default(),
+    };
+    plan.rate(Op::META, 1000, Fault::Fail);
+    assert!(r.recent(&mut shared).await.is_err());
+    plan.clear();
+    let calls =
+        |plan: &leep_testkit::FaultPlan| Op::META.iter().map(|o| plan.calls(*o)).sum::<u64>();
+    let before = calls(&plan);
+    let again = r.recent(&mut shared).await;
+    assert!(again.is_err(), "the failure is kept");
+    assert_eq!(calls(&plan), before, "and nothing is read again");
 }

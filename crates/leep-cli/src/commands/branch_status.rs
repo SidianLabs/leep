@@ -71,8 +71,10 @@ struct Answer {
     complete: bool,
     copies_looked_up: bool,
     requests_read: bool,
-    /// A page whose review requests the time limit cut: `complete` false
-    /// with no entry cut.
+    /// A page whose review requests the time limit may have cut: not
+    /// complete and the requests not read. The answer cannot tell a cut
+    /// read from a failed one there, so it counts as cut. Its rows that
+    /// are not asked again never have their requests read, so it stays.
     requests_cut: bool,
     rows: Vec<Row>,
     /// Said under the summary, such as why a second ask failed.
@@ -209,12 +211,10 @@ fn ask(ctx: &Ctx, target: &str, names: &[String]) -> Result<Answer> {
                 page.len()
             )));
         }
-        let mut page_cut = false;
         for (raw, name) in refs.into_iter().zip(page) {
             let status: Option<RefStatus> = serde_json::from_value(raw.clone()).ok();
             let cut = raw.get("cut").and_then(|c| c.as_bool()).unwrap_or(false)
                 || status.as_ref().map(|s| s.held.state) == Some(HeldState::NotChecked);
-            page_cut |= cut;
             out.rows.push(Row {
                 name: name.clone(),
                 status,
@@ -222,7 +222,8 @@ fn ask(ctx: &Ctx, target: &str, names: &[String]) -> Result<Answer> {
                 cut,
             });
         }
-        if !flag("complete") && !page_cut {
+        // Whether or not the same page had a cut entry.
+        if !flag("complete") && !flag("requests_read") {
             out.requests_cut = true;
         }
     }
