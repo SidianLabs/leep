@@ -114,6 +114,8 @@ fn insert_sql(p: &dyn Fn(usize) -> String) -> String {
 
 pub struct SqliteIdentityStore {
     pub(crate) pool: SqlitePool,
+    /// The meta store's turns at the write lock.
+    pub(crate) writer: std::sync::Arc<crate::sqlite_writer::Writer>,
 }
 
 pub struct PgIdentityStore {
@@ -174,6 +176,7 @@ impl IdentityStore for SqliteIdentityStore {
         check_new(new)?;
         let i = &new.identity;
         // BEGIN IMMEDIATE: the count and the insert see no other writer.
+        let _turn = self.writer.turn().await?;
         let mut conn = self.pool.acquire().await.map_err(storage)?;
         sqlx::query("BEGIN IMMEDIATE")
             .execute(&mut *conn)
@@ -265,6 +268,7 @@ impl IdentityStore for SqliteIdentityStore {
 
     async fn revoke_identity(&self, name: &str, by: &str, at: i64) -> Result<Vec<String>> {
         let (lo, hi) = below(name);
+        let _turn = self.writer.turn().await?;
         let mut names: Vec<String> = sqlx::query_scalar(
             "UPDATE agent_identities SET revoked = ?, revoked_by = ? \
              WHERE revoked IS NULL AND (name = ? OR (name >= ? AND name < ?)) \
