@@ -11,6 +11,7 @@ pub mod auto_compact;
 pub mod background_repack;
 pub mod backup;
 mod blob_batch;
+pub use blob_batch::{set_frame_cache_bytes, DEFAULT_FRAME_CACHE_BYTES};
 pub mod checks;
 pub mod conn;
 mod context;
@@ -1073,7 +1074,8 @@ async fn blob_batch(State(repo): S, body: Bytes) -> ApiResult<Response> {
         .iter()
         .any(|e| e == leep_core::api::ENCODING_ZSTD);
     let packers = zstd.then(blob_batch::packers);
-    let answer = blob_batch::answer(&repo, &hashes, budget, packers).await?;
+    let frames = packers.and(blob_batch::frames());
+    let answer = blob_batch::answer(&repo, &hashes, budget, packers, frames).await?;
     Ok(octet_stream(Bytes::from(answer), []))
 }
 

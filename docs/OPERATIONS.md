@@ -304,6 +304,10 @@ measured until the response head is ready, not until the body is streamed.
 | `leep_blob_cache_misses_total` | counter | none | Blob reads that went to the durable store. |
 | `leep_blob_cache_bytes` | gauge | none | Bytes held in the cache. |
 | `leep_blob_cache_entries` | gauge | none | Blobs held in the cache. |
+| `leep_batch_frame_cache_hits_total` | counter | none | Blobs of `POST /v1/blobs/batch` answers whose zstd frame (or that they stay raw) the frame cache knew (ADR 0148): no compression, no permit. |
+| `leep_batch_frame_cache_misses_total` | counter | none | Blobs it did not know, compressed if a permit was free. Misses that stay high while the same tree is cloned again mean `--batch-frame-cache-bytes` is smaller than the trees cloned within 5 minutes of each other pack to. |
+| `leep_batch_frame_cache_bytes` | gauge | none | Bytes the frame cache holds, entries' keys and slots included, at most `--batch-frame-cache-bytes`. |
+| `leep_batch_frame_cache_entries` | gauge | none | Blobs it holds a frame, or a stays-raw mark, for. |
 | `leep_derive_cache_bytes` | gauge | `cache` | Bytes each in-memory cache of derived data holds, as the cache counts them (`--derive-cache-bytes`). Set every 10 s. `ancestry` and `new-skiplists` are bounded by entries and estimated at a fixed size per entry. |
 | `leep_derive_cache_entries` | gauge | `cache` | Entries each of those caches holds. |
 | `leep_derive_cache_limit_bytes` | gauge | `cache` | What each may hold. The byte-bounded ones add up to `--derive-cache-bytes`; `ancestry` and `new-skiplists` come on top. A cache at its limit is full, not leaking. |
@@ -601,6 +605,7 @@ Commits whose new small files fit under the cap still batch; larger ones lose
 batching on such a server.
 
 - Memory: plan for `--cache-bytes` plus `--derive-cache-bytes` plus
+  1.35 times `--batch-frame-cache-bytes` plus
   `--max-inflight-bytes` plus a few hundred MB, and set the budget to fit the
   container. [Memory per process](#memory-per-process) has the parts. With 1 GiB of budget, four maximum-size uploads run at once; real
   uploads are mostly a few KB, so thousands do.
@@ -2554,6 +2559,7 @@ apply to the server and to its tools (`verify`, `repair`, `upgrade-index`,
 | `--meta-index-pool-size` / `LEEP_META_INDEX_POOL_SIZE` | a sixteenth of `--meta-pool-size`, at least 4 | Further Postgres connections reserved for the index warmer (ADR 0073), opened on first use (only by a server that warms). `0` reserves none. SQLite ignores it. |
 | `--meta-pool-min` / `LEEP_META_POOL_MIN` | 4 | The server's warm floor (ADR 0084): connections opened at startup and kept open, this many of `--meta-pool-size` and of the land reserve and one each of the index and lease pools (10 at the default). `0` opens every connection on first use. Server only: commands (`gc`, `repack`, `migrate`, `backup`, ...) always open lazily. SQLite ignores it. |
 | `--derive-cache-bytes` / `LEEP_DERIVE_CACHE_BYTES` | 490733568 (468 MiB) | The in-memory caches of derived indexes: path-history nodes, parts and roots (148 MiB), tree nodes (32 MiB), nodes of unstored trees derived on read (16 MiB, ADR 0069), search's directory filters (64 MiB), skiplists read by blame and filtered logs (32 MiB), the filtered-log caches (128 MiB), and derived segments' decompressed blocks (16 MiB) and data blobs (32 MiB, ADR 0104). The ancestry and skiplist caches are bounded by entries, about 145 MB together by default, and scale by the same factor. |
+| `--batch-frame-cache-bytes` / `LEEP_BATCH_FRAME_CACHE_BYTES` | 134217728 (128 MiB) | The zstd frames of blobs that `POST /v1/blobs/batch` answers packed (ADR 0148), so clones after the first are not compressed again; clones that start at the same moment may each compress. Least recently used first; an entry used in the last 5 minutes is never pushed out, so a tree that packs to more than this keeps the part it holds useful instead of each clone evicting what the next reads first. The limit of that rule: while one tree that fills the cache is cloned at least every 5 minutes, another tree gets no room, and `leep_batch_frame_cache_misses_total` keeps rising; raise this. A frame over an eighth of it is not kept. `0` turns it off. |
 | `--malloc-trim-bytes` / `LEEP_MALLOC_TRIM_BYTES` | 67108864 (64 MiB) | Linux with glibc: give freed memory back to the kernel once more than this is resident and not in use, looked at every 10 s. `0` leaves it to malloc. See [Malloc arenas](#malloc-arenas). |
 
 `--cache-bytes` (256 MiB) is separate: it caches blobs.
@@ -2570,6 +2576,7 @@ in brackets shows each part.
 | Ancestry and skiplist caches (`ancestry`, `new-skiplists`) | entries, scaled with `--derive-cache-bytes` | about 117 MB and 26 MB |
 | Origins of unstored trees (ADR 0069) | entries, scaled the same way | a few MB |
 | Blob cache (`leep_blob_cache_bytes`) | `--cache-bytes`, which bounds what it keeps alive: it holds copies, never slices of a batch upload's body (ADR 0134) | 256 MiB |
+| Batch frame cache (`leep_batch_frame_cache_bytes`) | `--batch-frame-cache-bytes`, entries' keys and slots included (ADR 0148); a full cache measured up to 1.35 times this resident | 128 MiB (about 170 MB resident when full) |
 | Decoded pack objects (`leep_pack_cache_bytes`) | fixed | 64 MiB |
 | Land fast path (ADR 0066), per ref this process leads | 4096 tips, 2^20 paths and directories | small unless a ref writes many distinct paths |
 | Repack's base objects | while a repack runs | up to 256 MiB |
@@ -2581,13 +2588,15 @@ in brackets shows each part.
 The caches fill over hours: the ancestry cache holds 2^19 changesets, and
 the byte-bounded caches fill as reads reach older history. A process that
 has run a day at the defaults with no large uploads in flight sits at 0.9
-to 1.2 GB resident. The indexes grow with the repository, not with time;
+to 1.2 GB resident, and up to about 170 MB more once clones fill the batch
+frame cache (1.05 to 1.4 GB). The indexes grow with the repository, not with time;
 a compaction or repack does not shrink them, because it keeps the same
 rows and objects. Only expiry and GC remove rows.
 
 On a host with many small repositories, one process each, size the caches
 to the repositories, not to the defaults: `--derive-cache-bytes 67108864`
-and `--cache-bytes 33554432` bring the bounded parts to about 160 MB, and
+and `--cache-bytes 33554432` and `--batch-frame-cache-bytes 16777216` bring
+the bounded parts to about 180 MB, and
 the ancestry and skiplist caches shrink with the first. Lower
 `--max-inflight-bytes` to what the host can spare for uploads.
 `leep_derive_cache_bytes` against `leep_derive_cache_limit_bytes` shows

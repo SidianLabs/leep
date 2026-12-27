@@ -101,6 +101,16 @@ struct Args {
     /// In-memory blob cache size in bytes; 0 disables it.
     #[arg(long, default_value_t = 256 * 1024 * 1024)]
     cache_bytes: usize,
+    /// Bytes of zstd frames kept in memory for blob batches (ADR 0148), so
+    /// clones after the first are not compressed again. Least recently
+    /// used first, but entries used in the last 5 minutes stay; a frame
+    /// over an eighth of it is not kept. 0 turns it off.
+    #[arg(
+        long,
+        env = "LEEP_BATCH_FRAME_CACHE_BYTES",
+        default_value_t = leep_server::DEFAULT_FRAME_CACHE_BYTES
+    )]
+    batch_frame_cache_bytes: usize,
     /// Most connections this process opens to a Postgres metadata store
     /// (SQLite ignores it). Every server and tool has its own pool, so keep
     /// their sum under the database's max_connections.
@@ -2845,6 +2855,7 @@ async fn run() -> anyhow::Result<()> {
     ensure_local_dirs(&args.meta, &args.blobs)?;
 
     let (mut blobs, pack_store) = open_server_blobs(&args)?;
+    leep_server::set_frame_cache_bytes(args.batch_frame_cache_bytes);
     if args.cache_bytes > 0 {
         blobs =
             Arc::new(CachedBlobStore::new(ArcBlobs(blobs), args.cache_bytes)) as Arc<dyn BlobStore>;
