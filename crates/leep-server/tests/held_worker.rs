@@ -150,15 +150,16 @@ fn a_held_worker_is_one_warning_and_short_polls_or_parked_workers_none() {
         assert!(quiet, "{:#?}", log.holds());
 
         let lateness_before = prom.render();
-        // One worker held 1.5 s while the others run light polls, which
-        // leave the watch thread a CPU. A stop of the whole process during
-        // it shortens the hold: one more try.
+        // One worker held 2 s while the others run light polls, which
+        // leave the watch thread a CPU; 1.2 s is wanted, so a late first or
+        // last sample does not decide it. A stop of the whole process
+        // during it shortens the hold: one more try.
         let before = log.holds().len();
         for _ in 0..2 {
-            let until = Instant::now() + Duration::from_millis(2_500);
+            let until = Instant::now() + Duration::from_millis(3_000);
             let mut tasks = light_polls(until);
             tokio::time::sleep(Duration::from_millis(200)).await;
-            tasks.push(tokio::spawn(async { spin(Duration::from_millis(1_500)) }));
+            tasks.push(tokio::spawn(async { spin(Duration::from_millis(2_000)) }));
             for t in tasks {
                 t.await.unwrap();
             }
