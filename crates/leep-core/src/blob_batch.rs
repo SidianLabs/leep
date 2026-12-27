@@ -406,11 +406,37 @@ pub fn decode_upload(bytes: &[u8], max_records: usize) -> Result<Vec<(Hash, &[u8
 /// as it is: shorter than [`ZSTD_MIN_LEN`], or a frame that saves less than
 /// a twentieth (already compressed data, mostly).
 pub fn pack(data: &[u8]) -> Option<Vec<u8>> {
-    if data.len() < ZSTD_MIN_LEN {
-        return None;
+    Packer::new()?.pack(data).map(<[u8]>::to_vec)
+}
+
+/// [`pack`] for many blobs: one zstd context, and one scratch buffer of the
+/// largest bound, so a frame kept afterwards can be copied out at its exact
+/// size instead of keeping an allocation sized for the raw blob.
+pub struct Packer {
+    zstd: zstd::bulk::Compressor<'static>,
+    scratch: Vec<u8>,
+}
+
+impl Packer {
+    pub fn new() -> Option<Self> {
+        let zstd = zstd::bulk::Compressor::new(ZSTD_LEVEL).ok()?;
+        Some(Packer {
+            zstd,
+            scratch: Vec::new(),
+        })
     }
-    let frame = zstd::bulk::compress(data, ZSTD_LEVEL).ok()?;
-    (frame.len() < data.len() - data.len() / 20).then_some(frame)
+
+    /// As [`pack`]; the frame lives in the scratch buffer until the next call.
+    pub fn pack(&mut self, data: &[u8]) -> Option<&[u8]> {
+        if data.len() < ZSTD_MIN_LEN {
+            return None;
+        }
+        self.scratch.clear();
+        self.scratch
+            .reserve(zstd::zstd_safe::compress_bound(data.len()));
+        let n = self.zstd.compress_to_buffer(data, &mut self.scratch).ok()?;
+        (n < data.len() - data.len() / 20).then(|| &self.scratch[..n])
+    }
 }
 
 /// The blob in a zstd record: `frame` must be exactly one zstd frame that
@@ -688,6 +714,20 @@ mod tests {
         let f = pack(&t).unwrap();
         assert!(f.len() < t.len() / 10);
         assert_eq!(unpack(&f, t.len() as u64).unwrap(), t);
+    }
+
+    /// One packer reused across blobs, large then small, gives each blob the
+    /// frame a fresh one would.
+    #[test]
+    fn a_reused_packer_packs_each_blob_as_a_fresh_one() {
+        let mut p = Packer::new().unwrap();
+        for t in [text(200_000), text(500), noise(5_000), text(30_000)] {
+            let f = p.pack(&t).map(<[u8]>::to_vec);
+            assert_eq!(f, pack(&t));
+            if let Some(f) = f {
+                assert_eq!(unpack(&f, t.len() as u64).unwrap(), t);
+            }
+        }
     }
 
     #[test]
