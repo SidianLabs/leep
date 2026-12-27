@@ -37,6 +37,9 @@ pub(crate) struct PendingConflict {
     /// resolution lands at most once (ADR 0057).
     pub request_id: String,
     pub create: bool,
+    /// A conflicted `leep_merge`: `changeset` is the head merged in, and the
+    /// resolution is a merge of `onto` and it.
+    pub merge: Option<super::merge::MergeFrom>,
 }
 
 #[derive(Default)]
@@ -121,6 +124,40 @@ impl Server {
                 .collect(),
             request_id: request_id.to_string(),
             create,
+            merge: None,
+        });
+        id
+    }
+
+    /// Remember a conflicted merge of `theirs` into `target` at `ours`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn remember_merge_conflict(
+        &self,
+        target: &str,
+        ours: ChangesetId,
+        theirs: ChangesetId,
+        conflicts: &[Conflict],
+        clean: &BTreeMap<RepoPath, FileChange>,
+        request_id: &str,
+        m: super::merge::MergeFrom,
+    ) -> String {
+        let id = super::merge::merge_conflict_id(&ours, &theirs);
+        self.conflicts.lock().unwrap().remember(PendingConflict {
+            id: id.clone(),
+            target_ref: target.to_string(),
+            onto: ours,
+            changeset: theirs,
+            clean: clean.clone(),
+            conflicts: conflicts
+                .iter()
+                .map(|c| {
+                    let kind = c.theirs.as_ref().or(c.ours.as_ref()).map(|f| f.kind);
+                    (c.path.clone(), kind)
+                })
+                .collect(),
+            request_id: request_id.to_string(),
+            create: false,
+            merge: Some(m),
         });
         id
     }
@@ -134,7 +171,8 @@ impl Server {
                  files you meant to change: the resolved content for the conflicting paths, and \
                  for the other paths the content they should end up with (where `onto` changed \
                  one too, read it there and keep its edits). Keep the same request_id if you had \
-                 one."
+                 one. For a conflict leep_merge reported, call leep_merge again with the same \
+                 arguments instead."
             ))
         };
         let remembered = self.conflicts.lock().unwrap();
@@ -155,6 +193,9 @@ impl Server {
         let found: Vec<&PendingConflict> = remembered
             .0
             .iter()
+            // A merge's conflict is resolved by its conflict_id only: by `onto`
+            // a commit's resolution could land as a merge with the same head.
+            .filter(|p| p.merge.is_none())
             .filter(|p| onto.len() >= 4 && p.onto.to_string().starts_with(&onto))
             .collect();
         match found.as_slice() {
@@ -308,6 +349,18 @@ impl Server {
                 missing.join(", ")
             )));
         }
+        // A merge is made even when every path is as `onto` has it: it
+        // records that `from` is merged.
+        if pending.merge.is_some() {
+            return self.land_merge_resolution(
+                &pending,
+                changes,
+                blobs,
+                &seen,
+                a.message.as_deref(),
+                a.force,
+            );
+        }
         // Every path is as `onto` has it: the ref already holds this
         // resolution, and an empty changeset would land nothing.
         if changes.is_empty() {
@@ -419,6 +472,79 @@ impl Server {
                 Ok(with_replaced(out, &pending, &again_note(created, &pending)))
             }
             _ => Ok(out),
+        }
+    }
+
+    /// Finish a conflicted `leep_merge`: the merge of `onto` and the head
+    /// merged in, with the clean paths and `changes`' resolutions, landed on
+    /// the ref. The pre-flight check looks only at the paths the agent
+    /// resolved: the rest came in from the other ref, others' work.
+    fn land_merge_resolution(
+        &self,
+        pending: &PendingConflict,
+        changes: BTreeMap<RepoPath, FileChange>,
+        blobs: BTreeMap<Hash, Vec<u8>>,
+        resolved: &BTreeSet<RepoPath>,
+        message: Option<&str>,
+        force: bool,
+    ) -> ToolResult {
+        let Some(m) = pending.merge.as_ref() else {
+            return Err(ToolError::new("not a merge"));
+        };
+        let target = pending.target_ref.as_str();
+        self.upload(blobs)?;
+        let cs = Changeset {
+            parents: vec![pending.onto, pending.changeset],
+            author: self.cfg.author.clone(),
+            timestamp: (self.clock)(),
+            message: non_empty(message)
+                .map(str::to_string)
+                .unwrap_or_else(|| m.message.clone()),
+            changes,
+            extra: m.extra.clone(),
+        };
+        let key = timeless(&cs);
+        let (created, made) = self.create_or_reuse(&cs, &key, target, true)?;
+        let request = pending.request_id.as_str();
+        if let Some(stop) = self.preflight_paths(
+            created,
+            target,
+            made.then_some(&cs),
+            force,
+            Some(request),
+            false,
+            Lander::Resolve,
+            Some(resolved),
+        )? {
+            return Ok(stop);
+        }
+        let theirs = pending.changeset;
+        match self.land_merge(created, pending.onto, theirs, target, request, Some(&cs))? {
+            Some(landed) => {
+                self.conflicts.lock().unwrap().forget(&pending.id);
+                self.stopped.lock().unwrap().forget(created);
+                *self.position.lock().unwrap() = Some((landed, target.to_string()));
+                Ok(ToolOutput::json(json!({
+                    "status": "merged",
+                    "ref": target,
+                    "from": m.from,
+                    "landed": landed.to_string(),
+                    "ours": pending.onto.to_string(),
+                    "theirs": pending.changeset.to_string(),
+                    "resolved": resolved.iter().map(|p| p.to_string()).collect::<Vec<_>>(),
+                })))
+            }
+            None => {
+                self.conflicts.lock().unwrap().forget(&pending.id);
+                Err(ToolError(format!(
+                    "nothing was merged: {target} moved after the conflict was reported, so this \
+                     merge (made on {onto}) cannot land without replaying it, which would flatten \
+                     it. The conflict is finished. Call leep_merge again for {target} and {from}, \
+                     and resolve the new report.",
+                    onto = pending.onto,
+                    from = m.from,
+                )))
+            }
         }
     }
 }

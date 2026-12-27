@@ -6,6 +6,7 @@ mod commit;
 mod conflicts_first;
 pub mod hidden;
 mod history;
+mod merge;
 mod notes;
 mod read;
 mod resolve;
@@ -372,6 +373,7 @@ impl Server {
             "leep_provenance" => self.provenance(args),
             "leep_commit_and_land" => self.commit_and_land(args),
             "leep_resolve_and_land" => self.resolve_and_land(args),
+            "leep_merge" => self.merge_ref(args),
             "leep_session_start" => self.session_start(args),
             "leep_who" => self.who(args),
             "leep_overlaps" => self.overlaps(args),
@@ -769,10 +771,36 @@ pub fn definitions() -> Vec<Value> {
             false,
         ),
         tool(
+            "leep_merge",
+            "Merge another ref into a review ref",
+            "Bring another ref (by default `main`) into your review ref on the server, as `leep \
+             merge main` and a land on the review ref do: call it before landing a review ref's \
+             work when `main` moved. A clean merge lands on `ref` at once (`merged`, or \
+             `fast_forward` when `ref` was below it, or `unchanged` when `ref` already holds it). \
+             Conflicts land nothing and come as a report like leep_commit_and_land's, where \
+             `ours` is `ref` and `theirs` is `from`: resolve it with leep_resolve_and_land, \
+             which makes the merge with your resolutions and lands it on `ref`. If the MCP \
+             server restarted, call leep_merge again with the same arguments. `ref` may not be \
+             `main` or a private ref, and `from` may not be a private ref.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "ref": { "type": "string", "description": "Your review ref, e.g. `review/mcp-merge-tool`, which the merge lands on." },
+                    "from": { "type": "string", "description": "The ref or revision to bring in (default `main`)." },
+                    "message": { "type": "string", "description": "The merge's message (default `Merge FROM (ID) into REF`)." },
+                    "request_id": { "type": "string", "description": "Your own id for this merge: a retry with the same id lands at most once." }
+                },
+                "required": ["ref"],
+                "additionalProperties": false
+            }),
+            false,
+        ),
+        tool(
             "leep_resolve_and_land",
             "Resolve a conflict and land",
-            "Finish a leep_commit_and_land (or leep_resolve_and_land) that reported conflicts, \
-             sending only the conflicting files. Give the report's `conflict_id` and, for EVERY \
+            "Finish a leep_commit_and_land, leep_merge (or leep_resolve_and_land) that reported \
+             conflicts, sending only the conflicting files. Give the report's `conflict_id` and, \
+             for EVERY \
              conflicting path, its full resolved content or delete:true. The clean part of your \
              change is kept by the MCP server, so do not resend it; you may add other paths to \
              change them too. Where a conflict has `renamed`, one side moved the file to \
