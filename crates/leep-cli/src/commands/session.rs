@@ -1204,7 +1204,7 @@ pub fn entry_lines_at(s: &SessionEntry, full: bool, now: Option<i64>) -> Vec<Str
             .collect::<Vec<_>>()
             .join(" ");
         if v.len() > SHOWN {
-            text.push_str(&format!(" (+{})", plural(v.len() - SHOWN, "more")));
+            text.push_str(&format!(" (+{} more)", v.len() - SHOWN));
         }
         out.push(format!("    {what}: {text}"));
     };
