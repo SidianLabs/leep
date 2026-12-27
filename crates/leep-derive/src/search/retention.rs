@@ -678,12 +678,17 @@ impl Repo {
     /// misses. On a miss the chunk is read again in groups, each under the
     /// one head that reached its nodes first (`owner`), so a miss derives
     /// that head's tree only, never every head of the pass.
+    ///
+    /// Gives way first: nodes held in memory, by the blob cache above all,
+    /// are read without waiting, and a walk that finds them all there would
+    /// hold its worker, and with it perhaps the sockets, for seconds.
     async fn read_owned(
         &self,
         chunk: &[Hash],
         owner: &HashMap<Hash, u32>,
         owners: &[ChangesetId],
     ) -> Result<Vec<Arc<TreeNode>>> {
+        tokio::task::yield_now().await;
         match Repo::under_no_changeset(self.read_trees_shared(chunk)).await {
             Err(Error::NotFound(_)) => {}
             read => return read,
