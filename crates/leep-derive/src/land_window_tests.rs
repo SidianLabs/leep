@@ -1,5 +1,8 @@
 //! The window answers what the full scan answers, for any head and however
-//! it moved there.
+//! it moved there, and `is_ancestor`, which stops at the newest merge, what
+//! the ancestor sets say (ADR 0152).
+
+use std::collections::HashSet;
 
 use bytes::Bytes;
 use leep_core::api::{LandResponse, MergeResponse, RebaseResponse};
@@ -267,4 +270,137 @@ async fn the_window_ends_where_the_scan_does() {
         found.push(copy);
     }
     assert!(found[0] && !found[found.len() - 1], "{found:?}");
+}
+
+/// `is_ancestor` against each changeset's ancestors worked out by hand, on
+/// random histories of 160 changesets with merges of two and three parents
+/// and first parents now and then far back, asked mostly from near the top,
+/// where the answer comes from above the newest merge.
+#[tokio::test]
+async fn is_ancestor_agrees_with_the_ancestor_sets() {
+    let mut far = 0usize;
+    for seed in 0..seeds().div_ceil(6) {
+        let r = repo();
+        let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+        let root = commit(&r, &[], &[("f", Some("0\n"))], "root").await;
+        let mut nodes = vec![root];
+        let mut parents: Vec<Vec<usize>> = vec![vec![]];
+        let merge_every = 3 + rng.below(30);
+        for n in 0..160 {
+            let k = nodes.len();
+            let first = if rng.below(5) == 0 {
+                rng.below(k)
+            } else {
+                k - 1
+            };
+            let mut ps = vec![first];
+            if rng.below(merge_every) == 0 {
+                for _ in 0..1 + usize::from(rng.below(3) == 0) {
+                    let other = rng.below(k);
+                    if !ps.contains(&other) {
+                        ps.push(other);
+                    }
+                }
+            }
+            let ids: Vec<_> = ps.iter().map(|&i| nodes[i]).collect();
+            let file = format!("p{n}");
+            nodes.push(commit(&r, &ids, &[(&file, Some("x\n"))], &format!("c{n}")).await);
+            parents.push(ps);
+        }
+        let k = nodes.len();
+        let mut ancestors: Vec<HashSet<usize>> = Vec::with_capacity(k);
+        for ps in &parents {
+            let mut set = HashSet::from([ancestors.len()]);
+            for &p in ps {
+                set.extend(ancestors[p].iter().copied());
+            }
+            ancestors.push(set);
+        }
+        for _ in 0..400 {
+            let d = if rng.below(2) == 0 {
+                k - 1 - rng.below(10)
+            } else {
+                rng.below(k)
+            };
+            let a = rng.below(k);
+            let (ga, gd) = (
+                r.generation(nodes[a]).await.unwrap(),
+                r.generation(nodes[d]).await.unwrap(),
+            );
+            far += usize::from(gd > ga + 4);
+            let got = r.is_ancestor(nodes[a], nodes[d]).await.unwrap();
+            assert_eq!(got, ancestors[d].contains(&a), "seed {seed}: {a} under {d}");
+        }
+    }
+    assert!(far > 1000, "{far} questions more than 4 generations apart");
+}
+
+/// A line longer than the scan with copies of a few originals on it (some
+/// copied twice), in some histories a damaged row and a copy of a copy;
+/// heads climb one at a time, with jumps up and back, and the window is
+/// asked at each, from the original's own generation, about originals and
+/// line changesets.
+#[tokio::test]
+async fn the_window_agrees_with_the_scan_on_a_line_past_its_end() {
+    let (mut told, mut found) = (0usize, 0usize);
+    for seed in 0..seeds().div_ceil(15) {
+        let r = repo();
+        let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+        let base = commit(&r, &[], &[("f", Some("0\n"))], "base").await;
+        let mut line = vec![base];
+        let mut originals = Vec::new();
+        for i in 0..LANDED_COPY_SCAN + 150 {
+            let at = *line.last().unwrap();
+            line.push(commit(&r, &[at], &[], &format!("c{i}")).await);
+            if rng.below(90) == 0 {
+                let file = format!("o{i}");
+                originals.push(commit(&r, &[at], &[(&file, Some("o\n"))], &file).await);
+            }
+        }
+        if originals.len() < 3 {
+            originals = vec![
+                commit(&r, &[base], &[("oa", Some("a\n"))], "oa").await,
+                commit(&r, &[line[5]], &[("ob", Some("b\n"))], "ob").await,
+                commit(&r, &[line[700]], &[("oc", Some("c\n"))], "oc").await,
+            ];
+        }
+        for _ in 0..12 {
+            let o = originals[rng.below(originals.len())];
+            let go = r.generation(o).await.unwrap() as usize;
+            if go + 2 >= line.len() {
+                continue;
+            }
+            let at = go + 1 + rng.below(line.len() - go - 1);
+            row(&r, line[at], &o.0 .0).await;
+        }
+        if seed % 2 == 0 {
+            row(&r, line[300 + rng.below(600)], b"bad").await;
+        }
+        if seed % 3 == 0 {
+            let first = line[200 + rng.below(100)];
+            row(&r, first, &originals[0].0 .0).await;
+            row(&r, line[600 + rng.below(400)], &first.0 .0).await;
+        }
+        let mut kept = Origins::default();
+        let mut h = 900;
+        for _ in 0..250 {
+            h = match rng.below(10) {
+                0 => 900 + rng.below(line.len() - 900),
+                1 => h.saturating_sub(rng.below(40)).max(1),
+                _ => (h + 1 + rng.below(3)).min(line.len() - 1),
+            };
+            for _ in 0..3 {
+                let cs = if rng.below(3) == 0 {
+                    line[rng.below(line.len())]
+                } else {
+                    originals[rng.below(originals.len())]
+                };
+                let what = format!("seed {seed}, head {h}");
+                let (t, copy) = agree(&r, cs, line[h], &mut kept, &what).await;
+                told += usize::from(t);
+                found += usize::from(copy);
+            }
+        }
+    }
+    assert!(told > 100 && found > 20, "told {told}, found {found}");
 }

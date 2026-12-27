@@ -30,6 +30,7 @@ P  <leep_derive::repo::Repo>::read_tree_shared
 P  <leep_derive::repo::Repo>::read_trees_shared
 P  <leep_derive::repo::Repo>::read_tree_view
 P  <leep_derive::repo::Repo>::read_owned
+P  <leep_derive::repo::Repo>::read_batch
 P  <leep_derive::repo::Repo>::frame
 P  <leep_derive::repo::Repo>::lazy_first
 P  <leep_derive::repo::Repo>::lazy_nodes
@@ -65,9 +66,9 @@ P  <leep_derive::derived::history_tree::Cursor>::preload
 0  <leep_derive::repo::Repo>::derive_tree_with   # derive_tree catches the miss and derives from stored trees
 0  leep_derive::gc::walk_tree   # under the changeset whose tree it walks, kept trees under none; logs only a node really gone (gc fault sweeps, damage tests)
 0  <leep_derive::pack_order::Walk>::view   # under the changesets it walks; logs only a damage test's gone node
-0  <leep_derive::repo::Repo>::content_live_of   # read_owned: under none first, then a miss again under the head that reached it
-0  <leep_derive::repo::Repo>::add_heads   # read_owned, as content_live_of
-0  <leep_derive::repo::Repo>::backfill   # read_owned, as content_live_of
+0  <leep_derive::repo::Repo>::walk_first_found   # read_owned: under none first, then a miss again under the head that reached it
+0  <leep_derive::repo::Repo>::add_heads   # read_owned, as walk_first_found
+0  <leep_derive::repo::Repo>::backfill   # read_owned, as walk_first_found
 0  <leep_derive::repo::Repo>::recompute_tree_rows   # verify and repair: under none, rows keyed by a tree; search and bounded-scan test helpers call it directly
 0  <leep_derive::repo::Repo>::expected_git_tree_id   # verify: under none, rows keyed by a tree
 
@@ -76,6 +77,7 @@ T  leep_derive::gc::check_mark_closure
 T  leep_derive::gc::tests::assert_no_dangling
 T  leep_derive::search::tests::tree_shape
 T  leep_derive::derived_segments::content_tests::dirs_of
+T  leep_derive::derived_segments::content_tests::live_is_what_each_head_holds
 T  leep_derive::derived::history_tree::tests::every_entry_is_the_maximal_set_of_changes
 T  leep_derive::lazy_tree_tests::an_inherited_unstored_directory_outlives_its_origin
 T  leep_derive::land_fast_tests::check_strict

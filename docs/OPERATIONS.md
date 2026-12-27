@@ -194,6 +194,7 @@ measured until the response head is ready, not until the body is streamed.
 | `leep_derived_segment_unsealed_rows` | gauge | `family` | Rows of the family's kinds no live segment held when the last pass looked; seals start at 1,024 changesets (or 64 after 10 quiet minutes). |
 | `leep_derived_segment_index_bytes` | gauge | `family` | Bytes the family's live segment indexes hold in memory. |
 | `leep_derived_segment_merged_bytes` | gauge | `family` | Bytes the family's merged segment index holds in memory on top of the segment indexes, about 18 a key. |
+| `leep_derived_segment_state_bytes` | gauge | `family` | About the bytes this server's compactor holds of the family between passes: mostly 72 for each value of a live `content-v1` segment, 37 or more for each file and tree node that search retention keeps, and the rows it listed and has not sealed or retired yet. Set by each pass this server ran. |
 | `leep_derived_segment_reads_total` | counter | `outcome` = `hit`; `family` | Values a read found in a segment because the row was missing. |
 | `leep_derived_segment_errors_total` | counter | `what` = `manifest`, `index`, `segment`, `missing`; `family` | A manifest row that does not decode; a segment index not stored or damaged; segment data that does not decode; a data blob not stored. Each reads as missing rows, which derive again. Anything but rare: run `leep-server verify --derived`. |
 | `leep_derived_segment_mismatch_total` | counter | `kind`, `family` | Rows a `retire` pass kept because they differ from their segment's value (rows win). Should stay 0: run `verify --full --derived <kind>`. |
@@ -316,6 +317,11 @@ measured until the response head is ready, not until the body is streamed.
 | `leep_malloc_bytes` | gauge | `state` = `used`, `free` | Linux with glibc: what malloc has handed out (`used`) and what it holds freed (`free`, including pages already given back). Resident memory well above `used` is freed memory malloc keeps; see [Malloc arenas](#malloc-arenas). |
 | `leep_malloc_trims_total` | counter | none | Times freed memory was given back to the kernel (`--malloc-trim-bytes`). |
 | `leep_malloc_trim_seconds` | histogram | none | Time one of those took. Allocation waits while it runs. |
+| `leep_malloc_info_seconds` | histogram | none | Linux with glibc: time one `mallinfo2` took, the reading of malloc's figures every 10 s (and once per stall). It walks every arena under its lock, so allocation waits while it runs, as for a trim. |
+| `leep_tick_lateness_seconds` | histogram | `clock` = `runtime`, `thread` | How late a tick due every 100 ms came: `runtime` on a task of the async runtime, `thread` on a plain thread of the process that allocates nothing and takes no lock. Normally under a millisecond. See [Stalls](#stalls). |
+| `leep_worker_holds_total` | counter | none | Times a worker of the async runtime was held for 1 s or more: it did not park and its busy time did not move, so one task kept it. Each is also one WARN line once it ends. See [Stalls](#stalls). |
+| `leep_worker_held_seconds` | gauge | none | The longest hold of a worker in progress, 0 when none. Set by the runtime every 100 ms, so it shows only while some worker still runs the runtime's clock. |
+| `leep_stalls_total` | counter | `late` = `runtime`, `process`, `thread` | Stalls of 1 s or more, each also one WARN line: only the runtime late (`runtime`), both (`process`), or only the thread (`thread`). All three series exist from startup. |
 | `leep_requests_limited_total` | counter | `reason` = `rate`, `concurrency`, `size`; `token` | Requests refused by a request limit (ADR 0020). `token` is the token's name, `signed` for every signed token, `agents` for the budget the agents below one root share, `login` for GitHub logins, or `anonymous` for every client address when there is no tokens file. |
 | `leep_requests_in_flight` | gauge | `token` | Requests in progress, until their response body has been sent. Only tokens that have a limit are tracked. |
 | `leep_request_body_bytes_in_flight` | gauge | none | Body bytes the requests in flight hold of the `--max-inflight-bytes` budget: each request's `Content-Length`, or its route's cap when it declares none, from admission until its handler finishes. |
@@ -335,7 +341,7 @@ measured until the response head is ready, not until the body is streamed.
 | `leep_lazy_tree_materialized_total` | counter | | Unstored trees a land stored because it moved a ref to the changeset as it is (a fast-forward or a first land). |
 | `leep_search_pred_unreadable_total` | counter | | Search filter derivations whose predecessor's tree (the first parent's, which rows are patched on) could not be derived, so the rows were derived whole (ADR 0069 section 5). The answer is right, the rows larger. A warning names the predecessor's changeset (once per tree, until the remembered set of 4096 is cleared). Other read errors, such as a corrupt node, still fail the derivation. Causes and actions: (1) a node lost from a stored tree on the line: `leep-server verify` reports `missing_tree`, and `leep-server repair rederive --kind root_tree` restores it; (2) no stored tree within 64 first parents: a lazy create stores a tree at least every 8, so this means stored roots were lost (as in 1) or the line was written under a longer bound, and no tool stores such a line's trees yet; (3) a parent's row in a derived segment this process has not loaded yet, which clears by itself within the segment view's refresh, so a rate that stops needs nothing; (4) a read under changesets that do not lead to the tree, which `verify` cannot see: a bug in Leep, worth reporting with the logged changeset. |
 | `leep_land_replay_seconds` | histogram | `path` | Time one land's replay took, by path. |
-| `leep_land_fast_map_total` | counter | `result` = `hit`, `overlap`, `cold`, `window`, `ineligible` | What the leader's write map said about a replayed land: `hit` took the fast path; `overlap` touches a path the ref changed since its base; `cold` is based on a head older than what the map has seen since this server started leading the ref (or since another server moved it); `window` is based further back than the map's 4,096 changesets; `ineligible` has no base on the ref's first-parent line (a stack on its own landed copy, a root). All but `hit` replay the slow way. |
+| `leep_land_fast_map_total` | counter | `result` = `hit`, `overlap`, `cold`, `window`, `ineligible` | What the leader's write map said about a replayed land: `hit` took the fast path; `overlap` touches a path the ref changed since its base; `cold` is based on a head older than what the map has seen since this server started leading the ref (or since another server moved it, or the ref went 10 minutes without a land and the map was dropped); `window` is based further back than the map's 32,768 changesets; `ineligible` has no base on the ref's first-parent line (a stack on its own landed copy, a root). All but `hit` replay the slow way. |
 | `leep_land_fast_map_resets_total` | counter | none | Times a write map started again from the current head: another server moved the ref, a swap was lost, a fast-forward was too long to follow, or the map outgrew its bound. |
 | `leep_land_batch_replay_seconds` | histogram | none | Time one batch attempt spent replaying its lands, before storing them and moving the ref. |
 | `leep_land_batch_tree_seconds` | histogram | none | The part of that time spent building the copies' trees. |
@@ -2579,20 +2585,48 @@ in brackets shows each part.
 | Blob cache (`leep_blob_cache_bytes`) | `--cache-bytes`, which bounds what it keeps alive: it holds copies, never slices of a batch upload's body (ADR 0134) | 256 MiB |
 | Batch frame cache (`leep_batch_frame_cache_bytes`) | `--batch-frame-cache-bytes`, entries' keys and slots included (ADR 0148); resident, it measured up to 1.35 times what it holds | 128 MiB (about 170 MB resident when full, worked out from that) |
 | Decoded pack objects (`leep_pack_cache_bytes`) | fixed | 64 MiB |
-| Land fast path (ADR 0066), per ref this process leads | 32,768 tips (a few MB), 2^20 paths and directories | small unless a ref writes many distinct paths |
-| Repack's base objects | while a repack runs | up to 256 MiB |
+| Land queues and the land fast path (ADR 0066), per ref with a land here | refs with a land in the 20 minutes before the server's last land; a server that stops landing keeps its last ones. Per ref 32,768 tips (a few MB), 2^20 paths and directories | about 4 KB a ref (100,000 refs measured 373 MiB), and about 60 to 90 B per path and directory the ref wrote |
+| Notices said to each session (ADR 0096) | sessions that heard one in the last 35 minutes, counted when notices were last looked for, never over 100,000 | about 0.6 KB a session with one or two notices |
+| Repack's walk, then its base objects | while a repack runs | the walk: tree nodes of heads whose trees are not stored (ADR 0069), up to 256 MiB as it counts them and about 1.25 times that in memory; then base objects, up to 256 MiB |
 | Request bodies (`leep_request_body_bytes_in_flight`) | `--max-inflight-bytes` | 1 GiB |
-| Pack and derived segment indexes, segment profiles | the repository's size | about 40 to 50 B per object or row |
+| Pack and derived segment indexes | the repository's size | about 40 to 50 B per object or row |
+| Segment profiles (in `leep_derived_segment_state_bytes`) | the repository's size | 72 B per segmented search row (`content-v1`), about six a land of two files; the gauge also counts the live walk's table of files and tree nodes (its own row below) |
+| Rows a derived segment pass has listed | the rows not yet in a segment, or in one and not yet deleted | 85 to 165 B per key while a pass runs |
 | Merged derived segment indexes (`leep_derived_segment_merged_bytes`) | the repository's size | about 18 B per segmented row, on top of the segment indexes |
+| Live walk of a derived segment pass (ADR 0106) | the blobs and tree nodes the heads of the search retention window hold (`--search-retention`, 14 days); a land adds about one per directory above its files and one per file | 40 to 85 B each between passes (in `leep_derived_segment_state_bytes`, which counts at least 37 B each), up to about 300 B each while it walks (at most every 10 minutes): 93 MB at the peak after 60,000 lands of two files. While it walks also the decoded tree nodes of one batch, about 150 B an entry: up to 262,144 entries (40 MB) and one read of at most 64 nodes, which directories of tens of thousands of entries make hundreds of MB; for a head whose tree is not stored (a ref set straight at a changeset that never landed) also every node its changesets rewrote, for up to 64 such heads at once |
+| Directory filter expiry (ADR 0109; about once a day) | the directories no head of the search retention window holds whose filters are still stored, times the subdirectories of each that are such too | 32 to 64 B for each such pair and at least 128 B for each directory with such a subdirectory, and the decoded tree nodes of one read, at most 64: about 1 GB for 64 versions of a directory of 100,000 entries |
 | Freed memory malloc keeps | `--malloc-trim-bytes` paces the trim; not a bound | 64 MiB above what the last trim could not give back |
 
 The caches fill over hours: the ancestry cache holds 2^19 changesets, and
-the byte-bounded caches fill as reads reach older history. A process that
-has run a day at the defaults with no large uploads in flight sits at 0.9
-to 1.2 GB resident, and up to about 170 MB more once clones fill the batch
-frame cache (1.05 to 1.4 GB). The indexes grow with the repository, not with time;
-a compaction or repack does not shrink them, because it keeps the same
-rows and objects. Only expiry and GC remove rows.
+the byte-bounded caches fill as reads reach older history. How much a
+process holds depends more on how many lands the store has than on how long
+it ran. Measured with leep-soak (50 agents, its usual mix of lands and
+reads, no large uploads) on 8 CPUs with PostgreSQL, two malloc arenas and
+the caches at their defaults, landing about 30 a second:
+
+| Lands in the store | In use, caches included | Resident |
+|---|---|---|
+| 34,000 | 0.9 GB | 1.2 GB |
+| 71,000 | 1.3 GB | 1.7 GB |
+| 100,000 | 1.5 GB | 1.9 GB |
+| 131,000 | 2.0 GB | 2.4 GB (2.5 GB at its highest) |
+
+The indexes explain little of the last step: they grow by about 1.7 KB a
+land, some 50 MB there. In another run with heap profiles the repack's walk
+and base objects held 270 to 470 MiB most of the time from 76,000 lands on,
+at that rate of lands. The last step itself was not profiled, so the rest of
+it is not explained.
+
+**So 2 GB is not enough for the defaults** once a store has tens of
+thousands of lands. There, start with `--derive-cache-bytes 67108864
+--cache-bytes 33554432 --batch-frame-cache-bytes 16777216` and lower
+`--max-inflight-bytes` (1 GiB) to what is left for uploads. By their limits
+the three take about 0.5 GB off the table; a long run with all three was not
+measured. 4 GB fits the defaults at the sizes above, with 1 GiB of uploads
+in progress.
+
+Indexes do not shrink with a compaction or repack, which keep the same rows
+and objects. Only expiry and GC remove rows.
 
 On a host with many small repositories, one process each, size the caches
 to the repositories, not to the defaults: `--derive-cache-bytes 67108864`
@@ -2652,6 +2686,123 @@ the mean land took 18.1 and 18.0 ms. jemalloc 5, loaded with `LD_PRELOAD`
 and no trim, ended at 772 MiB with a mean land of 15.4 ms (p90 under
 25 ms, against under 50 ms with glibc). It is not built in: it would be a
 new dependency, and one that does not build for Windows with MSVC.
+
+### Stalls
+
+A server that answers nothing for a while, its metrics listener included,
+shows it in two clocks that tick every 100 ms: a task on the async runtime,
+and a plain thread that allocates nothing and takes no lock, so neither a
+blocked runtime nor a busy allocator can hold it up.
+`leep_tick_lateness_seconds{clock}` is how late their ticks come; normally
+under a millisecond. Each stall of 1 s or more is one WARN line, written
+once it is over, and counted in `leep_stalls_total{late}`:
+
+```text
+WARN leep_server::stall: the async runtime stood still for 1.5 s while a plain thread of the process ran: no worker ran its clock (every worker held, or one held while it drove timers and sockets and the others slept) late="runtime" stall_s=1.487 runtime_late_s=1.487 thread_late_s=0.0 runtime_silent_seen_by_thread_s=1.471 resident_bytes=55484416 malloc_used_bytes=2211504 malloc_free_bytes=86352 last_malloc_info_ago_s=5.274 last_malloc_info_us=9
+```
+
+Read `late` first:
+
+- `runtime`: the runtime was late and the plain thread was not, so the
+  process ran while no worker ran the runtime's clock. Either every worker
+  was held (by a task that does not yield, a blocking call, or a lock
+  waited for on a worker), or a single worker was held while it was the
+  one that drives timers and sockets and the others slept (below).
+  `runtime_silent_seen_by_thread_s` is how long the thread saw the runtime
+  miss its ticks while it lasted.
+- `process`: both were late, so the process as a whole was not running:
+  stopped (`SIGSTOP`, a debugger), swapped out, or the machine or VM was
+  paused. A VM its host paused looks the same, and so may a suspended
+  laptop; on Linux and macOS the clock the watch reads does not count time
+  the machine was suspended, so a suspend to RAM shows less, or not at all.
+- `thread`: only the plain thread was late; the machine gave the process
+  too little CPU.
+
+The rest is what to look at next: resident memory and what malloc holds
+in use and freed at the end of the stall, and how long ago the last
+`malloc_trim` and `mallinfo2` ended and how long each took (absent when
+none ran yet). A trim or a `mallinfo2` that took about as long as the
+stall, and ended about when it did, held malloc's locks through it. The
+malloc figures and resident memory are known on Linux with glibc only, and
+left out elsewhere. A stall counts from the tick that was due, so it may
+have begun up to 100 ms earlier; the line comes about 300 ms after it ends,
+once the other clock has had time to say whether it was late too, and the
+runtime's clock keeps ticking meanwhile, so a stall that follows at once
+is a line of its own. A late tick of the other clock that arrives after
+the line is counted as the same stall, not as a new one; when a stopped
+thread wakes that late, the line says `runtime` where it was `process`.
+
+One held worker, of several: the clock is one task, so it is late only
+when no worker runs it.
+
+- On a quiet server, one held worker can stop everything. The worker that
+  waits on timers and sockets wakes with a task, and when that task holds
+  it, it wakes no other worker; while the others sleep, nobody watches
+  timers or sockets until the task ends. The runtime clock is late then,
+  and the line says `runtime`: with four workers and nothing else running,
+  a task woken by a timer or a socket that held its worker for 3 s made
+  the tick 2.94 s late in 16 trials of 16.
+- On a busy server, the other workers are awake and run the clock, so one
+  held worker leaves the tick on time, while what waits on that worker
+  stands still: tasks queued behind it, and requests that wait for a lock
+  or an answer from it. With four workers busy with other tasks and one
+  held for 3 s, the tick was at most 2 ms late in 32 trials of 32.
+
+No stall line therefore does not prove that no request waited. Tasks the
+held one had just woken wait as long as the hold, since the newest of them
+sits in that worker's LIFO slot, which no other worker takes, while the
+runtime's clock may be on time: in a test with four workers, one held for
+3 s just after it woke 8 tasks, the slowest of them waited 3,000 ms in 16
+trials of 16.
+
+The workers are watched for that, from the same plain thread, with tokio's
+stable per-worker figures: whether a worker is parked, and how long it has
+been busy. tokio adds a worker's busy time when it parks and at its
+maintenance, every 61 polls, also when it never parks, so a busy worker
+running short polls moves it many times a second, and a worker inside one
+long poll cannot. A worker that stays unparked with its busy time unmoved
+is held; a hold of 1 s or more is one WARN line once it ends, counted in
+`leep_worker_holds_total`, and `leep_worker_held_seconds` is the longest
+hold in progress:
+
+```text
+WARN leep_server::stall: worker 0 of 4 of the async runtime was held for 1.5 s: it did not park and its busy time did not move, so one task (or a few very long polls) kept it; tasks queued on it waited as long, and on a quiet server so could every timer and socket worker=0 workers=4 held_s=1.502 ended_ago_s=0.054
+```
+
+Each end of a hold is known to 100 ms. Sixty-one polls that each take
+over 16 ms look the same as one, and are as much a problem. When the
+thread's own tick is late by 500 ms or more, half the 1 s a hold needs,
+the process may have been stopped, and figures that did not move while
+the thread did not run say nothing, so a hold in progress is shortened by
+that lateness: a stop long enough to make a hold on its own gives none,
+and a real hold loses only the time in doubt. Less is kept: a busy
+machine wakes the thread late at every tick, and on macOS a tick came 80
+ms late on average and up to 150 ms over a 1.5 s hold, which with a limit
+of 100 ms read 1.036 s. So a stop of the whole process shorter than 500
+ms cannot be told from a hold and counts as held: a hold of 0.6 to 0.9 s
+with such a stop in it can be reported, and the `thread` clock of
+`leep_tick_lateness_seconds` shows the stop. A missed hold would leave a
+freeze without a trace, so this is the lesser error. A machine that
+wakes the thread 500 ms or more late many times during a hold still
+shortens it. A worker the operating system did not run for a second
+while the process ran counts as held. In a test with four workers busy with polls of
+50 µs, no worker went 100 ms with its busy time unmoved, and one held for
+3 s was seen held for 2.9 s.
+
+A line is written by the runtime once a stall or a hold is over, so a
+runtime that never comes back writes none, and a hold that never ends
+gives none either: a server held for good, or killed while it stood
+still, leaves nothing here. When the held worker is the one that runs the
+runtime's clock, `leep_worker_held_seconds` also stays at the last value
+it was set to. An outside check finds those: probe `/v1/health` (it is
+answered by the runtime) from another host or the supervisor, and alert
+or restart when it stops answering. The watch
+costs about 1 ms of CPU a second (0.1% of one core): an idle release
+server used 720 and 800 ms of CPU in 120 s with it, 620 and 620 ms without.
+Under load (8 clients reading `/v1/refs` for 30 s) no difference showed:
+305 and 316 µs of CPU per request with it, 330 and 327 without. That was
+measured before the watch on the workers, which adds two atomic loads per
+worker to each tick of the thread.
 
 - **Pool.** A request or derivation job holds at most one connection at a
   time. Raise the pool with `--derive-jobs` or `rederive --jobs` past 16 on
@@ -4611,9 +4762,11 @@ history's depth.
 | `--stall-timeout` | 120s | An agent with no progress for this long is a deadlock |
 | `--max-land-p99` | 5s | Client-side p99 of land requests |
 | `--max-rss-slope-mib-h`, `--rss-min-window-secs` | not judged, 300 | The RSS slope over the second half is reported; it fails the run only when this is set. The window is also the shortest the held-memory bound is judged over |
-| `--max-rss-over-bounds-mib` | 384 | Most the server's RSS at the end may exceed its bounded parts: every derive cache's limit and the derived segment indexes from its gauges, plus `--cache-mib`, the 64 MiB pack cache and the 64 MiB the malloc trim waits for (a pace, not a bound: fragmentation can hold more). Judged on a sample from the last three sample intervals of the run; not judged against a server without the cache limit gauges, and the summary says so |
+| `--max-rss-over-bounds-mib` | 384 | Most the server's RSS at the end may exceed its bounded parts: every derive cache's limit and the derived segment indexes from its gauges (what they held at the start, and no more than `--max-index-kib-per-land` for each land since), plus `--cache-mib`, the 64 MiB pack cache and the 64 MiB the malloc trim waits for (a pace, not a bound: fragmentation can hold more). Judged on a sample from the last three sample intervals of the run; not judged against a server without the cache limit gauges, and the summary says so |
 | `--max-held-kib-per-land` | 24 | Leak bound on what the server holds outside its bounded caches (`leep_malloc_bytes{state="used"}` less the derive, blob and pack caches), per acknowledged land over the second half. Per land because indexes of history grow with it. Not judged without the malloc gauge (Linux with glibc only), and the summary says "NOT JUDGED" with the reason |
-| `--max-held-mib-h`, `--held-slope-min-window-secs` | 160, 1800 | The same memory's growth per hour over the second half, judged when that half is at least 30 minutes long. Hour-long runs at 50 agents read 110 to 130 MiB/h |
+| `--max-held-mib-h`, `--held-slope-min-window-secs` | 160, 1800 | The same memory's growth per hour over the second half, judged when that half is at least 30 minutes long, as an hour-long run's is. Hour-long runs at 50 agents read 110 to 130 MiB/h |
+| `--max-index-kib-per-land` | 3 | Most the part of that memory that is derived segments (`leep_derived_segment_index_bytes`, `_merged_bytes` and `_state_bytes`) may grow per acknowledged land over the second half. It grows with the repository by design: an hour-long run read 2.1. The figure swings with the table of files and tree nodes that search retention keeps, whose memory doubles at once when it is full: 1.4 to 2.2 over shorter stretches of that run |
+| `--max-held-rest-mib-h` | 120 | Most the rest of it may grow per hour over the second half, judged when `--max-held-mib-h` is. Three hour-long runs with `--think 10s` read 77 to 93 MiB/h |
 | `--max-blob-store-ratio`, `--auto-repack-max-age` | 0.9, 2m | Most `leep_blob_store_size_ratio` (blob store bytes over the bytes they hold) in the second half, after the server's first automatic delta repack (not judged if none ran): the repack keeps up (ADR 0101). The second is passed to the server so the repack runs within a short soak |
 | `--baseline`, `--max-regression` | none, 1.5 | Compare p99 and throughput with an earlier `report.json` |
 | `--no-fail-fast` | off | Keep running after the first violation: the agents go on, and so do the invariant rounds, each checking again |
@@ -4643,7 +4796,8 @@ the old bound of 64 MiB/h failed every such run without a leak. Two checks
 replace it, on memory outside the caches (malloc in use less what the
 caches count, so neither caches filling nor freed memory malloc keeps moves
 it): its growth per land (`--max-held-kib-per-land`) and per hour
-(`--max-held-mib-h`); and RSS at the end against the sum of the bounds
+(`--max-held-mib-h`, and `--max-held-rest-mib-h` without the segment
+indexes, which have a limit per land); and RSS at the end against the sum of the bounds
 (`--max-rss-over-bounds-mib`), which catches memory the caches' own
 accounting misses. Set `--max-rss-slope-mib-h` to judge the RSS slope
 again, for a run long enough that the caches are full.
@@ -4655,15 +4809,24 @@ about 13,000 lands an hour), from hour-long runs:
 |---|---|---|---|
 | Held per land | 8 to 10 KiB | 24 KiB | about 180 to 200 MiB/h |
 | Held per hour | 110 to 130 MiB/h | 160 MiB/h | about 30 to 50 MiB/h |
-| RSS over the bounds at the end | -20 (default caches) to 270 MiB (`--derive-cache-mib 64`) | 384 MiB | about 115 MiB/h in an hour with the small caches; the leak times the run's length must pass the headroom |
+| The same without segment indexes | 77 to 93 MiB/h | 120 MiB/h | about 25 to 45 MiB/h |
+| Segment indexes per land | 2.1 KiB | 3 KiB | about 10 MiB/h, in those indexes |
+| RSS over the bounds at the end | -20 (default caches) to 315 MiB (`--derive-cache-mib 64`) | 384 MiB | about 70 to 115 MiB/h in an hour with the small caches; the leak times the run's length must pass the headroom |
 
 Most of the 110 to 130 MiB/h is caches bounded by entries filling and
-indexes that grow with history (Memory per process). Over a run of hours
-the first part flattens, so the per-hour check gets tighter in effect; but
-the indexes keep growing, and RSS over the bounds with them. A run much
-longer than an hour can therefore approach the 384 MiB allowance without a
-leak. Read `held_fit.mib_per_hour` and `rss_ceiling` in such a run before
-changing either limit.
+indexes that grow with history (Memory per process). That did not end
+within three hours: the one run of that length (`--think 6s`, 21,600 lands
+an hour) grew by 214, 152 and 148 MiB/h in its first, second and third hour,
+9.7, 7.3 and 6.8 KiB a land. It failed the limit per hour, with 176 MiB/h
+over its second half, and ended 789 MiB over its RSS bounds of 272 MiB. A
+second run, of the same load on a server without one of the first's changes,
+stopped at 9,371 s for another reason and had grown alike: 179 MiB/h and
+8.6 KiB a land over its second half, against 176 and 8.2. Both servers,
+builds of 27 December 2026, still kept the land queue of every ref and up to
+100,000 sessions' notices, which explains part of it; no run that long has
+been made since. A longer run than an hour, or a faster one than the
+workflow's, may therefore fail these limits: read `held_fit` and
+`rss_ceiling` in its report before changing one.
 
 ### Reading the report
 

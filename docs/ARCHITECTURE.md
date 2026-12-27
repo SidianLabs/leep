@@ -306,8 +306,9 @@ batched read, or (for a single-row read) one single-row read per family.
 
 Family `content-v1` ([ADR 0106](adr/0106-search-rows-as-derived-segments.md))
 holds the code search rows and their keyframes, verbatim, keyed by blob and
-tree node and numbered by a depth-first walk of the heads' trees (a
-directory, its files, its subdirectories), in blocks of 512 KiB and data
+tree node and numbered depth first over the heads' trees (a directory, its
+files, its subdirectories; one that several directories hold counts where a
+walk level by level finds it first), in blocks of 512 KiB and data
 blobs of at most 1 MiB. It seals a blob or directory row only while search
 row retention keeps it live (a head now or within the window; keyframes
 always; superseded directory filters stay rows), leaves out at merge the
@@ -1035,7 +1036,7 @@ Replays are cheap when lands are disjoint ([ADR 0066](adr/0066-land-fast-path-an
 `land_fast.rs`). The leader keeps, per ref and in memory only, a write map
 of the ref's first-parent line it has followed: each changeset's sequence
 number, the newest one that wrote each path, and the newest that wrote below
-each directory, for the last 4,096 changesets (at most 2^20 entries). It
+each directory, for the last 32,768 changesets (at most 2^20 entries). It
 describes one head and is checked against the head every batch attempt
 reads; any other head starts it again from that head, so a cold map (after
 a restart or a lost lease) or another server's move only sends lands the
@@ -2463,6 +2464,11 @@ a second kind of mutable state beside refs, behind its own trait,
   sessions with a path equal to X, a directory above it, or below it: one
   range scan plus a probe per ancestor. Also by task key, principal, key and
   state. CLI `leep who`, MCP `leep_who`.
+  `leep who` also lists sessions that landed and wait for review, joined
+  in the client: the newest 500 landed sessions, then the open review
+  requests, matched on the changeset the session landed, whatever ref the
+  request is onto.
+  Within 2 s, and left out on any failure, so the server is unchanged.
 - **Untrusted text.** Titles and approaches are other agents' words, kept
   in an `untrusted` object on the wire and fenced in MCP results under a
   line saying they are data, not instructions.

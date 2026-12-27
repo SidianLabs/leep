@@ -26,10 +26,14 @@ pub struct Sample {
     /// should not be. Unlike RSS it leaves out caches filling up to their
     /// limits and freed memory malloc keeps.
     pub server_held_mib: Option<f64>,
-    /// What the server's own gauges say its bounded parts may take: every
-    /// derive cache's limit (`leep_derive_cache_limit_bytes`) and the derived
-    /// segment indexes (`leep_derived_segment_index_bytes`). The report adds
-    /// the blob, pack and malloc bounds it knows from the flags.
+    /// The part of [`Sample::server_held_mib`] that is derived segments
+    /// ([`INDEX_GAUGES`]): some bytes for each segmented row, so it grows
+    /// with the repository by design.
+    pub server_index_mib: Option<f64>,
+    /// What the server's own gauges say its derive caches may take
+    /// (`leep_derive_cache_limit_bytes`). The report adds the segment
+    /// indexes ([`rss_ceiling`]) and the blob, pack and malloc bounds it
+    /// knows from the flags.
     pub server_bound_mib: Option<f64>,
     pub server_cpu_cores: Option<f64>,
     pub harness_rss_mib: f64,
@@ -174,6 +178,7 @@ pub async fn sampler(cfg: SamplerCfg) {
         let mut blob_store_ratio = None;
         let mut auto_repack_runs = None;
         let mut held = None;
+        let mut index = None;
         let mut bound = None;
         if let Some(url) = &cfg.metrics_url {
             if let Ok(r) = client.get(url).send().await {
@@ -205,6 +210,7 @@ pub async fn sampler(cfg: SamplerCfg) {
                         .get("leep_repack_auto_runs_total{outcome=\"ran\"}")
                         .copied();
                     held = held_bytes(&m).map(|b| b / 1048576.0);
+                    index = index_bytes(&m).map(|b| b / 1048576.0);
                     bound = bound_bytes(&m).map(|b| b / 1048576.0);
                 }
             }
@@ -239,6 +245,7 @@ pub async fn sampler(cfg: SamplerCfg) {
             incarnation,
             server_rss_mib: rss,
             server_held_mib: held,
+            server_index_mib: index,
             server_bound_mib: bound,
             server_cpu_cores: cpu,
             harness_rss_mib: proc_status_kib(me, "VmRSS").unwrap_or(0.0) / 1024.0,
@@ -268,6 +275,22 @@ pub async fn sampler(cfg: SamplerCfg) {
     }
 }
 
+/// The server's gauges of what it holds of derived segments: their indexes,
+/// the merged one on top, and what the compactor keeps between passes.
+const INDEX_GAUGES: [&str; 3] = [
+    "leep_derived_segment_index_bytes{",
+    "leep_derived_segment_merged_bytes{",
+    "leep_derived_segment_state_bytes{",
+];
+
+/// [`Sample::server_index_mib`] in bytes, from one scrape; `None` from a
+/// server that has none of the gauges (segments off, or no pass yet).
+pub fn index_bytes(m: &BTreeMap<String, f64>) -> Option<f64> {
+    m.keys()
+        .any(|k| INDEX_GAUGES.iter().any(|g| k.starts_with(g)))
+        .then(|| INDEX_GAUGES.iter().map(|g| sum_prefix(m, g)).sum())
+}
+
 /// [`Sample::server_held_mib`] in bytes, from one scrape; `None` without the
 /// malloc gauge (another allocator or platform, or an older server).
 pub fn held_bytes(m: &BTreeMap<String, f64>) -> Option<f64> {
@@ -278,11 +301,11 @@ pub fn held_bytes(m: &BTreeMap<String, f64>) -> Option<f64> {
     Some(used - caches)
 }
 
-/// The bounded parts' limits the server reports ([`Sample::server_bound_mib`]);
+/// The derive caches' limits the server reports ([`Sample::server_bound_mib`]);
 /// `None` from a server without the cache limit gauges.
 pub fn bound_bytes(m: &BTreeMap<String, f64>) -> Option<f64> {
     let limits = sum_prefix(m, "leep_derive_cache_limit_bytes{");
-    (limits > 0.0).then(|| limits + sum_prefix(m, "leep_derived_segment_index_bytes{"))
+    (limits > 0.0).then_some(limits)
 }
 
 /// Server RSS at the end of the run (the last sample of the last
@@ -293,7 +316,8 @@ pub struct RssCeiling {
     pub why_not: Option<String>,
     pub t: Option<f64>,
     pub rss_mib: Option<f64>,
-    /// [`Sample::server_bound_mib`] plus `fixed_mib`.
+    /// [`Sample::server_bound_mib`] plus the segment indexes, as far as they
+    /// may grow, plus `fixed_mib`.
     pub bounds_mib: Option<f64>,
     /// RSS less the bounds: what the allowance must cover.
     pub over_mib: Option<f64>,
@@ -302,9 +326,18 @@ pub struct RssCeiling {
 /// [`RssCeiling`]; `fixed_mib` is the bounds the gauges leave out (the blob
 /// and pack caches, and the 64 MiB of freed memory the malloc trim waits
 /// for, which is a threshold above what the last trim could not give back,
-/// not a bound: fragmentation can hold more). Judged only on a sample at
-/// most `max_age` seconds before the end.
-pub fn rss_ceiling(samples: &[Sample], run_secs: f64, fixed_mib: f64, max_age: f64) -> RssCeiling {
+/// not a bound: fragmentation can hold more). The segment indexes count for
+/// what they hold, up to what they held at the start and
+/// `index_kib_per_land` for each land since: beyond that they are what this
+/// is to catch, and must not raise their own bound. Judged only on a sample
+/// at most `max_age` seconds before the end.
+pub fn rss_ceiling(
+    samples: &[Sample],
+    run_secs: f64,
+    fixed_mib: f64,
+    index_kib_per_land: f64,
+    max_age: f64,
+) -> RssCeiling {
     let mut c = RssCeiling::default();
     let Some(last_inc) = samples.iter().rev().find(|s| s.server_rss_mib.is_some()) else {
         c.why_not = Some("no RSS samples (server pid unknown)".into());
@@ -328,9 +361,16 @@ pub fn rss_ceiling(samples: &[Sample], run_secs: f64, fixed_mib: f64, max_age: f
         ));
         return c;
     }
+    let index = |s: &Sample| Some((s.server_index_mib?, s.lands_total as f64));
+    let index = match (samples.iter().find_map(index), index(s)) {
+        (Some((start, from)), Some((now, to))) => {
+            now.min(start + index_kib_per_land * (to - from) / 1024.0)
+        }
+        _ => 0.0,
+    };
     let (rss, bounds) = (
         s.server_rss_mib.unwrap(),
-        s.server_bound_mib.unwrap() + fixed_mib,
+        s.server_bound_mib.unwrap() + index + fixed_mib,
     );
     c.t = Some(s.t);
     c.rss_mib = Some(rss);
@@ -367,14 +407,16 @@ pub fn rss_slope(samples: &[Sample], run_secs: f64, min_window: f64) -> RssFit {
 }
 
 /// Growth of [`Sample::server_held_mib`] per acknowledged land, in KiB, over
-/// the second half of the run of the last server incarnation. Per land, not
-/// per hour: some of what a server holds grows with history (segment and
-/// pack indexes, about 40 to 50 bytes a row or object), and a faster run
-/// makes more of it without leaking.
+/// the second half of the run of the last server incarnation, and of
+/// [`Sample::server_index_mib`] beside it. Per land, not per hour: some of
+/// what a server holds grows with history (segment and pack indexes, about
+/// 40 to 50 bytes a row or object), and a faster run makes more of it
+/// without leaking.
 pub fn held_per_land(samples: &[Sample], run_secs: f64, min_window: f64) -> HeldFit {
     let mut fit = HeldFit::default();
     let pts = second_half(samples, run_secs, |s| {
-        Some((s.t, s.lands_total as f64, s.server_held_mib?))
+        let index = s.server_index_mib.unwrap_or(0.0);
+        Some((s.t, s.lands_total as f64, s.server_held_mib?, index))
     });
     let Some(pts) = pts else {
         fit.why_not = Some("no malloc gauge in the server's metrics".into());
@@ -396,9 +438,14 @@ pub fn held_per_land(samples: &[Sample], run_secs: f64, min_window: f64) -> Held
         fit.kib_per_land = Some(slope);
         fit.r = Some(r);
     }
+    let index: Vec<f64> = pts.iter().map(|p| p.3 * 1024.0).collect();
+    fit.index_kib_per_land = linear_fit(&xs, &index).map(|(slope, _)| slope);
+    fit.index_end_mib = Some(last.3);
     let hours: Vec<f64> = pts.iter().map(|p| p.0 / 3600.0).collect();
     let mibs: Vec<f64> = pts.iter().map(|p| p.2).collect();
     fit.mib_per_hour = linear_fit(&hours, &mibs).map(|(slope, _)| slope);
+    let rest: Vec<f64> = pts.iter().map(|p| p.2 - p.3).collect();
+    fit.rest_mib_per_hour = linear_fit(&hours, &rest).map(|(slope, _)| slope);
     if fit.window_secs < min_window || fit.lands < 100.0 {
         fit.why_not = Some(format!(
             "{:.0} lands over {:.0}s; reported, not judged under 100 lands or {:.0}s",
@@ -422,11 +469,33 @@ pub struct HeldFit {
     /// [`Args::held_slope_min_window_secs`]: crate::config::Args::held_slope_min_window_secs
     pub mib_per_hour: Option<f64>,
     pub r: Option<f64>,
+    /// Growth of the segment indexes, a part of the two above.
+    pub index_kib_per_land: Option<f64>,
+    /// `mib_per_hour` without the segment indexes.
+    pub rest_mib_per_hour: Option<f64>,
+    pub index_end_mib: Option<f64>,
     pub samples: usize,
     pub window_secs: f64,
     pub lands: f64,
     pub start_mib: Option<f64>,
     pub end_mib: Option<f64>,
+}
+
+impl HeldFit {
+    /// The growth per hour if the samples cover at least `min_window`
+    /// seconds, else why it is not judged. Samples come every `every`
+    /// seconds, so the first and the last may each miss up to that much of
+    /// the half they stand for.
+    pub fn over_time(&self, min_window: f64, every: f64) -> Result<f64, String> {
+        match self.mib_per_hour {
+            Some(m) if self.window_secs + 2.0 * every >= min_window => Ok(m),
+            Some(_) => Err(format!(
+                "second half {:.0}s; judged from {min_window:.0}s",
+                self.window_secs
+            )),
+            None => Err(self.why_not.clone().unwrap_or_else(|| "no samples".into())),
+        }
+    }
 }
 
 /// The points `point` gives for the samples in the second half of the run
@@ -679,6 +748,7 @@ mod tests {
                     incarnation: 1,
                     lands_total: (t * 3.0) as u64,
                     server_held_mib: Some(200.0 + 100.0 * t / 3600.0),
+                    server_index_mib: Some(10.0 * t / 3600.0),
                     ..Default::default()
                 }
             })
@@ -689,6 +759,69 @@ mod tests {
         // 100 MiB over 10,800 lands.
         let want = 100.0 * 1024.0 / 10_800.0;
         assert!((h.kib_per_land.unwrap() - want).abs() < 0.1, "{h:?}");
+        // A tenth of it is the segment indexes.
+        let index = h.index_kib_per_land.unwrap();
+        assert!((index - want / 10.0).abs() < 0.01, "{h:?}");
+        assert!((h.rest_mib_per_hour.unwrap() - 90.0).abs() < 0.5, "{h:?}");
+    }
+
+    /// Indexes that grew by 400 MiB in the first half of an hour and then
+    /// stayed pass the limits on growth, which read the second half, but not
+    /// the ceiling; the same run with the growth they are allowed passes.
+    #[test]
+    fn segment_indexes_do_not_raise_their_own_bound() {
+        let run = |grows_to: f64| {
+            let samples: Vec<Sample> = (0..=360)
+                .map(|i| {
+                    let t = i as f64 * 10.0;
+                    let index = 8.0 + grows_to * (t / 1800.0).min(1.0);
+                    Sample {
+                        t,
+                        incarnation: 1,
+                        lands_total: (t * 4.0) as u64,
+                        server_index_mib: Some(index),
+                        server_held_mib: Some(100.0 + index),
+                        server_bound_mib: Some(100.0),
+                        server_rss_mib: Some(400.0 + index),
+                        ..Default::default()
+                    }
+                })
+                .collect();
+            let held = held_per_land(&samples, 3600.0, 300.0);
+            assert!(held.index_kib_per_land.unwrap() < 0.1, "{held:?}");
+            assert!(held.rest_mib_per_hour.unwrap().abs() < 0.1, "{held:?}");
+            rss_ceiling(&samples, 3600.0, 200.0, 3.0, 30.0).over_mib
+        };
+        // 14,400 lands at 3 KiB: 42 MiB.
+        assert_eq!(run(400.0), Some(400.0 + 408.0 - 300.0 - 8.0 - 42.1875));
+        assert_eq!(run(20.0), Some(100.0));
+    }
+
+    /// The samples of a run of an hour, between which some seconds of its
+    /// second half fall, are enough for a limit judged from half an hour.
+    #[test]
+    fn an_hour_is_judged_over_time_and_less_is_not() {
+        let judged = |run_secs: f64, restart: f64| {
+            let samples: Vec<Sample> = (0..)
+                .map(|i| 4.0 + i as f64 * 10.3)
+                .take_while(|t| *t <= run_secs)
+                .map(|t| Sample {
+                    t,
+                    incarnation: 1 + (t >= restart) as u32,
+                    lands_total: (t * 3.0) as u64,
+                    server_held_mib: Some(200.0 + 100.0 * t / 3600.0),
+                    ..Default::default()
+                })
+                .collect();
+            let held = held_per_land(&samples, run_secs, 300.0);
+            assert!(held.window_secs < run_secs / 2.0, "{held:?}");
+            held.over_time(1800.0, 10.0)
+        };
+        assert!((judged(3600.0, 0.0).unwrap() - 100.0).abs() < 0.5);
+        assert!(judged(3540.0, 0.0).is_err());
+        // Only what the last server process held is fitted.
+        assert!(judged(3600.0, 1900.0).is_err());
+        assert!(HeldFit::default().over_time(1800.0, 10.0).is_err());
     }
 
     #[test]
@@ -706,7 +839,7 @@ mod tests {
             sample(30.0, 2, 350.0, None),
             sample(40.0, 2, 999.0, Some(100.0)),
         ];
-        let c = rss_ceiling(&samples, 35.0, 50.0, 20.0);
+        let c = rss_ceiling(&samples, 35.0, 50.0, 3.0, 20.0);
         assert!(c.evaluated);
         assert_eq!(
             (c.t, c.rss_mib, c.bounds_mib),
@@ -727,12 +860,25 @@ mod tests {
                 5.0,
             ),
         ]);
-        assert_eq!(bound_bytes(&m), Some(12.0));
+        assert_eq!(index_bytes(&m), Some(5.0));
+        let mut m = m;
+        for (gauge, bytes) in [
+            ("leep_derived_segment_merged_bytes{family=\"c\"}", 6.0),
+            ("leep_derived_segment_state_bytes{family=\"c\"}", 7.0),
+            ("leep_derive_cache_bytes{cache=\"a\"}", 2.0),
+            ("leep_malloc_bytes{state=\"used\"}", 100.0),
+        ] {
+            m.insert(gauge.to_string(), bytes);
+        }
+        assert_eq!(index_bytes(&m), Some(18.0));
+        assert_eq!(bound_bytes(&m), Some(7.0));
+        assert_eq!(held_bytes(&m), Some(98.0));
+        assert_eq!(index_bytes(&BTreeMap::new()), None);
         assert_eq!(bound_bytes(&BTreeMap::new()), None);
         let old = vec![sample(10.0, 1, 900.0, None)];
-        assert!(!rss_ceiling(&old, 35.0, 50.0, 20.0).evaluated);
+        assert!(!rss_ceiling(&old, 35.0, 50.0, 3.0, 20.0).evaluated);
         // The last sample with both is too long before the end: not judged.
-        let c = rss_ceiling(&samples, 35.0, 50.0, 10.0);
+        let c = rss_ceiling(&samples, 35.0, 50.0, 3.0, 10.0);
         assert!(!c.evaluated);
         assert!(c.why_not.unwrap().contains("at 20s"));
     }

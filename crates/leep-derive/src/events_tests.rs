@@ -647,7 +647,7 @@ async fn a_land_returns_the_head_it_moved_from_and_what_it_read() {
         matches!(resp.unwrap(), LandResponse::Landed { landed, rebased: false, .. } if landed == one)
     );
     assert_eq!(f.before, Some(None), "the land created the ref");
-    assert_eq!(f.submitted.map(|c| c.id()), Some(one));
+    assert_eq!(f.submitted.map(|c| c.id), Some(one));
 
     let two = r
         .create_changeset(land_mk(content, &["b.txt"], &[], vec![one]))
@@ -661,7 +661,7 @@ async fn a_land_returns_the_head_it_moved_from_and_what_it_read() {
     let (resp, f) = r.land_keyed_facts(one, "main", None, true, None).await;
     assert!(matches!(resp.unwrap(), LandResponse::Landed { .. }));
     assert_eq!(f.before, None);
-    assert_eq!(f.submitted.map(|c| c.id()), Some(one));
+    assert_eq!(f.submitted.map(|c| c.id), Some(one));
 
     // A rebased copy moves from the head it was replayed onto.
     let three = r
