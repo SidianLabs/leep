@@ -2578,7 +2578,7 @@ in brackets shows each part.
 | Blob cache (`leep_blob_cache_bytes`) | `--cache-bytes`, which bounds what it keeps alive: it holds copies, never slices of a batch upload's body (ADR 0134) | 256 MiB |
 | Batch frame cache (`leep_batch_frame_cache_bytes`) | `--batch-frame-cache-bytes`, entries' keys and slots included (ADR 0148); resident, it measured up to 1.35 times what it holds | 128 MiB (about 170 MB resident when full, worked out from that) |
 | Decoded pack objects (`leep_pack_cache_bytes`) | fixed | 64 MiB |
-| Land fast path (ADR 0066), per ref this process leads | 4096 tips, 2^20 paths and directories | small unless a ref writes many distinct paths |
+| Land fast path (ADR 0066), per ref this process leads | 32,768 tips (a few MB), 2^20 paths and directories | small unless a ref writes many distinct paths |
 | Repack's base objects | while a repack runs | up to 256 MiB |
 | Request bodies (`leep_request_body_bytes_in_flight`) | `--max-inflight-bytes` | 1 GiB |
 | Pack and derived segment indexes, segment profiles | the repository's size | about 40 to 50 B per object or row |
