@@ -148,7 +148,8 @@ before its first write and with the listed paths, a `resume` field on the
 for markers (docs/FORMATS.md). Running the command again asks the server for
 the same plan and writes only the listed paths. `sync --abort` writes the old
 base with the snapshot's files over the same paths. The rule for each listed
-path, from one look at the disk that the write is then checked against:
+path, from one look at the disk (the write looks again to find what
+differs, and stops at a file that changed between the two looks):
 
 - It holds what the snapshot had there or what the run was writing: it is
   written.
@@ -169,7 +170,8 @@ The snapshot is held by no ref, so the changeset sweep may collect it after
 its grace time (7 days by default), and with it the rerun. Then the rerun and
 the abort say so and write nothing. The files still hold the user's edits:
 each listed file holds them as before the command or merged onto the new
-base (with markers where they conflicted), and every other file is
-untouched. `checkout --force` keeps a copy of each file it puts back, so the
+base (a conflicting text file with markers for both sides, a binary one
+changed on both sides with the user's side whole and the other only
+recorded as the conflict), and every other file is untouched. `checkout --force` keeps a copy of each file it puts back, so the
 way out is that and `leep saved restore`. The refusal and `checkout --force`
 name the snapshot id, to fetch the edits by while the server has it.
