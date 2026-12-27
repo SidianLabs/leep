@@ -1992,6 +1992,13 @@ with `Retry-After` and `Leep-Refused: read-class` when the class is full.
 existing endpoint or field changed; a client checks only on a server that
 lists the feature, and never lands instead.
 
+Additive, ADR 0060 amendment of 2026-12-27: the request may carry
+`conflicts_first: true` (absent when false), and a conflicts answer to
+such a request may carry `refused: {code, error}` (absent otherwise).
+`GET /v1/ready` then lists `land-check-conflicts-first`. A request
+without the field gets the answer it got before, byte for byte; an older
+server ignores the field and answers the plain check.
+
 ## Landed copies (new endpoint, ADR 0135)
 
 `POST /v1/landed-copies` takes JSON `LandedCopiesRequest { onto, changesets }`
