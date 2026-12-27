@@ -452,8 +452,8 @@ pub(crate) async fn land_answer(
     let work = async {
         let key = match session_key(headers) {
             Some(k) => Some(k),
-            // The land read the changeset already; a land coordinated
-            // elsewhere did not, here.
+            // The land read the changeset already, unless its answer came
+            // from a land id's record.
             None => match &facts.submitted {
                 Some(cs) => cs
                     .extra
@@ -505,12 +505,20 @@ pub(crate) fn after_land(
     let (r, landed) = (repo.clone(), *landed);
     let actor = actor.map(str::to_string);
     let who = actor.clone();
-    let facts = std::sync::Arc::new(facts);
-    let read = facts.clone();
-    spawn_hook("landed", async move {
-        r.note_landed_with(submitted, landed, who.as_deref(), read.submitted.as_ref())
-            .await
+    let facts = Arc::new(facts);
+    // A changeset the land read that names no session ends none, so no task
+    // (and no hook permit) is taken to find that out.
+    let no_session = facts.submitted.as_ref().is_some_and(|cs| {
+        !cs.extra
+            .contains_key(leep_core::changeset::EXTRA_AGENT_SESSION)
     });
+    if !no_session {
+        let read = facts.clone();
+        spawn_hook("landed", async move {
+            r.note_landed_with(submitted, landed, who.as_deref(), read.submitted.as_ref())
+                .await
+        });
+    }
     let (r, target) = (repo.clone(), target_ref.to_string());
     spawn_hook("land_event", async move {
         r.note_land_event_with(&target, landed, actor.as_deref(), &facts)
@@ -704,5 +712,48 @@ mod tests {
         let started = tokio::time::Instant::now();
         sweep_notes(&repo).await;
         assert_eq!(started.elapsed(), HOOK_TIMEOUT);
+    }
+
+    /// A land of a changeset the land read, with no `agent.session`, spawns
+    /// its event hook only; one that names a session, or one whose
+    /// changeset is not known, spawns the session hook too.
+    #[tokio::test]
+    async fn a_land_without_a_session_spawns_no_session_hook() {
+        let repo = Repo::new(
+            Arc::new(MemoryBlobStore::new()),
+            Arc::new(MemoryMetaStore::new()),
+        )
+        .with_coord(Some(Arc::new(Hanging)));
+        let plain = Changeset {
+            parents: vec![],
+            author: "ada".into(),
+            timestamp: 1,
+            message: "m".into(),
+            changes: BTreeMap::new(),
+            extra: BTreeMap::new(),
+        };
+        let mut named = plain.clone();
+        named.extra.insert(
+            leep_core::changeset::EXTRA_AGENT_SESSION.into(),
+            "s-1".into(),
+        );
+        let id = plain.id();
+        let resp = LandResponse::Landed {
+            landed: id,
+            rebased: false,
+            attempts: 1,
+        };
+        let tasks = tokio::runtime::Handle::current().metrics();
+        for (submitted, hooks) in [(Some(plain), 1), (Some(named), 2), (None, 2)] {
+            let facts = leep_derive::LandFacts {
+                submitted,
+                ..Default::default()
+            };
+            // This runtime has one thread, so the hooks cannot end before
+            // they are counted.
+            let before = tasks.num_alive_tasks();
+            after_land(&repo, id, "main", None, &resp, facts);
+            assert_eq!(tasks.num_alive_tasks() - before, hooks);
+        }
     }
 }
