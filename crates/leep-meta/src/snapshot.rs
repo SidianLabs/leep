@@ -527,6 +527,14 @@ fn scratch_copy_into(src: &Path, dir: PathBuf) -> Result<Scratch> {
             path.display()
         ))
     })?;
+    // The copy takes the source's permissions; a read-only snapshot would
+    // give a copy an older schema cannot be migrated in.
+    let mut perms = std::fs::metadata(&path).map_err(storage)?.permissions();
+    #[cfg(unix)]
+    std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o600);
+    #[cfg(not(unix))]
+    perms.set_readonly(false);
+    std::fs::set_permissions(&path, perms).map_err(storage)?;
     Ok(scratch)
 }
 
@@ -602,6 +610,21 @@ pub async fn import_snapshot_expecting(
     let opened = open_snapshot(src).await?;
     let source_store =
         SqliteMetaStore::connect_with(&opened.url, SchemaMode::RequireCurrent).await?;
+    let done = import_from(&source_store, dest_url, force, mode, expect).await;
+    // Closed before the scratch folder is removed, also after an error: on
+    // Windows an open file keeps the folder, a whole copy of the metadata.
+    source_store.pool.close().await;
+    drop(opened);
+    done
+}
+
+async fn import_from(
+    source_store: &SqliteMetaStore,
+    dest_url: &str,
+    force: bool,
+    mode: SchemaMode,
+    expect: Option<&ImportInfo>,
+) -> Result<ImportInfo> {
     let mut source = SqliteSource::begin(&source_store.pool).await?;
     let mut pg = None;
     let mut sink: Box<dyn Sink> = if is_sqlite(dest_url) {
@@ -638,7 +661,7 @@ pub async fn import_snapshot_expecting(
         // with it.
         return Err(Error::Storage(format!(
             "the snapshot holds {}/{}/{}/{} changesets/refs/derived/ref log rows but the \
-             manifest lists {}/{}/{}/{}; nothing was restored",
+             manifest lists {}/{}/{}/{}; no metadata was restored",
             copied.changesets,
             copied.refs,
             copied.derived,
@@ -1201,6 +1224,27 @@ impl Source for PgSource {
 
 struct PgSink(Transaction<'static, Postgres>);
 
+/// Move `table`'s serial sequence of `column` up to the highest id in the
+/// table, never down. A rollback does not undo `setval`, so a restore that
+/// lowered it and then stopped (a forced one, over a store with more rows)
+/// would leave the old rows back under a counter that hands out their ids
+/// again. Skipped ids are harmless: a rolled-back insert skips some too.
+async fn raise_sequence(
+    tx: &mut Transaction<'static, Postgres>,
+    table: &str,
+    column: &str,
+) -> Result<()> {
+    sqlx::query(AssertSqlSafe(format!(
+        "SELECT setval(s, GREATEST((SELECT MAX({column}) FROM {table}), \
+         pg_sequence_last_value(s))) \
+         FROM (SELECT pg_get_serial_sequence('{table}', '{column}')::regclass AS s) q"
+    )))
+    .execute(&mut **tx)
+    .await
+    .map_err(storage)?;
+    Ok(())
+}
+
 impl PgSink {
     async fn begin(pool: &PgPool) -> Result<Self> {
         Ok(PgSink(begin(pool).await.map_err(storage)?))
@@ -1217,13 +1261,7 @@ impl Sink for PgSink {
             .map_err(storage)?;
         // Explicit ids do not move the sequence; the next note must get a
         // higher id than any restored one.
-        sqlx::query(
-            "SELECT setval(pg_get_serial_sequence('notes', 'id'), (SELECT MAX(id) FROM notes))",
-        )
-        .execute(&mut *self.0)
-        .await
-        .map_err(storage)?;
-        Ok(())
+        raise_sequence(&mut self.0, "notes", "id").await
     }
 
     async fn put_review_requests(&mut self, rows: &[RequestRow]) -> Result<()> {
@@ -1245,14 +1283,7 @@ impl Sink for PgSink {
         q.build().execute(&mut *self.0).await.map_err(storage)?;
         // Explicit ids do not move the sequence; the next request must get
         // a higher id than any restored one.
-        sqlx::query(
-            "SELECT setval(pg_get_serial_sequence('review_requests', 'id'), \
-             (SELECT MAX(id) FROM review_requests))",
-        )
-        .execute(&mut *self.0)
-        .await
-        .map_err(storage)?;
-        Ok(())
+        raise_sequence(&mut self.0, "review_requests", "id").await
     }
 
     async fn put_review_request_reviewers(&mut self, rows: &[ReviewerRow]) -> Result<()> {
@@ -1409,13 +1440,17 @@ impl Sink for PgSink {
     }
 
     async fn set_ref_log_last_seq(&mut self, seq: i64) -> Result<()> {
-        // `is_called = false` makes the next value `1` for an empty log.
-        sqlx::query("SELECT setval(pg_get_serial_sequence('ref_log', 'seq'), $1, $2)")
-            .bind(seq.max(1))
-            .bind(seq > 0)
-            .execute(&mut *self.0)
-            .await
-            .map_err(storage)?;
+        // Never lowered, as in `raise_sequence`. `is_called = false` makes
+        // the next value `1` for a log that never had an entry.
+        sqlx::query(
+            "SELECT CASE WHEN v > 0 THEN setval(s, v, true) ELSE setval(s, 1, false) END \
+             FROM (SELECT s, GREATEST($1, COALESCE(pg_sequence_last_value(s), 0)) AS v \
+             FROM (SELECT pg_get_serial_sequence('ref_log', 'seq')::regclass AS s) q) r",
+        )
+        .bind(seq)
+        .execute(&mut *self.0)
+        .await
+        .map_err(storage)?;
         Ok(())
     }
 
