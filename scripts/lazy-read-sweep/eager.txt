@@ -3,11 +3,6 @@
 # a second pass without forced lazy creation, still in log mode. One per
 # line, the full name cargo prints, with why.
 
-# Measures what reads of stored trees leave in each derive cache against
-# malloc's count; with every create lazy the tree caches get too few
-# entries of their own (it asks for at least 12 caches with entries).
-cache_cost_tests::entries_of_real_reads_hold_about_their_charge
-
 # The backup pool copies stored nodes; a lazily created side tree has none.
 gc_between_the_halves_cannot_break_a_backup
 a_packed_object_deleted_at_the_source_stays_in_the_pool_for_older_snapshots
