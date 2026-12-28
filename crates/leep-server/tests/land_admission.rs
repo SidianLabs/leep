@@ -310,8 +310,12 @@ fn assert_not_admitted_by(r: &Reply, flag: &str) {
         .unwrap()
         .parse()
         .unwrap();
-    assert!((1..=30).contains(&secs), "Retry-After {secs}");
+    // Counted as a second a batch before the first has ended, and few lands
+    // were refused before this one: no longer turn.
+    assert!((1..=2).contains(&secs), "Retry-After {secs}");
     let e = r.error();
+    let said = format!("again in {secs}s");
+    assert!(e.error.contains(&said), "{}", e.error);
     assert_eq!(e.code.as_deref(), Some("unavailable"));
     assert!(e.error.contains(flag), "{}", e.error);
     assert!(e.error.contains("nothing was done"), "{}", e.error);
@@ -618,7 +622,7 @@ fn a_follower_relays_the_leaders_refusal_unchanged() {
         let h = relayed.headers().clone();
         assert_eq!(h[REFUSED_HEADER], REFUSED_ADMISSION);
         let secs: u64 = h["retry-after"].to_str().unwrap().parse().unwrap();
-        assert!((1..=30).contains(&secs), "Retry-After {secs}");
+        assert_eq!(secs, 1, "batches take milliseconds here");
         assert!(h.get("leep-land-not-leader").is_none());
         let e: ErrorResponse = serde_json::from_slice(&relayed.bytes().await.unwrap()).unwrap();
         assert_eq!(e.code.as_deref(), Some("unavailable"));
@@ -731,7 +735,7 @@ async fn a_time_bound_admits_the_first_land_of_every_token_kind() {
             Arc::new(MemoryBlobStore::new()),
             Arc::new(MemoryMetaStore::new()),
         )
-        .with_land_queue_seconds(Some(Duration::from_secs(5)));
+        .with_land_queue_seconds(Some(Duration::from_secs(15)));
         let auth = Auth::parse(&tokens.to_string()).unwrap();
         let app = leep_server::router_with_auth(repo.clone(), 1 << 20, Some(auth));
         let mut req = land_req(commit(&repo, &[], "a").await, None);

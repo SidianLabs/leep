@@ -1217,9 +1217,9 @@ land alone answers the retryable past-deadline 409, and the lands replayed
 before it still commit.
 Built ([ADR 0060](adr/0060-land-admission-and-read-limits.md), section 2):
 the server that batches a ref's lands bounds its queue: by default in
-seconds (`--land-queue-seconds`, 5 s, `Repo::with_land_queue_seconds`,
-ADR 0068), turned into batches at the ref's moving batch time (the interval
-between batch ends, with batches pipelined) and never fewer than 2, and
+seconds (`--land-queue-seconds`, 15 s, `Repo::with_land_queue_seconds`,
+ADR 0068, ADR 0156), turned into batches at the ref's moving batch time (the
+interval between batch ends, with batches pipelined) and never fewer than 2, and
 refusing nothing before the ref's first batch ended, when there is no batch
 time yet (ADR 0072); or in batches (`--land-queue-batches N`, which replaces the
 seconds when given, `Repo::with_land_queue_batches`); or `off`.
@@ -1228,7 +1228,10 @@ before `get_changeset`: a land that would wait behind more than `N`
 batches, its own included (the waiting lands over `--land-max-batch`,
 rounded up, plus one while a batch is in flight, or two pipelined ones), gets `Error::Refused`, which the server answers 503
 `unavailable` with `Retry-After` (batches ahead times the ref's moving
-average batch time, 1 to 30 s, half of a batch's 60 s lifetime, since ADR 0066) and `Leep-Refused: admission`. An unkeyed
+average batch time, 1 to 30 s, half of a batch's 60 s lifetime, since ADR
+0066, and later for the lands refused after others: `Returns` counts how many
+are told to come back in each second, ADR 0156) and `Leep-Refused:
+admission`. An unkeyed
 refusal reads nothing; a keyed land first reads its id with one
 `find_lands` and, if recorded, gets that answer instead. An admitted land
 holds a place in the queue while it reads its changeset, so concurrent
