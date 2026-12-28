@@ -227,7 +227,7 @@ async fn repository(
             let p = &paths[(x >> 33) as usize % paths.len()];
             changes.insert(
                 RepoPath::new(p.clone()).unwrap(),
-                file(1 << 20 | c * 3 + k).await,
+                file((1 << 20) | (c * 3 + k)).await,
             );
         }
     }
