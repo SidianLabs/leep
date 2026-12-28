@@ -4,10 +4,13 @@
 //! its runtime goes.
 
 use std::collections::BTreeMap;
+#[cfg(unix)]
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(unix)]
+use std::time::Instant;
 
 use bytes::Bytes;
 use leep_core::memory::{MemoryBlobStore, MemoryMetaStore};
@@ -69,6 +72,7 @@ fn schedule(pause: PauseHook) -> Schedule {
             ..CompactOptions::small(Mode::Build)
         },
         feature: None,
+        restart: Duration::from_secs(3600),
     }
 }
 
@@ -134,6 +138,144 @@ async fn stopping_waits_until_the_pass_is_gone() {
     let next = compact_pass(&repo, &opts, &mut CompactState::default(), None).await;
     let report = next.unwrap().expect("the lease was let go");
     assert!(report.sealed_segments > 0, "{report:?}");
+}
+
+/// A pass that panics does not end the passes: they start again after the
+/// restart wait, and lands go on meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pass_that_panics_runs_again_later() {
+    let repo = store().await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let again = Arc::new(tokio::sync::Notify::new());
+    let (c, a) = (calls.clone(), again.clone());
+    let hook = PauseHook(Arc::new(move |_| {
+        if c.fetch_add(1, Ordering::SeqCst) == 0 {
+            panic!("a debug panic in a derived segments pass");
+        }
+        a.notify_one();
+        Box::pin(async {})
+    }));
+    let passes = spawn(
+        repo.clone(),
+        Schedule {
+            restart: Duration::from_millis(300),
+            ..schedule(hook)
+        },
+    )
+    .unwrap();
+    tokio::time::timeout(LONG, async {
+        while calls.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the first pass reached its hook");
+    let content = repo
+        .put_blob(Bytes::from_static(b"landed\n"))
+        .await
+        .unwrap();
+    let cs = repo
+        .create_changeset(Changeset {
+            parents: Vec::new(),
+            author: "t".into(),
+            timestamp: 1,
+            message: "a land while the passes wait".into(),
+            changes: BTreeMap::from([(
+                RepoPath::new("landed.txt").unwrap(),
+                FileChange::Modify {
+                    content,
+                    kind: FileKind::Regular,
+                    size: 7,
+                },
+            )]),
+            extra: BTreeMap::new(),
+        })
+        .await
+        .unwrap();
+    tokio::time::timeout(LONG, repo.land(cs, "after-panic"))
+        .await
+        .expect("a land went on")
+        .unwrap();
+    tokio::time::timeout(LONG, again.notified())
+        .await
+        .expect("a pass ran again after the panic");
+    tokio::time::timeout(LONG, passes.stop()).await.unwrap();
+}
+
+/// A server whose start fails after its pass began stops the pass before
+/// it ends: here `--advertise-url` names another process, which is said
+/// only once the pass is paused in a stretch of work.
+#[cfg(unix)]
+#[test]
+fn a_start_that_fails_stops_its_pass_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let meta = format!("sqlite://{}?mode=rwc", dir.path().join("meta.db").display());
+    let blobs = dir.path().join("blobs");
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let meta = leep_meta::SqliteMetaStore::connect(&meta).await.unwrap();
+        let blobs = leep_store::FsBlobStore::new(&blobs);
+        fill(Repo::new(Arc::new(blobs), Arc::new(meta))).await;
+    });
+    let log = dir.path().join("server.log");
+    let read = {
+        let log = log.clone();
+        move || std::fs::read_to_string(&log).unwrap_or_default()
+    };
+    // The advertised address: another process, which answers the server's
+    // check of itself only once the pass has paused.
+    let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", other.local_addr().unwrap());
+    let paused = "leep-derived-segments: paused at seal-stored";
+    std::thread::spawn({
+        let read = read.clone();
+        move || {
+            use std::io::{Read, Write};
+            let deadline = Instant::now() + 2 * LONG;
+            for c in other.incoming() {
+                let Ok(mut c) = c else { continue };
+                while !read().contains(paused) && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                let mut asked = [0u8; 1024];
+                let _ = c.read(&mut asked);
+                let _ = c.write_all(
+                    b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                );
+            }
+        }
+    });
+    let file = std::fs::File::create(&log).unwrap();
+    let mut server = Command::new(env!("CARGO_BIN_EXE_leep-server"))
+        .args(["--listen", "127.0.0.1:0", "--meta", &meta])
+        .args(["--blobs", &format!("file://{}", blobs.display())])
+        .args(["--derived-segments", "build"])
+        .arg("--debug-derived-segments-small")
+        .args(["--debug-derived-segments-first", "0s"])
+        .args(["--debug-derived-segments-pause-at", "seal-stored"])
+        .args(["--land-coordination", "on", "--advertise-url", &url])
+        .args(["--peer-url-prefix", "http://127.0.0.1:"])
+        .env_remove("RUST_LOG")
+        .stdout(Stdio::from(file.try_clone().unwrap()))
+        .stderr(Stdio::from(file))
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + 4 * LONG;
+    let status = loop {
+        if let Some(status) = server.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() > deadline {
+            let _ = server.kill();
+            let _ = server.wait();
+            panic!("never ended\n{}", read());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let log = read();
+    assert!(!status.success(), "{status}\n{log}");
+    assert!(log.contains(paused), "{log}");
+    assert!(log.contains("does not reach this server"), "{log}");
+    assert!(!log.contains("panicked"), "{log}");
 }
 
 /// A server told to stop while a pass computes waits for the pass and ends

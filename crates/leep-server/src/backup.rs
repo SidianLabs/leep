@@ -351,9 +351,8 @@ pub async fn closure_check(
     max_problems: usize,
     progress: &dyn Progress,
 ) -> Result<integrity::VerifyReport> {
-    let opened = snapshot::open_snapshot(meta_file).await?;
-    let meta = leep_meta::open_meta_store_with(&opened.url, SchemaMode::RequireCurrent).await?;
-    let repo = Repo::new(blobs, meta);
+    let snap = snapshot::open_snapshot_store(meta_file).await?;
+    let repo = Repo::new(blobs, snap.meta());
     let opts = VerifyOptions {
         full: true,
         rehash,
@@ -361,9 +360,17 @@ pub async fn closure_check(
         max_problems,
         ..VerifyOptions::default()
     };
-    let mut report = integrity::verify(&repo, &opts, progress).await?;
-    check_named_segments(&opened.url, &repo, max_problems, &mut report).await?;
-    Ok(report)
+    let checked = async {
+        let mut report = integrity::verify(&repo, &opts, progress).await?;
+        check_named_segments(snap.url(), &repo, max_problems, &mut report).await?;
+        Ok(report)
+    }
+    .await;
+    // Closed before the copy is removed, after an error too: on Windows an
+    // open file keeps the copy, a whole copy of the metadata.
+    drop(repo);
+    snap.close().await;
+    checked
 }
 
 /// The live segments the snapshot's manifests name are in the copy. A
@@ -576,10 +583,11 @@ pub async fn backup(
     // retired while a long listing copy is still on its way to it.
     let segments = match &opts.dest_blobs {
         Some(dest) => {
-            let opened = snapshot::open_snapshot(&meta_path).await?;
-            let meta =
-                leep_meta::open_meta_store_with(&opened.url, SchemaMode::RequireCurrent).await?;
-            let named = leep_derive::derived_segments::named_segments(&*meta).await?;
+            let snap = snapshot::open_snapshot_store(&meta_path).await?;
+            let named = leep_derive::derived_segments::named_segments(&*snap.meta()).await;
+            // Closed before the copy is removed, as in `closure_check`.
+            snap.close().await;
+            let named = named?;
             let r =
                 copy_named(&*opts.source_blobs, &**dest, &named.all(), opts.concurrency).await?;
             progress.info(&format!(

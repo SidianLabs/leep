@@ -571,6 +571,43 @@ pub async fn open_snapshot(file: &Path) -> Result<OpenedSnapshot> {
     })
 }
 
+/// A snapshot opened as a store through its scratch copy
+/// ([`open_snapshot`]). [`SnapshotStore::close`] closes the store's
+/// connections, then removes the copy; dropping it removes the copy without
+/// closing them first, and on Windows an open file keeps the copy.
+pub struct SnapshotStore {
+    store: std::sync::Arc<SqliteMetaStore>,
+    opened: OpenedSnapshot,
+}
+
+/// [`open_snapshot`], read as a store at the current schema.
+pub async fn open_snapshot_store(file: &Path) -> Result<SnapshotStore> {
+    let opened = open_snapshot(file).await?;
+    let store = SqliteMetaStore::connect_with(&opened.url, SchemaMode::RequireCurrent).await?;
+    Ok(SnapshotStore {
+        store: std::sync::Arc::new(store),
+        opened,
+    })
+}
+
+impl SnapshotStore {
+    pub fn meta(&self) -> std::sync::Arc<dyn crate::MetaStore> {
+        self.store.clone()
+    }
+
+    /// The scratch copy's URL, for what opens it again by itself.
+    pub fn url(&self) -> &str {
+        &self.opened.url
+    }
+
+    /// Close the connections, then remove the copy. A connection a clone of
+    /// [`SnapshotStore::meta`] has in use is waited for.
+    pub async fn close(self) {
+        self.store.pool.close().await;
+        drop(self.opened);
+    }
+}
+
 /// Whether the store at `url` holds no changesets, refs, derived rows or ref
 /// log entries, so a restore can tell before it copies anything. The schema
 /// is created or migrated as usual (`mode`).
