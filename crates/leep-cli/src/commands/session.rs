@@ -861,11 +861,27 @@ pub fn start_waiting(client: &Client, f: WaitingFilter) -> Waits {
             };
             let mut cut = page.next.is_some() || page.sessions.len() >= WAITING_LOOKED;
             // An older server may not filter by state: only landed ones.
-            let sessions: Vec<SessionEntry> = page
+            let mut sessions: Vec<SessionEntry> = page
                 .sessions
                 .into_iter()
                 .filter(|s| s.state == "landed")
                 .collect();
+            // A land onto a review ref keeps the session (ADR 0095,
+            // amendment of 2026-12-28): live ones on a review ref wait too,
+            // by their head.
+            let mut live = landed.clone();
+            live[0] = ("state", "active".into());
+            let page = match client.sessions(&live) {
+                Ok(p) => p,
+                Err(e) => return not_looked(e),
+            };
+            cut |= page.next.is_some() || page.sessions.len() >= WAITING_LOOKED;
+            sessions.extend(page.sessions.into_iter().filter(|s| {
+                s.state == "active"
+                    && s.target_ref
+                        .as_deref()
+                        .is_some_and(|r| r.starts_with("review/"))
+            }));
             if sessions.is_empty() {
                 return Looked::Found(Found { list: vec![], cut });
             }
@@ -980,9 +996,13 @@ fn waiting_lines(found: &Found, me: Option<&str>, now: i64) -> Vec<String> {
             .unwrap_or_default();
         // The ref the session was declared for, which need not be where
         // it landed: named as what it is.
-        let landed = match s.landed_as {
-            Some(l) => format!("landed as {}{at}", short(l)),
-            None => format!("landed{at}"),
+        let landed = match (s.landed_as, s.head) {
+            (Some(l), _) => format!("landed as {}{at}", short(l)),
+            // Still live: a land onto its review ref kept it (ADR 0095).
+            (None, Some(h)) if s.state == "active" => {
+                format!("landed at {} (still live)", short(h))
+            }
+            (None, _) => format!("landed{at}"),
         };
         let place = match &s.target_ref {
             Some(t) => format!("{landed} (its ref: {t:?})"),

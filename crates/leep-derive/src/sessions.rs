@@ -590,18 +590,29 @@ impl Repo {
         landed: ChangesetId,
         actor: Option<&str>,
     ) -> Result<bool> {
-        self.note_landed_with(submitted, landed, actor, None).await
+        self.note_landed_with(submitted, landed, actor, None, None)
+            .await
+    }
+
+    /// Whether a land onto `target` keeps the lander's session (ADR 0095,
+    /// amendment of 2026-12-28): a review ref is a round of work, not its
+    /// end. The default ref is never one, whatever its name.
+    pub fn land_keeps_session(&self, target: &str) -> bool {
+        crate::review_overlaps::is_review_ref(target) && target != self.default_ref()
     }
 
     /// [`note_landed`](Self::note_landed) given
     /// [`LandFacts::session`](crate::LandFacts::session), so that the
-    /// submitted changeset is not read again.
+    /// submitted changeset is not read again, and the ref it landed `onto`:
+    /// a land onto a review ref ends no session, and the session's head
+    /// follows a rebased copy ([`land_keeps_session`](Self::land_keeps_session)).
     pub async fn note_landed_with(
         &self,
         submitted: ChangesetId,
         landed: ChangesetId,
         actor: Option<&str>,
         session: Option<Option<String>>,
+        onto: Option<&str>,
     ) -> Result<bool> {
         let Some(coord) = self.coord.as_ref() else {
             return Ok(false);
@@ -627,6 +638,23 @@ impl Repo {
         let Some(s) = coord.list_sessions(&filter).await?.pop() else {
             return Ok(false);
         };
+        if onto.is_some_and(|r| self.land_keeps_session(r)) {
+            // Its head, if still the submitted changeset, becomes the copy
+            // the ref holds. A commit made between the read and this write
+            // can be put behind it until the next one: a head, not a loss.
+            if landed != submitted && s.head == Some(submitted) {
+                let mut u = SessionUpdate::new(
+                    &principal,
+                    &s.agent_session,
+                    SessionOrigin::Inferred,
+                    unix_now(),
+                );
+                u.head = Some(landed);
+                let (s, created) = coord.upsert_session(&u).await?;
+                self.session_written(&s, created);
+            }
+            return Ok(false);
+        }
         let end = SessionEnd {
             state: SessionState::Landed,
             at: unix_now(),

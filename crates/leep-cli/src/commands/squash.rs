@@ -271,7 +271,7 @@ fn squash_and_land(
                 print_json(&v)?;
             } else {
                 outln!("Landed {landed} on {target}: {branch} as one changeset");
-                if let Some(line) = session_line(ctx, id, *landed) {
+                if let Some(line) = session_line(ctx, id, *landed, reply.session_ended) {
                     outln!("{line}");
                 }
             }

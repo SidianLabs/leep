@@ -727,3 +727,87 @@ async fn hanging_store_answers_the_same() {
     assert_eq!(logs[0], logs[1]);
     assert_eq!(logs[0].len(), 2);
 }
+
+/// A land onto a review ref is a round of work: the session stays active
+/// with its task key and paths, and its head follows a rebased copy. The
+/// squash onto `main` ends it (ADR 0095, amendment of 2026-12-28).
+#[tokio::test]
+async fn review_rounds_keep_the_session_and_the_squash_onto_main_ends_it() {
+    let api = Api::new(true);
+    let made: DeclareSessionResponse = api
+        .declare(
+            "alice",
+            serde_json::json!({ "session": "a-2", "title": "Rounds", "task_key": "L-7" }),
+        )
+        .await
+        .ok();
+    assert!(made.created);
+    let land = async |who: &str, cs: ChangesetId, target: &str| -> LandAnswer {
+        let body = serde_json::to_vec(&LandRequest {
+            changeset: cs,
+            target_ref: target.into(),
+            create: Some(true),
+            land_id: None,
+        })
+        .unwrap();
+        api.call(Method::POST, "/v1/land", Some(&token(who)), None, body)
+            .await
+            .ok()
+    };
+    let review = "review/alice-rounds";
+    let mine = async || api.who("?session=a-2").await.sessions;
+
+    // Round one.
+    let c1 = api.commit("alice", "a-2", &[], &["src/a.rs"]).await;
+    let a = land("alice", c1, review).await;
+    assert!(matches!(a.answer, LandResponse::Landed { .. }), "{a:?}");
+    assert_eq!(a.session_ended, Some(false));
+    // Round two, on top.
+    let c2 = api.commit("alice", "a-2", &[c1], &["src/c.rs"]).await;
+    let a = land("alice", c2, review).await;
+    assert_eq!(a.session_ended, Some(false));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let s = mine().await.remove(0);
+    assert_eq!(s.state, "active");
+    assert_eq!(s.task_key.as_deref(), Some("L-7"));
+    assert_eq!(s.touched, ["src/a.rs", "src/c.rs"]);
+    assert_eq!(s.head, Some(c2));
+
+    // Someone else lands on the review ref; alice's next round is rebased,
+    // and her session's head follows the copy.
+    let theirs = api.commit("bob", "b-2", &[c2], &["web/b.ts"]).await;
+    land("bob", theirs, review).await;
+    let c3 = api.commit("alice", "a-2", &[c2], &["src/d.rs"]).await;
+    let a = land("alice", c3, review).await;
+    let LandResponse::Landed {
+        landed, rebased, ..
+    } = a.answer
+    else {
+        panic!("{a:?}")
+    };
+    assert!(rebased && landed != c3);
+    assert_eq!(a.session_ended, Some(false));
+    api.settle(async || mine().await[0].head == Some(landed))
+        .await;
+    let s = mine().await.remove(0);
+    assert_eq!(s.state, "active");
+    assert_eq!(s.task_key.as_deref(), Some("L-7"));
+    assert_eq!(s.touched, ["src/a.rs", "src/c.rs", "src/d.rs"]);
+
+    // The squash onto main ends it as landed, as any land elsewhere does.
+    let squash = api
+        .commit("alice", "a-2", &[], &["src/a.rs", "src/c.rs", "src/d.rs"])
+        .await;
+    let a = land("alice", squash, "main").await;
+    let LandResponse::Landed { landed, .. } = a.answer else {
+        panic!("{a:?}")
+    };
+    assert_eq!(a.session_ended, None);
+    api.settle(async || mine().await.is_empty()).await;
+    let done = api
+        .who("?session=a-2&state=landed")
+        .await
+        .sessions
+        .remove(0);
+    assert_eq!(done.landed_as, Some(landed));
+}

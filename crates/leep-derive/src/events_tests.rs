@@ -775,7 +775,7 @@ async fn note_landed_with_the_lands_facts_ends_the_same_session() {
     };
     assert_eq!(facts.session, Some(Some("s-9".to_string())));
     assert!(r
-        .note_landed_with(seed, landed, Some("bo"), facts.session.clone())
+        .note_landed_with(seed, landed, Some("bo"), facts.session.clone(), None)
         .await
         .unwrap());
     let got = all(&r).await;
@@ -783,7 +783,7 @@ async fn note_landed_with_the_lands_facts_ends_the_same_session() {
     assert_eq!(got[1].facts.landed_as, Some(landed));
     // Ended once: a second call finds no active session.
     assert!(!r
-        .note_landed_with(seed, landed, Some("bo"), facts.session.clone())
+        .note_landed_with(seed, landed, Some("bo"), facts.session.clone(), None)
         .await
         .unwrap());
 
@@ -794,7 +794,7 @@ async fn note_landed_with_the_lands_facts_ends_the_same_session() {
         .unwrap();
     let (_, facts) = r.land_keyed_facts(plain, "main", None, true, None).await;
     assert!(!r
-        .note_landed_with(plain, plain, None, facts.session)
+        .note_landed_with(plain, plain, None, facts.session, None)
         .await
         .unwrap());
 }

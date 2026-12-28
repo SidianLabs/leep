@@ -365,3 +365,23 @@ when the landed commit carries an agent session: the land's answer does
 not say whether the server ended it. No stored
 or wire format changes: the rule lives in `apply_update`, which every
 backend calls.
+
+### A land onto a review ref keeps the session (2026-12-28)
+The review flow lands on the agent's review ref at every round, and each
+of those lands ended its session: until its next commit others saw no
+scope or claims for it, and the commit then revived it inferred, without
+its touched paths or task key. Now a land onto a review ref (the
+server's existing notion, `review/` and a name, ADR 0140; never the
+default ref) ends no session. The land hook instead moves the session's head to the copy the
+ref holds when the land was rebased and the head was still the submitted
+changeset; a commit made between that read and the write may be put
+behind it until the next commit, which moves the head again. A land onto
+any other ref ends the session as before, so the squash onto `main` is
+what ends it. A session someone else lands on a review ref (a coordinator
+landing an agent's commit) is not ended either: it runs out by its time
+limit, as a session that never lands does. The land answer gains
+`session_ended` (additive, `#[serde(default)]`): `false` when the rule
+kept the session, absent otherwise, since the hook still runs after the
+answer; `leep land` and `land --squash` print no session line on
+`false`. No stored format changes; the land-equivalence rule is
+untouched.

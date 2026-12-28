@@ -461,6 +461,7 @@ pub(crate) async fn land_answer(
             moved: None,
             skipped: None,
             refused: None,
+            session_ended: None,
         };
     };
     let principal = actor.unwrap_or(ANONYMOUS).to_string();
@@ -495,12 +496,16 @@ pub(crate) async fn land_answer(
         moved: None,
         skipped: None,
         refused: None,
+        session_ended: None,
     }
 }
 
 /// After a land of `submitted` onto `target_ref` answered `resp`: end the
-/// session whose head it was as landed, and send the land's `ref.landed`
-/// event (ADR 0099), whatever its changesets carry.
+/// session whose head it was as landed, unless `target_ref` is a review
+/// ref (ADR 0095, amendment of 2026-12-28), and send the land's
+/// `ref.landed` event (ADR 0099), whatever its changesets carry. Answers
+/// the land answer's `session_ended`: `Some(false)` when the rule keeps
+/// the session, `None` when the hook decides after the answer.
 pub(crate) fn after_land(
     repo: &Repo,
     submitted: ChangesetId,
@@ -508,13 +513,12 @@ pub(crate) fn after_land(
     actor: Option<&str>,
     resp: &LandResponse,
     facts: leep_derive::LandFacts,
-) {
+) -> Option<bool> {
     let LandResponse::Landed { landed, .. } = resp else {
-        return;
+        return None;
     };
-    if repo.coord().is_none() {
-        return;
-    }
+    repo.coord()?;
+    let keeps = repo.land_keeps_session(target_ref);
     let (r, landed) = (repo.clone(), *landed);
     let actor = actor.map(str::to_string);
     let who = actor.clone();
@@ -523,9 +527,16 @@ pub(crate) fn after_land(
     // (and no hook permit) is taken to find that out.
     if facts.session != Some(None) {
         let read = facts.clone();
+        let onto = target_ref.to_string();
         spawn_hook("landed", async move {
-            r.note_landed_with(submitted, landed, who.as_deref(), read.session.clone())
-                .await
+            r.note_landed_with(
+                submitted,
+                landed,
+                who.as_deref(),
+                read.session.clone(),
+                Some(&onto),
+            )
+            .await
         });
     }
     let (r, target) = (repo.clone(), target_ref.to_string());
@@ -533,6 +544,7 @@ pub(crate) fn after_land(
         r.note_land_event_with(&target, landed, actor.as_deref(), &facts)
             .await
     });
+    keeps.then_some(false)
 }
 
 /// One bounded step of the note sweep (ADR 0098), at most [`HOOK_TIMEOUT`]:

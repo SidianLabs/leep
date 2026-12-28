@@ -2279,7 +2279,7 @@ async fn land(
             sessions::land_answer(&repo, req.changeset, actor, &headers, resp, &facts).await;
         reported(&mut answer, &facts);
         let before = facts.before;
-        sessions::after_land(
+        answer.session_ended = sessions::after_land(
             &repo,
             req.changeset,
             &req.target_ref,
@@ -2325,7 +2325,7 @@ async fn land(
                     sessions::land_answer(&repo, req.changeset, actor, &headers, r, &facts).await;
                 reported(&mut answer, &facts);
                 let before = facts.before;
-                sessions::after_land(
+                answer.session_ended = sessions::after_land(
                     &repo,
                     req.changeset,
                     &req.target_ref,
@@ -2466,6 +2466,7 @@ async fn land_check(
                 code: errors::code_of(e).to_string(),
                 error: e.to_string(),
             }),
+        session_ended: None,
     };
     reported(&mut answer, &facts);
     Ok(Json(answer).into_response())

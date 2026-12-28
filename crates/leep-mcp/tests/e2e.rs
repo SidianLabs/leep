@@ -4367,7 +4367,11 @@ fn notes_anchor_where_the_agent_last_landed() {
     );
     let landed = data(&r)["landed"].as_str().unwrap().to_string();
 
-    let other = Server::new(config(&url));
+    // Another agent: its own session, since a land on a review ref keeps
+    // this one's, target ref and all (ADR 0095).
+    let mut c = config(&url);
+    c.agent_session = Some("sess-other".into());
+    let other = Server::new(c);
     let r = call(
         &other,
         "leep_note_add",
