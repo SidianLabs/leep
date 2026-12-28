@@ -1,6 +1,8 @@
 //! Tree operations: applying changes, lookups, listings and tree diffs.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::cmp::Ordering;
+use std::collections::{btree_map, BTreeMap, BTreeSet, HashMap};
+use std::ops::Bound;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -524,11 +526,13 @@ impl Repo {
     /// Up to `want` files under `prefix` whose paths sort after `after`, in
     /// path order. The walk keeps the pending files and unread directories
     /// ordered by [`dir_key`], so it yields in order without collecting the
-    /// whole tree and stops once it has `want`. It reads up to
-    /// [`TREE_BATCH`] directories per [`Repo::read_trees`] (fewer when close
-    /// to `want`), so a cold listing waits on the store about once per level
-    /// of depth, as a breadth-first walk would. Directories that hold only
-    /// paths at or before `after` are never read.
+    /// whole tree and stops once it has `want`. A whole listing reads up to
+    /// [`TREE_BATCH`] directories per [`Repo::read_trees`], so a cold one
+    /// waits on the store about once per level of depth, as a breadth-first
+    /// walk would; a page reads about the directories its files are in
+    /// ([`PathQueue::batch_size`]) and builds only the files it returns.
+    /// Directories that hold only paths at or before `after` are never
+    /// read.
     async fn files_after(
         &self,
         id: ChangesetId,
@@ -552,14 +556,18 @@ impl Repo {
     ) -> Result<Vec<FileInfo>> {
         let prefix = prefix.trim_matches('/');
         let root = self.root_tree(id).await?;
-        let mut q: PathQueue<FileInfo, Hash> = PathQueue::new(after);
-        let add = |q: &mut PathQueue<FileInfo, Hash>, path: String, e: TreeEntry| -> Result<()> {
+        let mut q: PathQueue<FileInfo, Hash, Arc<TreeNode>> = PathQueue::new(after);
+        let add = |q: &mut PathQueue<FileInfo, Hash, Arc<TreeNode>>,
+                   path: String,
+                   e: TreeEntry|
+         -> Result<()> {
             match e {
                 TreeEntry::Dir { tree } => q.dir(path, tree),
                 f => {
                     if q.wants(&path) {
-                        let info = file_info(RepoPath::new(path.clone())?, &f);
-                        q.ready.extend(info.map(|i| (path, i)));
+                        if let Some(i) = file_info(RepoPath::new(path.clone())?, &f) {
+                            q.put(path, i);
+                        }
                     }
                 }
             }
@@ -568,18 +576,52 @@ impl Repo {
         if let Some(e) = self.entry_at(root, prefix).await? {
             add(&mut q, prefix.to_string(), e)?;
         }
+        let whole = want == usize::MAX;
         let mut out = Vec::new();
         while out.len() < want {
             match q.next() {
                 Next::Done => break,
                 Next::Ready(f) => out.push(f),
+                Next::File(path, skip, node) => {
+                    let name = &path[skip..];
+                    let entry = node.entries.get(name).cloned();
+                    if let Some(next) = next_file(&node, Bound::Excluded(name)) {
+                        let key = format!("{}{next}", &path[..skip]);
+                        q.open.insert(key, (skip, node.clone()));
+                    }
+                    if let Some(e) = entry {
+                        add(&mut q, path, e)?;
+                    }
+                }
                 Next::Read => {
-                    let batch = q.take_dirs((want - out.len()).min(TREE_BATCH));
+                    let n = q.batch_size(want - out.len(), TREE_BATCH, whole);
+                    let batch = q.take_dirs(n);
                     let hashes: Vec<Hash> = batch.iter().map(|(_, t)| *t).collect();
                     let nodes = self.read_trees_shared(&hashes).await?;
-                    for ((p, _), node) in batch.iter().zip(nodes) {
-                        for (name, child) in &node.entries {
-                            add(&mut q, join(p, name), child.clone())?;
+                    for ((p, _), node) in batch.into_iter().zip(nodes) {
+                        // Directories go into the queue now, so the next read
+                        // can batch them; files wait behind a cursor until
+                        // the walk reaches them.
+                        let at = q.after_in(&p);
+                        let from = at.as_deref().map_or(Bound::Unbounded, Bound::Included);
+                        for (name, child) in node.entries.range::<str, _>((from, Bound::Unbounded))
+                        {
+                            if matches!(child, TreeEntry::Dir { .. }) {
+                                add(&mut q, join(&p, name), child.clone())?;
+                            }
+                        }
+                        if let Some(c) = &at {
+                            for name in prefixes_after(c) {
+                                if let Some(child @ TreeEntry::Dir { .. }) = node.entries.get(name)
+                                {
+                                    add(&mut q, join(&p, name), child.clone())?;
+                                }
+                            }
+                        }
+                        q.saw(&p, node.entries.len());
+                        if let Some(first) = next_file(&node, from) {
+                            let skip = if p.is_empty() { 0 } else { p.len() + 1 };
+                            q.open.insert(join(&p, first), (skip, node.clone()));
                         }
                     }
                 }
@@ -641,9 +683,10 @@ impl Repo {
 
     /// Up to `want` entries of [`Repo::diff_trees`] whose paths sort after
     /// `after`, walked in path order like [`Repo::files_after`] so it stops
-    /// once it has them. Each read takes up to `TREE_BATCH / 2` directory
-    /// pairs, so a cold diff waits on the store about once per level of
-    /// depth rather than once per changed directory.
+    /// once it has them. A whole diff reads up to `TREE_BATCH / 2`
+    /// directory pairs at once, so a cold one waits on the store about once
+    /// per level of depth rather than once per changed directory; a page
+    /// reads about the pairs its entries are in.
     async fn diff_trees_after(
         &self,
         from: Hash,
@@ -653,14 +696,11 @@ impl Repo {
         want: usize,
     ) -> Result<Vec<DiffEntry>> {
         type Pair = (Option<Hash>, Option<Hash>);
+        type Nodes = (Arc<TreeNode>, Arc<TreeNode>);
         let prefix = prefix.trim_matches('/');
-        let mut q: PathQueue<DiffEntry, Pair> = PathQueue::new(after);
-        let dir_of = |e: &Option<TreeEntry>| match e {
-            Some(TreeEntry::Dir { tree }) => Some(*tree),
-            _ => None,
-        };
+        let mut q: PathQueue<DiffEntry, Pair, Nodes> = PathQueue::new(after);
         let is_file = |e: &Option<TreeEntry>| matches!(e, Some(TreeEntry::File { .. }));
-        let add = |q: &mut PathQueue<DiffEntry, Pair>,
+        let add = |q: &mut PathQueue<DiffEntry, Pair, Nodes>,
                    path: String,
                    old: Option<TreeEntry>,
                    new: Option<TreeEntry>|
@@ -668,7 +708,7 @@ impl Repo {
             if old == new {
                 return Ok(());
             }
-            let (old_dir, new_dir) = (dir_of(&old), dir_of(&new));
+            let (old_dir, new_dir) = (dir_of(old.as_ref()), dir_of(new.as_ref()));
             // A file opposite a directory (or nothing) is a one-sided file
             // change, and the directory is walked too.
             if (is_file(&old) || is_file(&new) || (old_dir.is_none() && new_dir.is_none()))
@@ -680,7 +720,7 @@ impl Repo {
                     new: new.as_ref().and_then(|e| file_info(rp.clone(), e)),
                     path: rp,
                 };
-                q.ready.insert(path.clone(), entry);
+                q.put(path.clone(), entry);
             }
             if old_dir.is_some() || new_dir.is_some() {
                 q.dir(path, (old_dir, new_dir));
@@ -693,13 +733,24 @@ impl Repo {
             self.entry_at(from, prefix).await?,
             self.entry_at(to, prefix).await?,
         )?;
+        let whole = want == usize::MAX;
         let mut out = Vec::new();
         while out.len() < want {
             match q.next() {
                 Next::Done => break,
                 Next::Ready(e) => out.push(e),
+                Next::File(path, skip, (a, b)) => {
+                    let name = &path[skip..];
+                    let (old, new) = (a.entries.get(name).cloned(), b.entries.get(name).cloned());
+                    if let Some(next) = next_changed_file(&a, &b, Bound::Excluded(name)) {
+                        let key = format!("{}{next}", &path[..skip]);
+                        q.open.insert(key, (skip, (a.clone(), b.clone())));
+                    }
+                    add(&mut q, path, old, new)?;
+                }
                 Next::Read => {
-                    let batch = q.take_dirs((want - out.len()).min(TREE_BATCH / 2));
+                    let n = q.batch_size(want - out.len(), TREE_BATCH / 2, whole);
+                    let batch = q.take_dirs(n);
                     let hashes: Vec<Hash> = batch
                         .iter()
                         .flat_map(|(_, (a, b))| [*a, *b])
@@ -718,14 +769,32 @@ impl Repo {
                     };
                     for (path, (old_dir, new_dir)) in batch {
                         let (a, b) = (take(old_dir), take(new_dir));
-                        let names: BTreeSet<&String> =
-                            a.entries.keys().chain(b.entries.keys()).collect();
-                        for name in names {
-                            let (old, new) = (a.entries.get(name), b.entries.get(name));
-                            if old == new {
-                                continue;
+                        // As in the listing: directories now, files behind
+                        // a cursor.
+                        let at = q.after_in(&path);
+                        let from = at.as_deref().map_or(Bound::Unbounded, Bound::Included);
+                        let mut changed = 0;
+                        for (name, old, new) in Changed::new(&a, &b, from) {
+                            changed += 1;
+                            if dir_of(old).is_some() || dir_of(new).is_some() {
+                                add(&mut q, join(&path, name), old.cloned(), new.cloned())?;
                             }
-                            add(&mut q, join(&path, name), old.cloned(), new.cloned())?;
+                        }
+                        if let Some(c) = &at {
+                            for name in prefixes_after(c) {
+                                let (old, new) = (a.entries.get(name), b.entries.get(name));
+                                if old != new && (dir_of(old).is_some() || dir_of(new).is_some()) {
+                                    add(&mut q, join(&path, name), old.cloned(), new.cloned())?;
+                                }
+                            }
+                            // Counted whole, as for the directories after it.
+                            changed = Changed::new(&a, &b, Bound::Unbounded).count();
+                        }
+                        q.saw(&path, changed);
+                        if let Some(first) = next_changed_file(&a, &b, from) {
+                            let skip = if path.is_empty() { 0 } else { path.len() + 1 };
+                            q.open
+                                .insert(join(&path, first), (skip, (a.clone(), b.clone())));
                         }
                     }
                 }
@@ -877,29 +946,43 @@ fn dir_follows(key: &str, after: Option<&str>) -> bool {
 }
 
 /// The pending work of a walk that yields in path order: items ready to
-/// yield, keyed by path, and directories not yet read, keyed by
-/// [`dir_key`]. Whatever is smallest across both comes next, so the walk
-/// never sorts at the end and can stop as soon as it has enough. Items and
-/// directories that hold nothing after `after` are dropped on insert.
-struct PathQueue<T, D> {
+/// yield, keyed by path; directories not yet read, keyed by [`dir_key`];
+/// and directories read whose files the walk has not reached, keyed by the
+/// path of the next such file. Whatever is smallest across the three comes
+/// next, so the walk never sorts at the end and stops as soon as it has
+/// enough: a page builds the entries it returns, not those of every
+/// directory it read. Items and directories that hold nothing after
+/// `after` are dropped on insert.
+struct PathQueue<T, D, N> {
     ready: BTreeMap<String, T>,
     dirs: BTreeMap<String, (String, D)>,
+    /// Each with the length of its directory's path and `/` (0 at the
+    /// root), so the key's tail is the file's name.
+    open: BTreeMap<String, (usize, N)>,
     after: Option<String>,
+    /// Per depth, the directories read and their children that the walk
+    /// visits (all of them, also before `after`), to size the next read
+    /// ([`PathQueue::batch_size`]).
+    seen: Vec<(usize, usize)>,
 }
 
-enum Next<T> {
+enum Next<T, N> {
     Ready(T),
     /// The next item is under an unread directory.
     Read,
+    /// The next item is the file at this path, in a read directory.
+    File(String, usize, N),
     Done,
 }
 
-impl<T, D> PathQueue<T, D> {
+impl<T, D, N> PathQueue<T, D, N> {
     fn new(after: Option<&str>) -> Self {
         PathQueue {
             ready: BTreeMap::new(),
             dirs: BTreeMap::new(),
+            open: BTreeMap::new(),
             after: after.map(str::to_string),
+            seen: Vec::new(),
         }
     }
 
@@ -915,18 +998,92 @@ impl<T, D> PathQueue<T, D> {
         }
     }
 
-    fn next(&mut self) -> Next<T> {
-        let read = match (self.ready.first_key_value(), self.dirs.first_key_value()) {
-            (None, None) => return Next::Done,
-            (Some((r, _)), Some((d, _))) => d < r,
-            (r, _) => r.is_none(),
+    fn put(&mut self, path: String, item: T) {
+        #[cfg(test)]
+        walk_tests::BUILT.with(|b| b.set(b.get() + 1));
+        self.ready.insert(path, item);
+    }
+
+    /// When `after` lies inside the directory at `path`, the name in it
+    /// that `after` is or lies under. No file named before it comes after
+    /// `after`, and no directory either unless [`prefixes_after`] names it.
+    fn after_in(&self, path: &str) -> Option<String> {
+        let a = self.after.as_deref()?;
+        let rest = if path.is_empty() {
+            a
+        } else {
+            a.strip_prefix(path)?.strip_prefix('/')?
         };
+        Some(rest.split('/').next().unwrap_or(rest).to_string())
+    }
+
+    /// Count a directory read, with the `children` of it the walk visits.
+    fn saw(&mut self, path: &str, children: usize) {
+        let d = depth(path);
+        if self.seen.len() <= d {
+            self.seen.resize(d + 1, (0, 0));
+        }
+        self.seen[d].0 += 1;
+        self.seen[d].1 += children;
+    }
+
+    fn next(&mut self) -> Next<T, N> {
+        let r = self.ready.first_key_value().map(|(k, _)| k);
+        let d = self.dirs.first_key_value().map(|(k, _)| k);
+        let o = self.open.first_key_value().map(|(k, _)| k);
+        // A directory goes first only when it sorts strictly first; a
+        // ready item and an open file never share a path.
+        let read = d.is_some_and(|d| r.is_none_or(|r| d < r) && o.is_none_or(|o| d < o));
         if read {
             return Next::Read;
         }
-        self.ready
+        match (r, o) {
+            (None, None) => Next::Done,
+            (Some(r), Some(o)) if o < r => self.pop_open(),
+            (None, Some(_)) => self.pop_open(),
+            _ => self
+                .ready
+                .pop_first()
+                .map_or(Next::Done, |(_, item)| Next::Ready(item)),
+        }
+    }
+
+    fn pop_open(&mut self) -> Next<T, N> {
+        self.open
             .pop_first()
-            .map_or(Next::Done, |(_, item)| Next::Ready(item))
+            .map_or(Next::Done, |(path, (skip, n))| Next::File(path, skip, n))
+    }
+
+    /// How many directories the next read takes. A whole walk takes as
+    /// many as it may, as before. A page takes, in path order, the
+    /// directories it expects to need for the `remaining` items, counting
+    /// for each the children per directory seen at its depth, or at the
+    /// nearest depth above it not seen yet (at least one, as every
+    /// directory holds a file or a change): about the page's nodes, in
+    /// about the round trips a whole walk takes. It never takes more than
+    /// the old bound, `remaining` up to `cap`, since each directory yields
+    /// at least one item.
+    fn batch_size(&self, remaining: usize, cap: usize, whole: bool) -> usize {
+        let most = remaining.min(cap).max(1);
+        if whole {
+            return most;
+        }
+        let per_dir = |d: usize| {
+            self.seen[..(d + 1).min(self.seen.len())]
+                .iter()
+                .rev()
+                .find(|s| s.0 > 0)
+                .map_or(1, |&(dirs, children)| children.div_ceil(dirs).max(1))
+        };
+        let (mut n, mut expected) = (0, 0usize);
+        for (path, _) in self.dirs.values() {
+            if n == most || expected >= remaining {
+                break;
+            }
+            expected = expected.saturating_add(per_dir(depth(path)));
+            n += 1;
+        }
+        n.max(1)
     }
 
     /// The `n` smallest unread directories, as `(path, payload)`. Reading
@@ -936,6 +1093,94 @@ impl<T, D> PathQueue<T, D> {
             .take(n.max(1))
             .map(|(_, d)| d)
             .collect()
+    }
+}
+
+fn dir_of(e: Option<&TreeEntry>) -> Option<Hash> {
+    match e {
+        Some(TreeEntry::Dir { tree }) => Some(*tree),
+        _ => None,
+    }
+}
+
+/// The names in a directory that are a proper prefix of `name` followed by
+/// a character that sorts before `/`: as directories they sort after a
+/// path under `name` (`a/` after `a-b/c`), though their names sort before.
+fn prefixes_after(name: &str) -> impl Iterator<Item = &str> {
+    let b = name.as_bytes();
+    (1..b.len())
+        .filter(move |&i| b[i] < b'/')
+        .map(move |i| &name[..i])
+}
+
+/// The first name from `from` on in `node` that is not a directory.
+fn next_file<'a>(node: &'a TreeNode, from: Bound<&str>) -> Option<&'a str> {
+    node.entries
+        .range::<str, _>((from, Bound::Unbounded))
+        .find(|(_, e)| !matches!(e, TreeEntry::Dir { .. }))
+        .map(|(n, _)| n.as_str())
+}
+
+/// The first name from `from` on whose entries differ between `a` and `b`
+/// and are neither of them a directory.
+fn next_changed_file<'a>(a: &'a TreeNode, b: &'a TreeNode, from: Bound<&str>) -> Option<&'a str> {
+    Changed::new(a, b, from)
+        .find(|(_, old, new)| dir_of(*old).is_none() && dir_of(*new).is_none())
+        .map(|(n, _, _)| n)
+}
+
+/// The names from a bound on whose entries differ between two nodes, in
+/// name order, with both entries.
+struct Changed<'a> {
+    a: std::iter::Peekable<btree_map::Range<'a, String, TreeEntry>>,
+    b: std::iter::Peekable<btree_map::Range<'a, String, TreeEntry>>,
+}
+
+type ChangedName<'a> = (&'a str, Option<&'a TreeEntry>, Option<&'a TreeEntry>);
+
+impl<'a> Changed<'a> {
+    fn new(a: &'a TreeNode, b: &'a TreeNode, from: Bound<&str>) -> Self {
+        Changed {
+            a: a.entries
+                .range::<str, _>((from, Bound::Unbounded))
+                .peekable(),
+            b: b.entries
+                .range::<str, _>((from, Bound::Unbounded))
+                .peekable(),
+        }
+    }
+}
+
+impl<'a> Iterator for Changed<'a> {
+    type Item = ChangedName<'a>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            let order = match (self.a.peek(), self.b.peek()) {
+                (None, None) => return None,
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (Some((x, _)), Some((y, _))) => x.cmp(y),
+            };
+            let (name, old, new) = match order {
+                Ordering::Less => {
+                    let (n, e) = self.a.next()?;
+                    (n, Some(e), None)
+                }
+                Ordering::Greater => {
+                    let (n, e) = self.b.next()?;
+                    (n, None, Some(e))
+                }
+                Ordering::Equal => {
+                    let (n, x) = self.a.next()?;
+                    let (_, y) = self.b.next()?;
+                    (n, Some(x), Some(y))
+                }
+            };
+            if old != new {
+                return Some((name.as_str(), old, new));
+            }
+        }
     }
 }
 
@@ -1070,6 +1315,11 @@ fn varint(b: &[u8], pos: &mut usize) -> Option<usize> {
     }
     None
 }
+
+#[cfg(test)]
+mod old_walks;
+#[cfg(test)]
+mod walk_tests;
 
 #[cfg(test)]
 mod tests {
