@@ -13,6 +13,7 @@ use leep_core::{
     Result, TreeNode,
 };
 
+use crate::cache_cost::{self, HeapSize};
 use crate::derived::{
     self,
     history_pack::{Part, RawNode},
@@ -337,12 +338,36 @@ struct AncestryEntry {
 /// Entries per map; two maps at most, so about 2 * this many changesets.
 const ANCESTRY_CACHE_ENTRIES: usize = 1 << 18;
 
-/// About what one entry takes: key, entry and spare map slots (about 140 to
-/// 240 bytes as the map fills and grows), and the list of parents on the
-/// heap (64 bytes for one parent). A heap profile read 205 on average.
-const ANCESTRY_ENTRY_BYTES: usize = 232;
+/// About what one entry takes: key, entry and spare map slots, and the list
+/// of parents on the heap (64 bytes for one parent). A heap profile read
+/// 205 on average while the maps filled; a full map of a power of two
+/// entries is half empty, and both full measured 290
+/// (`cache_cost_tests::caches_bounded_by_entries_report_about_their_size`).
+const ANCESTRY_ENTRY_BYTES: usize = 290;
 
 impl AncestryCache {
+    /// A cache of `limit` entries per map, filled with `n` changesets of
+    /// one parent each, and what it reports, for `cache_cost_tests`.
+    #[cfg(test)]
+    pub(crate) fn filled_for_test(limit: usize, n: usize) -> (Self, CacheUsage) {
+        let c = AncestryCache {
+            inner: Mutex::default(),
+            limit,
+        };
+        for i in 0..n {
+            let mut id = [0u8; 32];
+            id[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            let parent: Arc<[ChangesetId]> = Arc::new([ChangesetId(Hash(id))]);
+            c.update(ChangesetId(Hash(id)), |e| {
+                e.parents = Some(parent);
+                e.generation = Some(i as u64);
+                e.root = Some(Hash(id));
+            });
+        }
+        let u = c.usage();
+        (c, u)
+    }
+
     fn scaled(s: CacheScale) -> Self {
         AncestryCache {
             inner: Mutex::default(),
@@ -451,6 +476,28 @@ const SKIPLIST_CACHE_ENTRIES: usize = 1 << 14;
 const SKIPLIST_ENTRY_BYTES: usize = 800;
 
 impl SkiplistCache {
+    /// [`AncestryCache::filled_for_test`] with lists of `len` entries.
+    #[cfg(test)]
+    pub(crate) fn filled_for_test(limit: usize, n: usize, len: usize) -> (Self, CacheUsage) {
+        let c = SkiplistCache {
+            inner: Mutex::default(),
+            limit,
+        };
+        for i in 0..n {
+            let mut id = [0u8; 32];
+            id[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            let list: Arc<[SkipEntry]> = (0..len)
+                .map(|g| SkipEntry {
+                    id: ChangesetId(Hash(id)),
+                    generation: g as u64,
+                })
+                .collect();
+            c.insert(ChangesetId(Hash(id)), list);
+        }
+        let u = c.usage();
+        (c, u)
+    }
+
     fn scaled(s: CacheScale) -> Self {
         SkiplistCache {
             inner: Mutex::default(),
@@ -581,7 +628,7 @@ pub(crate) struct SizedCache<V, const BUDGET: usize> {
     budget: usize,
 }
 
-impl<V, const BUDGET: usize> Default for SizedCache<V, BUDGET> {
+impl<V: HeapSize, const BUDGET: usize> Default for SizedCache<V, BUDGET> {
     fn default() -> Self {
         Self::scaled(CacheScale::default())
     }
@@ -606,7 +653,7 @@ const TREE_CACHE_BYTES: usize = 16 << 20;
 /// encoding. With [`TREE_CACHE_BYTES`], the 32 MiB tree nodes always had.
 const NODE_CACHE_BYTES: usize = 16 << 20;
 
-impl<V, const BUDGET: usize> SizedCache<V, BUDGET> {
+impl<V: HeapSize, const BUDGET: usize> SizedCache<V, BUDGET> {
     pub(crate) fn scaled(s: CacheScale) -> Self {
         SizedCache {
             inner: Mutex::new(SizedMaps {
@@ -630,18 +677,19 @@ impl<V, const BUDGET: usize> SizedCache<V, BUDGET> {
         Some(n)
     }
 
-    pub(crate) fn insert(&self, hash: Hash, value: Arc<V>, encoded_len: usize) {
+    /// Keep `value`, charged what it holds ([`cache_cost::charge`]).
+    pub(crate) fn insert(&self, hash: Hash, value: Arc<V>) {
+        let size = cache_cost::charge(&*value);
         self.inner
             .lock()
             .unwrap()
-            .insert(hash, value, 2 * encoded_len, self.budget);
+            .insert(hash, value, size, self.budget);
     }
 
-    /// [`SizedCache::insert`] of a value that holds `size` bytes in all, for
-    /// values whose size is known rather than estimated from an encoding.
-    /// A value over half the budget is not kept, so the cache never holds
-    /// more than its budget.
-    pub(crate) fn insert_sized(&self, hash: Hash, value: Arc<V>, size: usize) {
+    /// [`SizedCache::insert`], except that a value over half the budget is
+    /// not kept, so the cache never holds more than its budget.
+    pub(crate) fn insert_if_fits(&self, hash: Hash, value: Arc<V>) {
+        let size = cache_cost::charge(&*value);
         if size > self.budget / 2 {
             return;
         }
@@ -679,6 +727,7 @@ impl<V, const BUDGET: usize> SizedCache<V, BUDGET> {
         m.new.clear();
         m.new_bytes = 0;
         m.old.clear();
+        m.old_bytes = 0;
     }
 
     /// Bytes the entries hold, as counted when they were inserted.
@@ -719,7 +768,9 @@ impl<V> SizedMaps<V> {
 pub struct CacheUsage {
     /// The name in the `cache` label of the metrics.
     pub cache: &'static str,
-    /// Bytes as the cache counts them: an estimate of the decoded size.
+    /// Bytes as the cache counts them: what its entries hold on the heap
+    /// with their bookkeeping (`cache_cost`), or for a cache bounded by
+    /// entries an estimate per entry.
     pub bytes: usize,
     pub entries: usize,
     pub limit_bytes: usize,
@@ -1162,6 +1213,7 @@ impl Repo {
             self.skip_reads.usage("skiplists"),
             self.ancestry.usage(),
             self.skiplists.usage(),
+            self.lazy.origins_usage(),
         ];
         all.extend(self.log_filter.usage());
         all.extend(self.segments.cache_usage());
@@ -2090,7 +2142,7 @@ impl Repo {
             }
             Some(b) => {
                 let node = Arc::new(TreeNode::decode(&b)?);
-                self.cache_node(tree, &node, b.len());
+                self.cache_node(tree, &node);
                 node
             }
             None if tree == TreeNode::empty_hash() => Arc::new(TreeNode::default()),
@@ -2105,9 +2157,9 @@ impl Repo {
     /// Keep a node read from the store and checked against its hash. In a
     /// staged land batch the nodes the batch wrote are answered by its memo
     /// before the store is asked, so only stored nodes get here.
-    pub(crate) fn cache_node(&self, tree: Hash, node: &Arc<TreeNode>, encoded_len: usize) {
+    pub(crate) fn cache_node(&self, tree: Hash, node: &Arc<TreeNode>) {
         if self.cache_nodes {
-            self.nodes.insert_sized(tree, node.clone(), 3 * encoded_len);
+            self.nodes.insert_if_fits(tree, node.clone());
         }
     }
 
@@ -2215,7 +2267,7 @@ impl Repo {
                 }
                 Some(b) => {
                     let node = Arc::new(TreeNode::decode(&b)?);
-                    self.cache_node(tree, &node, b.len());
+                    self.cache_node(tree, &node);
                     node
                 }
                 None if tree == TreeNode::empty_hash() => Arc::new(TreeNode::default()),
@@ -2310,8 +2362,7 @@ impl Repo {
             },
         };
         let view = Arc::new(view);
-        // `insert` counts twice what it is given.
-        self.trees.insert(tree, view.clone(), view.size() / 2);
+        self.trees.insert(tree, view.clone());
         Ok(view)
     }
 

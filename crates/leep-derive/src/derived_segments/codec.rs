@@ -1608,6 +1608,18 @@ pub fn kind_column(kind: &str) -> Option<(u8, u8)> {
         .find_map(|f| f.column_of(kind).map(|c| (f.id, c)))
 }
 
+impl crate::cache_cost::HeapSize for SegmentData {
+    fn heap_bytes(&self) -> usize {
+        self.ext.heap_bytes() + self.bytes.heap_bytes()
+    }
+}
+
+impl crate::cache_cost::HeapSize for Block {
+    fn heap_bytes(&self) -> usize {
+        self.raw.heap_bytes() + self.rows.heap_bytes()
+    }
+}
+
 #[cfg(test)]
 mod count_tests {
     use super::*;

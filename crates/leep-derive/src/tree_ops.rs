@@ -1292,10 +1292,11 @@ impl TreeView {
             (*tag == 1).then_some(Hash(*hash))
         })
     }
+}
 
-    /// About the memory it holds, for cache accounting.
-    pub(crate) fn size(&self) -> usize {
-        self.bytes.len() + 12 * self.index.len()
+impl crate::cache_cost::HeapSize for TreeView {
+    fn heap_bytes(&self) -> usize {
+        self.bytes.heap_bytes() + self.index.heap_bytes()
     }
 }
 

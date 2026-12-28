@@ -31,7 +31,8 @@ use std::sync::{Arc, Mutex};
 use bytes::Bytes;
 use leep_core::{Changeset, ChangesetId, Error, Hash, Result, TreeNode};
 
-use crate::repo::{CacheScale, SizedCache};
+use crate::cache_cost;
+use crate::repo::{CacheScale, CacheUsage, SizedCache};
 use crate::tree_ops::{build_tree, Reads};
 use crate::Repo;
 
@@ -49,12 +50,12 @@ pub const MAX_LAZY_CHAIN: usize = 64;
 /// a present one ([`Repo::root_for_lazy`]).
 pub(crate) const MAX_ROOT_NESTING: usize = 8;
 
-/// Bytes of derived nodes kept, counted like the decoded node cache (three
-/// times their encoding).
+/// Bytes of derived nodes kept, charged like the decoded node cache.
 pub(crate) const LAZY_NODE_CACHE_BYTES: usize = 16 << 20;
 
-/// Entries per generation of the origin and depth maps: about 100 bytes
-/// each, so a few MiB.
+/// Entries per generation of the origin and depth maps: two generations of
+/// three maps, about 20 MB when all are full
+/// ([`cache_cost::ORIGIN_ENTRY_BYTES`], [`cache_cost::DEPTH_ENTRY_BYTES`]).
 const LAZY_MAP_ENTRIES: usize = 1 << 15;
 
 tokio::task_local! {
@@ -97,6 +98,29 @@ impl Default for LazyTrees {
 }
 
 impl LazyTrees {
+    /// The origin and depth maps, bounded by entries: their bytes are an
+    /// estimate per entry.
+    pub(crate) fn origins_usage(&self) -> CacheUsage {
+        let origins = [&self.root_origins, &self.node_origins].map(|m| {
+            let m = m.lock().unwrap();
+            (m.len(), m.limit)
+        });
+        let depths = {
+            let m = self.depths.lock().unwrap();
+            (m.len(), m.limit)
+        };
+        let (o, d) = (
+            cache_cost::ORIGIN_ENTRY_BYTES,
+            cache_cost::DEPTH_ENTRY_BYTES,
+        );
+        CacheUsage {
+            cache: "unstored-tree-origins",
+            bytes: (origins[0].0 + origins[1].0) * o + depths.0 * d,
+            entries: origins[0].0 + origins[1].0 + depths.0,
+            limit_bytes: 2 * ((origins[0].1 + origins[1].1) * o + depths.1 * d),
+        }
+    }
+
     pub(crate) fn scaled(s: CacheScale) -> Self {
         let entries = s.of(LAZY_MAP_ENTRIES).max(1024);
         LazyTrees {
@@ -153,8 +177,8 @@ impl LazyTrees {
         nodes: &[(Hash, Bytes, Arc<TreeNode>)],
     ) {
         self.remember_origins(id, depth, nodes);
-        for (h, bytes, node) in nodes {
-            self.nodes.insert_sized(*h, node.clone(), 3 * bytes.len());
+        for (h, _, node) in nodes {
+            self.nodes.insert_if_fits(*h, node.clone());
         }
     }
 
@@ -179,14 +203,14 @@ impl LazyTrees {
 
 /// A map bounded like the ancestry cache: two generations, the older
 /// dropped when the newer fills, so recently used entries survive.
-struct TwoGen<K, V> {
+pub(crate) struct TwoGen<K, V> {
     new: HashMap<K, V>,
     old: HashMap<K, V>,
     limit: usize,
 }
 
 impl<K: StdHash + Eq + Copy, V: Copy> TwoGen<K, V> {
-    fn new(limit: usize) -> Self {
+    pub(crate) fn new(limit: usize) -> Self {
         TwoGen {
             new: HashMap::new(),
             old: HashMap::new(),
@@ -203,7 +227,11 @@ impl<K: StdHash + Eq + Copy, V: Copy> TwoGen<K, V> {
         Some(v)
     }
 
-    fn insert(&mut self, k: K, v: V) {
+    pub(crate) fn len(&self) -> usize {
+        self.new.len() + self.old.len()
+    }
+
+    pub(crate) fn insert(&mut self, k: K, v: V) {
         if self.new.len() >= self.limit && !self.new.contains_key(&k) {
             self.old = std::mem::take(&mut self.new);
         }

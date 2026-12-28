@@ -139,10 +139,6 @@ pub(crate) fn pred_scope(id: ChangesetId, parent: Option<ChangesetId>) -> Arc<[C
     std::iter::once(id).chain(parent).collect()
 }
 
-/// Bytes a cached filter costs beyond its own: the map entry (key, `Arc`,
-/// size; about 48) plus the `Arc`'s counts and the `Bytes` handle (about 48).
-pub(super) const CACHE_ENTRY_OVERHEAD: usize = 96;
-
 /// Row lookups and blob fetches in flight at once.
 pub(crate) const CONCURRENCY: usize = 16;
 
@@ -679,9 +675,8 @@ impl Repo {
                 // even if the store answered with a slice of a larger
                 // buffer.
                 let owned = Bytes::copy_from_slice(row);
-                let size = owned.len() + CACHE_ENTRY_OVERHEAD;
                 self.search_trees
-                    .insert_sized(cache_key(h), Arc::new(owned), size);
+                    .insert_if_fits(cache_key(h), Arc::new(owned));
             }
         }
         Ok(rows)
@@ -1592,12 +1587,9 @@ impl<'a> Writes<'a> {
         // patch finds it in the cache instead of reading it (ADR 0102).
         for r in self.rows.iter().filter(|r| r.kind == BLOB_KEYFRAME_KIND) {
             let owned = Bytes::copy_from_slice(&r.value);
-            let size = owned.len() + CACHE_ENTRY_OVERHEAD;
-            self.repo.search_trees.insert_sized(
-                blob_keyframe_cache_key(&r.key),
-                Arc::new(owned),
-                size,
-            );
+            self.repo
+                .search_trees
+                .insert_if_fits(blob_keyframe_cache_key(&r.key), Arc::new(owned));
         }
         for kind in [BLOB_KIND, TREE_KIND, KEYFRAME_KIND, BLOB_KEYFRAME_KIND] {
             let n = self.rows.iter().filter(|r| r.kind == kind).count() as u64;

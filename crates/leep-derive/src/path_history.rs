@@ -14,9 +14,7 @@ use leep_core::{
 };
 
 use crate::cursor::{FrontierEntry, LogFrom, LogPageRaw};
-use crate::derived::history_pack::{
-    cache_size, decode_part, part_key, raw_cache_size, Pack, PackBuilder, Part, RawNode,
-};
+use crate::derived::history_pack::{decode_part, part_key, Pack, PackBuilder, Part, RawNode};
 use crate::derived::{
     self, ChunkRef, DerivedKind, HistoryEntry, HistoryNode, HistoryTree, NodeRef, ResolvedRow, Row,
     StoredHistoryNode, HISTORY_NODE_KIND as NODE_KIND,
@@ -494,9 +492,8 @@ impl Repo {
         let value = derived::derive::<HistoryTree>(self, id).await?;
         let part = Part::read(&value, id, 0)?;
         let root = part.root.expect("part 0 names a root");
-        self.history_roots.insert(id.0, Arc::new(root), 32);
-        let size = part.size();
-        self.history_parts.insert(id.0, Arc::new(part), size);
+        self.history_roots.insert(id.0, Arc::new(root));
+        self.history_parts.insert(id.0, Arc::new(part));
         Ok(root)
     }
 
@@ -521,8 +518,7 @@ impl Repo {
             .resolve_ref(Some(&key))
             .map_err(|why| Error::Storage(format!("corrupt history node {r}: {why}")))?;
         let node = Arc::new(named);
-        self.history_rows
-            .insert(r.cache_key(), node.clone(), cache_size(&node));
+        self.history_rows.insert(r.cache_key(), node.clone());
         Ok(node)
     }
 
@@ -566,15 +562,13 @@ impl Repo {
         };
         match part.node(r.idx).ok_or_else(|| missing(r))?? {
             RawNode::Ready(n) => {
-                let size = cache_size(&n);
                 let n = Arc::new(n);
-                self.history_rows.insert(k, n.clone(), size);
+                self.history_rows.insert(k, n.clone());
                 Ok(Ok(n))
             }
             raw => {
-                let size = raw_cache_size(&raw);
                 let raw = Arc::new(raw);
-                self.history_raw.insert(k, raw.clone(), size);
+                self.history_raw.insert(k, raw.clone());
                 Ok(Err(raw))
             }
         }
@@ -583,9 +577,7 @@ impl Repo {
     /// Check a part and cache it; its nodes are decoded when first read.
     fn cache_part(&self, cs: ChangesetId, part: u32, bytes: &[u8]) -> Result<Arc<Part>> {
         let p = Arc::new(Part::read(bytes, cs, part)?);
-        let size = p.size();
-        self.history_parts
-            .insert(part_row(cs, part).1, p.clone(), size);
+        self.history_parts.insert(part_row(cs, part).1, p.clone());
         Ok(p)
     }
 
@@ -1441,9 +1433,9 @@ impl Repo {
     /// its nodes here, since the cache may drop them before they are stored.
     pub(crate) fn stage_history_pack(&self, pack: Pack, rows: &mut Vec<DerivedRow>) -> Bytes {
         let mut staged = self.history_staged.lock().unwrap();
-        for (r, node, size) in pack.nodes {
+        for (r, node) in pack.nodes {
             let k = r.cache_key();
-            self.history_rows.insert(k, node.clone(), size);
+            self.history_rows.insert(k, node.clone());
             staged.nodes.insert(k, node);
             staged
                 .by_row
@@ -1484,8 +1476,8 @@ impl Repo {
                 .collect();
             self.meta().put_derived_many(&rows).await?;
         }
-        for (r, node, size) in pack.nodes {
-            self.history_rows.insert(r.cache_key(), node, size);
+        for (r, node) in pack.nodes {
+            self.history_rows.insert(r.cache_key(), node);
         }
         Ok(pack.value)
     }

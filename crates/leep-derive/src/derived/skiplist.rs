@@ -333,8 +333,7 @@ impl Repo {
     /// Keep `list`, the skiplist of `id` as read or derived, for later
     /// queries.
     pub(crate) fn cache_skips(&self, id: ChangesetId, list: Arc<[SkipEntry]>) {
-        let n = 40 * list.len();
-        self.skip_reads.insert(id.0, Arc::new(list), n);
+        self.skip_reads.insert(id.0, Arc::new(list));
     }
 
     /// [`Repo::skiplist`] for a query, kept for the next ones.

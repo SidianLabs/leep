@@ -326,7 +326,7 @@ pub struct Pack {
     pub cs: ChangesetId,
     pub value: Bytes,
     pub rows: Vec<(Hash, Bytes)>,
-    pub nodes: Vec<(NodeRef, Arc<StoredHistoryNode>, usize)>,
+    pub nodes: Vec<(NodeRef, Arc<StoredHistoryNode>)>,
 }
 
 impl PackBuilder {
@@ -482,8 +482,7 @@ impl PackBuilder {
                     part: PENDING,
                     idx: seq as u32,
                 });
-                let size = cache_size(&node);
-                (at, Arc::new(node), size)
+                (at, Arc::new(node))
             })
             .collect();
         Pack {
@@ -492,48 +491,6 @@ impl PackBuilder {
             rows,
             nodes,
         }
-    }
-}
-
-/// About half the bytes `node` takes decoded: what the row caches are
-/// given, since they count each value at twice its size. The encoding is
-/// several times smaller than the decoded node, so its length would let
-/// the caches hold far more than their budget.
-pub fn cache_size(node: &StoredHistoryNode) -> usize {
-    let entries = |n: &HistoryNode| -> usize {
-        n.entries
-            .iter()
-            .map(|(name, e)| 140 + name.len() + 32 * e.changed().len())
-            .sum()
-    };
-    let bytes = match node {
-        StoredHistoryNode::Flat(n) => entries(n),
-        StoredHistoryNode::Patch { over, .. } => entries(over),
-        StoredHistoryNode::Split(refs) => refs.iter().map(|r| 64 + r.first.len()).sum(),
-        StoredHistoryNode::SplitPatch { refs, .. } => refs
-            .iter()
-            .map(|(f, c)| {
-                140 + f.len()
-                    + c.as_ref()
-                        .map_or(0, |c| c.next.as_ref().map_or(0, |n| n.len()))
-            })
-            .sum(),
-    };
-    (64 + bytes) / 2
-}
-
-/// [`cache_size`] of a node as decoded.
-pub fn raw_cache_size(node: &RawNode) -> usize {
-    match node {
-        RawNode::Ready(n) => cache_size(n),
-        RawNode::Patch { over, .. } => {
-            (64 + over
-                .iter()
-                .map(|(_, e)| 140 + 32 * e.changed().len())
-                .sum::<usize>())
-                / 2
-        }
-        RawNode::SplitPatch { refs, .. } => (64 + 120 * refs.len()) / 2,
     }
 }
 
@@ -955,6 +912,12 @@ impl Part {
                 Ok((n, self.nodes[i as usize].len()))
             })
             .collect()
+    }
+}
+
+impl crate::cache_cost::HeapSize for Part {
+    fn heap_bytes(&self) -> usize {
+        self.table.heap_bytes() + self.body.heap_bytes() + self.nodes.heap_bytes()
     }
 }
 
