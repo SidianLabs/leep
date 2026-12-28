@@ -709,7 +709,7 @@ two cores, lands waited 27.5 to 30 s against a 30 s client timeout and
 | `--land-queue-batches N\|off` / `LEEP_LAND_QUEUE_BATCHES` | unset | Batches a land may wait behind, its own included, instead of `--land-queue-seconds` (giving both is an error). The queue holds the waiting lands over `--land-max-batch`, rounded up, plus one while a batch replays; a land that would wait behind more than `N` is refused. A land that joins a batch still filling is admitted, since it waits no longer than the lands already in it. Before ADR 0068 this was the bound, `4` by default; set `4` to keep that. |
 | `--land-max-batch N` / `LEEP_LAND_MAX_BATCH` | `64` | Lands one batch takes (1 to 4,096). Larger batches move the ref and write a pack once for more lands, and make a land wait longer behind the batch before it. |
 | `--land-batch-replay-ms N\|off` / `LEEP_LAND_BATCH_REPLAY_MS` | `200` | Milliseconds of replay after which a batch's first attempt takes no more lands; the rest go back to the front of the queue for the next batch (ADR 0072). Slow replays then close a batch early instead of holding its last land behind 64 of them, at the cost of more, smaller batches: more ref moves and packs, each ref log write smaller. `off` bounds batches by `--land-max-batch` alone. |
-| `--land-pipeline on\|off` / `LEEP_LAND_PIPELINE` | `off` | Replay the next batch onto the head a committing batch will leave while its commit runs, and commit it after (ADR 0072). A commit that does not apply drops the batch behind it, which is redone from the ref. The answers are the same either way. Off by default: it shortens land latency when commits, not CPU, limit a ref, and showed no gain in the mixed read and land swarm. |
+| `--land-pipeline on\|off` / `LEEP_LAND_PIPELINE` | `off` | Replay the next batch onto the head a committing batch will leave while its commit runs, and commit it after (ADR 0072). A commit that does not apply drops the batch behind it, which is redone from the ref. The answers are the same either way. Off by default: with 256 agents landing on one ref at once it took about 9% less time on 8 CPUs (three runs, two malloc arenas), and with the server on two CPUs of one core it gained nothing. |
 
 How a land is replayed onto a moved head (ADR 0066):
 
@@ -2677,9 +2677,111 @@ On Linux with glibc the server limits malloc to two arenas
 does. By default glibc makes up to eight per CPU and each keeps the memory
 freed in it: at 1M changesets the server held 2.7 GB resident with 1.19 GB
 in use over 32 arenas. To choose another limit, set `MALLOC_ARENA_MAX` in
-the server's environment (for example `8` for the glibc behaviour on a
-2-core host, or `1`); when it is set the server leaves it alone. Other
-allocators (musl, macOS, Windows) are unaffected.
+the server's environment (for example `8`, or `1`); when it is set the
+server leaves it alone. Other allocators (musl, macOS, Windows) are
+unaffected.
+
+**When to set 8.** With two arenas the threads of a server with more than two
+CPUs wait for each other whenever they allocate, which shows when many agents
+land at once. If the server has more than two CPUs and memory to spare,
+`MALLOC_ARENA_MAX=8` makes such bursts faster, but it takes that memory: plain
+8 arenas failed our memory soak every time, five of five (2026-12-27, see
+below). Seconds until every agent had landed one change (Postgres, one ref,
+small test programs on the server's machine, medians of three runs, measured on
+2026-12-27 at commit bfcdbe0f), by how many landed at once: 5,000 changes at
+16, 8,000 in the other columns. The machine had 8 CPUs (four cores); for the
+rows with 4 the server was held to 4 of them (`taskset`):
+
+| Server's CPUs | Arenas | 16 at once | 64 | 256 | 1,024 |
+|---|---|---|---|---|---|
+| 4 | 2 | 12.7 | 16.5 | 13.9 | 13.8 |
+| 4 | 4 | 11.6 | 14.6 | 11.1 | 12.5 |
+| 4 | 8 | 11.7 | 12.7 | 9.9 | 11.2 |
+| 8 | 2 | 13.4 | 16.4 | 14.3 | 15.5 |
+| 8 | 8 | 11.2 | 10.3 | 8.5 | 9.2 |
+| 8 | 16 | 10.8 | 10.5 | 7.8 | 8.5 |
+
+With the server held to 2 CPUs (one core) more arenas gained nothing: 2, 4
+and 8 arenas took 18.7, 18.0 and 19.1 s at 64 at once, and 17.7, 18.2 and
+20.4 s at 256, where every run with 8 was slower than every run with two. One
+agent at a time was as fast with 8 arenas as with two on any of the servers.
+
+**What it costs.** The default stays at two because every 50-minute soak with
+more arenas and no other change held more memory than the soak allows. Each
+row is one such steady soak (`leep-soak`, 50 agents, about 6 lands/s,
+Postgres, small caches, 8 CPUs) and gives resident memory over the
+configured bounds in MiB; the soak allows 384. "At the end" is the one sample
+the soak judges; the other columns are the last ten minutes, 60 samples with
+the one taken as the load stopped.
+
+All of them ran on 2026-12-27 on code from before commit ffae1c5a, and none was
+repeated since. Later that day f352d67d, dbb5b1b4 and 960be284 lowered what
+creates, waiting lands and idle refs hold, and from f318ffc8 on the soak counts
+more of the segment compactor's memory among the bounds, so the same soak would
+read otherwise today: take the table for the difference between the settings,
+not for what a server holds now. "Walk fix": yes with an earlier version of
+commit bfcdbe0f, which bounds the live walk of a segment pass by what is live;
+that commit reads the trees in smaller steps and was not soaked for this table.
+
+| Arenas | Seed | Walk fix | At the end | Median | Highest | Samples over 384 | Land p99, ms |
+|---|---|---|---|---|---|---|---|
+| 2 | 1 | no | 383 | 371 | 445 | 19 | 52 |
+| 2 | 2 | no | 299 | 359 | 406 | 6 | 60 |
+| 2 | 11 | no | 292 | 362 | 474 | 16 | 67 |
+| 2 | 2 | yes | 270 | 336 | 392 | 3 | 47 |
+| 2 | 3 | yes | 371 | 335 | 418 | 2 | 52 |
+| 2 | 11 | yes | 373 | 303 | 373 | 0 | 93 |
+| 4 | 2 | no | **443** | 409 | 596 | 42 | 45 |
+| 8 | 1 | no | **708** | 459 | 847 | 53 | 42 |
+| 8 | 2 | no | **518** | 430 | 563 | 47 | 41 |
+| 8 | 3 | no | **481** | 454 | 520 | 58 | 41 |
+| 8 | 2 | yes | **437** | 410 | 506 | 46 | 43 |
+| 8 | 3 | yes | **474** | 418 | 505 | 45 | 42 |
+| jemalloc | 2 | no | **418** | 486 | 621 | 53 | 34 |
+| 8, tuned | 11 | no | 305 | 318 | 420 | 4 | 54 |
+| 8, tuned | 11 | yes | 348 | 289 | 351 | 0 | 81 |
+| 8, tuned | 2 | yes | 381 | 317 | 381 | 0 | 60 |
+| 8, tuned | 3 | yes | **523** | 317 | 523 | 4 | 61 |
+
+So at this load 8 arenas held 71 to 88 MiB more than two at the median of the
+last ten minutes, and 103 to 325 MiB more at the end (four pairs with the same
+seed and build). The seed 11 soaks, and the tuned ones, ran two at a time on
+one machine, so compare their latencies only with each other.
+
+"Tuned" is 8 arenas with a fixed 128 KiB `MALLOC_MMAP_THRESHOLD_` and a look
+at malloc every 3 s instead of 10. By the median of the last ten minutes it
+held 14 to 44 MiB less than two arenas with the same seed and build, but at
+the end it held more in three of the four pairs, and one of those soaks ended
+far over the limit, so it is not the default either. The fixed threshold also
+has a price: glibc then maps and unmaps every larger buffer, and reading files
+of 1 MiB took 1.8 to 2.5 s where it took 0.6 to 0.7 s (600 files read five
+times, 16 at once, 4 CPUs, three runs, that day, with the earlier version of
+the walk fix), with 8 to 10 times the page faults of 8 plain arenas.
+
+**Many readers.** The tuned setting was also measured with 1,000 agents that
+mostly read (20 reads for each land, one second of thought between requests)
+for ten minutes after a history of 60,000 changes, on Postgres, that day with
+the earlier version of the walk fix (so before the memory changes named above),
+the server held to 4 CPUs. Latencies are p50 / p99 in ms of the reads that were
+answered, two runs of each. The server refused many reads under this load, most
+of them searches; the last column counts all kinds:
+
+| Setting | Look at malloc | Lands/s | Land | Log | Blame | Search | Peak memory, MiB | Searches answered / refused | Reads refused |
+|---|---|---|---|---|---|---|---|---|---|
+| 2 arenas | 10 s | 34.3 | 128 / 590 | 13.1 / 209 | 34 / 385 | 164 / 957 | 1,407 | 5,960 / 63,127 | 102,885 |
+| 2 arenas | 10 s | 34.8 | 112 / 301 | 11.1 / 128 | 34 / 266 | 166 / 509 | 1,381 | 6,557 / 63,280 | 99,564 |
+| 8, fixed threshold | 10 s | 38.3 | 26 / 125 | 2.7 / 66 | 8.2 / 71 | 58 / 158 | 1,461 | 17,110 / 59,613 | 68,452 |
+| 8, fixed threshold | 10 s | 38.3 | 27 / 132 | 2.7 / 62 | 8.2 / 72 | 59 / 165 | 1,437 | 16,933 / 59,639 | 68,475 |
+| 8, tuned | 3 s | 38.4 | 26 / 104 | 2.7 / 61 | 8.3 / 64 | 60 / 146 | 1,380 | 16,889 / 59,865 | 67,890 |
+| 8, tuned | 3 s | 38.0 | 28 / 166 | 2.9 / 87 | 8.5 / 83 | 62 / 194 | 1,352 | 15,979 / 60,374 | 70,951 |
+
+So search did not keep up with this load in any setting: of the searches sent,
+two arenas answered 9% and 8 arenas 21 to 22%. The rows with 10 s are what
+`MALLOC_ARENA_MAX=8` with `MALLOC_MMAP_THRESHOLD_=131072` gives; the 3 s were
+a test build's. This is not a recommendation: the 10 s setting has no
+50-minute soak here, and the 3 s one failed one of four. Two runs show the
+direction, not exact figures, and plain 8 arenas was not in this test, so it
+does not say how much of the gain is the arenas' and how much the threshold's.
 
 Two arenas still keep what is freed in the middle of them. A repack, a
 derived segment pass or a burst of searches allocates many small objects

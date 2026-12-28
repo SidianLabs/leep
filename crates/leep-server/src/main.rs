@@ -486,8 +486,8 @@ struct Args {
     /// Pipeline land batches (ADR 0072): the next batch replays onto the
     /// head a committing batch will leave while its commit runs, and is
     /// redone from the ref if that commit fails. The answers are the same
-    /// either way. Off by default until a run where lands are the
-    /// bottleneck shows it gaining; in the mixed swarm it changed nothing.
+    /// either way. Off by default: with 256 agents landing at once it saved
+    /// about 9% on eight CPUs (three runs), and nothing on two.
     #[arg(long, env = "LEEP_LAND_PIPELINE", value_enum, default_value_t = Switch::Off)]
     land_pipeline: Switch,
     /// Write the new objects of a land batch (and any other batched server
