@@ -111,6 +111,10 @@ impl Pending {
     }
 }
 
+/// The point after an operation's last write, before the save that ends
+/// it, as the tests name it to a kill.
+pub const OVERLAY_WRITTEN: &str = "(overlay: all written)";
+
 /// Whether nothing is at `abs`: a look-up that fails otherwise does not
 /// say so.
 fn gone(abs: &Path) -> bool {
@@ -186,6 +190,14 @@ pub struct Plan {
     /// Conflicts followed to where the other side moved the file: no
     /// longer conflicts, their change written at the new path.
     pub followed: Vec<Followed>,
+    /// Uncommitted changes the operation goes on with, on paths it does
+    /// not write ([`keep_aside`]): left as they are, never written.
+    pub keep: BTreeSet<String>,
+    /// The merge, cherry-pick or revert with nothing to stop on that this
+    /// move makes, recorded with the paths it writes
+    /// ([`Overlaying::clean_op`]) so that its `--abort` can put back those
+    /// alone after a cut-off.
+    pub clean_op: Option<&'static str>,
 }
 
 /// A conflict where one side moved the file and the other changed it, which
@@ -301,6 +313,8 @@ pub fn plan(ctx: &Ctx, change: ChangesetId, onto: ChangesetId, labels: &Labels) 
                 sparse: None,
                 land: None,
                 followed: Vec::new(),
+                keep: Default::default(),
+                clean_op: None,
             })
         }
         RebaseResponse::Conflicts {
@@ -478,6 +492,8 @@ pub fn plan_conflicts(
         sparse,
         land: None,
         followed,
+        keep: Default::default(),
+        clean_op: None,
     })
 }
 
@@ -619,6 +635,9 @@ fn disk_of(ctx: &Ctx, st: &Status) -> (Disk, HashSet<String>) {
 fn todo_of<'a>(plan: &'a Plan, disk: &'a Disk) -> Vec<&'a String> {
     let mut todo: BTreeSet<&String> = BTreeSet::new();
     for p in plan.want.keys().chain(disk.keys()) {
+        if plan.keep.contains(p) {
+            continue;
+        }
         let now = disk.get(p).copied().flatten();
         let same = match (plan.want.get(p), now) {
             (None, None) => true,
@@ -834,6 +853,18 @@ fn apply_inner(
 
     let before = ctx.wc.state.clone();
     let pending = plan.pending.as_ref().map(|p| p.with_wrote(plan));
+    // A clean merge, pick or revert, by what each path is to hold.
+    let clean_op = plan.clean_op.map(|by| crate::state::CleanOp {
+        by: by.to_string(),
+        wrote: todo
+            .iter()
+            .map(|p| (p.to_string(), plan.want.get(p.as_str()).map(Want::hash)))
+            .collect(),
+        wrote_kinds: todo
+            .iter()
+            .filter_map(|p| plan.want.get(p.as_str()).map(|w| (p.to_string(), w.kind())))
+            .collect(),
+    });
     // The journal lives in memory, so a process killed while writing
     // cannot roll back, and until the final save a merge or pick is not
     // recorded as in progress (a commit would drop its other parent) and
@@ -864,6 +895,7 @@ fn apply_inner(
             unsure: false,
             sparse: None,
             resume: resume.clone(),
+            clean_op: clean_op.clone(),
         });
         if let Some(p) = &pending {
             p.record(&mut ctx.wc.state);
@@ -954,6 +986,8 @@ fn apply_inner(
         Ok(())
     })();
     let outcome = outcome.and_then(|()| {
+        // For the tests of a kill after the last write, before the save.
+        crate::materialize::test_hook::before_write(OVERLAY_WRITTEN);
         let mut files = BTreeMap::new();
         for (p, nb) in &plan.base_files {
             let matches_base = matches!(plan.want.get(p), Some(Want::File { content, kind, .. })
@@ -968,7 +1002,10 @@ fn apply_inner(
                         && !written.contains(p.as_str())
                 })
                 .cloned();
-            let state = match (matches_base && !left.contains(p.as_str()), reuse) {
+            // A change the operation went on with still differs from the
+            // base on disk, as one a cut-off run left does.
+            let as_base = matches_base && !left.contains(p.as_str()) && !plan.keep.contains(p);
+            let state = match (as_base, reuse) {
                 (true, Some(o)) => o,
                 (true, None) => FileState {
                     content: nb.content,
@@ -1017,6 +1054,7 @@ fn apply_inner(
                     unsure: false,
                     sparse: None,
                     resume: resume.clone(),
+                    clean_op: clean_op.clone(),
                 });
                 if let Some(p) = &pending {
                     p.record(&mut ctx.wc.state);
@@ -1033,7 +1071,7 @@ fn apply_inner(
         }
         let op = match done.failed.is_empty() {
             true => None,
-            false => ctx.wc.state.stopped_op(),
+            false => ctx.wc.state.stopped_op().or(ctx.wc.state.clean_cut_off()),
         };
         let back = Back {
             base,
@@ -1686,6 +1724,19 @@ pub fn move_to(ctx: &mut Ctx, id: ChangesetId) -> Result<Stats> {
 /// [`move_to`], with what to run once a file in the way is moved
 /// ([`Plan::again`]).
 pub fn move_to_then(ctx: &mut Ctx, id: ChangesetId, again: Option<&'static str>) -> Result<Stats> {
+    move_to_keeping(ctx, id, again, BTreeSet::new(), None)
+}
+
+/// [`move_to_then`], leaving `keep` as it is: uncommitted changes on paths
+/// the move does not write ([`keep_aside`]). `clean_op`: the merge,
+/// cherry-pick or revert the move ends ([`Plan::clean_op`]).
+pub fn move_to_keeping(
+    ctx: &mut Ctx,
+    id: ChangesetId,
+    again: Option<&'static str>,
+    keep: BTreeSet<String>,
+    clean_op: Option<&'static str>,
+) -> Result<Stats> {
     let base_files = target_files(ctx, &id)?;
     let want = base_files
         .iter()
@@ -1705,9 +1756,120 @@ pub fn move_to_then(ctx: &mut Ctx, id: ChangesetId, again: Option<&'static str>)
             sparse: None,
             land: None,
             followed: Vec::new(),
+            keep,
+            clean_op,
         },
         None,
     )
+}
+
+/// The uncommitted changes in `st` that an operation writing or removing
+/// `touched` goes on with, leaving them as they are. One on a path it
+/// touches refuses it before anything is written, naming them: the path
+/// itself, another spelling of it where the disk folds case, a file where
+/// it needs a folder, or a path under a file it writes. `what` names the
+/// operation in the refusal.
+pub fn keep_aside<'a>(
+    ctx: &Ctx,
+    st: &Status,
+    touched: impl IntoIterator<Item = &'a str>,
+    what: &str,
+) -> Result<BTreeSet<String>> {
+    let touched: HashSet<&str> = touched.into_iter().collect();
+    let folders: HashSet<&str> = touched
+        .iter()
+        .flat_map(|p| p.match_indices('/').map(move |(i, _)| &p[..i]))
+        .collect();
+    let same = crate::materialize::SameFile::new(
+        touched.iter().copied(),
+        status::folds_case(&ctx.wc.root),
+    );
+    let mut hit: Vec<String> = Vec::new();
+    let mut keep = BTreeSet::new();
+    for e in &st.entries {
+        let p = e.path.as_str();
+        let under_a_file = p.match_indices('/').any(|(i, _)| touched.contains(&p[..i]));
+        let spelled = match e.change {
+            // An untracked file is in the way only of its own path.
+            Change::Added => same.is_one_of(p),
+            _ => same.touches(p),
+        };
+        if touched.contains(p) || folders.contains(p) || under_a_file || spelled {
+            hit.push(e.path.clone());
+        } else {
+            keep.insert(e.path.clone());
+        }
+    }
+    if hit.is_empty() {
+        return Ok(keep);
+    }
+    Err(CliError::user(format!(
+        "{} {} uncommitted changes that this {what} would overwrite; nothing was written",
+        crate::materialize::list_paths_up_to(&hit, 10),
+        if hit.len() == 1 { "has" } else { "have" },
+    ))
+    .with_hint(format!(
+        "`leep commit -m MSG` records them, or `leep stash` sets them aside; changes to files the \
+         {what} does not write stay as they are"
+    )))
+}
+
+/// The paths that differ between `from` and `to`: what a move from one
+/// to the other writes or removes.
+pub fn changed_between(ctx: &Ctx, from: ChangesetId, to: ChangesetId) -> Result<Vec<String>> {
+    Ok(ctx
+        .client
+        .diff(Some(&from), &to, None)?
+        .entries
+        .into_iter()
+        .map(|e| e.path.to_string())
+        .collect())
+}
+
+/// The uncommitted changes in `st` a move from `from` to `to` goes on
+/// with: none to look at, or those on paths it does not write
+/// ([`keep_aside`]).
+pub fn keep_for_move(
+    ctx: &Ctx,
+    st: &Status,
+    from: ChangesetId,
+    to: ChangesetId,
+    what: &str,
+) -> Result<BTreeSet<String>> {
+    if st.entries.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let changed = changed_between(ctx, from, to)?;
+    keep_aside(ctx, st, changed.iter().map(String::as_str), what)
+}
+
+/// Says, before the first write, which uncommitted changes the operation
+/// goes on with: on stderr, so that `--json` keeps one answer on stdout.
+pub fn say_kept(ctx: &Ctx, keep: &BTreeSet<String>, what: &str, ends: bool) {
+    if let Some(line) = kept_aside_line(keep, what, ends) {
+        if !ctx.json {
+            eprintln!("{line}");
+        }
+    }
+}
+
+/// The line that names the uncommitted changes an operation went on with;
+/// `ends`: a commit is still to end it, and leaves them out.
+pub fn kept_aside_line(keep: &BTreeSet<String>, what: &str, ends: bool) -> Option<String> {
+    if keep.is_empty() {
+        return None;
+    }
+    let paths: Vec<&String> = keep.iter().collect();
+    let tail = if ends {
+        format!("; the commit that ends the {what} leaves them out, and they stay uncommitted")
+    } else {
+        String::new()
+    };
+    Some(format!(
+        "Kept {} the {what} does not touch, as they are: {}{tail}",
+        crate::fmt::plural(keep.len(), "uncommitted change"),
+        crate::materialize::list_paths_up_to(&paths, 10),
+    ))
 }
 
 /// What [`finish_cut_off`] did.
@@ -1818,6 +1980,8 @@ pub fn finish_cut_off(
                 sparse: None,
                 land: None,
                 followed: Vec::new(),
+                keep: Default::default(),
+                clean_op: None,
             };
             return finish_to(ctx, &o, &r, back, &before, Some(meant), command).map(Some);
         }

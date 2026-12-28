@@ -361,7 +361,7 @@ struct Args {
     #[arg(long = "allow-host", env = "LEEP_ALLOW_HOSTS", value_delimiter = ',')]
     allow_hosts: Vec<String>,
     /// Serve Prometheus metrics on this address (`GET /metrics`, no auth, keep
-    /// it private). Off when unset.
+    /// it private), and the health checks. Off when unset.
     #[arg(long, env = "LEEP_METRICS_LISTEN")]
     metrics_listen: Option<SocketAddr>,
     /// Log output format.
@@ -3255,7 +3255,15 @@ async fn run() -> anyhow::Result<()> {
         // the address a server told to listen on port 0 got. Under
         // `leep_server`, so a `leep_server=info` filter still shows it.
         tracing::info!(target: "leep_server::listening", addr = %listener.local_addr()?, "leep-server listening");
+        // Set as shutdown starts, for the readiness check of the metrics listener.
+        let stopping = Arc::new(std::sync::atomic::AtomicBool::new(false));
         if let (Some(addr), Some(metrics_app)) = (args.metrics_listen, metrics_app) {
+            // The health checks too: on the main port they can wait behind a crowd.
+            let metrics_app = leep_server::observe::with_health_checks(
+                metrics_app,
+                app.clone(),
+                stopping.clone(),
+            );
             let l = tokio::net::TcpListener::bind(addr)
                 .await
                 .with_context(|| format!("binding metrics {addr}"))?;
@@ -3275,6 +3283,7 @@ async fn run() -> anyhow::Result<()> {
                 app,
                 async move {
                     shutdown_signal().await;
+                    stopping.store(true, std::sync::atomic::Ordering::Relaxed);
                     // Blames waiting for memory end, so their connections close.
                     blames.stop_blame_waits();
                     leep_server::sessions::stop_events(&events).await;
@@ -3289,15 +3298,16 @@ async fn run() -> anyhow::Result<()> {
         };
         // Leases are given up as soon as shutdown starts, so another server
         // takes the refs at once; lands still in flight here are handed back.
-        let stopping = coordinator.clone();
+        let leases = coordinator.clone();
         let server = tokio::spawn(leep_server::conn::serve_with(
             listener,
             app,
             async move {
                 shutdown_signal().await;
+                stopping.store(true, std::sync::atomic::Ordering::Relaxed);
                 blames.stop_blame_waits();
                 leep_server::sessions::stop_events(&events).await;
-                stopping.shutdown().await;
+                leases.shutdown().await;
                 if let Some(l) = releasing {
                     l.shutdown().await;
                 }

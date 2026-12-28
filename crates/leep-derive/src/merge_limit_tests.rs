@@ -77,11 +77,47 @@ async fn a_refused_stack_lands_nothing() {
     assert_eq!(text(&r, ours, "low").await, None);
 }
 
+/// A land of one changeset pays for each file it merges once, also when it
+/// conflicts: it is refused only when one merge of its files is above the
+/// limit. A longer stack that conflicts is merged a second time, as a whole.
+#[tokio::test]
+async fn a_lone_land_that_conflicts_pays_for_its_merges_once() {
+    let r = repo();
+    let (b, o, t) = (lines("b", 50), lines("o", 50), lines("t", 50));
+    let both = |body| [("f", Some(body)), ("g", Some(body))];
+    let base = commit(&r, &[], &both(b.as_str()), "base").await;
+    r.land(base, "main").await.unwrap();
+    let ours = commit(&r, &[base], &both(o.as_str()), "ours").await;
+    r.land(ours, "main").await.unwrap();
+    let theirs = commit(&r, &[base], &both(t.as_str()), "theirs").await;
+    let low = commit(&r, &[base], &[("low", Some("1\n"))], "low").await;
+    let stacked = commit(&r, &[low], &both(t.as_str()), "stacked").await;
+
+    let one = leep_core::text_merge::merge_cost(&b, &o, &t, u64::MAX).unwrap();
+    let may_cost = |steps| *r.land_queues.merge_steps.lock().unwrap() = Some(steps);
+    let conflicts = |got| match got {
+        LandResponse::Conflicts { conflicts, .. } => conflicts.len(),
+        other => panic!("{other:?}"),
+    };
+    for steps in [2 * one, 3 * one] {
+        may_cost(steps);
+        assert_eq!(conflicts(r.land(theirs, "main").await.unwrap()), 2);
+    }
+    for (cs, steps) in [(theirs, 2 * one - 1), (stacked, 3 * one)] {
+        may_cost(steps);
+        let got = r.land(cs, "main").await;
+        assert!(matches!(got, Err(Error::Invalid(_))), "{got:?}");
+    }
+    may_cost(4 * one);
+    assert_eq!(conflicts(r.land(stacked, "main").await.unwrap()), 2);
+    assert_eq!(r.meta().get_ref("main").await.unwrap(), Some(ours));
+}
+
 /// Merges too large for the async worker give what small ones do.
 #[tokio::test]
 async fn a_large_ordinary_merge_is_made_on_a_blocking_thread() {
     let r = repo();
-    let body = lines("l", 5_000);
+    let body = lines("l", 10_000);
     let base = commit(&r, &[], &[("f", Some(&body))], "base").await;
     let (o, t) = (
         body.replace("l10\n", "ours\n"),

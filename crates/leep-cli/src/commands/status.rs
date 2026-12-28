@@ -61,6 +61,10 @@ struct Report<'a> {
     /// about, and which of the two it is.
     #[serde(skip_serializing_if = "Option::is_none")]
     picking: Option<Picking>,
+    /// The uncommitted changes the merge, cherry-pick or revert went on
+    /// with: the commit that ends it leaves them out (ADR 0019).
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    kept_aside: &'a [String],
     /// A `leep restack` stopped here, or about to make its ref.
     #[serde(skip_serializing_if = "Option::is_none")]
     restacking: Option<&'a crate::state::RestackState>,
@@ -1085,6 +1089,7 @@ pub fn run(ctx: &Ctx) -> Result<i32> {
                 from: p.from.to_string(),
                 operation: if p.revert { "revert" } else { "cherry-pick" },
             }),
+            kept_aside: ctx.wc.state.kept_aside(),
             resolving: ctx.wc.state.resolving.as_ref(),
             outside: open_outside(&ctx.wc.state),
             restacking: ctx.wc.state.restack.as_ref(),
@@ -1217,6 +1222,14 @@ pub fn run(ctx: &Ctx) -> Result<i32> {
         outln!(
             "{ing} {} (fix the conflicts, then `leep commit`; `leep {what} --abort` cancels)",
             short(p.from)
+        );
+    }
+    let aside = ctx.wc.state.kept_aside();
+    if let (false, Some(op)) = (aside.is_empty(), ctx.wc.state.stopped_op()) {
+        outln!(
+            "left out of the {op}: {}, uncommitted when it started; the commit that ends it \
+             leaves them out",
+            crate::materialize::list_paths_up_to(aside, 10)
         );
     }
     if let Some(r) = &ctx.wc.state.resolving {
@@ -1664,6 +1677,7 @@ mod tests {
                 added: vec![],
                 wrote: None,
                 wrote_kinds: Default::default(),
+                kept_aside: Vec::new(),
             }),
             ..State::default()
         };
@@ -1676,6 +1690,7 @@ mod tests {
                 added: vec![],
                 wrote: None,
                 wrote_kinds: Default::default(),
+                kept_aside: Vec::new(),
                 temp: None,
             }),
             ..State::default()
