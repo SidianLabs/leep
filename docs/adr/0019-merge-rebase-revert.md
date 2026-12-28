@@ -159,6 +159,18 @@ risk; the alternative, a value an older leep cannot parse, would make it
 refuse every command until the merge ends. The list on stderr at the start
 lets the user see them either way.
 
+A clean merge, cherry-pick or revert, or a fast-forward, has no stop to
+record, yet it too goes on with such changes. Cut off while writing, it was
+given back only by `leep checkout --force`, which drops them. So it records
+itself in `overlaying.clean_op` before its first write: which operation,
+and what it writes to each path. Its own `--abort` then puts back only
+those paths that hold what it wrote, keeps the rest, and the refusal names
+that abort. An older leep ignores the field and names `checkout --force`
+as before. A change made after a stop, on a path the operation did not
+write, goes into the commit that ends it as before, and is named there
+(`Also in this commit, changed since the merge started`), so that next to
+the changes left out it does not read as the operation's own.
+
 ## Security review 2026-10
 See [SECURITY-REVIEW.md](../SECURITY-REVIEW.md). Deferred then, fixed since by
 [ADR 0122](0122-text-merges-have-a-cost-limit.md) (S-10): the

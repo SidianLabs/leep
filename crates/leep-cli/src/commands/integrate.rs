@@ -119,7 +119,12 @@ pub fn abort(ctx: &mut Ctx, what: &'static str, discard_unkept: bool) -> Result<
     let (wrote, kinds, added) = match (&state.merge_in_progress, &state.pick_in_progress) {
         (Some(m), _) => (m.wrote.clone(), m.wrote_kinds.clone(), m.added.clone()),
         (None, Some(p)) => (p.wrote.clone(), p.wrote_kinds.clone(), p.added.clone()),
-        (None, None) => (None, BTreeMap::new(), Vec::new()),
+        // A clean one cut off while it wrote: every path it creates is
+        // among those it writes.
+        (None, None) => match state.overlaying.as_ref().and_then(|o| o.clean_op.as_ref()) {
+            Some(c) => (Some(c.wrote.clone()), c.wrote_kinds.clone(), Vec::new()),
+            None => (None, BTreeMap::new(), Vec::new()),
+        },
     };
     let cut = state.overlaying.is_some();
     let rerun = state.overlaying.as_ref().filter(|o| o.aborting);
@@ -252,16 +257,6 @@ pub fn abort(ctx: &mut Ctx, what: &'static str, discard_unkept: bool) -> Result<
         discard_unkept,
     )?;
     if !back.is_empty() {
-        let state = &mut ctx.wc.state;
-        state.overlaying = Some(Overlaying {
-            base: state.base,
-            paths: back.iter().map(|(p, _)| p.clone()).collect(),
-            aborting: true,
-            discarded: planned,
-            unsure: !sure,
-            sparse: None,
-            resume: None,
-        });
         let left: BTreeMap<String, Option<Hash>> = back
             .iter()
             .map(|(p, s)| (p.clone(), s.map(|s| s.content)))
@@ -270,6 +265,28 @@ pub fn abort(ctx: &mut Ctx, what: &'static str, discard_unkept: bool) -> Result<
             .iter()
             .filter_map(|(p, s)| s.map(|s| (p.clone(), s.kind)))
             .collect();
+        let state = &mut ctx.wc.state;
+        // A rerun after a cut-off tells a path this run put back from one
+        // edited since by this record, as for a stopped operation below.
+        let clean_op = state
+            .overlaying
+            .as_ref()
+            .and_then(|o| o.clean_op.as_ref())
+            .map(|c| crate::state::CleanOp {
+                by: c.by.clone(),
+                wrote: left.clone(),
+                wrote_kinds: left_kinds.clone(),
+            });
+        state.overlaying = Some(Overlaying {
+            base: state.base,
+            paths: back.iter().map(|(p, _)| p.clone()).collect(),
+            aborting: true,
+            discarded: planned,
+            unsure: !sure,
+            sparse: None,
+            resume: None,
+            clean_op,
+        });
         if let Some(m) = &mut state.merge_in_progress {
             m.wrote = Some(left.clone());
             m.wrote_kinds = left_kinds.clone();

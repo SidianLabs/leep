@@ -432,6 +432,10 @@ impl State {
         if let Some(o) = &self.overlaying {
             each(F, "overlaying.paths", &o.paths)?;
             each(F, "overlaying.discarded", &o.discarded)?;
+            if let Some(c) = &o.clean_op {
+                each(F, "overlaying.clean_op.wrote", c.wrote.keys())?;
+                each(F, "overlaying.clean_op.wrote_kinds", c.wrote_kinds.keys())?;
+            }
         }
         if let Some(r) = &self.restack {
             each(F, "restack.stop_paths", r.stop_paths.keys())?;
@@ -444,7 +448,6 @@ impl State {
         Ok(())
     }
 
-    /// Whether a merge, pick, revert or land resolution waits for its commit.
     /// The uncommitted changes the merge, pick or revert in progress went
     /// on with, which the commit that ends it leaves out.
     pub fn kept_aside(&self) -> &[String] {
@@ -455,6 +458,7 @@ impl State {
         }
     }
 
+    /// Whether a merge, pick, revert or land resolution waits for its commit.
     pub fn open_op(&self) -> bool {
         self.merge_in_progress.is_some()
             || self.pick_in_progress.is_some()
@@ -486,6 +490,12 @@ impl State {
                 .cloned()
                 .collect(),
         }
+    }
+
+    /// The merge, cherry-pick or revert with nothing to stop on that was
+    /// cut off while it wrote ([`Overlaying::clean_op`]), by name.
+    pub fn clean_cut_off(&self) -> Option<&'static str> {
+        self.overlaying.as_ref()?.clean_op.as_ref().map(CleanOp::op)
     }
 
     /// The command that gives up what is stopped here: a restack's stop is
@@ -679,6 +689,39 @@ pub struct Overlaying {
     /// before; a state without it is refused as before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume: Option<Resume>,
+    /// Set by a merge, cherry-pick or revert with nothing to stop on (clean,
+    /// or a fast-forward) before its first write, and kept by a cut-off
+    /// `--abort` of it: its `--abort` then puts back these paths alone and
+    /// keeps every other uncommitted change, which such an operation goes
+    /// on with (ADR 0019). An older leep ignores it and refuses as before,
+    /// naming `leep checkout --force`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clean_op: Option<CleanOp>,
+}
+
+/// What [`Overlaying::clean_op`] records.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CleanOp {
+    /// `merge`, `cherry-pick` or `revert`.
+    pub by: String,
+    /// What it writes to each path (`None`: removes it), as
+    /// [`MergeState::wrote`]: a path that holds something else was not
+    /// reached or was edited since, and its `--abort` keeps it.
+    pub wrote: BTreeMap<String, Option<Hash>>,
+    /// See [`MergeState::wrote_kinds`].
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub wrote_kinds: BTreeMap<String, FileKind>,
+}
+
+impl CleanOp {
+    /// Its name as the commands spell it.
+    pub fn op(&self) -> &'static str {
+        match self.by.as_str() {
+            "merge" => "merge",
+            "revert" => "revert",
+            _ => "cherry-pick",
+        }
+    }
 }
 
 /// What a cut-off `sync` or `land` was writing: the snapshot of the
@@ -1171,6 +1214,7 @@ impl WorkCopy {
                     unsure: false,
                     sparse: Some(open.clone()),
                     resume: None,
+                    clean_op: None,
                 });
                 serde_json::to_vec(&on_disk)?
             }

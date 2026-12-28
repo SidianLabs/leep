@@ -259,7 +259,9 @@ impl Ctx {
         if let Some(o) = &self.wc.state.overlaying {
             // A restack's stop: its own refusal names `leep restack --abort`.
             self.refuse_restacking()?;
-            let op = self.wc.state.stopped_op();
+            // A merge, pick or revert with nothing to stop on is recorded
+            // only with its writes (`clean_op`), and given up the same way.
+            let op = self.wc.state.stopped_op().or(self.wc.state.clean_cut_off());
             if let (Some(op), true) = (op, o.aborting) {
                 return Err(CliError::user(format!(
                     "an abort of a {op} was cut off while putting back {}",
@@ -277,7 +279,8 @@ impl Ctx {
                 ))
                 .with_hint(format!(
                     "`leep {op} --abort` puts them back as the base has them and keeps every \
-                     other change; then run the {op} again"
+                     other change (one of them edited since is kept as it is); then run the \
+                     {op} again"
                 )));
             }
             if let Some(r) = &o.resume {

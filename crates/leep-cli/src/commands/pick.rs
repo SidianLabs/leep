@@ -317,7 +317,7 @@ fn finish(
             let keep = overlay::keep_for_move(ctx, st, base, id, verb)?;
             let signed = sign(ctx, key, checked)?;
             overlay::say_kept(ctx, &keep, verb, false);
-            let stats = overlay::move_to_keeping(ctx, id, None, keep.clone())?;
+            let stats = overlay::move_to_keeping(ctx, id, None, keep.clone(), Some(verb))?;
             if ctx.json {
                 print_json(&serde_json::json!({
                     "status": "picked", "operation": verb, "base": id, "previous": base,
@@ -461,7 +461,15 @@ fn abort_pick(ctx: &mut Ctx, revert: bool, discard_unkept: bool) -> Result<i32> 
             if p.revert { "revert" } else { "cherry-pick" },
             if p.revert { "revert" } else { "cherry-pick" },
         ))),
-        None => Err(CliError::user(format!("no {what} is in progress"))),
+        // A clean one cut off while it wrote.
+        None => match ctx.wc.state.clean_cut_off() {
+            Some(op) if op == what => abort(ctx, what, discard_unkept),
+            Some(op) => Err(CliError::user(format!(
+                "no {what} is in progress; a {op} was cut off while writing"
+            ))
+            .with_hint(format!("`leep {op} --abort` puts its files back"))),
+            None => Err(CliError::user(format!("no {what} is in progress"))),
+        },
     }
 }
 

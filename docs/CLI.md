@@ -3202,6 +3202,27 @@ naming only such changes is refused with that advice. `--abort` keeps them
 and does not call them discarded. A commit made by a leep older than this
 one to end such an operation takes those changes in.
 
+A change you make after the operation stopped, on a path it neither wrote
+nor stopped on, goes into the commit that ends it, as it always did, and
+is named so that it does not read as the operation's own: `Also in this
+commit, changed since the merge started: ...` (`changed_since_paths` in
+`--json`). Resolving touches only the paths the operation wrote or stopped
+on, so an ordinary resolved merge names nothing more. A rename split by
+the start of the operation (the old name deleted before it, the new one
+created after) is committed as an added file, and the deletion is left out
+and named: commit it, or `leep restore` the old name, after.
+
+A clean merge, cherry-pick or revert, or a fast-forward, records the paths
+it writes, with what it writes there, before its first write. Cut off
+while writing, it leaves commands refusing with `leep merge --abort` (or
+`leep cherry-pick --abort`, `leep revert --abort`) as the way back: it puts
+back only those paths, keeps one edited since (or not reached) as it is
+and names it, and keeps every other change, the ones the operation went
+on with too. Then run the operation again. A leep older than this one
+names only `leep checkout --force BASE` there, which drops every other
+uncommitted change too (keeping a copy of each in `leep saved`, but not of
+a file over 64 MiB).
+
 ## Giving up a merge, cherry-pick or revert
 
 `leep merge --abort`, `leep cherry-pick --abort` and `leep revert --abort`

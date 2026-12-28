@@ -944,6 +944,9 @@ fn stop(
         // `overlay::apply` records every path it writes before the first.
         wrote: None,
         wrote_kinds: Default::default(),
+        // Nothing to keep: a restack starts only in a clean working copy
+        // (`require_clean` in `plan`), and each step starts where the last
+        // one's commit left it clean.
         kept_aside: Vec::new(),
         temp: None,
     }));
