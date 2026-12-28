@@ -462,6 +462,13 @@ fn run(
             let edited: Vec<String> = entries
                 .iter()
                 .filter(|e| {
+                    // Content and kind: a mode change, or a link in place of
+                    // the file, is the user's too.
+                    let differs = |want: Option<&FileInfo>| match (&e.now, want) {
+                        (None, None) => false,
+                        (Some(n), Some(w)) => n.content != w.content || !same_kind(n.kind, w.kind),
+                        _ => true,
+                    };
                     let now = e.now.as_ref().map(|n| n.content);
                     if e.change == Change::Deleted && respelled_as.contains(e.path.as_str()) {
                         // Found under its old spelling, holding what it
@@ -471,7 +478,7 @@ fn run(
                     if let Some(p) = gone.get(&e.path) {
                         // Its file is the target's `p`: gone under this
                         // name, or found under it holding what `p` should.
-                        return now.is_some() && now != listing.get(p).map(|f| f.content);
+                        return now.is_some() && differs(listing.get(p));
                     }
                     let want = listing.get(&e.path).map(|f| f.content);
                     // An added file the target lacks is the user's own; not
@@ -479,7 +486,7 @@ fn run(
                     // the move removes or writes.
                     let untouched =
                         e.change == Change::Added && want.is_none() && !touched.is_one_of(&e.path);
-                    !kept.contains(&e.path) && !untouched && now != want
+                    !kept.contains(&e.path) && !untouched && differs(listing.get(&e.path))
                 })
                 .map(|e| e.path.clone())
                 .collect();
@@ -1247,11 +1254,25 @@ pub(crate) fn refuse_overwrite(ctx: &Ctx, target: ChangesetId) -> Result<()> {
         return Ok(());
     }
     let diff = ctx.client.diff(Some(&base), &target, None)?;
-    let changed: HashSet<&str> = diff.entries.iter().map(|e| e.path.as_str()).collect();
-    let touched = SameFile::new(changed.iter().copied(), status::folds_case(&ctx.wc.root));
+    let changed: HashMap<&str, Option<&FileInfo>> = diff
+        .entries
+        .iter()
+        .map(|e| (e.path.as_str(), e.new.as_ref()))
+        .collect();
+    let touched = SameFile::new(changed.keys().copied(), status::folds_case(&ctx.wc.root));
+    // As the switch itself: a change that already holds what the target
+    // has there, content and kind, is not one it overwrites.
+    let overwritten = |e: &status::StatusEntry| match changed.get(e.path.as_str()) {
+        Some(want) => match (&e.now, want) {
+            (None, None) => false,
+            (Some(n), Some(w)) => n.content != w.content || !same_kind(n.kind, w.kind),
+            _ => true,
+        },
+        None => touched.is_one_of(&e.path),
+    };
     let edited: Vec<String> = entries
         .iter()
-        .filter(|e| changed.contains(e.path.as_str()) || touched.is_one_of(&e.path))
+        .filter(|e| overwritten(e))
         .map(|e| e.path.clone())
         .collect();
     if edited.is_empty() {

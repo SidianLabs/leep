@@ -289,6 +289,8 @@ fn a_switch_refuses_what_is_in_the_way_of_its_files() {
     ] {
         let (_mock, wc, _) = repo(None);
         wc.write(path, body);
+        // An edit the switch would keep, at the same time.
+        wc.write("keep.txt", "mine\n");
         let before = wc.disk();
         let out = wc.run(&["switch", "other"]);
         let err = text(&out.stderr);
@@ -385,4 +387,191 @@ fn a_change_under_another_spelling_is_refused_where_case_folds() {
     let out = wc.run(&["switch", "other"]);
     assert!(!out.status.success(), "{}", text(&out.stdout));
     assert_eq!(wc.disk(), before);
+}
+
+fn chmod(wc: &Wc, rel: &str, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(wc.path(rel), fs::Permissions::from_mode(mode)).unwrap();
+}
+
+fn mode(wc: &Wc, rel: &str) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    fs::metadata(wc.path(rel)).unwrap().permissions().mode() & 0o777
+}
+
+/// A refusal that names `path` and writes nothing.
+fn refused(wc: &Wc, args: &[&str], path: &str) {
+    let before = wc.disk();
+    let out = wc.run(args);
+    let err = text(&out.stderr);
+    assert!(!out.status.success(), "{path}: {err}");
+    assert!(err.contains(path), "{path}: {err}");
+    assert!(err.contains("nothing was written"), "{path}: {err}");
+    assert_eq!(wc.disk(), before, "{path}");
+}
+
+/// A mode change, or a link in place of a file, is the user's change: on
+/// a file the switch writes it is refused, also when the content already
+/// is the target's; on one it leaves alone it is kept, mode and all.
+#[test]
+fn a_mode_change_or_a_link_is_an_uncommitted_change() {
+    // The mode alone, on a file the target changes.
+    let (_mock, wc, _) = repo(None);
+    chmod(&wc, "src/f00.txt", 0o755);
+    refused(&wc, &["switch", "other"], "src/f00.txt");
+    assert_eq!(mode(&wc, "src/f00.txt"), 0o755);
+
+    // The target's content, made executable: the mode would go unsaid.
+    let (_mock, wc, _) = repo(None);
+    wc.write("src/f00.txt", "other 0\n");
+    chmod(&wc, "src/f00.txt", 0o755);
+    refused(&wc, &["switch", "other"], "src/f00.txt");
+    assert_eq!(mode(&wc, "src/f00.txt"), 0o755);
+
+    // A link in place of a file the target changes, pointing at its content.
+    let (_mock, wc, _) = repo(None);
+    fs::remove_file(wc.path("src/f01.txt")).unwrap();
+    std::os::unix::fs::symlink("other 1\n", wc.path("src/f01.txt")).unwrap();
+    let out = wc.run(&["switch", "other"]);
+    assert!(!out.status.success(), "{}", text(&out.stderr));
+    assert!(text(&out.stderr).contains("src/f01.txt"));
+    assert!(fs::symlink_metadata(wc.path("src/f01.txt"))
+        .unwrap()
+        .file_type()
+        .is_symlink());
+
+    // The mode alone, on a file the target leaves alone: kept.
+    let (_mock, wc, other) = repo(None);
+    chmod(&wc, "keep.txt", 0o755);
+    let (out, _) = wc.ok(&["switch", "other"]);
+    assert!(out.contains("1 uncommitted change kept"), "{out}");
+    assert_eq!(mode(&wc, "keep.txt"), 0o755);
+    let (base, changes) = wc.status();
+    assert_eq!(base, other.to_string());
+    assert_eq!(changes, [("keep.txt".to_string(), "modified".to_string())]);
+}
+
+/// A file an ignore rule hides, where the target puts a file: refused,
+/// named, and left as it is.
+#[test]
+fn an_ignored_file_where_the_switch_puts_one_is_refused() {
+    let (_mock, wc, _) = repo(None);
+    wc.write(".leepignore", "new.txt\n");
+    wc.write("new.txt", "hidden from status\n");
+    let (_, changes) = wc.status();
+    assert!(!changes.iter().any(|(p, _)| p == "new.txt"), "{changes:?}");
+    let before = wc.disk();
+    let out = wc.run(&["switch", "other"]);
+    let err = text(&out.stderr);
+    assert!(!out.status.success(), "{err}");
+    assert!(err.contains("new.txt would be overwritten"), "{err}");
+    assert_eq!(wc.disk(), before);
+    assert_eq!(wc.read("new.txt"), "hidden from status\n");
+}
+
+/// A folder that cannot be read where the switch writes stops it; one
+/// elsewhere is left as it is.
+#[test]
+fn a_folder_that_cannot_be_read() {
+    let (_mock, wc, _) = repo(None);
+    wc.write("dir/mine.txt", "mine\n");
+    chmod(&wc, "dir", 0o000);
+    if fs::read_dir(wc.path("dir")).is_ok() {
+        // Run as root: every folder can be read.
+        chmod(&wc, "dir", 0o755);
+        return;
+    }
+    let out = wc.run(&["switch", "other"]);
+    chmod(&wc, "dir", 0o755);
+    assert!(!out.status.success(), "{}", text(&out.stderr));
+    assert!(text(&out.stderr).contains("dir"), "{}", text(&out.stderr));
+    assert_eq!(wc.read("dir/mine.txt"), "mine\n");
+    assert_eq!(wc.read("src/f00.txt"), "main 0\n");
+
+    let (_mock, wc, _) = repo(None);
+    wc.write("private/mine.txt", "mine\n");
+    chmod(&wc, "private", 0o000);
+    let out = wc.run(&["switch", "other"]);
+    chmod(&wc, "private", 0o755);
+    ok(out);
+    assert_eq!(wc.read("private/mine.txt"), "mine\n");
+    assert_eq!(wc.read("src/f00.txt"), "other 0\n");
+}
+
+/// A switch cut off with edits it keeps, finished by `checkout`, `sync` or
+/// `land`: the edits are there after, still changes against the new base.
+#[test]
+fn a_cut_off_switch_finished_by_another_command_keeps_the_edits() {
+    for finish in ["checkout", "sync", "land"] {
+        let (_mock, wc, other) = repo(None);
+        wc.write("keep.txt", "mine\n");
+        wc.write("notes.txt", "a new file of mine\n");
+        wc.killed_at(&["switch", "other"], "src/f05.txt");
+        let id = other.to_string();
+        let args: Vec<&str> = match finish {
+            "checkout" => vec!["checkout", &id],
+            f => vec![f],
+        };
+        let out = wc.run(&args);
+        assert!(
+            out.status.success(),
+            "{finish}: {}{}",
+            text(&out.stdout),
+            text(&out.stderr)
+        );
+        assert_eq!(
+            wc.disk(),
+            switched(&[
+                ("keep.txt", "mine\n"),
+                ("notes.txt", "a new file of mine\n")
+            ]),
+            "{finish}"
+        );
+        let (base, changes) = wc.status();
+        assert_eq!(base, id, "{finish}");
+        assert_eq!(
+            changes,
+            [
+                ("keep.txt".to_string(), "modified".to_string()),
+                ("notes.txt".to_string(), "added".to_string())
+            ],
+            "{finish}"
+        );
+    }
+}
+
+/// After a switch that kept an edit, the next commit holds exactly that
+/// edit over the new base: nothing of the branch left comes along.
+#[test]
+fn a_commit_after_a_switch_holds_only_the_kept_edit() {
+    let (_mock, wc, other) = repo(None);
+    wc.write("keep.txt", "mine\n");
+    wc.ok(&["switch", "other"]);
+    let (out, _) = wc.ok(&["--json", "commit", "-m", "mine"]);
+    let id = json(&out)["id"].as_str().unwrap().to_string();
+    let (out, _) = wc.ok(&["--json", "diff", &other.to_string(), &id]);
+    let v = json(&out);
+    let paths: Vec<&str> = v["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(paths, ["keep.txt"], "{v}");
+}
+
+/// `switch -c NAME REV` refused for an uncommitted change leaves no branch
+/// on the server; one that already holds the target's content and kind is
+/// not refused, as a plain switch does not refuse it.
+#[test]
+fn a_refused_switch_create_leaves_no_branch() {
+    let (mock, wc, _) = repo(None);
+    wc.write("src/f00.txt", "mine\n");
+    refused(&wc, &["switch", "-c", "topic", "other"], "src/f00.txt");
+    assert!(!mock.data.lock().unwrap().refs.contains_key("topic"));
+
+    wc.write("src/f00.txt", "other 0\n");
+    wc.ok(&["switch", "-c", "topic", "other"]);
+    assert!(mock.data.lock().unwrap().refs.contains_key("topic"));
+    assert_eq!(wc.read("src/f00.txt"), "other 0\n");
 }
