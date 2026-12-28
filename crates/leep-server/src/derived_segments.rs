@@ -14,14 +14,22 @@ use leep_core::lane::{scope, Lane};
 use leep_derive::derived_segments::{
     compact_pass, CompactOptions, CompactState, Features, Mode, PassReport, FAMILIES,
 };
+use leep_derive::gc_lease::GC_LEASE_TTL;
 use leep_derive::Repo;
 
 /// The rest after a pass that left work, instead of the interval: long
 /// enough for `repair` waiting on the lease to take it.
 const MORE_DELAY: Duration = Duration::from_secs(5);
 
+/// The first wait before passes start again after a panic: twice the GC
+/// lease's lifetime. A restarted pass takes back the lease the panicked
+/// one held without waiting (gc_lease.rs), so whatever the panicked pass
+/// had sent, a renewal too, is over well before the next one deletes
+/// anything.
+pub const RESTART_FIRST: Duration = Duration::from_secs(2 * GC_LEASE_TTL.as_secs());
+
 /// The longest wait before passes start again after a panic, however many
-/// panicked in a row ([`Schedule::restart`]).
+/// panicked since the last pass that completed ([`Schedule::restart`]).
 const RESTART_MOST: Duration = Duration::from_secs(3600);
 
 /// When passes run, and what they do.
@@ -37,8 +45,9 @@ pub struct Schedule {
     /// tells whether it is recorded.
     pub feature: Option<Features>,
     /// The wait before passes start again after one panicked, doubled for
-    /// each that panicked in a row, up to an hour: a store whose damage
-    /// panics every pass is not met in a tight loop.
+    /// each that panicked since the last pass that completed, up to an
+    /// hour: a store whose damage panics every pass is not met in a tight
+    /// loop.
     pub restart: Duration,
 }
 
@@ -50,7 +59,7 @@ impl Default for Schedule {
             jitter: Duration::from_secs(60),
             pass: CompactOptions::default(),
             feature: None,
-            restart: Duration::from_secs(60),
+            restart: RESTART_FIRST,
         }
     }
 }
@@ -218,8 +227,9 @@ impl Passes {
     }
 }
 
-/// The wait after the `panics`th pass in a row panicked: `first`, doubled
-/// for each before it, at most [`RESTART_MOST`] (or `first`, if longer).
+/// The wait after the `panics`th pass since the last pass that completed
+/// panicked: `first`, doubled for each before it, at most [`RESTART_MOST`]
+/// (or `first`, if longer).
 fn restart_wait(first: Duration, panics: u32) -> Duration {
     let doubled = 1u32
         .checked_shl(panics.saturating_sub(1))
@@ -244,7 +254,10 @@ pub fn spawn(repo: Repo, schedule: Schedule) -> Option<Passes> {
             let pass = compact_pass(&repo, &schedule.pass, &mut state, schedule.feature.as_ref());
             match AssertUnwindSafe(pass).catch_unwind().await {
                 Ok(Ok(r)) => {
-                    panics = 0;
+                    // `None`: another server held the lease; no pass ran.
+                    if r.is_some() {
+                        panics = 0;
+                    }
                     more = r.as_ref().is_some_and(|r| r.more);
                     record(&r, started.elapsed())
                 }
@@ -263,7 +276,7 @@ pub fn spawn(repo: Repo, schedule: Schedule) -> Option<Passes> {
                     metrics::counter!("leep_derived_segment_passes_total", "outcome" => "panic")
                         .increment(1);
                     tracing::error!(
-                        panics_in_a_row = panics,
+                        panics_since_a_pass_completed = panics,
                         restart_in_s = wait.as_secs_f64(),
                         "derived segments pass panicked; passes start again after the wait"
                     );
@@ -289,10 +302,13 @@ mod tests {
 
     #[test]
     fn the_wait_after_a_panic_doubles_up_to_an_hour() {
-        let minute = Duration::from_secs(60);
-        let waits: Vec<u64> = (1..=8).map(|n| restart_wait(minute, n).as_secs()).collect();
-        assert_eq!(waits, [60, 120, 240, 480, 960, 1920, 3600, 3600]);
-        assert_eq!(restart_wait(minute, u32::MAX), RESTART_MOST);
+        assert_eq!(RESTART_FIRST, 2 * GC_LEASE_TTL);
+        assert_eq!(Schedule::default().restart, RESTART_FIRST);
+        let waits: Vec<u64> = (1..=7)
+            .map(|n| restart_wait(RESTART_FIRST, n).as_secs())
+            .collect();
+        assert_eq!(waits, [120, 240, 480, 960, 1920, 3600, 3600]);
+        assert_eq!(restart_wait(RESTART_FIRST, u32::MAX), RESTART_MOST);
         let long = Duration::from_secs(7200);
         assert_eq!(restart_wait(long, 3), long);
     }

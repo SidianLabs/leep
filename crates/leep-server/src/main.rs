@@ -3187,7 +3187,7 @@ async fn run() -> anyhow::Result<()> {
         }
     }
     let segment_passes = start_derived_segments(&args, &repo);
-    // Every way out from here, an error too, stops the passes and waits for
+    // Every return from here, an error too, stops the passes and waits for
     // them: one left running as the runtime goes panics at its next timer.
     let served = async move {
         let coordination = match args.land_coordination {

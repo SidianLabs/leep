@@ -1,7 +1,8 @@
 ### Derived segment passes start again after a panic
 - **Fixed.** A derived segment pass that panicked stopped every later
-  pass until the server restarted. Passes now start again after 1 minute,
-  doubled for each pass that panicked in a row, up to an hour. Each time,
+  pass until the server restarted. Passes now start again after 2
+  minutes, doubled for each pass that panicked since the last pass that
+  completed, up to an hour. Each time,
   the server logs an error and counts it in
   `leep_derived_segment_passes_total{outcome="panic"}`.
 - **Fixed.** A server whose start failed after its passes began (a
