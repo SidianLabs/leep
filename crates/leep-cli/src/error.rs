@@ -165,6 +165,8 @@ struct Discards {
 pub enum WriteTo {
     Cache,
     WorkingCopy,
+    /// A file of leep's own: its records in `.leep`, its config, a login.
+    Own,
 }
 
 /// Whether `e` says the disk, or the user's quota on it, is full.
@@ -175,12 +177,17 @@ pub fn disk_full(e: &std::io::Error) -> bool {
     )
 }
 
-/// The way out of a full disk, for a command that downloads files.
-const DISK_FULL_HINT: &str = "the disk is full. A clone or checkout needs room for each file \
-     twice when the cache and the working copy are on one disk: once in the cache, once in \
-     the working copy. Free some space, empty the cache with `leep cache prune --all`, or set \
-     LEEP_CACHE_DIR to a cache on another disk; then run the same command again, which keeps \
-     what it already downloaded unless the cache was emptied";
+/// The way out of a full disk, whatever was being written.
+const DISK_FULL_HINT: &str = "the disk is full. Free some space (`leep cache prune --all` \
+     empties leep's cache, which may be on the same disk), then run the same command again";
+
+/// The way out of a full disk while files went to the cache or the
+/// working copy, which a command that downloads files writes both.
+const FILES_FULL_HINT: &str = "the disk is full. A command that downloads files needs room \
+     for each file twice when the cache and the working copy are on one disk: once in the \
+     cache, once in the working copy. Free some space, empty the cache with `leep cache prune \
+     --all`, or set LEEP_CACHE_DIR to a cache on another disk; then run the same command \
+     again, which keeps what it already downloaded unless the cache was emptied";
 
 /// What a failed request says about whether the server got it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -411,10 +418,15 @@ impl CliError {
             return self;
         }
         let place = match to {
-            WriteTo::Cache => "the cache",
-            WriteTo::WorkingCopy => "the working copy",
+            WriteTo::Cache => " in the cache",
+            WriteTo::WorkingCopy => " in the working copy",
+            WriteTo::Own => "",
         };
-        self.map_message(|m| format!("{m}, writing {} in {place}", path.display()))
+        let out = self.map_message(|m| format!("{m}, writing {}{place}", path.display()));
+        match to {
+            WriteTo::Cache | WriteTo::WorkingCopy => out.with_hint(FILES_FULL_HINT),
+            WriteTo::Own => out,
+        }
     }
 
     /// Whether the error says the server is not answering at all, rather
@@ -891,6 +903,17 @@ mod tests {
         let e = CliError::from(std::io::Error::from(std::io::ErrorKind::StorageFull))
             .writing(path, WriteTo::WorkingCopy);
         assert!(e.message().ends_with("in the working copy"), "{e}");
+        // Not a download: no word of one, and the file is named.
+        let full = || CliError::from(std::io::Error::from(std::io::ErrorKind::StorageFull));
+        for e in [full(), full().writing(path, WriteTo::Own)] {
+            let hint = e.hint().unwrap();
+            assert!(!hint.contains("downloads"), "{hint}");
+            assert!(!hint.contains("clone"), "{hint}");
+            assert!(hint.contains("leep cache prune --all"), "{hint}");
+            assert!(hint.contains("same command"), "{hint}");
+        }
+        let e = full().writing(path, WriteTo::Own);
+        assert!(e.message().ends_with(", writing /c/ab/cdef"), "{e}");
         // Any other error passes as it was.
         let e = CliError::from(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
             .writing(path, WriteTo::Cache);

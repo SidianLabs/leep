@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use leep_core::{ChangesetId, FileKind, Hash, LandId, RepoPath};
 use serde::{Deserialize, Serialize};
 
-use crate::error::{CliError, Result};
+use crate::error::{CliError, Result, WriteTo};
 
 pub const DIR: &str = ".leep";
 
@@ -782,9 +782,17 @@ pub fn atomic_write_mode(path: &Path, bytes: &[u8], private: bool) -> Result<()>
     }
     #[cfg(not(unix))]
     let _ = private;
-    opts.open(&tmp)?.write_all(bytes)?;
-    fs::rename(&tmp, path).inspect_err(|_| {
+    // A full disk names the file: "no space left" alone says not what for.
+    let named = |e: std::io::Error| CliError::from(e).writing(path, WriteTo::Own);
+    opts.open(&tmp)
+        .and_then(|mut f| f.write_all(bytes))
+        .map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            named(e)
+        })?;
+    fs::rename(&tmp, path).map_err(|e| {
         let _ = fs::remove_file(&tmp);
+        named(e)
     })?;
     Ok(())
 }

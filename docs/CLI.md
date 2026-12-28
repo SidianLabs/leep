@@ -3612,6 +3612,13 @@ four requests in flight (ADR 0111's framing, ADR 0134). A small commit
 (new files of at most 256 KiB in all) goes to a server that lists `submit`
 with its changeset in one request (ADR 0150).
 
+A commit on a full disk still goes through when only the cache cannot keep
+its copy: those files go one by one from the working copy (a batch reads
+from the cache) and a warning names how many. Any other full disk, a file
+of leep's own in `.leep` included, names the file and stops the command
+with `leep cache prune --all` as the way to make room; the command can then
+be run again.
+
 ## How files are written
 
 Every command that writes a file into the working copy (checkout, switch,

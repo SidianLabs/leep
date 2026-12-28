@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Condvar, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -76,9 +76,11 @@ pub fn create_with(ctx: &Ctx, cs: &Changeset, held: Held) -> Result<ChangesetId>
         if let Submitted::Stored { id, .. } = sent {
             return Ok(id);
         }
-        // The cache has them all, small enough to batch.
+        // Small enough to batch, which reads them from the cache; on a full
+        // disk the cache may lack some, and they go one by one from here.
         let blobs: Vec<(Hash, usize)> = held.iter().map(|(h, d)| (*h, d.len())).collect();
-        if blobs.len() >= 2 && batches_wanted(ctx) {
+        let cached = held.keys().all(|h| ctx.cache.has(h));
+        if blobs.len() >= 2 && cached && batches_wanted(ctx) {
             upload_batched(ctx, &blobs, &Width::new(upload_jobs()))?;
         } else {
             for (hash, data) in held {
@@ -138,6 +140,7 @@ fn upload_or_hold(ctx: &Ctx, st: &Status, hold: bool) -> Result<(Changes, Held)>
     // all of them for a server without batches, go one PUT each below.
     let batching = missing.len() >= 2 && batches_wanted(ctx);
     let batched: Mutex<Vec<(Hash, usize)>> = Mutex::new(Vec::new());
+    let uncached = AtomicUsize::new(0);
     for_each_parallel(&work, jobs, |&(hash, path)| {
         let abs = ctx.wc.abs_for_read(path).ok_or_else(|| {
             CliError::user(format!(
@@ -150,26 +153,54 @@ fn upload_or_hold(ctx: &Ctx, st: &Status, hold: bool) -> Result<(Changes, Held)>
                 "{path} changed while committing; retry"
             )));
         }
-        ctx.cache.put(hash, &data)?;
+        // The cache's copy only saves reading the file again: on a full
+        // disk the blob goes from the working copy instead (ADR 0134's
+        // batches read from the cache, so it goes alone).
+        let cached = match ctx.cache.put(hash, &data) {
+            Ok(()) => true,
+            Err(e) if e.is_disk_full() => {
+                uncached.fetch_add(1, Ordering::Relaxed);
+                false
+            }
+            Err(e) => return Err(e),
+        };
         if hold && missing.contains(hash) {
             held.lock().unwrap().insert(*hash, data);
-        } else if missing.contains(hash) && batching && data.len() <= BATCH_BLOB_MAX {
+        } else if missing.contains(hash) && batching && cached && data.len() <= BATCH_BLOB_MAX {
             batched.lock().unwrap().push((*hash, data.len()));
         } else if missing.contains(hash) {
-            // Sent again after a 429 from the copy just cached.
+            // Sent again after a 429 from the copy just cached, or read
+            // again from the file when there is none.
             let mut first = Some(data);
             width.send(|| {
-                let data = match first.take() {
-                    Some(d) => d,
-                    None => ctx.cache.get(hash).ok_or_else(|| {
+                let data = match (first.take(), cached) {
+                    (Some(d), _) => d,
+                    (None, true) => ctx.cache.get(hash).ok_or_else(|| {
                         CliError::user(format!("{path} left the cache while committing; retry"))
                     })?,
+                    (None, false) => {
+                        let again = read_content(&abs, &fs::symlink_metadata(&abs)?)?;
+                        if Hash::of_blob(&again) != *hash {
+                            return Err(CliError::user(format!(
+                                "{path} changed while committing; retry"
+                            )));
+                        }
+                        again
+                    }
                 };
                 ctx.client.put_blob(hash, data)
             })?;
         }
         Ok(())
     })?;
+    let uncached = uncached.into_inner();
+    if uncached > 0 {
+        eprintln!(
+            "warning: the disk is full, so the cache keeps no copy of {}; they were sent \
+             from the working copy (`leep cache prune --all` frees the cache's room)",
+            crate::fmt::plural(uncached, "file")
+        );
+    }
     let mut batched = batched.into_inner().unwrap();
     if !batched.is_empty() {
         // Sorted, so the batches do not depend on thread timing.

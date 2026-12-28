@@ -385,3 +385,45 @@ fn a_refused_submit_goes_as_separate_requests() {
         assert_eq!(d.requests.iter().filter(creates).count(), 1, "{status}");
     }
 }
+
+/// A cache on a full disk does not stop a commit: the blobs go one by one
+/// from the working copy, since a batch reads from the cache, and a warning
+/// says so.
+#[test]
+fn a_commit_with_a_full_cache_sends_from_the_working_copy() {
+    let wc = Wc::new(true);
+    let small = wc.write_small(20);
+    let err = ok(&wc.run(&["commit", "-m", "x"], &[("LEEP_DEBUG_CACHE_FULL", "1")]));
+    assert!(err.contains("the disk is full"), "{err}");
+    assert!(err.contains("no copy of 20 files"), "{err}");
+    let d = wc.mock.data.lock().unwrap();
+    assert!(d.uploads.is_empty(), "nothing batched");
+    assert_eq!(d.puts.iter().copied().collect::<HashSet<_>>(), small);
+    assert!(small.iter().all(|h| d.blobs.contains_key(h)));
+}
+
+/// A small change that would go whole is held in memory, not read from the
+/// cache, so a full cache changes nothing for it but the warning.
+#[test]
+fn a_whole_commit_with_a_full_cache_still_goes_whole() {
+    let wc = whole();
+    let small = wc.write_small(3);
+    let err = ok(&wc.run(&["commit", "-m", "x"], &[("LEEP_DEBUG_CACHE_FULL", "1")]));
+    assert!(err.contains("no copy of 3 files"), "{err}");
+    let d = wc.mock.data.lock().unwrap();
+    assert_eq!(d.submits, 1);
+    assert!(small.iter().all(|h| d.blobs.contains_key(h)));
+}
+
+/// A blob the cache has no copy of is read again from its file when a 429
+/// sends it a second time.
+#[test]
+fn a_429_with_a_full_cache_sends_the_file_again() {
+    let wc = Wc::new(true);
+    let small = wc.write_small(4);
+    wc.mock.data.lock().unwrap().puts_limited = 2;
+    ok(&wc.run(&["commit", "-m", "x"], &[("LEEP_DEBUG_CACHE_FULL", "1")]));
+    let d = wc.mock.data.lock().unwrap();
+    assert_eq!(d.puts_limited, 0, "both 429s were answered");
+    assert!(small.iter().all(|h| d.blobs.contains_key(h)));
+}
