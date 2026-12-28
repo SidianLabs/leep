@@ -726,6 +726,7 @@ fn notice(level: NoticeLevel, other: Option<&Session>) -> Notice {
         similarity: None,
         via: None,
         landed_on: None,
+        stacked: None,
         untrusted: NoticeText {
             title: other.map_or_else(String::new, |o| cut(&o.title, NOTICE_TITLE_BYTES)),
             ..Default::default()
@@ -1174,6 +1175,7 @@ impl Repo {
         duplicates: bool,
         bound: Duration,
     ) -> Vec<Found> {
+        let started = std::time::Instant::now();
         let similar = async {
             if duplicates {
                 part(bound, self.similar_duplicates(s)).await
@@ -1208,7 +1210,38 @@ impl Repo {
         for f in &mut found {
             f.stops_on = stops_on(f, &files);
         }
+        // In what is left of the bound; past it the notices go unmarked.
+        let left = bound.saturating_sub(started.elapsed());
+        let _ = tokio::time::timeout(left, self.mark_stacked(s, &mut found)).await;
         found
+    }
+
+    /// Mark the notices about another session of `s`'s principal whose
+    /// head is in the history of `s`'s head, or the reverse: an agent's
+    /// stacked refs, each its own session, meet on the same files (ADR
+    /// 0096, amendment of 2026-12-28). Another principal is never marked,
+    /// whatever the ancestry: two agents building on each other still
+    /// need to talk.
+    async fn mark_stacked(&self, s: &Session, found: &mut [Found]) {
+        let (Some(coord), Some(mine)) = (self.coord.as_ref(), s.head) else {
+            return;
+        };
+        for f in found.iter_mut() {
+            if f.notice.principal.as_deref() != Some(s.principal.as_str()) {
+                continue;
+            }
+            let Some(id) = f.notice.session else { continue };
+            let Ok(Some(o)) = coord.get_session(id).await else {
+                continue;
+            };
+            let Some(theirs) = o.head.filter(|_| o.principal == s.principal) else {
+                continue;
+            };
+            let below = matches!(self.is_ancestor(theirs, mine).await, Ok(true));
+            if below || matches!(self.is_ancestor(mine, theirs).await, Ok(true)) {
+                f.notice.stacked = Some(o.target_ref.unwrap_or_default());
+            }
+        }
     }
 
     /// Path levels of other live sessions against `s`'s paths, `focus`

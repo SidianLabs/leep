@@ -1435,3 +1435,29 @@ async fn a_broad_scope_ranks_below_a_real_same_file_overlap() {
     assert_eq!(levels(&n), ["claimed"], "{n:?}");
     assert!(n[0].stops_land(&["changelog.d/f2.md"]));
 }
+
+/// A notice about another session of my principal whose head is in my
+/// head's history, or the reverse, says it is stacked; the level stays.
+/// Another principal's, or mine without that ancestry, is not marked
+/// (ADR 0096, amendment of 2026-12-28).
+#[tokio::test]
+async fn my_own_stacked_sessions_are_marked_and_no_one_elses() {
+    let r = repo();
+    let file = "src/stack.rs";
+    let (c1, _) = commit(&r, "ada", "a-1", &[], &[file]).await;
+    let (c2, upper) = commit(&r, "ada", "a-2", &[c1], &[file]).await;
+    assert_eq!(levels(&upper), ["same_file"]);
+    assert_eq!(upper[0].stacked.as_deref(), Some(""), "{upper:?}");
+    // The lower session hears of the upper one, marked too.
+    let lower = r.notices_for("ada", "a-1", &NoticeAsk::default()).await;
+    assert_eq!(levels(&lower), ["same_file"]);
+    assert_eq!(lower[0].stacked.as_deref(), Some(""), "{lower:?}");
+    // Another principal building on ada's work is told as ever.
+    let (_, theirs) = commit(&r, "bo", "b-1", &[c2], &[file]).await;
+    assert!(!theirs.is_empty());
+    assert!(theirs.iter().all(|n| n.stacked.is_none()), "{theirs:?}");
+    // Ada's work beside it, not on it, is not stacked.
+    let (_, beside) = commit(&r, "ada", "a-3", &[], &[file]).await;
+    assert!(!beside.is_empty());
+    assert!(beside.iter().all(|n| n.stacked.is_none()), "{beside:?}");
+}

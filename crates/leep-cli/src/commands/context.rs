@@ -438,6 +438,7 @@ mod tests {
                     similarity: None,
                     via: None,
                     landed_on: None,
+                    stacked: None,
                     untrusted: NoticeText {
                         title: evil.into(),
                         path: Some(evil.into()),

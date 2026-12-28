@@ -33,6 +33,7 @@ pub fn request_notice(r: &ReviewRequest) -> Notice {
         similarity: None,
         via: None,
         landed_on: None,
+        stacked: None,
         untrusted: NoticeText {
             title: cut(r.message.lines().next().unwrap_or(""), NOTICE_TITLE_BYTES),
             path: None,
@@ -57,6 +58,7 @@ pub fn note_notice(n: &Note, mine: &str) -> Notice {
         similarity: None,
         via: None,
         landed_on: None,
+        stacked: None,
         untrusted: NoticeText {
             title: cut(&n.title, NOTICE_TITLE_BYTES),
             path: Some(mine.to_string()),
