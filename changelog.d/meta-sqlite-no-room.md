@@ -11,19 +11,23 @@
   transaction inside another, and works again without a restart as soon as
   there is room. Earlier versions are all affected; Postgres and in-memory
   stores are not.
-- To see whether a SQLite store was affected, search the server's log for
+
+  To see whether a SQLite store was affected, search the server's log for
   `database or disk is full` or `disk I/O error`, followed by `attempted to
   call begin_with at non-zero transaction depth` or by `database is locked`
-  that does not stop. What was answered between the error and the next
-  restart may be missing:
+  that does not stop. The disk error alone, with the server running on after
+  it, is reason enough to check; the other two make a loss nearly certain.
+  What was answered between the error and the next restart may be missing:
   - Compare `leep reflog` with what clients were told landed, and land again
-    what is missing. It shows lands only.
+    what is missing. It shows moves of refs, not changesets.
   - Run `leep-server verify`. It reports `missing_changeset` for a lost one
     that a ref or another changeset needs.
-  - Look at recent approvals, check results and signatures, and give again
-    any that is missing: `verify` cannot notice those.
+  - Look at recent reviews, review requests, notes, check results and
+    signatures: give again any that is missing, and check that each review
+    shows its latest verdict. `verify` cannot notice those.
 
   Finding nothing does not prove that nothing was lost: a write that nothing
   refers to leaves no trace.
-- Until a server is updated: after such an error, make room and restart it
+
+  Until a server is updated: after such an error, make room and restart it
   at once.

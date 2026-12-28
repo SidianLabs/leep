@@ -168,6 +168,10 @@ fn sqlite_url(url: &str) -> std::borrow::Cow<'_, str> {
 /// SQLite transaction starts here or with [`begin_immediate`] (`clippy.toml`
 /// refuses sqlx's): given the statement, sqlx refuses such a connection, and
 /// a commit that is answered is SQLite's own.
+///
+/// A write with `RETURNING` outside a transaction has to read its rows with
+/// `fetch_all`: `fetch_one` stops at the first row and never sees that the
+/// commit failed.
 #[allow(clippy::disallowed_methods)]
 pub(crate) async fn begin_deferred(
     pool: &SqlitePool,
