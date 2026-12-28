@@ -1367,7 +1367,9 @@ checkout), it keeps a copy in `.leep/saved/<N>/` (`saved.rs`): numbered files
 and a manifest, written in a temporary folder, synced and renamed into place
 before the command's first write, private to the working copy and never sent
 anywhere; `leep saved` lists, restores and deletes them
-([ADR 0146](adr/0146-keep-a-copy-of-discarded-work.md)).
+([ADR 0146](adr/0146-keep-a-copy-of-discarded-work.md)). An abort keeps, and
+calls discarded, only what the user wrote after the operation: a path holding
+just what the operation recorded writing there is put back without a copy.
 In a sparse working copy, a merge, pick or land resolution that stops on a
 conflict leaves its clean changes outside the prefixes off disk; the commit
 that ends it asks the server for them again by the recorded ids and adds

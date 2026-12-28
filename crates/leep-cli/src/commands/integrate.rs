@@ -197,13 +197,55 @@ pub fn abort(ctx: &mut Ctx, what: &'static str, discard_unkept: bool) -> Result<
             not_reached.push(p);
         }
     }
+    // What the user wrote since the operation, of what goes: a path that
+    // holds what the operation wrote there, content, kind and spelling, is
+    // its own, put back without a word or a copy. A rerun takes the first
+    // run's list, saved before its first write (`discarded`), as the paths
+    // it put back hold the base now. Without a record (an older leep) every
+    // path counts as the user's, and so does a file without a recorded kind,
+    // whose mode may be the user's change.
+    let folds = crate::status::folds_case(&ctx.wc.root);
+    let users: BTreeSet<String> = back
+        .iter()
+        .filter(|(p, disk)| match (rerun, &wrote) {
+            (Some(_), _) => earlier.contains(p),
+            (None, None) => true,
+            (None, Some(w)) => {
+                let its_own = match w.get(p) {
+                    Some(None) => disk.is_none(),
+                    Some(Some(h)) => kinds
+                        .get(p)
+                        .is_some_and(|k| holds(*disk, Some((*h, Some(*k))))),
+                    None => false,
+                };
+                !its_own || (folds && disk.is_some() && !spelled_as(&ctx.wc.root, p))
+            }
+        })
+        .map(|(p, _)| p.clone())
+        .collect();
     // An earlier path is the earlier run's to name once it was put back:
     // recorded as written, or (killed between the write and the record)
     // as the base has it now. One edited since keeps that edit, and both
     // facts are said.
     let this_run: BTreeSet<&str> = back.iter().map(|(p, _)| p.as_str()).collect();
     let mut replaced: Vec<String> = Vec::new();
-    let mut gone: BTreeSet<String> = this_run.iter().map(|p| p.to_string()).collect();
+    let mut gone: BTreeSet<String> = users.clone();
+    let mut undone: BTreeSet<String> = this_run
+        .iter()
+        .filter(|p| !users.contains(**p))
+        .map(|p| p.to_string())
+        .collect();
+    // A rerun: what the earlier run put back of the operation's own, now as
+    // the base has it, is named with this run's.
+    if let Some(o) = rerun {
+        for p in o.paths.iter().filter(|p| !earlier.contains(p)) {
+            let base = ctx.wc.state.files.get(p).map(|f| (f.content, Some(f.kind)));
+            if !this_run.contains(p.as_str()) && holds(on_disk(&ctx.wc, p)?, base) {
+                undone.insert(p.clone());
+            }
+        }
+    }
+    let undone: Vec<&str> = undone.iter().map(String::as_str).collect();
     for p in &earlier {
         if this_run.contains(p.as_str()) {
             continue;
@@ -221,7 +263,7 @@ pub fn abort(ctx: &mut Ctx, what: &'static str, discard_unkept: bool) -> Result<
     let planned: Vec<String> = earlier
         .iter()
         .cloned()
-        .chain(back.iter().map(|(p, _)| p.clone()))
+        .chain(users.iter().cloned())
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
@@ -230,7 +272,7 @@ pub fn abort(ctx: &mut Ctx, what: &'static str, discard_unkept: bool) -> Result<
     // changed since the copy stops the abort there.
     let throws: Vec<(&str, crate::saved::Did)> = back
         .iter()
-        .filter(|(_, seen)| seen.is_some())
+        .filter(|(p, seen)| seen.is_some() && users.contains(p))
         .map(|(p, _)| {
             let did = match ctx.wc.state.files.contains_key(p) {
                 true => crate::saved::Did::Overwrote,
@@ -317,7 +359,7 @@ pub fn abort(ctx: &mut Ctx, what: &'static str, discard_unkept: bool) -> Result<
             "status": "aborted", "operation": what, "base": base,
             "discarded": discarded.len(), "discarded_paths": discarded,
             "kept_paths": kept, "not_reached_paths": not_reached, "sure": sure,
-            "replaced_paths": replaced,
+            "replaced_paths": replaced, "undone_paths": undone,
         });
         if saved.entry.is_some() || !saved.not_kept.is_empty() {
             out["saved"] = saved.json();
@@ -326,15 +368,24 @@ pub fn abort(ctx: &mut Ctx, what: &'static str, discard_unkept: bool) -> Result<
         return Ok(0);
     }
     outln!(
-        "Aborted the {what}; the working copy is back at {} ({} discarded{})",
+        "Aborted the {what}; the working copy is back at {} ({})",
         short(base),
-        plural(discarded.len(), "change"),
         if discarded.is_empty() {
-            String::new()
+            "nothing of yours discarded".to_string()
         } else {
-            format!(": {}", discarded.join(", "))
+            format!(
+                "{} discarded: {}",
+                plural(discarded.len(), "change"),
+                discarded.join(", ")
+            )
         }
     );
+    if !undone.is_empty() {
+        outln!(
+            "Put back as the base has it, as it held only what the {what} wrote: {}",
+            capped(&undone, 10)
+        );
+    }
     if !replaced.is_empty() {
         outln!(
             "An earlier run of this abort threw away the {what}'s change at {}; the edit made \
@@ -397,6 +448,33 @@ pub fn abort(ctx: &mut Ctx, what: &'static str, discard_unkept: bool) -> Result<
         outln!("{line}");
     }
     Ok(0)
+}
+
+/// Whether each folder and the file of `path` are found under exactly
+/// this spelling: where the disk folds case, `F.txt` opens as `f.txt`,
+/// and a rename only in case is the user's change. In doubt (a folder
+/// that cannot be listed) it is taken as renamed.
+fn spelled_as(root: &std::path::Path, path: &str) -> bool {
+    let mut dir = root.to_path_buf();
+    for name in path.split('/') {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return false;
+        };
+        if !entries.flatten().any(|e| e.file_name() == name) {
+            return false;
+        }
+        dir.push(name);
+    }
+    true
+}
+
+/// The first `most` of `paths`, then how many more.
+fn capped(paths: &[&str], most: usize) -> String {
+    let shown = paths[..paths.len().min(most)].join(", ");
+    match paths.len().saturating_sub(most) {
+        0 => shown,
+        n => format!("{shown} and {n} more"),
+    }
 }
 
 /// The manifest's name of the abort of `what`.

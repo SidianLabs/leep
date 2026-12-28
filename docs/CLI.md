@@ -1785,8 +1785,11 @@ if no file differs.
   for `leep commit`.
 - **If the target has moved on**, the server rebases the changeset, as for
   any land, so nothing that landed meanwhile is undone. A note names the
-  base, the head it was rebased onto and what landed: its files are not the
-  ones the checks ran on. `--exact` refuses instead. If it conflicts, nothing
+  base, the head it was rebased onto and what landed, and says whether its
+  files are the same as those of the head of the branch that was squashed.
+  When they differ, checks made on that head do not cover them. `--exact`
+  refuses instead, and the note says so when it was not given; a target
+  that moves after `--exact` looked, during the land, is still rebased. If it conflicts, nothing
   lands (exit 5): merge the target into the branch, as above. `--exact`
   lands the branch's tree as it is after any clean local merge the squash
   landed on the branch first (above): that tree is exact, but no check on
@@ -3164,12 +3167,25 @@ forward, so there undo of a land is refused and says to revert instead
 `leep merge --abort`, `leep cherry-pick --abort` and `leep revert --abort`
 throw away only what the operation wrote: each path it wrote or removed goes
 back as the base has it, with any edits made to it since, and each file it
-created is removed, an ignored one too. Every other change stays as it is,
-and the output names both lists: `Aborted the cherry-pick; ... (2 changes
-discarded: a.txt, b.txt)`, then `Kept as they are, as the cherry-pick did not
-write them: c.txt`. `--json` gives `discarded` (the count of the discarded
-paths only), `discarded_paths`, `kept_paths` (every path that still
-differs from the base), `not_reached_paths`, `replaced_paths` and `sure`.
+created is removed, an ignored one too. Every other change stays as it is.
+Only the paths you changed after the operation are called discarded: an
+edit, a mode change, a link in place of the file, a rename only in case on
+a disk that ignores case, or a delete. Each of them that still has a file
+is kept in `leep saved` (a deleted one has nothing to copy). A path that
+holds just what the operation wrote there, content, kind and spelling (its
+conflict markers, a file it merged or created) is put back without a copy
+and named apart. The output names the lists:
+`Aborted the cherry-pick; ... (2 changes discarded: a.txt, b.txt)`, or
+`(nothing of yours discarded)`, then `Put back as the base has it, as it held
+only what the cherry-pick wrote: d.txt`, and `Kept as they are, as the
+cherry-pick did not write them: c.txt`. `--json` gives `discarded` (the count
+of the discarded paths only), `discarded_paths`, `undone_paths` (put back,
+holding only what the operation wrote), `kept_paths` (every path that still
+differs from the base), `not_reached_paths`, `replaced_paths` and `sure`. A
+stop recorded by an older leep, which did not record what it wrote, cannot
+tell the two apart: every path it puts back is called discarded and kept, as
+before. So is a file whose kind it did not record, as a mode change of the
+user's cannot be told from the operation's write.
 
 The operation records every path it writes, with the content it writes
 there, before its first write. When it was cut off while writing, a path goes

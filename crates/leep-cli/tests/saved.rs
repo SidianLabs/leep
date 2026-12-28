@@ -598,6 +598,87 @@ fn checkout_reset_resolve_and_merge_abort_keep_a_copy() {
     );
 }
 
+/// `merge --abort` names and keeps only what the user wrote after the merge:
+/// the merge's own markers and new file are put back without a copy, and
+/// are not called discarded.
+#[test]
+fn a_merge_abort_names_and_keeps_only_what_the_user_wrote() {
+    let mock = Mock::start();
+    let base = mock.seed(
+        None,
+        &[
+            ("a.txt", "committed\n", FileKind::Regular),
+            ("b.txt", "b\n", FileKind::Regular),
+        ],
+        &[],
+    );
+    mock.seed_on(
+        "other",
+        Some(base),
+        &[
+            ("a.txt", "theirs\n", FileKind::Regular),
+            ("c.txt", "new on other\n", FileKind::Regular),
+        ],
+        &[],
+    );
+    mock.seed(Some(base), &[("a.txt", "ours\n", FileKind::Regular)], &[]);
+    let l = Leep::cloned(mock);
+    let merge = |l: &Leep| {
+        let out = l.run(&l.wc, &["merge", "other"]);
+        assert_ne!(out.status.code(), Some(0), "{}", text(&out.stdout));
+        assert!(l.read("a.txt").contains("<<<<<<<"));
+        assert_eq!(l.read("c.txt"), "new on other\n");
+    };
+
+    // Nothing of the user's: nothing discarded, nothing kept.
+    merge(&l);
+    let out = l.ok(&l.wc, &["merge", "--abort"]);
+    assert!(out.contains("(nothing of yours discarded)"), "{out}");
+    assert!(
+        out.contains("as it held only what the merge wrote: a.txt, c.txt"),
+        "{out}"
+    );
+    assert!(!out.contains("leep saved"), "{out}");
+    assert!(entries(&l).is_empty());
+    assert_eq!(l.read("a.txt"), "ours\n");
+    assert!(!l.wc.join("c.txt").exists());
+    merge(&l);
+    let v = l.json(&["merge", "--abort"]);
+    assert_eq!(v["discarded"], 0, "{v}");
+    assert_eq!(v["discarded_paths"], serde_json::json!([]), "{v}");
+    assert_eq!(
+        v["undone_paths"],
+        serde_json::json!(["a.txt", "c.txt"]),
+        "{v}"
+    );
+    assert!(v.get("saved").is_none(), "{v}");
+
+    // A hand resolution and an edit of the merge's new file are the user's.
+    merge(&l);
+    l.write("a.txt", "hand resolution\n");
+    l.write("c.txt", "edited after the merge\n");
+    l.write("b.txt", "an edit the merge never touched\n");
+    let v = l.json(&["merge", "--abort"]);
+    assert_eq!(
+        v["discarded_paths"],
+        serde_json::json!(["a.txt", "c.txt"]),
+        "{v}"
+    );
+    assert_eq!(v["undone_paths"], serde_json::json!([]), "{v}");
+    assert_eq!(v["kept_paths"], serde_json::json!(["b.txt"]), "{v}");
+    assert_eq!(v["saved"]["entry"], 1, "{v}");
+    let kept = l.json(&["saved", "show", "1"]);
+    let paths: Vec<&str> = kept["manifest"]["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(paths, ["a.txt", "c.txt"], "{kept}");
+    assert_eq!(l.read("a.txt"), "ours\n");
+    assert_eq!(l.read("b.txt"), "an edit the merge never touched\n");
+}
+
 /// A copy that cannot be written stops the command before it writes.
 #[test]
 fn a_copy_that_cannot_be_written_stops_the_command() {
@@ -1084,4 +1165,140 @@ fn a_link_named_like_a_folder_but_for_case_never_leads_out_of_dir() {
     assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
     assert_eq!(fs::read_to_string(back.join("x/y")).unwrap(), "inside\n");
     assert!(fs::read_dir(outside.path()).unwrap().next().is_none());
+}
+
+/// The repo of [`a_merge_abort_names_and_keeps_only_what_the_user_wrote`]:
+/// `merge other` conflicts in a.txt and creates c.txt.
+fn merge_repo() -> Leep {
+    let mock = Mock::start();
+    let base = mock.seed(
+        None,
+        &[
+            ("a.txt", "committed\n", FileKind::Regular),
+            ("b.txt", "b\n", FileKind::Regular),
+        ],
+        &[],
+    );
+    mock.seed_on(
+        "other",
+        Some(base),
+        &[
+            ("a.txt", "theirs\n", FileKind::Regular),
+            ("c.txt", "new on other\n", FileKind::Regular),
+        ],
+        &[],
+    );
+    mock.seed(Some(base), &[("a.txt", "ours\n", FileKind::Regular)], &[]);
+    Leep::cloned(mock)
+}
+
+fn start_merge(l: &Leep) {
+    let out = l.run(&l.wc, &["merge", "other"]);
+    assert_ne!(out.status.code(), Some(0), "{}", text(&out.stdout));
+    assert_eq!(l.read("c.txt"), "new on other\n");
+}
+
+/// The same bytes under another mode, or a link in place of the file, are
+/// the user's change: named as discarded, with a copy.
+#[cfg(unix)]
+#[test]
+fn a_mode_change_or_a_link_in_place_of_the_merges_file_is_the_users() {
+    use std::os::unix::fs::PermissionsExt;
+    let l = merge_repo();
+    start_merge(&l);
+    fs::set_permissions(l.wc.join("c.txt"), fs::Permissions::from_mode(0o755)).unwrap();
+    let v = l.json(&["merge", "--abort"]);
+    assert_eq!(v["discarded_paths"], serde_json::json!(["c.txt"]), "{v}");
+    assert_eq!(v["undone_paths"], serde_json::json!(["a.txt"]), "{v}");
+    assert_eq!(v["saved"]["entry"], 1, "{v}");
+    assert!(!l.wc.join("c.txt").exists());
+
+    start_merge(&l);
+    fs::remove_file(l.wc.join("c.txt")).unwrap();
+    std::os::unix::fs::symlink("new on other\n", l.wc.join("c.txt")).unwrap();
+    let v = l.json(&["merge", "--abort"]);
+    assert_eq!(v["discarded_paths"], serde_json::json!(["c.txt"]), "{v}");
+    assert_eq!(v["saved"]["entry"], 2, "{v}");
+    assert!(fs::symlink_metadata(l.wc.join("c.txt")).is_err());
+    assert_eq!(l.read("a.txt"), "ours\n");
+}
+
+/// A file the merge wrote that the user deleted is named as discarded,
+/// and no copy is promised: there is nothing to copy.
+#[test]
+fn a_merges_file_the_user_deleted_is_named_without_a_copy() {
+    let l = merge_repo();
+    start_merge(&l);
+    fs::remove_file(l.wc.join("a.txt")).unwrap();
+    let out = l.ok(&l.wc, &["merge", "--abort"]);
+    assert!(out.contains("(1 change discarded: a.txt)"), "{out}");
+    assert!(
+        out.contains("as it held only what the merge wrote: c.txt"),
+        "{out}"
+    );
+    assert!(!out.contains("leep saved"), "{out}");
+    assert!(entries(&l).is_empty());
+    assert_eq!(l.read("a.txt"), "ours\n");
+}
+
+/// A stop recorded by a leep that kept `wrote` without `wrote_kinds`: a
+/// path's mode cannot be told apart, so every path counts as the user's.
+#[test]
+fn an_older_state_without_kinds_counts_each_path_as_the_users() {
+    let l = merge_repo();
+    start_merge(&l);
+    let at = l.wc.join(".leep").join("state.json");
+    let mut state: serde_json::Value = serde_json::from_slice(&fs::read(&at).unwrap()).unwrap();
+    let m = state["merge_in_progress"].as_object_mut().unwrap();
+    assert!(m.contains_key("wrote"), "{state}");
+    m.remove("wrote_kinds");
+    fs::write(&at, serde_json::to_vec(&state).unwrap()).unwrap();
+    let v = l.json(&["merge", "--abort"]);
+    assert_eq!(
+        v["discarded_paths"],
+        serde_json::json!(["a.txt", "c.txt"]),
+        "{v}"
+    );
+    assert_eq!(v["undone_paths"], serde_json::json!([]), "{v}");
+    assert_eq!(v["saved"]["entry"], 1, "{v}");
+}
+
+/// An abort killed after it put a.txt back, then an edit of c.txt, which it
+/// had not reached: the rerun keeps the edit and puts nothing over it.
+#[test]
+fn a_killed_abort_keeps_an_edit_of_a_path_it_had_not_reached() {
+    let l = merge_repo();
+    start_merge(&l);
+    let mut child = l.start_until(
+        &["merge", "--abort"],
+        ("LEEP_DEBUG_PAUSE_BEFORE_WRITE", "c.txt"),
+        "paused before writing c.txt",
+    );
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert_eq!(l.read("a.txt"), "ours\n");
+    l.write("c.txt", "mine, after the kill\n");
+    let v = l.json(&["merge", "--abort"]);
+    assert_eq!(l.read("c.txt"), "mine, after the kill\n");
+    assert_eq!(v["discarded_paths"], serde_json::json!([]), "{v}");
+    assert_eq!(v["not_reached_paths"], serde_json::json!(["c.txt"]), "{v}");
+    assert_eq!(v["kept_paths"], serde_json::json!(["c.txt"]), "{v}");
+    assert_eq!(v["undone_paths"], serde_json::json!(["a.txt"]), "{v}");
+    assert!(entries(&l).is_empty());
+}
+
+/// Where the disk ignores case, the merge's file renamed only in case, with
+/// the same bytes, is the user's change: named, with a copy. Elsewhere the
+/// two spellings are two files, and the test has nothing to show.
+#[test]
+fn a_rename_only_in_case_of_the_merges_file_is_the_users() {
+    let l = merge_repo();
+    if !leep_cli::status::folds_case(&l.wc) {
+        return;
+    }
+    start_merge(&l);
+    fs::rename(l.wc.join("c.txt"), l.wc.join("C.txt")).unwrap();
+    let v = l.json(&["merge", "--abort"]);
+    assert_eq!(v["discarded_paths"], serde_json::json!(["c.txt"]), "{v}");
+    assert_eq!(v["saved"]["entry"], 1, "{v}");
 }
