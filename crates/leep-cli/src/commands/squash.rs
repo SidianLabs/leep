@@ -315,6 +315,7 @@ fn squash_and_land(
                 shown,
                 target,
                 &branch,
+                tip,
                 *onto,
             ))
         }

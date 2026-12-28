@@ -2063,6 +2063,51 @@ fn an_exact_refusal_restacks_first_when_main_shows_the_lower_ref() {
     assert!(w.cat(&b, "@", "g.txt").is_some());
 }
 
+/// A lower ref squashed after main moved, on a server without the squash
+/// rows: the squash has no tree of the branch's, so only the files show
+/// that main holds the branch up to A1. The restack comes first, with
+/// `--after` A1, and it works.
+#[test]
+fn an_exact_refusal_restacks_first_when_only_the_files_show_the_lower_ref() {
+    let w = world(false);
+    let a = w.wc("a");
+    let body: String = (1..=LINES).map(|i| format!("l{i}\n")).collect();
+    fs::write(a.join("f.txt"), body).unwrap();
+    w.commit(&a, "base");
+    w.ok(&a, &["land"]);
+    w.ok(&a, &["switch", "-c", "review/a"]);
+    set_line(&a, 2, "a1");
+    fs::write(a.join("a.txt"), "a\n").unwrap();
+    w.commit(&a, "A1");
+    w.ok(&a, &["land", "--ref", "review/a"]);
+    let a1 = w.head(&a, "review/a");
+    let b = w.wc("b");
+    w.ok(&b, &["switch", "review/a"]);
+    w.ok(&b, &["switch", "-c", "review/b"]);
+    set_line(&b, 5, "b5");
+    set_line(&b, 9, "b9");
+    fs::write(b.join("b.txt"), "b\n").unwrap();
+    w.commit(&b, "B1");
+    w.ok(&b, &["land", "--ref", "review/b"]);
+    // Main moves before A lands: the server rebases A's squash.
+    let m = w.wc("early");
+    fs::write(m.join("e.txt"), "e\n").unwrap();
+    w.commit(&m, "main moves first");
+    w.ok(&m, &["land"]);
+    w.ok(&a, &["land", "--squash", "--ref", "main", "-m", "A squash"]);
+
+    let err = exact_refusal_way_on(&w, &b, "leep restack --onto main --as review/b-2");
+    assert!(
+        err.contains(&format!("main has review/b's files as of {}", &a1[..12])),
+        "{err}"
+    );
+    assert!(err.contains(&format!("--after {}", &a1[..12])), "{err}");
+    assert!(err.contains("or `leep merge main`"), "{err}");
+    expect(&w, &b, "@", "a1", true, false);
+    assert!(w.cat(&b, "@", "e.txt").is_some());
+    assert!(w.cat(&b, "@", "g.txt").is_some());
+}
+
 /// The server's conflict refusal names the restack first too when main
 /// shows that it holds part of the branch, by what the look read already.
 #[test]
