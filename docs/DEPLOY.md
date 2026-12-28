@@ -696,11 +696,11 @@ metrics and the alert are in
 
 ### Land admission
 
-On by default, at 5 seconds (ADR 0060, section 2; ADR 0068):
+On by default, at 15 seconds (ADR 0060, section 2; ADR 0068, ADR 0156):
 
 | Flag / variable | Default | Meaning |
 |---|---|---|
-| `--land-queue-seconds D\|off` / `LEEP_LAND_QUEUE_SECONDS` | `5s` | How long a land may wait in its ref's queue (ADR 0068): the batches that fit in `D` at the ref's moving batch time, at least 2; a land past it is refused with `503`, `Retry-After` and `Leep-Refused: admission` before any work, and `leep land` sends it again. About a sixth of the clients' land timeout. Set `off` while clients older than #143 remain, since they do not resend a refused land. |
+| `--land-queue-seconds D\|off` / `LEEP_LAND_QUEUE_SECONDS` | `15s` | How long a land may wait in its ref's queue (ADR 0068): the batches that fit in `D` at the ref's moving batch time, at least 2; a land past it is refused with `503`, `Retry-After` and `Leep-Refused: admission` before any work, and `leep land` sends it again. About half of the shortest land timeout among the clients (`leep` waits 300 s). Set `off` while clients older than #143 remain, since they do not resend a refused land. |
 | `--land-queue-batches N\|off` / `LEEP_LAND_QUEUE_BATCHES` | unset | The same bound in batches (of up to `--land-max-batch` lands), instead of `--land-queue-seconds`; giving both is an error. Before ADR 0068 this was the bound, `4` by default. `N` full batches should take about half the clients' land timeout. `N = 1` is for tests only, since it collapses each batch to about one land. |
 | `--land-max-batch N` / `LEEP_LAND_MAX_BATCH` | `64` | Lands one batch takes. |
 | `--land-packs on\|off`, `--background-repack on\|off` and their tuning flags | `on` | Land batches write their new objects as one pack, merged in the background (ADR 0068); see OPERATIONS.md, "Packs written by land batches". |

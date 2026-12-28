@@ -469,8 +469,8 @@ struct Args {
     /// How long a land may wait in its ref's queue before this server
     /// refuses new lands onto it (ADR 0068), or off: the batches that fit
     /// in it at the ref's moving batch time, at least 2. Refused lands are
-    /// answered as with --land-queue-batches. Should be about a sixth of
-    /// the clients' land timeout (30 s by default).
+    /// answered as with --land-queue-batches. Should be about half of the
+    /// shortest land timeout among the clients (15 s by default).
     #[arg(long, env = "LEEP_LAND_QUEUE_SECONDS", value_parser = parse_duration_or_off)]
     land_queue_seconds: Option<DurationOrOff>,
     /// Lands one batch takes at most (ADR 0032, ADR 0068). Larger batches
@@ -1441,11 +1441,13 @@ fn background_repack_fence(args: &Args) -> std::time::Duration {
         })
 }
 
-/// The default of `--land-queue-seconds` (ADR 0068).
-const DEFAULT_LAND_QUEUE_SECONDS: std::time::Duration = std::time::Duration::from_secs(5);
+/// The default of `--land-queue-seconds` (ADR 0068): half of the 30 s after
+/// which a client with a common request timeout gives up, so a land that
+/// waits it out still answers in time (ADR 0156). `leep` waits 300 s.
+const DEFAULT_LAND_QUEUE_SECONDS: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// The land admission bound the flags ask for: `--land-queue-batches` when
-/// given, else `--land-queue-seconds` (by default 5 s).
+/// given, else `--land-queue-seconds` (by default 15 s).
 fn land_queue_bound(args: &Args) -> anyhow::Result<Option<leep_derive::LandQueueBound>> {
     use leep_derive::LandQueueBound;
     Ok(match (args.land_queue_batches, args.land_queue_seconds) {
@@ -3983,15 +3985,43 @@ mod tests {
         );
     }
 
+    /// A full land queue is load, not a fault: the alerts on slow lands must
+    /// start well above what the queue holds at the default (ADR 0156).
+    #[test]
+    fn a_full_land_queue_fires_no_alert() {
+        let rules = include_str!("../../../deploy/prometheus/leep-alerts.yml");
+        for (alert, metric) in [
+            (
+                "LeepLandAdmissionRefusing",
+                "rate(leep_land_duration_seconds_count[15m])",
+            ),
+            (
+                "LeepLandSlow",
+                "rate(leep_land_lock_wait_seconds_count[10m])",
+            ),
+        ] {
+            let rule = rules.split("- alert: ").find(|r| r.starts_with(alert));
+            let line = rule
+                .and_then(|r| r.lines().find(|l| l.contains(metric)))
+                .unwrap_or_else(|| panic!("{alert} has no line with {metric}"));
+            let over = line.rsplit("> ").next().unwrap().trim_end_matches(')');
+            let over: u64 = over.parse().unwrap_or_else(|e| panic!("{line}: {e}"));
+            assert!(
+                Duration::from_secs(over) >= DEFAULT_LAND_QUEUE_SECONDS * 3 / 2,
+                "{alert} fires at {over} s"
+            );
+        }
+    }
+
     /// Admission is on by default (ADR 0060, E5c); `off` still turns it off.
     #[test]
-    fn land_queue_defaults_to_five_seconds() {
+    fn land_queue_defaults_to_fifteen_seconds() {
         use leep_derive::LandQueueBound;
         let a = parse_args(["leep-server"]).unwrap();
         assert!(a.land_queue_batches.is_none());
         assert_eq!(
             land_queue_bound(&a).unwrap(),
-            Some(LandQueueBound::Seconds(Duration::from_secs(5)))
+            Some(LandQueueBound::Seconds(Duration::from_secs(15)))
         );
         assert_eq!(a.land_max_batch, 64);
         let a = parse_args(["leep-server", "--land-queue-batches", "off"]).unwrap();

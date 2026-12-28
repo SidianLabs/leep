@@ -76,7 +76,7 @@ it when it is true of your deployment, and redo the list after an upgrade.
   ([Request limits](#request-limits)); the body budget against container
   memory ([Body limits](#body-limits-and-the-in-flight-budget)); the search
   class against cores ([Expensive read limits](#expensive-read-limits));
-  `--land-queue-batches` against your agents' timeout
+  `--land-queue-seconds` against your agents' timeout
   ([Land admission](#land-admission)); pool and cache sizes
   ([Connection pool and caches](#connection-pool-and-caches)). With several
   servers, decide on land routing ([Several servers on one
@@ -741,7 +741,7 @@ two cores, lands waited 27.5 to 30 s against a 30 s client timeout and
 
 | Flag / env | Default | What it bounds |
 |---|---|---|
-| `--land-queue-seconds D\|off` / `LEEP_LAND_QUEUE_SECONDS` | `5s` | How long a land may wait in its ref's queue: the batches that fit in `D` at the ref's moving batch time (the interval between batch ends), never fewer than 2. Until the ref's first batch ends there is no batch time and it refuses nothing, so a herd arriving at a fresh server is admitted (ADR 0072; it counted 1 s per batch before). A count of batches lets 64 times more wait through at full batches than at single ones and does not follow the server's speed; this does. About a sixth of the clients' land timeout. |
+| `--land-queue-seconds D\|off` / `LEEP_LAND_QUEUE_SECONDS` | `15s` | How long a land may wait in its ref's queue: the batches that fit in `D` at the ref's moving batch time (the interval between batch ends), never fewer than 2. Until the ref's first batch ends there is no batch time and it refuses nothing, so a herd arriving at a fresh server is admitted (ADR 0072; it counted 1 s per batch before). A count of batches lets 64 times more wait through at full batches than at single ones and does not follow the server's speed; this does. About half of the shortest land timeout among the clients (`leep` waits 300 s). |
 | `--land-queue-batches N\|off` / `LEEP_LAND_QUEUE_BATCHES` | unset | Batches a land may wait behind, its own included, instead of `--land-queue-seconds` (giving both is an error). The queue holds the waiting lands over `--land-max-batch`, rounded up, plus one while a batch replays; a land that would wait behind more than `N` is refused. A land that joins a batch still filling is admitted, since it waits no longer than the lands already in it. Before ADR 0068 this was the bound, `4` by default; set `4` to keep that. |
 | `--land-max-batch N` / `LEEP_LAND_MAX_BATCH` | `64` | Lands one batch takes (1 to 4,096). Larger batches move the ref and write a pack once for more lands, and make a land wait longer behind the batch before it. |
 | `--land-batch-replay-ms N\|off` / `LEEP_LAND_BATCH_REPLAY_MS` | `200` | Milliseconds of replay after which a batch's first attempt takes no more lands; the rest go back to the front of the queue for the next batch (ADR 0072). Slow replays then close a batch early instead of holding its last land behind 64 of them, at the cost of more, smaller batches: more ref moves and packs, each ref log write smaller. `off` bounds batches by `--land-max-batch` alone. |
@@ -758,9 +758,15 @@ How a land is replayed onto a moved head (ADR 0066):
 
 - A refused land gets `503`, code `unavailable`, `Retry-After` and
   `Leep-Refused: admission` at once, before its changeset is read.
-  `Retry-After` is when the next slot frees: the replaying batch's
-  remaining time, taken as the ref's recent batch time (more than one
-  batch only if the bound was lowered), rounded up, between 1 and 30 s (half of the 60 s a batch may run, ADR 0066; it was 10 s, which sent clients back while 20 s batches still ran). Nothing is queued or recorded, so the land may be sent again,
+  `Retry-After` is the refused land's turn (ADR 0156): when the next slot
+  frees, or later when as many refused lands were already told to come back
+  by then as the ref lands in that time and half again, but at most 10 s. A
+  land asked for again before its turn keeps the one it has. The next slot
+  frees after the replaying batch's remaining time, taken as the ref's recent batch time (more than one batch only if the
+  bound was lowered). Either is rounded up, between 1 and 30 s (half of the
+  60 s a batch may run, ADR 0066; it was 10 s, which sent clients back while
+  20 s batches still ran). Nothing is queued or recorded, so the land may be
+  sent again,
   with or without a land id. A keyed land whose id the ref already recorded
   is answered from the record instead (one indexed read), so a client
   whose first send landed is not refused while the queue stays full.
@@ -771,18 +777,19 @@ How a land is replayed onto a moved head (ADR 0066):
   itself. When a leader loses its lease, its queued lands are routed again
   and go through the new leader's admission, where they can be refused.
 - `leep land` waits the `Retry-After` plus up to 50% jitter and sends the
-  land again under the same land id until the next wait would pass 60 s
-  of waiting in all, saying so in one stderr line per refusal, then exits 3
-  and keeps the land pending for the next `leep land`. The MCP server returns a retryable tool error with
-  `retry_after`. Older clients report the 503 as an error.
+  land again under the same land id until the next wait would pass 300 s
+  of waiting in all (60 s before ADR 0156), saying so in one stderr line per
+  refusal, then exits 3 and keeps the land pending for the next `leep land`.
+  The MCP server returns a retryable tool error with `retry_after`. Older clients report the 503 as an error.
 - A land sent with a `human` token may wait behind one batch more than
   the bound (`PRIORITY_HEADROOM` in `leep-derive/src/land.rs`), so a
   person's land still gets in while agents keep their ref's queue full.
   Each one admitted past the bound counts in
   `leep_land_admitted_priority_total`. Agent tokens and servers without
   auth get the bound as before.
-- **Default.** `--land-queue-seconds 5s` (ADR 0068). It was
-  `--land-queue-batches 4` before, from the E5c swarm
+- **Default.** `--land-queue-seconds 15s` (ADR 0156; `5s` before). A herd of
+  20,000 agents then waits in line instead of asking again and again. Before
+  ADR 0068 it was `--land-queue-batches 4`, from the E5c swarm
   (`docs/PERFORMANCE.md`), whose numbers follow: a land is
   refused only when more than four full batches (256 lands) are already
   queued for its ref, which is out of reach below about 200 concurrent
@@ -802,15 +809,15 @@ How a land is replayed onto a moved head (ADR 0066):
   which collapses each batch to about one land.
   Watch `leep_land_queue_batches` (pinned at `N` means the bound is doing
   the work), `leep_land_admission_refused_total` against `leep_land_total`,
-  and `leep_land_lock_wait_seconds`, which should stay under half the
-  clients' timeout once the bound is right.
+  and `leep_land_lock_wait_seconds`, which should stay near the bound: a full
+  queue is about 15 s of waiting by default.
 - Refusals are not failures: `LeepServerErrors` and `LeepLandErrors` do
   not count them, and balancers must not count them against a backend
   (they carry `Leep-Refused`). Refusing is the bound shedding load, so
   [LeepLandAdmissionRefusing](RUNBOOKS.md#leeplandadmissionrefusing)
   fires only when more than 10% of lands are refused for 15 minutes and
-  admitted lands also average more than half the agents' land timeout
-  (15 s in the shipped rule; use half your agents' land timeout).
+  admitted lands also average more than 25 s, which is 10 s over a full queue
+  at the default (keep it under your agents' land timeout).
 - To back out, set `--land-queue-batches off` and restart. Nothing
   persisted depends on it.
 
