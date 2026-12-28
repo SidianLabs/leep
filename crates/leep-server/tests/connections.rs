@@ -135,8 +135,12 @@ async fn slow_reader(addr: SocketAddr) -> TcpStream {
 /// Sends `GET path` and returns the status of the answer, leaving the body
 /// unread on the socket.
 async fn get_status(s: &mut TcpStream, path: &str, token: Option<&str>) -> u16 {
+    status(s, "GET", path, token).await
+}
+
+async fn status(s: &mut TcpStream, method: &str, path: &str, token: Option<&str>) -> u16 {
     let auth = token.map_or(String::new(), |t| format!("Authorization: Bearer {t}\r\n"));
-    let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n{auth}\r\n");
+    let req = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n{auth}\r\n");
     s.write_all(req.as_bytes()).await.unwrap();
     let mut head = Vec::new();
     let mut b = [0u8; 1];
@@ -480,6 +484,50 @@ async fn a_connection_that_sent_no_request_gives_way_first() {
         tokio::time::timeout(Duration::from_millis(500), client.read(&mut one)).await
     {
         assert!(n > 0, "the working client lost its connection");
+    }
+}
+
+/// A caller that only got answers anybody gets ranks, once idle, with those
+/// that said nothing: the client with a token stays, though it was refused a
+/// write.
+#[tokio::test]
+async fn a_connection_without_a_token_gives_way_before_one_at_work() {
+    let tokens = serde_json::json!({ "tokens": [
+        { "name": "a", "role": "read", "hash": hash_token(TOKEN) },
+    ]});
+    let long = Duration::from_secs(30);
+    for path in ["/v1/health", "/v1/refs"] {
+        let auth = Auth::parse(&tokens.to_string()).unwrap();
+        let addr = start(
+            leep_server::router_with_auth(repo(), 1 << 20, Some(auth)),
+            ServeOptions {
+                max_connections: Some(2),
+                ..opts(long, long)
+            },
+        )
+        .await;
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        assert_eq!(
+            status(&mut client, "POST", "/v1/land", Some(TOKEN)).await,
+            403
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let mut stranger = TcpStream::connect(addr).await.unwrap();
+        let got = get_status(&mut stranger, path, None).await;
+        assert_eq!(got, if path == "/v1/health" { 200 } else { 401 });
+        tokio::time::sleep(Duration::from_millis(6_500)).await;
+
+        let mut new = TcpStream::connect(addr).await.unwrap();
+        let served = get_status(&mut new, "/v1/refs", Some(TOKEN));
+        let served = tokio::time::timeout(Duration::from_secs(10), served);
+        assert_eq!(served.await.expect("no slot was given up"), 200);
+        until_closed(stranger, Duration::from_secs(1)).await;
+        let mut one = [0u8; 4096];
+        while let Ok(Ok(n)) =
+            tokio::time::timeout(Duration::from_millis(500), client.read(&mut one)).await
+        {
+            assert!(n > 0, "the client with a token lost its connection");
+        }
     }
 }
 
