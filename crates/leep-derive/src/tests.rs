@@ -2,7 +2,9 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use leep_core::api::{Authorship, LandResponse, MergeRequest, MergeResponse, RebaseResponse};
+use leep_core::api::{
+    Authorship, Conflict, FileInfo, LandResponse, MergeRequest, MergeResponse, RebaseResponse,
+};
 use leep_core::memory::{MemoryBlobStore, MemoryMetaStore};
 use leep_core::{
     Changeset, ChangesetId, Error, FileChange, FileKind, Hash, RepoPath, TreeEntry, TreeNode,
@@ -1447,6 +1449,120 @@ async fn land_conflict_on_a_stack_reports_clean_changes_and_resolves_in_one_comm
             Some(want),
             "{path}"
         );
+    }
+}
+
+/// A land of one changeset answers its conflicts from the one merge it made
+/// on the head: what a merge of the changeset with the head answers, however
+/// long the files, also for a changeset that has no parent. A guard: it held
+/// too when the land made that merge twice (that it no longer does is
+/// `a_lone_land_that_conflicts_pays_for_its_merges_once`).
+#[tokio::test]
+async fn a_lone_land_answers_the_conflicts_a_merge_with_the_head_does() {
+    let r = repo();
+    let long = |first: &str| {
+        let rest = (1..3_000).map(|i| format!("line {i}\n"));
+        format!("{first}\n") + &rest.collect::<String>()
+    };
+    let (one, two, three) = (long("1"), long("2"), long("3"));
+    let c1 = commit(
+        &r,
+        &[],
+        &[
+            ("a", Some(&one)),
+            ("b", Some("1\n2\n3\n")),
+            ("d", Some("d")),
+        ],
+        "c1",
+    )
+    .await;
+    r.land(c1, "main").await.unwrap();
+    let ours = [
+        ("a", Some(two.as_str())),
+        ("b", Some("one\n2\n3\n")),
+        ("d", Some("e")),
+    ];
+    let head = commit(&r, &[c1], &ours, "head").await;
+    r.land(head, "main").await.unwrap();
+    let theirs = [
+        ("a", Some(three.as_str())),
+        ("b", Some("1\n2\nthree\n")),
+        ("d", None),
+        ("new", Some("n")),
+    ];
+    for parents in [vec![c1], vec![]] {
+        let theirs = if parents.is_empty() {
+            &theirs[..2]
+        } else {
+            &theirs[..]
+        };
+        let cs = commit(&r, &parents, theirs, "theirs").await;
+        let MergeResponse::Conflicts { conflicts, clean } =
+            r.merge(merge_req(head, cs)).await.unwrap()
+        else {
+            panic!("expected conflicts");
+        };
+        assert!(conflicts.iter().any(|c| c.path == rp("a")));
+        let want = LandResponse::Conflicts {
+            onto: head,
+            conflicts,
+            clean,
+        };
+        assert_eq!(r.land(cs, "main").await.unwrap(), want);
+        assert_eq!(r.resolve("main").await.unwrap(), head);
+    }
+}
+
+/// Two changes to one line are a conflict, whatever their merge costs and
+/// wherever it ran, and the answer is written out here in full. The same
+/// change made twice is not one.
+#[tokio::test]
+async fn two_changes_to_one_line_stay_a_conflict_unless_they_are_the_same() {
+    // Three texts of a small merge, and of one with more lines than that.
+    for lines in [3, 2_570] {
+        let r = repo();
+        let rest: String = (2..=lines).map(|i| format!("line {i}\n")).collect();
+        let body = |first: &str| format!("{first}\n{rest}");
+        let (b, o, t) = (body("line 1"), body("ours"), body("theirs"));
+        let base = commit(&r, &[], &[("hot", Some(&b))], "base").await;
+        r.land(base, "main").await.unwrap();
+        let ours = commit(&r, &[base], &[("hot", Some(&o))], "ours").await;
+        r.land(ours, "main").await.unwrap();
+
+        let files = [("hot", Some(t.as_str())), ("own", Some("x\n"))];
+        let theirs = commit(&r, &[base], &files, "theirs").await;
+        let file = |text: &str| {
+            Some(FileInfo {
+                path: rp("hot"),
+                content: Hash::of_blob(text.as_bytes()),
+                kind: FileKind::Regular,
+                size: text.len() as u64,
+            })
+        };
+        let marked = format!(
+            "<<<<<<< ours\nours\n||||||| original\nline 1\n=======\ntheirs\n>>>>>>> theirs\n{rest}"
+        );
+        let want = LandResponse::Conflicts {
+            onto: ours,
+            conflicts: vec![Conflict::new(
+                rp("hot"),
+                file(&b),
+                file(&o),
+                file(&t),
+                Some(marked),
+            )],
+            clean: [(rp("own"), modify(&r, b"x\n").await)].into(),
+        };
+        assert_eq!(r.land(theirs, "main").await.unwrap(), want, "{lines} lines");
+        assert_eq!(r.resolve("main").await.unwrap(), ours);
+
+        let same = [("hot", Some(o.as_str())), ("own", Some("x\n"))];
+        let same = commit(&r, &[base], &same, "the same line, the same way").await;
+        let got = r.land(same, "main").await.unwrap();
+        assert!(matches!(got, LandResponse::Landed { .. }), "{got:?}");
+        let head = r.resolve("main").await.unwrap();
+        assert_eq!(text(&r, head, "hot").await.as_deref(), Some(o.as_str()));
+        assert_eq!(text(&r, head, "own").await.as_deref(), Some("x\n"));
     }
 }
 
