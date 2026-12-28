@@ -316,6 +316,11 @@ pub struct Data {
     /// Faults for one blob's `GET`, one per request in order; once they
     /// are used up, [`Data::blob_fault`] applies.
     pub blob_faults: HashMap<Hash, std::collections::VecDeque<BlobFault>>,
+    /// This many more reads (`GET`s) are answered 429, with
+    /// [`Data::busy_retry_after`] as `Retry-After`, like a busy server.
+    pub busy_reads: usize,
+    /// Seconds a busy answer asks to wait; none when `None`.
+    pub busy_retry_after: Option<u64>,
     /// Pauses of [`BlobFault::StallOnce`] answers that are over.
     pub stalls_ended: usize,
     /// Advertise `land-id`, and answer a land whose id was seen with that
@@ -525,8 +530,9 @@ pub enum BlobFault {
     StallAfter(usize),
 }
 
-/// Applies [`Data::blob_faults`] for the blob asked, else
-/// [`Data::blob_fault`], to blob downloads.
+/// Answers [`Data::busy_reads`] reads as busy, and applies
+/// [`Data::blob_faults`] for the blob asked, else [`Data::blob_fault`], to
+/// blob downloads.
 async fn blob_faults(
     State(s): State<Shared>,
     req: axum::extract::Request,
@@ -535,6 +541,18 @@ async fn blob_faults(
     use axum::response::IntoResponse;
     use std::time::Duration;
     let path = req.uri().path().to_string();
+    if req.method() == axum::http::Method::GET {
+        let mut d = s.lock().unwrap();
+        if d.busy_reads > 0 {
+            d.busy_reads -= 1;
+            let mut r = err(StatusCode::TOO_MANY_REQUESTS, "over the rate").into_response();
+            if let Some(secs) = d.busy_retry_after {
+                r.headers_mut()
+                    .insert("retry-after", secs.to_string().parse().unwrap());
+            }
+            return r;
+        }
+    }
     let get = req.method() == axum::http::Method::GET && path.starts_with("/v1/blobs/");
     let download = get || (req.method() == axum::http::Method::POST && path == "/v1/blobs/batch");
     let fault = {

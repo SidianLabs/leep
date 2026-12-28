@@ -1169,6 +1169,28 @@ pub fn working_renames(
     opts: RenameOptions,
     mut fetch_old: impl FnMut(&Hash) -> Option<Vec<u8>>,
 ) -> Detected {
+    let (detector, on_disk) = working_detector(wc, st, opts);
+    detector.finish_reading(|h| match on_disk.get(h) {
+        Some(p) => wc
+            .abs_for_read(p)
+            .and_then(|a| read_content(&a, &fs::symlink_metadata(&a).ok()?).ok()),
+        None => fetch_old(h),
+    })
+}
+
+/// The exact renames among the files `st` reports deleted and added, with
+/// no similarity: what [`working_renames`] answers when a limit skips it.
+pub fn exact_working_renames(wc: &WorkCopy, st: &Status, opts: RenameOptions) -> Detected {
+    working_detector(wc, st, opts).0.without_similarity()
+}
+
+/// The detector for `st`'s deleted and added files, and the path on disk of
+/// each added file's content.
+fn working_detector<'a>(
+    wc: &WorkCopy,
+    st: &'a Status,
+    opts: RenameOptions,
+) -> (RenameDetector, BTreeMap<Hash, &'a str>) {
     let info = |path: &str, s: &FileState| -> Option<FileInfo> {
         Some(FileInfo {
             path: RepoPath::new(path).ok()?,
@@ -1192,12 +1214,7 @@ pub fn working_renames(
             _ => {}
         }
     }
-    RenameDetector::new(deleted, added, opts).finish_reading(|h| match on_disk.get(h) {
-        Some(p) => wc
-            .abs_for_read(p)
-            .and_then(|a| read_content(&a, &fs::symlink_metadata(&a).ok()?).ok()),
-        None => fetch_old(h),
-    })
+    (RenameDetector::new(deleted, added, opts), on_disk)
 }
 
 pub fn still_conflicted(wc: &WorkCopy, path: &str) -> bool {

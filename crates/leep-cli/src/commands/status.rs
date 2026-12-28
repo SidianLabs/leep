@@ -1,6 +1,6 @@
 //! `leep status`.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -20,7 +20,7 @@ use crate::error::ErrorKind;
 use crate::error::Result;
 use crate::fmt::{one_line, plural, rename_line, short};
 use crate::own_commits;
-use crate::status::{status, working_renames, Change, Outside, Status};
+use crate::status::{exact_working_renames, status, working_renames, Change, Outside, Status};
 
 #[derive(Serialize)]
 struct Report<'a> {
@@ -126,7 +126,8 @@ struct Report<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     left_behind: Option<super::branch::LeftFor>,
     /// The server did not answer all of status's questions within
-    /// [`status_within`]: what it would have added is left out.
+    /// [`status_within`], or answered one that it was too busy: what it
+    /// would have added is left out.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     server_late: bool,
 }
@@ -408,6 +409,17 @@ fn status_within() -> Duration {
 /// Less than this left is no time for a question.
 const LEAST_ASK: Duration = Duration::from_millis(20);
 
+/// How long a busy answer (429, 503) without `Retry-After` is waited out
+/// before the question is asked again.
+const BUSY_WAIT: Duration = Duration::from_millis(250);
+
+/// A server that answered it is too busy for now (429, 503): asked again
+/// when its time allows, otherwise not answered. A refused or failed
+/// connection is not busy.
+fn busy(e: &crate::error::CliError) -> bool {
+    matches!(e.http_status(), Some(429 | 503))
+}
+
 /// What is left of a command's time for its server questions, and whether
 /// one of them ran out of it.
 pub(crate) struct Asking {
@@ -427,8 +439,11 @@ impl Asking {
     /// failed, or when no time was left to ask. A question not asked, or
     /// one that failed as what was left of the limit ran out, makes the
     /// answer late; one that ran out its own `cap` does not, since what
-    /// status does without it is what it did before the limit.
-    fn ask<T>(&self, cap: Duration, ask: impl FnOnce(Duration) -> Result<T>) -> Option<T> {
+    /// status does without it is what it did before the limit. A busy
+    /// answer is asked again as `Retry-After` allows within the question's
+    /// time; one that time does not allow makes the answer late too, since
+    /// it was not answered.
+    fn ask<T>(&self, cap: Duration, ask: impl FnMut(Duration) -> Result<T>) -> Option<T> {
         self.try_ask(cap, ask)?.ok()
     }
 
@@ -436,20 +451,32 @@ impl Asking {
     fn try_ask<T>(
         &self,
         cap: Duration,
-        ask: impl FnOnce(Duration) -> Result<T>,
+        mut ask: impl FnMut(Duration) -> Result<T>,
     ) -> Option<Result<T>> {
         let left = self.until.saturating_duration_since(Instant::now());
         if left < LEAST_ASK {
-            self.late.store(true, Ordering::Relaxed);
+            self.mark_late();
             return None;
         }
-        let t = left.min(cap);
-        let started = Instant::now();
-        let r = ask(t);
-        if r.is_err() && left <= cap && started.elapsed() + LEAST_ASK >= t {
-            self.late.store(true, Ordering::Relaxed);
+        let by_limit = left <= cap;
+        let until = Instant::now() + left.min(cap);
+        loop {
+            let r = ask(until.saturating_duration_since(Instant::now()));
+            let Err(e) = &r else {
+                return Some(r);
+            };
+            if busy(e) {
+                let wait = e.retry_after_ms().map_or(BUSY_WAIT, Duration::from_millis);
+                if Instant::now() + wait + LEAST_ASK < until {
+                    std::thread::sleep(wait);
+                    continue;
+                }
+                self.mark_late();
+            } else if by_limit && Instant::now() + LEAST_ASK >= until {
+                self.mark_late();
+            }
+            return Some(r);
         }
-        Some(r)
     }
 
     fn late(&self) -> bool {
@@ -783,22 +810,32 @@ pub fn renames(ctx: &Ctx, st: &Status) -> Vec<RenameEntry> {
     .renames
 }
 
-/// [`renames`] with the server's blobs asked for within `asking`'s time;
-/// past it only the cached ones count.
+/// [`renames`] with the server's blobs asked for within `asking`'s time.
+/// When the limit cuts one, the answer is the exact renames alone and
+/// status is late: with one deleted file's content missing, another could
+/// be paired with the added file a full answer gives to it, and the limits
+/// on lines and candidates would count less than a full answer does.
 fn renames_within(ctx: &Ctx, asking: &Asking, st: &Status) -> Vec<RenameEntry> {
-    working_renames(&ctx.wc, st, RenameOptions::default(), |h| {
+    let cut = Cell::new(false);
+    let found = working_renames(&ctx.wc, st, RenameOptions::default(), |h| {
         if let Some(d) = ctx.cache.get(h) {
             return Some(d);
         }
-        if ctx.client.refused_lately() {
+        if cut.get() || ctx.client.refused_lately() {
             return None;
         }
-        let data = asking.ask(ANY, |t| ctx.client.get_blob_once(h, t))?;
+        let got = asking.ask(ANY, |t| ctx.client.get_blob_once(h, t));
+        // A failure is the limit's once status is late: no time is left.
+        cut.set(got.is_none() && asking.late());
+        let data = got?;
         // Stored only if it hashes to its name, as `Cache::fetch` does.
         ctx.cache.put(h, &data).ok()?;
         Some(data)
-    })
-    .renames
+    });
+    if cut.get() {
+        return exact_working_renames(&ctx.wc, st, RenameOptions::default()).renames;
+    }
+    found.renames
 }
 
 pub fn run(ctx: &Ctx) -> Result<i32> {
@@ -1119,8 +1156,8 @@ fn late_line(within: Duration) -> String {
         _ => format!("{ms} ms"),
     };
     format!(
-        "the server did not answer in time ({within} for all of status's questions): \
-         what it would add here is left out"
+        "the server did not answer in time, or was busy ({within} for all of status's \
+         questions): what it would add here is left out"
     )
 }
 

@@ -2407,16 +2407,24 @@ All the server questions of one `status` (the notices, the base against
 the target ref below, the notes, the review overlaps, the contents a rename
 needs, the ignore files outside the prefixes and the look for a commit
 left behind) share one limit of 5 s, counted from when status starts
-asking; each keeps its own shorter limit too. A whole status against a
-live server took up to 2.9 s in our measurements, so 5 s leaves room. A
-question that the shared limit would cut is cut short or not asked;
-status then prints what it knows and, last, `the server did not answer in
-time (5 s for all of status's questions): what it would add here is left
+asking; each keeps its own shorter limit too. The limit is 5 s because a
+whole status against a live server takes up to about 3 s, and a normal
+answer must not be cut off. A question that the shared limit would cut
+is cut short or not asked. A question the server answers as too busy
+(429 or 503) is asked again when its `Retry-After` fits in the time
+left, and otherwise counts as not answered. In either case status prints
+what it knows and, last, `the server did not answer in time, or was busy
+(5 s for all of status's questions): what it would add here is left
 out`, and `leep --json status` has `server_late: true`. A question that
 runs out only its own limit gives no such line: status does without it
-as before. With a server that accepts connections and never answers,
-status so takes about 5 s rather than a request's own timeout. A server
-that is down or refuses gives no such line, as before.
+as before. When the content of a deleted file is cut, status shows only
+the exact renames, since with one side missing another file could be
+paired wrongly. The look for a commit left behind is the exception: a
+busy answer there leaves its line out without the late line, as in
+`leep switch`. With a server that accepts connections and never
+answers, status so takes about 5 s rather than a request's own timeout.
+A server that is down or refuses the connection gives no such line, as
+before.
 
 ## The base against the target ref
 
