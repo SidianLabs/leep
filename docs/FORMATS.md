@@ -610,6 +610,15 @@ Both also gain the optional `wrote_kinds`: an object from each path in
 path it wrote from one edited since. A path missing from it (a state from
 a leep before it) is told by its content alone. A file system that keeps
 no modes matches any kind but a link.
+Both also gain the optional `kept_aside` (ADR 0019, amendment of
+2026-12-28): the paths of the uncommitted changes the merge, cherry-pick or
+revert went on with, on paths it does not write, recorded with the rest
+before its first write; absent means none. The commit that ends the
+operation leaves those paths out of its tree and keeps them as uncommitted
+changes; status names them. An older leep ignores the field: a commit it
+makes to end such an operation takes those changes into the commit, as it
+takes every change on disk. The operation names them on stderr when it
+starts, so the user sees them either way.
 
 An older leep ignores the new fields. Its `--abort` on such a state does
 what it always did: it puts the whole working copy back to the base and
@@ -631,8 +640,8 @@ command reads or writes through them. Every repository path in
 `state.json` must be a plain relative path inside the working copy, with
 no `.` or `..` part, no reserved name (`.leep`, `.git` in any spelling),
 and on Windows no `\`, `:` or device name. That covers the keys of `files`
-and `sides`, `conflicts`, `unresolved`, the `added`, `wrote` and
-`wrote_kinds` of a merge or pick, `overlaying`, and a restack's
+and `sides`, `conflicts`, `unresolved`, the `added`, `wrote`,
+`wrote_kinds` and `kept_aside` of a merge or pick, `overlaying`, and a restack's
 `stop_paths`, `stop_kinds`, `took_ignored` and `aborting.discarded`. The
 same goes for `prefixes` in `config.json`, where `""` is the root, and for
 the paths in `abort-progress`. The folders in `workspace.json` and

@@ -327,6 +327,17 @@ impl Ctx {
         self.require_clean_or(None)
     }
 
+    /// What a merge, cherry-pick or revert refuses before it starts: an
+    /// operation in progress or cut off, and conflicts. Uncommitted changes
+    /// are looked at once the paths it writes are known
+    /// ([`crate::overlay::keep_aside`], ADR 0019), with this status.
+    pub fn status_for_operation(&self) -> Result<crate::status::Status> {
+        self.refuse_in_progress()?;
+        let st = crate::status::status(&self.wc)?;
+        st.refuse_conflicts()?;
+        Ok(st)
+    }
+
     /// [`Ctx::require_clean`] for a command with its own way past the
     /// refusal (`checkout --force`), which the hint then names. Only such a
     /// command names one: the others have no flag that drops the changes.

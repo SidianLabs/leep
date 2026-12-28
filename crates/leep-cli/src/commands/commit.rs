@@ -233,6 +233,9 @@ fn make(ctx: &mut Ctx, args: &CommitArgs, say: bool) -> Result<(ChangesetId, Vec
     }
     let merge = ctx.wc.state.merge_in_progress.clone();
     let pick = ctx.wc.state.pick_in_progress.clone();
+    // Uncommitted changes the merge, pick or revert went on with stay out
+    // of the commit that ends it, and stay uncommitted (ADR 0019).
+    let aside = set_aside(ctx, &args.paths, &mut st)?;
     let left = select(ctx, &args.paths, &mut st)?;
     // In a sparse working copy, the clean changes outside its prefixes that
     // the operation never wrote: asked for again, never read from a record.
@@ -402,6 +405,9 @@ fn make(ctx: &mut Ctx, args: &CommitArgs, say: bool) -> Result<(ChangesetId, Vec
         if let (false, Some(m)) = (st.not_utf8.is_empty(), doc.as_object_mut()) {
             m.insert("not_utf8".into(), serde_json::json!(st.not_utf8));
         }
+        if let (false, Some(m)) = (aside.is_empty(), doc.as_object_mut()) {
+            m.insert("left_out_paths".into(), serde_json::json!(aside));
+        }
         print_json(&doc)?;
     } else {
         let summary = format!(
@@ -428,8 +434,53 @@ fn make(ctx: &mut Ctx, args: &CommitArgs, say: bool) -> Result<(ChangesetId, Vec
                 crate::fmt::one_line(&s.key_id)
             );
         }
+        if !aside.is_empty() {
+            let what = match (&merge, &pick) {
+                (Some(_), _) => "merge",
+                (None, Some(p)) if p.revert => "revert",
+                _ => "cherry-pick",
+            };
+            eprintln!(
+                "Left out of this commit, as they were uncommitted when the {what} started: {}; \
+                 they stay uncommitted, and `leep commit` after this one records them",
+                crate::materialize::list_paths_up_to(&aside, 10)
+            );
+        }
     }
     Ok((id, ignored))
+}
+
+/// Takes out of `st` the changes the merge, pick or revert in progress went
+/// on with (`kept_aside`), and gives them. A path given to the commit that
+/// names only such changes is refused: the commit ending the operation
+/// leaves them out, and says how to record them.
+fn set_aside(ctx: &Ctx, raw: &[String], st: &mut Status) -> Result<Vec<String>> {
+    let kept = ctx.wc.state.kept_aside();
+    if kept.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (out, rest): (Vec<StatusEntry>, Vec<StatusEntry>) = std::mem::take(&mut st.entries)
+        .into_iter()
+        .partition(|e| kept.contains(&e.path));
+    st.entries = rest;
+    for r in raw {
+        let spec = repo_spec(ctx, r)?;
+        let theirs = |e: &StatusEntry| within(&e.path, &spec);
+        if out.iter().any(theirs) && !st.entries.iter().any(theirs) {
+            let op = ctx.wc.state.stopped_op().unwrap_or("merge");
+            return Err(CliError::user(format!(
+                "{} holds only changes made before the {op} started, which the commit that \
+                 ends it leaves out",
+                crate::fmt::one_line(r)
+            ))
+            .with_hint(format!(
+                "`leep commit` ends the {op} without them; `leep commit {}` right after records \
+                 them",
+                crate::fmt::one_line(r)
+            )));
+        }
+    }
+    Ok(out.into_iter().map(|e| e.path).collect())
 }
 
 /// Narrow `st` to the changes `raw` paths name and return how many are left
