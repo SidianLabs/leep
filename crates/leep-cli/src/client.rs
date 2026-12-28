@@ -553,7 +553,9 @@ fn resolved_of(resp: &Response) -> Option<ChangesetId> {
 /// How long an idle pooled connection is kept. Below the server's default
 /// `--header-read-timeout` (30 s), which closes an HTTP/1.1 connection idle
 /// that long, so a long-running client (leep-mcp, the git mirror) does not
-/// send a request on a connection the server is closing.
+/// send a request on a connection the server is closing. A server with every
+/// slot in use may close them after five seconds: a request can meet that, and
+/// what is not safe to repeat then fails (docs/OPERATIONS.md, "Connections").
 const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(20);
 /// How long a request may take, unless it sets its own. The blocking client
 /// has no limit on the time between bytes, only on the whole request, so a

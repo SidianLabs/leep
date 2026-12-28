@@ -199,8 +199,8 @@ struct Args {
     /// concurrency slot) when a client stops reading; 0 turns it off.
     #[arg(long, env = "LEEP_BODY_IDLE_TIMEOUT", default_value = "60s", value_parser = parse_grace)]
     body_idle_timeout: std::time::Duration,
-    /// Most connections served at once, or off; further connections wait in
-    /// the listen backlog until one closes.
+    /// Most connections served at once, or off. A further one takes the slot
+    /// of a connection idle for 5 s, or waits in the listen backlog.
     #[arg(long, env = "LEEP_MAX_CONNECTIONS", default_value = "10000", value_parser = parse_count_or_off)]
     max_connections: CountOrOff,
     /// Bound on each statement the server sends to a Postgres metadata store
@@ -3249,9 +3249,8 @@ async fn run() -> anyhow::Result<()> {
     )));
 
     let serve_options = serve_options(&args);
-    let listener = tokio::net::TcpListener::bind(args.listen)
-        .await
-        .with_context(|| format!("binding {}", args.listen))?;
+    let listener =
+        leep_server::conn::bind(args.listen).with_context(|| format!("binding {}", args.listen))?;
     // Its own target, so a test harness can show just this line, and read
     // the address a server told to listen on port 0 got. Under
     // `leep_server`, so a `leep_server=info` filter still shows it.
