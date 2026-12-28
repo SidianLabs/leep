@@ -2259,3 +2259,69 @@ async fn a_forgotten_node_condemned_and_found_again_survives_collect() {
         }
     }
 }
+
+/// A storing create derives its parent's chain once, whatever the
+/// unstored-node cache holds: with that cache full of other trees' nodes
+/// (an unrelated line read between creates), or none at all, every storing
+/// create up to the 72nd derives at most the trees of its window, and none
+/// writes again what an earlier one wrote. Asked a node at a time, a full
+/// cache derived the chain again for each node.
+#[tokio::test]
+async fn storing_creates_derive_their_window_once_whatever_the_cache_holds() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let period = MAX_LAZY_DEPTH as usize + 1;
+    for budget in [Some(0), Some(1 << 20), None] {
+        let blobs = Arc::new(RewriteCounting {
+            inner: Arc::new(MemoryBlobStore::new()),
+            rewrites: Default::default(),
+        });
+        let mut r =
+            Repo::new(blobs.clone(), Arc::new(MemoryMetaStore::new())).with_lazy_create_trees(true);
+        if let Some(b) = budget {
+            r = r.with_cache_budget(b);
+        }
+        let base = long_line_base(&r).await;
+        // The unrelated line: lazy creates whose trees reads derive.
+        let mut other = base;
+        for i in 0..MAX_LAZY_DEPTH as usize {
+            let edit = long_line_edit(&r, other, 100 + i).await;
+            other = r.create_changeset(edit).await.unwrap();
+        }
+        let mut tip = base;
+        let mut storing = Vec::new();
+        for i in 0..8 * period {
+            for f in cold(&r).list_files(other, "").await.unwrap() {
+                r.read_file(other, &f.path).await.unwrap();
+            }
+            let edit = long_line_edit(&r, tip, i).await;
+            let (derived, rewritten) = (r.lazy_tree_derivations(), blobs.rewrites.load(Relaxed));
+            tip = r.create_changeset(edit).await.unwrap();
+            if root_stored(&blobs.inner, r.root_tree(tip).await.unwrap()).await {
+                storing.push((
+                    r.lazy_tree_derivations() - derived,
+                    blobs.rewrites.load(Relaxed) - rewritten,
+                ));
+            }
+        }
+        assert_eq!(storing.len(), 8, "budget {budget:?}: {storing:?}");
+        for (n, (derived, rewritten)) in storing.iter().enumerate() {
+            // With no cache the build's reads of the unstored base on the
+            // changed paths derive the chain too.
+            let most = if budget == Some(0) {
+                3 * period
+            } else {
+                period
+            };
+            assert!(
+                *derived <= most as u64,
+                "budget {budget:?}, create {n}: {storing:?}"
+            );
+            // The landed base's nodes at most, once (see the test above).
+            let allowed = if n == 0 { 1 + 12 + 48 } else { 0 };
+            assert!(
+                *rewritten <= allowed,
+                "budget {budget:?}, create {n}: {storing:?}"
+            );
+        }
+    }
+}

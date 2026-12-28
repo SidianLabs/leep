@@ -1444,6 +1444,7 @@ impl Repo {
                             base,
                             &cs.changes,
                             client_blobs,
+                            cs.parents.first().copied(),
                         )
                         .await?;
                         written = nodes;
@@ -1475,6 +1476,7 @@ impl Repo {
                                 base,
                                 &cs.changes,
                                 false,
+                                cs.parents.first().copied(),
                             )
                             .await?;
                             written = nodes;

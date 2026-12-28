@@ -196,7 +196,9 @@ pub(crate) async fn apply_changes(
     base: Hash,
     changes: &BTreeMap<RepoPath, FileChange>,
 ) -> Result<Hash> {
-    Ok(apply_changes_with(repo, base, changes, false).await?.0)
+    Ok(apply_changes_with(repo, base, changes, false, None)
+        .await?
+        .0)
 }
 
 /// [`apply_changes`], counting no-op `Modify` changes
@@ -209,19 +211,23 @@ pub(crate) async fn apply_changes_noting(
     base: Hash,
     changes: &BTreeMap<RepoPath, FileChange>,
 ) -> Result<Hash> {
-    Ok(apply_changes_with(repo, base, changes, true).await?.0)
+    Ok(apply_changes_with(repo, base, changes, true, None).await?.0)
 }
 
 /// [`apply_changes`], or [`apply_changes_noting`] if `note`, also returning
 /// the nodes it wrote: a create forgets them as unstored once the
-/// changeset that names them is stored ([`crate::lazy_tree`]).
+/// changeset that names them is stored ([`crate::lazy_tree`]). `base` is
+/// `parent`'s tree: if it is unstored, the nodes of it the new tree keeps
+/// are derived once from `parent`'s nearest stored tree
+/// ([`Repo::unstored_below`]).
 pub(crate) async fn apply_changes_written(
     repo: &Repo,
     base: Hash,
     changes: &BTreeMap<RepoPath, FileChange>,
     note: bool,
+    parent: Option<ChangesetId>,
 ) -> Result<(Hash, Vec<Hash>)> {
-    apply_changes_with(repo, base, changes, note).await
+    apply_changes_with(repo, base, changes, note, parent).await
 }
 
 async fn apply_changes_with(
@@ -229,9 +235,10 @@ async fn apply_changes_with(
     base: Hash,
     changes: &BTreeMap<RepoPath, FileChange>,
     note: bool,
+    parent: Option<ChangesetId>,
 ) -> Result<(Hash, Vec<Hash>)> {
     let started = std::time::Instant::now();
-    let tree = apply_changes_inner(repo, base, changes, note).await;
+    let tree = apply_changes_inner(repo, base, changes, note, parent).await;
     if let Some(m) = &repo.node_memo {
         m.add_tree_time(started.elapsed());
     }
@@ -243,6 +250,7 @@ async fn apply_changes_inner(
     base: Hash,
     changes: &BTreeMap<RepoPath, FileChange>,
     note: bool,
+    parent: Option<ChangesetId>,
 ) -> Result<(Hash, Vec<Hash>)> {
     if changes.is_empty() {
         if base == TreeNode::empty_hash() {
@@ -260,7 +268,7 @@ async fn apply_changes_inner(
     // reference them is written after all of them), keeping them decoded
     // for the rest of a land batch attempt. On an unstored base (ADR 0069)
     // the nodes of it the new tree keeps go too, so the tree is whole.
-    let below = repo.unstored_below(base, &built).await?;
+    let below = repo.unstored_below(base, &built, parent).await?;
     let mut rewritten = Vec::with_capacity(below.len() + built.nodes.len());
     for (h, bytes, node) in below.into_iter().chain(built.nodes) {
         if let Some(m) = &repo.node_memo {

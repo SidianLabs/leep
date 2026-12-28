@@ -318,7 +318,7 @@ impl Repo {
                 if let Some(id) = self.lost_origin(tree).await? {
                     // From stored trees: a chain started from a cached root
                     // leaves out what it inherits, such as this node.
-                    let derived = Box::pin(self.derive_tree_with(id, false, true)).await?;
+                    let derived = Box::pin(self.derive_tree_with(id, false, true, false)).await?;
                     if let Some(n) = derived.chain.get(&tree) {
                         out.insert(tree, n.clone());
                     }
@@ -340,7 +340,7 @@ impl Repo {
             // An ancestor's that the chain started from, cached when the
             // derivation began and evicted since: derive from stored trees,
             // which builds it.
-            let derived = Box::pin(self.derive_tree_with(id, false, true)).await?;
+            let derived = Box::pin(self.derive_tree_with(id, false, true, false)).await?;
             if let Some(n) = derived.chain.get(&tree) {
                 out.insert(tree, n.clone());
             }
@@ -589,7 +589,7 @@ impl Repo {
         // inherits from it, and the node a walk lost is such a one. The cost
         // is a store read for each ancestor root down to a stored one, paid
         // once per changeset and call.
-        Ok(Box::pin(self.derive_tree_with(id, false, true))
+        Ok(Box::pin(self.derive_tree_with(id, false, true, false))
             .await?
             .chain)
     }
@@ -761,22 +761,24 @@ impl Repo {
     /// chain, checking each tree built against its `root_tree` row. Walks
     /// the chain iteratively, at most [`MAX_LAZY_CHAIN`] changesets.
     pub(crate) async fn derive_tree(&self, id: ChangesetId) -> Result<DerivedTree> {
-        match self.derive_tree_with(id, true, true).await {
+        match self.derive_tree_with(id, true, true, true).await {
             // A node derived earlier, which the chain started from, left the
             // cache: derive the whole chain from stored trees instead.
-            Err(Error::NotFound(_)) => self.derive_tree_with(id, false, true).await,
+            Err(Error::NotFound(_)) => self.derive_tree_with(id, false, true, false).await,
             r => r,
         }
     }
 
     /// [`Repo::derive_tree`]: starting from nodes derived earlier if
-    /// `cached`, and keeping the nodes it builds in the shared caches if
-    /// `share`.
+    /// `cached`, keeping the nodes it builds in the shared caches if
+    /// `share`, and taking a changeset this process knows a depth for as
+    /// unstored, without asking the store, if `depths`.
     async fn derive_tree_with(
         &self,
         id: ChangesetId,
         cached: bool,
         share: bool,
+        depths: bool,
     ) -> Result<DerivedTree> {
         let empty = TreeNode::empty_hash();
         // Newest first: the changesets whose trees must be built.
@@ -804,7 +806,7 @@ impl Repo {
                 }
             }
             // Known unstored: derive it too rather than ask the store.
-            if cached && self.lazy.depth(&p).is_some() {
+            if depths && self.lazy.depth(&p).is_some() {
                 cur = p;
                 continue;
             }
@@ -1031,7 +1033,8 @@ impl Repo {
 
     /// `id`'s tree nodes the store lacks, children before parents (the root
     /// last). Empty when its tree is stored (its root node present). Read
-    /// under `id`, which can derive any of them again.
+    /// under `id`, which can derive any of them again. An unstored tree is
+    /// derived once, from the nearest stored tree, whatever the caches hold.
     pub(crate) async fn unstored_tree(
         &self,
         id: ChangesetId,
@@ -1040,7 +1043,11 @@ impl Repo {
             &[id],
             Box::pin(async {
                 let root = self.root_tree(id).await?;
-                self.unstored_closure(vec![root], &HashMap::new()).await
+                if self.tree_stored(root).await? {
+                    return Ok(Vec::new());
+                }
+                let chain = self.derive_to_store(id).await?;
+                self.unstored_closure(vec![root], &chain, true).await
             }),
         )
         .await
@@ -1065,17 +1072,30 @@ impl Repo {
         &self,
         id: ChangesetId,
     ) -> Result<HashMap<Hash, Arc<TreeNode>>> {
-        Ok(self.derive_tree_with(id, false, false).await?.chain)
+        Ok(self.derive_tree_with(id, false, false, false).await?.chain)
+    }
+
+    /// [`Repo::derive_from_stored`] for a tree about to be stored: a
+    /// changeset this process created or derived unstored is derived too
+    /// rather than asked of the store, where on the filesystem store each
+    /// miss rescans the packs. One stored since is derived needlessly, and
+    /// its nodes written again, which is harmless.
+    async fn derive_to_store(&self, id: ChangesetId) -> Result<HashMap<Hash, Arc<TreeNode>>> {
+        Ok(self.derive_tree_with(id, false, false, true).await?.chain)
     }
 
     /// The nodes of the unstored tree `base` that `built` (built on it)
     /// keeps: what storing `built`'s own nodes would leave out. Empty, after
     /// one read of `base`'s root, when `base` is stored, which is the usual
-    /// case: a stored root has a whole tree below it.
+    /// case: a stored root has a whole tree below it. With `parent`, the
+    /// changeset whose tree `base` is, that tree is derived once from the
+    /// nearest stored tree, whatever the caches hold: a node at a time,
+    /// with a full cache, derived the chain again for each node.
     pub(crate) async fn unstored_below(
         &self,
         base: Hash,
         built: &crate::tree_ops::Built,
+        parent: Option<ChangesetId>,
     ) -> Result<Vec<(Hash, Bytes, Arc<TreeNode>)>> {
         if base == TreeNode::empty_hash()
             || (!self.lazy.known_unstored(&base)
@@ -1093,16 +1113,29 @@ impl Repo {
                 _ => None,
             })
             .collect();
-        self.unstored_closure(kept, &HashMap::new()).await
+        match parent {
+            Some(p) => {
+                let chain = self.derive_to_store(p).await?;
+                self.unstored_closure(kept, &chain, true).await
+            }
+            None => self.unstored_closure(kept, &HashMap::new(), false).await,
+        }
     }
 
     /// Every node under `roots` the store lacks (derived as reads do, or
     /// from `local`), children before parents. Stops at stored nodes: a
     /// stored node has a whole tree below it. Iterative.
+    ///
+    /// With `complete`, `local` is a derivation from the nearest stored tree
+    /// ([`Repo::derive_from_stored`]): it holds every node of these trees
+    /// that tree lacks, so a node in it is written whatever the store holds,
+    /// and any other is one of that stored tree's and is asked of the store
+    /// alone, not of the caches.
     pub(crate) async fn unstored_closure(
         &self,
         roots: Vec<Hash>,
         local: &HashMap<Hash, Arc<TreeNode>>,
+        complete: bool,
     ) -> Result<Vec<(Hash, Bytes, Arc<TreeNode>)>> {
         let empty = TreeNode::empty_hash();
         let mut out = Vec::new();
@@ -1123,6 +1156,7 @@ impl Repo {
             // harmless.
             let known = match local.get(&h) {
                 Some(n) => Some(n.clone()),
+                None if complete => None,
                 None => self.lazy_first(&[h]).await?.remove(&h),
             };
             let node = match known {
