@@ -2236,6 +2236,13 @@ fn a_later_switch_clears_the_failed_one() {
 
     // Failing to switch to the ref it is already on leaves no doubt.
     branch::switch(&mut ctx, &switch_args("gone", false)).unwrap_err();
+    let at = ctx.wc.state.base;
+    env.mock.seed_on(
+        "review/x",
+        at,
+        &[("a.txt", "moved on\n", FileKind::Regular)],
+        &[],
+    );
     write(&ctx, "a.txt", "dirty\n");
     branch::switch(&mut ctx, &switch_args("review/x", false)).unwrap_err();
     assert_eq!(env.reopen(&ctx).wc.state.failed_switch, None);
@@ -2248,14 +2255,15 @@ fn a_failed_switch_saves_nothing_but_the_record() {
     let mut ctx = env.wc();
     write(&ctx, "a.txt", "edited\n");
     let (before, changed) = (ctx.wc.state.clone(), changes(&ctx));
-    // Refused for the uncommitted change; the branch exists.
+    // Refused for the uncommitted change on a path the switch writes; the
+    // branch exists.
     let head = env.main();
-    env.mock
-        .data
-        .lock()
-        .unwrap()
-        .refs
-        .insert("review/x".into(), head);
+    env.mock.seed_on(
+        "review/x",
+        Some(head),
+        &[("a.txt", "on review/x\n", FileKind::Regular)],
+        &[],
+    );
     let e = branch::switch(&mut ctx, &switch_args("review/x", false)).unwrap_err();
     assert!(user_err(e).contains("uncommitted changes"));
     let mut saved = saved_state(&ctx.wc.root, &before);

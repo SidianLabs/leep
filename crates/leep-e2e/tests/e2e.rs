@@ -1920,12 +1920,16 @@ fn run_branch_and_tag_workflow(stores: &Stores, work: &Path) {
     assert!(client.ok(&wc, &["status"]).contains("target feature"));
     assert!(client.ok(&wc, &["branch"]).contains("* feature "));
 
-    // A dirty working copy cannot switch.
+    // An uncommitted file the switch does not write stays as it is.
     write(&wc, "scratch.txt", "x\n");
-    let dirty = client.run(&wc, &["switch", "main"]);
-    assert_eq!(dirty.status.code(), Some(1));
-    assert!(stderr(&dirty).contains("uncommitted"), "{}", stderr(&dirty));
+    let kept = client.ok(&wc, &["switch", "main"]);
+    assert!(kept.contains("1 uncommitted change kept"), "{kept}");
+    assert_eq!(fs::read_to_string(wc.join("scratch.txt")).unwrap(), "x\n");
     fs::remove_file(wc.join("scratch.txt")).unwrap();
+    client.ok(&wc, &["switch", "feature"]);
+    // A switch that fails, here to a branch that does not exist.
+    let out = client.run(&wc, &["switch", "nope"]);
+    assert!(!out.status.success(), "{}", stderr(&out));
 
     // Commit and land go to the branch; main does not move.
     write(&wc, "b.txt", "on feature\n");
