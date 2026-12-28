@@ -1128,6 +1128,12 @@ impl WorkCopy {
     /// back and drop the marks, and anything that scans in the same process
     /// would trust them. Every save of the state goes through here.
     pub fn save_state(&mut self) -> Result<()> {
+        // For the tests, in debug builds only: `.leep` on a full disk.
+        if cfg!(debug_assertions) && std::env::var_os("LEEP_DEBUG_STATE_FULL").is_some() {
+            let full = std::io::Error::from(std::io::ErrorKind::StorageFull);
+            let path = self.root.join(DIR).join("state.json");
+            return Err(CliError::from(full).writing(&path, WriteTo::Own));
+        }
         let state = &mut self.state;
         let open: std::collections::HashSet<&String> =
             state.conflicts.iter().chain(&state.unresolved).collect();

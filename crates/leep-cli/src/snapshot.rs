@@ -195,9 +195,10 @@ fn upload_or_hold(ctx: &Ctx, st: &Status, hold: bool) -> Result<(Changes, Held)>
     })?;
     let uncached = uncached.into_inner();
     if uncached > 0 {
+        // Not "sent": the server may have had some already.
         eprintln!(
-            "warning: the disk is full, so the cache keeps no copy of {}; they were sent \
-             from the working copy (`leep cache prune --all` frees the cache's room)",
+            "warning: the disk is full, so the cache keeps no copy of {} (`leep cache prune \
+             --all` frees the cache's room)",
             crate::fmt::plural(uncached, "file")
         );
     }

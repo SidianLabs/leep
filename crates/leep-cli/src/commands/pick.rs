@@ -312,7 +312,7 @@ fn finish(
                 None => None,
             };
             let signed = sign(ctx, key, checked)?;
-            let stats = overlay::move_to(ctx, id)?;
+            let stats = overlay::move_to(ctx, id).map_err(|e| super::commit::not_taken(e, id))?;
             if ctx.json {
                 print_json(&serde_json::json!({
                     "status": "picked", "operation": verb, "base": id, "previous": base,

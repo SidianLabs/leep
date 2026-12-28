@@ -3613,11 +3613,17 @@ four requests in flight (ADR 0111's framing, ADR 0134). A small commit
 with its changeset in one request (ADR 0150).
 
 A commit on a full disk still goes through when only the cache cannot keep
-its copy: those files go one by one from the working copy (a batch reads
-from the cache) and a warning names how many. Any other full disk, a file
-of leep's own in `.leep` included, names the file and stops the command
-with `leep cache prune --all` as the way to make room; the command can then
-be run again.
+its copy: those of the files the server lacks go one by one from the
+working copy (a batch reads from the cache), and a warning counts the files
+the cache keeps no copy of. Any other full disk, a file of leep's own in
+`.leep` included, names the file and stops the command with `leep cache
+prune --all` as the way to make room; the command can then be run again.
+When that file is `.leep/state.json` after the server made the changeset
+(a commit, an amend), the error says `created ID on the server, but could
+not record it here`: nothing was committed locally, and the commit run
+again commits the same changes, while what was made the first time stays
+on the server on no ref and does no harm. A merge or pick the server made says the same, and that
+`leep status` tells whether any of its files were written.
 
 ## How files are written
 

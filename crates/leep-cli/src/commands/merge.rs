@@ -201,7 +201,7 @@ pub fn run(ctx: &mut Ctx, args: &MergeArgs) -> Result<i32> {
                 None => None,
             };
             let signed = sign(ctx, &key, checked)?;
-            let stats = overlay::move_to(ctx, id)?;
+            let stats = overlay::move_to(ctx, id).map_err(|e| super::commit::not_taken(e, id))?;
             if ctx.json {
                 let mut v = serde_json::json!({
                     "status": "merged", "base": id, "previous": base, "other": other,

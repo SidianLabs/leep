@@ -192,6 +192,38 @@ fn note_ignored(ctx: &Ctx, st: &Status) {
     }
 }
 
+/// The error for a changeset the server made that this working copy could
+/// not record, most likely for a full disk. Nothing moved here, and nothing
+/// points at it there: run again, the command makes it anew (the same id
+/// within the same second, as the timestamp is part of it).
+pub fn not_recorded(e: CliError, id: ChangesetId, what: &str) -> CliError {
+    e.map_message(|m| {
+        format!(
+            "created {} on the server, but could not record it here: {m}; nothing was {what} \
+             locally, and the same command run again does it anew (what was made now stays on \
+             the server on no ref and does no harm)",
+            short(id)
+        )
+    })
+}
+
+/// [`not_recorded`] for a merge or pick the server made, whose files this
+/// working copy then writes: a full disk may stop it before the first write
+/// (the record of the run goes first) or part way, which `status` tells.
+pub fn not_taken(e: CliError, id: ChangesetId) -> CliError {
+    if !e.is_disk_full() {
+        return e;
+    }
+    e.map_message(|m| {
+        format!(
+            "created {} on the server, but could not take it here: {m}; `leep status` says \
+             whether any of it was written, and if none was, the same command run again does \
+             it anew (what was made now stays on the server on no ref and does no harm)",
+            short(id)
+        )
+    })
+}
+
 pub fn run(ctx: &mut Ctx, args: &CommitArgs) -> Result<i32> {
     make(ctx, args, true).map(|_| 0)
 }
@@ -384,7 +416,9 @@ fn make(ctx: &mut Ctx, args: &CommitArgs, say: bool) -> Result<(ChangesetId, Vec
     ctx.wc.state.pick_in_progress = None;
     ctx.wc.state.sparse_open = None;
     ctx.wc.state.base = Some(id);
-    ctx.wc.save_state()?;
+    ctx.wc
+        .save_state()
+        .map_err(|e| not_recorded(e, id, "committed"))?;
     super::status::carry_outside_rules(ctx, &cs, id);
 
     if !say {
