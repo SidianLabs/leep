@@ -509,7 +509,10 @@ depend only on the content and the first parent's stored version, so every
 server derives identical bytes. Each `Repo` keeps a cache of decoded
 node rows (96 MiB by default; all of `Repo`'s derive caches scale with
 `leep-server --derive-cache-bytes`), so derivation does not re-read the chunks of the root and other
-hot directories for every changeset.
+hot directories for every changeset. Every byte-bounded cache charges an
+entry what it keeps on the heap, its map slot and `Arc` included
+(`leep_derive::cache_cost`; the blob and pack caches likewise), so a limit
+bounds memory rather than encoded sizes.
 
 **Blame** ([ADR 0065](adr/0065-blame-across-renames-and-merges.md)). Blame
 credits each line to the changeset that wrote it, as `git blame` does: a

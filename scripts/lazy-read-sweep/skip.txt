@@ -1,6 +1,11 @@
 # Tests the sweep does not run, one per line (the full name cargo prints),
 # with why.
 
+# Measures what the derive caches keep of real reads against malloc's
+# count, and the sweep empties them before every read (both passes); the
+# usual Linux run covers it.
+cache_cost_tests::entries_of_real_reads_hold_about_their_charge
+
 # Did not finish in 50 minutes with lazy creation forced and the caches
 # emptied before every store read: each read derives a long chain again.
 fault_tests::admission::leader_killed_with_full_queue
