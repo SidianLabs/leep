@@ -606,19 +606,15 @@ pub fn decorate(cmd: clap::Command) -> clap::Command {
     footers(cmd)
 }
 
+/// In one pass: every command runs this before it parses, and
+/// `mut_subcommand` moves all the commands after the one it changes.
 fn footers(cmd: clap::Command) -> clap::Command {
-    let names: Vec<String> = cmd
-        .get_subcommands()
-        .map(|c| c.get_name().to_string())
-        .collect();
-    names.into_iter().fold(cmd, |cmd, name| {
-        cmd.mut_subcommand(name, |sub| {
-            let text = match sub.get_after_help() {
-                Some(h) => format!("{h}\n\n{GLOBAL_FOOTER}"),
-                None => GLOBAL_FOOTER.to_string(),
-            };
-            footers(sub.after_help(text))
-        })
+    cmd.mut_subcommands(|sub| {
+        let text = match sub.get_after_help() {
+            Some(h) => format!("{h}\n\n{GLOBAL_FOOTER}"),
+            None => GLOBAL_FOOTER.to_string(),
+        };
+        footers(sub.after_help(text))
     })
 }
 
@@ -641,6 +637,26 @@ mod tests {
             );
         }
         cmd.debug_assert();
+    }
+
+    /// Every subcommand, at any depth, ends its help with the footer, once.
+    #[test]
+    fn every_subcommand_has_the_footer_once() {
+        fn check(cmd: &clap::Command, path: &str) -> usize {
+            cmd.get_subcommands()
+                .map(|sub| {
+                    let path = format!("{path} {}", sub.get_name());
+                    let help = sub.get_after_help().map(|h| h.to_string());
+                    let help = help.unwrap_or_default();
+                    assert_eq!(help.matches(GLOBAL_FOOTER).count(), 1, "{path}");
+                    assert!(help.ends_with(GLOBAL_FOOTER), "{path}");
+                    1 + check(sub, &path)
+                })
+                .sum()
+        }
+        let cmd = crate::cli::command();
+        let direct = cmd.get_subcommands().count();
+        assert!(check(&cmd, "leep") > direct, "none is nested");
     }
 
     /// Split an example line like a shell would, for the simple quoting the

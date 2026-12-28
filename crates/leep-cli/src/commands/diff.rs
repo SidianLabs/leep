@@ -517,9 +517,82 @@ fn stat_with_items(stat: &str, files: &[FileItems]) -> String {
     out
 }
 
-/// The patch of `items`, as `git diff` prints it.
+/// Least content worth a second thread in [`patch_text`]: about 10 ms of
+/// work.
+const PARALLEL_PATCH_BYTES: usize = 1 << 20;
+
+/// Threads for a list of `n` files, the calling one among them.
+pub(super) fn threads_for(n: usize) -> usize {
+    std::thread::available_parallelism()
+        .map_or(1, |cores| cores.get())
+        .min(8)
+        .min(n)
+}
+
+/// Stack of a thread of [`map_in_order`]: what the main thread has on
+/// Linux and macOS, so a file does as well on one as on the other.
+const THREAD_STACK: usize = 8 << 20;
+
+/// `f` of every item, in the items' order, on up to `threads` threads. The
+/// calling thread is one of them, so a thread the system refuses (a
+/// container at its limit of processes) only leaves more to the others.
+pub(super) fn map_in_order<T: Sync, R: Send>(
+    items: &[T],
+    threads: usize,
+    f: impl Fn(&T) -> R + Sync,
+) -> Vec<R> {
+    map_with_stack(items, threads, THREAD_STACK, f)
+}
+
+fn map_with_stack<T: Sync, R: Send>(
+    items: &[T],
+    threads: usize,
+    stack: usize,
+    f: impl Fn(&T) -> R + Sync,
+) -> Vec<R> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+    let next = AtomicUsize::new(0);
+    let done: Mutex<Vec<Option<R>>> = Mutex::new(items.iter().map(|_| None).collect());
+    let work = || loop {
+        let i = next.fetch_add(1, Ordering::Relaxed);
+        let Some(item) = items.get(i) else { break };
+        let out = f(item);
+        done.lock().unwrap_or_else(|e| e.into_inner())[i] = Some(out);
+    };
+    std::thread::scope(|s| {
+        for _ in 1..threads {
+            let thread = std::thread::Builder::new().stack_size(stack);
+            if thread.spawn_scoped(s, work).is_err() {
+                break;
+            }
+        }
+        work();
+    });
+    done.into_inner()
+        .unwrap_or_else(|e| e.into_inner())
+        .into_iter()
+        .flatten()
+        .collect()
+}
+
+/// The patch of `items`, as `git diff` prints it. The git ids of its
+/// `index` lines hash both sides whole, much of the cost of a large diff,
+/// so its files are spread over the cores. The error is the earliest
+/// file's.
 pub fn patch_text(items: &[Item], binary: bool) -> Result<String> {
-    items.iter().map(|i| i.patch(binary)).collect()
+    let len = |b: Option<&[u8]>| b.map_or(0, <[u8]>::len);
+    let bytes: usize = items
+        .iter()
+        .map(|i| len(i.old_bytes()) + len(i.new_bytes()))
+        .sum();
+    let threads = threads_for(items.len());
+    if threads <= 1 || bytes < PARALLEL_PATCH_BYTES {
+        return items.iter().map(|i| i.patch(binary)).collect();
+    }
+    map_in_order(items, threads, |i| i.patch(binary))
+        .into_iter()
+        .collect()
 }
 
 fn working_copy(ctx: &Ctx, view: &View) -> Result<i32> {
@@ -771,7 +844,7 @@ pub fn revisions_diff(
 
 /// The unified diff of every entry, fetching blobs through the cache.
 pub fn diff_text(r: &Remote, resp: &DiffResponse) -> Result<String> {
-    Ok(diff_items(r, resp)?.iter().map(Item::text).collect())
+    patch_text(&diff_items(r, resp)?, false)
 }
 
 /// Every entry's [`Item`] ([`read_items`]).
@@ -944,6 +1017,73 @@ mod tests {
             .map(|b| (Hash::of_blob(b.as_bytes()), b.as_bytes().to_vec()))
             .collect();
         move |f| Ok(map[&f.content].clone())
+    }
+
+    /// A patch large enough for several threads is the files' patches in
+    /// order, whichever is done first.
+    #[test]
+    fn a_large_patch_keeps_its_files_in_order() {
+        let items: Vec<Item> = (0..64)
+            .map(|i| {
+                // The first files are the largest, so later ones end first.
+                let body = format!("line of file {i}\n").repeat((64 - i) * 100);
+                Item {
+                    path: format!("f{i:02}"),
+                    from: None,
+                    old: Some((body.clone().into_bytes(), FileKind::Regular)),
+                    new: Some((format!("{body}more\n").into_bytes(), FileKind::Regular)),
+                    unchanged: false,
+                }
+            })
+            .collect();
+        let len = |c: &Content| c.as_ref().map_or(0, |(d, _)| d.len());
+        let bytes: usize = items.iter().map(|i| len(&i.old) + len(&i.new)).sum();
+        assert!(bytes >= PARALLEL_PATCH_BYTES, "{bytes}");
+        for binary in [false, true] {
+            let one_by_one: String = items.iter().map(|i| i.patch(binary).unwrap()).collect();
+            assert_eq!(patch_text(&items, binary).unwrap(), one_by_one);
+        }
+    }
+
+    /// The earliest file's error is the one returned, also when a later
+    /// file's comes first.
+    #[test]
+    fn the_error_is_the_earliest_files() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let files: Vec<usize> = (0..64).collect();
+        let later = AtomicBool::new(false);
+        let out: Result<String> = map_in_order(&files, 2, |&i| {
+            // File 5 ends after file 40, which another thread reaches.
+            let started = std::time::Instant::now();
+            while i == 5 && !later.load(Ordering::SeqCst) && started.elapsed().as_secs() < 10 {
+                std::thread::yield_now();
+            }
+            if i == 40 {
+                later.store(true, Ordering::SeqCst);
+            }
+            match i {
+                5 | 40 => Err(CliError::user(format!("file {i}"))),
+                _ => Ok(String::new()),
+            }
+        })
+        .into_iter()
+        .collect();
+        assert_eq!(out.unwrap_err().to_string(), "file 5");
+        assert!(later.into_inner());
+    }
+
+    /// Without any further thread, as in a container at its limit of
+    /// processes, the calling thread does all of it. No system gives a
+    /// thread this much stack.
+    #[test]
+    fn a_refused_thread_is_done_without() {
+        let stack = isize::MAX as usize / 2 + 1;
+        let refused = std::thread::Builder::new().stack_size(stack).spawn(|| ());
+        assert!(refused.is_err());
+        let me = std::thread::current().id();
+        let files: Vec<usize> = (0..64).collect();
+        let out = map_with_stack(&files, 8, stack, |&i| (i, std::thread::current().id()));
+        assert_eq!(out, files.iter().map(|&i| (i, me)).collect::<Vec<_>>());
     }
 
     #[test]
