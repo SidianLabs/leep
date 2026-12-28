@@ -189,7 +189,7 @@ measured until the response head is ready, not until the body is streamed.
 | `leep_search_retention_rows_total` | counter | `kind` = `blob-trigrams-v2`, `blob-trigrams-v1`, `tree-trigrams-v2`; `outcome` = `deleted`, `restored`, `backfilled`, `failed`, `expired` | Blob rows it deleted; deleted rows it derived again because a ref moved to a head holding the blob during the pass (a revert to old content); missing rows of current heads' blobs, and (`tree-trigrams-v2`) missing directory filters, its backfill derived; and those its backfill could not derive (a blob that cannot be read), tried again by the next pass; `expired` (`tree-trigrams-v2`): rows of directory filters no head in the window holds, deleted root first, only under `--derived-segments off` (ADR 0109). Alert on `failed` rising pass after pass. |
 | `leep_search_retention_seconds` | histogram | none | Time of each pass that ran (walk, listing, deletes and rests). |
 | `leep_search_retention_live_blobs` | gauge | none | Blob entries the last pass found below every head current now or within `--search-retention` (a blob under several trees counts once per tree). |
-| `leep_derived_segment_passes_total` | counter | `outcome` = `ok`, `busy`, `error` | Passes of the derived segment compactor (ADR 0104). `busy`: another server held its lease. An error is logged and retried at the next interval. |
+| `leep_derived_segment_passes_total` | counter | `outcome` = `ok`, `busy`, `error`, `panic` | Passes of the derived segment compactor (ADR 0104). `busy`: another server held its lease. An error is logged and retried at the next interval. `panic`: the pass panicked; passes start again after 2 minutes (twice the GC lease's lifetime), doubled for each pass that panicked since the last pass that completed, up to an hour, with an error log line each time. Any `panic` is a bug to report. |
 | `leep_derived_segment_pass_seconds` | histogram | none | Time of each pass that ran. |
 | `leep_derived_segments_live` / `leep_derived_segment_bytes` | gauge | `family` = `changeset-v1`, `changeset-v2`, `content-v1` | Live derived segments of each family after the last pass, and the bytes of their data blobs (ADR 0105). |
 | `leep_derived_segment_unsealed_rows` | gauge | `family` | Rows of the family's kinds no live segment held when the last pass looked; seals start at 1,024 changesets (or 64 after 10 quiet minutes). |
@@ -541,25 +541,27 @@ unit), or put several servers behind a load balancer with their caps adding
 up to the same.
 
 At the cap, a new connection takes the slot of one that has been idle for
-five seconds or more (`leep_connections_gave_way_total`): one that never sent
-a request first, then the longest idle. Its client connects again for its
-next request. A caller refused with `Retry-After` keeps its connection until
-it was to be back, within `--header-read-timeout`. One that is still sending
-a request head after five seconds loses its slot the same way, whatever
-`--header-read-timeout` allows. While no connection is idle for that long,
-new ones wait in the kernel's listen backlog. On Linux it holds
-`net.core.somaxconn` of them (4096 by default since Linux 5.4, 128 before),
-set per network namespace, so per container; the server asks for more than
-that, and a higher setting takes effect when it starts. A caller past it gets
-no answer to its connect, and `leep` gives up after 10 s. One that waits is
-connected and may have sent its request, so it sees a slow answer, and a
-timeout of its own no longer means that nothing was sent: the request may
-still be carried out. A land with a land id is safe to send again. Each time
-the server finds every slot in use it counts `leep_connections_at_cap_total`,
-and it logs a `WARN` naming `--max-connections` at most once a minute. A
-counter that keeps rising means the cap, not the server's speed, is limiting
-the fleet: it works on with too few slots, but a fleet should not run that
-way.
+five seconds or more (`leep_connections_gave_way_total`): first one that has
+sent no request, or only got answers that need no token (health checks,
+sign-in, `401`, `413`), then the longest idle. Its client connects again for
+its next request. Without a tokens file nearly every caller counts as at
+work, so there the order is as before. A caller refused with `Retry-After`
+keeps its connection until it was to be back, within `--header-read-timeout`.
+One that is still sending a request head after five seconds loses its slot
+the same way, whatever `--header-read-timeout` allows. While no connection is
+idle for that long, new ones wait in the kernel's listen backlog. On Linux it
+holds `net.core.somaxconn` of them (4096 by default since Linux 5.4, 128
+before), set per network namespace, so per container; the server asks for
+more than that, and a higher setting takes effect when it starts. A caller
+past it gets no answer to its connect, and `leep` gives up after 10 s. One
+that waits is connected and may have sent its request, so it sees a slow
+answer, and a timeout of its own no longer means that nothing was sent: the
+request may still be carried out. A land with a land id is safe to send
+again. Each time the server finds every slot in use it counts
+`leep_connections_at_cap_total`, and it logs a `WARN` naming
+`--max-connections` at most once a minute. A counter that keeps rising means
+the cap, not the server's speed, is limiting the fleet: it works on with too
+few slots, but a fleet should not run that way.
 
 A request can meet a connection that is just being closed, as at any idle
 timeout, but at the cap after five idle seconds instead of thirty. The window
@@ -5382,6 +5384,13 @@ after each (at most 5.7 s a pass).
 
 The log line "derived segments pass (ADR 0104)" (level info) gives what a
 pass did; the metrics are `leep_derived_segment_*` ([Metrics](#metrics)).
+A pass that panics is logged at level error, "derived segments pass
+panicked", and counted with `outcome="panic"`. Passes start again after 2
+minutes, twice the GC lease's lifetime, so that whatever the panicked pass
+had sent is over before the next one deletes anything; the wait doubles
+for each pass that panicked since the last pass that completed, up to an
+hour, so a store whose damage panics every pass is not met in a tight
+loop. Lands and reads go on meanwhile.
 Each server keeps the live segments' indexes in memory (about 40 bytes a
 changeset) and reads a segment's data blob once (at most 4 MiB, kept under
 `--derive-cache-bytes`).
