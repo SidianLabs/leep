@@ -441,7 +441,8 @@ pub(crate) struct Asking {
 #[derive(Default)]
 struct Flight {
     in_flight: usize,
-    /// Set by a busy answer, to when its wait ends; cleared by an answer.
+    /// Set by a busy answer, to when its wait ends (now, for a wait past
+    /// the limit); cleared by an answer once it has ended.
     busy_until: Option<Instant>,
 }
 
@@ -499,20 +500,22 @@ impl Asking {
         }
     }
 
-    /// The server said it is busy: every question waits `wait` from now,
-    /// or longer if another busy answer said so.
-    fn busy_for(&self, wait: Duration) {
+    /// The server said it is busy: every question waits until `end`, or
+    /// longer if another busy answer said so, and they go one at a time.
+    fn busy_until(&self, end: Instant) {
         let mut f = self.flight();
-        let end = Instant::now() + wait;
         f.busy_until = Some(f.busy_until.map_or(end, |b| b.max(end)));
         drop(f);
         self.turn.notify_all();
     }
 
-    /// The server answered: no more waiting for it.
+    /// The server answered: no more waiting for it. An answer that comes
+    /// while a wait still runs was asked for before the busy answer that
+    /// set it, since no request starts during one, and so ends nothing.
     fn answered(&self) {
         let mut f = self.flight();
-        if f.busy_until.take().is_some() {
+        if f.busy_until.is_some_and(|b| b <= Instant::now()) {
+            f.busy_until = None;
             drop(f);
             self.turn.notify_all();
         }
@@ -566,8 +569,14 @@ impl Asking {
                     .retry_after_ms()
                     .map_or(BUSY_WAIT, Duration::from_millis)
                     .max(BUSY_WAIT);
-                self.busy_for(wait);
-                if Instant::now() + wait + LEAST_ASK < until {
+                let now = Instant::now();
+                let end = now
+                    .checked_add(wait)
+                    .filter(|t| *t + LEAST_ASK < self.until);
+                // A wait past the limit is one nobody can wait out: this
+                // question gives up, and the others go on, one at a time.
+                self.busy_until(end.unwrap_or(now));
+                if end.is_some_and(|t| t + LEAST_ASK < until) {
                     busy_answer = Some(e);
                     continue;
                 }

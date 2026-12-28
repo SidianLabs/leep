@@ -2416,8 +2416,11 @@ are in, so it does not depend on the order they come in. A question the
 server answers as too busy (429 or 503) is asked again when its
 `Retry-After` fits in the time left, and otherwise counts as not
 answered. A busy answer is waited out at least 250 ms, even with
-`Retry-After: 0`, and the wait is shared: until the server answers again,
-every question waits it out and they go one at a time. In either case status prints
+`Retry-After: 0`, and the wait is shared: every question waits it out,
+and until the server answers a request sent after it, they go one at a
+time. A `Retry-After` past the 5 s is not waited out by any question:
+the one it answered counts as not answered, and the others go on, one
+at a time. In either case status prints
 what it knows and, last, `the server did not answer in time, or was busy
 (5 s for all of status's questions): what it would add here is left
 out`, and `leep --json status` has `server_late: true`. A question that

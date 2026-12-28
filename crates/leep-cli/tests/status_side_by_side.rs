@@ -99,13 +99,27 @@ fn setup() -> Setup {
 }
 
 impl Setup {
+    /// Status, with a session so that it asks for notices too, and the
+    /// cache emptied so that it fetches the rename's old content.
     fn status(&self, env: &[(&str, &str)], json: bool) -> Output {
+        let _ = std::fs::remove_dir_all(self.home.path().join("cache"));
         let args: &[&str] = if json {
             &["--json", "status"]
         } else {
             &["status"]
         };
-        leep(self.home.path(), self.wc.path(), &self.mock.url, env, args)
+        let mut env = env.to_vec();
+        env.push(("LEEP_AGENT_SESSION", "s1"));
+        leep(self.home.path(), self.wc.path(), &self.mock.url, &env, args)
+    }
+
+    /// The requests made since the `from`th.
+    fn asked_since(&self, from: usize) -> Vec<String> {
+        self.mock.data.lock().unwrap().requests[from..].to_vec()
+    }
+
+    fn asked(&self) -> usize {
+        self.mock.data.lock().unwrap().requests.len()
     }
 
     /// Status's text and JSON, each checked to have succeeded.
@@ -163,7 +177,10 @@ fn the_output_does_not_depend_on_the_order_of_the_answers() {
         "/v1/blobs/",
     ] {
         s.hold(&[(slow, 400)]);
+        let from = s.asked();
         assert_eq!(s.both(), full, "with {slow} answering last");
+        let asked = s.asked_since(from);
+        assert!(asked.iter().any(|r| r.contains(slow)), "{slow}: {asked:#?}");
     }
 }
 
@@ -230,5 +247,65 @@ fn a_panic_in_a_question_is_not_lost() {
             .count(),
         1,
         "{err}"
+    );
+}
+
+const LATE: &str = "the server did not answer in time";
+
+/// A busy answer whose wait goes past the limit holds up its own question
+/// only: the others are answered, and status ends without waiting.
+#[test]
+fn a_wait_past_the_limit_holds_up_only_its_question() {
+    let s = setup();
+    let from = s.asked();
+    let (full, _) = s.both();
+    assert!(s.asked_since(from).iter().any(|r| r.contains("/v1/notes")));
+    s.mock.data.lock().unwrap().busy_on = vec![("/v1/notes".into(), 1000, 3600)];
+    let started = Instant::now();
+    let out = s.status(&[("LEEP_DEBUG_STATUS_WITHIN_MS", "5000")], false);
+    let took = started.elapsed();
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let said = text(&out.stdout);
+    let (rest, last) = said.trim_end().rsplit_once('\n').unwrap();
+    assert!(last.starts_with(LATE), "{said}");
+    assert_eq!(format!("{rest}\n"), full);
+    assert!(took < Duration::from_secs(3), "{took:?}");
+}
+
+/// An answer to a request sent before a busy answer does not end the wait
+/// that answer asked for: the busy question is asked again after it.
+#[test]
+fn an_answer_sent_before_a_busy_one_does_not_end_its_wait() {
+    let s = setup();
+    let (full, _) = s.both();
+    {
+        let mut d = s.mock.data.lock().unwrap();
+        d.busy_on = vec![("/v1/refs/main".into(), 1, 1)];
+        d.request_times.clear();
+    }
+    // `refs/main` is answered busy after 100 ms; notes, sent before that,
+    // is answered after 300 ms, inside the 1 s wait.
+    s.hold(&[("/v1/refs/main", 100), ("/v1/notes", 300)]);
+    let out = s.status(&[], false);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_eq!(text(&out.stdout), full);
+    let times = s.mock.data.lock().unwrap().request_times.clone();
+    let at = |part: &str| -> Vec<Instant> {
+        times
+            .iter()
+            .filter(|(u, _)| u.contains(part))
+            .map(|(_, t)| *t)
+            .collect()
+    };
+    let (main, notes) = (at("/v1/refs/main"), at("/v1/notes"));
+    assert!(main.len() >= 2 && !notes.is_empty(), "{times:#?}");
+    assert!(
+        notes[0] < main[0] + Duration::from_millis(100),
+        "{times:#?}"
+    );
+    let again = main[1] - main[0];
+    assert!(
+        again >= Duration::from_secs(1),
+        "asked again after {again:?}"
     );
 }
