@@ -1551,17 +1551,17 @@ fn branch_create_switch_land_and_delete() {
         0
     );
 
-    // Switching needs a clean working copy and an existing branch.
+    // Switching needs an existing branch, and keeps an uncommitted file it
+    // does not write.
     write(&ctx, "dirty.txt", "x\n");
-    let e = msg(branch::switch(&mut ctx, &switch_args("feature", false, None)).unwrap_err());
-    assert!(e.contains("uncommitted"), "{e}");
-    fs::remove_file(ctx.wc.abs("dirty.txt")).unwrap();
     let e = missing(branch::switch(&mut ctx, &switch_args("nope", false, None)).unwrap_err());
     assert!(e.contains("does not exist"), "{e}");
     assert_eq!(ctx.wc.config.target_ref, "main");
 
     branch::switch(&mut ctx, &switch_args("feature", false, None)).unwrap();
     assert_eq!(ctx.wc.config.target_ref, "feature");
+    assert_eq!(fs::read_to_string(ctx.wc.abs("dirty.txt")).unwrap(), "x\n");
+    fs::remove_file(ctx.wc.abs("dirty.txt")).unwrap();
     assert_eq!(
         WorkCopy::open(wc_dir.path()).unwrap().config.target_ref,
         "feature",

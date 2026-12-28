@@ -46,7 +46,7 @@ it when it is true of your deployment, and redo the list after an upgrade.
   at your copy of [RUNBOOKS.md](RUNBOOKS.md), pages reach an on-call person,
   and the `leep-backup`, `leep-cron` and `leep-host` groups have their
   metrics (otherwise their `absent()` branches fire). Thresholds that depend
-  on your agents, such as `LeepLandSlow`'s 15 s, are set for them.
+  on your agents, such as `LeepLandSlow`'s 25 s wait, are set for them.
 - [ ] **GC schedule.** `leep-server gc` runs daily under `flock` with a
   `--fence` longer than the servers' `--request-timeout` plus clock skew
   ([Blob garbage collection](#blob-garbage-collection),
@@ -125,8 +125,9 @@ paths): look the id up in the log.
 Metrics are off by default. Start the server with `--metrics-listen <ADDR>`
 (env `LEEP_METRICS_LISTEN`), for example `127.0.0.1:9187`, and scrape
 `GET /metrics` (Prometheus text format). The listener is separate from the
-API port, needs no token and serves nothing else, so bind it to a private
-interface or network and never publish it through the API's reverse proxy.
+API port, needs no token and serves nothing else but the health checks
+([Probes](DEPLOY.md#probes)), so bind it to a private interface or network
+and never publish it through the API's reverse proxy.
 Its labels include token names (the `token` label of
 `leep_requests_limited_total`, `leep_requests_in_flight` and
 `leep_token_expired_requests_total`), which tell a reader who uses the
@@ -399,7 +400,7 @@ promtool check rules /etc/prometheus/rules/leep-alerts.yml
 ```
 
 Thresholds that depend on your agents and schedules, such as `LeepLandSlow`'s
-15 s or `LeepBackupStale`'s interval, are comments in the file next to the rule.
+25 s wait or `LeepBackupStale`'s interval, are comments in the file next to the rule.
 
 ## Several servers on one ref
 

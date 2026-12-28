@@ -377,6 +377,45 @@ fn commits_main_holds_through_a_squash_are_not_own() {
     assert!(out.contains("(1 of its own)"), "{out}");
 }
 
+/// While a merge of main's head is in progress, status does not advise to
+/// merge main: that merge brings its commits in. While another merge is
+/// open, it says the merge of main waits for that merge's commit. `--json`
+/// still counts `main_ahead`.
+#[test]
+fn a_merge_of_main_in_progress_is_not_told_to_merge_main() {
+    let (leep, mock) = (Leep::new(), Mock::start());
+    let mut g = Graph::new(&mock);
+    let root = g.root();
+    let mine = g.line(root, 2);
+    let main = g.line(root, 4);
+    let other = g.line(root, 1);
+    g.set("main", main);
+    g.set("review/x", mine);
+    let wc = at(&leep, &mock, "review/x", mine);
+    let merging = |id: ChangesetId| {
+        let path = wc.path().join(".leep/state.json");
+        let mut v: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        v["merge_in_progress"] = serde_json::json!({ "other": id, "message": "merge" });
+        std::fs::write(&path, serde_json::to_vec(&v).unwrap()).unwrap();
+    };
+    merging(main);
+    let out = leep.ok(wc.path(), &["status"]);
+    assert!(
+        out.contains(&format!("merging {}", &main.to_string()[..12])),
+        "{out}"
+    );
+    assert!(!out.contains("`leep merge main`"), "{out}");
+    let st = leep.json(wc.path(), &["status"]);
+    assert_eq!(st["main_ahead"], 4, "{st}");
+
+    merging(other);
+    let out = leep.ok(wc.path(), &["status"]);
+    let line = "main has 4 new commits this base lacks; `leep merge main` brings them in after \
+                `leep commit` ends the merge in progress\n";
+    assert!(out.contains(line), "{out}");
+}
+
 /// On a branch whose base `main` moved on from, status and sync say so and
 /// name `leep merge main`, as sync follows the branch, not `main`. Nothing
 /// is said once the base holds `main`, or on `main` itself.
