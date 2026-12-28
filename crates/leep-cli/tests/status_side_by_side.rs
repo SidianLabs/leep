@@ -1,0 +1,234 @@
+//! `leep status` asks the server its questions side by side (CLI.md): at
+//! most four requests at once, the same output whatever order the answers
+//! come in, one shared wait on a busy server, and a panic in one question
+//! neither hangs status nor loses its message.
+
+mod common;
+
+use std::path::Path;
+use std::process::{Command, Output};
+use std::time::{Duration, Instant};
+
+use common::Mock;
+use leep_core::api::Notice;
+use leep_core::FileKind;
+
+const REG: FileKind = FileKind::Regular;
+
+fn leep(home: &Path, dir: &Path, url: &str, env: &[(&str, &str)], args: &[&str]) -> Output {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_leep"));
+    for (k, _) in std::env::vars() {
+        if k.starts_with("LEEP_") {
+            c.env_remove(k);
+        }
+    }
+    c.current_dir(dir)
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", home.join("config"))
+        .env("APPDATA", home.join("config"))
+        .env("LEEP_CACHE_DIR", home.join("cache"))
+        .env("LEEP_AUTHOR", "tester")
+        .env("NO_COLOR", "1")
+        // Holds here are slower than the count's own cap; only order is
+        // under test.
+        .env("LEEP_DEBUG_STATUS_WITHIN_MS", "60000")
+        .env("LEEP_DEBUG_BEHIND_WITHIN_MS", "60000")
+        .envs(env.iter().copied())
+        .args(["--server", url])
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn text(b: &[u8]) -> String {
+    String::from_utf8_lossy(b).into_owned()
+}
+
+fn overlap(other: &str, who: &str, paths: &[&str]) -> Notice {
+    serde_json::from_value(serde_json::json!({
+        "level": "review_ref",
+        "principal": who,
+        "untrusted": { "title": other, "path": paths[0], "paths": paths },
+    }))
+    .unwrap()
+}
+
+/// A working copy on a review ref with a commit of its own, a note-worthy
+/// rename whose old content is only on the server, and another review ref
+/// on the same file: every question status asks has something to answer.
+struct Setup {
+    mock: Mock,
+    home: tempfile::TempDir,
+    wc: tempfile::TempDir,
+}
+
+fn setup() -> Setup {
+    let old: String = (0..20).map(|i| format!("line {i}\n")).collect();
+    let mock = Mock::start();
+    let head = mock.seed(
+        None,
+        &[
+            ("a.txt", "a\n", REG),
+            ("b.txt", "b\n", REG),
+            ("old.txt", &old, REG),
+        ],
+        &[],
+    );
+    {
+        let mut d = mock.data.lock().unwrap();
+        d.feature_headers = true;
+        d.review_overlaps = Some(vec![overlap("review/other", "bob", &["a.txt"])]);
+    }
+    let home = tempfile::tempdir().unwrap();
+    let wc = tempfile::tempdir().unwrap();
+    let ok = |args: &[&str]| {
+        let out = leep(home.path(), wc.path(), &mock.url, &[], args);
+        assert!(out.status.success(), "{args:?}: {}", text(&out.stderr));
+    };
+    ok(&["init", "."]);
+    ok(&["switch", "-c", "review/mine"]);
+    std::fs::write(wc.path().join("a.txt"), "mine\n").unwrap();
+    ok(&["commit", "-m", "mine"]);
+    // Main moves on, so the review ref is behind as well as ahead.
+    mock.seed(Some(head), &[("b.txt", "b, on main\n", REG)], &[]);
+    let _ = std::fs::remove_dir_all(home.path().join("cache"));
+    std::fs::remove_file(wc.path().join("old.txt")).unwrap();
+    std::fs::write(wc.path().join("new.txt"), format!("{old}one more\n")).unwrap();
+    std::fs::write(wc.path().join("c.txt"), "c\n").unwrap();
+    Setup { mock, home, wc }
+}
+
+impl Setup {
+    fn status(&self, env: &[(&str, &str)], json: bool) -> Output {
+        let args: &[&str] = if json {
+            &["--json", "status"]
+        } else {
+            &["status"]
+        };
+        leep(self.home.path(), self.wc.path(), &self.mock.url, env, args)
+    }
+
+    /// Status's text and JSON, each checked to have succeeded.
+    fn both(&self) -> (String, String) {
+        let t = self.status(&[], false);
+        assert!(t.status.success(), "{}", text(&t.stderr));
+        let j = self.status(&[], true);
+        assert!(j.status.success(), "{}", text(&j.stderr));
+        (text(&t.stdout), text(&j.stdout))
+    }
+
+    fn hold(&self, held: &[(&str, u64)]) {
+        let mut d = self.mock.data.lock().unwrap();
+        d.held = held
+            .iter()
+            .map(|(k, ms)| (k.to_string(), Duration::from_millis(*ms)))
+            .collect();
+        (d.in_flight, d.max_in_flight) = (0, 0);
+    }
+}
+
+#[test]
+fn status_asks_side_by_side_four_at_most() {
+    let s = setup();
+    let full = s.both();
+    assert!(full.0.contains("review/other"), "{}", full.0);
+    assert!(full.0.contains("old.txt -> new.txt"), "{}", full.0);
+    assert!(full.0.contains("main has 1 new commit"), "{}", full.0);
+    assert!(!full.0.contains("did not answer"), "{}", full.0);
+
+    s.hold(&[("/v1/", 300)]);
+    let t = s.status(&[], false);
+    let most = s.mock.data.lock().unwrap().max_in_flight;
+    assert_eq!(text(&t.stdout), full.0);
+    assert!((2..=4).contains(&most), "{most} requests at once");
+    let j = s.status(&[], true);
+    let most = s.mock.data.lock().unwrap().max_in_flight;
+    assert_eq!(text(&j.stdout), full.1);
+    assert!(most <= 4, "{most} requests at once");
+}
+
+/// Whichever question answers last, the same output, byte for byte.
+#[test]
+fn the_output_does_not_depend_on_the_order_of_the_answers() {
+    let s = setup();
+    let full = s.both();
+    for slow in [
+        "/v1/refs/main",
+        "/v1/refs/review",
+        "/v1/merge-base",
+        "/v1/log/",
+        "/v1/notes",
+        "/v1/notices",
+        "/overlaps",
+        "/v1/blobs/",
+    ] {
+        s.hold(&[(slow, 400)]);
+        assert_eq!(s.both(), full, "with {slow} answering last");
+    }
+}
+
+/// A server that refuses connections: as quick as with one question at a
+/// time, and each thing said once.
+#[test]
+fn a_down_server_is_said_once() {
+    let s = setup();
+    let down = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        format!("http://{}", l.local_addr().unwrap())
+    };
+    let started = Instant::now();
+    let out = leep(s.home.path(), s.wc.path(), &down, &[], &["status"]);
+    let took = started.elapsed();
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(took < Duration::from_secs(5), "{took:?}");
+    let said = text(&out.stdout);
+    assert!(said.contains("c.txt"), "{said}");
+    let err = text(&out.stderr);
+    let mut lines: Vec<&str> = err.lines().filter(|l| !l.trim().is_empty()).collect();
+    let all = lines.len();
+    lines.sort_unstable();
+    lines.dedup();
+    assert_eq!(lines.len(), all, "a line said twice: {err}");
+}
+
+/// Busy with `Retry-After: 0`: the questions wait it out together, so
+/// side by side they read about as often as one at a time.
+#[test]
+fn a_busy_server_is_waited_out_once_for_all() {
+    let s = setup();
+    {
+        let mut d = s.mock.data.lock().unwrap();
+        (d.busy_reads, d.busy_retry_after) = (100_000, Some(0));
+    }
+    let out = s.status(&[("LEEP_DEBUG_STATUS_WITHIN_MS", "1000")], false);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let said = text(&out.stdout);
+    assert!(said.contains("did not answer in time"), "{said}");
+    let reads = 100_000 - s.mock.data.lock().unwrap().busy_reads;
+    assert!((1..=20).contains(&reads), "{reads} reads in 1 s");
+}
+
+/// A panic in one question ends status at once with its message, said once.
+#[test]
+fn a_panic_in_a_question_is_not_lost() {
+    if !cfg!(debug_assertions) {
+        return;
+    }
+    let s = setup();
+    s.hold(&[("/v1/", 200)]);
+    let started = Instant::now();
+    let out = s.status(&[("LEEP_DEBUG_STATUS_PANIC", "notes")], false);
+    assert!(
+        started.elapsed() < Duration::from_secs(30),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(!out.status.success());
+    let err = text(&out.stderr);
+    assert_eq!(
+        err.matches("status: a debug panic in the notes question")
+            .count(),
+        1,
+        "{err}"
+    );
+}

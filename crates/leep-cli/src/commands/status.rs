@@ -3,6 +3,7 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use leep_core::api::{
@@ -421,11 +422,37 @@ fn busy(e: &crate::error::CliError) -> bool {
     matches!(e.http_status(), Some(429 | 503))
 }
 
-/// What is left of a command's time for its server questions, and whether
-/// one of them ran out of it.
+/// Requests one status keeps in flight at most. Its questions go side by
+/// side, but over HTTP/1.1 each is a connection of its own, and a server
+/// near its connection cap feels every one.
+const MAX_IN_FLIGHT: usize = 4;
+
+/// What is left of a command's time for its server questions, whether one
+/// of them ran out of it, and the requests in flight: at most
+/// [`MAX_IN_FLIGHT`], and one at a time once the server said it is busy,
+/// until it answers again.
 pub(crate) struct Asking {
     until: Instant,
     late: AtomicBool,
+    flight: Mutex<Flight>,
+    turn: Condvar,
+}
+
+#[derive(Default)]
+struct Flight {
+    in_flight: usize,
+    /// Set by a busy answer, to when its wait ends; cleared by an answer.
+    busy_until: Option<Instant>,
+}
+
+/// One request's place in flight, given back when dropped.
+pub(crate) struct Slot<'a>(&'a Asking);
+
+impl Drop for Slot<'_> {
+    fn drop(&mut self) {
+        self.0.flight().in_flight -= 1;
+        self.0.turn.notify_all();
+    }
 }
 
 impl Asking {
@@ -433,6 +460,61 @@ impl Asking {
         Asking {
             until: Instant::now() + total,
             late: AtomicBool::new(false),
+            flight: Mutex::default(),
+            turn: Condvar::new(),
+        }
+    }
+
+    fn flight(&self) -> MutexGuard<'_, Flight> {
+        self.flight.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A place in flight, waited for while the limit allows: `None` when
+    /// it ran out first. After a busy answer every question waits out its
+    /// wait, one shared by all of them, and goes one at a time, so the
+    /// questions together ask a busy server about as often as one would.
+    pub(crate) fn slot(&self) -> Option<Slot<'_>> {
+        let mut f = self.flight();
+        loop {
+            let now = Instant::now();
+            if now + LEAST_ASK >= self.until {
+                return None;
+            }
+            let waiting = f.busy_until.filter(|b| *b > now);
+            let room = if f.busy_until.is_some() {
+                1
+            } else {
+                MAX_IN_FLIGHT
+            };
+            if waiting.is_none() && f.in_flight < room {
+                f.in_flight += 1;
+                return Some(Slot(self));
+            }
+            let wake = waiting.map_or(self.until, |b| b.min(self.until));
+            f = self
+                .turn
+                .wait_timeout(f, wake.saturating_duration_since(now))
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+    }
+
+    /// The server said it is busy: every question waits `wait` from now,
+    /// or longer if another busy answer said so.
+    fn busy_for(&self, wait: Duration) {
+        let mut f = self.flight();
+        let end = Instant::now() + wait;
+        f.busy_until = Some(f.busy_until.map_or(end, |b| b.max(end)));
+        drop(f);
+        self.turn.notify_all();
+    }
+
+    /// The server answered: no more waiting for it.
+    fn answered(&self) {
+        let mut f = self.flight();
+        if f.busy_until.take().is_some() {
+            drop(f);
+            self.turn.notify_all();
         }
     }
 
@@ -443,7 +525,8 @@ impl Asking {
     /// status does without it is what it did before the limit. A busy
     /// answer is asked again as `Retry-After` allows within the question's
     /// time; one that time does not allow makes the answer late too, since
-    /// it was not answered.
+    /// it was not answered. Its own `cap` counts from when it is first sent,
+    /// not while it waits for a place in flight.
     fn ask<T>(&self, cap: Duration, ask: impl FnMut(Duration) -> Result<T>) -> Option<T> {
         self.try_ask(cap, ask)?.ok()
     }
@@ -454,32 +537,45 @@ impl Asking {
         cap: Duration,
         mut ask: impl FnMut(Duration) -> Result<T>,
     ) -> Option<Result<T>> {
-        let left = self.until.saturating_duration_since(Instant::now());
-        if left < LEAST_ASK {
-            self.mark_late();
-            return None;
-        }
-        let by_limit = left <= cap;
-        let until = Instant::now() + left.min(cap);
+        let mut own_until: Option<Instant> = None;
+        let mut busy_answer = None;
         loop {
-            let r = ask(until.saturating_duration_since(Instant::now()));
-            let Err(e) = &r else {
-                return Some(r);
+            let Some(_slot) = self.slot() else {
+                self.mark_late();
+                return busy_answer.map(Err);
             };
-            if busy(e) {
+            let now = Instant::now();
+            let own = *own_until.get_or_insert_with(|| now.checked_add(cap).unwrap_or(self.until));
+            let by_limit = self.until <= own;
+            let until = own.min(self.until);
+            if now + LEAST_ASK >= until {
+                if by_limit || busy_answer.is_some() {
+                    self.mark_late();
+                }
+                return busy_answer.map(Err);
+            }
+            let e = match ask(until.saturating_duration_since(now)) {
+                Ok(v) => {
+                    self.answered();
+                    return Some(Ok(v));
+                }
+                Err(e) => e,
+            };
+            if busy(&e) {
                 let wait = e
                     .retry_after_ms()
                     .map_or(BUSY_WAIT, Duration::from_millis)
                     .max(BUSY_WAIT);
+                self.busy_for(wait);
                 if Instant::now() + wait + LEAST_ASK < until {
-                    std::thread::sleep(wait);
+                    busy_answer = Some(e);
                     continue;
                 }
                 self.mark_late();
             } else if by_limit && Instant::now() + LEAST_ASK >= until {
                 self.mark_late();
             }
-            return Some(r);
+            return Some(Err(e));
         }
     }
 
@@ -503,12 +599,17 @@ impl Asking {
 /// it does not hold, looked for in what is left of status's time
 /// ([`super::branch::LEFT_WITHIN`] at most). A look that had something to
 /// ask and found nothing as what was left of the limit ran out makes the
-/// answer late.
+/// answer late. Its requests go one after another, so it takes one place
+/// in flight for the whole look.
 fn left_behind_here(ctx: &Ctx, asking: &Asking) -> Option<super::branch::LeftFor> {
     let (target, base) = (&ctx.wc.config.target_ref, ctx.wc.state.base);
     if super::branch::left_open(ctx, target, None, base).is_empty() {
         return None;
     }
+    let Some(_slot) = asking.slot() else {
+        asking.mark_late();
+        return None;
+    };
     let within = asking.left(super::branch::LEFT_WITHIN);
     let started = Instant::now();
     let found = super::branch::left_for_within(ctx, target, None, base, 1, within);
@@ -517,6 +618,21 @@ fn left_behind_here(ctx: &Ctx, asking: &Asking) -> Option<super::branch::LeftFor
         asking.mark_late();
     }
     found
+}
+
+/// A scoped thread's result. Its panic goes on in this thread with the
+/// same payload; the panic hook printed its message where it happened.
+fn joined<T>(h: std::thread::ScopedJoinHandle<'_, T>) -> T {
+    h.join().unwrap_or_else(|p| std::panic::resume_unwind(p))
+}
+
+/// `LEEP_DEBUG_STATUS_PANIC=WHERE` panics in that thread of status, in
+/// debug builds only, so tests see that a panic neither hangs status nor
+/// loses its message.
+fn debug_panic(at: &str) {
+    if cfg!(debug_assertions) && std::env::var("LEEP_DEBUG_STATUS_PANIC").is_ok_and(|v| v == at) {
+        panic!("status: a debug panic in the {at} question");
+    }
 }
 
 /// No cap of a question's own: the command's limit alone.
@@ -603,13 +719,37 @@ fn trunk_ahead_of(
     Some(behind_by(ctx, asking, f, m))
 }
 
+/// The head of `name` and the merge base of `base` with it, counting
+/// squashes: `None` when either is not known, `Some((None, None))` when the
+/// ref does not exist.
+type Fork = (
+    Option<ChangesetId>,
+    Option<leep_core::api::MergeBaseResponse>,
+);
+
+fn fork_with(ctx: &Ctx, asking: &Asking, base: ChangesetId, name: &str) -> Option<Fork> {
+    let head = asking
+        .ask(ANY, |t| ctx.client.get_ref_once(name, t))?
+        .target;
+    let Some(h) = head else {
+        return Some((None, None));
+    };
+    let m = asking.ask(ANY, |t| ctx.client.merge_base_once(&base, &h, true, t))?;
+    Some((Some(h), Some(m)))
+}
+
 fn counts(ctx: &Ctx, asking: &Asking, base: ChangesetId) -> Counts {
     let mut out = Counts::default();
     let target = ctx.wc.config.target_ref.as_str();
-    let Some(head) = asking
-        .ask(ANY, |t| ctx.client.get_ref_once(target, t))
-        .map(|r| r.target)
-    else {
+    let trunk = target != TRUNK;
+    // The target's head and fork, and on a branch the trunk's, side by
+    // side: each is two requests, the second needing the first.
+    let (fork, trunk_fork_answer) = std::thread::scope(|s| {
+        let on_trunk = trunk.then(|| s.spawn(|| fork_with(ctx, asking, base, TRUNK)));
+        let fork = fork_with(ctx, asking, base, target);
+        (fork, on_trunk.map(joined))
+    });
+    let Some((head, target_answer)) = fork else {
         return out;
     };
     // `None`: no target; `Some(None)`: no common history. With squashes
@@ -617,34 +757,22 @@ fn counts(ctx: &Ctx, asking: &Asking, base: ChangesetId) -> Counts {
     // a second one of a criss-cross, or the branch commit a squash on the
     // target holds. All of them hold commits; an older server names none.
     let mut held: Vec<ChangesetId> = Vec::new();
-    let target_fork = match head {
-        Some(h) => match asking.ask(ANY, |t| ctx.client.merge_base_once(&base, &h, true, t)) {
-            Some(m) => {
-                held.extend(m.base.iter().chain(&m.bases));
-                Some(m.base)
-            }
-            None => return out,
-        },
+    let target_fork = match target_answer {
+        Some(m) => {
+            held.extend(m.base.iter().chain(&m.bases));
+            Some(m.base)
+        }
         None => {
             out.target_missing = true;
             None
         }
     };
-    let trunk = target != TRUNK;
-    // Asked first, as the answers below may end early: on a branch, the
-    // merge base with the trunk says whether the trunk moved on since.
-    // `None`: unknown; `Some(None)`: no common history with the trunk.
-    let trunk_answer = if trunk {
-        asking
-            .ask(ANY, |t| ctx.client.get_ref_once(TRUNK, t))
-            .and_then(|r| r.target)
-            .and_then(|m| {
-                let a = asking.ask(ANY, |t| ctx.client.merge_base_once(&base, &m, true, t))?;
-                Some((m, a))
-            })
-    } else {
-        None
-    };
+    // On a branch, the merge base with the trunk says whether the trunk
+    // moved on since. `None`: unknown; `Some(None)`: no common history with
+    // the trunk.
+    let trunk_answer = trunk_fork_answer
+        .flatten()
+        .and_then(|(m, a)| Some((m?, a?)));
     if let Some((m, a)) = &trunk_answer {
         out.trunk_ahead = trunk_ahead_of(ctx, asking, base, *m, a);
     }
@@ -839,45 +967,63 @@ pub fn run(ctx: &Ctx) -> Result<i32> {
     // The session's notices (ADR 0096), shown on stderr after the command;
     // best effort, like `relation`: status works offline.
     let st = status(&ctx.wc)?;
-    // All the server questions below share one limit.
+    let bisect = crate::bisect::BisectState::load(&ctx.wc.root)?;
+    let marked = crate::private::marked_root(&ctx.wc.root);
+    let private = marked.as_deref().and_then(crate::private::Private::load);
+    // Asks the server only when something was left behind for the target,
+    // and not while a merge, pick, restack, land resolution or bisect is
+    // open: `leep merge` would refuse then.
+    let busy = bisect.is_some() || ctx.refuse_in_progress().is_err();
+    // All the server questions below share one limit, and go side by side
+    // (at most [`MAX_IN_FLIGHT`] requests at once). Each answer is kept
+    // apart and the output made from all of them once they are in, so it
+    // is the same whatever order they come in.
     let asking = Asking::within(status_within());
-    if ctx.client.session().is_some() {
-        let _ = asking.ask(NOTICE_TIMEOUT, |t| ctx.client.notices_within(t));
-    }
+    let (counts, renames, notes) = std::thread::scope(|s| {
+        let notices = ctx.client.session().is_some().then(|| {
+            s.spawn(|| {
+                let _ = asking.ask(NOTICE_TIMEOUT, |t| ctx.client.notices_within(t));
+            })
+        });
+        let renames = s.spawn(|| renames_within(ctx, &asking, &st));
+        let notes = s.spawn(|| {
+            debug_panic("notes");
+            changed_notes(ctx, &asking, &st, marked.is_some())
+        });
+        let counts = ctx
+            .wc
+            .state
+            .base
+            .map(|b| counts(ctx, &asking, b))
+            .unwrap_or_default();
+        notices.map(joined);
+        (counts, joined(renames), joined(notes))
+    });
+    // These read what the answers above said of the server (its features),
+    // as they did when they were asked after them.
+    let (overlaps, outside, left_here) = std::thread::scope(|s| {
+        let overlaps = s.spawn(|| review_overlaps(ctx, &asking));
+        let left_here = s.spawn(|| (!busy).then(|| left_behind_here(ctx, &asking)).flatten());
+        let outside = untracked_outside_within(
+            ctx,
+            Some(&asking),
+            if ctx.json { OUTSIDE_JSON } else { OUTSIDE_TEXT },
+        );
+        (joined(overlaps), outside, joined(left_here))
+    });
+    let outside = (!outside.is_empty()).then_some(outside);
     let Counts {
         rel,
         not_on_trunk: own,
         own: ahead_own,
         target_missing,
         trunk_ahead,
-    } = ctx
-        .wc
-        .state
-        .base
-        .map(|b| counts(ctx, &asking, b))
-        .unwrap_or_default();
+    } = counts;
     let ahead = match rel {
         Some(Relation::Ahead(n) | Relation::Diverged { ahead: n, .. }) => Some(n),
         _ => None,
     };
     let stashes = ctx.wc.state.stashes.len();
-    let renames = renames_within(ctx, &asking, &st);
-    let bisect = crate::bisect::BisectState::load(&ctx.wc.root)?;
-    let marked = crate::private::marked_root(&ctx.wc.root);
-    let private = marked.as_deref().and_then(crate::private::Private::load);
-    let notes = changed_notes(ctx, &asking, &st, marked.is_some());
-    let overlaps = review_overlaps(ctx, &asking);
-    let outside = untracked_outside_within(
-        ctx,
-        Some(&asking),
-        if ctx.json { OUTSIDE_JSON } else { OUTSIDE_TEXT },
-    );
-    let outside = (!outside.is_empty()).then_some(outside);
-    // Asks the server only when something was left behind for the target,
-    // and not while a merge, pick, restack, land resolution or bisect is
-    // open: `leep merge` would refuse then.
-    let busy = bisect.is_some() || ctx.refuse_in_progress().is_err();
-    let left_here = (!busy).then(|| left_behind_here(ctx, &asking)).flatten();
     if ctx.json {
         print_json(&Report {
             base: ctx.wc.state.base.map(|b| b.to_string()),

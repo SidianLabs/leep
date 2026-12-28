@@ -316,6 +316,12 @@ pub struct Data {
     /// Faults for one blob's `GET`, one per request in order; once they
     /// are used up, [`Data::blob_fault`] applies.
     pub blob_faults: HashMap<Hash, std::collections::VecDeque<BlobFault>>,
+    /// Requests being answered now, and the most there were at once.
+    pub in_flight: usize,
+    pub max_in_flight: usize,
+    /// Each request whose path and query contain the first string is held
+    /// this long before it is answered: the first match only.
+    pub held: Vec<(String, std::time::Duration)>,
     /// This many more reads (`GET`s) are answered 429, with
     /// [`Data::busy_retry_after`] as `Retry-After`, like a busy server.
     pub busy_reads: usize,
@@ -647,13 +653,25 @@ async fn log_request(
         .get("authorization")
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
-    {
+    let uri = req.uri().to_string();
+    let hold = {
         let mut d = s.lock().unwrap();
         d.requests.push(line);
         d.authorizations.push(auth);
         d.gate_headers.push(req.headers().contains_key(GATE_HEADER));
+        d.in_flight += 1;
+        d.max_in_flight = d.max_in_flight.max(d.in_flight);
+        d.held
+            .iter()
+            .find(|(k, _)| uri.contains(k.as_str()))
+            .map(|(_, t)| *t)
+    };
+    if let Some(t) = hold {
+        tokio::time::sleep(t).await;
     }
-    next.run(req).await
+    let resp = next.run(req).await;
+    s.lock().unwrap().in_flight -= 1;
+    resp
 }
 
 /// The token the auth gate answers "token expired" for.
