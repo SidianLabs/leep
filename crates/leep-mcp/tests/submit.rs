@@ -41,6 +41,9 @@ enum Way {
     /// The server does all of it and says that the land failed after the
     /// changeset was stored, with this status and code.
     LandFailed(StatusCode, &'static str),
+    /// The server does all of it and its answer comes without the land's,
+    /// and without saying that a notice stopped it.
+    LandDropped,
 }
 
 struct Net {
@@ -212,6 +215,15 @@ async fn between(State(net): State<Shared>, req: Request, next: Next) -> Respons
             .await;
             *r.status_mut() = status;
             r
+        }
+        Way::LandDropped if submit => {
+            let done = next.run(req).await;
+            assert_eq!(done.status(), StatusCode::OK);
+            changed(done, |mut v| {
+                v.as_object_mut().unwrap().remove("land");
+                v
+            })
+            .await
         }
         Way::Refused(s) if submit => (s, "not here").into_response(),
         Way::TooLarge if submit => refused_at_the_door(StatusCode::PAYLOAD_TOO_LARGE),
@@ -502,8 +514,8 @@ const DOOR: [StatusCode; 4] = [
     StatusCode::SERVICE_UNAVAILABLE,
 ];
 
-/// The submit landed, but its answer was lost or said that the land failed,
-/// and the land sent after it is refused before the server looks at it. The
+/// The submit landed, but its answer was lost, left the land out or said
+/// that the land failed, and the land sent after it is refused before the server looks at it. The
 /// ref's log answers the call when it can be read. When it cannot, the call
 /// never says that nothing was done: that would have the agent make the
 /// change again and land it twice.
@@ -517,7 +529,7 @@ fn a_refused_land_after_a_lost_one_says_it_may_have_applied() {
         (StatusCode::CONFLICT, "cas_lost"),
     ];
     let ways = failed.map(|(status, code)| Way::LandFailed(status, code));
-    for way in [Way::AnswerLost].into_iter().chain(ways) {
+    for way in [Way::AnswerLost, Way::LandDropped].into_iter().chain(ways) {
         // The log's first page holds what one way lands.
         let (s, net) = rig();
         let mut lands = 1;

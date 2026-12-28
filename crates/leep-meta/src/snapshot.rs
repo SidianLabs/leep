@@ -490,7 +490,14 @@ pub struct ImportInfo {
 /// A scratch copy of a snapshot file that is deleted when dropped, so the
 /// original is never opened for writing (the media may be read-only, and
 /// opening would change the file the manifest hashed).
-pub(crate) struct Scratch(pub(crate) PathBuf);
+pub(crate) struct Scratch(PathBuf);
+
+impl Scratch {
+    /// The copy. Its folder is removed with the guard.
+    pub(crate) fn path(&self) -> &Path {
+        &self.0
+    }
+}
 
 impl Drop for Scratch {
     fn drop(&mut self) {
@@ -548,7 +555,7 @@ pub struct OpenedSnapshot {
 
 pub async fn open_snapshot(file: &Path) -> Result<OpenedSnapshot> {
     let scratch = scratch_copy(file)?;
-    let url = sqlite_file_url(&scratch.0, false);
+    let url = sqlite_file_url(scratch.path(), false);
     SqliteMetaStore::connect_with(&url, SchemaMode::Migrate)
         .await
         .map_err(|e| match e {
@@ -1027,7 +1034,9 @@ impl Sink for SqliteSink {
     }
 
     async fn set_ref_log_last_seq(&mut self, seq: i64) -> Result<()> {
-        let n = sqlx::query("UPDATE sqlite_sequence SET seq = ? WHERE name = 'ref_log'")
+        // Never lowered, as on PostgreSQL: a forced restore over a store with
+        // a longer log would give out that store's sequence numbers again.
+        let n = sqlx::query("UPDATE sqlite_sequence SET seq = MAX(seq, ?) WHERE name = 'ref_log'")
             .bind(seq)
             .execute(&mut *self.0)
             .await
