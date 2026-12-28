@@ -643,9 +643,22 @@ a note says so.
 `leep switch -c NAME` creates the branch at the working copy's base and
 moves no file, so uncommitted changes come along, as in git; stderr says how
 many. The same holds for `leep switch -c NAME REV` when `REV` is the base.
-Any other switch needs a clean working copy (exit 1), because it would
-overwrite them: `leep commit` or `leep stash` first. No branch is created
-when a switch is refused.
+Any other switch goes on when no uncommitted change is on a path it writes or
+removes, as git does: those changes stay as they are, and the switch line
+says how many (`kept_paths` in `--json`). A change on a path it writes or
+removes (an edit, a deleted file, either end of a rename), an untracked or
+ignored file where it puts a file, a folder where it puts a file and a file
+where it needs a folder stop it before its first write (exit 1), naming
+them: `leep commit` or `leep stash` first. Where the disk folds case,
+another spelling of such a path counts as the path. A file changed after
+the switch looked at it and before its write stops the switch there, with
+the file as you left it (the switch is then cut off, and `leep switch REF`
+finishes it once the file is dealt with). In a sparse copy the switch never
+writes outside the prefixes, so a file there on disk stays as it is.
+`leep switch -c NAME REV` looks for uncommitted changes the move would
+overwrite before it creates the branch, so that refusal leaves no branch
+behind; something in the way of a file is found after, and the error then
+says the branch was created and how to delete it.
 
 The git commands `fetch`, `pull`, `push`, `clone` and `add` do not exist;
 each prints what to run instead (exit 2). There is nothing to fetch: refs
