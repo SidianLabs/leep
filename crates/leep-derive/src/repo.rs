@@ -756,9 +756,10 @@ impl<V> SizedMaps<V> {
             self.old = std::mem::take(&mut self.new);
             self.old_bytes = std::mem::take(&mut self.new_bytes);
         }
-        if self.new.insert(hash, (value, size)).is_none() {
-            self.new_bytes += size;
-        }
+        // A key inserted again (two readers that missed it) may bring
+        // another charge: a vector is charged by its capacity.
+        let was = self.new.insert(hash, (value, size)).map_or(0, |(_, s)| s);
+        self.new_bytes = self.new_bytes.saturating_sub(was) + size;
     }
 }
 
@@ -2501,6 +2502,30 @@ mod tests {
         let mut b = [0u8; 32];
         b[..8].copy_from_slice(&(n as u64).to_le_bytes());
         ChangesetId(Hash(b))
+    }
+
+    #[test]
+    fn a_key_inserted_again_counts_its_new_charge() {
+        let c = SizedCache::<Vec<u8>, { 1 << 20 }>::default();
+        let h = id(1).0;
+        let small = Arc::new(Vec::with_capacity(10));
+        let large = Arc::new(Vec::with_capacity(1000));
+        c.insert(h, small.clone());
+        assert_eq!(c.usage("t").bytes, cache_cost::charge(&*small));
+        c.insert(h, large.clone());
+        assert_eq!(c.usage("t").bytes, cache_cost::charge(&*large));
+        c.insert(h, small.clone());
+        assert_eq!(c.usage("t").bytes, cache_cost::charge(&*small));
+        c.remove(&h);
+        assert_eq!(
+            c.usage("t"),
+            CacheUsage {
+                cache: "t",
+                bytes: 0,
+                entries: 0,
+                limit_bytes: 1 << 20
+            }
+        );
     }
 
     #[test]

@@ -6,7 +6,7 @@
   pack cache held more than they said: in 20,000 lands of small changes the
   blob, pack and path-history caches were 1.4 to 1.7 times their gauges.
   Each entry is now charged what it keeps, within about 20% of malloc's own
-  count. The limits are the same numbers, so a full cache holds fewer small
+  count (glibc on Linux). The limits are the same numbers, so a full cache holds fewer small
   entries.
 - **Changed.** `leep_derive_cache_bytes` has a `cache="unstored-tree-origins"`
   series, an estimate for the origin and depth maps of unstored trees

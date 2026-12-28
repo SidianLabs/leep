@@ -143,8 +143,11 @@ impl HeapSize for NodeRef {
     }
 }
 
-/// Bytes the cache copied, so they own their buffer, and the shared header
-/// a `Bytes` made from a vector allocates when it is first cloned.
+/// Charged for their length: tree views and segment data keep a whole blob
+/// as a store answered it, never a slice of a larger buffer (the file store
+/// reads each object into its own, packs decode each into its own, the
+/// blob and pack caches copy). Plus the shared header a `Bytes` made from a
+/// vector allocates when it is first cloned.
 impl HeapSize for Bytes {
     fn heap_bytes(&self) -> usize {
         heap(self.len()) + heap(24)
@@ -181,10 +184,25 @@ impl HeapSize for crate::derived::history_pack::RawNode {
         match self {
             RawNode::Ready(n) => n.heap_bytes(),
             RawNode::Patch { over, .. } => {
-                heap(std::mem::size_of_val(over.as_slice()))
-                    + over.iter().map(|(_, e)| e.heap_bytes()).sum::<usize>()
+                over.heap_bytes()
+                    + over
+                        .iter()
+                        .map(|(s, e)| s.heap_bytes() + e.heap_bytes())
+                        .sum::<usize>()
             }
-            RawNode::SplitPatch { refs, .. } => heap(std::mem::size_of_val(refs.as_slice())),
+            RawNode::SplitPatch { refs, .. } => {
+                refs.heap_bytes() + refs.iter().map(|(s, _)| s.heap_bytes()).sum::<usize>()
+            }
+        }
+    }
+}
+
+impl HeapSize for crate::derived::history_pack::Slot {
+    fn heap_bytes(&self) -> usize {
+        use crate::derived::history_pack::Slot;
+        match self {
+            Slot::Pos(_) => 0,
+            Slot::Name(name) => heap(name.capacity()),
         }
     }
 }
@@ -198,5 +216,34 @@ impl HeapSize for crate::derived::FilterRow {
                 .map(|l| l.fps.heap_bytes())
                 .sum::<usize>()
             + heap_of::<Option<(u64, leep_core::ChangesetId)>>(self.stops.len())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::derived::history_pack::{RawNode, Slot};
+    use crate::derived::NodeRef;
+
+    #[test]
+    fn a_split_patch_counts_the_names_it_owns_and_its_spare_room() {
+        let base = NodeRef {
+            cs: leep_core::ChangesetId(leep_core::Hash([1; 32])),
+            part: 0,
+            idx: 0,
+        };
+        let by_pos = RawNode::SplitPatch {
+            base,
+            refs: vec![(Slot::Pos(3), None)],
+        };
+        let by_name = RawNode::SplitPatch {
+            base,
+            refs: vec![(Slot::Name("n".repeat(100)), None)],
+        };
+        assert_eq!(by_name.heap_bytes(), by_pos.heap_bytes() + heap(100));
+        let mut refs = Vec::with_capacity(8);
+        refs.push((Slot::Pos(3), None));
+        let roomy = RawNode::SplitPatch { base, refs };
+        assert_eq!(roomy.heap_bytes(), heap_of::<(Slot, Option<NodeRef>)>(8));
     }
 }
