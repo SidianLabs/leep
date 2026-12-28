@@ -420,18 +420,33 @@ fn run(
         }
         // Edits since a cut-off run of files the move leaves as the base has
         // them: never written, so they stay as the user left them.
+        // Only a path that is no file the move removes or writes: where the
+        // disk folds case, `read.txt` is the `Read.txt` it removes.
         let mut kept: HashSet<String> = HashSet::new();
         if !force {
+            let up_to_date = |p: &str, t: &FileInfo| {
+                ctx.wc
+                    .state
+                    .files
+                    .get(p)
+                    .is_some_and(|f| f.content == t.content && f.kind == t.kind)
+            };
+            let touched = SameFile::new(
+                stale.iter().map(String::as_str).chain(
+                    listing
+                        .iter()
+                        .filter(|(p, t)| !up_to_date(p, t))
+                        .map(|(p, _)| p.as_str()),
+                ),
+                status::folds_case(&ctx.wc.root),
+            );
             kept = entries
                 .iter()
                 .filter(|e| {
-                    listing.get(&e.path).is_some_and(|t| {
-                        ctx.wc
-                            .state
-                            .files
-                            .get(&e.path)
-                            .is_some_and(|f| f.content == t.content && f.kind == t.kind)
-                    })
+                    listing.get(&e.path).is_some_and(|t| up_to_date(&e.path, t))
+                        && !gone.contains_key(&e.path)
+                        && !respelled_as.contains(e.path.as_str())
+                        && !touched.touches(&e.path)
                 })
                 .map(|e| e.path.clone())
                 .collect();
@@ -1175,6 +1190,63 @@ impl<'a> Folded<'a> {
             None if self.records.contains(&key) => Spelling::Theirs,
             None => Spelling::Own,
         }
+    }
+}
+
+/// The paths a move removes or writes, for telling whether another path
+/// is, on this disk, one of their files: where the disk folds case, a
+/// path spelled otherwise that folds the same, or one under a folder of
+/// theirs spelled otherwise (`dir/b.txt` beside `Dir/a.txt`).
+struct SameFile {
+    folds: bool,
+    /// Each folded path with its spellings.
+    paths: HashMap<String, HashSet<String>>,
+    /// Each folded folder with its spellings.
+    folders: HashMap<String, HashSet<String>>,
+}
+
+impl SameFile {
+    fn new<'a>(touched: impl Iterator<Item = &'a str>, folds: bool) -> SameFile {
+        let mut out = SameFile {
+            folds,
+            paths: HashMap::new(),
+            folders: HashMap::new(),
+        };
+        if !folds {
+            return out;
+        }
+        for p in touched {
+            out.paths
+                .entry(p.to_lowercase())
+                .or_default()
+                .insert(p.to_string());
+            for (i, _) in p.match_indices('/') {
+                let f = &p[..i];
+                out.folders
+                    .entry(f.to_lowercase())
+                    .or_default()
+                    .insert(f.to_string());
+            }
+        }
+        out
+    }
+
+    /// Whether `p` is a file the move touches under another spelling, or
+    /// lies in a folder of one spelled otherwise.
+    fn touches(&self, p: &str) -> bool {
+        if !self.folds {
+            return false;
+        }
+        let other = |m: &HashMap<String, HashSet<String>>, q: &str| {
+            m.get(&q.to_lowercase())
+                .is_some_and(|s| s.iter().any(|x| x != q))
+        };
+        other(&self.paths, p)
+            || other(&self.folders, p)
+            || p.match_indices('/').any(|(i, _)| {
+                let f = &p[..i];
+                other(&self.folders, f) || other(&self.paths, f)
+            })
     }
 }
 
@@ -3944,5 +4016,38 @@ mod tests {
         assert!(e.to_string().contains("is a link"), "{e}");
         assert!(!abs.exists());
         assert_eq!(fs::read_dir(&other).unwrap().count(), 0);
+    }
+
+    /// Where the disk folds case, a path is one the move touches when it
+    /// or a folder of it folds as a removed or written path spelled
+    /// otherwise; elsewhere spellings are files apart. Runs on any disk:
+    /// the folding is given, not looked up.
+    #[test]
+    fn a_path_spelled_otherwise_is_the_file_the_move_touches() {
+        let touched = ["Read.txt", "Dir/a.txt", "src/x.rs"];
+        let folding = SameFile::new(touched.into_iter(), true);
+        for p in [
+            "read.txt",
+            "READ.TXT",
+            "dir/a.txt",
+            "dir/b.txt",
+            "DIR/sub/c.txt",
+            "Src/y.rs",
+        ] {
+            assert!(folding.touches(p), "{p}");
+        }
+        for p in [
+            "Read.txt",
+            "Dir/a.txt",
+            "Dir/b.txt",
+            "src/y.rs",
+            "other.txt",
+            "dirt/a.txt",
+        ] {
+            assert!(!folding.touches(p), "{p}");
+        }
+        let apart = SameFile::new(touched.into_iter(), false);
+        assert!(!apart.touches("read.txt"));
+        assert!(!apart.touches("dir/b.txt"));
     }
 }
