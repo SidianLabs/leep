@@ -125,8 +125,9 @@ paths): look the id up in the log.
 Metrics are off by default. Start the server with `--metrics-listen <ADDR>`
 (env `LEEP_METRICS_LISTEN`), for example `127.0.0.1:9187`, and scrape
 `GET /metrics` (Prometheus text format). The listener is separate from the
-API port, needs no token and serves nothing else, so bind it to a private
-interface or network and never publish it through the API's reverse proxy.
+API port, needs no token and serves nothing else but the health checks
+([Probes](DEPLOY.md#probes)), so bind it to a private interface or network
+and never publish it through the API's reverse proxy.
 Its labels include token names (the `token` label of
 `leep_requests_limited_total`, `leep_requests_in_flight` and
 `leep_token_expired_requests_total`), which tell a reader who uses the
