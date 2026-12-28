@@ -263,7 +263,9 @@
 //! page resolved, so later pages read the same tree if the ref moves. A log
 //! page with filters can be empty and still carry `next`; only a missing
 //! `next` means the end. Clients that never send `after` see no change except
-//! the extra field.
+//! the extra field. Each `/v1/diff` page with `renames=true` detects renames
+//! over the whole diff again, so it costs about what the whole diff does; ask
+//! without `limit` when you want renames.
 //!
 //! # Ref log
 //!
