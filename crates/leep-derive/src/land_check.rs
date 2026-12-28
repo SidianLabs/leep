@@ -18,7 +18,7 @@ use leep_core::{Changeset, ChangesetId, Error, LandId, LandKey, Result};
 
 use crate::land::{land_target_ok, Checked, OneLand, Step, REPLAY_BUDGET};
 use crate::land_stage::Staging;
-use crate::{LandFacts, Repo, Submitted};
+use crate::{LandFacts, Repo};
 
 tokio::task_local! {
     /// Set while a land check runs: the metrics of lands count lands only.
@@ -280,7 +280,7 @@ impl LandCheck {
             None => Ok(HashMap::new()),
         };
         match staged.get_changeset(cs).await {
-            Ok(c) => facts.submitted = Some(Submitted::of(cs, c)),
+            Ok(c) => facts.session = Some(crate::sessions::session_named(c)),
             // A keyed land whose original was swept is answered from its
             // record alone, as a land is (ADR 0059 section 5).
             Err(Error::NotFound(_)) if recorded.as_ref().is_ok_and(|r| !r.is_empty()) => {}

@@ -469,11 +469,8 @@ pub(crate) async fn land_answer(
             Some(k) => Some(k),
             // The land read the changeset already, unless its answer came
             // from a land id's record.
-            None => match &facts.submitted {
-                Some(cs) => cs
-                    .extra
-                    .get(leep_core::changeset::EXTRA_AGENT_SESSION)
-                    .cloned(),
+            None => match &facts.session {
+                Some(key) => key.clone(),
                 None => repo.get_changeset(submitted).await.ok().and_then(|cs| {
                     cs.extra
                         .get(leep_core::changeset::EXTRA_AGENT_SESSION)
@@ -524,14 +521,10 @@ pub(crate) fn after_land(
     let facts = Arc::new(facts);
     // A changeset the land read that names no session ends none, so no task
     // (and no hook permit) is taken to find that out.
-    let no_session = facts.submitted.as_ref().is_some_and(|cs| {
-        !cs.extra
-            .contains_key(leep_core::changeset::EXTRA_AGENT_SESSION)
-    });
-    if !no_session {
+    if facts.session != Some(None) {
         let read = facts.clone();
         spawn_hook("landed", async move {
-            r.note_landed_with(submitted, landed, who.as_deref(), read.submitted.as_ref())
+            r.note_landed_with(submitted, landed, who.as_deref(), read.session.clone())
                 .await
         });
     }
@@ -748,11 +741,6 @@ mod tests {
             changes: BTreeMap::new(),
             extra: BTreeMap::new(),
         };
-        let mut named = plain.clone();
-        named.extra.insert(
-            leep_core::changeset::EXTRA_AGENT_SESSION.into(),
-            "s-1".into(),
-        );
         let id = plain.id();
         let resp = LandResponse::Landed {
             landed: id,
@@ -760,12 +748,9 @@ mod tests {
             attempts: 1,
         };
         let tasks = tokio::runtime::Handle::current().metrics();
-        for (submitted, hooks) in [(Some(plain), 1), (Some(named), 2), (None, 2)] {
+        for (session, hooks) in [(Some(None), 1), (Some(Some("s-1".into())), 2), (None, 2)] {
             let facts = leep_derive::LandFacts {
-                submitted: submitted.map(|c| leep_derive::Submitted {
-                    id: c.id(),
-                    extra: c.extra,
-                }),
+                session,
                 ..Default::default()
             };
             // This runtime has one thread, so the hooks cannot end before

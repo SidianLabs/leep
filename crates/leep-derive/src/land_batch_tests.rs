@@ -2062,8 +2062,8 @@ async fn each_land_of_a_batch_names_the_head_its_own_move_started_from() {
     assert_eq!(got[1].1.before, Some(Some(got[0].0)));
     assert_eq!(got[2].1.before, Some(Some(got[1].0)));
     assert_eq!(got[3].1.before, None, "already landed: no move");
-    for (i, (_, facts)) in got.iter().enumerate() {
-        assert_eq!(facts.submitted.as_ref().map(|c| c.id), Some(order[i]));
+    for (_, facts) in &got {
+        assert_eq!(facts.session, Some(None), "read, and names no session");
     }
     // Each head named is where the ref log says that move started.
     let log = r.meta().ref_log(Some("main"), None, 100).await.unwrap();
