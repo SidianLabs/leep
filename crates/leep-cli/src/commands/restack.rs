@@ -944,6 +944,7 @@ fn stop(
         // `overlay::apply` records every path it writes before the first.
         wrote: None,
         wrote_kinds: Default::default(),
+        kept_aside: Vec::new(),
         temp: None,
     }));
     // The journal is saved and the copy checked out: `leep restack` again

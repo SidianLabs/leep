@@ -254,6 +254,12 @@ pub struct MergeState {
     /// (a state from a leep before it) is told by its content alone.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub wrote_kinds: BTreeMap<String, FileKind>,
+    /// Uncommitted changes the merge went on with, on paths it does not
+    /// write, recorded before its first write: the commit that ends the
+    /// merge leaves them out, and they stay uncommitted (ADR 0019). An
+    /// older leep ignores the field and would commit them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kept_aside: Vec<String>,
 }
 
 /// A cherry-pick or revert that stopped on conflicts. The next `leep commit`
@@ -274,6 +280,9 @@ pub struct PickState {
     /// See [`MergeState::wrote_kinds`].
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub wrote_kinds: BTreeMap<String, FileKind>,
+    /// See [`MergeState::kept_aside`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kept_aside: Vec<String>,
     /// For a revert, the inverse changeset it rebased: the commit in a
     /// sparse working copy asks the server about it again (ADR 0145).
     /// Absent from a file an older leep wrote; the commit then makes an
@@ -408,6 +417,7 @@ impl State {
                 m.wrote.iter().flat_map(|w| w.keys()),
             )?;
             each(F, "merge_in_progress.wrote_kinds", m.wrote_kinds.keys())?;
+            each(F, "merge_in_progress.kept_aside", &m.kept_aside)?;
         }
         if let Some(p) = &self.pick_in_progress {
             each(F, "pick_in_progress.added", &p.added)?;
@@ -417,6 +427,7 @@ impl State {
                 p.wrote.iter().flat_map(|w| w.keys()),
             )?;
             each(F, "pick_in_progress.wrote_kinds", p.wrote_kinds.keys())?;
+            each(F, "pick_in_progress.kept_aside", &p.kept_aside)?;
         }
         if let Some(o) = &self.overlaying {
             each(F, "overlaying.paths", &o.paths)?;
@@ -434,6 +445,16 @@ impl State {
     }
 
     /// Whether a merge, pick, revert or land resolution waits for its commit.
+    /// The uncommitted changes the merge, pick or revert in progress went
+    /// on with, which the commit that ends it leaves out.
+    pub fn kept_aside(&self) -> &[String] {
+        match (&self.merge_in_progress, &self.pick_in_progress) {
+            (Some(m), _) => &m.kept_aside,
+            (None, Some(p)) => &p.kept_aside,
+            (None, None) => &[],
+        }
+    }
+
     pub fn open_op(&self) -> bool {
         self.merge_in_progress.is_some()
             || self.pick_in_progress.is_some()
@@ -1360,6 +1381,7 @@ mod tests {
             added: vec!["src/new.rs".into()],
             wrote: None,
             wrote_kinds: Default::default(),
+            kept_aside: Vec::new(),
         });
         wc.state.pick_in_progress = Some(PickState {
             from: ChangesetId(Hash::of_blob(b"from")),
@@ -1368,6 +1390,7 @@ mod tests {
             added: vec![],
             wrote: None,
             wrote_kinds: Default::default(),
+            kept_aside: Vec::new(),
             temp: None,
         });
         wc.save_state().unwrap();

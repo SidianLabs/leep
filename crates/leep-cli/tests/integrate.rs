@@ -1337,7 +1337,7 @@ fn revert_refuses_merges_foreign_changesets_and_empty_ones() {
 // ---- all of them ----
 
 #[test]
-fn every_command_needs_a_clean_working_copy_and_asks_the_server_nothing() {
+fn rebase_needs_a_clean_working_copy_and_asks_the_server_nothing() {
     let mut env = Env::new();
     let cs1 = seed_two(&env);
     env.mock
@@ -1345,21 +1345,53 @@ fn every_command_needs_a_clean_working_copy_and_asks_the_server_nothing() {
     let mut ctx = env.wc();
     write(&ctx, "a.txt", "dirty\n");
     let before = ctx.wc.state.clone();
-
-    let mut errors = vec![
-        merge::run(&mut ctx, &merge_args("feature")).unwrap_err(),
-        rebase::run(&mut ctx, &rebase_args(Some("feature"))).unwrap_err(),
-        pick::cherry_pick(&mut ctx, &pick_args("feature")).unwrap_err(),
-        pick::revert(&mut ctx, &revert_args("@")).unwrap_err(),
-    ];
-    for e in errors.drain(..) {
-        assert!(user_err(e).contains("uncommitted changes"));
-    }
+    let e = rebase::run(&mut ctx, &rebase_args(Some("feature"))).unwrap_err();
+    assert!(user_err(e).contains("uncommitted changes"));
     assert_eq!(ctx.wc.state, before);
     assert_eq!(read(&ctx, "a.txt"), "dirty\n");
     let d = env.mock.data.lock().unwrap();
     assert!(d.merges.is_empty() && d.rebases.is_empty());
     assert_eq!(d.changesets.len(), 2, "no changeset was created");
+}
+
+/// Merge, cherry-pick and revert look at uncommitted changes once the
+/// server has said what they write (ADR 0019): one on such a path refuses
+/// them, naming it, and nothing is written or recorded.
+#[test]
+fn merge_pick_and_revert_refuse_a_change_on_a_path_they_write() {
+    let mut env = Env::new();
+    let cs1 = seed_two(&env);
+    env.mock
+        .seed_as("feature", "add c", Some(cs1), &[("c.txt", "c\n", REG)], &[]);
+    let mut ctx = env.wc();
+    write(&ctx, "a.txt", "dirty\n");
+    write(&ctx, "c.txt", "mine\n");
+    let before = ctx.wc.state.clone();
+
+    // feature adds c.txt; reverting the base removes a.txt and b.txt.
+    let refusals = [
+        (
+            merge::run(&mut ctx, &merge_args("feature")).unwrap_err(),
+            "c.txt",
+        ),
+        (
+            pick::cherry_pick(&mut ctx, &pick_args("feature")).unwrap_err(),
+            "c.txt",
+        ),
+        (
+            pick::revert(&mut ctx, &revert_args("@")).unwrap_err(),
+            "a.txt",
+        ),
+    ];
+    for (e, path) in refusals {
+        let m = user_err(e);
+        assert!(m.contains("uncommitted changes"), "{m}");
+        assert!(m.contains(path), "{m}");
+        assert!(m.contains("nothing was written"), "{m}");
+    }
+    assert_eq!(ctx.wc.state, before);
+    assert_eq!(read(&ctx, "a.txt"), "dirty\n");
+    assert_eq!(read(&ctx, "c.txt"), "mine\n");
 }
 
 #[test]

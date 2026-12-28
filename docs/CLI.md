@@ -2586,8 +2586,9 @@ nothing reaches it and drops it when something does.
 `NAME` does not hold it, so switching back after the note does not lose it
 without a word. The note names the newest such commit with its subject,
 when it was left, how many more there are (`leep branch --left` lists
-them), and `leep merge ID` to bring it back. The merge works from `NAME`
-with a clean working copy, and fast-forwards when `NAME` has not moved.
+them), and `leep merge ID` to bring it back. The merge works from `NAME`,
+keeps uncommitted changes on paths it does not write, and fast-forwards when
+`NAME` has not moved.
 `leep status` on `NAME` prints the same in one line, ending in "after
 committing" when the working copy has changes, and leaves it out while a
 merge, pick, restack, land resolution or bisect is open. `--json` adds
@@ -3179,6 +3180,30 @@ is a straight line of up to 200 changesets, how many leave the ref.
 ref only moves
 forward, so there undo of a land is refused and says to revert instead
 (ADR 0018).
+
+## Uncommitted changes and a merge, cherry-pick or revert
+
+`leep merge`, `leep cherry-pick` and `leep revert` go on with uncommitted
+changes on paths they do not write, and leave them as they are. Once the
+server has answered, the paths the operation writes or removes are known.
+A change on one of them refuses it before anything is written (exit 1),
+naming them: an edit, a deleted file, an untracked file where it puts one,
+a folder where it puts a file, a file where it needs a folder, and, where
+the disk folds case, another spelling of such a path. `leep commit` or
+`leep stash` first. Anything in progress or conflicted still refuses it,
+as before. stderr names the changes it goes on with: `Kept 2 uncommitted
+changes the merge does not touch, as they are: ...` (`kept_aside` in
+`--json`). A clean merge, cherry-pick or revert is made by the server from
+the two sides, so its commit never holds them. One that stops on
+conflicts records them (`kept_aside` in `.leep/state.json`), `leep status`
+names them (`left out of the merge: ...`, `kept_aside` in `--json`), and
+the commit that ends it leaves them out, also when you changed them again
+meanwhile, and says so: `Left out of this commit, as they were uncommitted
+when the merge started: ...` (`left_out_paths` in `--json`). They stay
+uncommitted; `leep commit` right after records them. `leep commit PATH`
+naming only such changes is refused with that advice. `--abort` keeps them
+and does not call them discarded. A commit made by a leep older than this
+one to end such an operation takes those changes in.
 
 ## Giving up a merge, cherry-pick or revert
 
