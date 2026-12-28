@@ -175,7 +175,10 @@ pub fn run(ctx: &mut Ctx, args: &LandArgs) -> Result<i32> {
             landed,
             rebased: true,
             ..
-        } if !dirty => materialize(ctx, *landed, false).map(|_| ()),
+        } if !dirty => {
+            crate::materialize::run_for("land", None);
+            materialize(ctx, *landed, false).map(|_| ())
+        }
         _ => Ok(()),
     };
     // The stack members the server says it left out, exactly those, so a

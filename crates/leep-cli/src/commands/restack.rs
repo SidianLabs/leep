@@ -1512,6 +1512,7 @@ fn abort(ctx: &mut Ctx, discard_unkept: bool) -> Result<i32> {
                 target_ref: j.name.clone(),
                 timestamp: crate::snapshot::now_secs(),
                 held: false,
+                unsettled: false,
             },
         );
         list.truncate(MAX_LEFT_BEHIND);
@@ -1551,6 +1552,7 @@ fn abort(ctx: &mut Ctx, discard_unkept: bool) -> Result<i32> {
     // wrote and removed is in the record now, so it runs again as the first.
     if st.materializing == Some(j.branch_tip) {
         st.materializing = None;
+        st.materializing_for = None;
     }
     st.overlaying = None;
     st.pick_in_progress = None;

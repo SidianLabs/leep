@@ -612,20 +612,25 @@ fn a_kill_while_writing_leaves_commands_refusing_until_a_checkout() {
         ok(&b.run(&["checkout", "--force", "main"]));
         fs::remove_dir_all(b.path("z")).unwrap();
     }
-    for args in [&["commit", "-m", "x"][..], &["status"]] {
-        let out = b.run(args);
-        let err = text(&out.stderr);
-        assert!(!out.status.success(), "{args:?}: {out:?}");
-        assert!(
-            err.contains("cut off while writing a.txt"),
-            "{args:?}: {err}"
-        );
-    }
-    let err = text(&b.run(&["status"]).stderr);
+    let out = b.run(&["commit", "-m", "x"]);
+    assert!(!out.status.success(), "{out:?}");
+    assert!(
+        text(&out.stderr).contains("cut off while writing a.txt"),
+        "{out:?}"
+    );
+    // Status lists the changes, with the refusal as a note above them.
+    let err = ok(&b.run(&["status"]));
+    assert!(err.contains("note: a command that writes files"), "{err}");
+    assert!(err.contains("cut off while writing a.txt"), "{err}");
     assert!(
         err.contains("drops every other uncommitted edit in the working copy, not only these"),
         "{err}"
     );
+    assert!(
+        err.contains("status cannot tell those from your own edits"),
+        "{err}"
+    );
+    assert!(err.contains("M a.txt"), "{err}");
     let base = base_named(&err);
     // Only a forced checkout clears the record.
     let out = b.run(&["checkout", &base]);

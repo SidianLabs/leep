@@ -117,6 +117,7 @@ pub fn checkout(ctx: &mut Ctx, args: &CheckoutArgs) -> Result<i32> {
     // A list changed here is the user's own; otherwise a profile copy
     // follows its profile to `id`, as any move does.
     let mine = (sparse_of(ctx) != before).then(|| before.0.clone());
+    crate::materialize::run_for("checkout", None);
     let done = materialize_from(ctx, id, args.force.then_some("checkout --force"), mine)
         .map_err(|e| crate::materialize::in_the_way_or_force(e, "leep checkout --force REV"));
     if let Some(w) = warning {
@@ -238,6 +239,7 @@ fn sync_to_head(ctx: &mut Ctx, args: &SyncArgs) -> Result<i32> {
         if moved.is_none() {
             return plain_sync(ctx, head);
         }
+        crate::materialize::run_for("sync", None);
         let stats = materialize(ctx, new_base, false)?;
         return finish(ctx, new_base, &stats, moved, None, None);
     }
@@ -290,12 +292,17 @@ pub(crate) fn finish_cut_off(ctx: &mut Ctx, command: &'static str) -> Result<Opt
         if ctx.wc.state.overlaying.is_some() || ctx.wc.state.restack.is_some() {
             return Ok(None);
         }
+        crate::materialize::run_for(command, None);
         let stats = materialize(ctx, target, false)?;
         if ctx.json && command == "land" {
-            print_json(&serde_json::json!({
+            let mut out = serde_json::json!({
                 "finished": "checkout", "base": target,
                 "written": stats.written, "removed": stats.removed,
-            }))?;
+            });
+            if let Some(to) = &stats.finished_switch {
+                out["finished_switch"] = serde_json::json!(to);
+            }
+            print_json(&out)?;
         } else if !ctx.json {
             eprintln!(
                 "Finished the checkout of {} that was cut off ({} written, {} removed)",
@@ -303,6 +310,15 @@ pub(crate) fn finish_cut_off(ctx: &mut Ctx, command: &'static str) -> Result<Opt
                 stats.written,
                 stats.removed
             );
+            if let Some(to) = &stats.finished_switch {
+                eprintln!("{}", finished_switch_line(to));
+                // A sync goes on to the ref's head, or says it is gone.
+                if command != "sync" {
+                    if let Some((_, line)) = super::branch::ref_since_cut_off(ctx, to, target) {
+                        eprintln!("{line}");
+                    }
+                }
+            }
         }
         if command == "land" {
             if !ctx.json {
@@ -462,6 +478,7 @@ fn strict_sync(
 
 fn plain_sync(ctx: &mut Ctx, head: leep_core::ChangesetId) -> Result<i32> {
     ctx.require_clean()?;
+    crate::materialize::run_for("sync", None);
     let stats = materialize(ctx, head, false)?;
     report(ctx, "Synced to", head, &stats)?;
     Ok(0)
@@ -753,6 +770,15 @@ pub fn report_conflicts(
     );
 }
 
+/// Said when a command other than `switch` finished a cut-off switch.
+fn finished_switch_line(to: &str) -> String {
+    format!(
+        "That finished the `leep switch {}` that was cut off: this working copy now targets {}",
+        super::log_lines::shell_word(to),
+        crate::fmt::one_line(to)
+    )
+}
+
 fn report(
     ctx: &Ctx,
     verb: &str,
@@ -764,6 +790,9 @@ fn report(
             "base": id, "written": stats.written, "removed": stats.removed,
             "discarded": stats.discarded,
         });
+        if let Some(to) = &stats.finished_switch {
+            out["finished_switch"] = serde_json::json!(to);
+        }
         left_fields(&mut out, stats);
         print_json(&with_cut_off(out))
     } else {
@@ -776,6 +805,12 @@ fn report(
             stats.written,
             stats.removed
         );
+        if let Some(to) = &stats.finished_switch {
+            outln!("{}", finished_switch_line(to));
+            if let Some((_, line)) = super::branch::ref_since_cut_off(ctx, to, id) {
+                outln!("{line}");
+            }
+        }
         if let Some(line) = &stats.saved_line {
             outln!("{line}");
         }
