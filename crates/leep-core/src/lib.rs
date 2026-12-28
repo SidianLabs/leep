@@ -14,6 +14,7 @@ pub mod changeset;
 pub mod check;
 pub mod coord;
 mod coord_memory;
+pub mod cpu_step;
 pub mod error;
 pub mod fsync;
 pub mod hash;

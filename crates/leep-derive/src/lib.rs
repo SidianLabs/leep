@@ -210,7 +210,7 @@ pub use land_check::{first_blocker_awaits_approval, LandCheck};
 pub use land_fast::{ConflictPolicy, LandConflicts};
 pub use renames::{rename_permits, rename_slots};
 pub use repo::{
-    default_derive_jobs, CacheUsage, PrefixMatch, Repo, DEFAULT_CACHE_BYTES,
+    changeset_id, default_derive_jobs, CacheUsage, PrefixMatch, Repo, DEFAULT_CACHE_BYTES,
     MAX_DEFAULT_DERIVE_JOBS, MAX_PREFIX_CANDIDATES,
 };
 pub use review_index::FillReport;

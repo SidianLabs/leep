@@ -38,9 +38,10 @@ pub(crate) async fn submit(
 
     // Everything that can be refused without the store, before it is asked.
     let land: Option<SubmitLand> = land_json.as_deref().map(parse_json).transpose()?;
-    let cs: Changeset = parse_json(&changeset)?;
+    let mut cs: Changeset = crate::parse_large_json(changeset.clone()).await?;
     if let Some(l) = &land {
-        let id = cs.id();
+        let (back, id) = leep_derive::changeset_id(cs).await?;
+        cs = back;
         if l.land.changeset != id {
             return Err(Error::Invalid(format!(
                 "the land names changeset {}, but the changeset in the body is {id}",

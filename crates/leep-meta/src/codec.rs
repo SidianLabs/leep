@@ -146,7 +146,18 @@ impl Codec {
     /// zstd frame are always compressed, so a row starting with the magic is
     /// a frame whenever this code wrote it.
     pub(crate) fn encode(&self, cs: &Changeset) -> Vec<u8> {
-        let plain = cs.encode();
+        self.encode_plain(cs.encode())
+    }
+
+    /// Whether [`Codec::encode_plain`] would compress `plain`: there is a
+    /// dictionary, or the bytes read as a frame.
+    pub(crate) fn compresses(&self, plain: &[u8]) -> bool {
+        (self.dicts.read().unwrap().newest.is_some() || plain.starts_with(&ZSTD_MAGIC))
+            && plain.len() <= MAX_DECODED
+    }
+
+    /// [`Codec::encode`] from a changeset's canonical bytes.
+    pub(crate) fn encode_plain(&self, plain: Vec<u8>) -> Vec<u8> {
         let newest = self.dicts.read().unwrap().newest.clone();
         let must = plain.starts_with(&ZSTD_MAGIC);
         if (newest.is_none() && !must) || plain.len() > MAX_DECODED {
@@ -205,6 +216,21 @@ impl Codec {
 
 fn corrupt(id: &ChangesetId) -> Error {
     Error::Storage(format!("corrupt changeset row {}", id.0.to_hex()))
+}
+
+/// About how many bytes decoding the stored row `data` makes: what a
+/// frame's header claims, at most [`MAX_DECODED`], else the row's own
+/// length. A small frame can claim far more (a changeset of many deletions,
+/// or of many paths with one content), and that is the work of decoding it.
+pub(crate) fn decoded_len(data: &[u8]) -> usize {
+    let claimed = data
+        .starts_with(&ZSTD_MAGIC)
+        .then(|| zstd::zstd_safe::get_frame_content_size(data).ok().flatten())
+        .flatten()
+        .map_or(0, |n| {
+            usize::try_from(n).unwrap_or(usize::MAX).min(MAX_DECODED)
+        });
+    claimed.max(data.len())
 }
 
 /// The dictionary id a frame names (0: none), or `None` for bytes that are
@@ -313,7 +339,7 @@ pub fn train(samples: &[Vec<u8>], size: usize, id: u32) -> Result<Vec<u8>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::BTreeMap;
 
     use leep_core::{FileChange, FileKind, Hash, RepoPath};
@@ -359,6 +385,51 @@ mod tests {
     fn trained(id: u32) -> Vec<u8> {
         let samples: Vec<Vec<u8>> = history(2000).iter().map(Changeset::encode).collect();
         train(&samples, 16 << 10, id).unwrap()
+    }
+
+    /// A changeset of `n` deletions under one long directory: its rows
+    /// compress to a small part of their plain bytes.
+    pub(crate) fn deletions(n: u32) -> Changeset {
+        let dir = "a/directory/name/long/enough/to/compress/well";
+        Changeset {
+            parents: vec![],
+            author: "t".into(),
+            timestamp: 1,
+            message: "delete".into(),
+            changes: (0..n)
+                .map(|i| {
+                    let path = RepoPath::new(format!("{dir}/file{i:07}.txt")).unwrap();
+                    (path, FileChange::Delete)
+                })
+                .collect(),
+            extra: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn a_small_frame_is_judged_by_what_it_decodes_to() {
+        let c = deletions(40_000);
+        let plain = c.encode();
+        let frame = compress(&plain, None);
+        assert!(plain.len() > 1 << 20, "{} plain bytes", plain.len());
+        assert!(frame.len() < 1 << 18, "{} stored bytes", frame.len());
+        assert_eq!(decoded_len(&frame), plain.len());
+        assert_eq!(decoded_len(&plain), plain.len());
+        // A header may claim anything until the bytes hash to their id.
+        let mut forged = ZSTD_MAGIC.to_vec();
+        forged.push(0xE0); // single segment, an 8-byte content size
+        forged.extend_from_slice(&(1u64 << 40).to_le_bytes());
+        assert_eq!(decoded_len(&forged), MAX_DECODED);
+    }
+
+    #[test]
+    fn encode_plain_is_encode() {
+        let codec = Codec::default();
+        codec.add(vec![(7, trained(7))]).unwrap();
+        let c = deletions(1000);
+        assert!(codec.compresses(&c.encode()));
+        assert_eq!(codec.encode_plain(c.encode()), codec.encode(&c));
+        assert!(!Codec::default().compresses(&c.encode()));
     }
 
     #[test]

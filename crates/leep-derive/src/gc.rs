@@ -301,8 +301,18 @@ impl Repo {
     /// and the claim only keeps `condemn` from picking the blob, which its
     /// fresh modification time does anyway until the claim lands.
     pub async fn put_blob(&self, data: Bytes) -> Result<Hash> {
-        refuse_object_preimage(&data)?;
         let h = Hash::of_blob(&data);
+        self.put_blob_hashed(h, data).await?;
+        Ok(h)
+    }
+
+    /// [`Repo::put_blob`] for bytes whose hash the caller has already
+    /// checked to be `h`, so a large upload is hashed once, where the caller
+    /// chose to. Public for the server crate; a wrong `h` would store bytes
+    /// under another blob's name, which debug builds check.
+    pub async fn put_blob_hashed(&self, h: Hash, data: Bytes) -> Result<()> {
+        debug_assert_eq!(Hash::of_blob(&data), h, "put_blob_hashed with a wrong hash");
+        refuse_object_preimage(&data)?;
         self.blobs().put_with_hash(h, data.clone()).await?;
         let (condemned, claimed) = tokio::join!(
             self.condemned_row(&h),
@@ -313,7 +323,7 @@ impl Repo {
         if let Some(c) = condemned? {
             self.rescue(h, data, c).await?;
         }
-        Ok(h)
+        Ok(())
     }
 
     /// [`Repo::put_blob`] for several blobs: their condemnations are read in

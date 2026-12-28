@@ -17,6 +17,28 @@ use crate::Repo;
 /// for, bounding the bytes held at once.
 const TREE_BATCH: usize = 1024;
 
+/// Names a listing or a diff compares or returns between yields to the
+/// runtime. A page of 10,000 files in directories of 1,000 is about 81,000
+/// steps and never yields, so it costs what it did, while a listing or
+/// diff without a limit over a large tree gives its worker back about every
+/// 20 ms. At 65,536 such pages yielded once each, and 16 of them
+/// interleaving on two workers cost a fifth of their pages a second.
+const PACE_STEPS: usize = 98_304;
+
+/// Counts a walk's steps and yields to the runtime every [`PACE_STEPS`].
+#[derive(Default)]
+struct Pace(usize);
+
+impl Pace {
+    async fn step(&mut self, n: usize) {
+        self.0 += n;
+        if self.0 >= PACE_STEPS {
+            self.0 = 0;
+            tokio::task::yield_now().await;
+        }
+    }
+}
+
 pub(crate) fn join(dir: &str, name: &str) -> String {
     if dir.is_empty() {
         name.to_string()
@@ -578,20 +600,26 @@ impl Repo {
         }
         let whole = want == usize::MAX;
         let mut out = Vec::new();
+        let mut pace = Pace::default();
         while out.len() < want {
             match q.next() {
                 Next::Done => break,
-                Next::Ready(f) => out.push(f),
+                Next::Ready(f) => {
+                    out.push(f);
+                    pace.step(1).await;
+                }
                 Next::File(path, skip, node) => {
                     let name = &path[skip..];
                     let entry = node.entries.get(name).cloned();
-                    if let Some(next) = next_file(&node, Bound::Excluded(name)) {
+                    let (next, seen) = next_file(&node, Bound::Excluded(name));
+                    if let Some(next) = next {
                         let key = format!("{}{next}", &path[..skip]);
                         q.open.insert(key, (skip, node.clone()));
                     }
                     if let Some(e) = entry {
                         add(&mut q, path, e)?;
                     }
+                    pace.step(1 + seen).await;
                 }
                 Next::Read => {
                     let n = q.batch_size(want - out.len(), TREE_BATCH, whole);
@@ -604,8 +632,10 @@ impl Repo {
                         // the walk reaches them.
                         let at = q.after_in(&p);
                         let from = at.as_deref().map_or(Bound::Unbounded, Bound::Included);
+                        let mut seen = 0;
                         for (name, child) in node.entries.range::<str, _>((from, Bound::Unbounded))
                         {
+                            seen += 1;
                             if matches!(child, TreeEntry::Dir { .. }) {
                                 add(&mut q, join(&p, name), child.clone())?;
                             }
@@ -619,10 +649,12 @@ impl Repo {
                             }
                         }
                         q.saw(&p, node.entries.len());
-                        if let Some(first) = next_file(&node, from) {
+                        let (first, scanned) = next_file(&node, from);
+                        if let Some(first) = first {
                             let skip = if p.is_empty() { 0 } else { p.len() + 1 };
                             q.open.insert(join(&p, first), (skip, node.clone()));
                         }
+                        pace.step(seen + scanned).await;
                     }
                 }
             }
@@ -735,18 +767,24 @@ impl Repo {
         )?;
         let whole = want == usize::MAX;
         let mut out = Vec::new();
+        let mut pace = Pace::default();
         while out.len() < want {
             match q.next() {
                 Next::Done => break,
-                Next::Ready(e) => out.push(e),
+                Next::Ready(e) => {
+                    out.push(e);
+                    pace.step(1).await;
+                }
                 Next::File(path, skip, (a, b)) => {
                     let name = &path[skip..];
                     let (old, new) = (a.entries.get(name).cloned(), b.entries.get(name).cloned());
-                    if let Some(next) = next_changed_file(&a, &b, Bound::Excluded(name)) {
+                    let (next, seen) = next_changed_file(&a, &b, Bound::Excluded(name));
+                    if let Some(next) = next {
                         let key = format!("{}{next}", &path[..skip]);
                         q.open.insert(key, (skip, (a.clone(), b.clone())));
                     }
                     add(&mut q, path, old, new)?;
+                    pace.step(1 + seen).await;
                 }
                 Next::Read => {
                     let n = q.batch_size(want - out.len(), TREE_BATCH / 2, whole);
@@ -774,12 +812,14 @@ impl Repo {
                         let at = q.after_in(&path);
                         let from = at.as_deref().map_or(Bound::Unbounded, Bound::Included);
                         let mut changed = 0;
-                        for (name, old, new) in Changed::new(&a, &b, from) {
+                        let mut names = Changed::new(&a, &b, from);
+                        for (name, old, new) in names.by_ref() {
                             changed += 1;
                             if dir_of(old).is_some() || dir_of(new).is_some() {
                                 add(&mut q, join(&path, name), old.cloned(), new.cloned())?;
                             }
                         }
+                        let mut seen = names.seen;
                         if let Some(c) = &at {
                             for name in prefixes_after(c) {
                                 let (old, new) = (a.entries.get(name), b.entries.get(name));
@@ -788,14 +828,18 @@ impl Repo {
                                 }
                             }
                             // Counted whole, as for the directories after it.
-                            changed = Changed::new(&a, &b, Bound::Unbounded).count();
+                            let mut all = Changed::new(&a, &b, Bound::Unbounded);
+                            changed = all.by_ref().count();
+                            seen += all.seen;
                         }
                         q.saw(&path, changed);
-                        if let Some(first) = next_changed_file(&a, &b, from) {
+                        let (first, scanned) = next_changed_file(&a, &b, from);
+                        if let Some(first) = first {
                             let skip = if path.is_empty() { 0 } else { path.len() + 1 };
                             q.open
                                 .insert(join(&path, first), (skip, (a.clone(), b.clone())));
                         }
+                        pace.step(seen + scanned).await;
                     }
                 }
             }
@@ -1113,20 +1157,32 @@ fn prefixes_after(name: &str) -> impl Iterator<Item = &str> {
         .map(move |i| &name[..i])
 }
 
-/// The first name from `from` on in `node` that is not a directory.
-fn next_file<'a>(node: &'a TreeNode, from: Bound<&str>) -> Option<&'a str> {
-    node.entries
+/// The first name from `from` on in `node` that is not a directory, and
+/// how many names it looked at, for [`Pace`].
+fn next_file<'a>(node: &'a TreeNode, from: Bound<&str>) -> (Option<&'a str>, usize) {
+    let mut seen = 0;
+    let first = node
+        .entries
         .range::<str, _>((from, Bound::Unbounded))
+        .inspect(|_| seen += 1)
         .find(|(_, e)| !matches!(e, TreeEntry::Dir { .. }))
-        .map(|(n, _)| n.as_str())
+        .map(|(n, _)| n.as_str());
+    (first, seen)
 }
 
 /// The first name from `from` on whose entries differ between `a` and `b`
-/// and are neither of them a directory.
-fn next_changed_file<'a>(a: &'a TreeNode, b: &'a TreeNode, from: Bound<&str>) -> Option<&'a str> {
-    Changed::new(a, b, from)
+/// and are neither of them a directory, and how many names it looked at.
+fn next_changed_file<'a>(
+    a: &'a TreeNode,
+    b: &'a TreeNode,
+    from: Bound<&str>,
+) -> (Option<&'a str>, usize) {
+    let mut names = Changed::new(a, b, from);
+    let first = names
+        .by_ref()
         .find(|(_, old, new)| dir_of(*old).is_none() && dir_of(*new).is_none())
-        .map(|(n, _, _)| n)
+        .map(|(n, _, _)| n);
+    (first, names.seen)
 }
 
 /// The names from a bound on whose entries differ between two nodes, in
@@ -1134,6 +1190,8 @@ fn next_changed_file<'a>(a: &'a TreeNode, b: &'a TreeNode, from: Bound<&str>) ->
 struct Changed<'a> {
     a: std::iter::Peekable<btree_map::Range<'a, String, TreeEntry>>,
     b: std::iter::Peekable<btree_map::Range<'a, String, TreeEntry>>,
+    /// Names compared so far, equal ones included, for [`Pace`].
+    seen: usize,
 }
 
 type ChangedName<'a> = (&'a str, Option<&'a TreeEntry>, Option<&'a TreeEntry>);
@@ -1147,6 +1205,7 @@ impl<'a> Changed<'a> {
             b: b.entries
                 .range::<str, _>((from, Bound::Unbounded))
                 .peekable(),
+            seen: 0,
         }
     }
 }
@@ -1162,6 +1221,7 @@ impl<'a> Iterator for Changed<'a> {
                 (None, Some(_)) => Ordering::Greater,
                 (Some((x, _)), Some((y, _))) => x.cmp(y),
             };
+            self.seen += 1;
             let (name, old, new) = match order {
                 Ordering::Less => {
                     let (n, e) = self.a.next()?;

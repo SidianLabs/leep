@@ -32,7 +32,7 @@ impl Repo {
         tip: ChangesetId,
         principal: Option<&str>,
     ) -> Result<(ChangesetId, Option<SquashOf>)> {
-        let id = cs.id();
+        let (cs, id) = crate::repo::changeset_id(cs).await?;
         // As a merge rescues its parents: a sweep must not remove T between
         // the check and the write.
         self.rescue_changesets(&[tip], RescueBy::Create).await?;
@@ -44,7 +44,8 @@ impl Repo {
         if let Some(p) = principal {
             if_new.push(created_by_row(id, p));
         }
-        self.store_changeset(cs, true, Vec::new(), if_new).await?;
+        self.store_changeset_as(cs, id, true, Vec::new(), if_new)
+            .await?;
         Ok((id, self.squash_of(id).await?))
     }
 
