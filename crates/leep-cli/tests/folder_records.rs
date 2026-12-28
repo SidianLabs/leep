@@ -299,6 +299,30 @@ fn a_write_left_part_way_is_refused_where_it_names_a_path_outside() {
     }
 }
 
+/// The record of a clean merge cut off while it wrote names the paths its
+/// abort puts back: one outside is refused too.
+#[test]
+fn a_cut_off_clean_merge_is_refused_where_it_names_a_path_outside() {
+    let f = Folder::new();
+    let base = f.state()["base"].clone();
+    for p in escapes(&f) {
+        f.prepare(|s| {
+            s["overlaying"] = json!({"base": base, "paths": [], "clean_op": {
+                "by": "merge", "wrote": {p.clone(): null}}})
+        });
+        f.refused(
+            &["merge", "--abort"],
+            "state.json",
+            "overlaying.clean_op.wrote",
+        );
+        f.prepare(|s| {
+            s["overlaying"] = json!({"base": base, "paths": [], "clean_op": {
+                "by": "merge", "wrote": {}, "wrote_kinds": {p.clone(): "regular"}}})
+        });
+        f.refused(&["status"], "state.json", "overlaying.clean_op.wrote_kinds");
+    }
+}
+
 #[test]
 fn a_prefix_outside_the_working_copy_is_refused() {
     let f = Folder::new();

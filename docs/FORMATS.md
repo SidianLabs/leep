@@ -620,6 +620,22 @@ makes to end such an operation takes those changes into the commit, as it
 takes every change on disk. The operation names them on stderr when it
 starts, so the user sees them either way.
 
+`overlaying` gains the optional `clean_op` (ADR 0019, amendment of
+2026-12-28), written by a merge, cherry-pick or revert with nothing to stop
+on (clean, or a fast-forward) before its first write: an object with `by`
+(`merge`, `cherry-pick` or `revert`), `wrote` and the optional
+`wrote_kinds`, as a stopped merge's. Such an operation keeps uncommitted
+changes on paths it does not write, so a cut-off one is given up by its
+own `--abort`, which puts back only the paths in `overlaying.paths` that
+hold what `wrote` says, keeps every other change, and keeps a path edited
+since as it is. A cut-off `--abort` of it keeps `clean_op`, with `wrote`
+set to what it found on disk, so its rerun tells a path it put back from
+one edited since. Absent: no such operation, the refusal as before. An
+older leep ignores the field and refuses as it always did, naming `leep
+checkout --force BASE`, which puts back every file and drops the changes
+the operation kept too (with a copy of each, but not of a file over 64 MiB,
+in `leep saved`); its `--abort` says no merge is in progress.
+
 An older leep ignores the new fields. Its `--abort` on such a state does
 what it always did: it puts the whole working copy back to the base and
 drops every other uncommitted edit, the ones a newer leep would keep too.
@@ -641,7 +657,8 @@ command reads or writes through them. Every repository path in
 no `.` or `..` part, no reserved name (`.leep`, `.git` in any spelling),
 and on Windows no `\`, `:` or device name. That covers the keys of `files`
 and `sides`, `conflicts`, `unresolved`, the `added`, `wrote`,
-`wrote_kinds` and `kept_aside` of a merge or pick, `overlaying`, and a restack's
+`wrote_kinds` and `kept_aside` of a merge or pick, `overlaying` (with the
+`wrote` and `wrote_kinds` of its `clean_op`), and a restack's
 `stop_paths`, `stop_kinds`, `took_ignored` and `aborting.discarded`. The
 same goes for `prefixes` in `config.json`, where `""` is the root, and for
 the paths in `abort-progress`. The folders in `workspace.json` and

@@ -237,6 +237,7 @@ fn make(ctx: &mut Ctx, args: &CommitArgs, say: bool) -> Result<(ChangesetId, Vec
     // of the commit that ends it, and stay uncommitted (ADR 0019).
     let aside = set_aside(ctx, &args.paths, &mut st)?;
     let left = select(ctx, &args.paths, &mut st)?;
+    let since = changed_since(ctx, &st);
     // In a sparse working copy, the clean changes outside its prefixes that
     // the operation never wrote: asked for again, never read from a record.
     let open = match (&merge, &pick) {
@@ -408,6 +409,9 @@ fn make(ctx: &mut Ctx, args: &CommitArgs, say: bool) -> Result<(ChangesetId, Vec
         if let (false, Some(m)) = (aside.is_empty(), doc.as_object_mut()) {
             m.insert("left_out_paths".into(), serde_json::json!(aside));
         }
+        if let (false, Some(m)) = (since.is_empty(), doc.as_object_mut()) {
+            m.insert("changed_since_paths".into(), serde_json::json!(since));
+        }
         print_json(&doc)?;
     } else {
         let summary = format!(
@@ -434,20 +438,56 @@ fn make(ctx: &mut Ctx, args: &CommitArgs, say: bool) -> Result<(ChangesetId, Vec
                 crate::fmt::one_line(&s.key_id)
             );
         }
+        let what = match (&merge, &pick) {
+            (Some(_), _) => "merge",
+            (None, Some(p)) if p.revert => "revert",
+            _ => "cherry-pick",
+        };
         if !aside.is_empty() {
-            let what = match (&merge, &pick) {
-                (Some(_), _) => "merge",
-                (None, Some(p)) if p.revert => "revert",
-                _ => "cherry-pick",
-            };
             eprintln!(
                 "Left out of this commit, as they were uncommitted when the {what} started: {}; \
                  they stay uncommitted, and `leep commit` after this one records them",
                 crate::materialize::list_paths_up_to(&aside, 10)
             );
         }
+        if !since.is_empty() {
+            eprintln!(
+                "Also in this commit, changed since the {what} started: {}",
+                crate::materialize::list_paths_up_to(&since, 10)
+            );
+        }
     }
     Ok((id, ignored))
+}
+
+/// The changes in `st` (what the commit takes) on paths the merge, pick or
+/// revert in progress neither wrote nor stopped on: made since it started,
+/// and committed with it, as always. Said, so that next to what is left out
+/// they do not read as the operation's own. Resolving touches only paths
+/// it wrote or stopped on, so an ordinary resolved stop names none. A stop
+/// recorded without `wrote` (an older leep) cannot tell, and names none.
+fn changed_since(ctx: &Ctx, st: &Status) -> Vec<String> {
+    let state = &ctx.wc.state;
+    let (wrote, added) = match (&state.merge_in_progress, &state.pick_in_progress) {
+        (Some(m), _) => (m.wrote.as_ref(), &m.added),
+        (None, Some(p)) => (p.wrote.as_ref(), &p.added),
+        (None, None) => return Vec::new(),
+    };
+    let Some(wrote) = wrote else {
+        return Vec::new();
+    };
+    st.entries
+        .iter()
+        .map(|e| &e.path)
+        .filter(|p| {
+            !wrote.contains_key(*p)
+                && !added.contains(p)
+                && !state.conflicts.contains(p)
+                && !state.unresolved.contains(p)
+                && !state.sides.contains_key(*p)
+        })
+        .cloned()
+        .collect()
 }
 
 /// Takes out of `st` the changes the merge, pick or revert in progress went

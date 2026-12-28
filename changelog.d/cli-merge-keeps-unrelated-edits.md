@@ -8,4 +8,10 @@
   cherry-pick or revert leaves those changes out and names them
   (`left_out_paths`); they stay uncommitted. `leep status` names them while
   the operation is open (`kept_aside`). A leep older than this one that
-  ends such an operation commits them.
+  ends such a merge, cherry-pick or revert commits them with it. A change
+  made after the operation stopped, on a path it did not write, still goes
+  into that commit, and is now named (`changed_since_paths`). A clean
+  merge, cherry-pick or revert, or a fast-forward, cut off while it writes
+  is given up by its own `--abort`, which puts back only its paths and
+  keeps every other change; an older leep names only
+  `leep checkout --force` there.

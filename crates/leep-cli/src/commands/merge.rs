@@ -71,7 +71,17 @@ pub fn run(ctx: &mut Ctx, args: &MergeArgs) -> Result<i32> {
         // A restack's stop is given up only by its own --abort.
         ctx.refuse_restacking()?;
         if ctx.wc.state.merge_in_progress.is_none() {
-            return Err(CliError::user("no merge is in progress"));
+            // A clean merge or fast-forward cut off while it wrote.
+            match ctx.wc.state.clean_cut_off() {
+                Some("merge") => {}
+                Some(other) => {
+                    return Err(CliError::user(format!(
+                        "no merge is in progress; a {other} was cut off while writing"
+                    ))
+                    .with_hint(format!("`leep {other} --abort` puts its files back")))
+                }
+                None => return Err(CliError::user("no merge is in progress")),
+            }
         }
         return abort(ctx, "merge", args.discard_unkept);
     }
@@ -103,7 +113,7 @@ pub fn run(ctx: &mut Ctx, args: &MergeArgs) -> Result<i32> {
     if fork == Some(base) && !args.no_ff {
         let keep = overlay::keep_for_move(ctx, &st, base, other, "merge")?;
         overlay::say_kept(ctx, &keep, "merge", false);
-        let stats = overlay::move_to_keeping(ctx, other, None, keep.clone())?;
+        let stats = overlay::move_to_keeping(ctx, other, None, keep.clone(), Some("merge"))?;
         if ctx.json {
             print_json(&serde_json::json!({
                 "status": "fast_forward", "base": other, "previous": base, "other": other,
@@ -205,7 +215,7 @@ pub fn run(ctx: &mut Ctx, args: &MergeArgs) -> Result<i32> {
             let keep = overlay::keep_for_move(ctx, &st, base, id, "merge")?;
             let signed = sign(ctx, &key, checked)?;
             overlay::say_kept(ctx, &keep, "merge", false);
-            let stats = overlay::move_to_keeping(ctx, id, None, keep.clone())?;
+            let stats = overlay::move_to_keeping(ctx, id, None, keep.clone(), Some("merge"))?;
             if ctx.json {
                 let mut v = serde_json::json!({
                     "status": "merged", "base": id, "previous": base, "other": other,

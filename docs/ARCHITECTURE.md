@@ -1425,7 +1425,9 @@ has the cleanly merged paths; the CLI checks that a server reported them.
 they do not write (`overlay::keep_aside`, the 2026-12-28 amendment of ADR
 0019): such a path stays out of the plan's writes (`Plan::keep`), a stop
 records it in `kept_aside`, and the commit that ends the operation leaves
-it out and names it.
+it out and names it. One with nothing to stop on records itself with its
+writes (`overlaying.clean_op`, `Plan::clean_op`), so that a cut-off one is
+given up by its own `--abort`, which puts back only its paths.
 
 **Restack.** `leep restack` (`commands/restack.rs`) copies a stacked
 branch's own commits onto the target as a new ref with the same

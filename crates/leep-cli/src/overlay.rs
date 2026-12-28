@@ -111,6 +111,10 @@ impl Pending {
     }
 }
 
+/// The point after an operation's last write, before the save that ends
+/// it, as the tests name it to a kill.
+pub const OVERLAY_WRITTEN: &str = "(overlay: all written)";
+
 /// Whether nothing is at `abs`: a look-up that fails otherwise does not
 /// say so.
 fn gone(abs: &Path) -> bool {
@@ -189,6 +193,11 @@ pub struct Plan {
     /// Uncommitted changes the operation goes on with, on paths it does
     /// not write ([`keep_aside`]): left as they are, never written.
     pub keep: BTreeSet<String>,
+    /// The merge, cherry-pick or revert with nothing to stop on that this
+    /// move makes, recorded with the paths it writes
+    /// ([`Overlaying::clean_op`]) so that its `--abort` can put back those
+    /// alone after a cut-off.
+    pub clean_op: Option<&'static str>,
 }
 
 /// A conflict where one side moved the file and the other changed it, which
@@ -305,6 +314,7 @@ pub fn plan(ctx: &Ctx, change: ChangesetId, onto: ChangesetId, labels: &Labels) 
                 land: None,
                 followed: Vec::new(),
                 keep: Default::default(),
+                clean_op: None,
             })
         }
         RebaseResponse::Conflicts {
@@ -483,6 +493,7 @@ pub fn plan_conflicts(
         land: None,
         followed,
         keep: Default::default(),
+        clean_op: None,
     })
 }
 
@@ -842,6 +853,18 @@ fn apply_inner(
 
     let before = ctx.wc.state.clone();
     let pending = plan.pending.as_ref().map(|p| p.with_wrote(plan));
+    // A clean merge, pick or revert, by what each path is to hold.
+    let clean_op = plan.clean_op.map(|by| crate::state::CleanOp {
+        by: by.to_string(),
+        wrote: todo
+            .iter()
+            .map(|p| (p.to_string(), plan.want.get(p.as_str()).map(Want::hash)))
+            .collect(),
+        wrote_kinds: todo
+            .iter()
+            .filter_map(|p| plan.want.get(p.as_str()).map(|w| (p.to_string(), w.kind())))
+            .collect(),
+    });
     // The journal lives in memory, so a process killed while writing
     // cannot roll back, and until the final save a merge or pick is not
     // recorded as in progress (a commit would drop its other parent) and
@@ -872,6 +895,7 @@ fn apply_inner(
             unsure: false,
             sparse: None,
             resume: resume.clone(),
+            clean_op: clean_op.clone(),
         });
         if let Some(p) = &pending {
             p.record(&mut ctx.wc.state);
@@ -962,6 +986,8 @@ fn apply_inner(
         Ok(())
     })();
     let outcome = outcome.and_then(|()| {
+        // For the tests of a kill after the last write, before the save.
+        crate::materialize::test_hook::before_write(OVERLAY_WRITTEN);
         let mut files = BTreeMap::new();
         for (p, nb) in &plan.base_files {
             let matches_base = matches!(plan.want.get(p), Some(Want::File { content, kind, .. })
@@ -1028,6 +1054,7 @@ fn apply_inner(
                     unsure: false,
                     sparse: None,
                     resume: resume.clone(),
+                    clean_op: clean_op.clone(),
                 });
                 if let Some(p) = &pending {
                     p.record(&mut ctx.wc.state);
@@ -1044,7 +1071,7 @@ fn apply_inner(
         }
         let op = match done.failed.is_empty() {
             true => None,
-            false => ctx.wc.state.stopped_op(),
+            false => ctx.wc.state.stopped_op().or(ctx.wc.state.clean_cut_off()),
         };
         let back = Back {
             base,
@@ -1697,16 +1724,18 @@ pub fn move_to(ctx: &mut Ctx, id: ChangesetId) -> Result<Stats> {
 /// [`move_to`], with what to run once a file in the way is moved
 /// ([`Plan::again`]).
 pub fn move_to_then(ctx: &mut Ctx, id: ChangesetId, again: Option<&'static str>) -> Result<Stats> {
-    move_to_keeping(ctx, id, again, BTreeSet::new())
+    move_to_keeping(ctx, id, again, BTreeSet::new(), None)
 }
 
 /// [`move_to_then`], leaving `keep` as it is: uncommitted changes on paths
-/// the move does not write ([`keep_aside`]).
+/// the move does not write ([`keep_aside`]). `clean_op`: the merge,
+/// cherry-pick or revert the move ends ([`Plan::clean_op`]).
 pub fn move_to_keeping(
     ctx: &mut Ctx,
     id: ChangesetId,
     again: Option<&'static str>,
     keep: BTreeSet<String>,
+    clean_op: Option<&'static str>,
 ) -> Result<Stats> {
     let base_files = target_files(ctx, &id)?;
     let want = base_files
@@ -1728,6 +1757,7 @@ pub fn move_to_keeping(
             land: None,
             followed: Vec::new(),
             keep,
+            clean_op,
         },
         None,
     )
@@ -1951,6 +1981,7 @@ pub fn finish_cut_off(
                 land: None,
                 followed: Vec::new(),
                 keep: Default::default(),
+                clean_op: None,
             };
             return finish_to(ctx, &o, &r, back, &before, Some(meant), command).map(Some);
         }
