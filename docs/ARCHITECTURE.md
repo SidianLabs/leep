@@ -1272,9 +1272,10 @@ else (`ProtectOnly` in `leep-server`), for protection without signatures or
 review. The CLI has no special server API for this: `leep branch`,
 `leep switch` and `leep tag` are compare-and-swap calls on `/v1/refs/{name}`. `branch -d` deletes only if
 `merge_base(head, target) == head`, reading the head once and passing it as
-`expected` so a concurrent move fails with 409. `leep switch` needs a clean
-working copy, sets `target_ref` in `.leep/config.json` and materializes the
-branch head the way `sync` does.
+`expected` so a concurrent move fails with 409. `leep switch` refuses an
+uncommitted change only on a path it writes or removes and keeps the others,
+sets `target_ref` in `.leep/config.json` and materializes the branch head the
+way `sync` does.
 
 **Working copy** ([ADR 0017](adr/0017-working-copy-workflow.md)).
 `.leep/state.json` records the base, the files as materialized (content, kind,
@@ -1420,6 +1421,13 @@ there is no text merge), the base stays put, and `state.json` records
 and, for a merge, the second parent; `--abort` removes what the operation
 added and resets hard. `MergeResponse::Conflicts` carries `clean` so the client
 has the cleanly merged paths; the CLI checks that a server reported them.
+`merge`, `cherry-pick` and `revert` go on with uncommitted changes on paths
+they do not write (`overlay::keep_aside`, the 2026-12-28 amendment of ADR
+0019): such a path stays out of the plan's writes (`Plan::keep`), a stop
+records it in `kept_aside`, and the commit that ends the operation leaves
+it out and names it. One with nothing to stop on records itself with its
+writes (`overlaying.clean_op`, `Plan::clean_op`), so that a cut-off one is
+given up by its own `--abort`, which puts back only its paths.
 
 **Restack.** `leep restack` (`commands/restack.rs`) copies a stacked
 branch's own commits onto the target as a new ref with the same

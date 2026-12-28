@@ -1286,7 +1286,7 @@ pub(crate) fn refuse_overwrite(ctx: &Ctx, target: ChangesetId) -> Result<()> {
 /// is, on this disk, one of their files: where the disk folds case, a
 /// path spelled otherwise that folds the same, or one under a folder of
 /// theirs spelled otherwise (`dir/b.txt` beside `Dir/a.txt`).
-struct SameFile {
+pub(crate) struct SameFile {
     folds: bool,
     /// Each folded path with its spellings.
     paths: HashMap<String, HashSet<String>>,
@@ -1295,7 +1295,7 @@ struct SameFile {
 }
 
 impl SameFile {
-    fn new<'a>(touched: impl Iterator<Item = &'a str>, folds: bool) -> SameFile {
+    pub(crate) fn new<'a>(touched: impl Iterator<Item = &'a str>, folds: bool) -> SameFile {
         let mut out = SameFile {
             folds,
             paths: HashMap::new(),
@@ -1322,7 +1322,7 @@ impl SameFile {
 
     /// Whether `p` is a file the move touches under another spelling, or
     /// lies in a folder of one spelled otherwise.
-    fn touches(&self, p: &str) -> bool {
+    pub(crate) fn touches(&self, p: &str) -> bool {
         self.is_one_of(p)
             || (self.folds
                 && (spelled_otherwise(&self.folders, p)
@@ -1335,7 +1335,7 @@ impl SameFile {
     /// Whether `p` itself is a file the move touches under another
     /// spelling. An untracked file in a folder of theirs spelled otherwise
     /// is not one: the move writes beside it.
-    fn is_one_of(&self, p: &str) -> bool {
+    pub(crate) fn is_one_of(&self, p: &str) -> bool {
         self.folds && spelled_otherwise(&self.paths, p)
     }
 }
@@ -1515,7 +1515,7 @@ fn list_paths<S: AsRef<str>>(paths: &[S]) -> String {
 }
 
 /// `paths` for a message, up to `n` and a count of the rest.
-fn list_paths_up_to<S: AsRef<str>>(paths: &[S], n: usize) -> String {
+pub(crate) fn list_paths_up_to<S: AsRef<str>>(paths: &[S], n: usize) -> String {
     let shown: Vec<String> = paths
         .iter()
         .take(n)

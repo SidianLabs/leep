@@ -58,12 +58,63 @@ pub fn merge_cost(base: &str, ours: &str, theirs: &str, limit: u64) -> Option<u6
     if cost > limit {
         return None;
     }
-    let mut ids = LineIds::default();
-    let (b, o, t) = (ids.of(base), ids.of(ours), ids.of(theirs));
-    for side in [&o, &t] {
-        cost += diff_cost(&b, side, limit - cost)?;
+    for side in [ours, theirs] {
+        // Only the lines between the ends the texts share are numbered: the
+        // search skips those ends too, and most merges are small changes to
+        // a long file.
+        let (b, s) = differing_lines(base, side);
+        let mut ids = LineIds::default();
+        let (b, s) = (ids.of(b), ids.of(s));
+        cost += diff_cost(&b, &s, limit - cost)?;
     }
     Some(cost)
+}
+
+/// `a` and `b` without the lines they both start with, and then without the
+/// lines they both end with.
+fn differing_lines<'a>(a: &'a str, b: &'a str) -> (&'a str, &'a str) {
+    let same = common_prefix(a.as_bytes(), b.as_bytes());
+    // A line ends in a newline or at the end of its text.
+    let start = if same == a.len() && same == b.len() {
+        same
+    } else {
+        let head = &a.as_bytes()[..same];
+        head.iter().rposition(|&c| c == b'\n').map_or(0, |i| i + 1)
+    };
+    let (a, b) = (&a[start..], &b[start..]);
+    let same = common_suffix(a.as_bytes(), b.as_bytes());
+    let starts_line = |t: &str| {
+        let at = t.len() - same;
+        at == 0 || t.as_bytes()[at - 1] == b'\n'
+    };
+    let end = if starts_line(a) && starts_line(b) {
+        same
+    } else {
+        let tail = &a.as_bytes()[a.len() - same..];
+        let line = tail.iter().position(|&c| c == b'\n');
+        line.map_or(0, |i| same - i - 1)
+    };
+    (&a[..a.len() - end], &b[..b.len() - end])
+}
+
+/// Bytes compared at once: a block is one `memcmp`.
+const BLOCK: usize = 64;
+
+/// How many bytes `a` and `b` both start with.
+fn common_prefix(a: &[u8], b: &[u8]) -> usize {
+    let blocks = a.chunks_exact(BLOCK).zip(b.chunks_exact(BLOCK));
+    let n = BLOCK * blocks.take_while(|(x, y)| x == y).count();
+    let rest = a[n..].iter().zip(&b[n..]);
+    n + rest.take_while(|(x, y)| x == y).count()
+}
+
+/// How many bytes `a` and `b` both end with.
+fn common_suffix(a: &[u8], b: &[u8]) -> usize {
+    let blocks = a.rchunks_exact(BLOCK).zip(b.rchunks_exact(BLOCK));
+    let n = BLOCK * blocks.take_while(|(x, y)| x == y).count();
+    let rest = a[..a.len() - n].iter().rev();
+    let rest = rest.zip(b[..b.len() - n].iter().rev());
+    n + rest.take_while(|(x, y)| x == y).count()
 }
 
 /// Steps diffy's Myers diff of `a` and `b` takes, or `None` if more than
@@ -487,6 +538,133 @@ mod tests {
         }
         out.extend_from_slice(&base[at..]);
         Some(out)
+    }
+
+    /// [`merge_cost`] as it was before it left out the ends the texts share.
+    fn cost_of_whole_texts(base: &str, ours: &str, theirs: &str, limit: u64) -> Option<u64> {
+        let mut cost = (base.len() + ours.len() + theirs.len()) as u64 / 8;
+        if cost > limit {
+            return None;
+        }
+        let mut ids = LineIds::default();
+        let (b, o, t) = (ids.of(base), ids.of(ours), ids.of(theirs));
+        for side in [&o, &t] {
+            cost += diff_cost(&b, side, limit - cost)?;
+        }
+        Some(cost)
+    }
+
+    /// The price is part of what a merge answers (ADR 0122): leaving out
+    /// the shared ends must change neither it nor what is refused.
+    #[test]
+    fn a_merge_costs_what_its_whole_texts_do() {
+        // Shared beginnings and ends within a line, inside a character, and
+        // across a comparison block; empty lines; no newline at the end.
+        let long = "x".repeat(BLOCK);
+        let lines = [
+            "\n",
+            "a\n",
+            "ab\n",
+            "b\n",
+            "\u{e9}\n",
+            "\u{e8}\n",
+            "\u{129}\n",
+            "c",
+        ];
+        let pick = |s: &mut u64| match xorshift(s) as usize % (lines.len() + 1) {
+            8 => format!("{long}{}\n", xorshift(s) % 2),
+            i => lines[i].to_string(),
+        };
+        let mut s = 0x9e37_79b9_7f4a_7c15;
+        for round in 0..20_000 {
+            let n = xorshift(&mut s) % 14;
+            let base: Vec<String> = (0..n).map(|_| pick(&mut s)).collect();
+            let mut side = || {
+                let mut v = base.clone();
+                for _ in 0..xorshift(&mut s) % 4 {
+                    let at = xorshift(&mut s) as usize % (v.len() + 1);
+                    match xorshift(&mut s) % 3 {
+                        0 => v.insert(at, pick(&mut s)),
+                        1 if at < v.len() => v[at] = pick(&mut s),
+                        _ if at < v.len() => drop(v.remove(at)),
+                        _ => {}
+                    }
+                }
+                v.concat()
+            };
+            let (o, t) = (side(), side());
+            let b = base.concat();
+            let cost = cost_of_whole_texts(&b, &o, &t, MAX_FILE_STEPS);
+            assert_eq!(
+                merge_cost(&b, &o, &t, MAX_FILE_STEPS),
+                cost,
+                "round {round}: {b:?} {o:?} {t:?}"
+            );
+            let below = cost.expect("small").saturating_sub(1);
+            assert_eq!(
+                merge_cost(&b, &o, &t, below),
+                cost_of_whole_texts(&b, &o, &t, below),
+                "round {round} at {below}: {b:?} {o:?} {t:?}"
+            );
+            // And what is left out are whole lines, as many as there are.
+            let (x, y) = differing_lines(&o, &t);
+            let (ol, tl): (Vec<&str>, Vec<&str>) = (
+                o.split_inclusive('\n').collect(),
+                t.split_inclusive('\n').collect(),
+            );
+            let p = ol.iter().zip(&tl).take_while(|(x, y)| x == y).count();
+            let (ol, tl) = (&ol[p..], &tl[p..]);
+            let e = ol.iter().rev().zip(tl.iter().rev());
+            let e = e.take_while(|(x, y)| x == y).count();
+            assert_eq!(
+                (x, y),
+                (
+                    ol[..ol.len() - e].concat().as_str(),
+                    tl[..tl.len() - e].concat().as_str()
+                ),
+                "round {round}: {o:?} {t:?}"
+            );
+        }
+    }
+
+    /// The same, for texts chosen by hand: each price is that of the whole
+    /// texts, and the number written here.
+    #[test]
+    fn named_texts_cost_what_their_whole_texts_do() {
+        let (crlf, lf) = ("a\r\nb\r\nc\r\n", "a\nb\nc\n");
+        let cases = [
+            (8, "CRLF, one line changed", crlf, "x\r\nb\r\nc\r\n", crlf),
+            (20, "CRLF against LF", crlf, lf, crlf),
+            (36, "CRLF against LF on both sides", crlf, lf, lf),
+            (8, "only the last end differs", crlf, "a\r\nb\r\nc\n", crlf),
+            (6, "a lone CR ends no line", "a\rb\n", "a\rc\n", "a\rb\n"),
+            (0, "nothing at all", "", "", ""),
+            (1, "no base", "", lf, "x\ny\n"),
+            (6, "ours empty", lf, "", "x\nb\nc\n"),
+            (6, "theirs empty", lf, "x\nb\nc\n", ""),
+            (0, "both sides empty", lf, "", ""),
+            (2, "nobody changed it", lf, lf, lf),
+            (
+                12,
+                "the same change on both sides",
+                lf,
+                "a\nx\nc\n",
+                "a\nx\nc\n",
+            ),
+            (
+                2,
+                "the same line added on both sides",
+                lf,
+                "a\nb\nb\nc\n",
+                "a\nb\nb\nc\n",
+            ),
+        ];
+        for (steps, name, b, o, t) in cases {
+            let cost = merge_cost(b, o, t, MAX_FILE_STEPS);
+            assert_eq!(cost, Some(steps), "{name}");
+            assert_eq!(cost, cost_of_whole_texts(b, o, t, MAX_FILE_STEPS), "{name}");
+            assert_eq!(merge_cost(b, t, o, MAX_FILE_STEPS), cost, "{name}, swapped");
+        }
     }
 
     #[test]

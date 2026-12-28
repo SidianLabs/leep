@@ -129,6 +129,48 @@ merge that stopped on conflicts, and an inverse of a change.
   `--continue` for a rebase, and sparse checkouts refuse results that touch
   paths outside their prefixes rather than half-apply them.
 
+## Amendment, 2026-12-28: uncommitted changes the operation does not write
+"All need a clean working copy" had three reasons. The commit that ends a
+stopped merge builds its tree from the base and the disk, so any edit on disk
+went into the merge commit unsaid; `--abort` was a hard reset; and the write
+assumed it owned every path. The abort now puts back only the paths the
+operation recorded writing (`wrote`), and the plan knows each path it writes.
+So `merge`, `cherry-pick` and `revert` no longer refuse every uncommitted
+change. They still refuse while anything is in progress or conflicted.
+
+Once the server has answered and the paths the operation writes or removes
+are known, `overlay::keep_aside` compares them with what status lists. A
+change on such a path refuses the operation before anything is written,
+naming the paths, as before. So does another spelling of such a path where
+the disk folds case, a file where the operation needs a folder, and a path
+under a file it writes. An untracked or ignored file in the way is refused by
+the write's own checks. Every other change stays as it is: the plan leaves it
+out of its writes (`Plan::keep`), the operation names it on stderr, and a stop
+records it in `merge_in_progress.kept_aside` or `pick_in_progress.kept_aside`
+before the first write. The commit that ends the operation leaves those paths
+out and names them, also when the user changed them again meanwhile. They
+stay uncommitted, and a commit right after records them. A clean merge,
+cherry-pick or revert is made by the server from the two sides, so it never
+held them. `rebase`, `restack`, `sync` and `land` keep their own rules.
+
+An older leep ignores `kept_aside`. If it ends a merge a newer leep started in
+the same working copy, its commit takes those changes in. We accept that
+risk; the alternative, a value an older leep cannot parse, would make it
+refuse every command until the merge ends. The list on stderr at the start
+lets the user see them either way.
+
+A clean merge, cherry-pick or revert, or a fast-forward, has no stop to
+record, yet it too goes on with such changes. Cut off while writing, it was
+given back only by `leep checkout --force`, which drops them. So it records
+itself in `overlaying.clean_op` before its first write: which operation,
+and what it writes to each path. Its own `--abort` then puts back only
+those paths that hold what it wrote, keeps the rest, and the refusal names
+that abort. An older leep ignores the field and names `checkout --force`
+as before. A change made after a stop, on a path the operation did not
+write, goes into the commit that ends it as before, and is named there
+(`Also in this commit, changed since the merge started`), so that next to
+the changes left out it does not read as the operation's own.
+
 ## Security review 2026-10
 See [SECURITY-REVIEW.md](../SECURITY-REVIEW.md). Deferred then, fixed since by
 [ADR 0122](0122-text-merges-have-a-cost-limit.md) (S-10): the

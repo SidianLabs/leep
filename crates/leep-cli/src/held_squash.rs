@@ -40,7 +40,7 @@ impl Budget {
     }
 
     /// None once it is spent: the next lookup is not sent.
-    fn left(&self) -> Option<Duration> {
+    pub fn left(&self) -> Option<Duration> {
         let left = self.0.saturating_duration_since(Instant::now());
         (!left.is_zero()).then_some(left)
     }

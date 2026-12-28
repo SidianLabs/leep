@@ -356,7 +356,7 @@ file says):
 | `GET /v1/health` | Is the process alive? (liveness) | nothing but that HTTP is served | 200 `"ok"` |
 | `GET /v1/ready` | Can it serve right now? (readiness) | reads one ref from the metadata store and asks the blob store about one fixed hash, concurrently, each under `--ready-timeout` (default 2 s) | 200 `{"status":"ready","features":[...]}`, or 503 `{"status":"not ready","failed":[{"store":"meta","reason":"unavailable"}],"features":[...]}` (`features`: optional behaviours clients may check for, ADR 0057) |
 
-`store` is `meta` or `blobs`; `reason` is `unavailable`, `loading` (the blob
+`store` is `meta` or `blobs` (on the metrics port also `server`, below); `reason` is `unavailable`, `loading` (the blob
 store's pack index is still loading after a start; no probe is made until it
 ends, [OPERATIONS.md](OPERATIONS.md#readiness-while-a-pack-index-loads)) or
 `timed out after 2000ms`, never the driver's message (it can carry a host name; the server logs
@@ -368,6 +368,23 @@ so however many callers probe the public endpoint a server checks its stores
 at most once a second; an outage or a recovery shows up to a second late. The checks are counted in
 `leep_ready_checks_total{store,result}`, and the
 [LeepNotReady](RUNBOOKS.md#leepnotready) alert fires on failures.
+
+The `--metrics-listen` port answers both paths as well. On the main port they
+wait with everyone else while every connection slot is in use
+([Connections](OPERATIONS.md#connections)), and an orchestrator may then
+restart a server that is busy, not broken: where thousands of agents can
+arrive at once, probe the metrics port, bound to an address the prober
+reaches and kept off Services and ingress, since its metrics need no token.
+From the start of a shutdown until the process ends, `/v1/ready` there answers
+503 with `{"store":"server","reason":"shutting down"}` in `failed`. It says so
+first: the main port still takes connections, and says ready there, until the
+server has ended its event reads and given up its leases, and stops taking
+them shortly after.
+
+`--max-connections`, `--header-read-timeout`, `--idle-timeout` and
+`--body-idle-timeout` do not apply to the metrics port. It has the built-in
+defaults, whatever the flags say: 10,000 connections of its own, 30 s, 2 min
+and 60 s.
 
 Kubernetes:
 
@@ -996,7 +1013,7 @@ every variable with its default (a test keeps it in step with the flags).
 | `LEEP_MAX_CONNECTIONS` | `10000` | Most connections served at once, or `off`. A further one takes the slot of a connection idle for 5 s, or waits in the listen backlog. See [OPERATIONS.md](OPERATIONS.md#connections). |
 | `MALLOC_ARENA_MAX` | `2` (set by the server on Linux/glibc when unset) | Cap on glibc malloc arenas, which otherwise retain much freed memory. Set it to override ([Malloc arenas](OPERATIONS.md#malloc-arenas)). |
 | `LEEP_READY_TIMEOUT` | `2s` | Bound on each store check behind `GET /v1/ready` (`500ms`, `2s`; not zero). See [Probes](#probes). |
-| `LEEP_METRICS_LISTEN` | off | Address for a separate, unauthenticated `GET /metrics` listener; keep it private: its labels include token names, and the server warns at startup when the address is not loopback. See [OPERATIONS.md](OPERATIONS.md#metrics). |
+| `LEEP_METRICS_LISTEN` | off | Address for a separate, unauthenticated listener for `GET /metrics` and the health checks ([Probes](#probes)); keep it private: its labels include token names, and the server warns at startup when the address is not loopback. See [OPERATIONS.md](OPERATIONS.md#metrics). |
 | `LEEP_LOG_FORMAT` | `text` | `text` or `json` (one object per line). |
 | `RUST_LOG` | `info` | Log filter. |
 
