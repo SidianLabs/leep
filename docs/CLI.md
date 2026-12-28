@@ -649,8 +649,13 @@ says how many (`kept_paths` in `--json`). A change on a path it writes or
 removes (an edit, a deleted file, either end of a rename), an untracked or
 ignored file where it puts a file, a folder where it puts a file and a file
 where it needs a folder stop it before its first write (exit 1), naming
-them: `leep commit` or `leep stash` first. Where the disk folds case,
-another spelling of such a path counts as the path. A file changed after
+them: `leep commit` or `leep stash` first. A change is the content and
+the kind: a mode change, or a link in place of a file, counts, and a change
+that already holds what the switch writes there, content and kind, is not
+refused. Where the disk folds case, another spelling of such a path counts
+as the path, an untracked file under another spelling of a path it writes
+too; that also holds when `checkout`, `sync` or `land` finishes a cut-off
+switch or checkout. A file changed after
 the switch looked at it and before its write stops the switch there, with
 the file as you left it (the switch is then cut off, and `leep switch REF`
 finishes it once the file is dealt with). In a sparse copy the switch never
