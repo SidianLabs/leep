@@ -395,6 +395,20 @@ fn with_cut_off(mut v: serde_json::Value) -> serde_json::Value {
 /// sync or land was carrying.
 fn abort_cut_off(ctx: &mut Ctx) -> Result<i32> {
     let Some(done) = overlay::finish_cut_off(ctx, true, "sync --abort")? else {
+        // Another operation's write was cut off: its own abort is the way.
+        let st = &ctx.wc.state;
+        let other = st
+            .overlaying
+            .as_ref()
+            .and(st.stopped_op().or(st.clean_cut_off()));
+        if let Some(op) = other {
+            return Err(CliError::user(format!(
+                "no sync or land was cut off here; a {op} was cut off while writing"
+            ))
+            .with_hint(format!(
+                "`leep {op} --abort` puts its files back and keeps every other change"
+            )));
+        }
         return Err(CliError::user(
             "no sync or land was cut off here while it carried uncommitted changes; nothing \
              to abort",
