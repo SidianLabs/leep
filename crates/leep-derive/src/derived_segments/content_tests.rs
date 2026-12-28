@@ -166,10 +166,11 @@ async fn dead_bytes(
             .unwrap()
             .unwrap();
         let data = codec::decode_data(&idx, &s.data, bytes).unwrap();
-        let n = compactor::Profile::of(&idx, &data)
+        let idx = Arc::new(idx);
+        let n = Arc::new(compactor::Profile::of(&idx, &data).unwrap())
+            .with(&idx)
             .unwrap()
-            .values
-            .iter()
+            .values(u64::MAX)
             .filter(|v| dead(&v.key, v.col))
             .map(|v| u64::from(v.bytes))
             .sum();
@@ -389,7 +390,7 @@ async fn sealed_and_retired_search_answers_as_rows_did() {
     let report = settle(&r, &opts(Mode::Retire), &mut state, Some(&hook)).await;
     assert!(report.retired_rows > 0, "{report:?}");
     assert_eq!(report.mismatched, 0);
-    // The profiles keep 72 bytes a value, what retention keeps 37 a node.
+    // The profiles keep 8 bytes a value, what retention keeps 36 a node.
     let mut values = 0;
     for col in [
         COL_BLOB_TRIGRAMS,
@@ -402,8 +403,8 @@ async fn sealed_and_retired_search_answers_as_rows_did() {
     let last = pass(&r, &opts(Mode::Retire), &mut state, Some(&hook)).await;
     let (kept, bytes) = state.kept_content();
     assert!(values > 0 && kept > 0, "{values} {kept}");
-    assert!(bytes >= 37 * kept, "{bytes} bytes for {kept}");
-    assert!(last.state_bytes >= 72 * values + bytes, "{last:?}");
+    assert!(bytes >= 36 * kept, "{bytes} bytes for {kept}");
+    assert!(last.state_bytes >= 8 * values + bytes, "{last:?}");
     assert!(log.lock().unwrap().contains(&FEATURE_3), "{log:?}");
     let l = live(&r).await;
     let after = rows(&r).await;
@@ -495,6 +496,42 @@ async fn merges_leave_dead_keys_out_and_rewrite_mostly_dead_segments() {
     assert!(trees.iter().any(|k| !l.live(k)), "a directory filter died");
     assert!(trees.is_subset(&sealed(&r, COL_TREE_TRIGRAMS).await));
     assert_eq!(answers(&r, prev).await, want);
+}
+
+/// The values of columns `repair drop` cleared count as dead, also with
+/// nothing else dead: a segment they fill a third of is written again
+/// without them.
+#[tokio::test]
+async fn a_segment_cleared_columns_fill_is_rewritten() {
+    let r = repo();
+    chain(&r, 9).await;
+    let mut st = CompactState::default();
+    let hook = feature_hook(Arc::default());
+    let o = CompactOptions {
+        fanout: 64,
+        content_expire_after: None,
+        ..opts(Mode::Retire)
+    };
+    settle(&r, &o, &mut st, Some(&hook)).await;
+    let cols = [COL_TREE_TRIGRAMS, COL_TREE_KEYFRAME];
+    let lease = acquire_for(&r, "test").await.unwrap();
+    drop_columns(&r, &lease, FAMILY_CONTENT, &cols)
+        .await
+        .unwrap();
+    crate::gc_lease::release(lease, Ok(())).await.unwrap();
+    let filled = async || {
+        let m = manifest(&r).await;
+        let cleared = dead_bytes(&r, &m, &|_, col| cols.contains(&col)).await;
+        let full = |(s, n): &&(SegmentRef, u64)| {
+            !s.has(COL_TREE_TRIGRAMS) && n * 3 >= u64::from(s.data_len)
+        };
+        cleared.iter().filter(full).count()
+    };
+    let blobs = sealed(&r, COL_BLOB_TRIGRAMS).await;
+    assert!(filled().await > 0);
+    settle(&r, &o, &mut st, Some(&hook)).await;
+    assert_eq!(filled().await, 0);
+    assert_eq!(sealed(&r, COL_BLOB_TRIGRAMS).await, blobs);
 }
 
 /// A segment whose dead values are under a third of its bytes is
@@ -839,6 +876,234 @@ async fn a_keyframe_is_dropped_a_delay_after_its_last_patch() {
         (0, 0, 0),
         "{again:?}"
     );
+    patches_resolve(&r).await;
+    assert_eq!(answers(&r, head).await, want);
+}
+
+/// Every keyframe a live segment's patch stands on is itself in a live
+/// segment, so every sealed patch resolves.
+async fn named_keyframes_are_sealed(r: &Repo) {
+    let named = |rows: Vec<Option<Hash>>| rows.into_iter().flatten().collect::<Vec<_>>();
+    let f = fresh(r);
+    let mut bases = [Vec::new(), Vec::new()];
+    for (i, (col, kind)) in [
+        (COL_BLOB_TRIGRAMS, BLOB_KIND),
+        (COL_TREE_TRIGRAMS, TREE_KIND),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut got = Vec::new();
+        for k in sealed(r, col).await {
+            let v = f
+                .meta()
+                .get_derived(kind, &k)
+                .await
+                .unwrap()
+                .expect("sealed");
+            let column = codec::family(FAMILY_CONTENT).unwrap().column(col).unwrap();
+            got.push(column.equal.base(&v));
+        }
+        bases[i] = named(got);
+    }
+    let [blob, tree] = bases;
+    assert!(!blob.is_empty() && !tree.is_empty(), "no patch to check");
+    let kf = sealed(r, COL_BLOB_KEYFRAME).await;
+    assert!(blob.iter().all(|b| kf.contains(b)));
+    let kf = sealed(r, COL_TREE_KEYFRAME).await;
+    assert!(tree.iter().all(|b| kf.contains(b)));
+    patches_resolve(r).await;
+}
+
+/// A segment's profile holds no keys, so it is read only with the index it
+/// was measured with: with that, it gives what the segment holds, value by
+/// value; with the index of another segment of the very same rows, nothing.
+#[tokio::test]
+async fn a_profile_is_read_only_with_its_own_index() {
+    let r = repo();
+    chain(&r, 9).await;
+    let rows = rows(&r).await;
+    let up = |k: &Hash| u64::from(k.0[0]);
+    let down = |k: &Hash| u64::from(255 - k.0[0]);
+    let encoded = |order: &dyn Fn(&Hash) -> u64, nonce| {
+        let (enc, bad) = codec::encode(FAMILY_CONTENT, &seal_rows(&rows, order), nonce).unwrap();
+        assert!(bad.is_empty());
+        let idx = codec::decode_index(&enc.index.0, &enc.index.1).unwrap();
+        let data = codec::decode_data(&idx, &enc.data.0, enc.data.1.clone()).unwrap();
+        (Arc::new(idx), data)
+    };
+    let segs = [encoded(&up, 1), encoded(&down, 2), encoded(&up, 3)];
+    let fam = codec::family(FAMILY_CONTENT).unwrap();
+    for (i, (idx, data)) in segs.iter().enumerate() {
+        let p = Arc::new(compactor::Profile::of(idx, data).unwrap());
+        for (j, (other, _)) in segs.iter().enumerate() {
+            assert_eq!(p.with(other).is_some(), i == j, "{i} {j}");
+        }
+        let p = p.with(idx).unwrap();
+        let of = |mask| -> Vec<_> {
+            let values = p.values(mask);
+            values.map(|v| (v.key, v.col, v.bytes, v.base)).collect()
+        };
+        let got = of(u64::MAX);
+        let want: Vec<_> = codec::read_all_sized(idx, data)
+            .unwrap()
+            .into_iter()
+            .map(|(key, col, v, bytes)| {
+                let kf = match col {
+                    COL_BLOB_TRIGRAMS => Some(COL_BLOB_KEYFRAME),
+                    COL_TREE_TRIGRAMS => Some(COL_TREE_KEYFRAME),
+                    _ => None,
+                };
+                let base = kf.and_then(|c| Some((c, fam.column(col)?.equal.base(&v)?)));
+                (key, col, bytes, base)
+            })
+            .collect();
+        assert_eq!(got.len(), rows.len());
+        assert!(want.iter().any(|w| w.3.is_some()), "no patch among them");
+        assert_eq!(got, want);
+        // Some columns only: the same without the others.
+        for mask in 0..2u64 << fam.columns.len() {
+            let some = want.iter().filter(|w| mask & (1 << w.1) != 0);
+            assert_eq!(of(mask), some.copied().collect::<Vec<_>>(), "{mask:b}");
+        }
+    }
+}
+
+/// Were a segment ever to hold another's profile between passes, it is
+/// measured again, not read against the wrong keys: no keyframe a patch
+/// stands on goes, and what a pass keeps is of the live segments.
+#[tokio::test]
+async fn a_profile_of_another_segment_is_never_used() {
+    let r = repo();
+    let ids = chain(&r, 9).await;
+    let mut st = CompactState::default();
+    let hook = feature_hook(Arc::default());
+    let o = CompactOptions {
+        content_max_rows: 6,
+        content_expire_after: Some(Duration::from_millis(5)),
+        content_expire_floor: 1,
+        ..opts(Mode::Retire)
+    };
+    settle(&r, &o, &mut st, Some(&hook)).await;
+    let head = *ids.last().unwrap();
+    let want = answers(&r, head).await;
+    named_keyframes_are_sealed(&r).await;
+    for _ in 0..6 {
+        assert!(st.mix_up_profiles() > 2);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        pass(&r, &o, &mut st, Some(&hook)).await;
+        let (ok, held) = st.profiles_match(&manifest(&r).await.live);
+        assert!(ok && held > 2, "{ok} {held}");
+        named_keyframes_are_sealed(&r).await;
+        assert_eq!(answers(&r, head).await, want);
+    }
+}
+
+/// While a segment's index cannot be loaded nothing is judged dead by it:
+/// not the segment, no keyframe (its patches may stand on any), and, when it
+/// may hold directory filters, no filter. With what the passes before knew
+/// of it, and in a process that just started; whether the read fails or the
+/// store has no such blob for a moment. Once it loads, what is dead goes.
+#[tokio::test]
+async fn nothing_goes_while_a_segment_index_is_not_loaded() {
+    let flaky = Arc::new(super::tests::Flaky {
+        inner: Arc::new(MemoryBlobStore::new()),
+        failing: Mutex::default(),
+    });
+    let r = Repo::new(flaky.clone(), Arc::new(MemoryMetaStore::new()));
+    let ids = chain(&r, 9).await;
+    let mut st = CompactState::default();
+    let hook = feature_hook(Arc::default());
+    let o = CompactOptions {
+        content_max_rows: 6,
+        content_expire_after: None,
+        content_expire_floor: 1,
+        drop_failing_after: Some(Duration::from_secs(3600)),
+        ..opts(Mode::Retire)
+    };
+    settle(&r, &o, &mut st, Some(&hook)).await;
+    // Both edited directories go: patches, filters and keyframes die.
+    let gone: Vec<String> = (0..5)
+        .flat_map(|f| [format!("src/d1/f{f}.rs"), format!("src/d2/f{f}.rs")])
+        .collect();
+    let head = delete_files(&r, *ids.last().unwrap(), &gone).await;
+    let want = answers(&r, head).await;
+    let o = CompactOptions {
+        content_expire_after: Some(Duration::from_millis(5)),
+        content_now: Some(now() + 10),
+        ..o
+    };
+    // Retention deletes the dead blob rows, which name keyframes too.
+    let l = live(&r).await;
+    let dead: Vec<Hash> = rows(&r)
+        .await
+        .keys()
+        .filter(|(kind, k)| *kind == BLOB_KIND && !l.live(k))
+        .map(|(_, k)| *k)
+        .collect();
+    r.row_meta()
+        .delete_derived_keys(&[BLOB_KIND], &dead)
+        .await
+        .unwrap();
+    let blob_kf = sealed(&r, COL_BLOB_KEYFRAME).await;
+    let tree_kf = sealed(&r, COL_TREE_KEYFRAME).await;
+    let filters = sealed(&r, COL_TREE_TRIGRAMS).await;
+    // Those with filters first: with any other, the dead filters may go, and
+    // a segment that held them is written again. So each round takes the
+    // segments live when it starts.
+    let ways = [(false, false), (false, true), (true, false), (true, true)];
+    let rounds = [true, false].map(|holds| ways.map(|w| (holds, w)));
+    for (holds_filters, (started, missing)) in rounds.into_iter().flatten() {
+        let round: Vec<SegmentRef> = manifest(&r)
+            .await
+            .live
+            .into_iter()
+            .filter(|s| s.has(COL_TREE_TRIGRAMS) == holds_filters)
+            .collect();
+        let mut tried = 0;
+        for s in round {
+            if !manifest(&r).await.live.contains(&s) {
+                continue;
+            }
+            tried += 1;
+            let index = r.blobs().get(&s.index).await.unwrap().unwrap();
+            if missing {
+                r.blobs().delete(&s.index).await.unwrap();
+            } else {
+                flaky.failing.lock().unwrap().insert(s.index);
+            }
+            let mut new = CompactState::default();
+            // A segment missing in two passes in a row is dropped.
+            for _ in 0..if missing { 1 } else { 3 } {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                // A handle that holds no index from before.
+                let f = fresh(&r);
+                let st = if started { &mut new } else { &mut st };
+                let p = pass(&f, &o, st, Some(&hook)).await;
+                assert_eq!((p.failing > 0, p.dropped), (!missing, 0), "{p:?}");
+                if holds_filters {
+                    let gone = (p.filter_values_expired, p.filter_rows_expired);
+                    assert_eq!(gone, (0, 0), "{p:?}");
+                }
+            }
+            flaky.failing.lock().unwrap().clear();
+            r.blobs().put_with_hash(s.index, index).await.unwrap();
+            assert!(manifest(&r).await.live.contains(&s), "it was dropped");
+            assert!(blob_kf.is_subset(&sealed(&r, COL_BLOB_KEYFRAME).await));
+            assert!(tree_kf.is_subset(&sealed(&r, COL_TREE_KEYFRAME).await));
+            if holds_filters {
+                assert!(filters.is_subset(&sealed(&r, COL_TREE_TRIGRAMS).await));
+            }
+            assert_eq!(answers(&r, head).await, want);
+        }
+        assert!(tried > 0, "{holds_filters} {started} {missing}");
+    }
+    for _ in 0..4 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        settle(&r, &o, &mut st, Some(&hook)).await;
+    }
+    assert!(sealed(&r, COL_BLOB_KEYFRAME).await.len() < blob_kf.len());
+    assert!(sealed(&r, COL_TREE_TRIGRAMS).await.len() < filters.len());
     patches_resolve(&r).await;
     assert_eq!(answers(&r, head).await, want);
 }
