@@ -886,3 +886,52 @@ fn a_file_changed_after_the_copy_puts_the_folder_back() {
     assert_eq!(v["saved"]["entry"], 2, "{v}");
     assert!(!ws.exists());
 }
+
+/// A folder that leaves the ref it was made for says so in the list, and
+/// going onto a ref another folder of the clone is on names that folder.
+#[test]
+fn list_names_a_moved_folders_ref_and_switch_names_who_shares_it() {
+    let env = Env::new();
+    env.init(&[]);
+    let repo = std::fs::canonicalize(env.repo()).unwrap();
+    let out = env.run(&env.repo(), &["workspace", "add", "-b", "side"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(
+        !text(&out.stderr).contains("too, so lands"),
+        "{}",
+        text(&out.stderr)
+    );
+    let side = env.at("repo-side");
+
+    let out = env.run(&side, &["switch", "main"]);
+    let err = text(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    let want = format!("note: workspace {} is on main too", repo.display());
+    assert!(err.contains(&want), "{err}");
+
+    let v = env.json(&side, &["switch", "side"]);
+    assert!(v.get("others_on_ref").is_none(), "{v}");
+    let v = env.json(&side, &["switch", "main"]);
+    assert_eq!(v["others_on_ref"], serde_json::json!([repo]), "{v}");
+
+    let listing = env.ok(&env.repo(), &["workspace", "list"]);
+    let row = listing.lines().find(|l| l.contains("repo-side")).unwrap();
+    assert!(
+        row.contains("main") && row.ends_with("(made for side)"),
+        "{listing}"
+    );
+    let origin_row = listing.lines().find(|l| l.contains("(origin)")).unwrap();
+    assert!(!origin_row.contains("made for"), "{listing}");
+    let v = env.json(&env.repo(), &["workspace", "list"]);
+    assert_eq!(v["workspaces"][1]["made_for"], "side", "{v}");
+    assert_eq!(v["workspaces"][0]["made_for"], Value::Null, "{v}");
+
+    // Two others on main: the origin and the moved folder.
+    let out = env.run(
+        &env.repo(),
+        &["workspace", "add", "-b", "main", "--session", "k2"],
+    );
+    let err = text(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert!(err.contains("and 1 more are on main too"), "{err}");
+}
