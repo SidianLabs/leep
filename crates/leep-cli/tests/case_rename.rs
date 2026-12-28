@@ -485,13 +485,15 @@ fn a_checkout_killed_after_the_new_spelling_was_written_finishes() {
 }
 
 /// An edit made to the new spelling after the kill stops the resume, and
-/// is kept.
+/// is kept. So too when the new spelling was recorded already with the
+/// target's content: it is the old spelling the resume removes.
 #[test]
 fn an_edit_after_a_killed_checkout_stops_the_resume() {
     for (old, new, recorded) in [
         ("Read.txt", "read.txt", false),
         ("Read.txt", "read.txt", true),
         ("Dir/a.txt", "dir/a.txt", false),
+        ("Dir/a.txt", "dir/a.txt", true),
     ] {
         let case = format!("{old} -> {new}, recorded: {recorded}");
         let Some((dir, ctx, done)) = resume_after_kill(old, new, recorded, "mine\n") else {

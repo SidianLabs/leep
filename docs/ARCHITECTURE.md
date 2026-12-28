@@ -1337,8 +1337,13 @@ follows a profile in `.leepprofiles` (`profiles.rs`) works its prefixes out
 again from the target's file before such a move (ADR 0124, "Named sparse
 profiles"). A plain checkout (`materialize.rs`)
 fetches every blob before its first write and names its target in
-`materializing` until the base is recorded, so a run cut off part-way blocks
-`status` and `commit` until it is run again. `sync` with local changes and
+`materializing` until the base is recorded, with the command it is part of
+in `materializing_for`, so a run cut off part-way blocks `commit` and the
+commands that need a clean copy until it is run again (`status` lists the
+changes below a note). A cut-off `switch` is finished by `switch REF` again,
+and by `checkout <id>`, `sync` or `land`, which then also move the copy to
+the switch's ref. Finishing leaves an edit made since to a file the move
+does not change as it is, and refuses one to a file it does change. `sync` with local changes and
 `stash` store the work as a *snapshot changeset* (parent = base,
 `extra["leep.snapshot"]` = `sync` or `stash`, no ref). `sync` and `stash apply`
 call `POST /v1/rebase` for the snapshot onto the new base and write the result

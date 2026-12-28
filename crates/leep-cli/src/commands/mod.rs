@@ -74,6 +74,55 @@ pub struct Ctx {
     pub json: bool,
 }
 
+/// The refusal while a checkout to `id` is cut off part-way: the command it
+/// was part of, and the one line that finishes it.
+pub(crate) fn cut_off_checkout(
+    id: ChangesetId,
+    by: Option<&crate::state::MaterializingFor>,
+) -> CliError {
+    let short = crate::fmt::short(id);
+    let word = log_lines::shell_word;
+    match by.map(|b| (b.command.as_str(), b.target_ref.as_deref())) {
+        Some(("switch", Some(to))) => CliError::user(format!(
+            "a `leep switch {}` was interrupted and the working copy is part-way to {short}",
+            word(to)
+        ))
+        .with_hint(format!(
+            "`leep switch {}` finishes it: it writes the rest of the files and moves this \
+             working copy to {}; it refuses a file changed since rather than overwrite it",
+            word(to),
+            crate::fmt::one_line(to)
+        )),
+        Some(("sync", _)) => CliError::user(format!(
+            "a `leep sync` was interrupted and the working copy is part-way to {short}"
+        ))
+        .with_hint(
+            "`leep sync` finishes it; it refuses a file changed since rather than overwrite it",
+        ),
+        Some(("land", _)) => CliError::user(format!(
+            "a `leep land` was interrupted while it moved the working copy to the landed \
+             changeset {short}"
+        ))
+        .with_hint(
+            "`leep land` finishes that move and lands nothing again; it refuses a file \
+             changed since rather than overwrite it",
+        ),
+        Some(_) => CliError::user(format!(
+            "a checkout of {short} was interrupted and the working copy is part-way there"
+        ))
+        .with_hint(format!(
+            "`leep checkout {id}` finishes it (`--force` to discard changes made since)"
+        )),
+        // Written by an older leep, which did not say what it was part of.
+        None => CliError::user(format!(
+            "a checkout of {short} was interrupted and the working copy is part-way \
+             there; run `leep checkout {id}` to finish it (`--force` to discard \
+             changes made since), or run again the `leep sync` or `leep land` it \
+             was part of"
+        )),
+    }
+}
+
 impl Ctx {
     /// Refuse to start something new while a merge, cherry-pick or revert
     /// waits for its commit. Finishing or aborting it is the way out.
@@ -196,13 +245,10 @@ impl Ctx {
         }
         self.refuse_overlaying()?;
         match self.wc.state.materializing {
-            Some(id) => Err(CliError::user(format!(
-                "a checkout of {} was interrupted and the working copy is part-way \
-                 there; run `leep checkout {id}` to finish it (`--force` to discard \
-                 changes made since), or run again the `leep sync` or `leep land` it \
-                 was part of",
-                crate::fmt::short(id)
-            ))),
+            Some(id) => Err(cut_off_checkout(
+                id,
+                self.wc.state.materializing_for.as_ref(),
+            )),
             None => Ok(()),
         }
     }
