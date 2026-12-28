@@ -19,6 +19,7 @@ use async_trait::async_trait;
 use leep_core::{ChangesetId, Error, Result};
 use sqlx::{AssertSqlSafe, PgPool, Postgres, QueryBuilder, Row, Sqlite, SqlitePool, Transaction};
 
+use crate::sqlite::{begin_deferred, begin_immediate};
 use crate::transaction::{begin, begin_with};
 use crate::{
     migrate, storage, to_id, PostgresMetaStore, SchemaMode, SqliteMetaStore, POSTGRES_MIGRATIONS,
@@ -731,12 +732,11 @@ async fn import_from(
 
 struct SqliteSource(Transaction<'static, Sqlite>);
 
-#[allow(clippy::disallowed_methods)] // SQLite's own begin (transaction.rs)
 impl SqliteSource {
     /// A deferred transaction takes its snapshot at its first read, so the
     /// first statement is the schema version.
     async fn begin(pool: &SqlitePool) -> Result<Self> {
-        let mut s = SqliteSource(pool.begin().await.map_err(storage)?);
+        let mut s = SqliteSource(begin_deferred(pool).await.map_err(storage)?);
         s.schema_version().await?;
         Ok(s)
     }
@@ -884,14 +884,13 @@ struct SqliteSink(
     #[allow(dead_code)] tokio::sync::OwnedMutexGuard<()>,
 );
 
-#[allow(clippy::disallowed_methods)] // SQLite's own begin (transaction.rs)
 impl SqliteSink {
     async fn begin(pool: &SqlitePool) -> Result<Self> {
         // The write lock is taken now, so a destination another process is
         // writing to is reported before any row is read.
         let turn = crate::sqlite_writer::turn_of(pool);
         let turn = crate::sqlite_writer::take_owned(turn, crate::sqlite::BUSY_TIMEOUT).await?;
-        let tx = pool.begin_with("BEGIN IMMEDIATE").await.map_err(storage)?;
+        let tx = begin_immediate(pool).await.map_err(storage)?;
         Ok(SqliteSink(tx, turn))
     }
 }

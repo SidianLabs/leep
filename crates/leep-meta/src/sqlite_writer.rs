@@ -28,6 +28,7 @@ use sqlx::{QueryBuilder, Sqlite, SqliteConnection, SqlitePool};
 use tokio::sync::oneshot;
 use tokio::time::Instant;
 
+use crate::sqlite::begin_immediate;
 use crate::storage;
 
 /// Writes committed together at most, and the rows and bytes past which no
@@ -258,7 +259,13 @@ impl Writer {
             }
             // One write may have failed the others: each alone, so each gets
             // its own answer. Repeating one that did commit is harmless, as
-            // its caller still waits and this holds the turn.
+            // its caller still waits and this holds the turn. A commit whose
+            // sync failed is in the write-ahead log but not in its index, and
+            // these overwrite it; it comes back only if the log is recovered
+            // first (a kill, or the last connection closed without its
+            // checkpoint), with rows these upserts write again anyway. A
+            // refused land may turn out applied the same way ("Failure
+            // model", docs/ARCHITECTURE.md).
             while !batch.is_empty() {
                 let mut one: Vec<Plain> = batch.drain(..1).collect();
                 let done = self.commit(&mut one).await;
@@ -310,9 +317,7 @@ impl Writer {
     /// Write `batch` in one transaction, without the writes whose callers
     /// went away before it had the lock: those are dropped from `batch`.
     async fn commit(&self, batch: &mut Vec<Plain>) -> std::result::Result<(), Failed> {
-        let mut tx = self
-            .pool
-            .begin_with("BEGIN IMMEDIATE")
+        let mut tx = begin_immediate(&self.pool)
             .await
             .map_err(|e| Failed::Begin {
                 waited: matches!(e, sqlx::Error::PoolTimedOut) || crate::sqlite::is_busy(&e),
@@ -439,6 +444,7 @@ pub(crate) async fn put_rows(
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -894,5 +900,31 @@ mod tests {
         kept.await.unwrap().unwrap();
         assert_eq!(s.count_derived("gone").await.unwrap(), 0);
         assert_eq!(s.count_derived("kept").await.unwrap(), 1);
+    }
+
+    /// Writes that share a commit SQLite rolls back are each tried alone, and
+    /// each caller learns what became of its own.
+    #[tokio::test]
+    async fn a_shared_commit_that_fails_answers_each_write_by_itself() {
+        let (_dir, s) = store().await;
+        let turn = s.writer.turn().await.unwrap();
+        sqlx::query(
+            "CREATE TRIGGER refuse BEFORE INSERT ON derived WHEN NEW.kind = 'bad' \
+             BEGIN SELECT RAISE(ROLLBACK, 'refused'); END",
+        )
+        .execute(&s.pool)
+        .await
+        .unwrap();
+        drop(turn);
+        for _ in 0..3 {
+            let kinds = ["a", "bad", "b", "bad", "c"];
+            let puts = kinds.iter().zip(0..).map(|(k, i)| vec![row(k, i)]);
+            let done = put_together(&s, puts.collect()).await;
+            for ((kind, i), done) in kinds.iter().zip(0..).zip(done) {
+                assert_eq!(done.is_ok(), *kind != "bad", "{kind} {i}: {done:?}");
+                let stored = s.get_derived(kind, &row(kind, i).key).await.unwrap();
+                assert_eq!(stored.is_some(), *kind != "bad", "{kind} {i}");
+            }
+        }
     }
 }

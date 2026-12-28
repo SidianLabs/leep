@@ -12,6 +12,7 @@
 //! (`clippy.toml` refuses sqlx's own), and every pool refuses to hand out a
 //! connection that is inside one ([`outside_transaction`]). SQLite does not
 //! need it: its worker rolls a `BEGIN` back when nobody waits for the answer.
+//! It has helpers of its own, for another reason (`sqlite::begin_deferred`).
 
 use std::future::Future;
 use std::pin::Pin;

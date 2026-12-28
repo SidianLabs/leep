@@ -31,9 +31,7 @@ mod postgres;
 mod review_requests;
 pub mod snapshot;
 pub mod space;
-#[allow(clippy::disallowed_methods)] // SQLite's own begin (transaction.rs)
 mod sqlite;
-#[allow(clippy::disallowed_methods)] // SQLite's own begin (transaction.rs)
 mod sqlite_writer;
 mod transaction;
 
@@ -557,6 +555,8 @@ mod dropped_calls_tests;
 mod migrate_tests;
 #[cfg(test)]
 mod snapshot_tests;
+#[cfg(test)]
+mod sqlite_rolled_back_tests;
 #[cfg(test)]
 #[allow(clippy::disallowed_methods)]
 mod tests;

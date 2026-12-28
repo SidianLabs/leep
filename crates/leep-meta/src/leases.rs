@@ -12,6 +12,7 @@ use leep_core::store::lease_remaining_ms;
 use leep_core::{Lease, LeaseClaim, LeaseKey, LeaseTiming, Result};
 use sqlx::{AssertSqlSafe, PgPool, Row, SqlitePool};
 
+use crate::sqlite::begin_deferred;
 use crate::storage;
 use crate::transaction::begin;
 
@@ -257,7 +258,6 @@ pub(crate) async fn sqlite_get(
     Ok(row.map(|r| lease(key, &r, now_ms(), timing)))
 }
 
-#[allow(clippy::disallowed_methods)] // SQLite's own begin (transaction.rs)
 pub(crate) async fn sqlite_acquire(
     pool: &SqlitePool,
     claim: &LeaseClaim<'_>,
@@ -267,7 +267,7 @@ pub(crate) async fn sqlite_acquire(
     let now = now_ms();
     // One transaction and one `now` for the claim and its read, as on
     // Postgres: `remaining` counts from the claim's own stamp.
-    let mut tx = pool.begin().await.map_err(storage)?;
+    let mut tx = begin_deferred(pool).await.map_err(storage)?;
     sqlx::query(AssertSqlSafe(format!(
         "INSERT INTO leases (scope, repo_id, name, shard, {COLUMNS}) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9, ?9 + ?10) \
@@ -311,7 +311,6 @@ pub(crate) async fn sqlite_acquire(
     Ok(lease(key, &row, now, timing))
 }
 
-#[allow(clippy::disallowed_methods)] // SQLite's own begin (transaction.rs)
 pub(crate) async fn sqlite_renew(
     pool: &SqlitePool,
     holder: &str,
@@ -319,7 +318,7 @@ pub(crate) async fn sqlite_renew(
     timing: LeaseTiming,
 ) -> Result<Vec<Option<Duration>>> {
     let now = now_ms();
-    let mut tx = pool.begin().await.map_err(storage)?;
+    let mut tx = begin_deferred(pool).await.map_err(storage)?;
     let mut out = Vec::with_capacity(held.len());
     for (key, e) in held {
         let done = sqlx::query(
