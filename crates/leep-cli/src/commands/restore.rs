@@ -438,7 +438,10 @@ fn still(now: Option<Seen>, seen: Option<Seen>) -> bool {
 /// Put each path back as the base has it, or remove it where the base has
 /// none, but only while the disk still holds what was seen there (`seen`,
 /// as [`on_disk`] gives it): it is looked at again just before it is
-/// written, so an edit made since it was looked at is never written over.
+/// written, so an edit saved before that last look stops the command there
+/// and is kept. One saved between that look and the write of the same
+/// path, a window as long as writing one file, is replaced: no look from
+/// outside the file system closes it.
 /// Every blob is fetched before the first write. `again` is the command
 /// that looks anew; `done` is told each path once it is written.
 pub(crate) fn put_back_checked(

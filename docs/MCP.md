@@ -466,8 +466,13 @@ there, a copy of the commits onto a new ref, needs a working copy.
 
 `exact` is false by default, as in the CLI: when the target has moved
 since the review ref left it, the server rebases the squash, and the
-answer's first line says `LANDED, REBASED` with the target's new head;
-the landed files are then not the ones the checks ran on. `exact: true`
+answer's first line says `LANDED, REBASED` with the target's new head,
+and whether the landed files are the same as those of the head of the
+review ref that was squashed (`same_files`: true, false, or null when that
+could not be read). They are when the target only gained changes the review
+ref already holds, such as a lower ref of a stack landed since; otherwise
+checks made on that head do not cover them, and must run again on what
+landed. `exact: true`
 refuses instead, but only for a move before the call looks: until the
 server checks the expected head itself, a move between the look and the
 land is still rebased, and the first line then says `LANDED, REBASED

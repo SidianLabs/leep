@@ -238,6 +238,12 @@ fn a_target_that_moved_on_keeps_its_changes() {
     let short = |id: ChangesetId| id.to_string()[..12].to_string();
     let said = format!("from {} onto {}, as {landed}", short(root), short(main));
     assert!(err.contains(&said), "{err}");
+    // main's b.txt is in the landed files, not in the checked ones.
+    let checked = format!(
+        "Its files differ from those of {}, the head of ",
+        short(tip)
+    );
+    assert!(err.contains(&checked), "{err}");
     assert_eq!(env.changeset(landed).parents, [main]);
     let paths: Vec<String> = env.files(landed).into_iter().map(|f| f.0).collect();
     assert_eq!(paths, ["a.txt", "b.txt", "gone.txt", "run.sh"]);
@@ -566,12 +572,21 @@ fn a_branch_partly_on_the_target_lands_the_rest() {
         .mock
         .seed(Some(env.head("main")), &[("a.txt", "a2\n", REG)], &[]);
     let out = env.run(&SQUASH);
-    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let err = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{err}");
     assert!(!text(&out.stdout).contains("nothing to land"));
     let landed = env.head("main");
     assert_ne!(landed, same);
     assert_eq!(env.changeset(landed).parents, vec![same]);
     assert_eq!(env.files(landed), env.files(tip));
+    // The server rebased it, onto a change it holds: the checked files.
+    let checked = format!(
+        "Its files are the same as those of {}, the head of ",
+        short(tip)
+    );
+    assert!(err.contains("the server rebased the squash"), "{err}");
+    assert!(err.contains(&checked), "{err}");
+    assert!(!err.contains("refuses instead"), "{err}");
 }
 
 /// A branch whose commits undo each other is not on the target, and still

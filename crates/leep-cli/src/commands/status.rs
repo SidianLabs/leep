@@ -383,6 +383,8 @@ struct Counts {
     /// On a branch: commits `main` gained since the base left its history,
     /// as `Some(None)` when the server did not say how many in time.
     trunk_ahead: Option<Option<u64>>,
+    /// On a branch: the trunk's head, when the server named it.
+    trunk_head: Option<ChangesetId>,
 }
 
 /// The first log page `status` reads for [`own_commits`], and the most the
@@ -799,6 +801,7 @@ fn counts(ctx: &Ctx, asking: &Asking, base: ChangesetId) -> Counts {
         .and_then(|(m, a)| Some((m?, a?)));
     if let Some((m, a)) = &trunk_answer {
         out.trunk_ahead = trunk_ahead_of(ctx, asking, base, *m, a);
+        out.trunk_head = Some(*m);
     }
     // The walk must get down to one of these; the trunk's may lie lower.
     let target_held = held.clone();
@@ -1048,6 +1051,7 @@ pub fn run(ctx: &Ctx) -> Result<i32> {
         own: ahead_own,
         target_missing,
         trunk_ahead,
+        trunk_head,
     } = counts;
     let ahead = match rel {
         Some(Relation::Ahead(n) | Relation::Diverged { ahead: n, .. }) => Some(n),
@@ -1171,8 +1175,16 @@ pub fn run(ctx: &Ctx) -> Result<i32> {
         Some(Relation::Unrelated) => outln!("base shares no history with {target}"),
         _ => {}
     }
-    if let Some(n) = trunk_ahead {
-        outln!("{}", trunk_ahead_line(n));
+    // A merge in progress of the trunk's head brings its commits in; while
+    // any merge is open, another one waits for its commit.
+    match (trunk_ahead, &ctx.wc.state.merge_in_progress) {
+        (Some(_), Some(m)) if Some(m.other) == trunk_head => {}
+        (Some(n), Some(_)) => outln!(
+            "{} after `leep commit` ends the merge in progress",
+            trunk_ahead_line(n)
+        ),
+        (Some(n), None) => outln!("{}", trunk_ahead_line(n)),
+        (None, _) => {}
     }
     if let Some(l) = &left_here {
         outln!("{}", l.line(target, !st.entries.is_empty()));
