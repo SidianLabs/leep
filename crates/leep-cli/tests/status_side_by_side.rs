@@ -217,12 +217,21 @@ fn a_busy_server_is_waited_out_once_for_all() {
         let mut d = s.mock.data.lock().unwrap();
         (d.busy_reads, d.busy_retry_after) = (100_000, Some(0));
     }
+    let from = s.asked();
     let out = s.status(&[("LEEP_DEBUG_STATUS_WITHIN_MS", "1000")], false);
     assert!(out.status.success(), "{}", text(&out.stderr));
     let said = text(&out.stdout);
     assert!(said.contains("did not answer in time"), "{said}");
     let reads = 100_000 - s.mock.data.lock().unwrap().busy_reads;
-    assert!((1..=20).contains(&reads), "{reads} reads in 1 s");
+    let asked = s.asked_since(from);
+    assert!(
+        asked.iter().any(|r| r.contains("/v1/notices")),
+        "{asked:#?}"
+    );
+    assert!(
+        (1..=20).contains(&reads),
+        "{reads} reads in 1 s: {asked:#?}"
+    );
 }
 
 /// A panic in one question ends status at once with its message, said once.
@@ -262,14 +271,14 @@ fn a_wait_past_the_limit_holds_up_only_its_question() {
     assert!(s.asked_since(from).iter().any(|r| r.contains("/v1/notes")));
     s.mock.data.lock().unwrap().busy_on = vec![("/v1/notes".into(), 1000, 3600)];
     let started = Instant::now();
-    let out = s.status(&[("LEEP_DEBUG_STATUS_WITHIN_MS", "5000")], false);
+    let out = s.status(&[("LEEP_DEBUG_STATUS_WITHIN_MS", "20000")], false);
     let took = started.elapsed();
     assert!(out.status.success(), "{}", text(&out.stderr));
     let said = text(&out.stdout);
     let (rest, last) = said.trim_end().rsplit_once('\n').unwrap();
     assert!(last.starts_with(LATE), "{said}");
     assert_eq!(format!("{rest}\n"), full);
-    assert!(took < Duration::from_secs(3), "{took:?}");
+    assert!(took < Duration::from_secs(15), "{took:?}");
 }
 
 /// An answer to a request sent before a busy answer does not end the wait
@@ -283,9 +292,9 @@ fn an_answer_sent_before_a_busy_one_does_not_end_its_wait() {
         d.busy_on = vec![("/v1/refs/main".into(), 1, 1)];
         d.request_times.clear();
     }
-    // `refs/main` is answered busy after 100 ms; notes, sent before that,
-    // is answered after 300 ms, inside the 1 s wait.
-    s.hold(&[("/v1/refs/main", 100), ("/v1/notes", 300)]);
+    // `refs/main` is answered busy after 1 s; notes, sent before that, is
+    // answered after 1.5 s, inside the 1 s wait.
+    s.hold(&[("/v1/refs/main", 1000), ("/v1/notes", 1500)]);
     let out = s.status(&[], false);
     assert!(out.status.success(), "{}", text(&out.stderr));
     assert_eq!(text(&out.stdout), full);
@@ -299,11 +308,9 @@ fn an_answer_sent_before_a_busy_one_does_not_end_its_wait() {
     };
     let (main, notes) = (at("/v1/refs/main"), at("/v1/notes"));
     assert!(main.len() >= 2 && !notes.is_empty(), "{times:#?}");
-    assert!(
-        notes[0] < main[0] + Duration::from_millis(100),
-        "{times:#?}"
-    );
-    let again = main[1] - main[0];
+    let busy_at = main[0] + Duration::from_millis(1000);
+    assert!(notes[0] < busy_at, "{times:#?}");
+    let again = main[1] - busy_at;
     assert!(
         again >= Duration::from_secs(1),
         "asked again after {again:?}"

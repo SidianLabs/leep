@@ -2420,7 +2420,8 @@ answered. A busy answer is waited out at least 250 ms, even with
 and until the server answers a request sent after it, they go one at a
 time. A `Retry-After` past the 5 s is not waited out by any question:
 the one it answered counts as not answered, and the others go on, one
-at a time. In either case status prints
+at a time. A `Retry-After` that fits the 5 s but not the question's own
+shorter limit is still waited out by the others. In either case status prints
 what it knows and, last, `the server did not answer in time, or was busy
 (5 s for all of status's questions): what it would add here is left
 out`, and `leep --json status` has `server_late: true`. A question that
