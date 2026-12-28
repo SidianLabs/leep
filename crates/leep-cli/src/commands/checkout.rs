@@ -312,6 +312,12 @@ pub(crate) fn finish_cut_off(ctx: &mut Ctx, command: &'static str) -> Result<Opt
             );
             if let Some(to) = &stats.finished_switch {
                 eprintln!("{}", finished_switch_line(to));
+                // A sync goes on to the ref's head, or says it is gone.
+                if command != "sync" {
+                    if let Some((_, line)) = super::branch::ref_since_cut_off(ctx, to, target) {
+                        eprintln!("{line}");
+                    }
+                }
             }
         }
         if command == "land" {
@@ -801,6 +807,9 @@ fn report(
         );
         if let Some(to) = &stats.finished_switch {
             outln!("{}", finished_switch_line(to));
+            if let Some((_, line)) = super::branch::ref_since_cut_off(ctx, to, id) {
+                outln!("{line}");
+            }
         }
         if let Some(line) = &stats.saved_line {
             outln!("{line}");

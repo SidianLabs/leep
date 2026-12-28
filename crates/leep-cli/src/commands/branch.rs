@@ -176,6 +176,8 @@ fn switch_inner(
     // A branch created at the base moves no file, so uncommitted changes
     // (and conflicts not yet resolved) simply stay.
     let mut stays = false;
+    // A switch cut off on its way to `name`, finished here.
+    let mut resumed = false;
     let head = if args.create {
         let at = target_rev(ctx, args.rev.as_deref())?;
         stays = ctx.wc.state.base == Some(at);
@@ -205,7 +207,10 @@ fn switch_inner(
             // Run again, a switch cut off on its way to `name` goes on to
             // where it was going; `materialize` checks every difference on
             // disk is part of that move.
-            Some(at) => at,
+            Some(at) => {
+                resumed = true;
+                at
+            }
             None => {
                 // A wrong name is worth saying before a dirty working copy.
                 let Some(head) = ctx.client.get_ref(name)?.target else {
@@ -228,6 +233,9 @@ fn switch_inner(
     crate::error::naming_discarded(ctx.wc.save_config(), &stats.discarded)?;
     let note = left.and_then(|l| leave_behind(ctx, l, head, name, &old_target));
     let left_here = left_for(ctx, name, Some(head), left, 3);
+    let since = resumed
+        .then(|| ref_since_cut_off(ctx, name, head))
+        .flatten();
     if ctx.json {
         let mut v = serde_json::json!({
             "target_ref": name, "base": head,
@@ -237,6 +245,9 @@ fn switch_inner(
         if let Some(l) = &left_here {
             v["left_behind"] = serde_json::to_value(l)?;
         }
+        if let Some((now, _)) = &since {
+            v["ref_head_now"] = serde_json::json!(now);
+        }
         return print_json(&v).map(|()| 0);
     }
     outln!(
@@ -245,6 +256,9 @@ fn switch_inner(
         stats.written,
         stats.removed
     );
+    if let Some((_, line)) = &since {
+        outln!("{line}");
+    }
     if stays {
         // Best effort: the switch is done whatever the scan says.
         let kept = crate::status::status(&ctx.wc).map_or(0, |s| s.entries.len());
@@ -331,11 +345,10 @@ pub fn leave_behind(
     if left == head {
         return None;
     }
+    // The list as it was: put back as it is when something reaches `left`.
+    let before = ctx.wc.state.left_behind.clone();
     let list = &mut ctx.wc.state.left_behind;
-    let before = list
-        .iter()
-        .position(|l| l.id == left)
-        .map(|i| list.remove(i));
+    list.retain(|l| l.id != left);
     list.insert(
         0,
         LeftBehind {
@@ -346,7 +359,7 @@ pub fn leave_behind(
             unsettled: true,
         },
     );
-    list.truncate(MAX_LEFT_BEHIND);
+    bound_left(list);
     let _ = ctx.wc.save_state();
     let answer = left_behind_check(ctx, left, head, old_target);
     let list = &mut ctx.wc.state.left_behind;
@@ -357,19 +370,32 @@ pub fn leave_behind(
             if let Some(l) = list.iter_mut().find(|l| l.id == left) {
                 l.unsettled = false;
             }
+            bound_left(list);
         }
         // Something reaches it: as if it was never asked.
-        Some(false) => {
-            list.retain(|l| l.id != left);
-            if let Some(b) = before {
-                list.insert(0, b);
-            }
-        }
+        Some(false) => *list = before,
     }
     let _ = ctx.wc.save_state();
     answer
         .unwrap_or(false)
         .then(|| left_behind_line(left, name))
+}
+
+/// Keep the newest [`MAX_LEFT_BEHIND`] settled entries and, apart from
+/// them, the newest as many unsettled ones: a record not answered yet never
+/// pushes out one that was, and an ordinary switch, whose commit something
+/// reaches, drops nothing.
+fn bound_left(list: &mut Vec<LeftBehind>) {
+    let (mut settled, mut unsettled) = (0, 0);
+    list.retain(|l| {
+        let n = if l.unsettled {
+            &mut unsettled
+        } else {
+            &mut settled
+        };
+        *n += 1;
+        *n <= MAX_LEFT_BEHIND
+    });
 }
 
 /// Drop one commit from the working copy's list of those left behind.
@@ -824,7 +850,36 @@ fn forget_restack(ctx: &mut Ctx, name: &str) {
     }
 }
 
-/// Create branch `name` at `id` and return it.
+/// After a cut-off switch to `name` was finished at `at`, the changeset it
+/// was cut off at: where `name` is now, when that is not `at` (`None` for a
+/// ref that is gone), and the line that says so. Best effort: `None` when
+/// the server does not answer, so finishing works without it.
+pub(crate) fn ref_since_cut_off(
+    ctx: &Ctx,
+    name: &str,
+    at: ChangesetId,
+) -> Option<(Option<ChangesetId>, String)> {
+    let now = ctx.client.get_ref(name).ok()?.target;
+    let n = one_line(name);
+    let line = match now {
+        Some(h) if h == at => return None,
+        Some(h) => format!(
+            "{n} has moved to {} since the switch was cut off; this working copy is at {}, \
+             where the switch was going, and `leep sync` brings it to {n}'s head",
+            short(h),
+            short(at)
+        ),
+        None => format!(
+            "{n} no longer exists on the server; this working copy is at {}, where the switch \
+             was going, and still targets it: `leep switch -c {}` makes it again here, or \
+             `leep switch REF` moves to another ref",
+            short(at),
+            super::log_lines::shell_word(name)
+        ),
+    };
+    Some((now, line))
+}
+
 /// The changeset a `leep switch` to `name` was writing when it was cut off,
 /// if that is what the working copy holds: nothing else is under way.
 fn cut_off_switch_to(ctx: &Ctx, name: &str) -> Option<ChangesetId> {
@@ -835,6 +890,7 @@ fn cut_off_switch_to(ctx: &Ctx, name: &str) -> Option<ChangesetId> {
         .then_some(st.materializing?)
 }
 
+/// Create branch `name` at `id` and return it.
 fn create_branch(ctx: &Ctx, name: &str, id: ChangesetId) -> Result<ChangesetId> {
     if is_tag(name) {
         return Err(CliError::user(format!(

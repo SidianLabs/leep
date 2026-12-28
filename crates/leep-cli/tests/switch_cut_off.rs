@@ -313,6 +313,11 @@ fn checkout_of_the_cut_off_changeset_finishes_the_switch() {
 fn an_edit_after_the_cut_is_kept() {
     let (_mock, wc, other, _) = repo();
     wc.killed_at(&["switch", "other"], "src/f05.txt");
+    // keep.txt is tracked: in main's files and the state's, and `other`
+    // has it unchanged, so the move does not write it.
+    let state: serde_json::Value =
+        serde_json::from_slice(&fs::read(wc.dir.path().join(".leep/state.json")).unwrap()).unwrap();
+    assert!(state["files"].get("keep.txt").is_some(), "{state}");
     wc.write("keep.txt", "mine\n");
     let (out, err) = wc.ok(&["switch", "other"]);
     assert!(out.contains("Switched to branch other"), "{out} {err}");
@@ -368,5 +373,119 @@ fn sync_finishes_a_cut_off_switch_to_its_ref() {
         err.contains("That finished the `leep switch other` that was cut off"),
         "{err}"
     );
+    assert_switched(&wc, other);
+}
+
+/// Killed after the switch saved its target ref and before it saved the
+/// state without the mark: the copy targets REF and the mark says the
+/// switch is not finished, so `leep switch REF` finishes it.
+#[test]
+fn a_kill_between_the_target_and_the_state_is_finished_by_the_switch() {
+    let (_mock, wc, other, _) = repo();
+    wc.killed_at(&["switch", "other"], "(switch: target saved)");
+    let (out, _) = wc.ok(&["--json", "status"]);
+    let v = json(&out);
+    assert_eq!(v["target_ref"], "other", "{v}");
+    assert!(
+        v["cut_off"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("`leep switch other`"),
+        "{v}"
+    );
+    wc.ok(&["switch", "other"]);
+    assert_switched(&wc, other);
+}
+
+/// REF moved between the cut and the rerun: the rerun ends where the switch
+/// was going, and says where REF is now and that `leep sync` goes there.
+/// `leep checkout ID` finishing it says the same.
+#[test]
+fn a_ref_moved_since_the_cut_is_named() {
+    for finish in ["switch", "checkout"] {
+        let (mock, wc, other, _) = repo();
+        wc.killed_at(&["switch", "other"], "src/f05.txt");
+        let moved = seed_on(&mock, "other", other, &files(0..1, "later"));
+        let id = other.to_string();
+        let args: Vec<&str> = match finish {
+            "switch" => vec!["switch", "other"],
+            _ => vec!["checkout", &id],
+        };
+        let (out, err) = wc.ok(&args);
+        let said = format!("{out}{err}");
+        let short = &moved.to_string()[..12];
+        assert!(
+            said.contains(&format!(
+                "other has moved to {short} since the switch was cut off"
+            )),
+            "{finish}: {said}"
+        );
+        assert!(
+            said.contains("`leep sync` brings it to other's head"),
+            "{finish}: {said}"
+        );
+        assert_switched(&wc, other);
+        let (out, _) = wc.ok(&["sync"]);
+        assert!(out.contains(short), "{out}");
+    }
+    let (mock, wc, other, _) = repo();
+    wc.killed_at(&["switch", "other"], "src/f05.txt");
+    let moved = seed_on(&mock, "other", other, &files(0..1, "later"));
+    let (out, _) = wc.ok(&["--json", "switch", "other"]);
+    assert_eq!(json(&out)["ref_head_now"], moved.to_string(), "{out}");
+}
+
+/// REF was deleted between the cut and the rerun: the rerun ends where the
+/// switch was going and says REF is gone; a sync then refuses, naming it,
+/// and changes nothing.
+#[test]
+fn a_ref_deleted_since_the_cut_is_named() {
+    let (mock, wc, other, _) = repo();
+    wc.killed_at(&["switch", "other"], "src/f05.txt");
+    mock.data.lock().unwrap().refs.remove("other");
+    let (out, err) = wc.ok(&["switch", "other"]);
+    assert!(
+        out.contains("other no longer exists on the server"),
+        "{out} {err}"
+    );
+    assert!(out.contains("`leep switch -c other`"), "{out}");
+    let (base, changes) = wc.status();
+    assert_eq!(base, other.to_string());
+    assert!(changes.is_empty(), "{changes:?}");
+    let before = wc.disk();
+    let out = wc.run(&["sync"]);
+    assert!(!out.status.success());
+    assert!(
+        text(&out.stderr).contains("ref other does not exist"),
+        "{}",
+        text(&out.stderr)
+    );
+    assert_eq!(wc.disk(), before);
+    assert_eq!(wc.status().0, other.to_string());
+
+    // A sync that finishes it: the files and the target are the switch's,
+    // and then it refuses, as the ref is gone.
+    let (mock, wc, other, _) = repo();
+    wc.killed_at(&["switch", "other"], "src/f05.txt");
+    mock.data.lock().unwrap().refs.remove("other");
+    let out = wc.run(&["sync"]);
+    let err = text(&out.stderr);
+    assert!(!out.status.success(), "{err}");
+    assert!(err.contains("Finished the checkout of"), "{err}");
+    assert!(err.contains("ref other does not exist"), "{err}");
+    assert_switched(&wc, other);
+}
+
+/// An edit after the cut of a file the move writes stops the rerun;
+/// `leep restore` of that file then lets it finish with the right files.
+#[test]
+fn restore_of_a_file_in_the_way_lets_the_switch_finish() {
+    let (_mock, wc, other, _) = repo();
+    wc.killed_at(&["switch", "other"], "src/f05.txt");
+    wc.write("src/f07.txt", "mine\n");
+    assert!(!wc.run(&["switch", "other"]).status.success());
+    // One the switch wrote already, and the one in the way.
+    wc.ok(&["restore", "src/f02.txt", "src/f07.txt"]);
+    wc.ok(&["switch", "other"]);
     assert_switched(&wc, other);
 }

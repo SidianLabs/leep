@@ -351,6 +351,10 @@ pub fn materialize_listed(
     Ok(stats)
 }
 
+/// For the tests of a kill after a switch saved its target ref and before
+/// the state without the cut-off mark is saved.
+pub const SWITCH_TARGET_SAVED: &str = "(switch: target saved)";
+
 /// `notes` are said once every check has passed, before the first write.
 fn run(
     ctx: &mut Ctx,
@@ -852,6 +856,27 @@ fn run(
         return Err(e.with_discarded(thrown));
     }
 
+    // A switch, or a cut-off one finished by another command, ends on the
+    // switch's ref, never on the old one with the new files. The target is
+    // saved while the state still holds the mark: a kill between the two
+    // saves leaves a switch that `leep switch REF` finishes.
+    let by_switch = armed.as_ref().is_some_and(|a| a.command == "switch");
+    if let Some(to) = running_for
+        .filter(|f| f.command == "switch" && (resuming || by_switch))
+        .and_then(|f| f.target_ref)
+    {
+        if ctx.wc.config.target_ref != to {
+            let was = std::mem::replace(&mut ctx.wc.config.target_ref, to.clone());
+            if let Err(e) = ctx.wc.save_config() {
+                ctx.wc.config.target_ref = was;
+                return Err(e);
+            }
+        }
+        test_hook::before_write(SWITCH_TARGET_SAVED);
+        if resuming && !by_switch {
+            stats.finished_switch = Some(to);
+        }
+    }
     ctx.wc.state.conflicts.clear();
     ctx.wc.state.unresolved.clear();
     ctx.wc.state.merge_in_progress = None;
@@ -862,19 +887,6 @@ fn run(
     ctx.wc.state.materializing_for = None;
     ctx.wc.state.overlaying = None;
     ctx.wc.state.base = Some(target);
-    // A cut-off switch finished by another command ends on the switch's ref,
-    // never on the old one with the new files.
-    let by_switch = armed.as_ref().is_some_and(|a| a.command == "switch");
-    if let Some(to) = running_for
-        .filter(|f| f.command == "switch" && resuming && !by_switch)
-        .and_then(|f| f.target_ref)
-    {
-        if ctx.wc.config.target_ref != to {
-            ctx.wc.config.target_ref = to.clone();
-            ctx.wc.save_config()?;
-        }
-        stats.finished_switch = Some(to);
-    }
     if let Some(r) = dropped {
         eprintln!(
             "note: dropped the record of the `leep {}` that was cut off; your uncommitted \

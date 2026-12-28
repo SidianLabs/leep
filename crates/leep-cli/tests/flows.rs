@@ -1806,6 +1806,51 @@ fn a_commit_left_behind_is_recorded_when_the_server_cannot_say() {
     assert_eq!(left, [(local, false)]);
 }
 
+/// With the list of commits left behind full, a switch whose old base
+/// something reaches leaves the list exactly as it was, order included; one
+/// that leaves a commit on no branch drops only the oldest.
+#[test]
+fn a_full_list_of_commits_left_behind_loses_nothing_to_a_switch() {
+    let mock = Mock::start();
+    let (wc_dir, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let base = mock.seed(None, &[("a.txt", "a\n", FileKind::Regular)], &[]);
+    let feat = mock.seed_on(
+        "feature",
+        Some(base),
+        &[("b.txt", "b\n", FileKind::Regular)],
+        &[],
+    );
+    let mut ctx = init_wc(&mock, wc_dir.path(), cache.path(), &[]).unwrap();
+    let full: Vec<leep_cli::state::LeftBehind> = (0..leep_cli::state::MAX_LEFT_BEHIND)
+        .map(|i| leep_cli::state::LeftBehind {
+            id: leep_core::ChangesetId(Hash::of_blob(format!("left {i}").as_bytes())),
+            target_ref: "main".into(),
+            timestamp: 1000 - i as i64,
+            held: i % 2 == 0,
+            unsettled: false,
+        })
+        .collect();
+    ctx.wc.state.left_behind = full.clone();
+    ctx.wc.save_state().unwrap();
+
+    // main's head, which main reaches.
+    branch::switch(&mut ctx, &switch_args("feature", false, None)).unwrap();
+    assert_eq!(ctx.wc.state.base, Some(feat));
+    assert_eq!(ctx.wc.state.left_behind, full);
+    let on_disk = WorkCopy::open(wc_dir.path()).unwrap().state.left_behind;
+    assert_eq!(on_disk, full);
+
+    // A local commit on no branch: first, and only the oldest goes.
+    write(&ctx, "b.txt", "local\n");
+    commit::run(&mut ctx, &commit_args("local")).unwrap();
+    let local = ctx.wc.state.base.unwrap();
+    branch::switch(&mut ctx, &switch_args("main", false, None)).unwrap();
+    let left = &ctx.wc.state.left_behind;
+    assert_eq!(left.len(), leep_cli::state::MAX_LEFT_BEHIND);
+    assert_eq!((left[0].id, left[0].unsettled), (local, false));
+    assert_eq!(left[1..], full[..full.len() - 1]);
+}
+
 /// A commit made for a ref and left behind by a switch is named when the
 /// working copy switches back to that ref, and by `status` there, with a
 /// command that brings it back; not once the ref holds it, by history or

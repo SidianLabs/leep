@@ -1,8 +1,10 @@
 ### A cut-off switch is finished by switching again
 - **Fixed.** `leep switch REF` run again after a switch was cut off while
-  it wrote files finishes it, to the same files, base and target ref as an
-  uninterrupted switch. It was refused with the same error as every other
-  command.
+  it wrote files finishes it, to the files, base and target ref the
+  uninterrupted switch would have left, at the changeset it was going to.
+  If the ref has moved since, it says where to and that `leep sync` goes
+  there; if the ref was deleted, it says so. It was refused with the same
+  error as every other command.
 - **Fixed.** `leep checkout ID`, `leep sync` and `leep land`, when they
   finish a cut-off switch, move the copy to the switch's ref. Before,
   `leep checkout ID`, as the error advised, left it targeting the old ref
@@ -14,7 +16,9 @@
 - **Changed.** `leep status` lists the changes while a checkout or a
   carry of changes is cut off, with the error as a note above them and a
   note that it cannot tell the cut-off command's files from your edits;
-  `--json` adds `cut_off`. It refused before.
+  `--json` adds `cut_off`. It refused before, with exit code 1; it now
+  ends with exit code 0, so a script that took the refusal as the sign of a
+  cut-off command should read `cut_off` instead.
 - **Fixed.** Finishing a cut-off checkout keeps an edit made since to a
   file the move does not change; it refused it as one the move would
   overwrite.
