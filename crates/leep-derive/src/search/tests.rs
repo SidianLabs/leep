@@ -955,14 +955,14 @@ async fn repeated_searches_read_directory_filters_from_the_cache() {
     assert_eq!(first.stats.dirs_pruned, 19);
 
     // Root, the 20 `d*` filters (19 of them pruned) and `d7/s`, each the
-    // stored row, counted at its length plus the entry's overhead.
+    // stored row, charged what it holds.
     let cached = r.search_trees.entries();
     assert_eq!(cached.len(), 22);
     let mut total = 0;
     for (h, row, size) in &cached {
         let stored = r.meta().get_derived(TREE_KIND, h).await.unwrap().unwrap();
         assert_eq!(**row, stored);
-        assert_eq!(*size, stored.len() + super::index::CACHE_ENTRY_OVERHEAD);
+        assert_eq!(*size, crate::cache_cost::charge(&stored));
         total += size;
     }
     assert_eq!(r.search_trees.held_bytes(), total);

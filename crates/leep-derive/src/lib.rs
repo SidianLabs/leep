@@ -15,6 +15,9 @@ mod blame;
 mod blame_flight;
 mod blame_follow;
 pub mod blame_warm;
+mod cache_cost;
+#[cfg(test)]
+mod cache_cost_tests;
 pub mod carry;
 pub mod changeset_gc;
 pub mod changeset_reach;

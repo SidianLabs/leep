@@ -36,6 +36,9 @@ leep-testkit.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 criterion.workspace = true
 
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dev-dependencies]
+libc.workspace = true
+
 [[bench]]
 name = "repo_ops"
 harness = false
