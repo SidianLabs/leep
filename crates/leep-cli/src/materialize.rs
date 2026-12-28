@@ -37,6 +37,29 @@ pub struct Stats {
     /// command's `--json` gives it, and its line.
     pub saved: Option<serde_json::Value>,
     pub saved_line: Option<String>,
+    /// The ref of a cut-off `leep switch` this run finished, for a command
+    /// other than `switch` (`checkout ID`, `sync`, `land`): the working copy
+    /// now targets it, as the switch would have left it.
+    pub finished_switch: Option<String>,
+}
+
+thread_local! {
+    /// What the next checkout run is part of ([`run_for`]).
+    static RUN_FOR: std::cell::RefCell<Option<crate::state::MaterializingFor>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Name the command the next checkout run in this process is part of, and
+/// for a switch its ref. Saved with the mark of a run under way, so a run
+/// cut off is named and finished as the command it was part of. Taken by
+/// that run whether it starts or not.
+pub(crate) fn run_for(command: &str, target_ref: Option<&str>) {
+    RUN_FOR.with(|f| {
+        *f.borrow_mut() = Some(crate::state::MaterializingFor {
+            command: command.to_string(),
+            target_ref: target_ref.map(str::to_string),
+        })
+    });
 }
 
 /// Files of `id` under the configured prefixes, keyed by path.
@@ -351,8 +374,14 @@ fn run(
             .and_then(|o| o.resume.clone()),
         false => None,
     };
+    let armed = RUN_FOR.with(|f| f.borrow_mut().take());
     clear_tmp(&ctx.wc.root);
     let resuming = ctx.wc.state.materializing == Some(target);
+    // Finishing a run that was cut off: still the command it was part of.
+    let running_for = match &ctx.wc.state.materializing_for {
+        Some(f) if resuming => Some(f.clone()),
+        _ => armed.clone(),
+    };
     let stale: Vec<String> = ctx
         .wc
         .state
@@ -385,7 +414,23 @@ fn run(
         for e in &entries {
             seen_dirty.insert(e.path.clone(), e.now.as_ref().map(|n| (n.content, n.kind)));
         }
+        // Edits since a cut-off run of files the move leaves as the base has
+        // them: never written, so they stay as the user left them.
+        let mut kept: HashSet<String> = HashSet::new();
         if !force {
+            kept = entries
+                .iter()
+                .filter(|e| {
+                    listing.get(&e.path).is_some_and(|t| {
+                        ctx.wc
+                            .state
+                            .files
+                            .get(&e.path)
+                            .is_some_and(|f| f.content == t.content && f.kind == t.kind)
+                    })
+                })
+                .map(|e| e.path.clone())
+                .collect();
             // A run cut off part-way leaves each file as it was or as the
             // target has it; anything else was edited since.
             let edited: Vec<String> = entries
@@ -404,7 +449,9 @@ fn run(
                     }
                     let want = listing.get(&e.path).map(|f| f.content);
                     // An added file the target lacks is the user's own; not touched.
-                    !(e.change == Change::Added && want.is_none()) && now != want
+                    !kept.contains(&e.path)
+                        && !(e.change == Change::Added && want.is_none())
+                        && now != want
                 })
                 .map(|e| e.path.clone())
                 .collect();
@@ -419,7 +466,11 @@ fn run(
                 .with_hint(part_way_hint(target, Some(&edited[..]))));
             }
         }
-        entries.into_iter().map(|e| e.path).collect()
+        entries
+            .into_iter()
+            .map(|e| e.path)
+            .filter(|p| !kept.contains(p))
+            .collect()
     } else {
         HashSet::new()
     };
@@ -671,8 +722,10 @@ fn run(
         // Unsaved, the mark is taken back: callers read it as "under way"
         // and would keep the new list for a run that never started.
         let was = ctx.wc.state.materializing.replace(target);
+        let was_for = std::mem::replace(&mut ctx.wc.state.materializing_for, running_for.clone());
         if let Err(e) = ctx.wc.save_state() {
             ctx.wc.state.materializing = was;
+            ctx.wc.state.materializing_for = was_for;
             return Err(e);
         }
         ctx.wc.save_sparse_config()?;
@@ -806,8 +859,22 @@ fn run(
     ctx.wc.state.resolving = None;
     ctx.wc.state.sparse_open = None;
     ctx.wc.state.materializing = None;
+    ctx.wc.state.materializing_for = None;
     ctx.wc.state.overlaying = None;
     ctx.wc.state.base = Some(target);
+    // A cut-off switch finished by another command ends on the switch's ref,
+    // never on the old one with the new files.
+    let by_switch = armed.as_ref().is_some_and(|a| a.command == "switch");
+    if let Some(to) = running_for
+        .filter(|f| f.command == "switch" && resuming && !by_switch)
+        .and_then(|f| f.target_ref)
+    {
+        if ctx.wc.config.target_ref != to {
+            ctx.wc.config.target_ref = to.clone();
+            ctx.wc.save_config()?;
+        }
+        stats.finished_switch = Some(to);
+    }
     if let Some(r) = dropped {
         eprintln!(
             "note: dropped the record of the `leep {}` that was cut off; your uncommitted \

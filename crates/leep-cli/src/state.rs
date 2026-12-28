@@ -221,6 +221,13 @@ pub struct LeftBehind {
     /// drops the mark, and the next look asks once again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub held: bool,
+    /// Recorded before the server was asked whether anything still reaches
+    /// it, and not answered yet: a failed question, or a switch cut off while
+    /// it waited, must not leave a commit recorded nowhere. `leep branch
+    /// --left` asks again and settles it. An older client drops the mark,
+    /// and lists it as left behind, which it then checks as any other.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unsettled: bool,
 }
 
 /// A merge that stopped on conflicts. The base is still the first parent;
@@ -316,6 +323,12 @@ pub struct State {
     /// local edits: commands refuse until it is run again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub materializing: Option<ChangesetId>,
+    /// The command `materializing` is part of, saved with it: a cut-off
+    /// switch is then finished by `leep switch REF` (or `leep checkout ID`)
+    /// to its ref, not left on the old one with the new files. Absent in a
+    /// file an older leep wrote, which also ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub materializing_for: Option<MaterializingFor>,
     /// Set while a merge, rebase, cherry-pick, revert, stash apply, sync,
     /// land or apply writes its files, and saved before the first write: a
     /// process killed part-way leaves files that are a mix of before and
@@ -600,6 +613,16 @@ impl RestackState {
     pub fn stopped_target(&self) -> String {
         format!("restack:{}", self.name)
     }
+}
+
+/// What a checkout under way (`materializing`) was run for.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MaterializingFor {
+    /// `switch`, `sync`, `land` or `checkout`.
+    pub command: String,
+    /// For `switch`: the ref it moves the working copy to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_ref: Option<String>,
 }
 
 /// The files an interrupted overlay was writing (`overlaying`).
@@ -1222,6 +1245,34 @@ impl WorkCopy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `materializing_for` is optional both ways: a file without it loads,
+    /// and a field this version does not know is ignored, as an older CLI
+    /// ignores `materializing_for` itself.
+    #[test]
+    fn the_command_of_a_cut_off_checkout_is_optional() {
+        let mut v = serde_json::to_value(State::default()).unwrap();
+        v["materializing"] = serde_json::json!("ab".repeat(32));
+        let old: State = serde_json::from_value(v).unwrap();
+        assert!(old.materializing.is_some() && old.materializing_for.is_none());
+
+        let mut st = old.clone();
+        st.materializing_for = Some(MaterializingFor {
+            command: "switch".into(),
+            target_ref: Some("other".into()),
+        });
+        let mut v = serde_json::to_value(&st).unwrap();
+        assert_eq!(
+            v["materializing_for"],
+            serde_json::json!({"command": "switch", "target_ref": "other"})
+        );
+        v["a_field_from_a_newer_cli"] = serde_json::json!({"x": 1});
+        let back: State = serde_json::from_value(v).unwrap();
+        assert_eq!(back, st);
+        assert!(!serde_json::to_string(&old)
+            .unwrap()
+            .contains("materializing_for"));
+    }
 
     /// A record of changes outside with no operation open is never saved:
     /// a commit after it would leave those changes out.

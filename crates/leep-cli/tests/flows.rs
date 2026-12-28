@@ -1730,6 +1730,82 @@ fn switch_notes_only_a_base_nothing_reaches() {
     assert!(!list(false).contains(&local.to_string()));
 }
 
+/// A commit left behind is recorded before the server is asked whether
+/// anything still reaches it: when the server cannot say, the record stays
+/// unsettled, and `leep branch --left` asks again and settles it, dropping
+/// one that something reaches.
+#[test]
+fn a_commit_left_behind_is_recorded_when_the_server_cannot_say() {
+    let mock = Mock::start();
+    let (wc_dir, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let base = mock.seed(None, &[("a.txt", "a\n", FileKind::Regular)], &[]);
+    let feat = mock.seed_on(
+        "feature",
+        Some(base),
+        &[("b.txt", "b\n", FileKind::Regular)],
+        &[],
+    );
+    let mut ctx = init_wc(&mock, wc_dir.path(), cache.path(), &[]).unwrap();
+    write(&ctx, "a.txt", "local\n");
+    commit::run(&mut ctx, &commit_args("local")).unwrap();
+    let local = ctx.wc.state.base.unwrap();
+
+    // Every question of the switch's look fails: a pause far past what a
+    // client waits.
+    mock.data
+        .lock()
+        .unwrap()
+        .busy_on
+        .push(("/v1/merge-base".into(), 1000, 3600));
+    branch::switch(&mut ctx, &switch_args("feature", false, None)).unwrap();
+    assert_eq!(ctx.wc.state.base, Some(feat));
+    let ctx = Ctx {
+        wc: WorkCopy::open(wc_dir.path()).unwrap(),
+        ..ctx
+    };
+    let left: Vec<_> = ctx
+        .wc
+        .state
+        .left_behind
+        .iter()
+        .map(|l| (l.id, l.target_ref.as_str(), l.unsettled))
+        .collect();
+    assert_eq!(left, [(local, "main", true)]);
+
+    // One that something reaches, recorded the same way.
+    let mut st = ctx.wc.state.clone();
+    st.left_behind.push(leep_cli::state::LeftBehind {
+        id: base,
+        target_ref: "main".into(),
+        timestamp: 1,
+        held: false,
+        unsettled: true,
+    });
+    let mut wc = WorkCopy::open(wc_dir.path()).unwrap();
+    wc.state = st;
+    wc.save_state().unwrap();
+
+    mock.data.lock().unwrap().busy_on.clear();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_leep"))
+        .current_dir(wc_dir.path())
+        .env("LEEP_SERVER", &mock.url)
+        .args(["branch", "--left"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains(&format!("leep checkout {local}")), "{text}");
+    assert!(!text.contains(&base.to_string()), "{text}");
+    let left: Vec<_> = WorkCopy::open(wc_dir.path())
+        .unwrap()
+        .state
+        .left_behind
+        .iter()
+        .map(|l| (l.id, l.unsettled))
+        .collect();
+    assert_eq!(left, [(local, false)]);
+}
+
 /// A commit made for a ref and left behind by a switch is named when the
 /// working copy switches back to that ref, and by `status` there, with a
 /// command that brings it back; not once the ref holds it, by history or
@@ -1971,6 +2047,7 @@ fn a_silent_server_delays_the_left_behind_look_by_a_second_at_most() {
             target_ref: "main".into(),
             timestamp: 1,
             held: false,
+            unsettled: false,
         })
         .collect();
     // Accepts every connection and never answers.
@@ -2744,7 +2821,7 @@ fn a_checkout_downloads_missing_blobs_in_parallel() {
 }
 
 #[test]
-fn an_interrupted_checkout_blocks_status_and_commit_until_rerun() {
+fn an_interrupted_checkout_blocks_commit_until_rerun() {
     let mock = Mock::start();
     let (wc_dir, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let (from, to) = five_file_move(&mock);
@@ -2770,7 +2847,9 @@ fn an_interrupted_checkout_blocks_status_and_commit_until_rerun() {
         );
     };
 
-    interrupted(leep_cli::commands::status::run(&ctx).unwrap_err());
+    // Status lists the changes, with the refusal as a note above them.
+    leep_cli::commands::status::run(&ctx).unwrap();
+    interrupted(ctx.refuse_interrupted().unwrap_err());
     write(&ctx, "d.txt", "edited\n");
     interrupted(commit::run(&mut ctx, &commit_args("would revert upstream")).unwrap_err());
     // A sync finishes the checkout first, and stops before writing over

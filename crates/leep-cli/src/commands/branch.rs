@@ -201,18 +201,27 @@ fn switch_inner(
                 "{name} is a tag, not a branch; check it out with `leep checkout {name}`"
             )));
         }
-        // A wrong name is worth saying before a dirty working copy.
-        let Some(head) = ctx.client.get_ref(name)?.target else {
-            return Err(missing_branch(ctx, name));
-        };
-        ctx.require_clean()?;
-        head
+        match cut_off_switch_to(ctx, name) {
+            // Run again, a switch cut off on its way to `name` goes on to
+            // where it was going; `materialize` checks every difference on
+            // disk is part of that move.
+            Some(at) => at,
+            None => {
+                // A wrong name is worth saying before a dirty working copy.
+                let Some(head) = ctx.client.get_ref(name)?.target else {
+                    return Err(missing_branch(ctx, name));
+                };
+                ctx.require_clean()?;
+                head
+            }
+        }
     };
     let left = ctx.wc.state.base;
     let old_target = ctx.wc.config.target_ref.clone();
     let stats = if stays {
         Stats::default()
     } else {
+        crate::materialize::run_for("switch", Some(name));
         materialize(ctx, head, false)?
     };
     ctx.wc.config.target_ref = name.to_string();
@@ -308,7 +317,10 @@ fn missing_branch(ctx: &Ctx, name: &str) -> CliError {
 }
 
 /// [`left_behind_note`], and remember `left` for `leep branch --left` when
-/// there is one. Best effort: the working copy has already moved.
+/// there is one. The record is saved first, as unsettled, and settled once
+/// the server has answered: a failed question, or a Ctrl-C while a busy
+/// server makes it wait, leaves it for `leep branch --left` to check. Best
+/// effort: the working copy has already moved.
 pub fn leave_behind(
     ctx: &mut Ctx,
     left: ChangesetId,
@@ -316,9 +328,14 @@ pub fn leave_behind(
     name: &str,
     old_target: &str,
 ) -> Option<String> {
-    let note = left_behind_note(ctx, left, head, name, old_target)?;
+    if left == head {
+        return None;
+    }
     let list = &mut ctx.wc.state.left_behind;
-    list.retain(|l| l.id != left);
+    let before = list
+        .iter()
+        .position(|l| l.id == left)
+        .map(|i| list.remove(i));
     list.insert(
         0,
         LeftBehind {
@@ -326,11 +343,33 @@ pub fn leave_behind(
             target_ref: old_target.to_string(),
             timestamp: now_secs(),
             held: false,
+            unsettled: true,
         },
     );
     list.truncate(MAX_LEFT_BEHIND);
     let _ = ctx.wc.save_state();
-    Some(note)
+    let answer = left_behind_check(ctx, left, head, old_target);
+    let list = &mut ctx.wc.state.left_behind;
+    match answer {
+        // Not answered: it stays unsettled.
+        None => return None,
+        Some(true) => {
+            if let Some(l) = list.iter_mut().find(|l| l.id == left) {
+                l.unsettled = false;
+            }
+        }
+        // Something reaches it: as if it was never asked.
+        Some(false) => {
+            list.retain(|l| l.id != left);
+            if let Some(b) = before {
+                list.insert(0, b);
+            }
+        }
+    }
+    let _ = ctx.wc.save_state();
+    answer
+        .unwrap_or(false)
+        .then(|| left_behind_line(left, name))
 }
 
 /// Drop one commit from the working copy's list of those left behind.
@@ -375,12 +414,19 @@ fn forget_left(ctx: &mut Ctx, given: &str) -> Result<i32> {
 
 /// The commits left behind that nothing has picked up since: not the base's
 /// history, nor that of the branch they were made for, nor a branch's head.
-fn list_left(ctx: &Ctx) -> Result<i32> {
+/// One recorded before the server answered ([`leave_behind`]) is settled
+/// here: dropped when something reaches it, kept as left behind otherwise.
+fn list_left(ctx: &mut Ctx) -> Result<i32> {
     let refs = ctx.client.refs()?.refs;
     let mut out = Vec::new();
+    // Unsettled entries, and whether something reaches each.
+    let mut settled: Vec<(ChangesetId, bool)> = Vec::new();
     for l in &ctx.wc.state.left_behind {
         let homes = [ctx.wc.state.base, refs.get(&l.target_ref).copied()];
         if refs.values().any(|h| *h == l.id) {
+            if l.unsettled {
+                settled.push((l.id, true));
+            }
             continue;
         }
         // Swept from the server since, if it is not there.
@@ -393,10 +439,25 @@ fn list_left(ctx: &Ctx) -> Result<i32> {
         for h in homes.into_iter().flatten() {
             held = held || contained_in(ctx, l.id, h)?;
         }
+        if l.unsettled {
+            settled.push((l.id, held));
+        }
         if !held {
             let subject = cs.message.lines().next().unwrap_or("").to_string();
-            out.push((l, subject));
+            out.push((l.clone(), subject));
         }
+    }
+    if !settled.is_empty() {
+        let list = &mut ctx.wc.state.left_behind;
+        for (id, reached) in settled {
+            if reached {
+                list.retain(|l| l.id != id);
+            } else if let Some(l) = list.iter_mut().find(|l| l.id == id) {
+                l.unsettled = false;
+            }
+        }
+        // Best effort: the next look asks again.
+        let _ = ctx.wc.save_state();
     }
     if ctx.json {
         let left: Vec<_> = out
@@ -444,23 +505,36 @@ pub fn left_behind_note(
     name: &str,
     old_target: &str,
 ) -> Option<String> {
-    if left == head || contained_in(ctx, left, head).unwrap_or(true) {
-        return None;
+    left_behind_check(ctx, left, head, old_target)?.then(|| left_behind_line(left, name))
+}
+
+/// Whether nothing reaches `left` once the working copy is at `head`:
+/// neither `head`, nor the head of `old_target`, nor any ref's head. `None`
+/// when the server could not say.
+fn left_behind_check(
+    ctx: &Ctx,
+    left: ChangesetId,
+    head: ChangesetId,
+    old_target: &str,
+) -> Option<bool> {
+    if left == head || contained_in(ctx, left, head).ok()? {
+        return Some(false);
     }
     let old_head = ctx.client.get_ref(old_target).ok()?.target;
     if let Some(old_head) = old_head {
-        if contained_in(ctx, left, old_head).unwrap_or(true) {
-            return None;
+        if contained_in(ctx, left, old_head).ok()? {
+            return Some(false);
         }
     }
-    if ctx.client.refs().ok()?.refs.values().any(|h| *h == left) {
-        return None;
-    }
-    Some(format!(
+    Some(!ctx.client.refs().ok()?.refs.values().any(|h| *h == left))
+}
+
+fn left_behind_line(left: ChangesetId, name: &str) -> String {
+    format!(
         "note: {} is on no branch and not in {name}'s history; return to it with \
          `leep checkout {left}` or keep it with `leep branch <name> {left}`",
         short(left)
-    ))
+    )
 }
 
 /// How long [`left_for`] may take in all, every request together: past
@@ -751,6 +825,16 @@ fn forget_restack(ctx: &mut Ctx, name: &str) {
 }
 
 /// Create branch `name` at `id` and return it.
+/// The changeset a `leep switch` to `name` was writing when it was cut off,
+/// if that is what the working copy holds: nothing else is under way.
+fn cut_off_switch_to(ctx: &Ctx, name: &str) -> Option<ChangesetId> {
+    let st = &ctx.wc.state;
+    let f = st.materializing_for.as_ref()?;
+    let ours = f.command == "switch" && f.target_ref.as_deref() == Some(name);
+    (ours && st.overlaying.is_none() && st.restack.is_none() && st.merge_in_progress.is_none())
+        .then_some(st.materializing?)
+}
+
 fn create_branch(ctx: &Ctx, name: &str, id: ChangesetId) -> Result<ChangesetId> {
     if is_tag(name) {
         return Err(CliError::user(format!(
