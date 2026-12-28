@@ -329,11 +329,24 @@ pub fn check_at_branch_head(r: &Remote, branch: &str, tip: ChangesetId) -> Resul
 pub struct Shown {
     held: ChangesetId,
     squash: Option<ChangesetId>,
-    /// By the server's squash rows; else by an equal tree.
-    rows: bool,
+    /// How the target showed it.
+    by: By,
     /// The branch's tip and the target's head the look read.
     tip: ChangesetId,
     at: ChangesetId,
+}
+
+/// How the target showed what it holds of a branch.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum By {
+    /// The server's squash rows.
+    Rows,
+    /// A changeset of the target with the tree of one of the branch's.
+    Tree,
+    /// The target has every path one of the branch's commits changed as
+    /// that commit has it, with no row or equal tree to say how: a lower
+    /// ref squashed after the target moved, on a server without the rows.
+    Files,
 }
 
 impl Shown {
@@ -351,9 +364,18 @@ impl Shown {
     /// no longer (the conflict refusal, after a land the server rebased).
     fn said(&self, target: &str, branch: &str, now: ChangesetId) -> String {
         let (t, b, held) = (one_line(target), one_line(branch), short(self.held));
-        let by = match (self.rows, self.squash) {
-            (true, Some(s)) => format!(" ({})", short(s)),
-            (false, Some(s)) => format!(" ({} has its tree)", short(s)),
+        if self.by == By::Files {
+            return match now == self.at {
+                true => format!("{t} has {b}'s files as of {held}"),
+                false => format!(
+                    "{t} had {b}'s files as of {held} when it was at {}",
+                    short(self.at)
+                ),
+            };
+        }
+        let by = match (self.by, self.squash) {
+            (By::Rows, Some(s)) => format!(" ({})", short(s)),
+            (_, Some(s)) => format!(" ({} has its tree)", short(s)),
             (_, None) => String::new(),
         };
         if now == self.at {
@@ -411,7 +433,7 @@ fn squashed_below(
             let shown = Shown {
                 held: *held,
                 squash: found.squash,
-                rows: true,
+                by: By::Rows,
                 tip,
                 at: head,
             };
@@ -435,7 +457,7 @@ fn squashed_below(
             return Ok(Some(Shown {
                 held,
                 squash: Some(squash),
-                rows: false,
+                by: By::Tree,
                 tip,
                 at: head,
             }))
@@ -455,7 +477,7 @@ fn squashed_below(
             let shown = Shown {
                 held,
                 squash: Some(squash),
-                rows: false,
+                by: By::Tree,
                 tip,
                 at: head,
             };
@@ -506,6 +528,7 @@ fn squashed_below(
 /// for first: by a restack when the target shows it holds part of the
 /// branch (a merge of the target can bring back what the branch undid of
 /// that part), else by a merge.
+#[allow(clippy::too_many_arguments)]
 pub fn way_on(
     r: &Remote,
     say: &dyn Fn(&str),
@@ -513,12 +536,16 @@ pub fn way_on(
     shown: Option<Shown>,
     target: &str,
     branch: &str,
+    tip: ChangesetId,
     head: ChangesetId,
 ) -> CliError {
-    way_on_why(r, say, why, shown, target, branch, head).error
+    way_on_why(r, say, why, shown, target, branch, tip, head).error
 }
 
-/// [`way_on`], with its kind.
+/// [`way_on`], with its kind. Without evidence from the look the plan
+/// made, the files of the branch's own commits are looked at
+/// ([`by_files`]) before the merge is named first.
+#[allow(clippy::too_many_arguments)]
 fn way_on_why(
     r: &Remote,
     say: &dyn Fn(&str),
@@ -526,6 +553,7 @@ fn way_on_why(
     shown: Option<Shown>,
     target: &str,
     branch: &str,
+    tip: ChangesetId,
     head: ChangesetId,
 ) -> Box<Refusal> {
     match shown {
@@ -534,8 +562,99 @@ fn way_on_why(
             squash: s.squash,
         }
         .with(restack_first(r, say, why, s, target, branch, head)),
-        None => Refused::MergeFirst.with(merge_first(why, target, branch)),
+        None => match by_files(r, tip, head) {
+            Some(s) => Refused::HeldInPart {
+                held: Some(s.held),
+                squash: None,
+            }
+            .with(restack_first(r, say, why, s, target, branch, head)),
+            None => Refused::MergeFirst.with(merge_first(why, target, branch)),
+        },
     }
+}
+
+/// The branch's own commits looked at, its oldest: a lower ref is usually
+/// a handful of commits, and this runs only for a refusal.
+const FILES_PROBES: usize = 8;
+
+/// The newest of the branch's eight oldest own commits (its tip aside)
+/// whose every path changed since where the branch left the target the
+/// target has as that commit has it: the target holds the branch up to
+/// there. That is the last commit of a lower ref the target took as a
+/// squash after it had moved, which neither the server's rows nor an
+/// equal tree show. Each commit is looked at by itself, so one not held
+/// (a line the lower ref changed again later) or without a net change is
+/// passed over. The base and the target's side are read from `head`, one
+/// merge base and one diff, then one diff per commit, all within the
+/// lookups' time limit. A straight line of at most [`RANGE_CAP`] commits
+/// only; a merge, a longer branch, a diff too large for one page, a failed
+/// read or a spent limit finds nothing, and the refusal names the merge
+/// first as before.
+fn by_files(r: &Remote, tip: ChangesetId, head: ChangesetId) -> Option<Shown> {
+    use std::collections::HashMap;
+    let budget = crate::held_squash::Budget::start();
+    let base = r
+        .client
+        .merge_base_once(&tip, &head, false, budget.left()?)
+        .ok()?
+        .base?;
+    let log = r
+        .client
+        .log_summary_once(&tip, RANGE_CAP + 1, None, budget.left()?)
+        .ok()?;
+    let parents: HashMap<ChangesetId, &[ChangesetId]> = log
+        .entries
+        .iter()
+        .map(|e| (e.id, e.parents.as_slice()))
+        .collect();
+    // From the tip down to the base, one parent each.
+    let mut line = Vec::new();
+    let mut at = tip;
+    while at != base {
+        let [parent] = parents.get(&at)? else {
+            return None;
+        };
+        line.push(at);
+        if line.len() > RANGE_CAP {
+            return None;
+        }
+        at = *parent;
+    }
+    // Each changed path with what it holds after (None: deleted).
+    type Side = BTreeMap<RepoPath, Option<(leep_core::Hash, leep_core::FileKind)>>;
+    let page = |from: &ChangesetId, to: &ChangesetId| -> Option<Side> {
+        let d = r
+            .client
+            .diff_page_once(from, to, leep_core::api::MAX_PATHS_LIMIT, budget.left()?)
+            .ok()?;
+        if d.next.is_some() {
+            return None;
+        }
+        let state = |f: &Option<leep_core::api::FileInfo>| f.as_ref().map(|f| (f.content, f.kind));
+        Some(
+            d.entries
+                .iter()
+                .map(|e| (e.path.clone(), state(&e.new)))
+                .collect(),
+        )
+    };
+    // What the target changed since the base, the same for every commit.
+    let on_target = page(&base, &head)?;
+    let mut held = None;
+    // Oldest first; the tip, the last, is no candidate (held whole).
+    for c in line.iter().skip(1).rev().take(FILES_PROBES) {
+        let mine = page(&base, c)?;
+        if !mine.is_empty() && mine.iter().all(|(p, f)| on_target.get(p) == Some(f)) {
+            held = Some(*c);
+        }
+    }
+    Some(Shown {
+        held: held?,
+        squash: None,
+        by: By::Files,
+        tip,
+        at: head,
+    })
 }
 
 /// [`way_on`] with the evidence. Unless the target has reverted the squash
@@ -567,6 +686,12 @@ fn restack_first(
     }
     let out = crate::stacked::WayOut::find(r.client, branch, Some(target), head);
     let (b, t) = (one_line(branch), one_line(target));
+    // Without a squash to read it from, the restack must be told where the
+    // branch's own commits start.
+    let after = match shown.by {
+        By::Files => format!(" --after {}", short(shown.held)),
+        By::Rows | By::Tree => String::new(),
+    };
     CliError::conflict(format!(
         "{why}; {}; nothing landed",
         shown.said(target, branch, head)
@@ -576,7 +701,7 @@ fn restack_first(
          squash that one:\n  {}\nor `leep merge {}`, `leep land --ref {}`, run the checks \
          again, then squash",
         short(shown.held),
-        crate::stacked::restack_line(&out, ""),
+        crate::stacked::restack_line(&out, &after),
         sh_word(target),
         sh_word(branch)
     ))
@@ -696,7 +821,7 @@ fn fork(
             short(head),
             short(base)
         );
-        return Err(way_on_why(r, say, &why, shown, target, branch, head));
+        return Err(way_on_why(r, say, &why, shown, target, branch, tip, head));
     }
     let range = landing_range(r, tip, target)?;
     let own: BTreeSet<ChangesetId> = range.entries.iter().map(|e| e.id).collect();
@@ -724,7 +849,7 @@ fn fork(
              cannot be told from {target}'s"
         )
     };
-    Err(way_on_why(r, say, &why, shown, target, branch, head))
+    Err(way_on_why(r, say, &why, shown, target, branch, tip, head))
 }
 
 /// After a server rebase: name all three changesets, and say whether what
@@ -822,7 +947,7 @@ fn co_author_lines<'a>(messages: impl Iterator<Item = &'a str>) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{co_author_lines, files_line, Shown};
+    use super::{co_author_lines, files_line, By, Shown};
     use leep_core::{Changeset, ChangesetId, Hash};
 
     /// A squash that is the branch's one commit (same parent, author,
@@ -875,7 +1000,7 @@ mod tests {
         let shown = Shown {
             held: id(1),
             squash: Some(id(2)),
-            rows: true,
+            by: By::Rows,
             tip: id(3),
             at: id(4),
         };
@@ -913,12 +1038,51 @@ mod tests {
         assert!(hint.contains(restack), "{hint}");
     }
 
+    /// Shown by the files alone: the restack is told where the branch's
+    /// own commits start, and a lookup that fails finds nothing, so the
+    /// refusal names the merge first as before.
+    #[test]
+    fn files_evidence_names_after_and_fails_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = crate::client::Client::new("http://127.0.0.1:1");
+        let cache = crate::cache::Cache::new(dir.path().join("cache"));
+        let r = crate::commands::Remote {
+            client: &client,
+            cache: &cache,
+            base: None,
+            target_ref: "review/b",
+            json: false,
+        };
+        let say = |_: &str| {};
+        assert!(super::by_files(&r, id(3), id(4)).is_none());
+        let shown = Shown {
+            held: id(1),
+            squash: None,
+            by: By::Files,
+            tip: id(3),
+            at: id(4),
+        };
+        let e = super::restack_first(&r, &say, "W", shown, "main", "review/b", id(4));
+        let h = crate::fmt::short(id(1));
+        assert!(
+            e.message()
+                .contains(&format!("main has review/b's files as of {h}")),
+            "{}",
+            e.message()
+        );
+        let hint = e.hint().unwrap_or_default();
+        assert!(hint.contains(&format!("--after {h}")), "{hint}");
+        assert!(hint.contains("or `leep merge main`"), "{hint}");
+        let w = super::way_on_why(&r, &say, "W", None, "main", "review/b", id(3), id(4));
+        assert_eq!(w.why, super::Refused::MergeFirst);
+    }
+
     #[test]
     fn what_the_target_held_is_said_as_of_the_head_the_look_read() {
-        let shown = |rows| Shown {
+        let shown = |by| Shown {
             held: id(1),
             squash: Some(id(2)),
-            rows,
+            by,
             tip: id(3),
             at: id(4),
         };
@@ -928,17 +1092,26 @@ mod tests {
             crate::fmt::short(id(4)),
         );
         assert_eq!(
-            shown(true).said("main", "review/b", id(4)),
+            shown(By::Rows).said("main", "review/b", id(4)),
             format!("main holds review/b up to {h} as a squash ({s})")
         );
         assert_eq!(
-            shown(false).said("main", "review/b", id(4)),
+            shown(By::Tree).said("main", "review/b", id(4)),
             format!("main holds review/b up to {h} as a squash ({s} has its tree)")
         );
         // The target moved after the look (a land the server rebased).
         assert_eq!(
-            shown(true).said("main", "review/b", id(5)),
+            shown(By::Rows).said("main", "review/b", id(5)),
             format!("main held review/b up to {h} as a squash ({s}) when it was at {at}")
+        );
+        // Only the files show it: no squash is named.
+        assert_eq!(
+            shown(By::Files).said("main", "review/b", id(4)),
+            format!("main has review/b's files as of {h}")
+        );
+        assert_eq!(
+            shown(By::Files).said("main", "review/b", id(5)),
+            format!("main had review/b's files as of {h} when it was at {at}")
         );
     }
 

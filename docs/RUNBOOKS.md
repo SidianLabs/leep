@@ -207,7 +207,9 @@ corrupted: servers keep no durable state of their own.
 
 1. Is the API up? `curl -fsS http://HOST:7070/v1/health` should print `"ok"`.
    API up and metrics down points at the metrics listener or the network path
-   to it (step 4); API down points at the process (steps 2 and 3). `curl -s
+   to it (step 4); API down points at the process (steps 2 and 3), or at a
+   server with every connection slot in use, where this check waits like
+   everyone else ([Connections](OPERATIONS.md#connections)). `curl -s
    http://HOST:7070/v1/ready` says whether it can also reach its stores; a 503
    there is [LeepNotReady](#leepnotready), not a dead process.
 2. Is the process running, and why did it stop? `docker compose -f

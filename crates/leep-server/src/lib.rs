@@ -1035,6 +1035,19 @@ async fn ready(State(probe): State<Arc<ReadyProbe>>) -> Response {
     (status, Json(body)).into_response()
 }
 
+/// What the metrics listener says for `GET /v1/ready` once shutdown began.
+pub(crate) fn not_ready_stopping() -> Response {
+    let body = ReadyResponse {
+        status: "not ready".into(),
+        failed: vec![ReadyFailure {
+            store: "server".into(),
+            reason: "shutting down".into(),
+        }],
+        features: features(),
+    };
+    (StatusCode::SERVICE_UNAVAILABLE, Json(body)).into_response()
+}
+
 /// Content whose hash the blob check asks about; whether the store holds it
 /// does not matter, only that it answers.
 const READY_PROBE_BLOB: &[u8] = b"leep ready probe";

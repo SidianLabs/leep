@@ -954,12 +954,13 @@ pub const FEATURE_LINE_LOG: &str = "line-log";
 /// names it, and with the separate requests to any other.
 pub const FEATURE_SUBMIT: &str = "submit";
 
-/// One store that failed its readiness check.
+/// A store that failed its readiness check, or the server that is stopping.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReadyFailure {
-    /// `meta` or `blobs`.
+    /// `meta`, `blobs`, or `server` (on the metrics port, once it stops).
     pub store: String,
-    /// `timed out after <n>ms` or `unavailable`. Never an error message, which
+    /// `timed out after <n>ms`, `unavailable`, `loading` (`blobs`, after a
+    /// start) or `shutting down` (`server`). Never an error message, which
     /// could carry a connection string; the server logs the detail.
     pub reason: String,
 }

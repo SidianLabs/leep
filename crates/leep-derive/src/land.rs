@@ -24,6 +24,7 @@ use tokio::sync::oneshot;
 use crate::changeset_gc::RescueBy;
 use crate::land_fast::{ConflictPolicy, Lookup, WriteMap};
 use crate::land_stage::Staging;
+use crate::merge::TreeMerge;
 use crate::squash_of::StackSquashes;
 use crate::text_merge::MergeWork;
 use crate::Repo;
@@ -288,6 +289,10 @@ pub(crate) struct LandQueues {
     /// whether it was kept.
     #[cfg(test)]
     pub(crate) speculated: Mutex<Vec<(Vec<ChangesetId>, bool)>>,
+    /// Steps the text merges of one attempt of a land may cost, when not
+    /// what they may in production.
+    #[cfg(test)]
+    pub(crate) merge_steps: Mutex<Option<u64>>,
 }
 
 impl LandQueues {
@@ -3156,6 +3161,11 @@ impl Repo {
     ) -> Result<Result<Vec<(ChangesetId, ChangesetId)>, LandResponse>> {
         // The whole stack's, so a long one cannot multiply the limit.
         let work = MergeWork::new();
+        #[cfg(test)]
+        let work = match *self.land_queues.merge_steps.lock().unwrap() {
+            Some(steps) => MergeWork::with_steps(steps),
+            None => work,
+        };
         // Which members are left out, decided once for every member before
         // anything replays: the whole-stack answer below must leave out
         // their changes too, and the replay uses these same decisions. Each
@@ -3255,8 +3265,17 @@ impl Repo {
                     pairs.push((id, copy));
                     onto = copy;
                 }
-                RebaseResponse::Conflicts { .. } => {
-                    let m = whole().await?;
+                RebaseResponse::Conflicts { conflicts, clean } => {
+                    // A stack of one is its own whole: the member's parent
+                    // is the fork, so the merge just made is the answer.
+                    let m = if stack.len() == 1 {
+                        TreeMerge {
+                            changes: clean,
+                            conflicts,
+                        }
+                    } else {
+                        whole().await?
+                    };
                     if m.conflicts.is_empty() && m.changes.is_empty() {
                         // A member clashes with `head` alone, but `head`
                         // already has everything the stack ends with (it
