@@ -3397,3 +3397,47 @@ async fn git_style_is_recorded_once() {
     let r = c.get("/v1/git/style").await;
     assert_eq!(r.json::<GitStyleResponse>().style.as_deref(), Some("plain"));
 }
+
+/// Answers of many entries are encoded, and large blobs hashed and bodies
+/// parsed, off the async workers; they read as the small ones do. This
+/// passes on the code from before as well: it checks that the answers stay
+/// equal, not where the work runs (tests/walks_share_the_worker.rs in
+/// leep-derive does that for the walks).
+#[tokio::test]
+async fn large_answers_and_blobs_read_as_small_ones() {
+    let c = Client::new();
+    let big: Vec<u8> = (0..(2u32 << 20)).map(|i| (i % 251) as u8).collect();
+    let h = c.put_blob(&big).await;
+    assert_eq!(c.get(&format!("/v1/blobs/{h}")).await.body, big);
+    let wrong = Hash::of_blob(b"other");
+    let r = c
+        .raw(Method::PUT, &format!("/v1/blobs/{wrong}"), big.clone())
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert_eq!(r.code(), "invalid");
+
+    let paths: Vec<String> = (0..5000).map(|i| format!("d/f{i:05}.txt")).collect();
+    let files: Vec<(&str, Option<&str>)> =
+        paths.iter().map(|p| (p.as_str(), Some("x\n"))).collect();
+    let id = c.commit(&[], &files, "wide").await;
+    for uri in [
+        format!("/v1/changesets/{id}"),
+        format!("/v1/files/{id}"),
+        format!("/v1/diff?to={id}"),
+        format!("/v1/tree/{id}?path=d"),
+    ] {
+        let r = c.get(&uri).await;
+        assert_eq!(r.status, StatusCode::OK, "{uri}");
+        assert_eq!(r.headers["content-type"], "application/json", "{uri}");
+        let n = if uri.starts_with("/v1/files") {
+            r.json::<FilesResponse>().files.len()
+        } else if uri.starts_with("/v1/diff") {
+            r.json::<DiffResponse>().entries.len()
+        } else if uri.starts_with("/v1/tree") {
+            r.json::<TreeResponse>().entries.len()
+        } else {
+            r.json::<ChangesetInfo>().changeset.changes.len()
+        };
+        assert_eq!(n, 5000, "{uri}");
+    }
+}

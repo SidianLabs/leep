@@ -283,6 +283,103 @@ fn unique<'a>(keys: impl Iterator<Item = &'a [u8]>) -> Vec<&'a [u8]> {
     keys.filter(|k| seen.insert(*k)).collect()
 }
 
+/// Decoded changeset bytes from which [`decode_changesets`] decodes on a
+/// blocking thread: a MiB takes a few milliseconds to decompress, decode
+/// and hash.
+const DECODE_BLOCKING_FROM: usize = 1 << 20;
+
+/// Decoded bytes of one step of [`decode_changesets`]: a batch of thousands
+/// of rows is decoded in parts of about this much, each its own step, so no
+/// one step holds a thread or a permit for long.
+const DECODE_PART: usize = 4 << 20;
+
+/// [`changesets_in_order`], on blocking threads when the rows decode to at
+/// least [`DECODE_BLOCKING_FROM`] bytes, so a large changeset does not hold
+/// an async worker while it is decoded. Rows are judged by what they decode
+/// to, not by what they store: a small frame can hold a large changeset.
+/// A land may wait on this while its batch holds the ref, so each part waits
+/// only briefly for a CPU step permit ([`leep_core::cpu_step::run_soon`]).
+async fn decode_changesets(
+    codec: &Arc<codec::Codec>,
+    ids: &[leep_core::ChangesetId],
+    rows: Vec<(Vec<u8>, Vec<u8>)>,
+) -> Result<Vec<Option<leep_core::Changeset>>> {
+    if !decodes_off_the_worker(&rows) {
+        return changesets_in_order(codec, ids, rows.into_iter());
+    }
+    let mut found = Decoded::with_capacity(rows.len());
+    for part in decode_parts(rows) {
+        let codec = codec.clone();
+        let decoded = leep_core::cpu_step::run_soon("decoding changesets", move || {
+            let mut found = Decoded::with_capacity(part.len());
+            decode_rows(&codec, part.into_iter(), &mut found).map(|()| found)
+        })
+        .await??;
+        found.extend(decoded);
+    }
+    Ok(in_request_order(ids, found))
+}
+
+fn decodes_off_the_worker(rows: &[(Vec<u8>, Vec<u8>)]) -> bool {
+    rows.iter()
+        .map(|r| codec::decoded_len(&r.1))
+        .fold(0usize, usize::saturating_add)
+        >= DECODE_BLOCKING_FROM
+}
+
+/// `rows` in parts of about [`DECODE_PART`] decoded bytes, in their order; a
+/// row larger than that is a part of its own.
+fn decode_parts(rows: Vec<(Vec<u8>, Vec<u8>)>) -> Vec<Vec<(Vec<u8>, Vec<u8>)>> {
+    let mut parts: Vec<Vec<(Vec<u8>, Vec<u8>)>> = Vec::new();
+    let mut size = 0usize;
+    for row in rows {
+        let n = codec::decoded_len(&row.1);
+        if parts.is_empty() || (size > 0 && size.saturating_add(n) > DECODE_PART) {
+            parts.push(Vec::new());
+            size = 0;
+        }
+        size = size.saturating_add(n);
+        parts.last_mut().expect("pushed").push(row);
+    }
+    parts
+}
+
+/// Plain changeset bytes from which [`encode_changeset`] compresses on a
+/// blocking thread: zstd at level 9 takes about a millisecond for 64 KiB.
+const COMPRESS_BLOCKING_FROM: usize = 64 << 10;
+
+/// Plain bytes from which it hashes there even when it does not compress.
+const HASH_BLOCKING_FROM: usize = 1 << 20;
+
+/// A changeset's id and the row to store for it, encoded once. Compressing
+/// and hashing a large changeset run on a blocking thread, so they hold no
+/// async worker; the plain bytes are made here, so the changeset itself is
+/// not copied. A land's flush waits on this while its batch holds the ref,
+/// so it waits only briefly for a CPU step permit
+/// ([`leep_core::cpu_step::run_soon`]).
+async fn encode_changeset(
+    codec: &Arc<codec::Codec>,
+    cs: &leep_core::Changeset,
+) -> Result<(leep_core::ChangesetId, Vec<u8>)> {
+    let plain = cs.encode();
+    let id_and_row = |codec: &codec::Codec, plain: Vec<u8>| {
+        let id = leep_core::ChangesetId(leep_core::Hash::of_object(
+            leep_core::Changeset::KIND,
+            &plain,
+        ));
+        (id, codec.encode_plain(plain))
+    };
+    let off = plain.len() >= HASH_BLOCKING_FROM
+        || (plain.len() >= COMPRESS_BLOCKING_FROM && codec.compresses(&plain));
+    if !off {
+        return Ok(id_and_row(codec, plain));
+    }
+    let codec = codec.clone();
+    leep_core::cpu_step::run_soon("encoding a changeset", move || id_and_row(&codec, plain)).await
+}
+
+type Decoded = std::collections::HashMap<leep_core::ChangesetId, leep_core::Changeset>;
+
 /// Answer a batched changeset read in request order from `(id, data)` rows,
 /// decoding and checking each stored row once.
 fn changesets_in_order(
@@ -290,12 +387,30 @@ fn changesets_in_order(
     ids: &[leep_core::ChangesetId],
     rows: impl Iterator<Item = (Vec<u8>, Vec<u8>)>,
 ) -> Result<Vec<Option<leep_core::Changeset>>> {
-    let mut found = std::collections::HashMap::new();
+    let mut found = Decoded::new();
+    decode_rows(codec, rows, &mut found)?;
+    Ok(in_request_order(ids, found))
+}
+
+/// Decode and check `(id, data)` rows into `found`.
+fn decode_rows(
+    codec: &codec::Codec,
+    rows: impl Iterator<Item = (Vec<u8>, Vec<u8>)>,
+    found: &mut Decoded,
+) -> Result<()> {
     for (id, data) in rows {
         let id = to_id(&id)?;
         let cs = codec.decode_checked(&id, &data)?;
         found.insert(id, cs);
     }
+    Ok(())
+}
+
+/// The decoded changesets for `ids`, in their order.
+fn in_request_order(
+    ids: &[leep_core::ChangesetId],
+    mut found: Decoded,
+) -> Vec<Option<leep_core::Changeset>> {
     // The last request for an id takes the decoded changeset; only repeats
     // clone it. A long log reads thousands, and cloning each was as costly as
     // decoding it.
@@ -304,8 +419,7 @@ fn changesets_in_order(
     for id in ids {
         *uses.entry(id).or_default() += 1;
     }
-    Ok(ids
-        .iter()
+    ids.iter()
         .map(|id| {
             let left = uses.get_mut(id).expect("counted");
             *left -= 1;
@@ -315,7 +429,7 @@ fn changesets_in_order(
                 found.remove(id)
             }
         })
-        .collect())
+        .collect()
 }
 
 /// Answer a batched derived read in request order from `(key, value)` rows.

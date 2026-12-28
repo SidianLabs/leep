@@ -1976,3 +1976,148 @@ async fn postgres_move_given_up_on_applies_only_once_its_commit_is_sent() {
     assert_eq!(s.get_ref("main").await.unwrap(), Some(ids[2]));
     assert_eq!(s.ref_log(Some("main"), None, 10).await.unwrap().len(), 2);
 }
+
+/// A changeset whose stored row passes `DECODE_BLOCKING_FROM` is decoded on
+/// a blocking thread; it reads back whole and in request order beside a
+/// small one and a missing one.
+async fn check_large_changeset_reads_back(store: &dyn MetaStore) {
+    let mut big = cs(1);
+    for i in 0..40_000u32 {
+        big.changes.insert(
+            leep_core::RepoPath::new(format!("d/f{i:05}")).unwrap(),
+            leep_core::FileChange::Modify {
+                content: Hash::of_blob(&i.to_le_bytes()),
+                kind: leep_core::FileKind::Regular,
+                size: u64::from(i),
+            },
+        );
+    }
+    let small = store.put_changeset(&cs(2)).await.unwrap();
+    let id = store.put_changeset(&big).await.unwrap();
+    let missing = cs(3).id();
+    let got = store.get_changesets(&[id, missing, small]).await.unwrap();
+    assert_eq!(got[0].as_ref(), Some(&big));
+    assert!(got[1].is_none());
+    assert_eq!(got[2].as_ref().map(|c| c.timestamp), Some(2));
+    assert_eq!(store.get_changeset(&id).await.unwrap(), Some(big));
+}
+
+#[tokio::test]
+async fn sqlite_large_changeset_reads_back() {
+    let s = SqliteMetaStore::connect("sqlite::memory:").await.unwrap();
+    check_large_changeset_reads_back(&s).await;
+    let (len,): (i64,) = sqlx::query_as("SELECT max(length(data)) FROM changesets")
+        .fetch_one(&s.pool)
+        .await
+        .unwrap();
+    assert!(
+        len as usize >= DECODE_BLOCKING_FROM,
+        "the row is {len} bytes"
+    );
+}
+
+#[tokio::test]
+async fn postgres_large_changeset_reads_back() {
+    let Some((s, _schema)) = pg_store("largecs").await else {
+        return;
+    };
+    check_large_changeset_reads_back(&s).await;
+}
+
+/// A batch that decodes to more than one part reads back in request order,
+/// a repeated id included.
+#[tokio::test]
+async fn sqlite_a_batch_of_several_parts_reads_back_in_order() {
+    let s = SqliteMetaStore::connect("sqlite::memory:").await.unwrap();
+    let mut ids = Vec::new();
+    let mut wide = Vec::new();
+    for n in 0..4u32 {
+        let mut c = crate::codec::tests::deletions(40_000);
+        c.timestamp = i64::from(n);
+        ids.push(s.put_changeset(&c).await.unwrap());
+        wide.push(c);
+    }
+    let rows: Vec<(Vec<u8>, Vec<u8>)> = sqlx::query_as("SELECT id, data FROM changesets")
+        .fetch_all(&s.pool)
+        .await
+        .unwrap();
+    assert!(decode_parts(rows).len() >= 2, "the batch is one part");
+    let ask = [ids[3], ids[0], ids[2], ids[0], ids[1]];
+    let got = s.get_changesets(&ask).await.unwrap();
+    let stamps: Vec<i64> = got.iter().map(|c| c.as_ref().unwrap().timestamp).collect();
+    assert_eq!(stamps, [3, 0, 2, 0, 1]);
+    assert_eq!(got[4].as_ref(), Some(&wide[1]));
+}
+
+#[test]
+fn parts_keep_the_order_and_a_large_row_alone() {
+    let row = |n: usize| (vec![n as u8], vec![0u8; n]);
+    let mib = 1 << 20;
+    let parts = decode_parts(vec![
+        row(mib),
+        row(2 * mib),
+        row(9 * mib),
+        row(mib),
+        row(10),
+    ]);
+    let sizes: Vec<Vec<usize>> = parts
+        .iter()
+        .map(|p| p.iter().map(|r| r.1.len()).collect())
+        .collect();
+    assert_eq!(sizes, [vec![mib, 2 * mib], vec![9 * mib], vec![mib, 10]]);
+}
+
+/// A changeset whose row is stored small but decodes large: plain bytes
+/// that begin like a frame (40 parents, the first starting b5 2f fd) are
+/// always compressed, and 40,000 deletions under one directory compress to
+/// a few percent. Such a row is judged by what it decodes to, and reads
+/// back whole. Returns the changeset.
+async fn check_small_row_decoding_large_reads_back(store: &dyn MetaStore) -> Changeset {
+    let mut first = [0u8; 32];
+    first[..3].copy_from_slice(&[0xB5, 0x2F, 0xFD]);
+    let mut parents = vec![leep_core::ChangesetId(Hash(first))];
+    parents.extend((1..40u8).map(|i| leep_core::ChangesetId(Hash([i; 32]))));
+    let mut big = crate::codec::tests::deletions(40_000);
+    big.parents = parents;
+    assert!(big.encode().starts_with(&crate::codec::ZSTD_MAGIC));
+    let id = store.put_changeset(&big).await.unwrap();
+    let small = store.put_changeset(&cs(2)).await.unwrap();
+    let got = store.get_changesets(&[small, id]).await.unwrap();
+    assert_eq!(got[1].as_ref(), Some(&big));
+    assert_eq!(got[0].as_ref().map(|c| c.timestamp), Some(2));
+    big
+}
+
+/// Whether the rows stored for `ids` go to a blocking thread, and their
+/// largest stored length.
+fn judged(rows: Vec<(Vec<u8>, Vec<u8>)>) -> (bool, usize) {
+    let longest = rows.iter().map(|r| r.1.len()).max().unwrap_or(0);
+    (decodes_off_the_worker(&rows), longest)
+}
+
+#[tokio::test]
+async fn sqlite_small_row_decoding_large_reads_back() {
+    let s = SqliteMetaStore::connect("sqlite::memory:").await.unwrap();
+    let big = check_small_row_decoding_large_reads_back(&s).await;
+    let rows: Vec<(Vec<u8>, Vec<u8>)> =
+        sqlx::query_as("SELECT id, data FROM changesets WHERE id = ?")
+            .bind(big.id().0.as_bytes().as_slice())
+            .fetch_all(&s.pool)
+            .await
+            .unwrap();
+    let (off, len) = judged(rows);
+    assert!(len < DECODE_BLOCKING_FROM / 4, "the row is {len} bytes");
+    assert!(
+        off,
+        "a row of {len} bytes decoding to {} is decoded inline",
+        big.encode().len()
+    );
+}
+
+#[tokio::test]
+async fn postgres_small_row_decoding_large_reads_back() {
+    let Some((s, _schema)) = pg_store("smallrow").await else {
+        return;
+    };
+    check_small_row_decoding_large_reads_back(&s).await;
+}

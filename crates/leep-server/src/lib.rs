@@ -671,6 +671,22 @@ fn parse_json<T: DeserializeOwned>(body: &[u8]) -> ApiResult<T> {
     serde_json::from_slice(body).map_err(|e| Error::Invalid(format!("bad json: {e}")).into())
 }
 
+/// Bodies from which a changeset is parsed under a CPU step permit
+/// ([`leep_core::cpu_step`]): a MiB of JSON takes a few milliseconds to
+/// parse, and a create or submit body may hold up to 512 MiB.
+const PARSE_BLOCKING_FROM: usize = 1 << 20;
+
+/// [`parse_json`] of a body that may be large (a changeset), on a blocking
+/// thread from [`PARSE_BLOCKING_FROM`] bytes, so it holds no async worker.
+pub(crate) async fn parse_large_json<T: DeserializeOwned + Send + 'static>(
+    body: Bytes,
+) -> ApiResult<T> {
+    if body.len() < PARSE_BLOCKING_FROM {
+        return parse_json(&body);
+    }
+    leep_core::cpu_step::run("parsing a request body", move || parse_json(&body)).await?
+}
+
 fn hash(s: &str) -> ApiResult<Hash> {
     Ok(s.parse()?)
 }
@@ -1023,12 +1039,22 @@ async fn ready(State(probe): State<Arc<ReadyProbe>>) -> Response {
 /// does not matter, only that it answers.
 const READY_PROBE_BLOB: &[u8] = b"leep ready probe";
 
+/// Bodies from which `PUT /v1/blobs/{hash}` checks the hash on a blocking
+/// thread: hashing a MiB takes about half a millisecond.
+const HASH_BLOCKING_FROM: usize = 1 << 20;
+
 async fn put_blob(State(repo): S, Path(h): Path<String>, body: Bytes) -> ApiResult<StatusCode> {
     let h = hash(&h)?;
-    if Hash::of_blob(&body) != h {
+    let matches = if body.len() < HASH_BLOCKING_FROM {
+        Hash::of_blob(&body) == h
+    } else {
+        let body = body.clone();
+        leep_core::cpu_step::run("hashing a blob", move || Hash::of_blob(&body) == h).await?
+    };
+    if !matches {
         return Err(Error::Invalid(format!("body does not hash to {h}")).into());
     }
-    repo.put_blob(body).await?;
+    repo.put_blob_hashed(h, body).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1041,6 +1067,32 @@ async fn get_blob(State(repo): S, Path(h): Path<String>) -> ApiResult<Response> 
         .await?
         .ok_or_else(|| Error::NotFound(format!("blob {h}")))?;
     Ok(octet_stream(data, []))
+}
+
+/// Entries (paths, changes) from which an answer is encoded on a blocking
+/// thread: about a millisecond of encoding, so a page of up to 1,000 paths
+/// is encoded where it is made, as before.
+const JSON_BLOCKING_FROM: usize = 4096;
+
+/// `value` as a JSON answer, encoded on a blocking thread when it has
+/// `entries` of at least [`JSON_BLOCKING_FROM`], so a long listing does not
+/// hold an async worker while it is written out.
+async fn json_answer<T: Serialize + Send + 'static>(
+    value: T,
+    entries: usize,
+) -> ApiResult<Response> {
+    if entries < JSON_BLOCKING_FROM {
+        return Ok(Json(value).into_response());
+    }
+    let body = leep_core::cpu_step::run("encoding an answer", move || serde_json::to_vec(&value))
+        .await?
+        .map_err(|e| Error::Other(format!("encoding an answer: {e}")))?;
+    let mut resp = body.into_response();
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    Ok(resp)
 }
 
 fn octet_stream<const N: usize>(data: Bytes, extra: [(&'static str, &'static str); N]) -> Response {
@@ -1124,7 +1176,7 @@ async fn create_changeset(
     headers: axum::http::HeaderMap,
     body: Bytes,
 ) -> ApiResult<Json<CreateChangesetResponse>> {
-    let cs: Changeset = parse_json(&body)?;
+    let cs: Changeset = parse_large_json(body).await?;
     // What the session update needs, taken in one pass before the store
     // owns the changeset (ADR 0095); nothing when sessions are off.
     let seed = repo
@@ -1189,7 +1241,8 @@ async fn get_changeset(State(repo): S, Path(id): Path<String>) -> ApiResult<Resp
     let info = info?;
     timing.phase("fetch", started.elapsed()).reads("db", reads);
     let started = Instant::now();
-    let resp = Json(info).into_response();
+    let n = info.changeset.changes.len();
+    let resp = json_answer(info, n).await?;
     timing.phase("encode", started.elapsed());
     let mut resp = with_resolved(resp, id, resolved);
     timing.apply(&mut resp);
@@ -1759,22 +1812,26 @@ async fn tree(
     State(repo): S,
     Path(id): Path<String>,
     Query(q): Query<DirQuery>,
-) -> ApiResult<Json<TreeResponse>> {
+) -> ApiResult<Response> {
     let dir = q.path.unwrap_or_default();
-    Ok(Json(repo.list_dir(cid(&id)?, &dir).await?))
+    // A directory comes whole, without pages.
+    let listing: TreeResponse = repo.list_dir(cid(&id)?, &dir).await?;
+    let n = listing.entries.len();
+    json_answer(listing, n).await
 }
 
 async fn files(
     State(repo): S,
     Path(id): Path<String>,
     Query(q): Query<FilesQuery>,
-) -> ApiResult<Json<FilesResponse>> {
+) -> ApiResult<Response> {
     let limit = paths_limit(q.limit.as_deref())?;
     let prefix = q.prefix.unwrap_or_default();
-    Ok(Json(
-        repo.list_files_page(cid(&id)?, &prefix, limit, q.after.as_deref())
-            .await?,
-    ))
+    let page = repo
+        .list_files_page(cid(&id)?, &prefix, limit, q.after.as_deref())
+        .await?;
+    let n = page.files.len();
+    json_answer(page, n).await
 }
 
 async fn file(
@@ -2020,13 +2077,13 @@ async fn search_rev(
     ))
 }
 
-async fn diff(State(repo): S, Query(q): Query<DiffQuery>) -> ApiResult<Json<DiffResponse>> {
+async fn diff(State(repo): S, Query(q): Query<DiffQuery>) -> ApiResult<Response> {
     let from = q.from.as_deref().map(cid).transpose()?;
     let opts = q.rename_options()?;
     let limit = paths_limit(q.limit.as_deref())?;
     let renames = (q.renames == Some(true)).then_some(&opts);
-    Ok(Json(
-        repo.diff_page(
+    let page = repo
+        .diff_page(
             from,
             cid(&q.to)?,
             q.prefix.as_deref().unwrap_or_default(),
@@ -2034,8 +2091,9 @@ async fn diff(State(repo): S, Query(q): Query<DiffQuery>) -> ApiResult<Json<Diff
             limit,
             q.after.as_deref(),
         )
-        .await?,
-    ))
+        .await?;
+    let n = page.entries.len() + page.renames.len();
+    json_answer(page, n).await
 }
 
 async fn blame(

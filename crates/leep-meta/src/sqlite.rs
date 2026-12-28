@@ -21,8 +21,8 @@ use crate::drop::{self, nothing_left, Cursor, KEY_BATCH};
 use crate::migrate::{self, AppliedMigration, Migration, MigrationReport, Session};
 use crate::sqlite_writer::{put_rows, Writer};
 use crate::{
-    changesets_in_order, land_columns, lands_in_order, log_entry, log_insert_error, placeholders,
-    storage, to_hash, to_id, unique, values_in_order, LandRow, LogRow, SchemaMode, BATCH_PARAMS,
+    land_columns, lands_in_order, log_entry, log_insert_error, placeholders, storage, to_hash,
+    to_id, unique, values_in_order, LandRow, LogRow, SchemaMode, BATCH_PARAMS,
 };
 
 /// The compiled migration list (ADR 0023). Append only.
@@ -112,7 +112,8 @@ pub struct SqliteMetaStore {
     /// This process's turns at the write lock, and joined commits.
     pub(crate) writer: Arc<Writer>,
     /// Changeset dictionaries (ADR 0053).
-    pub(crate) codec: Codec,
+    /// Shared with the blocking threads that decode large rows.
+    pub(crate) codec: Arc<Codec>,
     /// Whether the schema has `changeset_dicts`: tests open stores with
     /// shorter migration lists.
     pub(crate) has_dicts: bool,
@@ -452,7 +453,7 @@ impl SqliteMetaStore {
         Self {
             pool,
             writer,
-            codec: Codec::default(),
+            codec: Arc::default(),
             data_label: "data",
             has_dicts: migrations
                 .iter()
@@ -556,13 +557,13 @@ impl SqliteMetaStore {
         Ok(())
     }
 
-    /// The row bytes for `cs`, with the newest dictionary any writer could
-    /// know of a minute ago.
-    async fn encode(&self, cs: &Changeset) -> Result<Vec<u8>> {
+    /// The id of `cs` and its row bytes, with the newest dictionary any
+    /// writer could know of a minute ago.
+    async fn encode(&self, cs: &Changeset) -> Result<(ChangesetId, Vec<u8>)> {
         if self.has_dicts && self.codec.due() {
             self.load_dicts().await?;
         }
-        Ok(self.codec.encode(cs))
+        crate::encode_changeset(&self.codec, cs).await
     }
 
     /// Decode fetched rows, first learning any dictionary they name that
@@ -579,7 +580,7 @@ impl SqliteMetaStore {
         {
             self.load_dicts().await?;
         }
-        changesets_in_order(&self.codec, ids, rows.into_iter())
+        crate::decode_changesets(&self.codec, ids, rows).await
     }
 
     /// One past the largest `rowid` in `derived`; a walk ends there.
@@ -710,8 +711,7 @@ pub(crate) fn guard_sql(kind: &str, name: &str, on: bool) -> Vec<String> {
 #[async_trait]
 impl MetaStore for SqliteMetaStore {
     async fn put_changeset(&self, cs: &Changeset) -> Result<ChangesetId> {
-        let id = cs.id();
-        let data = self.encode(cs).await?;
+        let (id, data) = self.encode(cs).await?;
         self.count("put_changeset");
         self.writer.put(vec![(id, data)], Vec::new()).await?;
         Ok(id)
@@ -1493,8 +1493,7 @@ impl MetaStore for SqliteMetaStore {
         cs: &Changeset,
         rows: &[DerivedRow],
     ) -> Result<ChangesetId> {
-        let id = cs.id();
-        let data = self.encode(cs).await?;
+        let (id, data) = self.encode(cs).await?;
         self.count("put_changeset_with_derived");
         self.writer.put(vec![(id, data)], rows.to_vec()).await?;
         Ok(id)
@@ -1507,8 +1506,7 @@ impl MetaStore for SqliteMetaStore {
         rows: &[DerivedRow],
         if_new: &[DerivedRow],
     ) -> Result<bool> {
-        let id = cs.id();
-        let data = self.encode(cs).await?;
+        let (id, data) = self.encode(cs).await?;
         let _turn = self.turn_for("put_changeset_with_derived").await?;
         let mut tx = self
             .pool
@@ -1535,7 +1533,7 @@ impl MetaStore for SqliteMetaStore {
         }
         let mut encoded = Vec::with_capacity(changesets.len());
         for cs in changesets {
-            encoded.push((cs.id(), self.encode(cs).await?));
+            encoded.push(self.encode(cs).await?);
         }
         self.count("put_changesets_with_derived");
         self.writer.put(encoded, rows.to_vec()).await
@@ -1550,7 +1548,7 @@ impl MetaStore for SqliteMetaStore {
     ) -> Result<Vec<ChangesetId>> {
         let mut encoded = Vec::with_capacity(changesets.len());
         for cs in changesets {
-            encoded.push((cs.id(), self.encode(cs).await?));
+            encoded.push(self.encode(cs).await?);
         }
         let _turn = self.turn_for("put_changesets_with_derived").await?;
         let mut tx = self
