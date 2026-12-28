@@ -515,7 +515,7 @@ async fn a_connection_without_a_token_gives_way_before_one_at_work() {
         let mut stranger = TcpStream::connect(addr).await.unwrap();
         let got = get_status(&mut stranger, path, None).await;
         assert_eq!(got, if path == "/v1/health" { 200 } else { 401 });
-        tokio::time::sleep(Duration::from_millis(5_300)).await;
+        tokio::time::sleep(Duration::from_millis(6_500)).await;
 
         let mut new = TcpStream::connect(addr).await.unwrap();
         let served = get_status(&mut new, "/v1/refs", Some(TOKEN));
