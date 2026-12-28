@@ -20,7 +20,7 @@ use crate::derived::{
 };
 use crate::lazy_tree::MAX_LAZY_DEPTH;
 use crate::signatures::{LandPolicy, PolicySet};
-use crate::tree_ops::{apply_changes, build_tree, named_contents, Reads, TreeView};
+use crate::tree_ops::{build_tree, named_contents, Reads, TreeView};
 
 /// Longest path, in bytes, a client changeset may name (Linux's `PATH_MAX`).
 pub const MAX_PATH_BYTES: usize = 4096;
@@ -1428,6 +1428,9 @@ impl Repo {
         // restart, after the checks above found them. A lazy create
         // flushes the contents alone.
         let mut lazily = false;
+        // The nodes this create stores: no longer unstored once the row
+        // naming them is (below).
+        let mut written = Vec::new();
         // Under the parent, whose tree this one is built on, which may be
         // unstored (ADR 0069).
         let scope: Vec<ChangesetId> = cs.parents.first().copied().into_iter().collect();
@@ -1435,10 +1438,17 @@ impl Repo {
             &scope,
             Box::pin(async {
                 Ok::<_, Error>(match lazy_depth {
-                    None if client_blobs => {
-                        crate::tree_ops::apply_changes_noting(self, base, &cs.changes).await?
+                    None => {
+                        let (root, nodes) = crate::tree_ops::apply_changes_written(
+                            self,
+                            base,
+                            &cs.changes,
+                            client_blobs,
+                        )
+                        .await?;
+                        written = nodes;
+                        root
                     }
-                    None => apply_changes(self, base, &cs.changes).await?,
                     Some(_) => {
                         let built = build_tree(self, Reads::Repo, base, &cs.changes).await?;
                         // Not exact (ADR 0070): nearly every lazy create
@@ -1460,7 +1470,15 @@ impl Repo {
                             if client_blobs {
                                 crate::tree_ops::note_noop_modifies(base, &built);
                             }
-                            apply_changes(self, base, &cs.changes).await?
+                            let (root, nodes) = crate::tree_ops::apply_changes_written(
+                                self,
+                                base,
+                                &cs.changes,
+                                false,
+                            )
+                            .await?;
+                            written = nodes;
+                            root
                         } else {
                             if client_blobs {
                                 crate::tree_ops::note_noop_modifies(base, &built);
@@ -1553,6 +1571,12 @@ impl Repo {
             self.meta
                 .put_changeset_with_derived_if_new(&cs, &rows, &if_new)
                 .await?;
+        }
+        // Durable, whole below and named by a stored changeset, so a later
+        // create asks the store for them and finds them. A staged handle's
+        // writes are durable only when its batch flushes.
+        if !written.is_empty() && !self.is_staged() {
+            self.lazy.forget_stored(&written);
         }
         if let (Some(depth), true) = (lazy_depth, lazily) {
             // Only the depth: keeping the nodes too churned the derived-node

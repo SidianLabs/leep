@@ -140,6 +140,25 @@ impl LazyTrees {
         d.old.remove(id);
     }
 
+    /// `stored` were made durable by this process, each with the whole tree
+    /// below it, and a changeset names them: forget which unstored tree
+    /// built them and drop them from the unstored-node cache, so readers
+    /// and later creates ask the store for them instead of deriving them or
+    /// writing them again. The depths stay: the trees that built them are
+    /// still not stored whole.
+    pub(crate) fn forget_stored(&self, stored: &[Hash]) {
+        {
+            let mut o = self.node_origins.lock().unwrap();
+            for h in stored {
+                o.new.remove(h);
+                o.old.remove(h);
+            }
+        }
+        for h in stored {
+            self.nodes.remove(h);
+        }
+    }
+
     pub(crate) fn remember_depth(&self, id: ChangesetId, depth: u32) {
         self.depths.lock().unwrap().insert(id, depth);
     }
@@ -1141,11 +1160,16 @@ impl Repo {
         let Some(root) = nodes.pop() else {
             return Ok(false);
         };
+        let mut written: Vec<Hash> = nodes.iter().map(|(h, _)| *h).collect();
+        written.push(root.0);
         if !nodes.is_empty() {
             self.put_rescuing_many(nodes, &[]).await?;
         }
         self.put_rescuing_many(vec![root], &[]).await?;
         self.lazy.forget_depth(&id);
+        if !self.is_staged() {
+            self.lazy.forget_stored(&written);
+        }
         metrics::counter!("leep_lazy_tree_materialized_total").increment(1);
         Ok(true)
     }

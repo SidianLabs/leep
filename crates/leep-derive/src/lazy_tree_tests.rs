@@ -1802,3 +1802,332 @@ async fn a_land_names_a_rename_from_an_unstored_fork_past_the_caches() {
     };
     names_rename(&conflicts, "x/f");
 }
+
+/// Counts the puts of objects the store holds already.
+struct RewriteCounting {
+    inner: Arc<MemoryBlobStore>,
+    rewrites: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl BlobStore for RewriteCounting {
+    async fn put_with_hash(&self, hash: Hash, data: Bytes) -> leep_core::Result<()> {
+        if self.inner.contains(&hash).await? {
+            self.rewrites
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.inner.put_with_hash(hash, data).await
+    }
+    async fn get(&self, hash: &Hash) -> leep_core::Result<Option<Bytes>> {
+        self.inner.get(hash).await
+    }
+    async fn contains(&self, hash: &Hash) -> leep_core::Result<bool> {
+        self.inner.contains(hash).await
+    }
+    async fn list_page(
+        &self,
+        after: Option<Hash>,
+        limit: usize,
+    ) -> leep_core::Result<Vec<leep_core::BlobMeta>> {
+        self.inner.list_page(after, limit).await
+    }
+    async fn delete(&self, hash: &Hash) -> leep_core::Result<()> {
+        self.inner.delete(hash).await
+    }
+}
+
+/// A long line of creates one process makes and nobody lands: every
+/// (MAX_LAZY_DEPTH + 1)th stores its tree. The nodes an earlier one stored
+/// are not taken for unstored again, so a later one derives about as many
+/// trees as the first and writes none of them again. It grew with every
+/// storing create before, deriving the older nodes again one by one once
+/// the unstored-node cache had dropped them, and writing them again.
+#[tokio::test]
+async fn storing_creates_on_a_long_line_stay_cheap_and_rewrite_nothing() {
+    use std::sync::atomic::Ordering::Relaxed;
+    // No cache, as on a server whose cache is full, and the default one.
+    for budget in [Some(0), None] {
+        let mem = Arc::new(MemoryBlobStore::new());
+        let blobs = Arc::new(RewriteCounting {
+            inner: mem,
+            rewrites: Default::default(),
+        });
+        let mut r =
+            Repo::new(blobs.clone(), Arc::new(MemoryMetaStore::new())).with_lazy_create_trees(true);
+        if let Some(b) = budget {
+            r = r.with_cache_budget(b);
+        }
+        let mut files: Vec<(String, String)> = Vec::new();
+        for a in 0..12 {
+            for b in 0..4 {
+                files.push((format!("m{a}/s{b}/f"), format!("line {a} {b}\n")));
+            }
+        }
+        let refs: Vec<(&str, Option<&str>)> = files
+            .iter()
+            .map(|(p, c)| (p.as_str(), Some(c.as_str())))
+            .collect();
+        let base = r
+            .create_changeset(cs(&[], changes(&r, &refs).await, "base"))
+            .await
+            .unwrap();
+        r.land(base, "main").await.unwrap();
+        let period = MAX_LAZY_DEPTH as usize + 1;
+        let mut tip = base;
+        let mut storing = Vec::new();
+        for i in 0..4 * period {
+            // Each create changes two directories, so the tree keeps nodes
+            // of every earlier one.
+            let mut edit = Vec::new();
+            for k in 0..2 {
+                let d = (2 * i + k) % 48;
+                edit.push((
+                    format!("m{}/s{}/f", d / 4, d % 4),
+                    format!("edit {i} {k}\n"),
+                ));
+            }
+            let edit: Vec<(&str, Option<&str>)> = edit
+                .iter()
+                .map(|(p, c)| (p.as_str(), Some(c.as_str())))
+                .collect();
+            let (derived, rewritten) = (r.lazy_tree_derivations(), blobs.rewrites.load(Relaxed));
+            tip = r
+                .create_changeset(cs(&[tip], changes(&r, &edit).await, "e"))
+                .await
+                .unwrap();
+            if root_stored(&blobs.inner, r.root_tree(tip).await.unwrap()).await {
+                storing.push((
+                    r.lazy_tree_derivations() - derived,
+                    blobs.rewrites.load(Relaxed) - rewritten,
+                ));
+            }
+        }
+        assert_eq!(storing.len(), 4, "budget {budget:?}: {storing:?}");
+        // About as many as the first; it grew by about the first each time.
+        let bound = storing[0].0 * 5 / 4 + 4;
+        for (n, (derived, rewritten)) in storing.iter().enumerate() {
+            assert!(
+                *derived <= bound,
+                "budget {budget:?}, create {n}: {storing:?}"
+            );
+            // The first may write the landed base's nodes again (its root,
+            // 12 directories and 48 below them): a land leaves them cached.
+            // None writes what an earlier storing create wrote.
+            let allowed = if n == 0 { 1 + 12 + 48 } else { 0 };
+            assert!(
+                *rewritten <= allowed,
+                "budget {budget:?}, create {n}: {storing:?}"
+            );
+        }
+    }
+}
+
+/// The files of [`storing_creates_on_a_long_line_stay_cheap_and_rewrite_nothing`]'s
+/// base: 12 directories of 4, a file in each.
+async fn long_line_base(r: &Repo) -> ChangesetId {
+    let mut files: Vec<(String, String)> = Vec::new();
+    for a in 0..12 {
+        for b in 0..4 {
+            files.push((format!("m{a}/s{b}/f"), format!("line {a} {b}\n")));
+        }
+    }
+    let refs: Vec<(&str, Option<&str>)> = files
+        .iter()
+        .map(|(p, c)| (p.as_str(), Some(c.as_str())))
+        .collect();
+    let base = r
+        .create_changeset(cs(&[], changes(r, &refs).await, "base"))
+        .await
+        .unwrap();
+    r.land(base, "main").await.unwrap();
+    base
+}
+
+/// The `i`th create of a long line: two directories changed.
+async fn long_line_edit(r: &Repo, parent: ChangesetId, i: usize) -> Changeset {
+    let mut edit = Vec::new();
+    for k in 0..2 {
+        let d = (2 * i + k) % 48;
+        edit.push((
+            format!("m{}/s{}/f", d / 4, d % 4),
+            format!("edit {i} {k}\n"),
+        ));
+    }
+    let edit: Vec<(&str, Option<&str>)> = edit
+        .iter()
+        .map(|(p, c)| (p.as_str(), Some(c.as_str())))
+        .collect();
+    cs(&[parent], changes(r, &edit).await, "e")
+}
+
+/// `id`'s tree is whole in `blobs`, walked there node by node: a stored
+/// root must have every node below it. Then every file read through a
+/// handle with nothing cached.
+async fn reads_whole(r: &Repo, blobs: &MemoryBlobStore, id: ChangesetId) {
+    let mut stack = vec![r.root_tree(id).await.unwrap()];
+    let mut nodes = 0;
+    while let Some(h) = stack.pop() {
+        let bytes = blobs
+            .get(&h)
+            .await
+            .unwrap()
+            .unwrap_or_else(|| panic!("node {h} of a stored tree is not stored"));
+        nodes += 1;
+        for e in TreeNode::decode(&bytes).unwrap().entries.values() {
+            if let leep_core::TreeEntry::Dir { tree } = e {
+                stack.push(*tree);
+            }
+        }
+    }
+    assert_eq!(nodes, 1 + 12 + 48);
+    let c = cold(r);
+    let files = c.list_files(id, "").await.unwrap();
+    assert_eq!(files.len(), 48, "{files:?}");
+    for f in files {
+        assert!(c.read_file(id, &f.path).await.unwrap().is_some());
+    }
+}
+
+/// Fails one put of `fail`, after the other puts made with it have gone
+/// through: a write cut off with an inner node stored and its child not.
+struct CutOff {
+    inner: Arc<MemoryBlobStore>,
+    fail: std::sync::Mutex<Option<Hash>>,
+}
+
+#[async_trait::async_trait]
+impl BlobStore for CutOff {
+    async fn put_with_hash(&self, hash: Hash, data: Bytes) -> leep_core::Result<()> {
+        if *self.fail.lock().unwrap() == Some(hash) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            self.fail.lock().unwrap().take();
+            return Err(leep_core::Error::Storage("cut off for the test".into()));
+        }
+        self.inner.put_with_hash(hash, data).await
+    }
+    async fn get(&self, hash: &Hash) -> leep_core::Result<Option<Bytes>> {
+        self.inner.get(hash).await
+    }
+    async fn contains(&self, hash: &Hash) -> leep_core::Result<bool> {
+        self.inner.contains(hash).await
+    }
+    async fn list_page(
+        &self,
+        after: Option<Hash>,
+        limit: usize,
+    ) -> leep_core::Result<Vec<leep_core::BlobMeta>> {
+        self.inner.list_page(after, limit).await
+    }
+    async fn delete(&self, hash: &Hash) -> leep_core::Result<()> {
+        self.inner.delete(hash).await
+    }
+}
+
+/// A storing create whose write is cut off after a directory and before
+/// one below it, then a storing create in the same process: the tree it
+/// stores reads whole from the store, with and without the cache.
+#[tokio::test]
+async fn a_storing_create_after_a_cut_off_write_stores_a_whole_tree() {
+    for budget in [Some(0), None] {
+        let blobs = Arc::new(CutOff {
+            inner: Arc::new(MemoryBlobStore::new()),
+            fail: Default::default(),
+        });
+        let mut r =
+            Repo::new(blobs.clone(), Arc::new(MemoryMetaStore::new())).with_lazy_create_trees(true);
+        if let Some(b) = budget {
+            r = r.with_cache_budget(b);
+        }
+        let mut tip = long_line_base(&r).await;
+        for i in 0..MAX_LAZY_DEPTH as usize {
+            tip = r
+                .create_changeset(long_line_edit(&r, tip, i).await)
+                .await
+                .unwrap();
+        }
+        // m0 and m0/s0, which the first creates changed and the storing
+        // one does not: both unstored, both written by it.
+        let tree = |c: &Repo, h: Hash, name: &str| {
+            let c = c.clone();
+            let name = name.to_string();
+            async move {
+                match c.read_tree_shared(h).await.unwrap().entries.get(&name) {
+                    Some(leep_core::TreeEntry::Dir { tree }) => *tree,
+                    other => panic!("{name}: {other:?}"),
+                }
+            }
+        };
+        let root = r.root_tree(tip).await.unwrap();
+        let m0 = tree(&r, root, "m0").await;
+        let s0 = tree(&r, m0, "s0").await;
+        assert!(blobs.inner.get(&m0).await.unwrap().is_none());
+        *blobs.fail.lock().unwrap() = Some(s0);
+        let storing = long_line_edit(&r, tip, MAX_LAZY_DEPTH as usize).await;
+        let err = r.create_changeset(storing.clone()).await.unwrap_err();
+        assert!(err.to_string().contains("cut off"), "{err}");
+        assert!(
+            blobs.inner.get(&m0).await.unwrap().is_some(),
+            "budget {budget:?}"
+        );
+        assert!(
+            blobs.inner.get(&s0).await.unwrap().is_none(),
+            "budget {budget:?}"
+        );
+        let id = r.create_changeset(storing).await.unwrap();
+        assert!(root_stored(&blobs.inner, r.root_tree(id).await.unwrap()).await);
+        reads_whole(&r, &blobs.inner, id).await;
+    }
+}
+
+/// A storing create whose nodes are written but whose changeset row is
+/// not; a sweep condemns the nodes, a storing create uses them, then
+/// collect: the tree it stored reads whole from the store.
+#[tokio::test]
+async fn nodes_of_a_failed_row_condemned_then_used_survive_collect() {
+    use crate::gc::{self, GcOptions};
+    use leep_testkit::{Fault, FaultPlan, FaultyMetaStore, Op};
+    for budget in [Some(0), None] {
+        let blobs = Arc::new(MemoryBlobStore::new());
+        let plan = FaultPlan::new(1);
+        plan.rate(&[Op::PutChangeset], 1000, Fault::Fail);
+        plan.pause();
+        let meta = Arc::new(FaultyMetaStore::new(
+            Arc::new(MemoryMetaStore::new()),
+            plan.clone(),
+        ));
+        let mut r = Repo::new(blobs.clone(), meta).with_lazy_create_trees(true);
+        if let Some(b) = budget {
+            r = r.with_cache_budget(b);
+        }
+        let mut tip = long_line_base(&r).await;
+        for i in 0..MAX_LAZY_DEPTH as usize {
+            tip = r
+                .create_changeset(long_line_edit(&r, tip, i).await)
+                .await
+                .unwrap();
+        }
+        let storing = long_line_edit(&r, tip, MAX_LAZY_DEPTH as usize).await;
+        plan.resume();
+        r.create_changeset(storing.clone()).await.unwrap_err();
+        plan.pause();
+        assert!(plan.injected().total() > 0);
+        let opts = GcOptions {
+            grace: Duration::ZERO,
+            fence: Duration::from_secs(600),
+            ..GcOptions::default()
+        };
+        let now = leep_core::store::unix_now() + 3600;
+        let condemned = gc::condemn(&r, &opts, &TestClock::at(now)).await.unwrap();
+        assert!(condemned.condemned > 0, "{condemned:?}");
+        // The client uploads the contents again, as `/v1/blobs/missing`
+        // asks, and creates the same changeset.
+        let again = long_line_edit(&r, tip, MAX_LAZY_DEPTH as usize).await;
+        assert_eq!(again.id(), storing.id());
+        let id = r.create_changeset(again).await.unwrap();
+        gc::collect(&r, &opts, &TestClock::at(now + 601))
+            .await
+            .unwrap();
+        assert!(root_stored(&blobs, r.root_tree(id).await.unwrap()).await);
+        reads_whole(&r, &blobs, id).await;
+    }
+}

@@ -196,7 +196,7 @@ pub(crate) async fn apply_changes(
     base: Hash,
     changes: &BTreeMap<RepoPath, FileChange>,
 ) -> Result<Hash> {
-    apply_changes_with(repo, base, changes, false).await
+    Ok(apply_changes_with(repo, base, changes, false).await?.0)
 }
 
 /// [`apply_changes`], counting no-op `Modify` changes
@@ -209,7 +209,19 @@ pub(crate) async fn apply_changes_noting(
     base: Hash,
     changes: &BTreeMap<RepoPath, FileChange>,
 ) -> Result<Hash> {
-    apply_changes_with(repo, base, changes, true).await
+    Ok(apply_changes_with(repo, base, changes, true).await?.0)
+}
+
+/// [`apply_changes`], or [`apply_changes_noting`] if `note`, also returning
+/// the nodes it wrote: a create forgets them as unstored once the
+/// changeset that names them is stored ([`crate::lazy_tree`]).
+pub(crate) async fn apply_changes_written(
+    repo: &Repo,
+    base: Hash,
+    changes: &BTreeMap<RepoPath, FileChange>,
+    note: bool,
+) -> Result<(Hash, Vec<Hash>)> {
+    apply_changes_with(repo, base, changes, note).await
 }
 
 async fn apply_changes_with(
@@ -217,7 +229,7 @@ async fn apply_changes_with(
     base: Hash,
     changes: &BTreeMap<RepoPath, FileChange>,
     note: bool,
-) -> Result<Hash> {
+) -> Result<(Hash, Vec<Hash>)> {
     let started = std::time::Instant::now();
     let tree = apply_changes_inner(repo, base, changes, note).await;
     if let Some(m) = &repo.node_memo {
@@ -231,14 +243,14 @@ async fn apply_changes_inner(
     base: Hash,
     changes: &BTreeMap<RepoPath, FileChange>,
     note: bool,
-) -> Result<Hash> {
+) -> Result<(Hash, Vec<Hash>)> {
     if changes.is_empty() {
         if base == TreeNode::empty_hash() {
             let empty = TreeNode::default();
             repo.put_rescuing_many_loose(vec![(base, Bytes::from(empty.encode()))], &[])
                 .await?;
         }
-        return Ok(base);
+        return Ok((base, Vec::new()));
     }
     let built = build_tree(repo, Reads::Repo, base, changes).await?;
     if note {
@@ -256,9 +268,10 @@ async fn apply_changes_inner(
         }
         rewritten.push((h, bytes));
     }
+    let written: Vec<Hash> = rewritten.iter().map(|(h, _)| *h).collect();
     repo.put_rescuing_many_loose(rewritten, &named_contents(changes))
         .await?;
-    Ok(built.root)
+    Ok((built.root, written))
 }
 
 /// The distinct contents `changes` names, sorted.
