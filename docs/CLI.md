@@ -2602,8 +2602,9 @@ nothing reaches it and drops it when something does.
 `NAME` does not hold it, so switching back after the note does not lose it
 without a word. The note names the newest such commit with its subject,
 when it was left, how many more there are (`leep branch --left` lists
-them), and `leep merge ID` to bring it back. The merge works from `NAME`
-with a clean working copy, and fast-forwards when `NAME` has not moved.
+them), and `leep merge ID` to bring it back. The merge works from `NAME`,
+keeps uncommitted changes on paths it does not write, and fast-forwards when
+`NAME` has not moved.
 `leep status` on `NAME` prints the same in one line, ending in "after
 committing" when the working copy has changes, and leaves it out while a
 merge, pick, restack, land resolution or bisect is open. `--json` adds
@@ -3195,6 +3196,54 @@ is a straight line of up to 200 changesets, how many leave the ref.
 ref only moves
 forward, so there undo of a land is refused and says to revert instead
 (ADR 0018).
+
+## Uncommitted changes and a merge, cherry-pick or revert
+
+`leep merge`, `leep cherry-pick` and `leep revert` go on with uncommitted
+changes on paths they do not write, and leave them as they are. Once the
+server has answered, the paths the operation writes or removes are known.
+A change on one of them refuses it before anything is written (exit 1),
+naming them: an edit, a deleted file, an untracked file where it puts one,
+a folder where it puts a file, a file where it needs a folder, and, where
+the disk folds case, another spelling of such a path. `leep commit` or
+`leep stash` first. Anything in progress or conflicted still refuses it,
+as before. stderr names the changes it goes on with: `Kept 2 uncommitted
+changes the merge does not touch, as they are: ...` (`kept_aside` in
+`--json`). A clean merge, cherry-pick or revert is made by the server from
+the two sides, so its commit never holds them. One that stops on
+conflicts records them (`kept_aside` in `.leep/state.json`), `leep status`
+names them (`left out of the merge: ...`, `kept_aside` in `--json`), and
+the commit that ends it leaves them out, also when you changed them again
+meanwhile, and says so: `Left out of this commit, as they were uncommitted
+when the merge started: ...` (`left_out_paths` in `--json`). They stay
+uncommitted; `leep commit` right after records them. `leep commit PATH`
+naming only such changes is refused with that advice. `--abort` keeps them
+and does not call them discarded. A commit made by a leep older than this
+one to end such an operation takes those changes in.
+
+A change you make after the operation stopped, on a path it neither wrote
+nor stopped on, goes into the commit that ends it, as it always did, and
+is named so that it does not read as the operation's own: `Also in this
+commit, changed since the merge started: ...` (`changed_since_paths` in
+`--json`). Only paths the operation did not write are named: a further
+edit of a file it wrote, cleanly or with markers, is not, as the record
+of a resolved stop no longer tells the two apart. Resolving touches only
+the paths the operation wrote or stopped on, so an ordinary resolved
+merge names nothing more. A rename split by
+the start of the operation (the old name deleted before it, the new one
+created after) is committed as an added file, and the deletion is left out
+and named: commit it, or `leep restore` the old name, after.
+
+A clean merge, cherry-pick or revert, or a fast-forward, records the paths
+it writes, with what it writes there, before its first write. Cut off
+while writing, it leaves commands refusing with `leep merge --abort` (or
+`leep cherry-pick --abort`, `leep revert --abort`) as the way back: it puts
+back only those paths, keeps one edited since (or not reached) as it is
+and names it, and keeps every other change, the ones the operation went
+on with too. Then run the operation again. A leep older than this one
+names only `leep checkout --force BASE` there, which drops every other
+uncommitted change too (keeping a copy of each in `leep saved`, but not of
+a file over 64 MiB).
 
 ## Giving up a merge, cherry-pick or revert
 

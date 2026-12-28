@@ -254,6 +254,12 @@ pub struct MergeState {
     /// (a state from a leep before it) is told by its content alone.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub wrote_kinds: BTreeMap<String, FileKind>,
+    /// Uncommitted changes the merge went on with, on paths it does not
+    /// write, recorded before its first write: the commit that ends the
+    /// merge leaves them out, and they stay uncommitted (ADR 0019). An
+    /// older leep ignores the field and would commit them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kept_aside: Vec<String>,
 }
 
 /// A cherry-pick or revert that stopped on conflicts. The next `leep commit`
@@ -274,6 +280,9 @@ pub struct PickState {
     /// See [`MergeState::wrote_kinds`].
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub wrote_kinds: BTreeMap<String, FileKind>,
+    /// See [`MergeState::kept_aside`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kept_aside: Vec<String>,
     /// For a revert, the inverse changeset it rebased: the commit in a
     /// sparse working copy asks the server about it again (ADR 0145).
     /// Absent from a file an older leep wrote; the commit then makes an
@@ -408,6 +417,7 @@ impl State {
                 m.wrote.iter().flat_map(|w| w.keys()),
             )?;
             each(F, "merge_in_progress.wrote_kinds", m.wrote_kinds.keys())?;
+            each(F, "merge_in_progress.kept_aside", &m.kept_aside)?;
         }
         if let Some(p) = &self.pick_in_progress {
             each(F, "pick_in_progress.added", &p.added)?;
@@ -417,10 +427,15 @@ impl State {
                 p.wrote.iter().flat_map(|w| w.keys()),
             )?;
             each(F, "pick_in_progress.wrote_kinds", p.wrote_kinds.keys())?;
+            each(F, "pick_in_progress.kept_aside", &p.kept_aside)?;
         }
         if let Some(o) = &self.overlaying {
             each(F, "overlaying.paths", &o.paths)?;
             each(F, "overlaying.discarded", &o.discarded)?;
+            if let Some(c) = &o.clean_op {
+                each(F, "overlaying.clean_op.wrote", c.wrote.keys())?;
+                each(F, "overlaying.clean_op.wrote_kinds", c.wrote_kinds.keys())?;
+            }
         }
         if let Some(r) = &self.restack {
             each(F, "restack.stop_paths", r.stop_paths.keys())?;
@@ -431,6 +446,16 @@ impl State {
             }
         }
         Ok(())
+    }
+
+    /// The uncommitted changes the merge, pick or revert in progress went
+    /// on with, which the commit that ends it leaves out.
+    pub fn kept_aside(&self) -> &[String] {
+        match (&self.merge_in_progress, &self.pick_in_progress) {
+            (Some(m), _) => &m.kept_aside,
+            (None, Some(p)) => &p.kept_aside,
+            (None, None) => &[],
+        }
     }
 
     /// Whether a merge, pick, revert or land resolution waits for its commit.
@@ -465,6 +490,12 @@ impl State {
                 .cloned()
                 .collect(),
         }
+    }
+
+    /// The merge, cherry-pick or revert with nothing to stop on that was
+    /// cut off while it wrote ([`Overlaying::clean_op`]), by name.
+    pub fn clean_cut_off(&self) -> Option<&'static str> {
+        self.overlaying.as_ref()?.clean_op.as_ref().map(CleanOp::op)
     }
 
     /// The command that gives up what is stopped here: a restack's stop is
@@ -658,6 +689,39 @@ pub struct Overlaying {
     /// before; a state without it is refused as before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume: Option<Resume>,
+    /// Set by a merge, cherry-pick or revert with nothing to stop on (clean,
+    /// or a fast-forward) before its first write, and kept by a cut-off
+    /// `--abort` of it: its `--abort` then puts back these paths alone and
+    /// keeps every other uncommitted change, which such an operation goes
+    /// on with (ADR 0019). An older leep ignores it and refuses as before,
+    /// naming `leep checkout --force`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clean_op: Option<CleanOp>,
+}
+
+/// What [`Overlaying::clean_op`] records.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CleanOp {
+    /// `merge`, `cherry-pick` or `revert`.
+    pub by: String,
+    /// What it writes to each path (`None`: removes it), as
+    /// [`MergeState::wrote`]: a path that holds something else was not
+    /// reached or was edited since, and its `--abort` keeps it.
+    pub wrote: BTreeMap<String, Option<Hash>>,
+    /// See [`MergeState::wrote_kinds`].
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub wrote_kinds: BTreeMap<String, FileKind>,
+}
+
+impl CleanOp {
+    /// Its name as the commands spell it.
+    pub fn op(&self) -> &'static str {
+        match self.by.as_str() {
+            "merge" => "merge",
+            "revert" => "revert",
+            _ => "cherry-pick",
+        }
+    }
 }
 
 /// What a cut-off `sync` or `land` was writing: the snapshot of the
@@ -1150,6 +1214,7 @@ impl WorkCopy {
                     unsure: false,
                     sparse: Some(open.clone()),
                     resume: None,
+                    clean_op: None,
                 });
                 serde_json::to_vec(&on_disk)?
             }
@@ -1360,6 +1425,7 @@ mod tests {
             added: vec!["src/new.rs".into()],
             wrote: None,
             wrote_kinds: Default::default(),
+            kept_aside: Vec::new(),
         });
         wc.state.pick_in_progress = Some(PickState {
             from: ChangesetId(Hash::of_blob(b"from")),
@@ -1368,6 +1434,7 @@ mod tests {
             added: vec![],
             wrote: None,
             wrote_kinds: Default::default(),
+            kept_aside: Vec::new(),
             temp: None,
         });
         wc.save_state().unwrap();
