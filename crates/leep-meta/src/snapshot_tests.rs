@@ -1065,9 +1065,13 @@ async fn scratch_copies_made_at_one_clock_value_stay_apart() {
         .iter()
         .map(|(_, _, snap)| scratch_copy_at(snap, 7).unwrap())
         .collect();
-    assert_ne!(copies[0].0, copies[1].0, "two copies share one file");
+    assert_ne!(
+        copies[0].path(),
+        copies[1].path(),
+        "two copies share one file"
+    );
     for ((name, id, _), copy) in snaps.iter().zip(&copies) {
-        let url = sqlite_file_url(&copy.0, false);
+        let url = sqlite_file_url(copy.path(), false);
         let store = SqliteMetaStore::connect_with(&url, SchemaMode::RequireCurrent)
             .await
             .unwrap();
@@ -1180,6 +1184,36 @@ async fn postgres_a_stopped_forced_import_leaves_the_counters_above_the_rows() {
     drop(dest);
 }
 
+/// A forced restore into SQLite over a store with a longer ref log keeps
+/// the log's counter above every number that store gave out, as on
+/// PostgreSQL: the next entry never takes one of them again.
+#[tokio::test]
+async fn sqlite_a_forced_restore_never_lowers_the_ref_log_sequence() {
+    let dir = tempfile::tempdir().unwrap();
+    let src_url = sqlite_url(dir.path(), "small.db");
+    let src = open_meta_store(&src_url).await.unwrap();
+    let id = src.put_changeset(&cs(1)).await.unwrap();
+    assert!(src.cas_ref("main", None, Some(id)).await.unwrap());
+    drop(src);
+    let snap = dir.path().join("small.snap");
+    let info = export_snapshot(&src_url, &snap).await.unwrap();
+
+    let dest_url = sqlite_url(dir.path(), "dest.db");
+    let dest = open_meta_store(&dest_url).await.unwrap();
+    populate(&*dest).await;
+    let given = dest.ref_log(None, None, 1).await.unwrap()[0].seq;
+    assert!(
+        given > info.ref_log_last_seq,
+        "the destination's log is longer"
+    );
+    import_snapshot(&snap, &dest_url, true, SchemaMode::Migrate)
+        .await
+        .unwrap();
+    let id = dest.put_changeset(&cs(900)).await.unwrap();
+    assert!(dest.cas_ref("fresh", None, Some(id)).await.unwrap());
+    assert_eq!(dest.ref_log(None, None, 1).await.unwrap()[0].seq, given + 1);
+}
+
 async fn one_note(store: &dyn MetaStore) {
     use leep_core::coord::{AnchorType, NewNote, NoteKind, NoteTrust};
     store
@@ -1240,7 +1274,10 @@ async fn a_read_only_older_snapshot_is_migrated_and_restored() {
     std::fs::set_permissions(&snap, perms).unwrap();
 
     let copy = scratch_copy_at(&snap, 7).unwrap();
-    assert!(!std::fs::metadata(&copy.0).unwrap().permissions().readonly());
+    assert!(!std::fs::metadata(copy.path())
+        .unwrap()
+        .permissions()
+        .readonly());
     drop(copy);
     let dest_url = sqlite_url(dir.path(), "dest.db");
     import_snapshot(&snap, &dest_url, false, SchemaMode::Migrate)
