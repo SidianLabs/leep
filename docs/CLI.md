@@ -2399,11 +2399,34 @@ The notes add at most 2 s to status: it gives up on them then and prints
 no line. It also shows nothing about notes when the server is unreachable,
 refuses, or is older than repeated `path` parameters (it refuses two or
 more with a 400, so status never counts the notes on one path as all of
-them). Status still lists the changes and exits as before. Its other
-server lookups (the base against the target ref, below) use the client's
-usual request timeout. In a checkout marked private (`leep private on`,
+them). Status still lists the changes and exits as before. In a checkout marked private (`leep private on`,
 below) status asks for no notes at all: the request would name the changed
 files to the server.
+
+All the server questions of one `status` (the notices, the base against
+the target ref below, the notes, the review overlaps, the contents a rename
+needs, the ignore files outside the prefixes and the look for a commit
+left behind) share one limit of 5 s, counted from when status starts
+asking; each keeps its own shorter limit too. The limit is 5 s because a
+whole status against a live server takes up to about 3 s, and a normal
+answer must not be cut off. A question that the shared limit would cut
+is cut short or not asked. A question the server answers as too busy
+(429 or 503) is asked again when its `Retry-After` fits in the time
+left, and otherwise counts as not answered. In either case status prints
+what it knows and, last, `the server did not answer in time, or was busy
+(5 s for all of status's questions): what it would add here is left
+out`, and `leep --json status` has `server_late: true`. A question that
+runs out only its own limit gives no such line: status does without it
+as before. When the content of a deleted or added file cannot be read
+(cut by the limit, a busy or down server, a file gone from the disk),
+status shows only the exact renames, since with one side missing another
+file could be paired wrongly; with every content in the cache it shows
+them all, offline too. The look for a commit left behind is the exception: a
+busy answer there leaves its line out without the late line, as in
+`leep switch`. With a server that accepts connections and never
+answers, status so takes about 5 s rather than a request's own timeout.
+A server that is down or refuses the connection gives no such line, as
+before.
 
 ## The base against the target ref
 
@@ -2550,8 +2573,9 @@ line down to that base among the 32; otherwise the commit is named. One found he
 working copy and not asked about again; `leep branch --left` still lists
 it as before. One the server answers 404 for is passed over in that look
 and stays in the list. `status` asks about the newest entry only and `switch` about
-the newest 3; the rest count in `more`. The whole look takes 1 s at most:
-past it, or when the server is down, nothing is said. Nothing more is
+the newest 3; the rest count in `more`. The whole look takes 1 s at most,
+and in `status` no more than is left of its shared limit: past it, or when
+the server is down, nothing is said. Nothing more is
 asked of the server when nothing was left for `NAME`. A commit left on
 purpose is named until `leep branch --left --forget ID` (a prefix of the
 id is enough) drops it from the working copy's list; nothing changes on

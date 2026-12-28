@@ -1169,6 +1169,54 @@ pub fn working_renames(
     opts: RenameOptions,
     mut fetch_old: impl FnMut(&Hash) -> Option<Vec<u8>>,
 ) -> Detected {
+    let (detector, on_disk) = working_detector(wc, st, opts);
+    detector.finish_reading(|h| match on_disk.get(h) {
+        Some(p) => wc
+            .abs_for_read(p)
+            .and_then(|a| read_content(&a, &fs::symlink_metadata(&a).ok()?).ok()),
+        None => fetch_old(h),
+    })
+}
+
+/// [`working_renames`], or the exact renames alone once a wanted content
+/// cannot be read: with one file's content missing, another could be
+/// paired with the added file a full answer gives to it, and the limits on
+/// lines and candidates would count less than a full answer does. Nothing
+/// more is read after the first that cannot be.
+pub fn working_renames_whole(
+    wc: &WorkCopy,
+    st: &Status,
+    opts: RenameOptions,
+    mut fetch_old: impl FnMut(&Hash) -> Option<Vec<u8>>,
+) -> Detected {
+    let missing = std::cell::Cell::new(false);
+    let (detector, on_disk) = working_detector(wc, st, opts);
+    let found = detector.finish_reading(|h| {
+        if missing.get() {
+            return None;
+        }
+        let read = match on_disk.get(h) {
+            Some(p) => wc
+                .abs_for_read(p)
+                .and_then(|a| read_content(&a, &fs::symlink_metadata(&a).ok()?).ok()),
+            None => fetch_old(h),
+        };
+        missing.set(read.is_none());
+        read
+    });
+    if missing.get() {
+        return working_detector(wc, st, opts).0.without_similarity();
+    }
+    found
+}
+
+/// The detector for `st`'s deleted and added files, and the path on disk of
+/// each added file's content.
+fn working_detector<'a>(
+    wc: &WorkCopy,
+    st: &'a Status,
+    opts: RenameOptions,
+) -> (RenameDetector, BTreeMap<Hash, &'a str>) {
     let info = |path: &str, s: &FileState| -> Option<FileInfo> {
         Some(FileInfo {
             path: RepoPath::new(path).ok()?,
@@ -1192,12 +1240,7 @@ pub fn working_renames(
             _ => {}
         }
     }
-    RenameDetector::new(deleted, added, opts).finish_reading(|h| match on_disk.get(h) {
-        Some(p) => wc
-            .abs_for_read(p)
-            .and_then(|a| read_content(&a, &fs::symlink_metadata(&a).ok()?).ok()),
-        None => fetch_old(h),
-    })
+    (RenameDetector::new(deleted, added, opts), on_disk)
 }
 
 pub fn still_conflicted(wc: &WorkCopy, path: &str) -> bool {

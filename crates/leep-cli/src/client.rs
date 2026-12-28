@@ -221,6 +221,9 @@ pub fn parse_extra_headers(text: &str) -> Result<HeaderMap> {
 /// slow server costs them, not the command.
 pub const NOTICE_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// Most bytes [`Client::get_blob_once`] reads: what fits a quick read.
+const MAX_BLOB_ONCE: u64 = 64 << 20;
+
 /// How long after a refused connect the best-effort requests skip the
 /// server instead of asking again.
 const REFUSED_FOR: Duration = Duration::from_secs(30);
@@ -1500,6 +1503,29 @@ impl Client {
         Ok(data)
     }
 
+    /// [`Client::get_blob`] sent once and given up after `timeout`, body
+    /// included: for a read that must not hold its command up.
+    pub fn get_blob_once(&self, hash: &Hash, timeout: Duration) -> Result<Vec<u8>> {
+        use std::io::Read;
+        self.skip_if_refused()?;
+        let req = self.http.get(self.url(&format!("/v1/blobs/{hash}")));
+        let resp = self.send_once(self.named(req.timeout(timeout)))?;
+        crate::skew::observe(resp.headers());
+        if !resp.status().is_success() {
+            return Err(self.error_from(resp));
+        }
+        let mut data = Vec::new();
+        resp.take(MAX_BLOB_ONCE + 1)
+            .read_to_end(&mut data)
+            .map_err(bad_answer)?;
+        if data.len() as u64 > MAX_BLOB_ONCE {
+            return Err(bad_answer(format_args!(
+                "blob {hash} is larger than {MAX_BLOB_ONCE} bytes"
+            )));
+        }
+        Ok(data)
+    }
+
     /// [`Client::get_blob`], handing the bytes to `chunk` as they come.
     pub fn get_blob_with(
         &self,
@@ -2140,6 +2166,12 @@ impl Client {
     /// naming it, notes on its session's paths); an older server ignores
     /// the parameter.
     pub fn notices_now(&self) -> Result<NoticesResponse> {
+        self.notices_within(NOTICE_TIMEOUT)
+    }
+
+    /// [`Client::notices_now`] given up after `within`, for a command whose
+    /// server questions share one limit (`status`).
+    pub fn notices_within(&self, within: Duration) -> Result<NoticesResponse> {
         self.notices_asked
             .store(true, std::sync::atomic::Ordering::Relaxed);
         self.skip_if_refused()?;
@@ -2147,7 +2179,7 @@ impl Client {
             .http
             .get(self.url("/v1/notices"))
             .query(&[(leep_core::api::ADDRESSED_PARAM, "true")])
-            .timeout(NOTICE_TIMEOUT);
+            .timeout(within);
         let r: NoticesResponse = self.json(req)?;
         self.gather(r.notices.clone());
         Ok(r)
