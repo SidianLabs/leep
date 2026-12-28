@@ -8,7 +8,7 @@ use std::time::UNIX_EPOCH;
 
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use leep_core::api::FileInfo;
-use leep_core::rename::{Detected, Fingerprint, RenameDetector, RenameOptions};
+use leep_core::rename::{Detected, RenameDetector, RenameOptions};
 use leep_core::{FileKind, Hash, RepoPath};
 use serde::Serialize;
 
@@ -1192,21 +1192,12 @@ pub fn working_renames(
             _ => {}
         }
     }
-    let det = RenameDetector::new(deleted, added, opts);
-    let fingerprints = det
-        .wanted()
-        .into_iter()
-        .filter_map(|h| {
-            let bytes = match on_disk.get(&h) {
-                Some(p) => wc
-                    .abs_for_read(p)
-                    .and_then(|a| read_content(&a, &fs::symlink_metadata(&a).ok()?).ok()),
-                None => fetch_old(&h),
-            }?;
-            Some((h, Fingerprint::of(&bytes)?))
-        })
-        .collect();
-    det.finish(&fingerprints)
+    RenameDetector::new(deleted, added, opts).finish_reading(|h| match on_disk.get(h) {
+        Some(p) => wc
+            .abs_for_read(p)
+            .and_then(|a| read_content(&a, &fs::symlink_metadata(&a).ok()?).ok()),
+        None => fetch_old(h),
+    })
 }
 
 pub fn still_conflicted(wc: &WorkCopy, path: &str) -> bool {

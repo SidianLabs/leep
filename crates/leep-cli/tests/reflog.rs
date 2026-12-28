@@ -143,6 +143,7 @@ fn undo_recreates_a_deleted_branch_and_deletes_a_created_one() {
         delete: false,
         force_delete: false,
         left: false,
+        forget: None,
     };
     branch::branch(&mut ctx, &create).unwrap();
     let delete = BranchArgs {
@@ -151,6 +152,7 @@ fn undo_recreates_a_deleted_branch_and_deletes_a_created_one() {
         delete: false,
         force_delete: true,
         left: false,
+        forget: None,
     };
     branch::branch(&mut ctx, &delete).unwrap();
     assert_eq!(ref_of(&mock, "feature"), None);
@@ -375,6 +377,7 @@ fn undo_of_another_principals_delete_or_create_is_refused() {
         delete: false,
         force_delete,
         left: false,
+        forget: None,
     };
     as_principal(&mock, "alice");
     branch::branch(&mut ctx, &args(false)).unwrap();

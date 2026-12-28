@@ -183,8 +183,8 @@ you go, and land it on `main` as one changeset when it is done:
 
 ```console
 $ leep switch -c review/alice-greeting
-Switched to branch review/alice-greeting at e334ca9d9612 (0 written, 0 removed)
 Created branch review/alice-greeting on the server, seen by everyone; `leep branch -d review/alice-greeting` deletes it there
+Switched to branch review/alice-greeting at e334ca9d9612 (0 written, 0 removed)
 $ leep commit -m "wip: greeting" && leep land          # lands on the branch, the working copy's target
 committed 7c52c4551796 (1 file)
 landing 7c52c4551796 on review/alice-greeting

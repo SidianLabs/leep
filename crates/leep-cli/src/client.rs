@@ -3005,6 +3005,22 @@ impl Client {
         self.json(self.http.post(self.url("/v1/landed-copies")).json(req))
     }
 
+    /// [`Client::landed_copies`] sent once, within `timeout`.
+    pub fn landed_copies_once(
+        &self,
+        req: &LandedCopiesRequest,
+        timeout: Duration,
+    ) -> Result<LandedCopiesResponse> {
+        let req = self.http.post(self.url("/v1/landed-copies")).json(req);
+        self.json_once(req, timeout)
+    }
+
+    /// [`Client::get_changeset`] asked once, within `timeout`.
+    pub fn get_changeset_once(&self, id: &ChangesetId, timeout: Duration) -> Result<ChangesetInfo> {
+        let req = self.http.get(self.url(&format!("/v1/changesets/{id}")));
+        self.json_once(req, timeout)
+    }
+
     pub fn land(&self, req: &LandRequest) -> Result<LandResponse> {
         self.land_reply(req).map(|r| r.answer)
     }

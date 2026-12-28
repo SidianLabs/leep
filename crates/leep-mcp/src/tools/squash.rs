@@ -81,7 +81,7 @@ impl Server {
         let cache = match &self.cfg.cache {
             Some(c) => c,
             None => {
-                scratch = Scratch::new();
+                scratch = Scratch::new()?;
                 &scratch.cache
             }
         };
@@ -553,16 +553,13 @@ struct Scratch {
 }
 
 impl Scratch {
-    fn new() -> Self {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let dir =
-            std::env::temp_dir().join(format!("leep-mcp-squash-{}-{nanos}", std::process::id()));
-        Scratch {
+    fn new() -> Result<Self, ToolError> {
+        let dir = leep_core::scratch::create_scratch_dir(&std::env::temp_dir(), "leep-mcp-squash")
+            .map_err(|e| ToolError(format!("nothing was landed: no scratch cache: {e}")))?;
+        Ok(Scratch {
             cache: Cache::new(&dir),
             dir,
-        }
+        })
     }
 }
 
@@ -587,6 +584,19 @@ mod tests {
 
     fn id(n: u8) -> ChangesetId {
         ChangesetId(leep_core::Hash::of_blob(&[n]))
+    }
+
+    /// Two calls at once each read and write a cache folder of their own,
+    /// which goes with the call.
+    #[test]
+    fn calls_at_once_have_scratch_caches_of_their_own() {
+        let (a, b) = (Scratch::new().unwrap(), Scratch::new().unwrap());
+        assert_ne!(a.dir, b.dir);
+        assert!(a.dir.is_dir() && b.dir.is_dir());
+        let dir = a.dir.clone();
+        drop(a);
+        assert!(!dir.exists());
+        assert!(b.dir.is_dir());
     }
 
     /// Without the changeset it holds, the check knows only that it may.

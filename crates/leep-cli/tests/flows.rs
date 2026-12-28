@@ -1466,6 +1466,7 @@ fn branch_args(name: &str, rev: Option<&str>) -> BranchArgs {
         delete: false,
         force_delete: false,
         left: false,
+        forget: None,
     }
 }
 
@@ -1476,6 +1477,7 @@ fn delete_args(name: &str, force: bool) -> BranchArgs {
         delete: !force,
         force_delete: force,
         left: false,
+        forget: None,
     }
 }
 
@@ -1726,6 +1728,287 @@ fn switch_notes_only_a_base_nothing_reaches() {
     assert!(list(true).contains(&local.to_string()));
     branch::branch(&mut ctx, &branch_args("kept", Some(&local.to_string()))).unwrap();
     assert!(!list(false).contains(&local.to_string()));
+}
+
+/// A commit made for a ref and left behind by a switch is named when the
+/// working copy switches back to that ref, and by `status` there, with a
+/// command that brings it back; not once the ref holds it, by history or
+/// as a squash with its tree. With nothing left for the target, switch and
+/// status ask the server nothing more.
+#[test]
+fn switching_back_names_a_commit_left_behind_for_the_ref() {
+    let mock = Mock::start();
+    let (wc_dir, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let base = mock.seed(None, &[("a.txt", "a\n", FileKind::Regular)], &[]);
+    mock.data
+        .lock()
+        .unwrap()
+        .set_ref("topic", Some(base), "create", None);
+    init_wc(&mock, wc_dir.path(), cache.path(), &[]).unwrap();
+    let run = |args: &[&str]| -> (String, String) {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_leep"))
+            .current_dir(wc_dir.path())
+            .env("LEEP_SERVER", &mock.url)
+            .env("LEEP_AUTHOR", "tester")
+            .env("LEEP_NO_VERSION_CHECK", "1")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        (
+            String::from_utf8(out.stdout).unwrap(),
+            String::from_utf8(out.stderr).unwrap(),
+        )
+    };
+    let asked = |args: &[&str]| {
+        mock.data.lock().unwrap().requests.clear();
+        run(args);
+        mock.data.lock().unwrap().requests.clone()
+    };
+    let json = |args: &[&str]| -> serde_json::Value {
+        let mut all = vec!["--json"];
+        all.extend_from_slice(args);
+        serde_json::from_str(&run(&all).0).unwrap()
+    };
+
+    // What a switch to main and a status there ask with nothing left.
+    run(&["switch", "topic"]);
+    let switch_plain = asked(&["switch", "main"]);
+    let status_plain = asked(&["status"]);
+
+    // The steps that lost a merge: a commit on topic, a switch away and
+    // back.
+    run(&["switch", "topic"]);
+    fs::write(wc_dir.path().join("x.txt"), "x\n").unwrap();
+    run(&["commit", "-m", "unlanded on topic"]);
+    let local: leep_core::ChangesetId =
+        json(&["status"])["base"].as_str().unwrap().parse().unwrap();
+    let (_, err) = run(&["switch", "main"]);
+    assert!(err.contains("on no branch"), "{err}");
+    assert!(
+        !err.contains("made for"),
+        "nothing was left for main: {err}"
+    );
+    assert_eq!(asked(&["status"]), status_plain);
+    let (_, err) = run(&["switch", "topic"]);
+    let named = format!(
+        "note: {} \"unlanded on topic\", made for topic and left behind",
+        &local.to_string()[..12]
+    );
+    assert!(err.contains(&named), "{err}");
+    assert!(err.contains(&format!("`leep merge {local}`")), "{err}");
+    let (out, _) = run(&["status"]);
+    assert!(out.contains(&named[6..]), "{out}");
+    let v = json(&["status"]);
+    assert_eq!(v["left_behind"]["id"], local.to_string(), "{v}");
+    assert_eq!(v["left_behind"]["more"], 0, "{v}");
+    assert_eq!(asked(&["switch", "main"]), switch_plain);
+
+    // Made again under that name after a delete: the create is said first,
+    // before any file is written, and the commit left for the ref after
+    // the switch; `--json` has both.
+    run(&["branch", "-D", "topic"]);
+    let (out, err) = run(&["switch", "-c", "topic"]);
+    assert!(out.starts_with("Switched to branch topic at "), "{out}");
+    let created = err.find("Created branch topic on the server");
+    let left = err.find(&named);
+    assert!(
+        matches!((created, left), (Some(c), Some(l)) if c < l),
+        "{err}"
+    );
+    run(&["switch", "main"]);
+    run(&["branch", "-D", "topic"]);
+    let v = json(&["switch", "-c", "topic"]);
+    assert_eq!(v["created"], true, "{v}");
+    assert_eq!(v["left_behind"]["id"], local.to_string(), "{v}");
+    run(&["switch", "main"]);
+
+    // Brought back as it says, and landed: the ref holds it.
+    run(&["switch", "topic"]);
+    let (out, _) = run(&["merge", &local.to_string()]);
+    assert!(out.contains("Fast-forwarded"), "{out}");
+    mock.data
+        .lock()
+        .unwrap()
+        .set_ref("topic", Some(local), "land", None);
+    run(&["switch", "main"]);
+    let (_, err) = run(&["switch", "topic"]);
+    assert!(!err.contains("made for"), "{err}");
+    assert!(json(&["status"]).get("left_behind").is_none());
+
+    // Left behind again, then landed as a squash with its tree.
+    fs::write(wc_dir.path().join("y.txt"), "y\n").unwrap();
+    run(&["commit", "-m", "second"]);
+    run(&["switch", "main"]);
+    let (_, err) = run(&["switch", "topic"]);
+    assert!(err.contains("\"second\", made for topic"), "{err}");
+    run(&["switch", "main"]);
+    let squash = mock.seed_on(
+        "topic",
+        Some(local),
+        &[("y.txt", "y\n", FileKind::Regular)],
+        &[],
+    );
+    let (_, err) = run(&["switch", "topic"]);
+    assert!(!err.contains("made for"), "{err}");
+    assert!(json(&["status"]).get("left_behind").is_none());
+    // Found held, both are marked (one by history, one by its tree), and
+    // not asked about again.
+    let state = || -> serde_json::Value {
+        serde_json::from_slice(&fs::read(wc_dir.path().join(".leep/state.json")).unwrap()).unwrap()
+    };
+    let st = state();
+    let held: Vec<_> = st["left_behind"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|l| l["held"] == true)
+        .collect();
+    assert_eq!(held.len(), 2, "{st}");
+
+    // One left on purpose is forgotten here, and named no more.
+    fs::write(wc_dir.path().join("z.txt"), "z\n").unwrap();
+    run(&["commit", "-m", "on purpose"]);
+    run(&["switch", "main"]);
+    let (_, err) = run(&["switch", "topic"]);
+    assert!(err.contains("\"on purpose\", made for topic"), "{err}");
+    let listed = json(&["branch", "--left"]);
+    let id = listed["left"][0]["id"].as_str().unwrap().to_string();
+    let (out, _) = run(&["branch", "--left", "--forget", &id[..10]]);
+    assert!(out.contains("Forgot"), "{out}");
+    assert!(!state().to_string().contains(&id), "dropped from the list");
+    run(&["switch", "main"]);
+    let (_, err) = run(&["switch", "topic"]);
+    assert!(!err.contains("made for"), "{err}");
+
+    // With changes the line says to commit first; while a merge is open,
+    // there is no line.
+    fs::write(wc_dir.path().join("w.txt"), "w\n").unwrap();
+    run(&["commit", "-m", "again"]);
+    run(&["switch", "main"]);
+    run(&["switch", "topic"]);
+    fs::write(wc_dir.path().join("dirty.txt"), "d\n").unwrap();
+    let (out, _) = run(&["status"]);
+    assert!(out.contains("\"again\", made for topic"), "{out}");
+    assert!(out.contains("after committing"), "{out}");
+    fs::remove_file(wc_dir.path().join("dirty.txt")).unwrap();
+    mock.seed_on(
+        "other",
+        Some(squash),
+        &[("a.txt", "theirs\n", FileKind::Regular)],
+        &[],
+    );
+    fs::write(wc_dir.path().join("a.txt"), "mine\n").unwrap();
+    run(&["commit", "-m", "mine"]);
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_leep"))
+        .current_dir(wc_dir.path())
+        .env("LEEP_SERVER", &mock.url)
+        .env("LEEP_NO_VERSION_CHECK", "1")
+        .args(["merge", "other"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(5), "{out:?}");
+    let (out, _) = run(&["status"]);
+    assert!(!out.contains("made for"), "{out}");
+    assert!(json(&["status"]).get("left_behind").is_none());
+}
+
+/// A left commit that undoes the ref's last change has the tree of the
+/// changeset before that change, which the commit holds itself: no squash
+/// of it, so switch and status still name it, and it is not marked held.
+#[test]
+fn a_left_revert_is_named_though_an_older_changeset_has_its_tree() {
+    let mock = Mock::start();
+    let (wc_dir, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let t0 = mock.seed(None, &[("a.txt", "a\n", FileKind::Regular)], &[]);
+    mock.seed_on(
+        "topic",
+        Some(t0),
+        &[("a.txt", "b\n", FileKind::Regular)],
+        &[],
+    );
+    init_wc(&mock, wc_dir.path(), cache.path(), &[]).unwrap();
+    let run = |args: &[&str]| -> (String, String) {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_leep"))
+            .current_dir(wc_dir.path())
+            .env("LEEP_SERVER", &mock.url)
+            .env("LEEP_AUTHOR", "tester")
+            .env("LEEP_NO_VERSION_CHECK", "1")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        (
+            String::from_utf8(out.stdout).unwrap(),
+            String::from_utf8(out.stderr).unwrap(),
+        )
+    };
+    run(&["switch", "topic"]);
+    fs::write(wc_dir.path().join("a.txt"), "a\n").unwrap();
+    run(&["commit", "-m", "undo b"]);
+    run(&["switch", "main"]);
+    let named = "\"undo b\", made for topic and left behind";
+    let (_, err) = run(&["switch", "topic"]);
+    assert!(err.contains(named), "{err}");
+    let (out, _) = run(&["status"]);
+    assert!(out.contains(named), "{out}");
+    let left = WorkCopy::open(wc_dir.path()).unwrap().state.left_behind;
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert!(!left[0].held, "{left:?}");
+}
+
+/// The look for a commit left behind takes 1 s at most in all, against a
+/// server that accepts and never answers as against one that is down, and
+/// then says nothing; a 404 passes an entry over and keeps it.
+#[test]
+fn a_silent_server_delays_the_left_behind_look_by_a_second_at_most() {
+    let mock = Mock::start();
+    let (wc_dir, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let base = mock.seed(None, &[("a.txt", "a\n", FileKind::Regular)], &[]);
+    let entries: Vec<_> = (0..5)
+        .map(|i| leep_cli::state::LeftBehind {
+            id: leep_core::ChangesetId(Hash::of_blob(format!("left {i}").as_bytes())),
+            target_ref: "main".into(),
+            timestamp: 1,
+            held: false,
+        })
+        .collect();
+    // Accepts every connection and never answers.
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let silent_url = format!("http://{}", silent.local_addr().unwrap());
+    std::thread::spawn(move || {
+        let mut kept = Vec::new();
+        for c in silent.incoming() {
+            kept.push(c);
+        }
+    });
+    let down = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        format!("http://{}", l.local_addr().unwrap())
+    };
+    // Commits the server answers 404 for are passed over, and kept.
+    let mut ctx = init_wc(&mock, wc_dir.path(), cache.path(), &[]).unwrap();
+    ctx.wc.state.left_behind = entries.clone();
+    ctx.wc.save_state().unwrap();
+    assert_eq!(branch::left_for(&ctx, "main", None, None, 3), None);
+    let kept = WorkCopy::open(wc_dir.path()).unwrap().state.left_behind;
+    assert_eq!(kept, entries);
+    let second = std::time::Duration::from_millis(1_800);
+    for url in [silent_url, down] {
+        let mut quiet = Ctx {
+            wc: WorkCopy::open(wc_dir.path()).unwrap(),
+            client: leep_cli::client::Client::new(&url),
+            cache: Cache::new(cache.path()),
+            json: false,
+        };
+        quiet.wc.state.left_behind = entries.clone();
+        let t = std::time::Instant::now();
+        assert_eq!(branch::left_for(&quiet, "main", None, None, 3), None);
+        assert!(t.elapsed() < second, "{url}: {:?}", t.elapsed());
+        let t = std::time::Instant::now();
+        assert_eq!(branch::left_for(&quiet, "main", Some(base), None, 3), None);
+        assert!(t.elapsed() < second, "{url}: {:?}", t.elapsed());
+    }
 }
 
 #[test]

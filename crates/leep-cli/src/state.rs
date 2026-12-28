@@ -216,6 +216,11 @@ pub struct LeftBehind {
     pub target_ref: String,
     /// Unix seconds.
     pub timestamp: i64,
+    /// The ref it was made for held it when last asked, as a squash or a
+    /// copy (`leep switch` and `status` ask no more). An older client
+    /// drops the mark, and the next look asks once again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub held: bool,
 }
 
 /// A merge that stopped on conflicts. The base is still the first parent;

@@ -1511,6 +1511,7 @@ fn abort(ctx: &mut Ctx, discard_unkept: bool) -> Result<i32> {
                 id: tip,
                 target_ref: j.name.clone(),
                 timestamp: crate::snapshot::now_secs(),
+                held: false,
             },
         );
         list.truncate(MAX_LEFT_BEHIND);
