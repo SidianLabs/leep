@@ -919,7 +919,7 @@ impl Server {
             stop_on_notices: !force,
         };
         match self.client.submit(cs, blobs, Some(target_ref), Some(&land)) {
-            Ok(Submitted::Stored { id, land, .. }) => {
+            Ok(Submitted::Stored { id, stopped, land }) => {
                 let first = match land.map(|r| *r) {
                     // An error that sending again could change is sent again,
                     // as for a land of its own request; a refusal to admit
@@ -931,8 +931,15 @@ impl Server {
                     }
                     Some(r) => Some(r.map(|reply| reply.answer)),
                     // Stopped: no land was sent under this id.
-                    None => {
+                    None if stopped => {
                         self.forget_land_id(&key);
+                        None
+                    }
+                    // A land was asked for and the answer does not say what
+                    // came of it: it may have landed, so the land sent next
+                    // carries the same id.
+                    None => {
+                        lost();
                         None
                     }
                 };
