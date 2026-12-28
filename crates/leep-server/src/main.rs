@@ -199,8 +199,8 @@ struct Args {
     /// concurrency slot) when a client stops reading; 0 turns it off.
     #[arg(long, env = "LEEP_BODY_IDLE_TIMEOUT", default_value = "60s", value_parser = parse_grace)]
     body_idle_timeout: std::time::Duration,
-    /// Most connections served at once, or off; further connections wait in
-    /// the listen backlog until one closes.
+    /// Most connections served at once, or off. A further one takes the slot
+    /// of a connection idle for 5 s, or waits in the listen backlog.
     #[arg(long, env = "LEEP_MAX_CONNECTIONS", default_value = "10000", value_parser = parse_count_or_off)]
     max_connections: CountOrOff,
     /// Bound on each statement the server sends to a Postgres metadata store

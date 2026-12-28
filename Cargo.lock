@@ -2699,6 +2699,7 @@ dependencies = [
  "reqwest 0.12.28",
  "serde",
  "serde_json",
+ "socket2",
  "subtle",
  "tempfile",
  "tokio",
