@@ -914,3 +914,60 @@ async fn an_aborted_leader_stops_counting_its_batch() {
     assert_eq!(server.land_queues.batches(REF), 0);
     assert_ref_log_replays(7, &*w.meta).await;
 }
+
+/// The turns of ADR 0156 from a batch that really ended: it sets how many
+/// lands the ref takes, and the lands refused behind the next one are told
+/// later and later seconds. A person's land, refused too once its headroom is
+/// taken, is told when the next slot frees and not after the agents.
+///
+/// On the real clock, since the queue times its batches with it. The held
+/// batch is longer than any slow machine needs, and is cut off at the end.
+#[tokio::test]
+async fn refused_lands_take_turns_and_a_persons_does_not_wait_behind_them() {
+    let w = World::new(8);
+    let ids = lands_to_make(&w, 16).await;
+    let server = w
+        .server()
+        .with_land_pipeline(false)
+        .with_land_max_batch(1)
+        .with_land_queue_batches(Some(1));
+    let person = |cs| {
+        let r = server.clone();
+        crate::land_priority::scope(true, async move { r.land(cs, REF).await })
+    };
+    let told = |r: leep_core::Result<LandResponse>| match r {
+        Err(e) => refused_wait(&e).unwrap_or_else(|| panic!("{e}")).as_secs(),
+        Ok(r) => panic!("admitted: {r:?}"),
+    };
+    let first = hold_a_batch(&w, &server, ids[0], Duration::from_millis(400)).await;
+    landed(&first.await.unwrap().unwrap());
+
+    let held = hold_a_batch(&w, &server, ids[1], Duration::from_secs(600)).await;
+    let mut agents = Vec::new();
+    for &cs in &ids[2..14] {
+        agents.push(told(server.land(cs, REF).await));
+    }
+    // Not that each is told later than the one before: a pause of a second
+    // here gives the next one an earlier turn.
+    assert!(agents.iter().max() > agents.first(), "{agents:?}");
+
+    // The headroom admits one person; the next is refused.
+    let admitted = tokio::spawn(person(ids[14]));
+    wait_until(
+        "the person's land to queue",
+        Duration::from_millis(1),
+        || server.land_queues.pending(REF) == 1,
+    )
+    .await;
+    assert_eq!(told(person(ids[15]).await), agents[0], "{agents:?}");
+    assert_eq!(
+        server.land_queues.batches(REF),
+        2,
+        "all behind one held batch"
+    );
+
+    server.land_queues.abort_leaders();
+    assert!(held.await.unwrap().is_err());
+    admitted.abort();
+    assert_ref_log_replays(8, &*w.meta).await;
+}

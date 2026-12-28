@@ -334,15 +334,6 @@ impl FilterRow {
             stops,
         })
     }
-
-    /// Bytes counted against the row cache, about the decoded size.
-    fn weight(&self) -> usize {
-        64 + self
-            .levels
-            .iter()
-            .map(|l| 32 + 8 * l.fps.len())
-            .sum::<usize>()
-    }
 }
 
 /// Bytes of decoded rows a `Repo` keeps.
@@ -426,17 +417,14 @@ impl Repo {
         let row = Arc::new(FilterRow::decode(
             &derive::<LogFilterIndex>(self, id).await?,
         )?);
-        let weight = row.weight();
-        self.log_filter.rows.insert(id.0, row.clone(), weight / 2);
+        self.log_filter.rows.insert(id.0, row.clone());
         Ok(row)
     }
 
     /// Fingerprints of `cs`'s own values, kept for later merge walks.
     fn own_fps(&self, id: ChangesetId, cs: &Changeset) -> Arc<Vec<u64>> {
         let fps = Arc::new(own_fingerprints(cs));
-        self.log_filter
-            .fps
-            .insert(id.0, fps.clone(), 24 + 8 * fps.len());
+        self.log_filter.fps.insert(id.0, fps.clone());
         fps
     }
 
@@ -451,8 +439,7 @@ impl Repo {
 
     /// Keep a row read in a batch.
     pub(crate) fn cache_filter_row(&self, id: ChangesetId, row: Arc<FilterRow>) {
-        let weight = row.weight();
-        self.log_filter.rows.insert(id.0, row, weight / 2);
+        self.log_filter.rows.insert(id.0, row);
     }
 
     /// Names behind author fingerprints, `None` where no name row exists (a
@@ -481,8 +468,8 @@ impl Repo {
                 let name = name.filter(|n| author_fingerprint(n) == fps[i]);
                 let v = Arc::new(name);
                 // Absent names are not cached: a later write may add them.
-                if let Some(n) = v.as_ref() {
-                    self.log_filter.names.insert(key, v.clone(), 64 + n.len());
+                if v.is_some() {
+                    self.log_filter.names.insert(key, v.clone());
                 }
                 out[i] = Some(v);
             }

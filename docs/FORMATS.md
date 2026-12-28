@@ -1894,6 +1894,25 @@ present, `status`, `commit` and the commands that need a clean working copy
 refuse until `leep checkout <id>` finishes the move. Absent means none, so a
 state file without it loads as before; an older CLI ignores it.
 
+Saved with it, the optional `materializing_for` names the command the move
+is part of: `command` (`switch`, `sync`, `land` or `checkout`) and, for a
+switch, `target_ref`, the ref it moves the working copy to. The refusal
+then names that command and the line that finishes it, and finishing a
+switch, by `leep switch REF` again or by `leep checkout <id>`, `sync` or
+`land`, moves the working copy to that ref as the switch would have. It is
+removed with `materializing`. Absent (a file an older CLI wrote) means not
+known, and the refusal reads as before; an older CLI ignores it. `status`
+no longer refuses while a write was cut off (`materializing` set, or a cut-off
+`overlaying`): it lists the changes, with the refusal as a note above them
+(`cut_off` in `--json`: `message`, `hint`, `note`).
+
+Each `left_behind` entry gains the optional `unsettled` (true, else absent):
+the entry was saved before the server was asked whether anything still
+reaches the commit, and not answered yet. `leep branch --left` asks again,
+then removes the mark, or the entry when something reaches the commit. An
+older CLI ignores the mark and drops it when it saves the state, and lists
+the entry as left behind, checking it as any other.
+
 `RefLogEntry` (`GET /v1/reflog`, `GET /v1/reflog/{name}`) later gained the
 optional `land_id` (the same lowercase hex as `LandRequest.land_id`) and
 `land_changeset` (a changeset id), read from the columns above. Both are
@@ -2505,7 +2524,7 @@ its ref's queue, its own included: `503`, code `unavailable`, the usual
   that the land may have landed.
 - `leep land` sends the land again after `Retry-After` (at least 100 ms, so
   a `Retry-After: 0` does not resend at once) plus up to 50% jitter, under
-  the same land id, until it has waited 60 s in all.
+  the same land id, until it has waited 300 s in all (60 s before ADR 0156).
   The MCP server returns a retryable tool error with `retry_after` instead
   of waiting. Older clients report the `503` as a server error; they resend
   a keyed land after it as after any `5xx`, and never resend an unkeyed one.

@@ -209,8 +209,14 @@ fn a_killed_sync_is_finished_by_running_it_again() {
     for at in ["src/f10.txt", "src/f19.txt", "src/f29.txt"] {
         let (_mock, wc, head) = repo(None);
         wc.killed_at(&["sync"], at);
-        // Every command but the rerun refuses, naming ten files at most.
-        let out = wc.run(&["status"]);
+        // Every command but the rerun refuses, naming ten files at most;
+        // status says so above the changes it lists.
+        let (listed, _) = wc.ok(&["status"]);
+        assert!(
+            listed.contains("note: a `leep sync` was cut off"),
+            "{at}: {listed}"
+        );
+        let out = wc.run(&["commit", "-m", "x"]);
         assert_eq!(out.status.code(), Some(1), "{at}");
         let err = text(&out.stderr);
         assert!(
@@ -340,8 +346,14 @@ fn a_record_without_resume_is_refused_as_before() {
     fs::write(&state, serde_json::to_vec(&v).unwrap()).unwrap();
     for args in [&["status"][..], &["sync"], &["land"]] {
         let out = wc.run(args);
-        assert_eq!(out.status.code(), Some(1), "{args:?}");
-        let err = text(&out.stderr);
+        // Status lists the changes, with the refusal as a note above them.
+        let listing = args == ["status"];
+        assert_eq!(
+            out.status.code(),
+            Some(if listing { 0 } else { 1 }),
+            "{args:?}"
+        );
+        let err = text(if listing { &out.stdout } else { &out.stderr });
         assert!(err.contains("was cut off while writing"), "{args:?}: {err}");
         assert!(err.contains("and 10 more"), "{args:?}: {err}");
         assert!(err.contains("`leep checkout --force"), "{args:?}: {err}");
@@ -582,7 +594,7 @@ fn a_snapshot_the_server_no_longer_has() {
         .as_str()
         .unwrap()
         .to_string();
-    let err = text(&wc.run(&["status"]).stderr);
+    let err = text(&wc.run(&["status"]).stdout);
     assert!(err.contains(&format!("snapshot {snapshot}")), "{err}");
     let id: ChangesetId = snapshot.parse().unwrap();
     {

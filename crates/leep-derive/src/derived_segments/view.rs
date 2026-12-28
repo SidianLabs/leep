@@ -544,7 +544,7 @@ impl SegmentView {
             None => match codec::read_block(&live.idx, &data, loc.col, loc.block) {
                 Ok(b) => {
                     let b = Arc::new(b);
-                    caches.blocks.insert_sized(bkey, b.clone(), b.memory());
+                    caches.blocks.insert_if_fits(bkey, b.clone());
                     b
                 }
                 Err(e) => {
@@ -630,9 +630,7 @@ impl SegmentView {
             match codec::decode_data(&live.idx, &live.r.data, bytes) {
                 Ok(d) => {
                     let d = Arc::new(d);
-                    caches
-                        .datas
-                        .insert_sized(live.r.data, d.clone(), d.len() + 64);
+                    caches.datas.insert_if_fits(live.r.data, d.clone());
                     Ok(Some(d))
                 }
                 Err(e) => {

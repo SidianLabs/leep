@@ -63,10 +63,10 @@ fn leep_land_resends_a_land_not_admitted_and_lands_it_once() {
         for (n, out) in outs.iter().enumerate() {
             let err = stderr(out);
             if err.contains("so the land was not admitted (nothing was done); trying again") {
-                assert!(err.contains("s of 60s waited)"), "{err}");
+                assert!(err.contains("s of 300s waited)"), "{err}");
                 resent += 1;
             }
-            // Out of its 60 s of waiting: the land stays pending and
+            // Out of its 300 s of waiting: the land stays pending and
             // the next `leep land` sends it again under its id.
             let mut tries = 0;
             let mut last = out.status.success();
@@ -169,11 +169,11 @@ fn admission_startup_line(root: &std::path::Path, extra: &[&str]) -> String {
 /// 0068; `--land-queue-batches N` still bounds it in batches, and `off`
 /// still turns it off.
 #[test]
-fn land_queue_defaults_to_five_seconds_and_off_turns_it_off() {
+fn land_queue_defaults_to_fifteen_seconds_and_off_turns_it_off() {
     let _g = serial();
     let tmp = tempfile::tempdir().unwrap();
     let line = admission_startup_line(&tmp.path().join("default"), &[]);
-    assert!(line.contains("land_queue=Some(Seconds(5s))"), "{line}");
+    assert!(line.contains("land_queue=Some(Seconds(15s))"), "{line}");
     let line = admission_startup_line(&tmp.path().join("batches"), &["--land-queue-batches", "4"]);
     assert!(line.contains("land_queue=Some(Batches(4))"), "{line}");
     let line = admission_startup_line(&tmp.path().join("off"), &["--land-queue-batches", "off"]);

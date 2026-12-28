@@ -509,7 +509,10 @@ depend only on the content and the first parent's stored version, so every
 server derives identical bytes. Each `Repo` keeps a cache of decoded
 node rows (96 MiB by default; all of `Repo`'s derive caches scale with
 `leep-server --derive-cache-bytes`), so derivation does not re-read the chunks of the root and other
-hot directories for every changeset.
+hot directories for every changeset. Every byte-bounded cache charges an
+entry what it keeps on the heap, its map slot and `Arc` included
+(`leep_derive::cache_cost`; the blob and pack caches likewise), so a limit
+bounds memory rather than encoded sizes.
 
 **Blame** ([ADR 0065](adr/0065-blame-across-renames-and-merges.md)). Blame
 credits each line to the changeset that wrote it, as `git blame` does: a
@@ -1217,9 +1220,9 @@ land alone answers the retryable past-deadline 409, and the lands replayed
 before it still commit.
 Built ([ADR 0060](adr/0060-land-admission-and-read-limits.md), section 2):
 the server that batches a ref's lands bounds its queue: by default in
-seconds (`--land-queue-seconds`, 5 s, `Repo::with_land_queue_seconds`,
-ADR 0068), turned into batches at the ref's moving batch time (the interval
-between batch ends, with batches pipelined) and never fewer than 2, and
+seconds (`--land-queue-seconds`, 15 s, `Repo::with_land_queue_seconds`,
+ADR 0068, ADR 0156), turned into batches at the ref's moving batch time (the
+interval between batch ends, with batches pipelined) and never fewer than 2, and
 refusing nothing before the ref's first batch ended, when there is no batch
 time yet (ADR 0072); or in batches (`--land-queue-batches N`, which replaces the
 seconds when given, `Repo::with_land_queue_batches`); or `off`.
@@ -1228,7 +1231,10 @@ before `get_changeset`: a land that would wait behind more than `N`
 batches, its own included (the waiting lands over `--land-max-batch`,
 rounded up, plus one while a batch is in flight, or two pipelined ones), gets `Error::Refused`, which the server answers 503
 `unavailable` with `Retry-After` (batches ahead times the ref's moving
-average batch time, 1 to 30 s, half of a batch's 60 s lifetime, since ADR 0066) and `Leep-Refused: admission`. An unkeyed
+average batch time, 1 to 30 s, half of a batch's 60 s lifetime, since ADR
+0066, and later for the lands refused after others: `Returns` counts how many
+are told to come back in each second, ADR 0156) and `Leep-Refused:
+admission`. An unkeyed
 refusal reads nothing; a keyed land first reads its id with one
 `find_lands` and, if recorded, gets that answer instead. An admitted land
 holds a place in the queue while it reads its changeset, so concurrent
@@ -1331,8 +1337,13 @@ follows a profile in `.leepprofiles` (`profiles.rs`) works its prefixes out
 again from the target's file before such a move (ADR 0124, "Named sparse
 profiles"). A plain checkout (`materialize.rs`)
 fetches every blob before its first write and names its target in
-`materializing` until the base is recorded, so a run cut off part-way blocks
-`status` and `commit` until it is run again. `sync` with local changes and
+`materializing` until the base is recorded, with the command it is part of
+in `materializing_for`, so a run cut off part-way blocks `commit` and the
+commands that need a clean copy until it is run again (`status` lists the
+changes below a note). A cut-off `switch` is finished by `switch REF` again,
+and by `checkout <id>`, `sync` or `land`, which then also move the copy to
+the switch's ref. Finishing leaves an edit made since to a file the move
+does not change as it is, and refuses one to a file it does change. `sync` with local changes and
 `stash` store the work as a *snapshot changeset* (parent = base,
 `extra["leep.snapshot"]` = `sync` or `stash`, no ref). `sync` and `stash apply`
 call `POST /v1/rebase` for the snapshot onto the new base and write the result

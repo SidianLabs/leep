@@ -2558,7 +2558,11 @@ a commit that is on no branch, and the working copy remembers the last 50.
 `leep branch --left` lists those still on no branch, each with the command
 that returns to it (`--json`: `left`, with `id`, `target_ref`, `timestamp` and
 `subject`). A commit that `leep reset` or `sync --discard` dropped is not
-listed.
+listed. The working copy records the commit before it asks the server whether
+anything still reaches it, so a question that fails, or a Ctrl-C while a busy
+server makes it wait, does not leave the commit recorded nowhere: the record
+then stays unsettled, and `leep branch --left` asks again, lists it when
+nothing reaches it and drops it when something does.
 
 `leep switch NAME` then says when one of them was made for `NAME` and
 `NAME` does not hold it, so switching back after the note does not lose it
@@ -2848,6 +2852,27 @@ after a land of one, is a checkout: running the command again finishes it
 too, and refuses where a file changed since. (`leep land --squash`, cut off
 while it moves the copy, still needs `leep checkout ID` as the refusal
 says.)
+
+A `leep switch REF` cut off while it writes files is finished by
+`leep switch REF` again: files, base and target ref end as the
+uninterrupted switch would have left them, at the changeset it was going
+to. If `REF` has moved since, the rerun says where it is now and that
+`leep sync` goes there (`ref_head_now` in `--json`); if `REF` was deleted,
+it says so, and the copy still targets it (a `leep sync` then refuses, as
+the ref does not exist). That look is best effort: when the server does
+not answer, the switch is finished without it. The refusal of other commands names
+the switch and that line (`a \`leep switch REF\` was interrupted ...`;
+for a sync, land or checkout, that command). `leep checkout ID`, `leep
+sync` and `leep land` finish it too, and then the copy targets `REF`, never
+the old ref with `REF`'s files; they say so (`finished_switch` in
+`--json`). A switch to another ref waits until this one is finished.
+Finishing leaves an edit made since to a file the move does not change as
+it is, and refuses, naming it, one to a file it does change. `leep status`
+lists the changes while a checkout is cut off, below the refusal as a note
+(`cut_off` in `--json`: `message`, `hint`, `note`), and ends with exit
+code 0: until it is finished, the list may include files the cut-off
+command wrote, which status cannot tell from your own edits. `leep restore`
+of a file in the way lets the rerun go on.
 
 The record names the snapshot, and so do the refusal and a `checkout
 --force` that drops the record: `leep restore --source ID PATH` gets a file

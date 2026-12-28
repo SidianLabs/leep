@@ -23,10 +23,25 @@ use crate::fmt::{one_line, plural, rename_line, short};
 use crate::own_commits;
 use crate::status::{status, working_renames, working_renames_whole, Change, Outside, Status};
 
+/// What status says of a command cut off part-way.
+#[derive(Clone, Serialize)]
+struct CutOff {
+    message: String,
+    hint: Option<String>,
+    note: &'static str,
+}
+
+/// Status compares with the base only, which a cut-off move has not reached.
+const CUT_OFF_NOTE: &str = "until it is finished, the changes listed may include files that \
+     command wrote before it was cut off; status cannot tell those from your own edits";
+
 #[derive(Serialize)]
 struct Report<'a> {
     base: Option<String>,
     target_ref: String,
+    /// A command cut off part-way: what the refusal of other commands says.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cut_off: Option<CutOff>,
     changes: Vec<Entry>,
     /// Files left out because their names are not UTF-8, escaped
     /// (`\xNN` for each byte that is not).
@@ -975,7 +990,13 @@ fn renames_within(ctx: &Ctx, asking: &Asking, st: &Status) -> Vec<RenameEntry> {
 }
 
 pub fn run(ctx: &Ctx) -> Result<i32> {
-    ctx.refuse_interrupted()?;
+    // A command cut off part-way is said above the changes, not instead of
+    // them: what is on disk is the first thing to look at then.
+    let cut_off = ctx.refuse_interrupted().err().map(|e| CutOff {
+        message: e.message().to_string(),
+        hint: e.hint().map(str::to_string),
+        note: CUT_OFF_NOTE,
+    });
     // The session's notices (ADR 0096), shown on stderr after the command;
     // best effort, like `relation`: status works offline.
     let st = status(&ctx.wc)?;
@@ -1041,6 +1062,7 @@ pub fn run(ctx: &Ctx) -> Result<i32> {
         print_json(&Report {
             base: ctx.wc.state.base.map(|b| b.to_string()),
             target_ref: ctx.wc.config.target_ref.clone(),
+            cut_off: cut_off.clone(),
             changes: st
                 .entries
                 .iter()
@@ -1104,6 +1126,13 @@ pub fn run(ctx: &Ctx) -> Result<i32> {
     match ctx.wc.state.base {
         Some(b) => outln!("base {} (target {target})", short(b)),
         None => outln!("no base yet (target {target})"),
+    }
+    if let Some(c) = &cut_off {
+        outln!("note: {}", c.message);
+        if let Some(h) = &c.hint {
+            outln!("hint: {h}");
+        }
+        outln!("note: {}", c.note);
     }
     // The exact own count when known; else, as before, the generations.
     let of_those = match (ahead_own, own, ahead) {

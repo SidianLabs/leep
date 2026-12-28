@@ -696,11 +696,11 @@ metrics and the alert are in
 
 ### Land admission
 
-On by default, at 5 seconds (ADR 0060, section 2; ADR 0068):
+On by default, at 15 seconds (ADR 0060, section 2; ADR 0068, ADR 0156):
 
 | Flag / variable | Default | Meaning |
 |---|---|---|
-| `--land-queue-seconds D\|off` / `LEEP_LAND_QUEUE_SECONDS` | `5s` | How long a land may wait in its ref's queue (ADR 0068): the batches that fit in `D` at the ref's moving batch time, at least 2; a land past it is refused with `503`, `Retry-After` and `Leep-Refused: admission` before any work, and `leep land` sends it again. About a sixth of the clients' land timeout. Set `off` while clients older than #143 remain, since they do not resend a refused land. |
+| `--land-queue-seconds D\|off` / `LEEP_LAND_QUEUE_SECONDS` | `15s` | How long a land may wait in its ref's queue (ADR 0068): the batches that fit in `D` at the ref's moving batch time, at least 2; a land past it is refused with `503`, `Retry-After` and `Leep-Refused: admission` before any work, and `leep land` sends it again. About half of the shortest land timeout among the clients (`leep` waits 300 s). Set `off` while clients older than #143 remain, since they do not resend a refused land. |
 | `--land-queue-batches N\|off` / `LEEP_LAND_QUEUE_BATCHES` | unset | The same bound in batches (of up to `--land-max-batch` lands), instead of `--land-queue-seconds`; giving both is an error. Before ADR 0068 this was the bound, `4` by default. `N` full batches should take about half the clients' land timeout. `N = 1` is for tests only, since it collapses each batch to about one land. |
 | `--land-max-batch N` / `LEEP_LAND_MAX_BATCH` | `64` | Lands one batch takes. |
 | `--land-packs on\|off`, `--background-repack on\|off` and their tuning flags | `on` | Land batches write their new objects as one pack, merged in the background (ADR 0068); see OPERATIONS.md, "Packs written by land batches". |
@@ -988,7 +988,7 @@ every variable with its default (a test keeps it in step with the flags).
 | `LEEP_META_LAND_POOL_SIZE` | an eighth of `LEEP_META_POOL_SIZE`, at least 4 | Further Postgres connections reserved for land batch leaders (ADR 0067), opened on first use; count them in the same sum. `0` reserves none. |
 | `LEEP_META_INDEX_POOL_SIZE` | a sixteenth of `LEEP_META_POOL_SIZE`, at least 4 | Further Postgres connections reserved for the index warmer (ADR 0073), opened on first use by a server that warms; count them in the same sum. `0` reserves none. |
 | `LEEP_META_POOL_MIN` | `4` | Postgres connections the server opens at startup and keeps open even when idle (ADR 0084): this many of the pool and of the land reserve, one each of the index and lease pools, 10 at the default. Each server holds them all the time; count them against `max_connections`. `0` opens connections on first use; commands such as `gc` always do. |
-| `LEEP_DERIVE_CACHE_BYTES` | 468 MiB | Budget of the in-memory derived-index caches (path history, trees, unstored trees derived on read, search's directory filters, skiplists read by blame and filtered logs, filtered log, derived segment blocks and data blobs); separate from `--cache-bytes`, the blob cache. |
+| `LEEP_DERIVE_CACHE_BYTES` | 516 MiB | Budget of the in-memory derived-index caches (path history, trees, unstored trees derived on read, search's directory filters, skiplists read by blame and filtered logs, filtered log, derived segment blocks and data blobs); separate from `--cache-bytes`, the blob cache. |
 | `LEEP_BATCH_FRAME_CACHE_BYTES` | 128 MiB | Bytes of zstd frames kept for blob batches, so clones after the first are not compressed again (ADR 0148); `0` turns it off. |
 | `LEEP_HEADER_READ_TIMEOUT` | `30s` | Time a client has to send a complete request head, from when its connection opens and, on HTTP/1.1, from the end of its previous request (so it also closes idle keep-alive connections); `0` turns it off. See [OPERATIONS.md](OPERATIONS.md#connections). |
 | `LEEP_IDLE_TIMEOUT` | `2m` | Close a connection with no request in progress for this long; `0` turns it off. |

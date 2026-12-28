@@ -107,7 +107,7 @@ pub const REPLAY_BUDGET: Duration = Duration::from_secs(MAX_BATCH_LIFETIME.as_se
 /// again (13,000 to 28,000 refusals at 1,024 agents with 20 s batches). A
 /// batch runs at most [`MAX_BATCH_LIFETIME`]; half of it covers every batch
 /// a healthy server makes, and `leep land` waits that out with its jitter
-/// (up to 45 s) inside its 60 s budget for admission waits.
+/// (up to 45 s) well inside its 300 s budget for admission waits.
 const ADMISSION_RETRY_MIN_SECS: u64 = 1;
 const ADMISSION_RETRY_MAX_SECS: u64 = MAX_BATCH_LIFETIME.as_secs() / 2;
 /// Weight of the newest batch in a queue's moving average of batch times.
@@ -377,6 +377,15 @@ impl LandQueues {
         !lock(&self.queue(target_ref)).leading
     }
 
+    /// Lands that left `target_ref`'s queue for good, and the moving average
+    /// of the lands a batch takes.
+    #[cfg(test)]
+    pub(crate) fn lands_left(&self, target_ref: &str) -> (u64, Option<f64>) {
+        let q = self.queue(target_ref);
+        let q = lock(&q);
+        (q.left, q.batch_lands)
+    }
+
     /// Set `target_ref`'s moving batch time.
     #[cfg(test)]
     pub(crate) fn set_batch_secs(&self, target_ref: &str, secs: f64) {
@@ -427,6 +436,13 @@ struct RefQueue {
     in_flight: usize,
     /// Moving average of this ref's batch times, in seconds.
     batch_secs: Option<f64>,
+    /// Lands that left `pending` for good, and as it was when the last batch
+    /// ended.
+    left: u64,
+    left_before: u64,
+    /// Moving average of the lands a batch takes.
+    batch_lands: Option<f64>,
+    returns: Returns,
     /// [`RefQueue::batches`] as last given to [`LandQueues::report`].
     reported: usize,
     /// What the ref's recent changesets wrote, for the fast path (ADR
@@ -480,6 +496,10 @@ impl RefQueue {
     /// server (483 of 1,024 agents in the first 2 s) whose batches take
     /// 0.3 s. The first batch to end sets the estimate; the herd is no
     /// larger than the clients sending it.
+    ///
+    /// So the seconds are an estimate, not a bound on the wait: lands
+    /// admitted before the first batch ended, or while the average was that
+    /// of tiny batches, are not turned away later and may wait longer.
     fn bound_batches(&self, bound: LandQueueBound) -> usize {
         match bound {
             LandQueueBound::Batches(n) => n,
@@ -505,6 +525,39 @@ impl RefQueue {
         self.retry_after_secs((ahead + 1).saturating_sub(bound).max(1))
     }
 
+    /// The `Retry-After` of the land now refused at `bound`: when a slot
+    /// frees, or later when as many refused lands were already told to come
+    /// back by then as the ref lands in that time. Telling every one of them
+    /// when the next slot frees brings all of them back at once, for one slot.
+    fn turn_secs(&mut self, land: Hash, bound: usize, now: Instant) -> u64 {
+        let first = self.refused_retry_after_secs(bound);
+        let Some(lands) = self.batch_lands else {
+            return first;
+        };
+        let per_sec = lands / self.batch_secs.unwrap_or(1.0).max(1e-3);
+        self.returns.take(land, first, per_sec, now)
+    }
+
+    /// Fold a finished batch's lands into the moving average: those taken
+    /// since the batch before it ended. With batches pipelined that is the
+    /// batch behind it; only the first end after a start counts both, and the
+    /// last none. The average is then too high, at most twice, for a few
+    /// batches, and lands told to come back too soon are refused once more.
+    fn record_left(&mut self) {
+        // A batch ahead may have handed lands back since; a job that is no
+        // batch takes none.
+        let n = self.left.saturating_sub(self.left_before);
+        self.left_before = self.left;
+        if n == 0 {
+            return;
+        }
+        let n = n as f64;
+        self.batch_lands = Some(match self.batch_lands {
+            Some(avg) => avg + BATCH_TIME_WEIGHT * (n - avg),
+            None => n,
+        });
+    }
+
     /// Fold a finished batch's time into the moving average.
     fn record_batch(&mut self, took: Duration) {
         let took = took.as_secs_f64();
@@ -513,6 +566,68 @@ impl RefQueue {
             Some(avg) => avg + BATCH_TIME_WEIGHT * (took - avg),
             None => took,
         });
+    }
+}
+
+/// Refused lands told to come back: how many by the second they were told,
+/// and which, so that a client that asks again is one land and not two.
+#[derive(Default)]
+struct Returns {
+    /// The second `told[0]` counts.
+    from: Option<Instant>,
+    told: VecDeque<f64>,
+    /// When each was told to come back, by [`turn_key`], until then.
+    turns: HashMap<Hash, Instant>,
+}
+
+/// Refused lands told to come back per land the ref can take meanwhile. More
+/// than one, since some never return and the client's jitter makes others
+/// late: a queue that runs dry costs more than a second refusal.
+const RETURNS_PER_LAND: f64 = 1.5;
+/// The latest turn. Clients add up to half to it, and a full queue is 15 s of
+/// lands by default: whoever it refused is back before it has run dry. With
+/// turns of up to 30 s the last lands of a herd were still away when the ref
+/// had nothing left to do.
+const TURN_MAX_SECS: u64 = 10;
+/// Lands remembered per ref, about 6 MB. Past it a land is counted each time
+/// it is refused.
+const TURNS_KEPT: usize = 1 << 16;
+
+/// What names a land however often its client asks for it: its land id, or
+/// its changeset when it has none.
+fn turn_key(cs: ChangesetId, ctx: &RefUpdateContext) -> Hash {
+    ctx.land
+        .as_ref()
+        .map_or(cs.0, |key| Hash::of_blob(key.id.as_bytes()))
+}
+
+impl Returns {
+    /// Seconds until `land` should ask again: the first second from `first`
+    /// on with room at `per_sec` lands a second, taken; the last there is
+    /// when none has. One that asks before its turn is told the rest of it.
+    fn take(&mut self, land: Hash, first: u64, per_sec: f64, now: Instant) -> u64 {
+        if let Some(turn) = self.turns.get(&land).filter(|turn| **turn > now) {
+            return (*turn - now).as_secs_f64().ceil() as u64;
+        }
+        let from = *self.from.get_or_insert(now);
+        let gone = now.saturating_duration_since(from).as_secs();
+        if gone > 0 {
+            self.from = Some(from + Duration::from_secs(gone));
+            self.turns.retain(|_, turn| *turn > now);
+            let gone = usize::try_from(gone).unwrap_or(usize::MAX);
+            self.told.drain(..gone.min(self.told.len()));
+        }
+        self.told.resize(ADMISSION_RETRY_MAX_SECS as usize + 1, 0.0);
+        let room = (per_sec * RETURNS_PER_LAND).max(1.0);
+        let last = TURN_MAX_SECS.max(first);
+        let secs = (first..last)
+            .find(|s| self.told[*s as usize] < room)
+            .unwrap_or(last);
+        self.told[secs as usize] += 1.0;
+        if self.turns.len() < TURNS_KEPT {
+            self.turns.insert(land, now + Duration::from_secs(secs));
+        }
+        secs
     }
 }
 
@@ -912,6 +1027,7 @@ fn take_next(q: &mut RefQueue) -> Option<Next> {
                     None => break,
                 }
             }
+            q.left += batch.len() as u64;
             Some(Next::Lands(batch))
         }
     }
@@ -928,6 +1044,7 @@ fn job_ended(queues: &LandQueues, queue: &Mutex<RefQueue>, started: Instant, las
     let mut q = lock(queue);
     q.in_flight = q.in_flight.saturating_sub(1);
     q.record_batch(now - from);
+    q.record_left();
     queues.report(&mut q);
 }
 
@@ -1352,7 +1469,14 @@ impl Repo {
             match self.land_queue_bound.map(|b| (b, q.bound_batches(b))) {
                 // Saturating: seconds with no batch time yet are usize::MAX.
                 Some((how, bound)) if q.batches_with(1) > bound.saturating_add(headroom) => {
-                    Some((ahead, how, bound, q.refused_retry_after_secs(bound)))
+                    let secs = if ctx.priority {
+                        // The slot kept for people is no agent's: no turn
+                        // behind theirs.
+                        q.refused_retry_after_secs(bound.saturating_add(headroom))
+                    } else {
+                        q.turn_secs(turn_key(cs, ctx), bound, Instant::now())
+                    };
+                    Some((ahead, how, bound, secs))
                 }
                 bounded => {
                     if bounded.is_some_and(|(_, bound)| q.batches_with(1) > bound) {
@@ -1808,6 +1932,7 @@ impl Repo {
             if !handed_back.is_empty() {
                 metrics::counter!("leep_land_batch_closed_early_total").increment(1);
                 let mut q = lock(queue);
+                q.left -= handed_back.len() as u64;
                 for l in handed_back.into_iter().rev() {
                     q.pending.push_front(Job::Land(l.q));
                 }
@@ -3644,6 +3769,90 @@ mod tests {
         let mut q = queue(3 * MAX_BATCH, true);
         q.record_batch(secs(9.0));
         assert_eq!(q.refused_retry_after_secs(1), ADMISSION_RETRY_MAX_SECS);
+    }
+
+    /// A queue whose batches take 0.5 s and land ten: 20 lands a second, so
+    /// 30 returns.
+    fn herd() -> (RefQueue, Instant, impl FnMut() -> Hash) {
+        let mut q = queue(2 * MAX_BATCH, true);
+        q.record_batch(secs(0.5));
+        q.left = 10;
+        q.record_left();
+        let mut n = 0u32;
+        let next = move || {
+            n += 1;
+            let mut id = [0; 32];
+            id[..4].copy_from_slice(&n.to_be_bytes());
+            Hash(id)
+        };
+        (q, Instant::now(), next)
+    }
+
+    /// Refused lands are told apart by the second, as many each as the ref
+    /// lands in it and half again, the first refused first.
+    #[test]
+    fn refused_lands_take_turns() {
+        let (mut q, now, mut land) = herd();
+        let told: Vec<u64> = (0..90).map(|_| q.turn_secs(land(), 2, now)).collect();
+        let want: Vec<u64> = (0..90).map(|i| 1 + i / 30).collect();
+        assert_eq!(told, want);
+        // Two seconds on, two of them are over.
+        assert_eq!(q.turn_secs(land(), 2, now + secs(2.0)), 2);
+        // Never later than the queue lasts, however many wait.
+        let last = (0..10_000).map(|_| q.turn_secs(land(), 2, now)).max();
+        assert_eq!(last, Some(TURN_MAX_SECS));
+        let later = now + secs(100.0);
+        assert_eq!(q.turn_secs(land(), 2, later), 1, "all long back");
+
+        let mut fresh = queue(2 * MAX_BATCH, true);
+        fresh.record_batch(secs(0.5));
+        assert_eq!(fresh.turn_secs(land(), 2, now), 1, "no batch of lands yet");
+    }
+
+    /// A client that asks before its turn keeps the turn it has: were it
+    /// counted each time, a few would push everyone to the ceiling.
+    #[test]
+    fn a_land_asked_for_again_and_again_takes_one_turn() {
+        let (mut q, now, mut land) = herd();
+        for _ in 0..30 {
+            q.turn_secs(land(), 2, now);
+        }
+        let eager = land();
+        for tenth in 0..10 {
+            let at = now + secs(f64::from(tenth) / 10.0);
+            for _ in 0..500 {
+                assert!(q.turn_secs(eager, 2, at) <= 2);
+            }
+        }
+        assert_eq!(q.turn_secs(land(), 2, now + secs(0.9)), 2);
+    }
+
+    /// A slot that frees later than the latest turn is still what a refused
+    /// land is told, and a turn that has come is forgotten.
+    #[test]
+    fn a_turn_is_never_before_a_slot_frees_nor_kept_for_long() {
+        let (mut q, now, mut land) = herd();
+        for _ in 0..2_000 {
+            q.turn_secs(land(), 2, now);
+        }
+        assert_eq!(q.returns.turns.len(), 2_000);
+        // Two batches of ten seconds.
+        q.batch_secs = Some(10.0);
+        assert_eq!(q.turn_secs(land(), 2, now), 20);
+        q.batch_secs = Some(0.5);
+        assert_eq!(q.turn_secs(land(), 2, now + secs(30.0)), 1);
+        assert_eq!(q.returns.turns.len(), 1);
+    }
+
+    /// The seconds are no bound where there is no batch time to turn them
+    /// into batches, or only that of tiny batches (ADR 0156).
+    #[test]
+    fn the_queue_is_deep_before_a_batch_time_is_known() {
+        let bound = LandQueueBound::Seconds(secs(15.0));
+        let mut q = queue(0, true);
+        assert_eq!(q.bound_batches(bound), usize::MAX);
+        q.record_batch(secs(0.0001));
+        assert_eq!(q.bound_batches(bound), 15_000);
     }
 
     /// Slow batches are waited out, not raced: a 20 s batch gets 20 s, and
