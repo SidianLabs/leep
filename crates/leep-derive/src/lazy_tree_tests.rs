@@ -2131,3 +2131,131 @@ async fn nodes_of_a_failed_row_condemned_then_used_survive_collect() {
         reads_whole(&r, &blobs, id).await;
     }
 }
+
+/// A node a storing create wrote, and so forgot, whose changeset is then
+/// swept and the node condemned, while another line's lazy tree holds the
+/// same node: that line's storing create finds it in the store and does
+/// not write it again, and collect must not take it from under the tree.
+/// The mark walks every changeset's tree, derived nodes included, and
+/// collect marks again what was created since the condemnation. Run with
+/// the other line made before the sweep (on a ref, so the sweep keeps it)
+/// and after it.
+#[tokio::test]
+async fn a_forgotten_node_condemned_and_found_again_survives_collect() {
+    use crate::changeset_sweep::{self, SweepOptions};
+    use crate::gc::{self, GcOptions};
+    let x_body = "the same node\n";
+    for budget in [Some(0), None] {
+        for b_first in [true, false] {
+            let blobs = Arc::new(MemoryBlobStore::new());
+            let mut r = Repo::new(blobs.clone(), Arc::new(MemoryMetaStore::new()))
+                .with_lazy_create_trees(true);
+            if let Some(b) = budget {
+                r = r.with_cache_budget(b);
+            }
+            let base = long_line_base(&r).await;
+            // B: lazy, its tree holds X, the node of m0/s0 with x_body.
+            let make_b = || async {
+                r.create_changeset(cs(
+                    &[base],
+                    changes(&r, &[("m0/s0/f", Some(x_body))]).await,
+                    "b",
+                ))
+                .await
+                .unwrap()
+            };
+            let mut b = None;
+            if b_first {
+                let id = make_b().await;
+                assert!(r.meta().cas_ref("b", None, Some(id)).await.unwrap());
+                b = Some(id);
+            }
+            // C1 on a line of its own, never on a ref: its storing create
+            // writes X and forgets it.
+            let mut tip = base;
+            for i in 0..MAX_LAZY_DEPTH as usize {
+                // Away from m0, so X is what C1 itself builds.
+                let edit = long_line_edit(&r, tip, i + 4).await;
+                tip = r.create_changeset(edit).await.unwrap();
+            }
+            let c1 = r
+                .create_changeset(cs(
+                    &[tip],
+                    changes(&r, &[("m0/s0/f", Some(x_body))]).await,
+                    "c1",
+                ))
+                .await
+                .unwrap();
+            let c1_root = r.root_tree(c1).await.unwrap();
+            assert!(root_stored(&blobs, c1_root).await, "c1 stores its tree");
+            let m0 = match r.read_tree_shared(c1_root).await.unwrap().entries.get("m0") {
+                Some(leep_core::TreeEntry::Dir { tree }) => *tree,
+                other => panic!("{other:?}"),
+            };
+            let x = match r.read_tree_shared(m0).await.unwrap().entries.get("s0") {
+                Some(leep_core::TreeEntry::Dir { tree }) => *tree,
+                other => panic!("{other:?}"),
+            };
+            assert!(blobs.get(&x).await.unwrap().is_some(), "c1 wrote X");
+            // C1's line is swept, then its nodes condemned.
+            let later = leep_core::store::unix_now() + 10 * 86_400;
+            let sweep = SweepOptions {
+                grace: Duration::from_secs(86_400),
+                fence: Duration::from_secs(900),
+                batch: 3,
+                rate: 0,
+                max_delete: u64::MAX,
+                index_fence: Duration::from_secs(60),
+                tombstone_retention: Duration::from_secs(86_400),
+                ..SweepOptions::default()
+            };
+            changeset_sweep::condemn(&r, &sweep, &TestClock::at(later))
+                .await
+                .unwrap();
+            changeset_sweep::collect(&r, &sweep, &TestClock::at(later + 901))
+                .await
+                .unwrap();
+            assert!(
+                r.meta().get_changeset(&c1).await.unwrap().is_none(),
+                "c1 swept"
+            );
+            let opts = GcOptions {
+                grace: Duration::ZERO,
+                fence: Duration::from_secs(600),
+                ..GcOptions::default()
+            };
+            gc::condemn(&r, &opts, &TestClock::at(later + 1000))
+                .await
+                .unwrap();
+            // Kept while B's lazy tree holds it; condemned when B came later.
+            let condemned = r
+                .meta()
+                .get_derived(gc::BLOB_CONDEMNED, &x)
+                .await
+                .unwrap()
+                .is_some();
+            assert_eq!(condemned, !b_first, "budget {budget:?}");
+            // B's line up to its storing create.
+            let mut tip = match b {
+                Some(id) => id,
+                None => make_b().await,
+            };
+            for i in 1..=MAX_LAZY_DEPTH as usize {
+                let edit = long_line_edit(&r, tip, i + 20).await;
+                tip = r.create_changeset(edit).await.unwrap();
+            }
+            assert!(
+                root_stored(&blobs, r.root_tree(tip).await.unwrap()).await,
+                "budget {budget:?}, b first {b_first}: the storing create"
+            );
+            gc::collect(&r, &opts, &TestClock::at(later + 1700))
+                .await
+                .unwrap();
+            assert!(
+                blobs.get(&x).await.unwrap().is_some(),
+                "budget {budget:?}, b first {b_first}: X collected"
+            );
+            reads_whole(&r, &blobs, tip).await;
+        }
+    }
+}

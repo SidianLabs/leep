@@ -1573,8 +1573,11 @@ impl Repo {
                 .await?;
         }
         // Durable, whole below and named by a stored changeset, so a later
-        // create asks the store for them and finds them. A staged handle's
-        // writes are durable only when its batch flushes.
+        // create asks the store for them and finds them. A row that
+        // existed already (`put_changeset_with_derived_if_new` answering
+        // false) is fine: the same id is the same content, so that row
+        // names the same tree. A staged handle's writes are durable only
+        // when its batch flushes.
         if !written.is_empty() && !self.is_staged() {
             self.lazy.forget_stored(&written);
         }

@@ -136,6 +136,18 @@ that such a land misses the store at most once (for the root, when
 another process made the create) and stores only the directories on its
 paths. The fast path reads only the head and the land's base, both stored.
 
+(Amended.) A create or `materialize_tree` that stored nodes of unstored
+trees forgets them, their origins and cached copies, once they are durable
+and, for a create, its changeset row is stored (`LazyTrees::forget_stored`):
+it had left them known unstored, so each later storing create on the line
+wrote them again and derived their trees again once the cache had dropped
+them, and a storing create grew from about 2 s to 43 s on a line of 72
+creates without a land. Only the nodes this process wrote, each with
+everything below it, are forgotten, so that only they are then asked of the
+store: a stored inner node does not vouch for its children (a cut-off
+write can leave it without them; only a root is written last), and writing
+such a node again is what repairs it.
+
 ### 4. Everything else that walks trees
 - **GC mark** walks a lazy changeset's derived tree: what it marks is
   what the eager tree marked, plus rows for node hashes that are not
