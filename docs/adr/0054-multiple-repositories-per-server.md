@@ -3,14 +3,13 @@ Status: Accepted (design; not implemented yet)
 Date: 2026-10-20
 
 ## Context
-A Leep server holds exactly one repository. One `MetaStore` and one
-`BlobStore` back one `leep_derive::Repo`. The ref namespace (`refs.name`),
-the ref log (`ref_log`), the tokens file, the review and signing policies,
-the request limits and every `/v1` path are implicitly that repository's.
-M7 asks for many repositories per server, "each with its own refs, tokens
-and policies" (ROADMAP.md), and PRODUCT.md makes that a prerequisite for a
-hosted service. This ADR decides the shape before any code moves, so the
-schema migration, the API additions and the auth seam are designed once.
+A Leep server holds exactly one repository. One `MetaStore` and one `BlobStore`
+back one `leep_derive::Repo`. The ref namespace (`refs.name`), the ref log
+(`ref_log`), the tokens file, the review and signing policies, the request
+limits and every `/v1` path are implicitly that repository's. M7 asks for many
+repositories per server, "each with its own refs, tokens and policies"
+(ROADMAP.md). This ADR decides the shape before any code moves, so the schema
+migration, the API additions and the auth seam are designed once.
 
 What the current code already gives us:
 

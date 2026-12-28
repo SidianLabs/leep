@@ -1,11 +1,10 @@
 # Leep: guide for agents
 
-Leep is a server-centric, content-addressed version control system written
-in Rust, built first for teams running many coding agents on one codebase
-([docs/PRODUCT.md](docs/PRODUCT.md)). Read
+Leep is a server-centric, content-addressed version control system written in
+Rust, built first for teams running many coding agents on one codebase. Read
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) before non-trivial work, and
-[docs/FORMATS.md](docs/FORMATS.md) before touching anything that is
-persisted or sent over the wire.
+[docs/FORMATS.md](docs/FORMATS.md) before touching anything that is persisted
+or sent over the wire.
 
 ## Commands
 
@@ -67,8 +66,8 @@ For leaks, slow drift and long-history bugs, run a soak (`docs/OPERATIONS.md`,
   reported ("The review gate" below). Never merge a pull request on GitHub,
   and never push to GitHub `main` or a `review/*` branch.
 - Delete a ref, change server settings or required checks, or land anything
-  that touches auth, credentials or tokens, without the maintainer's
-  agreement ([docs/PRODUCT.md](docs/PRODUCT.md), "How work is reviewed").
+  that touches auth, credentials or tokens, without the maintainer's agreement
+  ([docs/REVIEWING.md](docs/REVIEWING.md)).
 - Squash by hand with `leep reset` on a stale base (see "Working in Leep").
 - Edit `CHANGELOG.md` in a change. Add a fragment,
   `changelog.d/<area>-<desc>.md`, instead (`changelog.d/README.md`,
@@ -95,20 +94,20 @@ means the Leep ref unless it says GitHub. The flow, in full in
    `Landed as <sha>`. Delete the review ref (`leep branch -D`) only when the
    maintainer agrees.
 
-**The review gate** ([docs/PRODUCT.md](docs/PRODUCT.md), "How work is
-reviewed"). Nothing lands on `main` without the coordinator's "land it",
-however small. The report names the ref, the full tip id, what ran and on
-which tree with cargo's own totals, what did not run, and `df -h /`. The
-coordinator checks the ref and its mirrored tip, and a reviewer agent reads
-the diff. A change to gc, land, a store backend, the ref log, auth or tokens
-is also read by a worker who did not write it. Go on with other work
-meanwhile; do not end your turn while a run is going or while you wait for an
-answer. Land with `--squash`, and `--exact` for gc, land, a store backend or
-the ref log. If you must merge `main` before landing, say which paths it
-brought in and what you ran again. The description of a problem that is not
-public yet never reaches the server before the fix lands, in a changeset, ref
-name, note, message or test name; mail the fix to the coordinator as a diff
-unless they say it may sit on a review ref under neutral wording.
+**The review gate** ([docs/REVIEWING.md](docs/REVIEWING.md)). Nothing lands on
+`main` without the coordinator's "land it", however small. The report names the
+ref, the full tip id, what ran and on which tree with cargo's own totals, what
+did not run, and `df -h /`. The coordinator checks the ref and its mirrored
+tip, and a reviewer agent reads the diff. A change to gc, land, a store
+backend, the ref log, auth or tokens is also read by a worker who did not write
+it. Go on with other work meanwhile; do not end your turn while a run is going
+or while you wait for an answer. Land with `--squash`, and `--exact` for gc,
+land, a store backend or the ref log. If you must merge `main` before landing,
+say which paths it brought in and what you ran again. The description of a
+problem that is not public yet never reaches the server before the fix lands,
+in a changeset, ref name, note, message or test name; mail the fix to the
+coordinator as a diff unless they say it may sit on a review ref under neutral
+wording.
 
 **Squashing.** Use `leep land --squash` (`docs/CLI.md`, "Landing a branch as
 one changeset"):

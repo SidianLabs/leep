@@ -1537,16 +1537,16 @@ step; never set it in production.
 ## Dogfooding: Leep on Leep
 
 Leep's own development runs through a live Leep server. Leep ref
-`main` is the source of truth, and GitHub `main` is its mirror. Agents
-land work on Leep refs `review/<area>-<desc>`; the mirror pushes each one to
-the GitHub branch of the same name. When the checks pass the agent reports to
-the coordinator, who has the diff reviewed; on the coordinator's "land it" the
+`main` is the source of truth, and GitHub `main` is its mirror. Agents land
+work on Leep refs `review/<area>-<desc>`; the mirror pushes each one to the
+GitHub branch of the same name. When the checks pass the agent reports to the
+coordinator, who has the diff reviewed; on the coordinator's "land it" the
 agent squashes and lands it on `main`, and the mirror pushes that to GitHub
-`main` as a fast-forward. Nothing is merged on GitHub, and a pull request there is
-optional. The review, and what stays with the maintainer, are in
-[PRODUCT.md](PRODUCT.md#how-work-is-reviewed). Both trunks are called `main`: in this
-section `main` is the Leep ref unless it says GitHub. (Older records, such
-as ADRs 0061 to 0063, call the Leep ref `leep-main`.)
+`main` as a fast-forward. Nothing is merged on GitHub, and a pull request there
+is optional. The review, and what stays with the maintainer, are in
+[REVIEWING.md](REVIEWING.md). Both trunks are called `main`: in this section
+`main` is the Leep ref unless it says GitHub. (Older records, such as ADRs 0061
+to 0063, call the Leep ref `leep-main`.)
 
 ### Server and mirror
 
