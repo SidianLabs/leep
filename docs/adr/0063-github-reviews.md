@@ -8,14 +8,14 @@ touches needs an approval from an owner named in `OWNERS`, an auto rule,
 or merge-parent cover, and an owner's reject vetoes. Reviewers are the
 names of authenticated tokens.
 
-PRODUCT.md keeps GitHub as the human review UI, and ADR 0061 pushes agents'
-review refs there as pull requests. But a GitHub approval has no effect in
-Leep: the mirror imports a merged pull request through `cas_ref_checked`,
-and on a ref with `--require-review` the import is `refused` until someone
-posts a Leep approval on every imported changeset, after the same people
-already approved it on GitHub. With ADR 0062's git-primary refs the gap is
-sharper: GitHub is the truth, so a change GitHub's rules let through must
-not be held at Leep's gate for a second copy of the same approval.
+GitHub stays the human review UI, and ADR 0061 pushes agents' review refs there
+as pull requests. But a GitHub approval has no effect in Leep: the mirror
+imports a merged pull request through `cas_ref_checked`, and on a ref with
+`--require-review` the import is `refused` until someone posts a Leep approval
+on every imported changeset, after the same people already approved it on
+GitHub. With ADR 0062's git-primary refs the gap is sharper: GitHub is the
+truth, so a change GitHub's rules let through must not be held at Leep's gate
+for a second copy of the same approval.
 
 The gate itself is worth keeping. It is what lets the operator of an agent
 fleet say "nothing lands in `auth/` without its owner", enforced by the

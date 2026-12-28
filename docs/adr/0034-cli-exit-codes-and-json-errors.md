@@ -3,13 +3,13 @@ Status: Accepted
 Date: 2026-10-17
 
 ## Context
-Agents drive `leep` from a shell and decide what to do next from its exit
-code. The CLI research (`docs/research/CLI-UX.md`, R3) found that the codes
-did not say enough: `CliError` mapped every server or network failure to 2,
-which is also clap's code for a bad command line, and 1 covered a land
-conflict, "nothing to commit", a 404, a dirty working copy, an existing tag and
-a missing server URL alike. An agent could not tell "retry later" from "my
-command is wrong" from "go resolve the conflict".
+Agents drive `leep` from a shell and decide what to do next from its exit code.
+A review of the CLI found that the codes did not say enough: `CliError` mapped
+every server or network failure to 2, which is also clap's code for a bad
+command line, and 1 covered a land conflict, "nothing to commit", a 404, a
+dirty working copy, an existing tag and a missing server URL alike. An agent
+could not tell "retry later" from "my command is wrong" from "go resolve the
+conflict".
 
 The compatibility promise covers the CLI only from 1.0 (`docs/ROADMAP.md`),
 so the codes can still change, but every agent built on them makes a later

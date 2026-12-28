@@ -4,11 +4,10 @@ Date: 2026-10-17
 
 ## Context
 `leep land --ref nosuch` created the ref `nosuch` and printed `Landed ... on
-nosuch`, which reads as success (`docs/research/CLI-UX.md`, R2). A typo made
-a new branch on the shared server. It could be undone (`leep branch -d`,
-`leep undo`), but nothing told the user it had happened. `POST /v1/land`
-has always created a missing target ref, and old clients, the MCP server, the
-soak harness and scripts rely on that.
+nosuch`, which reads as success. A typo made a new branch on the shared server.
+It could be undone (`leep branch -d`, `leep undo`), but nothing told the user
+it had happened. `POST /v1/land` has always created a missing target ref, and
+old clients, the MCP server, the soak harness and scripts rely on that.
 
 ## Decision
 - **API.** `LandRequest` gains `create: Option<bool>`

@@ -3,14 +3,13 @@ Status: Accepted; extended by [0049](0049-mirror-merges-and-land-branches.md), [
 Date: 2026-10-18
 
 ## Context
-The first market is teams that run many coding agents on one repository
-while their people, CI and code review stay on GitHub or GitLab
-([PRODUCT.md](../PRODUCT.md)). Leep's own development is meant to move onto
-a Leep server with GitHub as its mirror. Until now the git bridge only had
-two offline batch commands: `leep-git import` and `leep-git export`. Both
-open the server's stores directly, so the e2e test runs them before the
-server starts "so only one process touches the stores", and someone has to
-run them by hand.
+Leep is first for teams that run many coding agents on one repository while
+their people, CI and code review stay on GitHub or GitLab. Leep's own
+development is meant to move onto a Leep server with GitHub as its mirror.
+Until now the git bridge only had two offline batch commands: `leep-git import`
+and `leep-git export`. Both open the server's stores directly, so the e2e test
+runs them before the server starts "so only one process touches the stores",
+and someone has to run them by hand.
 
 Roadmap M7 opens with a live mirror. Lands should show up in git within
 seconds. Pushes to git should land in Leep. Conflicts are reported and never
