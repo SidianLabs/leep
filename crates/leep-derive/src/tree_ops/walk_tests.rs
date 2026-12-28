@@ -331,13 +331,12 @@ impl Shape {
                 .await
                 .unwrap()
                 .len(),
-            Walk::OldDiff => Repo::reading_under(
-                &both,
-                r.old_diff_trees_after(t1, t2, "", after, want),
-            )
-            .await
-            .unwrap()
-            .len(),
+            Walk::OldDiff => {
+                Repo::reading_under(&both, r.old_diff_trees_after(t1, t2, "", after, want))
+                    .await
+                    .unwrap()
+                    .len()
+            }
         };
         Cost {
             items,
