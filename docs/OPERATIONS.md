@@ -2617,7 +2617,7 @@ apply to the server and to its tools (`verify`, `repair`, `upgrade-index`,
 | `--meta-land-pool-size` / `LEEP_META_LAND_POOL_SIZE` | an eighth of `--meta-pool-size`, at least 4 | Further Postgres connections reserved for land leaders (ADR 0067), opened on first use. `0` reserves none. SQLite ignores it. |
 | `--meta-index-pool-size` / `LEEP_META_INDEX_POOL_SIZE` | a sixteenth of `--meta-pool-size`, at least 4 | Further Postgres connections reserved for the index warmer (ADR 0073), opened on first use (only by a server that warms). `0` reserves none. SQLite ignores it. |
 | `--meta-pool-min` / `LEEP_META_POOL_MIN` | 4 | The server's warm floor (ADR 0084): connections opened at startup and kept open, this many of `--meta-pool-size` and of the land reserve and one each of the index and lease pools (10 at the default). `0` opens every connection on first use. Server only: commands (`gc`, `repack`, `migrate`, `backup`, ...) always open lazily. SQLite ignores it. |
-| `--derive-cache-bytes` / `LEEP_DERIVE_CACHE_BYTES` | 490733568 (468 MiB) | The in-memory caches of derived indexes: path-history nodes, parts and roots (148 MiB), tree nodes (32 MiB), nodes of unstored trees derived on read (16 MiB, ADR 0069), search's directory filters (64 MiB), skiplists read by blame and filtered logs (32 MiB), the filtered-log caches (128 MiB), and derived segments' decompressed blocks (16 MiB) and data blobs (32 MiB, ADR 0104). Each entry is charged what it keeps on the heap: its value, the `Arc` and map slot that hold it, and malloc's rounding, so the caches hold about this, within about 20% (glibc on Linux, where it was measured). The ancestry and skiplist caches are bounded by entries, about 178 MB together by default, and the origins of unstored trees about 22 MB more; they scale by the same factor. |
+| `--derive-cache-bytes` / `LEEP_DERIVE_CACHE_BYTES` | 541065216 (516 MiB) | The in-memory caches of derived indexes: path-history nodes, parts and roots (148 MiB), tree nodes (64 MiB), nodes of unstored trees derived on read (32 MiB, ADR 0069), search's directory filters (64 MiB), skiplists read by blame and filtered logs (32 MiB), the filtered-log caches (128 MiB), and derived segments' decompressed blocks (16 MiB) and data blobs (32 MiB, ADR 0104). Each entry is charged what it keeps on the heap: its value, the `Arc` and map slot that hold it, and malloc's rounding, so the caches hold about this, within about 20% (glibc on Linux, where it was measured). The ancestry and skiplist caches are bounded by entries, about 178 MB together by default, and the origins of unstored trees about 22 MB more; they scale by the same factor. |
 | `--batch-frame-cache-bytes` / `LEEP_BATCH_FRAME_CACHE_BYTES` | 134217728 (128 MiB) | The zstd frames of blobs that `POST /v1/blobs/batch` answers packed (ADR 0148), so clones after the first are not compressed again; clones that start at the same moment may each compress. Least recently used first; an entry used in the last 5 minutes is never pushed out, so a tree that packs to more than this keeps the part it holds useful instead of each clone evicting what the next reads first. The limit of that rule: while one tree that fills the cache is cloned at least every 5 minutes, another tree gets no room, and `leep_batch_frame_cache_misses_total` keeps rising; raise this. A frame over an eighth of it is not kept. `0` turns it off. |
 | `--malloc-trim-bytes` / `LEEP_MALLOC_TRIM_BYTES` | 67108864 (64 MiB) | Linux with glibc: give freed memory back to the kernel once more than this is resident and not in use, looked at every 10 s. `0` leaves it to malloc. See [Malloc arenas](#malloc-arenas). |
 
@@ -2631,7 +2631,7 @@ in brackets shows each part.
 
 | Part | Bound | Default |
 |---|---|---|
-| Derived-data caches (`leep_derive_cache_bytes`) | `--derive-cache-bytes`, which charges each entry its value, `Arc`, map slot and malloc's rounding (within about 20% of malloc's count with glibc on Linux) | 468 MiB |
+| Derived-data caches (`leep_derive_cache_bytes`) | `--derive-cache-bytes`, which charges each entry its value, `Arc`, map slot and malloc's rounding (within about 20% of malloc's count with glibc on Linux) | 516 MiB |
 | Ancestry and skiplist caches (`ancestry`, `new-skiplists`) | entries, scaled with `--derive-cache-bytes`; about 290 bytes an ancestry entry and 800 a skiplist of 17 | about 152 MB and 26 MB |
 | Origins of unstored trees (ADR 0069; `unstored-tree-origins`) | entries, scaled the same way; about 130 bytes an origin and 74 a depth | about 22 MB |
 | Blob cache (`leep_blob_cache_bytes`) | `--cache-bytes`, which bounds what it keeps alive, about 300 bytes of bookkeeping a blob included: it holds copies, never slices of a batch upload's body (ADR 0134) | 256 MiB |
@@ -3072,7 +3072,7 @@ worker to each tick of the thread.
   connection with `options` unless its `ignore_startup_parameters` names
   them, and then drops them.
 - **Derive caches.** Every cache gets its default share of the budget
-  times `budget / 468 MiB`. More helps derivation of very wide histories
+  times `budget / 516 MiB`. More helps derivation of very wide histories
   and filtered logs over long ranges: `history-tree-v4` derivation re-reads
   hot directory nodes, and `log-filter-v1` merge walks reuse fingerprints.
   Search keeps the `tree-trigrams-v2` rows it reads from the store, and the

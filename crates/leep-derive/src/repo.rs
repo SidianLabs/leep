@@ -645,12 +645,15 @@ struct SizedMaps<V> {
 /// charges each entry what it holds on the heap ([`cache_cost::charge`]).
 const HISTORY_CACHE_BYTES: usize = 96 << 20;
 
-/// Bytes the tree cache may hold.
-const TREE_CACHE_BYTES: usize = 16 << 20;
+/// Bytes the tree cache may hold. Twice the 16 MiB of when entries were
+/// charged about half what they hold: small nodes are most of a wide tree,
+/// and at 16 MiB a full repack's walk took about 20% longer than before,
+/// at 32 MiB about 35% less (with [`NODE_CACHE_BYTES`] and the lazy node
+/// cache doubled too; docs/OPERATIONS.md, "Memory per process").
+const TREE_CACHE_BYTES: usize = 32 << 20;
 
-/// Bytes the decoded node cache may hold. With [`TREE_CACHE_BYTES`], the
-/// 32 MiB tree nodes always had.
-const NODE_CACHE_BYTES: usize = 16 << 20;
+/// Bytes the decoded node cache may hold, doubled with [`TREE_CACHE_BYTES`].
+const NODE_CACHE_BYTES: usize = 32 << 20;
 
 impl<V: HeapSize, const BUDGET: usize> SizedCache<V, BUDGET> {
     pub(crate) fn scaled(s: CacheScale) -> Self {
@@ -2566,7 +2569,7 @@ mod tests {
         ] {
             assert_eq!(d.of(n), n);
         }
-        assert_eq!(DEFAULT_CACHE_BYTES, 468 << 20);
+        assert_eq!(DEFAULT_CACHE_BYTES, 516 << 20);
         let half = CacheScale {
             total: DEFAULT_CACHE_BYTES / 2,
         };

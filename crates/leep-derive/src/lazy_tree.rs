@@ -50,8 +50,9 @@ pub const MAX_LAZY_CHAIN: usize = 64;
 /// a present one ([`Repo::root_for_lazy`]).
 pub(crate) const MAX_ROOT_NESTING: usize = 8;
 
-/// Bytes of derived nodes kept, charged like the decoded node cache.
-pub(crate) const LAZY_NODE_CACHE_BYTES: usize = 16 << 20;
+/// Bytes of derived nodes kept, charged like the decoded node cache and
+/// doubled with it.
+pub(crate) const LAZY_NODE_CACHE_BYTES: usize = 32 << 20;
 
 /// Entries per generation of the origin and depth maps: two generations of
 /// three maps, about 20 MB when all are full
