@@ -2166,23 +2166,30 @@ impl Client {
     /// naming it, notes on its session's paths); an older server ignores
     /// the parameter.
     pub fn notices_now(&self) -> Result<NoticesResponse> {
-        self.notices_within(NOTICE_TIMEOUT)
-    }
-
-    /// [`Client::notices_now`] given up after `within`, for a command whose
-    /// server questions share one limit (`status`).
-    pub fn notices_within(&self, within: Duration) -> Result<NoticesResponse> {
-        self.notices_asked
-            .store(true, std::sync::atomic::Ordering::Relaxed);
-        self.skip_if_refused()?;
-        let req = self
-            .http
-            .get(self.url("/v1/notices"))
-            .query(&[(leep_core::api::ADDRESSED_PARAM, "true")])
-            .timeout(within);
+        let req = self.notices_request()?.timeout(NOTICE_TIMEOUT);
         let r: NoticesResponse = self.json(req)?;
         self.gather(r.notices.clone());
         Ok(r)
+    }
+
+    /// [`Client::notices_now`] sent once and given up after `within`, for
+    /// a command whose server questions share one limit and one wait on a
+    /// busy server (`status`).
+    pub fn notices_within(&self, within: Duration) -> Result<NoticesResponse> {
+        let req = self.notices_request()?;
+        let r: NoticesResponse = self.json_once(req, within)?;
+        self.gather(r.notices.clone());
+        Ok(r)
+    }
+
+    fn notices_request(&self) -> Result<RequestBuilder> {
+        self.notices_asked
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.skip_if_refused()?;
+        Ok(self
+            .http
+            .get(self.url("/v1/notices"))
+            .query(&[(leep_core::api::ADDRESSED_PARAM, "true")]))
     }
 
     /// `GET /v1/events` (ADR 0099) with `query` (`after`, `session`,
