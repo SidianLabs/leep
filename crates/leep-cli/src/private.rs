@@ -453,6 +453,7 @@ mod tests {
         assert!(request_writes(&Method::POST, "/v1/blobs/upload"));
         assert!(request_writes(&Method::POST, "/v1/changesets"));
         assert!(request_writes(&Method::POST, "/v1/land"));
+        assert!(request_writes(&Method::POST, "/v1/submit"));
         assert!(request_writes(&Method::DELETE, "/v1/notes/1"));
         assert!(request_writes(&Method::PATCH, "/v1/anything"));
     }

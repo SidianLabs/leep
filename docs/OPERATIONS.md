@@ -143,7 +143,7 @@ measured until the response head is ready, not until the body is streamed.
 | `leep_connections_at_cap_total` | counter | | Times the server went to accept a connection and found all `--max-connections` slots in use, so the connection waited in the listen backlog ([Connections](#connections)). Also logged as a `WARN`, at most once a minute. |
 | `leep_http_response_body_idle_total` | counter | | Responses dropped because the client read nothing of them for `--body-idle-timeout` ([Connections](#connections)). |
 | `leep_http_request_duration_seconds` | histogram | `method`, `route` | Time to produce the response head. |
-| `leep_land_total` | counter | `outcome` = `landed`, `conflicts`, `exhausted`, `error` | Land calls by result. `conflicts` is a normal reply that needs client action; `exhausted` means the CAS lost every retry (HTTP 409). `error` is every other failure, including refused lands (422: unsigned, unreviewed; 400: bad ref) and unknown changesets (404), so it is not a server-health signal; count 5xx on `route="/v1/land"` for that. |
+| `leep_land_total` | counter | `outcome` = `landed`, `conflicts`, `exhausted`, `error` | Land calls by result. `conflicts` is a normal reply that needs client action; `exhausted` means the CAS lost every retry (HTTP 409). `error` is every other failure, including refused lands (422: unsigned, unreviewed; 400: bad ref) and unknown changesets (404), so it is not a server-health signal; count 5xx on `route=~"/v1/land|/v1/submit"` for that. |
 | `leep_land_attempts` | histogram | none | CAS attempts of the batch a land was committed in (ADR 0032); above 1 means another writer of the ref won a race. |
 | `leep_land_cas_losses_total` | counter | none | Lost ref compare-and-swaps, one per batch attempt that lost (races with other writers of the ref: other server instances, imports, raw ref updates; lands in one process are batched and never race each other). |
 | `leep_land_duration_seconds` | histogram | none | Whole land call, including time queued, without the search that names where a conflict's deleted file went (below). |
@@ -326,7 +326,7 @@ measured until the response head is ready, not until the body is streamed.
 | `leep_requests_in_flight` | gauge | `token` | Requests in progress, until their response body has been sent. Only tokens that have a limit are tracked. |
 | `leep_request_body_bytes_in_flight` | gauge | none | Body bytes the requests in flight hold of the `--max-inflight-bytes` budget: each request's `Content-Length`, or its route's cap when it declares none, from admission until its handler finishes. |
 | `leep_request_body_budget_bytes` | gauge | none | The `--max-inflight-bytes` budget, for ratios. |
-| `leep_request_body_refused_total` | counter | `reason` = `budget`, `principal`, `size`; `class` = `blob`, `blob-batch`, `json` | Requests refused by the server-wide body limits: `budget` is a 503 because the budget was spent, `principal` a 429 because the token already holds its share of it, `size` a 413 over `--max-blob-bytes` (`class="blob"`), over the smaller of 8 MiB and `--max-blob-bytes` for a batch of blobs (`class="blob-batch"`, `POST /v1/blobs/upload`, ADR 0134), or over `--max-json-body-bytes` (`class="json"`). All nine series exist from startup. |
+| `leep_request_body_refused_total` | counter | `reason` = `budget`, `principal`, `size`; `class` = `blob`, `blob-batch`, `json`, `submit` | Requests refused by the server-wide body limits: `budget` is a 503 because the budget was spent, `principal` a 429 because the token already holds its share of it, `size` a 413 over `--max-blob-bytes` (`class="blob"`), over the smaller of 8 MiB and `--max-blob-bytes` for a batch of blobs (`class="blob-batch"`, `POST /v1/blobs/upload`, ADR 0134), over `--max-json-body-bytes` (`class="json"`), or over the smallest of 1 MiB and both for a small change sent whole (`class="submit"`, `POST /v1/submit`, ADR 0150). All twelve series exist from startup. |
 | `leep_read_class_permits` | gauge | `class` = `search`, `land_check`, `blame`, `log_filtered` | Permits of an expensive read class (`--read-concurrency`, ADR 0060): how many such requests this server runs at once. Absent for a class that is `off`. |
 | `leep_read_class_in_flight` | gauge | `class` | Requests of the class holding a permit, until their response body has been sent or dropped. |
 | `leep_read_class_shed_total` | counter | `class` | Requests of the class refused at once with `503` `unavailable`, `Retry-After` and `Leep-Refused: read-class` because every permit was in use; for `blame`, also blames and line-log pages the memory budget refused (ADR 0065). They also count in `leep_http_requests_total` as 503; `LeepServerErrors` subtracts them. The series exist from startup for each limited class. |
@@ -416,8 +416,13 @@ in any bench run), but on one shared host it cost 9 to 25% of one server's
 throughput (`docs/PERFORMANCE.md`). It will be recommended as the
 multi-server default only after throughput is measured with the servers on
 separate hosts at 95% of one server's or better. Until then the alternative
-is to route `POST /v1/land` to one instance at the balancer
-(`docs/RUNBOOKS.md`, LeepLandExhausted).
+is to route `POST /v1/land` and `POST /v1/submit` to one instance at the
+balancer (`docs/RUNBOOKS.md`, LeepLandExhausted). A submit lands too (ADR
+0150): a rule for `/v1/land` alone lets small changes from `leep-mcp` land on
+every instance. Where the rule cannot be extended, answer `/v1/submit` with
+a 404 at the balancer, and clients send the parts separately; one that keeps
+running (`leep-mcp`) tries the path again after a minute, then ever less
+often, down to once an hour. Taking the 404 away is noticed as late.
 
 ```sh
 leep-server --meta postgres://... --blobs ... --listen 0.0.0.0:7070 \
@@ -490,8 +495,8 @@ on both servers.
 
 **Rollout.** Servers from before this change do not read leases and keep
 landing locally, racing the leader. During a rolling upgrade, keep routing
-`POST /v1/land` to one instance at the balancer, then turn coordination on
-everywhere and remove the rule. Migration 0006 only adds the empty
+`POST /v1/land` and `POST /v1/submit` to one instance at the balancer, then
+turn coordination on everywhere and remove the rule. Migration 0006 only adds the empty
 `leases` table. To back out, set `--land-coordination off`; leases left
 behind expire within the TTL.
 
@@ -610,6 +615,17 @@ A batch of blobs (`POST /v1/blobs/upload`, ADR 0134) is capped at the smaller of
 client says so once and sends the rest of that command's blobs one `PUT` each.
 Commits whose new small files fit under the cap still batch; larger ones lose
 batching on such a server.
+
+A small change sent whole (`POST /v1/submit`, ADR 0150) is capped at the
+smallest of 1 MiB, `--max-blob-bytes` and `--max-json-body-bytes`; past it the
+client sends the parts separately. It gives its share of the budget back
+once its files and changeset are stored, before its land waits its turn. It
+counts as three writes against a token's `rate`, the upload, create and land
+it replaces: it goes once one is there, and the requests after it wait for the
+rest. A proxy that allows, refuses or routes paths must treat it as
+`/v1/land`: it moves refs. One that caps bodies under about 256 KiB costs each
+larger call a wasted upload and a read of the ref's log, as its 413 does not
+say that the server got nothing: raise the cap, or set `LEEP_SUBMIT=0`.
 
 - Memory: plan for `--cache-bytes` plus `--derive-cache-bytes` plus
   1.35 times `--batch-frame-cache-bytes` plus

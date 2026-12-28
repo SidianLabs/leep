@@ -42,6 +42,7 @@ targets! {
     review => objects::review,
     blob_batch => objects::blob_batch,
     blob_upload => objects::blob_upload,
+    submit_body => objects::submit_body,
     blob_trigrams_row => rows::blob_trigrams_row,
     tree_trigrams_row => rows::tree_trigrams_row,
     trigram_codec => rows::trigram_codec,

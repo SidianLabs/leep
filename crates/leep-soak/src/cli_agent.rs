@@ -174,9 +174,10 @@ impl CliAgent {
             if low.contains("429 too many") || low.contains("too many requests") {
                 self.sh.stats.inc("throttled_429");
                 tokio::time::sleep(Duration::from_millis(300)).await;
-            } else if low.contains("land not admitted") && low.contains("nothing was done") {
+            } else if low.contains("land not admitted") {
                 // A land refused on each of `leep land`'s own resends
-                // because the ref's queue was full (ADR 0060).
+                // because the ref's queue was full (ADR 0060), also after a
+                // forward of it that got no answer.
                 self.sh.stats.inc("admission_503");
                 tokio::time::sleep(Duration::from_millis(300)).await;
             } else if low.contains("server busy") && low.contains("nothing was done") {

@@ -96,6 +96,23 @@ impl Api {
         }
     }
 
+    /// `POST /v1/submit`, whose content type is not JSON.
+    async fn submit(&self, who: &str, headers: &[(&str, &str)], body: Vec<u8>) -> Reply {
+        let mut b = Request::builder()
+            .method(Method::POST)
+            .uri("/v1/submit")
+            .header(header::AUTHORIZATION, format!("Bearer tok-{who}"));
+        for (k, v) in headers {
+            b = b.header(*k, *v);
+        }
+        let req = b.body(Body::from(body)).unwrap();
+        let (parts, body) = self.app.clone().oneshot(req).await.unwrap().into_parts();
+        Reply {
+            status: parts.status,
+            body: body.collect().await.unwrap().to_bytes().to_vec(),
+        }
+    }
+
     async fn commit(
         &self,
         who: &str,
@@ -618,4 +635,215 @@ async fn addressed_notices_come_when_asked() {
     assert!(ask("bob", addressed, vec![(SESSION_HEADER, "b-1")])
         .await
         .is_empty());
+}
+
+/// `stop_on_notices` in a submit (ADR 0150): the server holds the land back
+/// where a client reading the create's answer would, and only there.
+#[tokio::test]
+async fn a_submit_stops_where_the_client_would() {
+    let api = Api::over(repo());
+    api.commit("alice", "a-1", &[], &["src/auth/token.rs"], &[])
+        .await;
+    let send = |path: &'static str, message: &'static str, stop: bool| {
+        let api = &api;
+        async move {
+            let content = b"bob\n";
+            let cs = Changeset {
+                parents: vec![],
+                author: "bob".into(),
+                timestamp: 1_700_000_000,
+                message: message.into(),
+                changes: BTreeMap::from([(
+                    RepoPath::new(path).unwrap(),
+                    FileChange::Modify {
+                        content: leep_core::Hash::of_blob(content),
+                        kind: FileKind::Regular,
+                        size: content.len() as u64,
+                    },
+                )]),
+                extra: [(EXTRA_AGENT_SESSION.to_string(), "b-1".to_string())].into(),
+            };
+            let land = SubmitLand {
+                land: LandRequest {
+                    changeset: cs.id(),
+                    target_ref: format!("work/{message}"),
+                    create: None,
+                    land_id: None,
+                },
+                stop_on_notices: stop,
+            };
+            let mut files = leep_core::blob_batch::Encoder::new();
+            files.blob(&leep_core::Hash::of_blob(content), content);
+            let body = leep_core::submit::encode(&leep_core::submit::Parts {
+                changeset: &serde_json::to_vec(&cs).unwrap(),
+                land: Some(&serde_json::to_vec(&land).unwrap()),
+                files: &files.finish(),
+            })
+            .unwrap();
+            let headers = [
+                ("content-type", "application/octet-stream"),
+                (NOTICE_STOPS_HEADER, "all"),
+            ];
+            let r = api.submit("bob", &headers, body).await;
+            let head = api.repo.meta().get_ref(&land.land.target_ref).await;
+            (r.ok::<SubmitResponse>(), head.unwrap(), cs.id())
+        }
+    };
+    let (r, head, id) = send("src/auth/token.rs", "stopped", true).await;
+    assert!(r.stopped && r.land.is_none(), "{r:?}");
+    assert_eq!(r.stored.notices.len(), 1, "{r:?}");
+    assert_eq!((r.stored.changeset, head), (Some(id), None));
+    // Asked to land whatever they say, and with nobody else on the file.
+    for (path, message, stop) in [
+        ("src/auth/token.rs", "forced", false),
+        ("docs/new.md", "alone", true),
+    ] {
+        let (r, head, id) = send(path, message, stop).await;
+        assert!(!r.stopped && r.land.is_some(), "{message}: {r:?}");
+        assert_eq!(head, Some(id), "{message}");
+    }
+}
+
+/// The body of a submit of bob's session `b-1`: `path`, landing on
+/// `work/{message}` under a land id of its own.
+fn flagged(path: &str, message: &str, stop: bool) -> (ChangesetId, String, Vec<u8>) {
+    let content = b"bob\n";
+    let hash = leep_core::Hash::of_blob(content);
+    let cs = Changeset {
+        parents: vec![],
+        author: "bob".into(),
+        timestamp: 1_700_000_000,
+        message: message.into(),
+        changes: BTreeMap::from([(
+            RepoPath::new(path).unwrap(),
+            FileChange::Modify {
+                content: hash,
+                kind: FileKind::Regular,
+                size: content.len() as u64,
+            },
+        )]),
+        extra: [(EXTRA_AGENT_SESSION.to_string(), "b-1".to_string())].into(),
+    };
+    let land = SubmitLand {
+        land: LandRequest {
+            changeset: cs.id(),
+            target_ref: format!("work/{message}"),
+            create: None,
+            land_id: Some(leep_core::LandId::from_bytes(&[7; 32]).unwrap()),
+        },
+        stop_on_notices: stop,
+    };
+    let mut files = leep_core::blob_batch::Encoder::new();
+    files.blob(&hash, content);
+    let body = leep_core::submit::encode(&leep_core::submit::Parts {
+        changeset: &serde_json::to_vec(&cs).unwrap(),
+        land: Some(&serde_json::to_vec(&land).unwrap()),
+        files: &files.finish(),
+    })
+    .unwrap();
+    (cs.id(), land.land.target_ref, body)
+}
+
+/// `stop_on_notices` holds by itself, whatever the notice headers say, and a
+/// stop stays one: the same request again is stopped again, though its
+/// notice was said. Sent without the flag it lands, under the same land id,
+/// and a repeat of the first request is then told of that land.
+#[tokio::test]
+async fn a_submit_that_stopped_stops_again_until_the_flag_is_left_out() {
+    let cases: [(&str, &[(&str, &str)]); 4] = [
+        ("none", &[]),
+        ("off", &[(NOTICES_HEADER, "off")]),
+        ("claimed", &[(NOTICES_HEADER, "claimed")]),
+        ("all", &[(NOTICE_STOPS_HEADER, "all")]),
+    ];
+    for duplicate in [false, true] {
+        for (name, headers) in cases {
+            let what = format!("headers {name}, duplicate {duplicate}");
+            let api = Api::over(repo());
+            if duplicate {
+                // The same task: this stops whatever the files are.
+                for (who, session) in [("bob", "b-1"), ("alice", "a-1")] {
+                    let req = serde_json::json!({ "session": session, "title": who,
+                                                  "task_key": "L-12" });
+                    api.declare(who, req).await;
+                }
+            } else {
+                api.commit("alice", "a-1", &[], &["src/token.rs"], &[])
+                    .await;
+            }
+            let mut sent = vec![("content-type", "application/octet-stream")];
+            sent.extend(headers);
+            let send = |stop: bool| {
+                let (id, target, body) = flagged("src/token.rs", "x", stop);
+                let (api, sent) = (&api, &sent);
+                async move {
+                    let r = api.submit("bob", sent, body).await;
+                    let head = api.repo.meta().get_ref(&target).await.unwrap();
+                    (r.ok::<SubmitResponse>(), head, id)
+                }
+            };
+            for n in 1..=3 {
+                let (r, head, id) = send(true).await;
+                assert!(r.stopped && r.land.is_none(), "{what}, time {n}: {r:?}");
+                assert_eq!(r.stored.changeset, Some(id), "{what}, time {n}");
+                assert!(!r.stored.notices.is_empty(), "{what}, time {n}: says why");
+                assert_eq!(head, None, "{what}, time {n}");
+            }
+            let (r, head, id) = send(false).await;
+            assert!(!r.stopped && r.land.is_some(), "{what}: {r:?}");
+            assert_eq!(head, Some(id), "{what}");
+            // The answer of that one was lost, say, and the first is repeated.
+            let (r, head, _) = send(true).await;
+            assert!(!r.stopped, "{what}: it did land: {r:?}");
+            let land = r.land.map(|l| l.answer);
+            assert!(
+                matches!(land, Some(LandResponse::Landed { landed, .. }) if landed == id),
+                "{what}: {land:?}"
+            );
+            assert_eq!(head, Some(id), "{what}: landed once");
+        }
+    }
+}
+
+/// A duplicate stops a session once: a later, other changeset lands.
+#[tokio::test]
+async fn a_duplicate_stops_the_changeset_it_was_said_for_only() {
+    let api = Api::over(repo());
+    for (who, session) in [("bob", "b-1"), ("alice", "a-1")] {
+        let req = serde_json::json!({ "session": session, "title": who, "task_key": "L-12" });
+        api.declare(who, req).await;
+    }
+    let headers = [("content-type", "application/octet-stream")];
+    let mut stopped = Vec::new();
+    for message in ["one", "one", "two"] {
+        let (_, _, body) = flagged("src/token.rs", message, true);
+        let r = api
+            .submit("bob", &headers, body)
+            .await
+            .ok::<SubmitResponse>();
+        stopped.push(r.stopped);
+    }
+    assert_eq!(stopped, [true, true, false]);
+}
+
+/// A duplicate the session heard of when it declared its task does not stop
+/// its submit: it went on knowing of it.
+#[tokio::test]
+async fn a_duplicate_heard_of_before_does_not_stop_a_submit() {
+    let api = Api::over(repo());
+    for (who, session) in [("alice", "a-1"), ("bob", "b-1")] {
+        let req = serde_json::json!({ "session": session, "title": who, "task_key": "L-12" });
+        api.declare(who, req).await;
+    }
+    let headers = [("content-type", "application/octet-stream")];
+    let (id, _, body) = flagged("src/token.rs", "x", true);
+    let r = api
+        .submit("bob", &headers, body)
+        .await
+        .ok::<SubmitResponse>();
+    let land = r.land.map(|l| l.answer);
+    assert!(
+        !r.stopped && matches!(land, Some(LandResponse::Landed { landed, .. }) if landed == id),
+        "{land:?}"
+    );
 }

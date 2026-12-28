@@ -539,6 +539,29 @@ impl LandForward<Relayed> for HttpForward {
             Err(e) => Forwarded::failed("reset", e.to_string()),
         }
     }
+
+    /// A refusal for load, or a 429 of the holder's own request limits,
+    /// answered as this server answers its own ([`Error::Unanswered`]).
+    fn after_unanswered(&self, answer: Relayed) -> Relayed {
+        let refused = answer
+            .headers
+            .iter()
+            .any(|(k, _)| k == leep_core::api::REFUSED_HEADER);
+        if !refused && answer.status != StatusCode::TOO_MANY_REQUESTS {
+            return answer;
+        }
+        let body = ErrorResponse::new(leep_core::api::UNANSWERED_FORWARD)
+            .with_code(leep_core::api::error_code::UNAVAILABLE);
+        Relayed {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            headers: answer
+                .headers
+                .into_iter()
+                .filter(|(k, _)| k != leep_core::api::REFUSED_HEADER)
+                .collect(),
+            body: serde_json::to_vec(&body).unwrap_or_default().into(),
+        }
+    }
 }
 
 /// Metric label for a forward that got no answer.
@@ -674,6 +697,59 @@ mod tests {
         assert_eq!(h[leep_core::api::REFUSED_HEADER], "admission");
         assert_eq!(h[header::CONTENT_TYPE], "application/json");
         assert!(h.get("x-holder-only").is_none());
+    }
+
+    /// After a forward that got no answer, a refusal for load keeps its
+    /// wait and loses its promise that nothing was done, whichever server
+    /// words it. Other answers are the land's own and stay as they came.
+    #[tokio::test]
+    async fn a_refusal_after_an_unanswered_forward_promises_nothing() {
+        let coord = Coordination::new(PeerPolicy::default(), "sender".into()).unwrap();
+        let forward = HttpForward::new(coord, &HeaderMap::new(), Bytes::from_static(b"{}"));
+        let refused = HeaderName::from_static(leep_core::api::REFUSED_HEADER);
+        let relayed = |status, refusal: bool| {
+            let mut headers = vec![
+                (
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/json"),
+                ),
+                (header::RETRY_AFTER, HeaderValue::from_static("7")),
+            ];
+            if refusal {
+                headers.push((refused.clone(), HeaderValue::from_static("admission")));
+            }
+            Relayed {
+                status,
+                headers,
+                body: Bytes::from_static(br#"{"error":"nothing was done"}"#),
+            }
+        };
+        let own = crate::ApiError::from(leep_core::Error::Unanswered {
+            retry_after_ms: 6_100,
+        });
+        for resp in [
+            forward
+                .after_unanswered(relayed(StatusCode::SERVICE_UNAVAILABLE, true))
+                .into_response(),
+            forward
+                .after_unanswered(relayed(StatusCode::TOO_MANY_REQUESTS, false))
+                .into_response(),
+            own.into_response(),
+        ] {
+            assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(resp.headers()[header::RETRY_AFTER], "7");
+            assert_eq!(resp.headers()[header::CONTENT_TYPE], "application/json");
+            assert!(resp.headers().get(&refused).is_none());
+            let body = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+            let e: ErrorResponse = serde_json::from_slice(&body).unwrap();
+            assert_eq!(e.code.as_deref(), Some("unavailable"));
+            assert_eq!(e.error, leep_core::api::UNANSWERED_FORWARD);
+        }
+        for status in [StatusCode::CONFLICT, StatusCode::SERVICE_UNAVAILABLE] {
+            let resp = forward.after_unanswered(relayed(status, false));
+            assert_eq!(resp.status, status);
+            assert_eq!(&resp.body[..], br#"{"error":"nothing was done"}"#);
+        }
     }
 
     fn policy(prefixes: &[&str], cidrs: &[&str], plain: bool) -> PeerPolicy {

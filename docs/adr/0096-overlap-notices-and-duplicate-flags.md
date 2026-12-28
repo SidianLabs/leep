@@ -571,7 +571,9 @@ sessions were listed in the pack too and did not stop it either.
   (`leep-mcp` does). The answer then carries every notice that stops a
   land of the request's own files, said before or not; what was said is
   still remembered for every other answer. A possible duplicate (which
-  stops whatever the files) is not repeated: it stops once.
+  stops whatever the files) is not repeated: it stops once. (Since ADR 0150
+  it is said again to a create of the same changeset, so that a repeat does
+  not lose its stop.)
 - A possible duplicate that also works on one of my files at `same_file`
   or `claimed` is two notices, in answers and in a context pack's
   `in_flight`, not one: the duplicate row says nothing about the file.

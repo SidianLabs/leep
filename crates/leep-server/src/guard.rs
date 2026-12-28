@@ -3,7 +3,8 @@
 //!
 //! - A body must declare its type: `application/json` on `POST`,
 //!   `application/octet-stream` on `PUT` (blob uploads) and on
-//!   `POST /v1/blobs/upload` (batches of blobs, ADR 0134), else 415. A request
+//!   `POST /v1/blobs/upload` (batches of blobs, ADR 0134) and `POST
+//!   /v1/submit` (ADR 0150), else 415. A request
 //!   with no `Content-Type` at all is accepted when it carries an
 //!   `Authorization` header, so clients built before this check, which sent
 //!   blob uploads without one, keep working against servers with tokens.
@@ -53,7 +54,9 @@ fn normalize(host: &str) -> String {
 /// declare, if the method takes one.
 fn wanted_type(method: &Method, route: &str) -> Option<&'static str> {
     match *method {
-        Method::POST if route == "/v1/blobs/upload" => Some("application/octet-stream"),
+        Method::POST if matches!(route, "/v1/blobs/upload" | "/v1/submit") => {
+            Some("application/octet-stream")
+        }
         Method::POST => Some("application/json"),
         Method::PUT => Some("application/octet-stream"),
         _ => None,
@@ -156,6 +159,7 @@ mod tests {
         let octets = Some("application/octet-stream");
         assert_eq!(wanted_type(&Method::PUT, "/v1/blobs/{hash}"), octets);
         assert_eq!(wanted_type(&Method::POST, "/v1/blobs/upload"), octets);
+        assert_eq!(wanted_type(&Method::POST, "/v1/submit"), octets);
         let json = Some("application/json");
         assert_eq!(wanted_type(&Method::POST, "/v1/blobs/batch"), json);
         assert_eq!(wanted_type(&Method::GET, "/v1/blobs/upload"), None);

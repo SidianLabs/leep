@@ -189,7 +189,8 @@ pub enum Delivery {
     /// or the error was not a request's.
     #[default]
     Unknown,
-    /// No connection was made: the request was never sent.
+    /// No connection was made, or this client refused or could not build the
+    /// request: it was never sent.
     NotSent,
     /// An answer came but could not be read whole (cut inside its body, or
     /// not what was asked for): the server may have done the work.
@@ -223,6 +224,8 @@ struct Origin {
     refused: Option<String>,
     /// The HTTP status of the answer.
     status: Option<u16>,
+    /// What a failed `POST /v1/submit` stored before it failed (ADR 0150).
+    submitted: Option<Box<leep_core::api::SubmitStored>>,
     /// The kinds of credentials held back from this server
     /// ([`crate::credentials`]), for `--json`.
     held_back: Vec<String>,
@@ -326,6 +329,18 @@ impl CliError {
     /// from servers older than the field; the message still says it.
     pub fn land_refusal(&self) -> Option<&leep_core::api::LandRefusal> {
         self.origin.as_ref()?.land.as_deref()
+    }
+
+    pub fn with_submitted(mut self, s: Option<Box<leep_core::api::SubmitStored>>) -> Self {
+        if let Some(s) = s {
+            self.origin_mut().submitted = Some(s);
+        }
+        self
+    }
+
+    /// For a submit that failed part way (ADR 0150): what it stored.
+    pub fn submitted(&self) -> Option<&leep_core::api::SubmitStored> {
+        self.origin.as_ref()?.submitted.as_deref()
     }
 
     pub fn with_refused(mut self, refused: Option<String>) -> Self {

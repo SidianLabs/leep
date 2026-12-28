@@ -10,6 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use leep_core::changeset::EXTRA_SNAPSHOT;
 use leep_core::{Changeset, ChangesetId, FileChange, Hash, RepoPath};
 
+use crate::client::Submitted;
 use crate::commands::Ctx;
 use crate::error::{CliError, ErrorKind, Result};
 use crate::identity;
@@ -47,9 +48,48 @@ pub fn author(ctx: &Ctx, flag: Option<&str>) -> Result<String> {
         .unwrap_or_else(|| "unknown".into()))
 }
 
+type Changes = BTreeMap<RepoPath, FileChange>;
+
+/// The missing files of a small change, not sent yet.
+type Held = BTreeMap<Hash, Vec<u8>>;
+
 /// The changes `st` describes, relative to the base, with their blobs
 /// uploaded. Conflicted entries are skipped: callers refuse those first.
 pub fn upload_changes(ctx: &Ctx, st: &Status) -> Result<BTreeMap<RepoPath, FileChange>> {
+    let (changes, _) = upload_or_hold(ctx, st, false)?;
+    Ok(changes)
+}
+
+/// [`upload_changes`], but the missing files of a small change are not sent:
+/// they are answered, for [`create_with`] to send with the changeset
+/// (ADR 0150).
+pub fn hold_small_changes(ctx: &Ctx, st: &Status) -> Result<(Changes, Held)> {
+    upload_or_hold(ctx, st, true)
+}
+
+/// Store `cs` with the files [`hold_small_changes`] held back. A 429 is
+/// waited out as for the uploads this replaces ([`Width::send`]).
+pub fn create_with(ctx: &Ctx, cs: &Changeset, held: Held) -> Result<ChangesetId> {
+    if !held.is_empty() {
+        let width = Width::new(1);
+        let sent = width.send(|| ctx.client.submit(cs, &held, None, None))?;
+        if let Submitted::Stored { id, .. } = sent {
+            return Ok(id);
+        }
+        // The cache has them all, small enough to batch.
+        let blobs: Vec<(Hash, usize)> = held.iter().map(|(h, d)| (*h, d.len())).collect();
+        if blobs.len() >= 2 && batches_wanted(ctx) {
+            upload_batched(ctx, &blobs, &Width::new(upload_jobs()))?;
+        } else {
+            for (hash, data) in held {
+                width.send(|| ctx.client.put_blob(&hash, data.clone()))?;
+            }
+        }
+    }
+    ctx.client.create_changeset(cs)
+}
+
+fn upload_or_hold(ctx: &Ctx, st: &Status, hold: bool) -> Result<(Changes, Held)> {
     let mut changes = BTreeMap::new();
     // hash -> repo path, to re-read bytes for upload.
     let mut sources: BTreeMap<Hash, String> = BTreeMap::new();
@@ -80,6 +120,17 @@ pub fn upload_changes(ctx: &Ctx, st: &Status) -> Result<BTreeMap<RepoPath, FileC
     } else {
         ctx.client.missing_blobs(hashes)?.into_iter().collect()
     };
+    let hold = hold && !missing.is_empty() && {
+        let mut sizes = BTreeMap::new();
+        for c in changes.values() {
+            if let FileChange::Modify { content, size, .. } = c {
+                sizes.insert(*content, *size);
+            }
+        }
+        let bytes = missing.iter().filter_map(|h| sizes.get(h)).sum();
+        ctx.client.submits(missing.len(), bytes)
+    };
+    let held: Mutex<Held> = Mutex::default();
     let work: Vec<(&Hash, &String)> = sources.iter().collect();
     let jobs = upload_jobs();
     let width = Width::new(jobs);
@@ -100,7 +151,9 @@ pub fn upload_changes(ctx: &Ctx, st: &Status) -> Result<BTreeMap<RepoPath, FileC
             )));
         }
         ctx.cache.put(hash, &data)?;
-        if missing.contains(hash) && batching && data.len() <= BATCH_BLOB_MAX {
+        if hold && missing.contains(hash) {
+            held.lock().unwrap().insert(*hash, data);
+        } else if missing.contains(hash) && batching && data.len() <= BATCH_BLOB_MAX {
             batched.lock().unwrap().push((*hash, data.len()));
         } else if missing.contains(hash) {
             // Sent again after a 429 from the copy just cached.
@@ -123,7 +176,7 @@ pub fn upload_changes(ctx: &Ctx, st: &Status) -> Result<BTreeMap<RepoPath, FileC
         batched.sort_unstable();
         upload_batched(ctx, &batched, &width)?;
     }
-    Ok(changes)
+    Ok((changes, held.into_inner().unwrap()))
 }
 
 /// Blobs up to this size are sent in batches; a larger one goes alone.

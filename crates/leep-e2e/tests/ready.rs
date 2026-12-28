@@ -12,7 +12,7 @@ fn check_ready(server: &Server) {
     assert_eq!(status, 200, "{body}\nlog:\n{}", server.log_text());
     assert_eq!(
         body.trim(),
-        r#"{"status":"ready","features":["land-id","indexing-retry","changeset-rescue","land-clean-blobs","blob-batch","blob-upload-batch","landed-copies","review-overlaps","land-check","review-requests-me","version-headers","line-log","review-refs","conflict-renames","blob-batch-zstd","land-check-conflicts-first"]}"#
+        r#"{"status":"ready","features":["land-id","indexing-retry","changeset-rescue","land-clean-blobs","blob-batch","blob-upload-batch","landed-copies","review-overlaps","land-check","review-requests-me","version-headers","line-log","review-refs","conflict-renames","blob-batch-zstd","land-check-conflicts-first","submit"]}"#
     );
     // Liveness is unchanged.
     let (status, _, body) = http_get(server.addr, "/v1/health", None);

@@ -58,6 +58,7 @@ Moving refs, landing, merging and rebasing, and the checks that gate a land.
 | POST | `/v1/landed-copies` | [`LandedCopiesRequest`](#landedcopiesrequest) | [`LandedCopiesResponse`](#landedcopiesresponse) (for each changeset, the server's rebased copy of it that `onto`'s history already holds, found as a land finds one; needs a write token, like `/v1/rebase`; at most `1024` changesets, else 400; 404 if `onto` or an asked changeset is unknown; 400 when a copy's chain of copies is too long to follow and 500 when a row on it is damaged, as for a land; advertised as `landed-copies`; ADR 0135) |
 | POST | `/v1/land` | [`LandRequest`](#landrequest) | [`LandResponse`](#landresponse), sent as [`LandAnswer`](#landanswer) with `notices` beside it (ADR 0096; on a `review/` ref also `review_ref` notices, with or without a session, ADR 0140), and `moved` and `skipped` from servers that report them (ADR 0135) (`create: false` refuses to create a missing `target_ref` with 404; absent creates it, as before; ADR 0036. `land_id` makes retries idempotent at any age; ADR 0057) |
 | POST | `/v1/land/check` | [`LandCheckRequest`](#landcheckrequest) | [`LandAnswer`](#landanswer): what a land of the same request onto the ref's head now would answer, landing, storing and moving nothing (ADR 0060 section 3). `attempts` is 0; a move names the copy the land would make, which is not stored, and a conflict's `clean` names merged text no store holds. `moved` and `skipped` as for a land; never `notices`. The same refusals as a land (scopes, policy, tag, `green/`, missing ref, reused land id); needs a write token and is the `land_check` read class (503 when full). With `squash`, the changeset to check is the squash in the body, not stored (ADR 0129). Advertised as `land-check`. With `conflicts_first`, on a server advertising `land-check-conflicts-first`: a land refused for review whose first blocker is a path waiting for an approval, that would also conflict, answers 200 with the conflicts and `refused`, the plain check's code and words; any other answer is as without it (ADR 0060, amendment of 2026-12-27) |
+| POST | `/v1/submit` | a small change in one `application/octet-stream` body, framed as docs/FORMATS.md, "Submit", says: its changeset as `POST /v1/changesets` takes it, its [`SubmitLand`](#submitland) (or none, to store the change and land nothing), and its files as `POST /v1/blobs/upload` takes them, each named by the changeset; at most `1048576` in all (and `--max-blob-bytes`, `--max-json-body-bytes`) | [`SubmitResponse`](#submitresponse): what the three requests would have answered, run one after the other: the files are durable before the changeset is stored, and the changeset before the ref moves. A refusal has the status, code and headers of the request it stands for, with a [`SubmitStored`](#submitstored) as `submitted` beside the error when the create or the land refused or failed, so a retry need not send that again; without `submitted` some of it may be stored all the same (the 408 of the one request timeout over all three, an upload that failed part of the way, a land whose answer the server could not read). A land should name a `land_id`: sent again without one, a land that went through is known only while it is near the ref's head (ADR 0021, 0057). The ref scope is checked before anything is stored. 413 if the body is over the cap; needs a write token and counts as three writes against its rate; advertised as `submit` (ADR 0150) |
 | POST | `/v1/refs/{name}/rebase-onto` | [`RebaseOntoRequest`](#rebaseontorequest) | [`RebaseOntoResponse`](#rebaseontoresponse) (replays the ref's first-parent stack above `expected_base` onto `onto` and moves the ref once, ordered with lands; 409 if the merge base of the head and `onto` is not `expected_base`; 422 `not_forward` on a `--protect-ref` ref; needs a write token; ADR 0062) |
 
 ### Review
@@ -2411,8 +2412,9 @@ pub struct NoticeText {
 `Leep-Session`, each said once (ADR 0096). On any request, the header
 `Leep-Notice-Stops: all` adds every notice that stops a land of the
 request's own files (a create's changed files), said before or not: for
-a client that decides a land on them, as `leep-mcp` does. Servers that
-do not know it ignore it.
+a client that decides a land on them, as `leep-mcp` does. A duplicate,
+which stops whatever the files, is said once, and again for the
+changeset it was said for. Servers that do not know it ignore it.
 
 ```rust
 pub struct NoticesResponse {
@@ -3501,6 +3503,73 @@ pub struct SpawnAgentResponse {
     pub token: String,
     /// Root first, the new identity last.
     pub lineage: Vec<String>,
+}
+```
+
+### SubmitLand
+
+The land of a `POST /v1/submit` (ADR 0150): the [`LandRequest`](#landrequest) whose
+`changeset` is the body's, else 400 with nothing stored.
+
+```rust
+pub struct SubmitLand {
+    #[serde(flatten)]
+    pub land: LandRequest,
+    /// Store the change but do not land it when a notice of its create
+    /// stops a land of its files ([`Notice::stops_land`]): what a client
+    /// that reads the create's answer before it lands does (ADR 0096). The
+    /// server looks for those notices whatever `Leep-Notices` and
+    /// `Leep-Notice-Stops` say, and the same request sent again is stopped
+    /// again, unless its `land_id` has landed by then: it is answered with
+    /// that land. If that cannot be looked up, a repeat whose land went
+    /// through can be told `stopped`: like every stop, that speaks for this
+    /// request only. To land all the same, send it without this. As best effort
+    /// as notices are: a server that keeps no sessions, a changeset without
+    /// `agent.session` or a slow coordination store stops nothing. A
+    /// duplicate the session has heard of already (in the answer to its
+    /// declaration or to a land, a read of its notices, an earlier create of
+    /// another changeset) does not stop a later submit, and none does once
+    /// the session that declared the task has landed other work, which ends
+    /// it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub stop_on_notices: bool,
+}
+```
+
+### SubmitResponse
+
+Answer of `POST /v1/submit` (ADR 0150).
+
+```rust
+pub struct SubmitResponse {
+    #[serde(flatten)]
+    pub stored: SubmitStored,
+    /// Not landed, because of a notice ([`SubmitLand::stop_on_notices`]).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub stopped: bool,
+    /// The land's own answer, conflicts included; absent when the body had
+    /// no land or it was stopped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub land: Option<LandAnswer>,
+}
+```
+
+### SubmitStored
+
+What a `POST /v1/submit` stored: beside its answer, and as `submitted`
+in the error body of one whose create or land refused or failed. An
+error without it does not say that nothing was stored.
+
+```rust
+pub struct SubmitStored {
+    /// Files of the body, every one now stored and claimed.
+    pub files: u32,
+    /// The changeset, once stored: from here on only the land is left.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changeset: Option<ChangesetId>,
+    /// The create's notices ([`CreateChangesetResponse::notices`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notices: Vec<Notice>,
 }
 ```
 

@@ -15,7 +15,7 @@ mod squash;
 mod work;
 
 pub use commit::{request_land_id, ReportLimits};
-pub(crate) use commit::{AwaitingReview, StoppedLands};
+pub(crate) use commit::{AwaitingReview, StoppedLands, Unanswered};
 pub use read::REASONS_NOTE;
 pub(crate) use resolve::Conflicts;
 pub use session::UNTRUSTED_NOTE;

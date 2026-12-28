@@ -263,6 +263,18 @@ pub struct Data {
     /// /v1/blobs/upload` (ADR 0134). Off, the route answers a bare 404, as
     /// an older server behind a proxy would.
     pub upload_batch: bool,
+    /// Advertise `submit` and take `POST /v1/submit` without a land
+    /// (ADR 0150); clients learn of it with `feature_headers`.
+    pub submit: bool,
+    /// Answer this many more submits 429, storing nothing.
+    pub submit_limited: usize,
+    /// Answer every submit with this status and a plain-text body, like a
+    /// proxy that does not let the path through.
+    pub submit_refuse: Option<u16>,
+    /// Submits received, refused ones included.
+    pub submits: usize,
+    /// Answer this many more `PUT /v1/blobs/{hash}` 429, storing nothing.
+    pub puts_limited: usize,
     /// Answer every batch upload with this status and a plain-text body,
     /// like a proxy that refuses the path or the size.
     pub upload_refuse: Option<u16>,
@@ -715,7 +727,8 @@ impl Mock {
             .route("/v1/ready", get(ready))
             .route("/v1/whoami", get(whoami))
             .route("/v1/blobs/batch", post(blob_batch))
-            .route("/v1/blobs/upload", post(blob_upload));
+            .route("/v1/blobs/upload", post(blob_upload))
+            .route("/v1/submit", post(submit));
         let router = router
             .layer(axum::middleware::from_fn_with_state(
                 data.clone(),
@@ -892,6 +905,10 @@ async fn put_blob(
         return Err(err(StatusCode::from_u16(status).unwrap(), "refused"));
     }
     let mut d = s.lock().unwrap();
+    if d.puts_limited > 0 {
+        d.puts_limited -= 1;
+        return Err(err(StatusCode::TOO_MANY_REQUESTS, "over the rate"));
+    }
     if d.fail_puts_after.is_some_and(|n| d.puts.len() >= n) {
         return Err(err(StatusCode::INTERNAL_SERVER_ERROR, "blob store failed"));
     }
@@ -3077,6 +3094,9 @@ fn features_of(d: &Data) -> Vec<String> {
     if d.upload_batch {
         features.push(FEATURE_BLOB_UPLOAD_BATCH.to_string());
     }
+    if d.submit {
+        features.push(leep_core::api::FEATURE_SUBMIT.to_string());
+    }
     if d.land_ids {
         features.push(FEATURE_LAND_ID.to_string());
     }
@@ -3169,6 +3189,37 @@ async fn blob_batch(
         }
     }
     Ok(out.finish())
+}
+
+/// `POST /v1/submit` of a change stored and not landed.
+async fn submit(State(s): State<Shared>, body: Bytes) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let mut d = s.lock().unwrap();
+    d.submits += 1;
+    if !d.submit {
+        return (StatusCode::NOT_FOUND, "Not Found").into_response();
+    }
+    if let Some(code) = d.submit_refuse {
+        return (StatusCode::from_u16(code).unwrap(), "refused by proxy").into_response();
+    }
+    if d.submit_limited > 0 {
+        d.submit_limited -= 1;
+        return err(StatusCode::TOO_MANY_REQUESTS, "over the rate").into_response();
+    }
+    let parts = leep_core::submit::decode(&body).unwrap();
+    assert!(parts.land.is_none(), "leep commit does not land");
+    let files = leep_core::blob_batch::decode_upload(parts.files, MAX_BLOB_UPLOAD_BATCH).unwrap();
+    let count = files.len() as u32;
+    for (h, data) in files {
+        d.blobs.insert(h, data.to_vec());
+    }
+    let id = d.insert(serde_json::from_slice(parts.changeset).unwrap());
+    Json(leep_core::api::SubmitStored {
+        files: count,
+        changeset: Some(id),
+        notices: vec![],
+    })
+    .into_response()
 }
 
 /// `POST /v1/blobs/upload`: every blob's hash checked before any is kept,

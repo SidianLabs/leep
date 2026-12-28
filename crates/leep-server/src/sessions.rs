@@ -21,7 +21,7 @@ use std::time::Duration;
 
 use axum::body::Bytes;
 use axum::extract::{Path, Query, Request, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -29,7 +29,7 @@ use leep_core::api::{
     error_code, DeclareSessionRequest, LandAnswer, LandResponse, Notice, NoticesResponse,
     OverlapsResponse, NOTICES_HEADER, NOTICE_STOPS_HEADER, SESSION_HEADER, TARGET_REF_HEADER,
 };
-use leep_core::coord::{SessionFilter, SessionState};
+use leep_core::coord::{NoticeLevel, SessionFilter, SessionState};
 use leep_core::store::unix_now;
 use leep_core::{ChangesetId, Error};
 use leep_derive::addressed;
@@ -89,6 +89,16 @@ fn ask(headers: &HeaderMap) -> Option<NoticeAsk> {
         .is_some_and(|v| v.trim() == "all");
     ask_from_header(headers.get(NOTICES_HEADER).and_then(|v| v.to_str().ok()))
         .map(|a| NoticeAsk { stops, ..a })
+}
+
+/// `headers`, asking for every notice that stops a land of the request's
+/// files, whatever they asked for: a submit's `stop_on_notices` is decided
+/// by the server (ADR 0150), so it must not depend on them.
+pub(crate) fn asking_for_stops(mut headers: HeaderMap) -> HeaderMap {
+    let min = ask(&headers).map_or(NoticeLevel::SameFile, |a| a.min.min(NoticeLevel::SameFile));
+    headers.insert(NOTICES_HEADER, HeaderValue::from_static(min.as_str()));
+    headers.insert(NOTICE_STOPS_HEADER, HeaderValue::from_static("all"));
+    headers
 }
 
 /// The caller's agent session key (`Leep-Session`), if any.
@@ -421,7 +431,11 @@ pub(crate) async fn after_create(
     };
     match (session, ask(headers)) {
         (Some(s), Some(ask)) => {
-            let ask = NoticeAsk { focus, ..ask };
+            let ask = NoticeAsk {
+                focus,
+                changeset: Some(id),
+                ..ask
+            };
             repo.notices_for_session(&s, &ask).await
         }
         _ => Vec::new(),

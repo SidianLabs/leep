@@ -1,0 +1,35 @@
+# Unit tests of the rules, for `promtool test rules` (scripts/check-runbooks.sh
+# runs them when promtool is on the PATH).
+rule_files:
+  - leep-alerts.yml
+evaluation_interval: 1m
+tests:
+  # A submit whose land failed in the store pages, like a land.
+  - interval: 1m
+    input_series:
+      - series: 'leep_http_requests_total{method="POST",route="/v1/submit",status="500"}'
+        values: "0x10 1+0x20"
+      - series: 'leep_request_body_refused_total{reason="budget",class="submit"}'
+        values: "0x30"
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: LeepLandErrors
+        exp_alerts:
+          - exp_labels: {severity: page}
+            exp_annotations:
+              summary: "A land failed with a server error (5xx): a store failed while landing. Refused lands do not count."
+              runbook_url: https://git.example.com/leep/blob/main/docs/RUNBOOKS.md#leeplanderrors
+  # Submits refused because the body budget was spent do not: nothing was done,
+  # and LeepBodyBudgetExhausted reports them. Neither while the count grows, nor
+  # when their first 503 makes the series.
+  - interval: 1m
+    input_series:
+      - series: 'leep_http_requests_total{method="POST",route="/v1/submit",status="503"}'
+        values: "_x10 3+2x20"
+      - series: 'leep_request_body_refused_total{reason="budget",class="submit"}'
+        values: "0x10 3+2x20"
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: LeepLandErrors
+      - eval_time: 28m
+        alertname: LeepLandErrors

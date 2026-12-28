@@ -520,7 +520,40 @@ review refs are refused by name, as `ref` or `target_ref`.
 revision the agent read the files from (default: head of `target_ref`, which
 defaults to `main`). The tool uploads missing blobs, creates one changeset
 with `agent.*` provenance, and lands it. If `main` moved and the edits do not
-overlap, the server rebases automatically (`rebased: true`).
+overlap, the server rebases automatically (`rebased: true`). To a server
+that lists the `submit` feature, a change of at most 256 KiB goes as one
+request (ADR 0150); the results, the pre-flight check and what to do after an
+error are the same. When the answer to that request is lost, the call goes on
+with separate requests under the same land id, and never says that nothing
+landed while the first may have: an error then says that the land may have
+applied and how to finish it: with a `request_id`, by the same call again,
+which lands its changes once or answers `already_landed` with the paths that
+differ. It names a changeset, with its `target_ref`, only when that holds this
+call's own changes, not those of an earlier call of the request. That holds for every land
+without a final answer (a 409 is not one: it speaks for one attempt only; nor
+is any answer from a gateway, a login page included, which can come after it
+passed the land on: the error says what the gateway answered), and
+for later calls that finish it, until one learns what became of it. A call
+with that `changeset` goes on under the land id of the request that made it,
+and lands it on the ref that request named unless it names one.
+
+This memory of unanswered lands lasts only while the MCP server runs (the
+last 256; of the last 1,024 `request_id`s, the changeset made for each; and of
+the last 1,024 unfinished lands without one, the land id). A land without a
+`request_id` whose id was forgotten gets a new one: the server then knows
+that it went through only while it is near the ref's head. Once an entry is
+dropped, no call says any more that its land may have happened.
+After a restart an error can again say that nothing was done although an
+earlier try landed, so give every call a `request_id`: its land id is the same
+in every process, and the server lands it at most once. Before a call with a
+`request_id` is stopped by a notice, that land id is looked up in the ref's
+log (the newest 10,000 moves when this process sent no land under it, else
+back to when it did, at most 100,000), so a repeat whose first try landed is answered with it
+and not stopped with "nothing was landed". If the log cannot be read, the stop
+says that this is not known (`may_have_landed: true`). Without a `request_id`
+a call made again after a restart is a new land: first look for its message in
+the ref's history (`leep_log` with `rev` set to the ref and `fresh: true`;
+`leep_reflog` shows a land's ids, not its message).
 
 **Notices addressed to the agent** (ADR 0096 amendment, "Notices
 addressed to you"). The same asks bring, under "Notices for you, and about
@@ -554,7 +587,10 @@ A stopped call has created the changeset but not landed it. Unlike a
 conflict report (`isError: true`, below), its result is not an error
 (`isError: false`; nothing failed and nothing needs fixing first), starts `NOT LANDED: stopped before landing`, and carries
 `{status: "stopped", landed: false, changeset, target_ref, files_changed,
-stopped_by: [Notice], guidance}`; the text lists every notice that stopped
+stopped_by: [Notice], guidance}` (`landed: null` and `may_have_landed: true`,
+and text that starts `STOPPED`, if an earlier try of the same call lost its
+answer and may still land, or may have landed if the ref's log could not be
+read); the text lists every notice that stopped
 it under "Notices about other agents' work near yours that stopped this
 land", with other agents' words in the usual fence, and the other notices
 end the result as usual. The guidance says how to go on: land it as it
@@ -793,10 +829,21 @@ before answering, and its `clean` changes are used as they are.
 
 Conflicts are remembered in the MCP server process only (the last 64, one
 per request). If it restarted, `leep_resolve_and_land` fails with an error
-saying so and nothing lands: call `leep_commit_and_land` again with `base`
-set to `onto` and every file the change touches, the resolved content for
-the conflicting paths and the clean paths' content as they should end up,
-keeping the `request_id`.
+saying so and that call lands nothing. An earlier call for the conflict whose
+answer was lost may have landed: look for its message in the ref's history
+(`leep_log` with `rev` set to the ref and `fresh: true`), until 10 minutes
+after it was sent (a server gives up on a land after 5, unless
+`--request-timeout` says otherwise). If it is not there, call
+`leep_commit_and_land` again with `base` set to `onto` and every file the
+change touches, the resolved content for the conflicting paths and the clean
+paths' content as they should end up, keeping the `request_id`.
+
+A resolution that leaves every path as the ref has it lands nothing
+(`status: "unchanged"`) and finishes the conflict. When an earlier call sent
+another resolution of it and got no answer, the tool looks for that land first:
+if it landed, the answer is `already_landed` with its changeset; while it still
+may, an error says so and the conflict stays. A call refused for its input
+says that it landed nothing itself, and that an earlier one may have.
 
 For a 20-file change (files of about 2.4 KB) with one conflicting file, the
 agent's second call is 2,465 bytes with `leep_resolve_and_land` against

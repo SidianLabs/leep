@@ -2,10 +2,11 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use leep_cli::client::new_land_id;
-use leep_cli::error::{CliError, ErrorKind};
+use leep_cli::client::{new_land_id, refused_unread, Submitted};
+use leep_cli::error::{CliError, Delivery, ErrorKind};
 use leep_core::api::{
-    error_code, Conflict, ConflictRename, FileInfo, LandRequest, LandResponse, Notice,
+    error_code, Conflict, ConflictRename, FileInfo, LandRequest, LandResponse, Notice, RefLogEntry,
+    SubmitLand,
 };
 use leep_core::changeset::{
     EXTRA_AGENT_MODEL, EXTRA_AGENT_PROMPT, EXTRA_AGENT_REQUEST_ID, EXTRA_AGENT_SESSION,
@@ -138,10 +139,17 @@ impl Report {
         })
     }
 }
-/// Ref log pages read, at most, to find which changeset a land id landed
-/// when the server's refusal does not name it.
+/// Ref log pages read, at most, to find a land id whose land this process
+/// did not send, so nothing says how far back it can be.
 const RECORD_SCAN_PAGES: usize = 10;
+/// The same for one it sent, where the search stops at the time of the send:
+/// only a very busy ref, asked long after, has more.
+const SENT_SCAN_PAGES: usize = 100;
 const RECORD_SCAN_PAGE: usize = 1000;
+/// How far the server's clock, which dates the log, may be behind this
+/// process's, in seconds. More only makes a land that is in the log read as
+/// one that may still come.
+const CLOCK_SLACK: i64 = 600;
 /// Text of a `land_id_reused` refusal from servers that send no code.
 const LAND_ID_REUSED_MARKER: &str = "; use a new land id";
 /// Changesets the pre-flight check stopped, remembered per MCP process;
@@ -164,6 +172,47 @@ pub(crate) struct Stopped {
     /// The notices that stopped it, said again when a call without
     /// `force` asks to land it.
     notices: Vec<Notice>,
+}
+
+/// A land that was sent, and no answer since says whether it happened.
+pub(crate) struct Unanswered {
+    target_ref: String,
+    create: bool,
+    /// The request its land id is derived from, if any.
+    request_id: Option<String>,
+    /// The changesets sent to land under the id, of which at most one
+    /// lands: one request can have been sent with other changes since.
+    changesets: Vec<ChangesetId>,
+    /// When this process first sent it, by its own clock: the ref's log
+    /// has it no earlier.
+    first_sent: i64,
+}
+
+/// What is known of a land sent under a land id before.
+pub(super) enum Earlier {
+    /// None was, or it was answered.
+    Answered,
+    /// The ref's log has it.
+    Landed(Box<RefLogEntry>),
+    Unknown(Unsure),
+}
+
+/// A land of one of `sent` may have happened, or may still. `sent` is empty
+/// for a request this process remembers no land of: one sent before a
+/// restart may have.
+pub(super) struct Unsure {
+    pub(super) sent: Vec<ChangesetId>,
+    /// The ref's log was read and does not have it.
+    pub(super) log_read: bool,
+}
+
+/// What a ref's log says of a land id.
+enum Logged {
+    Found(Box<RefLogEntry>),
+    /// Not in the part of the log that could have it.
+    Absent,
+    /// Not in the pages read, and the log goes on.
+    Unread,
 }
 
 #[derive(Default)]
@@ -416,9 +465,19 @@ impl Server {
                     None => st.find_id(id).cloned(),
                 }
             };
+            // So does one an unanswered land named, which it finishes.
             let (target_ref, create, request) = match stopped {
                 Some(s) => (s.target_ref, a.create_ref || s.create, s.request_id),
-                None => (target_ref, a.create_ref, None),
+                None => match (self.unanswered.lock().unwrap().values()).find(|u| {
+                    u.changesets.contains(&id) && named_ref.is_none_or(|r| r == u.target_ref)
+                }) {
+                    Some(u) => (
+                        u.target_ref.clone(),
+                        a.create_ref || u.create,
+                        u.request_id.clone(),
+                    ),
+                    None => (target_ref, a.create_ref, None),
+                },
             };
             return self.land_existing(id, &target_ref, create, request.as_deref(), a.force);
         }
@@ -432,7 +491,8 @@ impl Server {
                          request_id for a different request"
                     )));
                 }
-                if a.changes.is_empty() || self.same_changes(id, &a.changes)? {
+                let told = |e| self.told_request(e, &target_ref, Some(r.as_str()));
+                if a.changes.is_empty() || self.same_changes(id, &a.changes, told)? {
                     // Refused for review before: checked on the notices the
                     // server has now, as the same call without request_id is.
                     let refused = self
@@ -443,23 +503,14 @@ impl Server {
                         .cloned();
                     if let Some(key) = refused {
                         self.read_notices_now();
-                        if let Some(stop) = self.preflight(
+                        return self.check_and_land(
                             id,
                             &target_ref,
                             Some(&key),
                             a.force,
                             Some(r.as_str()),
                             a.create_ref,
-                            Lander::Commit,
-                        )? {
-                            return Ok(stop);
-                        }
-                        return self.land_and_report(
-                            id,
-                            &target_ref,
-                            a.create_ref,
                             key.changes.len(),
-                            Some(r.as_str()),
                             None,
                             WayOn::Commit,
                         );
@@ -506,20 +557,19 @@ impl Server {
         // (`refusal_key`): the changes as given, before kinds are inherited.
         let given = changes.clone();
         let based = a.base.as_deref().is_some_and(|b| !b.trim().is_empty());
+        let told = |e| self.told_request(e, &target_ref, request_id.as_deref());
         let parent: Option<ChangesetId> = match a.base.as_deref().filter(|b| !b.trim().is_empty()) {
             Some(b) => Some(self.resolve_rev(Some(b))?),
             // An absent target ref is an empty repository: this becomes a root.
-            None => self.client.get_ref(&target_ref)?.target,
+            None => self.client.get_ref(&target_ref).map_err(told)?.target,
         };
         for path in inherit_kind {
-            if let Some(kind) = self.existing_kind(parent, &path)? {
+            if let Some(kind) = self.existing_kind(parent, &path).map_err(told)? {
                 if let Some(FileChange::Modify { kind: k, .. }) = changes.get_mut(&path) {
                     *k = kind;
                 }
             }
         }
-        self.upload(blobs)?;
-
         let mut extra = BTreeMap::new();
         for (k, arg, default) in [
             (EXTRA_AGENT_MODEL, None, &self.cfg.agent_model),
@@ -547,7 +597,42 @@ impl Server {
             extra,
         };
         let key = refusal_key(&cs, given, based);
-        let (created, made) = self.create_or_reuse(&cs, &key, &target_ref, true)?;
+        let onecall = self.submit(
+            &cs,
+            &key,
+            &blobs,
+            &target_ref,
+            a.create_ref,
+            request_id.as_deref(),
+            a.force,
+        )?;
+        let (created, made, first) = match onecall {
+            OneCall::Stored { id, first } => (id, true, first),
+            OneCall::Separately => {
+                let stored = self
+                    .upload(blobs)
+                    .and_then(|()| self.create_or_reuse(&cs, &key, &target_ref, true));
+                match stored {
+                    Ok((id, made)) => (id, made, None),
+                    Err(e) => {
+                        // The changeset of a submit that got no answer may
+                        // be stored, now or later: a repeat of the request
+                        // lands that one, once the server has it. Never one
+                        // of an earlier call, whose changes may be others.
+                        let id = cs.id();
+                        let sent = self.unanswered_land(id, &target_ref, request_id.as_deref());
+                        if let (Some(r), Some(true)) = (&request_id, sent.map(|s| s.contains(&id)))
+                        {
+                            self.requests
+                                .lock()
+                                .unwrap()
+                                .insert(r.clone(), (id, target_ref.clone()));
+                        }
+                        return Err(self.told(e, id, &target_ref, request_id.as_deref()));
+                    }
+                }
+            }
+        };
         if let Some(r) = &request_id {
             self.requests
                 .lock()
@@ -555,31 +640,341 @@ impl Server {
                 .insert(r.clone(), (created, target_ref.clone()));
         }
         let files = cs.changes.len();
-        if let Some(stop) = self.preflight(
+        if first.is_some() {
+            return self.report_land(
+                created,
+                &target_ref,
+                a.create_ref,
+                files,
+                request_id.as_deref(),
+                Some(&key),
+                first,
+                WayOn::Commit,
+            );
+        }
+        self.check_and_land(
             created,
             &target_ref,
             made.then_some(&cs),
             a.force,
             request_id.as_deref(),
             a.create_ref,
-            Lander::Commit,
-        )? {
-            return Ok(stop);
-        }
-        self.land_and_report(
-            created,
-            &target_ref,
-            a.create_ref,
             files,
-            request_id.as_deref(),
             Some(&key),
             WayOn::Commit,
         )
     }
 
+    /// The pre-flight check, then the land. A land sent before and not
+    /// answered was checked before it landed, so once the ref's log has it,
+    /// no notice since then can stop it and it is reported as it is; while
+    /// the log does not, it may still come. `key` is what
+    /// [`land_and_report`](Self::land_and_report) takes as `made`.
+    #[allow(clippy::too_many_arguments)]
+    fn check_and_land(
+        &self,
+        id: ChangesetId,
+        target_ref: &str,
+        made: Option<&Changeset>,
+        force: bool,
+        request_id: Option<&str>,
+        create: bool,
+        files: usize,
+        key: Option<&Changeset>,
+        way: WayOn,
+    ) -> ToolResult {
+        let mut first = None;
+        match self.earlier_land(id, target_ref, request_id) {
+            Earlier::Landed(e) => {
+                if let (Some(landed), true) = (e.new, e.land_changeset == Some(id)) {
+                    first = Some(Ok(LandResponse::Landed {
+                        landed,
+                        rebased: landed != id,
+                        attempts: 1,
+                    }));
+                }
+                // Else this request landed another changeset: the land
+                // below is told so, and answers with that one.
+            }
+            Earlier::Answered | Earlier::Unknown(_) => {
+                if let Some(stop) = self.preflight(
+                    id,
+                    target_ref,
+                    made,
+                    force,
+                    request_id,
+                    create,
+                    Lander::Commit,
+                )? {
+                    return Ok(stop);
+                }
+            }
+        }
+        self.report_land(id, target_ref, create, files, request_id, key, first, way)
+    }
+
+    /// The land id of an earlier land of `id` on `target_ref`, or of
+    /// `request_id`, if one was sent and is not answered.
+    fn unanswered_id(
+        &self,
+        id: ChangesetId,
+        target_ref: &str,
+        request_id: Option<&str>,
+    ) -> Option<LandId> {
+        let land_id = match request_id {
+            Some(r) => self.request_land_id(target_ref, r),
+            None => {
+                let key = (id, target_ref.to_string());
+                self.pending_lands.lock().unwrap().get(&key).cloned()?
+            }
+        };
+        let known = self.unanswered.lock().unwrap().get(&land_id).is_some();
+        known.then_some(land_id)
+    }
+
+    /// The changesets an unanswered land of [`unanswered_id`](Self::unanswered_id)
+    /// was sent with.
+    fn unanswered_land(
+        &self,
+        id: ChangesetId,
+        target_ref: &str,
+        request_id: Option<&str>,
+    ) -> Option<Vec<ChangesetId>> {
+        let land_id = self.unanswered_id(id, target_ref, request_id)?;
+        let unanswered = self.unanswered.lock().unwrap();
+        Some(unanswered.get(&land_id)?.changesets.clone())
+    }
+
+    /// What the ref's log says now of an unanswered land.
+    pub(super) fn earlier_land(
+        &self,
+        id: ChangesetId,
+        target_ref: &str,
+        request_id: Option<&str>,
+    ) -> Earlier {
+        let (Some(land_id), Some(sent)) = (
+            self.unanswered_id(id, target_ref, request_id),
+            self.unanswered_land(id, target_ref, request_id),
+        ) else {
+            return Earlier::Answered;
+        };
+        let since = (self.unanswered.lock().unwrap().get(&land_id)).map(|u| u.first_sent);
+        match self.logged_land(target_ref, &land_id, since) {
+            Ok(Logged::Found(e)) => Earlier::Landed(e),
+            r => Earlier::Unknown(Unsure {
+                sent,
+                log_read: matches!(r, Ok(Logged::Absent)),
+            }),
+        }
+    }
+
+    /// [`earlier_land`](Self::earlier_land), also of a land this process
+    /// does not remember: one of `request_id` sent before a restart is
+    /// looked up under the land id the request always has.
+    fn earlier_land_or_logged(
+        &self,
+        id: ChangesetId,
+        target_ref: &str,
+        request_id: Option<&str>,
+    ) -> Earlier {
+        match (self.earlier_land(id, target_ref, request_id), request_id) {
+            (Earlier::Answered, Some(r)) => {
+                let land_id = self.request_land_id(target_ref, r);
+                match self.logged_land(target_ref, &land_id, None) {
+                    Ok(Logged::Found(e)) => Earlier::Landed(e),
+                    // Beyond the pages read nothing hints at a land: most
+                    // requests are new.
+                    Ok(_) => Earlier::Answered,
+                    Err(_) => Earlier::Unknown(Unsure {
+                        sent: Vec::new(),
+                        log_read: false,
+                    }),
+                }
+            }
+            (known, _) => known,
+        }
+    }
+
+    /// Remember that a land of `id` under `land_id` was sent and may have
+    /// happened, or that a later try of it was not answered either.
+    fn note_unanswered(
+        &self,
+        land_id: &LandId,
+        id: ChangesetId,
+        target_ref: &str,
+        create: bool,
+        request_id: Option<&str>,
+    ) {
+        let first_sent = (self.clock)();
+        let mut unanswered = self.unanswered.lock().unwrap();
+        let mut u = unanswered.remove(land_id).unwrap_or_else(|| Unanswered {
+            target_ref: target_ref.to_string(),
+            create,
+            request_id: request_id.map(str::to_string),
+            changesets: Vec::new(),
+            first_sent,
+        });
+        if !u.changesets.contains(&id) {
+            u.changesets.push(id);
+        }
+        unanswered.insert(land_id.clone(), u);
+    }
+
+    /// Forget the random land id of `key`, unless a land sent under it is
+    /// not answered.
+    fn forget_land_id(&self, key: &(ChangesetId, String)) {
+        if self.unanswered_id(key.0, &key.1, None).is_none() {
+            self.pending_lands.lock().unwrap().remove(key);
+        }
+    }
+
+    /// `e`, met before a land was sent: said as it is, or, when a land sent
+    /// before is not answered, with what may have become of that one. `id`
+    /// is this call's changeset.
+    pub(super) fn told(
+        &self,
+        e: CliError,
+        id: ChangesetId,
+        target_ref: &str,
+        request_id: Option<&str>,
+    ) -> ToolError {
+        match self.unanswered_land(id, target_ref, request_id) {
+            Some(sent) => {
+                let own = sent.contains(&id).then_some(id);
+                may_have_landed_too(&e, own, target_ref, request_id)
+            }
+            None => e.into(),
+        }
+    }
+
+    /// [`told`](Self::told), before the call has a changeset: only its
+    /// `request_id` can name a land sent before, whose changes may not be
+    /// this call's.
+    fn told_request(&self, e: CliError, target_ref: &str, request_id: Option<&str>) -> ToolError {
+        match request_id.and_then(|r| self.unanswered_request(target_ref, r)) {
+            Some(_) => may_have_landed_too(&e, None, target_ref, request_id),
+            None => e.into(),
+        }
+    }
+
+    /// The changeset an unanswered land of `request_id` was first sent with.
+    pub(super) fn unanswered_request(
+        &self,
+        target_ref: &str,
+        request_id: &str,
+    ) -> Option<ChangesetId> {
+        let land_id = self.request_land_id(target_ref, request_id);
+        let unanswered = self.unanswered.lock().unwrap();
+        unanswered.get(&land_id)?.changesets.first().copied()
+    }
+
+    /// Store `cs` with `blobs` and land it in one request (ADR 0150), when
+    /// the change is small, the server takes it, and nothing already said
+    /// or stored would have this call do otherwise. The pre-flight check is
+    /// the server's then, on the notices of the create, unless `force`.
+    /// `review_key` is the call's [`refusal_key`]: a changeset refused for
+    /// review is landed by its id, not made again.
+    #[allow(clippy::too_many_arguments)]
+    fn submit(
+        &self,
+        cs: &Changeset,
+        review_key: &Changeset,
+        blobs: &BTreeMap<Hash, Vec<u8>>,
+        target_ref: &str,
+        create: bool,
+        request_id: Option<&str>,
+        force: bool,
+    ) -> Result<OneCall, ToolError> {
+        let changed: Vec<String> = cs.changes.keys().map(|p| p.to_string()).collect();
+        let stopped_already =
+            !force && (self.client.pending_notices().iter()).any(|n| n.stops_land(&changed));
+        let bytes = blobs.values().map(|b| b.len() as u64).sum();
+        if stopped_already
+            || self
+                .stopped
+                .lock()
+                .unwrap()
+                .reusable(cs, target_ref)
+                .is_some()
+            || self
+                .awaiting_review
+                .lock()
+                .unwrap()
+                .reusable(review_key, target_ref)
+                .is_some()
+            || !self.client.submits(blobs.len(), bytes)
+        {
+            return Ok(OneCall::Separately);
+        }
+        let key = (cs.id(), target_ref.to_string());
+        let land_id = self.land_id_for(&key, request_id);
+        let lost = || self.note_unanswered(&land_id, key.0, target_ref, create, request_id);
+        let land = SubmitLand {
+            land: LandRequest {
+                changeset: key.0,
+                target_ref: key.1.clone(),
+                create: Some(create),
+                land_id: Some(land_id.clone()),
+            },
+            stop_on_notices: !force,
+        };
+        match self.client.submit(cs, blobs, Some(target_ref), Some(&land)) {
+            Ok(Submitted::Stored { id, land, .. }) => {
+                let first = match land.map(|r| *r) {
+                    // An error that sending again could change is sent again,
+                    // as for a land of its own request; a refusal to admit
+                    // is told. None of them says that nothing landed, a 409
+                    // included ([`undecided`]).
+                    Some(Err(e)) if e.is_retryable() && e.refused().is_none() => {
+                        lost();
+                        None
+                    }
+                    Some(r) => Some(r.map(|reply| reply.answer)),
+                    // Stopped: no land was sent under this id.
+                    None => {
+                        self.forget_land_id(&key);
+                        None
+                    }
+                };
+                Ok(OneCall::Stored { id, first })
+            }
+            Ok(Submitted::Separately { may_have_landed }) => {
+                if may_have_landed {
+                    lost();
+                }
+                Ok(OneCall::Separately)
+            }
+            Err(e) => {
+                let e = self.told(e, key.0, target_ref, request_id);
+                self.forget_land_id(&key);
+                Err(e)
+            }
+        }
+    }
+
+    /// The id of the land of `key` (changeset and ref): the request's, or a
+    /// random one kept until the land is answered.
+    fn land_id_for(&self, key: &(ChangesetId, String), request_id: Option<&str>) -> LandId {
+        match request_id {
+            Some(r) => self.request_land_id(&key.1, r),
+            None => {
+                let mut pending = self.pending_lands.lock().unwrap();
+                let id = pending.get(key).cloned().unwrap_or_else(new_land_id);
+                pending.insert(key.clone(), id.clone());
+                id
+            }
+        }
+    }
+
     /// Whether `edits` make the same changes as the stored changeset `id`.
     /// One that is no longer stored counts as different.
-    fn same_changes(&self, id: ChangesetId, edits: &[Edit]) -> Result<bool, ToolError> {
+    /// `told` words an error of asking for it.
+    fn same_changes(
+        &self,
+        id: ChangesetId,
+        edits: &[Edit],
+        told: impl Fn(CliError) -> ToolError,
+    ) -> Result<bool, ToolError> {
         let mut now = BTreeMap::new();
         let mut blobs = BTreeMap::new();
         for e in edits {
@@ -590,12 +985,12 @@ impl Server {
         match self.client.get_changeset(&id) {
             Ok(info) => Ok(differing_paths(&info.changeset.changes, &now).is_empty()),
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
-            Err(e) => Err(e.into()),
+            Err(e) => Err(told(e)),
         }
     }
 
     /// Upload the blobs the server lacks.
-    pub(super) fn upload(&self, blobs: BTreeMap<Hash, Vec<u8>>) -> Result<(), ToolError> {
+    pub(super) fn upload(&self, blobs: BTreeMap<Hash, Vec<u8>>) -> Result<(), CliError> {
         let hashes: Vec<Hash> = blobs.keys().copied().collect();
         if hashes.is_empty() {
             return Ok(());
@@ -621,24 +1016,19 @@ impl Server {
         request_id: Option<&str>,
         force: bool,
     ) -> ToolResult {
-        let files = self.client.get_changeset(&id)?.changeset.changes.len();
-        if let Some(stop) = self.preflight(
+        let stored = self
+            .client
+            .get_changeset(&id)
+            .map_err(|e| self.told(e, id, target_ref, request_id))?;
+        let files = stored.changeset.changes.len();
+        self.check_and_land(
             id,
             target_ref,
             None,
             force,
             request_id,
             create,
-            Lander::Commit,
-        )? {
-            return Ok(stop);
-        }
-        self.land_and_report(
-            id,
-            target_ref,
-            create,
             files,
-            request_id,
             None,
             WayOn::Named,
         )
@@ -659,7 +1049,7 @@ impl Server {
         key: &Changeset,
         target_ref: &str,
         send_target: bool,
-    ) -> Result<(ChangesetId, bool), ToolError> {
+    ) -> Result<(ChangesetId, bool), CliError> {
         let reused = self.stopped.lock().unwrap().reusable(cs, target_ref);
         if let Some(id) = reused {
             return Ok((id, false));
@@ -696,6 +1086,11 @@ impl Server {
     /// (`GET /v1/notices`). Any other existing changeset (finishing a call
     /// whose answer was lost) lands unchecked, as before. A stopped
     /// changeset is forgotten only once it lands.
+    ///
+    /// A land sent before and not answered may still go through, and the
+    /// stop says so instead of that nothing landed; one the ref's log has is
+    /// not stopped, and the land finds it. So is one of the same request that
+    /// another process sent, before a restart.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn preflight(
         &self,
@@ -757,6 +1152,11 @@ impl Server {
         if fresh.is_empty() && !again {
             return Ok(None);
         }
+        let unsure = match self.earlier_land_or_logged(id, target_ref, request_id) {
+            Earlier::Landed(_) => return Ok(None),
+            Earlier::Unknown(u) => Some(u),
+            Earlier::Answered => None,
+        };
         // Said here, in the stop answer; the rest still end the result.
         self.client.forget_notices(|n| fresh.contains(n));
         let new = fresh.len();
@@ -782,6 +1182,7 @@ impl Server {
             notices: &stops,
             again: again.then_some(new),
             lander,
+            unsure,
         };
         Ok(Some(stop.report()))
     }
@@ -812,9 +1213,34 @@ impl Server {
         made: Option<&Changeset>,
         way: WayOn,
     ) -> ToolResult {
-        let fixed = request_id.map(|r| (r, self.request_land_id(target_ref, r)));
+        self.report_land(
+            created,
+            target_ref,
+            create,
+            files_changed,
+            request_id,
+            made,
+            None,
+            way,
+        )
+    }
+
+    /// [`land_and_report`](Self::land_and_report), with the answer to the
+    /// land if a submit already sent it.
+    #[allow(clippy::too_many_arguments)]
+    fn report_land(
+        &self,
+        created: ChangesetId,
+        target_ref: &str,
+        create: bool,
+        files_changed: usize,
+        request_id: Option<&str>,
+        made: Option<&Changeset>,
+        first: Option<Result<LandResponse, CliError>>,
+        way: WayOn,
+    ) -> ToolResult {
         let (landed_cs, resp) =
-            self.land_creating(created, target_ref, create, fixed, made, way)?;
+            self.land_creating(created, target_ref, create, request_id, made, first, way)?;
         match resp {
             LandResponse::Landed {
                 landed,
@@ -845,6 +1271,18 @@ impl Server {
                     .unwrap()
                     .insert(r.to_string(), (landed_cs, target_ref.to_string()));
                 v["from_record"] = json!(true);
+                // It did land, so an error met now is not one of a call that
+                // did nothing.
+                let not_compared = |e: CliError| {
+                    ToolError(format!(
+                        "request_id `{r}` had already landed changeset {landed_cs} on \
+                         {target_ref} (as {landed}); it was not landed again. Whether its \
+                         changes are this call's could not be checked: {}. Call again with the \
+                         same request_id and changes to check.{}",
+                        super::describe(&e),
+                        wait_first(&e)
+                    ))
+                };
                 let earlier = match self.client.get_changeset(&landed_cs) {
                     Ok(info) => info.changeset.changes,
                     // Reclaimed since it landed (ADR 0059): the record still
@@ -857,9 +1295,10 @@ impl Server {
                         ));
                         return Ok(ToolOutput::json(v));
                     }
-                    Err(e) => return Err(e.into()),
+                    Err(e) => return Err(not_compared(e)),
                 };
-                let now = self.client.get_changeset(&created)?.changeset.changes;
+                let now = self.client.get_changeset(&created);
+                let now = now.map_err(not_compared)?.changeset.changes;
                 v["files_changed"] = json!(earlier.len());
                 let differ = differing_paths(&earlier, &now);
                 if differ.is_empty() {
@@ -914,7 +1353,7 @@ impl Server {
         &self,
         parent: Option<ChangesetId>,
         path: &RepoPath,
-    ) -> Result<Option<FileKind>, ToolError> {
+    ) -> Result<Option<FileKind>, CliError> {
         let Some(parent) = parent else {
             return Ok(None);
         };
@@ -928,43 +1367,53 @@ impl Server {
     }
 
     /// Land, creating the ref only when asked to or on the first land onto
-    /// `main` of an empty repository, like `leep land` (ADR 0036). `fixed`
-    /// is a land id derived from a request id; without one, the land gets a
-    /// random id kept until it is answered. Answers the changeset that
-    /// landed: a land id the ref already recorded for another changeset
-    /// (the same request, landed by an earlier call) is answered for that
-    /// one. `way` is how the caller's changeset gets its conflicts fixed
-    /// when the land is refused for review and would also conflict.
+    /// `main` of an empty repository, like `leep land` (ADR 0036). Its id is
+    /// derived from `request_id`; without one, the land gets a random id
+    /// kept until it is answered. `first` is the answer to the first
+    /// attempt, if it was sent already. Answers the changeset that landed: a
+    /// land id the ref already recorded for another changeset (the same
+    /// request, landed by an earlier call) is answered for that one. `way`
+    /// is how the caller's changeset gets its conflicts fixed when the land
+    /// is refused for review and would also conflict.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn land_creating(
         &self,
         changeset: ChangesetId,
         target_ref: &str,
         create: bool,
-        fixed: Option<(&str, LandId)>,
+        request_id: Option<&str>,
         made: Option<&Changeset>,
+        first: Option<Result<LandResponse, CliError>>,
         way: WayOn,
     ) -> Result<(ChangesetId, LandResponse), ToolError> {
-        self.land_creating_failing(changeset, target_ref, create, fixed, made)
+        self.land_creating_failing(changeset, target_ref, create, request_id, made, first)
             .map_err(|f| match f {
-                LandFailed::Land { sent, error } => {
+                LandFailed::Land {
+                    sent,
+                    error,
+                    sent_before,
+                } => {
+                    let own = sent == changeset;
                     // Fixing a conflict makes a new changeset that a review
                     // asked for now would not cover: first the conflicts
                     // (ADR 0060, amendment of 2026-12-27).
-                    let found = needs_review(&error)
+                    let review = matches!(land_failure(&error, sent), LandFailure::Review { .. });
+                    let found = review
                         .then(|| leep_cli::conflicts_first::check(&self.client, sent, target_ref));
                     // An earlier land of the same request, or a commit with
                     // more than one parent, is not the caller's to make again.
                     let way = match (&way, made) {
-                        _ if sent != changeset => WayOn::Named,
+                        _ if !own => WayOn::Named,
                         (WayOn::Commit, Some(cs)) if cs.parents.len() != 1 => WayOn::Named,
                         _ => way,
                     };
                     super::conflicts_first::land_error(
-                        land_error(*error, sent, target_ref),
+                        land_error(*error, sent, target_ref, sent_before, request_id, own),
                         found,
                         sent,
                         target_ref,
                         way,
+                        sent_before,
                     )
                 }
                 LandFailed::Said(e) => e,
@@ -978,42 +1427,49 @@ impl Server {
         changeset: ChangesetId,
         target_ref: &str,
         create: bool,
-        fixed: Option<(&str, LandId)>,
+        request_id: Option<&str>,
         made: Option<&Changeset>,
+        first: Option<Result<LandResponse, CliError>>,
     ) -> Result<(ChangesetId, LandResponse), LandFailed> {
         let key = (changeset, target_ref.to_string());
-        let land_id = match &fixed {
-            Some((_, id)) => id.clone(),
-            None => self
-                .pending_lands
-                .lock()
-                .unwrap()
-                .entry(key.clone())
-                .or_insert_with(new_land_id)
-                .clone(),
-        };
-        let send = |cs: ChangesetId, create: bool| {
-            self.client.land_resending(&LandRequest {
+        let land_id = self.land_id_for(&key, request_id);
+        let sent_before = self
+            .unanswered_land(changeset, target_ref, request_id)
+            .is_some();
+        // A refusal in a submit's answer says as little of the lands before
+        // it as one of a land's own request.
+        let mut first = first.map(|r| {
+            r.map_err(|e| match sent_before && refused_unread(&e) {
+                true => e.with_delivery(Delivery::Lost),
+                false => e,
+            })
+        });
+        let send = |cs: ChangesetId, create: bool, sent_before: bool| {
+            let req = LandRequest {
                 changeset: cs,
                 target_ref: target_ref.to_string(),
                 create: Some(create),
                 land_id: Some(land_id.clone()),
-            })
+            };
+            self.client.land_resending_after(&req, sent_before)
         };
         // An error names the changeset last sent, the one a retry must land.
-        let land = |create: bool| {
+        let mut land = |create: bool| {
             let mut sent = changeset;
-            let mut r = send(changeset, create);
+            let mut r = first
+                .take()
+                .unwrap_or_else(|| send(changeset, create, sent_before));
             if let Err(e) = &r {
-                let request = fixed.as_ref().map(|(r, _)| *r);
                 if let (Some(request), true) = (
-                    request,
+                    request_id,
                     e.is_server(error_code::LAND_ID_REUSED, LAND_ID_REUSED_MARKER),
                 ) {
                     match self.recorded_changeset(e, target_ref, &land_id) {
                         Ok(Some(earlier)) => {
                             sent = earlier;
-                            r = send(earlier, create);
+                            // That one did land: a refusal now does not
+                            // say that nothing was done.
+                            r = send(earlier, create, true);
                         }
                         Ok(None) => {
                             r = Err(CliError::user(format!(
@@ -1023,13 +1479,23 @@ impl Server {
                                  new change."
                             )))
                         }
-                        Err(e) => r = Err(e),
+                        Err(e) => r = Err(e.with_delivery(Delivery::Lost)),
                     }
                 }
             }
-            // Only an error that sending again could change keeps the id.
+            match &r {
+                Ok(_) => {
+                    self.unanswered.lock().unwrap().remove(&land_id);
+                }
+                Err(e) if undecided(e) => {
+                    self.note_unanswered(&land_id, sent, target_ref, create, request_id);
+                }
+                Err(_) => {}
+            }
+            // Only an error that sending again could change keeps the id, or
+            // one that leaves an earlier attempt unanswered.
             if !r.as_ref().is_err_and(|e| e.is_retryable()) {
-                self.pending_lands.lock().unwrap().remove(&key);
+                self.forget_land_id(&key);
             }
             r.map(|resp| (sent, resp)).map_err(|e| (sent, Box::new(e)))
         };
@@ -1041,7 +1507,11 @@ impl Server {
                     key: timeless(cs),
                 });
             }
-            LandFailed::Land { sent, error: e }
+            LandFailed::Land {
+                sent,
+                error: e,
+                sent_before,
+            }
         };
         match land(create) {
             Err((_, e)) if missing_ref(&e) => {
@@ -1049,7 +1519,9 @@ impl Server {
                     let refs = self
                         .client
                         .refs()
-                        .map_err(|e| LandFailed::Said(e.into()))?
+                        .map_err(|e| {
+                            LandFailed::Said(self.told(e, changeset, target_ref, request_id))
+                        })?
                         .refs;
                     if refs.is_empty() {
                         return land(true).map_err(fail);
@@ -1059,8 +1531,9 @@ impl Server {
                         return land(false).map_err(fail);
                     }
                 }
+                let landed = landed_yet(sent_before);
                 Err(LandFailed::Said(ToolError(format!(
-                    "ref `{target_ref}` does not exist and nothing was landed. Check the name \
+                    "ref `{target_ref}` does not exist and nothing {landed}. Check the name \
                      with leep_refs, or call again with create_ref:true to create it."
                 ))))
             }
@@ -1080,27 +1553,47 @@ impl Server {
         if named.is_some() {
             return Ok(named);
         }
+        Ok(match self.logged_land(target_ref, land_id, None)? {
+            Logged::Found(e) => e.land_changeset,
+            Logged::Absent | Logged::Unread => None,
+        })
+    }
+
+    /// The move the log of `target_ref` records for `land_id`, looked for
+    /// back to `since` when the land was not sent before then.
+    fn logged_land(
+        &self,
+        target_ref: &str,
+        land_id: &LandId,
+        since: Option<i64>,
+    ) -> Result<Logged, CliError> {
+        let pages = match since {
+            Some(_) => SENT_SCAN_PAGES,
+            None => RECORD_SCAN_PAGES,
+        };
+        let oldest = since.map(|t| t.saturating_sub(CLOCK_SLACK));
         let mut after: Option<String> = None;
-        for _ in 0..RECORD_SCAN_PAGES {
+        for _ in 0..pages {
             let page = self.client.ref_log_page(
                 Some(target_ref),
                 None,
                 after.as_deref(),
                 RECORD_SCAN_PAGE,
             )?;
+            let past = (page.entries.last()).is_some_and(|e| oldest.is_some_and(|t| e.time < t));
             if let Some(e) = page
                 .entries
-                .iter()
+                .into_iter()
                 .find(|e| e.land_id.as_ref() == Some(land_id))
             {
-                return Ok(e.land_changeset);
+                return Ok(Logged::Found(Box::new(e)));
             }
             match page.next {
-                Some(n) => after = Some(n),
-                None => break,
+                Some(n) if !past => after = Some(n),
+                _ => return Ok(Logged::Absent),
             }
         }
-        Ok(None)
+        Ok(Logged::Unread)
     }
 
     /// The parts of a conflict report every tool shares: each conflict's
@@ -1451,6 +1944,9 @@ struct Stop<'a> {
     /// how many of `notices` are new since.
     again: Option<usize>,
     lander: Lander,
+    /// A land of it, or of its request, was sent before, and nothing says
+    /// what came of it.
+    unsure: Option<Unsure>,
 }
 
 impl Stop<'_> {
@@ -1480,6 +1976,10 @@ impl Stop<'_> {
             ),
         };
         let why = match self.again {
+            None if self.unsure.is_some() => format!(
+                "Changeset {id} was not sent to land now, because the notices below say \
+                 other agents' work meets this change."
+            ),
             None => format!(
                 "Changeset {id} was created but NOT landed, because the notices below say \
                  other agents' work meets this change."
@@ -1489,14 +1989,57 @@ impl Stop<'_> {
                  notices below stopped it ({new} new since)."
             ),
         };
+        let list = |sent: &[ChangesetId]| {
+            let ids: Vec<String> = sent.iter().map(|id| id.to_string()).collect();
+            ids.join(" or ")
+        };
+        let (now, new_work) = match &self.unsure {
+            Some(Unsure { sent, .. }) if sent.is_empty() => (
+                format!(
+                    "Whether an earlier call with this request_id landed is not known: the log of \
+                     {target_ref} could not be read."
+                ),
+                format!(
+                    "Or change your work: if you sent this request before, first make sure that \
+                     its change is not in {target_ref} (look for its message with leep_log, rev \
+                     \"{target_ref}\", fresh: true), then {change_it}"
+                ),
+            ),
+            Some(Unsure { sent, log_read }) => (
+                format!(
+                    "The land of changeset {} was sent before and its answer was lost: {}.",
+                    list(sent),
+                    if *log_read {
+                        format!(
+                            "the log of {target_ref} does not show it yet, but it MAY STILL LAND"
+                        )
+                    } else {
+                        format!(
+                            "the log of {target_ref} could not be read to see whether it \
+                             landed; it MAY HAVE LANDED, or may still"
+                        )
+                    }
+                ),
+                format!(
+                    "Or change your work: first make sure with leep_reflog (ref \
+                     \"{target_ref}\") that {} did not land, or the work lands twice, then \
+                     {change_it}",
+                    list(sent)
+                ),
+            ),
+            None => (
+                format!("Nothing was landed: {target_ref} is unchanged."),
+                format!("Or change your work and {change_it}"),
+            ),
+        };
         let guidance = format!(
-            "Nothing was landed: {target_ref} is unchanged. {why} Read them; leep_overlaps \
+            "{now} {why} Read them; leep_overlaps \
              lists everything overlapping your work and leep_read_file shows {target_ref} now. \
              Then either land it as it is: {land_it}; that lands this changeset and makes no \
-             new one. Or change your work and {change_it}: a new changeset is stopped again by \
+             new one. {new_work}: a new changeset is stopped again by \
              every notice about the files it changes. Calling again without force stops again."
         );
-        let v = json!({
+        let mut v = json!({
             "status": "stopped",
             "landed": false,
             "changeset": id.to_string(),
@@ -1505,15 +2048,27 @@ impl Stop<'_> {
             "stopped_by": self.notices,
             "guidance": guidance,
         });
+        if self.unsure.is_some() {
+            v["landed"] = Value::Null;
+            v["may_have_landed"] = json!(true);
+        }
+        let title = match &self.unsure {
+            Some(Unsure { log_read: true, .. }) => {
+                "STOPPED, but an earlier try MAY STILL LAND (pre-flight check)."
+            }
+            Some(Unsure { sent, .. }) if sent.is_empty() => {
+                "STOPPED; whether an earlier try landed is not known (pre-flight check)."
+            }
+            Some(_) => "STOPPED, but an earlier try MAY HAVE LANDED (pre-flight check).",
+            None => "NOT LANDED: stopped before landing (pre-flight check).",
+        };
         let notices = notices_text(
             "Notices about other agents' work near yours that stopped this land",
             self.notices,
         )
         .unwrap_or_default();
         ToolOutput {
-            text: format!(
-                "NOT LANDED: stopped before landing (pre-flight check).\n{guidance}\n\n{notices}"
-            ),
+            text: format!("{title}\n{guidance}\n\n{notices}"),
             structured: Some(v),
             is_error: false,
             items: Vec::new(),
@@ -1553,13 +2108,143 @@ fn differing_paths(
         .collect()
 }
 
+/// What became of a change sent whole ([`Server::submit`]).
+enum OneCall {
+    /// Stored; `first` is the answer to its land, if one was sent and
+    /// settled.
+    Stored {
+        id: ChangesetId,
+        first: Option<Result<LandResponse, CliError>>,
+    },
+    Separately,
+}
+
+/// `e`, met while a land sent before is not answered: that one may have
+/// happened. `own`: this call's changeset, if it is one that was sent. It
+/// may not even be stored yet, when a submit carried both.
+fn may_have_landed_too(
+    e: &CliError,
+    own: Option<ChangesetId>,
+    target_ref: &str,
+    request_id: Option<&str>,
+) -> ToolError {
+    let not_found = match own {
+        Some(_) => format!(
+            " If that changeset is not found, nothing has landed yet, but it still may: look \
+             again (leep_reflog, ref \"{target_ref}\") {LOOK_UNTIL} before you make the change \
+             anew without its request_id, or the work can land twice."
+        ),
+        None => String::new(),
+    };
+    ToolError(format!(
+        "{}. {}{not_found}{}",
+        super::describe(e),
+        may_have_applied(own, target_ref, request_id),
+        wait_first(e)
+    ))
+}
+
+/// That a land may have applied, and how to finish it. Only `own`, a
+/// changeset that holds this call's changes, is named: finishing one that
+/// an earlier call of the request sent could land other changes than this
+/// call's, and drop these without a word. The same call again lands these,
+/// or says that the request landed others.
+fn may_have_applied(
+    own: Option<ChangesetId>,
+    target_ref: &str,
+    request_id: Option<&str>,
+) -> String {
+    let what = match own {
+        Some(id) => format!("The land of changeset {id}"),
+        None => "An earlier land of this request".to_string(),
+    };
+    let by_id = own.map(|id| {
+        format!(
+            "all leep_commit_and_land again with changeset: \"{id}\" and target_ref: \
+             \"{target_ref}\""
+        )
+    });
+    let finish = match (request_id, by_id) {
+        (None, Some(by_id)) => format!("C{by_id} to finish it"),
+        (request, by_id) => {
+            // Not one the agent gave: the tool derives it again. A call by
+            // `changeset` goes on under the request that made it and gives
+            // none itself.
+            let given = request.is_some_and(|r| !derived_request(r));
+            format!(
+                "Repeat this same call{}{} to finish it, which says so if the request landed \
+                 other changes than this call's",
+                if given {
+                    " with the same request_id if it gave one"
+                } else {
+                    ""
+                },
+                by_id.map(|b| format!(", or c{b},")).unwrap_or_default()
+            )
+        }
+    };
+    format!(
+        "{what} on {target_ref} may have applied. {finish}; a changeset that already landed is \
+         not landed twice."
+    )
+}
+
+/// Whether a tool made this request id up, for a call that gave none.
+fn derived_request(request_id: &str) -> bool {
+    ["conflict:", "merge:"]
+        .iter()
+        .any(|p| request_id.starts_with(p))
+}
+
+/// The pause the server asked for, for an error whose own words
+/// ([`ToolError`]'s "nothing was done") would be wrong.
+pub(super) fn wait_first(e: &CliError) -> String {
+    e.retry_after_ms()
+        .map(|ms| ms.div_ceil(1000).max(1))
+        .map(|s| format!(" Wait about {s}s first (retry_after: {s})."))
+        .unwrap_or_default()
+}
+
+/// Whether the error of a land leaves open whether it, or a try before it,
+/// landed. The server's timeout can cancel a land after it moved the ref. A
+/// 409 speaks for the attempt it answers only: a server that gave up on the
+/// one coordinating the ref (`forward_failed`), or was told by it of a lost
+/// race, may have forwarded the land before (ADR 0059).
+fn undecided(e: &CliError) -> bool {
+    e.delivery() == Delivery::Lost
+        || e.refused().is_none()
+            && matches!(
+                e.kind(),
+                ErrorKind::Timeout
+                    | ErrorKind::Unreachable
+                    | ErrorKind::Server
+                    | ErrorKind::Conflict
+            )
+}
+
+/// Until when an unanswered land is worth waiting for.
+pub(super) const LOOK_UNTIL: &str = "until 10 minutes after it was sent (a server gives up on a \
+     land after 5, unless it is set otherwise)";
+
+/// The words after "nothing" for a land the server refused under the land id
+/// of one sent before it and not answered: had that one landed, the server
+/// would have said so, but it still may.
+pub(super) fn landed_yet(sent_before: bool) -> &'static str {
+    match sent_before {
+        true => "has landed yet, though an earlier try of this land was not answered",
+        false => "was landed",
+    }
+}
+
 /// How [`Server::land_creating_failing`] failed.
 pub(super) enum LandFailed {
     /// The land of `sent` (the changeset last sent) failed as the server
-    /// said.
+    /// said. `sent_before`: a land under the same id was sent before this
+    /// call's and not answered.
     Land {
         sent: ChangesetId,
         error: Box<CliError>,
+        sent_before: bool,
     },
     /// Before any land was sent, in the tool's own words.
     Said(ToolError),
@@ -1578,14 +2263,17 @@ pub(super) enum LandFailure {
         id: ChangesetId,
         rejected: bool,
     },
-    /// A timeout, a lost connection or a server error: the server's
-    /// timeout can cancel a land after it moved the ref.
+    /// It, or a try before it, may have landed ([`undecided`]).
     MayHaveApplied,
     Other,
 }
 
 /// The [`LandFailure`] of the land of `changeset`.
 pub(super) fn land_failure(e: &CliError, changeset: ChangesetId) -> LandFailure {
+    // First, as such an answer may also say nothing of an attempt before it.
+    if undecided(e) {
+        return LandFailure::MayHaveApplied;
+    }
     if e.refused().is_some() {
         return LandFailure::NotAdmitted;
     }
@@ -1596,37 +2284,51 @@ pub(super) fn land_failure(e: &CliError, changeset: ChangesetId) -> LandFailure 
         let rejected = m.contains("rejected by ") || m.contains("that cannot be read");
         return LandFailure::Review { id, rejected };
     }
-    match e.kind() {
-        ErrorKind::Timeout | ErrorKind::Unreachable | ErrorKind::Server => {
-            LandFailure::MayHaveApplied
-        }
-        _ => LandFailure::Other,
-    }
+    LandFailure::Other
 }
 
 /// A failed land, with how to finish it safely when it may have applied.
-pub(super) fn land_error(e: CliError, changeset: ChangesetId, target_ref: &str) -> ToolError {
+/// `sent_before` as in [`LandFailed::Land`]; `own`: `changeset` is this
+/// call's, not one its request landed before.
+pub(super) fn land_error(
+    e: CliError,
+    changeset: ChangesetId,
+    target_ref: &str,
+    sent_before: bool,
+    request_id: Option<&str>,
+    own: bool,
+) -> ToolError {
+    let landed = landed_yet(sent_before);
     match land_failure(&e, changeset) {
         LandFailure::NotAdmitted | LandFailure::Other => e.into(),
         LandFailure::Review { id, rejected: true } => ToolError(format!(
-            "{}. Nothing was landed. Changeset {id} has a rejection that stands for \
+            "{}. Nothing {landed}. Changeset {id} has a rejection that stands for \
              {target_ref}: call leep_review_status (rev \"{id}\", ref \"{target_ref}\") for \
              who rejected it and what to do next.",
             super::describe(&e)
         )),
-        LandFailure::Review { id, .. } => ToolError(format!(
-            "{}. Nothing was landed. Changeset {id} needs a review before it can land on \
-             {target_ref}: ask for one with leep_review_request (rev \"{id}\", ref \
-             \"{target_ref}\"); leep_review_status shows what each path waits for. Once it is \
-             approved, repeat this same call, or land it with leep_commit_and_land (changeset \
-             \"{id}\", target_ref \"{target_ref}\"); neither makes a new changeset.",
-            super::describe(&e)
-        )),
+        LandFailure::Review { id, .. } => {
+            // One the request landed before may hold other changes.
+            let by_id = match own {
+                true => format!(
+                    ", or land it with leep_commit_and_land (changeset \"{id}\", target_ref \
+                     \"{target_ref}\"); neither makes a new changeset"
+                ),
+                false => String::new(),
+            };
+            ToolError(format!(
+                "{}. Nothing {landed}. Changeset {id} needs a review before it can land on \
+                 {target_ref}: ask for one with leep_review_request (rev \"{id}\", ref \
+                 \"{target_ref}\"); leep_review_status shows what each path waits for. Once it \
+                 is approved, repeat this same call{by_id}.",
+                super::describe(&e)
+            ))
+        }
         LandFailure::MayHaveApplied => ToolError(format!(
-            "{}. The land of changeset {changeset} may have applied. Call \
-             leep_commit_and_land again with changeset: \"{changeset}\" (or the same \
-             request_id) to finish it; a changeset that already landed is not landed twice.",
-            super::describe(&e)
+            "{}. {}{}",
+            super::describe(&e),
+            may_have_applied(own.then_some(changeset), target_ref, request_id),
+            wait_first(&e)
         )),
     }
 }
@@ -1701,6 +2403,24 @@ mod tests {
             "invalid input: land id {id} already landed {earlier}; use a new land id to land \
              {requested}"
         )
+    }
+
+    /// The ids of unfinished lands are bounded, and the ones last used stay.
+    #[test]
+    fn the_land_ids_last_used_are_kept() {
+        let s = Server::new(crate::Config {
+            server: "http://127.0.0.1:9".into(),
+            ..Default::default()
+        });
+        let key = |n: usize| (cs('a'), format!("work/{n}"));
+        let first = s.land_id_for(&key(0), None);
+        let second = s.land_id_for(&key(1), None);
+        for n in 2..1500 {
+            s.land_id_for(&key(n), None);
+            assert_eq!(s.land_id_for(&key(0), None), first, "used all the time");
+        }
+        assert_eq!(s.pending_lands.lock().unwrap().values().count(), 1024);
+        assert_ne!(s.land_id_for(&key(1), None), second, "forgotten");
     }
 
     fn stopped(n: usize, message: &str, request: Option<&str>) -> (Changeset, Stopped) {

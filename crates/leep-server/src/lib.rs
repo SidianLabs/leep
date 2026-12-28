@@ -37,6 +37,7 @@ pub mod sessions;
 pub mod signed;
 pub mod signing;
 pub mod stall;
+mod submit;
 pub mod timing;
 
 use std::collections::BTreeMap;
@@ -395,6 +396,7 @@ pub fn router_with_read_classes(
         .route("/v1/landed-copies", post(landed_copies))
         .route("/v1/land", post(land))
         .route("/v1/land/check", post(land_check))
+        .route("/v1/submit", post(submit::submit))
         .fallback(no_such_endpoint);
     // Innermost of all: a named route's JSON answer is compressed under the
     // read permit and the request timeout of the layers outside (ADR 0149).
@@ -565,7 +567,9 @@ impl IntoResponse for ApiError {
             }
             Error::NotFound(_) => StatusCode::NOT_FOUND,
             Error::Conflict(_) | Error::Stale(_) => StatusCode::CONFLICT,
-            Error::Indexing { .. } | Error::Refused { .. } => StatusCode::SERVICE_UNAVAILABLE,
+            Error::Indexing { .. } | Error::Refused { .. } | Error::Unanswered { .. } => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         };
         if let Error::Refused {
@@ -587,6 +591,17 @@ impl IntoResponse for ApiError {
             h.insert(
                 leep_core::api::REFUSED_HEADER,
                 HeaderValue::from_static(refused),
+            );
+            return resp;
+        }
+        if let Error::Unanswered { retry_after_ms } = &self.0 {
+            // Load, not a failure, so not logged as one; no `Leep-Refused`,
+            // since an earlier forward of the land may have landed it.
+            let body = ErrorResponse::new(self.0.to_string()).with_code(error_code::UNAVAILABLE);
+            let mut resp = (status, Json(body)).into_response();
+            resp.headers_mut().insert(
+                header::RETRY_AFTER,
+                HeaderValue::from(retry_after_ms.div_ceil(1000).max(1)),
             );
             return resp;
         }

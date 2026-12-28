@@ -224,6 +224,7 @@ fn routes() -> Vec<Route> {
         // Appended, so earlier inputs keep their route.
         route(post, "/v1/landed-copies", &[]),
         route(post, "/v1/blobs/upload", &[]),
+        route(post, "/v1/submit", &[]),
     ]
 }
 
@@ -300,7 +301,7 @@ fn request(data: &[u8], ids: &[String; 3]) -> Option<Request<Body>> {
         (Method::from_bytes(r.method.as_bytes()).unwrap(), uri)
     };
     // The type the server requires, so bodies reach the handlers.
-    let ty = if method == Method::PUT {
+    let ty = if method == Method::PUT || uri == "/v1/submit" {
         "application/octet-stream"
     } else {
         "application/json"

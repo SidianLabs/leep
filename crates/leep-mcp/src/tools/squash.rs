@@ -19,7 +19,9 @@ use leep_core::{Changeset, ChangesetId};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use super::commit::{land_error, land_failure, non_empty, timeless, LandFailed, LandFailure};
+use super::commit::{
+    land_error, land_failure, landed_yet, non_empty, timeless, wait_first, LandFailed, LandFailure,
+};
 use super::conflicts_first::WayOn;
 use super::merge::refuse_private;
 use super::{parse_args, short, ToolError, ToolOutput, ToolResult, DEFAULT_REF};
@@ -129,7 +131,13 @@ impl Server {
         let request = non_empty(a.request_id.as_deref())
             .map(str::to_string)
             .unwrap_or_else(|| squash_request(&tip, target));
-        let trailers = squash_plan::co_authors(&r, &say, &plan.range)?;
+        // An earlier call of this request may have sent a land that was not
+        // answered.
+        let told = |e: CliError| match self.unanswered_request(target, &request) {
+            Some(sent) => may_have_applied(&e, sent, target),
+            None => e.into(),
+        };
+        let trailers = squash_plan::co_authors(&r, &say, &plan.range).map_err(told)?;
         let cs = Changeset {
             parents: vec![plan.base],
             author: self.cfg.author.clone(),
@@ -147,9 +155,14 @@ impl Server {
         let id = match refused {
             Some(id) => id,
             None => {
-                let id = squash_plan::create_claiming(&r, &say, &cs, tip, branch, target)?;
+                let id = squash_plan::create_claiming(&r, &say, &cs, tip, branch, target)
+                    .map_err(told)?;
                 // The whole promise of the tool, so it is checked, not assumed.
-                let left = self.client.diff(Some(&tip), &id, None)?.entries;
+                let left = self
+                    .client
+                    .diff(Some(&tip), &id, None)
+                    .map_err(told)?
+                    .entries;
                 if !left.is_empty() {
                     return Err(ToolError(format!(
                         "nothing was landed: the squash {id} differs from {branch} in {} files",
@@ -159,19 +172,23 @@ impl Server {
                 id
             }
         };
-        let fixed = Some((request.as_str(), self.request_land_id(target, &request)));
-        let landing = self.land_creating_failing(id, target, false, fixed, Some(&key));
+        let landing =
+            self.land_creating_failing(id, target, false, Some(&request), Some(&key), None);
         let (sent, resp) = match landing {
             Ok(x) => x,
             Err(LandFailed::Said(e)) => return Err(e),
-            Err(LandFailed::Land { sent, error }) => {
+            Err(LandFailed::Land {
+                sent,
+                error,
+                sent_before,
+            }) => {
                 // Where the target holds part of the branch as a squash,
                 // the way on keeps that warning.
                 let held = plan
                     .shown
                     .as_ref()
                     .map(|s| held_in_part(branch, target, Some(s.held()), s.squash()));
-                return Err(self.land_failed(*error, sent, branch, target, held));
+                return Err(self.land_failed(*error, sent, branch, target, held, sent_before));
             }
         };
         match resp {
@@ -337,6 +354,7 @@ impl Server {
         branch: &str,
         target: &str,
         held: Option<String>,
+        sent_before: bool,
     ) -> ToolError {
         match land_failure(&e, sent) {
             LandFailure::Review {
@@ -362,7 +380,7 @@ impl Server {
                     )
                 });
                 super::conflicts_first::land_error(
-                    review_text(&e, id, kept, branch, target),
+                    review_text(&e, id, kept, branch, target, sent_before),
                     Some(found),
                     id,
                     target,
@@ -370,17 +388,13 @@ impl Server {
                         branch: branch.to_string(),
                         way,
                     },
+                    sent_before,
                 )
             }
-            LandFailure::MayHaveApplied => ToolError(format!(
-                "{}. The land of the squash {sent} on {target} may have applied. Repeat this \
-                 same leep_land_squash call to finish it: it lands at most once, and says so \
-                 when {target} has the squash already.",
-                super::describe(&e)
-            )),
+            LandFailure::MayHaveApplied => may_have_applied(&e, sent, target),
             // A rejection keeps the land's own words: asking again would not
             // help.
-            _ => land_error(e, sent, target),
+            _ => land_error(e, sent, target, sent_before, None, true),
         }
     }
 
@@ -400,11 +414,31 @@ impl Server {
     }
 }
 
+/// `e`, when the land of the squash `sent` may have happened: in this call,
+/// or in an earlier one of its request.
+fn may_have_applied(e: &CliError, sent: ChangesetId, target: &str) -> ToolError {
+    ToolError(format!(
+        "{}. The land of the squash {sent} on {target} may have applied. Repeat this same \
+         leep_land_squash call to finish it: it lands at most once, and says so when {target} \
+         has the squash already.{}",
+        super::describe(e),
+        wait_first(e)
+    ))
+}
+
 /// A refusal for review of the squash `id`: it is the review ref that is
 /// asked for, since an approval of every changeset of it carries to the
 /// squash (ADR 0129). `kept` when this server remembers the squash, so the
 /// repeat lands it rather than a new one.
-fn review_text(e: &CliError, id: ChangesetId, kept: bool, branch: &str, target: &str) -> ToolError {
+fn review_text(
+    e: &CliError,
+    id: ChangesetId,
+    kept: bool,
+    branch: &str,
+    target: &str,
+    sent_before: bool,
+) -> ToolError {
+    let landed = landed_yet(sent_before);
     let repeat = match kept {
         true => format!(
             " While this leep-mcp runs, the repeat lands {id} itself and makes no new squash; \
@@ -413,7 +447,7 @@ fn review_text(e: &CliError, id: ChangesetId, kept: bool, branch: &str, target: 
         false => String::new(),
     };
     ToolError(format!(
-        "{}. Nothing was landed. Changeset {id} needs a review before it can land on {target}; \
+        "{}. Nothing {landed}. Changeset {id} needs a review before it can land on {target}; \
          it is the squash of {branch}. Ask for a review of {branch} with leep_review_request \
          (rev \"{branch}\", ref \"{target}\"): the squash is approved for {target} when every \
          changeset of {branch} is, and `leep review approve` of that request approves them all. \

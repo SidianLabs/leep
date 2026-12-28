@@ -336,3 +336,52 @@ fn a_failed_batch_stops_the_single_puts_of_another() {
         d.puts.len()
     );
 }
+
+/// A checkout against a server that takes a small change whole (ADR 0150).
+fn whole() -> Wc {
+    let wc = Wc::new(true);
+    let mut d = wc.mock.data.lock().unwrap();
+    (d.submit, d.feature_headers) = (true, true);
+    drop(d);
+    wc
+}
+
+/// A small change goes with its changeset; a 429 is waited out, as the
+/// uploads it replaces waited it out.
+#[test]
+fn a_small_commit_goes_whole_and_waits_out_a_429() {
+    let wc = whole();
+    let small = wc.write_small(3);
+    wc.mock.data.lock().unwrap().submit_limited = 2;
+    ok(&wc.commit());
+    let d = wc.mock.data.lock().unwrap();
+    assert_eq!(d.submits, 3, "refused twice, then stored");
+    assert!(small.iter().all(|h| d.blobs.contains_key(h)));
+    assert!(d.uploads.is_empty() && d.puts.is_empty());
+    let creates = |l: &&String| l.as_str() == "POST /v1/changesets";
+    assert_eq!(d.requests.iter().filter(creates).count(), 0);
+}
+
+/// A proxy that does not let the path through: the parts go separately, in
+/// a batch or alone, and a 429 there is waited out too.
+#[test]
+fn a_refused_submit_goes_as_separate_requests() {
+    for (status, files) in [(404, 1), (405, 3), (413, 1), (502, 3)] {
+        let wc = whole();
+        let small = wc.write_small(files);
+        {
+            let mut d = wc.mock.data.lock().unwrap();
+            d.submit_refuse = Some(status);
+            d.puts_limited = 1;
+        }
+        ok(&wc.commit());
+        let d = wc.mock.data.lock().unwrap();
+        assert_eq!(d.submits, 1, "{status}");
+        assert!(small.iter().all(|h| d.blobs.contains_key(h)), "{status}");
+        let sent = (d.uploads.len(), d.puts.len(), d.puts_limited);
+        let want = if files == 1 { (0, 1, 0) } else { (1, 0, 1) };
+        assert_eq!(sent, want, "{status}");
+        let creates = |l: &&String| l.as_str() == "POST /v1/changesets";
+        assert_eq!(d.requests.iter().filter(creates).count(), 1, "{status}");
+    }
+}

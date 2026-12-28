@@ -50,7 +50,7 @@ async fn call(
     token: Option<&str>,
     body: Vec<u8>,
 ) -> Reply {
-    let ty = if method == Method::PUT {
+    let ty = if method == Method::PUT || uri == "/v1/submit" {
         "application/octet-stream"
     } else {
         "application/json"
@@ -220,6 +220,7 @@ async fn read_token_reads_but_cannot_mutate() {
             e.finish()
         }),
         (Method::POST, "/v1/changesets".into(), json(&changeset())),
+        (Method::POST, "/v1/submit".into(), b"x".to_vec()),
         (Method::POST, "/v1/refs/main".into(), json(&cas)),
         (Method::POST, "/v1/land".into(), b"{}".to_vec()),
         (Method::POST, "/v1/merge".into(), b"{}".to_vec()),
