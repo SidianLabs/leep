@@ -1,6 +1,6 @@
 //! `leep status`.
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -20,7 +20,7 @@ use crate::error::ErrorKind;
 use crate::error::Result;
 use crate::fmt::{one_line, plural, rename_line, short};
 use crate::own_commits;
-use crate::status::{exact_working_renames, status, working_renames, Change, Outside, Status};
+use crate::status::{status, working_renames, working_renames_whole, Change, Outside, Status};
 
 #[derive(Serialize)]
 struct Report<'a> {
@@ -409,8 +409,9 @@ fn status_within() -> Duration {
 /// Less than this left is no time for a question.
 const LEAST_ASK: Duration = Duration::from_millis(20);
 
-/// How long a busy answer (429, 503) without `Retry-After` is waited out
-/// before the question is asked again.
+/// How long a busy answer (429, 503) is waited out at least before the
+/// question is asked again: also when its `Retry-After` is shorter, or 0,
+/// so that one status never asks a busy server as fast as it answers.
 const BUSY_WAIT: Duration = Duration::from_millis(250);
 
 /// A server that answered it is too busy for now (429, 503): asked again
@@ -466,7 +467,10 @@ impl Asking {
                 return Some(r);
             };
             if busy(e) {
-                let wait = e.retry_after_ms().map_or(BUSY_WAIT, Duration::from_millis);
+                let wait = e
+                    .retry_after_ms()
+                    .map_or(BUSY_WAIT, Duration::from_millis)
+                    .max(BUSY_WAIT);
                 if Instant::now() + wait + LEAST_ASK < until {
                     std::thread::sleep(wait);
                     continue;
@@ -810,32 +814,24 @@ pub fn renames(ctx: &Ctx, st: &Status) -> Vec<RenameEntry> {
     .renames
 }
 
-/// [`renames`] with the server's blobs asked for within `asking`'s time.
-/// When the limit cuts one, the answer is the exact renames alone and
-/// status is late: with one deleted file's content missing, another could
-/// be paired with the added file a full answer gives to it, and the limits
-/// on lines and candidates would count less than a full answer does.
+/// [`renames`] with the server's blobs asked for within `asking`'s time,
+/// and the exact renames alone when one cannot be read
+/// ([`working_renames_whole`]). The limit and a busy server make status
+/// late as for any question; a server that is down or refuses does not.
 fn renames_within(ctx: &Ctx, asking: &Asking, st: &Status) -> Vec<RenameEntry> {
-    let cut = Cell::new(false);
-    let found = working_renames(&ctx.wc, st, RenameOptions::default(), |h| {
+    working_renames_whole(&ctx.wc, st, RenameOptions::default(), |h| {
         if let Some(d) = ctx.cache.get(h) {
             return Some(d);
         }
-        if cut.get() || ctx.client.refused_lately() {
+        if ctx.client.refused_lately() {
             return None;
         }
-        let got = asking.ask(ANY, |t| ctx.client.get_blob_once(h, t));
-        // A failure is the limit's once status is late: no time is left.
-        cut.set(got.is_none() && asking.late());
-        let data = got?;
+        let data = asking.ask(ANY, |t| ctx.client.get_blob_once(h, t))?;
         // Stored only if it hashes to its name, as `Cache::fetch` does.
         ctx.cache.put(h, &data).ok()?;
         Some(data)
-    });
-    if cut.get() {
-        return exact_working_renames(&ctx.wc, st, RenameOptions::default()).renames;
-    }
-    found.renames
+    })
+    .renames
 }
 
 pub fn run(ctx: &Ctx) -> Result<i32> {

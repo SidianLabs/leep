@@ -2417,9 +2417,11 @@ what it knows and, last, `the server did not answer in time, or was busy
 (5 s for all of status's questions): what it would add here is left
 out`, and `leep --json status` has `server_late: true`. A question that
 runs out only its own limit gives no such line: status does without it
-as before. When the content of a deleted file is cut, status shows only
-the exact renames, since with one side missing another file could be
-paired wrongly. The look for a commit left behind is the exception: a
+as before. When the content of a deleted or added file cannot be read
+(cut by the limit, a busy or down server, a file gone from the disk),
+status shows only the exact renames, since with one side missing another
+file could be paired wrongly; with every content in the cache it shows
+them all, offline too. The look for a commit left behind is the exception: a
 busy answer there leaves its line out without the late line, as in
 `leep switch`. With a server that accepts connections and never
 answers, status so takes about 5 s rather than a request's own timeout.

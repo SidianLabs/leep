@@ -126,7 +126,9 @@ fn renames(v: &serde_json::Value) -> Vec<String> {
 
 /// When the limit cuts the content of one deleted file, another deleted
 /// file whose content came is not paired with the added file a full answer
-/// gives to the first: status shows the exact renames only, and is late.
+/// gives to the first: status shows the exact renames only, and is late. So
+/// too, without a late line, when the server is down and only one of the
+/// contents is in the cache.
 #[test]
 fn a_cut_content_gives_the_exact_renames_only() {
     let a: String = (0..20)
@@ -194,7 +196,28 @@ fn a_cut_content_gives_the_exact_renames_only() {
     );
     assert!(said.lines().last().unwrap().starts_with(LATE), "{said}");
 
-    // With every content: the full answer.
+    // `b.txt`'s content is in the cache now and `a.txt`'s is not. With the
+    // server down, the exact renames alone again, and nothing said about
+    // the server: an offline status stays as it was.
+    let down = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        format!("http://{}", l.local_addr().unwrap())
+    };
+    let out = leep_within(
+        home.path(),
+        wc.path(),
+        &down,
+        Some(60_000),
+        &["--json", "status"],
+    );
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(renames(&v), ["e.txt -> f.txt"], "{v}");
+    assert!(v.get("server_late").is_none(), "{v}");
+
+    // With every content: the full answer. A fault the cut runs left
+    // unused (a slow machine that ran out its time before asking) goes.
+    mock.data.lock().unwrap().blob_faults.clear();
     let out = leep_within(
         home.path(),
         wc.path(),
@@ -203,7 +226,7 @@ fn a_cut_content_gives_the_exact_renames_only() {
         &["--json", "status"],
     );
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(renames(&v), ["a.txt -> x.txt", "e.txt -> f.txt"], "{v}");
+    assert_eq!(renames(&v), ["e.txt -> f.txt", "a.txt -> x.txt"], "{v}");
     assert!(v.get("server_late").is_none(), "{v}");
 }
 
@@ -250,4 +273,17 @@ fn a_busy_server_is_asked_again_or_said_to_be_late() {
     );
     assert!(said.contains("a.txt"), "{said}");
     assert!(said.lines().last().unwrap().starts_with(LATE), "{said}");
+
+    // `Retry-After: 0` is waited out a little all the same: within a limit
+    // of 1 s, a few reads, not as many as the server can answer.
+    {
+        let mut d = mock.data.lock().unwrap();
+        (d.busy_reads, d.busy_retry_after) = (100_000, Some(0));
+    }
+    let out = leep_within(home.path(), wc.path(), &mock.url, Some(1_000), &["status"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let said = text(&out.stdout);
+    assert!(said.lines().last().unwrap().starts_with(LATE), "{said}");
+    let reads = 100_000 - mock.data.lock().unwrap().busy_reads;
+    assert!((1..=20).contains(&reads), "{reads} reads in 1 s");
 }

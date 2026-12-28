@@ -8,3 +8,5 @@
   does not fit in the time left, status prints what it knows and says,
   last, that the server did not answer in time or was busy, and
   `leep --json status` has `server_late: true`.
+  When a content that rename detection needs cannot be read, status shows
+  the exact renames alone, instead of pairs a full answer would not give.
