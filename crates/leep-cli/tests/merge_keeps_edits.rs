@@ -965,3 +965,87 @@ fn a_rename_split_by_the_start_of_a_merge_commits_only_the_new_name() {
     let (_, changes) = wc.status();
     assert_eq!(changes, [("keep.txt".to_string(), "deleted".to_string())]);
 }
+
+/// `sync --abort` after a cut-off clean merge names the merge's abort.
+#[test]
+fn sync_abort_names_the_abort_of_a_cut_off_merge() {
+    let (_mock, wc, _) = kill_repo(Kind::Clean);
+    killed_at(&wc, &["merge", "other"], "c.txt");
+    let out = wc.run(&["sync", "--abort"]);
+    let err = text(&out.stderr);
+    assert!(!out.status.success(), "{err}");
+    assert!(err.contains("a merge was cut off while writing"), "{err}");
+    assert!(err.contains("`leep merge --abort`"), "{err}");
+    wc.ok(&["merge", "--abort"]);
+}
+
+/// The abort of a killed merge, killed itself between two of its writes
+/// and run again, ends as an abort that was not cut: the same files, and
+/// the kept edit, deletion and untracked file still there.
+#[test]
+fn a_killed_abort_run_again_ends_as_one_not_cut() {
+    for (kind, second) in [(Kind::Clean, "c.txt"), (Kind::Conflict, "b.txt")] {
+        let what = format!("{kind:?}");
+        let ends = |cut: bool| {
+            let (_mock, wc, _) = kill_repo(kind);
+            make_kept(&wc);
+            killed_at(&wc, &["merge", "other"], leep_cli::overlay::OVERLAY_WRITTEN);
+            if cut {
+                killed_at(&wc, &["merge", "--abort"], second);
+                let out = wc.run(&["commit", "-m", "x"]);
+                let err = text(&out.stderr);
+                assert!(
+                    err.contains("an abort of a merge was cut off"),
+                    "{what}: {err}"
+                );
+                assert!(err.contains("`leep merge --abort`"), "{what}: {err}");
+            }
+            let v = wc.json(&["merge", "--abort"]);
+            assert_eq!(v["status"], "aborted", "{what}: {v}");
+            assert_kept(&wc, &what);
+            let (base, changes) = wc.status();
+            assert_eq!(changes, kept_status(), "{what} cut {cut}");
+            (wc.disk(), base, wc)
+        };
+        let (plain, base, _a) = ends(false);
+        let (cut, cut_base, _b) = ends(true);
+        assert_eq!(cut, plain, "{what}");
+        let _ = (base, cut_base);
+    }
+}
+
+/// A path the killed merge removes, deleted by the user too after the
+/// kill: the disk holds what the merge meant to leave there, so the abort
+/// puts the base's file back.
+#[test]
+fn a_path_the_merge_removes_and_the_user_deletes_too_comes_back() {
+    let mock = Mock::start();
+    let base = mock.seed(
+        None,
+        &[
+            ("a.txt", "a\n", R),
+            ("b.txt", "b\n", R),
+            ("gone.txt", "gone\n", R),
+        ],
+        &[],
+    );
+    mock.seed_on(
+        "other",
+        Some(base),
+        &[("b.txt", "theirs b\n", R)],
+        &["gone.txt"],
+    );
+    mock.seed(Some(base), &[("ours.txt", "ours\n", R)], &[]);
+    let wc = Wc::new(&mock, None);
+    wc.write("a.txt", "kept edit\n");
+    killed_at(&wc, &["merge", "other"], "gone.txt");
+    assert_eq!(wc.read("gone.txt"), "gone\n");
+    fs::remove_file(wc.path("gone.txt")).unwrap();
+    let v = wc.json(&["merge", "--abort"]);
+    assert_eq!(v["status"], "aborted", "{v}");
+    assert_eq!(wc.read("gone.txt"), "gone\n");
+    assert_eq!(wc.read("b.txt"), "b\n");
+    assert_eq!(wc.read("a.txt"), "kept edit\n");
+    let (_, changes) = wc.status();
+    assert_eq!(changes, [("a.txt".to_string(), "modified".to_string())]);
+}

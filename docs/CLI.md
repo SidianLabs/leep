@@ -3209,8 +3209,11 @@ A change you make after the operation stopped, on a path it neither wrote
 nor stopped on, goes into the commit that ends it, as it always did, and
 is named so that it does not read as the operation's own: `Also in this
 commit, changed since the merge started: ...` (`changed_since_paths` in
-`--json`). Resolving touches only the paths the operation wrote or stopped
-on, so an ordinary resolved merge names nothing more. A rename split by
+`--json`). Only paths the operation did not write are named: a further
+edit of a file it wrote, cleanly or with markers, is not, as the record
+of a resolved stop no longer tells the two apart. Resolving touches only
+the paths the operation wrote or stopped on, so an ordinary resolved
+merge names nothing more. A rename split by
 the start of the operation (the old name deleted before it, the new one
 created after) is committed as an added file, and the deletion is left out
 and named: commit it, or `leep restore` the old name, after.
