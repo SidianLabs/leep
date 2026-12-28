@@ -34,6 +34,7 @@ use leep_core::coord::{
 use leep_core::{ChangesetId, Error, Result};
 use sqlx::{PgPool, Postgres, QueryBuilder, Row, Sqlite, SqlitePool};
 
+use crate::sqlite::begin_immediate;
 use crate::transaction::begin;
 use crate::{storage, to_id};
 
@@ -1444,7 +1445,6 @@ async fn sqlite_paths(
     attach(sessions, rows)
 }
 
-#[allow(clippy::disallowed_methods)] // SQLite's own begin (transaction.rs)
 #[async_trait]
 impl CoordStore for SqliteCoordStore {
     async fn upsert_session(&self, u: &SessionUpdate) -> Result<(Session, bool)> {
@@ -1452,9 +1452,7 @@ impl CoordStore for SqliteCoordStore {
         // IMMEDIATE takes the write lock first, so the read below is of the
         // row as this transaction leaves it.
         let _turn = self.writer.turn().await?;
-        let mut tx = self
-            .pool("session_upsert")
-            .begin_with("BEGIN IMMEDIATE")
+        let mut tx = begin_immediate(self.pool("session_upsert"))
             .await
             .map_err(storage)?;
         let row = sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -1661,9 +1659,7 @@ impl CoordStore for SqliteCoordStore {
         // this many beats at a time.
         for chunk in newest(beats).chunks(BEATS_PER_TRANSACTION) {
             let _turn = self.writer.turn().await?;
-            let mut tx = self
-                .pool("session_beat")
-                .begin_with("BEGIN IMMEDIATE")
+            let mut tx = begin_immediate(self.pool("session_beat"))
                 .await
                 .map_err(storage)?;
             for (p, k, at) in chunk {
@@ -1797,9 +1793,7 @@ impl CoordStore for SqliteCoordStore {
             return Ok(r);
         }
         let _turn = self.writer.turn().await?;
-        let mut tx = self
-            .pool("session_sweep")
-            .begin_with("BEGIN IMMEDIATE")
+        let mut tx = begin_immediate(self.pool("session_sweep"))
             .await
             .map_err(storage)?;
         for id in ids {
@@ -1891,9 +1885,7 @@ impl CoordStore for SqliteCoordStore {
         check_anchor_schema(n, self.note_anchors)?;
         // IMMEDIATE takes the write lock first: the counts below are exact.
         let _turn = self.writer.turn().await?;
-        let mut tx = self
-            .pool("note_add")
-            .begin_with("BEGIN IMMEDIATE")
+        let mut tx = begin_immediate(self.pool("note_add"))
             .await
             .map_err(storage)?;
         if let Some(old) = n.supersedes {
@@ -2036,9 +2028,7 @@ impl CoordStore for SqliteCoordStore {
         // A report counts the reporter's hidden notes in the same
         // transaction as it hides one, so the cap holds.
         let _turn = self.writer.turn().await?;
-        let mut tx = self
-            .pool("note_change")
-            .begin_with("BEGIN IMMEDIATE")
+        let mut tx = begin_immediate(self.pool("note_change"))
             .await
             .map_err(storage)?;
         let hid: i64 = sqlx::query_scalar(
@@ -2167,9 +2157,7 @@ impl CoordStore for SqliteCoordStore {
         }
         // One writer at a time (IMMEDIATE), so `seq` order is commit order.
         let _turn = self.writer.turn().await?;
-        let mut tx = self
-            .pool("events_append")
-            .begin_with("BEGIN IMMEDIATE")
+        let mut tx = begin_immediate(self.pool("events_append"))
             .await
             .map_err(storage)?;
         let mut top = 0;

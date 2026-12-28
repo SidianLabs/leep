@@ -13,6 +13,7 @@ use leep_core::store::check_close_state;
 use leep_core::{ChangesetId, Result};
 use sqlx::{PgPool, Postgres, QueryBuilder, Row, Sqlite, SqlitePool};
 
+use crate::sqlite::begin_immediate;
 use crate::transaction::begin;
 use crate::{storage, to_id};
 
@@ -214,9 +215,8 @@ pub(crate) async fn pg_close(
 
 // --- SQLite -------------------------------------------------------------------
 
-#[allow(clippy::disallowed_methods)] // SQLite's own begin (transaction.rs)
 pub(crate) async fn sqlite_put(pool: &SqlitePool, req: &NewReviewRequest) -> Result<ReviewRequest> {
-    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.map_err(storage)?;
+    let mut tx = begin_immediate(pool).await.map_err(storage)?;
     let id: i64 = sqlx::query_scalar(
         "INSERT INTO review_requests (changeset, target_ref, requester, message, created) \
          VALUES (?, ?, ?, ?, ?) RETURNING id",

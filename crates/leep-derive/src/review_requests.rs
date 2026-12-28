@@ -150,8 +150,10 @@ impl Repo {
         let Some(principal) = principal else {
             return self.create_changeset(cs).await;
         };
-        let if_new = vec![created_by_row(cs.id(), principal)];
-        self.store_changeset(cs, true, Vec::new(), if_new).await
+        let (cs, id) = crate::repo::changeset_id(cs).await?;
+        let if_new = vec![created_by_row(id, principal)];
+        self.store_changeset_as(cs, id, true, Vec::new(), if_new)
+            .await
     }
 
     /// Who created `id`, if a server recorded it. A row that does not

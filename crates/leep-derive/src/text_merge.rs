@@ -39,6 +39,8 @@ pub(crate) struct TooCostly;
 #[derive(Clone)]
 pub(crate) struct MergeWork {
     left: Arc<AtomicU64>,
+    /// Bytes merged on the async worker since its last yield.
+    unyielded: Arc<AtomicU64>,
     /// Set for a merge made only to compare with: it stores no merged text,
     /// and merges the text of no file this does not name.
     compare: Option<PathFilter>,
@@ -54,6 +56,7 @@ impl MergeWork {
     pub(crate) fn with_steps(steps: u64) -> Self {
         MergeWork {
             left: Arc::new(AtomicU64::new(steps)),
+            unyielded: Arc::default(),
             compare: None,
         }
     }
@@ -86,7 +89,23 @@ impl MergeWork {
         self.left.store(left - cost, Ordering::Relaxed);
         Ok(())
     }
+
+    /// Count `bytes` merged on the async worker; true once they pass
+    /// [`YIELD_BYTES`] since the last yield, when the caller should yield.
+    fn paced(&self, bytes: usize) -> bool {
+        let total = self.unyielded.fetch_add(bytes as u64, Ordering::Relaxed) + bytes as u64;
+        if total < YIELD_BYTES {
+            return false;
+        }
+        self.unyielded.store(0, Ordering::Relaxed);
+        true
+    }
 }
+
+/// Bytes of small merges run back to back on the async worker between
+/// yields: a millisecond or two of merging. A land of 1,000 files of a few
+/// KiB yields a few dozen times, not once per file.
+const YIELD_BYTES: u64 = 256 << 10;
 
 /// Merge `ours` and `theirs`, both changed from `base`: the merged text, or
 /// the text with diff3 conflict markers `marker_len` characters long
@@ -111,7 +130,8 @@ const MAX_INLINE_LINES: usize = 2_000;
 const MAX_INLINE_BYTES: usize = 64 << 10;
 
 /// [`merge3`] for async callers: all but small merges run on a blocking
-/// thread under [`merge_permits`], so they hold no async worker.
+/// thread under [`merge_permits`], so they hold no async worker; a small
+/// one runs here and then yields.
 pub(crate) async fn merge3_async(
     base: String,
     ours: String,
@@ -123,7 +143,13 @@ pub(crate) async fn merge3_async(
     let small = texts.iter().map(|t| t.len()).sum::<usize>() <= MAX_INLINE_BYTES
         && texts.iter().flat_map(|t| t.lines()).count() <= MAX_INLINE_LINES;
     if small {
-        return Ok(merge3(&base, &ours, &theirs, marker_len, work));
+        let merged = merge3(&base, &ours, &theirs, marker_len, work);
+        // A land or merge may run thousands of these back to back: they
+        // give the worker back by the bytes merged, so they share it.
+        if work.paced(base.len() + ours.len() + theirs.len()) {
+            tokio::task::yield_now().await;
+        }
+        return Ok(merged);
     }
     let permit = merge_permits()
         .acquire_owned()
@@ -219,7 +245,11 @@ pub(crate) async fn mark_differences_async(
     let small = ours.len() + theirs.len() <= MAX_INLINE_BYTES
         && ours.lines().count() + theirs.lines().count() <= MAX_INLINE_LINES;
     if small {
-        return Ok(mark_differences(&ours, &theirs, marker_len, work));
+        let marked = mark_differences(&ours, &theirs, marker_len, work);
+        if work.paced(ours.len() + theirs.len()) {
+            tokio::task::yield_now().await;
+        }
+        return Ok(marked);
     }
     let permit = merge_permits()
         .acquire_owned()
@@ -235,7 +265,10 @@ pub(crate) async fn mark_differences_async(
 }
 
 /// Merges running at once, on blocking threads shared with other work
-/// (the filesystem blob store): half the cores, at least one.
+/// (the filesystem blob store): half the cores, at least one. A set of
+/// their own, not [`leep_core::cpu_step::permits`]: a land's merges run
+/// while its batch holds the ref, and must not queue behind other
+/// requests' steps.
 pub(crate) fn merge_permits() -> Arc<Semaphore> {
     static PERMITS: OnceLock<Arc<Semaphore>> = OnceLock::new();
     PERMITS

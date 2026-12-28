@@ -1297,7 +1297,26 @@ impl Repo {
         extra: Vec<DerivedRow>,
         if_new: Vec<DerivedRow>,
     ) -> Result<ChangesetId> {
-        let id = cs.id();
+        let (cs, id) = changeset_id(cs).await?;
+        self.store_changeset_as(cs, id, client_blobs, extra, if_new)
+            .await
+    }
+
+    /// [`Repo::store_changeset`] of `cs` whose id the caller has from
+    /// [`changeset_id`], so a large changeset is hashed once.
+    pub(crate) async fn store_changeset_as(
+        &self,
+        cs: Changeset,
+        id: ChangesetId,
+        client_blobs: bool,
+        extra: Vec<DerivedRow>,
+        if_new: Vec<DerivedRow>,
+    ) -> Result<ChangesetId> {
+        // Checked in debug builds where it is cheap.
+        debug_assert!(
+            cs.changes.len() >= ID_BLOCKING_FROM || cs.id() == id,
+            "store_changeset_as with another changeset's id"
+        );
         if client_blobs {
             check_path_bounds(cs.changes.keys())?;
         }
@@ -2398,6 +2417,30 @@ pub enum PrefixMatch {
         candidates: Vec<ChangesetId>,
         truncated: bool,
     },
+}
+
+/// Changes from which [`changeset_id`] hashes off the async worker: the id
+/// encodes and hashes the whole changeset, about 1 MiB and a millisecond at
+/// 16,384 changes, as the stores' own threshold for hashing elsewhere. It
+/// counts changes only, so a changeset of few changes and a long message or
+/// `extra` is still hashed on the worker.
+const ID_BLOCKING_FROM: usize = 16_384;
+
+/// `cs` and its id, hashed on a blocking thread for a large changeset, so
+/// it holds no async worker. A land or merge may wait on it while it holds
+/// a ref, so it waits only briefly for a CPU step permit
+/// ([`leep_core::cpu_step::run_soon`]). The changeset moves there and back;
+/// it is not copied.
+pub async fn changeset_id(cs: Changeset) -> Result<(Changeset, ChangesetId)> {
+    if cs.changes.len() < ID_BLOCKING_FROM {
+        let id = cs.id();
+        return Ok((cs, id));
+    }
+    leep_core::cpu_step::run_soon("hashing a changeset", move || {
+        let id = cs.id();
+        (cs, id)
+    })
+    .await
 }
 
 #[cfg(test)]

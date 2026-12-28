@@ -2965,6 +2965,25 @@ Only the runtime's workers are watched. The derived segment passes run on a
 thread of the blocking pool, where a long computation holds up no request,
 so they show in neither figure.
 
+Large CPU-bound steps of a request also run there: encoding an answer of
+4,096 entries or more, parsing a changeset body of 1 MiB or more, hashing
+a `PUT /v1/blobs/{hash}` body of 1 MiB or more, hashing and compressing a
+large changeset, and decoding stored ones that decode to 1 MiB or more, in
+parts of about 4 MiB. They share one set of permits, half the cores and at
+least one, held only while a step runs (`leep_core::cpu_step`); smaller
+steps run on the worker and never wait for a permit. A step a land may be
+waiting on while its batch holds the ref (hashing, compressing or decoding
+a changeset) waits at most 50 ms for a permit and then runs without one,
+so a land never queues behind other requests' large bodies for long.
+Three-way merges of large texts have a set of their own, also half the
+cores, and rename detection its own quarter. Other blocking work takes no
+permit: `POST /v1/blobs/upload` hashes its batch, large answers are
+compressed, and the file blob store reads and writes. A listing or diff
+gives its worker back every 98,304 steps (names compared or returned), so
+a page of 10,000 entries in ordinary directories never yields and a walk
+without a limit over a large tree does about every 20 ms; runs of small
+merges give it back every 256 KiB of text merged.
+
 A line is written by the runtime once a stall or a hold is over, so a
 runtime that never comes back writes none, and a hold that never ends
 gives none either: a server held for good, or killed while it stood

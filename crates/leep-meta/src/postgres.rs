@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -22,9 +23,8 @@ use crate::drop::{self, nothing_left, Cursor, KEY_BATCH};
 use crate::migrate::{self, AppliedMigration, Migration, MigrationReport, Session};
 use crate::transaction::{begin, outside_transaction};
 use crate::{
-    changesets_in_order, derived_columns, land_columns, lands_in_order, log_entry,
-    log_insert_error, storage, to_hash, to_id, unique, values_in_order, LandRow, LogRow,
-    SchemaMode,
+    derived_columns, land_columns, lands_in_order, log_entry, log_insert_error, storage, to_hash,
+    to_id, unique, values_in_order, LandRow, LogRow, SchemaMode,
 };
 
 /// The compiled migration list (ADR 0023). Append only.
@@ -159,7 +159,8 @@ pub struct PostgresMetaStore {
     /// taken over. Connects on first use.
     pub(crate) lease_pool: PgPool,
     /// Changeset dictionaries (ADR 0053).
-    pub(crate) codec: Codec,
+    /// Shared with the blocking threads that decode large rows.
+    pub(crate) codec: Arc<Codec>,
     /// Whether the schema has `changeset_dicts`: tests open stores with
     /// shorter migration lists.
     pub(crate) has_dicts: bool,
@@ -967,7 +968,7 @@ impl PostgresMetaStore {
             land_pool: None,
             index_pool: None,
             lease_pool,
-            codec: Codec::default(),
+            codec: Arc::default(),
             has_dicts: migrations
                 .iter()
                 .any(|m| m.version >= crate::compact::DICTS_SCHEMA_VERSION),
@@ -1057,13 +1058,13 @@ impl PostgresMetaStore {
         Ok(())
     }
 
-    /// The row bytes for `cs`, with the newest dictionary any writer could
-    /// know of a minute ago.
-    async fn encode(&self, cs: &Changeset) -> Result<Vec<u8>> {
+    /// The id of `cs` and its row bytes, with the newest dictionary any
+    /// writer could know of a minute ago.
+    async fn encode(&self, cs: &Changeset) -> Result<(ChangesetId, Vec<u8>)> {
         if self.has_dicts && self.codec.due() {
             self.load_dicts().await?;
         }
-        Ok(self.codec.encode(cs))
+        crate::encode_changeset(&self.codec, cs).await
     }
 
     /// Decode fetched rows, first learning any dictionary they name that
@@ -1080,7 +1081,7 @@ impl PostgresMetaStore {
         {
             self.load_dicts().await?;
         }
-        changesets_in_order(&self.codec, ids, rows.into_iter())
+        crate::decode_changesets(&self.codec, ids, rows).await
     }
 }
 
@@ -1287,8 +1288,7 @@ pub(crate) const GUARD_LOCK: i32 = 7164739;
 #[async_trait]
 impl MetaStore for PostgresMetaStore {
     async fn put_changeset(&self, cs: &Changeset) -> Result<ChangesetId> {
-        let id = cs.id();
-        let data = self.encode(cs).await?;
+        let (id, data) = self.encode(cs).await?;
         let q = if self.has_stored_at {
             sqlx::query(
                 "INSERT INTO changesets (id, data, stored_at) VALUES ($1, $2, $3) \
@@ -2289,8 +2289,7 @@ impl MetaStore for PostgresMetaStore {
         cs: &Changeset,
         rows: &[DerivedRow],
     ) -> Result<ChangesetId> {
-        let id = cs.id();
-        let data = self.encode(cs).await?;
+        let (id, data) = self.encode(cs).await?;
         let (kinds, keys, values) = derived_columns(rows);
         let insert = if self.has_stored_at {
             "INSERT INTO changesets (id, data, stored_at) VALUES ($1, $2, $6)"
@@ -2329,8 +2328,7 @@ impl MetaStore for PostgresMetaStore {
         rows: &[DerivedRow],
         if_new: &[DerivedRow],
     ) -> Result<bool> {
-        let id = cs.id();
-        let data = self.encode(cs).await?;
+        let (id, data) = self.encode(cs).await?;
         let (kinds, keys, values) = derived_columns(rows);
         let (new_kinds, new_keys, new_values) = derived_columns(if_new);
         let insert = if self.has_stored_at {
@@ -2379,7 +2377,7 @@ impl MetaStore for PostgresMetaStore {
         }
         let mut encoded: Vec<(ChangesetId, Vec<u8>)> = Vec::with_capacity(changesets.len());
         for c in changesets {
-            encoded.push((c.id(), self.encode(c).await?));
+            encoded.push(self.encode(c).await?);
         }
         let ids: Vec<&[u8]> = encoded
             .iter()
@@ -2431,7 +2429,7 @@ impl MetaStore for PostgresMetaStore {
         }
         let mut encoded: Vec<(ChangesetId, Vec<u8>)> = Vec::with_capacity(changesets.len());
         for c in changesets {
-            encoded.push((c.id(), self.encode(c).await?));
+            encoded.push(self.encode(c).await?);
         }
         let ids: Vec<&[u8]> = encoded
             .iter()

@@ -14,15 +14,15 @@ use leep_core::{
     LandRecord, MetaStore, RefLogEntry, RefStep, RefUpdateContext, Result, WriteGuard,
 };
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
-use sqlx::{AssertSqlSafe, Row, SqliteConnection, SqlitePool};
+use sqlx::{AssertSqlSafe, Connection as _, Row, SqliteConnection, SqlitePool};
 
 use crate::codec::Codec;
 use crate::drop::{self, nothing_left, Cursor, KEY_BATCH};
 use crate::migrate::{self, AppliedMigration, Migration, MigrationReport, Session};
 use crate::sqlite_writer::{put_rows, Writer};
 use crate::{
-    changesets_in_order, land_columns, lands_in_order, log_entry, log_insert_error, placeholders,
-    storage, to_hash, to_id, unique, values_in_order, LandRow, LogRow, SchemaMode, BATCH_PARAMS,
+    land_columns, lands_in_order, log_entry, log_insert_error, placeholders, storage, to_hash,
+    to_id, unique, values_in_order, LandRow, LogRow, SchemaMode, BATCH_PARAMS,
 };
 
 /// The compiled migration list (ADR 0023). Append only.
@@ -112,7 +112,8 @@ pub struct SqliteMetaStore {
     /// This process's turns at the write lock, and joined commits.
     pub(crate) writer: Arc<Writer>,
     /// Changeset dictionaries (ADR 0053).
-    pub(crate) codec: Codec,
+    /// Shared with the blocking threads that decode large rows.
+    pub(crate) codec: Arc<Codec>,
     /// Whether the schema has `changeset_dicts`: tests open stores with
     /// shorter migration lists.
     pub(crate) has_dicts: bool,
@@ -156,6 +157,52 @@ fn sqlite_url(url: &str) -> std::borrow::Cow<'_, str> {
         }
         _ => url.into(),
     }
+}
+
+/// A transaction that takes the write lock at its first write.
+///
+/// SQLite rolls a transaction back by itself when a write or the commit fails
+/// for want of room or on an I/O error, and sqlx goes on counting it. Its own
+/// `begin` then opens a savepoint, whose commit commits nothing once an
+/// earlier one's rollback has left a transaction open around it. So every
+/// SQLite transaction starts here or with [`begin_immediate`] (`clippy.toml`
+/// refuses sqlx's): given the statement, sqlx refuses such a connection, and
+/// a commit that is answered is SQLite's own.
+///
+/// A write with `RETURNING` outside a transaction has to read its rows with
+/// `fetch_all`: `fetch_one` stops at the first row and never sees that the
+/// commit failed.
+#[allow(clippy::disallowed_methods)]
+pub(crate) async fn begin_deferred(
+    pool: &SqlitePool,
+) -> sqlx::Result<sqlx::Transaction<'static, sqlx::Sqlite>> {
+    pool.begin_with("BEGIN").await
+}
+
+/// [`begin_deferred`], with the write lock taken at once.
+#[allow(clippy::disallowed_methods)]
+pub(crate) async fn begin_immediate(
+    pool: &SqlitePool,
+) -> sqlx::Result<sqlx::Transaction<'static, sqlx::Sqlite>> {
+    pool.begin_with("BEGIN IMMEDIATE").await
+}
+
+/// Whether a connection that comes back to its pool is outside a transaction
+/// as sqlx counts (see [`begin_deferred`]); one that is not is closed, which
+/// rolls back what it has open. Asked before anybody can get the connection,
+/// as an open transaction would keep the write lock.
+async fn outside_transaction(conn: &mut SqliteConnection) -> sqlx::Result<bool> {
+    if !conn.is_in_transaction() {
+        return Ok(true);
+    }
+    // A dropped transaction's rollback may still be under way: the ping is
+    // answered after it.
+    conn.ping().await?;
+    let outside = !conn.is_in_transaction();
+    if !outside {
+        tracing::warn!("closing a SQLite connection whose transaction an error ended");
+    }
+    Ok(outside)
 }
 
 impl SqliteMetaStore {
@@ -225,7 +272,9 @@ impl SqliteMetaStore {
         let opts = connect_options(url)?
             .journal_mode(SqliteJournalMode::Delete)
             .busy_timeout(std::time::Duration::from_secs(30));
-        let pool = SqlitePoolOptions::new().max_connections(1);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .after_release(|conn, _| Box::pin(outside_transaction(conn)));
         #[cfg(test)]
         let pool = pool.after_connect(|c, _| Box::pin(crate::sqlite_writer::check_turns(c)));
         let pool = pool.connect_with(opts).await.map_err(storage)?;
@@ -260,6 +309,8 @@ impl SqliteMetaStore {
                 .min_connections(1)
                 .idle_timeout(None)
                 .max_lifetime(None);
+        } else {
+            pool = pool.after_release(|conn, _| Box::pin(outside_transaction(conn)));
         }
         // Switching a new file to WAL needs an exclusive lock, and SQLite can
         // report a busy database at once instead of waiting out the busy
@@ -290,9 +341,9 @@ impl SqliteMetaStore {
             false => None,
         };
         let mut tx = if write {
-            pool.begin_with("BEGIN IMMEDIATE").await
+            begin_immediate(pool).await
         } else {
-            pool.begin().await
+            begin_deferred(pool).await
         }
         .map_err(storage)?;
         let report = migrate::drive(&mut SqliteSession(&mut tx), migrations, write).await?;
@@ -452,7 +503,7 @@ impl SqliteMetaStore {
         Self {
             pool,
             writer,
-            codec: Codec::default(),
+            codec: Arc::default(),
             data_label: "data",
             has_dicts: migrations
                 .iter()
@@ -556,13 +607,13 @@ impl SqliteMetaStore {
         Ok(())
     }
 
-    /// The row bytes for `cs`, with the newest dictionary any writer could
-    /// know of a minute ago.
-    async fn encode(&self, cs: &Changeset) -> Result<Vec<u8>> {
+    /// The id of `cs` and its row bytes, with the newest dictionary any
+    /// writer could know of a minute ago.
+    async fn encode(&self, cs: &Changeset) -> Result<(ChangesetId, Vec<u8>)> {
         if self.has_dicts && self.codec.due() {
             self.load_dicts().await?;
         }
-        Ok(self.codec.encode(cs))
+        crate::encode_changeset(&self.codec, cs).await
     }
 
     /// Decode fetched rows, first learning any dictionary they name that
@@ -579,7 +630,7 @@ impl SqliteMetaStore {
         {
             self.load_dicts().await?;
         }
-        changesets_in_order(&self.codec, ids, rows.into_iter())
+        crate::decode_changesets(&self.codec, ids, rows).await
     }
 
     /// One past the largest `rowid` in `derived`; a walk ends there.
@@ -710,8 +761,7 @@ pub(crate) fn guard_sql(kind: &str, name: &str, on: bool) -> Vec<String> {
 #[async_trait]
 impl MetaStore for SqliteMetaStore {
     async fn put_changeset(&self, cs: &Changeset) -> Result<ChangesetId> {
-        let id = cs.id();
-        let data = self.encode(cs).await?;
+        let (id, data) = self.encode(cs).await?;
         self.count("put_changeset");
         self.writer.put(vec![(id, data)], Vec::new()).await?;
         Ok(id)
@@ -854,7 +904,7 @@ impl MetaStore for SqliteMetaStore {
         // The ref update is the transaction's first statement, so SQLite takes
         // the write lock up front and never has to upgrade a read lock.
         let _turn = self.turn_for("cas_ref_logged").await?;
-        let mut tx = self.pool.begin().await.map_err(storage)?;
+        let mut tx = begin_deferred(&self.pool).await.map_err(storage)?;
         let q = match (&exp, &new) {
             (None, Some(n)) => {
                 sqlx::query("INSERT INTO refs (name, target) VALUES (?, ?) ON CONFLICT DO NOTHING")
@@ -995,7 +1045,7 @@ impl MetaStore for SqliteMetaStore {
         // The ref update is the transaction's first statement, as in
         // `cas_ref_logged`.
         let _turn = self.turn_for("cas_ref_logged_chain").await?;
-        let mut tx = self.pool.begin().await.map_err(storage)?;
+        let mut tx = begin_deferred(&self.pool).await.map_err(storage)?;
         let q = match (&exp, &last) {
             (None, Some(n)) => {
                 sqlx::query("INSERT INTO refs (name, target) VALUES (?, ?) ON CONFLICT DO NOTHING")
@@ -1257,7 +1307,7 @@ impl MetaStore for SqliteMetaStore {
     /// sees whichever insert won.
     async fn put_derived_if_absent(&self, kind: &str, key: &Hash, value: Bytes) -> Result<Bytes> {
         let _turn = self.turn_for("put_derived_if_absent").await?;
-        let mut tx = self.pool.begin().await.map_err(storage)?;
+        let mut tx = begin_deferred(&self.pool).await.map_err(storage)?;
         sqlx::query(
             "INSERT INTO derived (kind, key, value) VALUES (?, ?, ?) \
              ON CONFLICT (kind, key) DO NOTHING",
@@ -1321,11 +1371,7 @@ impl MetaStore for SqliteMetaStore {
             return Ok(Vec::new());
         }
         let _turn = self.turn_for("cas_derived_many").await?;
-        let mut tx = self
-            .pool
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(storage)?;
+        let mut tx = begin_immediate(&self.pool).await.map_err(storage)?;
         let mut won = Vec::with_capacity(swaps.len());
         for s in swaps {
             let done = match &s.expected {
@@ -1359,7 +1405,7 @@ impl MetaStore for SqliteMetaStore {
         }
         let keys: Vec<&[u8]> = unique(ids.iter().map(|i| i.0.as_bytes().as_slice()));
         let _turn = self.turn_for("delete_changesets").await?;
-        let mut tx = self.pool.begin().await.map_err(storage)?;
+        let mut tx = begin_deferred(&self.pool).await.map_err(storage)?;
         let mut n = 0;
         for chunk in keys.chunks(BATCH_PARAMS) {
             for kind in kinds {
@@ -1394,7 +1440,7 @@ impl MetaStore for SqliteMetaStore {
             return Ok(0);
         }
         let _turn = self.turn_for("delete_derived_values").await?;
-        let mut tx = self.pool.begin().await.map_err(storage)?;
+        let mut tx = begin_deferred(&self.pool).await.map_err(storage)?;
         let mut n = 0;
         for (key, value) in rows {
             n += sqlx::query("DELETE FROM derived WHERE kind = ? AND key = ? AND value = ?")
@@ -1416,7 +1462,7 @@ impl MetaStore for SqliteMetaStore {
         }
         let keys: Vec<&[u8]> = unique(keys.iter().map(|k| k.as_bytes().as_slice()));
         let _turn = self.turn_for("delete_derived_keys").await?;
-        let mut tx = self.pool.begin().await.map_err(storage)?;
+        let mut tx = begin_deferred(&self.pool).await.map_err(storage)?;
         let mut n = 0;
         for chunk in keys.chunks(BATCH_PARAMS) {
             for kind in kinds {
@@ -1452,7 +1498,7 @@ impl MetaStore for SqliteMetaStore {
     async fn set_write_guard(&self, kind: &str, on: bool) -> Result<WriteGuard> {
         let name = guard_name(kind)?;
         let _turn = self.turn_for("set_write_guard").await?;
-        let mut tx = self.pool.begin().await.map_err(storage)?;
+        let mut tx = begin_deferred(&self.pool).await.map_err(storage)?;
         for sql in guard_sql(kind, name, on) {
             sqlx::query(AssertSqlSafe(sql))
                 .execute(&mut *tx)
@@ -1493,8 +1539,7 @@ impl MetaStore for SqliteMetaStore {
         cs: &Changeset,
         rows: &[DerivedRow],
     ) -> Result<ChangesetId> {
-        let id = cs.id();
-        let data = self.encode(cs).await?;
+        let (id, data) = self.encode(cs).await?;
         self.count("put_changeset_with_derived");
         self.writer.put(vec![(id, data)], rows.to_vec()).await?;
         Ok(id)
@@ -1507,14 +1552,9 @@ impl MetaStore for SqliteMetaStore {
         rows: &[DerivedRow],
         if_new: &[DerivedRow],
     ) -> Result<bool> {
-        let id = cs.id();
-        let data = self.encode(cs).await?;
+        let (id, data) = self.encode(cs).await?;
         let _turn = self.turn_for("put_changeset_with_derived").await?;
-        let mut tx = self
-            .pool
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(storage)?;
+        let mut tx = begin_immediate(&self.pool).await.map_err(storage)?;
         let inserted = self.insert_changeset(&mut tx, &id, &data).await?;
         put_rows(&mut tx, rows).await?;
         if inserted {
@@ -1535,7 +1575,7 @@ impl MetaStore for SqliteMetaStore {
         }
         let mut encoded = Vec::with_capacity(changesets.len());
         for cs in changesets {
-            encoded.push((cs.id(), self.encode(cs).await?));
+            encoded.push(self.encode(cs).await?);
         }
         self.count("put_changesets_with_derived");
         self.writer.put(encoded, rows.to_vec()).await
@@ -1550,14 +1590,10 @@ impl MetaStore for SqliteMetaStore {
     ) -> Result<Vec<ChangesetId>> {
         let mut encoded = Vec::with_capacity(changesets.len());
         for cs in changesets {
-            encoded.push((cs.id(), self.encode(cs).await?));
+            encoded.push(self.encode(cs).await?);
         }
         let _turn = self.turn_for("put_changesets_with_derived").await?;
-        let mut tx = self
-            .pool
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(storage)?;
+        let mut tx = begin_immediate(&self.pool).await.map_err(storage)?;
         let mut inserted = Vec::new();
         for (id, data) in &encoded {
             if self.insert_changeset(&mut tx, id, data).await? {
