@@ -41,6 +41,9 @@ pub struct Stats {
     /// other than `switch` (`checkout ID`, `sync`, `land`): the working copy
     /// now targets it, as the switch would have left it.
     pub finished_switch: Option<String>,
+    /// A switch: the uncommitted changes it left as they are, on paths it
+    /// does not write.
+    pub kept_edits: Vec<String>,
 }
 
 thread_local! {
@@ -411,7 +414,11 @@ fn run(
     let mut seen_dirty: BTreeMap<String, Option<(Hash, FileKind)>> = BTreeMap::new();
     // Untracked folders status could not list (each ending in `/`).
     let mut unlistable: Vec<String> = Vec::new();
-    let dirty: HashSet<String> = if force || resuming {
+    // A switch goes on with uncommitted changes on paths it does not write,
+    // as git does, and refuses one it would write over, naming them.
+    let fresh_switch = !force && !resuming && armed.as_ref().is_some_and(|a| a.command == "switch");
+    let mut kept_edits: Vec<String> = Vec::new();
+    let dirty: HashSet<String> = if force || resuming || fresh_switch {
         let st = status::status(&ctx.wc)?;
         unlistable = st.unreadable_folders;
         let entries = st.entries;
@@ -455,6 +462,13 @@ fn run(
             let edited: Vec<String> = entries
                 .iter()
                 .filter(|e| {
+                    // Content and kind: a mode change, or a link in place of
+                    // the file, is the user's too.
+                    let differs = |want: Option<&FileInfo>| match (&e.now, want) {
+                        (None, None) => false,
+                        (Some(n), Some(w)) => n.content != w.content || !same_kind(n.kind, w.kind),
+                        _ => true,
+                    };
                     let now = e.now.as_ref().map(|n| n.content);
                     if e.change == Change::Deleted && respelled_as.contains(e.path.as_str()) {
                         // Found under its old spelling, holding what it
@@ -464,16 +478,21 @@ fn run(
                     if let Some(p) = gone.get(&e.path) {
                         // Its file is the target's `p`: gone under this
                         // name, or found under it holding what `p` should.
-                        return now.is_some() && now != listing.get(p).map(|f| f.content);
+                        return now.is_some() && differs(listing.get(p));
                     }
                     let want = listing.get(&e.path).map(|f| f.content);
-                    // An added file the target lacks is the user's own; not touched.
-                    !kept.contains(&e.path)
-                        && !(e.change == Change::Added && want.is_none())
-                        && now != want
+                    // An added file the target lacks is the user's own; not
+                    // touched, unless it is, under another spelling, a file
+                    // the move removes or writes.
+                    let untouched =
+                        e.change == Change::Added && want.is_none() && !touched.is_one_of(&e.path);
+                    !kept.contains(&e.path) && !untouched && differs(listing.get(&e.path))
                 })
                 .map(|e| e.path.clone())
                 .collect();
+            if !edited.is_empty() && fresh_switch {
+                return Err(switch_would_overwrite(&edited));
+            }
             if !edited.is_empty() {
                 return Err(CliError::user(format!(
                     "{} {} local changes that finishing the interrupted checkout of {} \
@@ -483,6 +502,20 @@ fn run(
                     short(target)
                 ))
                 .with_hint(part_way_hint(target, Some(&edited[..]))));
+            }
+            if fresh_switch {
+                // Still changes after it: on a path it leaves as the base
+                // has it, or a new file where the target has none.
+                kept_edits = entries
+                    .iter()
+                    .filter(|e| {
+                        kept.contains(&e.path)
+                            || (e.change == Change::Added
+                                && !listing.contains_key(&e.path)
+                                && !touched.is_one_of(&e.path))
+                    })
+                    .map(|e| e.path.clone())
+                    .collect();
             }
         }
         entries
@@ -757,6 +790,7 @@ fn run(
         removed: cut_removed,
         left_removed: cut_off.removed.clone(),
         left_kept: cut_off.edited.clone(),
+        kept_edits,
         ..Stats::default()
     };
     let tmp = tmp_dir(&ctx.wc.root);
@@ -1193,6 +1227,61 @@ impl<'a> Folded<'a> {
     }
 }
 
+/// A switch's refusal of uncommitted changes on paths it writes.
+fn switch_would_overwrite(edited: &[String]) -> CliError {
+    CliError::user(format!(
+        "{} {} uncommitted changes that this switch would overwrite; nothing was written",
+        list_paths(edited),
+        if edited.len() == 1 { "has" } else { "have" },
+    ))
+    .with_hint(
+        "`leep commit -m MSG` records them, or `leep stash` sets them aside; changes to files \
+         the switch does not write stay as they are",
+    )
+}
+
+/// For `leep switch -c NAME REV`, before the branch is made: refuse an
+/// uncommitted change on a path that differs between the base and `target`
+/// (or is one of them under another spelling), as the switch itself
+/// would, so a refused switch leaves no branch behind. The switch checks
+/// again, and also what is in the way of its files.
+pub(crate) fn refuse_overwrite(ctx: &Ctx, target: ChangesetId) -> Result<()> {
+    let Some(base) = ctx.wc.state.base else {
+        return Ok(());
+    };
+    let entries = status::status(&ctx.wc)?.entries;
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let diff = ctx.client.diff(Some(&base), &target, None)?;
+    let changed: HashMap<&str, Option<&FileInfo>> = diff
+        .entries
+        .iter()
+        .map(|e| (e.path.as_str(), e.new.as_ref()))
+        .collect();
+    let touched = SameFile::new(changed.keys().copied(), status::folds_case(&ctx.wc.root));
+    // As the switch itself: a change that already holds what the target
+    // has there, content and kind, is not one it overwrites.
+    let overwritten = |e: &status::StatusEntry| match changed.get(e.path.as_str()) {
+        Some(want) => match (&e.now, want) {
+            (None, None) => false,
+            (Some(n), Some(w)) => n.content != w.content || !same_kind(n.kind, w.kind),
+            _ => true,
+        },
+        None => touched.is_one_of(&e.path),
+    };
+    let edited: Vec<String> = entries
+        .iter()
+        .filter(|e| overwritten(e))
+        .map(|e| e.path.clone())
+        .collect();
+    if edited.is_empty() {
+        Ok(())
+    } else {
+        Err(switch_would_overwrite(&edited))
+    }
+}
+
 /// The paths a move removes or writes, for telling whether another path
 /// is, on this disk, one of their files: where the disk folds case, a
 /// path spelled otherwise that folds the same, or one under a folder of
@@ -1234,20 +1323,27 @@ impl SameFile {
     /// Whether `p` is a file the move touches under another spelling, or
     /// lies in a folder of one spelled otherwise.
     fn touches(&self, p: &str) -> bool {
-        if !self.folds {
-            return false;
-        }
-        let other = |m: &HashMap<String, HashSet<String>>, q: &str| {
-            m.get(&q.to_lowercase())
-                .is_some_and(|s| s.iter().any(|x| x != q))
-        };
-        other(&self.paths, p)
-            || other(&self.folders, p)
-            || p.match_indices('/').any(|(i, _)| {
-                let f = &p[..i];
-                other(&self.folders, f) || other(&self.paths, f)
-            })
+        self.is_one_of(p)
+            || (self.folds
+                && (spelled_otherwise(&self.folders, p)
+                    || p.match_indices('/').any(|(i, _)| {
+                        let f = &p[..i];
+                        spelled_otherwise(&self.folders, f) || spelled_otherwise(&self.paths, f)
+                    })))
     }
+
+    /// Whether `p` itself is a file the move touches under another
+    /// spelling. An untracked file in a folder of theirs spelled otherwise
+    /// is not one: the move writes beside it.
+    fn is_one_of(&self, p: &str) -> bool {
+        self.folds && spelled_otherwise(&self.paths, p)
+    }
+}
+
+/// Whether `m` holds `q`'s folded name under another spelling.
+fn spelled_otherwise(m: &HashMap<String, HashSet<String>>, q: &str) -> bool {
+    m.get(&q.to_lowercase())
+        .is_some_and(|s| s.iter().any(|x| x != q))
 }
 
 /// What a path held when a checkout made its checks, so the checkout can
@@ -4046,7 +4142,12 @@ mod tests {
         ] {
             assert!(!folding.touches(p), "{p}");
         }
+        // An untracked file is one only under its own path folded.
+        assert!(folding.is_one_of("READ.txt"));
+        assert!(!folding.is_one_of("dir/b.txt"));
+        assert!(!folding.is_one_of("Read.txt"));
         let apart = SameFile::new(touched.into_iter(), false);
+        assert!(!apart.is_one_of("read.txt"));
         assert!(!apart.touches("read.txt"));
         assert!(!apart.touches("dir/b.txt"));
     }

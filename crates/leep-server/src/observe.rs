@@ -1,6 +1,8 @@
 //! Request logging and HTTP metrics. Both key on the matched route template
 //! (`/v1/blobs/{hash}`), never the raw path, so label values stay bounded.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::body::Body;
@@ -443,4 +445,55 @@ pub fn metrics_app(render: impl Fn() -> String + Clone + Send + Sync + 'static) 
             }
         }),
     )
+}
+
+/// `metrics` with the health checks of the server's own `app`. This listener
+/// outlives the main one, so once `stopping` is set it says "not ready": a
+/// balancer that asks here must send nobody to a port that is closing.
+pub fn with_health_checks(metrics: Router, app: Router, stopping: Arc<AtomicBool>) -> Router {
+    let health = app.clone();
+    metrics
+        .route(
+            "/v1/health",
+            get(move |req: Request| tower::ServiceExt::oneshot(health, req)),
+        )
+        .route(
+            "/v1/ready",
+            get(move |req: Request| async move {
+                if stopping.load(Ordering::Relaxed) {
+                    return crate::not_ready_stopping();
+                }
+                tower::ServiceExt::oneshot(app, req).await.into_response()
+            }),
+        )
+}
+
+#[cfg(test)]
+mod metrics_app_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn the_metrics_listener_answers_the_health_checks_until_the_server_stops() {
+        let repo = leep_derive::Repo::new(
+            Arc::new(leep_core::memory::MemoryBlobStore::new()),
+            Arc::new(leep_core::memory::MemoryMetaStore::new()),
+        );
+        let metrics = metrics_app(|| "up 1\n".to_string());
+        let stopping = Arc::new(AtomicBool::new(false));
+        let app = with_health_checks(metrics, crate::router(repo), stopping.clone());
+        for (stops, ready) in [(false, 200), (true, 503)] {
+            stopping.store(stops, Ordering::Relaxed);
+            for (path, status) in [
+                ("/metrics", 200),
+                ("/v1/health", 200),
+                ("/v1/ready", ready),
+                // Nothing else of the server is served here.
+                ("/v1/refs", 404),
+            ] {
+                let req = Request::get(path).body(Body::empty()).unwrap();
+                let got = tower::ServiceExt::oneshot(app.clone(), req).await.unwrap();
+                assert_eq!(got.status(), status, "{path}, stopping: {stops}");
+            }
+        }
+    }
 }

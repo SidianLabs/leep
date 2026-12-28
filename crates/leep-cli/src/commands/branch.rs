@@ -184,7 +184,10 @@ fn switch_inner(
         if stays {
             ctx.refuse_in_progress()?;
         } else {
-            ctx.require_clean()?;
+            // The move refuses a change it would write over, naming it;
+            // looked at first, so a refused switch makes no branch.
+            refuse_for_switch(ctx)?;
+            crate::materialize::refuse_overwrite(ctx, at)?;
         }
         let id = create_branch(ctx, name, at)?;
         *created = Some(id);
@@ -216,7 +219,8 @@ fn switch_inner(
                 let Some(head) = ctx.client.get_ref(name)?.target else {
                     return Err(missing_branch(ctx, name));
                 };
-                ctx.require_clean()?;
+                // The move refuses a change it would write over, naming it.
+                refuse_for_switch(ctx)?;
                 head
             }
         }
@@ -248,10 +252,17 @@ fn switch_inner(
         if let Some((now, _)) = &since {
             v["ref_head_now"] = serde_json::json!(now);
         }
+        if !stats.kept_edits.is_empty() {
+            v["kept_paths"] = serde_json::json!(stats.kept_edits);
+        }
         return print_json(&v).map(|()| 0);
     }
+    let kept = match stats.kept_edits.len() {
+        0 => String::new(),
+        n => format!("; {} kept", plural(n, "uncommitted change")),
+    };
     outln!(
-        "Switched to branch {name} at {} ({} written, {} removed)",
+        "Switched to branch {name} at {} ({} written, {} removed{kept})",
         short(head),
         stats.written,
         stats.removed
@@ -848,6 +859,14 @@ fn forget_restack(ctx: &mut Ctx, name: &str) {
         ctx.wc.state.restacked_from = None;
         let _ = ctx.wc.save_state();
     }
+}
+
+/// What a switch refuses before it moves: an operation in progress or cut
+/// off, and conflicts. Uncommitted changes are the move's to look at
+/// (`materialize`): it goes on when none is on a path it writes.
+fn refuse_for_switch(ctx: &Ctx) -> Result<()> {
+    ctx.refuse_in_progress()?;
+    crate::status::status(&ctx.wc)?.refuse_conflicts()
 }
 
 /// After a cut-off switch to `name` was finished at `at`, the changeset it
