@@ -3139,12 +3139,21 @@ forward, so there undo of a land is refused and says to revert instead
 `leep merge --abort`, `leep cherry-pick --abort` and `leep revert --abort`
 throw away only what the operation wrote: each path it wrote or removed goes
 back as the base has it, with any edits made to it since, and each file it
-created is removed, an ignored one too. Every other change stays as it is,
-and the output names both lists: `Aborted the cherry-pick; ... (2 changes
-discarded: a.txt, b.txt)`, then `Kept as they are, as the cherry-pick did not
-write them: c.txt`. `--json` gives `discarded` (the count of the discarded
-paths only), `discarded_paths`, `kept_paths` (every path that still
-differs from the base), `not_reached_paths`, `replaced_paths` and `sure`.
+created is removed, an ignored one too. Every other change stays as it is.
+Only the paths you wrote to after the operation are called discarded, and
+only those are kept in `leep saved`: a path that holds just what the
+operation wrote there (its conflict markers, a file it merged or created) is
+put back without a copy and named apart. The output names the lists:
+`Aborted the cherry-pick; ... (2 changes discarded: a.txt, b.txt)`, or
+`(nothing of yours discarded)`, then `Put back as the base has it, as it held
+only what the cherry-pick wrote: d.txt`, and `Kept as they are, as the
+cherry-pick did not write them: c.txt`. `--json` gives `discarded` (the count
+of the discarded paths only), `discarded_paths`, `undone_paths` (put back,
+holding only what the operation wrote), `kept_paths` (every path that still
+differs from the base), `not_reached_paths`, `replaced_paths` and `sure`. A
+stop recorded by an older leep, which did not record what it wrote, cannot
+tell the two apart: every path it puts back is called discarded and kept, as
+before.
 
 The operation records every path it writes, with the content it writes
 there, before its first write. When it was cut off while writing, a path goes

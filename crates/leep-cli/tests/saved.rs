@@ -598,6 +598,87 @@ fn checkout_reset_resolve_and_merge_abort_keep_a_copy() {
     );
 }
 
+/// `merge --abort` names and keeps only what the user wrote after the merge:
+/// the merge's own markers and new file are put back without a copy, and
+/// are not called discarded.
+#[test]
+fn a_merge_abort_names_and_keeps_only_what_the_user_wrote() {
+    let mock = Mock::start();
+    let base = mock.seed(
+        None,
+        &[
+            ("a.txt", "committed\n", FileKind::Regular),
+            ("b.txt", "b\n", FileKind::Regular),
+        ],
+        &[],
+    );
+    mock.seed_on(
+        "other",
+        Some(base),
+        &[
+            ("a.txt", "theirs\n", FileKind::Regular),
+            ("c.txt", "new on other\n", FileKind::Regular),
+        ],
+        &[],
+    );
+    mock.seed(Some(base), &[("a.txt", "ours\n", FileKind::Regular)], &[]);
+    let l = Leep::cloned(mock);
+    let merge = |l: &Leep| {
+        let out = l.run(&l.wc, &["merge", "other"]);
+        assert_ne!(out.status.code(), Some(0), "{}", text(&out.stdout));
+        assert!(l.read("a.txt").contains("<<<<<<<"));
+        assert_eq!(l.read("c.txt"), "new on other\n");
+    };
+
+    // Nothing of the user's: nothing discarded, nothing kept.
+    merge(&l);
+    let out = l.ok(&l.wc, &["merge", "--abort"]);
+    assert!(out.contains("(nothing of yours discarded)"), "{out}");
+    assert!(
+        out.contains("as it held only what the merge wrote: a.txt, c.txt"),
+        "{out}"
+    );
+    assert!(!out.contains("leep saved"), "{out}");
+    assert!(entries(&l).is_empty());
+    assert_eq!(l.read("a.txt"), "ours\n");
+    assert!(!l.wc.join("c.txt").exists());
+    merge(&l);
+    let v = l.json(&["merge", "--abort"]);
+    assert_eq!(v["discarded"], 0, "{v}");
+    assert_eq!(v["discarded_paths"], serde_json::json!([]), "{v}");
+    assert_eq!(
+        v["undone_paths"],
+        serde_json::json!(["a.txt", "c.txt"]),
+        "{v}"
+    );
+    assert!(v.get("saved").is_none(), "{v}");
+
+    // A hand resolution and an edit of the merge's new file are the user's.
+    merge(&l);
+    l.write("a.txt", "hand resolution\n");
+    l.write("c.txt", "edited after the merge\n");
+    l.write("b.txt", "an edit the merge never touched\n");
+    let v = l.json(&["merge", "--abort"]);
+    assert_eq!(
+        v["discarded_paths"],
+        serde_json::json!(["a.txt", "c.txt"]),
+        "{v}"
+    );
+    assert_eq!(v["undone_paths"], serde_json::json!([]), "{v}");
+    assert_eq!(v["kept_paths"], serde_json::json!(["b.txt"]), "{v}");
+    assert_eq!(v["saved"]["entry"], 1, "{v}");
+    let kept = l.json(&["saved", "show", "1"]);
+    let paths: Vec<&str> = kept["manifest"]["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(paths, ["a.txt", "c.txt"], "{kept}");
+    assert_eq!(l.read("a.txt"), "ours\n");
+    assert_eq!(l.read("b.txt"), "an edit the merge never touched\n");
+}
+
 /// A copy that cannot be written stops the command before it writes.
 #[test]
 fn a_copy_that_cannot_be_written_stops_the_command() {

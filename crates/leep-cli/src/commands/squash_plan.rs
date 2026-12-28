@@ -727,8 +727,10 @@ fn fork(
     Err(way_on_why(r, say, &why, shown, target, branch, head))
 }
 
-/// After a server rebase: what landed is not what was checked, so name all
-/// three changesets.
+/// After a server rebase: name all three changesets, and say whether what
+/// landed has the files that were checked. A rebase onto changes that the
+/// squash already holds (a stack's lower ref, landed since) lands the same
+/// tree; only a different one needs the checks again.
 pub fn rebased_text(
     r: &Remote,
     id: ChangesetId,
@@ -736,17 +738,35 @@ pub fn rebased_text(
     target: &str,
     tip: ChangesetId,
 ) -> String {
-    let parent = |id| {
-        let info = r.cache.changeset(r.client, &id).ok();
-        let p = info.and_then(|i| i.changeset.parents.first().copied());
+    let info = |id| r.cache.changeset(r.client, &id).ok();
+    let (squash, copy, checked) = (info(id), info(landed), info(tip));
+    let parent = |info: &Option<leep_core::api::ChangesetInfo>| {
+        let p = info
+            .as_ref()
+            .and_then(|i| i.changeset.parents.first().copied());
         p.map_or_else(|| "an unknown changeset".to_string(), short)
     };
+    let files = match (&copy, &checked) {
+        (Some(c), Some(t)) if c.root_tree == t.root_tree => format!(
+            "Its files are those of {} that your checks ran on",
+            short(tip)
+        ),
+        (Some(_), Some(_)) => format!(
+            "Its files are not those of {} that your checks ran on; `--exact` refuses instead",
+            short(tip)
+        ),
+        _ => format!(
+            "Leep could not read whether its files are those of {} that your checks ran on \
+             (`leep diff {} {landed}` shows it); `--exact` refuses instead",
+            short(tip),
+            tip
+        ),
+    };
     format!(
-        "note: {target} had moved, so the server rebased the squash from {} onto {}, as {landed}. \
-         Its files are not those of {} that your checks ran on; `--exact` refuses instead",
-        parent(id),
-        parent(landed),
-        short(tip)
+        "note: {target} had moved, so the server rebased the squash from {} onto {}, as \
+         {landed}. {files}",
+        parent(&squash),
+        parent(&copy),
     )
 }
 

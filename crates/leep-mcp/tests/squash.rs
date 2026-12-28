@@ -173,6 +173,37 @@ fn a_rebased_squash_says_so_first_and_exact_refuses() {
     let first = text(&out).lines().next().unwrap().to_string();
     assert!(first.starts_with("LANDED, REBASED"), "{first}");
     assert!(first.contains(&landed.to_string()), "{first}");
+    // main gained b.txt, which the review ref lacks: not the checked files.
+    assert_eq!(v["same_files"], false, "{v}");
+    assert!(first.contains("not the ones your checks ran on"), "{first}");
+}
+
+/// main gained only a change the review ref holds too, as when a stack's
+/// lower ref lands first: the rebased squash has the checked files, and
+/// the answer says so instead of asking for the checks again.
+#[test]
+fn a_rebase_onto_what_the_ref_holds_says_the_files_are_the_checked_ones() {
+    let (s, r) = start();
+    let (base, commits) = branch(&s);
+    land(
+        &s,
+        "main",
+        Some(base),
+        "c: add",
+        json!([{ "path": "c.txt", "content": "sea\n" }]),
+    );
+    let out = squash(&s, json!({}));
+    let v = data(&out);
+    assert_eq!(v["rebased"], true, "{v}");
+    assert_eq!(v["same_files"], true, "{v}");
+    let landed = id(&v["landed"]);
+    assert!(diff_is_empty(&s, *commits.last().unwrap(), landed));
+    assert_eq!(head(&r, "main"), landed);
+    let first = text(&out).lines().next().unwrap().to_string();
+    assert!(first.starts_with("LANDED, REBASED"), "{first}");
+    assert!(first.contains("Its files are those of"), "{first}");
+    assert!(!first.contains("not the ones"), "{first}");
+    assert!(!first.contains("refuses instead"), "{first}");
 }
 
 #[test]

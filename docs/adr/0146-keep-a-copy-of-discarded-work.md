@@ -125,3 +125,20 @@ makes links after files, so such a link fails as already there.
   With `--no-keep` nothing is compared. The copies the removed workspace kept
 of its own work go with it: one line on stderr counts them before
 anything goes and says to bring them out with `--to` from inside it.
+
+## Amendment, 2026-12-28: an abort keeps only what the user wrote
+The aborts of `merge`, `cherry-pick` and `revert` kept a copy of every path
+they put back, and named each as discarded. The operation's own writes went
+the same way: an abort with no edit of the user's said that two changes were
+discarded and filled `leep saved` with the conflict markers it had written
+itself, which reads as lost work. The operation records each path it writes,
+with the content and kind, before its first write (`wrote`, `wrote_kinds`).
+So the abort now tells the two apart. A path that holds exactly what the
+operation recorded writing there is the operation's own: the abort puts it back
+without a copy and names it on a line of its own (`undone_paths` in `--json`).
+Any other path it puts back holds something the user wrote since: the abort
+names that path as discarded and keeps a copy of it, as before. A rerun after a
+cut-off abort takes the first run's list. That list is saved before the first
+run's first write, and now holds only the user's paths. A stop recorded by an
+older leep has no record of what it wrote, so every path counts as the user's,
+as before: the abort never drops a copy when it cannot be sure.
