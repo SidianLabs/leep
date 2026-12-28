@@ -3551,9 +3551,14 @@ your stored login instead; `add` says so. An exported `LEEP_AGENT_SESSION`
 wins over the folder's key, so `add` warns when yours differs.
 
 Two folders of one clone on one ref land onto it in turn, each the other's
-moving target. `leep switch REF` and `workspace add -b REF` say so when
-another of them is already on REF (`note: workspace PATH is on REF too, so
-lands from both go onto REF ...`; `others_on_ref` in `--json`).
+moving target. `leep switch REF`, `workspace add -b REF` and a plain
+`workspace add`, which keeps this folder's ref, say so when another of them
+is already on REF (`note: workspace PATH is on REF too, so lands from both
+go onto REF ...`); `workspace add -c` makes a new ref and says nothing.
+There is no note for `main`, where the origin usually is and every change
+starts, but `--json` names the folders in `others_on_ref` for every ref. A
+folder in the list whose link names another origin is not counted. A leep
+from before `made_for` drops it from the list when it changes the list.
 
 ## Large checkouts and slow links
 

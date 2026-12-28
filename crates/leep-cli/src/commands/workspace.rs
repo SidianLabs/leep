@@ -237,27 +237,52 @@ fn edit_list(origin: &Path, f: impl FnOnce(&mut List)) -> Result<()> {
 
 /// The other working copies linked with the one at `root` (its origin and
 /// the origin's workspaces) whose target is `name`. Only a look, for a
-/// note: a folder that is gone or cannot be read is left out.
+/// note: a folder that is gone, cannot be read or now belongs to another
+/// clone (its path used again) is left out.
 pub fn others_on(root: &Path, name: &str) -> Vec<PathBuf> {
     let Ok(origin) = origin_of(root) else {
         return Vec::new();
     };
     let listed = list_of(&origin).map_or(Vec::new(), |l| l.workspaces);
-    std::iter::once(origin)
-        .chain(listed.into_iter().map(|w| w.root))
-        .filter(|r| r != root && r.join(DIR).is_dir())
-        .filter(|r| WorkCopy::open(r).is_ok_and(|wc| wc.config.target_ref == name))
+    let ours = |r: &PathBuf| matches!(link_of(r), Ok(Some(l)) if l.origin == origin);
+    let mine: Vec<PathBuf> = listed.into_iter().map(|w| w.root).filter(ours).collect();
+    std::iter::once(origin.clone())
+        .chain(mine)
+        .filter(|r| r != root && target_of(r).as_deref() == Some(name))
         .collect()
+}
+
+/// The target ref in the config of the working copy at `root`, read
+/// alone: its state can be many MB, and this runs on every switch.
+fn target_of(root: &Path) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Target {
+        #[serde(default = "trunk")]
+        target_ref: String,
+    }
+    fn trunk() -> String {
+        super::status::TRUNK.to_string()
+    }
+    crate::records::check_dir(root).ok()?;
+    let b = crate::records::read_plain(&root.join(DIR).join("config.json"), None).ok()?;
+    serde_json::from_slice::<Target>(&b)
+        .ok()
+        .map(|t| t.target_ref)
 }
 
 /// The note for a working copy that just went onto `name` while others of
 /// the same clone are on it too: lands from each go onto the one ref, so
-/// one folder's land moves the ref under the other's commits.
+/// one folder's land moves the ref under the other's commits. None for
+/// the trunk, where the origin usually is and every change starts.
 pub fn shared_ref_note(name: &str, others: &[PathBuf]) -> Option<String> {
+    if name == super::status::TRUNK {
+        return None;
+    }
     let first = others.first()?;
     let who = match others.len() {
         1 => format!("workspace {} is", first.display()),
-        n => format!("{} and {} more are", first.display(), n - 1),
+        2 => format!("{} and 1 other are", first.display()),
+        n => format!("{} and {} others are", first.display(), n - 1),
     };
     Some(format!(
         "note: {who} on {name} too, so lands from both go onto {name} (`leep workspace list` \
