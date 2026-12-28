@@ -728,15 +728,17 @@ fn fork(
 }
 
 /// After a server rebase: name all three changesets, and say whether what
-/// landed has the files that were checked. A rebase onto changes that the
-/// squash already holds (a stack's lower ref, landed since) lands the same
-/// tree; only a different one needs the checks again.
+/// landed has the same files as the squashed branch's head. A rebase onto
+/// changes that the squash already holds (a stack's lower ref, landed
+/// since) lands the same tree; only a different one needs the checks
+/// again. `--exact` is named only where it was not given.
 pub fn rebased_text(
     r: &Remote,
     id: ChangesetId,
     landed: ChangesetId,
     target: &str,
-    tip: ChangesetId,
+    (branch, tip): (&str, ChangesetId),
+    exact: bool,
 ) -> String {
     let info = |id| r.cache.changeset(r.client, &id).ok();
     let (squash, copy, checked) = (info(id), info(landed), info(tip));
@@ -746,28 +748,45 @@ pub fn rebased_text(
             .and_then(|i| i.changeset.parents.first().copied());
         p.map_or_else(|| "an unknown changeset".to_string(), short)
     };
-    let files = match (&copy, &checked) {
-        (Some(c), Some(t)) if c.root_tree == t.root_tree => format!(
-            "Its files are those of {} that your checks ran on",
-            short(tip)
-        ),
-        (Some(_), Some(_)) => format!(
-            "Its files are not those of {} that your checks ran on; `--exact` refuses instead",
-            short(tip)
-        ),
-        _ => format!(
-            "Leep could not read whether its files are those of {} that your checks ran on \
-             (`leep diff {} {landed}` shows it); `--exact` refuses instead",
-            short(tip),
-            tip
-        ),
+    let same = match (&copy, &checked) {
+        (Some(c), Some(t)) => Some(c.root_tree == t.root_tree),
+        _ => None,
     };
+    let files = files_line(same, (branch, tip), landed, exact);
     format!(
         "note: {target} had moved, so the server rebased the squash from {} onto {}, as \
          {landed}. {files}",
         parent(&squash),
         parent(&copy),
     )
+}
+
+/// The sentence of [`rebased_text`] on the landed files: `same` says
+/// whether they are the tip's (`None`: not known).
+fn files_line(
+    same: Option<bool>,
+    (branch, tip): (&str, ChangesetId),
+    landed: ChangesetId,
+    exact: bool,
+) -> String {
+    let refuses = if exact {
+        ""
+    } else {
+        "; `--exact` refuses instead"
+    };
+    let head = format!("{}, the head of {branch} that was squashed", short(tip));
+    match same {
+        Some(true) => format!("Its files are the same as those of {head}"),
+        Some(false) => format!(
+            "Its files differ from those of {head}, so checks made on {} do not cover \
+             them{refuses}",
+            short(tip)
+        ),
+        None => format!(
+            "Leep could not read whether its files are the same as those of {head} (`leep \
+             diff {tip} {landed}` shows it){refuses}"
+        ),
+    }
 }
 
 /// The `Co-Authored-By` trailers of the branch's own commits, oldest first
@@ -803,7 +822,7 @@ fn co_author_lines<'a>(messages: impl Iterator<Item = &'a str>) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{co_author_lines, Shown};
+    use super::{co_author_lines, files_line, Shown};
     use leep_core::{Changeset, ChangesetId, Hash};
 
     /// A squash that is the branch's one commit (same parent, author,
@@ -935,5 +954,37 @@ mod tests {
             co_author_lines(messages.into_iter()),
             ["Co-Authored-By: Ada <a@x>", "Co-Authored-By: Bo <b@x>"]
         );
+    }
+
+    /// `--exact` is named as the way to refuse only where it was not given;
+    /// files the same as the tip's ask for nothing.
+    #[test]
+    fn the_rebased_files_line_names_exact_only_where_it_was_not_given() {
+        let (tip, landed) = (
+            ChangesetId(Hash::of_blob(b"t")),
+            ChangesetId(Hash::of_blob(b"l")),
+        );
+        let line = |same, exact| files_line(same, ("review/x", tip), landed, exact);
+        for exact in [false, true] {
+            let same = line(Some(true), exact);
+            assert!(
+                same.starts_with("Its files are the same as those of "),
+                "{same}"
+            );
+            assert!(
+                same.contains("the head of review/x that was squashed"),
+                "{same}"
+            );
+            assert!(!same.contains("--exact"), "{same}");
+            for differ in [line(Some(false), exact), line(None, exact)] {
+                assert_eq!(
+                    differ.contains("`--exact` refuses instead"),
+                    !exact,
+                    "{differ}"
+                );
+            }
+        }
+        assert!(line(Some(false), true).contains("do not cover them"));
+        assert!(line(None, true).contains(&format!("`leep diff {tip} {landed}`")));
     }
 }

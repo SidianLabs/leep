@@ -198,18 +198,28 @@ pub fn abort(ctx: &mut Ctx, what: &'static str, discard_unkept: bool) -> Result<
         }
     }
     // What the user wrote since the operation, of what goes: a path that
-    // holds what the operation wrote there is its own, put back without a
-    // word or a copy. A rerun takes the first run's list, saved before its
-    // first write (`discarded`), as the paths it put back hold the base now.
-    // Without a record (an older leep) every path counts as the user's.
+    // holds what the operation wrote there, content, kind and spelling, is
+    // its own, put back without a word or a copy. A rerun takes the first
+    // run's list, saved before its first write (`discarded`), as the paths
+    // it put back hold the base now. Without a record (an older leep) every
+    // path counts as the user's, and so does a file without a recorded kind,
+    // whose mode may be the user's change.
+    let folds = crate::status::folds_case(&ctx.wc.root);
     let users: BTreeSet<String> = back
         .iter()
         .filter(|(p, disk)| match (rerun, &wrote) {
             (Some(_), _) => earlier.contains(p),
             (None, None) => true,
-            (None, Some(w)) => !w
-                .get(p)
-                .is_some_and(|h| holds(*disk, h.map(|h| (h, kinds.get(p).copied())))),
+            (None, Some(w)) => {
+                let its_own = match w.get(p) {
+                    Some(None) => disk.is_none(),
+                    Some(Some(h)) => kinds
+                        .get(p)
+                        .is_some_and(|k| holds(*disk, Some((*h, Some(*k))))),
+                    None => false,
+                };
+                !its_own || (folds && disk.is_some() && !spelled_as(&ctx.wc.root, p))
+            }
         })
         .map(|(p, _)| p.clone())
         .collect();
@@ -438,6 +448,24 @@ pub fn abort(ctx: &mut Ctx, what: &'static str, discard_unkept: bool) -> Result<
         outln!("{line}");
     }
     Ok(0)
+}
+
+/// Whether each folder and the file of `path` are found under exactly
+/// this spelling: where the disk folds case, `F.txt` opens as `f.txt`,
+/// and a rename only in case is the user's change. In doubt (a folder
+/// that cannot be listed) it is taken as renamed.
+fn spelled_as(root: &std::path::Path, path: &str) -> bool {
+    let mut dir = root.to_path_buf();
+    for name in path.split('/') {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return false;
+        };
+        if !entries.flatten().any(|e| e.file_name() == name) {
+            return false;
+        }
+        dir.push(name);
+    }
+    true
 }
 
 /// The first `most` of `paths`, then how many more.

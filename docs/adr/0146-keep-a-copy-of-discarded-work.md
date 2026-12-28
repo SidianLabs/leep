@@ -141,4 +141,9 @@ names that path as discarded and keeps a copy of it, as before. A rerun after a
 cut-off abort takes the first run's list. That list is saved before the first
 run's first write, and now holds only the user's paths. A stop recorded by an
 older leep has no record of what it wrote, so every path counts as the user's,
-as before: the abort never drops a copy when it cannot be sure.
+as before: the abort never drops a copy when it cannot be sure. For the same
+reason a path whose kind was not recorded (`wrote` without `wrote_kinds`)
+counts as the user's, as a mode change cannot be told from the operation's
+write, and so does a file found, on a disk that ignores case, only under
+another spelling: the rename is the user's. A path the user deleted is named
+as discarded and has nothing to copy.

@@ -175,7 +175,8 @@ fn a_rebased_squash_says_so_first_and_exact_refuses() {
     assert!(first.contains(&landed.to_string()), "{first}");
     // main gained b.txt, which the review ref lacks: not the checked files.
     assert_eq!(v["same_files"], false, "{v}");
-    assert!(first.contains("not the ones your checks ran on"), "{first}");
+    assert!(first.contains("Its files differ from those of"), "{first}");
+    assert!(first.contains("do not cover them"), "{first}");
 }
 
 /// main gained only a change the review ref holds too, as when a stack's
@@ -201,8 +202,11 @@ fn a_rebase_onto_what_the_ref_holds_says_the_files_are_the_checked_ones() {
     assert_eq!(head(&r, "main"), landed);
     let first = text(&out).lines().next().unwrap().to_string();
     assert!(first.starts_with("LANDED, REBASED"), "{first}");
-    assert!(first.contains("Its files are those of"), "{first}");
-    assert!(!first.contains("not the ones"), "{first}");
+    assert!(
+        first.contains("Its files are the same as those of"),
+        "{first}"
+    );
+    assert!(!first.contains("differ"), "{first}");
     assert!(!first.contains("refuses instead"), "{first}");
 }
 

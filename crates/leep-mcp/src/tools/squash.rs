@@ -284,13 +284,18 @@ impl Server {
                     v["same_files"] = json!(same_files);
                 }
                 let files = match same_files {
-                    Some(true) => format!("Its files are those of {tip}, which your checks ran on"),
+                    Some(true) => format!(
+                        "Its files are the same as those of {tip}, the head of {branch} that was \
+                         squashed"
+                    ),
                     Some(false) => format!(
-                        "Its files are not the ones your checks ran on: run them on {landed}"
+                        "Its files differ from those of {tip}, the head of {branch} that was \
+                         squashed, so checks made on {tip} do not cover them: run them on {landed}"
                     ),
                     None => format!(
-                        "Leep could not read whether its files are the ones your checks ran on: \
-                         compare {tip} with {landed}, or run them on {landed}"
+                        "Leep could not read whether its files are the same as those of {tip}, \
+                         the head of {branch} that was squashed: compare {tip} with {landed}, or \
+                         run the checks on {landed}"
                     ),
                 };
                 let mut out = ToolOutput::json(v);
@@ -416,7 +421,6 @@ impl Server {
         }
     }
 
-    /// The `agent.*` metadata of a squash this server makes.
     /// Whether `landed` has the tree of `tip`; `None` when either cannot
     /// be read.
     fn same_files(&self, landed: ChangesetId, tip: ChangesetId) -> Option<bool> {
@@ -424,6 +428,7 @@ impl Server {
         Some(tree(&landed)? == tree(&tip)?)
     }
 
+    /// The `agent.*` metadata of a squash this server makes.
     fn squash_extra(&self, request: &str) -> BTreeMap<String, String> {
         let mut extra = BTreeMap::new();
         for (k, v) in [

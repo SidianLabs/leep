@@ -240,7 +240,7 @@ fn a_target_that_moved_on_keeps_its_changes() {
     assert!(err.contains(&said), "{err}");
     // main's b.txt is in the landed files, not in the checked ones.
     let checked = format!(
-        "Its files are not those of {} that your checks ran on",
+        "Its files differ from those of {}, the head of ",
         short(tip)
     );
     assert!(err.contains(&checked), "{err}");
@@ -581,7 +581,7 @@ fn a_branch_partly_on_the_target_lands_the_rest() {
     assert_eq!(env.files(landed), env.files(tip));
     // The server rebased it, onto a change it holds: the checked files.
     let checked = format!(
-        "Its files are those of {} that your checks ran on",
+        "Its files are the same as those of {}, the head of ",
         short(tip)
     );
     assert!(err.contains("the server rebased the squash"), "{err}");
