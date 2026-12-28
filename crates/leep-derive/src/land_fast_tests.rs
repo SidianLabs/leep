@@ -575,6 +575,33 @@ async fn a_cold_map_or_a_base_out_of_the_window_replays_the_slow_way() {
     p.assert_same_logs().await;
 }
 
+/// A ref that writes more paths than the map holds forgets its oldest
+/// tips only: lands based a few tips back take the fast path throughout.
+#[tokio::test]
+async fn a_full_map_still_answers_for_the_newer_tips() {
+    let p = Pair::new();
+    let base = p
+        .create(&[], &edits(&[("seed", Some("s\n"))]), "base")
+        .await;
+    p.land(base).await;
+    let mut heads = std::collections::VecDeque::from([p.head().await]);
+    // Nineteen entries each, so the map is full three times over.
+    for i in 0..crate::land_fast::MAP_ENTRIES / 19 * 3 {
+        let paths: Vec<String> = (0..9).map(|j| format!("d{i}/e{j}/f")).collect();
+        let many: Vec<(&str, Option<&str>)> =
+            paths.iter().map(|p| (p.as_str(), Some("v\n"))).collect();
+        let c = p.create(&[heads[0]], &edits(&many), &format!("c{i}")).await;
+        p.land(c).await;
+        heads.push_back(p.head().await);
+        if heads.len() > 8 {
+            heads.pop_front();
+        }
+    }
+    let looked = lookups(&p.fast);
+    let slow = looked.iter().filter(|l| **l != Lookup::Hit).count();
+    assert!(looked.len() > 80 && slow == 0, "{slow} of {}", looked.len());
+}
+
 /// The map stays within its bounds, however much the ref writes.
 #[tokio::test]
 async fn the_write_map_stays_bounded() {

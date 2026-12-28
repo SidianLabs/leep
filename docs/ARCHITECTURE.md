@@ -1051,7 +1051,8 @@ Replays are cheap when lands are disjoint ([ADR 0066](adr/0066-land-fast-path-an
 `land_fast.rs`). The leader keeps, per ref and in memory only, a write map
 of the ref's first-parent line it has followed: each changeset's sequence
 number, the newest one that wrote each path, and the newest that wrote below
-each directory, for the last 32,768 changesets (at most 2^20 entries). It
+each directory, for the last 32,768 changesets. Past 2^20 paths and
+directories it forgets the oldest of them until it is half full. It
 describes one head and is checked against the head every batch attempt
 reads; any other head starts it again from that head, so a cold map (after
 a restart or a lost lease) or another server's move only sends lands the

@@ -19,9 +19,8 @@ use crate::Repo;
 /// based further back than this replays the slow way. Both bounds are small
 /// under test, so the tests reach them.
 pub(crate) const MAP_TIPS: usize = if cfg!(test) { 48 } else { 32_768 };
-/// Paths and directories the map holds at most. Past it the map drops what
-/// only lands based before its oldest tip could need, and if that is not
-/// enough, starts again from the head.
+/// Paths and directories the map holds at most. Past it the map forgets its
+/// oldest tips, and what only lands based before them could need.
 pub(crate) const MAP_ENTRIES: usize = if cfg!(test) { 600 } else { 1 << 20 };
 /// Longest first-parent chain a move is followed down to the head it left;
 /// a longer one (a large fast-forward) starts the map again from the new
@@ -206,31 +205,47 @@ impl WriteMap {
         self.head = Some(tip);
     }
 
-    /// Keep the map within [`MAP_TIPS`] and [`MAP_ENTRIES`].
+    /// Keep the map within [`MAP_TIPS`] and [`MAP_ENTRIES`]. Past the second,
+    /// the oldest tips go until half of it is left, so that the lands based
+    /// on the newer ones still find them.
     fn trim(&mut self) {
         while self.order.len() > MAP_TIPS {
-            if let Some(old) = self.order.pop_front() {
-                self.tips.remove(&old);
-                self.evicted = true;
-            }
+            self.drop_oldest_tip();
         }
-        if self.paths.len() + self.dirs.len() <= MAP_ENTRIES {
+        let held = self.paths.len() + self.dirs.len();
+        if held <= MAP_ENTRIES {
             return;
+        }
+        // At most half of the entries are newer than `floor`.
+        let mut seqs: Vec<u64> = self
+            .paths
+            .values()
+            .chain(self.dirs.values())
+            .copied()
+            .collect();
+        let (_, floor, _) = seqs.select_nth_unstable(held - MAP_ENTRIES / 2 - 1);
+        let floor = *floor;
+        // The newest tip is the head, which stays.
+        while self.order.len() > 1 && self.oldest_tip() < floor {
+            self.drop_oldest_tip();
         }
         // A land the map can answer is based on a tip it still holds, so a
         // write at or before the oldest tip never blocks one.
-        let floor = self
-            .order
-            .front()
-            .and_then(|t| self.tips.get(t))
-            .copied()
-            .unwrap_or(0);
+        let floor = self.oldest_tip();
         self.paths.retain(|_, s| *s > floor);
         self.dirs.retain(|_, s| *s > floor);
-        if self.paths.len() + self.dirs.len() > MAP_ENTRIES / 2 {
-            metrics::counter!("leep_land_fast_map_resets_total").increment(1);
-            let head = self.head;
-            self.reset(head);
+    }
+
+    /// The oldest tip's sequence number.
+    fn oldest_tip(&self) -> u64 {
+        let oldest = self.order.front().and_then(|t| self.tips.get(t));
+        oldest.copied().unwrap_or(0)
+    }
+
+    fn drop_oldest_tip(&mut self) {
+        if let Some(old) = self.order.pop_front() {
+            self.tips.remove(&old);
+            self.evicted = true;
         }
     }
 
@@ -329,5 +344,68 @@ impl Repo {
             })
             .map(|(p, c)| (p.clone(), c.clone()))
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Whether `write` meets a change at `path`, as `touched_since` has it.
+    fn meets(write: &str, path: &str) -> bool {
+        let below = |a: &str, b: &str| a.strip_prefix(b).is_some_and(|r| r.starts_with('/'));
+        write == path || below(write, path) || below(path, write)
+    }
+
+    /// Whatever the map forgets, it is bounded, keeps the head, and answers
+    /// for each tip it still knows as the whole history would.
+    #[test]
+    fn a_trimmed_map_answers_as_the_whole_history_would() {
+        for seed in 0..20u64 {
+            let mut x = seed + 1;
+            let mut rnd = |n: u64| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x % n
+            };
+            let id = |i: usize| ChangesetId(leep_core::Hash::of_blob(&i.to_le_bytes()));
+            let mut map = WriteMap::default();
+            map.sync(Some(id(0)));
+            let mut history: Vec<Vec<RepoPath>> = vec![Vec::new()];
+            for i in 1..150 {
+                // Now and then one that is over the bound by itself.
+                let files = if rnd(60) == 0 { 700 } else { 1 + rnd(20) };
+                let paths: Vec<RepoPath> = (0..files)
+                    .map(|_| match rnd(4) {
+                        0 => format!("a{}", rnd(9)),
+                        1 => format!("a{}/b{}", rnd(9), rnd(30)),
+                        _ => format!("d{}/e{}/f{}", rnd(40), rnd(9), rnd(90)),
+                    })
+                    .map(|p| RepoPath::new(&p).unwrap())
+                    .collect();
+                map.push(id(i), paths.iter());
+                history.push(paths);
+                map.trim();
+                assert!(map.entries() <= MAP_ENTRIES && map.tips() <= MAP_TIPS);
+                assert_eq!(map.head(), Some(id(i)));
+                let held = map.tips();
+                for t in 0..=i {
+                    let base = map.base(id(t));
+                    assert_eq!(base.is_ok(), t + held > i, "tip {t} of {i}, {held} held");
+                    let Ok(since) = base else { continue };
+                    for _ in 0..4 {
+                        let path = match rnd(3) {
+                            0 => format!("a{}", rnd(9)),
+                            1 => format!("d{}", rnd(40)),
+                            _ => format!("d{}/e{}/f{}", rnd(40), rnd(9), rnd(90)),
+                        };
+                        let written = history[t + 1..].iter().flatten();
+                        let want = written.clone().any(|w| meets(w.as_str(), &path));
+                        assert_eq!(map.touched_since(since, &path), want, "{path} since {t}");
+                    }
+                }
+            }
+        }
     }
 }

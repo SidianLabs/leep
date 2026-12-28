@@ -631,7 +631,7 @@ fn land_mk(
 }
 
 /// A land answers with the head its own move started from and the
-/// changeset it read, for the hooks after it; an answer that moved
+/// session its changeset names, for the hooks after it; an answer that moved
 /// nothing (already landed) names no head.
 #[tokio::test]
 async fn a_land_returns_the_head_it_moved_from_and_what_it_read() {
@@ -647,7 +647,7 @@ async fn a_land_returns_the_head_it_moved_from_and_what_it_read() {
         matches!(resp.unwrap(), LandResponse::Landed { landed, rebased: false, .. } if landed == one)
     );
     assert_eq!(f.before, Some(None), "the land created the ref");
-    assert_eq!(f.submitted.map(|c| c.id), Some(one));
+    assert_eq!(f.session, Some(None), "read, and names no session");
 
     let two = r
         .create_changeset(land_mk(content, &["b.txt"], &[], vec![one]))
@@ -657,11 +657,19 @@ async fn a_land_returns_the_head_it_moved_from_and_what_it_read() {
     assert!(matches!(resp.unwrap(), LandResponse::Landed { landed, .. } if landed == two));
     assert_eq!(f.before, Some(Some(one)));
 
+    // A name too long for any session is not carried along.
+    let mut long = land_mk(content, &["l.txt"], &[], vec![two]);
+    let name = "s".repeat(leep_core::coord::MAX_KEY_BYTES + 1);
+    long.extra.insert(EXTRA_AGENT_SESSION.to_string(), name);
+    let long = r.create_changeset(long).await.unwrap();
+    let (_, f) = r.land_keyed_facts(long, "main", None, true, None).await;
+    assert_eq!(f.session, Some(None));
+
     // Already on the ref: answered without a move.
     let (resp, f) = r.land_keyed_facts(one, "main", None, true, None).await;
     assert!(matches!(resp.unwrap(), LandResponse::Landed { .. }));
     assert_eq!(f.before, None);
-    assert_eq!(f.submitted.map(|c| c.id), Some(one));
+    assert_eq!(f.session, Some(None), "read, and names no session");
 
     // A rebased copy moves from the head it was replayed onto.
     let three = r
@@ -673,7 +681,7 @@ async fn a_land_returns_the_head_it_moved_from_and_what_it_read() {
         resp.unwrap(),
         LandResponse::Landed { rebased: true, .. }
     ));
-    assert_eq!(f.before, Some(Some(two)));
+    assert_eq!(f.before, Some(Some(long)));
 }
 
 /// `ref.landed` from a land's facts (the head it moved from) is the event
@@ -752,11 +760,11 @@ async fn a_land_event_from_the_lands_facts_is_the_event_from_a_diff() {
     assert_eq!(got[6].untrusted.paths, ["r.rs", "z/y.md"]);
 }
 
-/// Given the changeset its land read, `note_landed` ends the same session
+/// Given the session its land read, `note_landed` ends the same session
 /// as when it reads the changeset itself; a changeset with no
 /// `agent.session` ends none either way.
 #[tokio::test]
-async fn note_landed_with_the_lands_changeset_ends_the_same_session() {
+async fn note_landed_with_the_lands_facts_ends_the_same_session() {
     let r = repo();
     let seed = commit(&r, "bo", "s-9", "README", None).await;
     let (resp, facts) = r
@@ -765,13 +773,9 @@ async fn note_landed_with_the_lands_changeset_ends_the_same_session() {
     let leep_core::api::LandResponse::Landed { landed, .. } = resp.unwrap() else {
         panic!("conflicts")
     };
-    let read = facts.submitted.as_ref().unwrap();
-    assert_eq!(
-        read.extra.get(EXTRA_AGENT_SESSION).map(String::as_str),
-        Some("s-9")
-    );
+    assert_eq!(facts.session, Some(Some("s-9".to_string())));
     assert!(r
-        .note_landed_with(seed, landed, Some("bo"), Some(read))
+        .note_landed_with(seed, landed, Some("bo"), facts.session.clone())
         .await
         .unwrap());
     let got = all(&r).await;
@@ -779,7 +783,7 @@ async fn note_landed_with_the_lands_changeset_ends_the_same_session() {
     assert_eq!(got[1].facts.landed_as, Some(landed));
     // Ended once: a second call finds no active session.
     assert!(!r
-        .note_landed_with(seed, landed, Some("bo"), Some(read))
+        .note_landed_with(seed, landed, Some("bo"), facts.session.clone())
         .await
         .unwrap());
 
@@ -790,7 +794,7 @@ async fn note_landed_with_the_lands_changeset_ends_the_same_session() {
         .unwrap();
     let (_, facts) = r.land_keyed_facts(plain, "main", None, true, None).await;
     assert!(!r
-        .note_landed_with(plain, plain, None, facts.submitted.as_ref())
+        .note_landed_with(plain, plain, None, facts.session)
         .await
         .unwrap());
 }

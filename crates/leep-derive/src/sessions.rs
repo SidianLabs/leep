@@ -24,7 +24,7 @@ use leep_core::coord::{
 use leep_core::store::unix_now;
 use leep_core::{Changeset, ChangesetId, Error, Result};
 
-use crate::{Repo, Submitted};
+use crate::Repo;
 
 /// The principal of every request when the server has no tokens file.
 pub const ANONYMOUS: &str = "anonymous";
@@ -200,6 +200,12 @@ pub struct SessionSeed {
     /// The ref the work is meant to land on, when the client said
     /// (`Leep-Target-Ref`): recorded only when the session has none.
     pub target_ref: Option<String>,
+}
+
+/// The session `cs` names, if one can be recorded under that name.
+pub(crate) fn session_named(mut cs: Changeset) -> Option<String> {
+    let key = cs.extra.remove(EXTRA_AGENT_SESSION)?;
+    check_key("agent session", &key).is_ok().then_some(key)
 }
 
 impl SessionSeed {
@@ -587,24 +593,22 @@ impl Repo {
         self.note_landed_with(submitted, landed, actor, None).await
     }
 
-    /// [`note_landed`](Self::note_landed) given what the land kept of the
-    /// submitted changeset, so it is not read again.
+    /// [`note_landed`](Self::note_landed) given
+    /// [`LandFacts::session`](crate::LandFacts::session), so that the
+    /// submitted changeset is not read again.
     pub async fn note_landed_with(
         &self,
         submitted: ChangesetId,
         landed: ChangesetId,
         actor: Option<&str>,
-        read: Option<&Submitted>,
+        session: Option<Option<String>>,
     ) -> Result<bool> {
         let Some(coord) = self.coord.as_ref() else {
             return Ok(false);
         };
-        let key = match read {
-            Some(cs) => cs.extra.get(EXTRA_AGENT_SESSION).cloned(),
-            None => {
-                let mut cs = self.get_changeset(submitted).await?;
-                cs.extra.remove(EXTRA_AGENT_SESSION)
-            }
+        let key = match session {
+            Some(key) => key,
+            None => session_named(self.get_changeset(submitted).await?),
         };
         let Some(key) = key else {
             return Ok(false);
