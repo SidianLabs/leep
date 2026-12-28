@@ -291,3 +291,235 @@ async fn a_streamed_log_left_unread_frees_the_tokens_slot() {
     assert!(took >= idle / 2, "served after {took:?}");
     drop(holder);
 }
+
+/// Callers wait in the kernel while the server accepts nobody: all of them
+/// connect, not only the 128 tokio asks room for.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn hundreds_of_callers_connect_before_the_server_accepts_one() {
+    const CALLERS: usize = 300;
+    let limit = std::fs::read_to_string("/proc/sys/net/core/somaxconn").unwrap();
+    if limit.trim().parse::<usize>().unwrap() < CALLERS {
+        eprintln!("skipped: net.core.somaxconn is {}", limit.trim());
+        return;
+    }
+    let listener = leep_server::conn::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut callers = Vec::new();
+    for i in 0..CALLERS {
+        let connect = TcpStream::connect(addr);
+        match tokio::time::timeout(Duration::from_secs(5), connect).await {
+            Ok(c) => callers.push(c.unwrap()),
+            Err(_) => panic!("caller {i} got no answer"),
+        }
+    }
+}
+
+/// With every slot taken, a new connection is served once the connection
+/// idle the longest gives way: not one with a request in progress, nor one
+/// that finished its request later.
+#[tokio::test]
+async fn an_idle_connection_gives_its_slot_to_a_waiting_one() {
+    let hold = Arc::new(Semaphore::new(0));
+    let held = hold.clone();
+    let app = Router::new().route("/", get(|| async { "" })).route(
+        "/held",
+        get(move || async move {
+            let _ = held.acquire().await;
+        }),
+    );
+    let long = Duration::from_secs(30);
+    let addr = start(
+        app,
+        ServeOptions {
+            max_connections: Some(3),
+            ..opts(long, long)
+        },
+    )
+    .await;
+    let mut busy = TcpStream::connect(addr).await.unwrap();
+    busy.write_all(b"GET /held HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        .await
+        .unwrap();
+    let mut old = TcpStream::connect(addr).await.unwrap();
+    assert_eq!(get_status(&mut old, "/", None).await, 200);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut young = TcpStream::connect(addr).await.unwrap();
+    assert_eq!(get_status(&mut young, "/", None).await, 200);
+
+    let mut new = TcpStream::connect(addr).await.unwrap();
+    let served = tokio::time::timeout(Duration::from_secs(10), get_status(&mut new, "/", None));
+    assert_eq!(served.await.expect("no slot was given up"), 200);
+    until_closed(old, Duration::from_secs(1)).await;
+
+    hold.add_permits(1);
+    let mut out = [0u8; 12];
+    busy.read_exact(&mut out).await.unwrap();
+    assert_eq!(&out, b"HTTP/1.1 200");
+    // Nothing waits for a slot any more, so `young` keeps its own.
+    let mut one = [0u8; 4096];
+    while let Ok(Ok(n)) =
+        tokio::time::timeout(Duration::from_millis(1_500), young.read(&mut one)).await
+    {
+        assert!(n > 0, "a connection nobody needed was closed");
+    }
+}
+
+/// A caller told to come back in three seconds does so on the same connection,
+/// though another waits for the slot; that one has it once nobody returns.
+#[tokio::test]
+async fn a_refused_caller_keeps_its_connection_until_it_was_to_return() {
+    let busy = || async {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(header::RETRY_AFTER, "3")],
+        )
+    };
+    let app = Router::new()
+        .route("/", get(|| async { "" }))
+        .route("/busy", get(busy));
+    let long = Duration::from_secs(30);
+    let addr = start(
+        app,
+        ServeOptions {
+            max_connections: Some(1),
+            ..opts(long, long)
+        },
+    )
+    .await;
+    let mut refused = TcpStream::connect(addr).await.unwrap();
+    assert_eq!(get_status(&mut refused, "/busy", None).await, 503);
+    let mut new = TcpStream::connect(addr).await.unwrap();
+    let served = tokio::spawn(async move { get_status(&mut new, "/", None).await });
+    // Idle for longer than others may be.
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    refused
+        .write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        .await
+        .unwrap();
+    let mut both = String::new();
+    refused.read_to_string(&mut both).await.unwrap();
+    assert!(both.contains("HTTP/1.1 200"), "{both}");
+    assert_eq!(served.await.unwrap(), 200);
+}
+
+/// A request that is here before the slot is asked for is answered, though
+/// the server has not read it yet.
+#[tokio::test]
+async fn a_connection_with_a_request_on_its_way_does_not_give_way() {
+    const N: usize = 16;
+    let app = Router::new().route("/", get(|| async { "" }));
+    let long = Duration::from_secs(30);
+    let addr = start(
+        app,
+        ServeOptions {
+            max_connections: Some(N),
+            ..opts(long, long)
+        },
+    )
+    .await;
+    let mut idle = Vec::new();
+    let request = b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+    let mut head = Vec::new();
+    for _ in 0..N {
+        let mut c = TcpStream::connect(addr).await.unwrap();
+        c.write_all(request).await.unwrap();
+        head.clear();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(c.read_u8().await.unwrap());
+        }
+        idle.push(c);
+    }
+    tokio::time::sleep(Duration::from_millis(5_200)).await;
+    // Blocking calls: the server, on this thread too, sees all of it at once.
+    let waiting: Vec<_> = (0..N)
+        .map(|_| std::net::TcpStream::connect(addr).unwrap())
+        .collect();
+    for c in &idle {
+        assert_eq!(c.try_write(request).unwrap(), request.len());
+    }
+    // On a busy machine even the loopback takes a moment to deliver.
+    std::thread::sleep(Duration::from_millis(100));
+    for (i, c) in idle.iter_mut().enumerate() {
+        let mut out = [0u8; 12];
+        let read = tokio::time::timeout(Duration::from_secs(10), c.read_exact(&mut out));
+        read.await
+            .unwrap()
+            .unwrap_or_else(|e| panic!("connection {i} was closed: {e}"));
+        assert_eq!(&out, b"HTTP/1.1 200");
+    }
+    drop(waiting);
+}
+
+/// Opening connections and sending nothing takes no slot from a client that
+/// sends requests: the silent one gives way first, once idle for five seconds.
+#[tokio::test]
+async fn a_connection_that_sent_no_request_gives_way_first() {
+    let app = Router::new().route("/", get(|| async { "" }));
+    let long = Duration::from_secs(30);
+    let addr = start(
+        app,
+        ServeOptions {
+            max_connections: Some(2),
+            ..opts(long, long)
+        },
+    )
+    .await;
+    let mut client = TcpStream::connect(addr).await.unwrap();
+    assert_eq!(get_status(&mut client, "/", None).await, 200);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let silent = TcpStream::connect(addr).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(5_300)).await;
+
+    let mut new = TcpStream::connect(addr).await.unwrap();
+    let served = tokio::time::timeout(Duration::from_secs(10), get_status(&mut new, "/", None));
+    assert_eq!(served.await.expect("no slot was given up"), 200);
+    until_closed(silent, Duration::from_secs(1)).await;
+    let mut one = [0u8; 4096];
+    while let Ok(Ok(n)) =
+        tokio::time::timeout(Duration::from_millis(500), client.read(&mut one)).await
+    {
+        assert!(n > 0, "the working client lost its connection");
+    }
+}
+
+/// An HTTP/2 peer that does not answer when its connection is to close holds
+/// its slot for a while, but not the line: the next idle one is asked.
+#[tokio::test]
+async fn a_peer_that_will_not_close_does_not_hold_up_the_rest() {
+    let app = Router::new().route("/", get(|| async { "" }));
+    let long = Duration::from_secs(30);
+    let addr = start(
+        app,
+        ServeOptions {
+            max_connections: Some(2),
+            ..opts(long, long)
+        },
+    )
+    .await;
+    let mut stubborn = TcpStream::connect(addr).await.unwrap();
+    let mut hello = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+    // Empty SETTINGS, then `GET http:/` as stream 1, complete.
+    hello.extend([0, 0, 0, 4, 0, 0, 0, 0, 0]);
+    hello.extend([0, 0, 3, 1, 5, 0, 0, 0, 1, 0x82, 0x86, 0x84]);
+    stubborn.write_all(&hello).await.unwrap();
+    // The answer's HEADERS or DATA ends stream 1; nothing is said after it.
+    loop {
+        let mut head = [0u8; 9];
+        stubborn.read_exact(&mut head).await.unwrap();
+        let len = u32::from_be_bytes([0, head[0], head[1], head[2]]) as usize;
+        stubborn.read_exact(&mut vec![0u8; len]).await.unwrap();
+        if head[8] == 1 && head[4] & 1 == 1 {
+            break;
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut idle = TcpStream::connect(addr).await.unwrap();
+    assert_eq!(get_status(&mut idle, "/", None).await, 200);
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+
+    let mut new = TcpStream::connect(addr).await.unwrap();
+    let served = tokio::time::timeout(Duration::from_secs(10), get_status(&mut new, "/", None));
+    assert_eq!(served.await.expect("the line was held up"), 200);
+    until_closed(idle, Duration::from_secs(1)).await;
+}

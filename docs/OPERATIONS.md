@@ -140,7 +140,8 @@ measured until the response head is ready, not until the body is streamed.
 | Metric | Type | Labels | Meaning |
 |---|---|---|---|
 | `leep_http_requests_total` | counter | `method`, `route`, `status` | Requests handled. `route` is the matched template or `unmatched`; unknown methods are `other`. |
-| `leep_connections_at_cap_total` | counter | | Times the server went to accept a connection and found all `--max-connections` slots in use, so the connection waited in the listen backlog ([Connections](#connections)). Also logged as a `WARN`, at most once a minute. |
+| `leep_connections_at_cap_total` | counter | | Connections that arrived with all `--max-connections` slots in use, and took an idle one's or waited ([Connections](#connections)). Also logged as a `WARN`, at most once a minute. |
+| `leep_connections_gave_way_total` | counter | | Idle connections closed because a new one arrived with every slot in use ([Connections](#connections)). |
 | `leep_http_response_body_idle_total` | counter | | Responses dropped because the client read nothing of them for `--body-idle-timeout` ([Connections](#connections)). |
 | `leep_http_request_duration_seconds` | histogram | `method`, `route` | Time to produce the response head. |
 | `leep_land_total` | counter | `outcome` = `landed`, `conflicts`, `exhausted`, `error` | Land calls by result. `conflicts` is a normal reply that needs client action; `exhausted` means the CAS lost every retry (HTTP 409). `error` is every other failure, including refused lands (422: unsigned, unreviewed; 400: bad ref) and unknown changesets (404), so it is not a server-health signal; count 5xx on `route=~"/v1/land|/v1/submit"` for that. |
@@ -515,31 +516,64 @@ answer does not hold the server's resources for long. All four are flags;
 | `--header-read-timeout` | `LEEP_HEADER_READ_TIMEOUT` | `30s` | Time to send a complete request head, counted from when the connection opens and, on HTTP/1.1, from the end of the previous request. A connection that misses it is closed without an answer, so it also closes HTTP/1.1 keep-alive connections idle that long. |
 | `--idle-timeout` | `LEEP_IDLE_TIMEOUT` | `2m` | A connection with no request in progress for this long is closed gracefully (HTTP/2 gets a `GOAWAY`). |
 | `--body-idle-timeout` | `LEEP_BODY_IDLE_TIMEOUT` | `60s` | A request body that delivers no bytes for this long fails the request. A response the client reads nothing of for this long is dropped and its connection closed, which releases the read-class permit and the token's concurrency slot the response held ([Expensive read limits](#expensive-read-limits), [Request limits](#request-limits)). |
-| `--max-connections` | `LEEP_MAX_CONNECTIONS` | `10000` | Connections served at once. Further connections wait in the kernel's listen backlog until one closes. Keep it under the process's open file limit. |
+| `--max-connections` | `LEEP_MAX_CONNECTIONS` | `10000` | Connections served at once. For a further one, an idle connection is closed ([below](#connections)). While there is none, new ones wait in the kernel's listen backlog. Keep it under the process's open file limit. |
 
 `--request-timeout` bounds the time to the response head; a large response
 then streams for as long as the client keeps reading, and
 `--body-idle-timeout` bounds only the pauses. A proxy in front should keep
 its own idle timeouts at or below these, and its upstream keep-alive
 timeout below `--header-read-timeout`, so it does not send a request on a
-connection the server is closing. A response cut off by
+connection the server is closing. With every slot in use that is not
+enough: connections idle for five seconds can be closed then, and a proxy that
+sends a request on one at that moment answers its client `502`. The remedy
+is enough slots, below. A response cut off by
 `--body-idle-timeout` counts in `leep_http_response_body_idle_total`.
 
 **Sizing `--max-connections` for large fleets.** Each agent or `leep`
-process that keeps its connection alive holds one slot for as long as it
-sends a request at least every `--idle-timeout` (2 minutes), which an agent
-thinking for 30 s does. So a fleet needs about one slot per live agent, plus
-the other servers, metrics scrapers and a quarter again for reconnects. The
-default of 10,000 is enough for about 8,000 agents on one server. For 20,000
-agents, either run one server with `--max-connections 25000` and an open
-file limit above that plus its database pool (`ulimit -n 65536`, or
-`LimitNOFILE=65536` in the systemd unit), or put several servers behind a
-load balancer with their caps adding up to the same. At the cap, new
-connections wait in the kernel's listen backlog. Clients then see slow
-connects and timeouts, not errors. Each time the server finds every slot
-in use it counts `leep_connections_at_cap_total`, and it logs a `WARN`
-naming `--max-connections` at most once a minute. A counter that keeps
-rising means the cap, not the server's speed, is limiting the fleet.
+process that keeps its connection alive holds one slot between its requests,
+as long as there are slots to spare. So a fleet needs about one slot per
+live agent, plus the other servers, metrics scrapers and a quarter again for
+reconnects. The default of 10,000 is enough for about 8,000 agents on one
+server. For 20,000 agents, either run one server with
+`--max-connections 25000` and an open file limit above that plus its
+database pool (`ulimit -n 65536`, or `LimitNOFILE=65536` in the systemd
+unit), or put several servers behind a load balancer with their caps adding
+up to the same.
+
+At the cap, a new connection takes the slot of one that has been idle for
+five seconds or more (`leep_connections_gave_way_total`): one that never sent
+a request first, then the longest idle. Its client connects again for its
+next request. A caller refused with `Retry-After` keeps its connection until
+it was to be back, within `--header-read-timeout`. One that is still sending
+a request head after five seconds loses its slot the same way, whatever
+`--header-read-timeout` allows. While no connection is idle for that long,
+new ones wait in the kernel's listen backlog. On Linux it holds
+`net.core.somaxconn` of them (4096 by default since Linux 5.4, 128 before),
+set per network namespace, so per container; the server asks for more than
+that, and a higher setting takes effect when it starts. A caller past it gets
+no answer to its connect, and `leep` gives up after 10 s. One that waits is
+connected and may have sent its request, so it sees a slow answer, and a
+timeout of its own no longer means that nothing was sent: the request may
+still be carried out. A land with a land id is safe to send again. Each time
+the server finds every slot in use it counts `leep_connections_at_cap_total`,
+and it logs a `WARN` naming `--max-connections` at most once a minute. A
+counter that keeps rising means the cap, not the server's speed, is limiting
+the fleet: it works on with too few slots, but a fleet should not run that
+way.
+
+A request can meet a connection that is just being closed, as at any idle
+timeout, but at the cap after five idle seconds instead of thirty. The window
+is about one round trip, longer if the network loses the request: one that
+has arrived complete is answered, however busy the server is. `leep` sends
+again by itself what is safe to repeat: reads by `GET`, `/v1/context`, blob
+uploads and the check for missing ones, a changeset's create, a small change
+sent in one request (by its separate requests) and a land with a land id,
+which `leep land`, the MCP server and the git mirror always send. A server
+also asks again when a land it forwarded got no answer. The rest ends in an
+error that does not say whether it was carried out: moving, creating or
+rebasing a ref, reviews, signatures, checks, notes, sessions, review
+requests, merges and rebases, a create with `squash_of`, and a land another
+client sends without an id.
 
 ## Request limits
 
@@ -2640,6 +2674,24 @@ thousands of lands. There, start with `--derive-cache-bytes 67108864
 the three take about 0.5 GB off the table; a long run with all three was not
 measured. 4 GB fits the defaults at the sizes above, with 1 GiB of uploads
 in progress.
+
+**1 GB is for a small store or a few agents at once.** One run each, with
+PostgreSQL outside the limit: 300,000 changesets of imported history, five
+minutes of reads to fill the caches, then agents that all land one change at
+the same moment.
+
+| Memory | Settings | Agents | Result |
+|---|---|---|---|
+| 1 GB | defaults | 3,000 | nothing landed; killed after 9 minutes |
+| 1 GB | the three caches above | 3,000 | all landed in 9.9 s, 764 MB at most |
+| 1 GB | the same, `--max-inflight-bytes 268435456` | 3,000 | all landed in 8.0 s, 696 MB at most |
+| 1 GB | the same | 20,000 | killed after 756 lands |
+| 2 GB | defaults | 3,000 | all landed in 10.3 s, 1.3 GB at most |
+| 2 GB | defaults | 20,000 | all landed in 90 s, 1.97 GB at most: nothing to spare |
+
+Without any history, 1 GB with the defaults landed 3,000 in about 8 s, and was
+killed in a crowd of 20,000 too, after 5,981 lands. None of these settings
+makes 1 GB safe for a store that keeps growing.
 
 Indexes do not shrink with a compaction or repack, which keep the same rows
 and objects. Only expiry and GC remove rows.
