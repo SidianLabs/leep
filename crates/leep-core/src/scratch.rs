@@ -11,7 +11,8 @@ static NEXT: AtomicU64 = AtomicU64::new(0);
 /// callers can read the same clock value; the clock keeps them apart across
 /// processes that reuse an id; and a name that exists anyway is passed over,
 /// never shared. On Unix only the owner may open it, since a scratch copy
-/// can hold a whole metadata store.
+/// can hold a whole metadata store. A missing `parent` is made first, as
+/// TMPDIR may name a folder that does not exist yet.
 pub fn create_scratch_dir(parent: &Path, prefix: &str) -> io::Result<PathBuf> {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -21,6 +22,8 @@ pub fn create_scratch_dir(parent: &Path, prefix: &str) -> io::Result<PathBuf> {
 
 /// [`create_scratch_dir`] with the clock value given, for tests.
 pub fn create_scratch_dir_at(parent: &Path, prefix: &str, nanos: u128) -> io::Result<PathBuf> {
+    std::fs::create_dir_all(parent)
+        .map_err(|e| io::Error::new(e.kind(), format!("creating {}: {e}", parent.display())))?;
     let pid = std::process::id();
     for _ in 0..64 {
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -95,11 +98,23 @@ mod tests {
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "a taken one");
     }
 
+    /// TMPDIR may name a folder that does not exist yet: it is made.
     #[test]
-    fn a_missing_parent_is_an_error_that_names_the_folder() {
+    fn a_missing_parent_is_made() {
         let parent = Parent::new();
-        let gone = parent.0.join("gone");
-        let err = create_scratch_dir_at(&gone, "t", 7).unwrap_err();
-        assert!(err.to_string().contains("gone"), "{err}");
+        let gone = parent.0.join("gone").join("deeper");
+        let dir = create_scratch_dir_at(&gone, "t", 7).unwrap();
+        assert_eq!(dir.parent(), Some(gone.as_path()));
+        assert!(dir.is_dir());
+    }
+
+    /// A parent that cannot be made is an error that names it.
+    #[test]
+    fn a_parent_that_cannot_be_made_is_named() {
+        let parent = Parent::new();
+        let file = parent.0.join("file");
+        std::fs::write(&file, b"x").unwrap();
+        let err = create_scratch_dir_at(&file.join("below"), "t", 7).unwrap_err();
+        assert!(err.to_string().contains("below"), "{err}");
     }
 }
