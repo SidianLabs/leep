@@ -437,7 +437,8 @@ end-to-end test (`leep undo` under `--require-signatures`).
 `land`, all of which need a write token. A wall-clock deadline would make
 merge results depend on load, which a version control system should not do,
 so each merge is now priced from its texts alone and refused above a fixed
-limit, per file and per operation, and runs on a blocking thread (ADR 0122).
+limit, per file and per operation. Small and cheap ones run on the async
+worker, the others on a blocking thread (ADR 0122).
 Tests: `a_huge_text_merge_is_refused_everywhere`,
 `two_unrelated_huge_versions_are_refused` (derive).
 

@@ -1,5 +1,6 @@
 # 0122. Text merges have a cost limit
-Status: Accepted
+Status: Accepted. Amended 2026-12-28 (below): a cheap merge costs little to
+price.
 Date: 2026-12-17
 
 Amends [0019](0019-merge-rebase-revert.md) and
@@ -56,6 +57,36 @@ check (ADR 0089).
   cannot merge: it asks once for each pair of heads and reports `diverged`
   with the reason until a side moves. (At first it was a failed request,
   retried with backoff: the costly merge again, for the same answer.)
+
+## Amendment of 2026-12-28: a cheap merge costs little to price
+A land's merges run one after another, ahead of every land queued behind it,
+so on a busy ref their pricing and the way to a blocking thread add up. Three
+changes, none of which alters a price, a limit or what a merge gives, except
+that the last lets a land through to its conflicts that was refused before:
+
+- The lines both texts start with and end with are found by comparing bytes,
+  and only those between are numbered and searched. The search skipped them
+  already, so the price is the same number.
+- Texts of up to 10,000 lines and 128 KiB together, no line longer than 1,000
+  bytes, whose merge costs at most 2^16 steps are merged on the async worker
+  too. The price leaves out what one large conflict costs, so the lines bound
+  the wait: up to 6 ms in 7,300 such merges of made-up texts, pricing
+  included. Texts of up to 2,000 lines and 64 KiB together are merged there
+  whatever they cost: about 10 ms when they share few lines.
+- A conflicting land of one changeset answers with the merge it made on the
+  head. It made the same merge again to answer for the whole stack, and paid
+  for it twice out of its 2^29 steps: such a land that cost more than half of
+  them was refused, and now gets its conflicts.
+
+Measured with 256 agents, a tenth of whose changes rewrote the first line of
+one file of 2,570 lines (PostgreSQL, the server on 2 cores, runs of 60 s, two
+before this ADR and three of each of the others):
+
+| Server | Replay of a land that conflicts | Lands a second |
+|---|---|---|
+| before this ADR (3e95e253) | 1.5 ms | 20 to 24 |
+| with it (4253cbf8) | 2.8 to 2.9 ms | 14 to 17 |
+| with the three changes | 1.0 to 1.4 ms | 19 to 29 |
 
 ## Alternatives
 - **A line limit**, as the carry check has: refuses large files with small

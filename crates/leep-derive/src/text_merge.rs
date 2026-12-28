@@ -125,13 +125,44 @@ pub(crate) fn merge3(
 }
 
 /// Most lines, and bytes, the three texts may have together to be merged on
-/// the async worker that asks: a few milliseconds at worst.
+/// the async worker that asks: about ten milliseconds when they share few
+/// lines, far less for most.
 const MAX_INLINE_LINES: usize = 2_000;
 const MAX_INLINE_BYTES: usize = 64 << 10;
 
-/// [`merge3`] for async callers: all but small merges run on a blocking
-/// thread under [`merge_permits`], so they hold no async worker; a small
-/// one runs here and then yields.
+/// Larger texts of lines of ordinary length are still merged there when
+/// their merge is cheap, up to these sizes and this price: a land's merges
+/// run ahead of every land queued behind it, where the way to a blocking
+/// thread and back costs more than such a merge. The price does not see all
+/// of it (lines added in one place cost nothing to find, but are copied and
+/// looked at again in a conflict), so the lines are what bounds the wait:
+/// up to about six milliseconds, with the pricing.
+const MAX_CHEAP_LINES: usize = 10_000;
+const MAX_CHEAP_BYTES: usize = 128 << 10;
+const MAX_CHEAP_LINE: usize = 1_000;
+const MAX_CHEAP_STEPS: u64 = 1 << 16;
+
+/// Whether [`merge3_async`] merges the texts on the worker that asks.
+fn merges_inline(base: &str, ours: &str, theirs: &str) -> bool {
+    let texts = [base, ours, theirs];
+    let bytes = texts.iter().map(|t| t.len()).sum::<usize>();
+    if bytes > MAX_CHEAP_BYTES {
+        return false;
+    }
+    let (mut lines, mut longest) = (0, 0);
+    for line in texts.iter().flat_map(|t| t.lines()) {
+        lines += 1;
+        longest = longest.max(line.len());
+    }
+    (bytes <= MAX_INLINE_BYTES && lines <= MAX_INLINE_LINES)
+        || (lines <= MAX_CHEAP_LINES
+            && longest <= MAX_CHEAP_LINE
+            && merge_cost(base, ours, theirs, MAX_CHEAP_STEPS).is_some())
+}
+
+/// [`merge3`] for async callers: all but small and cheap merges run on a
+/// blocking thread under [`merge_permits`], so they hold no async worker;
+/// a small or cheap one runs here and then yields.
 pub(crate) async fn merge3_async(
     base: String,
     ours: String,
@@ -139,10 +170,7 @@ pub(crate) async fn merge3_async(
     marker_len: usize,
     work: &MergeWork,
 ) -> CoreResult<Result<Result<String, String>, TooCostly>> {
-    let texts = [&base, &ours, &theirs];
-    let small = texts.iter().map(|t| t.len()).sum::<usize>() <= MAX_INLINE_BYTES
-        && texts.iter().flat_map(|t| t.lines()).count() <= MAX_INLINE_LINES;
-    if small {
+    if merges_inline(&base, &ours, &theirs) {
         let merged = merge3(&base, &ours, &theirs, marker_len, work);
         // A land or merge may run thousands of these back to back: they
         // give the worker back by the bytes merged, so they share it.
@@ -328,6 +356,48 @@ mod tests {
         assert_eq!(m(b, s, s).unwrap(), s);
     }
 
+    /// Lines that end in CRLF are lines like others: their ends come back as
+    /// they were, and a side that changed only the ends changed the lines.
+    #[test]
+    fn lines_that_end_in_crlf_merge_with_their_ends() {
+        let crlf = |t: &str| t.replace('\n', "\r\n");
+        let (b, o, t) = (
+            crlf("1\n2\n3\n4\n5\n"),
+            crlf("1x\n2\n3\n4\n5\n"),
+            crlf("1\n2\n3\n4\n5x\n"),
+        );
+        assert_eq!(m(&b, &o, &t).unwrap(), crlf("1x\n2\n3\n4\n5x\n"));
+        let t = crlf("1y\n2\n3\n4\n5\n");
+        assert_eq!(
+            m(&b, &o, &t).unwrap_err(),
+            "<<<<<<< ours\n1x\r\n||||||| original\n1\r\n=======\n1y\r\n>>>>>>> theirs\n\
+             2\r\n3\r\n4\r\n5\r\n"
+        );
+        // Ours has LF ends now, theirs changed line 5.
+        let (lf, t) = ("1\n2\n3\n4\n5\n", crlf("1\n2\n3\n4\n5x\n"));
+        assert_eq!(m(&b, lf, &b).unwrap(), lf);
+        assert!(m(&b, lf, &t).is_err());
+    }
+
+    /// An empty text on any side, or on all.
+    #[test]
+    fn an_empty_text_merges_as_one_without_lines() {
+        let (x, y) = ("1\n2\n", "1\n3\n");
+        assert_eq!(m("", "", "").unwrap(), "");
+        assert_eq!(m("", x, "").unwrap(), x);
+        assert_eq!(m("", "", x).unwrap(), x);
+        assert_eq!(m("", x, x).unwrap(), x);
+        assert_eq!(m(x, "", x).unwrap(), "");
+        assert_eq!(m(x, x, "").unwrap(), "");
+        assert_eq!(m(x, "", "").unwrap(), "");
+        let conflict = |o: &str, b: &str, t: &str| {
+            format!("<<<<<<< ours\n{o}||||||| original\n{b}=======\n{t}>>>>>>> theirs\n")
+        };
+        assert_eq!(m("", x, y).unwrap_err(), conflict(x, "", y));
+        assert_eq!(m(x, "", y).unwrap_err(), conflict("", x, y));
+        assert_eq!(m(x, y, "").unwrap_err(), conflict(y, x, ""));
+    }
+
     /// Both fixed line 2 the same way; ours also fixed line 3. diffy alone
     /// reports the region as a conflict.
     #[test]
@@ -398,6 +468,52 @@ mod tests {
         *s ^= *s >> 7;
         *s ^= *s << 17;
         *s
+    }
+
+    /// A small change to a long file is not sent to a blocking thread; what
+    /// could hold the worker is.
+    #[test]
+    fn only_small_or_cheap_merges_run_on_the_async_worker() {
+        let first = |n: usize, l: &str| {
+            let l = l.to_string();
+            numbered(n, move |i| {
+                if i == 0 {
+                    l.clone()
+                } else {
+                    format!("line {i}")
+                }
+            })
+        };
+        // One line of 2,570: more lines than a small merge has.
+        assert!(merges_inline(
+            &first(2_570, "a"),
+            &first(2_570, "b"),
+            &first(2_570, "c")
+        ));
+        // A side rewritten: small enough to be merged here, or not.
+        let all = |n: usize, c: char| numbered(n, move |i| format!("{c}{i}"));
+        assert!(merges_inline(
+            &all(500, 'a'),
+            &all(500, 'b'),
+            &all(500, 'c')
+        ));
+        assert!(!merges_inline(
+            &all(2_000, 'a'),
+            &all(2_000, 'b'),
+            &all(2_000, 'c')
+        ));
+        // Lines added in one place cost nothing by the price, but make one
+        // large conflict: merged here only up to the line limit.
+        let half = MAX_CHEAP_LINES / 2;
+        assert!(merges_inline("", &all(half, 'a'), &all(half, 'b')));
+        assert!(!merges_inline("", &all(half, 'a'), &all(half + 1, 'b')));
+        // Cheap by its price, but too many bytes, or a very long line.
+        let wide = numbered(2_100, |i| format!("{i:070}"));
+        assert!(wide.len() > MAX_CHEAP_BYTES);
+        assert!(!merges_inline(&wide, "", ""));
+        let long = |n: usize| "\n".repeat(2_100) + &"x".repeat(n);
+        assert!(merges_inline(&long(MAX_CHEAP_LINE), "", ""));
+        assert!(!merges_inline(&long(MAX_CHEAP_LINE + 1), "", ""));
     }
 
     /// S-10: two unrelated 40,000-line versions took 16 to 25 s.
