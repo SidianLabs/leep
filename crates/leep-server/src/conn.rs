@@ -29,7 +29,7 @@ use std::time::Duration;
 
 use axum::body::{Body, Bytes};
 use axum::extract::ConnectInfo;
-use axum::http::{header, Request, Response};
+use axum::http::{header, Request, Response, StatusCode};
 use axum::Router;
 use http_body::{Frame, SizeHint};
 use hyper::body::Incoming;
@@ -240,8 +240,8 @@ const READ_FIRST: Duration = Duration::from_millis(10);
 type Asked = oneshot::Sender<()>;
 
 /// Connections idle long enough to give way, in the order they do: those
-/// that never sent a request first, so that nobody holds slots by opening
-/// connections, then the one idle the longest.
+/// without an answer that takes a token first, so that nobody holds slots by
+/// opening connections, then the one idle the longest.
 #[derive(Default)]
 struct Idlers {
     line: Mutex<BTreeMap<Place, oneshot::Sender<Asked>>>,
@@ -249,7 +249,7 @@ struct Idlers {
     joined: Notify,
 }
 
-/// Whether it sent a request, since when it is idle, and a number.
+/// Whether it is at work here, since when it is idle, and a number.
 type Place = (bool, Instant, u64);
 
 impl Idlers {
@@ -287,7 +287,7 @@ impl Idlers {
     }
 
     /// Wait in line until asked. Dropped, it leaves the line.
-    async fn asked(&self, served: bool, idle_since: Instant) -> Asked {
+    async fn asked(&self, at_work: bool, idle_since: Instant) -> Asked {
         struct InLine<'a>(&'a Idlers, Place);
         impl Drop for InLine<'_> {
             fn drop(&mut self) {
@@ -295,7 +295,7 @@ impl Idlers {
             }
         }
         let place = (
-            served,
+            at_work,
             idle_since,
             self.next.fetch_add(1, Ordering::Relaxed),
         );
@@ -328,6 +328,14 @@ struct Activity {
     idle_since: Instant,
     /// How long the last answer told the caller to stay away.
     away: Duration,
+    /// Whether an answer was one that not everybody gets.
+    at_work: bool,
+}
+
+/// Whether a request that starts so is answered without a token.
+fn open_to_all(req: &Request<Incoming>) -> bool {
+    let (method, path) = (req.method(), req.uri().path());
+    crate::is_probe(method, path) || crate::is_public_auth(method, path)
 }
 
 /// Held by a request from its start until its response body is dropped.
@@ -345,8 +353,20 @@ impl InFlight {
 
     /// Note how long `resp` tells the caller to stay away, with the half
     /// that clients add so as not to all return at once. Closing its
-    /// connection in that time would meet its next request.
-    fn answered(&self, resp: &Response<Body>) {
+    /// connection in that time would meet its next request. And whether the
+    /// caller is `at_work`: a request `open` to all does not show it, nor do
+    /// the answers a caller gets without a token.
+    fn answered(&self, resp: &Response<Body>, open: bool) {
+        let anyones = matches!(
+            resp.status(),
+            StatusCode::UNAUTHORIZED | StatusCode::PAYLOAD_TOO_LARGE
+        );
+        if !open && !anyones {
+            self.0.send_if_modified(|a| {
+                a.at_work = true;
+                false
+            });
+        }
         let after = resp.headers().get(header::RETRY_AFTER);
         if let Some(s) = after.and_then(|v| v.to_str().ok()?.parse().ok()) {
             let away = Duration::from_secs(s).saturating_mul(3) / 2;
@@ -384,11 +404,13 @@ impl Connection {
             started: 0,
             idle_since: Instant::now(),
             away: Duration::ZERO,
+            at_work: false,
         });
         let body_idle = opts.body_idle_timeout;
         let service = hyper::service::service_fn(move |req: Request<Incoming>| {
             let app = app.clone();
             let held = InFlight::enter(&activity);
+            let open = open_to_all(&req);
             async move {
                 let mut req = match body_idle {
                     Some(t) => req.map(|b| Body::new(TimeoutBody::new(t, b))),
@@ -400,7 +422,7 @@ impl Connection {
                     Ok(r) => r,
                     Err(e) => match e {},
                 };
-                held.answered(&resp);
+                held.answered(&resp, open);
                 Ok::<_, Infallible>(resp.map(|b| ServeBody::new(b, held, body_idle)))
             }
         });
@@ -479,8 +501,7 @@ async fn idle_deadline(
             }
             continue;
         }
-        let served = a.started > 0;
-        let limit = if served {
+        let limit = if a.started > 0 {
             opts.idle_timeout
         } else {
             opts.header_read_timeout
@@ -498,7 +519,7 @@ async fn idle_deadline(
             let after = GIVE_WAY_AFTER.saturating_add(a.away);
             tokio::time::sleep(after.saturating_sub(a.idle_since.elapsed())).await;
             loop {
-                let asked = idlers.asked(served, a.idle_since).await;
+                let asked = idlers.asked(a.at_work, a.idle_since).await;
                 // On a busy server the next request may be here and not read
                 // yet: with thousands of sockets ready the runtime takes a
                 // while to come to this one. Reading it ends this wait.
@@ -805,6 +826,7 @@ mod tests {
             started: 0,
             idle_since: Instant::now() - GIVE_WAY_AFTER,
             away: Duration::ZERO,
+            at_work: false,
         });
         client.write_all(b"GET").await.unwrap();
         while !unread(&stream) {

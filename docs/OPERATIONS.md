@@ -541,25 +541,27 @@ unit), or put several servers behind a load balancer with their caps adding
 up to the same.
 
 At the cap, a new connection takes the slot of one that has been idle for
-five seconds or more (`leep_connections_gave_way_total`): one that never sent
-a request first, then the longest idle. Its client connects again for its
-next request. A caller refused with `Retry-After` keeps its connection until
-it was to be back, within `--header-read-timeout`. One that is still sending
-a request head after five seconds loses its slot the same way, whatever
-`--header-read-timeout` allows. While no connection is idle for that long,
-new ones wait in the kernel's listen backlog. On Linux it holds
-`net.core.somaxconn` of them (4096 by default since Linux 5.4, 128 before),
-set per network namespace, so per container; the server asks for more than
-that, and a higher setting takes effect when it starts. A caller past it gets
-no answer to its connect, and `leep` gives up after 10 s. One that waits is
-connected and may have sent its request, so it sees a slow answer, and a
-timeout of its own no longer means that nothing was sent: the request may
-still be carried out. A land with a land id is safe to send again. Each time
-the server finds every slot in use it counts `leep_connections_at_cap_total`,
-and it logs a `WARN` naming `--max-connections` at most once a minute. A
-counter that keeps rising means the cap, not the server's speed, is limiting
-the fleet: it works on with too few slots, but a fleet should not run that
-way.
+five seconds or more (`leep_connections_gave_way_total`): first one that has
+sent no request, or only got answers that need no token (health checks,
+sign-in, `401`, `413`), then the longest idle. Its client connects again for
+its next request. Without a tokens file nearly every caller counts as at
+work, so there the order is as before. A caller refused with `Retry-After`
+keeps its connection until it was to be back, within `--header-read-timeout`.
+One that is still sending a request head after five seconds loses its slot
+the same way, whatever `--header-read-timeout` allows. While no connection is
+idle for that long, new ones wait in the kernel's listen backlog. On Linux it
+holds `net.core.somaxconn` of them (4096 by default since Linux 5.4, 128
+before), set per network namespace, so per container; the server asks for
+more than that, and a higher setting takes effect when it starts. A caller
+past it gets no answer to its connect, and `leep` gives up after 10 s. One
+that waits is connected and may have sent its request, so it sees a slow
+answer, and a timeout of its own no longer means that nothing was sent: the
+request may still be carried out. A land with a land id is safe to send
+again. Each time the server finds every slot in use it counts
+`leep_connections_at_cap_total`, and it logs a `WARN` naming
+`--max-connections` at most once a minute. A counter that keeps rising means
+the cap, not the server's speed, is limiting the fleet: it works on with too
+few slots, but a fleet should not run that way.
 
 A request can meet a connection that is just being closed, as at any idle
 timeout, but at the cap after five idle seconds instead of thirty. The window
