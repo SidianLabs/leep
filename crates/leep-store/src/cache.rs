@@ -24,7 +24,8 @@ pub struct CacheStats {
 #[derive(Clone)]
 pub(crate) struct Owned {
     data: Bytes,
-    /// The allocation `data` keeps alive, which is what an [`Lru`] charges.
+    /// The allocation `data` keeps alive, which an [`Lru`] charges with its
+    /// bookkeeping ([`charge`]).
     kept: usize,
 }
 
@@ -55,6 +56,34 @@ impl Owned {
     }
 }
 
+/// What malloc takes for `n` bytes: an 8-byte header, rounded up to 16,
+/// and never less than 32 (glibc, which the server runs on; as
+/// `leep_derive`'s `cache_cost::heap`).
+const fn heap(n: usize) -> usize {
+    if n == 0 {
+        0
+    } else {
+        let c = (n + 8 + 15) & !15;
+        if c < 32 {
+            32
+        } else {
+            c
+        }
+    }
+}
+
+/// An [`Lru`] entry's bookkeeping: its map slot (key, `Bytes`, tick and
+/// charge: 80 bytes) at the map's load, its place in the order tree (40
+/// bytes in nodes of 11) and the header a `Bytes` allocates when a hit
+/// first clones it. Measured at 275 to 320 bytes, for blobs of 8 bytes to
+/// 70 KB (`tests::small_blobs_hold_about_their_charge`).
+const LRU_ENTRY_BYTES: usize = 296;
+
+/// What an [`Lru`] charges for bytes that keep `kept` alive.
+pub(crate) const fn charge(kept: usize) -> usize {
+    heap(kept) + LRU_ENTRY_BYTES
+}
+
 /// Shared with the pack reader's cache of decoded objects.
 #[derive(Default)]
 pub(crate) struct Lru {
@@ -81,6 +110,7 @@ impl Lru {
 
     pub(crate) fn insert(&mut self, hash: Hash, data: Owned, capacity: usize) {
         let Owned { data, kept } = data;
+        let kept = charge(kept);
         if kept > capacity {
             return;
         }
@@ -362,13 +392,13 @@ mod tests {
         assert!(cap >= 1000);
         let mut lru = Lru::default();
         lru.insert(Hash::of_blob(&v), Owned::from_vec(v), 1 << 20);
-        assert_eq!(lru.bytes(), cap);
+        assert_eq!(lru.bytes(), charge(cap));
         // One much larger than its contents is trimmed first.
         let mut v = Vec::with_capacity(4096);
         v.resize(100, 7u8);
         let mut lru = Lru::default();
         lru.insert(Hash::of_blob(&v), Owned::from_vec(v), 1 << 20);
-        assert!(lru.bytes() < 4096, "{}", lru.bytes());
+        assert!(lru.bytes() < charge(4096), "{}", lru.bytes());
         lru.remove(&Hash::of_blob(&[7u8; 100]));
         assert_eq!(lru.bytes(), 0);
     }
@@ -379,8 +409,9 @@ mod tests {
         let a = inner.put(Bytes::from(vec![1u8; 40])).await.unwrap();
         let b = inner.put(Bytes::from(vec![2u8; 40])).await.unwrap();
         let c = inner.put(Bytes::from(vec![3u8; 40])).await.unwrap();
-        let big = inner.put(Bytes::from(vec![4u8; 500])).await.unwrap();
-        let cache = CachedBlobStore::new(inner, 100);
+        let big = inner.put(Bytes::from(vec![4u8; 5000])).await.unwrap();
+        // Room for two of the small ones.
+        let cache = CachedBlobStore::new(inner, 2 * charge(40) + 10);
 
         cache.get(&a).await.unwrap();
         cache.get(&a).await.unwrap();
@@ -388,7 +419,7 @@ mod tests {
         cache.get(&b).await.unwrap();
         cache.get(&a).await.unwrap(); // a is now most recent
         cache.get(&c).await.unwrap(); // evicts b
-        assert_eq!(cache.stats().bytes, 80);
+        assert_eq!(cache.stats().bytes, 2 * charge(40));
         let before = cache.stats();
         cache.get(&a).await.unwrap();
         assert_eq!(cache.stats().hits, before.hits + 1);
@@ -396,7 +427,7 @@ mod tests {
         assert_eq!(cache.stats().misses, before.misses + 1);
 
         cache.get(&big).await.unwrap();
-        assert!(cache.stats().bytes <= 100);
+        assert!(cache.stats().bytes <= 2 * charge(40) + 10);
         assert!(cache.get(&Hash::of_blob(b"nope")).await.unwrap().is_none());
     }
 
@@ -433,7 +464,7 @@ mod tests {
         assert!(cache.get(&h).await.unwrap().is_none());
         assert!(!cache.contains(&h).await.unwrap());
         assert_eq!(cache.stats().entries, 1);
-        assert_eq!(cache.stats().bytes, 4);
+        assert_eq!(cache.stats().bytes, charge(4));
         assert!(cache.contains(&keep).await.unwrap());
     }
 
@@ -583,7 +614,11 @@ mod tests {
         drop((body, items, alone));
         assert_eq!(live.now(), 0, "a cached slice kept its 8 MiB buffer alive");
         let stats = cache.stats();
-        assert_eq!(stats.bytes, 10 * 50 + 4, "charged for what it keeps");
+        assert_eq!(
+            stats.bytes,
+            10 * charge(50) + charge(4),
+            "charged for what it keeps"
+        );
         for (h, d) in expect {
             assert_eq!(cache.get(&h).await.unwrap().unwrap(), d);
         }
@@ -641,6 +676,67 @@ mod tests {
         }
         assert_eq!(live.now(), 0, "cached blobs kept their batch bodies alive");
         let stats = cache.stats();
-        assert_eq!((stats.entries, stats.bytes), (64, 64 * 16));
+        assert_eq!((stats.entries, stats.bytes), (64, 64 * charge(16)));
+    }
+
+    /// Small, middle and large blobs, each read once as a hit reads it: the
+    /// cache holds about what it is charged, by malloc's own count. Alone in
+    /// a process (this binary again), since that count is every thread's.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn small_blobs_hold_about_their_charge() {
+        const NAME: &str = "cache::tests::small_blobs_hold_about_their_charge";
+        if std::env::var_os("LEEP_CACHE_COST_CHILD").is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([NAME, "--exact", "--nocapture", "--test-threads=1"])
+                .env("LEEP_CACHE_COST_CHILD", "1")
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&out.stdout).into_owned()
+                + &String::from_utf8_lossy(&out.stderr);
+            println!("{text}");
+            assert!(out.status.success() && text.contains("1 passed"), "{text}");
+            return;
+        }
+        let in_use = || {
+            // SAFETY: mallinfo2 only reads malloc's counters.
+            let m = unsafe { libc::mallinfo2() };
+            (m.uordblks + m.hblkhd) as isize
+        };
+        let mut off = Vec::new();
+        for (len, capacity) in [
+            (8, 1 << 20),
+            (60, 1 << 20),
+            (300, 1 << 20),
+            (4000, 4 << 20),
+            (70_000, 64 << 20),
+        ] {
+            let mut lru = Lru::default();
+            let mut kept = Vec::new();
+            for i in 0..(4 * capacity / charge(len)) as u32 {
+                let mut d = vec![0u8; len];
+                d[..len.min(4)].copy_from_slice(&i.to_le_bytes()[..len.min(4)]);
+                let h = Hash::of_blob(&d);
+                lru.insert(h, Owned::copy(&d), capacity);
+                // A hit's clone, dropped as the caller drops it.
+                kept.push(lru.get(&h));
+                kept.clear();
+            }
+            let (entries, charged) = (lru.map.len(), lru.bytes());
+            let before = in_use();
+            drop(lru);
+            let real = before - in_use();
+            let r = real as f64 / charged as f64;
+            println!(
+                "{len} bytes: {entries} entries, real {:.0} charged {:.0} each: {r:.2}",
+                real as f64 / entries as f64,
+                charged as f64 / entries as f64
+            );
+            assert!(charged <= capacity);
+            if !(0.8..=1.2).contains(&r) {
+                off.push(format!("{len} bytes: {r:.2} of the charge"));
+            }
+        }
+        assert!(off.is_empty(), "{off:?}");
     }
 }

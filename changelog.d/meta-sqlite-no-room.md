@@ -9,8 +9,9 @@
   Until then other writes waited 30 s and failed, also when there was room
   again. The server now closes such a connection at once, never begins a
   transaction inside another, and works again without a restart as soon as
-  there is room. Earlier versions are all affected; Postgres and in-memory
-  stores are not.
+  there is room. Earlier versions are all affected; Postgres and `mem://`
+  stores are not. An in-memory SQLite store cannot replace its only
+  connection, so after such an error it refuses transactions until a restart.
 
   To see whether a SQLite store was affected, search the server's log for
   `database or disk is full` or `disk I/O error`, followed by `attempted to

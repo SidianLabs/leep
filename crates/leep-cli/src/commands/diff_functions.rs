@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use leep_core::FileKind;
 use serde::Serialize;
 
-use super::diff::Item;
+use super::diff::{map_in_order, threads_for, Item};
 use crate::fmt::{hunk_lines, one_line};
 use crate::source_items::{self, Holding, SourceItem, Unknown};
 
@@ -92,34 +92,9 @@ enum Key<'a> {
 /// The items of every file, in order. Parsing is most of the cost (about
 /// 5 ms per 1,000 lines), so the files are spread over the cores.
 pub fn files_items(items: &[Item]) -> Vec<FileItems> {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Mutex;
     // Each parse reserves its own large stack (`source_items`), so a few
-    // workers are enough and keep within a limit on address space.
-    let workers = std::thread::available_parallelism()
-        .map_or(1, |n| n.get())
-        .min(8)
-        .min(items.len());
-    if workers <= 1 {
-        return items.iter().map(file_items).collect();
-    }
-    let next = AtomicUsize::new(0);
-    let done: Mutex<Vec<Option<FileItems>>> = Mutex::new(items.iter().map(|_| None).collect());
-    std::thread::scope(|s| {
-        for _ in 0..workers {
-            s.spawn(|| loop {
-                let i = next.fetch_add(1, Ordering::Relaxed);
-                let Some(item) = items.get(i) else { break };
-                let f = file_items(item);
-                done.lock().unwrap_or_else(|e| e.into_inner())[i] = Some(f);
-            });
-        }
-    });
-    done.into_inner()
-        .unwrap_or_else(|e| e.into_inner())
-        .into_iter()
-        .flatten()
-        .collect()
+    // threads are enough and keep within a limit on address space.
+    map_in_order(items, threads_for(items.len()), file_items)
 }
 
 /// The items of `item`'s change.
