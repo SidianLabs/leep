@@ -462,6 +462,15 @@ commit that failed may or may not have applied.
 **Mitigate / fix.**
 
 - Fix the store; agents retry and `land` resolves ambiguous commits itself.
+- After a full disk, give it room: a SQLite store then works again without a
+  restart. It logs `closing a SQLite connection whose transaction an error
+  ended` for each connection it replaced. A version without that message
+  must be restarted at once, and may have lost lands it answered since the
+  error (changelog, "SQLite keeps what it answered after a full disk").
+  While the disk is still full reads may fail too: a store with no connection
+  left open must grow its `-shm` file to open one. An in-memory SQLite store
+  keeps its only connection, and refuses transactions after such an error
+  until a restart.
 - If a land is reported failed but the log shows it landed, nothing to do. If it
   landed wrongly, `leep undo main --force` (unprotected refs; `--force` since
   the land is not yours) or `leep revert` plus a land (protected refs). Never edit the ref.

@@ -12,6 +12,7 @@ use leep_core::agent::{
 use leep_core::{Error, Result};
 use sqlx::{PgPool, Row, SqlitePool};
 
+use crate::sqlite::begin_immediate;
 use crate::storage;
 use crate::transaction::begin;
 
@@ -180,12 +181,7 @@ impl IdentityStore for SqliteIdentityStore {
         let _turn = self.writer.turn().await?;
         // A transaction of sqlx's, which rolls back when it is dropped: a
         // caller may go away, or the commit fail, at any step.
-        #[allow(clippy::disallowed_methods)] // SQLite's own begin (transaction.rs)
-        let mut tx = self
-            .pool
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(storage)?;
+        let mut tx = begin_immediate(&self.pool).await.map_err(storage)?;
         let live: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM agent_identities \
              WHERE parent = ? AND expires > ? AND revoked IS NULL",

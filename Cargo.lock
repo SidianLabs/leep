@@ -2655,6 +2655,7 @@ dependencies = [
  "leep-testkit",
  "log",
  "metrics",
+ "rustix",
  "serde_json",
  "sqlx",
  "tempfile",
