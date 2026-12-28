@@ -135,12 +135,16 @@ fn an_abort_keeps_edits_of_files_it_did_not_write_and_names_what_it_discards() {
         let s = stopped(op);
         write(&s.wc, "g.txt", "the user's g\n");
         write(&s.wc, "u.txt", "the user's u\n");
+        // A hand resolution of the conflict is the user's; the other file
+        // holds only what the operation wrote.
+        write(&s.wc, "f.txt", "the user's resolution\n");
         let out = s.client.run(&s.wc, &[op, "--abort"]);
         let all = format!("{}{}", stdout(&out), stderr(&out));
         assert_eq!(out.status.code(), Some(0), "{op}: {all}");
+        assert!(all.contains("(1 change discarded: f.txt)"), "{op}: {all}");
         assert!(
             all.contains(&format!(
-                "(2 changes discarded: {}, f.txt)",
+                "Put back as the base has it, as it held only what the {op} wrote: {}",
                 first_written(op)
             )),
             "{op}: {all}"
@@ -164,14 +168,22 @@ fn an_abort_keeps_edits_of_files_it_did_not_write_and_names_what_it_discards() {
     // The same in JSON, which lists both.
     let s = stopped("merge");
     write(&s.wc, "g.txt", "the user's g\n");
+    write(&s.wc, "f.txt", "the user's resolution\n");
     let doc = s.client.json(&s.wc, &["merge", "--abort"]);
-    assert_eq!(doc["discarded"], 2, "{doc}");
-    assert_eq!(
-        doc["discarded_paths"],
-        serde_json::json!(["a_new.txt", "f.txt"])
-    );
+    assert_eq!(doc["discarded"], 1, "{doc}");
+    assert_eq!(doc["discarded_paths"], serde_json::json!(["f.txt"]));
+    assert_eq!(doc["undone_paths"], serde_json::json!(["a_new.txt"]));
     assert_eq!(doc["kept_paths"], serde_json::json!(["g.txt"]));
     assert_eq!(doc["sure"], true);
+    // Nothing of the user's on the files it wrote: nothing discarded.
+    let s = stopped("merge");
+    let doc = s.client.json(&s.wc, &["merge", "--abort"]);
+    assert_eq!(doc["discarded"], 0, "{doc}");
+    assert_eq!(
+        doc["undone_paths"],
+        serde_json::json!(["a_new.txt", "f.txt"])
+    );
+    assert!(doc.get("saved").is_none(), "{doc}");
 }
 
 #[test]
@@ -238,8 +250,13 @@ fn killed_while_it_writes_an_abort_puts_back_what_it_wrote() {
         let out = s.client.run(&s.wc, &[op, "--abort"]);
         let all = format!("{}{}", stdout(&out), stderr(&out));
         assert_eq!(out.status.code(), Some(0), "{op}: {all}");
+        // The first file holds only what the operation wrote: its own.
+        assert!(all.contains("(nothing of yours discarded)"), "{op}: {all}");
         assert!(
-            all.contains(&format!("(1 change discarded: {})", first_written(op))),
+            all.contains(&format!(
+                "Put back as the base has it, as it held only what the {op} wrote: {}",
+                first_written(op)
+            )),
             "{op}: {all}"
         );
         assert!(
@@ -393,10 +410,14 @@ fn a_killed_abort_is_refused_by_other_commands_and_runs_again_to_the_end() {
         let out = s.client.run(&s.wc, &[op, "--abort"]);
         let all = format!("{}{}", stdout(&out), stderr(&out));
         assert_eq!(out.status.code(), Some(0), "{op}: {all}");
-        // The rerun names what the killed run threw away too.
+        // The rerun names what the killed run put back too: the
+        // operation's own writes, nothing of the user's.
         let first = first_written(op);
+        assert!(all.contains("(nothing of yours discarded)"), "{op}: {all}");
         assert!(
-            all.contains(&format!("(2 changes discarded: {first}, f.txt)")),
+            all.contains(&format!(
+                "Put back as the base has it, as it held only what the {op} wrote: {first}, f.txt"
+            )),
             "{op}: {all}"
         );
         let mut want = main_files();
@@ -466,8 +487,13 @@ fn a_file_it_created_goes_even_where_an_ignore_rule_hides_it() {
         let out = s.client.run(&s.wc, &[op, "--abort"]);
         let all = format!("{}{}", stdout(&out), stderr(&out));
         assert_eq!(out.status.code(), Some(0), "{op}: {all}");
+        // Both hold only what the operation wrote: put back, not discarded.
+        assert!(all.contains("(nothing of yours discarded)"), "{op}: {all}");
         assert!(
-            all.contains("(2 changes discarded: a_new.txt, f.txt)"),
+            all.contains(&format!(
+                "Put back as the base has it, as it held only what the {op} wrote: a_new.txt, \
+                 f.txt"
+            )),
             "{op}: {all}"
         );
         let mut want = main_files();

@@ -54,8 +54,10 @@ const LAND_RESENDS: u32 = 3;
 /// refused to admit it (503 with `Leep-Refused`, ADR 0060): a budget of its
 /// own beside [`LAND_RESENDS`]. Time, not a count: a full queue answers
 /// `Retry-After: 1`, and five tries of that gave up after six seconds while
-/// clients that happened to send between batches kept landing.
-const ADMISSION_WAIT: Duration = Duration::from_secs(60);
+/// clients that happened to send between batches kept landing. Many turns
+/// long (ADR 0156): in a large herd a minute gave up on lands whose turn was
+/// near.
+const ADMISSION_WAIT: Duration = Duration::from_secs(300);
 /// The shortest pause before a refused land is sent again, so a
 /// `Retry-After: 0` does not turn the budget into a busy loop.
 const ADMISSION_MIN_PAUSE: Duration = Duration::from_millis(100);
@@ -5446,7 +5448,7 @@ mod tests {
                 ADMISSION_WAIT
             ),
             "\"main\" is busy, so the land was not admitted (nothing was done); \
-             trying again in 1.3s (4.5s of 60s waited)"
+             trying again in 1.3s (4.5s of 300s waited)"
         );
     }
 
@@ -6052,9 +6054,9 @@ mod tests {
             waited + Duration::from_millis(1500) > ADMISSION_WAIT,
             "{waited:?}"
         );
-        // So a full queue answering `Retry-After: 1` is tried for a minute,
+        // So a full queue answering `Retry-After: 1` is tried for minutes,
         // far more than the five resends a count allowed.
-        assert!(sent >= 40, "{sent} sends");
+        assert!(sent >= 200, "{sent} sends");
         let said = format!("for {:.1}s", waited.as_secs_f64());
         assert!(e.hint().unwrap().contains(&said), "{said}: {e:?}");
         assert_eq!(e.refused(), Some("admission"));
@@ -6063,12 +6065,12 @@ mod tests {
         assert!(e.hint().unwrap().contains("nothing landed"), "{e:?}");
 
         // A wait past the budget is reported at once.
-        let (url, seen) = body_stub(vec![not_admitted(61), landed(req.changeset)]);
+        let (url, seen) = body_stub(vec![not_admitted(301), landed(req.changeset)]);
         let (client, pauses) = recording(Client::new(&url));
         let e = client.land_resending(&req).unwrap_err();
         assert_eq!(seen.lock().unwrap().len(), 1);
         assert_eq!(pauses.lock().unwrap().len(), 0);
-        assert_eq!(e.retry_after_ms(), Some(61_000));
+        assert_eq!(e.retry_after_ms(), Some(301_000));
 
         // `Retry-After: 0` is waited at least ADMISSION_MIN_PAUSE, so the
         // budget still ends: no busy loop of resends.
@@ -6083,6 +6085,20 @@ mod tests {
         );
         assert!(pauses.iter().sum::<Duration>() <= Duration::from_secs(1));
         assert_eq!(seen.lock().unwrap().len(), pauses.len() + 1);
+    }
+
+    /// A server with a long queue may give a land its longest turn and then
+    /// refuse it once more (ADR 0156). That is no reason to give up.
+    #[test]
+    fn a_land_waits_more_than_one_long_turn() {
+        let req = land_request(true);
+        let mut answers = vec![not_admitted(30); 3];
+        answers.push(landed(req.changeset));
+        let (url, seen) = body_stub(answers);
+        let (client, pauses) = recording(Client::new(&url));
+        client.land_resending(&req).unwrap();
+        assert_eq!(seen.lock().unwrap().len(), 4);
+        assert!(pauses.lock().unwrap().iter().sum::<Duration>() >= Duration::from_secs(90));
     }
 
     /// A refusal with `Retry-After: 0` is waited ADMISSION_MIN_PAUSE plus

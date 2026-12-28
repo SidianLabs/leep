@@ -251,12 +251,17 @@ fn an_abort_undoes_a_follow() {
     mock.seed(Some(base), &[("a.txt", EDITED, REG)], &[]);
     let (code, _) = wc.json(&["merge", "main"]);
     assert_eq!(code, Some(5));
-    // The abort keeps a copy of what it puts back (ADR 0146), here what
-    // the follow wrote.
+    // What the follow wrote is the merge's own: put back without a copy,
+    // and not called discarded.
     let out = wc.run(&["merge", "--abort"]);
     ok(&out);
     let out = text(&out);
-    assert!(out.contains("leep saved restore 1"), "{out}");
+    assert!(out.contains("(nothing of yours discarded)"), "{out}");
+    assert!(
+        out.contains("held only what the merge wrote: b.txt"),
+        "{out}"
+    );
+    assert!(!out.contains("leep saved"), "{out}");
     assert_eq!(wc.read("b.txt"), TEXT);
     assert!(!wc.has("a.txt"));
     assert!(ok(&wc.run(&["status"])).contains("nothing to commit"));
@@ -267,9 +272,10 @@ fn an_abort_undoes_a_follow() {
     let out = wc.run(&["merge", "--abort"]);
     ok(&out);
     let out = text(&out);
-    assert!(out.contains("leep saved restore 2"), "{out}");
+    assert!(out.contains("(1 change discarded: b.txt)"), "{out}");
+    assert!(out.contains("leep saved restore 1"), "{out}");
     assert_eq!(wc.read("b.txt"), TEXT);
-    ok(&wc.run(&["saved", "restore", "2"]));
+    ok(&wc.run(&["saved", "restore", "1"]));
     assert_eq!(wc.read("b.txt"), "checked and changed\n");
 }
 

@@ -84,17 +84,18 @@ groups:
       summary: "More than one lost ref compare-and-swap per land: several writers contend for one ref."
       runbook_url: https://git.example.com/leep/blob/main/docs/RUNBOOKS.md#leeplandcaslosseshigh
   - alert: LeepLandAdmissionRefusing
-    # Land admission is on by default (--land-queue-seconds 5s, ADR 0068;
+    # Land admission is on by default (--land-queue-seconds 15s, ADR 0156;
     # --land-queue-batches 4, ADR 0060, when these numbers were measured).
     # Refusing is the bound shedding load as designed: in the E5c swarm at
     # 500 agents, N = 4 refused 0.2k to 1.1k lands per 120 s run while
     # admitted ones waited 4 to 5 s and no client timed out. So refusals
-    # alone do not fire: the admitted lands must also take more than half
-    # the agents' land timeout on average (the whole land call, queue
-    # included), so shedding no longer keeps them in time. Means come from
-    # the histogram's _sum and _count, as in LeepLandSlow, since the 10 s
-    # top bucket would cap a quantile. 15 s is half the swarm agents' 30 s
-    # timeout, as in LeepLandSlow; use half of your agents' land timeout.
+    # alone do not fire: the admitted lands must also take well over the
+    # queue's own seconds on average (the whole land call, queue included),
+    # so shedding no longer keeps them in time. Means come from the
+    # histogram's _sum and _count, as in LeepLandSlow, since the 10 s top
+    # bucket would cap a quantile. 25 s is 10 s over a full queue at the
+    # default and 5 s under the swarm agents' 30 s timeout; move it with
+    # --land-queue-seconds, and keep it under your agents' land timeout.
     # Refusals, leep_land_total and the land histograms are all counted by
     # the server that batches the ref, so a forwarded land counts once and
     # the branches match per instance.
@@ -104,11 +105,11 @@ groups:
           + sum by (instance) (rate(leep_land_total[15m]))) > 0.1)
       and
       (sum by (instance) (rate(leep_land_duration_seconds_sum[15m]))
-        / sum by (instance) (rate(leep_land_duration_seconds_count[15m])) > 15)
+        / sum by (instance) (rate(leep_land_duration_seconds_count[15m])) > 25)
     for: 15m
     labels: {severity: ticket}
     annotations:
-      summary: "More than 10% of lands are refused because their ref's queue is full, and admitted lands still average over 15 s: the ref is offered more lands than it can replay. Add capacity or raise --land-queue-batches."
+      summary: "More than 10% of lands are refused because their ref's queue is full, and admitted lands still average over 25 s: the ref is offered more lands than it can replay. Add capacity."
       runbook_url: https://git.example.com/leep/blob/main/docs/RUNBOOKS.md#leeplandadmissionrefusing
   - alert: LeepLandForwardFailing
     expr: sum(rate(leep_land_forwarded_total{outcome="failed"}[10m])) > 0.1
@@ -161,13 +162,13 @@ groups:
       runbook_url: https://git.example.com/leep/blob/main/docs/RUNBOOKS.md#leepindexinganswershigh
   - alert: LeepLandSlow
     # Means from the histograms' _sum and _count, which the 10 s top bucket
-    # does not cap. 15 s is half the swarm agents' 30 s timeout; use half of
-    # your agents' land timeout. Queueing below that is load, not a fault.
-    # The second branch is the time from a land's batch starting to its
-    # answer: about one batch's replay.
+    # does not cap. A full queue is 15 s by default (--land-queue-seconds)
+    # and load, not a fault; 25 s is 10 s over it and 5 s under the swarm
+    # agents' 30 s timeout. The second branch is the time from a land's batch
+    # starting to its answer: about one batch's replay.
     expr: |
       sum by (instance) (rate(leep_land_lock_wait_seconds_sum[10m]))
-        / sum by (instance) (rate(leep_land_lock_wait_seconds_count[10m])) > 15
+        / sum by (instance) (rate(leep_land_lock_wait_seconds_count[10m])) > 25
       or
       (sum by (instance) (rate(leep_land_duration_seconds_sum[10m]))
         / sum by (instance) (rate(leep_land_duration_seconds_count[10m]))
@@ -176,7 +177,7 @@ groups:
     for: 10m
     labels: {severity: ticket}
     annotations:
-      summary: "Lands wait over 15 s on average for their batch, or a batch takes over 15 s to replay: agents near their timeout will time out and resend."
+      summary: "Lands wait over 25 s on average for their batch, or a batch takes over 15 s to replay: agents near their timeout will time out and resend."
       runbook_url: https://git.example.com/leep/blob/main/docs/RUNBOOKS.md#leeplandslow
   - alert: LeepRequestTimeouts
     expr: sum(increase(leep_http_requests_total{status="408"}[15m])) > 5

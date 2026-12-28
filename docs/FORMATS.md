@@ -2524,7 +2524,7 @@ its ref's queue, its own included: `503`, code `unavailable`, the usual
   that the land may have landed.
 - `leep land` sends the land again after `Retry-After` (at least 100 ms, so
   a `Retry-After: 0` does not resend at once) plus up to 50% jitter, under
-  the same land id, until it has waited 60 s in all.
+  the same land id, until it has waited 300 s in all (60 s before ADR 0156).
   The MCP server returns a retryable tool error with `retry_after` instead
   of waiting. Older clients report the `503` as a server error; they resend
   a keyed land after it as after any `5xx`, and never resend an unkeyed one.

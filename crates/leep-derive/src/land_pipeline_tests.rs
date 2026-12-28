@@ -518,6 +518,7 @@ async fn slow_replays_close_a_batch_early() {
         let r = r.with_land_batch_replay_limit(limit);
         let (base, ids) = build(&r, &disjoint()).await;
         wait_for(|| r.land_queues.idle("main")).await;
+        let (left_before, _) = r.land_queues.lands_left("main");
         meta.reads.send_replace(false);
         let blocker = land(&r, base);
         wait_for(|| meta.waiting_reads.load(Ordering::SeqCst) == 1).await;
@@ -538,6 +539,12 @@ async fn slow_replays_close_a_batch_early() {
             None => vec![vec![base], ids[..3].to_vec()],
         };
         assert_eq!(taken, want_batches, "limit {limit:?}");
+        // A land handed back and taken again counts once in the ref's rate,
+        // which refused lands' turns are spread by (ADR 0156).
+        wait_for(|| r.land_queues.idle("main")).await;
+        let (left, per_batch) = r.land_queues.lands_left("main");
+        assert_eq!(left - left_before, 4, "limit {limit:?}");
+        assert!(per_batch.is_some_and(|n| n >= 1.0), "{per_batch:?}");
         let (want, want_log, want_head) =
             sequential(&disjoint(), &[(0, None), (1, None), (2, None)], false).await;
         assert_eq!(got, want, "limit {limit:?}");

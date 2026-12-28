@@ -278,7 +278,14 @@ fn squash_and_land(
             if *rebased && *landed != id {
                 eprintln!(
                     "{}",
-                    squash_plan::rebased_text(&ctx.remote(), id, *landed, target, tip)
+                    squash_plan::rebased_text(
+                        &ctx.remote(),
+                        id,
+                        *landed,
+                        target,
+                        (&branch, tip),
+                        args.exact,
+                    )
                 );
             }
             match moved {

@@ -32,13 +32,13 @@ every runbook.
 | [LeepLandExhausted](#leeplandexhausted) | ticket | a land lost the ref compare-and-swap on all 32 attempts |
 | [LeepLandBatchDeadline](#leeplandbatchdeadline) | ticket | a land batch gave up after retrying for 60 seconds |
 | [LeepLandCasLossesHigh](#leeplandcaslosseshigh) | ticket | more than one lost compare-and-swap per land, for 15 minutes |
-| [LeepLandAdmissionRefusing](#leeplandadmissionrefusing) | ticket | more than 10% of lands are refused because their ref's queue is full and admitted lands average over 15 s, for 15 minutes |
+| [LeepLandAdmissionRefusing](#leeplandadmissionrefusing) | ticket | more than 10% of lands are refused because their ref's queue is full and admitted lands average over 25 s, for 15 minutes |
 | [LeepLandForwardFailing](#leeplandforwardfailing) | ticket | servers fail to reach the server coordinating a ref's lands, for 10 minutes |
 | [LeepLandLeaseFlapping](#leeplandleaseflapping) | ticket | land leases are taken from servers that failed to renew them, more than once a minute, for 10 minutes |
 | [LeepIndexLagging](#leepindexlagging) | ticket | an index group trails ref moves by over 2 minutes for 10 minutes |
 | [LeepIndexerMissing](#leepindexermissing) | page | an index group has had no lease holder (queries derive inline) for 5 minutes |
 | [LeepIndexingAnswersHigh](#leepindexinganswershigh) | ticket | more than 5% of indexed reads answer 503 (index behind) for 10 minutes |
-| [LeepLandSlow](#leeplandslow) | ticket | lands wait over 15 seconds on average for their batch, or batches take over 15 seconds, for 10 minutes |
+| [LeepLandSlow](#leeplandslow) | ticket | lands wait over 25 seconds on average for their batch, or batches take over 15 seconds, for 10 minutes |
 | [LeepRequestTimeouts](#leeprequesttimeouts) | ticket | more than 5 requests hit `--request-timeout` (408) in 15 minutes |
 | [LeepTokenThrottled](#leeptokenthrottled) | ticket | one token has been limited steadily for 15 minutes |
 | [LeepBroadThrottling](#leepbroadthrottling) | ticket | more than 5% of all requests are 429 for 15 minutes |
@@ -624,11 +624,13 @@ losses.
 
 **Meaning.** On one server, for 15 minutes, more than 10% of lands were
 refused because their ref's queue was at its bound (`--land-queue-seconds`,
-default 5 s, ADR 0068, or `--land-queue-batches` where that is set),
-**and** the lands it admitted took more than 15 s on average (`leep_land_duration_seconds`, the whole land call, queue
-included, from the histogram's `_sum` and `_count`). **Ticket.** 15 s is
-half of the 30 s land timeout the swarm's agents use; set it to half of
-your agents' land timeout, as for [LeepLandSlow](#leeplandslow). A
+default 15 s, ADR 0156, or `--land-queue-batches` where that is set),
+**and** the lands it admitted took more than 25 s on average
+(`leep_land_duration_seconds`, the whole land call, queue included, from the
+histogram's `_sum` and `_count`). **Ticket.** 25 s is
+10 s more than a full queue takes at the default and 5 s less than the land
+timeout of the swarm's agents; move it with `--land-queue-seconds`, and keep
+it under your agents' land timeout, as for [LeepLandSlow](#leeplandslow). A
 refusal is `503` `unavailable` with `Retry-After` and
 `Leep-Refused: admission`, made before the changeset is read, counted in
 `leep_land_admission_refused_total{route}` on the server that batches the
@@ -652,8 +654,8 @@ lost or landed twice.
 
 **Impact.** Lands take longer to get in. `leep land` waits the
 `Retry-After` plus jitter and sends the land again under the same land id,
-until it has waited 60 s, then exits 3 and keeps the land pending for the
-next `leep land`. MCP agents get a retryable tool error with
+until it has waited 300 s (60 s before ADR 0156), then exits 3 and keeps the
+land pending for the next `leep land`. MCP agents get a retryable tool error with
 `retry_after`. Clients older than #143 report the 503 as an error instead
 of resending.
 
@@ -667,7 +669,7 @@ of resending.
    (`route="forwarded"`).
 2. Where the time goes: the mean of `leep_land_lock_wait_seconds` (queue)
    against `leep_land_duration_seconds` (whole call). A long queue wait
-   means `N` batches take longer than half the timeout on this host; a long
+   means the batches take longer than the bound counted on; a long
    remainder means each replay got slow (step 4).
 3. How fast the ref lands: `sum(rate(leep_land_total{outcome="landed"}[15m]))`,
    `histogram_quantile(0.5, sum by (le) (rate(leep_land_batch_size_bucket[15m])))`
@@ -686,10 +688,10 @@ of resending.
 2. Replays got slower: a slow metadata store, CPU taken by searches, CAS
    races with an uncoordinated server. Confirm: step 4.
 3. The threshold does not match your agents: their land timeout is well
-   over 30 s, so 15 s is not half of it. Confirm: agents are not timing
+   over 30 s, so 25 s is not near it. Confirm: agents are not timing
    out. Raise the threshold in the rule.
 
-**Mitigate / fix.** Add capacity or raise `--land-queue-batches`; this is
+**Mitigate / fix.** Add capacity or raise `--land-queue-seconds`; this is
 not an outage investigation.
 
 - **Add capacity** for the ref's replay: more cores for the server that
@@ -699,15 +701,19 @@ not an outage investigation.
   at the balancer) so batches do not race. Spreading agents over more
   refs (land on review refs, merge in batches) offers the hot ref fewer
   lands. More replay per ref is ADR 0056's next step.
-- **Raise `--land-queue-batches`** when the host is faster or the agents'
-  timeout longer than the default assumes: `N` batches should take about
-  half the agents' land timeout (a full batch takes about 64 over the
-  ref's lands per second). Raising it past that only moves the wait back
-  into the queue until clients time out and resend (ADR 0060); lower it
-  instead when step 2 shows the queue wait itself past half the timeout.
+- **Raise `--land-queue-seconds`** when the agents' land timeout is longer
+  than the 30 s the default assumes: about half of it. Raising it past that
+  only moves the wait back into the queue until clients time out and resend
+  (ADR 0060). Where `--land-queue-batches` is set it is the bound instead:
+  `N` batches should take about half the timeout (a full batch takes about
+  64 over the ref's lands per second). Do not set it on a server without it:
+  it replaces the seconds, and 8 batches of 0.3 s are 2.4 s of queue, not 15.
+- **Lower the bound that is set** when step 2 shows the queue wait itself
+  well past it. A wait of up to the bound is a full queue doing its work.
 - Make sure the balancer does not count these 503s against the backend
   (they carry `Leep-Refused`; OPERATIONS.md, "Balancers").
-- `--land-queue-batches off` turns admission off. Lands then queue without
+- `--land-queue-seconds off` (`--land-queue-batches off` where that is set)
+  turns admission off. Lands then queue without
   bound and clients time out and resend again (E5c, 2,000 agents); do it
   only to rule the bound out, or while clients older than #143 remain.
 
@@ -889,12 +895,14 @@ each scanned changeset costs a few reads.
 
 ## LeepLandSlow
 
-**Meaning.** On one server, for 10 minutes, either lands waited more than 15 s
+**Meaning.** On one server, for 10 minutes, either lands waited more than 25 s
 on average for their batch to start (`leep_land_lock_wait_seconds`), or the
 time from a batch starting to its lands' answers, about one batch's replay,
 averaged more than 15 s (`leep_land_duration_seconds` less the wait).
-**Ticket.** 15 s is half of the 30 s timeout the swarm's agents use; set it
-to half of your agents' land timeout (`leep` itself waits 300 s). Both
+**Ticket.** A full queue is a wait of about 15 s by default
+(`--land-queue-seconds`) and only load; 25 s is 10 s over it, and 5 s under
+the 30 s timeout the swarm's agents use. Move it with the flag, and keep it
+under your agents' land timeout (`leep` itself waits 300 s). Both
 branches are means from the histograms' `_sum` and `_count`, which the
 histograms' 10 s top bucket does not cap.
 
@@ -957,12 +965,14 @@ queue.
   [Upgrading](OPERATIONS.md#upgrading)).
 - Ask agents to `leep sync` more often so stacks stay short; lengthen the agents'
   think time or reduce how many land on one ref.
-- For the first branch, check the queue bound, `--land-queue-batches`
-  (default 4; [Land admission](OPERATIONS.md#land-admission)): lands past
-  it are refused at once and resent after `Retry-After` instead of timing
-  out in the queue. If it is `off`, turn it on; if lands still wait past
-  half the timeout behind it, `N` full batches take too long on this host,
-  so lower it, and [LeepLandAdmissionRefusing](#leeplandadmissionrefusing)
+- For the first branch, check the queue bound, `--land-queue-seconds`
+  (default 15 s; [Land admission](OPERATIONS.md#land-admission)), or
+  `--land-queue-batches` where that is set: lands past it are refused at
+  once and resent after `Retry-After` instead of timing out in the queue. If
+  it is `off`, turn it on. Waits of up to 15 s are a normal full queue. If
+  lands wait well past the bound, batches got slower than the queue counted
+  on, or, with `--land-queue-batches`, `N` full batches take too long on this
+  host: lower `N`. [LeepLandAdmissionRefusing](#leeplandadmissionrefusing)
   is the signal that the ref is offered more than it can replay. On a
   small host, a lower `--read-concurrency` gives lands back their cores.
 - Scale or tune the metadata store.

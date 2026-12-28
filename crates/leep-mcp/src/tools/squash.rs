@@ -277,21 +277,44 @@ impl Server {
                 if !unchecked.is_empty() {
                     v["unchecked"] = json!(unchecked);
                 }
+                // A rebase onto changes the squash already holds (a stack's
+                // lower ref, landed since) lands the files that were checked.
+                let same_files = rebased.then(|| self.same_files(landed, tip)).flatten();
+                if rebased {
+                    v["same_files"] = json!(same_files);
+                }
+                let files = match same_files {
+                    Some(true) => format!(
+                        "Its files are the same as those of {tip}, the head of {branch} that was \
+                         squashed"
+                    ),
+                    Some(false) => format!(
+                        "Its files differ from those of {tip}, the head of {branch} that was \
+                         squashed, so checks made on {tip} do not cover them: run them on {landed}"
+                    ),
+                    None => format!(
+                        "Leep could not read whether its files are the same as those of {tip}, \
+                         the head of {branch} that was squashed: compare {tip} with {landed}, or \
+                         run the checks on {landed}"
+                    ),
+                };
                 let mut out = ToolOutput::json(v);
                 if rebased && a.exact {
                     out.text = format!(
                         "LANDED, REBASED although exact: {target} moved during this call, after \
                          the check `exact: true` makes and before the land, and exact could not \
-                         stop the server's rebase; {target} is now at {landed}. Its files are not \
-                         the ones your checks ran on: run them on {landed}.\n{}",
+                         stop the server's rebase; {target} is now at {landed}. {files}.\n{}",
                         out.text
                     );
                 } else if rebased {
+                    let exact = match same_files {
+                        Some(true) => "",
+                        _ => " `exact: true` refuses instead.",
+                    };
                     out.text = format!(
                         "LANDED, REBASED: {target} had moved since {branch} left it, so the \
-                         server rebased the squash onto it; {target} is now at {landed}. Its \
-                         files are not the ones your checks ran on: run them on {landed}. \
-                         `exact: true` refuses instead.\n{}",
+                         server rebased the squash onto it; {target} is now at {landed}. \
+                         {files}.{exact}\n{}",
                         out.text
                     );
                 }
@@ -396,6 +419,13 @@ impl Server {
             // help.
             _ => land_error(e, sent, target, sent_before, None, true),
         }
+    }
+
+    /// Whether `landed` has the tree of `tip`; `None` when either cannot
+    /// be read.
+    fn same_files(&self, landed: ChangesetId, tip: ChangesetId) -> Option<bool> {
+        let tree = |id: &ChangesetId| self.client.get_changeset(id).ok().map(|i| i.root_tree);
+        Some(tree(&landed)? == tree(&tip)?)
     }
 
     /// The `agent.*` metadata of a squash this server makes.
