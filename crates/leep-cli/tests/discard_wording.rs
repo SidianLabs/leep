@@ -594,3 +594,129 @@ fn a_run_that_fails_is_said_before_the_config_that_could_not_be_saved() {
     );
     assert!(err.contains("discarded uncommitted p/a.txt\n"), "{err}");
 }
+
+/// Makes `dir` take no new file until dropped, even when a test panics,
+/// so the temporary folder can be removed. `None` where the mode does not
+/// stop a write (running as root): the test then has nothing to show.
+#[cfg(unix)]
+struct ReadOnly(std::path::PathBuf);
+
+#[cfg(unix)]
+impl ReadOnly {
+    fn new(dir: &Path) -> Option<ReadOnly> {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let guard = ReadOnly(dir.to_path_buf());
+        if std::fs::write(dir.join("probe"), "").is_ok() {
+            eprintln!(
+                "skipped: {} is still writable (running as root?)",
+                dir.display()
+            );
+            return None;
+        }
+        Some(guard)
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ReadOnly {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+    }
+}
+
+/// `main` with a.txt and d/x.txt, `other` changing both, and both edited
+/// in the working copy.
+#[cfg(unix)]
+fn two_edited(leep: &Leep, mock: &Mock) -> tempfile::TempDir {
+    let base = mock.seed(None, &[("a.txt", "a\n", REG), ("d/x.txt", "x\n", REG)], &[]);
+    mock.seed_on(
+        "other",
+        Some(base),
+        &[("a.txt", "a-other\n", REG), ("d/x.txt", "x-other\n", REG)],
+        &[],
+    );
+    let wc = tempfile::tempdir().unwrap();
+    leep.ok(wc.path(), &["--server", &mock.url, "init", "."]);
+    write(wc.path(), "a.txt", "mine\n");
+    write(wc.path(), "d/x.txt", "mine too\n");
+    wc
+}
+
+/// A run cut off at d/x.txt, after it wrote a.txt, names a.txt and only
+/// a.txt, on stderr and in the `--json` error, and leaves d/x.txt as it
+/// was.
+#[cfg(unix)]
+fn assert_cut_off_after_a(wc: &Path, out: &Output) {
+    assert!(!out.status.success(), "{}", text(&out.stdout));
+    let err = text(&out.stderr);
+    assert!(err.contains("discarded uncommitted a.txt\n"), "{err}");
+    assert!(!err.contains("discarded uncommitted d/x.txt"), "{err}");
+    let doc = json(out);
+    assert_eq!(
+        doc["error"]["discarded"],
+        serde_json::json!(["a.txt"]),
+        "{doc}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(wc.join("d/x.txt")).unwrap(),
+        "mine too\n"
+    );
+}
+
+/// `restore` cut off after its first write names what it had already
+/// thrown away, and only that.
+#[cfg(unix)]
+#[test]
+fn a_restore_cut_off_names_only_what_it_threw_away() {
+    let leep = Leep::new();
+    let mock = Mock::start();
+    let wc = two_edited(&leep, &mock);
+    let Some(ro) = ReadOnly::new(&wc.path().join("d")) else {
+        return;
+    };
+    let out = leep.run(wc.path(), &["--json", "restore", "--force", "."]);
+    drop(ro);
+    assert_cut_off_after_a(wc.path(), &out);
+    assert_eq!(
+        std::fs::read_to_string(wc.path().join("a.txt")).unwrap(),
+        "a\n"
+    );
+}
+
+/// `resolve --theirs` cut off after its first write names what it had
+/// already thrown away, and only that.
+#[cfg(unix)]
+#[test]
+fn a_resolve_cut_off_names_only_what_it_threw_away() {
+    let leep = Leep::new();
+    let mock = Mock::start();
+    let wc = two_edited(&leep, &mock);
+    leep.ok(wc.path(), &["commit", "-m", "mine"]);
+    let out = leep.run(wc.path(), &["merge", "other"]);
+    assert_eq!(out.status.code(), Some(5), "{}", text(&out.stderr));
+    let Some(ro) = ReadOnly::new(&wc.path().join("d")) else {
+        return;
+    };
+    let out = leep.run(
+        wc.path(),
+        &["--json", "resolve", "--theirs", "a.txt", "d/x.txt"],
+    );
+    drop(ro);
+    // d/x.txt holds the conflict markers the merge wrote.
+    assert!(!out.status.success(), "{}", text(&out.stdout));
+    let err = text(&out.stderr);
+    assert!(err.contains("discarded uncommitted a.txt\n"), "{err}");
+    assert!(!err.contains("discarded uncommitted d/x.txt"), "{err}");
+    assert_eq!(
+        json(&out)["error"]["discarded"],
+        serde_json::json!(["a.txt"]),
+        "{}",
+        text(&out.stdout)
+    );
+    assert_eq!(
+        std::fs::read_to_string(wc.path().join("a.txt")).unwrap(),
+        "a-other\n"
+    );
+}
