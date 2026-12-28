@@ -27,3 +27,6 @@ rustix = { version = "1", features = ["fs", "process", "thread"] }
 [dev-dependencies]
 leep-testkit.workspace = true
 tempfile = "3"
+
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dev-dependencies]
+libc.workspace = true
