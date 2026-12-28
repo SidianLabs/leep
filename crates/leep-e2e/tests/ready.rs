@@ -63,6 +63,60 @@ fn ready_on_postgres() {
     check_ready(&Server::start(&stores, tmp.path()));
 }
 
+/// A server that shuts down soon takes no callers on its main port, so whoever
+/// asks on the metrics port must hear that.
+#[cfg(unix)] // needs SIGTERM
+#[test]
+fn the_metrics_port_says_not_ready_while_the_server_shuts_down() {
+    use std::io::{Read as _, Write as _};
+    use std::time::Duration;
+    let _g = serial();
+    let tmp = tempfile::tempdir().unwrap();
+    let stores = Stores::sqlite(&tmp.path().join("data"));
+    // The upload below must outlast the wait for the 503 by far.
+    let args = [
+        "--metrics-listen",
+        "127.0.0.1:0",
+        "--body-idle-timeout",
+        "10m",
+        "--request-timeout",
+        "10m",
+    ];
+    let server = Server::start_with(0, &stores, tmp.path(), &args);
+    let metrics = server.metrics_addr.unwrap();
+    assert_eq!(http_get(metrics, "/v1/ready", None).0, 200);
+
+    // An upload that never ends keeps the server from exiting.
+    let mut upload = std::net::TcpStream::connect(server.addr).unwrap();
+    let head = "PUT /v1/blobs/{} HTTP/1.1\r\nHost: localhost\r\n\
+                Content-Type: application/octet-stream\r\nContent-Length: 100\r\n\
+                Expect: 100-continue\r\n\r\n";
+    let head = head.replace("{}", &"0".repeat(64));
+    upload.write_all(head.as_bytes()).unwrap();
+    // Asked for the body, so the server is inside the request.
+    let mut go_on = [0; 12];
+    upload.read_exact(&mut go_on).unwrap();
+    assert_eq!(&go_on, b"HTTP/1.1 100");
+
+    let pid = server.pid().unwrap().to_string();
+    let told = std::process::Command::new("kill")
+        .args(["-TERM", &pid])
+        .status();
+    assert!(told.unwrap().success());
+    let body = leep_testkit::wait::wait_for(
+        "a 503 on the metrics port",
+        Duration::from_secs(60),
+        Duration::from_millis(20),
+        || match http_get(metrics, "/v1/ready", None) {
+            (503, _, body) => Ok(body),
+            (status, _, body) => Err(format!("{status} {body}")),
+        },
+    );
+    assert!(body.contains("shutting down"), "{body}");
+    assert_eq!(http_get(metrics, "/v1/health", None).0, 200);
+    assert_eq!(http_get(metrics, "/metrics", None).0, 200);
+}
+
 #[test]
 fn a_zero_ready_timeout_is_refused_at_startup() {
     let _g = serial();
