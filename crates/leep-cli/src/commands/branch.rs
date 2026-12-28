@@ -465,7 +465,7 @@ pub fn left_behind_note(
 
 /// How long [`left_for`] may take in all, every request together: past
 /// it, nothing is said.
-const LEFT_WITHIN: std::time::Duration = std::time::Duration::from_secs(1);
+pub(crate) const LEFT_WITHIN: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Changesets of the ref's history whose trees [`left_for`] compares: a
 /// squash of a left commit has its tree.
@@ -507,9 +507,36 @@ impl LeftFor {
     }
 }
 
+/// The entries left behind for `target` that a look would ask about: not
+/// known to be held, and neither `skip` nor `head`. Asks nothing.
+pub(crate) fn left_open<'a>(
+    ctx: &'a Ctx,
+    target: &str,
+    head: Option<ChangesetId>,
+    skip: Option<ChangesetId>,
+) -> Vec<&'a LeftBehind> {
+    ctx.wc
+        .state
+        .left_behind
+        .iter()
+        .filter(|l| l.target_ref == target && !l.held && Some(l.id) != skip && Some(l.id) != head)
+        .collect()
+}
+
+/// [`left_for_within`] with the whole [`LEFT_WITHIN`].
+pub fn left_for(
+    ctx: &Ctx,
+    target: &str,
+    head: Option<ChangesetId>,
+    skip: Option<ChangesetId>,
+    look: usize,
+) -> Option<LeftFor> {
+    left_for_within(ctx, target, head, skip, look, LEFT_WITHIN)
+}
+
 /// The newest commit left behind for `target` that its head (`head`, or
 /// the ref's own when `None`) does not hold, as far as a look within
-/// [`LEFT_WITHIN`] tells. Held: in its history, held by a squash the server
+/// `within` tells. Held: in its history, held by a squash the server
 /// counts, the tree of one of its newest [`LEFT_TREE_SCAN`] changesets
 /// that came after the commit left its history (a squash; [`after_fork`]),
 /// or a copy a land made. `skip` is not one. At most `look`
@@ -519,24 +546,19 @@ impl LeftFor {
 /// a missing head as well, and the list is all that still names the
 /// commit. No request when nothing was left for `target`; `None` when the
 /// server cannot say in time.
-pub fn left_for(
+pub fn left_for_within(
     ctx: &Ctx,
     target: &str,
     head: Option<ChangesetId>,
     skip: Option<ChangesetId>,
     look: usize,
+    within: std::time::Duration,
 ) -> Option<LeftFor> {
-    let mine: Vec<&LeftBehind> = ctx
-        .wc
-        .state
-        .left_behind
-        .iter()
-        .filter(|l| l.target_ref == target && !l.held && Some(l.id) != skip && Some(l.id) != head)
-        .collect();
+    let mine = left_open(ctx, target, head, skip);
     if mine.is_empty() {
         return None;
     }
-    let until = std::time::Instant::now() + LEFT_WITHIN;
+    let until = std::time::Instant::now() + within;
     let left = || {
         let d = until.saturating_duration_since(std::time::Instant::now());
         (!d.is_zero()).then_some(d)

@@ -2,7 +2,8 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use leep_core::api::{
     NoteEntry, Notice, RenameEntry, ReviewOverlapsResponse, FEATURE_REVIEW_OVERLAPS,
@@ -14,6 +15,7 @@ use leep_core::ChangesetId;
 use serde::Serialize;
 
 use super::{print_json, Ctx};
+use crate::client::NOTICE_TIMEOUT;
 use crate::error::ErrorKind;
 use crate::error::Result;
 use crate::fmt::{one_line, plural, rename_line, short};
@@ -123,6 +125,10 @@ struct Report<'a> {
     /// restack, land resolution or bisect is open.
     #[serde(skip_serializing_if = "Option::is_none")]
     left_behind: Option<super::branch::LeftFor>,
+    /// The server did not answer all of status's questions within
+    /// [`status_within`]: what it would have added is left out.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    server_late: bool,
 }
 
 #[derive(Serialize)]
@@ -159,7 +165,7 @@ const NOTES_WITHIN: Duration = Duration::from_secs(2);
 /// so it never answers for the first path alone. A private checkout
 /// (`marked`) asks nothing: the request would name its changed files to
 /// the server, which is what the mark keeps there.
-fn changed_notes(ctx: &Ctx, st: &Status, marked: bool) -> AskedNotes {
+fn changed_notes(ctx: &Ctx, asking: &Asking, st: &Status, marked: bool) -> AskedNotes {
     if marked {
         return notes_paths(std::iter::empty());
     }
@@ -168,8 +174,10 @@ fn changed_notes(ctx: &Ctx, st: &Status, marked: bool) -> AskedNotes {
         Vec::new()
     } else {
         let judged = ctx.wc.state.base.map(|b| b.to_string());
-        ctx.client
-            .notes_on(&asked.paths, judged.as_deref(), NOTES_WITHIN)
+        asking
+            .ask(NOTES_WITHIN, |t| {
+                ctx.client.notes_on(&asked.paths, judged.as_deref(), t)
+            })
             .map(|r| r.notes)
             .unwrap_or_default()
     };
@@ -326,13 +334,16 @@ enum Relation {
 /// checkout never ran, as an `init` or `clone` killed while downloading
 /// leaves it. Say how to finish when the target ref has a head to check out;
 /// offline, or with no such ref, say nothing.
-fn nothing_checked_out(ctx: &Ctx) {
+fn nothing_checked_out(ctx: &Ctx, asking: &Asking) {
     let s = &ctx.wc.state;
     if s.base.is_some() || !s.files.is_empty() || s.materializing.is_some() {
         return;
     }
     let target = &ctx.wc.config.target_ref;
-    if let Some(head) = ctx.client.get_ref(target).ok().and_then(|r| r.target) {
+    if let Some(head) = asking
+        .ask(ANY, |t| ctx.client.get_ref_once(target, t))
+        .and_then(|r| r.target)
+    {
         outln!(
             "nothing checked out yet: `leep sync` checks out {target} at {} \
              (an init or clone stopped before writing any file leaves this)",
@@ -374,6 +385,112 @@ fn second_page(floor: u64, low: u64) -> Option<usize> {
     (gens <= OWN_SECOND_PAGE).then(|| (gens + gens / 4 + 32).min(OWN_SECOND_PAGE))
 }
 
+/// How long all the server questions of one `status` may take together.
+/// Past it, status prints what it knows and a line that the server did not
+/// answer in time: it must keep working with a server that accepts and
+/// never answers, as it does offline. 5 s, since a whole status against
+/// the live server took up to 2.9 s from one agent's machine (2026-12-28),
+/// and a normal answer must not be cut off. `LEEP_DEBUG_STATUS_WITHIN_MS`
+/// sets it, in debug builds only, for tests.
+fn status_within() -> Duration {
+    const STATUS_WITHIN: Duration = Duration::from_secs(5);
+    if cfg!(debug_assertions) {
+        if let Some(ms) = std::env::var("LEEP_DEBUG_STATUS_WITHIN_MS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+        {
+            return Duration::from_millis(ms);
+        }
+    }
+    STATUS_WITHIN
+}
+
+/// Less than this left is no time for a question.
+const LEAST_ASK: Duration = Duration::from_millis(20);
+
+/// What is left of a command's time for its server questions, and whether
+/// one of them ran out of it.
+pub(crate) struct Asking {
+    until: Instant,
+    late: AtomicBool,
+}
+
+impl Asking {
+    pub(crate) fn within(total: Duration) -> Self {
+        Asking {
+            until: Instant::now() + total,
+            late: AtomicBool::new(false),
+        }
+    }
+
+    /// `ask` sent with `cap`, or what is left if less. `None` when it
+    /// failed, or when no time was left to ask. A question not asked, or
+    /// one that failed as what was left of the limit ran out, makes the
+    /// answer late; one that ran out its own `cap` does not, since what
+    /// status does without it is what it did before the limit.
+    fn ask<T>(&self, cap: Duration, ask: impl FnOnce(Duration) -> Result<T>) -> Option<T> {
+        self.try_ask(cap, ask)?.ok()
+    }
+
+    /// [`Asking::ask`] with the error kept.
+    fn try_ask<T>(
+        &self,
+        cap: Duration,
+        ask: impl FnOnce(Duration) -> Result<T>,
+    ) -> Option<Result<T>> {
+        let left = self.until.saturating_duration_since(Instant::now());
+        if left < LEAST_ASK {
+            self.late.store(true, Ordering::Relaxed);
+            return None;
+        }
+        let t = left.min(cap);
+        let started = Instant::now();
+        let r = ask(t);
+        if r.is_err() && left <= cap && started.elapsed() + LEAST_ASK >= t {
+            self.late.store(true, Ordering::Relaxed);
+        }
+        Some(r)
+    }
+
+    fn late(&self) -> bool {
+        self.late.load(Ordering::Relaxed)
+    }
+
+    /// What is left of the time, `cap` at most.
+    fn left(&self, cap: Duration) -> Duration {
+        self.until
+            .saturating_duration_since(Instant::now())
+            .min(cap)
+    }
+
+    fn mark_late(&self) {
+        self.late.store(true, Ordering::Relaxed);
+    }
+}
+
+/// The newest commit a switch or checkout left behind for the target that
+/// it does not hold, looked for in what is left of status's time
+/// ([`super::branch::LEFT_WITHIN`] at most). A look that had something to
+/// ask and found nothing as what was left of the limit ran out makes the
+/// answer late.
+fn left_behind_here(ctx: &Ctx, asking: &Asking) -> Option<super::branch::LeftFor> {
+    let (target, base) = (&ctx.wc.config.target_ref, ctx.wc.state.base);
+    if super::branch::left_open(ctx, target, None, base).is_empty() {
+        return None;
+    }
+    let within = asking.left(super::branch::LEFT_WITHIN);
+    let started = Instant::now();
+    let found = super::branch::left_for_within(ctx, target, None, base, 1, within);
+    let cut = within < super::branch::LEFT_WITHIN;
+    if found.is_none() && cut && started.elapsed() + LEAST_ASK >= within {
+        asking.mark_late();
+    }
+    found
+}
+
+/// No cap of a question's own: the command's limit alone.
+const ANY: Duration = Duration::MAX;
+
 /// How long [`behind_by`] waits. Past it, the line says behind without a
 /// count: on a slow server the count costs a status on a base left behind
 /// at most this, on top of the fork request before it.
@@ -395,12 +512,11 @@ fn behind_within() -> Duration {
 /// How many generations `head` is above `base`, its ancestor: one log
 /// entry of each, asked for at once, each sent once within
 /// [`behind_within`].
-fn behind_by(ctx: &Ctx, base: ChangesetId, head: ChangesetId) -> Option<u64> {
+fn behind_by(ctx: &Ctx, asking: &Asking, base: ChangesetId, head: ChangesetId) -> Option<u64> {
     let within = behind_within();
     let generation = |id: ChangesetId| {
-        ctx.client
-            .log_summary_once(&id, 1, None, within)
-            .ok()?
+        asking
+            .ask(within, |t| ctx.client.log_summary_once(&id, 1, None, t))?
             .entries
             .first()
             .filter(|e| e.id == id)
@@ -435,7 +551,7 @@ pub(crate) fn trunk_ahead(ctx: &Ctx, base: ChangesetId) -> Option<Option<u64>> {
     }
     let m = ctx.client.get_ref(TRUNK).ok()?.target?;
     let a = ctx.client.merge_base_counting(&base, &m).ok()?;
-    trunk_ahead_of(ctx, base, m, &a)
+    trunk_ahead_of(ctx, &Asking::within(behind_within()), base, m, &a)
 }
 
 /// [`trunk_ahead`] from the merge base of `base` and the trunk's head `m`:
@@ -444,6 +560,7 @@ pub(crate) fn trunk_ahead(ctx: &Ctx, base: ChangesetId) -> Option<Option<u64>> {
 /// landed plainly): `leep merge` then moves it forward.
 fn trunk_ahead_of(
     ctx: &Ctx,
+    asking: &Asking,
     base: ChangesetId,
     m: ChangesetId,
     a: &leep_core::api::MergeBaseResponse,
@@ -452,13 +569,16 @@ fn trunk_ahead_of(
     if f == m || a.bases.contains(&base) {
         return None;
     }
-    Some(behind_by(ctx, f, m))
+    Some(behind_by(ctx, asking, f, m))
 }
 
-fn counts(ctx: &Ctx, base: ChangesetId) -> Counts {
+fn counts(ctx: &Ctx, asking: &Asking, base: ChangesetId) -> Counts {
     let mut out = Counts::default();
     let target = ctx.wc.config.target_ref.as_str();
-    let Ok(head) = ctx.client.get_ref(target).map(|r| r.target) else {
+    let Some(head) = asking
+        .ask(ANY, |t| ctx.client.get_ref_once(target, t))
+        .map(|r| r.target)
+    else {
         return out;
     };
     // `None`: no target; `Some(None)`: no common history. With squashes
@@ -467,12 +587,12 @@ fn counts(ctx: &Ctx, base: ChangesetId) -> Counts {
     // target holds. All of them hold commits; an older server names none.
     let mut held: Vec<ChangesetId> = Vec::new();
     let target_fork = match head {
-        Some(h) => match ctx.client.merge_base_counting(&base, &h) {
-            Ok(m) => {
+        Some(h) => match asking.ask(ANY, |t| ctx.client.merge_base_once(&base, &h, true, t)) {
+            Some(m) => {
                 held.extend(m.base.iter().chain(&m.bases));
                 Some(m.base)
             }
-            Err(_) => return out,
+            None => return out,
         },
         None => {
             out.target_missing = true;
@@ -484,22 +604,24 @@ fn counts(ctx: &Ctx, base: ChangesetId) -> Counts {
     // merge base with the trunk says whether the trunk moved on since.
     // `None`: unknown; `Some(None)`: no common history with the trunk.
     let trunk_answer = if trunk {
-        ctx.client
-            .get_ref(TRUNK)
-            .ok()
+        asking
+            .ask(ANY, |t| ctx.client.get_ref_once(TRUNK, t))
             .and_then(|r| r.target)
-            .and_then(|m| Some((m, ctx.client.merge_base_counting(&base, &m).ok()?)))
+            .and_then(|m| {
+                let a = asking.ask(ANY, |t| ctx.client.merge_base_once(&base, &m, true, t))?;
+                Some((m, a))
+            })
     } else {
         None
     };
     if let Some((m, a)) = &trunk_answer {
-        out.trunk_ahead = trunk_ahead_of(ctx, base, *m, a);
+        out.trunk_ahead = trunk_ahead_of(ctx, asking, base, *m, a);
     }
     // The walk must get down to one of these; the trunk's may lie lower.
     let target_held = held.clone();
     match (target_fork, head) {
         (Some(Some(f)), Some(h)) if f == base && h != base => {
-            out.rel = Some(Relation::Behind(behind_by(ctx, base, h)));
+            out.rel = Some(Relation::Behind(behind_by(ctx, asking, base, h)));
             return out;
         }
         (Some(Some(f)), _) if f == base => {
@@ -523,10 +645,9 @@ fn counts(ctx: &Ctx, base: ChangesetId) -> Counts {
     };
     // One small page of the base's log, once and briefly: it gives the
     // generations below as well as the ancestry for the own count.
-    let first = ctx
-        .client
-        .log_summary_once(&base, OWN_FIRST_PAGE, None, NOTES_WITHIN)
-        .ok();
+    let first = asking.ask(NOTES_WITHIN, |t| {
+        ctx.client.log_summary_once(&base, OWN_FIRST_PAGE, None, t)
+    });
     let mut next = None;
     let mut history = first.map(|p| {
         let complete = p.entries.len() < OWN_FIRST_PAGE;
@@ -545,10 +666,11 @@ fn counts(ctx: &Ctx, base: ChangesetId) -> Counts {
     let asked: RefCell<HashMap<ChangesetId, Option<u64>>> = RefCell::default();
     let gen = |h: &Option<own_commits::History>, id: ChangesetId| {
         h.as_ref().and_then(|h| h.generation(id)).or_else(|| {
-            *asked
-                .borrow_mut()
-                .entry(id)
-                .or_insert_with(|| ctx.client.get_changeset(&id).ok().map(|c| c.generation))
+            *asked.borrow_mut().entry(id).or_insert_with(|| {
+                asking
+                    .ask(ANY, |t| ctx.client.get_changeset_once(&id, t))
+                    .map(|c| c.generation)
+            })
         })
     };
     if let (true, Some(h)) = (can_count, history.as_mut()) {
@@ -570,17 +692,20 @@ fn counts(ctx: &Ctx, base: ChangesetId) -> Counts {
         let size = low.and_then(|low| second_page(floor, low));
         let h = history.as_mut().expect("can_count with a page");
         // From the cursor, or from the start for a server without cursors.
-        let more = size.map(|size| match next.flatten() {
-            Some(after) => ctx
-                .client
-                .log_summary_once(&base, size, Some(&after), NOTES_WITHIN)
+        let more = size.and_then(|size| match next.flatten() {
+            Some(after) => asking
+                .ask(NOTES_WITHIN, |t| {
+                    ctx.client.log_summary_once(&base, size, Some(&after), t)
+                })
                 .map(|p| (p, size, false)),
-            None => ctx
-                .client
-                .log_summary_once(&base, OWN_FIRST_PAGE + size, None, NOTES_WITHIN)
+            None => asking
+                .ask(NOTES_WITHIN, |t| {
+                    ctx.client
+                        .log_summary_once(&base, OWN_FIRST_PAGE + size, None, t)
+                })
                 .map(|p| (p, OWN_FIRST_PAGE + size, true)),
         });
-        if let Some(Ok((p, limit, fresh))) = more {
+        if let Some((p, limit, fresh)) = more {
             let complete = p.entries.len() < limit;
             if fresh {
                 *h = own_commits::History::new(p.entries, complete);
@@ -629,7 +754,7 @@ fn counts(ctx: &Ctx, base: ChangesetId) -> Counts {
 /// offline, to an older server, or on any other ref. Asked once, within
 /// [`NOTES_WITHIN`] like the notes: a failure or a slow server is "not
 /// known" (`None`), never a wait.
-fn review_overlaps(ctx: &Ctx) -> Option<ReviewOverlapsResponse> {
+fn review_overlaps(ctx: &Ctx, asking: &Asking) -> Option<ReviewOverlapsResponse> {
     let target = &ctx.wc.config.target_ref;
     if !target.starts_with("review/") {
         return None;
@@ -638,7 +763,7 @@ fn review_overlaps(ctx: &Ctx) -> Option<ReviewOverlapsResponse> {
     if !seen.features.iter().any(|f| f == FEATURE_REVIEW_OVERLAPS) {
         return None;
     }
-    ctx.client.review_overlaps_once(target, NOTES_WITHIN).ok()
+    asking.ask(NOTES_WITHIN, |t| ctx.client.review_overlaps_once(target, t))
 }
 
 /// The ref finished work lands on, as everywhere else in the CLI.
@@ -658,14 +783,34 @@ pub fn renames(ctx: &Ctx, st: &Status) -> Vec<RenameEntry> {
     .renames
 }
 
+/// [`renames`] with the server's blobs asked for within `asking`'s time;
+/// past it only the cached ones count.
+fn renames_within(ctx: &Ctx, asking: &Asking, st: &Status) -> Vec<RenameEntry> {
+    working_renames(&ctx.wc, st, RenameOptions::default(), |h| {
+        if let Some(d) = ctx.cache.get(h) {
+            return Some(d);
+        }
+        if ctx.client.refused_lately() {
+            return None;
+        }
+        let data = asking.ask(ANY, |t| ctx.client.get_blob_once(h, t))?;
+        // Stored only if it hashes to its name, as `Cache::fetch` does.
+        ctx.cache.put(h, &data).ok()?;
+        Some(data)
+    })
+    .renames
+}
+
 pub fn run(ctx: &Ctx) -> Result<i32> {
     ctx.refuse_interrupted()?;
     // The session's notices (ADR 0096), shown on stderr after the command;
     // best effort, like `relation`: status works offline.
-    if ctx.client.session().is_some() {
-        let _ = ctx.client.notices_now();
-    }
     let st = status(&ctx.wc)?;
+    // All the server questions below share one limit.
+    let asking = Asking::within(status_within());
+    if ctx.client.session().is_some() {
+        let _ = asking.ask(NOTICE_TIMEOUT, |t| ctx.client.notices_within(t));
+    }
     let Counts {
         rel,
         not_on_trunk: own,
@@ -676,30 +821,30 @@ pub fn run(ctx: &Ctx) -> Result<i32> {
         .wc
         .state
         .base
-        .map(|b| counts(ctx, b))
+        .map(|b| counts(ctx, &asking, b))
         .unwrap_or_default();
     let ahead = match rel {
         Some(Relation::Ahead(n) | Relation::Diverged { ahead: n, .. }) => Some(n),
         _ => None,
     };
     let stashes = ctx.wc.state.stashes.len();
-    let renames = renames(ctx, &st);
+    let renames = renames_within(ctx, &asking, &st);
     let bisect = crate::bisect::BisectState::load(&ctx.wc.root)?;
     let marked = crate::private::marked_root(&ctx.wc.root);
     let private = marked.as_deref().and_then(crate::private::Private::load);
-    let notes = changed_notes(ctx, &st, marked.is_some());
-    let overlaps = review_overlaps(ctx);
-    let outside = untracked_outside(ctx, if ctx.json { OUTSIDE_JSON } else { OUTSIDE_TEXT });
+    let notes = changed_notes(ctx, &asking, &st, marked.is_some());
+    let overlaps = review_overlaps(ctx, &asking);
+    let outside = untracked_outside_within(
+        ctx,
+        Some(&asking),
+        if ctx.json { OUTSIDE_JSON } else { OUTSIDE_TEXT },
+    );
     let outside = (!outside.is_empty()).then_some(outside);
     // Asks the server only when something was left behind for the target,
     // and not while a merge, pick, restack, land resolution or bisect is
     // open: `leep merge` would refuse then.
     let busy = bisect.is_some() || ctx.refuse_in_progress().is_err();
-    let left_here = (!busy)
-        .then(|| {
-            super::branch::left_for(ctx, &ctx.wc.config.target_ref, None, ctx.wc.state.base, 1)
-        })
-        .flatten();
+    let left_here = (!busy).then(|| left_behind_here(ctx, &asking)).flatten();
     if ctx.json {
         print_json(&Report {
             base: ctx.wc.state.base.map(|b| b.to_string()),
@@ -756,6 +901,7 @@ pub fn run(ctx: &Ctx) -> Result<i32> {
             review_overlaps: overlaps.map(|o| o.notices),
             untracked_outside: outside,
             left_behind: left_here,
+            server_late: asking.late(),
         })?;
         return Ok(0);
     }
@@ -892,7 +1038,7 @@ pub fn run(ctx: &Ctx) -> Result<i32> {
         outln!("nothing to commit among the files leep could look at");
     } else if st.is_clean() && st.not_utf8.is_empty() && st.unreadable_files.is_empty() {
         outln!("nothing to commit, working copy clean");
-        nothing_checked_out(ctx);
+        nothing_checked_out(ctx, &asking);
     } else if st.is_clean() {
         // Not clean: there are files, only none leep can store.
         outln!("nothing to commit");
@@ -959,7 +1105,23 @@ pub fn run(ctx: &Ctx) -> Result<i32> {
             other_side(&ctx.wc.state)
         );
     }
+    if asking.late() {
+        outln!("{}", late_line(status_within()));
+    }
     Ok(0)
+}
+
+/// The line that says what a late server leaves out.
+fn late_line(within: Duration) -> String {
+    let ms = within.as_millis();
+    let within = match ms % 1000 {
+        0 => format!("{} s", ms / 1000),
+        _ => format!("{ms} ms"),
+    };
+    format!(
+        "the server did not answer in time ({within} for all of status's questions): \
+         what it would add here is left out"
+    )
 }
 
 /// The revision `leep cat` reads the other side of a conflict from. After
@@ -1108,6 +1270,12 @@ fn keep_rules(ctx: &Ctx, rules: &OutsideRules) {
 /// something outside, and kept in `.leep` for that base; one that cannot be
 /// read is left out and said.
 pub(crate) fn untracked_outside(ctx: &Ctx, list: usize) -> Outside {
+    untracked_outside_within(ctx, None, list)
+}
+
+/// [`untracked_outside`], with the ignore files read within `asking`'s
+/// time when given.
+fn untracked_outside_within(ctx: &Ctx, asking: Option<&Asking>, list: usize) -> Outside {
     use crate::status::Fetched;
     if ctx.wc.config.prefixes.is_empty() {
         return Outside::default();
@@ -1126,10 +1294,15 @@ pub(crate) fn untracked_outside(ctx: &Ctx, list: usize) -> Outside {
             let Some(base) = base else {
                 return Fetched::Missing;
             };
-            let got = match ctx
-                .client
-                .file_quick(&base, name, MAX_IGNORE_FILE, Some(IGNORE_WITHIN))
-            {
+            let read = |t| ctx.client.file_quick(&base, name, MAX_IGNORE_FILE, Some(t));
+            let read = match asking {
+                Some(a) => a.try_ask(IGNORE_WITHIN, read),
+                None => Some(read(IGNORE_WITHIN)),
+            };
+            let Some(read) = read else {
+                return Fetched::Failed;
+            };
+            let got = match read {
                 // A link's text is no rules.
                 Ok(Some((_, Some(leep_core::FileKind::Symlink)))) | Ok(None) => {
                     return Fetched::NotRules
