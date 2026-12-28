@@ -988,7 +988,9 @@ mod tests {
 /// skipped, since they only follow results. Best effort: a failed listing
 /// prints nothing.
 fn warn_if_stale(r: &Remote, id: &leep_core::ChangesetId) {
-    let Ok(refs) = r.client.refs() else { return };
+    let Ok(refs) = r.client.for_an_extra().refs() else {
+        return;
+    };
     if let Some(msg) = stale_warning(id, &refs.refs) {
         eprintln!("{}", one_line(&msg));
     }

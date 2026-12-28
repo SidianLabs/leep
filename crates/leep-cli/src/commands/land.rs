@@ -229,14 +229,15 @@ pub fn run(ctx: &mut Ctx, args: &LandArgs) -> Result<i32> {
             if !ctx.json {
                 // The head it was replayed onto, and what the copy changes,
                 // best effort.
+                let client = ctx.client.for_an_extra();
                 let copy = (rebased && landed != base)
-                    .then(|| ctx.cache.changeset(&ctx.client, &landed).ok())
+                    .then(|| ctx.cache.changeset(&client, &landed).ok())
                     .flatten();
                 let onto = copy
                     .as_ref()
                     .and_then(|info| info.changeset.parents.first().copied());
                 let change = copy.as_ref().and_then(|c| {
-                    let orig = ctx.cache.changeset(&ctx.client, &base).ok()?;
+                    let orig = ctx.cache.changeset(&client, &base).ok()?;
                     Some(copy_change(base, &orig.changeset, &c.changeset))
                 });
                 let elsewhere = matches!(change, Some(CopyChange::Elsewhere));
@@ -807,7 +808,8 @@ pub(super) fn session_line(ctx: &Ctx, base: ChangesetId, landed: ChangesetId) ->
 /// The agent session the landed commit records: the server ends that
 /// session when its newest commit lands (ADR 0095), best effort.
 fn landed_session(ctx: &Ctx, base: ChangesetId) -> Option<String> {
-    let info = ctx.cache.changeset(&ctx.client, &base).ok()?;
+    let client = ctx.client.for_an_extra();
+    let info = ctx.cache.changeset(&client, &base).ok()?;
     info.changeset
         .extra
         .get(EXTRA_AGENT_SESSION)
@@ -825,6 +827,7 @@ fn session_of(ctx: &Ctx, key: &str) -> Option<SessionEntry> {
         ("limit", "1".into()),
     ];
     ctx.client
+        .for_an_extra()
         .sessions(&query)
         .ok()?
         .sessions
@@ -1396,7 +1399,8 @@ pub(super) fn review_guidance(ctx: &Ctx, e: CliError, target_ref: &str) -> CliEr
         return e;
     }
     let id = refused_changeset(e.message());
-    let st = id.and_then(|id| ctx.client.review_status(&id, target_ref).ok());
+    let client = ctx.client.for_an_extra();
+    let st = id.and_then(|id| client.review_status(&id, target_ref).ok());
     let text = needs_review_text(e.message(), id, st.as_ref());
     e.with_guidance(text)
 }

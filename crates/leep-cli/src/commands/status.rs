@@ -705,8 +705,9 @@ pub(crate) fn trunk_ahead(ctx: &Ctx, base: ChangesetId) -> Option<Option<u64>> {
     if ctx.wc.config.target_ref == TRUNK {
         return None;
     }
-    let m = ctx.client.get_ref(TRUNK).ok()?.target?;
-    let a = ctx.client.merge_base_counting(&base, &m).ok()?;
+    let client = ctx.client.for_an_extra();
+    let m = client.get_ref(TRUNK).ok()?.target?;
+    let a = client.merge_base_counting(&base, &m).ok()?;
     trunk_ahead_of(ctx, &Asking::within(behind_within()), base, m, &a)
 }
 

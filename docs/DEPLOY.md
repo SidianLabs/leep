@@ -666,9 +666,9 @@ These are always on, tokens file or not:
 | `--max-body-bytes` / `LEEP_MAX_BODY_BYTES` | 512 MiB | Ceiling on every body; the caps above apply first. |
 
 A body over its cap gets `413` with a JSON error naming the flag; `leep` prints
-it with a hint and does not retry. A blob upload refused with `503` for a spent
-budget is sent again by `leep` up to three times in all, waiting the
-`Retry-After` (at most 10 seconds altogether). **Upgrading from a version without these
+it with a hint and does not retry. A request refused with `503` for a spent
+budget is sent again by `leep` after the `Retry-After`, for up to 5 minutes per
+request. **Upgrading from a version without these
 limits:** blob uploads used to be capped only by `--max-body-bytes` (512 MiB),
 so a file between 256 MiB and 512 MiB that committed before is now refused, by
 `leep commit` and by the git mirror importing a push. Raise `--max-blob-bytes`

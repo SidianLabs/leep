@@ -3129,8 +3129,11 @@ back and by whom, and, when the way back
 is a straight line of up to 200 changesets, how many leave the ref.
 `--json` adds `direction`, `taken_back` (each `seq`, `actor`, `operation`,
 `old`, `new`, `yours`; null when not all were read), `leaving` and
-`forced` (true when `--force` was needed, or may have been). A protected
-ref only moves
+`forced` (true when `--force` was needed, or may have been). `seq`,
+`direction` and `leaving` are null when they could not be read, for example
+from a busy server, which undo does not wait for once the ref has moved.
+`leaving` is also null when there is no such count, and `seq` when the ref
+has moved again since. A protected ref only moves
 forward, so there undo of a land is refused and says to revert instead
 (ADR 0018).
 
@@ -4034,7 +4037,7 @@ changeset yet (exit 1: commit first, or name a ref).
   | `LEEP_SUBMIT` | `0` turns off sending a small change in one request (`POST /v1/submit`, ADR 0150): `leep commit` and `leep-mcp` then send its files, changeset and land separately, as to a server without the `submit` feature. |
   | `LEEP_LIST_BY_DIFF_LIMIT_MS` | For tests only: the limit in milliseconds on the two requests that prove a move's file list (default 10 s), after which the move lists all files. |
   | `LEEP_UPLOAD_BATCH_TIMEOUT_SCALE` | For tests only: a positive integer that divides each batch upload's timeout, so a test of a slow link times batches out in seconds. Never set it in real use: batches would time out and step down to single `PUT`s on a normal link. |
-  | `LEEP_UPLOAD_JOBS` | Blob uploads in flight at once when `commit`, `amend`, `sync` or `stash` send new files (32). A server that caps a token's requests in flight lower answers some with `429`: each round of those halves the number, and the refused file is sent again after the stated pause (up to 8 tries; a pause over 10 s fails the command). |
+  | `LEEP_UPLOAD_JOBS` | Blob uploads in flight at once when `commit`, `amend`, `sync` or `stash` send new files (32). A server that caps a token's requests in flight lower answers some with `429`: each round of those halves the number, and the refused file is sent again after the stated pause (up to 8 tries; a pause over 10 s fails the command). A `503` for a spent body budget halves the number too, and its file is sent again for up to 5 minutes of pauses. |
   | `LEEP_DOWNLOAD_JOBS` | Blob downloads in flight at once when `init`, `checkout`, `sync` or another command that moves the working copy fetches files missing from the cache, or a diff of revisions the content it prints (32). A download that gets no answer, stalls (60 s for the answer to start, 30 s between pieces) or gets a 502, 503 or 504 is tried again until the server has not answered for 60 s; any other 5xx up to four times, with jittered backoff; a 429 or a busy 503 is retried by the client after its `Retry-After`; a 4xx fails at once, and once one download has failed for good the others stop retrying. |
   | `NO_COLOR`, `CLICOLOR_FORCE`, `CLICOLOR` | Colour, as above; output to a pipe is plain unless `CLICOLOR_FORCE` is set. |
   | `LEEP_PAGER`, `PAGER` | Pager for `log`, `diff` and `show` on a terminal; never used for a pipe. |

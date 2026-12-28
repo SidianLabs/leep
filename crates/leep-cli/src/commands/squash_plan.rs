@@ -736,8 +736,9 @@ pub fn rebased_text(
     target: &str,
     tip: ChangesetId,
 ) -> String {
+    let client = r.client.for_an_extra();
     let parent = |id| {
-        let info = r.cache.changeset(r.client, &id).ok();
+        let info = r.cache.changeset(&client, &id).ok();
         let p = info.and_then(|i| i.changeset.parents.first().copied());
         p.map_or_else(|| "an unknown changeset".to_string(), short)
     };

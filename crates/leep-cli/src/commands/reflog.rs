@@ -305,7 +305,12 @@ fn refused(
             m
         }
     };
-    let own = me.and_then(|m| own_land_below(r, name, oldest, m, current));
+    let client = r.client.for_an_extra();
+    let extra = Remote {
+        client: &client,
+        ..*r
+    };
+    let own = me.and_then(|m| own_land_below(&extra, name, oldest, m, current));
     let revert = match &own {
         Some((e, many)) => format!(
             "to take back your own land (entry {}), `leep revert {}`{} and `leep land`",
@@ -468,6 +473,12 @@ pub fn undo(r: &Remote, args: &UndoArgs) -> Result<i32> {
             side(resp.current)
         )));
     }
+    // The ref has moved: the rest only says what happened.
+    let client = r.client.for_an_extra();
+    let r = &Remote {
+        client: &client,
+        ..*r
+    };
     // The entry the undo wrote; a failed read only drops the exact redo hint.
     let undo_seq = r
         .client

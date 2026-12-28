@@ -1416,8 +1416,10 @@ fn keep_before_remove(
 }
 
 /// End the live session `key` on the server, if there is one of the
-/// caller's. Best effort: a server without sessions, or none live, is fine.
+/// caller's. Best effort: a server without sessions, or none live, is fine,
+/// and a busy one is not waited for: the workspace is gone by now.
 fn end_session(client: &Client, key: &str) -> bool {
+    let client = client.for_an_extra();
     let Ok(resp) = client.sessions(&[
         ("mine", "true".into()),
         ("session", key.into()),

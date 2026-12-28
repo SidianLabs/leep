@@ -271,6 +271,7 @@ fn missing_branch(ctx: &Ctx, name: &str) -> CliError {
     );
     let at: Vec<String> = ctx
         .client
+        .for_an_extra()
         .refs()
         .map(|r| {
             r.refs

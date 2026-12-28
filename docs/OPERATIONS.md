@@ -674,9 +674,12 @@ say that the server got nothing: raise the cap, or set `LEEP_SUBMIT=0`.
   large declared body) and holding their share for up to `--request-timeout`.
   No token can hold more than its share; `reason="principal"` refusals name
   the token in the DEBUG log, and per-token `concurrency` bounds it further.
-- `leep` sends a blob upload refused with a 503 again, up to three tries and
-  10 seconds of waiting; past that it reports a server error (exit status 3),
-  and running the command again uploads only what is missing.
+- `leep` sends a request refused with `Leep-Refused: body-budget` again for up
+  to 5 minutes of pauses. That is for each request, and a command as a whole
+  has no limit. Past it `leep` reports a server error (exit status 3), and
+  running the command again uploads only what is missing. A refused upload also
+  halves how many files that commit sends at once. The MCP server gives
+  an upload three tries within 10 seconds and reports any other at once.
 - `--max-body-bytes` (512 MiB) stays a ceiling on every route; a cap above it
   has no effect. A cap above the budget stops the server at startup, since
   such a request could never be admitted.

@@ -223,6 +223,7 @@ fn verdict(
         } else {
             (
                 r.client
+                    .for_an_extra()
                     .review_status(&id, &target)
                     .map_err(|e| e.message().to_string()),
                 Left::NotAsked,

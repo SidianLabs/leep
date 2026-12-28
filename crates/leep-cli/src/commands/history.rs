@@ -383,8 +383,13 @@ fn missing_revision(e: &CliError) -> bool {
 /// prefixes, which is not on disk.
 fn path_at_target(r: &Remote, arg: &str) -> Option<String> {
     let path = repo_relative(arg, false)?;
+    let client = r.client.for_an_extra();
+    let r = Remote {
+        client: &client,
+        ..*r
+    };
     let id = r.resolve(r.target_ref).ok()?;
-    let page = r.client.files_page(&id, &path, Some(1), None).ok()?;
+    let page = client.files_page(&id, &path, Some(1), None).ok()?;
     (!page.files.is_empty()).then_some(path)
 }
 
