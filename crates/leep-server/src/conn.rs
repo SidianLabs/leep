@@ -36,7 +36,7 @@ use hyper::body::Incoming;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::{mpsc, oneshot, watch, Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::time::{sleep_until, timeout, Instant, Sleep};
 use tower::ServiceExt;
@@ -59,6 +59,28 @@ const H2_PING_TIMEOUT: Duration = Duration::from_secs(20);
 /// Responses of at most this many bytes, of known length, fit in the
 /// buffers between server and client, so they are not watched.
 const UNWATCHED_BODY_BYTES: u64 = 64 * 1024;
+
+/// Connections the kernel is asked to hold for the server until it accepts
+/// them. Each system lowers it to its own limit: `net.core.somaxconn` on
+/// Linux (4096 since 5.4), `kern.ipc.somaxconn` on macOS (128 by default),
+/// Winsock's own on Windows. Tokio asks for 128: with that many waiting, the
+/// next caller's connect got no answer, and `leep` gives up on one after ten
+/// seconds.
+const LISTEN_BACKLOG: u32 = 65_535;
+
+/// Listen on `addr` with room for the callers that wait at the cap.
+pub fn bind(addr: SocketAddr) -> io::Result<TcpListener> {
+    let socket = match addr {
+        SocketAddr::V4(_) => TcpSocket::new_v4()?,
+        SocketAddr::V6(_) => TcpSocket::new_v6()?,
+    };
+    // As `TcpListener::bind` does: a restart need not wait out the old
+    // connections. On Windows the option lets two servers share a port.
+    #[cfg(not(windows))]
+    socket.set_reuseaddr(true)?;
+    socket.bind(addr)?;
+    socket.listen(LISTEN_BACKLOG)
+}
 
 /// How connections are served. `None` turns a bound off.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

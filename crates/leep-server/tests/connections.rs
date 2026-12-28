@@ -292,6 +292,29 @@ async fn a_streamed_log_left_unread_frees_the_tokens_slot() {
     drop(holder);
 }
 
+/// Callers wait in the kernel while the server accepts nobody: all of them
+/// connect, not only the 128 tokio asks room for.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn hundreds_of_callers_connect_before_the_server_accepts_one() {
+    const CALLERS: usize = 300;
+    let limit = std::fs::read_to_string("/proc/sys/net/core/somaxconn").unwrap();
+    if limit.trim().parse::<usize>().unwrap() < CALLERS {
+        eprintln!("skipped: net.core.somaxconn is {}", limit.trim());
+        return;
+    }
+    let listener = leep_server::conn::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut callers = Vec::new();
+    for i in 0..CALLERS {
+        let connect = TcpStream::connect(addr);
+        match tokio::time::timeout(Duration::from_secs(5), connect).await {
+            Ok(c) => callers.push(c.unwrap()),
+            Err(_) => panic!("caller {i} got no answer"),
+        }
+    }
+}
+
 /// With every slot taken, a new connection is served once the connection
 /// idle the longest gives way: not one with a request in progress, nor one
 /// that finished its request later.

@@ -3249,9 +3249,8 @@ async fn run() -> anyhow::Result<()> {
     )));
 
     let serve_options = serve_options(&args);
-    let listener = tokio::net::TcpListener::bind(args.listen)
-        .await
-        .with_context(|| format!("binding {}", args.listen))?;
+    let listener =
+        leep_server::conn::bind(args.listen).with_context(|| format!("binding {}", args.listen))?;
     // Its own target, so a test harness can show just this line, and read
     // the address a server told to listen on port 0 got. Under
     // `leep_server`, so a `leep_server=info` filter still shows it.
