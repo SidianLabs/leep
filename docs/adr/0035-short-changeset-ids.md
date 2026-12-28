@@ -3,11 +3,10 @@ Status: Accepted
 Date: 2026-10-17
 
 ## Context
-Every CLI command prints 12-digit ids, but no command accepted them back:
-`leep show 2a954d8ef7c7` was a 404 (`docs/research/CLI-UX.md`, R1). People
-and agents copy what the CLI printed, and abbreviated hashes are git's most
-used convenience. The CLI holds no history, so it cannot expand a prefix
-itself; the server has to.
+Every CLI command prints 12-digit ids, but no command accepted them back: `leep
+show 2a954d8ef7c7` was a 404. People and agents copy what the CLI printed, and
+abbreviated hashes are git's most used convenience. The CLI holds no history,
+so it cannot expand a prefix itself; the server has to.
 
 ## Decision
 - **Endpoint.** `GET /v1/resolve-prefix/{prefix}` (new, additive). `prefix` is

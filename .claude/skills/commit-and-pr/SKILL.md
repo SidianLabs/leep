@@ -54,10 +54,10 @@ personal names, ticket-only names or tool-generated names.
 ## Pull requests
 
 Every change is reviewed on its review ref before it lands, and you land it
-yourself once the coordinator says "land it" (`docs/PRODUCT.md`, "How work is
-reviewed"). A pull request is optional, for GitHub's CI. Without one, use the
-same sections in the commit body where they help. Changes from outside
-contributors always get a maintainer review.
+yourself once the coordinator says "land it" (`docs/REVIEWING.md`). A pull
+request is optional, for GitHub's CI. Without one, use the same sections in the
+commit body where they help. Changes from outside contributors always get a
+maintainer review.
 
 - **Open it** from the review branch into `main` once the mirror has pushed
   it: `gh pr create --head review/<area>-<desc> --base main`.

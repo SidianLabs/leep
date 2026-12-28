@@ -10,11 +10,11 @@ merges in git; a Leep undo is `rewound` and the remote keeps its commits;
 a person's push to a review branch (ADR 0061) stops that ref as
 `remote-ahead` until someone lands the work in Leep by hand.
 
-Every team in the first market ([PRODUCT.md](../PRODUCT.md)) is the other
-way round. GitHub holds their people, CI, review and the merge button, and
-nothing will move that. Leep is where their agents land. So the thing
-people do all day, pressing merge or pushing to a branch, is exactly the
-thing the mirror answers with a state that needs a person.
+Every team that keeps its code on a git host is the other way round. GitHub
+holds their people, CI, review and the merge button, and nothing will move
+that. Leep is where their agents land. So the thing people do all day, pressing
+merge or pushing to a branch, is exactly the thing the mirror answers with a
+state that needs a person.
 
 Leep's own development shows the cost. The flow in CLAUDE.md ("Working in
 Leep") lands on `leep-main` and mirrors to GitHub, yet at the time of
@@ -228,8 +228,8 @@ covers the states that need a person.
 - A team keeps GitHub exactly as it is: branch protection, required
   reviews, the merge button, pushes to branches. Agents land through Leep
   and their work shows up as fast-forwards of `main`; a merge on GitHub
-  costs nobody a hand merge. This is the adoption path PRODUCT.md
-  describes, made true.
+  costs nobody a hand merge. This is how a team can
+  adopt Leep without leaving its git host.
 - Leep's own development can run the flow CLAUDE.md documents: `leep-main`
   git-primary, review refs two-way, GitHub keeps the merge button. The M5
   self-hosting item can close on real use.
