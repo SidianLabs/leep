@@ -171,15 +171,24 @@ async fn the_walks_give_what_the_old_ones_gave_for_every_cursor_and_page() {
                             "files of {id} under {prefix:?} after {after:?}, {want}"
                         );
                     }
-                    for (from, to) in [(t1, t2), (t2, t1), (empty, t2)] {
-                        let new = r
-                            .diff_trees_after(from, to, prefix, after, want)
-                            .await
-                            .unwrap();
-                        let old = r
-                            .old_diff_trees_after(from, to, prefix, after, want)
-                            .await
-                            .unwrap();
+                    // Under the changesets the trees are of, as `diff_page` reads.
+                    for (from, to, of) in [
+                        (t1, t2, &[c1, c2][..]),
+                        (t2, t1, &[c2, c1][..]),
+                        (empty, t2, &[c2][..]),
+                    ] {
+                        let new = Repo::reading_under(
+                            of,
+                            Box::pin(r.diff_trees_after(from, to, prefix, after, want)),
+                        )
+                        .await
+                        .unwrap();
+                        let old = Repo::reading_under(
+                            of,
+                            Box::pin(r.old_diff_trees_after(from, to, prefix, after, want)),
+                        )
+                        .await
+                        .unwrap();
                         assert_eq!(new, old, "diff under {prefix:?} after {after:?}, {want}");
                     }
                 }
@@ -307,19 +316,28 @@ impl Shape {
         );
         BUILT.with(|b| b.set(0));
         let id = self.c1;
+        // Under the changesets read, as the server's callers read.
+        let both = [self.c1, self.c2];
         let items = match walk {
-            Walk::Files => r.files_after_in(id, "", after, want).await.unwrap().len(),
-            Walk::OldFiles => r.old_files_after(id, "", after, want).await.unwrap().len(),
-            Walk::Diff => r
-                .diff_trees_after(t1, t2, "", after, want)
+            Walk::Files => Repo::reading_under(&[id], r.files_after_in(id, "", after, want))
                 .await
                 .unwrap()
                 .len(),
-            Walk::OldDiff => r
-                .old_diff_trees_after(t1, t2, "", after, want)
+            Walk::OldFiles => Repo::reading_under(&[id], r.old_files_after(id, "", after, want))
                 .await
                 .unwrap()
                 .len(),
+            Walk::Diff => Repo::reading_under(&both, r.diff_trees_after(t1, t2, "", after, want))
+                .await
+                .unwrap()
+                .len(),
+            Walk::OldDiff => Repo::reading_under(
+                &both,
+                r.old_diff_trees_after(t1, t2, "", after, want),
+            )
+            .await
+            .unwrap()
+            .len(),
         };
         Cost {
             items,
@@ -396,8 +414,7 @@ async fn a_page_builds_what_it_returns_in_few_round_trips() {
             .into_iter()
             .map(|f| f.path.to_string())
             .collect();
-        let diff: Vec<String> = r
-            .diff_trees(t1, t2, "")
+        let diff: Vec<String> = Repo::reading_under(&[s.c1, s.c2], r.diff_trees(t1, t2, ""))
             .await
             .unwrap()
             .into_iter()
