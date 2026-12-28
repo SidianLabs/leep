@@ -757,6 +757,14 @@ impl BackgroundRepack {
         Repo::new(self.store.blob_store(), meta)
     }
 
+    /// [`walk_repo`](Self::walk_repo) in a process that serves `repo` from
+    /// the same stores: it uses the segment indexes `repo` holds instead of
+    /// a second copy, and still has caches of its own.
+    pub fn walk_repo_beside(&self, repo: &Repo) -> Repo {
+        self.walk_repo(repo.meta().clone())
+            .with_segment_indexes_of(repo)
+    }
+
     /// Merges whose cleanup waits for its fence.
     pub fn pending(&self) -> usize {
         self.pending.len()

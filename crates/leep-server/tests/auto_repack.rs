@@ -15,6 +15,7 @@ use bytes::Bytes;
 use leep_core::memory::{check_blob_store_contract, MemoryMetaStore};
 use leep_core::{BlobStore, Changeset, ChangesetId, FileChange, FileKind, Hash, MetaStore};
 use leep_core::{RepoPath, TreeEntry};
+use leep_derive::derived_segments::{compact_pass, CompactOptions, CompactState, Features, Mode};
 use leep_derive::gc::{self, Clock, GcOptions};
 use leep_derive::Repo;
 use leep_server::background_repack::{
@@ -2295,4 +2296,56 @@ async fn segment_sniffs_are_capped_per_check_and_survive_a_failed_read() {
         1,
         "only the unreadable one: {waiting:?}"
     );
+}
+
+/// The repack of a serving process walks with the segment indexes that
+/// process holds, not a second copy of them: on a store whose derived rows
+/// were sealed and deleted, a real run reads them through those, leaves
+/// the server's own caches alone, and the store reads after it.
+#[tokio::test]
+async fn a_repack_beside_a_server_uses_its_segment_indexes() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = fs_store(dir.path());
+    let meta = Arc::new(MemoryMetaStore::new());
+    let writer = Repo::new(Arc::new(store.clone()), meta.clone());
+    import(&writer, &meta, 60).await;
+    let features = Features {
+        record: Arc::new(|_| Box::pin(async { Ok(()) })),
+        recorded: Arc::new(|_| Box::pin(async { Ok(true) })),
+    };
+    let mut state = CompactState::default();
+    let small = CompactOptions::small(Mode::Retire);
+    for _ in 0..20 {
+        compact_pass(&writer, &small, &mut state, Some(&features))
+            .await
+            .unwrap()
+            .expect("the lease is free");
+    }
+
+    let server = Repo::new(Arc::new(store.clone()), meta.clone());
+    leep_derive::derived_segments::warm(&server).await.unwrap();
+    let live = |r: &Repo| -> Vec<_> { r.segments().views().flat_map(|v| v.segments()).collect() };
+    let held = live(&server);
+    assert!(!held.is_empty(), "the passes sealed nothing");
+    let cached = |r: &Repo| r.cache_usage().iter().map(|u| u.bytes).sum::<usize>();
+    let before = cached(&server);
+
+    let bg = BackgroundRepack::new(PackStore::Fs(store.clone()), opts(no_consolidation()));
+    let walk = bg.walk_repo_beside(&server);
+    let mut bg = bg.with_repo(walk.clone());
+    let r = ran(bg.tick().await.unwrap().auto);
+    assert!(r.deltas > 0, "{r:?}");
+    bg.finish_all().await.unwrap();
+
+    let walked = live(&walk);
+    assert_eq!(walked.len(), held.len());
+    for (a, b) in walked.iter().zip(&held) {
+        assert!(Arc::ptr_eq(a, b), "the walk loaded an index of its own");
+    }
+    assert!(
+        cached(&walk) > 0,
+        "the walk read nothing through its handle"
+    );
+    assert_eq!(cached(&server), before, "the walk filled the server's");
+    assert_main_readable(Arc::new(FsBlobStore::new(dir.path())), &meta, "beside").await;
 }
