@@ -13,7 +13,7 @@ use leep_core::api::{ChangesetInfo, PathReview, ReviewRequestEntry, ReviewStatus
 use leep_core::ChangesetId;
 use serde::Serialize;
 
-use super::diff::{diff_items, Item, PathFilter};
+use super::diff::{diff_items, patch_text, Item, PathFilter};
 use super::review::{path_state, status_parts};
 use super::review_range::Range;
 use super::review_request::entry_lines;
@@ -178,9 +178,10 @@ pub fn show(r: &Remote, args: &ShowArgs) -> Result<i32> {
     let resp = filter.apply(r.client.diff(parent.as_ref(), &id, None)?);
     let items = diff_items(r, &resp)?;
     let stat: Vec<FileStat> = items.iter().map(Item::stat).collect();
-    let diff = args
-        .diff
-        .then(|| items.iter().map(Item::text).collect::<String>());
+    let diff = match args.diff {
+        true => Some(patch_text(&items, false)?),
+        false => None,
+    };
     let scratch = match &args.checkout {
         Some(dir) => Some(checkout_into(r, id, &target, dir)?),
         None => None,
