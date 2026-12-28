@@ -316,6 +316,17 @@ pub struct Data {
     /// Faults for one blob's `GET`, one per request in order; once they
     /// are used up, [`Data::blob_fault`] applies.
     pub blob_faults: HashMap<Hash, std::collections::VecDeque<BlobFault>>,
+    /// Requests being answered now, and the most there were at once.
+    pub in_flight: usize,
+    pub max_in_flight: usize,
+    /// Each request whose path and query contain the first string is held
+    /// this long before it is answered: the first match only.
+    pub held: Vec<(String, std::time::Duration)>,
+    /// Each request's path and query, and when it came.
+    pub request_times: Vec<(String, std::time::Instant)>,
+    /// `(part, n, secs)`: the next `n` reads whose path and query contain
+    /// `part` are answered 429 with `Retry-After: secs`.
+    pub busy_on: Vec<(String, usize, u64)>,
     /// This many more reads (`GET`s) are answered 429, with
     /// [`Data::busy_retry_after`] as `Retry-After`, like a busy server.
     pub busy_reads: usize,
@@ -543,6 +554,18 @@ async fn blob_faults(
     let path = req.uri().path().to_string();
     if req.method() == axum::http::Method::GET {
         let mut d = s.lock().unwrap();
+        let uri = req.uri().to_string();
+        if let Some(b) = d
+            .busy_on
+            .iter_mut()
+            .find(|(k, n, _)| *n > 0 && uri.contains(k.as_str()))
+        {
+            b.1 -= 1;
+            let mut r = err(StatusCode::TOO_MANY_REQUESTS, "over the rate").into_response();
+            r.headers_mut()
+                .insert("retry-after", b.2.to_string().parse().unwrap());
+            return r;
+        }
         if d.busy_reads > 0 {
             d.busy_reads -= 1;
             let mut r = err(StatusCode::TOO_MANY_REQUESTS, "over the rate").into_response();
@@ -647,13 +670,38 @@ async fn log_request(
         .get("authorization")
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
-    {
+    let uri = req.uri().to_string();
+    let hold = {
         let mut d = s.lock().unwrap();
         d.requests.push(line);
         d.authorizations.push(auth);
         d.gate_headers.push(req.headers().contains_key(GATE_HEADER));
+        d.request_times
+            .push((uri.clone(), std::time::Instant::now()));
+        d.in_flight += 1;
+        d.max_in_flight = d.max_in_flight.max(d.in_flight);
+        d.held
+            .iter()
+            .find(|(k, _)| uri.contains(k.as_str()))
+            .map(|(_, t)| *t)
+    };
+    // A client that gives up drops this future: the count goes down all
+    // the same.
+    let _in_flight = InFlight(s.clone());
+    if let Some(t) = hold {
+        tokio::time::sleep(t).await;
     }
     next.run(req).await
+}
+
+/// One request in [`Data::in_flight`], until dropped.
+struct InFlight(Shared);
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        let mut d = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        d.in_flight = d.in_flight.saturating_sub(1);
+    }
 }
 
 /// The token the auth gate answers "token expired" for.
