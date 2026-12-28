@@ -208,3 +208,21 @@ pipelining on and off alike (land p99 384 ms on, 442 ms off; batches of
 2.3 and 3.8): reads, not commits, limited that run, which is not the
 regime this design is for. It is turned on by default only after a run
 where the land leader is the bottleneck shows it gaining.
+
+Measured again on 2026-12-27, at commit bfcdbe0f, where the leader is the
+bottleneck (20,000 agents, one change each, Postgres, glibc malloc with two
+arenas in every row, alternating runs; seconds for all 20,000, less is
+better). It stays off:
+
+| server | at once | off | on |
+|---|---|---|---|
+| 2 CPUs (one core) of its own | 64 | 52.8, 77.3, 56.5 | 56.5, 56.7, 56.3 |
+| 2 CPUs (one core) of its own | 256 | 78.0, 51.1, 49.2 | 52.9, 56.3, 52.4 |
+| 2 CPUs (one core) of its own | 1,024 | 59.1, 56.1, 54.7 | 78.6, 52.7, 54.1 |
+| 8 CPUs shared with Postgres and the agents | 256 | 41.2, 41.2, 42.8 | 35.5, 37.5, 40.4 |
+
+On two CPUs, the two threads of one core, it gained nothing: the medians
+differ by less than the runs do. One run in six took 77 to 79 s, with it off
+and on alike; why is not known. On eight CPUs the median of three runs is 9%
+lower with it on. The same runs on code from before commit ffae1c5a, earlier
+that day, read 6%. With more arenas it was not measured.
