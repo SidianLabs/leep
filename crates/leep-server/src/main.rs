@@ -3187,139 +3187,141 @@ async fn run() -> anyhow::Result<()> {
         }
     }
     let segment_passes = start_derived_segments(&args, &repo);
-    let stop_passes = async move {
-        if let Some(passes) = segment_passes {
-            passes.stop().await;
+    // Every return from here, an error too, stops the passes and waits for
+    // them: one left running as the runtime goes panics at its next timer.
+    let served = async move {
+        let coordination = match args.land_coordination {
+            Coordination::Off => None,
+            Coordination::On => Some(land_coordination(&args, repo.meta().clone())?),
+        };
+        if let Some((coordinator, _)) = &coordination {
+            repo = repo.with_land_coordinator(coordinator.clone());
         }
-    };
-    let coordination = match args.land_coordination {
-        Coordination::Off => None,
-        Coordination::On => Some(land_coordination(&args, repo.meta().clone())?),
-    };
-    if let Some((coordinator, _)) = &coordination {
-        repo = repo.with_land_coordinator(coordinator.clone());
-    }
-    tracing::info!(
-        max_blob_bytes = body_limits.max_blob_bytes,
-        max_json_body_bytes = body_limits.max_json_bytes,
-        max_inflight_bytes = body_limits.max_inflight_bytes,
-        "request body limits"
-    );
-    tracing::info!(
-        read_concurrency = %read_concurrency.describe(),
-        search_pool_permits = ?search_pool,
-        land_queue = ?repo.land_queue_bound(),
-        land_max_batch = repo.land_max_batch(),
-        "expensive read and land admission limits (ADR 0060, ADR 0068)"
-    );
-    tracing::info!(
-        land_pipeline = repo.land_pipeline(),
-        land_batch_replay = ?repo.land_batch_replay_limit(),
-        "land batches (ADR 0072)"
-    );
-    tracing::info!(
-        land_fast_path = repo.land_fast_path(),
-        land_conflicts = repo.land_conflicts().for_ref("").name(),
-        strict_land_refs = ?args.strict_land_refs,
-        "land replay (ADR 0066)"
-    );
-    tracing::info!(
-        lazy_create_trees = repo.lazy_create_trees(),
-        "creates' tree nodes (ADR 0069)"
-    );
-    let events = repo.clone();
-    let blames = repo.clone();
-    let mut app = leep_server::router_with_read_classes(
-        repo,
-        args.max_body_bytes,
-        body_limits,
-        args.request_timeout,
-        config,
-        leep_server::ReadyOptions {
-            timeout: args.ready_timeout,
-            ..Default::default()
-        },
-        read_limits,
-    );
-    if let Some((_, http)) = &coordination {
-        app = leep_server::coord::layer(app, http.clone());
-    }
-    app = app.layer(axum::Extension(leep_server::guard::AllowedHosts::new(
-        &args.allow_hosts,
-    )));
+        tracing::info!(
+            max_blob_bytes = body_limits.max_blob_bytes,
+            max_json_body_bytes = body_limits.max_json_bytes,
+            max_inflight_bytes = body_limits.max_inflight_bytes,
+            "request body limits"
+        );
+        tracing::info!(
+            read_concurrency = %read_concurrency.describe(),
+            search_pool_permits = ?search_pool,
+            land_queue = ?repo.land_queue_bound(),
+            land_max_batch = repo.land_max_batch(),
+            "expensive read and land admission limits (ADR 0060, ADR 0068)"
+        );
+        tracing::info!(
+            land_pipeline = repo.land_pipeline(),
+            land_batch_replay = ?repo.land_batch_replay_limit(),
+            "land batches (ADR 0072)"
+        );
+        tracing::info!(
+            land_fast_path = repo.land_fast_path(),
+            land_conflicts = repo.land_conflicts().for_ref("").name(),
+            strict_land_refs = ?args.strict_land_refs,
+            "land replay (ADR 0066)"
+        );
+        tracing::info!(
+            lazy_create_trees = repo.lazy_create_trees(),
+            "creates' tree nodes (ADR 0069)"
+        );
+        let events = repo.clone();
+        let blames = repo.clone();
+        let mut app = leep_server::router_with_read_classes(
+            repo,
+            args.max_body_bytes,
+            body_limits,
+            args.request_timeout,
+            config,
+            leep_server::ReadyOptions {
+                timeout: args.ready_timeout,
+                ..Default::default()
+            },
+            read_limits,
+        );
+        if let Some((_, http)) = &coordination {
+            app = leep_server::coord::layer(app, http.clone());
+        }
+        app = app.layer(axum::Extension(leep_server::guard::AllowedHosts::new(
+            &args.allow_hosts,
+        )));
 
-    let serve_options = serve_options(&args);
-    let listener =
-        leep_server::conn::bind(args.listen).with_context(|| format!("binding {}", args.listen))?;
-    // Its own target, so a test harness can show just this line, and read
-    // the address a server told to listen on port 0 got. Under
-    // `leep_server`, so a `leep_server=info` filter still shows it.
-    tracing::info!(target: "leep_server::listening", addr = %listener.local_addr()?, "leep-server listening");
-    if let (Some(addr), Some(metrics_app)) = (args.metrics_listen, metrics_app) {
-        let l = tokio::net::TcpListener::bind(addr)
-            .await
-            .with_context(|| format!("binding metrics {addr}"))?;
-        tracing::info!(target: "leep_server::listening", addr = %l.local_addr()?, "metrics listening on /metrics");
-        tokio::spawn(async move {
-            if let Err(e) = leep_server::serve(l, metrics_app, std::future::pending()).await {
-                tracing::error!(error = %e, "metrics listener stopped");
-            }
-        });
-    }
-    // Index leases are given up as soon as shutdown starts, so another
-    // server takes the groups at once.
-    let releasing = index_leases.clone();
-    let Some((coordinator, http)) = coordination else {
-        let served = leep_server::conn::serve_with(
+        let serve_options = serve_options(&args);
+        let listener =
+            leep_server::conn::bind(args.listen).with_context(|| format!("binding {}", args.listen))?;
+        // Its own target, so a test harness can show just this line, and read
+        // the address a server told to listen on port 0 got. Under
+        // `leep_server`, so a `leep_server=info` filter still shows it.
+        tracing::info!(target: "leep_server::listening", addr = %listener.local_addr()?, "leep-server listening");
+        if let (Some(addr), Some(metrics_app)) = (args.metrics_listen, metrics_app) {
+            let l = tokio::net::TcpListener::bind(addr)
+                .await
+                .with_context(|| format!("binding metrics {addr}"))?;
+            tracing::info!(target: "leep_server::listening", addr = %l.local_addr()?, "metrics listening on /metrics");
+            tokio::spawn(async move {
+                if let Err(e) = leep_server::serve(l, metrics_app, std::future::pending()).await {
+                    tracing::error!(error = %e, "metrics listener stopped");
+                }
+            });
+        }
+        // Index leases are given up as soon as shutdown starts, so another
+        // server takes the groups at once.
+        let releasing = index_leases.clone();
+        let Some((coordinator, http)) = coordination else {
+            let served = leep_server::conn::serve_with(
+                listener,
+                app,
+                async move {
+                    shutdown_signal().await;
+                    // Blames waiting for memory end, so their connections close.
+                    blames.stop_blame_waits();
+                    leep_server::sessions::stop_events(&events).await;
+                    if let Some(l) = releasing {
+                        l.shutdown().await;
+                    }
+                },
+                serve_options,
+            )
+            .await;
+            return Ok(served?);
+        };
+        // Leases are given up as soon as shutdown starts, so another server
+        // takes the refs at once; lands still in flight here are handed back.
+        let stopping = coordinator.clone();
+        let server = tokio::spawn(leep_server::conn::serve_with(
             listener,
             app,
             async move {
                 shutdown_signal().await;
-                // Blames waiting for memory end, so their connections close.
                 blames.stop_blame_waits();
                 leep_server::sessions::stop_events(&events).await;
+                stopping.shutdown().await;
                 if let Some(l) = releasing {
                     l.shutdown().await;
                 }
             },
             serve_options,
-        )
-        .await;
-        stop_passes.await;
-        return Ok(served?);
-    };
-    // Leases are given up as soon as shutdown starts, so another server
-    // takes the refs at once; lands still in flight here are handed back.
-    let stopping = coordinator.clone();
-    let server = tokio::spawn(leep_server::conn::serve_with(
-        listener,
-        app,
-        async move {
-            shutdown_signal().await;
-            blames.stop_blame_waits();
-            leep_server::sessions::stop_events(&events).await;
-            stopping.shutdown().await;
-            if let Some(l) = releasing {
-                l.shutdown().await;
-            }
-        },
-        serve_options,
-    ));
-    let address = coordinator.config().address.clone();
-    if let Err(e) = http.check_self(&address).await {
-        coordinator.shutdown().await;
-        return Err(e);
+        ));
+        let address = coordinator.config().address.clone();
+        if let Err(e) = http.check_self(&address).await {
+            coordinator.shutdown().await;
+            return Err(e);
+        }
+        coordinator.start();
+        tracing::info!(
+            advertise = %address,
+            holder = %coordinator.config().holder,
+            "coordinating lands with other servers"
+        );
+        let served = server.await;
+        served.context("server task")??;
+        Ok::<(), anyhow::Error>(())
     }
-    coordinator.start();
-    tracing::info!(
-        advertise = %address,
-        holder = %coordinator.config().holder,
-        "coordinating lands with other servers"
-    );
-    let served = server.await;
-    stop_passes.await;
-    served.context("server task")??;
-    Ok(())
+    .await;
+    if let Some(passes) = segment_passes {
+        passes.stop().await;
+    }
+    served
 }
 
 /// Whether this server warms indexes in the background: `--indexing local`
