@@ -562,7 +562,7 @@ fn way_on_why(
             squash: s.squash,
         }
         .with(restack_first(r, say, why, s, target, branch, head)),
-        None => match by_files(r, tip, target, head) {
+        None => match by_files(r, tip, head) {
             Some(s) => Refused::HeldInPart {
                 held: Some(s.held),
                 squash: None,
@@ -573,40 +573,80 @@ fn way_on_why(
     }
 }
 
-/// The branch's own commits whose files the target is looked up in, oldest
-/// first, at most: a lower ref is usually a handful of commits, and this
-/// runs only for a refusal.
+/// The branch's own commits looked at, its oldest: a lower ref is usually
+/// a handful of commits, and this runs only for a refusal.
 const FILES_PROBES: usize = 8;
 
-/// The newest of the branch's own commits, short of its tip, whose every
-/// changed path (since where the branch left the target) the target has
-/// as that commit has it: the last commit of a lower ref that the target
-/// took as a squash, when neither the server's rows nor an equal tree
-/// show it (the target moved before the squash, so its tree is no
-/// branch commit's). Only a straight line of commits is looked through,
-/// oldest first, while each is held; any failed read, a merge or a long
-/// branch finds nothing, and the refusal says the merge first as before.
-fn by_files(r: &Remote, tip: ChangesetId, target: &str, head: ChangesetId) -> Option<Shown> {
-    let range = landing_range(r, tip, target).ok()?;
-    let base = range.base?;
-    if range.truncated || range.entries.iter().any(|e| e.merge) {
-        return None;
-    }
-    let mut held = None;
-    // Newest first; the tip is not a candidate (that is held whole).
-    for e in range.entries.iter().skip(1).rev().take(FILES_PROBES) {
-        let changed: BTreeSet<RepoPath> = r
-            .client
-            .diff(Some(&base), &e.id, None)
-            .ok()?
-            .entries
-            .into_iter()
-            .map(|d| d.path)
-            .collect();
-        if changed.is_empty() || !holds(r, head, e.id, &changed).ok()? {
-            break;
+/// The newest of the branch's eight oldest own commits (its tip aside)
+/// whose every path changed since where the branch left the target the
+/// target has as that commit has it: the target holds the branch up to
+/// there. That is the last commit of a lower ref the target took as a
+/// squash after it had moved, which neither the server's rows nor an
+/// equal tree show. Each commit is looked at by itself, so one not held
+/// (a line the lower ref changed again later) or without a net change is
+/// passed over. The base and the target's side are read from `head`, one
+/// merge base and one diff, then one diff per commit, all within the
+/// lookups' time limit. A straight line of at most [`RANGE_CAP`] commits
+/// only; a merge, a longer branch, a diff too large for one page, a failed
+/// read or a spent limit finds nothing, and the refusal names the merge
+/// first as before.
+fn by_files(r: &Remote, tip: ChangesetId, head: ChangesetId) -> Option<Shown> {
+    use std::collections::HashMap;
+    let budget = crate::held_squash::Budget::start();
+    let base = r
+        .client
+        .merge_base_once(&tip, &head, false, budget.left()?)
+        .ok()?
+        .base?;
+    let log = r
+        .client
+        .log_summary_once(&tip, RANGE_CAP + 1, None, budget.left()?)
+        .ok()?;
+    let parents: HashMap<ChangesetId, &[ChangesetId]> = log
+        .entries
+        .iter()
+        .map(|e| (e.id, e.parents.as_slice()))
+        .collect();
+    // From the tip down to the base, one parent each.
+    let mut line = Vec::new();
+    let mut at = tip;
+    while at != base {
+        let [parent] = parents.get(&at)? else {
+            return None;
+        };
+        line.push(at);
+        if line.len() > RANGE_CAP {
+            return None;
         }
-        held = Some(e.id);
+        at = *parent;
+    }
+    // Each changed path with what it holds after (None: deleted).
+    type Side = BTreeMap<RepoPath, Option<(leep_core::Hash, leep_core::FileKind)>>;
+    let page = |from: &ChangesetId, to: &ChangesetId| -> Option<Side> {
+        let d = r
+            .client
+            .diff_page_once(from, to, leep_core::api::MAX_PATHS_LIMIT, budget.left()?)
+            .ok()?;
+        if d.next.is_some() {
+            return None;
+        }
+        let state = |f: &Option<leep_core::api::FileInfo>| f.as_ref().map(|f| (f.content, f.kind));
+        Some(
+            d.entries
+                .iter()
+                .map(|e| (e.path.clone(), state(&e.new)))
+                .collect(),
+        )
+    };
+    // What the target changed since the base, the same for every commit.
+    let on_target = page(&base, &head)?;
+    let mut held = None;
+    // Oldest first; the tip, the last, is no candidate (held whole).
+    for c in line.iter().skip(1).rev().take(FILES_PROBES) {
+        let mine = page(&base, c)?;
+        if !mine.is_empty() && mine.iter().all(|(p, f)| on_target.get(p) == Some(f)) {
+            held = Some(*c);
+        }
     }
     Some(Shown {
         held: held?,
@@ -975,7 +1015,7 @@ mod tests {
             json: false,
         };
         let say = |_: &str| {};
-        assert!(super::by_files(&r, id(3), "main", id(4)).is_none());
+        assert!(super::by_files(&r, id(3), id(4)).is_none());
         let shown = Shown {
             held: id(1),
             squash: None,

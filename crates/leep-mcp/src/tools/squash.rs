@@ -514,26 +514,33 @@ fn held_in_part(
     held: Option<ChangesetId>,
     squash: Option<ChangesetId>,
 ) -> String {
-    let by = squash
-        .map(|s| format!(" ({})", short(&s)))
-        .unwrap_or_default();
-    let (holds, upto, after) = match held {
-        Some(h) => (
-            "holds",
-            format!(" up to {}", short(&h)),
+    let (said, after) = match (held, squash) {
+        (Some(h), Some(s)) => (
+            format!(
+                "{target} holds {branch} up to {} as a squash ({})",
+                short(&h),
+                short(&s)
+            ),
+            format!(" after {}", short(&h)),
+        ),
+        // Only the files show it: no squash is known to hold them.
+        (Some(h), None) => (
+            format!("{target} has {branch}'s files as of {}", short(&h)),
             format!(" after {}", short(&h)),
         ),
         // The trees alone could not tell which changeset it holds, nor
         // that it holds one.
-        None => ("may hold part of", String::new(), String::new()),
+        (None, _) => (
+            format!("{target} may hold part of {branch} as a squash"),
+            String::new(),
+        ),
     };
     format!(
-        "{target} {holds} {branch}{upto} as a squash{by}. leep_merge (ref \"{branch}\", from \
-         \"{target}\") merges against the older base, so it can bring back what {branch}'s \
-         commits{after} undid of that part, and the squash would then land it again. If you \
-         merge (resolving any conflicts with leep_resolve_and_land), check after it that every \
-         file {branch}'s commits{after} undid is still as they left it, run the checks, then \
-         call leep_land_squash again."
+        "{said}. leep_merge (ref \"{branch}\", from \"{target}\") merges against the older \
+         base, so it can bring back what {branch}'s commits{after} undid of that part, and the \
+         squash would then land it again. If you merge (resolving any conflicts with \
+         leep_resolve_and_land), check after it that every file {branch}'s commits{after} undid \
+         is still as they left it, run the checks, then call leep_land_squash again."
     )
 }
 
@@ -615,5 +622,15 @@ mod tests {
             )),
             "{t}"
         );
+        // Shown by the files alone: no squash is named, the merge stays.
+        let t = held_in_part("review/x", "main", Some(id(1)), None);
+        assert!(
+            t.starts_with(&format!(
+                "main has review/x's files as of {held}. leep_merge"
+            )),
+            "{t}"
+        );
+        assert!(!t.contains("as a squash"), "{t}");
+        assert!(t.contains(&format!("commits after {held} undid")), "{t}");
     }
 }

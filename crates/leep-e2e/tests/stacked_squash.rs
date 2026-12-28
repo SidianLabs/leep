@@ -2108,6 +2108,122 @@ fn an_exact_refusal_restacks_first_when_only_the_files_show_the_lower_ref() {
     assert!(w.cat(&b, "@", "g.txt").is_some());
 }
 
+/// A lower ref `review/a` with a commit for each of `a` (each changes the
+/// copy as it likes), `review/b` on it with `b` commits of its own, and
+/// main moved before A's squash, on a server without the squash rows:
+/// only the files can show what main holds. Gives B's copy and A's
+/// commits.
+fn squashed_after_main_moved(a: &[&dyn Fn(&Path)], b: usize) -> (World, PathBuf, Vec<String>) {
+    let w = world(false);
+    let wa = w.wc("a");
+    let body: String = (1..=LINES).map(|i| format!("l{i}\n")).collect();
+    fs::write(wa.join("f.txt"), body).unwrap();
+    fs::write(wa.join("d.txt"), "d\n").unwrap();
+    w.commit(&wa, "base");
+    w.ok(&wa, &["land"]);
+    w.ok(&wa, &["switch", "-c", "review/a"]);
+    let mut ids = Vec::new();
+    for (i, f) in a.iter().enumerate() {
+        f(&wa);
+        w.commit(&wa, &format!("A{}", i + 1));
+        w.ok(&wa, &["land", "--ref", "review/a"]);
+        ids.push(w.head(&wa, "review/a"));
+    }
+    let wb = w.wc("b");
+    w.ok(&wb, &["switch", "review/a"]);
+    w.ok(&wb, &["switch", "-c", "review/b"]);
+    for i in 1..=b {
+        fs::write(wb.join(format!("b{i}.txt")), "b\n").unwrap();
+        w.commit(&wb, &format!("B{i}"));
+    }
+    w.ok(&wb, &["land", "--ref", "review/b"]);
+    let m = w.wc("early");
+    fs::write(m.join("e.txt"), "e\n").unwrap();
+    w.commit(&m, "main moves first");
+    w.ok(&m, &["land"]);
+    w.ok(
+        &wa,
+        &["land", "--squash", "--ref", "main", "-m", "A squash"],
+    );
+    (w, wb, ids)
+}
+
+/// The restack is named first with `--after` `id`, and works.
+#[track_caller]
+fn restacks_after(w: &World, b: &Path, id: &str) {
+    let err = exact_refusal_way_on(w, b, "leep restack --onto main --as review/b-2");
+    assert!(err.contains(&format!("files as of {}", &id[..12])), "{err}");
+    assert!(err.contains(&format!("--after {}", &id[..12])), "{err}");
+}
+
+/// A line the lower ref changed twice: main has A2's, so A1 is not held,
+/// and A2 is named, the commits around it looked at each by itself.
+#[test]
+fn the_files_look_passes_over_a_line_changed_again_later() {
+    let (w, b, a) = squashed_after_main_moved(
+        &[&|p: &Path| set_line(p, 2, "a1"), &|p: &Path| {
+            set_line(p, 2, "a2")
+        }],
+        1,
+    );
+    restacks_after(&w, &b, &a[1]);
+    let f = w.cat(&b, "@", "f.txt").unwrap();
+    assert_eq!(lines(&f)[1], "a2", "{f}");
+}
+
+/// A pair that cancels out: A3 undoes A2, so A2 is not held and A3, whose
+/// net change is A1's, is.
+#[test]
+fn the_files_look_passes_over_a_change_undone_later() {
+    let (w, b, a) = squashed_after_main_moved(
+        &[
+            &|p: &Path| fs::write(p.join("a.txt"), "a\n").unwrap(),
+            &|p: &Path| set_line(p, 3, "x"),
+            &|p: &Path| set_line(p, 3, "l3"),
+        ],
+        1,
+    );
+    restacks_after(&w, &b, &a[2]);
+}
+
+/// A deletion the squash made too is held.
+#[test]
+fn the_files_look_sees_a_deletion() {
+    let (w, b, a) =
+        squashed_after_main_moved(&[&|p: &Path| fs::remove_file(p.join("d.txt")).unwrap()], 1);
+    restacks_after(&w, &b, &a[0]);
+    assert!(w.cat(&b, "@", "d.txt").is_none());
+}
+
+/// Nine commits of B's own: the eight oldest of the line are looked at,
+/// A1 among them.
+#[test]
+fn the_files_look_takes_the_eight_oldest_of_a_long_branch() {
+    let (w, b, a) = squashed_after_main_moved(&[&|p: &Path| set_line(p, 2, "a1")], 9);
+    restacks_after(&w, &b, &a[0]);
+}
+
+/// A merge among the branch's own commits: the look finds nothing, and
+/// the merge comes first as before.
+#[test]
+fn the_files_look_finds_nothing_past_a_merge() {
+    let (w, b, _) = squashed_after_main_moved(&[&|p: &Path| set_line(p, 2, "a1")], 1);
+    // A commit on a side ref of B's, merged back: B's line has a merge.
+    let s = w.wc("side");
+    w.ok(&s, &["switch", "review/b"]);
+    w.ok(&s, &["switch", "-c", "review/side"]);
+    fs::write(s.join("s.txt"), "s\n").unwrap();
+    w.commit(&s, "S1");
+    w.ok(&s, &["land", "--ref", "review/side"]);
+    fs::write(b.join("b9.txt"), "b9\n").unwrap();
+    w.commit(&b, "B2");
+    let out = w.run(&b, &["merge", "review/side", "-m", "merge side"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    w.ok(&b, &["land", "--ref", "review/b"]);
+    let err = exact_refusal_way_on(&w, &b, "leep merge main");
+    assert!(!err.contains("files as of"), "{err}");
+}
+
 /// The server's conflict refusal names the restack first too when main
 /// shows that it holds part of the branch, by what the look read already.
 #[test]
