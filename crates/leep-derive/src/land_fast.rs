@@ -358,7 +358,8 @@ mod tests {
     }
 
     /// Whatever the map forgets, it is bounded, keeps the head, and answers
-    /// for each tip it still knows as the whole history would.
+    /// for each tip it still knows as the whole history would, whether one
+    /// tip or several went in before it was trimmed.
     #[test]
     fn a_trimmed_map_answers_as_the_whole_history_would() {
         for seed in 0..20u64 {
@@ -386,6 +387,11 @@ mod tests {
                     .collect();
                 map.push(id(i), paths.iter());
                 history.push(paths);
+                // A move is followed whole before one trim, so now and then
+                // several tips go in first, as a fast-forward pushes them.
+                if i < 149 && rnd(3) != 0 {
+                    continue;
+                }
                 map.trim();
                 assert!(map.entries() <= MAP_ENTRIES && map.tips() <= MAP_TIPS);
                 assert_eq!(map.head(), Some(id(i)));
