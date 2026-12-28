@@ -305,16 +305,16 @@ measured until the response head is ready, not until the body is streamed.
 | `leep_meta_statements_total` | counter | `op` = the `MetaStore` method (`get_ref`, `get_derived_many`, `cas_ref_logged_chain`, ...) or an internal read (`load_dicts`, `walk_step`, ...); `pool` = `data`, `land`, `index` | Queries and transactions the Postgres and SQLite metadata stores sent, one per call (a transaction counts once; lease calls are not counted). Divided by lands, it is the work per land independent of the hardware: the CI ratio bench fails when it grows by more than 15% (30% on the land pool; ADR 0081). A rate that rises while lands per second stay flat means some path makes more calls per request. SQLite reports every call under `data`. |
 | `leep_meta_sqlite_joined_writes` | histogram | none | Plain writes that one SQLite commit held (ADR 0151). They join while an earlier write runs, so a mean well above 1 means writers wait for the disk. SQLite only. |
 | `leep_blob_cache_misses_total` | counter | none | Blob reads that went to the durable store. |
-| `leep_blob_cache_bytes` | gauge | none | Bytes held in the cache. |
+| `leep_blob_cache_bytes` | gauge | none | Bytes held in the cache, each blob with about 300 bytes of the cache's own bookkeeping. |
 | `leep_blob_cache_entries` | gauge | none | Blobs held in the cache. |
 | `leep_batch_frame_cache_hits_total` | counter | none | Blobs of `POST /v1/blobs/batch` answers whose zstd frame (or that they stay raw) the frame cache knew (ADR 0148): no compression, no permit. |
 | `leep_batch_frame_cache_misses_total` | counter | none | Blobs it did not know, compressed if a permit was free. Misses that stay high while the same tree is cloned again mean `--batch-frame-cache-bytes` is smaller than the trees cloned within 5 minutes of each other pack to. |
 | `leep_batch_frame_cache_bytes` | gauge | none | Bytes the frame cache holds, entries' keys and slots included, at most `--batch-frame-cache-bytes`. |
 | `leep_batch_frame_cache_entries` | gauge | none | Blobs it holds a frame, or a stays-raw mark, for. |
-| `leep_derive_cache_bytes` | gauge | `cache` | Bytes each in-memory cache of derived data holds, as the cache counts them (`--derive-cache-bytes`). Set every 10 s. `ancestry` and `new-skiplists` are bounded by entries and estimated at a fixed size per entry. |
+| `leep_derive_cache_bytes` | gauge | `cache` | Bytes each in-memory cache of derived data holds (`--derive-cache-bytes`): each entry is charged what it keeps on the heap, its map slot and `Arc` included, within about 20% of malloc's own count. Set every 10 s. `ancestry`, `new-skiplists` and `unstored-tree-origins` are bounded by entries and estimated at a measured size per entry. |
 | `leep_derive_cache_entries` | gauge | `cache` | Entries each of those caches holds. |
-| `leep_derive_cache_limit_bytes` | gauge | `cache` | What each may hold. The byte-bounded ones add up to `--derive-cache-bytes`; `ancestry` and `new-skiplists` come on top. A cache at its limit is full, not leaking. |
-| `leep_pack_cache_bytes` | gauge | none | Bytes of decoded objects the packed blob store keeps (64 MiB at most per store), apart from `--cache-bytes`. |
+| `leep_derive_cache_limit_bytes` | gauge | `cache` | What each may hold. The byte-bounded ones add up to `--derive-cache-bytes`; `ancestry`, `new-skiplists` and `unstored-tree-origins` come on top. A cache at its limit is full, not leaking. |
+| `leep_pack_cache_bytes` | gauge | none | Bytes of decoded objects the packed blob store keeps (64 MiB at most per store, bookkeeping included as for the blob cache), apart from `--cache-bytes`. |
 | `leep_malloc_bytes` | gauge | `state` = `used`, `free` | Linux with glibc: what malloc has handed out (`used`) and what it holds freed (`free`, including pages already given back). Resident memory well above `used` is freed memory malloc keeps; see [Malloc arenas](#malloc-arenas). |
 | `leep_malloc_trims_total` | counter | none | Times freed memory was given back to the kernel (`--malloc-trim-bytes`). |
 | `leep_malloc_trim_seconds` | histogram | none | Time one of those took. Allocation waits while it runs. |
@@ -2617,7 +2617,7 @@ apply to the server and to its tools (`verify`, `repair`, `upgrade-index`,
 | `--meta-land-pool-size` / `LEEP_META_LAND_POOL_SIZE` | an eighth of `--meta-pool-size`, at least 4 | Further Postgres connections reserved for land leaders (ADR 0067), opened on first use. `0` reserves none. SQLite ignores it. |
 | `--meta-index-pool-size` / `LEEP_META_INDEX_POOL_SIZE` | a sixteenth of `--meta-pool-size`, at least 4 | Further Postgres connections reserved for the index warmer (ADR 0073), opened on first use (only by a server that warms). `0` reserves none. SQLite ignores it. |
 | `--meta-pool-min` / `LEEP_META_POOL_MIN` | 4 | The server's warm floor (ADR 0084): connections opened at startup and kept open, this many of `--meta-pool-size` and of the land reserve and one each of the index and lease pools (10 at the default). `0` opens every connection on first use. Server only: commands (`gc`, `repack`, `migrate`, `backup`, ...) always open lazily. SQLite ignores it. |
-| `--derive-cache-bytes` / `LEEP_DERIVE_CACHE_BYTES` | 490733568 (468 MiB) | The in-memory caches of derived indexes: path-history nodes, parts and roots (148 MiB), tree nodes (32 MiB), nodes of unstored trees derived on read (16 MiB, ADR 0069), search's directory filters (64 MiB), skiplists read by blame and filtered logs (32 MiB), the filtered-log caches (128 MiB), and derived segments' decompressed blocks (16 MiB) and data blobs (32 MiB, ADR 0104). The ancestry and skiplist caches are bounded by entries, about 145 MB together by default, and scale by the same factor. |
+| `--derive-cache-bytes` / `LEEP_DERIVE_CACHE_BYTES` | 490733568 (468 MiB) | The in-memory caches of derived indexes: path-history nodes, parts and roots (148 MiB), tree nodes (32 MiB), nodes of unstored trees derived on read (16 MiB, ADR 0069), search's directory filters (64 MiB), skiplists read by blame and filtered logs (32 MiB), the filtered-log caches (128 MiB), and derived segments' decompressed blocks (16 MiB) and data blobs (32 MiB, ADR 0104). Each entry is charged what it keeps on the heap: its value, the `Arc` and map slot that hold it, and malloc's rounding, so the caches hold about this, within about 20%. The ancestry and skiplist caches are bounded by entries, about 178 MB together by default, and the origins of unstored trees about 22 MB more; they scale by the same factor. |
 | `--batch-frame-cache-bytes` / `LEEP_BATCH_FRAME_CACHE_BYTES` | 134217728 (128 MiB) | The zstd frames of blobs that `POST /v1/blobs/batch` answers packed (ADR 0148), so clones after the first are not compressed again; clones that start at the same moment may each compress. Least recently used first; an entry used in the last 5 minutes is never pushed out, so a tree that packs to more than this keeps the part it holds useful instead of each clone evicting what the next reads first. The limit of that rule: while one tree that fills the cache is cloned at least every 5 minutes, another tree gets no room, and `leep_batch_frame_cache_misses_total` keeps rising; raise this. A frame over an eighth of it is not kept. `0` turns it off. |
 | `--malloc-trim-bytes` / `LEEP_MALLOC_TRIM_BYTES` | 67108864 (64 MiB) | Linux with glibc: give freed memory back to the kernel once more than this is resident and not in use, looked at every 10 s. `0` leaves it to malloc. See [Malloc arenas](#malloc-arenas). |
 
@@ -2631,12 +2631,12 @@ in brackets shows each part.
 
 | Part | Bound | Default |
 |---|---|---|
-| Derived-data caches (`leep_derive_cache_bytes`) | `--derive-cache-bytes` | 468 MiB |
-| Ancestry and skiplist caches (`ancestry`, `new-skiplists`) | entries, scaled with `--derive-cache-bytes` | about 117 MB and 26 MB |
-| Origins of unstored trees (ADR 0069) | entries, scaled the same way | a few MB |
-| Blob cache (`leep_blob_cache_bytes`) | `--cache-bytes`, which bounds what it keeps alive: it holds copies, never slices of a batch upload's body (ADR 0134) | 256 MiB |
+| Derived-data caches (`leep_derive_cache_bytes`) | `--derive-cache-bytes`, which charges each entry its value, `Arc`, map slot and malloc's rounding (within about 20% of malloc's count) | 468 MiB |
+| Ancestry and skiplist caches (`ancestry`, `new-skiplists`) | entries, scaled with `--derive-cache-bytes`; about 290 bytes an ancestry entry and 800 a skiplist of 17 | about 152 MB and 26 MB |
+| Origins of unstored trees (ADR 0069; `unstored-tree-origins`) | entries, scaled the same way; about 130 bytes an origin and 74 a depth | about 22 MB |
+| Blob cache (`leep_blob_cache_bytes`) | `--cache-bytes`, which bounds what it keeps alive, about 300 bytes of bookkeeping a blob included: it holds copies, never slices of a batch upload's body (ADR 0134) | 256 MiB |
 | Batch frame cache (`leep_batch_frame_cache_bytes`) | `--batch-frame-cache-bytes`, entries' keys and slots included (ADR 0148); resident, it measured up to 1.35 times what it holds | 128 MiB (about 170 MB resident when full, worked out from that) |
-| Decoded pack objects (`leep_pack_cache_bytes`) | fixed | 64 MiB |
+| Decoded pack objects (`leep_pack_cache_bytes`) | fixed, bookkeeping included as for the blob cache | 64 MiB |
 | Land queues and the land fast path (ADR 0066), per ref with a land here | refs with a land in the 20 minutes before the server's last land; a server that stops landing keeps its last ones. Per ref 32,768 tips (a few MB), 2^20 paths and directories | about 4 KB a ref (100,000 refs measured 373 MiB), and about 60 to 90 B per path and directory the ref wrote |
 | Notices said to each session (ADR 0096) | sessions that heard one in the last 35 minutes, counted when notices were last looked for, never over 100,000 | about 0.6 KB a session with one or two notices |
 | Repack's walk, then its base objects | while a repack runs | the walk: tree nodes of heads whose trees are not stored (ADR 0069), up to 256 MiB as it counts them and about 1.25 times that in memory; then base objects, up to 256 MiB |
@@ -5003,6 +5003,14 @@ builds of 27 December 2026, still kept the land queue of every ref and up to
 been made since. A longer run than an hour, or a faster one than the
 workflow's, may therefore fail these limits: read `held_fit` and
 `rss_ceiling` in its report before changing one.
+
+The figures above were read while the byte-bounded caches counted their
+values only. Their entries' map slots, `Arc`s and malloc's rounding then
+showed as held: in a run of 20,000 lands of small changes, heap profiles put
+the blob, pack and path-history caches at 1.4 to 1.7 times their gauges,
+about 52 of the 73 MiB held grew between 10,000 and 20,000 lands. The caches
+charge that now, so a run reads less held and more in the caches; the limits
+were not changed.
 
 ### Reading the report
 

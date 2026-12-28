@@ -872,11 +872,6 @@ impl Part {
         self.nodes.is_empty()
     }
 
-    /// Bytes the part holds decoded, for caches.
-    pub fn size(&self) -> usize {
-        self.body.len() + 32 * self.table.len() + 16 * self.nodes.len()
-    }
-
     /// Node `idx`, as decoded: a patch still names its keyframe's entries by
     /// position. `None` if the part has no such node.
     pub fn node(&self, idx: u32) -> Option<Result<RawNode>> {

@@ -564,7 +564,7 @@ pub(crate) type HistoryRootCache = SizedCache<NodeRef, HISTORY_ROOT_CACHE_BYTES>
 /// 16 KB, so a few thousand.
 const HISTORY_PART_CACHE_BYTES: usize = 32 << 20;
 
-/// Bytes [`HistoryRootCache`] may hold, at 64 per root: about 65,000 roots.
+/// Bytes [`HistoryRootCache`] may hold, at 152 per root: about 27,000 roots.
 const HISTORY_ROOT_CACHE_BYTES: usize = 4 << 20;
 
 /// Nodes of staged packs by cache key, and the keys of each part's nodes by
@@ -615,9 +615,9 @@ const SEARCH_TREE_CACHE_BYTES: usize = 64 << 20;
 /// row is never stale.
 pub(crate) type SkipReadCache = SizedCache<Arc<[SkipEntry]>, SKIP_READ_CACHE_BYTES>;
 
-/// Bytes [`SkipReadCache`] may hold, counting a list at twice its 40 bytes
-/// per entry: about 30,000 lists of 14 entries, the main chain of a history
-/// that deep, or the hot stretch of a deeper one.
+/// Bytes [`SkipReadCache`] may hold: about 46,000 lists of 14 entries (728
+/// bytes each), the main chain of a history that deep, or the hot stretch
+/// of a deeper one.
 const SKIP_READ_CACHE_BYTES: usize = 32 << 20;
 
 /// Content-addressed values by hash, bounded like [`AncestryCache`] but by
@@ -641,16 +641,15 @@ struct SizedMaps<V> {
     old_bytes: usize,
 }
 
-/// Bytes the history row cache may hold, counting each node at about its
-/// decoded size (`history_pack::cache_size`). v3 counted rows at twice their
-/// encoded size under 64 MiB, which undercounted decoded rows by about 1.7x.
+/// Bytes the history row cache may hold. Like every [`SizedCache`], it
+/// charges each entry what it holds on the heap ([`cache_cost::charge`]).
 const HISTORY_CACHE_BYTES: usize = 96 << 20;
 
-/// Bytes the tree cache may hold, counted like [`HISTORY_CACHE_BYTES`].
+/// Bytes the tree cache may hold.
 const TREE_CACHE_BYTES: usize = 16 << 20;
 
-/// Bytes the decoded node cache may hold, counting a node at three times its
-/// encoding. With [`TREE_CACHE_BYTES`], the 32 MiB tree nodes always had.
+/// Bytes the decoded node cache may hold. With [`TREE_CACHE_BYTES`], the
+/// 32 MiB tree nodes always had.
 const NODE_CACHE_BYTES: usize = 16 << 20;
 
 impl<V: HeapSize, const BUDGET: usize> SizedCache<V, BUDGET> {
@@ -1174,7 +1173,7 @@ impl Repo {
     /// Bound this handle's derive caches by about `bytes` in total instead
     /// of [`DEFAULT_CACHE_BYTES`]: each byte-bounded cache gets its default
     /// share, and the ancestry and skiplist caches, bounded by entries
-    /// (on the order of 100 MB together at their defaults), scale by the
+    /// (about 180 MB together at their defaults), scale by the
     /// same factor.
     /// Call it before cloning: it replaces the caches, which clones share.
     pub fn with_cache_budget(mut self, bytes: usize) -> Self {
