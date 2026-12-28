@@ -2675,6 +2675,24 @@ the three take about 0.5 GB off the table; a long run with all three was not
 measured. 4 GB fits the defaults at the sizes above, with 1 GiB of uploads
 in progress.
 
+**1 GB is for a small store or a few agents at once.** One run each, with
+PostgreSQL outside the limit: 300,000 changesets of imported history, five
+minutes of reads to fill the caches, then agents that all land one change at
+the same moment.
+
+| Memory | Settings | Agents | Result |
+|---|---|---|---|
+| 1 GB | defaults | 3,000 | nothing landed; killed after 9 minutes |
+| 1 GB | the three caches above | 3,000 | all landed in 9.9 s, 764 MB at most |
+| 1 GB | the same, `--max-inflight-bytes 268435456` | 3,000 | all landed in 8.0 s, 696 MB at most |
+| 1 GB | the same | 20,000 | killed after 756 lands |
+| 2 GB | defaults | 3,000 | all landed in 10.3 s, 1.3 GB at most |
+| 2 GB | defaults | 20,000 | all landed in 90 s, 1.97 GB at most: nothing to spare |
+
+Without any history, 1 GB with the defaults landed 3,000 in about 8 s, and was
+killed in a crowd of 20,000 too, after 5,981 lands. None of these settings
+makes 1 GB safe for a store that keeps growing.
+
 Indexes do not shrink with a compaction or repack, which keep the same rows
 and objects. Only expiry and GC remove rows.
 
