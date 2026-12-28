@@ -81,7 +81,7 @@ pub fn cherry_pick(ctx: &mut Ctx, args: &CherryPickArgs) -> Result<i32> {
         return abort_pick(ctx, false, args.discard_unkept);
     }
     let key = load_key(&args.sign)?;
-    ctx.require_clean()?;
+    let st = ctx.status_for_operation()?;
     let base = base_of(ctx, "cherry-pick onto")?;
     let rev = ctx
         .remote()
@@ -139,6 +139,7 @@ pub fn cherry_pick(ctx: &mut Ctx, args: &CherryPickArgs) -> Result<i32> {
         base,
         resp,
         &key,
+        &st,
     )
 }
 
@@ -147,7 +148,7 @@ pub fn revert(ctx: &mut Ctx, args: &RevertArgs) -> Result<i32> {
         return abort_pick(ctx, true, args.discard_unkept);
     }
     let key = load_key(&args.sign)?;
-    ctx.require_clean()?;
+    let st = ctx.status_for_operation()?;
     let base = base_of(ctx, "revert in")?;
     let rev = ctx
         .remote()
@@ -230,6 +231,7 @@ pub fn revert(ctx: &mut Ctx, args: &RevertArgs) -> Result<i32> {
         base,
         resp,
         &key,
+        &st,
     )
 }
 
@@ -303,6 +305,7 @@ fn finish(
     base: ChangesetId,
     resp: RebaseResponse,
     key: &Option<AuthorKey>,
+    st: &crate::status::Status,
 ) -> Result<i32> {
     let verb = pick.verb();
     match resp {
@@ -311,14 +314,16 @@ fn finish(
                 Some(_) => Some(check_copy(ctx, pick, base, id)?),
                 None => None,
             };
+            let keep = overlay::keep_for_move(ctx, st, base, id, verb)?;
             let signed = sign(ctx, key, checked)?;
-            let stats = overlay::move_to(ctx, id)?;
+            overlay::say_kept(ctx, &keep, verb, false);
+            let stats = overlay::move_to_keeping(ctx, id, None, keep.clone(), Some(verb))?;
             if ctx.json {
                 print_json(&serde_json::json!({
                     "status": "picked", "operation": verb, "base": id, "previous": base,
                     "from": pick.from, "changeset": pick.temp,
                     "fast_forward": id == pick.from,
-                    "written": stats.written, "removed": stats.removed,
+                    "written": stats.written, "removed": stats.removed, "kept_aside": keep,
                     "signed": signed.is_some(),
                 }))?;
             } else {
@@ -355,8 +360,15 @@ fn finish(
                 added: added_paths(&plan),
                 wrote: None,
                 wrote_kinds: Default::default(),
+                kept_aside: Vec::new(),
                 temp: pick.temp,
             }));
+            let written = overlay::written_paths(&plan);
+            plan.keep = overlay::keep_aside(ctx, st, written.keys().map(String::as_str), verb)?;
+            if let Some(Pending::Pick(p)) = &mut plan.pending {
+                p.kept_aside = plan.keep.iter().cloned().collect();
+            }
+            overlay::say_kept(ctx, &plan.keep, verb, true);
             let stats = overlay::apply(ctx, &plan, None)?;
             // For a revert the other side is the inverse change.
             let other = pick.temp.unwrap_or(pick.from);
@@ -366,6 +378,7 @@ fn finish(
                     "from": pick.from, "changeset": pick.temp, "message": pick.message,
                     "written": stats.written, "removed": stats.removed,
                     "conflicts": plan.conflicts, "unmerged": plan.unmerged,
+                    "kept_aside": plan.keep,
                 });
                 add_followed(&mut v, &plan.followed);
                 print_answer(&v, exit::CONFLICT, &ctx.wc)?;
@@ -448,7 +461,15 @@ fn abort_pick(ctx: &mut Ctx, revert: bool, discard_unkept: bool) -> Result<i32> 
             if p.revert { "revert" } else { "cherry-pick" },
             if p.revert { "revert" } else { "cherry-pick" },
         ))),
-        None => Err(CliError::user(format!("no {what} is in progress"))),
+        // A clean one cut off while it wrote.
+        None => match ctx.wc.state.clean_cut_off() {
+            Some(op) if op == what => abort(ctx, what, discard_unkept),
+            Some(op) => Err(CliError::user(format!(
+                "no {what} is in progress; a {op} was cut off while writing"
+            ))
+            .with_hint(format!("`leep {op} --abort` puts its files back"))),
+            None => Err(CliError::user(format!("no {what} is in progress"))),
+        },
     }
 }
 

@@ -2681,22 +2681,13 @@ fn run_merge_rebase_revert_workflow(stores: &Stores, work: &Path) {
     assert_eq!(read(&a, "hunk2.txt"), numbered(&[(5, "line 5 B")]));
     assert!(client.ok(&a, &["status"]).contains("working copy clean"));
 
-    // ---- a dirty working copy refuses all four ----
+    // ---- a dirty working copy refuses a rebase; merge, cherry-pick and
+    // revert refuse only a change on a path they write (merge_keeps_edits
+    // in leep-cli) ----
     write(&a, "scratch.txt", "x\n");
-    for args in [
-        ["merge", "feature"],
-        ["rebase", "main"],
-        ["cherry-pick", "feature"],
-        ["revert", "@"],
-    ] {
-        let out = client.run(&a, &args);
-        assert_eq!(out.status.code(), Some(1), "{args:?}");
-        assert!(
-            stderr(&out).contains("uncommitted"),
-            "{args:?}: {}",
-            stderr(&out)
-        );
-    }
+    let out = client.run(&a, &["rebase", "main"]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(stderr(&out).contains("uncommitted"), "{}", stderr(&out));
     client.ok(&a, &["restore", "--force", "scratch.txt"]);
 
     // ---- rebase a two-commit stack onto an updated branch ----

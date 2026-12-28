@@ -276,6 +276,8 @@ pub fn run(ctx: &mut Ctx, args: &ApplyArgs) -> Result<i32> {
             sparse: None,
             land: None,
             followed: Vec::new(),
+            keep: Default::default(),
+            clean_op: None,
         };
         if args.check {
             overlay::check(ctx, &plan)?;

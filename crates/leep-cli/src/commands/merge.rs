@@ -71,12 +71,22 @@ pub fn run(ctx: &mut Ctx, args: &MergeArgs) -> Result<i32> {
         // A restack's stop is given up only by its own --abort.
         ctx.refuse_restacking()?;
         if ctx.wc.state.merge_in_progress.is_none() {
-            return Err(CliError::user("no merge is in progress"));
+            // A clean merge or fast-forward cut off while it wrote.
+            match ctx.wc.state.clean_cut_off() {
+                Some("merge") => {}
+                Some(other) => {
+                    return Err(CliError::user(format!(
+                        "no merge is in progress; a {other} was cut off while writing"
+                    ))
+                    .with_hint(format!("`leep {other} --abort` puts its files back")))
+                }
+                None => return Err(CliError::user("no merge is in progress")),
+            }
         }
         return abort(ctx, "merge", args.discard_unkept);
     }
     let key = load_key(&args.sign)?;
-    ctx.require_clean()?;
+    let st = ctx.status_for_operation()?;
     let base =
         ctx.wc.state.base.ok_or_else(|| {
             CliError::user("nothing to merge into: the working copy has no base yet")
@@ -101,11 +111,13 @@ pub fn run(ctx: &mut Ctx, args: &MergeArgs) -> Result<i32> {
         return Ok(0);
     }
     if fork == Some(base) && !args.no_ff {
-        let stats = overlay::move_to(ctx, other)?;
+        let keep = overlay::keep_for_move(ctx, &st, base, other, "merge")?;
+        overlay::say_kept(ctx, &keep, "merge", false);
+        let stats = overlay::move_to_keeping(ctx, other, None, keep.clone(), Some("merge"))?;
         if ctx.json {
             print_json(&serde_json::json!({
                 "status": "fast_forward", "base": other, "previous": base, "other": other,
-                "written": stats.written, "removed": stats.removed,
+                "written": stats.written, "removed": stats.removed, "kept_aside": keep,
             }))?;
         } else {
             outln!(
@@ -200,12 +212,14 @@ pub fn run(ctx: &mut Ctx, args: &MergeArgs) -> Result<i32> {
                 ),
                 None => None,
             };
+            let keep = overlay::keep_for_move(ctx, &st, base, id, "merge")?;
             let signed = sign(ctx, &key, checked)?;
-            let stats = overlay::move_to(ctx, id)?;
+            overlay::say_kept(ctx, &keep, "merge", false);
+            let stats = overlay::move_to_keeping(ctx, id, None, keep.clone(), Some("merge"))?;
             if ctx.json {
                 let mut v = serde_json::json!({
                     "status": "merged", "base": id, "previous": base, "other": other,
-                    "written": stats.written, "removed": stats.removed,
+                    "written": stats.written, "removed": stats.removed, "kept_aside": keep,
                     "signed": signed.is_some(),
                 });
                 say_reverted(&mut v);
@@ -243,13 +257,17 @@ pub fn run(ctx: &mut Ctx, args: &MergeArgs) -> Result<i32> {
                 &Labels::new("yours", format!("{} (merging)", short(other))),
                 overlay::Outside::Carry,
             )?;
+            let written = overlay::written_paths(&plan);
+            plan.keep = overlay::keep_aside(ctx, &st, written.keys().map(String::as_str), "merge")?;
             plan.pending = Some(Pending::Merge(MergeState {
                 other,
                 message: message.clone(),
                 added: added_paths(&plan),
                 wrote: None,
                 wrote_kinds: Default::default(),
+                kept_aside: plan.keep.iter().cloned().collect(),
             }));
+            overlay::say_kept(ctx, &plan.keep, "merge", true);
             let stats = overlay::apply(ctx, &plan, None)?;
             // Only while conflicts are left: a merge that followed them all
             // did not conflict for the user.
@@ -261,6 +279,7 @@ pub fn run(ctx: &mut Ctx, args: &MergeArgs) -> Result<i32> {
                     "status": "conflicts", "base": base, "other": other, "message": message,
                     "written": stats.written, "removed": stats.removed,
                     "conflicts": plan.conflicts, "unmerged": plan.unmerged,
+                    "kept_aside": plan.keep,
                 });
                 say_reverted(&mut v);
                 if not_counted.is_some() {

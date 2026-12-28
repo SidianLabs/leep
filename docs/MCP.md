@@ -463,8 +463,11 @@ holds in part. Only a refusal that a merge resolves sends the agent to
 `leep_merge`. Where the target holds part of the review ref as a squash,
 the answer also says what a merge risks: it merges against the older
 base, so it can bring back what the review ref's later commits undid of
-that part, and those files must be checked after it. The CLI's way on
-there, a copy of the commits onto a new ref, needs a working copy.
+that part, and those files must be checked after it. When only the
+files show it (a server without the squash rows, and a lower ref squashed
+after the target moved), the answer says that the target has the review
+ref's files as of a commit, and names no squash. The CLI's way on there,
+a copy of the commits onto a new ref, needs a working copy.
 
 `exact` is false by default, as in the CLI: when the target has moved
 since the review ref left it, the server rebases the squash, and the
