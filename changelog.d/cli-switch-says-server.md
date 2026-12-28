@@ -4,5 +4,6 @@
   and only that, on stderr and in the `--json` error, as a forced
   checkout was.
 - **Docs.** The roadmap item for a bounded conflict report from
-  `leep-mcp` is ticked: a report holds at most 128 KiB of file text and
-  1,000 named paths.
+  `leep-mcp` is ticked: the first conflict always comes with its text,
+  further ones with theirs while the report stays within 128 KiB as sent,
+  and at most 1,000 paths are named.
