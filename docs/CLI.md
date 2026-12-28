@@ -2108,8 +2108,20 @@ one of the branch's commits, as the command's own look found it. When the
 target has reverted that squash since, `leep land --squash` says so
 instead of that it holds it, and says what each way does: the restack
 leaves the squash's changes out, and `leep merge main` against the old
-base may keep them, so that the squash lands them again. Otherwise
-`leep land --squash` prints `leep merge main`, and says that a branch
+base may keep them, so that the squash lands them again. Without either,
+`leep land --squash` looks at the branch's eight oldest own commits, on a
+straight line of at most 64 commits, its tip included, down to where it
+left main; the tip itself is no candidate.
+For each, everything changed between where the branch left main and that
+commit is compared with main, not only what the one commit changed: when
+main has every such path as the commit has it, main holds the branch up
+to there. The newest such commit is named, and the restack comes first
+with `--after` it (`main has review/b's files as of ID`). That is a lower
+ref squashed after main had moved, on a server without the squash rows,
+whose squash has no tree of the branch's. A merge among the commits, a
+longer branch, or a failed or slow lookup finds nothing: this look takes
+at most five seconds in all.
+Otherwise `leep land --squash` prints `leep merge main`, and says that a branch
 started on a review ref that has landed since takes `leep restack --onto
 main --after ID` instead, ID being the last commit of that ref the branch
 holds: when A got commits after B started, main shows nothing of B.
