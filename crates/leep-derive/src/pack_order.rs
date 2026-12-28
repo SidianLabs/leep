@@ -19,16 +19,16 @@ use crate::Repo;
 const PAGE: usize = 1000;
 
 /// A cap on the derived nodes one [`pack_order_where`] walk keeps, counted
-/// like the node caches (three times their encoding); a hard one, checked
-/// before a tree's nodes are added. Without it they would scale only with
-/// the walked range (the nodes the derivations of the lazy trees it passes
-/// through build, each distinct node once, never all of history), but that
-/// range is unbounded for a full repack and up to `walk_limit` changesets
-/// otherwise. Past the cap the walk stops at every unstored tree it meets
-/// after, deriving none of them, as it did before it went through them,
-/// and says so in [`PackOrder::truncated`]; the repack still packs what it
-/// misses, whole.
-pub const MAX_WALK_UNSTORED_BYTES: usize = 256 << 20;
+/// as what it keeps, their encoding (decoded, the same nodes took over
+/// three times that). A hard one, checked before a tree's nodes are added.
+/// Without it they would scale only with the walked range (the nodes the
+/// derivations of the lazy trees it passes through build, each distinct
+/// node once, never all of history), but that range is unbounded for a
+/// full repack and up to `walk_limit` changesets otherwise. Past the cap
+/// the walk stops at every unstored tree it meets after, deriving none of
+/// them, as it did before it went through them, and says so in
+/// [`PackOrder::truncated`]; the repack still packs what it misses, whole.
+pub const MAX_WALK_UNSTORED_BYTES: usize = 86 << 20;
 
 #[derive(Debug, Default)]
 pub struct PackOrder {
@@ -334,12 +334,13 @@ struct Walk {
     /// Last object listed at each path: the base when the first parent has
     /// nothing there (a file deleted and re-added, or added on a side branch).
     last_at: HashMap<String, u32>,
-    /// Derived nodes of the unstored trees walked through, kept here and not
-    /// only in the bounded caches, which evict them under many lazy heads.
-    unstored: HashMap<Hash, Arc<TreeNode>>,
+    /// Derived nodes of the unstored trees walked through, encoded (what
+    /// [`Walk::view`] reads), kept here and not only in the bounded caches,
+    /// which evict them under many lazy heads.
+    unstored: HashMap<Hash, Bytes>,
     /// Bytes `unstored` holds, counted as [`MAX_WALK_UNSTORED_BYTES`] is,
     /// and the most it may.
-    unstored_bytes: usize,
+    unstored_bytes: Held,
     cap: usize,
     /// `unstored` reached `cap`: no tree is derived any more.
     capped: bool,
@@ -354,6 +355,24 @@ struct Walk {
     /// Per unstored node walked, its own base: a node based on it takes
     /// that instead, as no pack holds it.
     unstored_base: HashMap<u32, u32>,
+}
+
+/// Bytes of derived nodes a walk holds, in the gauge
+/// `leep_repack_walk_node_bytes` until the walk ends, however it ends.
+#[derive(Default)]
+struct Held(usize);
+
+impl Held {
+    fn add(&mut self, bytes: usize) {
+        self.0 += bytes;
+        metrics::gauge!("leep_repack_walk_node_bytes").increment(bytes as f64);
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        metrics::gauge!("leep_repack_walk_node_bytes").decrement(self.0 as f64);
+    }
 }
 
 impl Walk {
@@ -398,14 +417,16 @@ impl Walk {
             Ok(c) => c,
             Err(e) => return self.stop(|| format!("changeset {id}"), e),
         };
-        let added: usize = chain
-            .iter()
-            .filter(|(h, _)| !self.unstored.contains_key(*h))
-            .map(|(_, n)| 3 * n.encode().len())
-            .sum();
-        if self.unstored_bytes + added > self.cap {
+        // Encoded without spare room: a walk may keep them for minutes.
+        let new: Vec<(Hash, Bytes)> = chain
+            .into_iter()
+            .filter(|(h, _)| !self.unstored.contains_key(h))
+            .map(|(h, n)| (h, Bytes::from(n.encode().into_boxed_slice())))
+            .collect();
+        let added: usize = new.iter().map(|(_, b)| b.len()).sum();
+        if self.unstored_bytes.0 + added > self.cap {
             tracing::warn!(
-                bytes = self.unstored_bytes,
+                bytes = self.unstored_bytes.0,
                 cap = self.cap,
                 "the repack walk holds as many derived tree nodes as it may; it stops at \
                  unstored trees from here"
@@ -414,8 +435,8 @@ impl Walk {
             self.truncated = true;
             return false;
         }
-        self.unstored_bytes += added;
-        self.unstored.extend(chain);
+        self.unstored_bytes.add(added);
+        self.unstored.extend(new);
         true
     }
 
@@ -453,7 +474,7 @@ impl Walk {
     /// The node `tree` as a view: from the walk's derived nodes, else read.
     async fn view(&self, repo: &Repo, tree: Hash) -> Result<Arc<TreeView>> {
         match self.unstored.get(&tree) {
-            Some(n) => Ok(Arc::new(TreeView::parse(Bytes::from(n.encode()))?)),
+            Some(b) => Ok(Arc::new(TreeView::parse(b.clone())?)),
             None => repo.read_tree_view(tree).await,
         }
     }
@@ -1187,7 +1208,7 @@ mod tests {
         let TreeEntry::Dir { tree: d } = &root.entries["d"] else {
             unreachable!()
         };
-        let first = 3 * (root.encode().len() + r.read_tree(*d).await.unwrap().encode().len());
+        let first = root.encode().len() + r.read_tree(*d).await.unwrap().encode().len();
         let capped = walk_where(&r, &is_loose, &is_loose, usize::MAX, first)
             .await
             .unwrap();
@@ -1198,6 +1219,32 @@ mod tests {
             .await
             .unwrap();
         assert_eq!((under.changesets, under.truncated), (0, true));
+    }
+
+    /// What the walk keeps of a derived tree is each node's encoding, the
+    /// bytes its hash names, with no spare room behind it.
+    #[tokio::test]
+    async fn the_derived_nodes_are_kept_encoded() {
+        let r = lazy_repo();
+        let base = commit(&r, &[], &[("a", "1"), ("d/b", "1")]).await;
+        let m1 = create(&r, base, &[("d/b", "2")]).await;
+        let m2 = create(&r, m1, &[("a", "2")]).await;
+        let mut walk = Walk {
+            cap: usize::MAX,
+            ..Walk::default()
+        };
+        let root = r.root_tree(m2).await.unwrap();
+        assert!(walk.keep_unstored(&r, m2, root).await);
+        // Both roots, and the one new d/.
+        assert_eq!(walk.unstored.len(), 3);
+        let mut bytes = 0;
+        for (h, b) in std::mem::take(&mut walk.unstored) {
+            assert_eq!(TreeNode::decode(&b).unwrap().hash(), h);
+            bytes += b.len();
+            let kept = Vec::from(b);
+            assert_eq!(kept.capacity(), kept.len());
+        }
+        assert_eq!(walk.unstored_bytes.0, bytes);
     }
 
     /// The walk keeps the nodes it derives itself and leaves the shared

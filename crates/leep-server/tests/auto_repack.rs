@@ -22,6 +22,7 @@ use leep_server::background_repack::{
     ConsolidateOutcome, PackStore,
 };
 use leep_store::{FsBlobStore, ObjectBlobStore, PackWrites};
+use metrics_exporter_prometheus::PrometheusBuilder;
 
 const FILES: [&str; 3] = ["src/lib.rs", "src/deep/mod.rs", "README.md"];
 
@@ -576,6 +577,9 @@ async fn the_walk_stops_at_the_largest_pack() {
 /// versions each run stored whole against their bases in older packs.
 #[tokio::test]
 async fn the_walk_goes_through_trees_not_stored() {
+    // The tick runs on this test's one thread, so its gauges come here.
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let _local = metrics::set_default_local_recorder(&recorder);
     let dir = tempfile::tempdir().unwrap();
     let store = fs_store(dir.path());
     let meta = Arc::new(MemoryMetaStore::new());
@@ -608,6 +612,13 @@ async fn the_walk_goes_through_trees_not_stored() {
         walked >= 8 && gain > 0,
         "{r:?} walked {walked}, gain {gain}"
     );
+    // It held derived nodes, or the gauge would not be there, and gave
+    // back all it counted.
+    let text = recorder.handle().render();
+    let held = text
+        .lines()
+        .find_map(|l| l.strip_prefix("leep_repack_walk_node_bytes "));
+    assert_eq!(held, Some("0"), "{text}");
     bg.finish_all().await.unwrap();
     assert!(whole_frames(&store) < before, "{r:?}");
     assert_main_readable(
