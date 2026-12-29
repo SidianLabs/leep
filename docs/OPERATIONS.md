@@ -332,9 +332,9 @@ measured until the response head is ready, not until the body is streamed.
 | `leep_request_body_budget_bytes` | gauge | none | The `--max-inflight-bytes` budget, for ratios. |
 | `leep_request_body_refused_total` | counter | `reason` = `budget`, `principal`, `size`; `class` = `blob`, `blob-batch`, `json`, `submit` | Requests refused by the server-wide body limits: `budget` is a 503 because the budget was spent, `principal` a 429 because the token already holds its share of it, `size` a 413 over `--max-blob-bytes` (`class="blob"`), over the smaller of 8 MiB and `--max-blob-bytes` for a batch of blobs (`class="blob-batch"`, `POST /v1/blobs/upload`, ADR 0134), over `--max-json-body-bytes` (`class="json"`), or over the smallest of 1 MiB and both for a small change sent whole (`class="submit"`, `POST /v1/submit`, ADR 0150). All twelve series exist from startup. |
 | `leep_read_class_permits` | gauge | `class` = `search`, `land_check`, `blame`, `log_filtered` | Permits of an expensive read class (`--read-concurrency`, ADR 0060): how many such requests this server runs at once. Absent for a class that is `off`. |
-| `leep_read_class_in_flight` | gauge | `class` | Requests of the class holding a permit, until their response body has been sent or dropped. |
-| `leep_read_class_shed_total` | counter | `class` | Requests of the class refused at once with `503` `unavailable`, `Retry-After` and `Leep-Refused: read-class` because every permit was in use; for `blame`, also blames and line-log pages the memory budget refused (ADR 0065). They also count in `leep_http_requests_total` as 503; `LeepServerErrors` subtracts them. The series exist from startup for each limited class. |
-| `leep_read_class_admitted_total` | counter | `class` | Requests of the class that got a permit. With `leep_read_class_shed_total`, the share shed. |
+| `leep_read_class_in_flight` | gauge | `class` | Requests of the class holding a permit, until their response body has been sent or dropped. A search that waits for the indexer holds none meanwhile. |
+| `leep_read_class_shed_total` | counter | `class` | Requests of the class refused at once with `503` `unavailable`, `Retry-After` and `Leep-Refused: read-class` because every permit was in use; for `blame`, also blames and line-log pages the memory budget refused (ADR 0065); for `search`, also searches that waited for the indexer and found no permit after it. They also count in `leep_http_requests_total` as 503; `LeepServerErrors` subtracts them. The series exist from startup for each limited class. |
+| `leep_read_class_admitted_total` | counter | `class` | Requests of the class that got a permit. With `leep_read_class_shed_total`, the share shed. A search refused after its wait for the indexer counts in both: it was admitted before the wait. |
 | `leep_read_class_completed_total` | counter | `class` | Admitted requests answered 2xx, counted when the permit is released. Per permit, the class's throughput (`LeepReadsShedding`). |
 | `leep_land_admission_refused_total` | counter | `route` = `direct`, `forwarded` | Lands refused at once with `503` `unavailable`, `Retry-After` and `Leep-Refused: admission` because their ref's queue was at `--land-queue-batches` ([Land admission](#land-admission), ADR 0060). `forwarded`: the land came from another server, which relays the 503. Counted by the server that batches the ref; both series exist from startup. Not in `leep_land_total`. They also count in `leep_http_requests_total` as 503, a forwarded one on both servers; `LeepServerErrors` and `LeepLandErrors` subtract them. |
 | `leep_land_queue_batches` | gauge | none | The largest land queue, in batches, over the refs this server batches: the waiting lands over 64, rounded up, plus one while a batch is in flight (or two pipelined ones, one committing and the next replaying onto it, ADR 0072). A land waits about one batch time per batch. No ref label: the hottest queue is what matters. |
@@ -735,7 +735,14 @@ to 30 s searches were CPU queueing.
   rising `leep_read_class_shed_total` means that class's reads wait for
   cores or connections. A blame or path log also holds its permit while it
   waits for the indexer (`--index-wait`), so a lagging index shows as
-  blame and log shedding; fix the lag, not the class. On a
+  blame and log shedding; fix the lag, not the class. A search does not: it
+  gives its permit to other searches for the wait and takes the next one
+  that frees after it, ahead of new searches, whether or not the index has
+  caught up. If none frees within `--index-wait` again (or before the
+  request's time is up) it is refused as a full class refuses. Many clients
+  that send no `Leep-Indexing` header so queue behind each other after
+  their waits, and new searches are refused meanwhile: update the clients,
+  or lower `--index-waiters`. On a
   host whose lands are idle, raise the class; on a busy one, add query hosts
   (ADR 0058's split). A pool permit that waits shows as search latency, not
   as refusals; raise `--search-pool-permits` only with `--meta-pool-size`.
@@ -3397,7 +3404,8 @@ Use index leases instead (ADR 0058):
   cold tree does not first read the whole tree. Further behind, clients sending `Leep-Indexing:
   retry` (the CLI) get 503 with `Retry-After`, `stale-ok` (MCP) an older
   answer, and requests without the header wait up to `--index-wait` (10 s,
-  at most `--index-waiters` of them at once, 64), then scan `--legacy-scan-factor`
+  at most `--index-waiters` of them at once, 64; a search gives its
+  read-class permit to others while it waits), then scan `--legacy-scan-factor`
   (8) times the budgets, then get the 503. With no live lease for a group,
   queries derive inline (`leep_query_inline_derive_total`).
 - **Rollout.** Run `leep-server upgrade-index --yes` (it backfills

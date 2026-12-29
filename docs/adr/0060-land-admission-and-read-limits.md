@@ -1,5 +1,5 @@
 # 0060. Protect lands from expensive reads, and admit lands per ref
-Status: Accepted (section 1, `search` and `land_check` classes, section 2 and section 3; see "Implementation notes"); the `diff_large` class proposed. Amended 2026-10-23: `--land-queue-batches` defaults to 4 after E5c (section 2, "Default after E5c"). Amended by ADR 0068: the default bound is `--land-queue-seconds 5s`; `--land-queue-batches` replaces it when given. Amended by ADR 0074: the `blame` and `log_filtered` classes are built and on by default. Amended 2026-12-24 and 2026-12-25: section 3 is built and served ("Implementation notes", "Section 3")
+Status: Accepted (section 1, `search` and `land_check` classes, section 2 and section 3; see "Implementation notes"); the `diff_large` class proposed. Amended 2026-10-23: `--land-queue-batches` defaults to 4 after E5c (section 2, "Default after E5c"). Amended by ADR 0068: the default bound is `--land-queue-seconds 5s`; `--land-queue-batches` replaces it when given. Amended by ADR 0074: the `blame` and `log_filtered` classes are built and on by default. Amended 2026-12-24 and 2026-12-25: section 3 is built and served ("Implementation notes", "Section 3"). Amended 2026-12-29: a search without `Leep-Indexing` waits for the indexer without its permit (last section).
 Date: 2026-10-21
 
 ## Context
@@ -955,3 +955,46 @@ Against the amendment above alone, the last of 1,000 was in about 0.1 s later
 (four rounds are too few to be sure) and the last of 3,000 about 0.6 s later,
 with every agent in instead of up to 186 missing. A second token working at
 the same time was never refused.
+
+## Amendment of 2026-12-29: a search waits for the index without its permit
+
+A search without a `Leep-Indexing` header, from a client older than ADR
+0058, `curl` or a script, waits up to `--index-wait` for an index that is
+behind. It held its `search` permit all that time while it used no core.
+With half as many permits as cores, one or two such searches had every
+other search refused for up to 10 s, also those that could be answered at
+once from stored rows or an older changeset, and `--index-waiters` (64) was
+never reached.
+
+- Such a search gives its permit back for the wait
+  (`leep_derive::indexing::SearchPlace`) and takes one again before it goes
+  on: to answer, or to scan with the larger budgets.
+- To take one it waits for the next permit that frees, ahead of new
+  searches, which only try. This is the one place where a request queues
+  for a class. It forms after the waits, also when the index did not catch
+  up, since the scan with the larger budgets needs a permit too; while it
+  lasts, new searches are refused. The wait is at most `--index-wait` again
+  and ends a second before the request's time is up, and the request keeps
+  its waiter's place meanwhile, so at most `--index-waiters` queue.
+  Refusing it at once instead would throw away a wait the class itself had
+  let in.
+- Without a permit by then it is refused as by a full class: `503`
+  `unavailable`, `Retry-After`, `Leep-Refused: read-class`, counted in
+  `leep_read_class_shed_total`.
+- The wait counts neither in `leep_read_class_in_flight` nor in the time
+  that `Retry-After` is worked out from. A search refused after its wait
+  leaves no time there at all: a few milliseconds would pull the median
+  down and call clients back too early.
+- A blame or a filtered log still holds its permit while it waits (ADR
+  0074).
+
+**Tests.** `crates/leep-server/tests/indexing.rs`:
+`a_search_that_waits_for_the_index_leaves_its_place_to_others`,
+`a_search_takes_the_next_place_that_frees_after_its_wait`,
+`a_search_holds_its_place_after_its_wait`,
+`searches_that_queue_for_a_place_count_as_index_waiters`,
+`a_search_stops_queueing_before_its_request_times_out`,
+`a_search_without_a_place_after_its_wait_is_refused` and
+`a_search_cancelled_in_its_wait_gives_back_no_place_twice`; in
+`crates/leep-server/src/read_limits.rs`
+`a_wait_without_the_permit_is_not_recorded`.
