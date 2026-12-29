@@ -485,7 +485,56 @@ pub(crate) struct ContentLive {
     /// Retention is off: every row is kept, so every row is live (`order`
     /// still numbers the current heads' content).
     pub all: bool,
-    order: HashMap<Hash, u32>,
+    order: Places,
+}
+
+/// Keys with a number each, 36 bytes a key and no room to grow: a table
+/// that doubles holds 42 to 85. Sorted by key; keys are hashes, so their
+/// leading bits, a slot for about four keys, say where to look. Made whole
+/// at the end of a walk and never added to: what lands later waits for the
+/// next walk.
+#[derive(Debug, Default)]
+struct Places {
+    keys: Vec<(Hash, u32)>,
+    /// `starts[p]`: the first key whose leading bits are `p` or more; one
+    /// more entry than prefixes.
+    starts: Vec<u32>,
+    bits: u32,
+}
+
+impl Places {
+    fn of(map: HashMap<Hash, u32>) -> Self {
+        let mut keys: Vec<(Hash, u32)> = map.into_iter().collect();
+        keys.sort_unstable();
+        let bits = (keys.len() / 4).max(1).ilog2();
+        let mut starts = vec![0u32; (1 << bits) + 1];
+        for (k, _) in &keys {
+            starts[Self::prefix(k, bits) + 1] += 1;
+        }
+        for i in 1..starts.len() {
+            starts[i] += starts[i - 1];
+        }
+        Places { keys, starts, bits }
+    }
+
+    fn prefix(k: &Hash, bits: u32) -> usize {
+        let b: [u8; 4] = k.as_bytes()[..4].try_into().expect("4 bytes");
+        (u64::from(u32::from_be_bytes(b)) >> (32 - bits)) as usize
+    }
+
+    fn get(&self, k: &Hash) -> Option<u32> {
+        if self.keys.is_empty() {
+            return None;
+        }
+        let p = Self::prefix(k, self.bits);
+        let part = &self.keys[self.starts[p] as usize..self.starts[p + 1] as usize];
+        let i = part.binary_search_by(|(x, _)| x.cmp(k)).ok()?;
+        Some(part[i].1)
+    }
+
+    fn memory(&self) -> usize {
+        self.keys.capacity() * std::mem::size_of::<(Hash, u32)>() + self.starts.capacity() * 4
+    }
 }
 
 #[cfg(test)]
@@ -495,30 +544,30 @@ impl ContentLive {
         ContentLive {
             seq: None,
             all: false,
-            order: keys.into_iter().zip(0..).collect(),
+            order: Places::of(keys.into_iter().zip(0..).collect()),
         }
     }
 
     /// How many trees and files the pass found live.
     pub(crate) fn live_count(&self) -> usize {
-        self.order.len()
+        self.order.keys.len()
     }
 }
 
 impl ContentLive {
     /// Whether retention keeps `key`'s row.
     pub fn live(&self, key: &Hash) -> bool {
-        self.all || self.order.contains_key(key)
+        self.all || self.order.get(key).is_some()
     }
 
     /// About the bytes it holds.
     pub fn memory(&self) -> usize {
-        self.order.capacity() * (std::mem::size_of::<(Hash, u32)>() + 1)
+        self.order.memory()
     }
 
     /// `key`'s place in the walk, if a head holds it.
     pub fn order(&self, key: &Hash) -> Option<u32> {
-        self.order.get(key).copied()
+        self.order.get(key)
     }
 }
 
@@ -581,7 +630,10 @@ impl Repo {
             }
         }
         drop(nodes);
-        order.shrink_to_fit();
+        // A sort of up to millions of keys: off the async workers.
+        let order = tokio::task::spawn_blocking(move || Places::of(order))
+            .await
+            .map_err(|e| Error::Other(format!("sorting the live content: {e}")))?;
         Ok(ContentLive { seq, all, order })
     }
 
@@ -1504,5 +1556,37 @@ impl Repo {
             .filter(|(_, p)| !p)
             .map(|(f, _)| f)
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod places_tests {
+    use super::*;
+
+    /// A live set's sorted keys answer as the map they came from: every key
+    /// its number, no other key one, also when many share leading bits.
+    #[test]
+    fn places_answer_as_the_map_they_came_from() {
+        let hash = |i: u32| Hash::of_blob(&i.to_le_bytes());
+        let alike = |i: u32| -> Hash {
+            let hex = format!("{}{i:08x}", "07".repeat(28));
+            hex.parse().unwrap()
+        };
+        for n in [0u32, 1, 3, 4, 9, 1000, 20_000] {
+            let map: HashMap<Hash, u32> = (0..n)
+                .map(|i| (hash(i), i))
+                .chain((0..n / 10).map(|i| (alike(i), n + i)))
+                .collect();
+            let places = Places::of(map.clone());
+            assert_eq!(places.keys.len(), map.len());
+            for (k, at) in &map {
+                assert_eq!(places.get(k), Some(*at));
+            }
+            for i in n..n + 500 {
+                assert_eq!(places.get(&hash(i)), None);
+                assert_eq!(places.get(&alike(i)), None);
+            }
+            assert!(places.memory() <= map.len() * 40 + 256, "{n}");
+        }
     }
 }

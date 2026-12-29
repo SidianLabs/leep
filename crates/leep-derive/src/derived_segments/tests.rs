@@ -2620,3 +2620,72 @@ async fn a_mark_during_an_apply_longer_than_the_refresh_stays_out() {
         "the segment marked during the apply stays out"
     );
 }
+
+/// A handle sharing another's segment indexes holds no copy of them, and a
+/// manifest either applies serves both; what it reads from the segments
+/// goes to caches of its own.
+#[tokio::test]
+async fn a_handle_sharing_indexes_keeps_its_reads_apart() {
+    use codec::{COL_GENERATION, FAMILY_CHANGESET_V2};
+    let blobs = Arc::new(MemoryBlobStore::new());
+    let segments = Segments::new(blobs.clone());
+    let view = segments.family(FAMILY_CHANGESET_V2).clone();
+    let a = put_segment(&*blobs, &[1, 2], 1).await;
+    let b = put_segment(&*blobs, &[3], 2).await;
+    let c = put_segment(&*blobs, &[4], 3).await;
+    view.apply(Some(v2_manifest(1, vec![a]))).await.unwrap();
+    let other = segments.sharing_indexes(blobs.clone());
+    let walk = other.family(FAMILY_CHANGESET_V2).clone();
+    assert!(!walk.stale(), "the manifest `view` read is in use");
+    assert!(Arc::ptr_eq(&view.segments()[0], &walk.segments()[0]));
+
+    let held = |s: &Segments| s.cache_usage().iter().map(|u| u.bytes).sum::<usize>();
+    let found = walk.lookup(&h(1), COL_GENERATION).await.unwrap();
+    assert!(matches!(found, view::Found::Yes(_)), "{found:?}");
+    assert!(held(&other) > 0);
+    assert_eq!(held(&segments), 0, "nothing went into the other's caches");
+
+    walk.apply(Some(v2_manifest(2, vec![a, b]))).await.unwrap();
+    assert!(view.holds(&h(3), COL_GENERATION));
+    view.apply(Some(v2_manifest(3, vec![a, b, c])))
+        .await
+        .unwrap();
+    assert!(walk.holds(&h(4), COL_GENERATION));
+}
+
+/// The same through a [`Repo`], as the background repack's walk reads: on
+/// a store whose rows were sealed and retired it reads every value, and
+/// not one index blob.
+#[tokio::test]
+async fn a_repo_with_anothers_indexes_reads_no_index_blob() {
+    let r = repo();
+    let ids = build(&r, None).await;
+    let want = values(&r, &ids).await;
+    let hook = feature_hook(Arc::default());
+    let mut st = CompactState::default();
+    let small = CompactOptions::small(Mode::Retire);
+    settle(&r, &small, &mut st, Some(&hook)).await;
+    let server = fresh(&r);
+    assert_eq!(values(&server, &ids).await, want);
+    warm(&server).await.unwrap();
+    let indexes: std::collections::HashSet<Hash> = server
+        .segments()
+        .views()
+        .flat_map(|v| v.segments())
+        .map(|l| l.r.index)
+        .collect();
+    assert!(!indexes.is_empty());
+
+    let blobs = Arc::new(Flaky {
+        inner: r.blobs().clone(),
+        failing: Mutex::new(indexes),
+    });
+    let walk = Repo::new(blobs, r.meta().clone()).with_segment_indexes_of(&server);
+    for kind in V2_KINDS {
+        let keys: Vec<Hash> = ids.iter().map(|i| i.0).collect();
+        let got = walk.meta().get_derived_many(kind, &keys).await.unwrap();
+        let from = fresh(&r).meta().get_derived_many(kind, &keys).await;
+        assert_eq!(got, from.unwrap(), "{kind}");
+        assert!(got.iter().any(Option::is_some), "{kind}");
+    }
+}
