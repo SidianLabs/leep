@@ -157,6 +157,7 @@ async fn rate_limit_answers_429_with_retry_after_and_a_json_body() {
     assert_eq!(limited.status, StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(limited.retry_after.as_deref(), Some("1"));
     assert_eq!(limited.code().as_deref(), Some("rate_limited"));
+    assert_eq!(limited.refused, None, "only the body budget's says so");
     assert!(limited.json().request_id.is_some());
     assert!(
         limited.error().contains("rate limit"),
@@ -500,6 +501,7 @@ async fn concurrency_limit_answers_429_while_a_request_is_in_flight() {
     let busy = get(&r.app, A).await;
     assert_eq!(busy.status, StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(busy.retry_after.as_deref(), Some("1"));
+    assert_eq!(busy.refused, None, "only the body budget's says so");
     assert!(busy.error().contains("concurrent"), "{}", busy.error());
     // The limit is per token, and covers reads and writes together.
     assert_eq!(get(&r.app, B).await.status, StatusCode::OK);
@@ -1060,6 +1062,8 @@ async fn one_token_cannot_hold_more_than_its_share_of_the_budget() {
     assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(r.code().as_deref(), Some("rate_limited"));
     assert_eq!(r.retry_after.as_deref(), Some("1"));
+    // Refused before the handler, and says so.
+    assert_eq!(r.refused.as_deref(), Some("body-budget"));
     assert!(r.error().contains("this token"), "{}", r.error());
     // The budget is far from spent, so another token is unaffected, and `a`
     // can still send what fits its share.
@@ -1079,6 +1083,52 @@ async fn one_token_cannot_hold_more_than_its_share_of_the_budget() {
         send(&app, put_declared(A, &forty)).await.status,
         StatusCode::NO_CONTENT
     );
+}
+
+/// A thousand agents on one token that ask again and again for room in its
+/// share: another token never waits, and each of them is served in the end.
+#[tokio::test]
+async fn a_crowd_waiting_on_one_token_does_not_hold_up_another() {
+    let app = budget_rig_with(leep_server::limits::BodyLimits {
+        max_blob_bytes: 64 * KIB,
+        max_json_bytes: 8 * KIB,
+        max_inflight_bytes: 400 * KIB,
+    });
+    let (tx, body) = held_body();
+    let held = spawn_request(&app, request(Method::PUT, &blob_uri(b"slow"), A, body));
+    let refusals = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let crowd: Vec<_> = (0..1000)
+        .map(|i| {
+            let (app, refusals) = (app.clone(), refusals.clone());
+            tokio::spawn(async move {
+                // Over the 100 KiB share while the 64 KiB are held.
+                let data = vec![(i % 251) as u8; 40 * KIB];
+                loop {
+                    let r = send(&app, put_declared(A, &data)).await;
+                    if r.status == StatusCode::NO_CONTENT {
+                        return;
+                    }
+                    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS);
+                    assert_eq!(r.refused.as_deref(), Some("body-budget"));
+                    refusals.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+        })
+        .collect();
+    while refusals.load(std::sync::atomic::Ordering::Relaxed) < 1000 {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    for i in 0..50u8 {
+        let r = send(&app, put_declared(B, &vec![i; 40 * KIB])).await;
+        assert_eq!(r.status, StatusCode::NO_CONTENT);
+    }
+    assert!(crowd.iter().all(|c| !c.is_finished()));
+    drop(tx);
+    held.await.unwrap();
+    for c in crowd {
+        c.await.unwrap();
+    }
 }
 
 #[test]

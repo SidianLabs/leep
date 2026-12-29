@@ -2485,11 +2485,15 @@ new response header `Leep-Refused: <reason>`.
   work, so it may be sent again unchanged, even a request that is not
   idempotent. Only a Leep server sets it, and only on such a refusal; a
   `503` without it, which a proxy or balancer may also send, promises
-  nothing.
+  nothing. Since 2026-12-28 it is also on one `429`, that of a token past
+  its share of the body budget (a quarter of it, or the largest body the
+  server takes if that is more); other `429`s are rate and concurrency limits
+  and never have it.
 - Values: `read-class` (an expensive read whose class is full),
   `admission` (a land refused because its ref's queue is full, see
   [Land admission](#land-admission-additive-header-value-adr-0060)) and
-  `body-budget` (the in-flight body budget's `503`, `--max-inflight-bytes`)
+  `body-budget` (the in-flight body budget's `503`, `--max-inflight-bytes`,
+  and the `429` of a token past its share of it)
   and `note-lock` (a note write or report that waited 2 s for another of
   the same principal, or for the note's row held by another write, ADR
   0098) and `events` (a waiting `GET /v1/events`
@@ -2509,7 +2513,8 @@ new response header `Leep-Refused: <reason>`.
   route is sent again until its next wait would pass 300 s in all, as a
   refused land is; not an event read, a read with a short limit of its own, or
   one that only adds a hint. Older clients report the `503` as a server
-  error, whose message says to retry.
+  error, whose message says to retry, and ignore the header on a
+  `429`.
 
 ## Rebase onto (new endpoint, ADR 0062)
 

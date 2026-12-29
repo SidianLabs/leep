@@ -74,8 +74,13 @@ up to 5 minutes per request (about 30 seconds for a search refused because too
 many run). That does nothing twice: such a refusal says that nothing was
 started, a file is stored under the hash of its contents, so the same file
 sent again is the file that is already there, and a land carries an id the
-server knows it by. A request that a token's own limits refuse (`429`) is sent
-again only if it reads.
+server knows it by. A request over a token's rate or concurrency limit (`429`)
+is sent again only if it reads.
+
+Agents that share one token also share that token's part of the server's room
+for requests, a quarter of it by default. Past it `leep` waits in the same way, but an older `leep` does not:
+there `leep commit` can fail with a `429`. Update it on such a fleet, or give
+each agent a token of its own.
 
 ## Layout
 

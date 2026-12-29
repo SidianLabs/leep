@@ -357,8 +357,8 @@ impl CliError {
         self
     }
 
-    /// For a `503` the server refused before doing any work: the limit it
-    /// names in `Leep-Refused` (ADR 0060). Sending the request again is
+    /// For a `503` or `429` the server refused before doing any work: the
+    /// limit it names in `Leep-Refused` (ADR 0060). Sending the request again is
     /// safe; the error's `retry_after_ms` says when.
     pub fn refused(&self) -> Option<&str> {
         self.origin.as_ref()?.refused.as_deref()
