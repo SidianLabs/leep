@@ -5722,6 +5722,190 @@ holds exactly one changeset per squash that landed.
   Postgres ones, within the bounded caches described in "Server memory"
   above.
 
+## Allocators tried
+
+Two problems led here. Some benchmark runs are bimodal: about one run in
+three to six serves half the pages a second, with the server's CPUs idle and
+no steal. And in a long soak the land p99 climbs with the hours while
+`malloc_trim` calls grow longer. This section records what was measured for
+each allocator and why mimalloc was not taken, so nobody tries it again
+without these figures. Each figure is from a single run unless it says
+otherwise.
+
+**The box.** A shared 8-vCPU Xeon at 2.6 GHz with 7.8 GiB, Linux 6.1,
+Debian 12, glibc 2.36, transparent huge pages `madvise`, PostgreSQL 16.16 on
+loopback.
+
+**Builds.** `main` is Leep `main` 1102b86ac9e0 (git tree c8a546b4), release,
+with its default two glibc arenas (`limit_malloc_arenas`). `mimalloc` is the
+same tree with the crate `mimalloc` 3.7.3 (MIT; C library mimalloc 3.x) as
+`#[global_allocator]` in `leep-server`, built with default features, and the
+memory upkeep calling `mi_collect(true)` where it calls `malloc_trim(0)`. That
+build was never on a ref.
+
+**Soaks.** `leep-soak --duration 50m --seed N` (50 agents and 2 CLI agents,
+think time 6 s, a GC every 1,000 s and a derive pass every 375 s, server
+`--request-timeout 8s`, Postgres), one run at a time with nothing else
+running. "Over bounds" is the soak's own measure: resident memory less the
+derive caches' limits, the capped segment indexes and 160 MiB (blob cache,
+pack cache, trim pace); the soak fails a run above 384 MiB at the end.
+"Median / highest" are over the last ten minutes (59 samples). "In use" and
+"RSS" are the medians of the server's `leep_malloc_bytes{state="used"}` and
+its resident size over the last ten minutes, scraped every 10 s.
+
+| Build | Over bounds at the end | Median / highest | Samples over 384 | In use | RSS | Land p99 | Per-minute p99, median by ten minutes |
+|---|---|---|---|---|---|---|---|
+| main, seed 2 | 378 MiB | 316 / 424 | 3 | 354 MiB | 609 MiB | 47.9 ms | 32, 42, 44, 52, 52 |
+| main, seed 11 | 324 MiB | 305 / 386 | 1 | 338 MiB | 571 MiB | 57.9 ms | 32, 42, 51, 56, 70 |
+| mimalloc, seed 2 | 755 MiB | 740 / 783 | 59 | 381 MiB | 1,016 MiB | 32.8 ms | 30, 34, 35, 32, 32 |
+| mimalloc, `MIMALLOC_ALLOW_THP=0`, seed 2 | 579 MiB | 506 / 586 | 59 | 378 MiB | 791 MiB | 40.1 ms | 26, 35, 42, 40, 38 |
+
+What is in use is about the same in all four. What differs is what each
+allocator keeps resident beyond it: about 250 MiB for glibc, 410 for
+mimalloc without huge pages, 635 with them. mimalloc kept the land p99 flat
+for 50 minutes, but that is not enough to pass the memory limit. On main,
+`malloc_trim` took 4, 15, 16, 27 and 27 ms a call by ten minutes (seed 11),
+running 1, 16, 34, 54 and 58 times, which follows the climb in p99.
+
+Why mimalloc holds more:
+
+- mimalloc 3.x calls `madvise(MADV_HUGEPAGE)` on its arenas and then purges
+  only whole 2 MiB pages, so as not to split them (`allow_thp`, default 2 on
+  Linux). 600 of the 1,016 MiB resident were transparent huge pages
+  (`AnonHugePages`). glibc asks for none, so with THP set to `madvise` it
+  gets none. The crate's `no_thp` feature, or `MIMALLOC_ALLOW_THP=0` at run
+  time, turns this off; it saved 225 MiB and was still 190 MiB over main.
+- `mi_collect(true)` collects the calling thread's pages and purges the
+  arenas. Free pages held by other threads, here the async workers, wait
+  until those threads collect for themselves. The upkeep's trim therefore
+  gave little back (0.4 to 13 ms a call, 4 to 8 calls per ten minutes), and
+  its pacing, which waits for 64 MiB more to be free than the last trim
+  left, then seldom fired. There is no call that collects every thread.
+
+**Page runs.** A fresh server pinned to CPUs 0-1 pages a 200,000-path
+tree 10,000 entries at a time with 16 clients, the client on other CPUs; a
+run below 110 pages a second is slow (the slow ones served 68 to 84, the
+others 130 to 190). Builds: Leep `main` a7c76d35, as is and with
+tikv-jemallocator 0.6.1 (jemalloc 5.3.0) or mimalloc 0.1.52 (C mimalloc 2.x,
+not the 3.x of the soaks) as `#[global_allocator]` in `leep-server`, default
+features; `MALLOC_ARENA_MAX` set where named. A store copied from one
+template, 15 s per run, 20 runs each:
+
+| Setup | Slow runs | Pages a second, other runs |
+|---|---|---|
+| glibc, two arenas (main) | 1 | 135 |
+| glibc, `MALLOC_ARENA_MAX=2` | 4 | 133 |
+| glibc, `MALLOC_ARENA_MAX=8` | 0 | 138 |
+| glibc, `MALLOC_ARENA_MAX=64` | 0 | 137 |
+| jemalloc | 0 | 156 |
+| mimalloc 2.x | 0 | 150 |
+
+A store built by the server under test, 30 s per run, 10 runs each:
+
+| Setup | Slow runs | Pages a second, other runs | Peak RSS, median / highest |
+|---|---|---|---|
+| glibc, two arenas (main) | 3 | 145 | 307 / 318 MiB |
+| glibc, `MALLOC_ARENA_MAX=64` | 0 | 150 | 442 / 467 MiB |
+| jemalloc | 0 | 171 | 357 / 399 MiB |
+| mimalloc 2.x | 0 | 169 | 321 / 362 MiB |
+
+**Why two glibc arenas give slow runs.** In glibc 2.36 a thread gets its
+arena at its first `malloc` (`malloc/arena.c`, `arena_get2`). It takes one
+from the free list if an exited thread left one there, or else a new arena
+while fewer than the limit exist. Otherwise `reused_arena` walks the ring
+from a static `next_to_use` and takes the first arena whose lock it gets
+with a `trylock`. The thread keeps that arena for life; only a failed
+allocation moves it. A tokio worker allocates in `rt.enter()`, before
+`on_thread_start` runs. The thread that builds the runtime (our `main`
+thread, which created arena 2) is still allocating while the workers pick.
+The second worker then finds arena 2 locked and takes the first worker's
+arena, and the two workers wait on one lock for the whole run. The wait
+below builds the runtime on the process's own thread, which holds the main
+arena, and lets it allocate nothing until every worker has started (up to
+1 s), so the first workers take new arenas and the last the main arena.
+
+**More arenas.** The same page runs on today's builds: Leep `main`
+1102b86ac9e0, and "wait", which is that tree with the server building
+its runtime on the process's own thread and waiting up to 1 s for the
+workers to start (`review/server-arena-spread`). The server ran on the CPUs
+named, 15 s per run, with the setups in turns:
+
+| CPUs | Setup | Runs | Below 110 | Mean | Other runs | Range | Server CPU idle |
+|---|---|---|---|---|---|---|---|
+| 2 | main, two arenas | 20 | 3 | 151 | 164 | 69 to 188 | 2.8 of 30 s |
+| 2 | wait, two arenas | 20 | 0 | 161 | 161 | 140 to 179 | 2.1 of 30 s |
+| 4 | main, two arenas | 20 | 14 | 104 | 117 | 83 to 124 | 13.2 of 60 s |
+| 4 | wait, two arenas | 20 | 11 | 112 | 124 | 92 to 138 | 13.0 of 60 s |
+| 4 | main, `MALLOC_ARENA_MAX=4` | 10 | 0 | 168 | 168 | 155 to 193 | 8.8 of 60 s |
+| 4 | wait, `MALLOC_ARENA_MAX=4` | 10 | 0 | 232 | 232 | 205 to 259 | 5.7 of 60 s |
+
+An earlier grid of 20 runs each on 2 CPUs gave main 7 slow runs and an
+earlier form of the wait none, so main had 10 slow starts in 40.
+
+On 4 CPUs the runs are not bimodal: every run is slow, because four workers
+on two arenas share them however they are spread. Four arenas served half
+as much again, and with the wait, which gives each of the four workers an
+arena of its own, more than twice as much as main's default (232 against
+104 pages a second). The wait has not been soaked with four arenas. Memory
+decides, though. 50-minute soaks of `main`
+1102b86ac9e0 with `MALLOC_ARENA_MAX` in the server's environment, the
+server unpinned on the 8-CPU box (8 runtime workers), otherwise as above:
+
+| Arenas | Seed | At the end | Median / highest | Samples over 384 | In use / RSS | Peak RSS | Land p99 | Per-minute p99, first / last ten minutes | `malloc_trim`, last ten minutes |
+|---|---|---|---|---|---|---|---|---|---|
+| 2 | 2 | 378 | 316 / 424 | 3 | 354 / 609 MiB | 725 MiB | 47.9 ms | 32 / 52 ms | 20 ms |
+| 4 | 2 | **396** | 322 / 569 | 21 | 348 / 592 MiB | 845 MiB | 55.2 ms | 35 / 62 ms | 54 ms |
+| 8 | 2 | 373 | 354 / 447 | 7 | 357 / 637 MiB | 835 MiB | 42.7 ms | 30 / 47 ms | 52 ms |
+| 2 | 11 | 324 | 305 / 386 | 1 | 338 / 571 MiB | 718 MiB | 57.9 ms | 32 / 70 ms | 27 ms |
+| 4 | 11 | 335 | 311 / 399 | 3 | 343 / 563 MiB | 735 MiB | 49.5 ms | 34 / 52 ms | 36 ms |
+| 8 | 11 | **437** | 385 / 646 | 30 | 344 / 660 MiB | 919 MiB | 44.0 ms | 32 / 50 ms | 72 ms |
+
+Of the four soaks with more arenas, two ended over the limit (bold).
+Eight arenas gave a lower land p99 with both seeds, four only with seed 11.
+Each arena keeps its own free memory, and `malloc_trim` has more to walk:
+a call in the last ten minutes took 1.3 to 2.7 times as long as on main.
+With four arenas and seed 2, the highest over bounds was 145 MiB above
+main's (569 against 424 MiB) and the peak resident size 120 MiB above;
+with eight and seed 11, 260 and 201 MiB above. Each row is a single run,
+and main's own margin is small: with seed 2 it ended 6 MiB under the limit.
+
+`MALLOC_ARENA_MAX=4` is worth setting for a server on a host with 4 or
+more CPUs that mostly serves reads (pages of files, blame, search), where
+it served half as many pages again in these runs, and that has memory to
+spare. What it costs: of its two soaks, one ended over the limit, and that
+one's highest over bounds was 145 MiB above main's. It is not the default.
+
+The wait with the default two arenas, soaked like main (a release build of
+the wait on 1102b86ac9e0, single runs):
+
+| Build | Seed | At the end | Median / highest | Samples over 384 | In use / RSS | Peak RSS | Land p99 | Per-minute p99, first / last ten minutes | `malloc_trim`, last ten minutes |
+|---|---|---|---|---|---|---|---|---|---|
+| main | 2 | 378 | 316 / 424 | 3 | 354 / 609 MiB | 725 MiB | 47.9 ms | 32 / 52 ms | 20 ms |
+| wait | 2 | 330 | 304 / 369 | 0 | 343 / 573 MiB | 676 MiB | 57.9 ms | 41 / 59 ms | 19 ms |
+| main | 11 | 324 | 305 / 386 | 1 | 338 / 571 MiB | 718 MiB | 57.9 ms | 32 / 70 ms | 27 ms |
+| wait | 11 | 319 | 299 / 373 | 0 | 351 / 576 MiB | 790 MiB | 52.4 ms | 31 / 61 ms | 21 ms |
+
+Both passed. The land p99 was 10 ms higher than main's with seed 2 and
+5.5 ms lower with seed 11. Each is a single run, and no seed was run
+twice, so how much one seed varies is not known.
+
+**A fixed mmap threshold.** glibc raises its mmap threshold as mapped
+chunks are freed, up to 32 MiB, and its trim threshold with it, so big
+buffers come to live in the arenas. `GLIBC_TUNABLES=glibc.malloc.mmap_threshold=N`
+fixes it (and turns the raising off). The 2-CPU page runs above, Leep
+`main` 1102b86ac9e0, 10 runs each:
+
+| Setup | Slow runs | Mean | Other runs |
+|---|---|---|---|
+| main | 2 | 158 | 177 |
+| threshold 1 MiB | 1 | 158 | 167 |
+| threshold 4 MiB | 1 | 159 | 169 |
+
+It does not stop the slow runs, which come from the arena a worker picks,
+and the other runs were about 5% slower. It was not soaked.
+
+**Not tried yet.** jemalloc in a soak.
+
 ## Analysis
 
 Principle 5 (cost scales with the change, not the repository) holds for the
