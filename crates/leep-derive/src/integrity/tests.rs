@@ -316,7 +316,7 @@ async fn a_healthy_store_verifies_clean_and_verify_writes_nothing() {
         "blob-trigrams-v2",
         "tree-trigrams-v2",
         "history-node-v4",
-        "blame-v2",
+        "blame-v3",
         "signature-v1",
         "review-v1",
         "rebased-origin-v1",
@@ -425,7 +425,7 @@ async fn a_missing_changeset_is_reported_with_the_child_that_needs_it() {
     // Rows that need the lost parent are skipped, not reported wrong. Blame
     // rows that credit the lost changeset really are wrong.
     for p in r.problems.iter().filter(|p| p.code == "derived_mismatch") {
-        assert_eq!(p.kind.as_deref(), Some("blame-v2"), "{:#?}", r.problems);
+        assert_eq!(p.kind.as_deref(), Some("blame-v3"), "{:#?}", r.problems);
     }
     assert!(r.derived["generation"].skipped >= 1);
     let p = only(&r, "stored_parent_missing");
@@ -1623,12 +1623,12 @@ async fn dropping_history_trees_takes_the_nodes_with_them() {
 async fn dry_run_drop_counts_and_deletes_nothing() {
     let w = world().await;
     let before = snapshot(&w).await;
-    let report = drop_kinds(&w.repo, &["generation", "blame-v2"], true, &Quiet)
+    let report = drop_kinds(&w.repo, &["generation", "blame-v3"], true, &Quiet)
         .await
         .unwrap();
     assert!(report.dry_run);
     assert!(report.rows["generation"] >= 8);
-    assert!(report.rows["blame-v2"] >= 3);
+    assert!(report.rows["blame-v3"] >= 3);
     assert_eq!(snapshot(&w).await, before);
 }
 
@@ -1666,7 +1666,7 @@ async fn kinds_history_cannot_regenerate_are_refused() {
         .unwrap_err();
     assert!(err.to_string().contains("review-v1"));
     assert_eq!(snapshot(&w).await, before);
-    for kind in ["history-node-v4", "blame-v2", "signature-v1", "bogus"] {
+    for kind in ["history-node-v4", "blame-v3", "signature-v1", "bogus"] {
         let r = rederive(
             &w.repo,
             &RederiveOptions {

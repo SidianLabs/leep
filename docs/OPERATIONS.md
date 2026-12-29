@@ -2322,10 +2322,12 @@ new servers). The path-history index moved from
 `history-tree-v1` to `history-tree-v2` this way (ADR 0027), from
 `history-tree-v2` to `history-tree-v3` (ADR 0037), and from
 `history-tree-v3` to `history-tree-v4` (ADR 0045). The blame cache moved from
-`blame` to `blame-v2` (ADR 0065), which needs no warming: blames are cached
-when asked for, so the first blame of each file after the upgrade computes
-it again, and `repair drop --kind blame` (or `upgrade-index --drop-retired`)
-deletes the old rows once no old server runs. The warmer derives the new
+`blame` to `blame-v2` (ADR 0065) and then to `blame-v3`, as `blame-v2` rows
+could credit lines to a merged branch's changesets that never had them. It
+needs no warming: blames are cached when asked for, so the first blame of
+each file after the upgrade computes it again, and `repair drop --kind blame`
+and `--kind blame-v2` (or `upgrade-index --drop-retired`) delete the old rows
+once no old server runs. The warmer derives the new
 index in the background after the new servers start; on a long history,
 rederive first if path queries must not wait for it:
 
@@ -3232,7 +3234,7 @@ head is a few reads instead of a walk and a diff per change since the last
 one. It reads the path-history index only where it is already derived,
 never derives, works at most 200 ms a pass, and takes a `blame` read
 permit for each pass with work (none free: it waits,
-`leep_warm_blame_shed_total`). It writes one `blame-v2` row per land per
+`leep_warm_blame_shed_total`). It writes one `blame-v3` row per land per
 tracked file the land wrote, about the size of the file. Set
 `--warm-blame-paths 0` to turn it off; blames then behave as before.
 
@@ -3636,7 +3638,7 @@ condemns, waits `--fence` and collects.
 
   Never deleted: ref log entries, signatures, reviews, mirror maps, and
   content-keyed index rows. `blame` rows of deleted changesets leak; each
-  collect prints an estimate, and `repair drop --kind blame-v2` clears them.
+  collect prints an estimate, and `repair drop --kind blame-v3` clears them.
 - **Tree nodes and contents** of deleted changesets are freed by blob GC.
   - `gc --full` frees all of them. It needs `--backups DIR` (it derives
     the fence from your sealed backups: three times the longest of the
@@ -4289,7 +4291,7 @@ leep-server repair rederive --kind skiplist               # also checks generati
 leep-server repair rederive --kind root_tree --ref main   # only the history of one ref
 leep-server repair rederive --kind all                    # every kind that can be recomputed
 leep-server repair rederive --kind history-tree-v4 --missing --jobs 16   # build an index after an import; resumable
-leep-server repair drop --kind blame-v2 blob-trigrams-v2  # delete rows; they derive again when asked for
+leep-server repair drop --kind blame-v3 blob-trigrams-v2  # delete rows; they derive again when asked for
 leep-server repair drop --kind history-tree-v4 --dry-run  # also removes history-node-v4; counts only
 leep-server repair rebased-origin --dry-run               # rebased-origin rows that do not decode; exit 1 if any
 ```
@@ -4357,7 +4359,7 @@ long history the first query derives the whole history. Warm them with
 drops `history-node-v4`, because only it refers to those rows. `drop` also
 accepts the retired `history-tree-v1`, `history-tree-v2` and `history-tree-v3`
 (with `history-node-v1`, `history-node-v2` and `history-node-v3`), the
-retired blame cache `blame`, the retired directory filters
+retired blame caches `blame` and `blame-v2`, the retired directory filters
 `tree-trigrams-v1`, which current servers no longer use, and the retired
 blob rows `blob-trigrams-v1`, which current servers read only for a blob
 without a `blob-trigrams-v2` row; see [Upgrading](#upgrading). Dropping
@@ -4371,7 +4373,7 @@ them), `review-by-changeset-complete-v1` (`index-reviews --undo` removes it), `r
 on it), `blob-claim-v1`, `blob-condemned-v1`, `blob-rescue-v1`, `blob-doom-v1`, `blob-doom-seen-v1`, `gc-mark-v1`,
 `gc-mark-segments-v1` (the GC fence and marks, ADR 0012, 0033, 0103), `derived-segments-v1` (ADR 0104; drop `skiplist` or `history-tree-v4` instead), `history-node-v4` (or `-v3`, `-v2`, `-v1`) and
 `tree-trigrams-keyframe-v2` on their own, and the ref log. The full table
-with reasons is in ADR 0025. `blame-v2` can be dropped but not rederived: its rows
+with reasons is in ADR 0025. `blame-v3` can be dropped but not rederived: its rows
 are keyed by a hash of (changeset, path) and cannot be listed.
 `review-by-changeset-v1` can be dropped too: its marker
 `review-by-changeset-complete-v1` goes first, lands then look every reviewer
