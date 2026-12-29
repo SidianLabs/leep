@@ -5827,7 +5827,8 @@ arena, and lets it allocate nothing until every worker has started (up to
 **More arenas.** The same page runs on today's builds: Leep `main`
 1102b86ac9e0, and "wait", which is that tree with the server building
 its runtime on the process's own thread and waiting up to 1 s for the
-workers to start (`review/server-arena-spread`). The server ran on the CPUs
+workers to start (on `main` since eeee992e8487, "server: give each worker
+its own arena before the first request"). The server ran on the CPUs
 named, 15 s per run, with the setups in turns:
 
 | CPUs | Setup | Runs | Below 110 | Mean | Other runs | Range | Server CPU idle |
