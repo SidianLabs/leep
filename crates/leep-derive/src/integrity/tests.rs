@@ -17,6 +17,7 @@ use leep_core::{
 };
 
 use super::kinds::{self, BLAME_KIND};
+use super::verify::HistoryParts;
 use super::*;
 use crate::derived::{self, HistoryTree, LastMerge, StoredHistoryNode};
 use crate::gc::BLOB_CLAIM;
@@ -766,6 +767,172 @@ async fn a_damaged_or_missing_history_chunk_is_found_and_rewritten() {
     rederive_kinds(&w, &["history-tree-v4"], false).await;
     assert_eq!(row(&w, "history-node-v4", &chunk).await, value);
     assert_clean(&w).await;
+}
+
+/// The history parts a verify keeps answer without another read, and never
+/// for a row written since: one read again takes the kept one's place, and
+/// if it is another, or damaged, the rest of what is kept goes too.
+#[tokio::test]
+async fn history_parts_kept_give_way_to_a_row_written_since() {
+    let (w, chunk) = wide_world().await;
+    let wide = w.ids[7];
+    let pack = row(&w, "history-tree-v4", &wide.0).await;
+    let value = row(&w, "history-node-v4", &chunk).await;
+    let (cs, part) = derived::history_pack::part_identity(&value).unwrap();
+    assert_eq!(cs, wide);
+    let first = derived::NodeRef {
+        cs,
+        part: 0,
+        idx: 0,
+    };
+    let other = derived::NodeRef { part, ..first };
+    let empty: &dyn MetaStore = &MemoryMetaStore::new();
+    let meta: &dyn MetaStore = &*w.meta;
+
+    // Kept: the second time neither needs the store.
+    let mut parts = HistoryParts::default();
+    assert!(parts.row(empty, first).await.is_err(), "nothing kept yet");
+    let read = (
+        parts.row(meta, first).await.unwrap(),
+        parts.row(meta, other).await.unwrap(),
+    );
+    assert!(parts.held_bytes() > pack.len());
+    let kept = (
+        parts.row(empty, first).await.unwrap(),
+        parts.row(empty, other).await.unwrap(),
+    );
+    assert_eq!(kept, read);
+
+    // The same row read again changes nothing.
+    parts.read_again(wide, &pack);
+    assert_eq!(parts.row(empty, other).await.unwrap(), read.1);
+
+    // Another pack of the same changeset: its nodes, and none of the old.
+    let mut b = derived::history_pack::PackBuilder::new(wide);
+    let none = StoredHistoryNode::Flat(Default::default());
+    let root = b.stage(none.clone(), None);
+    parts.read_again(wide, &b.finish(root).value);
+    let now = parts.row(empty, first).await.unwrap();
+    assert_eq!(now, derived::history_pack::RawNode::Ready(none));
+    let e = parts.row(empty, other).await.unwrap_err();
+    assert!(e.to_string().contains("missing"), "{e}");
+
+    // A damaged one: read from the store, where the damage is reported.
+    parts.read_again(wide, &pack);
+    parts.row(meta, other).await.unwrap();
+    parts.read_again(wide, &flip(&pack));
+    assert!(parts.row(empty, first).await.is_err());
+    assert!(parts.row(empty, other).await.is_err());
+    put_row(&w, "history-node-v4", &chunk, flip(&value)).await;
+    let e = parts.row(meta, other).await.unwrap_err();
+    assert!(e.to_string().contains("corrupt history node"), "{e}");
+    let e = parts.row(meta, other).await.unwrap_err();
+    assert!(e.to_string().contains("corrupt history node"), "{e}");
+
+    // One whose checksum holds while a node in it does not decode: damage
+    // for the sound node beside that one too.
+    let mut b = derived::history_pack::PackBuilder::new(wide);
+    let root = b.stage(StoredHistoryNode::Flat(Default::default()), None);
+    b.stage(StoredHistoryNode::Flat(Default::default()), None);
+    let two = b.finish(root).value;
+    let mut rest = derived::history_pack::canonical(&two).unwrap().into_owned();
+    let tag = rest.len() - 2;
+    rest[tag] = 9;
+    let bad = derived::history_pack::part0_from_rest(wide, &rest);
+    put_row(&w, "history-tree-v4", &wide.0, bad.to_vec()).await;
+    let mut parts = HistoryParts::default();
+    for _ in 0..2 {
+        let e = parts.row(meta, first).await.unwrap_err();
+        assert!(e.to_string().contains("unknown node tag"), "{e}");
+        parts.read_again(wide, &bad);
+    }
+    assert_eq!(parts.held_bytes(), 0);
+}
+
+/// What a verify keeps of history parts stays within 64 MiB, and a part
+/// that takes over half of that is not kept.
+#[tokio::test]
+async fn history_parts_kept_stay_within_their_bytes() {
+    // The pack of one empty node, its table naming `ids` changesets: about
+    // 64 bytes each as kept.
+    let pack = |i: u64, ids: u64| {
+        let cs = ChangesetId(Hash::of_blob(&i.to_le_bytes()));
+        let mut b = derived::history_pack::PackBuilder::new(cs);
+        let root = b.stage(StoredHistoryNode::Flat(Default::default()), None);
+        let small = b.finish(root).value;
+        let small = derived::history_pack::canonical(&small).unwrap();
+        assert_eq!(small[0], 0, "a table of none");
+        let mut rest = vec![ids as u8 | 0x80, (ids >> 7) as u8 | 0x80, (ids >> 14) as u8];
+        assert!(rest[2] < 0x80);
+        for id in 0..ids {
+            rest.extend_from_slice(&id.to_le_bytes());
+            rest.extend_from_slice(&[7; 24]);
+        }
+        rest.extend_from_slice(&small[1..]);
+        (cs, derived::history_pack::part0_from_rest(cs, &rest))
+    };
+    let first = |cs| derived::NodeRef {
+        cs,
+        part: 0,
+        idx: 0,
+    };
+    let meta = MemoryMetaStore::new();
+    let mut parts = HistoryParts::default();
+
+    let (cs, over) = pack(0, 600_000);
+    let store = meta.put_derived("history-tree-v4", &cs.0, over.clone());
+    store.await.unwrap();
+    parts.row(&meta, first(cs)).await.unwrap();
+    assert_eq!(parts.held_bytes(), 0, "read, not kept");
+    parts.read_again(cs, &over);
+    assert_eq!(parts.held_bytes(), 0, "nor when read again");
+
+    let mut most = 0;
+    for i in 1..=10 {
+        let (cs, value) = pack(i, 250_000);
+        let store = meta.put_derived("history-tree-v4", &cs.0, value.clone());
+        store.await.unwrap();
+        if i % 2 == 0 {
+            parts.read_again(cs, &value);
+        } else {
+            parts.row(&meta, first(cs)).await.unwrap();
+        }
+        assert!(parts.held_bytes() <= 64 << 20, "after {i}");
+        most = most.max(parts.held_bytes());
+    }
+    assert!(most > 32 << 20, "several are kept: {most}");
+}
+
+/// The nodes of a changeset's history are looked up in the row the verify
+/// just read for it, not in another read or kept since before that: the
+/// store may give another one, as when it was written again in between.
+#[tokio::test]
+async fn a_history_row_is_checked_with_its_own_nodes() {
+    let (w, _) = wide_world().await;
+    let tip = w.tip();
+    let stored = row(&w, "history-tree-v4", &tip.0).await;
+    let mut b = derived::history_pack::PackBuilder::new(tip);
+    let gone = derived::ChunkRef {
+        first: "a".into(),
+        node: derived::NodeRef {
+            cs: w.ids[7],
+            part: 0,
+            idx: 9999,
+        },
+    };
+    let root = b.stage(StoredHistoryNode::Split(vec![gone]), None);
+    let other = b.finish(root).value;
+    let at = |row: &[u8]| derived::history_pack::decode_root(tip, row).unwrap();
+    assert_eq!(at(&stored), at(&other), "both are asked for the same node");
+    let meta = Arc::new(Estimated {
+        inner: w.meta.clone(),
+        scale: 1.0,
+        exact: Default::default(),
+        alone: Some(("history-tree-v4", tip.0, other)),
+    });
+    let repo = Repo::new(w.blobs.clone(), meta);
+    let r = verify(&repo, &full(), &Quiet).await.unwrap();
+    assert!(r.ok(), "{:#?}", r.problems);
 }
 
 #[tokio::test]
@@ -1924,6 +2091,8 @@ struct Estimated {
     inner: Arc<MemoryMetaStore>,
     scale: f64,
     exact: std::sync::atomic::AtomicUsize,
+    /// What a read of this row alone finds instead of the row.
+    alone: Option<(&'static str, Hash, Bytes)>,
 }
 
 #[async_trait::async_trait]
@@ -1971,7 +2140,10 @@ impl MetaStore for Estimated {
         self.inner.list_refs().await
     }
     async fn get_derived(&self, kind: &str, key: &Hash) -> leep_core::Result<Option<Bytes>> {
-        self.inner.get_derived(kind, key).await
+        match &self.alone {
+            Some((k, id, row)) if *k == kind && id == key => Ok(Some(row.clone())),
+            _ => self.inner.get_derived(kind, key).await,
+        }
     }
     async fn get_derived_many(
         &self,
@@ -2036,6 +2208,7 @@ async fn upgrade_plans_count_only_where_a_decision_needs_it() {
             inner: w.meta.clone(),
             scale,
             exact: Default::default(),
+            alone: None,
         });
         let repo = Repo::new(w.blobs.clone(), meta.clone());
         async move {

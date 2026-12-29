@@ -4199,7 +4199,7 @@ What each mode costs, for a store of N changesets and F distinct files:
 | Mode | Reads | Notes |
 |---|---|---|
 | default | every changeset twice, every new tree node once, one existence check per distinct blob, the ref log, and about 256 rows of each kind | memory about 100 bytes per changeset plus 50 per tree node and blob |
-| `--full` | the above, plus a recomputation of every derived row: tree nodes along every changeset's changes, history nodes, every trigram row against its blob | the cost of deriving everything again; read-only. Time: about 40 ms per changeset with every blame row recomputed (509 s for 13,148 changesets of a soak store, 8 vCPUs), about 25 ms with the default blame budget (332 s for the same store). Memory: about 2-3 MiB more per 10,000 changesets (the sets of what was compared), not bounded; the 64 decoded history parts it keeps are bounded by count, not bytes, so a history of hot paths with large parts adds more |
+| `--full` | the above, plus a recomputation of every derived row: tree nodes along every changeset's changes, history nodes, every trigram row against its blob | the cost of deriving everything again; read-only. Time: about 40 ms per changeset with every blame row recomputed (509 s for 13,148 changesets of a soak store, 8 vCPUs), about 25 ms with the default blame budget (332 s for the same store). Memory: about 2-3 MiB more per 10,000 changesets (the sets of what was compared), not bounded; and up to 64 MiB of history parts, whatever `--derive-cache-bytes` says |
 | `--rehash` | additionally every reachable blob's bytes, eight at a time | I/O bound: the size of the repository |
 
 See [PERFORMANCE.md](PERFORMANCE.md#verify) for measured times.
