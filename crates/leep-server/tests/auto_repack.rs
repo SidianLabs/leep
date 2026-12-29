@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -2301,7 +2301,9 @@ async fn segment_sniffs_are_capped_per_check_and_survive_a_failed_read() {
 /// The repack of a serving process walks with the segment indexes that
 /// process holds, not a second copy of them: on a store whose derived rows
 /// were sealed and deleted, a real run reads them through those, leaves
-/// the server's own caches alone, and the store reads after it.
+/// the server's own caches alone, and the store reads after it. Its own
+/// caches have the server's budget and stay for the next walk until none
+/// has run for `keep_caches`.
 #[tokio::test]
 async fn a_repack_beside_a_server_uses_its_segment_indexes() {
     let dir = tempfile::tempdir().unwrap();
@@ -2322,7 +2324,7 @@ async fn a_repack_beside_a_server_uses_its_segment_indexes() {
             .expect("the lease is free");
     }
 
-    let server = Repo::new(Arc::new(store.clone()), meta.clone());
+    let server = Repo::new(Arc::new(store.clone()), meta.clone()).with_cache_budget(48 << 20);
     leep_derive::derived_segments::warm(&server).await.unwrap();
     let live = |r: &Repo| -> Vec<_> { r.segments().views().flat_map(|v| v.segments()).collect() };
     let held = live(&server);
@@ -2330,11 +2332,26 @@ async fn a_repack_beside_a_server_uses_its_segment_indexes() {
     let cached = |r: &Repo| r.cache_usage().iter().map(|u| u.bytes).sum::<usize>();
     let before = cached(&server);
 
-    let bg = BackgroundRepack::new(PackStore::Fs(store.clone()), opts(no_consolidation()));
+    let keep_caches = Duration::from_secs(1);
+    let auto = AutoRepackOptions {
+        keep_caches,
+        ..no_consolidation()
+    };
+    let bg = BackgroundRepack::new(PackStore::Fs(store.clone()), opts(auto));
     let walk = bg.walk_repo_beside(&server);
+    assert_eq!(walk.cache_budget(), 48 << 20, "the server's setting");
     let mut bg = bg.with_repo(walk.clone());
     let r = ran(bg.tick().await.unwrap().auto);
     assert!(r.deltas > 0, "{r:?}");
+    let walked_at = Instant::now();
+    let kept = bg.walk_cache_bytes();
+    assert!(kept > 0, "nothing left for a next walk");
+    assert_eq!(kept, cached(&walk));
+    bg.tick().await.unwrap();
+    // Unless the machine stood still for all that time.
+    if walked_at.elapsed() < keep_caches {
+        assert_eq!(bg.walk_cache_bytes(), kept, "dropped too early");
+    }
     bg.finish_all().await.unwrap();
 
     let walked = live(&walk);
@@ -2342,10 +2359,10 @@ async fn a_repack_beside_a_server_uses_its_segment_indexes() {
     for (a, b) in walked.iter().zip(&held) {
         assert!(Arc::ptr_eq(a, b), "the walk loaded an index of its own");
     }
-    assert!(
-        cached(&walk) > 0,
-        "the walk read nothing through its handle"
-    );
+    drop(walk);
+    tokio::time::sleep(keep_caches).await;
+    bg.tick().await.unwrap();
+    assert_eq!(bg.walk_cache_bytes(), 0, "idle caches stay");
     assert_eq!(cached(&server), before, "the walk filled the server's");
     assert_main_readable(Arc::new(FsBlobStore::new(dir.path())), &meta, "beside").await;
 }
