@@ -245,7 +245,12 @@ answers computed the old way must not be served for the new semantics.
 - **Derived data.** The cache moves from `blame` to `blame-v2` (same key and
   encoding, new meaning). `blame` is listed as a retired kind:
   `repair drop --kind blame` and `upgrade-index --drop-retired` delete its
-  rows, and no current server reads it.
+  rows, and no current server reads it. *Amended 2026-12-28:* the cache is
+  `blame-v3`, and `blame-v2` is retired the same way. When the newest changer
+  was on a merged branch that had itself merged main (that merge, or an edit
+  after it that did not reach main's file), the walk took the branch's
+  ancestors for the first-parent chain's, could go on down the branch, and
+  credited lines to a changeset there that never had them.
 
 ## Consequences
 - Blame credits match git's in the measured cases: lines of a moved file go

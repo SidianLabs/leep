@@ -200,12 +200,14 @@ leep review request @ --ref main --to reviewer-name -m "what to look at"
 - `-m` takes the whole message, subject and body, and may be given only
   once: unlike git, a second `-m` is a usage error (exit 2). Put a blank
   line between subject and body inside the one argument.
-- Landing your newest commit ends your session as `landed`, on a review ref
-  too, and through MCP (`leep_commit_and_land`) as well. From then on
-  others no longer see your claims. A later commit with the same
-  `LEEP_AGENT_SESSION` starts the session again, so answering review needs
-  no new one; if you keep working after an intermediate land, run `leep
-  session start` again so your claims stay visible until that commit.
+- Landing your newest commit on any ref but a `review/` one ends your
+  session as `landed`, through MCP (`leep_commit_and_land`) as well. From
+  then on others no longer see your claims. A land on a review ref ends
+  nothing: the session stays live with its paths while review goes on,
+  and the squash onto `main` ends it. A later commit with the same
+  `LEEP_AGENT_SESSION` starts an ended session again; if you keep working
+  after a land that ended it, run `leep session start` again so your
+  claims stay visible until that commit.
 - `leep checks post` needs a token whose `checks` names the check and that
   did not create the changeset; an agent's own token usually can't, and
   the check belongs to CI.

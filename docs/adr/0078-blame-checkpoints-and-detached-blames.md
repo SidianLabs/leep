@@ -24,7 +24,7 @@ so the blame never finished:
   from (`complete`, as before). After every `CHECKPOINT_EVERY` (256)
   versions replayed, the next complete version on the blamed changeset's
   first-parent line (followed through renames) is written under the
-  normal `blame-v2` key of that changer and path. The write goes through
+  normal `blame-v3` key of that changer and path. The write goes through
   the same path as the blames already cached at walk starts. The
   encoding, the key and the kind do not change. The row is the blame a
   request for that changeset would compute and cache, so any later blame
@@ -97,8 +97,8 @@ so the blame never finished:
 - A cancelled or timed-out blame now keeps its permit until it finishes,
   so a class can stay full for up to one blame's length after its clients
   have gone. That is the work the server is really doing.
-- Rows: one extra `blame-v2` row per 256 versions of a blamed file, each
-  the size of one blame. `repair drop --kind blame-v2` and GC treat
+- Rows: one extra `blame-v3` row per 256 versions of a blamed file, each
+  the size of one blame. `repair drop --kind blame-v3` and GC treat
   checkpoint rows like any other cached blame.
 - A request that joins a bounded blame reports none of its scanned
   changesets in `Leep-Scanned`. The request that started the blame counts
