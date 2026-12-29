@@ -45,21 +45,32 @@ The time goes in the serial replay of lands that cannot land.
      answers depend on which goes first;
    - a land that another waiting land names as its only parent, since lands
      put between them would turn the second one's fast-forward into a copy;
-   - a land whose changeset has several parents, none, or more than 256
-     changed paths.
+   - a land whose changeset has several parents, none, more than 32
+     changed paths, or more than 4 KiB of path names.
 
    A stack whose base is not landed never counts as needing no merge, so a
    land never passes one it builds on. A rebase (ADR 0062) is never passed
    either. Only the first 1,024 waiting lands are looked at; those behind
-   them keep arrival order.
+   them keep arrival order. The leader checks lands against the write map
+   in the order it would take them, and stops once it has found a batch's
+   worth that need no merge, or has checked 8,192 paths; the lands it did
+   not check count as needing a merge. So the cost of choosing a batch has a
+   bound, whatever waits.
 4. **No land is passed over more than twice.** A land is passed over when
-   a batch leaves it out but takes a land that arrived after it: a land
+   a batch leaves it out but replays a land that arrived after it: a land
    needing a merge, behind lands that need none, or a land needing none,
-   behind lands whose change lost more often (item 6). Once that has
-   happened `PASS_BOUND` (2) times, the next batch takes it first, before
-   every land that arrived after it, whatever arrives. The lands taken that
-   way go in arrival order. So the order only lets a land wait up to two
-   batches more than arrival order would, and nothing waits without end.
+   behind lands whose change lost more often (item 6). A batch that closes
+   early hands the lands it did not replay back to the front of the queue;
+   each of them that arrived before a land the batch replayed was passed
+   over too. Arrival is a number each land gets when it queues, so a land
+   handed back keeps it. Once a land has been passed over `PASS_BOUND` (2)
+   times, the next batch takes it first, before every land that arrived
+   after it, whatever arrives. The lands taken that way go in arrival
+   order, and if more are due than a batch takes, the rest wait at the
+   front without being counted again. So the order only lets a land wait up
+   to two batches more than arrival order would, and nothing waits without
+   end. A queue that has seen no conflict for 2 seconds and has no land due
+   takes its batch as before, without looking at the lands.
 5. **Admission is unchanged.** The queue's bound, the headroom kept for a
    person's land (ADR 0060) and the turns of refused lands (ADR 0156) count
    lands, whatever order they replay in.
@@ -76,7 +87,9 @@ The time goes in the serial replay of lands that cannot land.
    each for 5 minutes after its last loss, long enough for a redo merged by
    hand. An entry older than that counts for nothing. Old entries are
    dropped at the ref's next batch or loss, and the whole memory goes with
-   the ref's queue after 10 minutes without lands, so it is empty at rest.
+   the ref's queue once it has been idle 10 minutes. Idle queues are swept
+   only when a later land asks for a queue, so a server that gets no more
+   lands keeps the last memory until one comes.
    A restart forgets it, which only costs the order. Since all the losers
    of one batch are told the same head, that head cannot say who lost more
    often; the count can.

@@ -4,23 +4,32 @@ use crate::land_order::{choose, pinned, Facts, PASS_BOUND};
 
 fn f(clear: bool, passed: u32) -> Facts {
     Facts {
+        arrival: 0,
         clear,
         passed,
         losses: 0,
     }
 }
 
+/// `lands`, numbered in arrival order as they are listed.
+fn arrived<const N: usize>(mut lands: [Facts; N]) -> [Facts; N] {
+    for (i, l) in lands.iter_mut().enumerate() {
+        l.arrival = i as u64;
+    }
+    lands
+}
+
 /// Lands needing no merge go first, each group in arrival order, and the
 /// lands needing a merge that arrived before a taken one are passed over.
 #[test]
 fn lands_needing_no_merge_go_first() {
-    let lands = [
+    let lands = arrived([
         f(false, 0),
         f(true, 0),
         f(false, 0),
         f(true, 0),
         f(false, 0),
-    ];
+    ]);
     let (taken, passed) = choose(&lands, 3);
     assert_eq!(taken, vec![1, 3, 0]);
     assert_eq!(
@@ -36,9 +45,9 @@ fn lands_needing_no_merge_go_first() {
 /// Without lands needing no merge, the order is the order of arrival.
 #[test]
 fn arrival_order_without_clear_lands() {
-    let lands = [f(false, 0), f(false, 1), f(false, 0)];
+    let lands = arrived([f(false, 0), f(false, 1), f(false, 0)]);
     assert_eq!(choose(&lands, 2), (vec![0, 1], vec![]));
-    let lands = [f(true, 0), f(true, 0)];
+    let lands = arrived([f(true, 0), f(true, 0)]);
     assert_eq!(choose(&lands, 1), (vec![0], vec![]));
 }
 
@@ -50,9 +59,16 @@ fn a_land_needing_a_merge_is_passed_over_at_most_the_bound() {
     // fills every batch.
     let cap = 4;
     let mut waiting = vec![f(false, 0)];
+    let mut next = 1;
     let mut batches = 0;
     loop {
-        waiting.extend((0..cap).map(|_| f(true, 0)));
+        waiting.extend((0..cap).map(|_| {
+            next += 1;
+            Facts {
+                arrival: next,
+                ..f(true, 0)
+            }
+        }));
         let (taken, passed) = choose(&waiting, cap);
         batches += 1;
         if taken.contains(&0) {
@@ -80,15 +96,20 @@ fn a_land_needing_a_merge_is_passed_over_at_most_the_bound() {
 #[test]
 fn a_land_needing_no_merge_is_passed_over_at_most_the_bound() {
     let cap = 4;
-    let lost = |losses: u32| Facts {
+    let lost = |arrival: u64, losses: u32| Facts {
+        arrival,
         clear: true,
         passed: 0,
         losses,
     };
-    let mut waiting = vec![lost(0)];
+    let mut waiting = vec![lost(0, 0)];
+    let mut next = 1;
     let mut batches = 0;
     loop {
-        waiting.extend((0..cap).map(|_| lost(5)));
+        waiting.extend((0..cap).map(|_| {
+            next += 1;
+            lost(next, 5)
+        }));
         let (taken, passed) = choose(&waiting, cap);
         batches += 1;
         if taken.contains(&0) {
@@ -110,11 +131,30 @@ fn a_land_needing_no_merge_is_passed_over_at_most_the_bound() {
     assert_eq!(batches, PASS_BOUND as usize + 1);
 }
 
+/// Who came first is the arrival number, not the place in the list: a land
+/// listed after one that arrived later is still passed over by it, and
+/// ties among clear lands keep arrival order.
+#[test]
+fn arrival_numbers_decide_not_places() {
+    let at = |arrival: u64, clear: bool| Facts {
+        arrival,
+        ..f(clear, 0)
+    };
+    // Listed out of order: 7 (clear), 3 (needs a merge), 5 (clear).
+    let lands = [at(7, true), at(3, false), at(5, true)];
+    let (taken, passed) = choose(&lands, 2);
+    assert_eq!(taken, vec![2, 0], "clear lands by arrival");
+    assert_eq!(passed, vec![1], "3 arrived before 5 and 7");
+    let (taken, passed) = choose(&[at(9, false), at(4, false)], 1);
+    assert_eq!(taken, vec![1]);
+    assert!(passed.is_empty(), "9 arrived after 4");
+}
+
 /// Lands passed over to the bound go in arrival order, before the rest.
 #[test]
 fn due_lands_go_first_in_arrival_order() {
     let b = PASS_BOUND;
-    let lands = [f(false, 0), f(false, b), f(true, 0), f(false, b + 1)];
+    let lands = arrived([f(false, 0), f(false, b), f(true, 0), f(false, b + 1)]);
     let (taken, passed) = choose(&lands, 3);
     assert_eq!(taken, vec![1, 3, 2]);
     assert_eq!(passed, vec![0]);
@@ -150,18 +190,19 @@ fn repeats_and_parents_of_waiting_lands_are_pinned() {
 #[test]
 fn changes_that_lost_more_often_go_first_among_clear_lands() {
     let l = |clear: bool, passed: u32, losses: u32| Facts {
+        arrival: 0,
         clear,
         passed,
         losses,
     };
-    let lands = [
+    let lands = arrived([
         l(true, 0, 0),
         l(true, 0, 3),
         l(false, PASS_BOUND, 0),
         l(true, 0, 1),
         l(true, 0, 3),
         l(false, 0, 9),
-    ];
+    ]);
     let (taken, _) = choose(&lands, 64);
     assert_eq!(
         taken,

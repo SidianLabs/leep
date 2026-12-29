@@ -7,7 +7,8 @@
   of waiting behind every other client's stale land. Among those lands, a
   change that lost to a conflict more often goes first, so a client that
   lost several times gets in before newcomers. No land is passed over
-  more than twice. The answers are those of landing the batch's
+  more than twice. A land with more than 32 changed paths or 4 KiB of path
+  names keeps arrival order. The answers are those of landing the batch's
   lands in the order they replayed (ADR 0157). New metric:
   `leep_land_taken_ahead_total`.
 - **Tests.** `leep-contend` (in `leep-soak`) drives many clients changing

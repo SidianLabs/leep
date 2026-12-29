@@ -38,9 +38,18 @@ pub(crate) const CONFLICT_WINDOW: Duration = Duration::from_secs(2);
 /// Bounds the work done under the queue's lock.
 pub(crate) const ORDER_SCAN: usize = 1024;
 
-/// Paths a land's [`Hint`] holds at most. A land that changes more is taken
-/// in arrival order.
-pub(crate) const HINT_PATHS: usize = 256;
+/// Paths a batch's order checks against the write map at most. A land past
+/// it counts as needing a merge. Bounds the time under the queue's lock.
+pub(crate) const ORDER_PATHS: usize = 8192;
+
+/// Paths a land's [`Hint`] holds at most. A land that changes more has no
+/// hint and keeps arrival order. Bounds the work under the queue's lock:
+/// the order checks each waiting land's paths against the write map.
+pub(crate) const HINT_PATHS: usize = 32;
+
+/// Bytes the paths of a land's [`Hint`] come to at most, together. Every
+/// waiting land keeps its hint, and a path has no length limit.
+pub(crate) const HINT_BYTES: usize = 4096;
 
 /// Changes whose losses a ref remembers at most; the oldest go first.
 pub(crate) const LOSS_ENTRIES: usize = if cfg!(test) { 8 } else { 4096 };
@@ -62,16 +71,26 @@ pub(crate) struct Hint {
 
 impl Hint {
     /// `None` for a land the order cannot judge: a root, a merge, or one
-    /// that changes more than [`HINT_PATHS`] paths.
+    /// that changes more than [`HINT_PATHS`] paths or [`HINT_BYTES`] of
+    /// them.
     pub(crate) fn of(cs: &Changeset) -> Option<Hint> {
-        match cs.parents.as_slice() {
-            [parent] if cs.changes.len() <= HINT_PATHS => Some(Hint {
-                parent: *parent,
-                paths: cs.changes.keys().map(|p| p.as_str().into()).collect(),
-                change: change_key(cs),
-            }),
-            _ => None,
+        let [parent] = cs.parents.as_slice() else {
+            return None;
+        };
+        let bytes: usize = cs.changes.keys().map(|p| p.as_str().len()).sum();
+        if cs.changes.len() > HINT_PATHS || bytes > HINT_BYTES {
+            return None;
         }
+        Some(Hint {
+            parent: *parent,
+            paths: cs.changes.keys().map(|p| p.as_str().into()).collect(),
+            change: change_key(cs),
+        })
+    }
+
+    /// How many paths it changes.
+    pub(crate) fn path_count(&self) -> usize {
+        self.paths.len()
     }
 
     /// What names this land's change across redos.
@@ -184,9 +203,11 @@ impl Losses {
 /// What [`choose`] knows of one waiting land.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Facts {
+    /// Its place in the ref's order of arrival.
+    pub arrival: u64,
     /// It needs no merge, as far as the write map knows.
     pub clear: bool,
-    /// Batches that took a land needing no merge that arrived after it.
+    /// Batches that went before it with a land that arrived after it.
     pub passed: u32,
     /// Times its change lost to a conflict recently ([`Losses`]).
     pub losses: u32,
@@ -212,9 +233,9 @@ pub(crate) fn pinned<'a>(
         .collect()
 }
 
-/// The batch to take from `lands`, the waiting lands in arrival order: up to
-/// `cap` indices, in the order they replay, and the indices of the lands
-/// passed over by it.
+/// The batch to take from `lands`, the waiting lands: up to `cap` indices,
+/// in the order they replay, and the indices of the lands passed over by
+/// it. Arrival is [`Facts::arrival`], not the place in `lands`.
 ///
 /// First the lands already passed over [`PASS_BOUND`] times, then the lands
 /// that need no merge, then the others; each group in arrival order, except
@@ -224,15 +245,18 @@ pub(crate) fn pinned<'a>(
 /// one needing none, behind lands that lost more often.
 pub(crate) fn choose(lands: &[Facts], cap: usize) -> (Vec<usize>, Vec<usize>) {
     let due = |f: &Facts| f.passed >= PASS_BOUND;
+    let group = |keep: &dyn Fn(&Facts) -> bool| {
+        let mut g: Vec<usize> = (0..lands.len()).filter(|&i| keep(&lands[i])).collect();
+        g.sort_by_key(|&i| lands[i].arrival);
+        g
+    };
     let mut taken: Vec<usize> = Vec::with_capacity(cap.min(lands.len()));
-    let mut clear: Vec<usize> = (0..lands.len())
-        .filter(|&i| lands[i].clear && !due(&lands[i]))
-        .collect();
+    let due_ones = group(&|f| due(f));
+    let mut clear = group(&|f| f.clear && !due(f));
     // Stable: equal counts keep arrival order.
     clear.sort_by_key(|&i| std::cmp::Reverse(lands[i].losses));
-    let due_ones = (0..lands.len()).filter(|&i| due(&lands[i]));
-    let rest = (0..lands.len()).filter(|&i| !lands[i].clear && !due(&lands[i]));
-    for i in due_ones.chain(clear).chain(rest) {
+    let rest = group(&|f| !f.clear && !due(f));
+    for i in due_ones.into_iter().chain(clear).chain(rest) {
         if taken.len() == cap {
             break;
         }
@@ -243,9 +267,54 @@ pub(crate) fn choose(lands: &[Facts], cap: usize) -> (Vec<usize>, Vec<usize>) {
         chosen[i] = true;
     }
     // Left out, with a later arrival taken.
-    let passed = match taken.iter().copied().max() {
-        Some(last) => (0..last).filter(|&i| !chosen[i]).collect(),
-        None => Vec::new(),
-    };
+    let latest = taken.iter().map(|&i| lands[i].arrival).max();
+    let passed = (0..lands.len())
+        .filter(|&i| !chosen[i] && passed_by(lands[i].arrival, latest))
+        .collect();
     (taken, passed)
+}
+
+/// Mark in `lands` the ones that need no merge, as far as [`choose`] can
+/// take them: in the order it takes them (most losses, then arrival),
+/// until `cap` less the due lands are found or [`ORDER_PATHS`] paths were
+/// checked. A land not looked at is left out either way, so the batch and
+/// its passes are those of looking at every land, within the budget.
+/// `paths(i)` is the land's path count, `None` without a hint, and
+/// `clear(i)` whether it needs no merge; `pinned` lands are never clear.
+pub(crate) fn judge_clear(
+    lands: &mut [Facts],
+    pinned: &[bool],
+    cap: usize,
+    paths: impl Fn(usize) -> Option<usize>,
+    mut clear: impl FnMut(usize) -> bool,
+) {
+    let due = lands.iter().filter(|f| f.passed >= PASS_BOUND).count();
+    let mut want = cap.saturating_sub(due);
+    let mut order: Vec<usize> = (0..lands.len())
+        .filter(|&i| lands[i].passed < PASS_BOUND && !pinned[i])
+        .collect();
+    order.sort_by_key(|&i| (std::cmp::Reverse(lands[i].losses), lands[i].arrival));
+    let mut budget = ORDER_PATHS;
+    for i in order {
+        if want == 0 {
+            break;
+        }
+        let Some(n) = paths(i) else {
+            continue;
+        };
+        if n > budget {
+            break;
+        }
+        budget -= n;
+        if clear(i) {
+            lands[i].clear = true;
+            want -= 1;
+        }
+    }
+}
+
+/// Whether a land that arrived `arrival`-th was passed over by a batch
+/// whose latest-arriving land replayed is `latest`.
+pub(crate) fn passed_by(arrival: u64, latest: Option<u64>) -> bool {
+    latest.is_some_and(|latest| latest > arrival)
 }

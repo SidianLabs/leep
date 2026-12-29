@@ -34,6 +34,10 @@ struct Hold {
     swaps: watch::Sender<bool>,
     waiting_reads: AtomicUsize,
     waiting_swaps: AtomicUsize,
+    /// Swaps counted out one at a time: each takes a permit, so a test
+    /// lets exactly one batch commit.
+    metered: std::sync::atomic::AtomicBool,
+    permits: tokio::sync::Semaphore,
     /// How long each commit (changeset write, swap) takes.
     delay: Duration,
     intruder: Mutex<Option<(Option<ChangesetId>, ChangesetId)>>,
@@ -47,6 +51,8 @@ impl Hold {
             swaps: watch::channel(true).0,
             waiting_reads: AtomicUsize::new(0),
             waiting_swaps: AtomicUsize::new(0),
+            metered: std::sync::atomic::AtomicBool::new(false),
+            permits: tokio::sync::Semaphore::new(0),
             delay,
             intruder: Mutex::new(None),
         })
@@ -72,6 +78,11 @@ impl Hold {
 
     async fn before_swap(&self, name: &str) {
         Self::pass(&self.swaps, &self.waiting_swaps).await;
+        if self.metered.load(Ordering::SeqCst) {
+            self.waiting_swaps.fetch_add(1, Ordering::SeqCst);
+            self.permits.acquire().await.unwrap().forget();
+            self.waiting_swaps.fetch_sub(1, Ordering::SeqCst);
+        }
         self.slow().await;
         let intruder = self.intruder.lock().unwrap().take();
         if let Some((from, to)) = intruder {
@@ -811,6 +822,7 @@ fn last_batch(r: &Repo) -> Vec<ChangesetId> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_batch_takes_lands_needing_no_merge_first() {
     let (r, meta, _) = held_repo();
+    crate::land_batch_tests::whole_batches(&r);
     let (_, ids) = build(&r, &ordered()).await;
     r.land_queues.contend("main");
     let [ta, ts, tf] = queue_behind_a(&r, &meta, &ids).await;
@@ -839,13 +851,19 @@ async fn a_batch_takes_lands_needing_no_merge_first() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_reordered_batch_whose_speculation_fails_is_redone() {
     let (r, meta, _) = held_repo();
+    crate::land_batch_tests::whole_batches(&r);
     let (_, ids) = build(&r, &ordered()).await;
     r.land_queues.contend("main");
     let [ta, ts, tf] = queue_behind_a(&r, &meta, &ids).await;
     meta.swaps.send_replace(false);
     meta.reads.send_replace(true);
     wait_for(|| meta.waiting_swaps.load(Ordering::SeqCst) == 1).await;
-    wait_for(|| batches(&r) == 3).await;
+    // A batch is recorded land by land as it replays.
+    wait_for(|| {
+        let b = r.land_queues.batches.lock().unwrap();
+        b.len() == 3 && b[2].len() == 2
+    })
+    .await;
     assert_eq!(last_batch(&r), vec![ids[3], ids[2]], "f replays before s");
     *meta.intruder.lock().unwrap() = Some((Some(ids[0]), ids[4]));
     meta.swaps.send_replace(true);
@@ -1017,4 +1035,276 @@ async fn a_change_that_lost_goes_before_a_newcomer() {
         let log = r.meta().ref_log(Some("main"), None, 100).await.unwrap();
         assert_eq!(log_steps(&log), want_log, "restart {restart}");
     }
+}
+
+/// Batches that close early (ADR 0157, item 4): with a replay limit that
+/// one land fills, every batch replays one land and hands the rest back
+/// (or, made with one land a batch, takes one and leaves the rest).
+/// `waiting` queues behind a's batch; before each batch a new land needing
+/// no merge arrives, and the swaps are counted out one batch at a time.
+/// Returns the batch (1 for the first after a's) that replayed `waiting`,
+/// or `None` if six batches went by without it.
+async fn closing_early(
+    r: &Repo,
+    meta: &Hold,
+    o: ChangesetId,
+    a: ChangesetId,
+    waiting: ChangesetId,
+    lost: bool,
+) -> Option<usize> {
+    use std::sync::atomic::Ordering::Relaxed;
+    r.land(o, "main").await.unwrap();
+    wait_for(|| r.land_queues.idle("main")).await;
+    r.land_queues.no_pipeline.store(true, Relaxed);
+    // A repository made with one land a batch leaves its batches whole.
+    if r.land_queues.batch_cap("main") > 1 {
+        r.land_queues.replay_limit_us.store(1, Relaxed);
+    }
+    r.land_queues.contend("main");
+    meta.metered.store(true, Ordering::SeqCst);
+    let mut tasks = vec![land(r, a)];
+    wait_for(|| meta.waiting_swaps.load(Ordering::SeqCst) == 1).await;
+    tasks.push(land(r, waiting));
+    wait_for(|| r.land_queues.pending("main") == 1).await;
+    let mut found = None;
+    for k in 1..=6 {
+        let path = format!("c/{k}");
+        let c = make(r, &[o], &[(path.clone(), Some("c\n".into()))], &path).await;
+        if lost {
+            let hint = crate::land_order::Hint::of(&r.get_changeset(c).await.unwrap()).unwrap();
+            r.land_queues.lose("main", &hint);
+        }
+        tasks.push(land(r, c));
+        wait_for(|| r.land_queues.pending("main") == 2).await;
+        let before = batches(r);
+        meta.permits.add_permits(1);
+        // A batch that replays only a conflicting land swaps nothing, and
+        // the next one starts at once.
+        wait_for(|| batches(r) > before && meta.waiting_swaps.load(Ordering::SeqCst) == 1).await;
+        let replayed = r.land_queues.batches.lock().unwrap()[before].clone();
+        if replayed.contains(&waiting) {
+            found = Some(k);
+            break;
+        }
+    }
+    meta.metered.store(false, Ordering::SeqCst);
+    meta.permits.add_permits(1_000);
+    for t in tasks {
+        t.await.unwrap().unwrap();
+    }
+    found
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_land_needing_a_merge_handed_back_again_and_again_waits_at_most_the_bound() {
+    let (r, meta, _) = held_repo();
+    let (_, ids) = build(&r, &ordered()).await;
+    // s needs a merge; every new land needs none.
+    let k = closing_early(&r, &meta, ids[0], ids[1], ids[2], false).await;
+    assert_eq!(k, Some(crate::land_order::PASS_BOUND as usize + 1));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_land_that_never_lost_handed_back_again_and_again_waits_at_most_the_bound() {
+    let (r, meta, _) = held_repo();
+    let (_, ids) = build(&r, &ordered()).await;
+    // f needs no merge and never lost; every new land is a change that did.
+    let k = closing_early(&r, &meta, ids[0], ids[1], ids[3], true).await;
+    assert_eq!(k, Some(crate::land_order::PASS_BOUND as usize + 1));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn with_one_land_a_batch_a_land_needing_a_merge_waits_at_most_the_bound() {
+    let (r, meta, _) = held_repo();
+    let r = r.with_land_max_batch(1);
+    let (_, ids) = build(&r, &ordered()).await;
+    let k = closing_early(&r, &meta, ids[0], ids[1], ids[2], false).await;
+    assert_eq!(k, Some(crate::land_order::PASS_BOUND as usize + 1));
+}
+
+/// A stack, b2 on b1, and c elsewhere, all on o, queued behind a.
+fn stacked() -> Vec<Spec> {
+    use Parent::*;
+    vec![
+        spec(&[Base], &[("o", Some("o\n"))], "o"),
+        spec(&[Script(0)], &[("a", Some("a\n"))], "a"),
+        spec(&[Script(0)], &[("b", Some("1\n"))], "b1"),
+        spec(&[Script(2)], &[("b", Some("2\n"))], "b2"),
+        spec(&[Script(0)], &[("c", Some("c\n"))], "c"),
+    ]
+}
+
+/// A stack in one batch under contention: its base keeps its place in
+/// front of the land on it, which needs a merge until the base lands;
+/// when the upper land is due it goes first and lands the stack under it;
+/// when it arrived before its base it goes before it. Every way, the
+/// answers, ref log and head are those of landing in the replayed order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stack_in_one_batch_lands_as_in_turn() {
+    // (script indices in the order they queue, the one made due, the
+    // replay order expected)
+    let cases: [(&[usize], Option<usize>, &[usize]); 3] = [
+        (&[2, 3, 4], None, &[4, 2, 3]),
+        (&[2, 3, 4], Some(3), &[3, 4, 2]),
+        (&[3, 2, 4], None, &[4, 3, 2]),
+    ];
+    for (queued, due, want) in cases {
+        let (r, meta, _) = held_repo();
+        let (_, ids) = build(&r, &stacked()).await;
+        r.land(ids[0], "main").await.unwrap();
+        wait_for(|| r.land_queues.idle("main")).await;
+        r.land_queues.contend("main");
+        meta.reads.send_replace(false);
+        let ta = land(&r, ids[1]);
+        wait_for(|| meta.waiting_reads.load(Ordering::SeqCst) == 1).await;
+        let mut tasks = Vec::new();
+        for (n, &i) in queued.iter().enumerate() {
+            tasks.push((i, land(&r, ids[i])));
+            wait_for(|| r.land_queues.pending("main") == n + 1).await;
+        }
+        if let Some(i) = due {
+            r.land_queues
+                .set_passed("main", ids[i], crate::land_order::PASS_BOUND);
+        }
+        meta.reads.send_replace(true);
+        ta.await.unwrap().unwrap();
+        let mut got = BTreeMap::new();
+        for (i, t) in tasks {
+            got.insert(i, outcome(&t.await.unwrap()));
+        }
+        let want_ids: Vec<ChangesetId> = want.iter().map(|&i| ids[i]).collect();
+        assert_eq!(last_batch(&r), want_ids, "{queued:?} due {due:?}");
+        let order: Vec<(usize, Option<LandId>)> = [0, 1]
+            .iter()
+            .chain(want.iter())
+            .map(|&i| (i, None))
+            .collect();
+        let (answers, want_log, want_head) = sequential(&stacked(), &order, false).await;
+        let replayed: Vec<String> = want.iter().map(|i| got[i].clone()).collect();
+        assert_eq!(replayed, answers[2..], "{queued:?} due {due:?}");
+        let log = r.meta().ref_log(Some("main"), None, 100).await.unwrap();
+        assert_eq!(log_steps(&log), want_log, "{queued:?} due {due:?}");
+        assert_eq!(r.meta().get_ref("main").await.unwrap(), want_head);
+    }
+}
+
+/// More due lands than a batch takes, with batches that close early: the
+/// due lands go by arrival, one a batch, and none is passed again, since
+/// nothing that arrived after one goes before it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn more_due_lands_than_a_batch_takes_are_not_passed_again() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (r, meta, _) = held_repo();
+    let r = r.with_land_max_batch(2);
+    let (_, ids) = build(&r, &stacked()).await;
+    r.land(ids[0], "main").await.unwrap();
+    wait_for(|| r.land_queues.idle("main")).await;
+    r.land_queues.no_pipeline.store(true, Relaxed);
+    r.land_queues.replay_limit_us.store(1, Relaxed);
+    r.land_queues.contend("main");
+    meta.metered.store(true, Ordering::SeqCst);
+    let mut tasks = vec![land(&r, ids[1])];
+    wait_for(|| meta.waiting_swaps.load(Ordering::SeqCst) == 1).await;
+    // d1, d2, d3 due, then c; each its own file on o.
+    let mut ds = Vec::new();
+    for k in 1..=3 {
+        let path = format!("d/{k}");
+        ds.push(make(&r, &[ids[0]], &[(path.clone(), Some("d\n".into()))], &path).await);
+    }
+    for (n, &cs) in ds.iter().chain([&ids[4]]).enumerate() {
+        tasks.push(land(&r, cs));
+        wait_for(|| r.land_queues.pending("main") == n + 1).await;
+    }
+    for &d in &ds {
+        r.land_queues
+            .set_passed("main", d, crate::land_order::PASS_BOUND);
+    }
+    let start = batches(&r);
+    for _ in 0..4 {
+        let before = batches(&r);
+        meta.permits.add_permits(1);
+        wait_for(|| batches(&r) > before && meta.waiting_swaps.load(Ordering::SeqCst) == 1).await;
+        for (cs, passed) in r.land_queues.passes("main") {
+            assert!(
+                passed <= crate::land_order::PASS_BOUND,
+                "{cs} passed {passed} times"
+            );
+        }
+    }
+    meta.metered.store(false, Ordering::SeqCst);
+    meta.permits.add_permits(1_000);
+    for t in tasks {
+        t.await.unwrap().unwrap();
+    }
+    let replayed: Vec<ChangesetId> = r.land_queues.batches.lock().unwrap()[start..]
+        .iter()
+        .flatten()
+        .copied()
+        .collect();
+    assert_eq!(replayed, vec![ds[0], ds[1], ds[2], ids[4]]);
+}
+
+/// More waiting lands than the order looks at: a land needing a merge
+/// first, then lands needing none. The ones behind the first 1,024 keep
+/// arrival order; the first still replays within the bound, and every land
+/// is answered once, as landing them in the replayed order answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn more_lands_than_the_order_looks_at() {
+    use crate::land_order::{ORDER_SCAN, PASS_BOUND};
+    let (r, meta, _) = held_repo();
+    let mut script = stacked();
+    // s: on the base, on o's path; then the lands needing no merge.
+    script.push(spec(&[Parent::Base], &[("o", Some("s\n"))], "s"));
+    let n = ORDER_SCAN + 80;
+    for k in 0..n {
+        let path = format!("m/{k}");
+        script.push(spec(&[Parent::Script(0)], &[(&path, Some("m\n"))], &path));
+    }
+    let (_, ids) = build(&r, &script).await;
+    r.land(ids[0], "main").await.unwrap();
+    wait_for(|| r.land_queues.idle("main")).await;
+    r.land_queues.contend("main");
+    meta.reads.send_replace(false);
+    let ta = land(&r, ids[1]);
+    wait_for(|| meta.waiting_reads.load(Ordering::SeqCst) == 1).await;
+    let mut tasks = Vec::new();
+    for (k, i) in (5..5 + 1 + n).enumerate() {
+        tasks.push((i, land(&r, ids[i])));
+        wait_for(|| r.land_queues.pending("main") == k + 1).await;
+    }
+    let start = batches(&r);
+    meta.reads.send_replace(true);
+    ta.await.unwrap().unwrap();
+    let mut got = BTreeMap::new();
+    for (i, t) in tasks {
+        got.insert(i, outcome(&t.await.unwrap()));
+    }
+    // a's batch replays after its read: it is recorded after `start`.
+    let taken: Vec<Vec<ChangesetId>> = r.land_queues.batches.lock().unwrap()[start..]
+        .iter()
+        .filter(|b| !b.contains(&ids[1]))
+        .cloned()
+        .collect();
+    let s_batch = taken.iter().position(|b| b.contains(&ids[5])).unwrap();
+    assert!(s_batch <= PASS_BOUND as usize, "s in batch {s_batch}");
+    let order: Vec<usize> = taken
+        .iter()
+        .flatten()
+        .map(|cs| ids.iter().position(|id| id == cs).unwrap())
+        .collect();
+    assert_eq!(order.len(), 1 + n, "every land replayed once");
+    // Lands needing no merge keep arrival order among themselves.
+    let clear: Vec<usize> = order.iter().copied().filter(|&i| i != 5).collect();
+    assert!(clear.windows(2).all(|w| w[0] < w[1]), "{clear:?}");
+    let in_turn: Vec<(usize, Option<LandId>)> = [0, 1]
+        .into_iter()
+        .chain(order.iter().copied())
+        .map(|i| (i, None))
+        .collect();
+    let (answers, want_log, want_head) = sequential(&script, &in_turn, false).await;
+    let replayed: Vec<String> = order.iter().map(|i| got[i].clone()).collect();
+    assert_eq!(replayed, answers[2..]);
+    let log = r.meta().ref_log(Some("main"), None, 10_000).await.unwrap();
+    assert_eq!(log_steps(&log), want_log);
+    assert_eq!(r.meta().get_ref("main").await.unwrap(), want_head);
 }

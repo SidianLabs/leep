@@ -398,6 +398,45 @@ impl LandQueues {
         (q.left, q.batch_lands)
     }
 
+    /// Lands `target_ref`'s batches take at most.
+    #[cfg(test)]
+    pub(crate) fn batch_cap(&self, target_ref: &str) -> usize {
+        lock(&self.queue(target_ref)).batch_cap()
+    }
+
+    /// Set the passes of the waiting lands of `cs` on `target_ref`.
+    #[cfg(test)]
+    pub(crate) fn set_passed(&self, target_ref: &str, cs: ChangesetId, passed: u32) {
+        for j in lock(&self.queue(target_ref)).pending.iter_mut() {
+            if let Job::Land(l) = j {
+                if l.cs == cs {
+                    l.passed = passed;
+                }
+            }
+        }
+    }
+
+    /// The waiting lands of `target_ref` and their passes, in queue order.
+    #[cfg(test)]
+    pub(crate) fn passes(&self, target_ref: &str) -> Vec<(ChangesetId, u32)> {
+        lock(&self.queue(target_ref))
+            .pending
+            .iter()
+            .filter_map(|j| match j {
+                Job::Land(l) => Some((l.cs, l.passed)),
+                Job::RebaseOnto(_) => None,
+            })
+            .collect()
+    }
+
+    /// Count a loss for the change of `hint` on `target_ref`.
+    #[cfg(test)]
+    pub(crate) fn lose(&self, target_ref: &str, hint: &crate::land_order::Hint) {
+        lock(&self.queue(target_ref))
+            .losses
+            .lost(hint.change(), Instant::now());
+    }
+
     /// Make `target_ref` reorder its batches as if it had just answered a
     /// conflict, for the rest of the test.
     #[cfg(test)]
@@ -479,6 +518,8 @@ struct RefQueue {
     /// When this ref last answered a land with conflicts; the batch order
     /// changes only within [`crate::land_order::CONFLICT_WINDOW`] of it.
     conflicted: Option<Instant>,
+    /// Lands queued so far: the next one's [`Queued::arrival`].
+    arrivals: u64,
 }
 
 impl RefQueue {
@@ -501,6 +542,28 @@ impl RefQueue {
     fn batches_with(&self, more: usize) -> usize {
         (self.pending.len() + self.reserved + more).div_ceil(self.batch_cap())
             + self.in_flight.min(1)
+    }
+
+    /// Put `lands`, taken from `pending` and not replayed, back in arrival
+    /// order among the lands at its front. They arrived before any job
+    /// queued since they were taken, so none goes behind a rebase.
+    fn hand_back(&mut self, mut lands: Vec<Queued>) {
+        let Some(last) = lands.iter().map(|l| l.arrival).max() else {
+            return;
+        };
+        while let Some(Job::Land(l)) = self.pending.front() {
+            if l.arrival > last {
+                break;
+            }
+            let Some(Job::Land(l)) = self.pending.pop_front() else {
+                unreachable!("the front was a land")
+            };
+            lands.push(l);
+        }
+        lands.sort_by_key(|l| l.arrival);
+        for l in lands.into_iter().rev() {
+            self.pending.push_front(Job::Land(l));
+        }
     }
 
     /// Lands the leader takes into one batch.
@@ -666,10 +729,12 @@ struct Admitted<'a> {
 
 impl Admitted<'_> {
     /// Queue `land` in the place this held.
-    fn enqueue(mut self, land: Queued) -> bool {
+    fn enqueue(mut self, mut land: Queued) -> bool {
         let mut q = lock(&self.queue);
         q.reserved -= 1;
         self.held = false;
+        land.arrival = q.arrivals;
+        q.arrivals += 1;
         q.pending.push_back(Job::Land(land));
         q.arrived.notify_one();
         self.queues.report(&mut q);
@@ -741,7 +806,10 @@ struct Queued {
     led: bool,
     /// What the batch order (ADR 0157) reads of its changeset.
     hint: Option<crate::land_order::Hint>,
-    /// Batches that took a land needing no merge that arrived after it.
+    /// Its place in the ref's order of arrival: lands handed back go back
+    /// to it, and the batch order (ADR 0157) judges who came first by it.
+    arrival: u64,
+    /// Batches that went before it with a land that arrived after it.
     passed: u32,
 }
 
@@ -1043,12 +1111,46 @@ struct Ahead {
 /// order of ADR 0157 ([`crate::land_order::choose`]). Lands never move past
 /// a rebase.
 fn take_next(q: &mut RefQueue) -> Option<Next> {
-    use crate::land_order::{choose, pinned, Facts, ORDER_SCAN};
+    use crate::land_order::{choose, pinned, Facts, ORDER_SCAN, PASS_BOUND};
     if matches!(q.pending.front()?, Job::RebaseOnto(_)) {
         let Some(Job::RebaseOnto(r)) = q.pending.pop_front() else {
             unreachable!("the front was a rebase")
         };
         return Some(Next::RebaseOnto(Box::new(r)));
+    }
+    let now = Instant::now();
+    q.losses.forget_old(now);
+    let contended = q
+        .conflicted
+        .is_some_and(|t| now.duration_since(t) < crate::land_order::CONFLICT_WINDOW);
+    let cap = q.batch_cap();
+    // No conflict, no cost: without contention the batch keeps arrival
+    // order, so unless a land passed over before is due, take the first
+    // lands as they are, without pins, counts or a scan.
+    let due_ahead = || {
+        q.pending
+            .iter()
+            .take(cap)
+            .map_while(|j| match j {
+                Job::Land(l) => Some(l),
+                Job::RebaseOnto(_) => None,
+            })
+            .any(|l| l.passed >= PASS_BOUND)
+    };
+    if !contended && !due_ahead() {
+        let mut batch = Vec::with_capacity(cap.min(q.pending.len()));
+        while batch.len() < cap {
+            match q.pending.pop_front() {
+                Some(Job::Land(l)) => batch.push(l),
+                Some(other) => {
+                    q.pending.push_front(other);
+                    break;
+                }
+                None => break,
+            }
+        }
+        q.left += batch.len() as u64;
+        return Some(Next::Lands(batch));
     }
     let mut run: Vec<Queued> = Vec::new();
     while run.len() < ORDER_SCAN {
@@ -1061,22 +1163,18 @@ fn take_next(q: &mut RefQueue) -> Option<Next> {
             None => break,
         }
     }
+    // Already in arrival order, unless a hand-back went wrong; the order
+    // and the pins judge who came first by it.
+    run.sort_by_key(|l| l.arrival);
     let pins = pinned(run.iter().map(|l| {
         let id = l.ctx.land.as_ref().map(|k| &k.id);
         (l.cs, id, l.hint.as_ref().map(|h| h.parent()))
     }));
-    let now = Instant::now();
-    q.losses.forget_old(now);
-    let contended = q
-        .conflicted
-        .is_some_and(|t| now.duration_since(t) < crate::land_order::CONFLICT_WINDOW);
-    let facts: Vec<Facts> = run
+    let mut facts: Vec<Facts> = run
         .iter()
-        .zip(pins)
-        .map(|(l, pin)| Facts {
-            // Not contended: every land counts as needing a merge, so the
-            // batch keeps arrival order and passes nobody over.
-            clear: contended && !pin && l.hint.as_ref().is_some_and(|h| h.clear(&q.writes)),
+        .map(|l| Facts {
+            arrival: l.arrival,
+            clear: false,
             passed: l.passed,
             losses: l
                 .hint
@@ -1084,7 +1182,18 @@ fn take_next(q: &mut RefQueue) -> Option<Next> {
                 .map_or(0, |h| q.losses.count(&h.change(), now)),
         })
         .collect();
-    let (taken, passed) = choose(&facts, q.batch_cap());
+    // Not contended: every land counts as needing a merge, so the batch
+    // keeps arrival order and passes nobody over.
+    if contended {
+        crate::land_order::judge_clear(
+            &mut facts,
+            &pins,
+            cap,
+            |i| run[i].hint.as_ref().map(|h| h.path_count()),
+            |i| run[i].hint.as_ref().is_some_and(|h| h.clear(&q.writes)),
+        );
+    }
+    let (taken, passed) = choose(&facts, cap);
     // Lands taken while one that arrived before them waits on.
     let mut chosen = vec![false; facts.len()];
     for &i in &taken {
@@ -1231,9 +1340,11 @@ impl Repo {
     /// when the CAS loses; conflicts are returned, never resolved here.
     ///
     /// Concurrent lands on the same ref in this process are group committed:
-    /// they queue, and one leader replays a batch of them in arrival order,
-    /// each onto the result of the one before, then moves the ref once with a
-    /// log entry per land. Each land's answer is the one it would get if the
+    /// they queue, and one leader replays a batch of them in turn, each onto
+    /// the result of the one before, then moves the ref once with a log
+    /// entry per land. The turn is the order of arrival, except that while
+    /// the ref answers conflicts the lands that need no merge go first (ADR
+    /// 0157). Each land's answer is the one it would get if the
     /// lands ran one after another in that order. The CAS still guards
     /// against other processes: a lost one redoes the batch from the new
     /// head, with jittered backoff between losses.
@@ -1501,6 +1612,7 @@ impl Repo {
             reply,
             led,
             hint,
+            arrival: 0,
             passed: 0,
         });
         if start_leader {
@@ -1915,6 +2027,9 @@ impl Repo {
             let mut waiting: Vec<(InFlight, Result<Step>)> = Vec::new();
             let mut taken = Vec::new();
             let mut handed_back = Vec::new();
+            // The latest-arriving land this attempt replayed: a land handed
+            // back that arrived before it was passed over (ADR 0157).
+            let mut latest_replayed: Option<u64> = None;
             // Answers rest on the batch ahead until its commit is known.
             let speculative = spec.is_some();
             let replay_limit = self.land_queues.replay_limit().filter(|_| first_replay);
@@ -1938,6 +2053,7 @@ impl Repo {
                     handed_back.extend(todo.by_ref());
                     break;
                 }
+                latest_replayed = latest_replayed.max(Some(l.q.arrival));
                 if hold_keyed && l.q.ctx.land.is_some() {
                     lands.push(l);
                     continue;
@@ -2028,9 +2144,14 @@ impl Repo {
                 metrics::counter!("leep_land_batch_closed_early_total").increment(1);
                 let mut q = lock(queue);
                 q.left -= handed_back.len() as u64;
-                for l in handed_back.into_iter().rev() {
-                    q.pending.push_front(Job::Land(l.q));
-                }
+                let back = handed_back.into_iter().map(|l| {
+                    let mut q = l.q;
+                    if crate::land_order::passed_by(q.arrival, latest_replayed) {
+                        q.passed += 1;
+                    }
+                    q
+                });
+                q.hand_back(back.collect());
                 self.land_queues.report(&mut q);
             }
             if !taken.is_empty() {
@@ -3768,6 +3889,82 @@ mod tests {
 
     fn secs(s: f64) -> Duration {
         Duration::from_secs_f64(s)
+    }
+
+    /// The time `take_next` holds the queue's lock at a full scan: 1,024
+    /// waiting lands under contention, all needing no merge (each path
+    /// checked), of 2 and of `HINT_PATHS` paths. Run with `--release
+    /// --ignored --nocapture`.
+    #[tokio::test]
+    #[ignore = "timing; run in release"]
+    async fn take_next_time_at_a_full_scan() {
+        use crate::land_batch_tests::{build, plain_repo, spec, Parent};
+        use crate::land_order::{Hint, HINT_PATHS, ORDER_SCAN};
+        use leep_core::{Changeset, FileChange, FileKind, Hash, RepoPath};
+        let r = plain_repo();
+        let script = [spec(&[Parent::Base], &[("x", Some("x\n"))], "x")];
+        let (_, ids) = build(&r, &script).await;
+        r.land(ids[0], "main").await.unwrap();
+        let head = r.meta().get_ref("main").await.unwrap().unwrap();
+        let mut writes = std::mem::take(&mut lock(&r.land_queues.queue("main")).writes);
+        assert!(writes.head().is_some(), "the map knows the head");
+        for paths in [2, HINT_PATHS] {
+            let mut times = Vec::new();
+            for round in 0..21 {
+                let mut q = RefQueue {
+                    writes: std::mem::take(&mut writes),
+                    conflicted: Some(Instant::now() + Duration::from_secs(3600)),
+                    ..RefQueue::default()
+                };
+                for i in 0..ORDER_SCAN {
+                    let changes = (0..paths)
+                        .map(|k| {
+                            (
+                                RepoPath::new(format!("src/dir{i}/module{k}/file.rs")).unwrap(),
+                                FileChange::Modify {
+                                    content: Hash::of_blob(b""),
+                                    kind: FileKind::Regular,
+                                    size: 0,
+                                },
+                            )
+                        })
+                        .collect();
+                    let cs = Changeset {
+                        parents: vec![head],
+                        author: format!("client-{i}"),
+                        timestamp: round,
+                        message: String::new(),
+                        changes,
+                        extra: Default::default(),
+                    };
+                    q.losses
+                        .lost(Hint::of(&cs).unwrap().change(), Instant::now());
+                    q.pending.push_back(Job::Land(Queued {
+                        repo: r.clone(),
+                        cs: ChangesetId(Hash::of_blob(&(i as u64).to_le_bytes())),
+                        create: false,
+                        ctx: RefUpdateContext::new("land"),
+                        queued: Instant::now(),
+                        reply: oneshot::channel().0,
+                        led: false,
+                        hint: Hint::of(&cs),
+                        arrival: i as u64,
+                        passed: 0,
+                    }));
+                }
+                let t = Instant::now();
+                let next = take_next(&mut q);
+                times.push(t.elapsed());
+                assert!(matches!(next, Some(Next::Lands(b)) if b.len() == MAX_BATCH));
+                writes = std::mem::take(&mut q.writes);
+            }
+            times.sort();
+            eprintln!(
+                "take_next, {ORDER_SCAN} lands of {paths} paths: median {:?}, max {:?}",
+                times[times.len() / 2],
+                times[times.len() - 1]
+            );
+        }
     }
 
     /// A queue with `waiting` lands and a batch replaying or not; the
