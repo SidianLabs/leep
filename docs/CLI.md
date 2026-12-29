@@ -974,6 +974,17 @@ notice: [landed] 3f2a9c1d0b7e landed "auth: faster parser" at "src/auth/token.rs
 notice: [review_ref] "review/auth-split", last moved by "bo", also changes your "src/auth/token.rs", "src/auth/mod.rs"
 ```
 
+When some of them are about work stacked with yours under your own login
+(another session of the same principal whose commits are below or above
+this one's, as the refs of a stack are), one more line says how many and
+names their refs, with no advice: `notice: 2 are about work stacked with
+yours under your own login, on "review/a", "review/b"` (`stacked`, ADR
+0096). The server knows only the login: on a token several agents share,
+that work may be another agent's. Without a token (`anonymous`) nothing
+is marked. A new review round on a lower ref leaves the refs above it
+unmarked until they merge it, and a land of theirs then hears of it as a
+review ref too.
+
 A land on a `review/` ref also hears of other open review refs that change
 the same files, with no session needed (`review_ref`, ADR 0140): the other
 ref, who last moved it, and up to five of the files both change. When

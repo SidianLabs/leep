@@ -528,6 +528,7 @@ mod tests {
             similarity: None,
             via: None,
             landed_on: None,
+            stacked: None,
             untrusted: NoticeText {
                 title: "their work".into(),
                 path: Some(mine.into()),
@@ -545,6 +546,7 @@ mod tests {
     fn review_ref(other: &str, paths: &[&str]) -> Notice {
         Notice {
             session: None,
+            stacked: None,
             untrusted: NoticeText {
                 title: other.into(),
                 path: Some(paths[0].into()),
@@ -697,6 +699,7 @@ mod tests {
             similarity: None,
             via: None,
             landed_on: None,
+            stacked: None,
             untrusted: NoticeText {
                 title: format!("{level} {id}"),
                 path: Some("src/session.rs".into()),

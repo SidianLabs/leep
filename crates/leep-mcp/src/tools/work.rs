@@ -894,6 +894,7 @@ mod tests {
                     similarity: None,
                     via: None,
                     landed_on: None,
+                    stacked: None,
                     untrusted: NoticeText {
                         title: evil.into(),
                         path: Some(evil.into()),
@@ -1045,6 +1046,7 @@ mod tests {
             similarity: None,
             via: None,
             landed_on: None,
+            stacked: None,
             untrusted: Default::default(),
         };
         let p = ContextPack {

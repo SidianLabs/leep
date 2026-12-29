@@ -2383,6 +2383,14 @@ pub struct Notice {
     /// to you"): the review request's or the note's id. Absent otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub item: Option<u64>,
+    /// The other session is of your principal (never `anonymous`) and one
+    /// of the two heads is in the other's history: work stacked with yours
+    /// under the same login, which a shared token makes another agent's
+    /// (ADR 0096, amendment of 2026-12-28). Its target ref, empty when it
+    /// names none. The level is unchanged. Absent when not so, or not
+    /// found out within the notice bound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stacked: Option<String>,
     #[serde(default)]
     pub untrusted: NoticeText,
 }

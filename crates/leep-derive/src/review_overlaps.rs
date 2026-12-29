@@ -832,6 +832,7 @@ impl Repo {
                     via: None,
                     landed_on: None,
                     item: None,
+                    stacked: None,
                     untrusted: NoticeText {
                         title: f.name.to_string(),
                         path: f.both.first().cloned(),

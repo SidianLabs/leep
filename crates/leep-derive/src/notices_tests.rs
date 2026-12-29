@@ -1441,3 +1441,127 @@ async fn a_broad_scope_ranks_below_a_real_same_file_overlap() {
     assert_eq!(levels(&n), ["claimed"], "{n:?}");
     assert!(n[0].stops_land(&["changelog.d/f2.md"]));
 }
+
+/// A notice about another session of my principal whose head is in my
+/// head's history, or the reverse, says it is stacked; the level stays.
+/// Another principal's, or mine without that ancestry, is not marked
+/// (ADR 0096, amendment of 2026-12-28).
+#[tokio::test]
+async fn my_own_stacked_sessions_are_marked_and_no_one_elses() {
+    let r = repo();
+    let file = "src/stack.rs";
+    let (c1, _) = commit(&r, "ada", "a-1", &[], &[file]).await;
+    let (c2, upper) = commit(&r, "ada", "a-2", &[c1], &[file]).await;
+    assert_eq!(levels(&upper), ["same_file"]);
+    assert_eq!(upper[0].stacked.as_deref(), Some(""), "{upper:?}");
+    // The lower session hears of the upper one, marked too.
+    let lower = r.notices_for("ada", "a-1", &NoticeAsk::default()).await;
+    assert_eq!(levels(&lower), ["same_file"]);
+    assert_eq!(lower[0].stacked.as_deref(), Some(""), "{lower:?}");
+    // Another principal building on ada's work is told as ever.
+    let (_, theirs) = commit(&r, "bo", "b-1", &[c2], &[file]).await;
+    assert!(!theirs.is_empty());
+    assert!(theirs.iter().all(|n| n.stacked.is_none()), "{theirs:?}");
+    // Ada's work beside it, not on it, is not stacked.
+    let (_, beside) = commit(&r, "ada", "a-3", &[], &[file]).await;
+    assert!(!beside.is_empty());
+    assert!(beside.iter().all(|n| n.stacked.is_none()), "{beside:?}");
+}
+
+/// The mark names the other session's target ref when it has one.
+#[tokio::test]
+async fn a_stacked_mark_names_the_other_sessions_ref() {
+    let r = repo();
+    let file = "src/stack.rs";
+    let lower = DeclareSessionRequest {
+        session: "a-1".into(),
+        title: Some("lower".into()),
+        target_ref: Some("review/lower".into()),
+        ..Default::default()
+    };
+    r.declare_session("ada", lower).await.unwrap();
+    let (c1, _) = commit(&r, "ada", "a-1", &[], &[file]).await;
+    let (_, upper) = commit(&r, "ada", "a-2", &[c1], &[file]).await;
+    assert_eq!(levels(&upper), ["same_file"]);
+    assert_eq!(
+        upper[0].stacked.as_deref(),
+        Some("review/lower"),
+        "{upper:?}"
+    );
+}
+
+/// A land onto a review ref keeps the lower session live (ADR 0095,
+/// amendment of 2026-12-28), so the upper one is told about it each round
+/// and marked while the stack holds. A new round on the lower ref leaves
+/// the upper head outside its history: unmarked, as the review-ref notice
+/// no longer leaves the ref out (ADR 0140), until the upper merges it.
+#[tokio::test]
+async fn a_kept_review_session_is_marked_only_while_the_stack_holds() {
+    let r = repo();
+    let file = "src/stack.rs";
+    let lower = DeclareSessionRequest {
+        session: "a-1".into(),
+        title: Some("lower".into()),
+        target_ref: Some("review/lower".into()),
+        ..Default::default()
+    };
+    r.declare_session("ada", lower).await.unwrap();
+    let onto = Some("review/lower");
+    let (c1, _) = commit(&r, "ada", "a-1", &[], &[file]).await;
+    r.note_landed_with(c1, c1, Some("ada"), None, onto)
+        .await
+        .unwrap();
+    let (c2, upper) = commit(&r, "ada", "a-2", &[c1], &[file]).await;
+    assert_eq!(levels(&upper), ["same_file"]);
+    assert_eq!(upper[0].stacked.as_deref(), Some("review/lower"));
+
+    let (c3, _) = commit(&r, "ada", "a-1", &[c1], &[file]).await;
+    r.note_landed_with(c3, c3, Some("ada"), None, onto)
+        .await
+        .unwrap();
+    // Said once: later rounds are read from the listing, marked the same.
+    let upper_id = r
+        .sessions(&crate::sessions::SessionQuery {
+            principal: Some("ada".into()),
+            session: Some("a-2".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .sessions[0]
+        .id;
+    let (c4, _) = commit(&r, "ada", "a-2", &[c2], &[file]).await;
+    let moved_on = r.session_overlaps(upper_id).await.unwrap().overlaps;
+    assert_eq!(levels(&moved_on), ["same_file"]);
+    assert!(moved_on.iter().all(|n| n.stacked.is_none()), "{moved_on:?}");
+
+    commit(&r, "ada", "a-2", &[c4, c3], &[file]).await;
+    let merged = r.session_overlaps(upper_id).await.unwrap().overlaps;
+    assert_eq!(levels(&merged), ["same_file"]);
+    assert_eq!(merged[0].stacked.as_deref(), Some("review/lower"));
+}
+
+/// Two sessions of one principal on sibling commits of one base: neither
+/// head is in the other's history, so neither is marked.
+#[tokio::test]
+async fn siblings_of_one_principal_are_not_stacked() {
+    let r = repo();
+    let file = "src/stack.rs";
+    let (base, _) = commit(&r, "bo", "b-0", &[], &["README"]).await;
+    commit(&r, "ada", "a-1", &[base], &[file]).await;
+    let (_, second) = commit(&r, "ada", "a-2", &[base], &[file]).await;
+    assert_eq!(levels(&second), ["same_file"]);
+    assert!(second.iter().all(|n| n.stacked.is_none()), "{second:?}");
+}
+
+/// `anonymous` is everyone without a token: its stacked sessions are not
+/// marked, whatever the ancestry.
+#[tokio::test]
+async fn anonymous_sessions_are_never_marked_stacked() {
+    let r = repo();
+    let file = "src/stack.rs";
+    let (c1, _) = commit(&r, "anonymous", "a-1", &[], &[file]).await;
+    let (_, upper) = commit(&r, "anonymous", "a-2", &[c1], &[file]).await;
+    assert_eq!(levels(&upper), ["same_file"]);
+    assert!(upper.iter().all(|n| n.stacked.is_none()), "{upper:?}");
+}

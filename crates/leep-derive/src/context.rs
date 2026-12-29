@@ -1212,6 +1212,7 @@ mod tests {
                 similarity: None,
                 via: None,
                 landed_on: None,
+                stacked: None,
                 untrusted: Default::default(),
             },
         );
