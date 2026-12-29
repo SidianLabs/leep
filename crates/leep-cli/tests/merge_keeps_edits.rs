@@ -1049,3 +1049,25 @@ fn a_path_the_merge_removes_and_the_user_deletes_too_comes_back() {
     let (_, changes) = wc.status();
     assert_eq!(changes, [("a.txt".to_string(), "modified".to_string())]);
 }
+
+/// A clean merge the server made that a full disk stops before its record
+/// is saved wrote nothing, says so, and runs again.
+#[test]
+fn a_merge_a_full_disk_stops_before_its_record_says_to_run_it_again() {
+    let (_r, wc) = repo(CLEAN, false);
+    let out = leep(wc.cache.path(), wc.dir.path())
+        .env("LEEP_DEBUG_STATE_FULL", "1")
+        .args(["merge", "other"])
+        .output()
+        .unwrap();
+    let err = text(&out.stderr);
+    assert!(!out.status.success(), "{err}");
+    assert!(
+        err.contains("on the server, but could not take it here"),
+        "{err}"
+    );
+    assert!(err.contains("nothing of it was written"), "{err}");
+    assert_eq!(wc.read("b.txt"), "b\n");
+    wc.ok(&["merge", "other"]);
+    assert_eq!(wc.read("b.txt"), "theirs b\n");
+}

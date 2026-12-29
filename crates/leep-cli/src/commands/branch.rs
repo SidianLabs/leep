@@ -240,12 +240,20 @@ fn switch_inner(
     let since = resumed
         .then(|| ref_since_cut_off(ctx, name, head))
         .flatten();
+    let sharing = if args.create {
+        Vec::new()
+    } else {
+        super::workspace::others_on(&ctx.wc.root, name)
+    };
     if ctx.json {
         let mut v = serde_json::json!({
             "target_ref": name, "base": head,
             "written": stats.written, "removed": stats.removed,
             "created": args.create,
         });
+        if !sharing.is_empty() {
+            v["others_on_ref"] = serde_json::json!(sharing);
+        }
         if let Some(l) = &left_here {
             v["left_behind"] = serde_json::to_value(l)?;
         }
@@ -282,6 +290,9 @@ fn switch_inner(
     }
     if let Some(l) = left_here {
         eprintln!("note: {}", l.line(name, false));
+    }
+    if let Some(note) = super::workspace::shared_ref_note(name, &sharing) {
+        eprintln!("{note}");
     }
     Ok(0)
 }

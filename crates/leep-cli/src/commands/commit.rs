@@ -192,6 +192,50 @@ fn note_ignored(ctx: &Ctx, st: &Status) {
     }
 }
 
+/// The error for a changeset the server made that this working copy could
+/// not record, most likely for a full disk. Nothing moved here, and nothing
+/// points at it there: run again, the command makes it anew (the same id
+/// within the same second, as the timestamp is part of it).
+pub fn not_recorded(e: CliError, id: ChangesetId, what: &str) -> CliError {
+    e.map_message(|m| {
+        format!(
+            "created {} on the server, but could not record it here: {m}; nothing was {what} \
+             locally, and the same command run again does it anew (what was made now stays on \
+             the server on no ref and does no harm)",
+            short(id)
+        )
+    })
+}
+
+/// [`not_recorded`] for a merge, cherry-pick or revert (`op`) the server
+/// made, whose files the working copy at `root` then writes: a full disk
+/// may stop it before the record of the run is saved, so nothing was
+/// written, or after, when its own `--abort` gives it up (ADR 0019). What
+/// is on disk tells which.
+pub fn not_taken(e: CliError, id: ChangesetId, root: &std::path::Path, op: &str) -> CliError {
+    if !e.is_disk_full() {
+        return e;
+    }
+    let cut = crate::state::WorkCopy::open(root).is_ok_and(|wc| wc.state.overlaying.is_some());
+    let then = if cut {
+        format!(
+            "it was cut off, and once there is room `leep {op} --abort` puts back what it wrote \
+             and keeps your other changes"
+        )
+    } else {
+        "nothing of it was written, and once there is room the same command run again does it \
+         anew"
+            .to_string()
+    };
+    e.map_message(|m| {
+        format!(
+            "created {} on the server, but could not take it here: {m}; {then} (what was made \
+             now stays on the server on no ref and does no harm)",
+            short(id)
+        )
+    })
+}
+
 pub fn run(ctx: &mut Ctx, args: &CommitArgs) -> Result<i32> {
     make(ctx, args, true).map(|_| 0)
 }
@@ -388,7 +432,9 @@ fn make(ctx: &mut Ctx, args: &CommitArgs, say: bool) -> Result<(ChangesetId, Vec
     ctx.wc.state.pick_in_progress = None;
     ctx.wc.state.sparse_open = None;
     ctx.wc.state.base = Some(id);
-    ctx.wc.save_state()?;
+    ctx.wc
+        .save_state()
+        .map_err(|e| not_recorded(e, id, "committed"))?;
     super::status::carry_outside_rules(ctx, &cs, id);
 
     if !say {

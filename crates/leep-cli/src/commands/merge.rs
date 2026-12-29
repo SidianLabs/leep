@@ -215,7 +215,9 @@ pub fn run(ctx: &mut Ctx, args: &MergeArgs) -> Result<i32> {
             let keep = overlay::keep_for_move(ctx, &st, base, id, "merge")?;
             let signed = sign(ctx, &key, checked)?;
             overlay::say_kept(ctx, &keep, "merge", false);
-            let stats = overlay::move_to_keeping(ctx, id, None, keep.clone(), Some("merge"))?;
+            let root = ctx.wc.root.clone();
+            let stats = overlay::move_to_keeping(ctx, id, None, keep.clone(), Some("merge"))
+                .map_err(|e| super::commit::not_taken(e, id, &root, "merge"))?;
             if ctx.json {
                 let mut v = serde_json::json!({
                     "status": "merged", "base": id, "previous": base, "other": other,

@@ -430,8 +430,8 @@ impl Server {
         });
         let mut text = format!(
             "Session {} {} as {} (agent.session={key}). Your commits through leep_commit_and_land \
-             record this key, and the session ends by itself when its last commit lands; \
-             call leep_session_start again to keep working (fields you leave out are kept).",
+             record this key, and the session ends by itself when its last commit lands on a \
+             ref other than a review/ one; call leep_session_start again to keep working (fields you leave out are kept).",
             s.id,
             if resp.created { "started" } else { "updated" },
             s.principal

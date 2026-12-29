@@ -42,7 +42,7 @@ leep_resolve_and_land with the report's conflict_id and resolved content for the
 paths only. If it reports `stopped`, nothing landed either (unless it says `may_have_landed`): another agent's work meets your \
 change; read the notices, then land the named changeset with force:true or change your work. \
 Without force, the same call stops again. A land of your session's newest commit ends the \
-session. To keep working, declare it again, and what you landed becomes the new base: \
+session, unless it went onto a review/ ref. To keep working after another land, declare it again, and what you landed becomes the new base: \
 leep_task_start with the same paths and ref (give ref again: without it the session moves to \
 `main`; it keeps your claims), or leep_session_start with just the title, which keeps every \
 field you do not give. Ask for review with leep_review_request \

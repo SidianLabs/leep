@@ -241,6 +241,11 @@ impl Cache {
             touch(&path);
             return Ok(());
         }
+        // For the tests, in debug builds only: a cache on a full disk.
+        if cfg!(debug_assertions) && std::env::var_os("LEEP_DEBUG_CACHE_FULL").is_some() {
+            let full = std::io::Error::from(std::io::ErrorKind::StorageFull);
+            return Err(CliError::from(full).writing(&path, WriteTo::Cache));
+        }
         self.write_atomic(&path, data)
     }
 
