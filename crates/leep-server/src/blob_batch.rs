@@ -59,9 +59,9 @@ pub(crate) const FRAME_KEEP: Duration = Duration::from_secs(5 * 60);
 
 /// How full the nodes of the order run, of 11. It only appends at its end,
 /// which leaves 6 in each node it splits, and takes out its oldest and the
-/// entries used again. At 6 the count was 0 to 5% over malloc's in
-/// `the_count_follows_what_the_cache_holds`, in all its phases; at 5, 16%
-/// over with entries of blobs that stay raw alone.
+/// entries used again. At 6 the count was 1 to 2% over malloc's in
+/// `the_count_follows_what_the_cache_holds` with frames, and up to 9% with
+/// entries of blobs that stay raw alone; at 5, 4% and 24%.
 const ORDER_FILL: usize = 6;
 
 /// What a frame takes: its buffer, and the shared count `Bytes` allocates
@@ -825,6 +825,11 @@ mod tests {
             let out = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([NAME, "--exact", "--nocapture", "--test-threads=1"])
                 .env(CHILD, "1")
+                // Without glibc's per-thread cache: mallinfo2 counts the
+                // chunks it keeps, up to 7 freed ones of each size to 1,032
+                // bytes, as in use, about 200 KB more than the cache holds
+                // with frames of a few hundred bytes.
+                .env("GLIBC_TUNABLES", "glibc.malloc.tcache_count=0")
                 .output()
                 .unwrap();
             let text = String::from_utf8_lossy(&out.stdout).into_owned()
