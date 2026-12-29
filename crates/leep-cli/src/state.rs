@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use leep_core::{ChangesetId, FileKind, Hash, LandId, RepoPath};
 use serde::{Deserialize, Serialize};
 
-use crate::error::{CliError, Result};
+use crate::error::{CliError, Result, WriteTo};
 
 pub const DIR: &str = ".leep";
 
@@ -846,9 +846,17 @@ pub fn atomic_write_mode(path: &Path, bytes: &[u8], private: bool) -> Result<()>
     }
     #[cfg(not(unix))]
     let _ = private;
-    opts.open(&tmp)?.write_all(bytes)?;
-    fs::rename(&tmp, path).inspect_err(|_| {
+    // A full disk names the file: "no space left" alone says not what for.
+    let named = |e: std::io::Error| CliError::from(e).writing(path, WriteTo::Own);
+    opts.open(&tmp)
+        .and_then(|mut f| f.write_all(bytes))
+        .map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            named(e)
+        })?;
+    fs::rename(&tmp, path).map_err(|e| {
         let _ = fs::remove_file(&tmp);
+        named(e)
     })?;
     Ok(())
 }
@@ -1184,6 +1192,12 @@ impl WorkCopy {
     /// back and drop the marks, and anything that scans in the same process
     /// would trust them. Every save of the state goes through here.
     pub fn save_state(&mut self) -> Result<()> {
+        // For the tests, in debug builds only: `.leep` on a full disk.
+        if cfg!(debug_assertions) && std::env::var_os("LEEP_DEBUG_STATE_FULL").is_some() {
+            let full = std::io::Error::from(std::io::ErrorKind::StorageFull);
+            let path = self.root.join(DIR).join("state.json");
+            return Err(CliError::from(full).writing(&path, WriteTo::Own));
+        }
         let state = &mut self.state;
         let open: std::collections::HashSet<&String> =
             state.conflicts.iter().chain(&state.unresolved).collect();
