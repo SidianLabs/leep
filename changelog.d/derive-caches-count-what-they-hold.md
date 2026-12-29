@@ -12,15 +12,16 @@
   about as many at a smaller `--derive-cache-bytes` (31,600 against
   32,513 at 64 MiB); more when entries own no parents, and fewer when
   they are merges.
-- **Changed.** When its table is full and a doubled one would take more
-  than half its limit, the frame cache keeps the table: it frees a
+- **Changed.** When its table is full and a doubled one does not fit
+  within its limit beside what it holds, the frame cache keeps the table: it frees a
   sixteenth of it and moves its entries into a new one of the same size,
   which clears the slots pushed-out entries leave deleted
   (`leep_batch_frame_cache_rebuilds_total`,
   `leep_batch_frame_cache_rebuild_seconds`).
 - **Tests.** Each cache is filled, pushed out and read in a process of its
   own and its count held against `mallinfo2`; the frame cache also churns
-  at a full table, with and without entries that age.
+  at a full table, with and without entries that age, and with small
+  frames.
 - **Added.** `leep_blob_pack_index_bytes`: what the packed blob store's
   loaded pack indexes hold, with each pack's id and tombstones. It has no
   limit and grows with the packed objects.

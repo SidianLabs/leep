@@ -12,9 +12,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use leep_core::blob_batch::{Encoder, Packer, ZSTD_MIN_LEN};
-use leep_core::heap_size::{
-    btree_nodes_filled, hash_grown_capacity, hash_room_for_one_more, hash_table, heap,
-};
+use leep_core::heap_size::{btree_nodes_filled, hash_room_for_one_more, hash_table, heap};
 use leep_core::{Error, Hash, Result};
 use leep_derive::Repo;
 use tokio::sync::Semaphore;
@@ -150,14 +148,14 @@ impl FrameLru {
     /// keep time, the next to go either way.
     fn make_room(&mut self, frame: usize, limit: usize, keep: Duration, now: Instant) -> bool {
         while self.bytes_with_one_more(frame) > limit {
-            // Pushing entries out of a full table only turns them into
-            // deleted slots, and the table doubles once they are under
-            // half of it; when the doubled table would take more than half
-            // of the cache, the cache drained to half its entries first.
-            // It keeps its table instead and clears those slots.
-            let stuck =
-                self.grows() && hash_table::<Slot>(hash_grown_capacity(self.room)) > limit / 2;
-            let made = if stuck {
+            // Here a table that must grow does not fit doubled beside what
+            // the cache holds, and a doubled table that has to push entries
+            // out to fit would hold fewer than this one. Pushing entries
+            // out of a full table only turns them into deleted slots, and
+            // it would go on until they fill half of it, or until the
+            // doubled table fits. It keeps its table instead and clears
+            // those slots.
+            let made = if self.grows() {
                 self.rebuild(now, keep)
             } else {
                 self.push_out_oldest(now, keep)
@@ -621,6 +619,50 @@ mod tests {
         );
     }
 
+    /// Frames of 400 bytes, where the doubled table is a small part of the
+    /// cache but does not fit beside what it holds: pushing entries out
+    /// until it fitted took the cache from 2,962 entries to 2,371 at 1.8 MB
+    /// and from 3,584 to 3,161 at 2.2 MB.
+    #[test]
+    fn small_frames_do_not_drain_a_full_table() {
+        for limit in [1_800_000, 2_200_000] {
+            let cache = FrameCache::new(limit, Duration::ZERO);
+            let now = Instant::now();
+            let put = |i: u64| {
+                let h = Hash::of_blob(&i.to_be_bytes());
+                cache.put(vec![(h, Some(Bytes::from(vec![0u8; 400])))], now);
+                h
+            };
+            // Until the first put that does not add an entry: the cache is
+            // full from there on.
+            let mut i = 0;
+            loop {
+                let before = cache.held().0;
+                put(i);
+                i += 1;
+                if cache.held().0 <= before {
+                    break;
+                }
+            }
+            let room = cache.room();
+            let (mut low, mut high) = (usize::MAX, 0);
+            for _ in 0..8 * room {
+                let h = put(i);
+                assert!(cache.holds(&h), "entry {i} not kept at {limit}");
+                i += 1;
+                let (n, bytes) = cache.held();
+                assert!(bytes <= limit, "{bytes}");
+                (low, high) = (low.min(n), high.max(n));
+            }
+            assert!(
+                low + room / 16 + 1 >= high,
+                "{low} to {high} of {room} at {limit}"
+            );
+            assert_eq!(cache.room(), room, "the table doubled at {limit}");
+            assert!(cache.rebuilds() > 0, "at {limit}");
+        }
+    }
+
     /// The same with a keep time, entries aging one millisecond a put: no
     /// put is refused while idle entries can make room, and the entries do
     /// not drain.
@@ -678,48 +720,85 @@ mod tests {
         assert!(cache.holds(&raw(0)[0].0));
     }
 
-    /// How long a rebuild holds the lock at the default limit, with entries
-    /// of blobs that stay raw (the most entries a limit holds), and how
-    /// often one comes. By hand: `cargo test --release -p leep-server --lib
-    /// rebuild_at_the_default_limit -- --ignored --nocapture`.
+    /// How long a rebuild holds the lock at the default limit and how
+    /// often one comes, with entries of blobs that stay raw alone (the most
+    /// entries a limit holds) and with frames of 200 bytes to 3 KiB, and how
+    /// many entries the cache holds against what it held when it counted a
+    /// frame's length and 160 bytes. By hand: `cargo test --release -p
+    /// leep-server --lib rebuild_at_the_default_limit -- --ignored
+    /// --nocapture`.
     #[test]
     #[ignore]
     #[allow(clippy::print_stdout)]
     fn rebuild_at_the_default_limit() {
-        let limit = DEFAULT_FRAME_CACHE_BYTES;
-        let cache = FrameCache::new(limit, Duration::ZERO);
-        let now = Instant::now();
-        let mut i = 0;
-        while cache.rebuilds() == 0 {
-            cache.put(raw(i), now);
-            i += 1;
-        }
-        let first = i;
-        let mut took = Vec::new();
-        let mut last = cache.rebuilds();
-        for _ in 0..4 * cache.room() {
-            let t = Instant::now();
-            cache.put(raw(i), now);
-            let t = t.elapsed();
-            i += 1;
-            if cache.rebuilds() > last {
-                last = cache.rebuilds();
-                took.push(t);
+        for frames in [false, true] {
+            let limit = DEFAULT_FRAME_CACHE_BYTES;
+            let cache = FrameCache::new(limit, Duration::ZERO);
+            let now = Instant::now();
+            let mut seed = 7u64;
+            let mut len = move || {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                200 + (seed >> 33) as usize % (3072 - 200 + 1)
+            };
+            // What the cache held when it counted a frame's length and 160
+            // bytes: the newest entries whose charges fit the limit.
+            let mut old: std::collections::VecDeque<usize> = Default::default();
+            let mut old_bytes = 0;
+            let mut put = |i: u64| {
+                let h = Hash::of_blob(&i.to_be_bytes());
+                let n = if frames { len() } else { 0 };
+                let frame = frames.then(|| Bytes::from(vec![0u8; n]));
+                old.push_back(n + 160);
+                old_bytes += n + 160;
+                while old_bytes > limit {
+                    old_bytes -= old.pop_front().unwrap();
+                }
+                let t = Instant::now();
+                cache.put(vec![(h, frame)], now);
+                (t.elapsed(), old.len())
+            };
+            let mut i = 0;
+            while cache.rebuilds() == 0 && i < 4_000_000 {
+                put(i);
+                i += 1;
             }
+            let first = i;
+            let room = cache.room();
+            let mut took = Vec::new();
+            let mut last = cache.rebuilds();
+            let mut held_before = 0;
+            for _ in 0..4 * room {
+                let (t, o) = put(i);
+                held_before = o;
+                i += 1;
+                if cache.rebuilds() > last {
+                    last = cache.rebuilds();
+                    took.push(t);
+                }
+            }
+            took.sort();
+            let (median, high) = match took.len() {
+                0 => (Duration::ZERO, Duration::ZERO),
+                n => (took[n / 2], took[n - 1]),
+            };
+            println!(
+                "{}: first rebuild after {first} puts; then {} rebuilds in {} puts; {} entries \
+                 (counted as before: {held_before}), room {room}, table {} bytes; a put with a \
+                 rebuild took {:?} to {high:?}, median {median:?}",
+                if frames {
+                    "frames of 200 B to 3 KiB"
+                } else {
+                    "stays-raw marks"
+                },
+                took.len(),
+                4 * room,
+                cache.held().0,
+                hash_table::<Slot>(room),
+                took.first().copied().unwrap_or_default(),
+            );
         }
-        took.sort();
-        let room = cache.room();
-        println!(
-            "first rebuild after {first} puts; then {} rebuilds in {} puts; {} entries, room {room}, \
-             table {} bytes; a put with a rebuild took {:?} to {:?}, median {:?}",
-            took.len(),
-            4 * room,
-            cache.held().0,
-            hash_table::<Slot>(room),
-            took[0],
-            took[took.len() - 1],
-            took[took.len() / 2],
-        );
     }
 
     /// Bytes malloc has handed out and not had back, mapped chunks included.
