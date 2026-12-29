@@ -15,3 +15,7 @@
 - **Added.** `leep_notices_remembered_bytes`: what the server remembers
   about notices said to each session and the `landed` walks it keeps, set
   at each purge of that memory.
+- **Changed.** `leep-soak` counts what the batch frame cache and the pack
+  indexes hold, by their gauges, in the bounds it holds the server's RSS
+  to at the end (`--max-rss-over-bounds-mib`, still 384 MiB); its summary
+  says how much of the bounds they were.
