@@ -625,6 +625,11 @@ fn varint_len(v: u32) -> usize {
     }
 }
 
+/// Whether a stored row is a dense filter.
+pub fn is_dense(row: &[u8]) -> bool {
+    matches!(row, [DENSE, ..])
+}
+
 /// The keyframe row a patch was given, which must be a dense or sparse
 /// filter: a patch on anything else is corrupt.
 fn keyframe_of(keyframe: Option<&[u8]>) -> Result<&[u8]> {
@@ -681,6 +686,10 @@ impl<'a> TreeRow<'a> {
     }
 }
 
+fn misfit() -> Error {
+    Error::Encoding("tree-trigrams patch does not fit its keyframe".into())
+}
+
 impl PatchRow<'_> {
     /// Whether both lists decode, without its keyframe (ADR 0106).
     pub fn check(&self) -> Result<()> {
@@ -689,21 +698,52 @@ impl PatchRow<'_> {
         Ok(())
     }
 
+    /// The error [`Bloom::of_row`] gives for this patch on `keyframe`, a
+    /// stored row, if any, found without building the filter: most of what
+    /// that costs is the filter's 64 KiB. Returns the bytes decoded.
+    pub fn check_on(&self, keyframe: Option<&[u8]>) -> Result<usize> {
+        let keyframe = keyframe_of(keyframe)?;
+        let sparse = match keyframe {
+            [SPARSE, rest @ ..] => Some(get_deltas(rest, BLOOM_BITS as u32)?),
+            _ if keyframe.len() != 1 + WORDS * 8 => {
+                return Err(Error::Encoding("bad dense filter length".into()))
+            }
+            _ => None,
+        };
+        let set = |p: u32| match &sparse {
+            Some(positions) => positions.binary_search(&p).is_ok(),
+            None => keyframe[1 + p as usize / 8] >> (p % 8) & 1 == 1,
+        };
+        let removes = get_deltas(self.removes, BLOOM_BITS as u32)?;
+        if !removes.iter().all(|&p| set(p)) {
+            return Err(misfit());
+        }
+        // The removes are applied first, so one of them may be added.
+        let adds = get_deltas(self.adds, BLOOM_BITS as u32)?;
+        if adds
+            .iter()
+            .any(|p| set(*p) && removes.binary_search(p).is_err())
+        {
+            return Err(misfit());
+        }
+        let read = sparse.map_or(0, |_| keyframe.len());
+        Ok(read + self.removes.len() + self.adds.len())
+    }
+
     /// Apply to the keyframe's filter. Every removed position must be set
     /// in it and every added one clear, so a patch has one encoding.
     pub fn apply(&self, f: &mut Bloom) -> Result<()> {
-        let bad = || Error::Encoding("tree-trigrams patch does not fit its keyframe".into());
         for p in get_deltas(self.removes, BLOOM_BITS as u32)? {
             let (w, bit) = (p as usize / 64, p % 64);
             if f.words[w] >> bit & 1 == 0 {
-                return Err(bad());
+                return Err(misfit());
             }
             f.words[w] &= !(1 << bit);
         }
         for p in get_deltas(self.adds, BLOOM_BITS as u32)? {
             let (w, bit) = (p as usize / 64, p % 64);
             if f.words[w] >> bit & 1 == 1 {
-                return Err(bad());
+                return Err(misfit());
             }
             f.words[w] |= 1 << bit;
         }
@@ -731,7 +771,8 @@ impl Union {
     }
 
     /// OR in a filter row: dense, sparse, saturated, or a patch, which is
-    /// applied to `keyframe` first.
+    /// applied to `keyframe` first. A saturated union takes no more bits,
+    /// but a patch that does not fit is an error there too.
     pub fn or_row(&mut self, row: &[u8], keyframe: Option<&[u8]>) -> Result<()> {
         if row == [SATURATED] {
             self.bloom = None;
@@ -751,7 +792,10 @@ impl Union {
                 }
                 Ok(())
             }
-            None => Ok(()),
+            None => match TreeRow::parse(row)? {
+                TreeRow::Patch(p) => p.check_on(keyframe).map(drop),
+                _ => Ok(()),
+            },
         }
     }
 
@@ -1493,6 +1537,88 @@ mod tests {
         let small = BlobRow::Trigrams(vec![5, 6]);
         assert_eq!(small.encode_after(Some((&key, &base))), BlobEncoding::Whole);
         assert_eq!(small.encoded_len(), small.encode().len());
+    }
+
+    /// A patch is checked against its keyframe, without building the filter,
+    /// exactly as applying it would: random patches on dense and on sparse
+    /// keyframes, whole and damaged. A saturated union gives the same error.
+    #[test]
+    fn checking_a_tree_patch_agrees_with_applying_it() {
+        let mut state = 48u64;
+        let mut below = |n: usize| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as usize % n
+        };
+        let key = Hash::of_blob(b"base");
+        let (mut fit, mut misfits, mut broken) = (0, 0, 0);
+        for case in 0..900 {
+            let fill = [20, 3_000, 90_000][case % 3];
+            let mut base = Bloom::default();
+            for _ in 0..fill {
+                let p = below(BLOOM_BITS);
+                base.words[p / 64] |= 1 << (p % 64);
+            }
+            let mut f = base.clone();
+            for _ in 0..below(200) {
+                let p = below(BLOOM_BITS);
+                f.words[p / 64] ^= 1 << (p % 64);
+            }
+            let mut row = f.patch_on(&key, &base);
+            let mut keyframe = base.encode();
+            assert_eq!(keyframe[0], if fill == 90_000 { DENSE } else { SPARSE });
+            let damaged = match case / 3 % 5 {
+                0 => None,
+                1 => {
+                    keyframe = Bloom::default().encode();
+                    None
+                }
+                2 => {
+                    keyframe.truncate(1 + below(keyframe.len() - 1));
+                    None
+                }
+                3 => Some((&mut keyframe, 1)),
+                _ => Some((&mut row, 33)),
+            };
+            if let Some((bytes, from)) = damaged {
+                let i = from + below(bytes.len() - from);
+                bytes[i] ^= 1 << below(8);
+            }
+            let text = |r: Result<()>| r.map_err(|e| e.to_string());
+            let want = text(Bloom::of_row(&row, Some(&keyframe)).map(drop));
+            let got = match TreeRow::parse(&row) {
+                Ok(TreeRow::Patch(p)) => p.check_on(Some(&keyframe)).map(drop),
+                Ok(_) => panic!("still a patch"),
+                Err(e) => Err(e),
+            };
+            assert_eq!(text(got), want, "case {case}");
+            let mut full = Union { bloom: None };
+            let merged = full.or_row(&row, Some(&keyframe));
+            assert_eq!(text(merged), want, "case {case}, saturated");
+            assert!(full.is_saturated());
+            match want {
+                Ok(()) => fit += 1,
+                Err(e) if e == misfit().to_string() => misfits += 1,
+                Err(_) => broken += 1,
+            }
+        }
+        assert!(
+            fit > 100 && misfits > 100 && broken > 100,
+            "{fit} fit, {misfits} do not, {broken} do not decode"
+        );
+        // One that removes a position and adds it again is taken by both.
+        let mut base = Bloom::default();
+        base.words[0] = 1;
+        let mut twice = Bloom::default().patch_on(&key, &base);
+        twice.splice(33..34, [1, 0]);
+        let TreeRow::Patch(p) = TreeRow::parse(&twice).unwrap() else {
+            panic!("a patch")
+        };
+        assert!(Bloom::of_row(&twice, Some(&base.encode())).unwrap() == Some(base.clone()));
+        p.check_on(Some(&base.encode())).unwrap();
+        assert!(p.check_on(None).is_err());
+        assert!(p.check_on(Some(&[SATURATED])).is_err());
     }
 
     /// A probe of a patch answers what a probe of the whole row it stands

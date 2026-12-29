@@ -14,8 +14,8 @@ use futures_util::{stream, StreamExt};
 use leep_core::{ChangesetId, DerivedRow, Error, FileKind, Hash, Result, TreeEntry, TreeNode};
 
 use super::trigram::{
-    blob_patch_on, row_of, BlobEncoding, BlobRow, Bloom, Skip, StoredBlob, TreeRow, Union,
-    MAX_INDEXED_BYTES,
+    blob_patch_on, is_dense, row_of, BlobEncoding, BlobRow, Bloom, Skip, StoredBlob, TreeRow,
+    Union, MAX_INDEXED_BYTES,
 };
 use crate::indexing::bounded::SearchScan;
 use crate::Repo;
@@ -116,6 +116,67 @@ impl StoredFilter {
             keyframe: None,
         }
     }
+
+    /// `row` with the keyframe it needs, from those `keyframe` finds, both
+    /// as stored. `None` for a patch whose keyframe is not there.
+    fn of(row: &Bytes, keyframe: impl FnOnce(&Hash) -> Option<Bytes>) -> Result<Option<Self>> {
+        let keyframe = match TreeRow::parse(row)? {
+            TreeRow::Patch(p) => match keyframe(&p.base) {
+                Some(k) => Some(k),
+                None => return Ok(None),
+            },
+            _ => None,
+        };
+        Ok(Some(StoredFilter {
+            row: row.clone(),
+            keyframe,
+        }))
+    }
+
+    /// The whole row it stands for: the row itself unless it is a patch.
+    fn whole_row(&self) -> Result<Bytes> {
+        match &self.keyframe {
+            None => Ok(self.row.clone()),
+            Some(k) => {
+                let f = Bloom::of_row(&self.row, Some(k))?;
+                Ok(Bytes::from(row_of(f.as_ref())))
+            }
+        }
+    }
+
+    /// The error a patch that does not fit its keyframe is (ADR 0094),
+    /// without making it whole. Returns the bytes decoded.
+    fn check(&self) -> Result<usize> {
+        match TreeRow::parse(&self.row)? {
+            TreeRow::Patch(p) => p.check_on(self.keyframe.as_deref()),
+            _ => Ok(0),
+        }
+    }
+
+    /// Whether it is a patch on a dense keyframe, whose bits can be looked
+    /// up as they are.
+    fn is_on_dense(&self) -> bool {
+        self.keyframe.as_deref().is_some_and(is_dense)
+    }
+
+    fn or_into(&self, union: &mut Union) -> Result<()> {
+        union.or_row(&self.row, self.keyframe.as_deref())
+    }
+}
+
+/// The keyframes the patches among `rows` stand on, each once, in order.
+/// A row that does not parse names none.
+fn bases_of<'a>(rows: impl IntoIterator<Item = &'a Bytes>) -> Vec<Hash> {
+    let mut seen = HashSet::new();
+    let mut bases = Vec::new();
+    for row in rows {
+        if let Ok(TreeRow::Patch(p)) = TreeRow::parse(row) {
+            if seen.insert(p.base) {
+                bases.push(p.base);
+            }
+        }
+    }
+    bases
 }
 
 /// The tree a derivation diffs a directory's filter against: the same path
@@ -159,6 +220,34 @@ const RECOMPUTE_RUNS: usize = 16;
 /// Bytes of filters a derivation keeps for the parents still to derive;
 /// past it, a parent reads its children's filters again.
 const KNOWN_BYTES: usize = 32 << 20;
+/// Bytes of rows a derivation goes through between yields to the runtime:
+/// four dense filters, about 0.1 ms. When one file changes, every filter in
+/// the directories above it is merged again, and a directory may have
+/// thousands of subdirectories, all of whose rows are at hand.
+const YIELD_BYTES: usize = 256 << 10;
+/// What a row costs beside its own bytes, counted as bytes: a pass over the
+/// 64 KiB of the filter it is merged into.
+const ROW_COST: usize = 4 << 10;
+
+/// Counts the rows a derivation goes through, and yields to the runtime
+/// every [`YIELD_BYTES`].
+#[derive(Default)]
+struct Pace(usize);
+
+impl Pace {
+    async fn merged(&mut self, row: &StoredFilter) {
+        let keyframe = row.keyframe.as_ref().map_or(0, |k| k.len());
+        self.bytes(row.row.len() + keyframe).await;
+    }
+
+    async fn bytes(&mut self, n: usize) {
+        self.0 += n + ROW_COST;
+        if self.0 >= YIELD_BYTES {
+            self.0 = 0;
+            tokio::task::yield_now().await;
+        }
+    }
+}
 
 /// Rows computed (not read) during one operation.
 #[derive(Default)]
@@ -584,15 +673,7 @@ impl Repo {
         trees: &[Hash],
     ) -> Result<Vec<Option<StoredFilter>>> {
         let rows = self.cached_rows(TREE_KIND, trees, |h| *h).await?;
-        let mut bases: Vec<Hash> = Vec::new();
-        for row in rows.iter().flatten() {
-            if let Ok(TreeRow::Patch(p)) = TreeRow::parse(row) {
-                if !bases.contains(&p.base) {
-                    bases.push(p.base);
-                }
-            }
-        }
-        let keyframes = self.keyframe_rows(&bases).await?;
+        let keyframes = self.keyframe_rows(&bases_of(rows.iter().flatten())).await?;
         rows.into_iter()
             .zip(trees)
             .map(|(row, tree)| {
@@ -794,8 +875,9 @@ impl Repo {
     /// The directories at and below `root` without a filter, parents before
     /// their children, or `root`'s own filter (whole) if it is stored after
     /// all (another derivation finished it). Stored filters read on the way
-    /// are kept whole in `known` for the parents; the predecessors of the
-    /// missing directories, their rows and their keyframes go in `preds`.
+    /// are kept in `known` for the parents, as they are stored; the
+    /// predecessors of the missing directories, their rows, and every
+    /// keyframe read go in `preds`.
     async fn missing_dirs(
         &self,
         root: Hash,
@@ -811,6 +893,7 @@ impl Repo {
         if let Some(p) = pred.filter(|p| p.tree != root) {
             preds.of.insert(root, p.tree);
         }
+        let mut pace = Pace::default();
         // A bounded scan's searchable files found so far, and their bytes.
         let (mut files, mut bytes) = (0u64, 0u64);
         while !level.is_empty() {
@@ -931,22 +1014,16 @@ impl Repo {
             }
             // Keyframes of the patches read: those of the next level, to
             // know their filters, and those of their predecessors, to patch.
-            let mut bases: Vec<Hash> = Vec::new();
             let pred_rows = lookup
                 .iter()
                 .filter_map(|h| preds.of.get(h))
                 .filter_map(|p| preds.rows.get(p));
-            for row in lookup
-                .iter()
-                .filter_map(|h| rows[h].as_ref())
-                .chain(pred_rows)
-            {
-                if let Ok(TreeRow::Patch(p)) = TreeRow::parse(row) {
-                    if !bases.contains(&p.base) {
-                        bases.push(p.base);
-                    }
-                }
-            }
+            let bases = bases_of(
+                lookup
+                    .iter()
+                    .filter_map(|h| rows[h].as_ref())
+                    .chain(pred_rows),
+            );
             let keyframes = self.keyframe_rows(&bases).await?;
             for (h, row) in &keyframes {
                 preds.keyframes.insert(*h, row.clone());
@@ -955,16 +1032,28 @@ impl Repo {
             for h in lookup.drain(..) {
                 // A patch whose keyframe is gone counts as not stored: it
                 // is derived again and overwritten.
-                let row = match &rows[&h] {
-                    Some(row) => whole(row, &keyframes)?,
+                let stored = match &rows[&h] {
+                    Some(row) => StoredFilter::of(row, |base| keyframes.get(base).cloned())?,
                     None => None,
                 };
-                match row {
-                    Some(row) => {
+                match stored {
+                    Some(stored) => {
                         if h == root {
-                            return Ok(Missing::Stored(row));
+                            return Ok(Missing::Stored(stored.whole_row()?));
                         }
-                        known.insert(h, row);
+                        let kept =
+                            known.insert(h, stored.row.clone()) && preds.keeps_base_of(&stored.row);
+                        // The parent checks the patches it merges and those
+                        // at hand. Another is checked here if that takes no
+                        // decoding of its keyframe, else by a parent that
+                        // turns out not to merge it.
+                        if !kept && stored.keyframe.is_some() {
+                            if stored.is_on_dense() {
+                                pace.bytes(stored.check()?).await;
+                            } else {
+                                preds.unchecked.insert(h);
+                            }
+                        }
                     }
                     None if h == root => {}
                     None => level.push(h),
@@ -994,6 +1083,7 @@ impl Repo {
             .collect();
         let mut blobs = Held::new(BATCH_BYTES);
         let mut writes = Writes::new(self, c);
+        let mut pace = Pace::default();
         for chunk in files.chunks(READ_KEYS) {
             // The files' rows, and those of their predecessors (to patch on,
             // if a file's is missing) in the same read.
@@ -1016,7 +1106,11 @@ impl Repo {
             let mut missing = Vec::new();
             for (f, row) in chunk.iter().zip(rows) {
                 match row {
-                    Some(row) => blobs.insert(f.0, row.whole_row()?),
+                    Some(row) => {
+                        let row = row.whole_row()?;
+                        pace.bytes(row.len()).await;
+                        blobs.insert(f.0, row);
+                    }
                     None => missing.push(*f),
                 }
             }
@@ -1029,6 +1123,7 @@ impl Repo {
             while let Some(r) = computed.next().await {
                 let (h, row) = r?;
                 let whole = Bytes::from(row.encode());
+                pace.bytes(whole.len()).await;
                 blobs.insert(h, whole.clone());
                 let chain = preds
                     .files
@@ -1072,30 +1167,52 @@ impl Repo {
         let mut root_row = None;
         for dir in batch {
             // A saturated child makes the directory saturated, so once one
-            // is found nothing more is read.
+            // is found nothing more is merged, and only patches nobody has
+            // checked are read.
             let mut union = Union::default();
             let mut absent = Vec::new();
             for t in &dir.dirs {
-                match known.get(t) {
-                    Some(row) => union.or_row(row, None)?,
+                // A patch whose keyframe was not kept is read again too.
+                let stored = match known.get(t) {
+                    Some(row) => StoredFilter::of(row, |base| preds.keyframes.get(base).cloned())?,
+                    None => None,
+                };
+                match stored {
+                    Some(f) if !union.is_saturated() => {
+                        f.or_into(&mut union)?;
+                        pace.merged(&f).await;
+                    }
+                    // It adds nothing, but one that does not fit is an
+                    // error here too.
+                    Some(f) => pace.bytes(f.check()?).await,
                     None => absent.push(*t),
                 }
             }
             if !union.is_saturated() {
-                for row in self.filters_present(&absent, c).await? {
-                    union.or_row(&row, None)?;
+                for f in self.filters_present(&absent, c).await? {
+                    f.or_into(&mut union)?;
+                    pace.merged(&f).await;
+                }
+            } else {
+                absent.retain(|t| preds.unchecked.contains(t));
+                for f in self.filters_present(&absent, c).await? {
+                    pace.bytes(f.check()?).await;
                 }
             }
             if !union.is_saturated() {
                 let mut absent = Vec::new();
                 for &(h, size) in &dir.files {
                     match blobs.get(&h) {
-                        Some(row) => add_blob_row(&mut union, row)?,
+                        Some(row) => {
+                            add_blob_row(&mut union, row)?;
+                            pace.bytes(row.len()).await;
+                        }
                         None => absent.push((h, size)),
                     }
                 }
                 for row in self.blob_rows_present(&absent, c).await? {
                     add_blob_row(&mut union, &row)?;
+                    pace.bytes(row.len()).await;
                 }
             }
             let filter = union.finish();
@@ -1132,6 +1249,7 @@ impl Repo {
                 }
                 None => whole_row.clone(),
             };
+            pace.bytes(whole_row.len()).await;
             known.insert(dir.hash, whole_row.clone());
             if dir.hash == root {
                 root_row = Some(whole_row);
@@ -1142,28 +1260,21 @@ impl Repo {
         Ok(root_row)
     }
 
-    /// Whole filters of stored directories, patches applied to their
+    /// Filters of stored directories as they are stored, patches with their
     /// keyframes. One whose keyframe was deleted since the walk read it is
     /// recomputed from its tree.
-    async fn filters_present(&self, keys: &[Hash], c: &Counters) -> Result<Vec<Bytes>> {
+    async fn filters_present(&self, keys: &[Hash], c: &Counters) -> Result<Vec<StoredFilter>> {
         let rows = self.rows_present(true, keys, c).await?;
-        let mut bases = Vec::new();
-        for row in &rows {
-            if let Ok(TreeRow::Patch(p)) = TreeRow::parse(row) {
-                if !bases.contains(&p.base) {
-                    bases.push(p.base);
-                }
-            }
-        }
-        let keyframes = self.keyframe_rows(&bases).await?;
+        let keyframes = self.keyframe_rows(&bases_of(&rows)).await?;
         let mut out = Vec::with_capacity(rows.len());
         let mut memo = None;
         for (key, row) in keys.iter().zip(&rows) {
-            out.push(match whole(row, &keyframes)? {
-                Some(w) => w,
+            let stored = StoredFilter::of(row, |base| keyframes.get(base).cloned())?;
+            out.push(match stored {
+                Some(f) => f,
                 None => {
                     let memo = memo.get_or_insert_with(TreeRowMemo::new);
-                    self.recompute_tree_row(*key, memo).await?
+                    StoredFilter::whole(self.recompute_tree_row(*key, memo).await?)
                 }
             });
         }
@@ -1318,21 +1429,6 @@ impl Drop for Flight<'_> {
     }
 }
 
-/// A stored row as the whole filter it stands for: a patch applied to its
-/// keyframe, the others as they are. `None` for a patch whose keyframe is
-/// not stored; a keyframe that is there but not a whole filter, or that the
-/// patch does not fit, is corrupt.
-fn whole(row: &Bytes, keyframes: &HashMap<Hash, Bytes>) -> Result<Option<Bytes>> {
-    let TreeRow::Patch(p) = TreeRow::parse(row)? else {
-        return Ok(Some(row.clone()));
-    };
-    let Some(k) = keyframes.get(&p.base) else {
-        return Ok(None);
-    };
-    let f = Bloom::of_row(row, Some(k))?;
-    Ok(Some(Bytes::from(row_of(f.as_ref()))))
-}
-
 /// What a derivation knows of the predecessors of the directories it
 /// derives (ADR 0094).
 struct Preds {
@@ -1342,6 +1438,9 @@ struct Preds {
     rows: Held,
     /// Keyframe rows, by tree.
     keyframes: Held,
+    /// Trees whose stored patch was read, but neither kept with its keyframe
+    /// nor checked against it.
+    unchecked: HashSet<Hash>,
     /// A changed file's content at the same path in its directory's
     /// predecessor, whose row its own is patched on (ADR 0102).
     files: HashMap<Hash, Hash>,
@@ -1353,7 +1452,18 @@ impl Default for Preds {
             of: HashMap::new(),
             rows: Held::new(KNOWN_BYTES),
             keyframes: Held::new(KNOWN_BYTES),
+            unchecked: HashSet::new(),
             files: HashMap::new(),
+        }
+    }
+}
+
+impl Preds {
+    /// Whether the keyframe `row` needs, if it is a patch, is kept.
+    fn keeps_base_of(&self, row: &[u8]) -> bool {
+        match TreeRow::parse(row) {
+            Ok(TreeRow::Patch(p)) => self.keyframes.get(&p.base).is_some(),
+            _ => true,
         }
     }
 }
@@ -1522,11 +1632,17 @@ impl Held {
         self.rows.get(h)
     }
 
-    fn insert(&mut self, h: Hash, row: Bytes) {
-        if self.bytes + row.len() <= self.budget && !self.rows.contains_key(&h) {
+    /// Keeps `row` if it fits. Whether a row is kept for `h`.
+    fn insert(&mut self, h: Hash, row: Bytes) -> bool {
+        if self.rows.contains_key(&h) {
+            return true;
+        }
+        let fits = self.bytes + row.len() <= self.budget;
+        if fits {
             self.bytes += row.len();
             self.rows.insert(h, row);
         }
+        fits
     }
 }
 
