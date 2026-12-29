@@ -385,3 +385,142 @@ fn a_refused_submit_goes_as_separate_requests() {
         assert_eq!(d.requests.iter().filter(creates).count(), 1, "{status}");
     }
 }
+
+/// A cache on a full disk does not stop a commit: the blobs go one by one
+/// from the working copy, since a batch reads from the cache, and a warning
+/// says so.
+#[test]
+fn a_commit_with_a_full_cache_sends_from_the_working_copy() {
+    let wc = Wc::new(true);
+    let small = wc.write_small(20);
+    let err = ok(&wc.run(&["commit", "-m", "x"], &[("LEEP_DEBUG_CACHE_FULL", "1")]));
+    assert!(err.contains("the disk is full"), "{err}");
+    assert!(err.contains("no copy of 20 files ("), "{err}");
+    let d = wc.mock.data.lock().unwrap();
+    assert!(d.uploads.is_empty(), "nothing batched");
+    assert_eq!(d.puts.iter().copied().collect::<HashSet<_>>(), small);
+    assert!(small.iter().all(|h| d.blobs.contains_key(h)));
+}
+
+/// A small change that would go whole is held in memory, not read from the
+/// cache, so a full cache changes nothing for it but the warning.
+#[test]
+fn a_whole_commit_with_a_full_cache_still_goes_whole() {
+    let wc = whole();
+    let small = wc.write_small(3);
+    let err = ok(&wc.run(&["commit", "-m", "x"], &[("LEEP_DEBUG_CACHE_FULL", "1")]));
+    assert!(err.contains("no copy of 3 files"), "{err}");
+    let d = wc.mock.data.lock().unwrap();
+    assert_eq!(d.submits, 1);
+    assert!(small.iter().all(|h| d.blobs.contains_key(h)));
+}
+
+/// A blob the cache has no copy of is read again from its file when a 429
+/// sends it a second time.
+#[test]
+fn a_429_with_a_full_cache_sends_the_file_again() {
+    let wc = Wc::new(true);
+    let small = wc.write_small(4);
+    wc.mock.data.lock().unwrap().puts_limited = 2;
+    ok(&wc.run(&["commit", "-m", "x"], &[("LEEP_DEBUG_CACHE_FULL", "1")]));
+    let d = wc.mock.data.lock().unwrap();
+    assert_eq!(d.puts_limited, 0, "both 429s were answered");
+    assert!(small.iter().all(|h| d.blobs.contains_key(h)));
+}
+
+/// The warning counts the files the cache keeps no copy of, and says
+/// nothing of sending: the server may have some of them already.
+#[test]
+fn a_full_cache_warns_of_files_the_server_already_has_without_sending_them() {
+    let wc = Wc::new(true);
+    let known: Vec<Vec<u8>> = (0..3)
+        .map(|i| format!("known {i}\n").into_bytes())
+        .collect();
+    {
+        let mut d = wc.mock.data.lock().unwrap();
+        for b in &known {
+            d.blobs.insert(Hash::of_blob(b), b.clone());
+        }
+    }
+    for (i, b) in known.iter().enumerate() {
+        std::fs::write(wc.dir.path().join(format!("k{i}.txt")), b).unwrap();
+    }
+    let new = wc.write_small(2);
+    let err = ok(&wc.run(&["commit", "-m", "x"], &[("LEEP_DEBUG_CACHE_FULL", "1")]));
+    assert!(err.contains("no copy of 5 files ("), "{err}");
+    assert!(!err.contains("sent"), "{err}");
+    let d = wc.mock.data.lock().unwrap();
+    assert_eq!(d.puts.iter().copied().collect::<HashSet<_>>(), new);
+}
+
+/// A file changed between its first send and the resend a 429 asks for
+/// is read again, its hash no longer matches, and the commit stops.
+#[test]
+fn a_file_changed_before_a_resend_from_the_working_copy_stops_the_commit() {
+    let wc = Wc::new(true);
+    let file = wc.dir.path().join("one.txt");
+    std::fs::write(&file, "first\n").unwrap();
+    wc.mock.data.lock().unwrap().puts_limited = 1;
+    let mut c = Command::new(env!("CARGO_BIN_EXE_leep"));
+    for (k, _) in std::env::vars() {
+        if k.starts_with("LEEP_") {
+            c.env_remove(k);
+        }
+    }
+    let child = c
+        .current_dir(wc.dir.path())
+        .env("LEEP_CACHE_DIR", wc.cache.path())
+        .env("LEEP_DEBUG_CACHE_FULL", "1")
+        .args(["--server", &wc.mock.url, "commit", "-m", "x"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    // The 429 is answered; the client pauses at least a second before the
+    // resend.
+    let start = std::time::Instant::now();
+    while wc.mock.data.lock().unwrap().puts_limited > 0 {
+        assert!(start.elapsed() < Duration::from_secs(60), "no PUT came");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    std::fs::write(&file, "second, longer\n").unwrap();
+    let out = child.wait_with_output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{err}");
+    assert!(
+        err.contains("one.txt changed while committing; retry"),
+        "{err}"
+    );
+    assert!(wc.mock.data.lock().unwrap().puts.is_empty());
+}
+
+/// A changeset made on the server that `.leep` cannot record says so, and
+/// the commit run again commits the same changes.
+#[test]
+fn a_commit_that_cannot_be_recorded_names_the_changeset_and_can_run_again() {
+    let wc = Wc::new(true);
+    wc.write_small(2);
+    let out = wc.run(&["commit", "-m", "x"], &[("LEEP_DEBUG_STATE_FULL", "1")]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{err}");
+    assert!(
+        err.contains("on the server, but could not record it here"),
+        "{err}"
+    );
+    assert!(err.contains("nothing was committed locally"), "{err}");
+    assert!(err.contains("state.json"), "{err}");
+    let st = wc.run(&["--json", "status"], &[]);
+    let v: serde_json::Value = serde_json::from_slice(&st.stdout).unwrap();
+    assert_eq!(v["changes"].as_array().unwrap().len(), 2, "{v}");
+    ok(&wc.commit());
+    let st = wc.run(&["--json", "status"], &[]);
+    let v: serde_json::Value = serde_json::from_slice(&st.stdout).unwrap();
+    assert_eq!(v["changes"], serde_json::json!([]), "{v}");
+
+    // An amend goes through the same words.
+    std::fs::write(wc.dir.path().join("many/f0.txt"), "again\n").unwrap();
+    let out = wc.run(&["amend", "-m", "y"], &[("LEEP_DEBUG_STATE_FULL", "1")]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{err}");
+    assert!(err.contains("nothing was amended locally"), "{err}");
+}

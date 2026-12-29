@@ -365,3 +365,39 @@ when the landed commit carries an agent session: the land's answer does
 not say whether the server ended it. No stored
 or wire format changes: the rule lives in `apply_update`, which every
 backend calls.
+
+### A land onto a review ref keeps the session (2026-12-28)
+The review flow lands on the agent's review ref at every round, and each
+of those lands ended its session: until its next commit others saw no
+scope or claims for it, and the commit then revived it inferred, without
+its touched paths or task key. Now a land onto a review ref (the
+server's existing notion, `review/` and a name, ADR 0140; never the
+default ref) ends no session. The land hook instead moves the session's
+head to the copy the ref holds when the land was rebased, in one
+conditional write (`CoordStore::move_session_head`): only while the
+session is active and its head is still the submitted changeset, and
+without touching `last_seen`. A session that ended between the hook's
+read and that write (the squash onto `main`, the sweep, an explicit end)
+stays ended, and one whose head a newer commit moved keeps that head. A
+land onto any other ref ends the session as before, so the squash onto
+`main` is what ends it. A session someone else lands on a review ref (a
+coordinator landing an agent's commit) is not ended either, and its head
+follows that land's copy too; it runs out by its time limit, as a
+session that never lands does, and that land does not prolong it. A
+review that takes longer than 24 hours, with the agent not heard from
+meanwhile, lets the session expire like any other; the squash's commit then
+starts it again, inferred, without its task key. Review rounds are no
+longer ends: `session.ended` events and
+`leep_sessions_ended_total{state="landed"}` no longer count them. An
+older CLI, which reads no `session_ended`, still prints `Session KEY ends
+with this land` after a land onto a review ref. A session kept by a
+review land still gives overlap notices, so one land answer can name the
+same work twice, once as a session and once as a review ref (ADR 0140).
+The land answer gains
+`session_ended` (additive, `#[serde(default)]`): `false` when the rule
+kept the session, absent otherwise, since the hook still runs after the
+answer; `leep land` and `land --squash` print no session line on
+`false`. The server lists the feature `review-land-keeps-session`; on
+such a server `leep who` and `leep_who` also look at live sessions on a
+review ref, by their head, for work that waits for review. No stored format changes; the land-equivalence rule is
+untouched.

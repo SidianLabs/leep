@@ -133,6 +133,10 @@ struct Entry {
     root: PathBuf,
     /// Unix seconds.
     added: u64,
+    /// The ref it was made on. A squash land points the folder at the
+    /// squash's target, so its own name may no longer say where it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    made_for: Option<String>,
 }
 
 fn now() -> u64 {
@@ -229,6 +233,61 @@ fn edit_list(origin: &Path, f: impl FnOnce(&mut List)) -> Result<()> {
     let mut list = list_of(origin)?;
     f(&mut list);
     save_list(origin, &list)
+}
+
+/// The other working copies linked with the one at `root` (its origin and
+/// the origin's workspaces) whose target is `name`. Only a look, for a
+/// note: a folder that is gone, cannot be read or now belongs to another
+/// clone (its path used again) is left out.
+pub fn others_on(root: &Path, name: &str) -> Vec<PathBuf> {
+    let Ok(origin) = origin_of(root) else {
+        return Vec::new();
+    };
+    let listed = list_of(&origin).map_or(Vec::new(), |l| l.workspaces);
+    let ours = |r: &PathBuf| matches!(link_of(r), Ok(Some(l)) if l.origin == origin);
+    let mine: Vec<PathBuf> = listed.into_iter().map(|w| w.root).filter(ours).collect();
+    std::iter::once(origin.clone())
+        .chain(mine)
+        .filter(|r| r != root && target_of(r).as_deref() == Some(name))
+        .collect()
+}
+
+/// The target ref in the config of the working copy at `root`, read
+/// alone: its state can be many MB, and this runs on every switch.
+fn target_of(root: &Path) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Target {
+        #[serde(default = "trunk")]
+        target_ref: String,
+    }
+    fn trunk() -> String {
+        super::status::TRUNK.to_string()
+    }
+    crate::records::check_dir(root).ok()?;
+    let b = crate::records::read_plain(&root.join(DIR).join("config.json"), None).ok()?;
+    serde_json::from_slice::<Target>(&b)
+        .ok()
+        .map(|t| t.target_ref)
+}
+
+/// The note for a working copy that just went onto `name` while others of
+/// the same clone are on it too: lands from each go onto the one ref, so
+/// one folder's land moves the ref under the other's commits. None for
+/// the trunk, where the origin usually is and every change starts.
+pub fn shared_ref_note(name: &str, others: &[PathBuf]) -> Option<String> {
+    if name == super::status::TRUNK {
+        return None;
+    }
+    let first = others.first()?;
+    let who = match others.len() {
+        1 => format!("workspace {} is", first.display()),
+        2 => format!("{} and 1 other are", first.display()),
+        n => format!("{} and {} others are", first.display(), n - 1),
+    };
+    Some(format!(
+        "note: {who} on {name} too, so lands from both go onto {name} (`leep workspace list` \
+         shows where each folder is)"
+    ))
 }
 
 pub fn run(ctx: &mut Ctx, cmd: &WorkspaceCmd) -> Result<i32> {
@@ -354,6 +413,9 @@ struct Added {
     /// The origin keeps a token in `.leep/config.json`, not copied.
     config_token_not_copied: bool,
     warnings: Vec<String>,
+    /// Other working copies of the same clone already on the branch.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    others_on_ref: Vec<PathBuf>,
 }
 
 fn add(ctx: &mut Ctx, args: &AddArgs) -> Result<i32> {
@@ -554,6 +616,7 @@ fn add(ctx: &mut Ctx, args: &AddArgs) -> Result<i32> {
         l.workspaces.push(Entry {
             root: root.clone(),
             added: now(),
+            made_for: Some(target_ref.clone()),
         });
     }) {
         let _ = fs::remove_dir_all(&root);
@@ -604,6 +667,11 @@ fn add(ctx: &mut Ctx, args: &AddArgs) -> Result<i32> {
         ));
     }
     let base = new_base(&root, head);
+    let sharing = if created {
+        Vec::new()
+    } else {
+        others_on(&root, &target_ref)
+    };
     if ctx.json {
         print_json(&Added {
             path: root,
@@ -618,6 +686,7 @@ fn add(ctx: &mut Ctx, args: &AddArgs) -> Result<i32> {
             agent_token_not_copied: agent_token,
             config_token_not_copied: src.config.token.is_some(),
             warnings,
+            others_on_ref: sharing,
         })?;
         return Ok(0);
     }
@@ -649,6 +718,9 @@ fn add(ctx: &mut Ctx, args: &AddArgs) -> Result<i32> {
     outln!("{}", next_step(&root));
     for w in warnings {
         eprintln!("warning: {w}");
+    }
+    if let Some(note) = shared_ref_note(&target_ref, &sharing) {
+        eprintln!("{note}");
     }
     Ok(0)
 }
@@ -683,19 +755,23 @@ struct Listed {
     /// `present`, `missing` or `unreadable`.
     status: &'static str,
     target_ref: Option<String>,
+    /// The ref `add` made it on, for a workspace added by a leep that
+    /// records it; the origin has none.
+    made_for: Option<String>,
     base: Option<ChangesetId>,
     /// Uncommitted changes; `None` when it could not be looked at (missing,
     /// or another command holds it).
     changes: Option<bool>,
 }
 
-fn look(root: &Path, origin: bool, here: &Path) -> Listed {
+fn look(root: &Path, origin: bool, here: &Path, made_for: Option<String>) -> Listed {
     let mut l = Listed {
         root: root.to_path_buf(),
         origin,
         current: root == here,
         status: "present",
         target_ref: None,
+        made_for,
         base: None,
         changes: None,
     };
@@ -719,9 +795,9 @@ fn look(root: &Path, origin: bool, here: &Path) -> Listed {
 fn list(ctx: &mut Ctx) -> Result<i32> {
     let here = ctx.wc.root.clone();
     let origin = origin_of(&here)?;
-    let mut rows = vec![look(&origin, true, &here)];
+    let mut rows = vec![look(&origin, true, &here, None)];
     for w in list_of(&origin)?.workspaces {
-        rows.push(look(&w.root, false, &here));
+        rows.push(look(&w.root, false, &here, w.made_for));
     }
     if ctx.json {
         print_json(&serde_json::json!({ "workspaces": rows }))?;
@@ -734,8 +810,12 @@ fn list(ctx: &mut Ctx) -> Result<i32> {
             ("present", None) => "busy",
             (s, _) => s,
         };
+        let moved = match (&r.made_for, &r.target_ref) {
+            (Some(made), Some(now)) if made != now => format!("  (made for {})", one_line(made)),
+            _ => String::new(),
+        };
         outln!(
-            "{} {}  {}  {}  {changes}{}",
+            "{} {}  {}  {}  {changes}{}{moved}",
             if r.current { "*" } else { " " },
             r.root.display(),
             r.target_ref.as_deref().map(one_line).unwrap_or_default(),

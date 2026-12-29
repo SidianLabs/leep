@@ -440,6 +440,9 @@ impl CoordStore for Stuck {
     async fn end_session(&self, id: u64, e: &SessionEnd) -> Result<bool> {
         self.inner.end_session(id, e).await
     }
+    async fn move_session_head(&self, id: u64, from: ChangesetId, to: ChangesetId) -> Result<bool> {
+        self.inner.move_session_head(id, from, to).await
+    }
     async fn beat_sessions(&self, b: &[Beat]) -> Result<u64> {
         self.inner.beat_sessions(b).await
     }
@@ -723,6 +726,9 @@ impl CoordStore for NoLookup {
     }
     async fn end_session(&self, id: u64, e: &SessionEnd) -> Result<bool> {
         self.0.end_session(id, e).await
+    }
+    async fn move_session_head(&self, id: u64, from: ChangesetId, to: ChangesetId) -> Result<bool> {
+        self.0.move_session_head(id, from, to).await
     }
     async fn beat_sessions(&self, b: &[Beat]) -> Result<u64> {
         self.0.beat_sessions(b).await
@@ -1181,6 +1187,9 @@ impl CoordStore for KeyListingFails {
     }
     async fn end_session(&self, id: u64, e: &SessionEnd) -> Result<bool> {
         self.0.end_session(id, e).await
+    }
+    async fn move_session_head(&self, id: u64, from: ChangesetId, to: ChangesetId) -> Result<bool> {
+        self.0.move_session_head(id, from, to).await
     }
     async fn beat_sessions(&self, b: &[Beat]) -> Result<u64> {
         self.0.beat_sessions(b).await

@@ -886,3 +886,83 @@ fn a_file_changed_after_the_copy_puts_the_folder_back() {
     assert_eq!(v["saved"]["entry"], 2, "{v}");
     assert!(!ws.exists());
 }
+
+/// A folder that leaves the ref it was made for says so in the list, and
+/// going onto a ref another folder of the clone is on names that folder;
+/// on `main`, where every change starts, only `--json` says it.
+#[test]
+fn list_names_a_moved_folders_ref_and_switch_names_who_shares_it() {
+    let env = Env::new();
+    env.init(&[]);
+    let repo = leep_cli::paths::canonical(&env.repo()).unwrap();
+    let out = env.run(&env.repo(), &["workspace", "add", "-b", "side"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(
+        !text(&out.stderr).contains("too, so lands"),
+        "{}",
+        text(&out.stderr)
+    );
+    let side = leep_cli::paths::canonical(&env.at("repo-side")).unwrap();
+
+    // Onto main beside the origin: no note, but the JSON names it.
+    let out = env.run(&side, &["switch", "main"]);
+    let err = text(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert!(!err.contains("too, so lands"), "{err}");
+    let v = env.json(&side, &["switch", "side"]);
+    assert!(v.get("others_on_ref").is_none(), "{v}");
+    let v = env.json(&side, &["switch", "main"]);
+    assert_eq!(v["others_on_ref"], serde_json::json!([repo]), "{v}");
+
+    let listing = env.ok(&env.repo(), &["workspace", "list"]);
+    let row = listing.lines().find(|l| l.contains("repo-side")).unwrap();
+    assert!(
+        row.contains("main") && row.ends_with("(made for side)"),
+        "{listing}"
+    );
+    let origin_row = listing.lines().find(|l| l.contains("(origin)")).unwrap();
+    assert!(!origin_row.contains("made for"), "{listing}");
+    let v = env.json(&env.repo(), &["workspace", "list"]);
+    assert_eq!(v["workspaces"][1]["made_for"], "side", "{v}");
+    assert_eq!(v["workspaces"][0]["made_for"], Value::Null, "{v}");
+
+    // Onto another branch: the note names the folder already there.
+    env.ok(&side, &["switch", "side"]);
+    let out = env.run(&env.repo(), &["switch", "side"]);
+    let err = text(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    let want = format!("note: workspace {} is on side too", side.display());
+    assert!(err.contains(&want), "{err}");
+
+    // Two others on side: the origin and the first folder.
+    let out = env.run(
+        &env.repo(),
+        &["workspace", "add", "../third", "--session", "k2"],
+    );
+    let err = text(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert!(err.contains("and 1 other are on side too"), "{err}");
+}
+
+/// A listed folder whose link names another origin (its path used again
+/// by another clone) is not one of this clone's.
+#[test]
+fn a_listed_folder_of_another_clone_is_not_named() {
+    let env = Env::new();
+    env.init(&[]);
+    env.ok(&env.repo(), &["workspace", "add", "-b", "side"]);
+    let side = env.at("repo-side");
+    let elsewhere = leep_cli::paths::canonical(env.home.path()).unwrap();
+    let link = side.join(".leep/workspace.json");
+    let mut v: Value = serde_json::from_str(&read(&link)).unwrap();
+    v["origin"] = serde_json::json!(elsewhere);
+    std::fs::write(&link, v.to_string()).unwrap();
+    let out = env.run(&env.repo(), &["switch", "side"]);
+    let err = text(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert!(!err.contains("too, so lands"), "{err}");
+    let v = env.json(&env.repo(), &["switch", "main"]);
+    assert!(v.get("others_on_ref").is_none(), "{v}");
+    let v = env.json(&env.repo(), &["switch", "side"]);
+    assert!(v.get("others_on_ref").is_none(), "{v}");
+}
