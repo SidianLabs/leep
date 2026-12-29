@@ -2305,6 +2305,243 @@ async fn a_patch_without_its_keyframe_is_derived_again() {
     }
 }
 
+/// `dirs` directories below `wide/`, each with a dense filter (64 KiB): the
+/// same large file, and a small one of its own.
+fn dense_dirs(dirs: usize) -> Files {
+    let mut rng = Rng(77);
+    let body: Vec<u8> = (0..40_000).map(|_| b' ' + rng.below(95) as u8).collect();
+    let mut files = Files::new();
+    for d in 0..dirs {
+        let own = format!("own {d}\n").into_bytes();
+        files.insert(format!("wide/d{d}/a"), (body.clone(), FileKind::Regular));
+        files.insert(format!("wide/d{d}/b"), (own, FileKind::Regular));
+    }
+    files
+}
+
+/// `line` added to the small file of each of `dirs`.
+fn edited(dirs: impl IntoIterator<Item = usize>, line: &str) -> Files {
+    let edit = |d| (format!("own {d}\n{line}\n").into_bytes(), FileKind::Regular);
+    dirs.into_iter()
+        .map(|d| (format!("wide/d{d}/b"), edit(d)))
+        .collect()
+}
+
+/// One changed file below a directory with many subdirectories: all their
+/// filters are merged again, and other tasks of the worker get their turns
+/// meanwhile. 540 dense filters are more than `KNOWN_BYTES` holds (512),
+/// so the ones that do not fit are read again; with half of them stored as
+/// patches those are merged with their keyframes. Every filter stored is
+/// the one its files give.
+#[tokio::test]
+async fn deriving_a_wide_directory_lets_other_tasks_run() {
+    for (dirs, patched) in [(540, 0), (540, 270)] {
+        let what = format!("{dirs} subdirectories, {patched} patched");
+        let r = repo();
+        let mut head = commit_files(&r, &[], &dense_dirs(dirs)).await;
+        r.derive_search(head).await.unwrap();
+        if patched > 0 {
+            head = commit_files(&r, &[head], &edited(0..patched, "patched")).await;
+            r.derive_search(head).await.unwrap();
+            assert!(tags(&r).await[2] >= patched, "{what}: {:?}", tags(&r).await);
+        }
+        head = commit_files(&r, &[head], &edited([dirs - 1], "changed")).await;
+        // The tree's nodes are at hand: only the derivation is counted.
+        let root = r.root_tree(head).await.unwrap();
+        let turns = Arc::new(AtomicUsize::new(0));
+        let other = tokio::spawn({
+            let turns = turns.clone();
+            async move {
+                loop {
+                    turns.fetch_add(1, SeqCst);
+                    tokio::task::yield_now().await;
+                }
+            }
+        });
+        let report = r.derive_search(head).await.unwrap();
+        let turns = turns.load(SeqCst);
+        other.abort();
+        assert_eq!(report.tree_rows, 3, "{what}");
+        // A turn every four filters of 64 KiB, those read again included.
+        assert!(turns >= dirs / 4, "{what}: {turns} turns");
+        assert_rows_recomputed(&r, root, &what).await;
+    }
+}
+
+/// A subdirectory's patch that does not fit its keyframe is no filter to
+/// merge: the directory above is not derived from it, by the warmer or by a
+/// search, until the damage is repaired.
+#[tokio::test]
+async fn a_damaged_patch_below_is_not_merged() {
+    let r = repo();
+    let mut files = Files::new();
+    for d in 0..6 {
+        let body = format!("fn d{d}() {{ needle_{d} }}\n").into_bytes();
+        files.insert(format!("src/d{d}/f.rs"), (body, FileKind::Regular));
+    }
+    let edit = |d: usize, body: &str| {
+        let body = (body.as_bytes().to_vec(), FileKind::Regular);
+        Files::from([(format!("src/d{d}/f.rs"), body)])
+    };
+    let base = commit_files(&r, &[], &files).await;
+    r.derive_search(base).await.unwrap();
+    let one = commit_files(&r, &[base], &edit(2, "fn d2() { needle_2 more }\n")).await;
+    r.derive_search(one).await.unwrap();
+    let two = commit_files(&r, &[one], &edit(4, "fn d4() { needle_4 more }\n")).await;
+    let root = r.root_tree(two).await.unwrap();
+    // The keyframe `src/d2`'s patch stands on becomes another filter, one
+    // that has none of the positions.
+    let mut d2 = r.root_tree(one).await.unwrap();
+    for name in ["src", "d2"] {
+        d2 = match Repo::under(&[one], r.read_tree(d2)).await.unwrap().entries[name] {
+            TreeEntry::Dir { tree } => tree,
+            _ => panic!("{name} is a directory"),
+        };
+    }
+    let row = stored(r.meta().as_ref(), TREE_KIND, &d2).await.unwrap();
+    let TreeRow::Patch(p) = TreeRow::parse(&row).unwrap() else {
+        panic!("a patch")
+    };
+    let good = stored(r.meta().as_ref(), KEYFRAME_KIND, &p.base)
+        .await
+        .unwrap();
+    let bad = Bytes::from(Bloom::default().encode());
+    let put = |row: Bytes| r.meta().put_derived(KEYFRAME_KIND, &p.base, row);
+    put(bad).await.unwrap();
+    let cold = || Repo::new(r.blobs().clone(), r.meta().clone());
+    let e = cold().derive_search(two).await.unwrap_err();
+    assert!(e.to_string().contains("does not fit its keyframe"), "{e}");
+    let query = SearchQuery::new("needle_4 more");
+    assert!(cold().search(two, &query).await.is_err());
+    assert!(stored(r.meta().as_ref(), TREE_KIND, &root).await.is_none());
+    put(good).await.unwrap();
+    let got = cold().search(two, &query).await.unwrap();
+    assert_eq!(hits(&got), [("src/d4/f.rs".into(), 1)]);
+    cold().derive_search(two).await.unwrap();
+    assert_rows_recomputed(&r, root, "repaired").await;
+}
+
+/// The same below a directory that another child saturates, which needs no
+/// other filter: the damage is an error for the next commit, not an index in
+/// which a search silently misses the word.
+#[tokio::test]
+async fn a_damaged_patch_below_a_saturated_directory_is_an_error() {
+    let mut rng = Rng(5);
+    let r = repo();
+    let file = |path: &str, body: &[u8]| {
+        Files::from([(path.to_string(), (body.to_vec(), FileKind::Regular))])
+    };
+    let mut files = file("b/f", b"the needle_word is here\nzebra crossing gone\n");
+    files.extend(file("c/f", b"other\n"));
+    for i in 0..4 {
+        let noisy = noisy_text(&mut rng, 200_000, 36);
+        files.extend(file(&format!("a/big{i}"), &noisy));
+    }
+    let base = commit_files(&r, &[], &files).await;
+    r.derive_search(base).await.unwrap();
+    let edit = file("b/f", b"the needle_word is here\nmore\n");
+    let one = commit_files(&r, &[base], &edit).await;
+    r.derive_search(one).await.unwrap();
+    let top = r.root_tree(one).await.unwrap();
+    let top = Repo::under(&[one], r.read_tree(top)).await.unwrap();
+    let dir = |name: &str| match top.entries[name] {
+        TreeEntry::Dir { tree } => tree,
+        _ => panic!("{name} is a directory"),
+    };
+    let meta = r.meta().as_ref();
+    let a = stored(meta, TREE_KIND, &dir("a")).await.unwrap();
+    assert!(matches!(TreeRow::parse(&a).unwrap(), TreeRow::Saturated));
+    let b = stored(meta, TREE_KIND, &dir("b")).await.unwrap();
+    let TreeRow::Patch(p) = TreeRow::parse(&b).unwrap() else {
+        panic!("a patch")
+    };
+    let good = stored(meta, KEYFRAME_KIND, &p.base).await.unwrap();
+    let bad = Bytes::from(Bloom::default().encode());
+    let put = |row: Bytes| r.meta().put_derived(KEYFRAME_KIND, &p.base, row);
+    put(bad).await.unwrap();
+    let two = commit_files(&r, &[one], &file("c/f", b"other two\n")).await;
+    let cold = || Repo::new(r.blobs().clone(), r.meta().clone());
+    let before = all_rows(&r, TREE_KIND).await;
+    let query = SearchQuery::new("needle_word");
+    let misfit = "does not fit its keyframe";
+    let e = cold().derive_search(two).await.unwrap_err();
+    assert!(e.to_string().contains(misfit), "{e}");
+    let e = cold().search(two, &query).await.unwrap_err();
+    assert!(e.to_string().contains(misfit), "{e}");
+    let root = r.root_tree(two).await.unwrap();
+    let mut after = all_rows(&r, TREE_KIND).await;
+    assert!(!after.contains_key(&root), "no filter for the root");
+    after.retain(|tree, _| before.contains_key(tree));
+    assert_eq!(after, before, "what was stored stays");
+    put(good).await.unwrap();
+    let got = cold().search(two, &query).await.unwrap();
+    assert_eq!(hits(&got), [("b/f".into(), 1)]);
+    cold().derive_search(two).await.unwrap();
+    assert_rows_recomputed(&r, root, "repaired").await;
+}
+
+/// The same with more keyframes than a derivation keeps in memory, dense
+/// ones and sparse ones: the saturated directory merges none of them, and
+/// still finds the damage of one, whether its keyframe was kept or not.
+#[tokio::test]
+async fn a_damaged_patch_that_is_not_kept_is_an_error_too() {
+    let mut rng = Rng(5);
+    let file = |body: Vec<u8>| (body, FileKind::Regular);
+    let mut files: Files = (0..900)
+        .map(|d| (format!("wide/d{d}/f"), file(format!("own {d}\n").into())))
+        .collect();
+    for i in 0..4 {
+        let noisy = noisy_text(&mut rng, 200_000, 36);
+        files.insert(format!("wide/a/big{i}"), file(noisy));
+    }
+    for (trigrams, dense) in [(40_000, true), (18_000, false)] {
+        let r = repo();
+        let base = commit_files(&r, &[], &files).await;
+        r.derive_search(base).await.unwrap();
+        let next = Files::from([("wide/new/f".to_string(), file(b"new\n".to_vec()))]);
+        let head = commit_files(&r, &[base], &next).await;
+        let root = r.root_tree(head).await.unwrap();
+        let at_head = [head];
+        let read = |tree| Repo::under(&at_head, r.read_tree(tree));
+        let TreeEntry::Dir { tree } = read(root).await.unwrap().entries["wide"] else {
+            panic!("a directory")
+        };
+        let wide = read(tree).await.unwrap();
+        // A large filter stands for each of them: 40 MiB of keyframes and
+        // more, each with a patch. Nothing merges them, so that it is not
+        // the filter of the files does not matter.
+        let mut before = Bloom::default();
+        (0..trigrams).for_each(|_| before.insert(rng.below(1 << 24) as u32));
+        let mut after = before.clone();
+        (0..20).for_each(|_| after.insert(rng.below(1 << 24) as u32));
+        let good = Bytes::from(before.encode());
+        assert_eq!(good[0] == 1, dense);
+        assert!(good.len() * 900 > 40 << 20, "{} bytes", good.len());
+        let put = |kind: &'static str, key: Hash, row: Bytes| {
+            let meta = r.meta().clone();
+            async move { meta.put_derived(kind, &key, row).await.unwrap() }
+        };
+        let key = |d: usize| Hash::of_blob(format!("keyframe {d}").as_bytes());
+        for d in 0..900 {
+            let TreeEntry::Dir { tree } = wide.entries[format!("d{d}").as_str()] else {
+                panic!("d{d} is a directory")
+            };
+            put(KEYFRAME_KIND, key(d), good.clone()).await;
+            put(TREE_KIND, tree, after.patch_on(&key(d), &before).into()).await;
+        }
+        let cold = || Repo::new(r.blobs().clone(), r.meta().clone());
+        // About a quarter are not kept, and which ones is chance.
+        for d in (0..900).step_by(45) {
+            // The patch adds what this one has already.
+            put(KEYFRAME_KIND, key(d), after.encode().into()).await;
+            let e = cold().derive_search(head).await.unwrap_err();
+            assert!(e.to_string().contains("does not fit"), "d{d}: {e}");
+            put(KEYFRAME_KIND, key(d), good.clone()).await;
+        }
+        cold().derive_search(head).await.unwrap();
+    }
+}
+
 // ---- blob rows as patches on keyframes (ADR 0102) ----
 
 /// Rows of `kind`, by key.
