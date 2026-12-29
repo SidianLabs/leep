@@ -1,6 +1,7 @@
 //! `leep_commit_and_land`: the agent write path, with no working copy.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::time::{Duration, Instant};
 
 use leep_cli::client::{new_land_id, refused_unread, Submitted};
 use leep_cli::error::{CliError, Delivery, ErrorKind};
@@ -40,6 +41,14 @@ pub struct ReportLimits {
     /// Conflicting paths named, in a report and in the refusal of
     /// `leep_resolve_and_land` that names the paths still unresolved.
     pub named: usize,
+    /// How long reading the sides may take in all: the agent waits for the
+    /// conflict's id meanwhile. The sides not read by then are named without
+    /// their text.
+    pub reading: Duration,
+    /// How much of it may go to reads that fail, retries included. Less
+    /// than `reading`, so that a server in trouble is given up on soon and a
+    /// distant one that answers is not.
+    pub failing: Duration,
 }
 
 impl Default for ReportLimits {
@@ -47,6 +56,8 @@ impl Default for ReportLimits {
         ReportLimits {
             text: 128 * 1024,
             named: 1_000,
+            reading: Duration::from_secs(30),
+            failing: Duration::from_secs(10),
         }
     }
 }
@@ -64,7 +75,10 @@ pub(super) struct Report {
     pub left_out: usize,
     /// Conflicts past the names limit, only counted.
     pub unnamed: usize,
-    /// Where `leep_read_file` reads each side, when some text was left out.
+    /// Sides named without their text because reading them failed.
+    pub unreadable: usize,
+    /// Where `leep_read_file` reads each side, when some text was left out
+    /// or could not be read.
     pub read_sides: Option<Value>,
 }
 
@@ -97,6 +111,21 @@ impl Report {
         }
         if let Some(r) = &self.read_sides {
             v["read_sides"] = r.clone();
+        }
+        if self.unreadable > 0 {
+            let which = match self.unreadable {
+                1 => "1 side could not be read just now: it has".to_string(),
+                n => format!("{n} sides could not be read just now: each has"),
+            };
+            said.push(format!(
+                "The text of {which} `unreadable`, the reason, and no `text`. The conflict is \
+                 kept all the same. Before you resolve such a path, read every side that has \
+                 `unreadable` with leep_read_file, `path` the conflict's path and `rev` that \
+                 side's revision in `read_sides` (if `base` is null, leep_merge_base of `ours` \
+                 and `theirs` gives it). Do not guess what it holds."
+            ));
+        }
+        if self.left_out > 0 {
             said.push(format!(
                 "To keep this answer small, the text of {} conflicting paths was left out: each \
                  has `text_left_out` and its sides' sizes, and no merge with markers. Read a side \
@@ -1610,14 +1639,17 @@ impl Server {
     /// [`ReportLimits`]: a conflict whose text does not fit the budget is
     /// named with its sizes and `text_left_out`, and past the names limit
     /// the first ones in path order are named and the rest counted. A small
-    /// report is as it was before the limits.
+    /// report is as it was before the limits. A side that cannot be read, or
+    /// not in the time the limits give, is named with the reason instead: the
+    /// conflict is remembered by now, and failing or waiting here would keep
+    /// its id from the agent.
     pub(super) fn conflict_items(
         &self,
         conflicts: &[Conflict],
         clean: &BTreeMap<RepoPath, FileChange>,
         ours_at: ChangesetId,
         theirs_at: ChangesetId,
-    ) -> Result<Report, ToolError> {
+    ) -> Report {
         let limits = self.report_limits;
         let conflicted: BTreeSet<&RepoPath> = conflicts.iter().map(|c| &c.path).collect();
         // Past the limit, the first in path order: the order in which the
@@ -1630,6 +1662,12 @@ impl Server {
         let mut items = Vec::new();
         let mut used = 0usize;
         let mut left_out = 0usize;
+        let mut unreadable = Unreadable {
+            end: Instant::now() + limits.reading,
+            failing: limits.failing,
+            sides: 0,
+            stopped: None,
+        };
         for (i, c) in named.iter().enumerate() {
             // What its text would take at least, from the sizes alone, so
             // the sides of a conflict that cannot fit are not read at all.
@@ -1642,12 +1680,13 @@ impl Server {
                 .sum::<usize>()
                 + c.merged_with_markers.as_ref().map_or(0, String::len);
             let mut item = None;
+            let before = unreadable.sides;
             if i == 0 || used + cost <= limits.text {
                 let full = json!({
                     "path": c.path.to_string(),
-                    "base": self.side_view(c.base.as_ref())?,
-                    "ours": self.side_view(c.ours.as_ref())?,
-                    "theirs": self.side_view(c.theirs.as_ref())?,
+                    "base": self.side_view(c.base.as_ref(), &mut unreadable),
+                    "ours": self.side_view(c.ours.as_ref(), &mut unreadable),
+                    "theirs": self.side_view(c.theirs.as_ref(), &mut unreadable),
                     "merged_with_markers": c.merged_with_markers,
                 });
                 // What it takes once escaped, which the sizes do not say.
@@ -1661,6 +1700,7 @@ impl Server {
                 Some(full) => full,
                 None => {
                     left_out += 1;
+                    unreadable.sides = before;
                     json!({
                         "path": c.path.to_string(),
                         "base": side_shape(c.base.as_ref()),
@@ -1704,14 +1744,21 @@ impl Server {
                 })
             })
             .collect();
-        let read_sides = (left_out > 0).then(|| {
+        let read_sides = (left_out > 0 || unreadable.sides > 0).then(|| {
             // The base as the merge took it; without it, the agent asks
             // leep_merge_base, so the report still names the way.
-            let base = self
-                .client
-                .merge_base(&ours_at, &theirs_at)
-                .ok()
-                .and_then(|m| m.base);
+            let base = match unreadable.stopped {
+                Some(_) => None,
+                None => {
+                    let now = Instant::now();
+                    let left = unreadable.until(now).saturating_duration_since(now);
+                    let asked = self
+                        .client
+                        .merge_base_once(&ours_at, &theirs_at, false, left);
+                    asked.ok()
+                }
+            }
+            .and_then(|m| m.base);
             json!({
                 "tool": "leep_read_file",
                 "ours": ours_at.to_string(),
@@ -1719,15 +1766,16 @@ impl Server {
                 "base": base.map(|b| b.to_string()),
             })
         });
-        Ok(Report {
+        Report {
             items,
             found,
             clean_paths,
             clean_count,
             left_out,
             unnamed: conflicts.len() - named.len(),
+            unreadable: unreadable.sides,
             read_sides,
-        })
+        }
     }
 
     fn conflict_report(
@@ -1742,7 +1790,7 @@ impl Server {
         // The fields keep the merge's names, where `ours` is the ref and
         // `theirs` the agent's own change; the report says so in words.
         let sides = sides_text(target_ref, onto);
-        let report = self.conflict_items(conflicts, clean, onto, created)?;
+        let report = self.conflict_items(conflicts, clean, onto, created);
         let conflicted: BTreeSet<&RepoPath> = conflicts.iter().map(|c| &c.path).collect();
         let listed = if clean.len() > MAX_CLEAN_LISTED {
             format!(
@@ -1823,19 +1871,76 @@ impl Server {
         Ok(out)
     }
 
-    /// One side of a conflict as text (capped) or a binary marker.
-    fn side_view(&self, f: Option<&FileInfo>) -> Result<Value, ToolError> {
+    /// One side of a conflict as text (capped), a binary marker, or its size
+    /// and why it could not be read. Once the server did not answer or still
+    /// refused after the client's retries, no more sides are asked for: each
+    /// would wait as long again.
+    fn side_view(&self, f: Option<&FileInfo>, failed: &mut Unreadable) -> Value {
         let Some(f) = f else {
-            return Ok(Value::Null);
+            return Value::Null;
         };
-        let bytes = self.blob(&f.content)?;
-        Ok(match as_text(&bytes) {
+        let started = Instant::now();
+        let until = failed.until(started);
+        if failed.stopped.is_none() && started >= until {
+            failed.stopped = Some(TIME_UP.into());
+        }
+        let read = match &failed.stopped {
+            Some(why) => Err(format!("not asked for: {why}")),
+            None => self
+                .read_blob(&self.client.until(until), &f.content)
+                .map_err(|e| {
+                    let now = Instant::now();
+                    failed.failing = failed.failing.saturating_sub(now - started);
+                    // Cut off by the limit: what the client saw then (no answer,
+                    // no connection) says nothing about the server.
+                    if now >= until {
+                        failed.stopped = Some(TIME_UP.into());
+                        return TIME_UP.into();
+                    }
+                    let why = super::describe(&e);
+                    if e.is_outage() || e.kind() == ErrorKind::RateLimited {
+                        failed.stopped = Some(format!("an earlier side failed with: {why}"));
+                    }
+                    why
+                }),
+        };
+        let bytes = match read {
+            Ok(bytes) => bytes,
+            Err(why) => {
+                failed.sides += 1;
+                let mut side = side_shape(Some(f));
+                side["unreadable"] = json!(why);
+                return side;
+            }
+        };
+        match as_text(&bytes) {
             None => json!({ "binary": true, "size": f.size }),
             Some(t) => {
                 let (shown, cut) = truncate(t, MAX_CONFLICT_TEXT);
                 json!({ "text": shown, "size": f.size, "truncated": cut })
             }
-        })
+        }
+    }
+}
+
+/// The sides of a report that could not be read.
+struct Unreadable {
+    /// When [`ReportLimits::reading`] is up.
+    end: Instant,
+    /// What is left of [`ReportLimits::failing`].
+    failing: Duration,
+    sides: usize,
+    /// Why, once no more sides are asked for.
+    stopped: Option<String>,
+}
+
+/// Why a side is not read once a limit of [`ReportLimits`] is reached.
+const TIME_UP: &str = "the time for reading this report's sides ran out";
+
+impl Unreadable {
+    /// When a read that starts at `now` is cut off.
+    fn until(&self, now: Instant) -> Instant {
+        self.end.min(now + self.failing)
     }
 }
 
