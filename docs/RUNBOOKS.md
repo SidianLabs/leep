@@ -1144,10 +1144,13 @@ since the refusal counter has no route label.
 
 **Impact.** Uploads, commits, lands and other requests with a body fail with
 `server busy: the request bodies in flight are at this server's limit; retry
-after 1s`. `leep` tries a blob upload up to three times within 10 seconds,
-then exits 3; running the command again works once the budget frees up. A
+after 1s`. `leep` sends each again for up to 5 minutes, with a line on stderr
+every 10 seconds (none with `--json`), then exits 3; running the command again
+works once the budget frees up. The MCP server returns a retryable tool error,
+for an upload after three tries within 10 seconds, for the rest at once. A
 token past its share of the budget gets `429` instead (`reason="principal"`),
-which does not count toward this alert. Reads without a body are unaffected.
+which does not count toward this alert. Reads are refused too: over a
+connection each is charged 1 MiB, as a body of unknown length is.
 
 **Diagnose.**
 

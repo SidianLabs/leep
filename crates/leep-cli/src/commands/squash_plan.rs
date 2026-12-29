@@ -865,7 +865,8 @@ pub fn rebased_text(
     (branch, tip): (&str, ChangesetId),
     exact: bool,
 ) -> String {
-    let info = |id| r.cache.changeset(r.client, &id).ok();
+    let client = r.client.for_an_extra();
+    let info = |id| r.cache.changeset(&client, &id).ok();
     let (squash, copy, checked) = (info(id), info(landed), info(tip));
     let parent = |info: &Option<leep_core::api::ChangesetInfo>| {
         let p = info

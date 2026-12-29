@@ -2505,7 +2505,10 @@ new response header `Leep-Refused: <reason>`.
   2026-12-27).
 - `leep` retries a `GET` answered this way like a `429`: at most four tries,
   waiting `Retry-After` plus up to 50% jitter, and reporting a wait over
-  10 s instead of sleeping. Older clients report the `503` as a server
+  10 s instead of sleeping. Refused with `body-budget`, a request to any
+  route is sent again until its next wait would pass 300 s in all, as a
+  refused land is; not an event read, a read with a short limit of its own, or
+  one that only adds a hint. Older clients report the `503` as a server
   error, whose message says to retry.
 
 ## Rebase onto (new endpoint, ADR 0062)

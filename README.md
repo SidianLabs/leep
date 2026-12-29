@@ -69,6 +69,14 @@ server, so `log`, `commit` and `land` need it (only `status`, `diff` of
 your own changes and `restore` work without it). A first run on your own
 machine, server included: [docs/QUICKSTART.md](docs/QUICKSTART.md).
 
+When a server has no room for a request, `leep` waits and sends it again, for
+up to 5 minutes per request (about 30 seconds for a search refused because too
+many run). That does nothing twice: such a refusal says that nothing was
+started, a file is stored under the hash of its contents, so the same file
+sent again is the file that is already there, and a land carries an id the
+server knows it by. A request that a token's own limits refuse (`429`) is sent
+again only if it reads.
+
 ## Layout
 
 - `crates/leep-core`: data model, storage traits, HTTP API types

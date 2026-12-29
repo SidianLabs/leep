@@ -126,6 +126,7 @@ pub fn note_reverts(ctx: &Ctx, head: ChangesetId, skipped: &mut [Skipped]) {
         return;
     }
     let log = recent_reverts(ctx, head);
+    let client = ctx.client.for_an_extra();
     for s in skipped.iter_mut() {
         let Some(copy) = s.landed_as else {
             continue;
@@ -134,7 +135,7 @@ pub fn note_reverts(ctx: &Ctx, head: ChangesetId, skipped: &mut [Skipped]) {
             None => RevertCheck::Failed,
             Some(log) => {
                 let mut ids = vec![copy, s.commit];
-                let read = ctx.cache.changeset(&ctx.client, &s.commit);
+                let read = ctx.cache.changeset(&client, &s.commit);
                 if let Ok(info) = &read {
                     ids.extend(copied_from(&info.changeset.extra));
                 }
@@ -187,7 +188,7 @@ pub fn recent_reverts(ctx: &Ctx, head: ChangesetId) -> Option<RecentLog> {
         limit: Some(REVERT_SCAN),
         ..LogQuery::default()
     };
-    let log = ctx.client.log(&head, &q).ok()?;
+    let log = ctx.client.for_an_extra().log(&head, &q).ok()?;
     let entries: Vec<Entry> = log
         .entries
         .into_iter()
