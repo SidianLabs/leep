@@ -679,17 +679,18 @@ These are always on, tokens file or not:
 |---|---|---|
 | `--max-blob-bytes` / `LEEP_MAX_BLOB_BYTES` | 256 MiB | Largest blob upload (`PUT /v1/blobs/{hash}`): the largest file a commit can contain. |
 | `--max-json-body-bytes` / `LEEP_MAX_JSON_BODY_BYTES` | 32 MiB | Largest body of every other request. The largest is a changeset: about 150 bytes per changed path, so some 200,000 paths. |
-| `--max-inflight-bytes` / `LEEP_MAX_INFLIGHT_BYTES` | 1 GiB | Body bytes all requests in flight may hold together; a request that would go over gets `503` with `Retry-After: 1`. With a tokens file, one token may hold at most a quarter of it (or one largest request, if that is more); beyond that it gets `429`. |
+| `--max-inflight-bytes` / `LEEP_MAX_INFLIGHT_BYTES` | 1 GiB | Body bytes all requests in flight may hold together; a request that would go over gets `503` with `Retry-After: 1`. With a tokens file, one token may hold at most a quarter of it (or one largest request, if that is more, so below four times the largest cap a token's share grows, up to the whole budget); beyond that it gets `429`. |
 | `--max-body-bytes` / `LEEP_MAX_BODY_BYTES` | 512 MiB | Ceiling on every body; the caps above apply first. |
 
 A body over its cap gets `413` with a JSON error naming the flag; `leep` prints
 it with a hint and does not retry. A request refused with `503` for a spent
-budget is sent again by `leep` after the `Retry-After`, for up to 5 minutes per
-request. That costs little when the server sees the head of a request first, so
-let a proxy in front pass bodies on as they come: nginx takes each body whole
-before it asks the server unless `proxy_request_buffering off` is set, and then
-every refused try costs the whole file. Cloudflare does so only with its
-Request Body Buffering set to Full, by its documentation.
+budget, or with `429` for a token's share of it, is sent again by `leep` after
+the `Retry-After`, for up to 5 minutes per request. That costs little when the
+server sees the head of a request first, so let a proxy in front pass bodies on
+as they come: nginx takes each body whole before it asks the server unless
+`proxy_request_buffering off` is set, and then every refused try costs the
+whole file. Cloudflare does so only with its Request Body Buffering set to
+Full, by its documentation.
 
 **Upgrading from a version without these limits:** blob uploads used to be
 capped only by `--max-body-bytes` (512 MiB), so a file between 256 MiB and 512 MiB that committed before is now refused, by

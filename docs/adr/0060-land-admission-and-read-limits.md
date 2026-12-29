@@ -877,7 +877,7 @@ The rest is as before:
   the same three tries;
 - with a tokens file, a token past its quarter of the budget gets a `429`,
   and a commit still fails on that at once: this does not help one token that
-  many agents share.
+  many agents share (the next amendment does).
 
 **Why there are so many refusals.** In the runs of 20,000 below, over 95 % of
 those that gave up did so on a `GET`. A connection's idle timeout wraps the
@@ -906,3 +906,52 @@ from the noise, nor shown to be nothing:
 Three more rounds with the real `leep` at `--max-connections 25000`: 2, 74 and
 34 of 500 failed before, none after; the last of the others was in after 104,
 123 and 151 s before, and 100, 97 and 111 s after.
+
+## Amendment, 2026-12-28: a token past its share says so
+One token may hold a share of the body budget: a quarter, or the largest of
+`--max-blob-bytes` and `--max-json-body-bytes` if that is more, so that every
+body the server takes can get in. A fleet of agents often shares one token.
+Past the share the answer was a `429` like that of a rate limit, so a commit in
+such a fleet still failed at its first refusal. That `429` is given at the same
+place as the budget's `503`, before the handler, and now carries
+`Leep-Refused: body-budget` too. `leep` waits for it in the same way.
+
+The share itself is unchanged, and with it what it promises the others: the
+rest of the budget. That is three quarters by default (1 GiB, blobs up to 256
+MiB) and half with a budget of 512 MiB. With a cap as large as the budget the
+share is all of it, and one token can hold up every other, as it could before;
+only a fleet on that token now keeps asking for minutes where it gave up.
+
+Every other `429` (rate and concurrency limits, notes, sign-in) stays without
+the header: it asks a client to send less, and waiting it out would be a way
+around it. A client older than this reads the header on a `503` only and
+treats this `429` as before; a newer client against an older server sees no
+header and does the same.
+
+One land is not waited for. A server that passes a land on to the one
+coordinating the ref, gets no answer, sends it again and is then refused by
+that one answers `503` without the header (the amendment of 2026-12-27), for
+this `429` as for the budget's `503`: the first try may have landed, so nobody
+can say that nothing was done. `leep` sends such a land a few times more under
+its land id and then reports the error.
+
+The MCP server still does not wait: on this `429` a read has its four tries
+and an upload or another write one, so agents that share a token over MCP
+still fail at the first refused write. They need tokens of their own.
+
+**Measured.** Agents that keep `leep`'s rules, all at once on one token, each
+with one commit and one land, default settings, four rounds each way:
+
+| Agents | Client and server | Did not get in, each round | Last one in after, average |
+|---|---|---|---|
+| 1,000 | before both amendments | 0, 12, 0, 0 | 2.28 s |
+| 1,000 | with the one above | 0, 0, 0, 2 | 2.28 s |
+| 1,000 | with this one | none | 2.40 s |
+| 3,000 | before both amendments | 10, 138, 148, 24 | 6.68 s |
+| 3,000 | with the one above | 115, 186, 1, 90 | 6.53 s |
+| 3,000 | with this one | none | 7.11 s |
+
+Against the amendment above alone, the last of 1,000 was in about 0.1 s later
+(four rounds are too few to be sure) and the last of 3,000 about 0.6 s later,
+with every agent in instead of up to 186 missing. A second token working at
+the same time was never refused.

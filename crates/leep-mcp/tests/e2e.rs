@@ -2624,6 +2624,33 @@ fn a_shed_search_is_a_retryable_tool_error_without_waiting() {
 /// `request_id`, the land goes out under the same land id and lands once.
 #[test]
 fn a_land_not_admitted_is_a_retryable_tool_error_and_resends_under_its_id() {
+    a_refused_land_is_told_and_resent(
+        503,
+        "admission",
+        "unavailable",
+        "land not admitted: the land queue of \"main\" holds 2 batches \
+         (--land-queue-batches 2); nothing was done, send it again in 3s",
+    );
+}
+
+/// The same for a land past its token's share of the body budget, a `429`
+/// given before the land is read.
+#[test]
+fn a_land_past_its_tokens_share_is_told_that_nothing_was_done() {
+    a_refused_land_is_told_and_resent(
+        429,
+        "body-budget",
+        "rate_limited",
+        "too many request bodies in flight for this token; retry after 1s",
+    );
+}
+
+fn a_refused_land_is_told_and_resent(
+    status: u16,
+    reason: &'static str,
+    code: &'static str,
+    error: &'static str,
+) {
     use std::sync::{Arc, Mutex};
 
     use axum::body::Body;
@@ -2653,16 +2680,12 @@ fn a_land_not_admitted_is_a_retryable_tool_error_and_resends_under_its_id() {
                         .run(Request::from_parts(parts, Body::from(bytes)))
                         .await;
                 }
-                let body = json!({
-                    "error": "land not admitted: the land queue of \"main\" holds 2 batches \
-                              (--land-queue-batches 2); nothing was done, send it again in 3s",
-                    "code": "unavailable",
-                });
-                let mut resp: Response =
-                    (StatusCode::SERVICE_UNAVAILABLE, axum::Json(body)).into_response();
+                let status = StatusCode::from_u16(status).unwrap();
+                let body = json!({ "error": error, "code": code });
+                let mut resp: Response = (status, axum::Json(body)).into_response();
                 let h = resp.headers_mut();
                 h.insert(header::RETRY_AFTER, HeaderValue::from_static("3"));
-                h.insert("leep-refused", HeaderValue::from_static("admission"));
+                h.insert("leep-refused", HeaderValue::from_static(reason));
                 resp
             }
         },
@@ -2683,9 +2706,9 @@ fn a_land_not_admitted_is_a_retryable_tool_error_and_resends_under_its_id() {
     assert_eq!(lands.lock().unwrap().len(), 1, "sent once");
     let t = text(&r);
     for want in [
-        "land not admitted",
-        "Leep-Refused: admission",
-        "unavailable",
+        error,
+        &format!("[code: {code}; Leep-Refused: {reason}]"),
+        "Nothing was done",
         "retryable",
         "retry_after: 3",
     ] {
