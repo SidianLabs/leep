@@ -34,6 +34,10 @@ use crate::error::{CliError, ErrorKind, Result, WriteTo};
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// Whether this process said that the cache cannot be written
+/// ([`Cache::keep`]).
+static UNWRITABLE_SAID: AtomicBool = AtomicBool::new(false);
+
 /// Batch requests [`Cache::prefetch`] keeps in flight. A few, so the
 /// transfer of one answer overlaps the server's reads for the next.
 const BATCH_JOBS: usize = 4;
@@ -229,12 +233,31 @@ impl Cache {
 
     /// Store `data` under `h` after checking it hashes to `h`. Atomic.
     pub fn put(&self, h: &Hash, data: &[u8]) -> Result<()> {
-        if Hash::of_blob(data) != *h {
-            return Err(CliError::server(format!(
-                "blob content does not match hash {h}; refusing to cache"
-            ))
-            .retryable(false));
+        verify(h, data)?;
+        self.store(h, data)
+    }
+
+    /// [`Cache::put`] for a read, which has its answer in `data` already: a
+    /// cache that cannot be written (read-only, a full disk) only costs a
+    /// download next time, so it is said once and the read goes on. Content
+    /// that does not hash to `h` still fails.
+    pub fn keep(&self, h: &Hash, data: &[u8]) -> Result<()> {
+        verify(h, data)?;
+        if let Err(e) = self.store(h, data) {
+            if !UNWRITABLE_SAID.swap(true, Ordering::Relaxed) {
+                eprintln!(
+                    "warning: the cache in {} cannot be written ({}); what it lacks is read \
+                     from the server each time",
+                    self.dir.display(),
+                    e.message()
+                );
+            }
         }
+        Ok(())
+    }
+
+    /// Write `data`, checked to hash to `h`, unless it is there.
+    fn store(&self, h: &Hash, data: &[u8]) -> Result<()> {
         self.in_use();
         let path = self.path(h);
         if path.exists() {
@@ -392,12 +415,12 @@ impl Cache {
     /// answer brings nothing new; returns how many blobs it stored. Each
     /// answer is read as it comes and each blob kept once it is whole, so
     /// an answer cut short keeps what came before the cut, and memory holds
-    /// one blob, not the answer. A full disk ends the batch: [`Cache::fetch`]
-    /// then says so for the blob it was writing. A request the server did
-    /// not answer (no connection, a stall, a 502 to 504) that brought
-    /// nothing sets `halt`: the per-blob downloads that follow wait out an
-    /// outage on one clock and say so, where each batch would wait its own
-    /// minute without a word.
+    /// one blob, not the answer. A full disk ends the batch:
+    /// [`Cache::download`] then says so for the blob it was writing. A
+    /// request the server did not answer (no connection, a stall, a 502 to
+    /// 504) that brought nothing sets `halt`: the per-blob downloads that
+    /// follow wait out an outage on one clock and say so, where each batch
+    /// would wait its own minute without a word.
     fn fetch_batches(
         &self,
         client: &Client,
@@ -512,15 +535,26 @@ impl Cache {
         r
     }
 
-    /// Cached bytes, downloading (and verifying) on a miss.
+    /// Cached bytes, downloading (and verifying) on a miss. A cache that
+    /// cannot be written does not fail the read ([`Cache::keep`]).
     pub fn fetch(&self, client: &Client, h: &Hash) -> Result<Vec<u8>> {
         if let Some(d) = self.get(h) {
             return Ok(d);
         }
         let data = client.get_blob(h)?;
-        self.put(h, &data)?;
+        self.keep(h, &data)?;
         Ok(data)
     }
+}
+
+fn verify(h: &Hash, data: &[u8]) -> Result<()> {
+    if Hash::of_blob(data) == *h {
+        return Ok(());
+    }
+    Err(CliError::server(format!(
+        "blob content does not match hash {h}; refusing to cache"
+    ))
+    .retryable(false))
 }
 
 fn open_lock(dir: &Path) -> std::io::Result<File> {
