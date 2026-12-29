@@ -39,6 +39,7 @@ crates/leep-server/build.rs
 crates/leep-server/src/lib.rs
 crates/leep-server/src/main.rs
 crates/leep-soak/Cargo.toml
+crates/leep-soak/src/contend.rs
 crates/leep-soak/src/land_bench.rs
 crates/leep-soak/src/main.rs
 crates/leep-soak/src/perf_compare.rs

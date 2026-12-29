@@ -359,6 +359,7 @@ measured until the response head is ready, not until the body is streamed.
 | `leep_land_skip_plan_seconds` | histogram | none | Time one plan took to read its levels, one land-lane metadata call at a time. |
 | `leep_land_skip_plan_wait_seconds` | histogram | none | Time a copy waited for its batch's plan before building its skiplist. Near zero means the plan finished behind the replays; close to `leep_land_skip_plan_seconds` means copies waited for it. |
 | `leep_land_pipeline_total` | counter | `outcome` = `kept`, `discarded`, `fenced` | Batches whose first attempt replayed behind a committing batch (ADR 0072): `kept` went on to commit from that batch's head; `discarded` was dropped and redone from the ref because the commit ahead did not apply whole (a lost swap, a failed store, a land of it left to retry) or this server lost the ref's lease meanwhile; `fenced` waited because a changeset sweep was under way. `discarded` is rare with one server per ref; a steady share means other writers race the ref's swaps. All series exist from startup. |
+| `leep_land_taken_ahead_total` | counter | none | Lands a batch took while a land that arrived before them waited for a later batch (ADR 0157): lands needing no merge, or whose change lost more often, taken first, or a land passed over twice taken before them. Rises when many clients change the same lines; stays flat on a ref with no conflict answer in the last 2 s, where batches keep arrival order. |
 | `leep_land_batch_closed_early_total` | counter | none | Batches whose first attempt reached `--land-batch-replay-ms` of replay and handed the lands it had not reached back to the front of the queue (ADR 0072). Common means replays are slow (large merges, cold caches): batches then close by time rather than size. |
 | `leep_text_merges_refused_total` | counter | none | Merges, rebases and lands refused because merging a file both sides changed would cost too much CPU (ADR 0122). Each answers 400 and names the file. |
 | `leep_tokens_expiring_soon` | gauge | none | Tokens in the tokens file whose `expires` is within 7 days and not yet past. Refreshed every minute and on every load. |
@@ -5008,7 +5009,14 @@ for a long time when hardening. CI runs it weekly for 30 minutes
 working. For load rather than endurance, `leep-swarm` drives thousands of
 simulated agents with think time, reads and hot files against servers you
 start yourself, and checks history for double lands at the end
-(PERFORMANCE.md, "Many-agent workload"). To see what agents are told about each
+(PERFORMANCE.md, "Many-agent workload"). For many clients changing the
+same line of one file, `leep-contend --clients 256 --hot 0.1` makes and
+lands changes in a loop against a server you start, redoes each change
+that conflicts on the head it lost to, and reports per kind of change the
+time to land, the clients with no land in the window and the server's
+batch figures, then checks that every landed change is on the ref once
+(ADR 0157; `--kind region` and `--kind mixed` for clean merges beside the
+line). To see what agents are told about each
 other's work before they land (sessions, notices, context packs), run the
 twenty-agent coordination demo, `scripts/demo-coordination.sh`
 ([DEMO-COORDINATION.md](DEMO-COORDINATION.md)).
