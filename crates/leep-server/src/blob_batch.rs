@@ -12,7 +12,9 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use leep_core::blob_batch::{Encoder, Packer, ZSTD_MIN_LEN};
-use leep_core::heap_size::{btree_nodes_filled, hash_room_for_one_more, hash_table, heap};
+use leep_core::heap_size::{
+    btree_nodes_filled, hash_grown_capacity, hash_room_for_one_more, hash_table, heap,
+};
 use leep_core::{Error, Hash, Result};
 use leep_derive::Repo;
 use tokio::sync::Semaphore;
@@ -59,10 +61,10 @@ pub(crate) const FRAME_KEEP: Duration = Duration::from_secs(5 * 60);
 
 /// How full the nodes of the order run, of 11. It only appends at its end,
 /// which leaves 6 in each node it splits, and takes out its oldest and the
-/// entries used again. At 5 the count was 2 to 4% over malloc's in
-/// `the_count_follows_what_the_cache_holds`; at 6, under it while reads
-/// reorder the cache.
-const ORDER_FILL: usize = 5;
+/// entries used again. At 6 the count was 0 to 5% over malloc's in
+/// `the_count_follows_what_the_cache_holds`, in all its phases; at 5, 16%
+/// over with entries of blobs that stay raw alone.
+const ORDER_FILL: usize = 6;
 
 /// What a frame takes: its buffer, and the shared count `Bytes` allocates
 /// at its first clone, which handing it out or remembering it makes.
@@ -99,6 +101,8 @@ struct FrameLru {
     /// The largest `capacity()` the map has reported: its table's room,
     /// which removals do not give back.
     room: usize,
+    /// Times the map was moved into a new table of the same room.
+    rebuilds: u64,
 }
 
 impl FrameLru {
@@ -116,6 +120,78 @@ impl FrameLru {
     /// raw included.
     fn bytes(&self) -> usize {
         self.bytes_with(self.room, self.order.len(), 0)
+    }
+
+    /// Whether the map's table must double to take one more entry: it is
+    /// full, and its entries fill more than half of it, so removing them
+    /// one by one leaves deleted slots that `capacity()` does not count.
+    fn grows(&self) -> bool {
+        hash_room_for_one_more(self.map.len(), self.map.capacity(), self.room) > self.room
+    }
+
+    /// Push out the oldest entry if it was not used within `keep`.
+    fn push_out_oldest(&mut self, now: Instant, keep: Duration) -> bool {
+        let Some((&tick, &(old, used))) = self.order.first_key_value() else {
+            return false;
+        };
+        if now.saturating_duration_since(used) < keep {
+            return false;
+        }
+        self.order.remove(&tick);
+        if let Some((_, _, c)) = self.map.remove(&old) {
+            self.frames -= c;
+        }
+        true
+    }
+
+    /// Room for one more entry of frame cost `frame` within `limit`,
+    /// pushing out entries not used within `keep`; false if there is none.
+    /// The idle entries pushed out stay out even then: they were past the
+    /// keep time, the next to go either way.
+    fn make_room(&mut self, frame: usize, limit: usize, keep: Duration, now: Instant) -> bool {
+        while self.bytes_with_one_more(frame) > limit {
+            // Pushing entries out of a full table only turns them into
+            // deleted slots, and the table doubles once they are under
+            // half of it; when the doubled table would take more than half
+            // of the cache, the cache drained to half its entries first.
+            // It keeps its table instead and clears those slots.
+            let stuck =
+                self.grows() && hash_table::<Slot>(hash_grown_capacity(self.room)) > limit / 2;
+            let made = if stuck {
+                self.rebuild(now, keep)
+            } else {
+                self.push_out_oldest(now, keep)
+            };
+            if !made {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Move the entries into a new table of the same room, which leaves the
+    /// deleted slots behind. First push out idle entries until a sixteenth
+    /// of the room is free, so that the next rebuild is that many entries
+    /// away; a table full of entries used within `keep` is left as it is.
+    /// The old and the new table are held together for the moment of the
+    /// move: one table more than the cache counts.
+    fn rebuild(&mut self, now: Instant, keep: Duration) -> bool {
+        let free = (self.room / 16).max(1);
+        while self.room - self.map.len() < free {
+            if !self.push_out_oldest(now, keep) {
+                return false;
+            }
+        }
+        let started = Instant::now();
+        let mut map = HashMap::with_capacity(self.room);
+        map.extend(self.map.drain());
+        self.map = map;
+        self.room = self.room.max(self.map.capacity());
+        self.rebuilds += 1;
+        metrics::counter!("leep_batch_frame_cache_rebuilds_total").increment(1);
+        metrics::histogram!("leep_batch_frame_cache_rebuild_seconds")
+            .record(started.elapsed().as_secs_f64());
+        true
     }
 
     /// What it would hold with one more entry of frame cost `frame`.
@@ -173,22 +249,7 @@ impl FrameCache {
             if cost > self.capacity / 8 || lru.touch(&h, now).is_some() {
                 continue;
             }
-            while lru.bytes_with_one_more(cost) > self.capacity {
-                let Some((&tick, &(old, used))) = lru.order.first_key_value() else {
-                    break;
-                };
-                // The idle entries already pushed out stay out even when
-                // this stops the loop and the new entry is not kept: they
-                // were past the keep time, the next to go either way.
-                if now.saturating_duration_since(used) < self.keep {
-                    break;
-                }
-                lru.order.remove(&tick);
-                if let Some((_, _, c)) = lru.map.remove(&old) {
-                    lru.frames -= c;
-                }
-            }
-            if lru.bytes_with_one_more(cost) > self.capacity {
+            if !lru.make_room(cost, self.capacity, self.keep, now) {
                 continue;
             }
             lru.tick += 1;
@@ -205,6 +266,21 @@ impl FrameCache {
     fn held(&self) -> (usize, usize) {
         let lru = self.lru.lock().unwrap();
         (lru.map.len(), lru.bytes())
+    }
+
+    #[cfg(test)]
+    fn rebuilds(&self) -> u64 {
+        self.lru.lock().unwrap().rebuilds
+    }
+
+    #[cfg(test)]
+    fn room(&self) -> usize {
+        self.lru.lock().unwrap().room
+    }
+
+    #[cfg(test)]
+    fn holds(&self, h: &Hash) -> bool {
+        self.lru.lock().unwrap().map.contains_key(h)
     }
 }
 
@@ -508,6 +584,144 @@ mod tests {
         assert_eq!(cache.held(), (1, heap(900) + heap(24) + one));
     }
 
+    fn raw(i: u64) -> Vec<(Hash, Option<Bytes>)> {
+        vec![(Hash::of_blob(&i.to_be_bytes()), None)]
+    }
+
+    /// Churn at a full table whose doubling would not fit: pushing entries
+    /// out left deleted slots, and the cache drained from 7,168 entries to
+    /// 4,714 before the table doubled. Now it keeps its table, and its
+    /// entries never fall by more than the sixteenth it frees to clear it.
+    #[test]
+    fn a_full_table_keeps_its_entries_while_it_churns() {
+        let limit = 1_800_000;
+        let cache = FrameCache::new(limit, Duration::ZERO);
+        let now = Instant::now();
+        let mut i = 0;
+        while cache.held().0 < 7_000 {
+            cache.put(raw(i), now);
+            i += 1;
+        }
+        let room = cache.room();
+        let (mut low, mut high) = (usize::MAX, 0);
+        for _ in 0..8 * room {
+            cache.put(raw(i), now);
+            assert!(cache.holds(&raw(i)[0].0), "entry {i} not kept");
+            i += 1;
+            let (n, bytes) = cache.held();
+            assert!(bytes <= limit, "{bytes}");
+            (low, high) = (low.min(n), high.max(n));
+        }
+        assert_eq!(cache.room(), room, "the table did not double");
+        assert!(low + room / 16 + 1 >= high, "{low} to {high} of {room}");
+        assert!(
+            cache.rebuilds() >= 8 * 16 / 2,
+            "{} rebuilds",
+            cache.rebuilds()
+        );
+    }
+
+    /// The same with a keep time, entries aging one millisecond a put: no
+    /// put is refused while idle entries can make room, and the entries do
+    /// not drain.
+    #[test]
+    fn a_full_table_of_aging_entries_keeps_taking_new_ones() {
+        let limit = 1_800_000;
+        let keep = Duration::from_millis(3_000);
+        let cache = FrameCache::new(limit, keep);
+        let t0 = Instant::now();
+        let at = |i: u64| t0 + Duration::from_millis(i);
+        let mut i = 0;
+        while cache.held().0 < 7_000 {
+            cache.put(raw(i), at(i));
+            i += 1;
+        }
+        let room = cache.room();
+        let (mut low, mut high) = (usize::MAX, 0);
+        for _ in 0..8 * room {
+            cache.put(raw(i), at(i));
+            assert!(cache.holds(&raw(i)[0].0), "entry {i} not kept");
+            i += 1;
+            let n = cache.held().0;
+            (low, high) = (low.min(n), high.max(n));
+        }
+        assert!(low + room / 16 + 1 >= high, "{low} to {high} of {room}");
+        assert!(cache.rebuilds() > 0);
+    }
+
+    /// A full table of entries used within the keep time: nothing is pushed
+    /// out, new entries are not kept, and nothing is rebuilt for them.
+    #[test]
+    fn a_full_table_of_recent_entries_stays_as_it_is() {
+        let limit = 1_800_000;
+        let cache = FrameCache::new(limit, FRAME_KEEP);
+        let now = Instant::now();
+        let mut i = 0;
+        let mut refused = 0;
+        while refused < 100 {
+            cache.put(raw(i), now);
+            if !cache.holds(&raw(i)[0].0) {
+                refused += 1;
+            }
+            i += 1;
+        }
+        let (n, bytes) = cache.held();
+        let started = Instant::now();
+        for _ in 0..8 * cache.room() {
+            cache.put(raw(i), now);
+            i += 1;
+        }
+        let took = started.elapsed();
+        assert_eq!(cache.held(), (n, bytes));
+        assert_eq!(cache.rebuilds(), 0);
+        assert!(took < Duration::from_secs(5), "{took:?}");
+        assert!(cache.holds(&raw(0)[0].0));
+    }
+
+    /// How long a rebuild holds the lock at the default limit, with entries
+    /// of blobs that stay raw (the most entries a limit holds), and how
+    /// often one comes. By hand: `cargo test --release -p leep-server --lib
+    /// rebuild_at_the_default_limit -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    #[allow(clippy::print_stdout)]
+    fn rebuild_at_the_default_limit() {
+        let limit = DEFAULT_FRAME_CACHE_BYTES;
+        let cache = FrameCache::new(limit, Duration::ZERO);
+        let now = Instant::now();
+        let mut i = 0;
+        while cache.rebuilds() == 0 {
+            cache.put(raw(i), now);
+            i += 1;
+        }
+        let first = i;
+        let mut took = Vec::new();
+        let mut last = cache.rebuilds();
+        for _ in 0..4 * cache.room() {
+            let t = Instant::now();
+            cache.put(raw(i), now);
+            let t = t.elapsed();
+            i += 1;
+            if cache.rebuilds() > last {
+                last = cache.rebuilds();
+                took.push(t);
+            }
+        }
+        took.sort();
+        let room = cache.room();
+        println!(
+            "first rebuild after {first} puts; then {} rebuilds in {} puts; {} entries, room {room}, \
+             table {} bytes; a put with a rebuild took {:?} to {:?}, median {:?}",
+            took.len(),
+            4 * room,
+            cache.held().0,
+            hash_table::<Slot>(room),
+            took[0],
+            took[took.len() - 1],
+            took[took.len() / 2],
+        );
+    }
+
     /// Bytes malloc has handed out and not had back, mapped chunks included.
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     fn in_use() -> isize {
@@ -517,11 +731,11 @@ mod tests {
     }
 
     /// What the cache says it holds follows malloc's own count while it
-    /// fills (its map doubling), while it pushes entries out and while
-    /// reads reorder it, and its limit bounds that. Counted as the frame
-    /// plus 160 bytes, it held 15% more than its limit. Alone in a process,
-    /// since
-    /// `mallinfo2` counts every thread's allocations.
+    /// fills (its map doubling), while it pushes entries out, while reads
+    /// reorder it and while its table is rebuilt in place, and its limit
+    /// bounds that. Counted as the frame plus 160 bytes, it held 15% more
+    /// than its limit. Alone in a process, since `mallinfo2` counts every
+    /// thread's allocations.
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     #[test]
     #[allow(clippy::print_stdout)]
@@ -602,6 +816,16 @@ mod tests {
                 check(&format!("reading, {k}"), &cache);
             }
         }
+        // Stays-raw marks alone fill the table until its doubling would
+        // not fit, and from then on it is rebuilt in place.
+        for k in 0..200_000u64 {
+            let h = Hash::of_blob(&(i + k).to_be_bytes());
+            remember(&cache, [(h, &Packed::Raw)].into_iter(), now);
+            if k % 10_000 == 9_999 {
+                check(&format!("raw marks, {k}"), &cache);
+            }
+        }
+        assert!(cache.rebuilds() > 0, "no rebuild");
         drop(cache);
         assert!(off.is_empty(), "{off:?}");
     }

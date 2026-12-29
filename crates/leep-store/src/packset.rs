@@ -404,7 +404,8 @@ pub(crate) fn order_packs<P: PackLike>(
 /// Set the gauges of a new view: the packs reads search, and what the
 /// view's packs hold in memory, which grows with the store and has no
 /// limit (`leep_blob_pack_index_bytes`): their indexes, the `Arc` and id of
-/// each, and its tombstones.
+/// each, and its tombstones. Called under the view's write guard, so that
+/// the gauge follows the views in the order they are written.
 pub(crate) fn publish_view<P: PackLike>(packs: &[(Arc<P>, HashSet<Hash>)], searchable: usize) {
     let bytes: usize = packs
         .iter()
@@ -662,8 +663,10 @@ impl PackSet {
             confirmed: confirmed && complete,
             complete,
         });
-        *self.view.write().unwrap() = Some(view.clone());
+        let mut slot = self.view.write().unwrap();
+        *slot = Some(view.clone());
         publish_view(&view.packs, searchable);
+        drop(slot);
         Ok(view)
     }
 
@@ -686,8 +689,9 @@ impl PackSet {
         packs.push((Arc::new(pack), HashSet::new()));
         let superseded = self.superseded.lock().unwrap().clone();
         let searchable = order_packs(&mut packs, &hidden(&superseded, &current.retired));
+        let mut slot = self.view.write().unwrap();
         publish_view(&packs, searchable);
-        *self.view.write().unwrap() = Some(Arc::new(View {
+        *slot = Some(Arc::new(View {
             packs,
             searchable,
             ids,
@@ -713,8 +717,9 @@ impl PackSet {
         };
         let mut packs = current.packs.clone();
         let searchable = order_packs(&mut packs, &hidden(&superseded, &current.retired));
+        let mut slot = self.view.write().unwrap();
         publish_view(&packs, searchable);
-        *self.view.write().unwrap() = Some(Arc::new(View {
+        *slot = Some(Arc::new(View {
             packs,
             searchable,
             ids: current.ids.clone(),

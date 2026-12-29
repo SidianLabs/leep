@@ -443,8 +443,12 @@ impl RemotePackSet {
             packs_started,
             gen,
         });
-        *self.view.write().unwrap() = Some(view.clone());
+        // Under the guard, so that a tombstone write after it publishes after
+        // it too.
+        let mut slot = self.view.write().unwrap();
+        *slot = Some(view.clone());
         publish_view(&view.packs, searchable);
+        drop(slot);
         view
     }
 
