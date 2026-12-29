@@ -46,12 +46,13 @@ use super::tree_rows::OrderedTreeRows;
 use super::walk::{HistoryWalk, Unreadable, Visitor};
 use crate::blame::{cache_key, CachedBlame};
 use crate::derived::history_pack::{
-    decode_part, decode_root, part_identity, part_key, same_part, RawNode,
+    decode_part, decode_root, part_identity, part_key, same_part, Part, RawNode,
 };
 use crate::derived::{DerivedKind, HistoryTree, LogFilterIndex, NodeRef, StoredHistoryNode};
 use crate::gc;
 use crate::git_map::{self, GIT_BLOB_KIND, GIT_OID_KIND, GIT_STYLE_KIND, GIT_TREE_KIND};
 use crate::path_history::{bad_chunk, chunk_fits, load_history_row, part_row, resolve_raw_row};
+use crate::repo::SizedCache;
 use crate::search::index::{same_keyframe, TreeRowMemo};
 use crate::search::{
     BLOB_KEYFRAME_KIND as BLOB_KEYFRAMES, BLOB_KIND as BLOB_TRIGRAMS,
@@ -110,13 +111,78 @@ pub enum BlameRecompute {
     All,
 }
 
+/// History parts as the store holds them, each kept for the nodes that need
+/// it: a changeset's new nodes and the keyframes of their patches lie in the
+/// parts of many others, and each part was read and decoded again for most
+/// of them when only 64 were kept.
+///
+/// Only a part whose checksum holds and whose nodes all decode is kept: one
+/// that is damaged or missing is read again by every node in it, and
+/// reported for each.
+#[derive(Default)]
+pub(crate) struct HistoryParts(SizedCache<Part, HISTORY_PARTS_BYTES>);
+
+impl HistoryParts {
+    /// [`load_history_row`], through the parts kept.
+    pub(crate) async fn row(&self, meta: &dyn MetaStore, r: NodeRef) -> Result<RawNode> {
+        if r == NodeRef::EMPTY {
+            return Ok(load_history_row(meta, r).await?.0);
+        }
+        let missing = || Error::Storage(format!("history node {r} missing"));
+        let (kind, key) = part_row(r.cs, r.part);
+        let part = match self.0.get(&key) {
+            Some(part) => part,
+            None => {
+                let bytes = meta.get_derived(kind, &key).await?.ok_or_else(missing)?;
+                let part = Arc::new(Self::read(&bytes, r.cs, r.part)?);
+                self.0.insert_if_fits(key, part.clone());
+                part
+            }
+        };
+        part.node(r.idx).ok_or_else(missing)?
+    }
+
+    /// `stored` is the first part of `id`'s pack, read from the store after
+    /// the parts kept: it takes the place of the one kept. If that was
+    /// another, or `stored` is damaged, the pack was written again since
+    /// (a server beside this process, or a repair), and its other parts may
+    /// have been too, so nothing kept is used any more.
+    ///
+    /// That is noticed only here, once a changeset: a row written after its
+    /// changeset's own check is not, and what was kept of it answers for it
+    /// until it makes room. The next verify reads the row as it is then.
+    pub(crate) fn read_again(&mut self, id: ChangesetId, stored: &[u8]) {
+        let key = part_row(id, 0).1;
+        let kept = self.0.get(&key);
+        let part = Self::read(stored, id, 0).ok();
+        if kept.is_some() && kept.as_deref() != part.as_ref() {
+            self.0 = SizedCache::default();
+        }
+        if let Some(part) = part {
+            self.0.insert_if_fits(key, Arc::new(part));
+        }
+    }
+
+    /// The part, if all of it is sound.
+    fn read(bytes: &[u8], cs: ChangesetId, part: u32) -> Result<Part> {
+        let part = Part::read(bytes, cs, part)?;
+        part.nodes()?;
+        Ok(part)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn held_bytes(&self) -> usize {
+        self.0.held_bytes()
+    }
+}
+
 /// Changesets checked together, their stored rows read in one round trip
 /// per kind.
 pub(crate) const VISIT_WINDOW: usize = 64;
 
-/// Decoded history parts [`Verifier::history_row`] keeps. Bounded by
-/// count, not bytes: a part of a hot path is larger than most.
-const HISTORY_PARTS_KEPT: usize = 64;
+/// Bytes of history parts [`HistoryParts`] keeps, as they lie on the heap
+/// ([`crate::cache_cost`]).
+const HISTORY_PARTS_BYTES: usize = 64 << 20;
 
 /// The default time for recomputing blame rows.
 pub const BLAME_RECOMPUTE_BUDGET: Duration = Duration::from_secs(30);
@@ -422,7 +488,7 @@ pub async fn verify(
         visited_blobs: HashSet::new(),
         visited_hnodes: HashSet::new(),
         damaged_hnodes: HashSet::new(),
-        history_parts: HashMap::new(),
+        history_parts: HistoryParts::default(),
         damaged_blobs: HashSet::new(),
         pending: Vec::new(),
         ticker: Ticker::new(Duration::from_secs(5)),
@@ -498,9 +564,7 @@ struct Verifier<'a> {
     visited_blobs: HashSet<Hash>,
     visited_hnodes: HashSet<NodeRef>,
     damaged_hnodes: HashSet<NodeRef>,
-    /// Decoded history parts, a few at a time: a changeset's new nodes
-    /// share a few parts, each read and decompressed once per node before.
-    history_parts: HashMap<(ChangesetId, u32), Arc<Vec<RawNode>>>,
+    history_parts: HistoryParts,
     /// Blobs already reported unreadable, so a trigram row naming one does
     /// not report it again.
     damaged_blobs: HashSet<Hash>,
@@ -608,6 +672,7 @@ impl Verifier<'_> {
         self.check_stored_parents().await?;
         self.visited_trees = HashSet::new();
         self.visited_blobs = HashSet::new();
+        self.history_parts = HistoryParts::default();
 
         self.phase("derived rows keyed by content");
         // Keyframes first: a patch is checked against its keyframe.
@@ -1041,6 +1106,7 @@ impl Verifier<'_> {
         stored: &[u8],
         deep: bool,
     ) -> Result<()> {
+        self.history_parts.read_again(id, stored);
         // A value that does not decode is reported as a mismatch.
         let Ok(root) = decode_root(id, stored) else {
             return Ok(());
@@ -1087,7 +1153,7 @@ impl Verifier<'_> {
         id: ChangesetId,
         node: NodeRef,
     ) -> Result<Option<StoredHistoryNode>> {
-        let row = match self.history_row(node).await {
+        let row = match self.history_parts.row(&**self.repo.meta(), node).await {
             Ok(row) => row,
             Err(e) => {
                 self.history_damage(id, node, e)?;
@@ -1096,7 +1162,7 @@ impl Verifier<'_> {
         };
         let key = match row.base() {
             None => None,
-            Some(base) => match self.history_row(base).await {
+            Some(base) => match self.history_parts.row(&**self.repo.meta(), base).await {
                 Ok(RawNode::Ready(key)) => Some(key),
                 Ok(_) => {
                     let e = Error::Storage(format!(
@@ -1118,36 +1184,6 @@ impl Verifier<'_> {
                 Ok(None)
             }
         }
-    }
-
-    /// [`load_history_row`], through [`Verifier::history_parts`].
-    async fn history_row(&mut self, r: NodeRef) -> Result<RawNode> {
-        if r == NodeRef::EMPTY {
-            return Ok(load_history_row(&**self.repo.meta(), r).await?.0);
-        }
-        let part = (r.cs, r.part);
-        let nodes = match self.history_parts.get(&part) {
-            Some(nodes) => nodes.clone(),
-            None => {
-                let (kind, key) = part_row(r.cs, r.part);
-                let Some(bytes) = self.repo.meta().get_derived(kind, &key).await? else {
-                    return Err(Error::Storage(format!("history node {r} missing")));
-                };
-                let nodes: Vec<RawNode> = decode_part(&bytes, r.cs, r.part)?
-                    .nodes
-                    .into_iter()
-                    .map(|(n, _)| n)
-                    .collect();
-                let nodes = Arc::new(nodes);
-                if self.history_parts.len() >= HISTORY_PARTS_KEPT {
-                    self.history_parts.clear();
-                }
-                self.history_parts.insert(part, nodes.clone());
-                nodes
-            }
-        };
-        (nodes.get(r.idx as usize).cloned())
-            .ok_or_else(|| Error::Storage(format!("history node {r} missing")))
     }
 
     /// Report a damaged history node or chunk, or pass on an error that is

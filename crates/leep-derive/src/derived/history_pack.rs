@@ -782,6 +782,7 @@ impl Decoder<'_> {
 
 /// A part as read: its root (part 0 only), its table of ids and its nodes'
 /// bytes, each decoded only when asked for.
+#[derive(PartialEq, Eq)]
 pub struct Part {
     pub cs: ChangesetId,
     pub part: u32,
