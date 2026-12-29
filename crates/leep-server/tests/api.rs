@@ -2395,6 +2395,42 @@ async fn clients_cannot_forge_server_operations_or_unreadable_entries() {
     assert_eq!(log.entries[0].operation, "my-tool.v2");
 }
 
+/// A delete is asked for with `new: null`. A body that forgot `new`, or
+/// misspelled it, with the right `expected` is refused and moves nothing.
+#[tokio::test]
+async fn a_ref_is_deleted_only_when_new_is_null() {
+    let c = Client::new();
+    let a = c.commit(&[], &[("a", Some("1"))], "a").await;
+    let b = c.commit(&[a], &[("a", Some("2"))], "b").await;
+    let uri = "/v1/refs/work";
+    let send = |body: String| c.raw(Method::POST, uri, body.into_bytes());
+    let made = send(format!(r#"{{"expected":null,"new":"{a}"}}"#)).await;
+    assert_eq!(made.status, StatusCode::OK);
+    for body in [
+        format!(r#"{{"expected":"{a}"}}"#),
+        format!(r#"{{"expected":"{a}","new_id":"{b}"}}"#),
+        format!(r#"{{"expected":"{a}","New":"{b}"}}"#),
+        "{}".to_string(),
+    ] {
+        let r = send(body.clone()).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{body}");
+        let e: ErrorResponse = r.json();
+        assert!(
+            e.error.contains("missing field `new`"),
+            "{body}: {}",
+            e.error
+        );
+        let at: RefResponse = c.get(uri).await.json();
+        assert_eq!(at.target, Some(a), "{body}");
+    }
+    // As every leep, leep-mcp and leep-git has sent it.
+    let r = send(format!(r#"{{"expected":"{a}","new":null}}"#)).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(c.get(uri).await.json::<RefResponse>().target, None);
+    let log: RefLogResponse = c.get("/v1/reflog/work").await.json();
+    assert_eq!(log.entries.len(), 2, "the create and the one delete");
+}
+
 #[tokio::test]
 async fn old_cas_bodies_without_log_fields_still_work() {
     let c = Client::new();
