@@ -9,3 +9,9 @@
   entries at the same limit.
 - **Tests.** Each cache is filled, pushed out and read in a process of its
   own and its count held against `mallinfo2`.
+- **Added.** `leep_blob_pack_index_bytes`: what the packed blob store's
+  loaded pack indexes hold, with each pack's id and tombstones. It has no
+  limit and grows with the packed objects.
+- **Added.** `leep_notices_remembered_bytes`: what the server remembers
+  about notices said to each session and the `landed` walks it keeps, set
+  at each purge of that memory.

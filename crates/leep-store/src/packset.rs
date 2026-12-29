@@ -7,12 +7,14 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
+use std::mem::size_of;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use bytes::Bytes;
+use leep_core::heap_size::{hash_table, heap};
 use leep_core::{BlobMeta, Error, Hash, Result};
 
 use crate::cache::{Lru, Owned};
@@ -399,6 +401,24 @@ pub(crate) fn order_packs<P: PackLike>(
         .count()
 }
 
+/// Set the gauges of a new view: the packs reads search, and what the
+/// view's packs hold in memory, which grows with the store and has no
+/// limit (`leep_blob_pack_index_bytes`): their indexes, the `Arc` and id of
+/// each, and its tombstones.
+pub(crate) fn publish_view<P: PackLike>(packs: &[(Arc<P>, HashSet<Hash>)], searchable: usize) {
+    let bytes: usize = packs
+        .iter()
+        .map(|(p, dead)| {
+            heap(2 * size_of::<usize>() + size_of::<P>())
+                + heap(p.id().len())
+                + p.index().heap_bytes()
+                + hash_table::<Hash>(dead.capacity())
+        })
+        .sum();
+    metrics::gauge!("leep_blob_packs").set(searchable as f64);
+    metrics::gauge!("leep_blob_pack_index_bytes").set(bytes as f64);
+}
+
 /// The packs reads skip: superseded in this process, or retired.
 pub(crate) fn hidden(superseded: &HashSet<String>, retired: &HashSet<String>) -> HashSet<String> {
     if retired.is_empty() {
@@ -643,7 +663,7 @@ impl PackSet {
             complete,
         });
         *self.view.write().unwrap() = Some(view.clone());
-        metrics::gauge!("leep_blob_packs").set(searchable as f64);
+        publish_view(&view.packs, searchable);
         Ok(view)
     }
 
@@ -666,6 +686,7 @@ impl PackSet {
         packs.push((Arc::new(pack), HashSet::new()));
         let superseded = self.superseded.lock().unwrap().clone();
         let searchable = order_packs(&mut packs, &hidden(&superseded, &current.retired));
+        publish_view(&packs, searchable);
         *self.view.write().unwrap() = Some(Arc::new(View {
             packs,
             searchable,
@@ -673,7 +694,6 @@ impl PackSet {
             retired: current.retired.clone(),
             ..*current
         }));
-        metrics::gauge!("leep_blob_packs").set(searchable as f64);
         Ok(())
     }
 
@@ -693,6 +713,7 @@ impl PackSet {
         };
         let mut packs = current.packs.clone();
         let searchable = order_packs(&mut packs, &hidden(&superseded, &current.retired));
+        publish_view(&packs, searchable);
         *self.view.write().unwrap() = Some(Arc::new(View {
             packs,
             searchable,
@@ -700,7 +721,6 @@ impl PackSet {
             retired: current.retired.clone(),
             ..*current
         }));
-        metrics::gauge!("leep_blob_packs").set(searchable as f64);
     }
 
     /// Search `id` again: a repack of this process published it anew (the
