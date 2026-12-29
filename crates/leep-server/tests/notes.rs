@@ -1050,7 +1050,7 @@ async fn endorsement_is_for_human_owners() {
 }
 
 /// Wave 8, reproduced: an agent lands a new file on its own review ref
-/// (the land ends its session) and writes a note on it. Sent as the MCP
+/// and writes a note on it. Sent as the MCP
 /// server sent it (no `at`, no `at_candidates`) it is 400, since only the
 /// default ref is tried; sent with where the writer is (the ref it landed
 /// on, then that changeset, ADR 0115) it anchors there. Judged at the

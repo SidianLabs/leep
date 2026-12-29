@@ -1,8 +1,9 @@
 //! `leep who` lists work that landed on its own review ref and waits for a
-//! reviewer, after the live sessions: that land ended the session, so it
-//! was not listed before. It leaves the list once the request is closed or
-//! the work lands on its target. With the real binaries and a review
-//! policy on `main`.
+//! reviewer, after the live sessions: that land keeps the session live
+//! (ADR 0095, amendment of 2026-12-28), and it is listed in the waiting
+//! group rather than among the live ones. It leaves the group once the
+//! request is closed or the work lands on its target. With the real
+//! binaries and a review policy on `main`.
 
 mod common;
 
@@ -137,16 +138,16 @@ fn who_lists_work_waiting_for_review_until_it_lands_or_the_request_closes() {
     let (wc_one, req_one) = work(&one, "one", "fix \"one\"");
     let (_wc_two, req_two) = work(&two, "two", "fix two");
 
-    // Both wait: no live session, both in their own group.
+    // Both wait: still live, and listed in their own group only.
     let who = alice.ok(root, &["who"]);
     assert!(who.contains("nobody is working there"), "{who}");
     assert!(
         who.contains("waiting for review (landed, and the review request is open): 2 sessions"),
         "{who}"
     );
-    assert_eq!(who.matches("\n    landed as ").count(), 2, "{who}");
+    assert_eq!(who.matches(" (still live) (its ref: ").count(), 2, "{who}");
     for (key, name, id) in [("agent-one", "one", req_one), ("agent-two", "two", req_two)] {
-        assert!(who.contains(&format!(" agent {key} [landed]")), "{who}");
+        assert!(who.contains(&format!(" agent {key} [active]")), "{who}");
         // The ref named as the session's own; where it landed, by id.
         assert!(
             who.contains(&format!(
@@ -190,10 +191,14 @@ fn who_lists_work_waiting_for_review_until_it_lands_or_the_request_closes() {
         "{who}"
     );
 
-    // The request withdrawn: nothing waits any more, as before.
+    // The request withdrawn: nothing waits any more, and the session,
+    // still live, is listed as a live one.
     two.ok(root, &["review", "cancel", &req_two.to_string()]);
     let who = alice.ok(root, &["who"]);
-    assert_eq!(who.trim(), "nobody is working there", "{who}");
+    assert!(!who.contains("waiting for review"), "{who}");
+    assert!(who.starts_with("#"), "{who}");
+    assert!(who.contains(" agent agent-two [active]"), "{who}");
+    assert!(!who.contains("landed at"), "{who}");
     let json = alice.ok(root, &["--json", "who"]);
     let v: serde_json::Value = serde_json::from_str(&json).unwrap();
     assert!(v.get("waiting_review").is_none(), "{v}");

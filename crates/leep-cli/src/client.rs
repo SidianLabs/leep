@@ -3098,6 +3098,7 @@ impl Client {
             skipped: r.skipped,
             raw_skipped,
             refused: r.refused,
+            session_ended: r.session_ended,
         })
     }
 
@@ -3274,6 +3275,8 @@ pub struct LandReply {
     pub raw_skipped: Option<serde_json::Value>,
     /// A land check's refusal beside its conflicts (`conflicts_first`).
     pub refused: Option<LandCheckRefused>,
+    /// `Some(false)`: the land ended no session (a review ref, ADR 0095).
+    pub session_ended: Option<bool>,
 }
 
 /// Largest total of a change's files sent with [`Client::submit`]. Past
