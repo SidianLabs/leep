@@ -5,12 +5,14 @@
 //! no waiting for work in flight.
 
 use std::collections::{BTreeMap, HashMap};
+use std::mem::size_of;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use leep_core::blob_batch::{Encoder, Packer, ZSTD_MIN_LEN};
+use leep_core::heap_size::{btree_nodes_filled, hash_room_for_one_more, hash_table, heap};
 use leep_core::{Error, Hash, Result};
 use leep_derive::Repo;
 use tokio::sync::Semaphore;
@@ -55,10 +57,21 @@ pub(crate) fn frames() -> Option<&'static FrameCache> {
 /// that finds no room is not kept.
 pub(crate) const FRAME_KEEP: Duration = Duration::from_secs(5 * 60);
 
-/// What an entry costs besides its frame: the key and the slots of the map
-/// and of the order, so that many entries of blobs that stay raw are
-/// bounded too.
-pub(crate) const ENTRY_COST: usize = 160;
+/// How full the nodes of the order run, of 11. It only appends at its end,
+/// which leaves 6 in each node it splits, and takes out its oldest and the
+/// entries used again. At 5 the count was 2 to 4% over malloc's in
+/// `the_count_follows_what_the_cache_holds`; at 6, under it while reads
+/// reorder the cache.
+const ORDER_FILL: usize = 5;
+
+/// What a frame takes: its buffer, and the shared count `Bytes` allocates
+/// at its first clone, which handing it out or remembering it makes.
+fn frame_cost(frame: &Option<Bytes>) -> usize {
+    match frame {
+        Some(f) if !f.is_empty() => heap(f.len()) + heap(3 * size_of::<usize>()),
+        _ => 0,
+    }
+}
 
 /// What blobs pack to, by hash, bounded by bytes (ADR 0148). A hash names
 /// its bytes forever, so an entry is never stale; it holds the frame, or
@@ -72,6 +85,8 @@ pub(crate) struct FrameCache {
     lru: Mutex<FrameLru>,
 }
 
+type Slot = (Hash, (Option<Bytes>, u64, usize));
+
 #[derive(Default)]
 struct FrameLru {
     /// The frame (`None`: stays raw), the tick of its last use, its cost.
@@ -79,7 +94,11 @@ struct FrameLru {
     /// By tick of last use, oldest first, with the time of that use.
     order: BTreeMap<u64, (Hash, Instant)>,
     tick: u64,
-    bytes: usize,
+    /// What the frames take.
+    frames: usize,
+    /// The largest `capacity()` the map has reported: its table's room,
+    /// which removals do not give back.
+    room: usize,
 }
 
 impl FrameLru {
@@ -92,8 +111,28 @@ impl FrameLru {
         Some(frame.clone())
     }
 
+    /// What the cache holds: frames, the map's whole table and the order's
+    /// nodes, so that the limit bounds memory, entries of blobs that stay
+    /// raw included.
+    fn bytes(&self) -> usize {
+        self.bytes_with(self.room, self.order.len(), 0)
+    }
+
+    /// What it would hold with one more entry of frame cost `frame`.
+    fn bytes_with_one_more(&self, frame: usize) -> usize {
+        let room = hash_room_for_one_more(self.map.len(), self.map.capacity(), self.room);
+        self.bytes_with(room, self.order.len() + 1, frame)
+    }
+
+    fn bytes_with(&self, room: usize, order: usize, frame: usize) -> usize {
+        self.frames
+            + frame
+            + hash_table::<Slot>(room)
+            + btree_nodes_filled::<u64, (Hash, Instant)>(order, ORDER_FILL)
+    }
+
     fn publish(&self) {
-        metrics::gauge!("leep_batch_frame_cache_bytes").set(self.bytes as f64);
+        metrics::gauge!("leep_batch_frame_cache_bytes").set(self.bytes() as f64);
         metrics::gauge!("leep_batch_frame_cache_entries").set(self.map.len() as f64);
     }
 }
@@ -130,11 +169,11 @@ impl FrameCache {
     fn put(&self, entries: Vec<(Hash, Option<Bytes>)>, now: Instant) {
         let mut lru = self.lru.lock().unwrap();
         for (h, frame) in entries {
-            let cost = frame.as_ref().map_or(0, Bytes::len) + ENTRY_COST;
+            let cost = frame_cost(&frame);
             if cost > self.capacity / 8 || lru.touch(&h, now).is_some() {
                 continue;
             }
-            while lru.bytes + cost > self.capacity {
+            while lru.bytes_with_one_more(cost) > self.capacity {
                 let Some((&tick, &(old, used))) = lru.order.first_key_value() else {
                     break;
                 };
@@ -146,17 +185,18 @@ impl FrameCache {
                 }
                 lru.order.remove(&tick);
                 if let Some((_, _, c)) = lru.map.remove(&old) {
-                    lru.bytes -= c;
+                    lru.frames -= c;
                 }
             }
-            if lru.bytes + cost > self.capacity {
+            if lru.bytes_with_one_more(cost) > self.capacity {
                 continue;
             }
             lru.tick += 1;
             let tick = lru.tick;
             lru.order.insert(tick, (h, now));
             lru.map.insert(h, (frame, tick, cost));
-            lru.bytes += cost;
+            lru.frames += cost;
+            lru.room = lru.room.max(lru.map.capacity());
         }
         lru.publish();
     }
@@ -164,7 +204,7 @@ impl FrameCache {
     #[cfg(test)]
     fn held(&self) -> (usize, usize) {
         let lru = self.lru.lock().unwrap();
-        (lru.map.len(), lru.bytes)
+        (lru.map.len(), lru.bytes())
     }
 }
 
@@ -446,24 +486,124 @@ mod tests {
         assert_eq!(decode(&bytes).unwrap(), [Entry::Missing(h)]);
     }
 
-    /// Every entry is charged its key and slots too, so entries of blobs
-    /// that stay raw cannot pass the limit; a frame over an eighth of the
-    /// cache is not kept.
+    /// Every entry is charged its slots in the map and the order too, so
+    /// entries of blobs that stay raw cannot pass the limit; a frame over
+    /// an eighth of the cache is not kept.
     #[test]
     fn entries_are_charged_what_they_hold() {
         let now = Instant::now();
-        let cache = FrameCache::new(10 * ENTRY_COST, Duration::ZERO);
+        let cache = FrameCache::new(4096, Duration::ZERO);
         let raw: Vec<(Hash, Option<Bytes>)> = (0..100u32)
             .map(|i| (Hash::of_blob(&i.to_be_bytes()), None))
             .collect();
         cache.put(raw, now);
-        assert_eq!(cache.held(), (10, 10 * ENTRY_COST));
+        let (n, bytes) = cache.held();
+        assert!(n > 0 && n < 100 && bytes <= 4096, "{n} entries, {bytes}");
         let cache = FrameCache::new(8 * 1000, Duration::ZERO);
         let frame = |n: usize| Some(Bytes::from(vec![0u8; n]));
         cache.put(vec![(Hash([1; 32]), frame(1000))], now);
         assert_eq!(cache.held().0, 0, "over an eighth");
-        cache.put(vec![(Hash([2; 32]), frame(1000 - ENTRY_COST))], now);
-        assert_eq!(cache.held(), (1, 1000));
+        cache.put(vec![(Hash([2; 32]), frame(900))], now);
+        let one = hash_table::<Slot>(3) + btree_nodes_filled::<u64, (Hash, Instant)>(1, ORDER_FILL);
+        assert_eq!(cache.held(), (1, heap(900) + heap(24) + one));
+    }
+
+    /// Bytes malloc has handed out and not had back, mapped chunks included.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    fn in_use() -> isize {
+        // SAFETY: mallinfo2 only reads malloc's counters.
+        let m = unsafe { libc::mallinfo2() };
+        (m.uordblks + m.hblkhd) as isize
+    }
+
+    /// What the cache says it holds follows malloc's own count while it
+    /// fills (its map doubling), while it pushes entries out and while
+    /// reads reorder it, and its limit bounds that. Counted as the frame
+    /// plus 160 bytes, it held 15% more than its limit. Alone in a process,
+    /// since
+    /// `mallinfo2` counts every thread's allocations.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    #[allow(clippy::print_stdout)]
+    fn the_count_follows_what_the_cache_holds() {
+        const NAME: &str = "blob_batch::tests::the_count_follows_what_the_cache_holds";
+        const CHILD: &str = "LEEP_FRAME_CACHE_COUNT_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([NAME, "--exact", "--nocapture", "--test-threads=1"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&out.stdout).into_owned()
+                + &String::from_utf8_lossy(&out.stderr);
+            println!("{text}");
+            assert!(out.status.success(), "failed in its own process");
+            assert!(text.contains("1 passed"), "did not run: {text}");
+            return;
+        }
+        let limit = 8 << 20;
+        let now = Instant::now();
+        let body = vec![7u8; 4096];
+        let mut seed = 1u64;
+        let mut next = move || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            seed >> 33
+        };
+        let before = in_use();
+        let cache = FrameCache::new(limit, Duration::ZERO);
+        let mut off = Vec::new();
+        let mut check = |at: &str, cache: &FrameCache| {
+            let real = in_use() - before;
+            let (n, bytes) = cache.held();
+            let r = real as f64 / bytes as f64;
+            println!("{at}: {n} entries, real {real} reported {bytes}: {r:.2}");
+            if !(0.9..=1.1).contains(&r) {
+                off.push(format!("{at}: real over reported {r:.2}"));
+            }
+            if real as f64 > 1.02 * limit as f64 {
+                off.push(format!("{at}: real {real} over the limit {limit}"));
+            }
+        };
+        // As the server keeps them: half stay raw, half are frames of a
+        // few hundred bytes to a few KiB, copied out of the packer and
+        // cloned into the cache.
+        let mut put = |i: u64, cache: &FrameCache| {
+            let h = Hash::of_blob(&i.to_be_bytes());
+            let made = match next() % 2 {
+                0 => Packed::Raw,
+                _ => Packed::Frame(Bytes::copy_from_slice(
+                    &body[..200 + next() as usize % 3000],
+                )),
+            };
+            remember(cache, [(h, &made)].into_iter(), now);
+        };
+        let mut i = 0u64;
+        while cache.held().1 + 8192 < limit {
+            put(i, &cache);
+            i += 1;
+            if i.is_multiple_of(500) {
+                check(&format!("filling, {i}"), &cache);
+            }
+        }
+        let filled = i;
+        for _ in 0..3 * filled {
+            put(i, &cache);
+            i += 1;
+            if i.is_multiple_of(2000) {
+                check(&format!("pushing out, {i}"), &cache);
+            }
+        }
+        for k in 0..2 * filled {
+            let h = Hash::of_blob(&(i - 1 - k % filled).to_be_bytes());
+            drop(cache.get([&h].into_iter(), now));
+            if k % 2000 == 1999 {
+                check(&format!("reading, {k}"), &cache);
+            }
+        }
+        drop(cache);
+        assert!(off.is_empty(), "{off:?}");
     }
 
     /// Only the size and saving rules leave a stays-raw mark; a blob whose
@@ -500,8 +640,15 @@ mod tests {
             }
             hits
         };
-        let cap = 50 * (1000 + ENTRY_COST);
         let t0 = Instant::now();
+        let fifty = FrameCache::new(usize::MAX, FRAME_KEEP);
+        for i in 0..50u8 {
+            fifty.put(
+                vec![(Hash([i; 32]), Some(Bytes::from(vec![0u8; 1000])))],
+                t0,
+            );
+        }
+        let cap = fifty.held().1;
         let plain = FrameCache::new(cap, Duration::ZERO);
         assert_eq!(pass(&plain, t0), 0);
         assert_eq!(pass(&plain, t0 + Duration::from_secs(1)), 0);

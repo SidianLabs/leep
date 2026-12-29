@@ -1,0 +1,11 @@
+### The ancestry and batch frame caches count what they hold
+- **Fixed.** The ancestry cache and the `POST /v1/blobs/batch` frame cache
+  now count their hash tables' whole room, which removals never give back,
+  the frame cache's order nodes, and what malloc adds to each frame, so
+  that their limits bound real memory. Counted by entries, or by frame
+  size plus a constant, each could hold 10 to 15% more than its limit
+  (`leep_derive_cache_bytes{cache="ancestry"}`, `leep_batch_frame_cache_bytes`).
+  The limits and flags are unchanged, so both caches now hold fewer
+  entries at the same limit.
+- **Tests.** Each cache is filled, pushed out and read in a process of its
+  own and its count held against `mallinfo2`.

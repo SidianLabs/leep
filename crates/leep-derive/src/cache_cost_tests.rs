@@ -418,3 +418,62 @@ fn caches_bounded_by_entries_report_about_their_size() {
     }
     assert!(off.is_empty(), "{off:?}");
 }
+
+/// The ancestry cache counts what its maps hold, their tables' room
+/// included, as it fills, as its maps swap, and as reads move entries from
+/// the older map to the newer one (the older keeps its room until it is
+/// dropped); and its limit bounds that. The limit is just past where a
+/// table doubles (14,336 entries fill 16,384 buckets): counted by entries,
+/// each map held a table of twice the room its entries were charged for,
+/// and the cache held about 10% more than its limit.
+#[test]
+fn the_ancestry_cache_counts_the_room_its_maps_keep() {
+    if !in_own_process("the_ancestry_cache_counts_the_room_its_maps_keep") {
+        return;
+    }
+    let entries = 14_400;
+    let before = in_use();
+    let c = crate::repo::AncestryCache::of_entries_for_test(entries);
+    let mut off = Vec::new();
+    let mut check = |at: &str, c: &crate::repo::AncestryCache| {
+        let real = in_use() - before;
+        let u = c.usage_for_test();
+        let r = real as f64 / u.bytes as f64;
+        println!(
+            "{at}: {} entries, real {real} reported {} limit {}: {r:.2}",
+            u.entries, u.bytes, u.limit_bytes
+        );
+        if !(0.9..=1.1).contains(&r) {
+            off.push(format!("{at}: real over reported {r:.2}"));
+        }
+        if real as f64 > 1.02 * u.limit_bytes as f64 {
+            off.push(format!(
+                "{at}: real {real} over the limit {}",
+                u.limit_bytes
+            ));
+        }
+    };
+    // Filling: the count follows each doubling of the newer table.
+    for i in 0..entries {
+        c.put_for_test(i);
+        if i % 1_000 == 999 {
+            check(&format!("filling, {i}"), &c);
+        }
+    }
+    // Past the limit the maps swap; the older is dropped at the next swap.
+    for i in entries..4 * entries {
+        c.put_for_test(i);
+        if i % 4_000 == 3_999 {
+            check(&format!("swapping, {i}"), &c);
+        }
+    }
+    // Reads move the older map's entries to the newer one.
+    for i in (0..4 * entries).rev() {
+        c.read_for_test(i);
+        if i % 4_000 == 0 {
+            check(&format!("reading, {i}"), &c);
+        }
+    }
+    drop(c);
+    assert!(off.is_empty(), "{off:?}");
+}
