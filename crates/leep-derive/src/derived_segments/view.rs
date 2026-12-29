@@ -113,8 +113,17 @@ struct Caches {
 /// blob, so families never collide), under one budget.
 type SharedCaches = Arc<RwLock<Arc<Caches>>>;
 
+/// Empty caches of the default sizes, for the views of one [`Segments`].
+fn default_caches() -> SharedCaches {
+    Arc::new(RwLock::new(Arc::new(Caches {
+        blocks: SizedCache::default(),
+        datas: SizedCache::default(),
+    })))
+}
+
 /// One handle's view of the live segments of every family. Shared by a
-/// `Repo` and its clones.
+/// `Repo` and its clones; the indexes and manifests in it also by the
+/// handles [`Segments::sharing_indexes`] made.
 pub struct Segments {
     /// One per entry of [`FAMILIES`], in its order.
     views: Vec<Arc<SegmentView>>,
@@ -123,13 +132,37 @@ pub struct Segments {
 
 impl Segments {
     pub fn new(blobs: Arc<dyn BlobStore>) -> Self {
-        let caches: SharedCaches = Arc::new(RwLock::new(Arc::new(Caches {
-            blocks: SizedCache::default(),
-            datas: SizedCache::default(),
-        })));
+        let caches: SharedCaches = default_caches();
         let views = FAMILIES
             .iter()
             .map(|f| Arc::new(SegmentView::new(blobs.clone(), f.id, caches.clone())))
+            .collect();
+        Segments { views, caches }
+    }
+
+    /// A handle on the same live segments: their indexes, which grow with
+    /// the repository, are in memory once for both, and a manifest either
+    /// reads serves both. What is read from the segments is not shared: the
+    /// new handle reads through `blobs` and has caches of its own, so a
+    /// walk over all of history pushes nothing out of the other's.
+    ///
+    /// Two things follow from one manifest state for both. A request that
+    /// finds the manifest stale can wait while the walk loads new indexes,
+    /// as it already could for another request. And a segment whose blob
+    /// the walk cannot read is left out for every handle until it is tried
+    /// again after [`REFRESH`]; its rows are derived meanwhile.
+    pub(crate) fn sharing_indexes(&self, blobs: Arc<dyn BlobStore>) -> Self {
+        let caches: SharedCaches = default_caches();
+        let views = self
+            .views
+            .iter()
+            .map(|v| {
+                let mut view = SegmentView::new(blobs.clone(), v.family, caches.clone());
+                view.state = v.state.clone();
+                view.apply = v.apply.clone();
+                view.refresh = v.refresh;
+                Arc::new(view)
+            })
             .collect();
         Segments { views, caches }
     }
@@ -271,10 +304,11 @@ fn first_error(each: Vec<Result<()>>) -> Result<()> {
 pub struct SegmentView {
     family: u8,
     blobs: Arc<dyn BlobStore>,
-    state: RwLock<State>,
+    /// Shared with the handles [`Segments::sharing_indexes`] made.
+    state: Arc<RwLock<State>>,
     /// Held while a manifest is applied, so two readers do not load the
-    /// same index blobs at once.
-    apply: tokio::sync::Mutex<()>,
+    /// same index blobs at once. Shared with `state`.
+    apply: Arc<tokio::sync::Mutex<()>>,
     caches: SharedCaches,
     /// Data blob loads in flight, by hash, so concurrent misses read one.
     loading: Mutex<BTreeMap<Hash, Arc<tokio::sync::Mutex<()>>>>,
@@ -286,8 +320,8 @@ impl SegmentView {
         SegmentView {
             family,
             blobs,
-            state: RwLock::default(),
-            apply: tokio::sync::Mutex::new(()),
+            state: Arc::default(),
+            apply: Arc::default(),
             caches,
             loading: Mutex::default(),
             refresh: REFRESH,

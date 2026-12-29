@@ -91,8 +91,10 @@ down the nodes a derivation from the nearest stored tree builds:
   of the stack below it too, so each stack is derived once a walk. The
   derivation neither starts from nor fills the shared lazy-node cache, so
   a walk through many heads does not push out the nodes readers use. The
-  nodes are capped at 256 MiB (counted as the node caches count, three
-  times the encoding), a hard cap checked before a tree's nodes are added;
+  nodes are capped at 256 MiB (counted at three times the encoding; since
+  then kept as their encoding and capped at 86 MiB of it: the same nodes,
+  in about 125 MiB of memory instead of about 320 on the store measured), a
+  hard cap checked before a tree's nodes are added;
   a tree past it is not walked through, and no tree is derived after it.
   Without the cap they would scale only with the walked range, each
   distinct node once, but that range is unbounded for a full repack.

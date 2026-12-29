@@ -3111,7 +3111,7 @@ async fn run() -> anyhow::Result<()> {
                 }
             }
             let bg = leep_server::background_repack::BackgroundRepack::new(store, opts);
-            let walk = bg.walk_repo(repo.meta().clone());
+            let walk = bg.walk_repo_beside(&repo);
             bg.with_repo(walk).spawn();
         }
         (Switch::On, None) => {

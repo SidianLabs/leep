@@ -1811,7 +1811,7 @@ whole frame the walk's base (`write_order_redelta`) and copying every
 delta frame; the chain cap holds where chains join. Where the walk would
 stop at a root tree that is in no store (a lazy create's: a fast-forwarded
 stack's members, a head moved by a plain ref update), it goes through
-that changeset's derived nodes, kept by the walk (a hard cap of 256 MiB)
+that changeset's derived nodes, kept encoded by the walk (a hard cap of 86 MiB)
 and listed only if stored since; a node based on an unstored one takes
 its base, and a tree it cannot read or derive ends the walk there (or,
 a parent's, is lost as a base) with a warning. A walk cut short so is

@@ -317,7 +317,9 @@ fn finish(
             let keep = overlay::keep_for_move(ctx, st, base, id, verb)?;
             let signed = sign(ctx, key, checked)?;
             overlay::say_kept(ctx, &keep, verb, false);
-            let stats = overlay::move_to_keeping(ctx, id, None, keep.clone(), Some(verb))?;
+            let root = ctx.wc.root.clone();
+            let stats = overlay::move_to_keeping(ctx, id, None, keep.clone(), Some(verb))
+                .map_err(|e| super::commit::not_taken(e, id, &root, verb))?;
             if ctx.json {
                 print_json(&serde_json::json!({
                     "status": "picked", "operation": verb, "base": id, "previous": base,
