@@ -2684,39 +2684,102 @@ decoded). The last step itself was not profiled, so the rest of
 it is not explained.
 
 **So 2 GB is not enough for the defaults** once a store has tens of
-thousands of lands. There, start with `--derive-cache-bytes 67108864
+thousands of lands. There, start with `--derive-cache-bytes 268435456
 --cache-bytes 33554432 --batch-frame-cache-bytes 16777216` and lower
-`--max-inflight-bytes` (1 GiB) to what is left for uploads. By their limits
-the three take about 0.5 GB off the table; a long run with all three was not
-measured. 4 GB fits the defaults at the sizes above, with 1 GiB of uploads
-in progress.
+`--max-inflight-bytes` (1 GiB) to what is left for uploads. With the caches
+filled by reads the three took about 0.5 GB off (below); a long run with all
+three was not measured. A crowd takes longer with them. 4 GB fits the defaults at
+the sizes above, with 1 GiB of uploads in progress.
 
-**1 GB is for a small store or a few agents at once.** One run each, with
-PostgreSQL outside the limit: 300,000 changesets of imported history, five
-minutes of reads to fill the caches, then agents that all land one change at
-the same moment.
+**How many agents at once a small server carries.** A crowd is agents that
+all land one change on one ref at the same moment, with their reads before it,
+on 8 CPUs with PostgreSQL outside the limit. The agents are a test program
+that keeps asking for as long as it is refused, not `leep`. Rows marked * were
+measured with today's cache defaults on 28 and 29 December 2026; the others on
+several builds of 27 and 28 December, which had `--derive-cache-bytes` at 468
+MiB by default, some with a single run, so the edges are rough. Without any
+history and with the defaults:
+
+| Memory | All landed | Killed |
+|---|---|---|
+| 512 MB | 5,000 in 14 to 17 s (seven runs, 458 MB at most) | at 6,000 and at 8,000 (one run each) |
+| 1 GB * | 12,000 in 35 to 36 s (three runs, 862 MB at most) | at 14,000 (one run) |
+| 1 GB | 10,000 (one run), 12,000 in 30 to 47 s (six runs, 858 MB at most) | at 14,000 (two runs), 16,000 (one), 20,000 (three) |
+| 2 GB | 20,000 in 55 to 78 s (seven runs, 1.2 GB at most) | |
+| 4 GB | 20,000 in 65 to 70 s (four runs, 1.2 GB at most) | |
+
+With 300,000 changesets of imported history and five minutes of reads to fill
+the caches first. In the rows marked * the server had made the history's index
+before that; in the others it had not. "Small" is `--cache-bytes 33554432
+--batch-frame-cache-bytes 16777216 --max-inflight-bytes 268435456`, with the
+`--derive-cache-bytes` named beside it:
 
 | Memory | Settings | Agents | Result |
 |---|---|---|---|
-| 1 GB | defaults | 3,000 | nothing landed; killed after 9 minutes |
-| 1 GB | the three caches above | 3,000 | all landed in 9.9 s, 764 MB at most |
-| 1 GB | the same, `--max-inflight-bytes 268435456` | 3,000 | all landed in 8.0 s, 696 MB at most |
-| 1 GB | the same | 20,000 | killed after 756 lands |
-| 2 GB | defaults | 3,000 | all landed in 10.3 s, 1.3 GB at most |
-| 2 GB | defaults | 20,000 | all landed in 90 s, 1.97 GB at most: nothing to spare |
+| 512 MB | small, 64 MiB | none | killed by the reads, before any agent came (two runs) |
+| 1 GB * | defaults | 3,000 | killed by the reads after 106 s (one run) |
+| 1 GB * | small, 64 MiB | 3,000 | all landed in 8 to 10 s (three runs, 628 MB at most) |
+| 1 GB * | small, 128 MiB | 3,000 | all landed in 7 to 9 s (three runs, 683 MB at most) |
+| 1 GB * | small, 256 MiB | 3,000 | all landed in 8 s (three runs, 796 MB at most) |
+| 1 GB * | small, 64 MiB | 8,000 | all landed in 25 and 34 s, 906 MB at most |
+| 1 GB * | small, 128 MiB | 8,000 | all landed in 23 and 24 s, 954 MB at most: nothing to spare |
+| 1 GB * | small, 256 MiB | 8,000 | killed in both runs, after 1,060 lands and after 149 |
+| 1 GB | small, 64 MiB | 20,000 | killed after 756 lands (one run) |
+| 2 GB | defaults | 3,000 | all landed in 10 s, 1.3 GB at most (one run) |
+| 2 GB | defaults | 8,000 | all landed in 26 s, 1.8 GB at most (one run) |
+| 2 GB * | defaults | 20,000 | all landed in 65 to 74 s (three runs, 1.83 GB at most) |
+| 2 GB | today's defaults | 20,000 | all landed in 102 and 133 s, 1.84 GB at most; killed after 10,196 lands in a third run |
+| 2 GB * | small, 64 MiB | 20,000 | all landed in 169 to 189 s (three runs, 1.15 GB at most) |
+| 2 GB * | small, 128 MiB | 20,000 | all landed in 108 to 126 s (six runs, 1.06 GB at most) |
+| 2 GB * | small, 256 MiB | 20,000 | all landed in 86 to 109 s (three runs, 1.14 GB at most) |
+| 2 GB * | small, 128 MiB, but uploads at their default | 20,000 | all landed in 97 to 99 s (three runs, 1.29 GB at most) |
+| 4 GB | defaults | 20,000 | all landed in 91 s, 2.0 GB at most (one run) |
 
-Without any history, 1 GB with the defaults landed 3,000 in about 8 s, and was
-killed in a crowd of 20,000 too, after 5,981 lands. None of these settings
-makes 1 GB safe for a store that keeps growing.
+**The derive cache decides how quick logs are.** On the same store, one
+reader after the five minutes of reads, on 1 GB and 2 GB alike. The first
+read of a log took up to 3.5 s with any size; these are the second and third:
+
+| `--derive-cache-bytes` | Most in use during the reads | Log of a file with 1,499 changes, `limit=1000` | The same, all of it | Log of a directory, `limit=1000` |
+|---|---|---|---|---|
+| 64 MiB | 540 to 612 MB | 1.2 to 1.6 s | 1.8 to 2.3 s | 0.12 to 0.35 s |
+| 128 MiB | 613 to 654 MB | 0.3 to 0.8 s | 1.7 to 2.7 s | 0.02 to 0.04 s |
+| 256 MiB | 749 to 775 MB | 0.02 to 0.04 s | 0.06 to 0.22 s | 0.02 to 0.04 s |
+| 516 MiB, all defaults, 2 GB only | 1,238 to 1,284 MB | 0.03 to 0.04 s | 0.04 to 0.05 s | 0.02 to 0.03 s |
+
+**So:**
+- 20,000 at once want 2 GB for a new store and 4 GB for one with a history.
+- On 1 GB with a history, set the small caches with 128 MiB. 256 MiB leaves
+  too little for a crowd, and with 64 MiB the log of a busy file takes over a
+  second each time.
+- On 2 GB with a history, set them with 256 MiB. A crowd of 20,000 then takes
+  longer than with the defaults, but leaves 0.9 GB to spare instead of 0.2.
+- None of these settings makes 1 GB safe for a store that keeps growing.
+
+If a larger crowd can reach a server of 1 GB without a history, lower
+`--max-connections`: with 3,495 it landed 20,000 in 54 to 66 s with 828 MB at
+most (four runs). It was not measured with a history. At 512 MB the cap alone
+did not help: 20,000 killed the server with 1,747, 2,600 and 3,495 (one run
+each, on a trial build). With smaller caches as well, one run landed them in
+147 s and another was killed.
+A cap has a price. Callers past it wait in the listen backlog, and those past
+the backlog get no answer to their connect
+([Connections](#connections)): in three of the four runs 855 to 2,753 tries to
+connect ended that way after 10 s. The agents there tried again; `leep` gives
+up. Health checks on the main port wait like everyone else: they went
+unanswered for up to 61 s, long enough for an orchestrator to restart the
+server in the middle of the crowd. Probe the metrics port of such a server
+([Probes](DEPLOY.md#probes)).
 
 Indexes do not shrink with a compaction or repack, which keep the same rows
 and objects. Only expiry and GC remove rows.
 
 On a host with many small repositories, one process each, size the caches
-to the repositories, not to the defaults: `--derive-cache-bytes 67108864`
+to the repositories, not to the defaults: `--derive-cache-bytes 134217728`
 and `--cache-bytes 33554432` and `--batch-frame-cache-bytes 16777216` bring
-the bounded parts to about 180 MB, and
-the ancestry and skiplist caches shrink with the first. Lower
+the bounded parts to about 250 MB, and
+the ancestry and skiplist caches shrink with the first. With 67108864
+(about 180 MB) every log of a file with 1,000 changes took over a second
+in a store of 300,000 changesets (above). Lower
 `--max-inflight-bytes` to what the host can spare for uploads.
 `leep_derive_cache_bytes` against `leep_derive_cache_limit_bytes` shows
 whether a smaller cache is full; a full cache is not a leak.
