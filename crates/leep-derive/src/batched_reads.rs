@@ -10,7 +10,7 @@
 //! the reads that arrive while a batch is out are gathered into the next
 //! one, so the walks advance a step per round trip together.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -22,7 +22,8 @@ use leep_core::{
 };
 use tokio::sync::oneshot;
 
-/// Batches out at once. While they are, reads queue for the next.
+/// Batches out at once, for the walks of a blame. While they are, reads
+/// queue for the next.
 const IN_FLIGHT: usize = 2;
 
 /// Keys one batch asks for, at most (but one read asking for more is sent
@@ -30,113 +31,104 @@ const IN_FLIGHT: usize = 2;
 const MAX_BATCH: usize = 1024;
 
 /// Answers to one batch of keys of one group.
-type Answer = Result<Vec<Option<Bytes>>>;
+type Answer<T> = Result<Vec<Option<T>>>;
 
 /// Where gathered reads go: one batched read of the keys of each group (a
 /// derived kind, or blobs), one answer per group, in order. A round's reads
 /// of several kinds go out as one store call, so a database runs one
 /// statement per round instead of one per kind.
 #[async_trait]
-trait Source: Send + Sync {
-    async fn fetch(&self, reads: &[(&str, &[Hash])]) -> Result<Vec<Vec<Option<Bytes>>>>;
+trait Source<T>: Send + Sync {
+    async fn fetch(&self, reads: &[(&str, &[Hash])]) -> Result<Vec<Vec<Option<T>>>>;
 }
 
 /// Reads queued for the next batch, and who sends batches.
-#[derive(Default)]
-struct Gather {
-    state: Mutex<State>,
+struct Gather<T> {
+    state: Arc<Mutex<State<T>>>,
+    /// Batches out at once, at most.
+    in_flight: usize,
 }
 
-#[derive(Default)]
-struct State {
-    queue: Vec<Waiting>,
-    /// Tasks sending batches.
-    flushing: usize,
+struct State<T> {
+    queue: VecDeque<Waiting<T>>,
+    /// Reads that hold a [`Lead`].
+    leading: usize,
 }
 
-struct Waiting {
+struct Waiting<T> {
     group: String,
     keys: Vec<Hash>,
-    tx: oneshot::Sender<Answer>,
+    tx: oneshot::Sender<Turn<T>>,
 }
 
-impl Gather {
-    /// The values of `keys` of `group`, read in a batch with whatever else
-    /// is asked for meanwhile.
-    async fn read(&self, source: &dyn Source, group: &str, keys: &[Hash]) -> Answer {
-        if keys.is_empty() {
-            return Ok(Vec::new());
+/// What a queued read is woken with.
+enum Turn<T> {
+    Answer(Answer<T>),
+    /// The one sending batches went away: this read sends them now, its own
+    /// first.
+    Lead(Lead<T>),
+}
+
+/// The duty to send batches until the queue is empty. A read can be dropped
+/// wherever it waits, so whoever holds this passes it on by dropping it: the
+/// batch it had out goes back to the front of the queue and the next waiting
+/// read takes over. A read queued behind a lead is thus never left without
+/// one, whatever becomes of the reads before it.
+struct Lead<T> {
+    state: Arc<Mutex<State<T>>>,
+    /// The batch being read.
+    batch: Vec<Waiting<T>>,
+    /// The queue was found empty and the place given back.
+    done: bool,
+}
+
+impl<T> Lead<T> {
+    fn new(state: Arc<Mutex<State<T>>>) -> Self {
+        Lead {
+            state,
+            batch: Vec::new(),
+            done: false,
         }
-        let (tx, rx) = oneshot::channel();
-        let lead = {
-            let mut s = self.state.lock().unwrap();
-            s.queue.push(Waiting {
-                group: group.to_string(),
-                keys: keys.to_vec(),
-                tx,
-            });
-            let lead = s.flushing < IN_FLIGHT;
-            if lead {
-                s.flushing += 1;
-            }
-            lead
-        };
-        if lead {
-            // Let the tasks ready to run queue their reads first.
-            tokio::task::yield_now().await;
-            self.flush(source).await;
-        }
-        rx.await
-            .map_err(|_| Error::Other("a batched read was dropped".into()))?
     }
 
-    /// Send batches until the queue is empty. Called by a reader that found
-    /// fewer than [`IN_FLIGHT`] batches out; others wait for it.
-    async fn flush(&self, source: &dyn Source) {
-        // Gives the flusher's place back if the reading task is dropped
-        // mid-batch (that batch's waiters then see an error). Otherwise the
-        // place is given back under the same lock that finds the queue
-        // empty, so a read queued just after is never left without one.
-        struct Flushing<'a>(&'a Mutex<State>, bool);
-        impl Drop for Flushing<'_> {
-            fn drop(&mut self) {
-                if self.1 {
-                    self.0.lock().unwrap().flushing -= 1;
-                }
-            }
+    /// Take the next batch off the queue. If there is none the place is given
+    /// back under the same lock, so a read queued just after leads itself.
+    fn take_batch(&mut self) -> bool {
+        let mut s = self.state.lock().unwrap();
+        // Nobody waits for these any more.
+        s.queue.retain(|w| !w.tx.is_closed());
+        if s.queue.is_empty() {
+            s.leading -= 1;
+            self.done = true;
+            return false;
         }
-        let mut flushing = Flushing(&self.state, true);
-        loop {
-            let batch: Vec<Waiting> = {
-                let mut s = self.state.lock().unwrap();
-                if s.queue.is_empty() {
-                    s.flushing -= 1;
-                    flushing.1 = false;
-                    return;
-                }
-                let (mut n, mut keys) = (0, 0);
-                while n < s.queue.len() && (n == 0 || keys + s.queue[n].keys.len() <= MAX_BATCH) {
-                    keys += s.queue[n].keys.len();
-                    n += 1;
-                }
-                s.queue.drain(..n).collect()
-            };
-            let mut by_group: BTreeMap<String, Vec<Waiting>> = BTreeMap::new();
-            for w in batch {
-                by_group.entry(w.group.clone()).or_default().push(w);
-            }
-            let groups: Vec<(String, Vec<Hash>, Vec<Waiting>)> = by_group
-                .into_iter()
-                .map(|(group, waiting)| {
-                    let keys = waiting.iter().flat_map(|w| w.keys.clone()).collect();
-                    (group, keys, waiting)
+        let (mut n, mut keys) = (0, 0);
+        while n < s.queue.len() && (n == 0 || keys + s.queue[n].keys.len() <= MAX_BATCH) {
+            keys += s.queue[n].keys.len();
+            n += 1;
+        }
+        self.batch = s.queue.drain(..n).collect();
+        true
+    }
+
+    /// Send batches until the queue is empty.
+    async fn flush(mut self, source: &dyn Source<T>) {
+        while self.take_batch() {
+            // Groups in order, and the reads of one in the order they came.
+            self.batch.sort_by(|a, b| a.group.cmp(&b.group));
+            let groups: Vec<(String, Vec<Hash>)> = self
+                .batch
+                .chunk_by(|a, b| a.group == b.group)
+                .map(|reads| {
+                    let keys = reads.iter().flat_map(|w| w.keys.iter().copied()).collect();
+                    (reads[0].group.clone(), keys)
                 })
                 .collect();
             let reads: Vec<(&str, &[Hash])> = groups
                 .iter()
-                .map(|(g, keys, _)| (g.as_str(), &keys[..]))
+                .map(|(g, keys)| (g.as_str(), &keys[..]))
                 .collect();
-            let answers: Vec<Answer> = match source.fetch(&reads).await {
+            let answers: Vec<Answer<T>> = match source.fetch(&reads).await {
                 Ok(found) if found.len() == groups.len() => found.into_iter().map(Ok).collect(),
                 Ok(found) => {
                     let why = format!(
@@ -151,30 +143,112 @@ impl Gather {
                 }
                 Err(e) => groups.iter().map(|_| Err(copy(&e))).collect(),
             };
-            for ((_, keys, waiting), answer) in groups.into_iter().zip(answers) {
-                match answer {
-                    Ok(found) if found.len() == keys.len() => {
-                        let mut found = found.into_iter();
-                        for w in waiting {
-                            let mine = found.by_ref().take(w.keys.len()).collect();
-                            let _ = w.tx.send(Ok(mine));
-                        }
-                    }
-                    Ok(found) => {
-                        for w in waiting {
-                            let _ = w.tx.send(Err(Error::Storage(format!(
-                                "a batched read answered {} of {} keys",
-                                found.len(),
-                                keys.len()
-                            ))));
-                        }
-                    }
-                    Err(e) => {
-                        for w in waiting {
-                            let _ = w.tx.send(Err(copy(&e)));
-                        }
-                    }
+            let mut batch = std::mem::take(&mut self.batch).into_iter().peekable();
+            for ((group, keys), answer) in groups.iter().zip(answers) {
+                let answer = answer.and_then(|found| match found.len() == keys.len() {
+                    true => Ok(found),
+                    false => Err(Error::Storage(format!(
+                        "a batched read answered {} of {} keys",
+                        found.len(),
+                        keys.len()
+                    ))),
+                });
+                let mut found = answer.map(Vec::into_iter);
+                while let Some(w) = batch.next_if(|w| w.group == *group) {
+                    let mine = match &mut found {
+                        Ok(found) => Ok(found.by_ref().take(w.keys.len()).collect()),
+                        Err(e) => Err(copy(e)),
+                    };
+                    let _ = w.tx.send(Turn::Answer(mine));
                 }
+            }
+        }
+    }
+}
+
+impl<T> Drop for Lead<T> {
+    fn drop(&mut self) {
+        if self.done {
+            return;
+        }
+        {
+            let mut s = self.state.lock().unwrap();
+            for w in self.batch.drain(..).rev() {
+                s.queue.push_front(w);
+            }
+        }
+        let mut lead = Lead::new(self.state.clone());
+        loop {
+            let next = {
+                let mut s = lead.state.lock().unwrap();
+                let next = s.queue.pop_front();
+                if next.is_none() {
+                    s.leading -= 1;
+                }
+                next
+            };
+            let Some(next) = next else {
+                lead.done = true;
+                return;
+            };
+            // One that has gone away gives the lead back; one that goes away
+            // before it looks drops it, which passes it on again.
+            match next.tx.send(Turn::Lead(lead)) {
+                Err(Turn::Lead(back)) => lead = back,
+                _ => return,
+            }
+        }
+    }
+}
+
+impl<T: Send> Gather<T> {
+    fn new(in_flight: usize) -> Self {
+        Gather {
+            state: Arc::new(Mutex::new(State {
+                queue: VecDeque::new(),
+                leading: 0,
+            })),
+            in_flight,
+        }
+    }
+
+    /// The values of `keys` of `group`, read in a batch with whatever else
+    /// is asked for meanwhile.
+    async fn read(&self, source: &dyn Source<T>, group: &str, keys: &[Hash]) -> Answer<T> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut handed: Option<Lead<T>> = None;
+        loop {
+            let (tx, rx) = oneshot::channel();
+            let own = Waiting {
+                group: group.to_string(),
+                keys: keys.to_vec(),
+                tx,
+            };
+            if let Some(lead) = handed.take() {
+                self.state.lock().unwrap().queue.push_front(own);
+                lead.flush(source).await;
+            } else {
+                let lead = {
+                    let mut s = self.state.lock().unwrap();
+                    s.queue.push_back(own);
+                    let lead = s.leading < self.in_flight;
+                    if lead {
+                        s.leading += 1;
+                    }
+                    lead.then(|| Lead::new(self.state.clone()))
+                };
+                if let Some(lead) = lead {
+                    // Let the tasks ready to run queue their reads first.
+                    tokio::task::yield_now().await;
+                    lead.flush(source).await;
+                }
+            }
+            match rx.await {
+                Ok(Turn::Answer(answer)) => return answer,
+                Ok(Turn::Lead(lead)) => handed = Some(lead),
+                Err(_) => return Err(Error::Other("a batched read was dropped".into())),
             }
         }
     }
@@ -226,20 +300,20 @@ fn copy(e: &Error) -> Error {
 /// everything else goes straight through.
 pub(crate) struct BatchedMeta {
     inner: Arc<dyn MetaStore>,
-    gather: Gather,
+    gather: Gather<Bytes>,
 }
 
 impl BatchedMeta {
     pub(crate) fn new(inner: Arc<dyn MetaStore>) -> Self {
         BatchedMeta {
             inner,
-            gather: Gather::default(),
+            gather: Gather::new(IN_FLIGHT),
         }
     }
 }
 
 #[async_trait]
-impl Source for BatchedMeta {
+impl Source<Bytes> for BatchedMeta {
     async fn fetch(&self, reads: &[(&str, &[Hash])]) -> Result<Vec<Vec<Option<Bytes>>>> {
         match reads {
             [(kind, keys)] => Ok(vec![self.inner.get_derived_many(kind, keys).await?]),
@@ -475,20 +549,20 @@ impl MetaStore for BatchedMeta {
 /// `get_many` calls on `inner`; everything else goes straight through.
 pub(crate) struct BatchedBlobs {
     inner: Arc<dyn BlobStore>,
-    gather: Gather,
+    gather: Gather<Bytes>,
 }
 
 impl BatchedBlobs {
     pub(crate) fn new(inner: Arc<dyn BlobStore>) -> Self {
         BatchedBlobs {
             inner,
-            gather: Gather::default(),
+            gather: Gather::new(IN_FLIGHT),
         }
     }
 }
 
 #[async_trait]
-impl Source for BatchedBlobs {
+impl Source<Bytes> for BatchedBlobs {
     async fn fetch(&self, reads: &[(&str, &[Hash])]) -> Result<Vec<Vec<Option<Bytes>>>> {
         let mut out = Vec::with_capacity(reads.len());
         for (_, keys) in reads {
@@ -546,5 +620,145 @@ impl BlobStore for BatchedBlobs {
 
     async fn delete(&self, hash: &Hash) -> Result<()> {
         self.inner.delete(hash).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::Future;
+    use std::time::Duration;
+
+    use futures_util::poll;
+
+    use super::*;
+
+    /// Answers every key with itself, after `wait`.
+    struct Echo {
+        wait: Duration,
+    }
+
+    #[async_trait]
+    impl Source<Hash> for Echo {
+        async fn fetch(&self, reads: &[(&str, &[Hash])]) -> Result<Vec<Vec<Option<Hash>>>> {
+            tokio::time::sleep(self.wait).await;
+            Ok(reads
+                .iter()
+                .map(|(_, keys)| keys.iter().map(|k| Some(*k)).collect())
+                .collect())
+        }
+    }
+
+    const ECHO: Echo = Echo {
+        wait: Duration::from_millis(5),
+    };
+
+    fn key(n: usize) -> Hash {
+        Hash::of_blob(&n.to_le_bytes())
+    }
+
+    async fn read(g: &Gather<Hash>, n: usize) -> bool {
+        let group = ["a", "b", "c"][n % 3];
+        g.read(&ECHO, group, &[key(n)]).await.unwrap() == [Some(key(n))]
+    }
+
+    /// `f`'s answer. The clock is paused, so a read nobody sends a batch for
+    /// runs into the limit at once.
+    async fn soon<F: Future>(f: F) -> F::Output {
+        tokio::time::timeout(Duration::from_secs(3600), f)
+            .await
+            .expect("a read nobody answers")
+    }
+
+    fn idle(g: &Gather<Hash>) -> bool {
+        let s = g.state.lock().unwrap();
+        s.leading == 0 && s.queue.is_empty()
+    }
+
+    /// Whoever sends batches may be dropped before its first, as when a read
+    /// joined with it fails at once: those that came after are answered.
+    #[tokio::test(start_paused = true)]
+    async fn a_read_dropped_before_its_batch_hands_the_queue_on() {
+        for in_flight in 1..=3 {
+            let g = Gather::new(in_flight);
+            let mut leads: Vec<_> = (0..in_flight).map(|n| Box::pin(read(&g, n))).collect();
+            for lead in &mut leads {
+                assert!(poll!(lead).is_pending());
+            }
+            let mut late = Box::pin(read(&g, 10));
+            assert!(poll!(&mut late).is_pending());
+            drop(leads);
+            assert!(soon(late).await);
+            assert!(soon(read(&g, 11)).await);
+            assert!(idle(&g));
+        }
+    }
+
+    /// Dropped with a batch out, it hands on that batch too.
+    #[tokio::test(start_paused = true)]
+    async fn a_read_dropped_with_a_batch_out_hands_it_on() {
+        let g = Gather::new(1);
+        let mut lead = Box::pin(read(&g, 0));
+        assert!(poll!(&mut lead).is_pending());
+        let mut same_batch = Box::pin(read(&g, 1));
+        assert!(poll!(&mut same_batch).is_pending());
+        assert!(poll!(&mut lead).is_pending());
+        assert!(g.state.lock().unwrap().queue.is_empty(), "the batch is out");
+        let mut next_batch = Box::pin(read(&g, 2));
+        assert!(poll!(&mut next_batch).is_pending());
+        drop(lead);
+        assert_eq!(
+            soon(async { tokio::join!(same_batch, next_batch) }).await,
+            (true, true)
+        );
+        assert!(idle(&g));
+    }
+
+    /// A read may be dropped after the queue was handed to it and before it
+    /// runs again.
+    #[tokio::test(start_paused = true)]
+    async fn a_read_dropped_when_handed_the_queue_hands_it_on() {
+        let g = Gather::new(1);
+        let mut reads: Vec<_> = (0..5).map(|n| Box::pin(read(&g, n))).collect();
+        for r in &mut reads {
+            assert!(poll!(r).is_pending());
+        }
+        let last = reads.pop().unwrap();
+        for r in reads {
+            drop(r);
+        }
+        assert!(soon(last).await);
+        assert!(idle(&g));
+    }
+
+    /// Reads dropped at any time leave the others their answers.
+    #[tokio::test(start_paused = true)]
+    async fn reads_dropped_at_any_time_leave_the_others_answered() {
+        for seed in 0..300u64 {
+            let g = Gather::new(1 + seed as usize % 2);
+            let mut x = seed;
+            let mut below = |n: u64| {
+                x = x
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (x >> 33) % n
+            };
+            let reads = (0..40).map(|n| {
+                let (start, stays) = (below(20), below(3) == 0);
+                let gives_up = Duration::from_millis(below(12));
+                let g = &g;
+                async move {
+                    tokio::time::sleep(Duration::from_millis(start)).await;
+                    match stays {
+                        true => read(g, n).await,
+                        false => tokio::time::timeout(gives_up, read(g, n))
+                            .await
+                            .unwrap_or(true),
+                    }
+                }
+            });
+            let answers = soon(futures_util::future::join_all(reads)).await;
+            assert!(answers.into_iter().all(|right| right), "seed {seed}");
+            assert!(idle(&g), "seed {seed}");
+        }
     }
 }
