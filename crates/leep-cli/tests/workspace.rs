@@ -894,7 +894,7 @@ fn a_file_changed_after_the_copy_puts_the_folder_back() {
 fn list_names_a_moved_folders_ref_and_switch_names_who_shares_it() {
     let env = Env::new();
     env.init(&[]);
-    let repo = std::fs::canonicalize(env.repo()).unwrap();
+    let repo = leep_cli::paths::canonical(&env.repo()).unwrap();
     let out = env.run(&env.repo(), &["workspace", "add", "-b", "side"]);
     assert!(out.status.success(), "{}", text(&out.stderr));
     assert!(
@@ -902,7 +902,7 @@ fn list_names_a_moved_folders_ref_and_switch_names_who_shares_it() {
         "{}",
         text(&out.stderr)
     );
-    let side = std::fs::canonicalize(env.at("repo-side")).unwrap();
+    let side = leep_cli::paths::canonical(&env.at("repo-side")).unwrap();
 
     // Onto main beside the origin: no note, but the JSON names it.
     let out = env.run(&side, &["switch", "main"]);
@@ -952,7 +952,7 @@ fn a_listed_folder_of_another_clone_is_not_named() {
     env.init(&[]);
     env.ok(&env.repo(), &["workspace", "add", "-b", "side"]);
     let side = env.at("repo-side");
-    let elsewhere = std::fs::canonicalize(env.home.path()).unwrap();
+    let elsewhere = leep_cli::paths::canonical(env.home.path()).unwrap();
     let link = side.join(".leep/workspace.json");
     let mut v: Value = serde_json::from_str(&read(&link)).unwrap();
     v["origin"] = serde_json::json!(elsewhere);
