@@ -60,7 +60,7 @@ is not to walk them again for every new head.
     to it and ends at its row (`Repo::skip_unchanged`);
   - on a hit, the two versions (one `get_many`), one line diff
     (`diff_pairs`, as the replay) and one row write under the changeset's
-    `blame-v2` key;
+    `blame-v3` key;
   - on a miss (no row there: the chain broke at a merge, a rename, a gap
     or a restart), the path is marked cold on that ref and costs no read
     there until it is blamed again.
@@ -126,10 +126,10 @@ off, 38-46 ms on; blames shed 864-927 off, 318-336 on; the warmer spent
 - A file that someone blamed answers its next blame from a row the warmer
   wrote, however many lands changed it since, as long as nothing broke its
   chain. The first blame of a file is as cold as before.
-- `derived` grows by one `blame-v2` row per land per tracked file it
+- `derived` grows by one `blame-v3` row per land per tracked file it
   wrote, about the size of the file plus 36 bytes a line, for as long as
   someone blames the file every 30 minutes. 1,024 tracked files bound it.
-  GC treats the rows as any cached blame; `repair drop --kind blame-v2`
+  GC treats the rows as any cached blame; `repair drop --kind blame-v3`
   removes them, and the chain restarts at the next blame.
 - A merge or rename that changes a tracked file breaks its chain on that
   ref until a request blames it past the merge.

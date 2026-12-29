@@ -265,6 +265,35 @@ async fn a_range_follows_a_rename() {
     assert_eq!(ids(&resp), vec![c3, c1]);
 }
 
+/// A branch that merged main, and whose edit after it the merge back leaves
+/// out, holds the file's newest changer, off main's first-parent chain. The
+/// range is followed down main all the same: no changeset of the branch,
+/// none of which changed the range on main, is an entry.
+#[tokio::test]
+async fn a_merged_branchs_ancestors_are_not_followed_for_the_chains() {
+    let p = rp("a.rs");
+    let v = |two: &str| lines(3, |i| if i == 2 { two.into() } else { "c1".into() });
+    for on_branch in 1..=20 {
+        let r = repo();
+        let root = commit(&r, &[], &[("a.rs", Some(&v("c1")))]).await;
+        let changed = commit(&r, &[root], &[("a.rs", Some(&v("new")))]).await;
+        // A merge above the change, so that the walk goes down the chain.
+        let other = commit(&r, &[changed], &[("other", Some("x\n"))]).await;
+        let main = commit(&r, &[changed], &[("main", Some("x\n"))]).await;
+        let main = commit(&r, &[main, other], &[]).await;
+        let mut branch = root;
+        for i in 0..on_branch {
+            branch = commit(&r, &[branch], &[("branch", Some(&format!("{i}\n")))]).await;
+        }
+        let update = commit(&r, &[branch, main], &[("a.rs", Some(&v("new")))]).await;
+        let edit = commit(&r, &[update], &[("a.rs", Some(&v("edited")))]).await;
+        let main = commit(&r, &[main], &[("main", Some("y\n"))]).await;
+        let tip = commit(&r, &[main, edit], &[]).await;
+        let got = ids(&r.line_log(tip, &q(&p, 2, 2)).await.unwrap());
+        assert_eq!(got, vec![changed, root], "{on_branch} on the branch");
+    }
+}
+
 /// A merge that takes the range from one parent is not an entry and is
 /// followed into that parent only; a merge that changes the range itself is.
 #[tokio::test]
