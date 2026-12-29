@@ -5,8 +5,13 @@
   that their limits bound real memory. Counted by entries, or by frame
   size plus a constant, each could hold 10 to 15% more than its limit
   (`leep_derive_cache_bytes{cache="ancestry"}`, `leep_batch_frame_cache_bytes`).
-  The limits and flags are unchanged, so both caches now hold fewer
-  entries at the same limit.
+  The limits and flags are unchanged. The frame cache now holds fewer
+  entries at the same limit. The ancestry cache is now bounded by bytes
+  per map, 290 for each entry of its former entry bound. With one parent
+  an entry it holds as many as before at the default (262,143 a map) and
+  about as many at a smaller `--derive-cache-bytes` (31,600 against
+  32,513 at 64 MiB); more when entries own no parents, and fewer when
+  they are merges.
 - **Tests.** Each cache is filled, pushed out and read in a process of its
   own and its count held against `mallinfo2`.
 - **Added.** `leep_blob_pack_index_bytes`: what the packed blob store's
