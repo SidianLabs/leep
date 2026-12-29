@@ -1203,6 +1203,11 @@ impl Repo {
         self
     }
 
+    /// The budget its derive caches have: see [`Repo::with_cache_budget`].
+    pub fn cache_budget(&self) -> usize {
+        self.cache_budget
+    }
+
     /// What each derive cache holds and may hold, so a process that grows
     /// while these fill can be told from one that leaks. The limits of the
     /// byte-bounded ones add up to the cache budget; `ancestry` and
@@ -1320,6 +1325,20 @@ impl Repo {
             self.segments.clone(),
         ));
         self
+    }
+
+    /// This handle with empty caches of its own, of the same budget; the
+    /// segment indexes stay shared. For work that comes and goes, as a
+    /// background repack does: what it cached goes with the handle.
+    pub fn with_fresh_caches(&self) -> Self {
+        let segments = Arc::new(self.segments.sharing_indexes(self.blobs.clone()));
+        let mut fresh = self.clone();
+        fresh.meta = Arc::new(crate::derived_segments::view::SegmentedMeta::new(
+            self.rows.clone(),
+            segments.clone(),
+        ));
+        fresh.segments = segments;
+        fresh.with_cache_budget(self.cache_budget)
     }
 
     /// The derived segments this handle reads.

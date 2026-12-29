@@ -103,7 +103,7 @@ async fn upgrade_workflow(meta: Arc<dyn MetaStore>) {
         .unwrap();
     let want = dump(&*meta, CURRENT).await;
     let blame_key = Hash([42; 32]);
-    meta.put_derived("blame-v2", &blame_key, Bytes::from_static(b"kept"))
+    meta.put_derived("blame-v3", &blame_key, Bytes::from_static(b"kept"))
         .await
         .unwrap();
 
@@ -127,6 +127,9 @@ async fn upgrade_workflow(meta: Arc<dyn MetaStore>) {
             .await
             .unwrap();
     }
+    meta.put_derived("blame-v2", &blame_key, Bytes::from_static(b"old"))
+        .await
+        .unwrap();
 
     let repo = Repo::new(blobs.clone(), meta.clone());
     let plan = plan_upgrade(&repo, &Quiet).await.unwrap();
@@ -138,7 +141,7 @@ async fn upgrade_workflow(meta: Arc<dyn MetaStore>) {
         .unwrap();
     assert_eq!(tree.status, IndexStatus::Missing);
     assert_eq!(tree.missing, plan.reachable);
-    assert_eq!(plan.to_drop(), ["history-tree-v3"]);
+    assert_eq!(plan.to_drop(), ["history-tree-v3", "blame-v2"]);
     let n = ids.len() as u64;
     assert_eq!(plan.retired[0].rows["history-tree-v3"], n);
     assert_eq!(plan.retired[0].rows["history-node-v3"], n);
@@ -170,10 +173,11 @@ async fn upgrade_workflow(meta: Arc<dyn MetaStore>) {
     let dropped = r.dropped.as_ref().unwrap();
     assert_eq!(dropped.rows["history-tree-v3"], n);
     assert_eq!(dropped.rows["history-node-v3"], n);
+    assert_eq!(dropped.rows["blame-v2"], 1);
     assert!(r.after.nothing_to_do(), "{:#?}", r.after);
     assert_eq!(dump(&*meta, CURRENT).await, want);
     assert_eq!(
-        meta.get_derived("blame-v2", &blame_key)
+        meta.get_derived("blame-v3", &blame_key)
             .await
             .unwrap()
             .unwrap(),

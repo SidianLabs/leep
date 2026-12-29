@@ -132,7 +132,9 @@ impl Default for BlameLimits {
 
 /// The kind cached blames are stored under. `blame` credited
 /// lines over first parents only; `blame-v2` (ADR 0065) follows renames and
-/// merged branches, so the old rows are retired rather than read.
+/// merged branches, but its walks could leave the first-parent chain for a
+/// merged branch's; `blame-v3` has the same encoding without that fault. The
+/// old rows are retired rather than read.
 pub(crate) const KIND: &str = crate::integrity::kinds::BLAME_KIND;
 
 pub(crate) fn cache_key(id: ChangesetId, path: &RepoPath) -> Hash {
@@ -362,15 +364,16 @@ impl Repo {
             futures_util::future::try_join_all(entry.changed().iter().map(|&c| self.generation(c)));
         // A lone changer's skiplist, which names its parent, is read with
         // its generation: on a chain without merges the walk goes there next.
+        // The chain takes it only below, once the changer is known to be on
+        // it: a merged branch's changer names the branch's own ancestors.
         let (gens, list) = match entry.changed() {
-            &[c] if chain.linear_from < u64::MAX => {
-                let (gens, list) = futures_util::future::join(gens, chain.list(self, c)).await;
-                (gens, list.map(|_| ()))
+            &[c] if chain.linear_from < u64::MAX && !chain.lists.contains_key(&c) => {
+                let (gens, list) = futures_util::future::join(gens, self.query_skiplist(c)).await;
+                (gens, Some(list?))
             }
-            _ => (gens.await, Ok(())),
+            _ => (gens.await, None),
         };
         let gens = gens?;
-        list?;
         let Some((g, c)) = gens.into_iter().zip(entry.changed().iter().copied()).max() else {
             return Ok(Skip::Here);
         };
@@ -379,6 +382,9 @@ impl Repo {
         }
         if g >= chain.linear_from {
             chain.known.insert(g, c);
+            if let Some(list) = list {
+                chain.take_list(self, c, list);
+            }
             return Ok(Skip::To(c));
         }
         chain.lowest_at_or_above(self, g).await.map(Skip::To)
@@ -939,6 +945,7 @@ impl Repo {
     /// stretches at once; without it every ancestor is read, which tests use
     /// as the reference. `cache` reads and writes cached blames. Returns the
     /// blame and the number of changesets examined.
+    #[cfg(test)]
     pub(crate) async fn blame_walk(
         &self,
         id: ChangesetId,
@@ -956,6 +963,7 @@ impl Repo {
 
     /// [`Repo::blame_walk`], with skipping if `cuts` are given (tests make
     /// them small to cut short histories into many stretches).
+    #[cfg(test)]
     pub(crate) async fn blame_walk_in(
         &self,
         id: ChangesetId,
@@ -1184,6 +1192,7 @@ impl Repo {
 /// whether it followed all of them.
 pub(crate) struct BlameRun {
     pub(crate) blame: CachedBlame,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) examined: usize,
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) walks: usize,
@@ -1550,20 +1559,27 @@ struct FirstParents {
 }
 
 impl FirstParents {
+    /// The skiplist of `id`, a changeset of this chain.
     async fn list(&mut self, repo: &Repo, id: ChangesetId) -> Result<&[SkipEntry]> {
         if !self.lists.contains_key(&id) {
             // Kept across requests: blames of one repository step down the
             // same main chain.
             let list = repo.query_skiplist(id).await?;
-            for e in list.iter() {
-                self.known.insert(e.generation, e.id);
-                // A changer is often on this chain; its generation then
-                // needs no read of its own.
-                repo.remember_generation(e.id, e.generation);
-            }
-            self.lists.insert(id, list);
+            self.take_list(repo, id, list);
         }
         Ok(&self.lists[&id][..])
+    }
+
+    /// Keep the skiplist of `id`, a changeset of this chain: every ancestor
+    /// it names is then taken for one of the chain's.
+    fn take_list(&mut self, repo: &Repo, id: ChangesetId, list: Arc<[SkipEntry]>) {
+        for e in list.iter() {
+            self.known.insert(e.generation, e.id);
+            // A changer is often on this chain; its generation then needs
+            // no read of its own.
+            repo.remember_generation(e.id, e.generation);
+        }
+        self.lists.insert(id, list);
     }
 
     /// The first parent of `id`, a changeset of this chain.

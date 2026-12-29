@@ -275,7 +275,7 @@ pub fn run(ctx: &mut Ctx, args: &LandArgs) -> Result<i32> {
                         &plan.sides,
                     );
                 }
-                if let Some(line) = session_line(ctx, base, landed) {
+                if let Some(line) = session_line(ctx, base, landed, reply.session_ended) {
                     outln!("{line}");
                 }
                 if let Some(line) = still_targets_line(&ctx.wc.config.target_ref, &target_ref) {
@@ -801,8 +801,17 @@ fn still_targets_line(wc_target: &str, landed_on: &str) -> Option<String> {
     })
 }
 
-/// What a land of `base` as `landed` did to the session `base` records.
-pub(super) fn session_line(ctx: &Ctx, base: ChangesetId, landed: ChangesetId) -> Option<String> {
+/// What a land of `base` as `landed` did to the session `base` records:
+/// nothing to say when the server answered that it ended none.
+pub(super) fn session_line(
+    ctx: &Ctx,
+    base: ChangesetId,
+    landed: ChangesetId,
+    ended: Option<bool>,
+) -> Option<String> {
+    if ended == Some(false) {
+        return None;
+    }
     let key = landed_session(ctx, base)?;
     session_ended_line(&session_of(ctx, &key)?, base, landed)
 }

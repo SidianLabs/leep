@@ -316,7 +316,7 @@ async fn a_healthy_store_verifies_clean_and_verify_writes_nothing() {
         "blob-trigrams-v2",
         "tree-trigrams-v2",
         "history-node-v4",
-        "blame-v2",
+        "blame-v3",
         "signature-v1",
         "review-v1",
         "rebased-origin-v1",
@@ -425,7 +425,7 @@ async fn a_missing_changeset_is_reported_with_the_child_that_needs_it() {
     // Rows that need the lost parent are skipped, not reported wrong. Blame
     // rows that credit the lost changeset really are wrong.
     for p in r.problems.iter().filter(|p| p.code == "derived_mismatch") {
-        assert_eq!(p.kind.as_deref(), Some("blame-v2"), "{:#?}", r.problems);
+        assert_eq!(p.kind.as_deref(), Some("blame-v3"), "{:#?}", r.problems);
     }
     assert!(r.derived["generation"].skipped >= 1);
     let p = only(&r, "stored_parent_missing");
@@ -1623,12 +1623,12 @@ async fn dropping_history_trees_takes_the_nodes_with_them() {
 async fn dry_run_drop_counts_and_deletes_nothing() {
     let w = world().await;
     let before = snapshot(&w).await;
-    let report = drop_kinds(&w.repo, &["generation", "blame-v2"], true, &Quiet)
+    let report = drop_kinds(&w.repo, &["generation", "blame-v3"], true, &Quiet)
         .await
         .unwrap();
     assert!(report.dry_run);
     assert!(report.rows["generation"] >= 8);
-    assert!(report.rows["blame-v2"] >= 3);
+    assert!(report.rows["blame-v3"] >= 3);
     assert_eq!(snapshot(&w).await, before);
 }
 
@@ -1666,7 +1666,7 @@ async fn kinds_history_cannot_regenerate_are_refused() {
         .unwrap_err();
     assert!(err.to_string().contains("review-v1"));
     assert_eq!(snapshot(&w).await, before);
-    for kind in ["history-node-v4", "blame-v2", "signature-v1", "bogus"] {
+    for kind in ["history-node-v4", "blame-v3", "signature-v1", "bogus"] {
         let r = rederive(
             &w.repo,
             &RederiveOptions {
@@ -2401,6 +2401,117 @@ async fn blame_rows_are_recomputed_within_a_budget_from_an_offset() {
     )
     .await;
     assert_eq!(r.stats.blame_offset, 1);
+}
+
+/// `f` brought into `main` by `n` merges, each of a branch that changed
+/// its one line: a blame of it starts one walk below each merge.
+async fn merged_many_times(n: usize) -> (Repo, ChangesetId) {
+    let meta = Arc::new(MemoryMetaStore::new());
+    let r = Repo::new(Arc::new(MemoryBlobStore::new()), meta);
+    let mut main = commit(&r, &[], &[("f", Some(&b"0\n"[..]))]).await;
+    for i in 1..=n {
+        let text = format!("b{i}\n");
+        let side = commit(&r, &[main], &[("f", Some(text.as_bytes()))]).await;
+        main = commit(&r, &[main, side], &[("f", Some(text.as_bytes()))]).await;
+    }
+    r.meta().cas_ref("main", None, Some(main)).await.unwrap();
+    (r, main)
+}
+
+/// A blame past [`crate::blame_follow::FOLLOW_WALKS`] walks, finished as a
+/// server finishes one: a first request caches the oldest part, a second
+/// goes on from there and caches the answer.
+async fn blamed_in_two_requests(r: &Repo, tip: ChangesetId) -> crate::blame::CachedBlame {
+    let path = rp("f");
+    let first = r
+        .blame_run(tip, &path, None, true, crate::blame_follow::FOLLOW_WALKS)
+        .await
+        .unwrap();
+    assert!(!first.complete, "the first request stops at the walk limit");
+    let second = r
+        .blame_run(tip, &path, None, true, crate::blame_follow::FOLLOW_WALKS)
+        .await
+        .unwrap();
+    assert!(second.complete, "the second request finishes it");
+    let key = crate::blame::cache_key(tip, &path);
+    let row = r.meta().get_derived(BLAME_KIND, &key).await.unwrap();
+    postcard::from_bytes(&row.expect("the finished blame is cached")).unwrap()
+}
+
+fn blame_only(recompute: BlameRecompute) -> VerifyOptions {
+    VerifyOptions {
+        full: true,
+        derived: vec![BLAME_KIND],
+        blame_recompute: recompute,
+        ..VerifyOptions::default()
+    }
+}
+
+fn differs(r: &VerifyReport) -> bool {
+    (r.notes.iter()).any(|n| n.contains("blame row for f ") && n.contains("differs"))
+}
+
+/// A sound blame of a file with more merges to follow than one request
+/// walks below is recomputed to its end, as its second request finished
+/// it, and checks clean.
+#[tokio::test]
+async fn a_blame_finished_by_a_second_request_checks_clean() {
+    let (r, tip) = merged_many_times(crate::blame_follow::FOLLOW_WALKS + 6).await;
+    blamed_in_two_requests(&r, tip).await;
+    let report = verify(&r, &blame_only(BlameRecompute::All), &Quiet)
+        .await
+        .unwrap();
+    assert!(report.ok(), "{:#?}", report.problems);
+    assert_eq!(report.stats.blame_rows_recomputed, 1, "{:?}", report.stats);
+    assert!(!differs(&report), "a sound row: {:#?}", report.notes);
+    assert_eq!(report.derived[BLAME_KIND].unverifiable, 0);
+}
+
+/// On such a file a row that credits a line wrongly is still found.
+#[tokio::test]
+async fn a_wrong_blame_past_the_walk_limit_is_found() {
+    let (r, tip) = merged_many_times(crate::blame_follow::FOLLOW_WALKS + 6).await;
+    let mut row = blamed_in_two_requests(&r, tip).await;
+    let base = r.query_skiplist(tip).await.unwrap();
+    let other = base.last().expect("a root ancestor").id;
+    assert_ne!(row.1[0].changeset, other);
+    row.1[0].changeset = other;
+    let key = crate::blame::cache_key(tip, &rp("f"));
+    r.meta()
+        .put_derived(
+            BLAME_KIND,
+            &key,
+            Bytes::from(postcard::to_stdvec(&row).unwrap()),
+        )
+        .await
+        .unwrap();
+    let report = verify(&r, &blame_only(BlameRecompute::All), &Quiet)
+        .await
+        .unwrap();
+    assert!(differs(&report), "{:#?}", report.notes);
+}
+
+/// When the budget ends before the recomputation does, the row is said to
+/// be unchecked, never to differ.
+#[tokio::test]
+async fn a_blame_not_recomputed_to_its_end_is_unchecked() {
+    let (r, tip) = merged_many_times(crate::blame_follow::FOLLOW_WALKS + 6).await;
+    blamed_in_two_requests(&r, tip).await;
+    let report = verify(
+        &r,
+        &blame_only(BlameRecompute::Budget(std::time::Duration::ZERO)),
+        &Quiet,
+    )
+    .await
+    .unwrap();
+    assert!(report.ok(), "{:#?}", report.problems);
+    assert!(!differs(&report), "{:#?}", report.notes);
+    assert_eq!(report.derived[BLAME_KIND].unverifiable, 1);
+    assert!(
+        (report.notes.iter()).any(|n| n.contains("blame row for f ") && n.contains("not checked")),
+        "{:#?}",
+        report.notes
+    );
 }
 
 /// Under `--full`, a blame row keyed by a changeset no ref points at is

@@ -175,6 +175,7 @@ measured until the response head is ready, not until the body is streamed.
 | `leep_repack_auto_objects_total` | counter | none | Objects the automatic runs wrote. |
 | `leep_repack_auto_walks_truncated_total` / `leep_repack_consolidate_walks_truncated_total` | counter | none | Walks for delta bases cut short: by a tree they could not read or derive (a warning names the first), by the cap on derived nodes, or by `walk_limit` (logged apart). The run goes on and packs what the walk missed whole, so compression suffers, not correctness. An occasional count can be a lazy tree node that no longer derives (evicted from the caches that derive it), and clears on its own; steady growth is the signal: damaged history (`leep-server verify`) or history past the walk limit (2,000,000 changesets). |
 | `leep_repack_walk_node_bytes` | gauge | none | Encoded tree nodes of heads whose trees are not stored (ADR 0069) that a running repack walk holds, at most 86 MiB; 0 between walks, absent until the first walk ends or meets such a head. |
+| `leep_repack_walk_cache_bytes` | gauge | none | Bytes in the derived-data caches the background repack walks history through, beside the server's own; dropped once no repack has walked for five minutes. |
 | `leep_repack_auto_waiting_objects` / `leep_repack_auto_waiting_bytes` | gauge | none | Objects (and their bytes on disk) waiting to be compressed at the last check: loose, or in packs written whole. Falls to near zero after each run; climbing past the thresholds means runs are held or failing. |
 | `leep_repack_consolidate_runs_total` | counter | `outcome` = `ran`, `error`, `held` | Consolidations of the delta packs (ADR 0107). `held`: due, but other cleanups wait on too many bytes, or another repack holds the store. An error is logged and retried at the next check. |
 | `leep_repack_left_loose_objects`, `leep_repack_left_loose_bytes` | gauge | | Segment blobs (derived-data and GC mark segments) loose at the last check, left out of packing (ADR 0108). GC is what bounds them: they grow between GC runs and fall when GC deletes retired segments. |
@@ -2322,10 +2323,12 @@ new servers). The path-history index moved from
 `history-tree-v1` to `history-tree-v2` this way (ADR 0027), from
 `history-tree-v2` to `history-tree-v3` (ADR 0037), and from
 `history-tree-v3` to `history-tree-v4` (ADR 0045). The blame cache moved from
-`blame` to `blame-v2` (ADR 0065), which needs no warming: blames are cached
-when asked for, so the first blame of each file after the upgrade computes
-it again, and `repair drop --kind blame` (or `upgrade-index --drop-retired`)
-deletes the old rows once no old server runs. The warmer derives the new
+`blame` to `blame-v2` (ADR 0065) and then to `blame-v3`, as `blame-v2` rows
+could credit lines to a merged branch's changesets that never had them. It
+needs no warming: blames are cached when asked for, so the first blame of
+each file after the upgrade computes it again, and `repair drop --kind blame`
+and `--kind blame-v2` (or `upgrade-index --drop-retired`) delete the old rows
+once no old server runs. The warmer derives the new
 index in the background after the new servers start; on a long history,
 rederive first if path queries must not wait for it:
 
@@ -2649,6 +2652,7 @@ in brackets shows each part.
 | Land queues and the land fast path (ADR 0066), per ref with a land here | refs with a land in the 20 minutes before the server's last land; a server that stops landing keeps its last ones. Per ref 32,768 tips (a few MB), 2^20 paths and directories | about 4 KB a ref (100,000 refs measured 373 MiB), and about 60 to 90 B per path and directory the ref wrote |
 | Notices said to each session (ADR 0096) | sessions that heard one in the last 35 minutes, counted when notices were last looked for, never over 100,000 | about 0.6 KB a session with one or two notices |
 | Repack's walk, then its base objects | while a repack runs | the walk: tree nodes of heads whose trees are not stored (ADR 0069), up to 86 MiB of their encoding (`leep_repack_walk_node_bytes`). That is not a bound on the memory: each node also takes a map entry, so it depends on their size. At the cap, about 125 MiB on a store of 68,000 lands, and 250 to 300 MiB if the nodes were only about 60 bytes each; then base objects, up to 256 MiB |
+| Repack's own derived-data caches (`leep_repack_walk_cache_bytes`) | `--derive-cache-bytes`, for a second set beside the server's, not in its gauges | empty once no repack has walked the store for five minutes; before that 99 to 123 MiB by the gauge at the default, on two stores of about 65,000 lands; the ancestry cache in them grows with the store |
 | Request bodies (`leep_request_body_bytes_in_flight`) | `--max-inflight-bytes` | 1 GiB |
 | Pack and derived segment indexes | the repository's size | about 40 to 50 B per object or row |
 | Segment profiles (in `leep_derived_segment_state_bytes`) | the repository's size | 8 B per segmented search row (`content-v1`), about six a land of two files, and 33 B per keyframe a segment's patches stand on, once a segment: about 30 B a row in all, and 9.7 rows a land, on the store a three-hour soak left. The gauge also counts the live walk's table of files and tree nodes (its own row below). With that table it was 39 MiB on that store of 68,000 lands, about 0.6 KB a land, and it grows with the store without a bound |
@@ -2680,39 +2684,102 @@ decoded). The last step itself was not profiled, so the rest of
 it is not explained.
 
 **So 2 GB is not enough for the defaults** once a store has tens of
-thousands of lands. There, start with `--derive-cache-bytes 67108864
+thousands of lands. There, start with `--derive-cache-bytes 268435456
 --cache-bytes 33554432 --batch-frame-cache-bytes 16777216` and lower
-`--max-inflight-bytes` (1 GiB) to what is left for uploads. By their limits
-the three take about 0.5 GB off the table; a long run with all three was not
-measured. 4 GB fits the defaults at the sizes above, with 1 GiB of uploads
-in progress.
+`--max-inflight-bytes` (1 GiB) to what is left for uploads. With the caches
+filled by reads the three took about 0.5 GB off (below); a long run with all
+three was not measured. A crowd takes longer with them. 4 GB fits the defaults at
+the sizes above, with 1 GiB of uploads in progress.
 
-**1 GB is for a small store or a few agents at once.** One run each, with
-PostgreSQL outside the limit: 300,000 changesets of imported history, five
-minutes of reads to fill the caches, then agents that all land one change at
-the same moment.
+**How many agents at once a small server carries.** A crowd is agents that
+all land one change on one ref at the same moment, with their reads before it,
+on 8 CPUs with PostgreSQL outside the limit. The agents are a test program
+that keeps asking for as long as it is refused, not `leep`. Rows marked * were
+measured with today's cache defaults on 28 and 29 December 2026; the others on
+several builds of 27 and 28 December, which had `--derive-cache-bytes` at 468
+MiB by default, some with a single run, so the edges are rough. Without any
+history and with the defaults:
+
+| Memory | All landed | Killed |
+|---|---|---|
+| 512 MB | 5,000 in 14 to 17 s (seven runs, 458 MB at most) | at 6,000 and at 8,000 (one run each) |
+| 1 GB * | 12,000 in 35 to 36 s (three runs, 862 MB at most) | at 14,000 (one run) |
+| 1 GB | 10,000 (one run), 12,000 in 30 to 47 s (six runs, 858 MB at most) | at 14,000 (two runs), 16,000 (one), 20,000 (three) |
+| 2 GB | 20,000 in 55 to 78 s (seven runs, 1.2 GB at most) | |
+| 4 GB | 20,000 in 65 to 70 s (four runs, 1.2 GB at most) | |
+
+With 300,000 changesets of imported history and five minutes of reads to fill
+the caches first. In the rows marked * the server had made the history's index
+before that; in the others it had not. "Small" is `--cache-bytes 33554432
+--batch-frame-cache-bytes 16777216 --max-inflight-bytes 268435456`, with the
+`--derive-cache-bytes` named beside it:
 
 | Memory | Settings | Agents | Result |
 |---|---|---|---|
-| 1 GB | defaults | 3,000 | nothing landed; killed after 9 minutes |
-| 1 GB | the three caches above | 3,000 | all landed in 9.9 s, 764 MB at most |
-| 1 GB | the same, `--max-inflight-bytes 268435456` | 3,000 | all landed in 8.0 s, 696 MB at most |
-| 1 GB | the same | 20,000 | killed after 756 lands |
-| 2 GB | defaults | 3,000 | all landed in 10.3 s, 1.3 GB at most |
-| 2 GB | defaults | 20,000 | all landed in 90 s, 1.97 GB at most: nothing to spare |
+| 512 MB | small, 64 MiB | none | killed by the reads, before any agent came (two runs) |
+| 1 GB * | defaults | 3,000 | killed by the reads after 106 s (one run) |
+| 1 GB * | small, 64 MiB | 3,000 | all landed in 8 to 10 s (three runs, 628 MB at most) |
+| 1 GB * | small, 128 MiB | 3,000 | all landed in 7 to 9 s (three runs, 683 MB at most) |
+| 1 GB * | small, 256 MiB | 3,000 | all landed in 8 s (three runs, 796 MB at most) |
+| 1 GB * | small, 64 MiB | 8,000 | all landed in 25 and 34 s, 906 MB at most |
+| 1 GB * | small, 128 MiB | 8,000 | all landed in 23 and 24 s, 954 MB at most: nothing to spare |
+| 1 GB * | small, 256 MiB | 8,000 | killed in both runs, after 1,060 lands and after 149 |
+| 1 GB | small, 64 MiB | 20,000 | killed after 756 lands (one run) |
+| 2 GB | defaults | 3,000 | all landed in 10 s, 1.3 GB at most (one run) |
+| 2 GB | defaults | 8,000 | all landed in 26 s, 1.8 GB at most (one run) |
+| 2 GB * | defaults | 20,000 | all landed in 65 to 74 s (three runs, 1.83 GB at most) |
+| 2 GB | today's defaults | 20,000 | all landed in 102 and 133 s, 1.84 GB at most; killed after 10,196 lands in a third run |
+| 2 GB * | small, 64 MiB | 20,000 | all landed in 169 to 189 s (three runs, 1.15 GB at most) |
+| 2 GB * | small, 128 MiB | 20,000 | all landed in 108 to 126 s (six runs, 1.06 GB at most) |
+| 2 GB * | small, 256 MiB | 20,000 | all landed in 86 to 109 s (three runs, 1.14 GB at most) |
+| 2 GB * | small, 128 MiB, but uploads at their default | 20,000 | all landed in 97 to 99 s (three runs, 1.29 GB at most) |
+| 4 GB | defaults | 20,000 | all landed in 91 s, 2.0 GB at most (one run) |
 
-Without any history, 1 GB with the defaults landed 3,000 in about 8 s, and was
-killed in a crowd of 20,000 too, after 5,981 lands. None of these settings
-makes 1 GB safe for a store that keeps growing.
+**The derive cache decides how quick logs are.** On the same store, one
+reader after the five minutes of reads, on 1 GB and 2 GB alike. The first
+read of a log took up to 3.5 s with any size; these are the second and third:
+
+| `--derive-cache-bytes` | Most in use during the reads | Log of a file with 1,499 changes, `limit=1000` | The same, all of it | Log of a directory, `limit=1000` |
+|---|---|---|---|---|
+| 64 MiB | 540 to 612 MB | 1.2 to 1.6 s | 1.8 to 2.3 s | 0.12 to 0.35 s |
+| 128 MiB | 613 to 654 MB | 0.3 to 0.8 s | 1.7 to 2.7 s | 0.02 to 0.04 s |
+| 256 MiB | 749 to 775 MB | 0.02 to 0.04 s | 0.06 to 0.22 s | 0.02 to 0.04 s |
+| 516 MiB, all defaults, 2 GB only | 1,238 to 1,284 MB | 0.03 to 0.04 s | 0.04 to 0.05 s | 0.02 to 0.03 s |
+
+**So:**
+- 20,000 at once want 2 GB for a new store and 4 GB for one with a history.
+- On 1 GB with a history, set the small caches with 128 MiB. 256 MiB leaves
+  too little for a crowd, and with 64 MiB the log of a busy file takes over a
+  second each time.
+- On 2 GB with a history, set them with 256 MiB. A crowd of 20,000 then takes
+  longer than with the defaults, but leaves 0.9 GB to spare instead of 0.2.
+- None of these settings makes 1 GB safe for a store that keeps growing.
+
+If a larger crowd can reach a server of 1 GB without a history, lower
+`--max-connections`: with 3,495 it landed 20,000 in 54 to 66 s with 828 MB at
+most (four runs). It was not measured with a history. At 512 MB the cap alone
+did not help: 20,000 killed the server with 1,747, 2,600 and 3,495 (one run
+each, on a trial build). With smaller caches as well, one run landed them in
+147 s and another was killed.
+A cap has a price. Callers past it wait in the listen backlog, and those past
+the backlog get no answer to their connect
+([Connections](#connections)): in three of the four runs 855 to 2,753 tries to
+connect ended that way after 10 s. The agents there tried again; `leep` gives
+up. Health checks on the main port wait like everyone else: they went
+unanswered for up to 61 s, long enough for an orchestrator to restart the
+server in the middle of the crowd. Probe the metrics port of such a server
+([Probes](DEPLOY.md#probes)).
 
 Indexes do not shrink with a compaction or repack, which keep the same rows
 and objects. Only expiry and GC remove rows.
 
 On a host with many small repositories, one process each, size the caches
-to the repositories, not to the defaults: `--derive-cache-bytes 67108864`
+to the repositories, not to the defaults: `--derive-cache-bytes 134217728`
 and `--cache-bytes 33554432` and `--batch-frame-cache-bytes 16777216` bring
-the bounded parts to about 180 MB, and
-the ancestry and skiplist caches shrink with the first. Lower
+the bounded parts to about 250 MB, and
+the ancestry and skiplist caches shrink with the first. With 67108864
+(about 180 MB) every log of a file with 1,000 changes took over a second
+in a store of 300,000 changesets (above). Lower
 `--max-inflight-bytes` to what the host can spare for uploads.
 `leep_derive_cache_bytes` against `leep_derive_cache_limit_bytes` shows
 whether a smaller cache is full; a full cache is not a leak.
@@ -2744,6 +2811,21 @@ in use over 32 arenas. To choose another limit, set `MALLOC_ARENA_MAX` in
 the server's environment (for example `8`, or `1`); when it is set the
 server leaves it alone. Other allocators (musl, macOS, Windows) are
 unaffected.
+
+The server builds its async runtime before any other thread allocates, and
+waits up to 1 s for the runtime's workers to start before it goes on. In
+glibc a thread keeps the arena it got at its first allocation, the first one
+whose lock it finds free. While the thread that built the runtime was still
+allocating, two workers could take the same arena and then wait on one lock
+until the server stopped: on 2 CPUs, 10 of 40 starts served pages at about
+half speed. In 20 starts each, run in turns, 3 were slow without the wait and
+none with it (one tree of 200,000 paths, paged 10,000 at a time by 16
+clients). With more workers than arenas the
+workers still share; with `MALLOC_ARENA_MAX` set to the server's CPUs each
+has its own. On 4 CPUs four arenas served 232 pages a second with the wait
+and 168 without it (10 runs each), against 112 with two arenas, at the
+memory cost given under "When to set 8". If a worker has not started within
+1 s, the server goes on without it. The wait runs only with glibc.
 
 **When to set 8.** With two arenas the threads of a server with more than two
 CPUs wait for each other whenever they allocate, which shows when many agents
@@ -3232,7 +3314,7 @@ head is a few reads instead of a walk and a diff per change since the last
 one. It reads the path-history index only where it is already derived,
 never derives, works at most 200 ms a pass, and takes a `blame` read
 permit for each pass with work (none free: it waits,
-`leep_warm_blame_shed_total`). It writes one `blame-v2` row per land per
+`leep_warm_blame_shed_total`). It writes one `blame-v3` row per land per
 tracked file the land wrote, about the size of the file. Set
 `--warm-blame-paths 0` to turn it off; blames then behave as before.
 
@@ -3636,7 +3718,7 @@ condemns, waits `--fence` and collects.
 
   Never deleted: ref log entries, signatures, reviews, mirror maps, and
   content-keyed index rows. `blame` rows of deleted changesets leak; each
-  collect prints an estimate, and `repair drop --kind blame-v2` clears them.
+  collect prints an estimate, and `repair drop --kind blame-v3` clears them.
 - **Tree nodes and contents** of deleted changesets are freed by blob GC.
   - `gc --full` frees all of them. It needs `--backups DIR` (it derives
     the fence from your sealed backups: three times the longest of the
@@ -4213,6 +4295,13 @@ and prints: `blame rows recomputed: N of M (offset X, G gone meanwhile)`, and
 `--blame-offset X` repeats a run's choice, and `--blame-recompute all`
 recomputes every row, at the cost above. A row a repair or gc dropped before
 its turn is counted as gone (`blame_rows_vanished`), not as recomputed.
+A blame with more merges and renames to follow than one request walks below
+(1,024) is recomputed in rounds, each going on above what the last one left,
+as a server finishes such a blame over several requests, so a sound row is
+compared with a finished blame. A row whose rounds the budget stops first,
+or that stops going further, is not checked: it counts as `unverifiable`
+and a note says `was not checked`, never that it differs. The rounds keep
+the blames of the walks they finished in memory until the row is done.
 
 `--full` reads every blame row and checks those keyed by a ref tip and the
 path they name. The others are counted, not checked (`blame rows of no ref
@@ -4289,7 +4378,7 @@ leep-server repair rederive --kind skiplist               # also checks generati
 leep-server repair rederive --kind root_tree --ref main   # only the history of one ref
 leep-server repair rederive --kind all                    # every kind that can be recomputed
 leep-server repair rederive --kind history-tree-v4 --missing --jobs 16   # build an index after an import; resumable
-leep-server repair drop --kind blame-v2 blob-trigrams-v2  # delete rows; they derive again when asked for
+leep-server repair drop --kind blame-v3 blob-trigrams-v2  # delete rows; they derive again when asked for
 leep-server repair drop --kind history-tree-v4 --dry-run  # also removes history-node-v4; counts only
 leep-server repair rebased-origin --dry-run               # rebased-origin rows that do not decode; exit 1 if any
 ```
@@ -4357,7 +4446,7 @@ long history the first query derives the whole history. Warm them with
 drops `history-node-v4`, because only it refers to those rows. `drop` also
 accepts the retired `history-tree-v1`, `history-tree-v2` and `history-tree-v3`
 (with `history-node-v1`, `history-node-v2` and `history-node-v3`), the
-retired blame cache `blame`, the retired directory filters
+retired blame caches `blame` and `blame-v2`, the retired directory filters
 `tree-trigrams-v1`, which current servers no longer use, and the retired
 blob rows `blob-trigrams-v1`, which current servers read only for a blob
 without a `blob-trigrams-v2` row; see [Upgrading](#upgrading). Dropping
@@ -4371,7 +4460,7 @@ them), `review-by-changeset-complete-v1` (`index-reviews --undo` removes it), `r
 on it), `blob-claim-v1`, `blob-condemned-v1`, `blob-rescue-v1`, `blob-doom-v1`, `blob-doom-seen-v1`, `gc-mark-v1`,
 `gc-mark-segments-v1` (the GC fence and marks, ADR 0012, 0033, 0103), `derived-segments-v1` (ADR 0104; drop `skiplist` or `history-tree-v4` instead), `history-node-v4` (or `-v3`, `-v2`, `-v1`) and
 `tree-trigrams-keyframe-v2` on their own, and the ref log. The full table
-with reasons is in ADR 0025. `blame-v2` can be dropped but not rederived: its rows
+with reasons is in ADR 0025. `blame-v3` can be dropped but not rederived: its rows
 are keyed by a hash of (changeset, path) and cannot be listed.
 `review-by-changeset-v1` can be dropped too: its marker
 `review-by-changeset-complete-v1` goes first, lands then look every reviewer

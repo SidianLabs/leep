@@ -2708,7 +2708,8 @@ fn a_land_not_admitted_is_a_retryable_tool_error_and_resends_under_its_id() {
 
 /// Two agents' sessions (ADR 0095): one declared, one inferred from its
 /// commit; each sees the other with `leep_who`, other agents' titles stay
-/// in the fenced untrusted block, and a landed commit ends its session.
+/// in the fenced untrusted block, and a commit landed on main ends its
+/// session.
 #[test]
 fn sessions_show_who_works_where() {
     let url = start_server();
@@ -4367,7 +4368,11 @@ fn notes_anchor_where_the_agent_last_landed() {
     );
     let landed = data(&r)["landed"].as_str().unwrap().to_string();
 
-    let other = Server::new(config(&url));
+    // Another agent: its own session, since a land on a review ref keeps
+    // this one's, target ref and all (ADR 0095).
+    let mut c = config(&url);
+    c.agent_session = Some("sess-other".into());
+    let other = Server::new(c);
     let r = call(
         &other,
         "leep_note_add",

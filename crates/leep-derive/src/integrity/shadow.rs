@@ -26,6 +26,9 @@ fn read_only() -> Error {
 pub(crate) struct ShadowMeta {
     inner: Arc<dyn MetaStore>,
     over: Mutex<HashMap<(String, Hash), Bytes>>,
+    /// A kind whose rows are read by key only from what was written here,
+    /// never from `inner`.
+    own: Option<&'static str>,
 }
 
 impl ShadowMeta {
@@ -33,7 +36,29 @@ impl ShadowMeta {
         Arc::new(ShadowMeta {
             inner,
             over: Mutex::default(),
+            own: None,
         })
+    }
+
+    /// A shadow whose rows of `kind` are only those written to it: a
+    /// derivation through it starts from none of the store's, and can still
+    /// go on from what it wrote itself.
+    pub fn owning(inner: Arc<dyn MetaStore>, kind: &'static str) -> Arc<Self> {
+        Arc::new(ShadowMeta {
+            inner,
+            over: Mutex::default(),
+            own: Some(kind),
+        })
+    }
+
+    /// Forget every row written or set here.
+    pub fn clear(&self) {
+        self.over.lock().unwrap().clear();
+    }
+
+    /// How many rows were written or set here.
+    pub fn rows(&self) -> usize {
+        self.over.lock().unwrap().len()
     }
 
     /// Make reads of `(kind, key)` return `value` from now on.
@@ -47,6 +72,13 @@ impl ShadowMeta {
     /// The overriding row of each key, and the keys without one.
     fn overrides(&self, kind: &str, keys: &[Hash]) -> (Vec<Option<Bytes>>, Vec<Hash>) {
         let over = self.over.lock().unwrap();
+        if self.own == Some(kind) {
+            let rows = keys
+                .iter()
+                .map(|key| over.get(&(kind.to_string(), *key)).cloned())
+                .collect();
+            return (rows, Vec::new());
+        }
         if over.is_empty() {
             return (vec![None; keys.len()], keys.to_vec());
         }
@@ -162,6 +194,9 @@ impl MetaStore for ShadowMeta {
     async fn get_derived(&self, kind: &str, key: &Hash) -> Result<Option<Bytes>> {
         if let Some(v) = self.over.lock().unwrap().get(&(kind.to_string(), *key)) {
             return Ok(Some(v.clone()));
+        }
+        if self.own == Some(kind) {
+            return Ok(None);
         }
         self.inner.get_derived(kind, key).await
     }

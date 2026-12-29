@@ -295,7 +295,7 @@ impl Repo {
     /// An explicit `at` is the only revision tried. Otherwise the first of
     /// `candidates` (the writer's working-copy base and ref, ADR 0115), the
     /// session's target ref and the default ref that holds `path` wins: a
-    /// note written after a land, which ends the session, then still
+    /// note written after a land that ended the session then still
     /// anchors on the author's ref, and a file that exists only there is
     /// not refused. A candidate that names nothing is skipped. The refusal
     /// names the revisions tried, never the path (another agent's words).

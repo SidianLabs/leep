@@ -2738,9 +2738,16 @@ impl Verifier<'_> {
     /// or from the run's offset for the budget's time, at least one. Blame
     /// diffs under a time limit, so a recomputation of a huge file may
     /// legitimately credit lines differently: a difference is a note, not
-    /// a problem.
+    /// a problem. Each is recomputed to its end, as a server finishes a
+    /// blame past its walk limit over several requests; one the budget
+    /// stops first is not checked.
     async fn recompute_blame(&mut self) -> Result<()> {
         let todo = std::mem::take(&mut self.blame_todo);
+        // Blames of its own only: it must not start from the rows it checks.
+        let own = ShadowMeta::owning(self.shadow_meta.clone(), BLAME_KIND);
+        let blamer = Repo::new(self.shadow_blobs.clone(), own.clone())
+            .with_cache_budget(self.repo.cache_budget)
+            .without_root_cache();
         let offset = self.opts.blame_offset.unwrap_or_else(|| {
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -2767,16 +2774,24 @@ impl Verifier<'_> {
                 continue;
             };
             self.stats.blame_rows_recomputed += 1;
-            match self.shadow.blame_walk(*tip, path, false, false).await {
-                Ok((fresh, _)) => {
+            let fresh = self.blame_to_its_end(&blamer, &own, *tip, path, t0).await;
+            own.clear();
+            match fresh {
+                Ok(Ok(fresh)) => {
                     let fresh = postcard::to_stdvec(&fresh)?;
                     if fresh != stored.as_ref() {
                         self.notes.push(format!(
                             "blame row for {path} at {tip} differs from a recomputation but is \
                              consistent with the file; blame diffs are time-limited, and \
-                             `repair drop --kind blame-v2` refreshes the cache"
+                             `repair drop --kind blame-v3` refreshes the cache"
                         ));
                     }
+                }
+                Ok(Err(why)) => {
+                    self.kstats(BLAME_KIND).unverifiable += 1;
+                    self.notes.push(format!(
+                        "blame row for {path} at {tip} was not checked: its recomputation {why}"
+                    ));
                 }
                 Err(e) if recoverable(&e) => self.kstats(BLAME_KIND).unverifiable += 1,
                 Err(e) => return Err(e),
@@ -2810,6 +2825,38 @@ impl Verifier<'_> {
                 .insert(0, format!("blame rows recomputed: {done} of {of}{gone}"));
         }
         Ok(())
+    }
+
+    /// The blame of `path` at `tip` as a server ends up caching it: past
+    /// [`crate::blame_follow::FOLLOW_WALKS`] walks one run leaves the oldest
+    /// part of the graph in `own`, and the next goes on above it, as a
+    /// second request does. Within the budget, from `t0`; why it stopped
+    /// short otherwise.
+    async fn blame_to_its_end(
+        &self,
+        blamer: &Repo,
+        own: &ShadowMeta,
+        tip: ChangesetId,
+        path: &RepoPath,
+        t0: Instant,
+    ) -> Result<std::result::Result<crate::blame::CachedBlame, &'static str>> {
+        loop {
+            let before = own.rows();
+            let run = blamer
+                .blame_run(tip, path, None, true, crate::blame_follow::FOLLOW_WALKS)
+                .await?;
+            if run.complete {
+                return Ok(Ok(run.blame));
+            }
+            if own.rows() == before {
+                return Ok(Err("stopped where another run would not go further"));
+            }
+            if let BlameRecompute::Budget(budget) = self.opts.blame_recompute {
+                if t0.elapsed() >= budget {
+                    return Ok(Err("did not finish within the budget"));
+                }
+            }
+        }
     }
 
     // --- ref log ------------------------------------------------------------

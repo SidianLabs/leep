@@ -46,6 +46,9 @@ impl CoordStore for Dropped {
     async fn end_session(&self, _: u64, _: &SessionEnd) -> Result<bool> {
         Err(gone())
     }
+    async fn move_session_head(&self, _: u64, _: ChangesetId, _: ChangesetId) -> Result<bool> {
+        Err(gone())
+    }
     async fn beat_sessions(&self, _: &[Beat]) -> Result<u64> {
         Err(gone())
     }
