@@ -144,7 +144,9 @@ pub fn run(ctx: &mut Ctx, args: &AmendArgs) -> Result<i32> {
     ctx.wc.state.conflicts.clear();
     ctx.wc.state.unresolved.clear();
     ctx.wc.state.base = Some(id);
-    ctx.wc.save_state()?;
+    ctx.wc
+        .save_state()
+        .map_err(|e| super::commit::not_recorded(e, id, "amended"))?;
 
     if ctx.json {
         print_json(&serde_json::json!({

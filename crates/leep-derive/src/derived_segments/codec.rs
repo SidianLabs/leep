@@ -1098,6 +1098,18 @@ impl ColumnIndex {
         self.present[o as usize / 8] & (1 << (o % 8)) != 0
     }
 
+    /// Every present ordinal, ascending.
+    fn ordinals(&self) -> impl Iterator<Item = u32> + '_ {
+        self.present.iter().zip(0u32..).flat_map(|(bits, i)| {
+            let mut bits = *bits;
+            std::iter::from_fn(move || {
+                let o = (bits != 0).then(|| i * 8 + bits.trailing_zeros())?;
+                bits &= bits - 1;
+                Some(o)
+            })
+        })
+    }
+
     /// Present ordinals in `from..to`, by popcount: a block can hold
     /// thousands of ordinals and this runs on every lookup.
     fn count(&self, from: u32, to: u32) -> usize {
@@ -1374,6 +1386,28 @@ impl SegmentIndex {
     /// The key at ordinal `o`.
     fn key_of(&self, o: u32) -> Hash {
         self.keys[self.key_at[o as usize] as usize]
+    }
+
+    /// Every value it holds, as key and column, in the order
+    /// [`read_all_sized`] reads them: by column, then by ordinal. Columns
+    /// this binary does not know are left out.
+    pub(crate) fn stored(&self) -> impl Iterator<Item = (Hash, u8)> + '_ {
+        self.stored_columns()
+            .flat_map(|(col, _, keys)| keys.map(move |k| (k, col)))
+    }
+
+    /// The same a column at a time: its id, how many values it has, and
+    /// their keys.
+    pub(crate) fn stored_columns(
+        &self,
+    ) -> impl Iterator<Item = (u8, usize, impl Iterator<Item = Hash> + '_)> + '_ {
+        self.columns
+            .iter()
+            .filter(|c| known_column(self.family, c.id))
+            .map(move |c| {
+                let n = c.present.iter().map(|b| b.count_ones() as usize).sum();
+                (c.id, n, c.ordinals().map(|o| self.key_of(o)))
+            })
     }
 
     /// Rows block `block` of column `ci` holds.
