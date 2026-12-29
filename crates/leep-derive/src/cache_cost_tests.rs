@@ -126,6 +126,24 @@ fn history_node(i: u32, entries: u32) -> HistoryNode {
     }
 }
 
+fn changeset(i: u32, files: u32) -> Changeset {
+    let cs = Changeset {
+        parents: vec![ChangesetId(Hash([1; 32]))],
+        author: format!("agent-{i}"),
+        timestamp: 1,
+        message: format!("change {i}, with a line that says why"),
+        changes: (0..files)
+            .map(|f| {
+                let path = RepoPath::new(format!("src/m{f}/file_{i}.rs")).unwrap();
+                (path, FileChange::Delete)
+            })
+            .collect(),
+        extra: BTreeMap::from([("agent.model".into(), "m1".into())]),
+    };
+    // Decoded, as the stores answer them.
+    Changeset::decode(&cs.encode()).unwrap()
+}
+
 /// Small values of each cached type, the case the old charges missed most.
 #[test]
 fn a_cache_of_small_values_holds_about_its_charge() {
@@ -136,6 +154,8 @@ fn a_cache_of_small_values_holds_about_its_charge() {
         fill("u8 (the slot alone)", |_| 0u8),
         fill("tree node of 1 entry", |i| tree_node(i, 1)),
         fill("tree node of 3 entries", |i| tree_node(i, 3)),
+        fill("changeset of 3 files", |i| changeset(i, 3)),
+        fill("changeset of 40 files", |i| changeset(i, 40)),
         fill("tree view of 2 entries", |i| {
             TreeView::parse(Bytes::from(tree_node(i, 2).encode())).unwrap()
         }),

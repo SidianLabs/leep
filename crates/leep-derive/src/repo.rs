@@ -219,6 +219,9 @@ pub struct Repo {
     pub(crate) blame_replay: crate::blame_follow::ReplayLimits,
     /// The largest version of a file a blame compares (ADR 0065).
     pub(crate) blame_limits: crate::blame::BlameLimits,
+    /// Path logs, blames and searches running now, shared by clones: a path
+    /// log reads ahead only while they are few.
+    pub(crate) read_load: Arc<crate::read_load::ReadLoad>,
     /// What blame replays may reserve at once; `None`: no budget.
     pub(crate) blame_memory: Option<Arc<crate::blame_flight::BlameMemory>>,
     /// How this handle's replay waits for memory: set on the handle a
@@ -904,6 +907,7 @@ impl Repo {
             blame_checkpoint_every: crate::blame::CHECKPOINT_EVERY,
             blame_replay: Default::default(),
             blame_limits: Default::default(),
+            read_load: Arc::default(),
             blame_memory: None,
             blame_wait: None,
             blame_tracker: Arc::default(),

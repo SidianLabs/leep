@@ -315,6 +315,13 @@ pub struct SegmentView {
     refresh: Duration,
 }
 
+/// The segment and block the last row of a batch was read from.
+#[derive(Default)]
+struct Held {
+    data: Option<(Hash, Arc<SegmentData>)>,
+    block: Option<(Hash, Arc<Block>)>,
+}
+
 impl SegmentView {
     fn new(blobs: Arc<dyn BlobStore>, family: u8, caches: SharedCaches) -> Self {
         SegmentView {
@@ -560,20 +567,47 @@ impl SegmentView {
 
     /// `key`'s value of `col` from the newest live segment holding it.
     pub async fn lookup(&self, key: &Hash, col: u8) -> Result<Found> {
+        self.lookup_next(key, col, &mut Held::default()).await
+    }
+
+    /// [`SegmentView::lookup`] of one row of a batch, which may still hold
+    /// what it reads and keeps it for the next.
+    async fn lookup_next(&self, key: &Hash, col: u8, held: &mut Held) -> Result<Found> {
         let Some((live, loc)) = self.find(key, col) else {
             return Ok(Found::No);
         };
-        self.read_at(&live, loc, col).await
+        self.read_at(&live, loc, col, held).await
+    }
+
+    /// The positions of the `keys` without a row, those of one segment and
+    /// block next to each other: a batch of rows from all over a history
+    /// then reads each blob and decompresses each block once, though the
+    /// caches may have no room for one (see [`Held`]).
+    fn in_stored_order(&self, keys: &[Hash], rows: &[Option<Bytes>], col: u8) -> Vec<usize> {
+        let mut missing: Vec<usize> = (0..keys.len()).filter(|&i| rows[i].is_none()).collect();
+        if missing.len() > 1 {
+            missing.sort_by_cached_key(|&i| {
+                self.find(&keys[i], col)
+                    .map(|(live, loc)| (live.r.index, loc.col, loc.block))
+            });
+        }
+        missing
     }
 
     /// The value at `loc` of segment `live`.
-    pub async fn read_at(&self, live: &Live, loc: Loc, col: u8) -> Result<Found> {
-        let Some(data) = self.data(live).await? else {
-            return Ok(Found::Gone(live.r.index));
+    async fn read_at(&self, live: &Live, loc: Loc, col: u8, held: &mut Held) -> Result<Found> {
+        let data = match held.data.take().filter(|(h, _)| *h == live.r.data) {
+            Some((_, d)) => d,
+            None => match self.data(live).await? {
+                Some(d) => d,
+                None => return Ok(Found::Gone(live.r.index)),
+            },
         };
+        held.data = Some((live.r.data, data.clone()));
         let caches = self.caches();
         let bkey = block_key(&live.r.data, loc.col, loc.block);
-        let block = match caches.blocks.get(&bkey) {
+        let kept = held.block.take().filter(|(h, _)| *h == bkey);
+        let block = match kept.map(|(_, b)| b).or_else(|| caches.blocks.get(&bkey)) {
             Some(b) => b,
             None => match codec::read_block(&live.idx, &data, loc.col, loc.block) {
                 Ok(b) => {
@@ -587,6 +621,7 @@ impl SegmentView {
                 }
             },
         };
+        held.block = Some((bkey, block.clone()));
         let value = block
             .row(loc.rank)
             .ok_or_else(|| Error::Encoding("derived segment: block short".into()))
@@ -893,12 +928,10 @@ impl SegmentedMeta {
         let mut retried = false;
         loop {
             let mut gone = false;
-            for (k, row) in keys.iter().zip(rows.iter_mut()) {
-                if row.is_some() {
-                    continue;
-                }
-                match view.lookup(k, col).await? {
-                    Found::Yes(v) => *row = Some(v),
+            let mut held = Held::default();
+            for i in view.in_stored_order(keys, rows, col) {
+                match view.lookup_next(&keys[i], col, &mut held).await? {
+                    Found::Yes(v) => rows[i] = Some(v),
                     Found::No => {}
                     Found::Gone(index) => {
                         gone = true;

@@ -14,7 +14,7 @@ use std::mem::size_of;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use leep_core::{TreeEntry, TreeNode};
+use leep_core::{Changeset, FileChange, RepoPath, TreeEntry, TreeNode};
 
 use crate::derived::{HistoryEntry, HistoryNode, NodeRef, SplitChange, StoredHistoryNode};
 
@@ -95,6 +95,28 @@ impl HeapSize for TreeNode {
     fn heap_bytes(&self) -> usize {
         btree_nodes::<String, TreeEntry>(self.entries.len())
             + self.entries.keys().map(|k| string(k)).sum::<usize>()
+    }
+}
+
+/// Not cached itself: a path log holds changesets it read ahead
+/// (`path_ahead.rs`).
+impl HeapSize for Changeset {
+    fn heap_bytes(&self) -> usize {
+        heap_of::<leep_core::ChangesetId>(self.parents.len())
+            + string(&self.author)
+            + string(&self.message)
+            + btree_nodes::<RepoPath, FileChange>(self.changes.len())
+            + self
+                .changes
+                .keys()
+                .map(|p| string(p.as_str()))
+                .sum::<usize>()
+            + btree_nodes::<String, String>(self.extra.len())
+            + self
+                .extra
+                .iter()
+                .map(|(k, v)| string(k) + string(v))
+                .sum::<usize>()
     }
 }
 

@@ -20,6 +20,7 @@ use crate::derived::{
     StoredHistoryNode, HISTORY_NODE_KIND as NODE_KIND,
 };
 use crate::history::LogFilter;
+use crate::path_ahead::{Ahead, Steps, MIN_WAITS, SINGLE_STEPS};
 use crate::Repo;
 
 /// Newest-first walk over the changesets that changed one path. Each yielded
@@ -31,6 +32,37 @@ struct PathWalk {
     heap: BinaryHeap<(u64, ChangesetId)>,
     /// Changesets without a row found to have changed the path.
     known: HashSet<ChangesetId>,
+    /// Steps read ahead (see `path_ahead.rs`), by the changeset they go on
+    /// below.
+    ahead: Steps,
+    /// The changeset the walk starts at.
+    tip: ChangesetId,
+    /// Changesets yielded.
+    walked: usize,
+    /// The generation the walk stood at when it last looked ahead, and
+    /// `walked` then: how often the path changes is judged by what was walked
+    /// since, as a file quiet for years may have been busy before.
+    looked: (u64, usize),
+    /// Steps to read one by one before looking ahead, and the round trips
+    /// waited for in them.
+    single: usize,
+    waited: u64,
+    /// Whether the last step was a prepared one.
+    prepared_last: bool,
+    /// Steps read ahead, those prepared a second time included.
+    #[cfg(test)]
+    prepared: usize,
+}
+
+/// One changeset a [`PathWalk`] yields.
+struct Walked {
+    generation: u64,
+    id: ChangesetId,
+    /// Whether the filter lets it through.
+    matches: bool,
+    /// The changeset, if the walk needed it and it matches; otherwise the
+    /// caller reads it with the others it yields in one batch.
+    cs: Option<Changeset>,
 }
 
 impl PathWalk {
@@ -40,6 +72,15 @@ impl PathWalk {
             seen: HashSet::new(),
             heap: BinaryHeap::new(),
             known: HashSet::new(),
+            ahead: Steps::default(),
+            tip,
+            walked: 0,
+            looked: (0, 0),
+            single: SINGLE_STEPS,
+            waited: 0,
+            prepared_last: false,
+            #[cfg(test)]
+            prepared: 0,
         };
         match &from.seeds {
             // A page's queue: changesets that changed the path, as queued.
@@ -87,26 +128,97 @@ impl PathWalk {
         Ok(())
     }
 
+    /// Read ahead for a walk that has no step prepared for the changeset it
+    /// yields next, if it still wants `want` changesets that changed the path.
+    async fn read_ahead(&mut self, repo: &Repo, want: usize, filter: &LogFilter) {
+        let Some(&(at, next)) = self.heap.peek() else {
+            return;
+        };
+        if self.single > 0 || self.ahead.contains_key(&next) {
+            return;
+        }
+        let window = self.walked - self.looked.1;
+        if window < SINGLE_STEPS {
+            // Reading ahead gave little: go on alone for a while.
+            self.single = SINGLE_STEPS;
+            return;
+        }
+        let per_change = self.looked.0.saturating_sub(at) as f64 / window as f64;
+        self.looked = (at, self.walked);
+        let steps = if self.waited < MIN_WAITS || !repo.read_load.spare() {
+            // The rows are cached, or no processor is free: going on alone is
+            // quicker, or as quick for less.
+            Steps::default()
+        } else {
+            let steps = repo.path_steps_ahead(Ahead {
+                path: &self.path,
+                tip: self.tip,
+                queue: self.heap.iter().copied().collect(),
+                per_change,
+                window,
+                want,
+                // A gap between prepared steps is short, as a rule; one that
+                // took the walk some steps alone is not.
+                ready: match self.prepared_last {
+                    true => self.ahead.len(),
+                    false => 0,
+                },
+                filter,
+                held: &self.ahead,
+            });
+            // On the heap, and only when it happens: a context pack asks for a
+            // log many calls deep, and each of them would hold all of it.
+            let (steps, waited) = crate::read_stats::rounds_of(Box::pin(steps)).await;
+            self.waited = waited;
+            steps
+        };
+        if steps.len() < SINGLE_STEPS || self.waited < MIN_WAITS {
+            (self.single, self.waited) = (SINGLE_STEPS, 0);
+        }
+        #[cfg(test)]
+        {
+            self.prepared += steps.len();
+        }
+        self.ahead.extend(steps);
+    }
+
     /// The next changeset that changed the path. One without a row is
     /// examined (changed relative to its first parent at the path, as in
     /// `log_scan`) and its parents queued either way, so the walk yields
     /// what the indexed walk yields, in the same order.
     ///
-    /// The changeset itself is read only if `body` asks for it, the walk
-    /// needs it, or its parents are not cached; otherwise it is `None`, for
-    /// the caller to read with the others it yields in one batch. A path's
-    /// history is a chain of index lookups, each at the previous change's
-    /// parents, so reading every changeset on the way made one round trip
-    /// per entry that nothing could overlap.
-    async fn next(
-        &mut self,
-        repo: &Repo,
-        body: bool,
-    ) -> Result<Option<(u64, ChangesetId, Option<Changeset>)>> {
+    /// The changeset itself is read only if `filter` tests it, the walk
+    /// needs it, or its parents are not cached. A path's history is a chain
+    /// of index lookups, each at the previous change's parents, so reading
+    /// every changeset on the way made one round trip per entry that nothing
+    /// could overlap.
+    async fn next(&mut self, repo: &Repo, filter: &LogFilter) -> Result<Option<Walked>> {
+        // A filter tests each changeset, so it reads them on the way.
+        let body = !filter.is_empty();
         loop {
             let Some((generation, cid)) = self.heap.pop() else {
                 return Ok(None);
             };
+            if self.walked == 0 {
+                self.looked = (generation, 0);
+            }
+            self.walked += 1;
+            let step = self.ahead.remove(&cid);
+            self.prepared_last = step.is_some();
+            if let Some(step) = step {
+                for (g, c) in step.below {
+                    if self.seen.insert(c) {
+                        self.heap.push((g, c));
+                    }
+                }
+                return Ok(Some(Walked {
+                    generation,
+                    id: cid,
+                    matches: step.matches,
+                    cs: step.cs,
+                }));
+            }
+            self.single = self.single.saturating_sub(1);
             let unindexed = repo.unindexed(cid);
             let cached = repo.cached_parents(cid);
             let cs = match cached {
@@ -131,7 +243,13 @@ impl PathWalk {
                     continue;
                 }
             }
-            return Ok(Some((generation, cid, cs)));
+            let matches = cs.as_ref().is_none_or(|cs| filter.matches(cs));
+            return Ok(Some(Walked {
+                generation,
+                id: cid,
+                matches,
+                cs: cs.filter(|_| matches),
+            }));
         }
     }
 
@@ -546,7 +664,8 @@ impl Repo {
         let part = match self.history_parts.get(&key) {
             Some(p) => p,
             None => {
-                let Some(bytes) = self.meta().get_derived(kind, &key).await? else {
+                let read = self.meta().get_derived(kind, &key);
+                let Some(bytes) = crate::read_stats::round(1, read).await? else {
                     // A bounded query (ADR 0058) whose rows were dropped
                     // under it answers that the index is behind, as when a
                     // row it looks up first is gone.
@@ -1532,18 +1651,23 @@ impl Repo {
         filter: &LogFilter,
         from: &LogFrom,
     ) -> Result<LogPageRaw> {
+        let _running = self.read_load.enter();
         let mut found = Vec::new();
         let mut walk = PathWalk::start(self, id, path, from).await?;
-        // A filter tests each changeset, so it reads them on the way.
-        let body = !filter.is_empty();
         while found.len() < limit {
-            let Some((generation, cid, cs)) = walk.next(self, body).await? else {
+            // As many changesets as the filter has let one through for so
+            // far, for each still wanted.
+            let per_match = walk.walked / found.len().max(1);
+            let want = (limit - found.len()).saturating_mul(per_match.max(1));
+            walk.read_ahead(self, want, filter).await;
+            let (next, waited) = crate::read_stats::rounds_of(walk.next(self, filter)).await;
+            walk.waited += waited;
+            let Some(w) = next? else {
                 break;
             };
-            if !from.admits(generation, cid) || cs.as_ref().is_some_and(|cs| !filter.matches(cs)) {
-                continue;
+            if w.matches && from.admits(w.generation, w.id) {
+                found.push((w.generation, w.id, w.cs));
             }
-            found.push((generation, cid, cs));
         }
         walk.settle(self).await?;
         let ids: Vec<ChangesetId> = found.iter().map(|f| f.1).collect();
@@ -1652,6 +1776,7 @@ impl Repo {
         filter: &LogFilter,
         from: &LogFrom,
     ) -> Result<LogPageRaw> {
+        let _running = self.read_load.enter();
         let path = path.trim_matches('/');
         RepoPath::new(path)?;
         let at_tip = Repo::under(
@@ -1776,5 +1901,164 @@ impl Repo {
         let mut ids = newest.into_iter().map(|(_, c)| c);
         let first = ids.next().ok_or_else(missing)?;
         Ok((self.info(first).await?, ids.collect()))
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod read_ahead_tests {
+    use std::collections::BTreeMap;
+
+    use leep_core::memory::{MemoryBlobStore, MemoryMetaStore};
+    use leep_core::FileKind;
+
+    use super::*;
+    use crate::path_ahead::{MAX_HELD, MAX_HELD_BYTES};
+    use crate::read_load::ReadLoad;
+
+    /// What a walk of a whole path did.
+    #[derive(Debug, Default)]
+    pub(crate) struct Walk {
+        pub(crate) yielded: usize,
+        /// Steps read ahead, and the most held at once with the bytes of
+        /// their changesets.
+        pub(crate) prepared: usize,
+        held: usize,
+        held_bytes: usize,
+    }
+
+    /// Walk all of `path`, as `log_indexed_from` does.
+    pub(crate) async fn walk_all(
+        r: &Repo,
+        tip: ChangesetId,
+        path: &str,
+        filter: &LogFilter,
+    ) -> Walk {
+        let mut walk = PathWalk::start(r, tip, path, &LogFrom::tip())
+            .await
+            .unwrap();
+        let mut out = Walk::default();
+        loop {
+            let before = walk.ahead.len();
+            walk.read_ahead(r, usize::MAX, filter).await;
+            if walk.ahead.len() > before {
+                out.held = out.held.max(walk.ahead.len());
+                let bodies = walk.ahead.values().filter_map(|s| s.cs.as_ref());
+                assert!(bodies.clone().all(|cs| filter.matches(cs)));
+                let bytes = bodies.map(crate::cache_cost::HeapSize::heap_bytes).sum();
+                out.held_bytes = out.held_bytes.max(bytes);
+                assert!(out.held <= MAX_HELD && bytes <= MAX_HELD_BYTES, "{out:?}");
+            }
+            let (next, waited) = crate::read_stats::rounds_of(walk.next(r, filter)).await;
+            walk.waited += waited;
+            match next.unwrap() {
+                Some(_) => out.yielded += 1,
+                None => {
+                    out.prepared = walk.prepared;
+                    return out;
+                }
+            }
+        }
+    }
+
+    /// `n` changesets in a line that change `f`, each saying `message`.
+    async fn line(r: &Repo, n: usize, message: &str) -> ChangesetId {
+        let mut tip = None;
+        for i in 0..n {
+            let data = format!("{i}");
+            let content = r.blobs().put(Bytes::from(data.clone())).await.unwrap();
+            let change = FileChange::Modify {
+                content,
+                kind: FileKind::Regular,
+                size: data.len() as u64,
+            };
+            let cs = Changeset {
+                parents: tip.into_iter().collect(),
+                author: ["ann", "ann", "bob"][i % 3].into(),
+                timestamp: i as i64,
+                message: message.into(),
+                changes: BTreeMap::from([(RepoPath::new("f").unwrap(), change)]),
+                extra: BTreeMap::new(),
+            };
+            tip = Some(r.create_changeset(cs).await.unwrap());
+        }
+        // Derives the index, so that a cold handle only reads it.
+        r.log(tip.unwrap(), Some("f"), 1).await.unwrap();
+        tip.unwrap()
+    }
+
+    /// A walk reads ahead where its steps wait for reads, and goes on alone
+    /// where the rows are cached: reading ahead then only adds work.
+    #[tokio::test]
+    async fn a_walk_of_cached_rows_does_not_read_ahead() {
+        let meta: Arc<dyn MetaStore> = Arc::new(MemoryMetaStore::new());
+        let r = Repo::new(Arc::new(MemoryBlobStore::new()), meta);
+        let tip = line(&r, 200, "c").await;
+        let cold = Repo::new(r.blobs().clone(), r.meta().clone());
+        let first = walk_all(&cold, tip, "f", &LogFilter::default()).await;
+        assert_eq!(first.yielded, 200);
+        assert!(first.prepared > 150, "{first:?}");
+        let again = walk_all(&cold, tip, "f", &LogFilter::default()).await;
+        assert_eq!((again.yielded, again.prepared), (200, 0));
+    }
+
+    /// Where other reads take the processors a log reads as it would alone,
+    /// and it reads ahead again once they are done.
+    #[tokio::test]
+    async fn a_walk_beside_many_reads_does_not_read_ahead() {
+        let meta: Arc<dyn MetaStore> = Arc::new(MemoryMetaStore::new());
+        let r = Repo::new(Arc::new(MemoryBlobStore::new()), meta);
+        let tip = line(&r, 200, "c").await;
+        let load = Arc::new(ReadLoad::with_most(2));
+        let cold = || {
+            let mut cold = Repo::new(r.blobs().clone(), r.meta().clone());
+            cold.read_load = load.clone();
+            cold
+        };
+        let mut others: Vec<_> = (0..3).map(|_| load.enter()).collect();
+        let full = walk_all(&cold(), tip, "f", &LogFilter::default()).await;
+        assert_eq!((full.yielded, full.prepared), (200, 0));
+        others.pop();
+        let spare = walk_all(&cold(), tip, "f", &LogFilter::default()).await;
+        assert_eq!(spare.yielded, 200);
+        assert!(spare.prepared > 150, "{spare:?}");
+    }
+
+    /// A log is asked for deep inside other requests, a context pack's above
+    /// all, and every call between holds the whole future on the stack: one
+    /// with the read ahead in it ran out of a worker's 2 MiB in a debug build.
+    #[test]
+    fn a_logs_future_does_not_hold_the_read_ahead() {
+        let r = Repo::new(
+            Arc::new(MemoryBlobStore::new()),
+            Arc::new(MemoryMetaStore::new()),
+        );
+        let filter = LogFilter::default();
+        let log = r.log_filtered(ChangesetId(leep_core::Hash([0; 32])), Some("f"), 1, &filter);
+        assert!(size_of_val(&log) < 24 << 10, "{}", size_of_val(&log));
+    }
+
+    /// What is held is bounded by bytes: of large changesets only some are
+    /// kept, and of those the filter does not let through none. The log reads
+    /// the others when it answers.
+    #[tokio::test]
+    async fn a_walk_holds_few_bytes_of_large_changesets() {
+        let meta: Arc<dyn MetaStore> = Arc::new(MemoryMetaStore::new());
+        let r = Repo::new(Arc::new(MemoryBlobStore::new()), meta);
+        let tip = line(&r, 600, &"long ".repeat(10_000)).await;
+        let bob = LogFilter {
+            author: Some("bob".into()),
+            extra: vec![],
+        };
+        for filter in [LogFilter::default(), bob] {
+            let cold = || Repo::new(r.blobs().clone(), r.meta().clone());
+            // `walk_all` checks each step held.
+            let walk = walk_all(&cold(), tip, "f", &filter).await;
+            assert!(walk.prepared > 500, "{walk:?}");
+            assert!(walk.held_bytes > MAX_HELD_BYTES / 2, "{walk:?}");
+            let cold = cold();
+            let got = cold.log_filtered(tip, Some("f"), usize::MAX, &filter);
+            let want = r.log_scan(tip, Some("f"), usize::MAX, &filter).await;
+            assert!(got.await.unwrap() == want.unwrap(), "{filter:?}");
+        }
     }
 }

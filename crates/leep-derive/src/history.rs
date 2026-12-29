@@ -667,6 +667,7 @@ pub(crate) fn agent_keys(extra: &BTreeMap<String, String>) -> BTreeMap<String, S
 mod read_ahead_tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+    use std::time::Duration;
 
     use bytes::Bytes;
     use leep_core::memory::{MemoryBlobStore, MemoryMetaStore};
@@ -683,6 +684,50 @@ mod read_ahead_tests {
         batches: AtomicUsize,
         /// Changesets asked for by batched reads.
         batched: AtomicUsize,
+        /// Changesets asked for, one by one and in batches.
+        changesets: AtomicUsize,
+        /// Refuse every `nth` batched read but those of skiplists, by turns
+        /// at once and after a while; the others take a while each. 0: none.
+        nth: AtomicUsize,
+        asked: AtomicUsize,
+        refused: AtomicUsize,
+        /// Reads out now, and the most there were at once.
+        out: AtomicUsize,
+        most_out: AtomicUsize,
+    }
+
+    /// A read that is out.
+    struct Out<'a>(&'a Probe);
+
+    impl Drop for Out<'_> {
+        fn drop(&mut self) {
+            self.0.out.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    impl Probe {
+        fn out(&self) -> Out<'_> {
+            let now = self.out.fetch_add(1, Ordering::Relaxed) + 1;
+            self.most_out.fetch_max(now, Ordering::Relaxed);
+            Out(self)
+        }
+
+        async fn refuse_nth(&self) -> Result<()> {
+            let nth = self.nth.load(Ordering::Relaxed);
+            if nth == 0 {
+                return Ok(());
+            }
+            let n = self.asked.fetch_add(1, Ordering::Relaxed) + 1;
+            let refuse = n.is_multiple_of(nth);
+            if !refuse || (n / nth).is_multiple_of(2) {
+                tokio::time::sleep(Duration::from_millis(1 + n as u64 % 3)).await;
+            }
+            if refuse {
+                self.refused.fetch_add(1, Ordering::Relaxed);
+                return Err(Error::Storage("one batch refused".into()));
+            }
+            Ok(())
+        }
     }
 
     #[async_trait::async_trait]
@@ -691,15 +736,20 @@ mod read_ahead_tests {
             self.inner.put_changeset(cs).await
         }
         async fn get_changeset(&self, id: &ChangesetId) -> Result<Option<Changeset>> {
+            let _out = self.out();
             self.singles.fetch_add(1, Ordering::Relaxed);
+            self.changesets.fetch_add(1, Ordering::Relaxed);
             self.inner.get_changeset(id).await
         }
         async fn get_changesets(&self, ids: &[ChangesetId]) -> Result<Vec<Option<Changeset>>> {
+            let _out = self.out();
             self.batches.fetch_add(1, Ordering::Relaxed);
             self.batched.fetch_add(ids.len(), Ordering::Relaxed);
+            self.changesets.fetch_add(ids.len(), Ordering::Relaxed);
             if self.fail_batches {
                 return Err(Error::Storage("no batches".into()));
             }
+            self.refuse_nth().await?;
             self.inner.get_changesets(ids).await
         }
         async fn list_changesets(
@@ -741,13 +791,18 @@ mod read_ahead_tests {
             self.inner.list_refs().await
         }
         async fn get_derived(&self, kind: &str, key: &Hash) -> Result<Option<Bytes>> {
+            let _out = self.out();
             self.singles.fetch_add(1, Ordering::Relaxed);
             self.inner.get_derived(kind, key).await
         }
         async fn get_derived_many(&self, kind: &str, keys: &[Hash]) -> Result<Vec<Option<Bytes>>> {
+            let _out = self.out();
             self.batches.fetch_add(1, Ordering::Relaxed);
             if self.fail_batches {
                 return Err(Error::Storage("no batches".into()));
+            }
+            if kind != "skiplist" {
+                self.refuse_nth().await?;
             }
             self.inner.get_derived_many(kind, keys).await
         }
@@ -776,6 +831,12 @@ mod read_ahead_tests {
             singles: AtomicUsize::new(0),
             batches: AtomicUsize::new(0),
             batched: AtomicUsize::new(0),
+            changesets: AtomicUsize::new(0),
+            nth: AtomicUsize::new(0),
+            asked: AtomicUsize::new(0),
+            refused: AtomicUsize::new(0),
+            out: AtomicUsize::new(0),
+            most_out: AtomicUsize::new(0),
         });
         (Repo::new(Arc::new(MemoryBlobStore::new()), p.clone()), p)
     }
@@ -903,6 +964,263 @@ mod read_ahead_tests {
                 extra: vec![],
             },
         ]
+    }
+
+    /// A path's log on a cold handle, which reads ahead of its walk, against
+    /// the scan of every ancestor: branches, merges of several parents and
+    /// extra roots, whole and in pages, plain and filtered.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_path_log_read_ahead_matches_the_scan_on_random_dags() {
+        for seed in 1..=8u64 {
+            let mut rng = Lcg(seed);
+            let (r, _) = probe(false);
+            let ids = random_dag(&r, &mut rng, 150 + 40 * seed as usize).await;
+            let tip = *ids.last().unwrap();
+            let side = ids[ids.len() - 2 - rng.below(20)];
+            for path in ["d0/f", "d1", "d3/f", "d9/f"] {
+                for id in [tip, side] {
+                    for filter in filters() {
+                        let want = r
+                            .log_scan(id, Some(path), usize::MAX, &filter)
+                            .await
+                            .unwrap();
+                        for limit in [1, 9, 20, 50, usize::MAX] {
+                            let cold = Repo::new(r.blobs().clone(), r.meta().clone());
+                            let got = cold.log_filtered(id, Some(path), limit, &filter).await;
+                            let n = want.len().min(limit);
+                            assert_eq!(got.unwrap(), want[..n], "seed {seed}, {path}, {limit}");
+                        }
+                        let params = LogParams {
+                            path: Some(path.into()),
+                            follow: false,
+                            filter,
+                        };
+                        let cold = Repo::new(r.blobs().clone(), r.meta().clone());
+                        let (mut paged, mut after) = (Vec::new(), None);
+                        loop {
+                            let page = cold.log_page(id, &params, 23, after.as_deref()).await;
+                            let page = page.unwrap();
+                            paged.extend(page.entries);
+                            after = page.next;
+                            if after.is_none() {
+                                break;
+                            }
+                        }
+                        assert_eq!(paged, want, "seed {seed}, {path}, in pages");
+                    }
+                }
+            }
+        }
+    }
+
+    /// `n` changesets in a line, by two authors, that change `a/busy` where
+    /// `busy` says so and something else otherwise.
+    async fn line(r: &Repo, n: usize, busy: impl Fn(usize) -> bool) -> ChangesetId {
+        let mut tip = None;
+        for i in 0..n {
+            let data = format!("{i}");
+            let content = r.blobs().put(Bytes::from(data.clone())).await.unwrap();
+            let path = if busy(i) { "a/busy" } else { "a/other" };
+            let change = FileChange::Modify {
+                content,
+                kind: FileKind::Regular,
+                size: data.len() as u64,
+            };
+            let cs = Changeset {
+                parents: tip.into_iter().collect(),
+                author: ["ann", "ann", "bob"][i % 3].into(),
+                timestamp: i as i64,
+                message: format!("c{i}"),
+                changes: BTreeMap::from([(RepoPath::new(path).unwrap(), change)]),
+                extra: BTreeMap::new(),
+            };
+            tip = Some(r.create_changeset(cs).await.unwrap());
+        }
+        // Derives the index, so that a cold handle only reads it.
+        r.log(tip.unwrap(), Some("a/busy"), 1).await.unwrap();
+        tip.unwrap()
+    }
+
+    fn by_bob() -> LogFilter {
+        LogFilter {
+            author: Some("bob".into()),
+            extra: vec![],
+        }
+    }
+
+    /// A busy file's log does not wait for a read per change: its history is
+    /// followed in many places at once and the reads go out in batches.
+    #[tokio::test]
+    async fn a_busy_files_log_waits_for_few_reads() {
+        let (r, _) = probe(false);
+        let tip = line(&r, 1200, |i| i % 2 == 0).await;
+        let cold = Repo::new(r.blobs().clone(), r.meta().clone());
+        let (log, reads) =
+            crate::read_stats::measure(cold.log(tip, Some("a/busy"), usize::MAX)).await;
+        assert_eq!(log.unwrap().len(), 600);
+        assert!(reads.rounds < 300, "{reads:?} for 600 changes");
+    }
+
+    /// How far down to read ahead is guessed from how often the path changed.
+    /// Where it was quiet lately and busy before, the guess is far off for a
+    /// while: that must cost neither the same steps again and again, nor many
+    /// round trips, nor many changesets a short log does not need.
+    #[tokio::test]
+    async fn a_path_that_was_busier_before_is_read_about_once() {
+        use crate::path_history::read_ahead_tests::walk_all;
+        let (r, p) = probe(false);
+        let tip = line(&r, 6000, |i| i < 3000 || i % 50 == 0).await;
+        for filter in [LogFilter::default(), by_bob()] {
+            let all = r.log_scan(tip, Some("a/busy"), usize::MAX, &filter).await;
+            let all = all.unwrap();
+            // The whole log walks 3,060 changes; its first 200 entries 200,
+            // or 600 where the filter lets one in three through.
+            let share = if filter.is_empty() { 1 } else { 3 };
+            for (limit, most) in [(usize::MAX, 3400), (200, 600 * share)] {
+                let cold = Repo::new(r.blobs().clone(), r.meta().clone());
+                p.changesets.store(0, Ordering::Relaxed);
+                let log = cold.log_filtered(tip, Some("a/busy"), limit, &filter);
+                let (got, reads) = crate::read_stats::measure(log).await;
+                assert_eq!(got.unwrap(), all[..all.len().min(limit)]);
+                let read = p.changesets.load(Ordering::Relaxed);
+                let at = format!("{read} changesets read, {reads:?}, {limit}, {filter:?}");
+                assert!(read < most, "{at}");
+                assert!(reads.rounds < 900, "{at}");
+            }
+            let cold = Repo::new(r.blobs().clone(), r.meta().clone());
+            let walk = walk_all(&cold, tip, "a/busy", &filter).await;
+            assert_eq!(walk.yielded, 3060);
+            // No step twice.
+            assert!(walk.prepared <= walk.yielded, "{walk:?}, {filter:?}");
+        }
+    }
+
+    /// Reading ahead only prepares steps: when none of its reads succeed the
+    /// walk reads each step itself, and the log is the same.
+    #[tokio::test]
+    async fn a_path_log_goes_on_when_reading_ahead_fails() {
+        let (r, _) = probe(true);
+        let tip = line(&r, 300, |i| i % 2 == 0).await;
+        let cold = Repo::new(r.blobs().clone(), r.meta().clone());
+        let got = cold.log(tip, Some("a/busy"), 100).await.unwrap();
+        let want = r
+            .log_scan(tip, Some("a/busy"), 100, &LogFilter::default())
+            .await
+            .unwrap();
+        assert_eq!(got, want);
+    }
+
+    /// The same when only some of its reads fail, once the followers are on
+    /// their way: a follower stops where a read failed and keeps no step it
+    /// did not finish, and those that wait for the same batches go on. The
+    /// clock is paused, so a log that waits for nothing runs into the limit.
+    #[tokio::test(start_paused = true)]
+    async fn a_path_log_goes_on_when_some_reads_ahead_fail() {
+        let (r, p) = probe(false);
+        let tip = line(&r, 1500, |i| i % 2 == 0).await;
+        for filter in [LogFilter::default(), by_bob()] {
+            let want = r.log_scan(tip, Some("a/busy"), usize::MAX, &filter).await;
+            let want = want.unwrap();
+            for nth in 1..=12 {
+                for first in 0..nth {
+                    p.nth.store(nth, Ordering::Relaxed);
+                    p.asked.store(first, Ordering::Relaxed);
+                    p.refused.store(0, Ordering::Relaxed);
+                    let cold = Repo::new(r.blobs().clone(), r.meta().clone());
+                    let log = cold.log_filtered(tip, Some("a/busy"), usize::MAX, &filter);
+                    let at = format!("refusing every {nth}th batch from {first}, {filter:?}");
+                    let got = tokio::time::timeout(Duration::from_secs(3600), log)
+                        .await
+                        .unwrap_or_else(|_| panic!("no answer, {at}"));
+                    assert!(got.unwrap() == want, "another log, {at}");
+                    let refused = p.refused.load(Ordering::Relaxed);
+                    assert!(refused > 2, "{refused} refused, {at}");
+                }
+            }
+        }
+    }
+
+    /// A path log has two reads out at most, one of index rows and one of
+    /// changesets, so it takes no more than two connections of the pool.
+    #[tokio::test(start_paused = true)]
+    async fn a_path_log_has_two_reads_out_at_most() {
+        let mut most = 0;
+        for seed in 0..=6u64 {
+            let (r, p) = probe(false);
+            let tip = match seed {
+                0 => line(&r, 1500, |i| i % 2 == 0).await,
+                _ => {
+                    let ids = random_dag(&r, &mut Lcg(seed), 700).await;
+                    *ids.last().unwrap()
+                }
+            };
+            let path = if seed == 0 { "a/busy" } else { "d1" };
+            // Every batch takes a while, and none is refused.
+            p.nth.store(usize::MAX, Ordering::Relaxed);
+            for filter in [LogFilter::default(), by_bob()] {
+                let cold = Repo::new(r.blobs().clone(), r.meta().clone());
+                p.most_out.store(0, Ordering::Relaxed);
+                let log = cold.log_filtered(tip, Some(path), usize::MAX, &filter);
+                log.await.unwrap();
+                let at_once = p.most_out.load(Ordering::Relaxed);
+                assert!(at_once <= 2, "seed {seed}: {at_once} reads out at once");
+                most = most.max(at_once);
+            }
+        }
+        assert_eq!(most, 2, "no log read ahead");
+    }
+
+    /// Other reads may come while a log reads ahead: it stops after the
+    /// batches that are out, goes on alone, and the log is the same. Whatever
+    /// becomes of a log, it is counted no longer than it runs.
+    #[tokio::test(start_paused = true)]
+    async fn a_path_log_stops_reading_ahead_when_the_server_fills_up() {
+        use crate::read_load::ReadLoad;
+        let (r, p) = probe(false);
+        let tip = line(&r, 1500, |i| i % 2 == 0).await;
+        // Every batch takes a while, and none is refused.
+        p.nth.store(usize::MAX, Ordering::Relaxed);
+        for filter in [LogFilter::default(), by_bob()] {
+            let want = r.log_scan(tip, Some("a/busy"), usize::MAX, &filter).await;
+            let want = want.unwrap();
+            let quiet = Repo::new(r.blobs().clone(), r.meta().clone());
+            p.asked.store(0, Ordering::Relaxed);
+            let got = quiet.log_filtered(tip, Some("a/busy"), usize::MAX, &filter);
+            assert!(got.await.unwrap() == want);
+            let all = p.asked.load(Ordering::Relaxed);
+            assert!(all > 40, "{all} batches of a log alone");
+            for fill_at in [1, 2, 5, 9, 14] {
+                let load = Arc::new(ReadLoad::with_most(1));
+                let mut cold = Repo::new(r.blobs().clone(), r.meta().clone());
+                cold.read_load = load.clone();
+                p.asked.store(0, Ordering::Relaxed);
+                let fill = async {
+                    while p.asked.load(Ordering::Relaxed) < fill_at {
+                        tokio::time::sleep(Duration::from_micros(100)).await;
+                    }
+                    load.enter()
+                };
+                let log = cold.log_filtered(tip, Some("a/busy"), usize::MAX, &filter);
+                let (got, other) = futures_util::join!(log, fill);
+                assert!(got.unwrap() == want, "another log, full at {fill_at}");
+                let batches = p.asked.load(Ordering::Relaxed);
+                // Every follower ends the step it is at, which takes some.
+                assert!(
+                    batches <= fill_at + 14,
+                    "{batches} batches, full at {fill_at}"
+                );
+                assert!(load.spare(), "only the other read is counted");
+                drop(other);
+            }
+        }
+        let load = Arc::new(ReadLoad::with_most(0));
+        let mut cold = Repo::new(r.blobs().clone(), r.meta().clone());
+        cold.read_load = load.clone();
+        let mut log = Box::pin(cold.log(tip, Some("a/busy"), 10));
+        assert!(futures_util::poll!(&mut log).is_pending());
+        assert!(!load.spare());
+        drop(log);
+        assert!(load.spare());
     }
 
     #[tokio::test]

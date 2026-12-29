@@ -22,6 +22,8 @@ use leep_core::{
 };
 use tokio::sync::oneshot;
 
+use crate::read_stats::Scope;
+
 /// Batches out at once, for the walks of a blame. While they are, reads
 /// queue for the next.
 const IN_FLIGHT: usize = 2;
@@ -301,6 +303,10 @@ fn copy(e: &Error) -> Error {
 pub(crate) struct BatchedMeta {
     inner: Arc<dyn MetaStore>,
     gather: Gather<Bytes>,
+    /// Gathers `get_changeset` calls too, when set.
+    changesets: Option<Gather<Changeset>>,
+    /// Counts the batches for the request they are read for.
+    counted: Scope,
 }
 
 impl BatchedMeta {
@@ -308,17 +314,52 @@ impl BatchedMeta {
         BatchedMeta {
             inner,
             gather: Gather::new(IN_FLIGHT),
+            changesets: None,
+            counted: Scope::default(),
         }
+    }
+
+    /// [`BatchedMeta::new`] that also gathers `get_changeset` calls into
+    /// `get_changesets` calls, and counts every batch as one round trip of
+    /// the caller's request, whichever task sends it. At most `in_flight`
+    /// batches of rows and as many of changesets are out at once, each on a
+    /// database connection of its own.
+    pub(crate) fn with_changesets(inner: Arc<dyn MetaStore>, in_flight: usize) -> Self {
+        BatchedMeta {
+            gather: Gather::new(in_flight),
+            changesets: Some(Gather::new(in_flight)),
+            counted: Scope::current(),
+            ..BatchedMeta::new(inner)
+        }
+    }
+}
+
+#[async_trait]
+impl Source<Changeset> for BatchedMeta {
+    async fn fetch(&self, reads: &[(&str, &[Hash])]) -> Result<Vec<Vec<Option<Changeset>>>> {
+        let mut out = Vec::with_capacity(reads.len());
+        for (_, keys) in reads {
+            let ids: Vec<ChangesetId> = keys.iter().map(|k| ChangesetId(*k)).collect();
+            out.push(
+                self.counted
+                    .round(1, self.inner.get_changesets(&ids))
+                    .await?,
+            );
+        }
+        Ok(out)
     }
 }
 
 #[async_trait]
 impl Source<Bytes> for BatchedMeta {
     async fn fetch(&self, reads: &[(&str, &[Hash])]) -> Result<Vec<Vec<Option<Bytes>>>> {
-        match reads {
-            [(kind, keys)] => Ok(vec![self.inner.get_derived_many(kind, keys).await?]),
-            _ => self.inner.get_derived_kinds(reads).await,
-        }
+        let read = async {
+            match reads {
+                [(kind, keys)] => Ok(vec![self.inner.get_derived_many(kind, keys).await?]),
+                _ => self.inner.get_derived_kinds(reads).await,
+            }
+        };
+        self.counted.round(1, read).await
     }
 }
 
@@ -338,6 +379,9 @@ impl MetaStore for BatchedMeta {
     }
 
     async fn get_changeset(&self, id: &ChangesetId) -> Result<Option<Changeset>> {
+        if let Some(gather) = &self.changesets {
+            return Ok(gather.read(self, "", &[id.0]).await?.pop().flatten());
+        }
         self.inner.get_changeset(id).await
     }
 

@@ -603,6 +603,7 @@ impl Repo {
         q: &SearchQuery,
         after: Option<&SearchPos>,
     ) -> Result<(SearchResponse, Option<(String, u64)>)> {
+        let _running = self.read_load.enter();
         let started = std::time::Instant::now();
         let compiled = Arc::new(Compiled::new(&q.pattern, q.regex, q.case_insensitive)?);
         let after = after.map(|p| (p.path.clone(), p.line));

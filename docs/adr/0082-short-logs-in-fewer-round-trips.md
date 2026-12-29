@@ -85,3 +85,87 @@ format change, not made here.
   `Server-Timing` header are added. Nothing persisted changes. Old clients
   are unaffected; new clients against old servers pay one failed request per
   revision log, then work as before.
+
+## Amendment 2026-12-28: path logs read ahead
+A soak's `log` of one busy file (`path=src/m00/f001.rs&limit=10000`) took 3.5
+to 3.8 s after 98,000 lands, and under load got no answer in 90 s. The walk was
+the cost, not building the answer: each of the 1,967 changes (1,428 on the
+store of 68,000 lands measured below) needed the index entry at the previous
+change's parents, 4 to 6 single reads (the changeset, its generation, the
+path's index nodes) one after another, 5,839 to 8,750 statements in all for
+1,428 changes. The time follows the number of changes, not of lands: a file
+with 24 changes took 0.1 s on the same store. Every bit of delay on a read is
+paid thousands of times: with 1 ms more per database answer the same request
+took 34 s. `Server-Timing` hid it, as index-node reads were not counted.
+Numbers: `docs/PERFORMANCE.md`, "Path logs of busy files".
+
+1. **Followers.** After 8 changes, if at least 4 round trips were waited for in
+   them, a path log without un-indexed changesets cuts the first-parent chain
+   below it with skiplists, as blame does, and follows the path from each cut
+   at once: at most 64 stretches, one per 4 changes aimed for. A read ahead aims
+   for 24 to 1,024 changes, at most 4 for each one walked since the walk last
+   looked: 8 changes say little about the density below, and in a history of
+   merges a larger start read two to three times what a log of 100 needed.
+2. **How far down** follows from how often the path changed *since the last
+   look*, not since the log began. A file quiet for a year may have been busy
+   before, and an average over the whole walk then plans far too deep for
+   thousands of changes. Two limits keep a wrong guess cheap:
+   - The followers know the steps the walk holds: they pass through them
+     without a read and prepare none twice. Right below a prepared step the
+     held ones also count towards what is wanted, as such a gap is short.
+   - One read ahead prepares at most twice its aim and 64 more, and a walk
+     holds at most 4,096 steps.
+3. **When to stop.** A walk whose rows are cached goes on alone, and so does one
+   whose read ahead waited for fewer than 4 round trips or gave fewer than 8
+   steps. It looks again after 8 more changes. Reading ahead would only add its
+   own work there.
+4. **Batches.** The followers run in the request's task and their reads (index
+   rows, generations, changesets) are gathered into batched ones, one batch of
+   index rows and one of changesets out at a time. A path log thus takes up to
+   two connections of the metadata pool where it took one; the default 16
+   `log_filtered` permits of 8 cores can ask for 32 of the pool's 16, and wait
+   for each other then. Two batches of each at a time took a log alone 8 to
+   17% less time on git/git, but nothing less with 16 clients asking at once,
+   for up to four connections. A batch reads the rows it finds in derived segments
+   in storage order and holds the segment and block it is at, so each is read
+   once for it, also where the caches have no room for one.
+5. **Whoever sends the batches may go away.** A read is dropped where another
+   read it was joined with fails, or with a request that gave up. The duty to
+   send is a value the reader holds: dropping it puts the batch it had out back
+   into the queue and hands the queue to the next read that waits. Without that
+   the reads behind it could wait until the request's time limit. Blame gathers
+   its reads the same way.
+6. **Changesets in memory.** A filter is tested by the follower, and a
+   changeset it does not let through is dropped there, as a walk of single
+   steps does. Those kept take at most 4 MiB of memory; past that a step is
+   kept without its changeset, which the log reads with the others when it
+   answers. What the 64 followers are just reading is not counted, about one
+   changeset each.
+7. **On the heap.** What a read ahead needs is allocated when one happens. As
+   part of the log's own future it was held on the stack by every call above
+   it, and a context pack, which asks for logs ten calls deep, ran out of a
+   worker's 2 MiB in a debug build.
+8. **The answer is the walk's.** A follower only prepares the step below a
+   changeset, and drops one whose reads did not all succeed. The walk takes one
+   changeset after another as before, uses a prepared step or reads it itself,
+   so order, cursors and errors stay as they were. One error is met less often:
+   if a stored `generation` row cannot be read, a walk of single steps ends with
+   an error, while a log that read ahead can have that number from a skiplist
+   and give the whole, right answer.
+9. `Server-Timing` counts index-node reads, and a batch as one round trip.
+10. **Only with a processor to spare.** Reading ahead saves waiting by having
+    the server and the database work for one log at the same time. On a full
+    server short logs beside it waited longer for that, on the store a soak left
+    more than on others, where the whole was done sooner. Nobody who is served
+    well should get slower, so the path logs, filtered logs, blames, line logs
+    and searches running in the process are counted, and a log reads ahead only
+    while they are at most half as many as the processors, or one where there is
+    a single processor. It looks before each read ahead, and each follower
+    before each step; one that finds the server full stops, and the walk goes on
+    alone from the steps there are. The count does not see other requests, other
+    processes, or a database on the same machine. It also counts a blame that
+    has given its permit back and waits for memory (ADR 0065), which uses no
+    processor: while such blames wait, logs may read as they did before although
+    processors are free.
+
+`log --follow` walks as before. Nothing persisted changes.

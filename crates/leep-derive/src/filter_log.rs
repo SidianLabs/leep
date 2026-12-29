@@ -97,6 +97,7 @@ impl Repo {
         scan_first: usize,
         from: &LogFrom,
     ) -> Result<LogPageRaw> {
+        let _running = self.read_load.enter();
         let mut out = Vec::new();
         let rest = match &from.seeds {
             Some(seeds) if from.indexed => {
