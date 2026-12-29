@@ -1024,11 +1024,12 @@ each for 5 minutes). The order is only a hint; the replay decides each answer
 as before. No land is passed over more than twice, also when a batch
 that closes early hands lands back, and lands that repeat a waiting land or
 that a waiting land builds on keep their place. The choice has bounds under
-the queue's lock: it looks at the first 1,024 waiting lands, a land with
-more than 32 changed paths or 4 KiB of path names keeps arrival order, and a
-batch checks at most 8,192 paths against the write map. Without a recent
-conflict or a land that is due, it takes lands in arrival order without
-looking at them.
+the queue's lock: it looks at the first 1,024 waiting lands, and it counts
+the bytes it hashes against the write map, a path and each of its
+'/'-prefixes. A land with more than 32 changed paths, 4 KiB of path names or
+32 KiB of that cost keeps arrival order, and a batch's checks stop at 2 MiB
+of it. Without a recent conflict, and with no land due among those its batch
+would take in arrival order, it takes them without looking at the others.
 Batches overlap ([ADR 0072](adr/0072-pipelined-land-batches.md)): while
 one batch stores its writes and swaps the ref (a pack fsync and a
 Postgres transaction, about half of a batch's time under load), the leader

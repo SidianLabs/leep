@@ -38,9 +38,11 @@ pub(crate) const CONFLICT_WINDOW: Duration = Duration::from_secs(2);
 /// Bounds the work done under the queue's lock.
 pub(crate) const ORDER_SCAN: usize = 1024;
 
-/// Paths a batch's order checks against the write map at most. A land past
-/// it counts as needing a merge. Bounds the time under the queue's lock.
-pub(crate) const ORDER_PATHS: usize = 8192;
+/// What a batch's order may spend checking lands against the write map,
+/// in [`Hint::cost`]: bytes hashed. A land past it counts as needing a
+/// merge. Bounds the time under the queue's lock, whatever waits; a full
+/// scan of 1,024 lands that change three ordinary paths each fits.
+pub(crate) const ORDER_COST: usize = 2 * 1024 * 1024;
 
 /// Paths a land's [`Hint`] holds at most. A land that changes more has no
 /// hint and keeps arrival order. Bounds the work under the queue's lock:
@@ -50,6 +52,19 @@ pub(crate) const HINT_PATHS: usize = 32;
 /// Bytes the paths of a land's [`Hint`] come to at most, together. Every
 /// waiting land keeps its hint, and a path has no length limit.
 pub(crate) const HINT_BYTES: usize = 4096;
+
+/// What checking one land against the write map may cost at most, in
+/// [`Hint::cost`]. A land past it has no hint and keeps arrival order, so
+/// one land cannot use up [`ORDER_COST`] and end the scan for the others.
+/// 32 paths of 100 bytes and 10 levels stay below it.
+pub(crate) const HINT_COST: usize = 32 * 1024;
+
+/// The bytes [`WriteMap::touched_since`] hashes for `path`: the path, and
+/// each of its '/'-prefixes. A deep path costs its length times its depth.
+pub(crate) fn path_cost(path: &str) -> usize {
+    path.match_indices('/')
+        .fold(path.len(), |cost, (i, _)| cost.saturating_add(i))
+}
 
 /// Changes whose losses a ref remembers at most; the oldest go first.
 pub(crate) const LOSS_ENTRIES: usize = if cfg!(test) { 8 } else { 4096 };
@@ -67,30 +82,41 @@ pub(crate) struct Hint {
     paths: Box<[Box<str>]>,
     /// What names its change across redos, for [`Losses`].
     change: Hash,
+    /// What checking it against the write map costs: the sum of
+    /// [`path_cost`] over its paths.
+    cost: usize,
 }
 
 impl Hint {
     /// `None` for a land the order cannot judge: a root, a merge, or one
-    /// that changes more than [`HINT_PATHS`] paths or [`HINT_BYTES`] of
-    /// them.
+    /// that changes more than [`HINT_PATHS`] paths, more than [`HINT_BYTES`]
+    /// of them, or costs more than [`HINT_COST`] to check.
     pub(crate) fn of(cs: &Changeset) -> Option<Hint> {
         let [parent] = cs.parents.as_slice() else {
             return None;
         };
-        let bytes: usize = cs.changes.keys().map(|p| p.as_str().len()).sum();
-        if cs.changes.len() > HINT_PATHS || bytes > HINT_BYTES {
+        if cs.changes.len() > HINT_PATHS {
             return None;
+        }
+        let (mut bytes, mut cost) = (0usize, 0usize);
+        for p in cs.changes.keys() {
+            bytes += p.as_str().len();
+            cost = cost.saturating_add(path_cost(p.as_str()));
+            if bytes > HINT_BYTES || cost > HINT_COST {
+                return None;
+            }
         }
         Some(Hint {
             parent: *parent,
             paths: cs.changes.keys().map(|p| p.as_str().into()).collect(),
             change: change_key(cs),
+            cost,
         })
     }
 
-    /// How many paths it changes.
-    pub(crate) fn path_count(&self) -> usize {
-        self.paths.len()
+    /// What checking it against the write map costs, in bytes hashed.
+    pub(crate) fn cost(&self) -> usize {
+        self.cost
     }
 
     /// What names this land's change across redos.
@@ -276,16 +302,17 @@ pub(crate) fn choose(lands: &[Facts], cap: usize) -> (Vec<usize>, Vec<usize>) {
 
 /// Mark in `lands` the ones that need no merge, as far as [`choose`] can
 /// take them: in the order it takes them (most losses, then arrival),
-/// until `cap` less the due lands are found or [`ORDER_PATHS`] paths were
-/// checked. A land not looked at is left out either way, so the batch and
-/// its passes are those of looking at every land, within the budget.
-/// `paths(i)` is the land's path count, `None` without a hint, and
-/// `clear(i)` whether it needs no merge; `pinned` lands are never clear.
+/// until `cap` less the due lands are found or the next land would take
+/// the checks past [`ORDER_COST`]. A land not looked at is left out either
+/// way, so the batch and its passes are those of looking at every land,
+/// within the budget. `cost(i)` is the land's [`Hint::cost`], `None`
+/// without a hint, and `clear(i)` whether it needs no merge; `pinned` lands
+/// are never clear.
 pub(crate) fn judge_clear(
     lands: &mut [Facts],
     pinned: &[bool],
     cap: usize,
-    paths: impl Fn(usize) -> Option<usize>,
+    cost: impl Fn(usize) -> Option<usize>,
     mut clear: impl FnMut(usize) -> bool,
 ) {
     let due = lands.iter().filter(|f| f.passed >= PASS_BOUND).count();
@@ -294,12 +321,12 @@ pub(crate) fn judge_clear(
         .filter(|&i| lands[i].passed < PASS_BOUND && !pinned[i])
         .collect();
     order.sort_by_key(|&i| (std::cmp::Reverse(lands[i].losses), lands[i].arrival));
-    let mut budget = ORDER_PATHS;
+    let mut budget = ORDER_COST;
     for i in order {
         if want == 0 {
             break;
         }
-        let Some(n) = paths(i) else {
+        let Some(n) = cost(i) else {
             continue;
         };
         if n > budget {

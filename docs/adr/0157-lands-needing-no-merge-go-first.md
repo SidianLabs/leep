@@ -46,16 +46,22 @@ The time goes in the serial replay of lands that cannot land.
    - a land that another waiting land names as its only parent, since lands
      put between them would turn the second one's fast-forward into a copy;
    - a land whose changeset has several parents, none, more than 32
-     changed paths, or more than 4 KiB of path names.
+     changed paths or 4 KiB of path names, or that costs more than 32 KiB
+     to check. Checking a path against the write map hashes the path and
+     each of its '/'-prefixes, so its cost is the sum of their lengths: a
+     deep path costs its length times its depth. 32 paths of 100 bytes and
+     10 levels cost at most about 29,000.
 
    A stack whose base is not landed never counts as needing no merge, so a
    land never passes one it builds on. A rebase (ADR 0062) is never passed
    either. Only the first 1,024 waiting lands are looked at; those behind
    them keep arrival order. The leader checks lands against the write map
    in the order it would take them, and stops once it has found a batch's
-   worth that need no merge, or has checked 8,192 paths; the lands it did
-   not check count as needing a merge. So the cost of choosing a batch has a
-   bound, whatever waits.
+   worth that need no merge, or when the next land would take the batch's
+   checks past 2 MiB of cost; the lands it did not check count as needing a
+   merge. That fits 1,024 lands of three ordinary paths each, and the limit
+   per land keeps one land from using up the budget of the others. So the
+   work under the queue's lock has a bound, whatever waits.
 4. **No land is passed over more than twice.** A land is passed over when
    a batch leaves it out but replays a land that arrived after it: a land
    needing a merge, behind lands that need none, or a land needing none,
@@ -69,8 +75,9 @@ The time goes in the serial replay of lands that cannot land.
    order, and if more are due than a batch takes, the rest wait at the
    front without being counted again. So the order only lets a land wait up
    to two batches more than arrival order would, and nothing waits without
-   end. A queue that has seen no conflict for 2 seconds and has no land due
-   takes its batch as before, without looking at the lands.
+   end. A queue that has seen no conflict for 2 seconds, and where none of
+   the lands its batch would take in arrival order is due, takes them as
+   before, without looking at the lands behind them.
 5. **Admission is unchanged.** The queue's bound, the headroom kept for a
    person's land (ADR 0060) and the turns of refused lands (ADR 0156) count
    lands, whatever order they replay in.

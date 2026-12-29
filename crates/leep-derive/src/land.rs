@@ -1125,8 +1125,8 @@ fn take_next(q: &mut RefQueue) -> Option<Next> {
         .is_some_and(|t| now.duration_since(t) < crate::land_order::CONFLICT_WINDOW);
     let cap = q.batch_cap();
     // No conflict, no cost: without contention the batch keeps arrival
-    // order, so unless a land passed over before is due, take the first
-    // lands as they are, without pins, counts or a scan.
+    // order, so unless one of the lands it would take is due, take them as
+    // they are, without pins, counts or a scan.
     let due_ahead = || {
         q.pending
             .iter()
@@ -1189,7 +1189,7 @@ fn take_next(q: &mut RefQueue) -> Option<Next> {
             &mut facts,
             &pins,
             cap,
-            |i| run[i].hint.as_ref().map(|h| h.path_count()),
+            |i| run[i].hint.as_ref().map(|h| h.cost()),
             |i| run[i].hint.as_ref().is_some_and(|h| h.clear(&q.writes)),
         );
     }
@@ -2053,11 +2053,11 @@ impl Repo {
                     handed_back.extend(todo.by_ref());
                     break;
                 }
-                latest_replayed = latest_replayed.max(Some(l.q.arrival));
                 if hold_keyed && l.q.ctx.land.is_some() {
                     lands.push(l);
                     continue;
                 }
+                latest_replayed = latest_replayed.max(Some(l.q.arrival));
                 taken.push(l.q.cs);
                 l.before = None;
                 l.report = Report::default();
@@ -3891,25 +3891,159 @@ mod tests {
         Duration::from_secs_f64(s)
     }
 
+    /// A changeset on `parent` that changes `paths`, by `author`.
+    fn changing(parent: ChangesetId, author: &str, paths: &[String]) -> leep_core::Changeset {
+        use leep_core::{FileChange, FileKind, Hash, RepoPath};
+        leep_core::Changeset {
+            parents: vec![parent],
+            author: author.into(),
+            timestamp: 0,
+            message: String::new(),
+            changes: paths
+                .iter()
+                .map(|p| {
+                    let change = FileChange::Modify {
+                        content: Hash::of_blob(b""),
+                        kind: FileKind::Regular,
+                        size: 0,
+                    };
+                    (RepoPath::new(p.clone()).unwrap(), change)
+                })
+                .collect(),
+            extra: Default::default(),
+        }
+    }
+
+    /// `cs` waiting on `q` as the `arrival`-th land, named by `arrival`.
+    fn wait_on(q: &mut RefQueue, r: &Repo, cs: &leep_core::Changeset, arrival: u64) {
+        q.pending.push_back(Job::Land(Queued {
+            repo: r.clone(),
+            cs: ChangesetId(leep_core::Hash::of_blob(&arrival.to_le_bytes())),
+            create: false,
+            ctx: RefUpdateContext::new("land"),
+            queued: Instant::now(),
+            reply: oneshot::channel().0,
+            led: false,
+            hint: crate::land_order::Hint::of(cs),
+            arrival,
+            passed: 0,
+        }));
+    }
+
+    /// A repo whose `main` took two lands, each writing `x`, and the write
+    /// map of its queue. A land based on the first needs a merge if it
+    /// changes `x`, and none otherwise.
+    async fn landed_twice() -> (Repo, ChangesetId, crate::land_fast::WriteMap) {
+        use crate::land_batch_tests::{build, plain_repo, spec, Parent};
+        let r = plain_repo();
+        let script = [
+            spec(&[Parent::Base], &[("x", Some("x\n"))], "x"),
+            spec(&[Parent::Script(0)], &[("x", Some("y\n"))], "y"),
+        ];
+        let (_, ids) = build(&r, &script).await;
+        r.land(ids[0], "main").await.unwrap();
+        r.land(ids[1], "main").await.unwrap();
+        let writes = std::mem::take(&mut lock(&r.land_queues.queue("main")).writes);
+        assert_eq!(writes.head(), Some(ids[1]), "the map knows the head");
+        assert!(writes.base(ids[0]).is_ok(), "and the land before it");
+        (r, ids[0], writes)
+    }
+
+    /// The changesets of the batch `take_next` takes from `q`, by arrival.
+    fn taken(q: &mut RefQueue) -> Vec<u64> {
+        let Some(Next::Lands(b)) = take_next(q) else {
+            panic!("no batch");
+        };
+        b.iter().map(|l| l.arrival).collect()
+    }
+
+    /// A land with one very deep path gets no hint, so under contention it
+    /// keeps arrival order among the lands needing a merge, where an
+    /// ordinary land on the same head goes first.
+    #[tokio::test]
+    async fn a_land_with_a_very_deep_path_keeps_arrival_order() {
+        let (r, head, mut writes) = landed_twice().await;
+        let elsewhere = ChangesetId(leep_core::Hash::of_blob(b"not a tip"));
+        let deep = vec!["d"; 2000].join("/");
+        for (second, want) in [(deep, vec![2, 0, 1]), ("b".to_string(), vec![1, 2, 0])] {
+            let mut q = RefQueue {
+                writes: std::mem::take(&mut writes),
+                conflicted: Some(Instant::now() + Duration::from_secs(3600)),
+                ..RefQueue::default()
+            };
+            wait_on(&mut q, &r, &changing(elsewhere, "a", &["a".into()]), 0);
+            wait_on(&mut q, &r, &changing(head, "b", &[second]), 1);
+            wait_on(&mut q, &r, &changing(head, "c", &["c".into()]), 2);
+            assert_eq!(taken(&mut q), want);
+            writes = std::mem::take(&mut q.writes);
+        }
+    }
+
     /// The time `take_next` holds the queue's lock at a full scan: 1,024
-    /// waiting lands under contention, all needing no merge (each path
-    /// checked), of 2 and of `HINT_PATHS` paths. Run with `--release
+    /// waiting lands under contention, each of which lost once. Ordinary
+    /// lands of 2 and of `HINT_PATHS` paths, needing no merge (each path
+    /// checked); then the most expensive hints the limits allow, `HINT_PATHS`
+    /// deep paths or one, needing no merge, or one only at their last path,
+    /// so that the scan runs on to `ORDER_COST`. Run with `--release
     /// --ignored --nocapture`.
     #[tokio::test]
     #[ignore = "timing; run in release"]
     async fn take_next_time_at_a_full_scan() {
-        use crate::land_batch_tests::{build, plain_repo, spec, Parent};
-        use crate::land_order::{Hint, HINT_PATHS, ORDER_SCAN};
-        use leep_core::{Changeset, FileChange, FileKind, Hash, RepoPath};
-        let r = plain_repo();
-        let script = [spec(&[Parent::Base], &[("x", Some("x\n"))], "x")];
-        let (_, ids) = build(&r, &script).await;
-        r.land(ids[0], "main").await.unwrap();
-        let head = r.meta().get_ref("main").await.unwrap().unwrap();
-        let mut writes = std::mem::take(&mut lock(&r.land_queues.queue("main")).writes);
-        assert!(writes.head().is_some(), "the map knows the head");
-        for paths in [2, HINT_PATHS] {
+        use crate::land_order::{path_cost, Hint, HINT_BYTES, HINT_COST, HINT_PATHS, ORDER_SCAN};
+        let (r, base, mut writes) = landed_twice().await;
+        // `paths` paths below `p`, each as deep as an equal share of
+        // `HINT_COST` and `HINT_BYTES` allows, less `room` for one more.
+        let deepest = |p: &str, paths: usize, room: usize| -> Vec<String> {
+            let per = (HINT_COST - room) / paths;
+            let bytes = (HINT_BYTES - room) / paths;
+            (0..paths)
+                .map(|k| {
+                    let mut path = format!("{p}{k:02}");
+                    while path_cost(&format!("{path}/a")) <= per && path.len() + 2 <= bytes {
+                        path.push_str("/a");
+                    }
+                    path
+                })
+                .collect()
+        };
+        let ordinary = |i: usize, paths: usize| -> Vec<String> {
+            (0..paths)
+                .map(|k| format!("src/dir{i}/module{k}/file.rs"))
+                .collect()
+        };
+        // Each case: its name, and land i's paths. A case whose lands also
+        // change `x`, the last path in order, needs a merge only there.
+        type Paths = Box<dyn Fn(usize) -> Vec<String>>;
+        let cases: Vec<(String, bool, Paths)> = vec![
+            (
+                "2 ordinary paths".into(),
+                false,
+                Box::new(move |i| ordinary(i, 2)),
+            ),
+            (
+                format!("{HINT_PATHS} ordinary paths"),
+                false,
+                Box::new(move |i| ordinary(i, HINT_PATHS)),
+            ),
+            (
+                format!("{HINT_PATHS} deepest paths"),
+                false,
+                Box::new(move |i| deepest(&format!("l{i}/"), HINT_PATHS, 0)),
+            ),
+            (
+                format!("{} deepest paths and x", HINT_PATHS - 1),
+                true,
+                Box::new(move |i| deepest(&format!("l{i}/"), HINT_PATHS - 1, 1)),
+            ),
+            (
+                "1 deepest path and x".into(),
+                true,
+                Box::new(move |i| deepest(&format!("l{i}/"), 1, 1)),
+            ),
+        ];
+        for (name, merge, paths_of) in cases {
             let mut times = Vec::new();
+            let mut cost = 0;
             for round in 0..21 {
                 let mut q = RefQueue {
                     writes: std::mem::take(&mut writes),
@@ -3917,40 +4051,16 @@ mod tests {
                     ..RefQueue::default()
                 };
                 for i in 0..ORDER_SCAN {
-                    let changes = (0..paths)
-                        .map(|k| {
-                            (
-                                RepoPath::new(format!("src/dir{i}/module{k}/file.rs")).unwrap(),
-                                FileChange::Modify {
-                                    content: Hash::of_blob(b""),
-                                    kind: FileKind::Regular,
-                                    size: 0,
-                                },
-                            )
-                        })
-                        .collect();
-                    let cs = Changeset {
-                        parents: vec![head],
-                        author: format!("client-{i}"),
-                        timestamp: round,
-                        message: String::new(),
-                        changes,
-                        extra: Default::default(),
-                    };
-                    q.losses
-                        .lost(Hint::of(&cs).unwrap().change(), Instant::now());
-                    q.pending.push_back(Job::Land(Queued {
-                        repo: r.clone(),
-                        cs: ChangesetId(Hash::of_blob(&(i as u64).to_le_bytes())),
-                        create: false,
-                        ctx: RefUpdateContext::new("land"),
-                        queued: Instant::now(),
-                        reply: oneshot::channel().0,
-                        led: false,
-                        hint: Hint::of(&cs),
-                        arrival: i as u64,
-                        passed: 0,
-                    }));
+                    let mut paths = paths_of(i);
+                    if merge {
+                        paths.push("x".into());
+                    }
+                    let mut cs = changing(base, &format!("client-{i}"), &paths);
+                    cs.timestamp = round;
+                    let hint = Hint::of(&cs).expect("within the limits");
+                    cost = hint.cost();
+                    q.losses.lost(hint.change(), Instant::now());
+                    wait_on(&mut q, &r, &cs, i as u64);
                 }
                 let t = Instant::now();
                 let next = take_next(&mut q);
@@ -3960,7 +4070,7 @@ mod tests {
             }
             times.sort();
             eprintln!(
-                "take_next, {ORDER_SCAN} lands of {paths} paths: median {:?}, max {:?}",
+                "take_next, {ORDER_SCAN} lands, {name} (cost {cost}): median {:?}, max {:?}",
                 times[times.len() / 2],
                 times[times.len() - 1]
             );
