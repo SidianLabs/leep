@@ -642,7 +642,14 @@ request with a body also holds its `Content-Length` of `--max-inflight-bytes`
 cap for a blob upload and 1 MiB for anything else. One that would go over is a
 `503` (code `unavailable`) with `Retry-After: 1`. With a tokens file, one token may hold at most a
 quarter of the budget (or one request of the largest cap, if that is more);
-past its share it gets `429` (`rate_limited`), while other tokens go on. Bodies are held in memory
+past its share it gets `429` (`rate_limited`), while other tokens go on in what
+is left. By default that is three quarters. With `--max-inflight-bytes` at 512
+MiB and the default blob cap a token's share is half, and with a cap as large as
+the budget it is all of it: then one token can hold up every other. Keep the
+budget at four times the largest cap or more where tokens must not. Both
+refusals carry `Leep-Refused: body-budget`, and `leep` waits up to 5 minutes for
+room. A fleet that shares one token shares its part too; agents with tokens
+of their own do not. Bodies are held in memory
 while they are hashed and stored, so the budget bounds that memory whatever the
 number of clients. Requests without a valid token are refused before they hold
 anything.
@@ -674,15 +681,18 @@ say that the server got nothing: raise the cap, or set `LEEP_SUBMIT=0`.
   means uploads are queuing for memory. If it sits there with few requests per
   second, clients are uploading slowly (a slow link, or a client trickling a
   large declared body) and holding their share for up to `--request-timeout`.
-  No token can hold more than its share; `reason="principal"` refusals name
-  the token in the DEBUG log, and per-token `concurrency` bounds it further.
+  No token can hold more than its share (above, a quarter by default);
+  `reason="principal"` refusals name the token in the DEBUG log, and per-token
+  `concurrency` bounds it further.
 - `leep` sends a request refused with `Leep-Refused: body-budget` again for up
   to 5 minutes, its tries included. That is for each request, and a command as
-  a whole has no limit. Past it `leep` reports a server error (exit status 3),
-  and running the command again uploads only what is missing. A refused upload
+  a whole has no limit. Past it `leep` reports a server error, or
+  `rate_limited` for a token past its share (exit status 3 for both), and running the command again uploads only what is missing. A refused upload
   also halves how many files that commit sends at once. A proxy that takes
   bodies whole makes each try cost the whole file, and `leep` then tries less
-  often ([DEPLOY.md](DEPLOY.md)). The MCP server gives an upload three tries within 10 seconds and reports any other at once.
+  often ([DEPLOY.md](DEPLOY.md)). The MCP server gives an upload three tries within 10 seconds and reports any other at once;
+  for a token past its share it tries a read four times and a write once, so
+  give agents on MCP tokens of their own.
 - `--max-body-bytes` (512 MiB) stays a ceiling on every route; a cap above it
   has no effect. A cap above the budget stops the server at startup, since
   such a request could never be admitted.

@@ -198,7 +198,7 @@ none) by its HTTP status. `error` stays human-readable and may change.
 | 409 | `forward_failed` | the land could not reach the server coordinating its ref (`retry: true`); retry (ADR 0056) |
 | 410 | `cursor_expired` | an events cursor older than the oldest event kept, or from another store ([`CursorExpiredResponse`](#cursorexpiredresponse), ADR 0099) |
 | 413 | `too_large` | the body is over the server's or the token's limit (`--max-body-bytes`, `--max-blob-bytes`, `--max-json-body-bytes`, `max_body`) |
-| 429 | `rate_limited` | a request limit (rate or concurrency), or a token over its share of the body budget; see `Retry-After` |
+| 429 | `rate_limited` | a request limit (rate or concurrency), or a token over its share of the body budget; see `Retry-After`. The last carries `leep-refused`: nothing was done, and the request may be sent again |
 | 500 | `internal` | the server failed |
 | 502 | `internal` | a service the server depends on could not be reached (GitHub, for `POST /v1/auth/github`) |
 | 503 | `login_unavailable` | the server could not sign a token it would issue (ADR 0117) |

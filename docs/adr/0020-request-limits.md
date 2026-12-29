@@ -222,8 +222,9 @@ undeclared JSON; bounded CLI retry. The text below is current.)
   the stores directly and is not limited.
 - **Trade-off.** A slow client holds what it declared for up to
   `--request-timeout`; the per-token share bounds that to a quarter of the
-  budget per token, so it takes four such tokens (or anonymous clients, which
-  have no share) to spend it. Metrics `leep_request_body_bytes_in_flight`,
+  budget per token (more with a budget under four times the largest cap), so by
+  default it takes four such tokens (or anonymous clients, which have no share)
+  to spend it. Metrics `leep_request_body_bytes_in_flight`,
   `leep_request_body_budget_bytes` and
   `leep_request_body_refused_total{reason,class}`, and the alert
   `LeepBodyBudgetExhausted`.

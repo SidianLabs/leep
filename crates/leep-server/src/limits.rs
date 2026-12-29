@@ -944,6 +944,16 @@ fn refuse(status: StatusCode, code: &str, msg: &str, retry_after: Option<u64>) -
     resp
 }
 
+/// The body budget's refusal, whole or a token's share of it: given before
+/// the handler runs, so nothing was done (ADR 0060).
+fn before_the_handler(mut resp: Response) -> Response {
+    resp.headers_mut().insert(
+        leep_core::api::REFUSED_HEADER,
+        HeaderValue::from_static(leep_core::api::REFUSED_BODY_BUDGET),
+    );
+    resp
+}
+
 fn too_large(slot: &Slot, max: usize) -> Response {
     slot.limited("size");
     refuse(
@@ -1360,12 +1370,12 @@ impl BodyBudget {
                     metrics::counter!("leep_request_body_refused_total", "reason" => "principal", "class" => class)
                         .increment(1);
                     tracing::debug!(token = %name, class, bytes, "request refused: token's body share spent");
-                    return Err(refuse(
+                    return Err(before_the_handler(refuse(
                         StatusCode::TOO_MANY_REQUESTS,
                         leep_core::api::error_code::RATE_LIMITED,
                         "too many request bodies in flight for this token; retry after 1s",
                         Some(1),
-                    ));
+                    )));
                 }
             }
             let units = bytes.div_ceil(BUDGET_UNIT) as u32;
@@ -1376,19 +1386,13 @@ impl BodyBudget {
                 metrics::counter!("leep_request_body_refused_total", "reason" => "budget", "class" => class)
                     .increment(1);
                 tracing::debug!(class, bytes, "request refused: body budget spent");
-                // Refused before the handler, so nothing was done (ADR 0060).
-                let mut resp = refuse(
+                return Err(before_the_handler(refuse(
                     StatusCode::SERVICE_UNAVAILABLE,
                     leep_core::api::error_code::UNAVAILABLE,
                     "server busy: the request bodies in flight are at this server's limit; \
                      retry after 1s",
                     Some(1),
-                );
-                resp.headers_mut().insert(
-                    leep_core::api::REFUSED_HEADER,
-                    HeaderValue::from_static(leep_core::api::REFUSED_BODY_BUDGET),
-                );
-                return Err(resp);
+                )));
             };
             metrics::gauge!("leep_request_body_bytes_in_flight").increment(bytes as f64);
             Some(BodyCharge {

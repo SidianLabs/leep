@@ -558,9 +558,9 @@ when a query is dropped, so a statement of a request cut off by
 `--max-json-body-bytes` 32 MiB; 413 with the flag named). All bodies in flight
 share `--max-inflight-bytes` (1 GiB; 503 with `Retry-After` when spent),
 charged from the declared length after authentication, or without one the blob
-cap or 1 MiB for JSON. With tokens, one token may hold at most a quarter of it
-(429 beyond), so slow uploads from one token cannot hold all of it. The data
-pool sets Postgres `statement_timeout` (`--meta-statement-timeout`, default the
+cap or 1 MiB for JSON. With tokens, one token may hold at most a quarter of it,
+or one largest body if that is more (429 beyond), so with the defaults slow
+uploads from one token cannot hold all of it. The data pool sets Postgres `statement_timeout` (`--meta-statement-timeout`, default the
 request timeout plus 5 s), and the GC fence default rises to 15m to keep
 `fence > request timeout + statement timeout + skew`, which `gc` now checks.
 `GET /v1/ready`, public and unlimited, reuses its answer for a second, so

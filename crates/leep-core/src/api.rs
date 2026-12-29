@@ -192,7 +192,7 @@
 //! | 409 | `forward_failed` | the land could not reach the server coordinating its ref (`retry: true`); retry (ADR 0056) |
 //! | 410 | `cursor_expired` | an events cursor older than the oldest event kept, or from another store ([`CursorExpiredResponse`], ADR 0099) |
 //! | 413 | `too_large` | the body is over the server's or the token's limit (`--max-body-bytes`, `--max-blob-bytes`, `--max-json-body-bytes`, `max_body`) |
-//! | 429 | `rate_limited` | a request limit (rate or concurrency), or a token over its share of the body budget; see `Retry-After` |
+//! | 429 | `rate_limited` | a request limit (rate or concurrency), or a token over its share of the body budget; see `Retry-After`. The last carries [`REFUSED_HEADER`]: nothing was done, and the request may be sent again |
 //! | 500 | `internal` | the server failed |
 //! | 502 | `internal` | a service the server depends on could not be reached (GitHub, for `POST /v1/auth/github`) |
 //! | 503 | `login_unavailable` | the server could not sign a token it would issue (ADR 0117) |
@@ -651,11 +651,12 @@ pub const INDEX_SCANNED_HEADER: &str = "leep-index-scanned";
 /// cursor belongs to the query on the id.
 pub const RESOLVED_HEADER: &str = "leep-resolved";
 
-/// Response header of a `503` `unavailable` that a Leep server answered
-/// before doing any work (ADR 0060), so the request may be sent again as it
-/// was. The value names the limit, such as [`REFUSED_READ_CLASS`]. Only a
-/// Leep server sets it: a `503` without it, which a proxy may also send,
-/// promises nothing.
+/// Response header of a `503` `unavailable`, or of the `429` of a token past
+/// its share of the body budget, that a Leep server answered before doing any
+/// work (ADR 0060), so the request may be sent again as it was. The value
+/// names the limit, such as [`REFUSED_READ_CLASS`]. Only a Leep server sets
+/// it: a `503` without it, which a proxy may also send, promises nothing, and
+/// a `429` without it is another limit.
 pub const REFUSED_HEADER: &str = "leep-refused";
 /// [`REFUSED_HEADER`] value: an expensive read (a search) whose class was
 /// at its concurrency limit (`--read-concurrency`).
@@ -665,7 +666,8 @@ pub const REFUSED_READ_CLASS: &str = "read-class";
 /// without a land id may be sent again.
 pub const REFUSED_ADMISSION: &str = "admission";
 /// [`REFUSED_HEADER`] value: a request refused because the request bodies
-/// in flight were at the server's limit (`--max-inflight-bytes`).
+/// in flight were at the server's limit (`--max-inflight-bytes`), or those of
+/// its token at the token's share of it.
 pub const REFUSED_BODY_BUDGET: &str = "body-budget";
 /// [`REFUSED_HEADER`] value: a note write or report that waited 2 s for
 /// another of the same principal (ADR 0098). Nothing was written.

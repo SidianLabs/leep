@@ -942,7 +942,8 @@ mod tests {
 
     /// A budget that holds two of a commit's uploads at a time: the width
     /// comes down, an upload that waits holds no place, and every one arrives,
-    /// though most are refused more often than a 429 may.
+    /// though most are refused more often than a 429 of another limit may. The
+    /// token's share of the budget refuses like the whole.
     #[test]
     fn uploads_larger_than_the_body_budget_together_all_arrive() {
         const FIT: usize = 2;
@@ -952,7 +953,8 @@ mod tests {
         for_each_parallel(&items, 32, |_| {
             width
                 .send(&NEVER, 0, |_| {
-                    let fits = now.fetch_add(1, Ordering::SeqCst) < FIT;
+                    let n = now.fetch_add(1, Ordering::SeqCst);
+                    let fits = n < FIT;
                     if fits {
                         std::thread::sleep(Duration::from_millis(20));
                         stored.fetch_add(1, Ordering::SeqCst);
@@ -960,8 +962,10 @@ mod tests {
                     now.fetch_sub(1, Ordering::SeqCst);
                     if fits {
                         Ok(())
-                    } else {
+                    } else if n % 2 == 0 {
                         Err(no_room())
+                    } else {
+                        Err(limited(0).with_refused(Some(REFUSED_BODY_BUDGET.into())))
                     }
                 })
                 .map(|_| ())

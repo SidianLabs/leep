@@ -134,30 +134,71 @@ fn leep_land_resends_a_land_not_admitted_and_lands_it_once() {
 /// and then stores its change, as `leep land` waits to be admitted.
 #[test]
 fn leep_commit_waits_while_the_body_budget_is_spent() {
+    commit_waits_for_room("2097152", &[], None);
+}
+
+/// The same for the share of the budget that one token may hold, with the
+/// token's fleet at it: a `429`. Another token goes on meanwhile.
+#[test]
+fn leep_commit_waits_while_its_tokens_share_is_spent() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ((fleet, one), (other, two)) = (gen_token("fleet"), gen_token("other"));
+    let tokens = tmp.path().join("tokens.json");
+    let entries = serde_json::json!({ "tokens": [one, two] });
+    std::fs::write(&tokens, entries.to_string()).unwrap();
+    // A share is a quarter of 8 MiB: the upload below, and no more.
+    let more = ["--tokens-file", tokens.to_str().unwrap()];
+    commit_waits_for_room("8388608", &more, Some((&fleet, &other)));
+}
+
+fn gen_token(name: &str) -> (String, serde_json::Value) {
+    let out = std::process::Command::new(bin("leep-server"))
+        .args(["gen-token", "--name", name, "--role", "write"])
+        .output()
+        .unwrap();
+    assert_ok(&out, "leep-server gen-token");
+    let text = stdout(&out);
+    let field = |key: &str| {
+        let line = text.lines().find_map(|l| l.strip_prefix(key));
+        line.expect("the field is printed").trim().to_string()
+    };
+    let entry = serde_json::from_str(&field("entry:")).unwrap();
+    (field("token:"), entry)
+}
+
+/// `tokens`: the one that commits and holds its share, and another.
+fn commit_waits_for_room(budget: &str, more: &[&str], tokens: Option<(&str, &str)>) {
     use std::io::{BufRead, BufReader, Read, Write};
     let _g = serial();
+    let token = tokens.map(|t| t.0);
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     let stores = Stores::sqlite(&root.join("data"));
-    let budget = 2 * 1024 * 1024;
-    let max = budget.to_string();
-    let args = [
-        "--max-inflight-bytes",
-        "--max-blob-bytes",
-        "--max-json-body-bytes",
-    ];
-    let args: Vec<&str> = args.iter().flat_map(|a| [*a, &max]).collect();
+    let mut args = vec!["--max-inflight-bytes", budget];
+    args.extend(["--max-blob-bytes", "2097152"]);
+    args.extend(["--max-json-body-bytes", "2097152"]);
+    args.extend(more);
     let server = Server::start_with(0, &stores, root, &args);
     let client = Client::new(&server.url, &root.join("cache"));
+    let leep = |cwd: &std::path::Path, args: &[&str]| {
+        let mut c = client.cmd(cwd);
+        if let Some(t) = token {
+            c.env("LEEP_TOKEN", t);
+        }
+        c.args(args);
+        c
+    };
     let wc = root.join("wc");
-    client.ok(root, &["init", wc.to_str().unwrap()]);
+    let out = leep(root, &["init", wc.to_str().unwrap()]).output();
+    assert_ok(&out.unwrap(), "leep init");
     write(&wc, "a.txt", "one\n");
 
-    // An upload that has declared the whole budget and sends none of it.
+    // An upload that has declared all there is and sends none of it.
     let mut upload = std::net::TcpStream::connect(server.addr).unwrap();
+    let auth = token.map_or(String::new(), |t| format!("Authorization: Bearer {t}\r\n"));
     let head = format!(
-        "PUT /v1/blobs/{} HTTP/1.1\r\nHost: localhost\r\n\
-         Content-Type: application/octet-stream\r\nExpect: 100-continue\r\nContent-Length: {budget}\r\n\r\n",
+        "PUT /v1/blobs/{} HTTP/1.1\r\nHost: localhost\r\n{auth}\
+         Content-Type: application/octet-stream\r\nExpect: 100-continue\r\nContent-Length: 2097152\r\n\r\n",
         "0".repeat(64)
     );
     upload.write_all(head.as_bytes()).unwrap();
@@ -165,11 +206,11 @@ fn leep_commit_waits_while_the_body_budget_is_spent() {
     let mut asked = [0; 12];
     upload.read_exact(&mut asked).unwrap();
     assert_eq!(&asked, b"HTTP/1.1 100");
-    assert_eq!(http_get(server.addr, "/v1/refs", None).0, 503);
+    let (status, head, _) = http_get(server.addr, "/v1/refs", token);
+    assert_eq!(status, token.map_or(503, |_| 429));
+    assert!(head.contains("leep-refused: body-budget"), "{head}");
 
-    let mut commit = client
-        .cmd(&wc)
-        .args(["commit", "-m", "one"])
+    let mut commit = leep(&wc, &["commit", "-m", "one"])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
         .spawn()
@@ -181,10 +222,13 @@ fn leep_commit_waits_while_the_body_budget_is_spent() {
         .find(|l| l.contains("server busy"))
         .expect("the commit says that it waits");
     assert!(said.contains("(body-budget at its limit)"), "{said}");
+    if let Some((_, other)) = tokens {
+        assert_eq!(http_get(server.addr, "/v1/refs", Some(other)).0, 200);
+    }
     drop(upload);
     let rest: Vec<String> = lines.map(|l| l.unwrap()).collect();
     assert!(commit.wait().unwrap().success(), "{rest:?}");
-    client.ok(&wc, &["land"]);
+    assert_ok(&leep(&wc, &["land"]).output().unwrap(), "leep land");
 }
 
 /// The startup line of a `leep-server` run with `extra`, read at `info`.

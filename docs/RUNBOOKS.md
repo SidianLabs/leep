@@ -1096,10 +1096,14 @@ entry (without its hash), the server's limit flags and the number of servers.
 **Meaning.** More than 5% of all HTTP requests answered 429 for 15 minutes.
 **Ticket.** It catches what [LeepTokenThrottled](#leeptokenthrottled) cannot: many
 tokens each just under 0.5 refusals per second, or the shared `anonymous` bucket.
-Only the request limits produce 429.
+A 429 comes from the request limits or from a token past its share of the body
+budget. `leep` sends a request refused for that share again for minutes, and each
+try counts here.
 
-**Impact.** A large part of the fleet is slowed or failing: reads are retried by
-the CLI, writes fail at once.
+**Impact.** A large part of the fleet is slowed or failing. At the request
+limits the CLI retries reads, and its writes, but for uploads, fail at once. At
+the share of the body budget it waits up to 5 minutes for each request, and over
+MCP a write fails at the first refusal.
 
 **Diagnose.**
 
@@ -1111,6 +1115,9 @@ the CLI, writes fail at once.
 3. Did the fleet grow, or did the limits shrink? Compare with the deploy history
    and the agent count. Each server applies the whole limit.
 4. Slow requests holding concurrency slots: route latencies.
+5. `rate(leep_request_body_refused_total{reason="principal"}[10m])` near the
+   rate of 429s: agents share one token, and with it one share of the body
+   budget (a quarter, or the largest cap if that is more). `leep_requests_limited_total` does not count these.
 
 **Likely causes.**
 
@@ -1120,8 +1127,10 @@ the CLI, writes fail at once.
 3. A new agent swarm or a retry storm after an outage. Confirm: request rate up
    across the board, often right after another alert.
 4. Slowness (store, cold index) filling concurrency slots. Confirm: step 4.
+5. Many agents on one token. Confirm: step 5.
 
-**Mitigate / fix.** Fix the slowness first if there is one. Otherwise raise the
+**Mitigate / fix.** Fix the slowness first if there is one. Give agents that
+share a token tokens of their own: each has its own share. Otherwise raise the
 defaults with a restart of every server (they are flags), and give heavy
 tokens their own entries. Enable tokens in anonymous deployments. Do not remove the
 limits to make the alert go away: they are what keeps one agent from starving the
@@ -1149,8 +1158,11 @@ every 10 seconds (none with `--json`), then exits 3; running the command again
 works once the budget frees up. The MCP server returns a retryable tool error,
 for an upload after three tries within 10 seconds, for the rest at once. A
 token past its share of the budget gets `429` instead (`reason="principal"`),
-which does not count toward this alert. Reads are refused too: over a
-connection each is charged 1 MiB, as a body of unknown length is.
+also with `Leep-Refused: body-budget`. `leep` waits for it the same way; the MCP
+server tries a read four times and an upload or another write once. It does
+not count toward this alert but toward
+[LeepBroadThrottling](#leepbroadthrottling). Reads are refused too: over a connection each is
+charged 1 MiB, as a body of unknown length is.
 
 **Diagnose.**
 
@@ -1165,7 +1177,8 @@ connection each is charged 1 MiB, as a body of unknown length is.
    default) per blob upload however small the blob is; a streamed JSON body
    holds 1 MiB.
 6. One token at its share: `sum by (reason) (rate(leep_request_body_refused_total[10m]))`
-   with `reason="principal"` (429s) means a token holds a quarter of the budget;
+   with `reason="principal"` (429s) means a token holds its share of the budget, a
+   quarter or the largest cap if that is more;
    `RUST_LOG=leep_server=debug` names it.
 5. The settings: `--max-inflight-bytes`, `--max-blob-bytes`,
    `--max-json-body-bytes` (logged at startup as `request body limits`), and

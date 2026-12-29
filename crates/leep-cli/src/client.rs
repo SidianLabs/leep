@@ -16,8 +16,9 @@
 //! reported, so a caller that retries does not come back sooner. Of the
 //! writes a land is sent again after such a 503 ([`Client::land_resending`]):
 //! the header says it was not admitted, so even a land without a land id
-//! may be resent. Any other request refused for the server's body budget
-//! (`Leep-Refused: body-budget`) waits as long as a refused land does
+//! may be resent. Any other request refused for the server's body budget, or
+//! for its token's share of it (a 429, also with `Leep-Refused:
+//! body-budget`), waits as long as a refused land does
 //! ([`ADMISSION_WAIT`]), since a commit needs every one it sends. What only
 //! adds to a finished command's output does not wait
 //! ([`Client::for_an_extra`]).
@@ -876,7 +877,8 @@ impl Client {
         eprintln!("{}", busy_read_line(&reason, wait));
     }
 
-    /// Wait out one refusal for the body budget ([`no_room`]) and say so.
+    /// Wait out one refusal for the body budget ([`no_room`]), the server's
+    /// or the token's, which a whole fleet may share, and say so.
     /// The request was refused before its handler ran, like a land that was
     /// not admitted, and for the same reason, a crowd: so it may be sent
     /// again, and `room` is held to the same bound. `false`, without a
@@ -1314,6 +1316,19 @@ impl Client {
             if status.is_success() {
                 return Ok(resp);
             }
+            if blob_upload && self.refused_uploads_return && no_room(&resp) {
+                return Err(self.error_from(resp));
+            }
+            if askable && self.refusal_retries && no_room(&resp) {
+                if let Some(next) =
+                    spare.filter(|_| self.wait_for_room(&resp, Sent { bytes, took }, &mut room))
+                {
+                    refusals += 1;
+                    current = next;
+                    continue;
+                }
+                return Err(self.no_room_error(resp, room));
+            }
             if status == StatusCode::TOO_MANY_REQUESTS && idempotent && attempt < MAX_ATTEMPTS {
                 if let (Some(next), Some(wait)) = (
                     spare,
@@ -1328,19 +1343,6 @@ impl Client {
                     continue;
                 }
                 return Err(self.error_from(resp));
-            }
-            if blob_upload && self.refused_uploads_return && no_room(&resp) {
-                return Err(self.error_from(resp));
-            }
-            if askable && self.refusal_retries && no_room(&resp) {
-                if let Some(next) =
-                    spare.filter(|_| self.wait_for_room(&resp, Sent { bytes, took }, &mut room))
-                {
-                    refusals += 1;
-                    current = next;
-                    continue;
-                }
-                return Err(self.no_room_error(resp, room));
             }
             if status == StatusCode::SERVICE_UNAVAILABLE
                 && idempotent
@@ -3775,10 +3777,11 @@ pub(crate) fn waited_for_room(e: CliError, room: RoomWait) -> CliError {
     ))
 }
 
-/// Whether the server refused the request for its body budget, which it does
-/// before the handler of any route (`503` with `Leep-Refused: body-budget`).
+/// Whether the server refused the request for its body budget (`503`) or for
+/// the token's share of it (`429`), both with `Leep-Refused: body-budget`,
+/// which it does before the handler of any route.
 fn no_room(resp: &Response) -> bool {
-    resp.status() == StatusCode::SERVICE_UNAVAILABLE
+    matches!(resp.status().as_u16(), 429 | 503)
         && resp
             .headers()
             .get(REFUSED_HEADER)
@@ -4293,11 +4296,17 @@ fn classify(resp: Response, has_token: bool) -> (CliError, bool) {
         let e = classify_auth(status, &body, has_token);
         return (e.with_submitted(submitted_in(leep, &body)), leep);
     }
-    // Only a 503 promises with this header that nothing was done.
-    let refused = (status == StatusCode::SERVICE_UNAVAILABLE)
-        .then(|| resp.headers().get(REFUSED_HEADER))
-        .flatten()
+    // Only these promise that nothing was done: a 503 by the header, a 429
+    // by this one value of it.
+    let refused = resp
+        .headers()
+        .get(REFUSED_HEADER)
         .and_then(|v| v.to_str().ok())
+        .filter(|v| match status.as_u16() {
+            503 => true,
+            429 => *v == REFUSED_BODY_BUDGET,
+            _ => false,
+        })
         .map(str::to_string);
     let refused_wait = refused
         .as_ref()
@@ -5779,6 +5788,15 @@ mod tests {
         )
     }
 
+    /// The same for the bodies of one token, which a fleet may share.
+    fn full_for_the_token() -> String {
+        reply(
+            "429 Too Many Requests",
+            "retry-after: 1\r\nleep-refused: body-budget\r\n",
+            r#"{"error":"too many request bodies in flight for this token; retry after 1s","code":"rate_limited"}"#,
+        )
+    }
+
     fn a_change() -> Changeset {
         Changeset {
             parents: vec![],
@@ -5854,7 +5872,8 @@ mod tests {
     #[test]
     fn what_a_commit_sends_waits_for_room_in_the_body_budget() {
         for (what, ok, ask) in requests_of_a_commit() {
-            let mut answers = vec![full(); 20];
+            let mut answers = vec![full(); 10];
+            answers.extend(vec![full_for_the_token(); 10]);
             answers.push(ok);
             let (url, seen) = body_stub(answers);
             let (client, pauses) = recording(Client::new(&url));
@@ -5879,13 +5898,14 @@ mod tests {
         let h = Hash::of_blob(b"x");
         let put = |c: &Client| c.put_blob(&h, b"x".to_vec());
         let stored = "HTTP/1.1 204 No Content\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
-        let mut answers = vec![full(); 20];
+        let mut answers = vec![full(); 10];
+        answers.extend(vec![full_for_the_token(); 10]);
         answers.push(stored.to_string());
         let (url, seen) = body_stub(answers);
         put(&recording(Client::new(&url)).0).unwrap();
         assert_eq!(seen.lock().unwrap().len(), 21);
 
-        let (url, seen) = body_stub(vec![full()]);
+        let (url, seen) = body_stub(vec![full(), full_for_the_token()]);
         let (client, pauses) = recording(Client::new(&url).returning_refused_uploads());
         assert_eq!(put(&client).unwrap_err().refused(), Some("body-budget"));
         let batch = client.put_blob_batch(b"x".to_vec(), Duration::from_secs(9));
@@ -5917,8 +5937,15 @@ mod tests {
     /// was done and what to do.
     #[test]
     fn a_wait_for_room_ends_and_says_that_nothing_was_done() {
-        for (what, _, ask) in requests_of_a_commit() {
-            let (url, seen) = body_stub(vec![full()]);
+        let twice = requests_of_a_commit().into_iter();
+        for (i, (what, _, ask)) in twice.chain(requests_of_a_commit()).enumerate() {
+            let of_the_token = i >= requests_of_a_commit().len();
+            let (refusal, said) = if of_the_token {
+                (full_for_the_token(), "for this token")
+            } else {
+                (full(), "server busy")
+            };
+            let (url, seen) = body_stub(vec![refusal]);
             let (client, pauses) = recording(Client::new(&url));
             let e = ask(&client).unwrap_err();
             let waited: Duration = pauses.lock().unwrap().iter().sum();
@@ -5929,7 +5956,7 @@ mod tests {
             assert_eq!(sent, pauses.lock().unwrap().len() + 1, "{what}");
             assert_eq!(e.refused(), Some("body-budget"), "{what}");
             assert!(e.is_retryable(), "{what}");
-            assert!(e.message().contains("server busy"), "{what}: {e}");
+            assert!(e.message().contains(said), "{what}: {e}");
             let hint = e.hint().unwrap();
             assert!(hint.contains("s and did nothing"), "{what}: {hint}");
         }
@@ -6165,10 +6192,23 @@ mod tests {
         }
     }
 
+    /// A land refused for its token's share is waited for like one its ref
+    /// did not admit.
+    #[test]
+    fn a_land_waits_for_its_tokens_share_of_the_body_budget() {
+        let req = land_request(false);
+        let mut answers = vec![full_for_the_token(); 5];
+        answers.push(landed(req.changeset));
+        let (url, seen) = body_stub(answers);
+        let (client, _) = recording(Client::new(&url));
+        client.land_resending(&req).unwrap();
+        assert_eq!(seen.lock().unwrap().len(), 6);
+    }
+
     /// Only the server's own word that nothing was done is waited on, and
     /// not by a client that must not sleep.
     #[test]
-    fn a_503_without_leep_refused_is_not_waited_on() {
+    fn a_refusal_without_leep_refused_is_not_waited_on() {
         let bare = || {
             reply(
                 "503 Service Unavailable",
@@ -6186,6 +6226,23 @@ mod tests {
             let (client, _) = recording(Client::new(&url).for_an_extra());
             assert_eq!(ask(&client).unwrap_err().refused(), Some("body-budget"));
             assert_eq!(seen.lock().unwrap().len(), 1, "{what}");
+
+            // Another limit of the token (its rate): a read is tried four
+            // times, as before, and a write once. A value of the header that
+            // this client does not know promises nothing on a 429.
+            let unknown = full_for_the_token().replace("body-budget", "later");
+            for limited in [LIMITED_NOW.to_string(), unknown] {
+                let (url, seen) = body_stub(vec![limited]);
+                let (client, _) = recording(Client::new(&url));
+                let e = ask(&client).unwrap_err();
+                assert_eq!((e.kind(), e.refused()), (ErrorKind::RateLimited, None));
+                let tries = if what.starts_with("GET") {
+                    MAX_ATTEMPTS
+                } else {
+                    1
+                };
+                assert_eq!(seen.lock().unwrap().len(), tries as usize, "{what}");
+            }
         }
     }
 
