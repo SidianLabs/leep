@@ -1768,6 +1768,7 @@ mod tests {
             similarity: None,
             via: None,
             landed_on: None,
+            stacked: None,
             untrusted: leep_core::api::NoticeText {
                 title: "review/one".into(),
                 path: paths.first().map(|p| p.to_string()),
@@ -2229,6 +2230,7 @@ mod tests {
             similarity: None,
             via: None,
             landed_on: None,
+            stacked: None,
             untrusted: leep_core::api::NoticeText {
                 title: format!("work {id}"),
                 path: Some("src/a.rs".into()),
