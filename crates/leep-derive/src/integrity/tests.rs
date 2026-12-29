@@ -769,6 +769,69 @@ async fn a_damaged_or_missing_history_chunk_is_found_and_rewritten() {
     assert_clean(&w).await;
 }
 
+/// A later part of a history pack whose checksum holds, but that says
+/// something else than the history does, or no longer decodes, is reported
+/// once, at the changeset that wrote it, and rederiving the pack writes it
+/// again.
+#[tokio::test]
+async fn a_sound_history_part_with_other_content_is_found_once() {
+    use derived::history_pack::{canonical, decode_part, part_identity, sealed};
+    let (w, _) = wide_world().await;
+    let kind = "history-node-v4";
+    let rows = w.meta.list_derived(kind, None, usize::MAX).await.unwrap();
+    assert!(rows.len() > 1);
+    // Each with one bit changed, the last with which it decodes and the last
+    // with which it does not.
+    let changed = |decodes: bool| -> Vec<(ChangesetId, Hash, Bytes)> {
+        (rows.iter())
+            .map(|(key, value)| {
+                let (cs, part) = part_identity(value).unwrap();
+                let rest = canonical(value).unwrap().into_owned();
+                let other = (0..rest.len() * 8).rev().find_map(|bit| {
+                    let mut rest = rest.clone();
+                    rest[bit / 8] ^= 1 << (bit % 8);
+                    let value = sealed(cs, part, &rest);
+                    (decode_part(&value, cs, part).is_ok() == decodes).then_some(value)
+                });
+                (cs, *key, other.expect("no bit to change"))
+            })
+            .collect()
+    };
+    let same = |r: &VerifyReport, want: &[&(ChangesetId, Hash, Bytes)]| {
+        let mut found: Vec<_> = (r.problems.iter())
+            .map(|p| (p.code, p.kind.clone(), p.key.clone(), p.changeset.clone()))
+            .collect();
+        let mut want: Vec<_> = (want.iter())
+            .map(|(cs, key, _)| {
+                let key = Some(key.to_hex());
+                let cs = Some(cs.to_string());
+                ("derived_mismatch", Some(kind.to_string()), key, cs)
+            })
+            .collect();
+        found.sort();
+        want.sort();
+        assert_eq!(found, want, "{:#?}", r.problems);
+    };
+    for other in [changed(true), changed(false)] {
+        for one in &other {
+            put_row(&w, kind, &one.1, one.2.clone()).await;
+            same(&run_verify(&w, &full()).await, &[one]);
+            let fixed = rederive_kinds(&w, &["history-tree-v4"], false).await;
+            assert_eq!(fixed.failed(), 0, "{:#?}", fixed.problems);
+            assert_clean(&w).await;
+        }
+        for (_, key, value) in &other {
+            put_row(&w, kind, key, value.clone()).await;
+        }
+        let all: Vec<_> = other.iter().collect();
+        same(&run_verify(&w, &full()).await, &all);
+        rederive_kinds(&w, &["history-tree-v4"], false).await;
+        let now = w.meta.list_derived(kind, None, usize::MAX).await.unwrap();
+        assert_eq!(now, rows);
+        assert_clean(&w).await;
+    }
+}
+
 /// The history parts a verify keeps answer without another read, and never
 /// for a row written since: one read again takes the kept one's place, and
 /// if it is another, or damaged, the rest of what is kept goes too.

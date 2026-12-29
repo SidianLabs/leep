@@ -1031,6 +1031,22 @@ pub fn part0_from_rest(cs: ChangesetId, rest: &[u8]) -> Bytes {
     Bytes::from(out)
 }
 
+/// Any part as stored uncompressed, sealed with the checksum of whatever
+/// `rest` holds.
+#[cfg(test)]
+pub(crate) fn sealed(cs: ChangesetId, part: u32, rest: &[u8]) -> Bytes {
+    let mut out = checksum(cs, part, rest).to_vec();
+    out.push(0);
+    out.extend_from_slice(rest);
+    Bytes::from(out)
+}
+
+/// Whether `bytes` carry the checksum of what they hold, as part `part` of
+/// `cs`'s pack. They may still not decode.
+pub fn checksum_holds(bytes: &[u8], cs: ChangesetId, part: u32) -> bool {
+    canonical(bytes).is_ok_and(|rest| bytes[..CHECKSUM] == checksum(cs, part, &rest))
+}
+
 /// Whether two copies of a part hold the same content.
 pub fn same_part(a: &[u8], b: &[u8]) -> bool {
     a == b

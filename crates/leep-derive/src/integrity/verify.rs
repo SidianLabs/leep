@@ -46,7 +46,7 @@ use super::tree_rows::OrderedTreeRows;
 use super::walk::{HistoryWalk, Unreadable, Visitor};
 use crate::blame::{cache_key, CachedBlame};
 use crate::derived::history_pack::{
-    decode_part, decode_root, part_identity, part_key, same_part, Part, RawNode,
+    checksum_holds, decode_part, decode_root, part_identity, part_key, same_part, Part, RawNode,
 };
 use crate::derived::{DerivedKind, HistoryTree, LogFilterIndex, NodeRef, StoredHistoryNode};
 use crate::gc;
@@ -158,6 +158,15 @@ impl HistoryParts {
         if kept.is_some() && kept.as_deref() != part.as_ref() {
             self.0 = SizedCache::default();
         }
+        if let Some(part) = part {
+            self.0.insert_if_fits(key, Arc::new(part));
+        }
+    }
+
+    /// Keep `part`, read by its `key`, if there is one, in place of the one
+    /// kept under it.
+    fn put(&self, key: Hash, part: Option<Part>) {
+        self.0.remove(&key);
         if let Some(part) = part {
             self.0.insert_if_fits(key, Arc::new(part));
         }
@@ -489,6 +498,7 @@ pub async fn verify(
         visited_hnodes: HashSet::new(),
         damaged_hnodes: HashSet::new(),
         history_parts: HistoryParts::default(),
+        wrong_parts: HashSet::new(),
         damaged_blobs: HashSet::new(),
         pending: Vec::new(),
         ticker: Ticker::new(Duration::from_secs(5)),
@@ -565,6 +575,11 @@ struct Verifier<'a> {
     visited_hnodes: HashSet<NodeRef>,
     damaged_hnodes: HashSet<NodeRef>,
     history_parts: HistoryParts,
+    /// Keys of later parts of packs whose checksum holds but which are not
+    /// what their changeset's recomputation wrote. Each is reported once,
+    /// there: the walk goes on through the recomputed one, and the scan of
+    /// the rows by key leaves it out.
+    wrong_parts: HashSet<Hash>,
     /// Blobs already reported unreadable, so a trigram row naming one does
     /// not report it again.
     damaged_blobs: HashSet<Hash>,
@@ -1099,7 +1114,7 @@ impl Verifier<'_> {
     /// The history nodes a stored `history-tree-v4` row leads to, the chunks
     /// of split ones and the keyframes of patched ones, exist and pass their
     /// parts' checksums: the root only when sampling, all of them when
-    /// `deep`.
+    /// `deep`, and then the content of the pack's later parts too.
     async fn check_history_nodes(
         &mut self,
         id: ChangesetId,
@@ -1107,6 +1122,9 @@ impl Verifier<'_> {
         deep: bool,
     ) -> Result<()> {
         self.history_parts.read_again(id, stored);
+        if deep {
+            self.check_later_parts(id).await?;
+        }
         // A value that does not decode is reported as a mismatch.
         let Ok(root) = decode_root(id, stored) else {
             return Ok(());
@@ -1153,7 +1171,7 @@ impl Verifier<'_> {
         id: ChangesetId,
         node: NodeRef,
     ) -> Result<Option<StoredHistoryNode>> {
-        let row = match self.history_parts.row(&**self.repo.meta(), node).await {
+        let row = match self.history_row(node).await {
             Ok(row) => row,
             Err(e) => {
                 self.history_damage(id, node, e)?;
@@ -1162,7 +1180,7 @@ impl Verifier<'_> {
         };
         let key = match row.base() {
             None => None,
-            Some(base) => match self.history_parts.row(&**self.repo.meta(), base).await {
+            Some(base) => match self.history_row(base).await {
                 Ok(RawNode::Ready(key)) => Some(key),
                 Ok(_) => {
                     let e = Error::Storage(format!(
@@ -1184,6 +1202,66 @@ impl Verifier<'_> {
                 Ok(None)
             }
         }
+    }
+
+    /// [`load_history_row`], through the parts kept.
+    async fn history_row(&self, node: NodeRef) -> Result<RawNode> {
+        let wrong = !self.wrong_parts.is_empty()
+            && self.wrong_parts.contains(&part_row(node.cs, node.part).1);
+        let meta: &dyn MetaStore = if wrong {
+            &*self.shadow_meta
+        } else {
+            &**self.repo.meta()
+        };
+        self.history_parts.row(meta, node).await
+    }
+
+    /// The later parts of `id`'s pack against those its recomputation just
+    /// wrote to the shadow. The first part is compared by the caller, and
+    /// one that is missing or whose checksum fails is reported where the walk
+    /// meets its nodes; this is for a part whose checksum holds and whose
+    /// content, whether it decodes or not, is not that of its history.
+    async fn check_later_parts(&mut self, id: ChangesetId) -> Result<()> {
+        let kind = kinds::HISTORY_NODE;
+        let expected: Vec<(Hash, Bytes)> = (1..)
+            .map(|part| part_key(id, part))
+            .map_while(|key| Some((key, self.shadow_meta.written(kind, &key)?)))
+            .collect();
+        if expected.is_empty() {
+            return Ok(());
+        }
+        let keys: Vec<Hash> = expected.iter().map(|(key, _)| *key).collect();
+        let stored = self.repo.meta().get_derived_many(kind, &keys).await?;
+        for (part, ((key, expected), stored)) in (1..).zip(expected.into_iter().zip(stored)) {
+            let read = (stored.as_ref()).and_then(|s| HistoryParts::read(s, id, part).ok());
+            let sound = read.is_some();
+            let same = sound && stored.as_ref().is_some_and(|s| same_part(s, &expected));
+            self.history_parts.put(key, read.filter(|_| same));
+            let Some(stored) = stored.filter(|s| sound || checksum_holds(s, id, part)) else {
+                continue;
+            };
+            if same {
+                continue;
+            }
+            self.wrong_parts.insert(key);
+            self.kstats(kind).mismatched += 1;
+            self.log.push(
+                Problem::new(
+                    "derived",
+                    "derived_mismatch",
+                    format!(
+                        "the {kind} row {key}, part {part} of the history pack of {id}, is \
+                         wrong: {}; `rederive --kind {}` writes it again",
+                        describe(kind, &stored, &expected),
+                        HistoryTree::NAME
+                    ),
+                )
+                .kind(kind)
+                .key(&key)
+                .changeset(id),
+            );
+        }
+        Ok(())
     }
 
     /// Report a damaged history node or chunk, or pass on an error that is
@@ -1568,6 +1646,9 @@ impl Verifier<'_> {
         while let Some(page) = scan.next(&*meta).await? {
             for (key, value) in page {
                 self.kstats(kind).checked += 1;
+                if self.wrong_parts.contains(&key) {
+                    continue;
+                }
                 // A part names its writer and number, which its key and
                 // checksum are made from.
                 let why = match part_identity(&value) {
