@@ -69,6 +69,12 @@ impl ShadowMeta {
             .insert((kind.to_string(), *key), value);
     }
 
+    /// The row of `(kind, key)` written or set here, not the store's.
+    pub fn written(&self, kind: &str, key: &Hash) -> Option<Bytes> {
+        let over = self.over.lock().unwrap();
+        over.get(&(kind.to_string(), *key)).cloned()
+    }
+
     /// The overriding row of each key, and the keys without one.
     fn overrides(&self, kind: &str, keys: &[Hash]) -> (Vec<Option<Bytes>>, Vec<Hash>) {
         let over = self.over.lock().unwrap();
