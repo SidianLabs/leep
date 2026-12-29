@@ -1359,8 +1359,9 @@ pub fn notice_lines(notices: &[leep_core::api::Notice]) -> Vec<String> {
     lines
 }
 
-/// One line after the notices when some are about the caller's own work
-/// stacked on itself (`stacked`, ADR 0096): which of its refs they are.
+/// One line after the notices when some are about work stacked with the
+/// caller's under the same login (`stacked`, ADR 0096): which refs. Not
+/// "yours": a token many agents share is one login.
 fn stacked_line(notices: &[leep_core::api::Notice]) -> Option<String> {
     let stacked: Vec<&String> = notices.iter().filter_map(|n| n.stacked.as_ref()).collect();
     if stacked.is_empty() {
@@ -1372,9 +1373,12 @@ fn stacked_line(notices: &[leep_core::api::Notice]) -> Option<String> {
         .map(|r| format!("{r:?}"))
         .collect();
     let what = if stacked.len() == 1 {
-        "1 is about your own stacked work".to_string()
+        "1 is about work stacked with yours under your own login".to_string()
     } else {
-        format!("{} are about your own stacked work", stacked.len())
+        format!(
+            "{} are about work stacked with yours under your own login",
+            stacked.len()
+        )
     };
     Some(if refs.is_empty() {
         format!("notice: {what}")
@@ -1971,8 +1975,8 @@ mod tests {
         }
     }
 
-    /// Notices about the caller's own stacked refs get one line after
-    /// them naming the refs, quoted.
+    /// Notices about work stacked with the caller's under the same login
+    /// get one line after them naming the refs, quoted.
     #[test]
     fn stacked_notices_add_one_line_naming_the_refs() {
         use leep_core::api::{Notice, NoticeText};
@@ -1995,10 +1999,13 @@ mod tests {
         assert_eq!(lines.len(), 4);
         assert_eq!(
             lines[3],
-            r#"notice: 2 are about your own stacked work, on "review/a\nx", "review/b""#
+            r#"notice: 2 are about work stacked with yours under your own login, on "review/a\nx", "review/b""#
         );
         let lines = notice_lines(&[n(Some(""))]);
-        assert_eq!(lines[1], "notice: 1 is about your own stacked work");
+        assert_eq!(
+            lines[1],
+            "notice: 1 is about work stacked with yours under your own login"
+        );
     }
 
     /// Notices name other agents' work: every part they wrote is quoted

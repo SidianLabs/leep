@@ -39,6 +39,9 @@ use crate::Repo;
 pub const MAX_NOTICES: usize = 3;
 /// Most overlaps `GET /v1/sessions/{id}/overlaps` lists.
 pub const MAX_OVERLAPS: usize = 50;
+/// How long before an answer's deadline the stacked marks stop, so the
+/// notices themselves are never lost to them.
+const MARK_MARGIN: Duration = Duration::from_millis(10);
 /// How long an answer waits for its notices; past it they are left out.
 pub const NOTICE_BOUND: Duration = Duration::from_millis(150);
 /// How long each part of `GET /v1/sessions/{id}/overlaps` may take: a
@@ -1175,7 +1178,6 @@ impl Repo {
         duplicates: bool,
         bound: Duration,
     ) -> Vec<Found> {
-        let started = std::time::Instant::now();
         let similar = async {
             if duplicates {
                 part(bound, self.similar_duplicates(s)).await
@@ -1210,22 +1212,38 @@ impl Repo {
         for f in &mut found {
             f.stops_on = stops_on(f, &files);
         }
-        // In what is left of the bound; past it the notices go unmarked.
-        let left = bound.saturating_sub(started.elapsed());
-        let _ = tokio::time::timeout(left, self.mark_stacked(s, &mut found)).await;
         found
     }
 
+    /// [`mark_stacked`](Self::mark_stacked) until [`MARK_MARGIN`] before
+    /// `deadline`, so a caller's own timeout at `deadline` never drops the
+    /// notices for it; past that they go unmarked. Called on the notices
+    /// an answer carries, after the cut, so it asks about those only.
+    async fn mark_stacked_until(
+        &self,
+        s: &Session,
+        found: &mut [Found],
+        deadline: tokio::time::Instant,
+    ) {
+        let until = deadline.checked_sub(MARK_MARGIN).unwrap_or(deadline);
+        let _ = tokio::time::timeout_at(until, self.mark_stacked(s, found)).await;
+    }
+
     /// Mark the notices about another session of `s`'s principal whose
-    /// head is in the history of `s`'s head, or the reverse: an agent's
-    /// stacked refs, each its own session, meet on the same files (ADR
-    /// 0096, amendment of 2026-12-28). Another principal is never marked,
-    /// whatever the ancestry: two agents building on each other still
-    /// need to talk.
+    /// head is in the history of `s`'s head, or the reverse: work stacked
+    /// on the same files under one login (ADR 0096, amendment of
+    /// 2026-12-28). That is all the server knows: a shared token makes it
+    /// another agent. Another principal is never marked, whatever the
+    /// ancestry, nor `anonymous`, which is everyone without a token. Each
+    /// notice of the principal costs one session read and at most two
+    /// ancestry questions.
     async fn mark_stacked(&self, s: &Session, found: &mut [Found]) {
         let (Some(coord), Some(mine)) = (self.coord.as_ref(), s.head) else {
             return;
         };
+        if s.principal == crate::sessions::ANONYMOUS {
+            return;
+        }
         for f in found.iter_mut() {
             if f.notice.principal.as_deref() != Some(s.principal.as_str()) {
                 continue;
@@ -1684,6 +1702,7 @@ impl Repo {
             .coord
             .as_ref()
             .ok_or_else(|| Error::NotFound("sessions: this server keeps none".into()))?;
+        let started = tokio::time::Instant::now();
         let s = tokio::time::timeout(OVERLAPS_BOUND, coord.get_session(id))
             .await
             .map_err(|_| Error::Other("sessions: the coordination store did not answer".into()))??
@@ -1691,12 +1710,15 @@ impl Repo {
         let overlaps = if s.state.is_ended() {
             Vec::new()
         } else {
-            self.find_overlaps(&s, &[], true, OVERLAPS_BOUND)
+            let mut found: Vec<Found> = self
+                .find_overlaps(&s, &[], true, OVERLAPS_BOUND)
                 .await
                 .into_iter()
                 .take(MAX_OVERLAPS)
-                .map(|f| f.notice)
-                .collect()
+                .collect();
+            self.mark_stacked_until(&s, &mut found, started + OVERLAPS_BOUND)
+                .await;
+            found.into_iter().map(|f| f.notice).collect()
         };
         Ok(OverlapsResponse {
             session: id,
@@ -1710,6 +1732,18 @@ impl Repo {
     /// slow store leaves the notices out, counted in
     /// `leep_notices_omitted_total`.
     pub async fn notices_for_session(&self, s: &Session, ask: &NoticeAsk) -> Vec<Notice> {
+        let deadline = tokio::time::Instant::now() + NOTICE_BOUND;
+        self.notices_for_session_until(s, ask, deadline).await
+    }
+
+    /// [`Repo::notices_for_session`], its stacked marks ending before
+    /// `deadline`, the caller's.
+    async fn notices_for_session_until(
+        &self,
+        s: &Session,
+        ask: &NoticeAsk,
+        deadline: tokio::time::Instant,
+    ) -> Vec<Notice> {
         if !self.notices_on() || s.state.is_ended() {
             return Vec::new();
         }
@@ -1717,7 +1751,8 @@ impl Repo {
             .find_overlaps(s, &ask.focus, ask.duplicates, NOTICE_BOUND)
             .await;
         let found: Vec<Found> = found.into_iter().filter(|f| f.level >= ask.min).collect();
-        let picked = self.notices.say(s.id, found, ask, unix_now());
+        let mut picked = self.notices.say(s.id, found, ask, unix_now());
+        self.mark_stacked_until(s, &mut picked, deadline).await;
         picked
             .into_iter()
             .map(|f| {
@@ -1768,8 +1803,10 @@ impl Repo {
                 return Vec::new();
             }
         };
-        let left = NOTICE_BOUND.saturating_sub(started.elapsed());
-        match tokio::time::timeout(left, self.notices_for_session(&s, ask)).await {
+        let deadline = started + NOTICE_BOUND;
+        match tokio::time::timeout_at(deadline, self.notices_for_session_until(&s, ask, deadline))
+            .await
+        {
             Ok(n) => n,
             Err(_) => {
                 metrics::counter!("leep_notices_omitted_total", "reason" => "timeout").increment(1);

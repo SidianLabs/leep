@@ -1461,3 +1461,50 @@ async fn my_own_stacked_sessions_are_marked_and_no_one_elses() {
     assert!(!beside.is_empty());
     assert!(beside.iter().all(|n| n.stacked.is_none()), "{beside:?}");
 }
+
+/// The mark names the other session's target ref when it has one.
+#[tokio::test]
+async fn a_stacked_mark_names_the_other_sessions_ref() {
+    let r = repo();
+    let file = "src/stack.rs";
+    let lower = DeclareSessionRequest {
+        session: "a-1".into(),
+        title: Some("lower".into()),
+        target_ref: Some("review/lower".into()),
+        ..Default::default()
+    };
+    r.declare_session("ada", lower).await.unwrap();
+    let (c1, _) = commit(&r, "ada", "a-1", &[], &[file]).await;
+    let (_, upper) = commit(&r, "ada", "a-2", &[c1], &[file]).await;
+    assert_eq!(levels(&upper), ["same_file"]);
+    assert_eq!(
+        upper[0].stacked.as_deref(),
+        Some("review/lower"),
+        "{upper:?}"
+    );
+}
+
+/// Two sessions of one principal on sibling commits of one base: neither
+/// head is in the other's history, so neither is marked.
+#[tokio::test]
+async fn siblings_of_one_principal_are_not_stacked() {
+    let r = repo();
+    let file = "src/stack.rs";
+    let (base, _) = commit(&r, "bo", "b-0", &[], &["README"]).await;
+    commit(&r, "ada", "a-1", &[base], &[file]).await;
+    let (_, second) = commit(&r, "ada", "a-2", &[base], &[file]).await;
+    assert_eq!(levels(&second), ["same_file"]);
+    assert!(second.iter().all(|n| n.stacked.is_none()), "{second:?}");
+}
+
+/// `anonymous` is everyone without a token: its stacked sessions are not
+/// marked, whatever the ancestry.
+#[tokio::test]
+async fn anonymous_sessions_are_never_marked_stacked() {
+    let r = repo();
+    let file = "src/stack.rs";
+    let (c1, _) = commit(&r, "anonymous", "a-1", &[], &[file]).await;
+    let (_, upper) = commit(&r, "anonymous", "a-2", &[c1], &[file]).await;
+    assert_eq!(levels(&upper), ["same_file"]);
+    assert!(upper.iter().all(|n| n.stacked.is_none()), "{upper:?}");
+}

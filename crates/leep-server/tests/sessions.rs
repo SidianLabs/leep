@@ -727,3 +727,55 @@ async fn hanging_store_answers_the_same() {
     assert_eq!(logs[0], logs[1]);
     assert_eq!(logs[0].len(), 2);
 }
+
+/// A commit made on top of another session's commit by the same principal
+/// hears in the answer to that same commit that the overlap is work
+/// stacked with its own, naming the other session's ref: the head compared
+/// is the one this commit has just set (ADR 0096, amendment of
+/// 2026-12-28).
+#[tokio::test]
+async fn a_commit_on_top_of_another_ref_is_marked_in_its_own_answer() {
+    let api = Api::new(true);
+    let _: DeclareSessionResponse = api
+        .declare(
+            "alice",
+            serde_json::json!({ "session": "a-1", "title": "Lower", "target_ref": "review/a" }),
+        )
+        .await
+        .ok();
+    let c1 = api.commit("alice", "a-1", &[], &["src/s.rs"]).await;
+    let content = api.repo.put_blob(Bytes::from_static(b"y\n")).await.unwrap();
+    let cs = Changeset {
+        parents: vec![c1],
+        author: "alice".into(),
+        timestamp: 1_700_000_000,
+        message: "alice stacks on src/s.rs\n\nmore".into(),
+        changes: BTreeMap::from([(
+            RepoPath::new("src/s.rs").unwrap(),
+            FileChange::Modify {
+                content,
+                kind: FileKind::Regular,
+                size: 2,
+            },
+        )]),
+        extra: [(EXTRA_AGENT_SESSION.to_string(), "a-2".to_string())].into(),
+    };
+    let made: CreateChangesetResponse = api
+        .call(
+            Method::POST,
+            "/v1/changesets",
+            Some(&token("alice")),
+            None,
+            serde_json::to_vec(&cs).unwrap(),
+        )
+        .await
+        .ok();
+    let lower = api.who("?session=a-1").await.sessions.remove(0);
+    let about: Vec<_> = made
+        .notices
+        .iter()
+        .filter(|n| n.session == Some(lower.id))
+        .collect();
+    assert_eq!(about.len(), 1, "{:?}", made.notices);
+    assert_eq!(about[0].stacked.as_deref(), Some("review/a"));
+}

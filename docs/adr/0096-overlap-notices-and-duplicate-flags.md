@@ -582,7 +582,7 @@ sessions were listed in the pack too and did not stop it either.
   each new changeset and lands with `force: true` once agreed, which is
   the point of a claim.
 
-### Notices say when they are about your own stacked work (2026-12-28)
+### Notices say when they are about work stacked under one login (2026-12-28)
 In a stack each review ref is usually a session of its own: the same
 principal, another agent session, often no task key. So the upper refs
 were told that the lower one touches their files, and the lower one that
@@ -590,12 +590,20 @@ the upper ones do, asking an agent to coordinate with itself. The notice
 stays, at its level: a stack can still be the wrong shape. It gains
 `stacked` (additive, `#[serde(default)]`): set when the other session is
 the same principal's and either head is in the other's history, to the
-other session's target ref (empty when it names none). Another principal
-is never marked, whatever the ancestry: two agents building on each other
-still need to talk. The check runs after the notices are found, one
-session read and at most two ancestry questions per same-principal
-notice, in what is left of the notice bound (150 ms in band); past it the
-notices go unmarked, as before. `leep` prints one line after the notices
-naming the refs, with no advice; `leep-mcp` adds the ref to the notice's
-line and `stacked` to its fenced row. No stored format changes.
+other session's target ref (empty when it names none). It says only what
+the server knows, the same login and the ancestry, so the words are
+"work stacked with yours under your own login", not "your own": a token
+that several agents share makes that work another agent's, and they do
+need to talk. `anonymous`, everyone without a token, is never marked.
+Another principal is never marked, whatever the ancestry: two agents
+building on each other still need to talk. The check runs on the notices
+the answer carries, after the cut (at most three, besides those that stop
+a land), one session read and at most two ancestry questions each, and
+stops 10 ms before the notice bound (150 ms in band) so the notices are
+never lost to it; past that they go unmarked, as before. The head it
+compares is the session's after the commit being answered, which the
+create hook has just written; for a land it is the session's newest
+commit. `leep` prints one line after the notices naming the refs, with no
+advice; `leep-mcp` adds the ref to the notice's line and `stacked` to its
+fenced row. No stored format changes.
 

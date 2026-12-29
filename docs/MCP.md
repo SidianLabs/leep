@@ -240,7 +240,8 @@ every 30 seconds. Each notice is a numbered line outside the fence with what the
 server vouches for (level, session id, principal, landed changeset id,
 count, `by` and similarity; a `landed` notice `by task_key` adds that
 your duplicate landed the task, keeping the key in the fence; a notice
-about the agent's own stacked work adds `(your own stacked work on REF)`,
+about work stacked with the agent's under the same login adds `(work
+stacked with yours under your own login, on REF)`,
 and its row `stacked`, ADR 0096); a level or
 word that is not made of letters, digits, `_`, `-` and `.` shows as `?`,
 and so does a principal's name that is not made of those and `/`, `:`

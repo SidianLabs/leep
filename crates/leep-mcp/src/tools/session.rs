@@ -333,11 +333,15 @@ pub(crate) fn notices_text(heading: &str, notices: &[Notice]) -> Option<String> 
         if let Some(v) = &n.via {
             line.push_str(&format!(" via {}", word(v)));
         }
-        // Your own work stacked on itself (ADR 0096): which ref, no advice.
+        // Work stacked with the caller's under the same login (ADR 0096),
+        // maybe another agent on a shared token: which ref, no advice.
         match n.stacked.as_deref() {
             None => {}
-            Some("") => line.push_str(" (your own stacked work)"),
-            Some(r) => line.push_str(&format!(" (your own stacked work on {})", ref_word(r))),
+            Some("") => line.push_str(" (work stacked with yours under your own login)"),
+            Some(r) => line.push_str(&format!(
+                " (work stacked with yours under your own login, on {})",
+                ref_word(r)
+            )),
         }
         line.push_str(duplicate_land_hint(n));
         text.push_str(&line);
