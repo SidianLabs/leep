@@ -818,3 +818,91 @@ first, and the work landed twice.
 forward fills the leader's queue, loses its answer and lands later) and
 `a_new_leaders_own_refusal_after_a_lost_forward_does_not_either`;
 `coord::tests::a_refusal_after_an_unanswered_forward_promises_nothing`.
+
+## Amendment, 2026-12-28: every request of a commit waits for room
+In a crowd of agents the body budget refuses requests of every kind. A
+refused land was sent again for minutes, but `POST /v1/blobs/missing` and
+`POST /v1/changesets` failed at the first refusal, a blob upload after three
+tries and a `GET` after four. So `leep commit` failed where `leep land` would
+have waited, and after a land the working copy could stay behind.
+
+`leep` now sends a request refused with `Leep-Refused: body-budget` again
+after `Retry-After` plus up to 50% jitter, until its refused tries and the pauses
+after them would pass 300 s, the pauses a refused land has (ADR 0156), then
+reports it with that time and that nothing was done. The budget refuses in the middleware, before the
+handler of any route, so this is safe for every route, a write too. The 300 s
+are for each request, not for the command, and the working copy stays locked
+while its command waits. These do not wait: a question that only adds words to
+a finished command (notices, what a land or an undo did besides) or a hint to
+an error, a read with a short limit of its own (the notes and notices in `leep
+status`; `leep note list` waits), and the reads of `leep watch`.
+
+A commit's own files can be what fills the budget: up to 32 go at once, and on
+a slow line each holds its room for minutes. So a refused upload does not keep
+its place among them while it waits, and a refusal halves how many go at once,
+as a `429` does; before, a `503` narrowed nothing. The number does not grow
+again within the command. A file's 300 s do not count its time in line
+behind the commit's other files. The server refuses without reading
+the body, so a refusal can be lost with its connection; after a first one was
+seen, a lost upload goes again in up to two more rounds, and then is reported
+as the lost connection it is. The git mirror's uploads go one by
+one and wait like any other request.
+
+**What a refused upload costs.** The server refuses at the head of a request,
+so `leep` stops after what was already on its way: 0.2 MiB of a 256 MiB file
+on a line of 20 Mbit/s and 0.5 MiB on one of 100 Mbit/s, 40 ms there and back. nginx as
+installed takes the whole body before it asks the server
+(`proxy_request_buffering on`), so there every try costs the whole file, and a
+try each second or so for 300 s would be up to 60 GB for that file. So when a
+body of 4 MiB or more had gone out before its refusal came, `leep` pauses at
+least twice as long as the try took, doubling each time, at most 40 s and up to
+half more by the jitter, which spreads clients refused together. It also stops
+once it has sent 2 GiB of one file again. A 256 MiB file is then sent at most
+about five times at 100 Mbit/s and eight at 1 Gbit/s. `leep` tells such a front
+from a long line by a small question, `GET /v1/health`, sent after the refusal:
+the refusal of a new connection takes a few round trips and at most about five
+times as long as that, a body that went out more. The price is that a file may
+go up to a minute after there is room, so a proxy should pass bodies on as they
+come (docs/DEPLOY.md). No request that exists asks for the room of a body
+without sending it: a read counts 1 MiB and is refused only when less than
+that is left.
+
+The rest is as before:
+
+- a `503` without the header is not waited on, but for a blob upload, which
+  has three tries within 10 s when the answer states a pause;
+- an expensive read at its class's limit is a person's search and is tried
+  for about 30 s;
+- the MCP server hands the refusal to the agent at once, an upload's after
+  the same three tries;
+- with a tokens file, a token past its quarter of the budget gets a `429`,
+  and a commit still fails on that at once: this does not help one token that
+  many agents share.
+
+**Why there are so many refusals.** In the runs of 20,000 below, over 95 % of
+those that gave up did so on a `GET`. A connection's idle timeout wraps the
+body so that the server cannot see that there is none, and each read is
+charged 1 MiB, as a body of unknown length is, so about 1,000 reads fill the
+budget. Charging them less is a change of its own, to be measured with the
+memory of the answers.
+
+**Measured.** 20,000 agents that keep `leep`'s rules, all at once on default
+settings, eight runs each way (four with a create and a land, four with one
+request for both): before, 8,874 to 9,618 landed and the rest gave up; now
+all of them do. The times of the two cannot be compared: before, the crowd
+was over in under 31 s because more than half of it had left; now the last
+agent is in after 69 to 88 s.
+
+What it costs everyone else was measured with 19,500 agents that never give
+up and 500 others among them, ten rounds each way. More agents land, so a
+little more work is done, and in neither case is the difference told apart
+from the noise, nor shown to be nothing:
+
+| The 500 | Failed before | Failed after | Last of the 19,500, later by |
+|---|---|---|---|
+| agents with these rules | 184 to 308 a run | none | 2.2 s (95 % range -1.1 to 5.5, of about 62 s) |
+| the real `leep` | 478 of 5,000 | none | 7.7 s (-2.9 to 18.3), later in seven of ten rounds |
+
+Three more rounds with the real `leep` at `--max-connections 25000`: 2, 74 and
+34 of 500 failed before, none after; the last of the others was in after 104,
+123 and 151 s before, and 100, 97 and 111 s after.

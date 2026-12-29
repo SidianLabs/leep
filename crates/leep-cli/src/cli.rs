@@ -597,7 +597,7 @@ pub fn run(cli: Cli) -> Result<i32> {
             memory.polled(now, true);
             polled = true;
         } else if !client.notices_off() && memory.poll_due(now) {
-            let ok = client.notices_now().is_ok();
+            let ok = client.for_an_extra().notices_now().is_ok();
             memory.polled(now, ok);
             polled = true;
         }
@@ -612,7 +612,7 @@ pub fn run(cli: Cli) -> Result<i32> {
             if client.refused_lately() {
                 return None;
             }
-            let fork = client.merge_base(&c, &b).ok()?.base;
+            let fork = client.for_an_extra().merge_base(&c, &b).ok()?.base;
             Some(fork == Some(c))
         });
         let fresh = notices.len();

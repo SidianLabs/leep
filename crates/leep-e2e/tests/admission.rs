@@ -130,6 +130,63 @@ fn leep_land_resends_a_land_not_admitted_and_lands_it_once() {
     }
 }
 
+/// With the server's body budget spent, `leep commit` waits for room in it
+/// and then stores its change, as `leep land` waits to be admitted.
+#[test]
+fn leep_commit_waits_while_the_body_budget_is_spent() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let _g = serial();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let stores = Stores::sqlite(&root.join("data"));
+    let budget = 2 * 1024 * 1024;
+    let max = budget.to_string();
+    let args = [
+        "--max-inflight-bytes",
+        "--max-blob-bytes",
+        "--max-json-body-bytes",
+    ];
+    let args: Vec<&str> = args.iter().flat_map(|a| [*a, &max]).collect();
+    let server = Server::start_with(0, &stores, root, &args);
+    let client = Client::new(&server.url, &root.join("cache"));
+    let wc = root.join("wc");
+    client.ok(root, &["init", wc.to_str().unwrap()]);
+    write(&wc, "a.txt", "one\n");
+
+    // An upload that has declared the whole budget and sends none of it.
+    let mut upload = std::net::TcpStream::connect(server.addr).unwrap();
+    let head = format!(
+        "PUT /v1/blobs/{} HTTP/1.1\r\nHost: localhost\r\n\
+         Content-Type: application/octet-stream\r\nExpect: 100-continue\r\nContent-Length: {budget}\r\n\r\n",
+        "0".repeat(64)
+    );
+    upload.write_all(head.as_bytes()).unwrap();
+    // The server asks for the body once the upload holds its share.
+    let mut asked = [0; 12];
+    upload.read_exact(&mut asked).unwrap();
+    assert_eq!(&asked, b"HTTP/1.1 100");
+    assert_eq!(http_get(server.addr, "/v1/refs", None).0, 503);
+
+    let mut commit = client
+        .cmd(&wc)
+        .args(["commit", "-m", "one"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(commit.stderr.take().unwrap()).lines();
+    let said = lines
+        .by_ref()
+        .map(|l| l.unwrap())
+        .find(|l| l.contains("server busy"))
+        .expect("the commit says that it waits");
+    assert!(said.contains("(body-budget at its limit)"), "{said}");
+    drop(upload);
+    let rest: Vec<String> = lines.map(|l| l.unwrap()).collect();
+    assert!(commit.wait().unwrap().success(), "{rest:?}");
+    client.ok(&wc, &["land"]);
+}
+
 /// The startup line of a `leep-server` run with `extra`, read at `info`.
 fn admission_startup_line(root: &std::path::Path, extra: &[&str]) -> String {
     let stores = Stores::sqlite(&root.join("data"));

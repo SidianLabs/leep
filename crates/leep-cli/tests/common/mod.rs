@@ -275,6 +275,8 @@ pub struct Data {
     pub submits: usize,
     /// Answer this many more `PUT /v1/blobs/{hash}` 429, storing nothing.
     pub puts_limited: usize,
+    /// Refuse this many more of them as with the server's body budget spent.
+    pub puts_no_room: usize,
     /// Answer every batch upload with this status and a plain-text body,
     /// like a proxy that refuses the path or the size.
     pub upload_refuse: Option<u16>,
@@ -327,6 +329,9 @@ pub struct Data {
     /// `(part, n, secs)`: the next `n` reads whose path and query contain
     /// `part` are answered 429 with `Retry-After: secs`.
     pub busy_on: Vec<(String, usize, u64)>,
+    /// Reads whose path and query contain this are refused as with the
+    /// server's body budget spent.
+    pub no_room_on: Option<String>,
     /// This many more reads (`GET`s) are answered 429, with
     /// [`Data::busy_retry_after`] as `Retry-After`, like a busy server.
     pub busy_reads: usize,
@@ -566,6 +571,13 @@ async fn blob_faults(
                 .insert("retry-after", b.2.to_string().parse().unwrap());
             return r;
         }
+        if d.no_room_on.as_ref().is_some_and(|k| uri.contains(k)) {
+            let mut r = err(StatusCode::SERVICE_UNAVAILABLE, "server busy").into_response();
+            let h = r.headers_mut();
+            h.insert("retry-after", "1".parse().unwrap());
+            h.insert("leep-refused", "body-budget".parse().unwrap());
+            return r;
+        }
         if d.busy_reads > 0 {
             d.busy_reads -= 1;
             let mut r = err(StatusCode::TOO_MANY_REQUESTS, "over the rate").into_response();
@@ -573,6 +585,17 @@ async fn blob_faults(
                 r.headers_mut()
                     .insert("retry-after", secs.to_string().parse().unwrap());
             }
+            return r;
+        }
+    }
+    if req.method() == axum::http::Method::PUT && path.starts_with("/v1/blobs/") {
+        let mut d = s.lock().unwrap();
+        if d.puts_no_room > 0 {
+            d.puts_no_room -= 1;
+            let mut r = err(StatusCode::SERVICE_UNAVAILABLE, "server busy").into_response();
+            let h = r.headers_mut();
+            h.insert("retry-after", "0".parse().unwrap());
+            h.insert("leep-refused", "body-budget".parse().unwrap());
             return r;
         }
     }

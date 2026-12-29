@@ -13,10 +13,14 @@
 //! Both waits get up to 50% random jitter so clients refused together, such
 //! as the parallel downloads of one checkout, do not return together. A
 //! stated `Retry-After` stays on the error (`retry_after_ms`) when it is
-//! reported, so a caller that retries does not come back sooner. The one
-//! write sent again after such a 503 is a land ([`Client::land_resending`]):
+//! reported, so a caller that retries does not come back sooner. Of the
+//! writes a land is sent again after such a 503 ([`Client::land_resending`]):
 //! the header says it was not admitted, so even a land without a land id
-//! may be resent.
+//! may be resent. Any other request refused for the server's body budget
+//! (`Leep-Refused: body-budget`) waits as long as a refused land does
+//! ([`ADMISSION_WAIT`]), since a commit needs every one it sends. What only
+//! adds to a finished command's output does not wait
+//! ([`Client::for_an_extra`]).
 //!
 //! Index-backed queries (log, last-change, blame, search) send
 //! `Leep-Indexing: retry` (ADR 0058): a server whose index lags answers 503
@@ -61,6 +65,16 @@ const ADMISSION_WAIT: Duration = Duration::from_secs(300);
 /// The shortest pause before a refused land is sent again, so a
 /// `Retry-After: 0` does not turn the budget into a busy loop.
 const ADMISSION_MIN_PAUSE: Duration = Duration::from_millis(100);
+
+/// A body worth sparing ([`Client::body_went_out`]). A smaller one costs
+/// less in all its tries than [`MAX_SENT_AGAIN`].
+pub(crate) const LARGE_BODY: u64 = 4 << 20;
+/// How much of one large body is sent again after refusals that came only
+/// once it had gone out; one more try is always made.
+const MAX_SENT_AGAIN: u64 = 2 << 30;
+/// The longest pause before such a body goes again, and half as much more
+/// with the jitter.
+const MAX_BODY_PAUSE: Duration = Duration::from_secs(40);
 /// Tries of a blob upload the server refused for being busy (503 with
 /// `Retry-After`, its in-flight body budget spent), and the most time spent
 /// waiting between them in all. The upload is content-addressed, so sending
@@ -100,6 +114,9 @@ pub struct Client {
     /// Whether a GET refused with `Leep-Refused` is retried here, sleeping
     /// between tries, or reported at once.
     refusal_retries: bool,
+    /// Whether an upload refused for the body budget is the caller's to send
+    /// again ([`Client::returning_refused_uploads`]).
+    refused_uploads_return: bool,
     /// Whether a retried refusal is said on stderr (off unless the CLI
     /// turns it on, and never for `--json`), and whether a read's was said
     /// already this command; shared by clones, so a command says it once.
@@ -759,6 +776,7 @@ impl Client {
             stale_ok: false,
             index_retry: None,
             refusal_retries: true,
+            refused_uploads_return: false,
             busy_notes: false,
             busy_noted: Arc::default(),
             wait_said: Arc::default(),
@@ -858,12 +876,113 @@ impl Client {
         eprintln!("{}", busy_read_line(&reason, wait));
     }
 
-    /// Report a GET the server refused before doing any work (`503` with
+    /// Wait out one refusal for the body budget ([`no_room`]) and say so.
+    /// The request was refused before its handler ran, like a land that was
+    /// not admitted, and for the same reason, a crowd: so it may be sent
+    /// again, and `room` is held to the same bound. `false`, without a
+    /// pause, for any other answer, past the bound, or for a client that
+    /// must not wait.
+    fn wait_for_room(&self, resp: &Response, sent: Sent, room: &mut RoomWait) -> bool {
+        no_room(resp) && self.wait_refused(retry_after(resp), sent, room)
+    }
+
+    /// [`Client::wait_for_room`] for an answer that stated `stated`: also for
+    /// an upload its caller sends again
+    /// ([`Client::returning_refused_uploads`]).
+    pub(crate) fn wait_refused(
+        &self,
+        stated: Option<Duration>,
+        sent: Sent,
+        room: &mut RoomWait,
+    ) -> bool {
+        if !self.refusal_retries {
+            return false;
+        }
+        let whole = self.body_went_out(sent, room);
+        let waited = room.waited + sent.took;
+        let Some(wait) = room.next(stated, sent, whole, self.admission_wait) else {
+            return false;
+        };
+        self.note_refused(wait, waited);
+        self.pause(wait);
+        true
+    }
+
+    /// Whether a refused large body had gone out before its answer came. The
+    /// server refuses at the head of a request, after a few round trips; a
+    /// proxy that takes the whole body before it asks the server (nginx, as
+    /// installed) spends all of it on every try. A small question now tells
+    /// the two apart on a line of any length and a server of any load: the
+    /// refusal of a new connection takes at most about five times as long.
+    /// The question's own time counts as waited.
+    fn body_went_out(&self, sent: Sent, room: &mut RoomWait) -> bool {
+        if sent.bytes < LARGE_BODY || sent.took < ADMISSION_MIN_PAUSE {
+            return false;
+        }
+        let asked = std::time::Instant::now();
+        let health = self.http.get(self.url("/v1/health"));
+        let answered = self.send_once(self.named(health).timeout(CONNECT_TIMEOUT));
+        let asked = asked.elapsed();
+        room.waited += asked;
+        answered.is_ok() && sent.took > asked * 6
+    }
+
+    /// The error of a request that waited for room in the body budget.
+    fn no_room_error(&self, resp: Response, room: RoomWait) -> CliError {
+        waited_for_room(self.error_from(resp), room)
+    }
+
+    /// The stderr line of a request that waits for room in the body budget,
+    /// at most one per [`WAIT_NOTE_EVERY`] from all of a command's requests:
+    /// the wait can be minutes, and many of them wait at once.
+    fn note_refused(&self, wait: Duration, waited: Duration) {
+        if !self.busy_notes {
+            return;
+        }
+        let now = std::time::Instant::now();
+        let mut last = self.wait_said.lock().unwrap();
+        if last.is_some_and(|t| now.duration_since(t) < WAIT_NOTE_EVERY) {
+            return;
+        }
+        *last = Some(now);
+        drop(last);
+        eprintln!(
+            "{} ({:.1}s of {}s waited)",
+            busy_read_line(&format!("{REFUSED_BODY_BUDGET} at its limit"), wait),
+            waited.as_secs_f64(),
+            self.admission_wait.as_secs()
+        );
+    }
+
+    /// Report a request the server refused before doing any work (`503` with
     /// `Leep-Refused`, ADR 0060) at once instead of waiting and trying
     /// again: for a caller that must not sleep, such as the MCP server,
-    /// which hands the refusal and its `retry_after_ms` to the agent.
+    /// which hands the refusal and its `retry_after_ms` to the agent. Only a
+    /// blob upload keeps its few short tries ([`BLOB_BUSY_WAIT`]).
     pub fn with_refusal_retries(mut self, yes: bool) -> Self {
         self.refusal_retries = yes;
+        self
+    }
+
+    /// This client for a question whose answer only adds to the output of a
+    /// command that is done: a busy server must not hold the command up.
+    pub fn for_an_extra(&self) -> Client {
+        self.clone().with_refusal_retries(false)
+    }
+
+    /// This client for a caller that sends an upload refused for the body
+    /// budget again itself: the uploads of a commit can fill that budget, so
+    /// one of them gives up its place before it waits (`snapshot::Width`).
+    pub(crate) fn returning_refused_uploads(&self) -> Client {
+        let mut own = self.clone();
+        own.refused_uploads_return = own.refusal_retries;
+        own
+    }
+
+    /// Wait this long for a busy server, not [`ADMISSION_WAIT`].
+    #[cfg(test)]
+    pub(crate) fn with_admission_wait(mut self, most: Duration) -> Self {
+        self.admission_wait = most;
         self
     }
 
@@ -1154,26 +1273,34 @@ impl Client {
                 && ["/v1/blobs/missing", "/v1/changesets"]
                     .iter()
                     .any(|p| built.url().path().ends_with(p)));
+        // The body budget refuses before the handler of any route, so
+        // anything may be sent again after it. A land and a submit wait in
+        // their callers, which count every refusal of a land together.
+        let askable = !["/v1/land", "/v1/submit"]
+            .iter()
+            .any(|p| built.url().path().ends_with(p));
         let mut current = built;
         let mut attempt = 1;
         let mut drops = 0;
+        let mut refusals = 0;
         let mut waited = Duration::ZERO;
+        let mut room = RoomWait::default();
         loop {
             // Each pass: a mark set during a back-off stops the resend.
-            let first = attempt == 1 && drops == 0;
+            let first = attempt == 1 && drops == 0 && refusals == 0;
             self.guard(&current)
                 .map_err(|e| if first { unsent(e) } else { e })?;
-            let spare = if repeatable {
-                current.try_clone()
-            } else {
-                None
-            };
+            let spare = if askable { current.try_clone() } else { None };
             let note = self.wait_note(&current);
+            let bytes = current.body().and_then(|b| b.as_bytes());
+            let bytes = bytes.map_or(0, |b| b.len() as u64);
+            let sent = std::time::Instant::now();
             let r = http.execute(current);
+            let took = sent.elapsed();
             drop(note);
             self.heard(&r);
             let resp = match (r, spare.as_ref()) {
-                (Err(e), Some(_)) if drops < DROPPED_RESENDS && dropped(&e) => {
+                (Err(e), Some(_)) if repeatable && drops < DROPPED_RESENDS && dropped(&e) => {
                     self.pause(jittered(DROPPED_PAUSE * 2u32.pow(drops)));
                     drops += 1;
                     current = spare.expect("matched above");
@@ -1201,6 +1328,19 @@ impl Client {
                     continue;
                 }
                 return Err(self.error_from(resp));
+            }
+            if blob_upload && self.refused_uploads_return && no_room(&resp) {
+                return Err(self.error_from(resp));
+            }
+            if askable && self.refusal_retries && no_room(&resp) {
+                if let Some(next) =
+                    spare.filter(|_| self.wait_for_room(&resp, Sent { bytes, took }, &mut room))
+                {
+                    refusals += 1;
+                    current = next;
+                    continue;
+                }
+                return Err(self.no_room_error(resp, room));
             }
             if status == StatusCode::SERVICE_UNAVAILABLE
                 && idempotent
@@ -2420,17 +2560,28 @@ impl Client {
                 "ref name {name:?}: a part of it is `.` or `..`"
             )));
         }
-        let resp = self.send_once(
-            self.named(
-                self.http
-                    .post(self.url(&format!("/v1/refs/{}", enc(name))))
-                    .json(req),
-            ),
-        )?;
-        if resp.status().is_success() || resp.status() == StatusCode::CONFLICT {
-            return read_json(resp);
+        let mut req = self.named(
+            self.http
+                .post(self.url(&format!("/v1/refs/{}", enc(name))))
+                .json(req),
+        );
+        let mut room = RoomWait::default();
+        loop {
+            let again = req.try_clone();
+            let sent = std::time::Instant::now();
+            let resp = self.send_once(req)?;
+            let sent = Sent {
+                bytes: 0,
+                took: sent.elapsed(),
+            };
+            if resp.status().is_success() || resp.status() == StatusCode::CONFLICT {
+                return read_json(resp);
+            }
+            match again {
+                Some(next) if self.wait_for_room(&resp, sent, &mut room) => req = next,
+                _ => return Err(self.no_room_error(resp, room)),
+            }
         }
-        Err(self.error_from(resp))
     }
 
     /// `POST /v1/refs/{name}/rebase-onto` (ADR 0062): replay the ref's
@@ -3109,7 +3260,8 @@ impl Client {
     /// [`Client::send`]'s quick tries. At most [`READ_RESENDS`] times and
     /// [`READ_WAIT`] of waiting; a stated pause longer than
     /// [`MAX_RETRY_WAIT`] is reported, not waited out, and a client built
-    /// without refusal retries (the MCP server) reports it at once.
+    /// without refusal retries (the MCP server) reports it at once. So is a
+    /// refusal for the body budget, which [`Client::send`] has waited out.
     pub fn read_resending<T>(&self, what: &str, read: impl Fn() -> Result<T>) -> Result<T> {
         let mut refusals = 0;
         let mut waited = Duration::ZERO;
@@ -3118,7 +3270,8 @@ impl Client {
                 Err(e) if e.refused().is_some() && self.refusal_retries => {
                     let stated = Duration::from_millis(e.retry_after_ms().unwrap_or(1000));
                     let wait = jittered(stated);
-                    if stated > MAX_RETRY_WAIT
+                    if e.refused() == Some(REFUSED_BODY_BUDGET)
+                        || stated > MAX_RETRY_WAIT
                         || refusals >= READ_RESENDS
                         || waited + wait > READ_WAIT
                     {
@@ -3545,14 +3698,102 @@ pub fn new_land_id() -> LandId {
     LandId::from_bytes(&b).expect("16 bytes is a valid land id")
 }
 
+/// One try of a request: the bytes of its body, and how long it took from
+/// its start to the answer.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Sent {
+    pub(crate) bytes: u64,
+    pub(crate) took: Duration,
+}
+
+/// What one request has spent on refusals for the body budget.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct RoomWait {
+    /// The refused tries, the questions about them
+    /// ([`Client::body_went_out`]) and the pauses.
+    waited: Duration,
+    paused: bool,
+    /// Refused tries whose large body had gone out
+    /// ([`Client::body_went_out`]).
+    for_nothing: u32,
+}
+
+impl RoomWait {
+    /// The pause after the refused try `sent`, whose answer stated `stated`;
+    /// `None` when it would pass `most` in all, or [`MAX_SENT_AGAIN`]. After
+    /// a body that went out for nothing the pause is at least twice what the
+    /// try took, and doubles each time. The jitter spreads clients that were
+    /// refused together.
+    fn next(
+        &mut self,
+        stated: Option<Duration>,
+        sent: Sent,
+        went_out: bool,
+        most: Duration,
+    ) -> Option<Duration> {
+        self.waited += sent.took;
+        let mut least = stated
+            .unwrap_or(Duration::from_secs(1))
+            .max(ADMISSION_MIN_PAUSE);
+        if went_out {
+            self.for_nothing += 1;
+            let again = u64::from(self.for_nothing);
+            if again > 1 && sent.bytes.saturating_mul(again) > MAX_SENT_AGAIN {
+                return None;
+            }
+            let longer = sent.took.saturating_mul(1 << self.for_nothing.min(16));
+            least = least.max(longer.min(MAX_BODY_PAUSE));
+        }
+        let wait = jittered(least);
+        if self.waited + wait > most {
+            return None;
+        }
+        self.waited += wait;
+        self.paused = true;
+        Some(wait)
+    }
+}
+
+/// `e`, the last answer to a request that waited for room in the body
+/// budget. Only one that is a refusal too says that nothing was done; any
+/// other speaks for itself.
+pub(crate) fn waited_for_room(e: CliError, room: RoomWait) -> CliError {
+    if !room.paused || e.refused() != Some(REFUSED_BODY_BUDGET) {
+        return e;
+    }
+    let whole = match room.for_nothing {
+        0 | 1 => String::new(),
+        n => format!(
+            ", though its data was sent {n} times: something in front of the server seems to \
+             take a request whole before the server can refuse it"
+        ),
+    };
+    e.with_hint(format!(
+        "the server was too busy for this request for {:.1}s and did nothing with it{whole}; run \
+         the command again later",
+        room.waited.as_secs_f64()
+    ))
+}
+
+/// Whether the server refused the request for its body budget, which it does
+/// before the handler of any route (`503` with `Leep-Refused: body-budget`).
+fn no_room(resp: &Response) -> bool {
+    resp.status() == StatusCode::SERVICE_UNAVAILABLE
+        && resp
+            .headers()
+            .get(REFUSED_HEADER)
+            .is_some_and(|v| v == REFUSED_BODY_BUDGET)
+}
+
 /// The pause the server asked for. A missing or unparsable header counts as
-/// one second, so a bare 429 is still retried gently.
+/// one second, so a bare 429 is still retried gently. No number is so large
+/// that adding to the pause overflows.
 fn retry_after(resp: &Response) -> Option<Duration> {
     let secs = match resp.headers().get(RETRY_AFTER) {
         Some(v) => v.to_str().ok()?.trim().parse::<u64>().ok()?,
         None => 1,
     };
-    Some(Duration::from_secs(secs))
+    Some(Duration::from_secs(secs.min(u32::MAX.into())))
 }
 
 /// `wait` plus up to half of it again, at random, so clients refused at the
@@ -3563,7 +3804,7 @@ pub(crate) fn jittered(wait: Duration) -> Duration {
         Ok(()) => f64::from(u32::from_le_bytes(b)) / f64::from(u32::MAX),
         Err(_) => 0.5,
     };
-    wait.mul_f64(1.0 + r / 2.0)
+    wait.saturating_add((wait / 2).mul_f64(r))
 }
 
 /// What a timeout means and which limit passed: the connection's, after
@@ -5458,6 +5699,7 @@ mod tests {
         let waits: Vec<Duration> = (0..200).map(|_| jittered(wait)).collect();
         assert!(waits.iter().all(|w| *w >= wait && *w <= wait.mul_f64(1.5)));
         assert!(waits.iter().any(|w| *w != waits[0]), "the waits vary");
+        assert_eq!(jittered(Duration::MAX), Duration::MAX);
     }
 
     #[test]
@@ -5525,6 +5767,426 @@ mod tests {
             .read_resending("searching", || c.search(&id, &search_query()))
             .is_err());
         assert_eq!(heads.lock().unwrap().len(), 1);
+    }
+
+    /// The answer when the bodies in flight are at the server's limit; it
+    /// comes before the handler of any route.
+    fn full() -> String {
+        reply(
+            "503 Service Unavailable",
+            "retry-after: 1\r\nleep-refused: body-budget\r\n",
+            r#"{"error":"server busy: the request bodies in flight are at this server's limit; retry after 1s","code":"unavailable"}"#,
+        )
+    }
+
+    fn a_change() -> Changeset {
+        Changeset {
+            parents: vec![],
+            author: "a".into(),
+            timestamp: 1,
+            message: "m".into(),
+            changes: BTreeMap::new(),
+            extra: BTreeMap::new(),
+        }
+    }
+
+    /// The requests of a commit, a checkout and a land.
+    #[allow(clippy::type_complexity)]
+    fn requests_of_a_commit() -> Vec<(&'static str, String, Box<dyn Fn(&Client) -> Result<()>>)> {
+        let h = Hash::of_blob(b"x");
+        let id = a_change().id();
+        let created = reply("200 OK", "", &format!(r#"{{"id":"{id}"}}"#));
+        let squashed = reply(
+            "200 OK",
+            "",
+            &format!(r#"{{"id":"{id}","squash_of":"{id}"}}"#),
+        );
+        vec![
+            (
+                "GET /v1/refs",
+                reply("200 OK", "", r#"{"refs":{}}"#),
+                Box::new(|c| c.refs().map(|_| ())),
+            ),
+            (
+                "POST /v1/blobs/missing",
+                reply("200 OK", "", r#"{"missing":[]}"#),
+                Box::new(move |c| c.missing_blobs(vec![h]).map(|_| ())),
+            ),
+            (
+                "POST /v1/changesets",
+                created,
+                Box::new(|c| c.create_changeset(&a_change()).map(|_| ())),
+            ),
+            (
+                "POST /v1/changesets?squash_of=",
+                squashed,
+                Box::new(move |c| c.create_squash(&a_change(), id).map(|_| ())),
+            ),
+            (
+                "POST /v1/changesets/",
+                reply("200 OK", "", r#"{"key_id":"k","name":"n"}"#),
+                Box::new(move |c| {
+                    let signed = AddSignatureRequest {
+                        public_key: "p".into(),
+                        signature: "s".into(),
+                    };
+                    c.add_signature(&id, &signed).map(|_| ())
+                }),
+            ),
+            (
+                "POST /v1/refs/",
+                reply("200 OK", "", r#"{"ok":true,"current":null}"#),
+                Box::new(move |c| {
+                    let moved = CasRefRequest {
+                        expected: None,
+                        new: Some(id),
+                        operation: None,
+                        message: None,
+                    };
+                    c.cas_ref("work", &moved).map(|_| ())
+                }),
+            ),
+        ]
+    }
+
+    /// In a crowd a commit is refused as often as a land, and waits as long:
+    /// far more than the tries of a shed search.
+    #[test]
+    fn what_a_commit_sends_waits_for_room_in_the_body_budget() {
+        for (what, ok, ask) in requests_of_a_commit() {
+            let mut answers = vec![full(); 20];
+            answers.push(ok);
+            let (url, seen) = body_stub(answers);
+            let (client, pauses) = recording(Client::new(&url));
+            ask(&client).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+            let seen = seen.lock().unwrap();
+            assert_eq!(seen.len(), 21, "{what}");
+            let asked = what.to_lowercase();
+            assert!(seen[0].0.starts_with(&asked), "{what}: {}", seen[0].0);
+            assert!(seen
+                .iter()
+                .all(|r| (&r.0, &r.1) == (&seen[0].0, &seen[0].1)));
+            let pauses = pauses.lock().unwrap();
+            assert!(jittered_from(&pauses, Duration::from_secs(1)), "{pauses:?}");
+        }
+    }
+
+    /// An upload waits for room like any request of a commit, but not for a
+    /// caller that waits itself. A client that must not wait keeps the few
+    /// short tries an upload always had.
+    #[test]
+    fn an_upload_refused_for_the_body_budget_waits_or_goes_back() {
+        let h = Hash::of_blob(b"x");
+        let put = |c: &Client| c.put_blob(&h, b"x".to_vec());
+        let stored = "HTTP/1.1 204 No Content\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+        let mut answers = vec![full(); 20];
+        answers.push(stored.to_string());
+        let (url, seen) = body_stub(answers);
+        put(&recording(Client::new(&url)).0).unwrap();
+        assert_eq!(seen.lock().unwrap().len(), 21);
+
+        let (url, seen) = body_stub(vec![full()]);
+        let (client, pauses) = recording(Client::new(&url).returning_refused_uploads());
+        assert_eq!(put(&client).unwrap_err().refused(), Some("body-budget"));
+        let batch = client.put_blob_batch(b"x".to_vec(), Duration::from_secs(9));
+        assert_eq!(batch.unwrap_err().refused(), Some("body-budget"));
+        assert_eq!(seen.lock().unwrap().len(), 2);
+        assert!(pauses.lock().unwrap().is_empty());
+
+        let (url, seen) = body_stub(vec![full()]);
+        let client = Client::new(&url).with_refusal_retries(false);
+        let (client, pauses) = recording(client.returning_refused_uploads());
+        assert_eq!(put(&client).unwrap_err().refused(), Some("body-budget"));
+        assert_eq!(seen.lock().unwrap().len(), BLOB_BUSY_ATTEMPTS as usize);
+        assert!(pauses.lock().unwrap().iter().sum::<Duration>() <= BLOB_BUSY_WAIT);
+    }
+
+    /// [`Client::land_resending`] counts every refusal of a land: its wait
+    /// must not come on top of another one below it.
+    #[test]
+    fn one_try_of_a_land_does_not_wait_for_room() {
+        let (url, seen) = body_stub(vec![full()]);
+        let (client, pauses) = recording(Client::new(&url));
+        let e = client.land(&land_request(false)).unwrap_err();
+        assert_eq!(e.refused(), Some("body-budget"));
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        assert!(pauses.lock().unwrap().is_empty());
+    }
+
+    /// Bounded like a refused land's wait, and the error says that nothing
+    /// was done and what to do.
+    #[test]
+    fn a_wait_for_room_ends_and_says_that_nothing_was_done() {
+        for (what, _, ask) in requests_of_a_commit() {
+            let (url, seen) = body_stub(vec![full()]);
+            let (client, pauses) = recording(Client::new(&url));
+            let e = ask(&client).unwrap_err();
+            let waited: Duration = pauses.lock().unwrap().iter().sum();
+            assert!(waited <= ADMISSION_WAIT, "{what}: {waited:?}");
+            // The tries count too.
+            assert!(waited + Duration::from_secs(10) > ADMISSION_WAIT);
+            let sent = seen.lock().unwrap().len();
+            assert_eq!(sent, pauses.lock().unwrap().len() + 1, "{what}");
+            assert_eq!(e.refused(), Some("body-budget"), "{what}");
+            assert!(e.is_retryable(), "{what}");
+            assert!(e.message().contains("server busy"), "{what}: {e}");
+            let hint = e.hint().unwrap();
+            assert!(hint.contains("s and did nothing"), "{what}: {hint}");
+        }
+        // A caller that wraps a read in waits of its own adds none.
+        let (url, seen) = body_stub(vec![full()]);
+        let (mut client, _) = recording(Client::new(&url));
+        client.admission_wait = Duration::from_secs(3);
+        let e = client.read_resending("asking", || client.refs());
+        assert_eq!(e.unwrap_err().refused(), Some("body-budget"));
+        assert!(seen.lock().unwrap().len() <= 4);
+    }
+
+    /// A server without room for an upload, seen through `whole`, a front
+    /// that takes the body whole before it asks, or itself, which refuses at
+    /// the head; `far` is the time there and back. The body bytes it took,
+    /// and how many uploads.
+    fn never_room(whole: bool, far: Duration) -> (String, Arc<Mutex<(u64, u32)>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let took = Arc::new(Mutex::new((0, 0)));
+        let count = took.clone();
+        std::thread::spawn(move || {
+            for conn in listener.incoming() {
+                let (mut conn, count) = (conn.unwrap(), count.clone());
+                std::thread::spawn(move || {
+                    let mut buf = vec![0u8; 1 << 16];
+                    let mut got = Vec::new();
+                    let end = loop {
+                        if let Some(i) = got.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break i + 4;
+                        }
+                        let n = conn.read(&mut buf).unwrap();
+                        assert!(n > 0, "the request ended early");
+                        got.extend_from_slice(&buf[..n]);
+                    };
+                    if got.starts_with(b"GET") {
+                        std::thread::sleep(far);
+                        let ok = reply("200 OK", "", "\"ok\"");
+                        conn.write_all(ok.as_bytes()).unwrap();
+                        return;
+                    }
+                    let mut body = got.len() - end;
+                    if whole {
+                        let head = String::from_utf8_lossy(&got[..end]).to_lowercase();
+                        let len = (head.lines()).find_map(|l| l.strip_prefix("content-length:"));
+                        let len: usize = len.unwrap().trim().parse().unwrap();
+                        while body < len {
+                            body += conn.read(&mut buf).unwrap();
+                        }
+                        // The line's own time: a small question has a sixth
+                        // of it to be answered on a loaded machine.
+                        std::thread::sleep(Duration::from_millis(600));
+                    }
+                    // A new connection, its keys and the request.
+                    std::thread::sleep(far * 3);
+                    conn.write_all(full().as_bytes()).unwrap();
+                    conn.shutdown(std::net::Shutdown::Write).unwrap();
+                    {
+                        let mut c = count.lock().unwrap();
+                        *c = (c.0 + body as u64, c.1 + 1);
+                    }
+                    while conn.read(&mut buf).is_ok_and(|n| n > 0) {}
+                });
+            }
+        });
+        (url, took)
+    }
+
+    /// Through a front that takes a body whole before it asks the server
+    /// (nginx, as installed), every refused try costs the whole file: it goes
+    /// again a few times, not every second for minutes.
+    #[test]
+    fn a_front_that_takes_bodies_whole_does_not_get_a_large_file_over_and_over() {
+        let (url, took) = never_room(true, Duration::ZERO);
+        let (client, pauses) = recording(Client::new(&url));
+        let data = vec![7; 4 << 20];
+        let e = client.put_blob(&Hash::of_blob(&data), data).unwrap_err();
+        assert_eq!(e.refused(), Some("body-budget"), "{e}");
+        let (bytes, tries) = *took.lock().unwrap();
+        assert_eq!(bytes, u64::from(tries) * (4 << 20));
+        assert!((5..=14).contains(&tries), "{tries} tries, {bytes} bytes");
+        let hint = e.hint().unwrap();
+        assert!(hint.contains("in front of the server"), "{hint}");
+        let waited: Duration = pauses.lock().unwrap().iter().sum();
+        assert!(waited > ADMISSION_WAIT / 2 && waited <= ADMISSION_WAIT);
+    }
+
+    /// The server itself refuses at the head, so a file goes again every
+    /// second or so, on a line of 200 ms there and back too: there a refusal
+    /// takes longer than a small question, but only by a few round trips. A
+    /// loaded machine has 600 ms more before one looks like a whole body.
+    #[test]
+    fn a_large_file_refused_at_its_head_goes_again_as_soon_as_a_small_one() {
+        for (far, most) in [(0, 12), (200, 18)] {
+            let far = Duration::from_millis(far);
+            let (url, _) = never_room(false, far);
+            let (mut client, pauses) = recording(Client::new(&url));
+            client.admission_wait = Duration::from_secs(most);
+            let data = vec![7; 8 << 20];
+            let e = client.put_blob(&Hash::of_blob(&data), data).unwrap_err();
+            assert_eq!(e.refused(), Some("body-budget"), "{e}");
+            assert!(!e.hint().unwrap().contains("in front of"), "{far:?}");
+            let pauses = pauses.lock().unwrap();
+            assert!(jittered_from(&pauses, Duration::from_secs(1)), "{pauses:?}");
+            assert!(pauses.len() >= 6, "{pauses:?}");
+        }
+    }
+
+    /// The small question after a refused large body can take seconds of its
+    /// own: they count toward the bound.
+    #[test]
+    fn the_question_after_a_refused_file_counts_as_waited() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for conn in listener.incoming() {
+                let mut conn = conn.unwrap();
+                let _ = conn.read(&mut [0; 1 << 12]);
+                std::thread::sleep(Duration::from_millis(300));
+                conn.write_all(reply("200 OK", "", "\"ok\"").as_bytes())
+                    .unwrap();
+            }
+        });
+        let client = Client::new(&url);
+        let mut room = RoomWait::default();
+        let sent = Sent {
+            bytes: LARGE_BODY,
+            took: Duration::from_millis(200),
+        };
+        assert!(!client.body_went_out(sent, &mut room));
+        assert!(room.waited >= Duration::from_millis(300), "{room:?}");
+        // One that is not asked costs nothing.
+        let small = Sent { bytes: 1, ..sent };
+        let before = room.waited;
+        assert!(!client.body_went_out(small, &mut room));
+        assert_eq!(room.waited, before);
+    }
+
+    /// A pause no client would wait for, however large the number, is
+    /// reported and not waited: by a commit's requests, by a read and by a
+    /// land.
+    #[test]
+    fn a_huge_retry_after_is_reported() {
+        // In milliseconds the second would wrap to less than a second.
+        for secs in [u64::MAX, 18_446_744_073_709_552] {
+            let refused =
+                || full().replace("retry-after: 1\r\n", &format!("retry-after: {secs}\r\n"));
+            assert_ne!(refused(), full());
+            for (what, _, ask) in requests_of_a_commit() {
+                let (url, seen) = body_stub(vec![refused()]);
+                let (client, pauses) = recording(Client::new(&url));
+                let e = ask(&client).unwrap_err();
+                assert_eq!(seen.lock().unwrap().len(), 1, "{what}");
+                assert!(pauses.lock().unwrap().is_empty(), "{what}");
+                assert!(e.retry_after_ms() > Some(1 << 40), "{what}: {e:?}");
+            }
+            let (url, seen) = body_stub(vec![refused()]);
+            let (client, _) = recording(Client::new(&url));
+            assert!(client.land_resending(&land_request(false)).is_err());
+            assert!(client.read_resending("asking", || client.refs()).is_err());
+            assert_eq!(seen.lock().unwrap().len(), 2);
+        }
+    }
+
+    /// The tries of one refused file: few when each cost the whole of it, by
+    /// time on a slow line and by bytes on a fast one.
+    #[test]
+    fn what_a_refused_file_costs_is_bounded() {
+        let run = |mib: u64, took: Duration, went_out: bool| {
+            let mut room = RoomWait::default();
+            let bytes = mib << 20;
+            let mut pauses = Vec::new();
+            while let Some(p) = room.next(None, Sent { bytes, took }, went_out, ADMISSION_WAIT) {
+                pauses.push(p);
+            }
+            assert!(room.waited <= ADMISSION_WAIT + took);
+            pauses
+        };
+        let ms = Duration::from_millis;
+        // 256 MiB at 20 Mbit/s, 100 Mbit/s, 1 and 10 Gbit/s.
+        for (took, tries) in [
+            (107_000, 2..=3),
+            (21_500, 4..=6),
+            (2_150, 6..=9),
+            (215, 9..=9),
+        ] {
+            let pauses = run(256, ms(took), true);
+            assert!(tries.contains(&(pauses.len() + 1)), "{took}: {pauses:?}");
+            let longest = MAX_BODY_PAUSE.mul_f64(1.5);
+            assert!(pauses.iter().all(|p| *p <= longest), "{pauses:?}");
+            assert!(pauses[0] >= ms(took * 2).min(MAX_BODY_PAUSE));
+        }
+        // Refused at the head: as often as ever, the tries' time counted.
+        assert!(run(256, ms(50), false).len() > 180);
+        assert!(jittered_from(&run(256, ms(900), false), ms(1000)));
+        // One more try is made of a file of any size.
+        assert_eq!(run(4096, ms(1000), true).len(), 1);
+    }
+
+    /// Once let in, a ref move is answered as ever: a lost race ends it, and
+    /// an error after a wait does not say that nothing was done.
+    #[test]
+    fn a_ref_move_let_in_after_a_wait_is_answered_as_ever() {
+        let moved = CasRefRequest {
+            expected: None,
+            new: Some(a_change().id()),
+            operation: None,
+            message: None,
+        };
+        let lost = reply("409 Conflict", "", r#"{"ok":false,"current":null}"#);
+        let (url, seen) = body_stub(vec![full(), lost]);
+        let (client, _) = recording(Client::new(&url));
+        assert!(!client.cas_ref("work", &moved).unwrap().ok);
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].1, seen[1].1);
+
+        for (status, said) in [
+            ("500 Internal Server Error", r#"{"error":"broke"}"#),
+            ("403 Forbidden", r#"{"error":"no"}"#),
+        ] {
+            let answer = reply(status, "", said);
+            let hint = |answers| {
+                let (url, _) = body_stub(answers);
+                let (client, _) = recording(Client::new(&url));
+                let e = client.cas_ref("work", &moved).unwrap_err();
+                assert_eq!(e.refused(), None, "{status}");
+                e.hint().map(|h| h.replace(&url, "URL"))
+            };
+            let after_a_wait = hint(vec![full(), answer.clone()]);
+            assert_eq!(after_a_wait, hint(vec![answer]), "{status}");
+            assert!(!after_a_wait.unwrap_or_default().contains("too busy"));
+        }
+    }
+
+    /// Only the server's own word that nothing was done is waited on, and
+    /// not by a client that must not sleep.
+    #[test]
+    fn a_503_without_leep_refused_is_not_waited_on() {
+        let bare = || {
+            reply(
+                "503 Service Unavailable",
+                "",
+                r#"{"error":"down","code":"unavailable"}"#,
+            )
+        };
+        for (what, ok, ask) in requests_of_a_commit() {
+            let (url, seen) = body_stub(vec![bare(), ok.clone()]);
+            let (client, _) = recording(Client::new(&url));
+            assert!(ask(&client).is_err(), "{what}");
+            assert_eq!(seen.lock().unwrap().len(), 1, "{what}");
+
+            let (url, seen) = body_stub(vec![full()]);
+            let (client, _) = recording(Client::new(&url).for_an_extra());
+            assert_eq!(ask(&client).unwrap_err().refused(), Some("body-budget"));
+            assert_eq!(seen.lock().unwrap().len(), 1, "{what}");
+        }
     }
 
     #[test]

@@ -428,6 +428,41 @@ fn a_429_with_a_full_cache_sends_the_file_again() {
     assert!(small.iter().all(|h| d.blobs.contains_key(h)));
 }
 
+/// The same for a server whose body budget is spent, which may refuse a
+/// file more often than a 429 is waited out: each try reads the file again,
+/// so one changed after several refusals still stops the commit.
+#[test]
+fn a_busy_server_with_a_full_cache_gets_the_file_again_each_time() {
+    let wc = Wc::new(true);
+    let small = wc.write_small(1);
+    wc.mock.data.lock().unwrap().puts_no_room = 12;
+    ok(&commit_with_full_cache(&wc).wait_with_output().unwrap());
+    {
+        let mut d = wc.mock.data.lock().unwrap();
+        assert_eq!((d.puts_no_room, d.puts.len()), (0, 1));
+        assert!(small.iter().all(|h| d.blobs.contains_key(h)));
+        d.puts_no_room = usize::MAX;
+    }
+
+    let file = wc.dir.path().join("one.txt");
+    std::fs::write(&file, "first\n").unwrap();
+    let child = commit_with_full_cache(&wc);
+    let start = std::time::Instant::now();
+    while wc.mock.data.lock().unwrap().puts_no_room > usize::MAX - 3 {
+        assert!(start.elapsed() < Duration::from_secs(60), "no PUT came");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    std::fs::write(&file, "second, longer\n").unwrap();
+    let out = child.wait_with_output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{err}");
+    assert!(
+        err.contains("one.txt changed while committing; retry"),
+        "{err}"
+    );
+    assert_eq!(wc.mock.data.lock().unwrap().puts.len(), 1);
+}
+
 /// The warning counts the files the cache keeps no copy of, and says
 /// nothing of sending: the server may have some of them already.
 #[test]
@@ -453,6 +488,24 @@ fn a_full_cache_warns_of_files_the_server_already_has_without_sending_them() {
     assert_eq!(d.puts.iter().copied().collect::<HashSet<_>>(), new);
 }
 
+/// A commit started with the cache on a full disk.
+fn commit_with_full_cache(wc: &Wc) -> std::process::Child {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_leep"));
+    for (k, _) in std::env::vars() {
+        if k.starts_with("LEEP_") {
+            c.env_remove(k);
+        }
+    }
+    c.current_dir(wc.dir.path())
+        .env("LEEP_CACHE_DIR", wc.cache.path())
+        .env("LEEP_DEBUG_CACHE_FULL", "1")
+        .args(["--server", &wc.mock.url, "commit", "-m", "x"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap()
+}
+
 /// A file changed between its first send and the resend a 429 asks for
 /// is read again, its hash no longer matches, and the commit stops.
 #[test]
@@ -461,21 +514,7 @@ fn a_file_changed_before_a_resend_from_the_working_copy_stops_the_commit() {
     let file = wc.dir.path().join("one.txt");
     std::fs::write(&file, "first\n").unwrap();
     wc.mock.data.lock().unwrap().puts_limited = 1;
-    let mut c = Command::new(env!("CARGO_BIN_EXE_leep"));
-    for (k, _) in std::env::vars() {
-        if k.starts_with("LEEP_") {
-            c.env_remove(k);
-        }
-    }
-    let child = c
-        .current_dir(wc.dir.path())
-        .env("LEEP_CACHE_DIR", wc.cache.path())
-        .env("LEEP_DEBUG_CACHE_FULL", "1")
-        .args(["--server", &wc.mock.url, "commit", "-m", "x"])
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
+    let child = commit_with_full_cache(&wc);
     // The 429 is answered; the client pauses at least a second before the
     // resend.
     let start = std::time::Instant::now();

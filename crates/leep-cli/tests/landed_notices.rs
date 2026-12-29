@@ -92,3 +92,30 @@ fn landed_notices_about_work_the_base_holds_are_not_printed() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(!err.contains("[landed]"), "{err}");
 }
+
+/// A busy server does not hold up a finished command: the look for notices
+/// is asked once, though what a command needs waits for room for minutes.
+#[test]
+fn a_finished_command_does_not_wait_for_notices() {
+    let leep = Leep::new();
+    let mock = Mock::start();
+    mock.seed(None, &[("a.rs", "a\n", FileKind::Regular)], &[]);
+    let wc = tempfile::tempdir().unwrap();
+    leep.ok(wc.path(), &["--server", &mock.url, "init", "."]);
+    // After `init`'s own look the next would not be due yet.
+    let _ = std::fs::remove_file(wc.path().join(".leep/notices.json"));
+    let from = {
+        let mut d = mock.data.lock().unwrap();
+        d.no_room_on = Some("/v1/notices".into());
+        d.requests.len()
+    };
+    let out = leep.run(wc.path(), &["log"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert!(!err.contains("server busy"), "{err}");
+    let d = mock.data.lock().unwrap();
+    let asked = d.requests[from..]
+        .iter()
+        .filter(|r| r.contains("/v1/notices"));
+    assert_eq!(asked.count(), 1, "{:?}", &d.requests[from..]);
+}

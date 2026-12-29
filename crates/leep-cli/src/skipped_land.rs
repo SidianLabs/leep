@@ -34,13 +34,14 @@ fn asks(s: &LandSkip) -> bool {
 /// such member's record, only when a reason calls for it.
 pub fn named(ctx: &Ctx, head: ChangesetId, skipped: &[LandSkip]) -> Vec<Named> {
     let log = skipped.iter().any(asks).then(|| recent_reverts(ctx, head));
+    let client = ctx.client.for_an_extra();
     skipped
         .iter()
         .map(|s| {
             let revert = match (&log, asks(s), s.evidence) {
                 (Some(None), true, _) => RevertCheck::Failed,
                 (Some(Some(log)), true, Some(e)) => {
-                    let member = ctx.cache.changeset(&ctx.client, &s.changeset);
+                    let member = ctx.cache.changeset(&client, &s.changeset);
                     let from = member
                         .as_ref()
                         .map(|m| copied_from(&m.changeset.extra))

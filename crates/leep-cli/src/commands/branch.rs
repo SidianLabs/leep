@@ -305,6 +305,7 @@ fn missing_branch(ctx: &Ctx, name: &str) -> CliError {
     );
     let at: Vec<String> = ctx
         .client
+        .for_an_extra()
         .refs()
         .map(|r| {
             r.refs
@@ -872,13 +873,13 @@ fn refuse_for_switch(ctx: &Ctx) -> Result<()> {
 /// After a cut-off switch to `name` was finished at `at`, the changeset it
 /// was cut off at: where `name` is now, when that is not `at` (`None` for a
 /// ref that is gone), and the line that says so. Best effort: `None` when
-/// the server does not answer, so finishing works without it.
+/// the server does not answer or is busy, so finishing works without it.
 pub(crate) fn ref_since_cut_off(
     ctx: &Ctx,
     name: &str,
     at: ChangesetId,
 ) -> Option<(Option<ChangesetId>, String)> {
-    let now = ctx.client.get_ref(name).ok()?.target;
+    let now = ctx.client.for_an_extra().get_ref(name).ok()?.target;
     let n = one_line(name);
     let line = match now {
         Some(h) if h == at => return None,

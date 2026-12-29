@@ -5,14 +5,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Condvar, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use leep_core::api::REFUSED_BODY_BUDGET;
 use leep_core::changeset::EXTRA_SNAPSHOT;
 use leep_core::{Changeset, ChangesetId, FileChange, Hash, RepoPath};
 
-use crate::client::Submitted;
+use crate::client::{waited_for_room, Client, RoomWait, Sent, Submitted};
 use crate::commands::Ctx;
-use crate::error::{CliError, ErrorKind, Result};
+use crate::error::{CliError, Delivery, ErrorKind, Result};
 use crate::identity;
 use crate::status::{read_content, Change, Status};
 
@@ -67,13 +68,14 @@ pub fn hold_small_changes(ctx: &Ctx, st: &Status) -> Result<(Changes, Held)> {
     upload_or_hold(ctx, st, true)
 }
 
-/// Store `cs` with the files [`hold_small_changes`] held back. A 429 is
+/// Store `cs` with the files [`hold_small_changes`] held back. A refusal is
 /// waited out as for the uploads this replaces ([`Width::send`]).
 pub fn create_with(ctx: &Ctx, cs: &Changeset, held: Held) -> Result<ChangesetId> {
     if !held.is_empty() {
-        let width = Width::new(1);
-        let sent = width.send(|| ctx.client.submit(cs, &held, None, None))?;
-        if let Submitted::Stored { id, .. } = sent {
+        let width = Width::new(&ctx.client, 1);
+        let never = AtomicBool::new(false);
+        let sent = width.send(&never, 0, |client| client.submit(cs, &held, None, None))?;
+        if let Some(Submitted::Stored { id, .. }) = sent {
             return Ok(id);
         }
         // Small enough to batch, which reads them from the cache; on a full
@@ -81,10 +83,12 @@ pub fn create_with(ctx: &Ctx, cs: &Changeset, held: Held) -> Result<ChangesetId>
         let blobs: Vec<(Hash, usize)> = held.iter().map(|(h, d)| (*h, d.len())).collect();
         let cached = held.keys().all(|h| ctx.cache.has(h));
         if blobs.len() >= 2 && cached && batches_wanted(ctx) {
-            upload_batched(ctx, &blobs, &Width::new(upload_jobs()))?;
+            upload_batched(ctx, &blobs, &Width::new(&ctx.client, upload_jobs()))?;
         } else {
             for (hash, data) in held {
-                width.send(|| ctx.client.put_blob(&hash, data.clone()))?;
+                width.send(&never, data.len(), |client| {
+                    client.put_blob(&hash, data.clone())
+                })?;
             }
         }
     }
@@ -135,13 +139,13 @@ fn upload_or_hold(ctx: &Ctx, st: &Status, hold: bool) -> Result<(Changes, Held)>
     let held: Mutex<Held> = Mutex::default();
     let work: Vec<(&Hash, &String)> = sources.iter().collect();
     let jobs = upload_jobs();
-    let width = Width::new(jobs);
+    let width = Width::new(&ctx.client, jobs);
     // Small missing blobs wait here for batches (ADR 0134); the rest, and
     // all of them for a server without batches, go one PUT each below.
     let batching = missing.len() >= 2 && batches_wanted(ctx);
     let batched: Mutex<Vec<(Hash, usize)>> = Mutex::new(Vec::new());
     let uncached = AtomicUsize::new(0);
-    for_each_parallel(&work, jobs, |&(hash, path)| {
+    for_each_parallel_stoppable(&work, jobs, |&(hash, path), stop| {
         let abs = ctx.wc.abs_for_read(path).ok_or_else(|| {
             CliError::user(format!(
                 "{path} is below a link to a folder, outside the working copy; nothing was committed"
@@ -169,10 +173,11 @@ fn upload_or_hold(ctx: &Ctx, st: &Status, hold: bool) -> Result<(Changes, Held)>
         } else if missing.contains(hash) && batching && cached && data.len() <= BATCH_BLOB_MAX {
             batched.lock().unwrap().push((*hash, data.len()));
         } else if missing.contains(hash) {
-            // Sent again after a 429 from the copy just cached, or read
-            // again from the file when there is none.
+            // Sent again after a refusal, each time from the copy just
+            // cached, or read again from the file when there is none.
+            let bytes = data.len();
             let mut first = Some(data);
-            width.send(|| {
+            width.send(stop, bytes, |client| {
                 let data = match (first.take(), cached) {
                     (Some(d), _) => d,
                     (None, true) => ctx.cache.get(hash).ok_or_else(|| {
@@ -188,7 +193,7 @@ fn upload_or_hold(ctx: &Ctx, st: &Status, hold: bool) -> Result<(Changes, Held)>
                         again
                     }
                 };
-                ctx.client.put_blob(hash, data)
+                client.put_blob(hash, data)
             })?;
         }
         Ok(())
@@ -354,7 +359,7 @@ fn next_step(sent: usize, bytes: usize) -> usize {
 }
 
 /// Send `blobs` (already in the cache) in batches, at first
-/// [`BATCH_JOBS`] at once, a `429` narrowing how many go as for single
+/// [`BATCH_JOBS`] at once, a refusal narrowing how many go as for single
 /// uploads. A batch that times out is sent again a step down
 /// ([`BATCH_STEPS`]): fewer in flight, then smaller, then one `PUT` per
 /// blob through `puts`; batches are idempotent, so sending one again is
@@ -365,7 +370,7 @@ fn next_step(sent: usize, bytes: usize) -> usize {
 fn upload_batched(ctx: &Ctx, blobs: &[(Hash, usize)], puts: &Width) -> Result<()> {
     use crate::client::BatchPut;
     let batches = plan_batches(blobs, BATCH_STEPS[0].1);
-    let width = Width::new(BATCH_STEPS[0].0);
+    let width = Width::new(&ctx.client, BATCH_STEPS[0].0);
     let pace = Pace::default();
     let told = std::sync::Once::new();
     let read = |h: &Hash| {
@@ -378,11 +383,13 @@ fn upload_batched(ctx: &Ctx, blobs: &[(Hash, usize)], puts: &Width) -> Result<()
     // would only hold the error back. A stopped worker returns Ok, so the
     // error reported is the failed batch's.
     let one_by_one = |batch: &[(Hash, usize)], stop: &AtomicBool| -> Result<()> {
-        for (h, _) in batch {
-            if stop.load(Ordering::Relaxed) {
+        for (h, size) in batch {
+            if puts
+                .send(stop, *size, |client| client.put_blob(h, read(h)?))?
+                .is_none()
+            {
                 break;
             }
-            puts.send(|| ctx.client.put_blob(h, read(h)?))?;
         }
         Ok(())
     };
@@ -408,15 +415,17 @@ fn upload_batched(ctx: &Ctx, blobs: &[(Hash, usize)], puts: &Width) -> Result<()
             }
             let body = body.finish();
             let timeout = batch_timeout(body.len());
-            match width.send(|| ctx.client.put_blob_batch(body.clone(), timeout)) {
-                Ok(BatchPut::Stored(n)) if n as usize == part.len() => {}
-                Ok(BatchPut::Stored(n)) => {
+            let send = |client: &Client| client.put_blob_batch(body.clone(), timeout);
+            match width.send(stop, body.len(), send) {
+                Ok(None) => return Ok(()),
+                Ok(Some(BatchPut::Stored(n))) if n as usize == part.len() => {}
+                Ok(Some(BatchPut::Stored(n))) => {
                     return Err(CliError::server(format!(
                         "the server stored {n} of the {} blobs of a batch; retry",
                         part.len()
                     )));
                 }
-                Ok(BatchPut::Refused(status)) => {
+                Ok(Some(BatchPut::Refused(status))) => {
                     pace.single();
                     told.call_once(|| {
                         eprintln!(
@@ -452,16 +461,27 @@ const LIMITED_TRIES: u32 = 8;
 const LIMITED_PAUSE: Duration = Duration::from_secs(1);
 const MAX_LIMITED_PAUSE: Duration = Duration::from_secs(10);
 
+/// Times in a row an upload may be lost with its connection where refusals
+/// were seen, each of them after `Client::send`'s own resends. Few, since
+/// the connection may fail for a reason of its own, such as a proxy that
+/// cuts long uploads, and each time costs the whole upload.
+const LOST_TRIES: u32 = 3;
+
 /// How many uploads may be in flight now. The server does not say how many
-/// requests a token may have in flight (`--max-concurrent-per-token`), so a
-/// 429 halves the width, and the blob is sent again after the pause: a
-/// capped server costs a few refusals, not the commit. Only a refusal of an
-/// upload sent at the current width narrows it: the rest of a burst says
-/// nothing new, and narrowing on each (or to what was in flight when each
-/// went, which the server sees in another order) took it down to one.
+/// requests a token may have in flight (`--max-concurrent-per-token`), nor
+/// how many uploads of these sizes its body budget holds, so a 429, or a
+/// refusal for that budget, halves the width, and the blob is sent again
+/// after the pause: a capped server costs a few refusals, not the commit.
+/// Only a refusal of an upload sent at the current width narrows it: the
+/// rest of a burst says nothing new, and narrowing on each (or to what was in
+/// flight when each went, which the server sees in another order) took it
+/// down to one.
 struct Width {
+    client: Client,
     now: Mutex<WidthNow>,
     freed: Condvar,
+    /// The body budget refused one of its uploads.
+    refused: AtomicBool,
 }
 
 struct WidthNow {
@@ -472,19 +492,39 @@ struct WidthNow {
 }
 
 impl Width {
-    fn new(jobs: usize) -> Width {
+    fn new(client: &Client, jobs: usize) -> Width {
         Width {
+            client: client.returning_refused_uploads(),
             now: Mutex::new(WidthNow {
                 allowed: jobs.max(1),
                 in_flight: 0,
                 round: 0,
             }),
             freed: Condvar::new(),
+            refused: AtomicBool::new(false),
         }
     }
 
-    fn send<T>(&self, mut f: impl FnMut() -> Result<T>) -> Result<T> {
+    /// Send one upload, again after each refusal. It gives up its place
+    /// before the pause, so what the budget holds goes on. A refusal for the
+    /// body budget is waited out as every other request's
+    /// ([`Client::wait_refused`]), counting its tries and pauses and not the
+    /// time in line here: a commit of large files on a slow line can take
+    /// longer than that. `bytes` is the size of its body. The server refuses
+    /// without reading the body, so a refusal can be lost with its
+    /// connection: once one was seen, a lost upload gives up its place and
+    /// goes again too, up to [`LOST_TRIES`] times in a row.
+    /// `None` once `stop` is set: the call has failed already, for a reason
+    /// that this upload's must not hide.
+    fn send<T>(
+        &self,
+        stop: &AtomicBool,
+        bytes: usize,
+        mut f: impl FnMut(&Client) -> Result<T>,
+    ) -> Result<Option<T>> {
         let mut tries = 0;
+        let mut room = RoomWait::default();
+        let mut lost_in_a_row = 0;
         loop {
             let mut slot = {
                 let mut now = self.now.lock().unwrap();
@@ -498,15 +538,51 @@ impl Width {
                     limited: false,
                 }
             };
-            let r = f();
+            if stop.load(Ordering::Relaxed) {
+                return Ok(None);
+            }
+            let started = Instant::now();
+            let r = f(&self.client);
+            let sent = Sent {
+                bytes: bytes as u64,
+                took: started.elapsed(),
+            };
+            let no_room = matches!(&r, Err(e) if e.refused() == Some(REFUSED_BODY_BUDGET));
+            if no_room {
+                self.refused.store(true, Ordering::Relaxed);
+            }
+            let lost = self.refused.load(Ordering::Relaxed)
+                && matches!(&r, Err(e) if e.kind() == ErrorKind::Unreachable
+                    && e.delivery() == Delivery::Unknown);
             let limited = matches!(&r, Err(e) if e.kind() == ErrorKind::RateLimited);
-            slot.limited = limited;
+            let again = limited || no_room || lost;
+            slot.limited = again;
             drop(slot);
-            tries += 1;
-            let Err(e) = r else { return r };
+            let e = match r {
+                Ok(done) => return Ok(Some(done)),
+                Err(_) if again && stop.load(Ordering::Relaxed) => return Ok(None),
+                Err(e) => e,
+            };
             let pause = e
                 .retry_after_ms()
                 .map_or(LIMITED_PAUSE, Duration::from_millis);
+            if lost {
+                lost_in_a_row += 1;
+                if lost_in_a_row >= LOST_TRIES {
+                    return Err(e);
+                }
+                std::thread::sleep(crate::client::jittered(pause));
+                continue;
+            }
+            lost_in_a_row = 0;
+            if no_room {
+                let stated = e.retry_after_ms().map(Duration::from_millis);
+                if self.client.wait_refused(stated, sent, &mut room) {
+                    continue;
+                }
+                return Err(waited_for_room(e, room));
+            }
+            tries += 1;
             if !limited || tries >= LIMITED_TRIES || pause > MAX_LIMITED_PAUSE {
                 return Err(e);
             }
@@ -718,7 +794,7 @@ mod tests {
     #[test]
     fn a_burst_of_timeouts_is_one_step() {
         let pace = Pace::default();
-        let width = Width::new(BATCH_JOBS);
+        let width = Width::new(&idle(), BATCH_JOBS);
         for _ in 0..BATCH_JOBS {
             pace.timed_out(0, 1 << 20, &width);
         }
@@ -767,6 +843,13 @@ mod tests {
         );
     }
 
+    static NEVER: AtomicBool = AtomicBool::new(false);
+
+    /// A client no request goes through: it only waits.
+    fn idle() -> Client {
+        Client::new("http://127.0.0.1:1")
+    }
+
     fn limited(ms: u64) -> CliError {
         CliError::new(ErrorKind::RateLimited, "too many concurrent requests")
             .with_retry_after_ms(ms)
@@ -776,10 +859,10 @@ mod tests {
     /// long stated pause or too many refusals end it.
     #[test]
     fn a_refused_upload_narrows_the_width_and_is_sent_again() {
-        let width = Width::new(32);
+        let width = Width::new(&idle(), 32);
         let calls = AtomicUsize::new(0);
         let e = width
-            .send(|| -> Result<()> {
+            .send(&NEVER, 0, |_| -> Result<()> {
                 calls.fetch_add(1, Ordering::SeqCst);
                 Err(CliError::server("boom"))
             })
@@ -792,7 +875,7 @@ mod tests {
 
         let calls = AtomicUsize::new(0);
         let e = width
-            .send(|| -> Result<()> {
+            .send(&NEVER, 0, |_| -> Result<()> {
                 calls.fetch_add(1, Ordering::SeqCst);
                 Err(limited(60_000))
             })
@@ -806,17 +889,17 @@ mod tests {
         assert_eq!(width.allowed(), 16);
 
         let calls = AtomicUsize::new(0);
-        let r = width.send(|| match calls.fetch_add(1, Ordering::SeqCst) {
+        let r = width.send(&NEVER, 0, |_| match calls.fetch_add(1, Ordering::SeqCst) {
             0 | 1 => Err(limited(0)),
             _ => Ok(7),
         });
-        assert_eq!(r.unwrap(), 7);
+        assert_eq!(r.unwrap(), Some(7));
         assert_eq!(calls.load(Ordering::SeqCst), 3);
         assert_eq!(width.allowed(), 4);
 
         let calls = AtomicUsize::new(0);
         width
-            .send(|| -> Result<()> {
+            .send(&NEVER, 0, |_| -> Result<()> {
                 calls.fetch_add(1, Ordering::SeqCst);
                 Err(limited(0))
             })
@@ -830,50 +913,170 @@ mod tests {
     #[test]
     fn a_burst_of_refusals_settles_near_the_cap() {
         const CAP: usize = 8;
-        let width = Width::new(32);
+        let width = Width::new(&idle(), 32);
         let now = AtomicUsize::new(0);
         let items: Vec<usize> = (0..400).collect();
         for_each_parallel(&items, 32, |_| {
-            width.send(|| {
-                let n = now.fetch_add(1, Ordering::SeqCst) + 1;
-                std::thread::sleep(Duration::from_millis(1));
-                now.fetch_sub(1, Ordering::SeqCst);
-                if n > CAP {
-                    return Err(limited(0));
-                }
-                Ok(())
-            })
+            width
+                .send(&NEVER, 0, |_| {
+                    let n = now.fetch_add(1, Ordering::SeqCst) + 1;
+                    std::thread::sleep(Duration::from_millis(1));
+                    now.fetch_sub(1, Ordering::SeqCst);
+                    if n > CAP {
+                        return Err(limited(0));
+                    }
+                    Ok(())
+                })
+                .map(|_| ())
         })
         .unwrap();
         let allowed = width.allowed();
         assert!((CAP / 2..=CAP).contains(&allowed), "{allowed}");
     }
 
+    fn no_room() -> CliError {
+        CliError::server("server busy")
+            .with_refused(Some(REFUSED_BODY_BUDGET.into()))
+            .with_retry_after_ms(0)
+    }
+
+    /// A budget that holds two of a commit's uploads at a time: the width
+    /// comes down, an upload that waits holds no place, and every one arrives,
+    /// though most are refused more often than a 429 may.
+    #[test]
+    fn uploads_larger_than_the_body_budget_together_all_arrive() {
+        const FIT: usize = 2;
+        let width = Width::new(&idle(), 32);
+        let (now, stored) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let items: Vec<usize> = (0..40).collect();
+        for_each_parallel(&items, 32, |_| {
+            width
+                .send(&NEVER, 0, |_| {
+                    let fits = now.fetch_add(1, Ordering::SeqCst) < FIT;
+                    if fits {
+                        std::thread::sleep(Duration::from_millis(20));
+                        stored.fetch_add(1, Ordering::SeqCst);
+                    }
+                    now.fetch_sub(1, Ordering::SeqCst);
+                    if fits {
+                        Ok(())
+                    } else {
+                        Err(no_room())
+                    }
+                })
+                .map(|_| ())
+        })
+        .unwrap();
+        assert_eq!(stored.load(Ordering::SeqCst), items.len());
+        assert!((1..=FIT).contains(&width.allowed()), "{}", width.allowed());
+    }
+
+    /// The wait for room ends, though the budget never frees.
+    #[test]
+    fn a_wait_for_room_is_bounded() {
+        let calls = AtomicUsize::new(0);
+        let client = idle().with_admission_wait(Duration::from_millis(400));
+        let e = Width::new(&client, 4)
+            .send(&NEVER, 0, |_| -> Result<()> {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Err(no_room())
+            })
+            .unwrap_err();
+        assert_eq!(e.refused(), Some(REFUSED_BODY_BUDGET));
+        assert!(e.hint().unwrap().contains("did nothing with it"));
+        assert!((2..=5).contains(&calls.load(Ordering::SeqCst)));
+    }
+
+    /// An upload lost with its connection goes again a few times, but only
+    /// after the server was seen to refuse one, and only if it may have gone
+    /// out.
+    #[test]
+    fn a_lost_upload_goes_again_once_the_budget_has_refused_one() {
+        fn lost(d: Delivery) -> CliError {
+            CliError::new(ErrorKind::Unreachable, "cannot reach")
+                .with_delivery(d)
+                .with_retry_after_ms(0)
+        }
+        // The answers in order, then it is stored: how it ended, the uploads
+        // sent, and the width after.
+        let send = |width: &Width, answers: &[&dyn Fn() -> CliError]| {
+            let mut calls = 0;
+            let sent = width.send(&NEVER, 0, |_| {
+                calls += 1;
+                answers.get(calls - 1).map_or(Ok(()), |e| Err(e()))
+            });
+            (sent.map_err(|e| e.kind()).err(), calls, width.allowed())
+        };
+        let gone = || lost(Delivery::Unknown);
+        let unsent = || lost(Delivery::NotSent);
+        let failed = Some(ErrorKind::Unreachable);
+        let width = Width::new(&idle(), 32);
+        assert_eq!(send(&width, &[&gone]), (failed, 1, 32));
+        assert_eq!(send(&width, &[&no_room, &gone]), (None, 3, 8));
+        // Not without end: the connection may fail for a reason of its own.
+        assert_eq!(
+            send(&width, &[&gone, &no_room, &gone, &gone, &gone]),
+            (failed, 5, 1)
+        );
+        assert_eq!(send(&width, &[&unsent]), (failed, 1, 1));
+    }
+
+    /// While the first file waits for room a later one fails for good: the
+    /// call fails with that, not with the first one's refusal, and the first
+    /// is not sent again.
+    #[test]
+    fn a_wait_for_room_does_not_hide_what_failed() {
+        let width = Width::new(&idle(), 2);
+        let (refused, late) = (AtomicBool::new(false), AtomicBool::new(false));
+        let e = for_each_parallel_stoppable(&[0, 1], 2, |item, stop| {
+            if *item == 0 {
+                width.send(stop, 0, |_| -> Result<()> {
+                    late.fetch_or(stop.load(Ordering::SeqCst), Ordering::SeqCst);
+                    refused.store(true, Ordering::SeqCst);
+                    Err(no_room())
+                })?;
+                return Ok(());
+            }
+            while !refused.load(Ordering::SeqCst) {
+                std::thread::yield_now();
+            }
+            width.send(stop, 0, |_| -> Result<()> {
+                Err(CliError::user("no such file"))
+            })?;
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(e.message(), "no such file");
+        assert!(!late.load(Ordering::SeqCst));
+    }
+
     /// An upload that panics gives its place back: the next one does not
     /// wait for it forever.
     #[test]
     fn a_panicking_upload_frees_its_place() {
-        let width = Width::new(1);
+        let width = Width::new(&idle(), 1);
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            width.send(|| -> Result<()> { panic!("upload panicked") })
+            width.send(&NEVER, 0, |_| -> Result<()> { panic!("upload panicked") })
         }));
         assert!(panicked.is_err());
-        assert_eq!(width.send(|| Ok(1)).unwrap(), 1);
+        assert_eq!(width.send(&NEVER, 0, |_| Ok(1)).unwrap(), Some(1));
     }
 
     /// No more than the width is in flight at once.
     #[test]
     fn uploads_in_flight_stay_within_the_width() {
-        let width = Width::new(3);
+        let width = Width::new(&idle(), 3);
         let (now, peak) = (AtomicUsize::new(0), AtomicUsize::new(0));
         let items: Vec<usize> = (0..100).collect();
         for_each_parallel(&items, 8, |_| {
-            width.send(|| {
-                peak.fetch_max(now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
-                std::thread::sleep(Duration::from_millis(1));
-                now.fetch_sub(1, Ordering::SeqCst);
-                Ok(())
-            })
+            width
+                .send(&NEVER, 0, |_| {
+                    peak.fetch_max(now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(1));
+                    now.fetch_sub(1, Ordering::SeqCst);
+                    Ok(())
+                })
+                .map(|_| ())
         })
         .unwrap();
         assert!((1..=3).contains(&peak.load(Ordering::SeqCst)), "{peak:?}");
