@@ -24,7 +24,8 @@ use object_store::{ObjectStore, ObjectStoreExt, PutMode, PutPayload, UpdateVersi
 
 use crate::pack::{self, IdxEntry, PackIndex};
 use crate::packset::{
-    hidden, merge_listing, order_packs, record_miss, DecodedCache, PackLike, ScanReason, Tombstones,
+    hidden, merge_listing, order_packs, publish_view, record_miss, DecodedCache, PackLike,
+    ScanReason, Tombstones,
 };
 use crate::retire::{encode_retired, parse_retired, Retired};
 use crate::storage_err;
@@ -442,8 +443,12 @@ impl RemotePackSet {
             packs_started,
             gen,
         });
-        *self.view.write().unwrap() = Some(view.clone());
-        metrics::gauge!("leep_blob_packs").set(searchable as f64);
+        // Under the guard, so that a tombstone write after it publishes after
+        // it too.
+        let mut slot = self.view.write().unwrap();
+        *slot = Some(view.clone());
+        publish_view(&view.packs, searchable);
+        drop(slot);
         view
     }
 
@@ -865,6 +870,7 @@ impl RemotePackSet {
             for (p, dead) in &mut packs {
                 dead.extend(items.iter().filter(|(id, _)| *id == p.id).map(|(_, h)| *h));
             }
+            publish_view(&packs, v.searchable);
             *slot = Some(Arc::new(View {
                 packs,
                 searchable: v.searchable,

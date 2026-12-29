@@ -35,6 +35,10 @@ pub struct Sample {
     /// indexes ([`rss_ceiling`]) and the blob, pack and malloc bounds it
     /// knows from the flags.
     pub server_bound_mib: Option<f64>,
+    /// What the server's gauges say its batch frame cache and its pack
+    /// indexes hold ([`COUNTED_GAUGES`]): bounded by a flag and by the
+    /// store, so [`rss_ceiling`] counts them in the bounds as they are.
+    pub server_counted_mib: Option<f64>,
     pub server_cpu_cores: Option<f64>,
     pub harness_rss_mib: f64,
     pub db_mib: Option<f64>,
@@ -180,6 +184,7 @@ pub async fn sampler(cfg: SamplerCfg) {
         let mut held = None;
         let mut index = None;
         let mut bound = None;
+        let mut counted = None;
         if let Some(url) = &cfg.metrics_url {
             if let Ok(r) = client.get(url).send().await {
                 if let Ok(text) = r.text().await {
@@ -212,6 +217,7 @@ pub async fn sampler(cfg: SamplerCfg) {
                     held = held_bytes(&m).map(|b| b / 1048576.0);
                     index = index_bytes(&m).map(|b| b / 1048576.0);
                     bound = bound_bytes(&m).map(|b| b / 1048576.0);
+                    counted = counted_bytes(&m).map(|b| b / 1048576.0);
                 }
             }
         }
@@ -247,6 +253,7 @@ pub async fn sampler(cfg: SamplerCfg) {
             server_held_mib: held,
             server_index_mib: index,
             server_bound_mib: bound,
+            server_counted_mib: counted,
             server_cpu_cores: cpu,
             harness_rss_mib: proc_status_kib(me, "VmRSS").unwrap_or(0.0) / 1024.0,
             db_mib,
@@ -301,6 +308,21 @@ pub fn held_bytes(m: &BTreeMap<String, f64>) -> Option<f64> {
     Some(used - caches)
 }
 
+/// Gauges of parts the server bounds otherwise than by a limit gauge: the
+/// batch frame cache (`--batch-frame-cache-bytes`) and the pack indexes,
+/// which grow with the packed objects.
+const COUNTED_GAUGES: [&str; 2] = ["leep_batch_frame_cache_bytes", "leep_blob_pack_index_bytes"];
+
+/// [`Sample::server_counted_mib`] in bytes, from one scrape; `None` from a
+/// server with neither gauge.
+pub fn counted_bytes(m: &BTreeMap<String, f64>) -> Option<f64> {
+    let got: Vec<f64> = COUNTED_GAUGES
+        .iter()
+        .filter_map(|g| m.get(*g).copied())
+        .collect();
+    (!got.is_empty()).then(|| got.iter().sum())
+}
+
 /// The derive caches' limits the server reports ([`Sample::server_bound_mib`]);
 /// `None` from a server without the cache limit gauges.
 pub fn bound_bytes(m: &BTreeMap<String, f64>) -> Option<f64> {
@@ -317,13 +339,16 @@ pub struct RssCeiling {
     pub t: Option<f64>,
     pub rss_mib: Option<f64>,
     /// [`Sample::server_bound_mib`] plus the segment indexes, as far as they
-    /// may grow, plus `fixed_mib`.
+    /// may grow, plus [`Sample::server_counted_mib`] and `fixed_mib`.
     pub bounds_mib: Option<f64>,
+    /// The part of `bounds_mib` that is [`Sample::server_counted_mib`].
+    pub counted_mib: Option<f64>,
     /// RSS less the bounds: what the allowance must cover.
     pub over_mib: Option<f64>,
 }
 
-/// [`RssCeiling`]; `fixed_mib` is the bounds the gauges leave out (the blob
+/// [`RssCeiling`]. The frame cache and pack indexes count for what their
+/// gauges say they hold. `fixed_mib` is the bounds the gauges leave out (the blob
 /// and pack caches, and the 64 MiB of freed memory the malloc trim waits
 /// for, which is a threshold above what the last trim could not give back,
 /// not a bound: fragmentation can hold more). The segment indexes count for
@@ -368,11 +393,13 @@ pub fn rss_ceiling(
         }
         _ => 0.0,
     };
+    let counted = s.server_counted_mib.unwrap_or(0.0);
     let (rss, bounds) = (
         s.server_rss_mib.unwrap(),
-        s.server_bound_mib.unwrap() + index + fixed_mib,
+        s.server_bound_mib.unwrap() + index + counted + fixed_mib,
     );
     c.t = Some(s.t);
+    c.counted_mib = Some(counted);
     c.rss_mib = Some(rss);
     c.bounds_mib = Some(bounds);
     c.over_mib = Some(rss - bounds);
@@ -822,6 +849,43 @@ mod tests {
         // Only what the last server process held is fitted.
         assert!(judged(3600.0, 1900.0).is_err());
         assert!(HeldFit::default().over_time(1800.0, 10.0).is_err());
+    }
+
+    /// The frame cache and the pack indexes count in the bounds for what
+    /// their gauges say they hold; nothing else moves.
+    #[test]
+    fn the_frame_cache_and_pack_indexes_count_in_the_bounds() {
+        let m = BTreeMap::from([
+            ("leep_batch_frame_cache_bytes".to_string(), 30.0),
+            ("leep_blob_pack_index_bytes".to_string(), 12.0),
+            ("leep_malloc_bytes{state=\"used\"}".to_string(), 100.0),
+        ]);
+        assert_eq!(counted_bytes(&m), Some(42.0));
+        assert_eq!(held_bytes(&m), Some(100.0), "held is unchanged");
+        let only = BTreeMap::from([("leep_blob_pack_index_bytes".to_string(), 12.0)]);
+        assert_eq!(counted_bytes(&only), Some(12.0));
+        assert_eq!(counted_bytes(&BTreeMap::new()), None);
+        let at = |counted| {
+            let s = Sample {
+                t: 10.0,
+                incarnation: 1,
+                server_rss_mib: Some(500.0),
+                server_bound_mib: Some(100.0),
+                server_counted_mib: counted,
+                ..Default::default()
+            };
+            rss_ceiling(&[s], 10.0, 50.0, 3.0, 20.0)
+        };
+        let c = at(Some(42.0));
+        assert_eq!(
+            (c.bounds_mib, c.counted_mib, c.over_mib),
+            (Some(192.0), Some(42.0), Some(308.0))
+        );
+        let c = at(None);
+        assert_eq!(
+            (c.bounds_mib, c.counted_mib, c.over_mib),
+            (Some(150.0), Some(0.0), Some(350.0))
+        );
     }
 
     #[test]
