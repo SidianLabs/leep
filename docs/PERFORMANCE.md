@@ -2311,7 +2311,8 @@ parent generation, root tree) and later ones two; after, the whole slice takes
 while the skiplists double the known window. On the full git/git history (below) `log limit 10000` went from 3.6 s to
 0.64 s.
 
-Path logs (`log --path`) are unchanged: each changeset the path walk yields is
+Path logs (`log --path`) were unchanged by this (they read ahead since; see "Path
+logs of busy files" below): each changeset the path walk yields is
 found in the index at the previous one's parents, so batches would hold one
 changeset. Reading those with the batched calls was tried and was slower
 (`path=Documentation`, 711 entries: 0.27 s before, 0.35 s with batches of one). What
@@ -3811,6 +3812,94 @@ The first request still walks the index one step at a time while it fills
 the caches; repeats make no round trip per entry. `Documentation` had 711
 entries in all on the 3,795-commit slice above; here `limit=711` is the
 newest 711 of more than 1,000.
+
+### Path logs of busy files
+
+A store left by a three-hour soak: about 68,000 lands by agents on 8 modules,
+79,924 generations on `main`, most index rows in derived segments. E2B, 8 CPU,
+8 GB, PostgreSQL 15 and blobs on the same machine, release builds, repack off,
+`--cache-bytes` 32 MiB and `--derive-cache-bytes` 64 MiB as in the soak.
+`GET /v1/log/{main}?path=...`, first / second request of a new server for each
+query, medians of 3 servers, all answers the same bytes:
+
+| Query | Before | After | Statements PostgreSQL ran, first / second |
+|---|---|---|---|
+| one file, `limit=10000` (1,428 entries) | 3.2 / 2.3 s | 1.4 / 1.1 s | 8,750 / 5,839 -> 1,194 / 385 |
+| another, `limit=1000` | 2.1 / 1.6 s | 1.0 / 0.9 s | 6,142 / 4,094 -> 891 / 370 |
+| another, `limit=100` | 247 / 5 ms | 187 / 6 ms | 625 / 2 -> 329 / 3 |
+| another, `limit=20` | 61 / 3 ms | 63 / 3 ms | 137 / 2 -> 137 / 2 |
+| a folder, `limit=10000` (4,562 entries) | 7.2 / 4.6 s | 2.4 / 1.9 s | 19,836 / 10,713 -> 2,575 / 470 |
+| the first, default caches | 3.5 / 0.06 s | 1.2 / 0.06 s | 8,750 / 2 -> 1,192 / 3 |
+| the folder, default caches | 6.4 / 0.15 s | 1.9 / 0.11 s | 19,836 / 2 -> 2,559 / 3 |
+| the first with an author who wrote none of it, default caches | 3.3 / 0.37 s | 1.3 / 0.09 s | 8,749 / 1,428 -> 1,194 / 79 |
+
+A path log costs by its changes, not by the lands: about 2 ms a change before.
+
+A file that was quiet lately and busy earlier is the hard case for reading
+ahead, as the density seen so far says little about what comes. A made history
+of 40,000 commits by 8 authors; the file changed in 1 of 50 of the newest
+20,000 and in every one of the older ones. Default caches, first / second
+request, seconds:
+
+| Query | Before | After |
+|---|---|---|
+| `limit=10000` | 7.1 / 0.15 | 1.2 / 0.19 |
+| `limit=1000` | 0.82 / 0.03 | 0.44 / 0.03 |
+| `limit=10000` with one author (2,555 entries) | 15.4 / 7.2 | 2.0 / 1.2 |
+| the same, the soak's caches | 15.6 / 10.9 | 2.5 / 2.1 |
+| changed in 1 of 20 of the newest tenth and every second one before, `limit=10000` | 7.5 / 0.19 | 1.2 / 0.19 |
+| 500 in a row, then 1 of 100, and so on, `limit=10000` | 8.6 / 0.23 | 1.6 / 0.21 |
+
+The gain is where reads wait. With each database answer 1 ms late (a relay on
+the same machine), medians of 2, the soak's one file took 29.7 / 19.3 s before
+and 3.9 / 2.4 s after, and `limit=100` 2.0 and 0.8 s.
+
+A log reads ahead only while the path logs, blames and searches running in the
+server are at most half as many as the processors, 4 here. Clients working
+through one list of requests as fast as they can, on a new server each, the
+soak's caches, a made store of the soak's shape (81,666 changesets, 8 modules,
+index rows in the database), medians of 9 on two machines. Mixed: one request in
+18 is `limit=10000`, the others `limit=100`:
+
+| Clients | Logs | All done after, before / after | 95th percentile of the short ones | of the long ones |
+|---|---|---|---|---|
+| 1 | short | 9.3 / 6.9 s | 0.15 / 0.10 s | |
+| 4 | short | 7.7 / 6.0 s | 0.18 / 0.11 s | |
+| 16 | short | 10.8 / 11.1 s | 0.39 / 0.39 s | |
+| 64 | short | 10.9 / 11.2 s | 0.37 / 0.39 s | |
+| 1 | mixed | 29.2 / 12.5 s | 0.16 / 0.11 s | 2.8 / 0.7 s |
+| 4 | mixed | 18.8 / 9.3 s | 0.18 / 0.13 s | 3.0 / 0.8 s |
+| 16 | mixed | 23.7 / 24.8 s | 0.37 / 0.37 s | 6.2 / 6.7 s |
+| 64 | mixed | 27.5 / 26.9 s | 0.40 / 0.40 s | 7.3 / 7.2 s |
+
+So a full server reads as before, and it does without a gain there. Read ahead
+whatever the load, the mixed list was done after 16.1 s with 16 clients and 17.4
+with 64, and the long ones' 95th percentile was 1.8 and 1.9 s. The slowest of
+the short ones were faster too, their 95th percentile 0.32 for 0.37 s with 16
+clients and 0.36 for 0.40 with 64, but their median rose from 0.10 to 0.13 s.
+With the index rows in derived segments the picture is the same: mixed with 16
+clients 73.6 s before, 72.8 after and 46.8 whatever the load. On the store the
+soak itself left, reading ahead with 16 clients saved nothing in all (24.8 for
+23.5 s) and the 95th percentile of the short ones rose from 0.34 to 0.47 s.
+Which of the two a store is cannot be told from the server, and nobody who is
+served well should wait longer, so a full server does not read ahead.
+
+Where other programs take the processors it depends on the log. With 48 busy
+loops on the 8 CPUs the soak's one file took 5.3 / 4.3 s before and 4.4 / 2.8 s
+after (medians of 3), but the first `limit=100` of another file 0.47 s before and
+1.15 s after (medians of 12; repeated, 6 and 5 ms): a read ahead works for longer
+at a stretch, and a system short of processor time favors a task that sleeps
+after each small read.
+
+All of git/git (82,925 commits, default caches, index rows in the database),
+first request of a new server, medians of 7: `Makefile` whole (3,804 entries)
+4.9 -> 1.2 s, `builtin` `limit=10000` 11.0 -> 2.2 s, `Documentation`
+`limit=1000` 1.18 -> 0.32 s, `Makefile` `limit=100` 163 -> 117 ms, with
+`author=Junio` 278 -> 223 ms, `COPYING` (10 entries) 43 and 50 ms with the same
+70 statements. On a server that has just read other long logs: `COPYING` 19 and
+19 ms, the `author=Junio` one 69 -> 57 ms. Repeated logs cost what they did,
+but for the second `Makefile` `limit=100`, 8 -> 12 ms: a read ahead does not
+fill every cache the walk uses. The third takes 7 to 8 ms with both.
 
 ### First blame in stretches
 

@@ -58,20 +58,53 @@ pub(crate) fn inherit<F: Future>(f: F) -> impl Future<Output = F::Output> {
     }
 }
 
+/// `f` without counting its reads, for reads gathered into batches that are
+/// counted where they are sent (see [`Scope`]).
+pub(crate) async fn uncounted<F: Future>(f: F) -> F::Output {
+    STATS.scope(Arc::default(), f).await
+}
+
+/// Run `f` and say how many round trips it waited for, which the caller's
+/// scope counts too.
+pub(crate) async fn rounds_of<F: Future>(f: F) -> (F::Output, u64) {
+    let (out, s) = measure(f).await;
+    if let Some(stats) = Scope::current().0 {
+        let nanos = u64::try_from(s.waited.as_nanos()).unwrap_or(u64::MAX);
+        stats.calls.fetch_add(s.calls, Ordering::Relaxed);
+        stats.rounds.fetch_add(s.rounds, Ordering::Relaxed);
+        stats.nanos.fetch_add(nanos, Ordering::Relaxed);
+    }
+    (out, s.rounds)
+}
+
 /// Await `f`, one round trip of `calls` store calls.
 pub(crate) async fn round<F: Future>(calls: u64, f: F) -> F::Output {
-    if calls == 0 || STATS.try_with(|_| ()).is_err() {
-        return f.await;
+    Scope::current().round(calls, f).await
+}
+
+/// The caller's counters, if it is counted, to count reads other tasks make
+/// for it.
+#[derive(Clone, Default)]
+pub(crate) struct Scope(Option<Arc<ReadStats>>);
+
+impl Scope {
+    pub(crate) fn current() -> Self {
+        Scope(STATS.try_with(Arc::clone).ok())
     }
-    let started = Instant::now();
-    let out = f.await;
-    let nanos = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-    let _ = STATS.try_with(|s| {
-        s.calls.fetch_add(calls, Ordering::Relaxed);
-        s.rounds.fetch_add(1, Ordering::Relaxed);
-        s.nanos.fetch_add(nanos, Ordering::Relaxed);
-    });
-    out
+
+    /// Await `f`, one round trip of `calls` store calls of this scope's.
+    pub(crate) async fn round<F: Future>(&self, calls: u64, f: F) -> F::Output {
+        let Some(stats) = self.0.as_ref().filter(|_| calls > 0) else {
+            return f.await;
+        };
+        let started = Instant::now();
+        let out = f.await;
+        let nanos = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        stats.calls.fetch_add(calls, Ordering::Relaxed);
+        stats.rounds.fetch_add(1, Ordering::Relaxed);
+        stats.nanos.fetch_add(nanos, Ordering::Relaxed);
+        out
+    }
 }
 
 #[cfg(test)]
@@ -86,8 +119,10 @@ mod tests {
             round(0, async {}).await;
             tokio::spawn(inherit(round(2, async {}))).await.unwrap();
             tokio::spawn(round(9, async {})).await.unwrap();
+            assert_eq!(rounds_of(round(3, async {})).await, ((), 1));
         })
         .await;
-        assert_eq!((s.calls, s.rounds), (6, 2));
+        assert_eq!((s.calls, s.rounds), (9, 3));
+        assert_eq!(rounds_of(round(3, async {})).await, ((), 1));
     }
 }

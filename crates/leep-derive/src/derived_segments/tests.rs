@@ -2217,6 +2217,32 @@ async fn a_retirement_step_stops_at_an_unreadable_value() {
     assert_eq!(p.dropped, 1, "{p:?}");
 }
 
+/// A batch of rows from all over a history reads each segment once, though
+/// the caches have no room for one and the keys come in any order.
+#[tokio::test(start_paused = true)]
+async fn a_batch_reads_each_segment_once_with_no_room_to_cache() {
+    let blobs = Arc::new(CountingBlobs {
+        inner: Arc::new(MemoryBlobStore::new()),
+        gets: Mutex::default(),
+    });
+    let r = Repo::new(blobs.clone(), Arc::new(MemoryMetaStore::new()));
+    let live = four_segments(&r, &mut CompactState::default()).await;
+    // In the order of their hashes, so from one segment and another in turn.
+    let ids = r.meta().list_changesets(None, 100).await.unwrap();
+    let keys: Vec<Hash> = ids.iter().map(|id| id.0).collect();
+    let want = r.meta().get_derived_many(Skiplist::NAME, &keys).await;
+    let rows = r.row_meta();
+    rows.delete_derived_kind(Skiplist::NAME).await.unwrap();
+    let small = fresh(&r).with_cache_budget(1);
+    blobs.gets.lock().unwrap().clear();
+    let got = small.meta().get_derived_many(Skiplist::NAME, &keys).await;
+    assert_eq!(got.unwrap(), want.unwrap());
+    let gets = blobs.gets.lock().unwrap();
+    for seg in &live {
+        assert_eq!(gets.get(&seg.data), Some(&1), "{gets:?}");
+    }
+}
+
 /// A listing keeps in memory only the keys a seal or a retirement needs:
 /// once every row is sealed in mode `build` (rows stay), none.
 #[tokio::test]

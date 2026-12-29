@@ -778,22 +778,47 @@ impl Repo {
         min_span: u64,
     ) -> Result<(Vec<SkipEntry>, BTreeMap<u64, ChangesetId>, SkipLists)> {
         let span = (tip_gen / STRETCHES).max(min_span).max(1);
+        let (known, lists) = self.first_parents_in(id, tip_gen, 0, tip_gen, span).await?;
+        // Keep a point as a cut once it is far enough below the last cut:
+        // `span`, or half its own distance from `id`, whichever is less.
+        let mut cuts = vec![SkipEntry {
+            id,
+            generation: tip_gen,
+        }];
+        for (&g, &c) in known.iter().rev().skip(1) {
+            let last = cuts[cuts.len() - 1].generation;
+            if last - g >= span.min((tip_gen - g) / 2).max(1) {
+                cuts.push(SkipEntry {
+                    id: c,
+                    generation: g,
+                });
+            }
+        }
+        Ok((cuts, known, lists))
+    }
+
+    /// First-parent ancestors of `id` (itself included), by generation, with
+    /// no gap wider than `span` between `low` and `high`, and the skiplists
+    /// read to find them, a round of them at a time.
+    pub(crate) async fn first_parents_in(
+        &self,
+        id: ChangesetId,
+        tip_gen: u64,
+        low: u64,
+        high: u64,
+        span: u64,
+    ) -> Result<(BTreeMap<u64, ChangesetId>, SkipLists)> {
         let mut known = BTreeMap::from([(tip_gen, id)]);
         let mut lists: SkipLists = HashMap::new();
         loop {
             let mut want: Vec<ChangesetId> = Vec::new();
-            let mut below: Option<u64> = None;
+            let mut below = low;
             for (&g, &c) in known.iter() {
-                // Read the list of a point with a wide gap below it, or with
-                // nothing known below it.
-                let wide = match below {
-                    Some(b) => g - b > span,
-                    None => g > span,
-                };
-                if wide && !lists.contains_key(&c) {
+                // Read the list of a point with a wide gap below it.
+                if g.min(high).saturating_sub(below) > span && !lists.contains_key(&c) {
                     want.push(c);
                 }
-                below = Some(g);
+                below = g.max(low);
             }
             if want.is_empty() {
                 break;
@@ -839,22 +864,7 @@ impl Repo {
                 lists.insert(c, list);
             }
         }
-        // Keep a point as a cut once it is far enough below the last cut:
-        // `span`, or half its own distance from `id`, whichever is less.
-        let mut cuts = vec![SkipEntry {
-            id,
-            generation: tip_gen,
-        }];
-        for (&g, &c) in known.iter().rev().skip(1) {
-            let last = cuts[cuts.len() - 1].generation;
-            if last - g >= span.min((tip_gen - g) / 2).max(1) {
-                cuts.push(SkipEntry {
-                    id: c,
-                    generation: g,
-                });
-            }
-        }
-        Ok((cuts, known, lists))
+        Ok((known, lists))
     }
 
     /// [`Repo::lookup_file`] of `path` at each of `ids`, in order: their root
@@ -969,6 +979,7 @@ impl Repo {
         cache: bool,
         most_walks: usize,
     ) -> Result<BlameRun> {
+        let _running = self.read_load.enter();
         let tip = self
             .lookup_file(id, path)
             .await?

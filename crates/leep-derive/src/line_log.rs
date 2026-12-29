@@ -363,6 +363,7 @@ impl Repo {
         id: ChangesetId,
         q: &LineLogQuery<'_>,
     ) -> Result<(LineLogResponse, PageStats)> {
+        let _running = self.read_load.enter();
         let started = Instant::now();
         let limit = match q.limit {
             Some(0) => return Err(Error::Invalid("limit must be at least 1".into())),

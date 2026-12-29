@@ -486,7 +486,24 @@ reading only changesets that changed the path. A merge's entry is the merge
 itself if it changed the path relative to its first parent, otherwise the union
 of its parents' entries, so a side branch's changes are never lost. The index
 is derived oldest first, by the warmer or by the first path query, whichever
-comes first. `author` and
+comes first.
+
+Done alone, the walk waits for four to six reads per change, one after another.
+So a plain path log that has waited for reads in its first 8 changes reads
+ahead (`leep_derive::path_ahead`, ADR 0082): it cuts the first-parent chain
+below with skiplists, follows the path from up to 64 cuts at once in the
+request's own task, and gathers their reads into batches
+(`leep_derive::batched_reads`, as blame does). The followers only prepare steps,
+at most 4,096 held at a time with at most 4 MiB of changesets. The walk takes
+the changes in its own order and reads a step itself where none is prepared, so
+the answer does not depend on what was read ahead, nor do its errors but for one:
+with a stored `generation` row that cannot be read, a log that read ahead can
+have the number from a skiplist and answer in full, where a walk alone ends with
+an error. It reads ahead only while the logs, blames and searches running in the
+process are at most half as many as the processors (`leep_derive::read_load`).
+`follow`, `last-change` and bounded queries walk alone.
+
+`author` and
 `extra` filters apply to the changesets the walk yields, so a selective filter
 on a frequently changed path still reads each of them. In a plain path log
 (not `follow`, which still reads each changeset to look for renames) without
