@@ -244,3 +244,100 @@ fn a_working_copy_diff_waits_out_an_outage_without_the_lock() {
     assert_eq!(d.status.code(), Some(3), "{err}");
     assert!(err.contains("the server did not answer for 15s"), "{err}");
 }
+
+/// A cache folder nothing can be written in: its parent is a file, which
+/// holds on every system and for every user.
+fn unwritable(dir: &Path) -> std::path::PathBuf {
+    std::fs::write(dir.join("file"), "").unwrap();
+    dir.join("file").join("cache")
+}
+
+/// A command that only reads has its answer when the content arrived: a
+/// cache it cannot write is said once, and the output is the same.
+#[test]
+fn a_read_goes_on_without_a_cache_it_cannot_write() {
+    let mock = Mock::start();
+    let own = tempfile::tempdir().unwrap();
+    let wc = setup(&mock, own.path());
+    let tmp = tempfile::tempdir().unwrap();
+    let bad = unwritable(tmp.path());
+    for (args, shows) in [
+        (&["diff", "main", "other"][..], "+a-other"),
+        (&["show", "-p", "other"], "+n-other"),
+        (&["show", "--stat", "other"], "a.txt | 2 +-"),
+        (&["diff"], "+edited"),
+    ] {
+        let good = tempfile::tempdir().unwrap();
+        let want = leep(wc.path(), good.path(), &[], args);
+        assert!(want.status.success(), "{args:?}: {}", text(&want.stderr));
+        assert!(!text(&want.stderr).contains("cannot be written"));
+        assert!(text(&want.stdout).contains(shows), "{args:?}");
+
+        let got = leep(wc.path(), &bad, &[], args);
+        let err = text(&got.stderr);
+        assert!(got.status.success(), "{args:?}: {err}");
+        assert_eq!(text(&got.stdout), text(&want.stdout), "{args:?}");
+        assert_eq!(
+            err.matches("cannot be written").count(),
+            1,
+            "{args:?}: {err}"
+        );
+    }
+}
+
+/// The content is checked all the same: wrong bytes are refused, not shown.
+#[test]
+fn wrong_content_is_refused_without_a_cache_too() {
+    let mock = Mock::start();
+    let own = tempfile::tempdir().unwrap();
+    let wc = setup(&mock, own.path());
+    let tmp = tempfile::tempdir().unwrap();
+    let bad = unwritable(tmp.path());
+    let h = Hash::of_blob(b"a-other\n");
+    mock.data
+        .lock()
+        .unwrap()
+        .blobs
+        .insert(h, b"a-wrong\n".to_vec());
+    let got = leep(wc.path(), &bad, &[], &["diff", "main", "other"]);
+    assert!(!got.status.success());
+    assert!(
+        !text(&got.stdout).contains("a-wrong"),
+        "{}",
+        text(&got.stdout)
+    );
+    let err = text(&got.stderr);
+    assert!(err.contains("does not match hash"), "{err}");
+}
+
+/// Status compares an edited file with the deleted one it came from, which
+/// takes a read too.
+#[test]
+fn status_finds_a_rename_without_a_cache_it_cannot_write() {
+    let mock = Mock::start();
+    let body: String = (0..40).map(|i| format!("line {i}\n")).collect();
+    mock.seed(None, &[("old.txt", &body, REG)], &[]);
+    let own = tempfile::tempdir().unwrap();
+    let wc = tempfile::tempdir().unwrap();
+    let init = ["--server", &mock.url, "init", "."];
+    let out = leep(wc.path(), own.path(), &[], &init);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    std::fs::remove_file(wc.path().join("old.txt")).unwrap();
+    std::fs::write(wc.path().join("new.txt"), format!("{body}more\n")).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let empty = tempfile::tempdir().unwrap();
+    let full = [("LEEP_DEBUG_CACHE_FULL", "1")];
+    for (cache, env) in [
+        (unwritable(tmp.path()), &[][..]),
+        (empty.path().to_path_buf(), &full[..]),
+    ] {
+        let got = leep(wc.path(), &cache, env, &["status"]);
+        let (shown, err) = (text(&got.stdout), text(&got.stderr));
+        assert!(got.status.success(), "{err}");
+        assert!(
+            shown.contains("old.txt") && shown.contains("->"),
+            "{shown}\n{err}"
+        );
+        assert_eq!(err.matches("cannot be written").count(), 1, "{err}");
+    }
+}

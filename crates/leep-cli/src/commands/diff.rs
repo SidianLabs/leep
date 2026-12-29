@@ -721,15 +721,7 @@ fn working_items(
             _ => None,
         })
         .collect();
-    name_failed_file(
-        fetch_into(
-            &ctx.cache,
-            &ctx.client,
-            base.iter().map(|(_, h)| (*h, 0)),
-            &|| {},
-        ),
-        base.iter().copied(),
-    )?;
+    bring(&ctx.cache, &ctx.client, &base)?;
     let mut items = Vec::with_capacity(rows.len());
     for (path, from, old, new) in rows {
         let old = match old {
@@ -852,6 +844,22 @@ pub fn diff_items(r: &Remote, resp: &DiffResponse) -> Result<Vec<Item>> {
     read_items(r, resp, |_| true)
 }
 
+/// Download what the cache lacks of `files` (path and content), naming the
+/// file that could not be. A diff only reads, so a cache that cannot be
+/// written does not fail it: [`crate::cache::Cache::fetch`] then reads each
+/// file from the server.
+fn bring(
+    cache: &crate::cache::Cache,
+    client: &crate::client::Client,
+    files: &[(&str, leep_core::Hash)],
+) -> Result<()> {
+    let blobs = files.iter().map(|(_, h)| (*h, 0));
+    match fetch_into(cache, client, blobs, &|| {}) {
+        Err(e) if e.is_cache_write() => Ok(()),
+        r => name_failed_file(r, files.iter().copied()),
+    }
+}
+
 /// The entries' [`Item`]s, the `wanted` sides they print read and any
 /// other left empty. What is not in the cache is downloaded first, all of
 /// it at once with a checkout's tries and outage clock ([`fetch_into`]),
@@ -863,22 +871,15 @@ fn read_items(
     wanted: impl Fn(&FileInfo) -> bool,
 ) -> Result<Vec<Item>> {
     let pending = pending(resp);
-    let files: Vec<&FileInfo> = pending
+    let files: Vec<(&str, leep_core::Hash)> = pending
         .iter()
         .filter(|p| p.prints_content())
         .flat_map(|p| [p.old, p.new])
         .flatten()
         .filter(|f| wanted(f))
+        .map(|f| (f.path.as_str(), f.content))
         .collect();
-    name_failed_file(
-        fetch_into(
-            r.cache,
-            r.client,
-            files.iter().map(|f| (f.content, f.size)),
-            &|| {},
-        ),
-        files.iter().map(|f| (f.path.as_str(), f.content)),
-    )?;
+    bring(r.cache, r.client, &files)?;
     items(resp, |f| match wanted(f) {
         true => r.cache.fetch(r.client, &f.content),
         false => Ok(Vec::new()),

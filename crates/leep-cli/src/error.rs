@@ -141,6 +141,8 @@ pub struct CliError {
     /// An io error that said the disk (or the quota) is full, which
     /// [`CliError::writing`] names a file and a place for.
     disk_full: bool,
+    /// Set by [`CliError::writing`] for a write to the cache.
+    cache_write: bool,
     /// Paths whose uncommitted content a command threw away before it
     /// failed, sorted: named with the error, since nothing else holds them.
     /// With them, the copy the run kept first. Boxed, as `origin` is, so
@@ -276,6 +278,7 @@ impl CliError {
             guidance: None,
             left_partly: false,
             disk_full: false,
+            cache_write: false,
             discarded: None,
             delivery: Delivery::Unknown,
         }
@@ -412,8 +415,10 @@ impl CliError {
     }
 
     /// Name the file a failed write was writing and where it was: a full
-    /// disk otherwise says nothing of either. Other errors pass as they are.
-    pub fn writing(self, path: &std::path::Path, to: WriteTo) -> Self {
+    /// disk otherwise says nothing of either. Other errors keep their words;
+    /// one in the cache is marked ([`CliError::is_cache_write`]).
+    pub fn writing(mut self, path: &std::path::Path, to: WriteTo) -> Self {
+        self.cache_write = to == WriteTo::Cache;
         if !self.disk_full {
             return self;
         }
@@ -443,6 +448,12 @@ impl CliError {
     /// Whether the error is an io error that said the disk is full.
     pub fn is_disk_full(&self) -> bool {
         self.disk_full
+    }
+
+    /// Whether writing to the cache failed, which a command that only reads
+    /// can go on without.
+    pub fn is_cache_write(&self) -> bool {
+        self.cache_write
     }
 
     /// Mark a write that stopped without putting everything back.

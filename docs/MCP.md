@@ -28,7 +28,7 @@ over it. `LEEP_NO_VERSION_CHECK=1` in the server's environment silences it.
 | `LEEP_AUTHOR` | Author on commits (default `$USER`, else `agent`) |
 | `LEEP_AGENT_MODEL`, `LEEP_AGENT_SESSION` | Recorded as `agent.model` / `agent.session` on every commit |
 | `LEEP_AGENT_PROMPT`, `LEEP_AGENT_TESTS` | Optional defaults for `agent.prompt` / `agent.tests` |
-| `LEEP_CACHE_DIR` | Blob cache directory (shared with the `leep` CLI) |
+| `LEEP_CACHE_DIR` | Blob cache directory (shared with the `leep` CLI). One that cannot be written does not fail reads: files come from the server each time, and stderr says so once |
 
 Add it to any MCP client that takes a stdio server config:
 
