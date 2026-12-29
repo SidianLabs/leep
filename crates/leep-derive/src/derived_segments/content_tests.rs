@@ -1108,6 +1108,170 @@ async fn nothing_goes_while_a_segment_index_is_not_loaded() {
     assert_eq!(answers(&r, head).await, want);
 }
 
+/// Delete the blob rows no head holds, as retention does: they name
+/// keyframes too.
+async fn drop_dead_blob_rows(r: &Repo) {
+    let l = live(r).await;
+    let dead: Vec<Hash> = rows(r)
+        .await
+        .into_keys()
+        .filter(|(kind, k)| *kind == BLOB_KIND && !l.live(k))
+        .map(|(_, k)| k)
+        .collect();
+    r.row_meta()
+        .delete_derived_keys(&[BLOB_KIND], &dead)
+        .await
+        .unwrap();
+}
+
+/// The keyframe (in column `kf`) of each sealed patch of column `col`, and
+/// whether the segment that holds the patch holds it too.
+async fn patches_by_segment(r: &Repo, col: u8, kf: u8) -> Vec<(Hash, bool)> {
+    let column = codec::family(FAMILY_CONTENT).unwrap().column(col).unwrap();
+    let mut out = Vec::new();
+    for s in manifest(r).await.live {
+        let idx = view::load_index(&**r.blobs(), FAMILY_CONTENT, &s)
+            .await
+            .unwrap()
+            .unwrap();
+        let bytes = view::get_segment_blob(&**r.blobs(), &s.data)
+            .await
+            .unwrap()
+            .unwrap();
+        let data = codec::decode_data(&idx, &s.data, bytes).unwrap();
+        let held: HashSet<Hash> = idx.keys_with(kf).copied().collect();
+        for (_, c, v) in codec::read_all(&idx, &data).unwrap() {
+            if let Some(b) = column.equal.base(&v).filter(|_| c == col) {
+                out.push((b, held.contains(&b)));
+            }
+        }
+    }
+    out
+}
+
+/// A pass that merges leaves out the keyframes nothing names, and keeps one
+/// that only a patch in another segment stands on.
+#[tokio::test]
+async fn a_merge_keeps_a_keyframe_named_from_another_segment() {
+    let r = repo();
+    let ids = chain(&r, 9).await;
+    let mut st = CompactState::default();
+    let hook = feature_hook(Arc::default());
+    let o = CompactOptions {
+        content_max_rows: 6,
+        content_expire_after: Some(Duration::from_millis(5)),
+        content_expire_floor: 1,
+        ..opts(Mode::Retire)
+    };
+    settle(&r, &o, &mut st, Some(&hook)).await;
+    let before = sealed(&r, COL_BLOB_KEYFRAME).await;
+    // One of the two edited directories goes: its keyframes die, those of
+    // the other stay named.
+    let gone: Vec<String> = (0..5).map(|f| format!("src/d1/f{f}.rs")).collect();
+    let head = delete_files(&r, *ids.last().unwrap(), &gone).await;
+    let want = answers(&r, head).await;
+    drop_dead_blob_rows(&r).await;
+    let mut o = CompactOptions {
+        content_now: Some(now() + 10),
+        ..o
+    };
+    let mut merged = 0;
+    for round in 0..8 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let apart: Vec<Hash> = patches_by_segment(&r, COL_BLOB_TRIGRAMS, COL_BLOB_KEYFRAME)
+            .await
+            .into_iter()
+            .filter(|(_, beside)| !beside)
+            .map(|(b, _)| b)
+            .collect();
+        // Room to merge, once keyframes have waited out their delay.
+        if round == 4 {
+            o.content_max_rows = 40;
+        }
+        let p = pass(&r, &o, &mut st, Some(&hook)).await;
+        if p.merges > 0 && !apart.is_empty() {
+            merged += 1;
+        }
+        let kf = sealed(&r, COL_BLOB_KEYFRAME).await;
+        assert!(apart.iter().all(|b| kf.contains(b)), "{round}: {p:?}");
+        named_keyframes_are_sealed(&r).await;
+        assert_eq!(answers(&r, head).await, want);
+    }
+    assert!(merged > 0, "no merge with a patch apart from its keyframe");
+    assert!(sealed(&r, COL_BLOB_KEYFRAME).await.len() < before.len());
+}
+
+/// A segment with a value that may be a patch and does not parse, as one a
+/// later version sealed could hold: it may stand on any keyframe, so none
+/// goes, and the segment is kept as the sound one it is. Without such a
+/// value the same passes drop keyframes.
+#[tokio::test]
+async fn no_keyframe_goes_beside_a_sealed_row_that_does_not_parse() {
+    for later in [None, Some(BLOB_KIND), Some(TREE_KIND)] {
+        let r = repo();
+        let ids = chain(&r, 9).await;
+        let gone: Vec<String> = (0..5)
+            .flat_map(|f| [format!("src/d1/f{f}.rs"), format!("src/d2/f{f}.rs")])
+            .collect();
+        let head = *ids.last().unwrap();
+        let mut st = CompactState::default();
+        let hook = feature_hook(Arc::default());
+        let o = CompactOptions {
+            content_max_rows: 6,
+            content_expire_after: Some(Duration::from_millis(5)),
+            content_expire_floor: 1,
+            ..opts(Mode::Retire)
+        };
+        settle(&r, &o, &mut st, Some(&hook)).await;
+        let blob_kf = sealed(&r, COL_BLOB_KEYFRAME).await;
+        let tree_kf = sealed(&r, COL_TREE_KEYFRAME).await;
+        let prev = delete_files(&r, head, &gone).await;
+        let new = file("fn new_one() { of_the_head }\n".repeat(20));
+        let one = Files::from([("src/d3/new.rs".to_string(), new)]);
+        let head = commit_files(&r, &[prev], &one).await;
+        r.meta()
+            .cas_ref("main", Some(prev), Some(head))
+            .await
+            .unwrap();
+        r.derive_search(head).await.unwrap();
+        let o = CompactOptions {
+            content_now: Some(now() + 10),
+            ..o
+        };
+        drop_dead_blob_rows(&r).await;
+        // A row of the head that no segment holds yet.
+        let l = live(&r).await;
+        let mut odd = None;
+        if let Some(kind) = later {
+            let (_, key) = *rows(&r)
+                .await
+                .keys()
+                .find(|(k, h)| *k == kind && l.live(h))
+                .expect("a live row to seal");
+            let row = Bytes::from_static(&[codec::LATER_ROW, 1, 2, 3]);
+            r.row_meta().put_derived(kind, &key, row).await.unwrap();
+            odd = Some((kind, key));
+        }
+        for _ in 0..6 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let p = settle(&r, &o, &mut st, Some(&hook)).await;
+            assert_eq!((p.failing, p.dropped), (0, 0), "{p:?}");
+        }
+        let blob_now = sealed(&r, COL_BLOB_KEYFRAME).await;
+        let tree_now = sealed(&r, COL_TREE_KEYFRAME).await;
+        let Some((kind, key)) = odd else {
+            assert!(blob_now.len() < blob_kf.len() && tree_now.len() < tree_kf.len());
+            continue;
+        };
+        let col = codec::family(FAMILY_CONTENT)
+            .unwrap()
+            .column_of(kind)
+            .unwrap();
+        assert!(sealed(&r, col).await.contains(&key), "it was not sealed");
+        assert!(blob_kf.is_subset(&blob_now) && tree_kf.is_subset(&tree_now));
+    }
+}
+
 /// In `build`, every keyframe keeps its row, so none is left out however
 /// long its patches are gone: its row would only be sealed again.
 #[tokio::test]

@@ -13,7 +13,7 @@ use leep_core::coord::{
     SessionUpdate, SweepReport,
 };
 use leep_core::memory::MemoryCoordStore;
-use leep_core::Result;
+use leep_core::{ChangesetId, Result};
 
 use crate::context_tests::{ask, busy_repo, land, repo, strip_untrusted};
 use crate::notes::{NoteActor, NoteQuery};
@@ -319,6 +319,9 @@ impl CoordStore for RawNotes {
     }
     async fn end_session(&self, id: u64, e: &SessionEnd) -> Result<bool> {
         self.inner.end_session(id, e).await
+    }
+    async fn move_session_head(&self, id: u64, from: ChangesetId, to: ChangesetId) -> Result<bool> {
+        self.inner.move_session_head(id, from, to).await
     }
     async fn beat_sessions(&self, b: &[Beat]) -> Result<u64> {
         self.inner.beat_sessions(b).await

@@ -878,6 +878,21 @@ impl CoordStore for PgCoordStore {
         Ok(n == 1)
     }
 
+    async fn move_session_head(&self, id: u64, from: ChangesetId, to: ChangesetId) -> Result<bool> {
+        let n = sqlx::query(
+            "UPDATE sessions SET head = $1 \
+             WHERE id = $2 AND repo_id = 1 AND state = 'active' AND head = $3",
+        )
+        .bind(bytes(Some(to)))
+        .bind(to_i64(id))
+        .bind(bytes(Some(from)))
+        .execute(self.pool("session_head"))
+        .await
+        .map_err(storage)?
+        .rows_affected();
+        Ok(n == 1)
+    }
+
     async fn beat_sessions(&self, beats: &[Beat]) -> Result<u64> {
         if beats.is_empty() {
             return Ok(0);
@@ -1647,6 +1662,22 @@ impl CoordStore for SqliteCoordStore {
         .bind(end.principal.as_deref())
         .bind(bytes(end.if_head))
         .execute(self.pool("session_end"))
+        .await
+        .map_err(storage)?
+        .rows_affected();
+        Ok(n == 1)
+    }
+
+    async fn move_session_head(&self, id: u64, from: ChangesetId, to: ChangesetId) -> Result<bool> {
+        let _turn = self.writer.turn().await?;
+        let n = sqlx::query(
+            "UPDATE sessions SET head = ? \
+             WHERE id = ? AND repo_id = 1 AND state = 'active' AND head = ?",
+        )
+        .bind(bytes(Some(to)))
+        .bind(to_i64(id))
+        .bind(bytes(Some(from)))
+        .execute(self.pool("session_head"))
         .await
         .map_err(storage)?
         .rows_affected();

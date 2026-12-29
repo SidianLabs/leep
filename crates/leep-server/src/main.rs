@@ -2502,19 +2502,93 @@ fn main() -> anyhow::Result<()> {
     limit_malloc_arenas();
     // The file store keeps every pack open (see leep_store::fdlimit).
     let _ = OPEN_FILE_LIMIT.set(leep_store::raise_open_file_limit());
+    // Built here, on the thread that holds the main arena, before any
+    // other thread allocates (`spread_workers_over_arenas`).
+    let starts = Arc::new(ThreadStarts::default());
+    let rt = spread_workers_over_arenas(build_runtime(&starts)?, &starts, ARENA_SPREAD_WAIT);
     std::thread::Builder::new()
         .name("main".into())
         .stack_size(MAIN_STACK_BYTES)
-        .spawn(|| {
-            tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()
-                .context("building tokio runtime")?
-                .block_on(run())
-        })
+        .spawn(move || rt.block_on(run()))
         .context("spawning main thread")?
         .join()
         .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
+/// Runtime threads started so far, counted by `on_thread_start`.
+#[derive(Default)]
+struct ThreadStarts {
+    n: std::sync::Mutex<usize>,
+    started: std::sync::Condvar,
+}
+
+impl ThreadStarts {
+    fn count(&self) {
+        *self.n.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+        self.started.notify_all();
+    }
+
+    /// Wait, allocating nothing, until `n` threads have started or `limit`
+    /// has passed. Whether they all started.
+    fn wait_for(&self, n: usize, limit: std::time::Duration) -> bool {
+        let count = self.n.lock().unwrap_or_else(|e| e.into_inner());
+        let (count, _) = self
+            .started
+            .wait_timeout_while(count, limit, |c| *c < n)
+            .unwrap_or_else(|e| e.into_inner());
+        *count >= n
+    }
+}
+
+fn build_runtime(starts: &Arc<ThreadStarts>) -> anyhow::Result<tokio::runtime::Runtime> {
+    let starts = Arc::clone(starts);
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .on_thread_start(move || {
+            // A thread takes its arena at its first allocation. Workers
+            // allocate before this hook today, but that is std's and
+            // tokio's doing; this one makes sure the arena is taken before
+            // the count lets the waiting thread go on.
+            drop(std::hint::black_box(Box::new(0u64)));
+            starts.count()
+        })
+        .build()
+        .context("building tokio runtime")
+}
+
+/// How long [`spread_workers_over_arenas`] waits for the workers: only
+/// glibc hands out arenas this way.
+const ARENA_SPREAD_WAIT: std::time::Duration = if cfg!(all(target_os = "linux", target_env = "gnu"))
+{
+    std::time::Duration::from_secs(1)
+} else {
+    std::time::Duration::ZERO
+};
+
+/// glibc gives a thread its arena at its first allocation: a new one while
+/// fewer than the limit exist (`limit_malloc_arenas`), else the next in a
+/// ring that starts at the main arena, the first whose lock it gets at
+/// once. A thread keeps its arena for life. The workers allocate as they
+/// start, and `on_thread_start` allocates before it counts (`build_runtime`).
+/// When another thread built the
+/// runtime, it took an arena of its own and went on allocating in it, so a
+/// worker that found that arena busy took the next, and two workers shared
+/// one: 10 starts in 40 served about half the pages a second on two CPUs.
+/// Here the runtime is built on the thread that holds the main arena, which
+/// waits, allocating nothing, until every worker has started: the first
+/// workers get arenas of their own and the last the main arena, so with as
+/// many arenas as workers each has its own, and with fewer they share
+/// about evenly. A worker that has not started within `limit` is not
+/// waited for.
+fn spread_workers_over_arenas(
+    rt: tokio::runtime::Runtime,
+    starts: &ThreadStarts,
+    limit: std::time::Duration,
+) -> tokio::runtime::Runtime {
+    if !limit.is_zero() {
+        starts.wait_for(rt.metrics().num_workers(), limit);
+    }
+    rt
 }
 
 async fn run() -> anyhow::Result<()> {
@@ -3693,6 +3767,46 @@ impl BlobStore for ArcBlobs {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    /// A worker that starts late is not waited for past the limit, and the
+    /// runtime serves all the same.
+    #[test]
+    fn the_wait_for_the_workers_ends_when_one_is_late() {
+        let starts = Arc::new(ThreadStarts::default());
+        let order = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (s, o) = (Arc::clone(&starts), Arc::clone(&order));
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .on_thread_start(move || {
+                if o.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+                    std::thread::sleep(Duration::from_secs(3));
+                }
+                s.count();
+            })
+            .build()
+            .unwrap();
+        let t0 = std::time::Instant::now();
+        let rt = spread_workers_over_arenas(rt, &starts, Duration::from_millis(200));
+        let waited = t0.elapsed();
+        assert!(waited >= Duration::from_millis(200), "waited {waited:?}");
+        assert!(waited < Duration::from_secs(2), "waited {waited:?}");
+        assert_eq!(rt.block_on(rt.spawn(async { 7 })).unwrap(), 7);
+        rt.shutdown_background();
+    }
+
+    /// The wait ends as soon as every worker has started.
+    #[test]
+    fn the_wait_for_the_workers_ends_once_all_started() {
+        let starts = Arc::new(ThreadStarts::default());
+        let rt = build_runtime(&starts).unwrap();
+        let workers = rt.metrics().num_workers();
+        assert!(starts.wait_for(workers, Duration::from_secs(30)));
+        let t0 = std::time::Instant::now();
+        let rt = spread_workers_over_arenas(rt, &starts, Duration::from_secs(30));
+        assert!(t0.elapsed() < Duration::from_secs(5));
+        assert_eq!(rt.block_on(async { 7 }), 7);
+    }
 
     #[test]
     fn cli_is_valid() {

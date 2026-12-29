@@ -205,7 +205,7 @@ fn run_verify_workflow(stores: &Stores, work: &Path) {
         "history-tree-v4",
         "blob-trigrams-v2",
         "tree-trigrams-v2",
-        "blame-v2",
+        "blame-v3",
     ] {
         assert!(
             v["derived"][kind]["checked"].as_u64().unwrap() > 0,
@@ -222,7 +222,7 @@ fn run_verify_workflow(stores: &Stores, work: &Path) {
         vec!["verify", "--ref", "no-such-ref"],
         vec!["repair", "drop", "--kind", "signature-v1"],
         vec!["repair", "drop", "--kind", "no-such-kind"],
-        vec!["repair", "rederive", "--kind", "blame-v2"],
+        vec!["repair", "rederive", "--kind", "blame-v3"],
     ] {
         let out = run(stores, &args);
         assert_eq!(code(&out), 2, "{args:?}: {}", stderr(&out));
@@ -372,11 +372,11 @@ fn run_verify_workflow(stores: &Stores, work: &Path) {
     // one goes, the store stays clean, and queries bring the rows back.
     let dropped = json(
         stores,
-        &["repair", "drop", "--kind", "blame-v2", "tree-trigrams-v2"],
+        &["repair", "drop", "--kind", "blame-v3", "tree-trigrams-v2"],
         0,
     );
     assert!(
-        dropped["rows"]["blame-v2"].as_u64().unwrap() >= 1,
+        dropped["rows"]["blame-v3"].as_u64().unwrap() >= 1,
         "{dropped:#}"
     );
     json(stores, &["verify", "--full"], 0);

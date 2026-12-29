@@ -941,6 +941,76 @@ async fn blame_credits_lines_merged_from_a_side_branch() {
     assert_eq!(got, want);
 }
 
+/// A branch that merged main and is merged back can hold the newest changer
+/// of a file that is on main as it was, off main's first-parent chain: its
+/// merge, which brought the file's last change over, or an edit after it
+/// that it took back or that the merge back left out. The walk down main
+/// must not take that changer's ancestors for main's: whatever the distances
+/// between them, only changesets that changed the file are credited.
+#[tokio::test]
+async fn a_merged_branchs_ancestors_are_not_taken_for_the_chains() {
+    let lines = |b: &str| format!("one\ntwo {b}\nthree\n");
+    for before in [0usize, 1, 2, 5, 11] {
+        for on_branch in 1..=20usize {
+            let r = repo_in_memory();
+            let fill = |at: ChangesetId, name: &'static str, n: usize| {
+                let r = r.clone();
+                async move {
+                    let mut at = at;
+                    for i in 0..n {
+                        at = commit(&r, &[at], &[(name, Some(&format!("{i}\n")))]).await;
+                    }
+                    at
+                }
+            };
+            let root = commit(&r, &[], &[("f", Some(&lines("old")))]).await;
+            let fork = fill(root, "main", before).await;
+            let changed = commit(&r, &[fork], &[("f", Some(&lines("new")))]).await;
+            // A merge above the change: without one the walk goes straight
+            // to the change, as every ancestor is then on the chain.
+            let other = fill(changed, "other", 1).await;
+            let main = fill(changed, "main", 2).await;
+            let main = commit(&r, &[main, other], &[]).await;
+            let branch = fill(fork, "branch", on_branch).await;
+            let update = commit(&r, &[branch, main], &[("f", Some(&lines("new")))]).await;
+            let quiet = fill(update, "branch", 1).await;
+            let edit = commit(&r, &[update], &[("f", Some(&lines("edited")))]).await;
+            let undone = commit(&r, &[edit], &[("f", Some(&lines("new")))]).await;
+            let want: Vec<(String, ChangesetId)> =
+                [("one", root), ("two new", changed), ("three", root)]
+                    .map(|(t, c)| (t.to_string(), c))
+                    .to_vec();
+            for (branch, what) in [(quiet, "merge"), (edit, "edit"), (undone, "undone edit")] {
+                // `f` stays what it was on main.
+                let back = commit(&r, &[main, branch], &[]).await;
+                for after in [0, 1, 2, 3] {
+                    let tip = fill(back, "main", after).await;
+                    let got = credits(&r, tip, "f").await;
+                    assert_eq!(got, want, "{what}: {before} before, {on_branch} on it");
+                }
+            }
+        }
+    }
+}
+
+/// A blame an earlier version cached under the retired kind is not served.
+#[tokio::test]
+async fn a_blame_cached_by_an_earlier_version_is_not_served() {
+    let r = repo_in_memory();
+    let a = commit(&r, &[], &[("f", Some("one\n"))]).await;
+    let b = commit(&r, &[a], &[("other", Some("x\n"))]).await;
+    let mut old = r.blame_walk(b, &rp("f"), true, false).await.unwrap().0;
+    old.1[0].changeset = b;
+    let old = Bytes::from(postcard::to_stdvec(&old).unwrap());
+    for at in [a, b] {
+        for kind in ["blame", "blame-v2"] {
+            let key = crate::blame::cache_key(at, &rp("f"));
+            r.meta().put_derived(kind, &key, old.clone()).await.unwrap();
+        }
+    }
+    assert_eq!(credits(&r, b, "f").await, [("one".to_string(), a)]);
+}
+
 /// Blame by the definition, over every changeset of a history oldest first
 /// (`order`), for every file: a version the same as its first parent's has
 /// its blame; otherwise its lines take the credit of the first parent's

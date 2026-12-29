@@ -1202,7 +1202,7 @@ async fn a_drop_of_search_kinds_holds_the_retention_lease() {
         "{err}"
     );
     assert!(!filter_rows(&r).await.is_empty(), "nothing dropped");
-    drop_kinds(&r, &["blame-v2"], false, &Quiet).await.unwrap();
+    drop_kinds(&r, &["blame-v3"], false, &Quiet).await.unwrap();
     held.release().await.unwrap();
 
     // Another drop holding it is named as such.

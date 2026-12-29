@@ -958,7 +958,7 @@ fn review_overlaps(ctx: &Ctx, asking: &Asking) -> Option<ReviewOverlapsResponse>
 }
 
 /// The ref finished work lands on, as everywhere else in the CLI.
-const TRUNK: &str = "main";
+pub(crate) const TRUNK: &str = "main";
 
 /// Renames among the working copy's deleted and added files. A server that
 /// refused a moment ago is not asked for each deleted file's contents; the
