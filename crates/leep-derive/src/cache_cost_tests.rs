@@ -38,6 +38,10 @@ fn in_own_process(name: &str) -> bool {
             "--test-threads=1",
         ])
         .env(CHILD, "1")
+        // mallinfo2 counts the freed chunks glibc's per-thread cache keeps,
+        // up to 7 of each size to 1,032 bytes, as in use; without it, it
+        // counts what is held.
+        .env("GLIBC_TUNABLES", "glibc.malloc.tcache_count=0")
         .output()
         .unwrap();
     let text =
