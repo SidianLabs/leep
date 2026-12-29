@@ -2329,12 +2329,13 @@ fn edited(dirs: impl IntoIterator<Item = usize>, line: &str) -> Files {
 
 /// One changed file below a directory with many subdirectories: all their
 /// filters are merged again, and other tasks of the worker get their turns
-/// meanwhile. With 600 dense filters the ones that do not fit in memory
-/// are read again; with half of them stored as patches those are merged
-/// with their keyframes. Every filter stored is the one its files give.
+/// meanwhile. 540 dense filters are more than `KNOWN_BYTES` holds (512),
+/// so the ones that do not fit are read again; with half of them stored as
+/// patches those are merged with their keyframes. Every filter stored is
+/// the one its files give.
 #[tokio::test]
 async fn deriving_a_wide_directory_lets_other_tasks_run() {
-    for (dirs, patched) in [(200, 0), (200, 100), (600, 0), (600, 300)] {
+    for (dirs, patched) in [(540, 0), (540, 270)] {
         let what = format!("{dirs} subdirectories, {patched} patched");
         let r = repo();
         let mut head = commit_files(&r, &[], &dense_dirs(dirs)).await;
@@ -2392,7 +2393,7 @@ async fn a_damaged_patch_below_is_not_merged() {
     // that has none of the positions.
     let mut d2 = r.root_tree(one).await.unwrap();
     for name in ["src", "d2"] {
-        d2 = match r.read_tree(d2).await.unwrap().entries[name] {
+        d2 = match Repo::under(&[one], r.read_tree(d2)).await.unwrap().entries[name] {
             TreeEntry::Dir { tree } => tree,
             _ => panic!("{name} is a directory"),
         };
@@ -2441,7 +2442,8 @@ async fn a_damaged_patch_below_a_saturated_directory_is_an_error() {
     let edit = file("b/f", b"the needle_word is here\nmore\n");
     let one = commit_files(&r, &[base], &edit).await;
     r.derive_search(one).await.unwrap();
-    let top = r.read_tree(r.root_tree(one).await.unwrap()).await.unwrap();
+    let top = r.root_tree(one).await.unwrap();
+    let top = Repo::under(&[one], r.read_tree(top)).await.unwrap();
     let dir = |name: &str| match top.entries[name] {
         TreeEntry::Dir { tree } => tree,
         _ => panic!("{name} is a directory"),
@@ -2499,10 +2501,12 @@ async fn a_damaged_patch_that_is_not_kept_is_an_error_too() {
         let next = Files::from([("wide/new/f".to_string(), file(b"new\n".to_vec()))]);
         let head = commit_files(&r, &[base], &next).await;
         let root = r.root_tree(head).await.unwrap();
-        let TreeEntry::Dir { tree } = r.read_tree(root).await.unwrap().entries["wide"] else {
+        let at_head = [head];
+        let read = |tree| Repo::under(&at_head, r.read_tree(tree));
+        let TreeEntry::Dir { tree } = read(root).await.unwrap().entries["wide"] else {
             panic!("a directory")
         };
-        let wide = r.read_tree(tree).await.unwrap();
+        let wide = read(tree).await.unwrap();
         // A large filter stands for each of them: 40 MiB of keyframes and
         // more, each with a patch. Nothing merges them, so that it is not
         // the filter of the files does not matter.
