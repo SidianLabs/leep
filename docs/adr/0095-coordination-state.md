@@ -383,5 +383,7 @@ limit, as a session that never lands does. The land answer gains
 `session_ended` (additive, `#[serde(default)]`): `false` when the rule
 kept the session, absent otherwise, since the hook still runs after the
 answer; `leep land` and `land --squash` print no session line on
-`false`. No stored format changes; the land-equivalence rule is
+`false`. The server lists the feature `review-land-keeps-session`; on
+such a server `leep who` and `leep_who` also look at live sessions on a
+review ref, by their head, for work that waits for review. No stored format changes; the land-equivalence rule is
 untouched.

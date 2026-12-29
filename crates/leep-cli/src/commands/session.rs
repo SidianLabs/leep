@@ -867,8 +867,16 @@ pub fn start_waiting(client: &Client, f: WaitingFilter) -> Waits {
                 .filter(|s| s.state == "landed")
                 .collect();
             // A land onto a review ref keeps the session (ADR 0095,
-            // amendment of 2026-12-28): live ones on a review ref wait too,
-            // by their head.
+            // amendment of 2026-12-28): on a server that says so, live ones
+            // on a review ref wait too, by their head.
+            let keeps = crate::skew::seen().is_some_and(|i| {
+                i.features
+                    .iter()
+                    .any(|f| f == leep_core::api::FEATURE_REVIEW_LAND_KEEPS_SESSION)
+            });
+            if !keeps {
+                return join_found(sessions, cut, &client);
+            }
             let mut live = landed.clone();
             live[0] = ("state", "active".into());
             let page = match client.sessions(&live) {
@@ -882,21 +890,7 @@ pub fn start_waiting(client: &Client, f: WaitingFilter) -> Waits {
                         .as_deref()
                         .is_some_and(|r| r.starts_with("review/"))
             }));
-            if sessions.is_empty() {
-                return Looked::Found(Found { list: vec![], cut });
-            }
-            let requests = match client.review_requests(&[
-                ("open", "true".into()),
-                ("limit", WAITING_REQUESTS.to_string()),
-            ]) {
-                Ok(r) => r,
-                Err(e) => return not_looked(e),
-            };
-            cut |= requests.next.is_some() || requests.requests.len() >= WAITING_REQUESTS;
-            Looked::Found(Found {
-                list: join_waiting(sessions, &requests.requests),
-                cut,
-            })
+            join_found(sessions, cut, &client)
         })();
         let _ = tx.send(looked);
     });
@@ -904,6 +898,25 @@ pub fn start_waiting(client: &Client, f: WaitingFilter) -> Waits {
         rx,
         until: std::time::Instant::now() + WAITING_WITHIN,
     }
+}
+
+/// The sessions found joined with the open review requests, read once.
+fn join_found(sessions: Vec<SessionEntry>, mut cut: bool, client: &Client) -> Looked {
+    if sessions.is_empty() {
+        return Looked::Found(Found { list: vec![], cut });
+    }
+    let requests = match client.review_requests(&[
+        ("open", "true".into()),
+        ("limit", WAITING_REQUESTS.to_string()),
+    ]) {
+        Ok(r) => r,
+        Err(e) => return not_looked(e),
+    };
+    cut |= requests.next.is_some() || requests.requests.len() >= WAITING_REQUESTS;
+    Looked::Found(Found {
+        list: join_waiting(sessions, &requests.requests),
+        cut,
+    })
 }
 
 /// A read the lookup could not make: a route an older server lacks

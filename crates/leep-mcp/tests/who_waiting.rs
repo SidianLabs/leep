@@ -92,9 +92,9 @@ fn who_lists_waiting_work_until_its_request_lands_or_closes() {
     let who = waiting(&one, 2);
     let t = text(&who);
     // Every session ended with its land: none is live, two wait.
-    // A land on a review ref keeps the session (ADR 0095): both are live
-    // and wait for review by their heads.
-    assert!(t.starts_with("2 session(s):"), "{t}");
+    // A land on a review ref keeps the session (ADR 0095): both wait for
+    // review by their heads, and are shown there only.
+    assert!(t.starts_with("No live session works there."), "{t}");
     let (outside, fenced) = t.split_once(leep_mcp::tools::UNTRUSTED_NOTE).unwrap();
     assert!(
         outside.contains("2 sessions landed on its review ref and waits for review"),
@@ -128,9 +128,11 @@ fn who_lists_waiting_work_until_its_request_lands_or_closes() {
     Client::with_token(&url, Some("agent-t"))
         .withdraw_review_request(req_two)
         .unwrap();
+    // Its session is still live (a review land keeps it), so only the
+    // request must be gone.
     let who = waiting(&one, 1);
     assert!(
-        !text(&who).contains(&format!("#{req_two} ")),
+        !text(&who).contains(&format!("review request #{req_two}")),
         "{}",
         text(&who)
     );
