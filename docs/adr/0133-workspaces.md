@@ -48,7 +48,10 @@ working copy from the one it runs in.
   beside `state.json`; nothing on the server, and no persisted format of
   the repository, changes. A workspace made from a workspace links to the
   same origin. The list is changed under the origin's working copy lock;
-  no command holds two working copy locks at once.
+  no command holds two working copy locks at once. Each entry records the
+  ref `add` made the folder on (`made_for`, optional: lists written
+  before it lack it), so `workspace list` can say when a squash land has
+  moved a folder named for its branch onto `main`.
 
 `leep workspace list` shows the origin and its workspaces: path, ref, base,
 and whether each has uncommitted changes, without waiting for a command at

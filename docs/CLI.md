@@ -3607,14 +3607,24 @@ sharing the object cache ([ADR 0133](adr/0133-workspaces.md)):
 
 | Command | Effect |
 |---|---|
-| `leep workspace add [PATH] [-c NAME [--at REV] \| -b NAME]` | A new folder (default beside the origin, the first working copy, named after it: `../<origin>-<branch>`). `-c` creates the branch on the server at this working copy's base (or `--at`), `-b` takes an existing one, neither keeps this working copy's ref; the branch is always printed. Carries over the server, the sparse paths (`--prefix`, `--full` to change them), `author`, the `commit` and `land` settings and a private mark; never a token. It gets a new session key in its `.leep/agent.json` (`--session KEY` to choose it), so every command run there is that session's. `--json`: `{path, target_ref, created_branch, base, written, session, prefixes, private, token_source, agent_token_not_copied, config_token_not_copied, warnings}`. A failure leaves no folder; a branch `-c` made stays, and the error says so. |
-| `leep workspace list` | The origin and its workspaces: path, ref, base, `clean`, `changes`, `busy` (another command at work there), `missing` or `unreadable` (its `.leep` cannot be read). |
+| `leep workspace add [PATH] [-c NAME [--at REV] \| -b NAME]` | A new folder (default beside the origin, the first working copy, named after it: `../<origin>-<branch>`). `-c` creates the branch on the server at this working copy's base (or `--at`), `-b` takes an existing one, neither keeps this working copy's ref; the branch is always printed. Carries over the server, the sparse paths (`--prefix`, `--full` to change them), `author`, the `commit` and `land` settings and a private mark; never a token. It gets a new session key in its `.leep/agent.json` (`--session KEY` to choose it), so every command run there is that session's. `--json`: `{path, target_ref, created_branch, base, written, session, prefixes, private, token_source, agent_token_not_copied, config_token_not_copied, warnings, others_on_ref}` (`others_on_ref` only when another working copy of the clone is already on the branch, which a note on stderr names too). A failure leaves no folder; a branch `-c` made stays, and the error says so. |
+| `leep workspace list` | The origin and its workspaces: path, ref, base, `clean`, `changes`, `busy` (another command at work there), `missing` or `unreadable` (its `.leep` cannot be read). A workspace no longer on the ref it was made for, as after a squash land moves it to `main`, ends with `(made for REF)`; `--json` has `made_for` for each, `null` for the origin and for a workspace added by an older leep. |
 | `leep workspace remove PATH [--force]` | Delete a workspace `add` made, and end its session if `add` made the key. Refuses while it holds work that exists nowhere else: uncommitted changes, conflicts, stashes, ignored or untracked files or ones whose name is not UTF-8 (a few are named, escaped), a base not landed on its branch or the origin's ref, or a branch gone from the server. It moves the folder out of sight first and checks it again there; a file changed meanwhile puts it back. `--force` deletes anyway, but never a folder `add` did not make, the one you are in, one holding another working copy or a mounted file system, and never a folder it could not first move out of sight. Before anything goes, `--force` keeps a copy of its edits, new files and untracked or ignored files up to 64 KiB (at most 1000, shallowest first) in this working copy's saved copies, names on stderr what it leaves out (larger or later files, names that are not UTF-8), and ends with `kept a copy of N files of PATH: leep saved restore N --to DIR` (`--json`: `saved`); a copy that cannot be written stops it. After the copy it still checks the folder again once it is out of sight: a file changed since puts the folder back, naming the file and the copy already kept, and you run it again. `--no-keep` keeps none and checks nothing. The copies the workspace kept of its own work go with it: a line on stderr counts them before anything goes (`own_saved` in `--json`); bring them out first with `leep saved restore N --to DIR` run inside it. |
 
 If the origin uses an agent token of its own (`leep env set
 --token-stdin`), the new folder does not share it and uses `LEEP_TOKEN` or
 your stored login instead; `add` says so. An exported `LEEP_AGENT_SESSION`
 wins over the folder's key, so `add` warns when yours differs.
+
+Two folders of one clone on one ref land onto it in turn, each the other's
+moving target. `leep switch REF`, `workspace add -b REF` and a plain
+`workspace add`, which keeps this folder's ref, say so when another of them
+is already on REF (`note: workspace PATH is on REF too, so lands from both
+go onto REF ...`); `workspace add -c` makes a new ref and says nothing.
+There is no note for `main`, where the origin usually is and every change
+starts, but `--json` names the folders in `others_on_ref` for every ref. A
+folder in the list whose link names another origin is not counted. A leep
+from before `made_for` drops it from the list when it changes the list.
 
 ## Large checkouts and slow links
 
