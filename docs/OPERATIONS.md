@@ -2749,8 +2749,9 @@ glibc a thread keeps the arena it got at its first allocation, the first one
 whose lock it finds free. While the thread that built the runtime was still
 allocating, two workers could take the same arena and then wait on one lock
 until the server stopped: on 2 CPUs, 10 of 40 starts served pages at about
-half speed, against none of 40 with the wait (one tree of 200,000 paths,
-paged 10,000 at a time by 16 clients). With more workers than arenas the
+half speed. In 20 starts each, run in turns, 3 were slow without the wait and
+none with it (one tree of 200,000 paths, paged 10,000 at a time by 16
+clients). With more workers than arenas the
 workers still share; with `MALLOC_ARENA_MAX` set to the server's CPUs each
 has its own. On 4 CPUs four arenas served 232 pages a second with the wait
 and 168 without it (10 runs each), against 112 with two arenas, at the

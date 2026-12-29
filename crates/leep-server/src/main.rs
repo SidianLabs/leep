@@ -2544,7 +2544,14 @@ fn build_runtime(starts: &Arc<ThreadStarts>) -> anyhow::Result<tokio::runtime::R
     let starts = Arc::clone(starts);
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
-        .on_thread_start(move || starts.count())
+        .on_thread_start(move || {
+            // A thread takes its arena at its first allocation. Workers
+            // allocate before this hook today, but that is std's and
+            // tokio's doing; this one makes sure the arena is taken before
+            // the count lets the waiting thread go on.
+            drop(std::hint::black_box(Box::new(0u64)));
+            starts.count()
+        })
         .build()
         .context("building tokio runtime")
 }
@@ -2562,10 +2569,11 @@ const ARENA_SPREAD_WAIT: std::time::Duration = if cfg!(all(target_os = "linux", 
 /// fewer than the limit exist (`limit_malloc_arenas`), else the next in a
 /// ring that starts at the main arena, the first whose lock it gets at
 /// once. A thread keeps its arena for life. The workers allocate as they
-/// start, before `on_thread_start` runs. When another thread built the
+/// start, and `on_thread_start` allocates before it counts (`build_runtime`).
+/// When another thread built the
 /// runtime, it took an arena of its own and went on allocating in it, so a
 /// worker that found that arena busy took the next, and two workers shared
-/// one: about one run in three served half the pages a second on two CPUs.
+/// one: 10 starts in 40 served about half the pages a second on two CPUs.
 /// Here the runtime is built on the thread that holds the main arena, which
 /// waits, allocating nothing, until every worker has started: the first
 /// workers get arenas of their own and the last the main arena, so with as

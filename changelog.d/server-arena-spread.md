@@ -1,7 +1,7 @@
 ### A server on two CPUs no longer starts slow now and then
 - **Fixed.** On Linux with glibc, the server's two async workers could take
   the same malloc arena as it started, and then waited on each other's
-  allocations until it stopped: about one start in four served half as many
+  allocations until it stopped: 10 starts in 40 served about half as many
   pages a second on two CPUs. The server now builds its runtime before any
   other thread allocates and waits up to 1 s for the workers to start, so
   each takes an arena of its own when there are enough. With
