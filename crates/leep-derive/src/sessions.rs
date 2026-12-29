@@ -640,18 +640,10 @@ impl Repo {
         };
         if onto.is_some_and(|r| self.land_keeps_session(r)) {
             // Its head, if still the submitted changeset, becomes the copy
-            // the ref holds. A commit made between the read and this write
-            // can be put behind it until the next one: a head, not a loss.
+            // the ref holds. One conditional write: a session that ended or
+            // moved on since the read is left as it is.
             if landed != submitted && s.head == Some(submitted) {
-                let mut u = SessionUpdate::new(
-                    &principal,
-                    &s.agent_session,
-                    SessionOrigin::Inferred,
-                    unix_now(),
-                );
-                u.head = Some(landed);
-                let (s, created) = coord.upsert_session(&u).await?;
-                self.session_written(&s, created);
+                coord.move_session_head(s.id, submitted, landed).await?;
             }
             return Ok(false);
         }

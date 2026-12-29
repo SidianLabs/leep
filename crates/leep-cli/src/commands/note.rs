@@ -333,7 +333,7 @@ fn missing_path_hint(e: CliError, a: &AddArgs) -> CliError {
 /// (another agent landed the file since its base) is anchored at the
 /// file as the ref has it, not stale there at once, and an owner may
 /// endorse it; the base catches a file only the working copy's own work
-/// has, such as one landed on a review ref (which ends the session).
+/// has, such as one landed on a review ref and not yet on the target ref.
 /// Outside a working copy there is no base and nothing is sent.
 fn at_candidates(base: Option<ChangesetId>, target_ref: &str) -> Vec<String> {
     let Some(base) = base else {

@@ -798,3 +798,207 @@ async fn note_landed_with_the_lands_facts_ends_the_same_session() {
         .await
         .unwrap());
 }
+
+/// What [`Between`] does to the session right after the land's read.
+#[derive(Clone, Copy)]
+enum Meanwhile {
+    /// The squash onto main, the sweep or an explicit end ends it.
+    Ends,
+    /// A newer commit becomes its head.
+    MovesOn(leep_core::ChangesetId),
+}
+
+/// A memory coordination store that does [`Meanwhile`] once, right after
+/// the first listing of one agent's active session, and keeps the session
+/// as it then was.
+struct Between {
+    inner: leep_core::memory::MemoryCoordStore,
+    act: std::sync::Mutex<Option<Meanwhile>>,
+    after: std::sync::Mutex<Option<leep_core::coord::Session>>,
+}
+
+#[async_trait::async_trait]
+impl leep_core::coord::CoordStore for Between {
+    async fn upsert_session(
+        &self,
+        u: &leep_core::coord::SessionUpdate,
+    ) -> leep_core::Result<(leep_core::coord::Session, bool)> {
+        self.inner.upsert_session(u).await
+    }
+    async fn get_session(&self, id: u64) -> leep_core::Result<Option<leep_core::coord::Session>> {
+        self.inner.get_session(id).await
+    }
+    async fn list_sessions(
+        &self,
+        f: &leep_core::coord::SessionFilter,
+    ) -> leep_core::Result<Vec<leep_core::coord::Session>> {
+        use leep_core::coord::{SessionEnd, SessionOrigin, SessionState, SessionUpdate};
+        let v = self.inner.list_sessions(f).await?;
+        let act = if f.agent_session.is_some() && f.states == [SessionState::Active] {
+            self.act.lock().unwrap().take()
+        } else {
+            None
+        };
+        if let (Some(act), Some(s)) = (act, v.first()) {
+            match act {
+                Meanwhile::Ends => {
+                    let end = SessionEnd {
+                        state: SessionState::Abandoned,
+                        at: s.last_seen,
+                        landed_as: None,
+                        principal: None,
+                        if_head: None,
+                    };
+                    assert!(self.inner.end_session(s.id, &end).await?);
+                }
+                Meanwhile::MovesOn(head) => {
+                    let mut u = SessionUpdate::new(
+                        &s.principal,
+                        &s.agent_session,
+                        SessionOrigin::Inferred,
+                        s.last_seen,
+                    );
+                    u.head = Some(head);
+                    self.inner.upsert_session(&u).await?;
+                }
+            }
+            *self.after.lock().unwrap() = self.inner.get_session(s.id).await?;
+        }
+        Ok(v)
+    }
+    async fn end_session(
+        &self,
+        id: u64,
+        e: &leep_core::coord::SessionEnd,
+    ) -> leep_core::Result<bool> {
+        self.inner.end_session(id, e).await
+    }
+    async fn move_session_head(
+        &self,
+        id: u64,
+        from: leep_core::ChangesetId,
+        to: leep_core::ChangesetId,
+    ) -> leep_core::Result<bool> {
+        self.inner.move_session_head(id, from, to).await
+    }
+    async fn beat_sessions(&self, b: &[leep_core::coord::Beat]) -> leep_core::Result<u64> {
+        self.inner.beat_sessions(b).await
+    }
+    async fn sweep_sessions(
+        &self,
+        now: i64,
+        limit: usize,
+    ) -> leep_core::Result<leep_core::coord::SweepReport> {
+        self.inner.sweep_sessions(now, limit).await
+    }
+    async fn count_sessions(
+        &self,
+        s: leep_core::coord::SessionState,
+        cap: usize,
+    ) -> leep_core::Result<u64> {
+        self.inner.count_sessions(s, cap).await
+    }
+    async fn near_paths(
+        &self,
+        q: &leep_core::coord::NearQuery,
+    ) -> leep_core::Result<Vec<leep_core::coord::NearRow>> {
+        self.inner.near_paths(q).await
+    }
+    async fn add_note(
+        &self,
+        n: &leep_core::coord::NewNote,
+    ) -> leep_core::Result<leep_core::coord::Note> {
+        self.inner.add_note(n).await
+    }
+    async fn get_note(&self, id: u64) -> leep_core::Result<Option<leep_core::coord::Note>> {
+        self.inner.get_note(id).await
+    }
+    async fn list_notes(
+        &self,
+        f: &leep_core::coord::NoteFilter,
+    ) -> leep_core::Result<Vec<leep_core::coord::Note>> {
+        self.inner.list_notes(f).await
+    }
+    async fn notes_at(
+        &self,
+        a: &[String],
+        cap: usize,
+    ) -> leep_core::Result<Vec<leep_core::coord::Note>> {
+        self.inner.notes_at(a, cap).await
+    }
+    async fn change_note(
+        &self,
+        id: u64,
+        c: &leep_core::coord::NoteChange,
+        at: i64,
+    ) -> leep_core::Result<bool> {
+        self.inner.change_note(id, c, at).await
+    }
+    async fn revoke_notes(&self, p: &str, at: i64) -> leep_core::Result<u64> {
+        self.inner.revoke_notes(p, at).await
+    }
+    async fn sweep_notes(
+        &self,
+        now: i64,
+        limit: usize,
+    ) -> leep_core::Result<leep_core::coord::NoteSweep> {
+        self.inner.sweep_notes(now, limit).await
+    }
+    async fn unreport_notes(&self, id: Option<u64>, r: Option<&str>) -> leep_core::Result<u64> {
+        self.inner.unreport_notes(id, r).await
+    }
+}
+
+/// A review land moves the session's head to the landed copy in one
+/// conditional write: a session that ended, or whose head moved on,
+/// between the land's read and that write is left exactly as it is.
+#[tokio::test]
+async fn a_review_land_leaves_a_session_that_ended_or_moved_on_meanwhile() {
+    use leep_core::coord::CoordStore as _;
+    let copy = leep_core::ChangesetId(leep_core::Hash::of_blob(b"the rebased copy"));
+    let newer = leep_core::ChangesetId(leep_core::Hash::of_blob(b"a newer commit"));
+    for act in [None, Some(Meanwhile::Ends), Some(Meanwhile::MovesOn(newer))] {
+        let store = Arc::new(Between {
+            inner: leep_core::memory::MemoryCoordStore::new(),
+            act: std::sync::Mutex::new(None),
+            after: std::sync::Mutex::new(None),
+        });
+        let r = repo().with_coord(Some(store.clone()));
+        let seed = commit(&r, "bo", "s-9", "README", None).await;
+        *store.act.lock().unwrap() = act;
+        let ended = r
+            .note_landed_with(
+                seed,
+                copy,
+                Some("bo"),
+                Some(Some("s-9".into())),
+                Some("review/x"),
+            )
+            .await
+            .unwrap();
+        assert!(!ended);
+        let filter = leep_core::coord::SessionFilter {
+            principal: Some("bo".into()),
+            agent_session: Some("s-9".into()),
+            limit: 1,
+            ..Default::default()
+        };
+        let now = store
+            .inner
+            .list_sessions(&filter)
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        match act {
+            None => {
+                assert_eq!(now.state, leep_core::coord::SessionState::Active);
+                assert_eq!(now.head, Some(copy));
+            }
+            Some(_) => {
+                let after = store.after.lock().unwrap().clone().unwrap();
+                assert_eq!(now, after);
+            }
+        }
+    }
+}

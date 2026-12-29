@@ -573,6 +573,9 @@ impl CoordStore for Slow {
     async fn end_session(&self, id: u64, e: &SessionEnd) -> Result<bool> {
         self.0.end_session(id, e).await
     }
+    async fn move_session_head(&self, id: u64, from: ChangesetId, to: ChangesetId) -> Result<bool> {
+        self.0.move_session_head(id, from, to).await
+    }
     async fn beat_sessions(&self, b: &[Beat]) -> Result<u64> {
         self.0.beat_sessions(b).await
     }
@@ -647,6 +650,9 @@ impl CoordStore for Aged {
     }
     async fn end_session(&self, id: u64, e: &SessionEnd) -> Result<bool> {
         self.0.end_session(id, e).await
+    }
+    async fn move_session_head(&self, id: u64, from: ChangesetId, to: ChangesetId) -> Result<bool> {
+        self.0.move_session_head(id, from, to).await
     }
     async fn beat_sessions(&self, b: &[Beat]) -> Result<u64> {
         self.0.beat_sessions(b).await

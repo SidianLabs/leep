@@ -871,8 +871,9 @@ the commit's subject as its title, its paths as `touched` and the working
 copy's target ref (sent as `Leep-Target-Ref`) as where it lands, so `leep
 who` shows agents that never declared anything and they hear `landed`
 notices too. A session ends as `landed` when
-its newest commit lands on any ref (a review ref included); the next commit
-with the same key starts it again. `leep session end` also forgets the key
+its newest commit lands on any ref but a review ref (`review/...`); a land
+there keeps it live, its head following the landed copy. The next commit
+with the same key starts an ended session again. `leep session end` also forgets the key
 it kept in the working copy, so the next commit starts a new session.
 
 | Command | Effect |

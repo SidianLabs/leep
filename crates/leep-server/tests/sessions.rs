@@ -179,18 +179,21 @@ impl Api {
             ]
             .into(),
         };
+        self.create(who, &cs).await.id
+    }
+
+    /// Create `cs` as `who`, with the whole answer.
+    async fn create(&self, who: &str, cs: &Changeset) -> CreateChangesetResponse {
         let t = token(who);
-        let r: CreateChangesetResponse = self
-            .call(
-                Method::POST,
-                "/v1/changesets",
-                Some(&t),
-                None,
-                serde_json::to_vec(&cs).unwrap(),
-            )
-            .await
-            .ok();
-        r.id
+        self.call(
+            Method::POST,
+            "/v1/changesets",
+            Some(&t),
+            None,
+            serde_json::to_vec(cs).unwrap(),
+        )
+        .await
+        .ok()
     }
 
     /// Wait for the hooks the server runs after an answer.
@@ -602,6 +605,14 @@ impl leep_core::coord::CoordStore for Hanging {
     ) -> leep_core::Result<bool> {
         std::future::pending().await
     }
+    async fn move_session_head(
+        &self,
+        _: u64,
+        _: leep_core::ChangesetId,
+        _: leep_core::ChangesetId,
+    ) -> leep_core::Result<bool> {
+        std::future::pending().await
+    }
     async fn beat_sessions(&self, _: &[leep_core::coord::Beat]) -> leep_core::Result<u64> {
         std::future::pending().await
     }
@@ -810,4 +821,112 @@ async fn review_rounds_keep_the_session_and_the_squash_onto_main_ends_it() {
         .sessions
         .remove(0);
     assert_eq!(done.landed_as, Some(landed));
+}
+
+/// A session kept live by its land on a review ref still holds its
+/// touched paths, so another agent changing the same file on its own
+/// review ref hears of that work twice: its commit as a session overlap,
+/// its land as a `review_ref` notice (ADR 0140), each said once.
+#[tokio::test]
+async fn a_live_review_session_is_told_at_the_commit_and_its_review_ref_at_the_land() {
+    let repo = Repo::new(
+        Arc::new(MemoryBlobStore::new()),
+        Arc::new(MemoryMetaStore::new()),
+    )
+    .with_review_overlap_budget(Duration::from_secs(30));
+    let api = Api::over(repo, true);
+    let land = async |who: &str, key: &str, cs: ChangesetId, target: &str| -> LandAnswer {
+        let body = serde_json::to_vec(&LandRequest {
+            changeset: cs,
+            target_ref: target.into(),
+            create: Some(true),
+            land_id: None,
+        })
+        .unwrap();
+        api.call(Method::POST, "/v1/land", Some(&token(who)), Some(key), body)
+            .await
+            .ok()
+    };
+    let base = api.commit("alice", "seed", &[], &["README"]).await;
+    land("alice", "seed", base, "main").await;
+    let a1 = api.commit("alice", "a-1", &[base], &["src/a.rs"]).await;
+    let first = land("alice", "a-1", a1, "review/alice").await;
+    assert_eq!(first.session_ended, Some(false));
+    let alice = api.who("?session=a-1").await.sessions.remove(0);
+    assert_eq!(alice.touched, ["src/a.rs"]);
+
+    let b1 = api.repo.get_changeset(a1).await.unwrap();
+    let b1 = Changeset {
+        author: "bob".into(),
+        message: "bob changes src/a.rs\n\nmore".into(),
+        extra: [
+            (EXTRA_AGENT_SESSION.to_string(), "b-1".to_string()),
+            (EXTRA_AGENT_MODEL.to_string(), "model-x".to_string()),
+        ]
+        .into(),
+        ..b1
+    };
+    let made = api.create("bob", &b1).await;
+    let answer = land("bob", "b-1", made.id, "review/bob").await;
+    let review_ref: Vec<_> = answer
+        .notices
+        .iter()
+        .filter(|n| n.level == REVIEW_REF_NOTICE)
+        .collect();
+    assert_eq!(review_ref.len(), 1, "{answer:?}");
+    assert_eq!(review_ref[0].untrusted.title, "review/alice");
+    assert!(made
+        .notices
+        .iter()
+        .any(|n| n.session == Some(alice.id) && n.level == "same_file"));
+    assert!(
+        answer.notices.iter().all(|n| n.session.is_none()),
+        "{answer:?}"
+    );
+}
+
+/// The same two kinds when the other agent committed before the session
+/// it overlaps had any paths: neither was told at its commit, so its land
+/// on its review ref hears both in the one answer.
+#[tokio::test]
+async fn a_commit_before_the_overlap_hears_both_kinds_at_its_land() {
+    let repo = Repo::new(
+        Arc::new(MemoryBlobStore::new()),
+        Arc::new(MemoryMetaStore::new()),
+    )
+    .with_review_overlap_budget(Duration::from_secs(30));
+    let api = Api::over(repo, true);
+    let land = async |who: &str, key: &str, cs: ChangesetId, target: &str| -> LandAnswer {
+        let body = serde_json::to_vec(&LandRequest {
+            changeset: cs,
+            target_ref: target.into(),
+            create: Some(true),
+            land_id: None,
+        })
+        .unwrap();
+        api.call(Method::POST, "/v1/land", Some(&token(who)), Some(key), body)
+            .await
+            .ok()
+    };
+    let base = api.commit("alice", "seed", &[], &["README"]).await;
+    land("alice", "seed", base, "main").await;
+    let b1 = api.commit("bob", "b-1", &[base], &["src/a.rs"]).await;
+    let a1 = api
+        .commit("alice", "a-1", &[base], &["src/a.rs", "src/x.rs"])
+        .await;
+    let first = land("alice", "a-1", a1, "review/alice").await;
+    assert_eq!(first.session_ended, Some(false));
+    let alice = api.who("?session=a-1").await.sessions.remove(0);
+    let answer = land("bob", "b-1", b1, "review/bob").await;
+    let review_ref = answer
+        .notices
+        .iter()
+        .filter(|n| n.level == REVIEW_REF_NOTICE)
+        .count();
+    let session = answer
+        .notices
+        .iter()
+        .filter(|n| n.session == Some(alice.id))
+        .count();
+    assert_eq!((review_ref, session), (1, 1), "{answer:?}");
 }

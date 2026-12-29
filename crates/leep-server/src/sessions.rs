@@ -667,6 +667,7 @@ mod tests {
         get_session(u64) -> Option<Session>;
         list_sessions(&SessionFilter) -> Vec<Session>;
         end_session(u64, &SessionEnd) -> bool;
+        move_session_head(u64, ChangesetId, ChangesetId) -> bool;
         beat_sessions(&[Beat]) -> u64;
         sweep_sessions(i64, usize) -> SweepReport;
         count_sessions(SessionState, usize) -> u64;

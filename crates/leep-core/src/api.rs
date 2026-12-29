@@ -2077,7 +2077,7 @@ pub struct AddNoteRequest {
     /// Revisions tried first, in order, when `at` is absent: a CLI sends its
     /// working copy's target ref, then its base, and the MCP server the ref
     /// it last landed on, then that changeset (ADR 0115), so a note
-    /// written after a land (which ends the session) still anchors where
+    /// written after a land that ended the session still anchors where
     /// its author is. One that names nothing is skipped. At most 4.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub at_candidates: Vec<String>,
