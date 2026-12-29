@@ -4215,6 +4215,13 @@ and prints: `blame rows recomputed: N of M (offset X, G gone meanwhile)`, and
 `--blame-offset X` repeats a run's choice, and `--blame-recompute all`
 recomputes every row, at the cost above. A row a repair or gc dropped before
 its turn is counted as gone (`blame_rows_vanished`), not as recomputed.
+A blame with more merges and renames to follow than one request walks below
+(1,024) is recomputed in rounds, each going on above what the last one left,
+as a server finishes such a blame over several requests, so a sound row is
+compared with a finished blame. A row whose rounds the budget stops first,
+or that stops going further, is not checked: it counts as `unverifiable`
+and a note says `was not checked`, never that it differs. The rounds keep
+the blames of the walks they finished in memory until the row is done.
 
 `--full` reads every blame row and checks those keyed by a ref tip and the
 path they name. The others are counted, not checked (`blame rows of no ref

@@ -935,6 +935,7 @@ impl Repo {
     /// stretches at once; without it every ancestor is read, which tests use
     /// as the reference. `cache` reads and writes cached blames. Returns the
     /// blame and the number of changesets examined.
+    #[cfg(test)]
     pub(crate) async fn blame_walk(
         &self,
         id: ChangesetId,
@@ -952,6 +953,7 @@ impl Repo {
 
     /// [`Repo::blame_walk`], with skipping if `cuts` are given (tests make
     /// them small to cut short histories into many stretches).
+    #[cfg(test)]
     pub(crate) async fn blame_walk_in(
         &self,
         id: ChangesetId,
@@ -1179,6 +1181,7 @@ impl Repo {
 /// whether it followed all of them.
 pub(crate) struct BlameRun {
     pub(crate) blame: CachedBlame,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) examined: usize,
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) walks: usize,
