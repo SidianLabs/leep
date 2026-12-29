@@ -2190,3 +2190,52 @@ async fn a_redone_land_reports_what_its_last_attempt_left_out() {
         }])
     );
 }
+
+/// A keyed land held back by a failed land id lookup stays in its batch and
+/// replays in the next attempt, so it goes before the lands this attempt
+/// hands back: one that arrived before it was passed over (ADR 0157, item
+/// 4). k lost before, so under contention it goes first; a needs no merge;
+/// e builds on an unlanded changeset, so it needs one, and is handed back
+/// when the batch closes early after a.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_keyed_land_passes_over_a_land_handed_back() {
+    use leep_core::LandId;
+    use Parent::*;
+    let script = vec![
+        spec(&[Base], &[("a", Some("a\n"))], "a"),
+        spec(&[Base], &[("p", Some("p\n"))], "p"),
+        spec(&[Script(1)], &[("e", Some("e\n"))], "e"),
+        spec(&[Base], &[("k", Some("k\n"))], "k"),
+    ];
+    let (r, gate) = gated_repo();
+    let (base, ids) = build(&r, &script).await;
+    let (a, e, k) = (ids[0], ids[2], ids[3]);
+    r.land_queues
+        .no_pipeline
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    r.land_queues.contend("main");
+    let k_cs = r.meta().get_changeset(&k).await.unwrap().unwrap();
+    r.land_queues
+        .lose("main", &crate::land_order::Hint::of(&k_cs).unwrap());
+    gate.find_fails.store(1, Ordering::SeqCst);
+    let id = Some(LandId::from_bytes(&[5; 16]).unwrap());
+    let lands = vec![(a, None), (e, None), (k, id)];
+    let (blocker, tasks) = queue_keyed(&r, &gate, base, &lands).await;
+    r.land_queues
+        .replay_limit_us
+        .store(1, std::sync::atomic::Ordering::Relaxed);
+    gate.swaps.send_replace(false);
+    release(&gate);
+    blocker.await.unwrap().unwrap();
+    wait_for(|| gate.waiting_swaps.load(Ordering::SeqCst) == 1).await;
+    assert_eq!(
+        r.land_queues.passes("main"),
+        vec![(e, 1)],
+        "e was passed over by k"
+    );
+    gate.swaps.send_replace(true);
+    for t in tasks {
+        let got = t.await.unwrap();
+        assert!(matches!(got, Ok(LandResponse::Landed { .. })), "{got:?}");
+    }
+}

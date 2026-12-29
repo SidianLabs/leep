@@ -47,10 +47,12 @@ The time goes in the serial replay of lands that cannot land.
      put between them would turn the second one's fast-forward into a copy;
    - a land whose changeset has several parents, none, more than 32
      changed paths or 4 KiB of path names, or that costs more than 32 KiB
-     to check. Checking a path against the write map hashes the path and
-     each of its '/'-prefixes, so its cost is the sum of their lengths: a
-     deep path costs its length times its depth. 32 paths of 100 bytes and
-     10 levels cost at most about 29,000.
+     to check. Checking a path against the write map looks the path up
+     twice, among written files and directories, and each of its
+     '/'-prefixes once, and hashes each key: its cost is twice its length
+     plus the lengths of its prefixes, so a deep path costs its length
+     times its depth. 32 paths of 100 bytes and 10 levels cost at most
+     about 32,300.
 
    A stack whose base is not landed never counts as needing no merge, so a
    land never passes one it builds on. A rebase (ADR 0062) is never passed
@@ -63,12 +65,13 @@ The time goes in the serial replay of lands that cannot land.
    per land keeps one land from using up the budget of the others. So the
    work under the queue's lock has a bound, whatever waits.
 4. **No land is passed over more than twice.** A land is passed over when
-   a batch leaves it out but replays a land that arrived after it: a land
-   needing a merge, behind lands that need none, or a land needing none,
-   behind lands whose change lost more often (item 6). A batch that closes
-   early hands the lands it did not replay back to the front of the queue;
-   each of them that arrived before a land the batch replayed was passed
-   over too. Arrival is a number each land gets when it queues, so a land
+   a batch leaves it out but takes a land that arrived after it, to replay
+   now or in its next attempt: a land needing a merge, behind lands that
+   need none, or a land needing none, behind lands whose change lost more
+   often (item 6). A batch that closes early hands the lands it did not
+   replay back to the front of the queue; each of them that arrived before
+   a land the batch replayed, or keeps for its next attempt (a keyed land
+   held for a failed land id lookup), was passed over too. Arrival is a number each land gets when it queues, so a land
    handed back keeps it. Once a land has been passed over `PASS_BOUND` (2)
    times, the next batch takes it first, before every land that arrived
    after it, whatever arrives. The lands taken that way go in arrival

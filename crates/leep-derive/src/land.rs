@@ -2027,8 +2027,9 @@ impl Repo {
             let mut waiting: Vec<(InFlight, Result<Step>)> = Vec::new();
             let mut taken = Vec::new();
             let mut handed_back = Vec::new();
-            // The latest-arriving land this attempt replayed: a land handed
-            // back that arrived before it was passed over (ADR 0157).
+            // The latest-arriving land this attempt replayed or keeps for
+            // its next: a land handed back that arrived before it was passed
+            // over (ADR 0157).
             let mut latest_replayed: Option<u64> = None;
             // Answers rest on the batch ahead until its commit is known.
             let speculative = spec.is_some();
@@ -2053,11 +2054,15 @@ impl Repo {
                     handed_back.extend(todo.by_ref());
                     break;
                 }
+                // Before the hold: a keyed land held for a failed id lookup
+                // stays in this batch and replays in its next attempt, ahead
+                // of the lands this attempt hands back, so it counts as
+                // replayed, as the latest-arriving land this batch keeps.
+                latest_replayed = latest_replayed.max(Some(l.q.arrival));
                 if hold_keyed && l.q.ctx.land.is_some() {
                     lands.push(l);
                     continue;
                 }
-                latest_replayed = latest_replayed.max(Some(l.q.arrival));
                 taken.push(l.q.cs);
                 l.before = None;
                 l.report = Report::default();

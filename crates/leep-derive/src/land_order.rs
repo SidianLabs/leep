@@ -59,11 +59,14 @@ pub(crate) const HINT_BYTES: usize = 4096;
 /// 32 paths of 100 bytes and 10 levels stay below it.
 pub(crate) const HINT_COST: usize = 32 * 1024;
 
-/// The bytes [`WriteMap::touched_since`] hashes for `path`: the path, and
-/// each of its '/'-prefixes. A deep path costs its length times its depth.
+/// The bytes [`WriteMap::touched_since`] hashes for `path`: the path
+/// twice, looked up among written files and directories, and each of its
+/// '/'-prefixes once. A deep path costs its length times its depth.
 pub(crate) fn path_cost(path: &str) -> usize {
     path.match_indices('/')
-        .fold(path.len(), |cost, (i, _)| cost.saturating_add(i))
+        .fold(path.len().saturating_mul(2), |cost, (i, _)| {
+            cost.saturating_add(i)
+        })
 }
 
 /// Changes whose losses a ref remembers at most; the oldest go first.

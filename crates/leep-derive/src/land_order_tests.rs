@@ -268,17 +268,17 @@ fn changing(parent: leep_core::ChangesetId, paths: &[String]) -> leep_core::Chan
     }
 }
 
-/// The bytes the write map hashes for a path: the path, then each of its
-/// '/'-prefixes.
+/// The bytes the write map hashes for a path: the path twice, then each of
+/// its '/'-prefixes.
 #[test]
 fn a_path_costs_itself_and_its_prefixes() {
     use crate::land_order::path_cost;
-    assert_eq!(path_cost("f"), 1);
-    assert_eq!(path_cost("a/b/c"), 5 + 1 + 3);
+    assert_eq!(path_cost("f"), 2);
+    assert_eq!(path_cost("a/b/c"), 2 * 5 + 1 + 3);
     let deep = vec!["a"; 2000].join("/");
     assert_eq!(
         path_cost(&deep),
-        deep.len() + (0..1999).map(|k| 2 * k + 1).sum::<usize>()
+        2 * deep.len() + (0..1999).map(|k| 2 * k + 1).sum::<usize>()
     );
 }
 
