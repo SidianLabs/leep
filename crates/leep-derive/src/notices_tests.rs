@@ -573,6 +573,9 @@ impl CoordStore for Slow {
     async fn end_session(&self, id: u64, e: &SessionEnd) -> Result<bool> {
         self.0.end_session(id, e).await
     }
+    async fn move_session_head(&self, id: u64, from: ChangesetId, to: ChangesetId) -> Result<bool> {
+        self.0.move_session_head(id, from, to).await
+    }
     async fn beat_sessions(&self, b: &[Beat]) -> Result<u64> {
         self.0.beat_sessions(b).await
     }
@@ -647,6 +650,9 @@ impl CoordStore for Aged {
     }
     async fn end_session(&self, id: u64, e: &SessionEnd) -> Result<bool> {
         self.0.end_session(id, e).await
+    }
+    async fn move_session_head(&self, id: u64, from: ChangesetId, to: ChangesetId) -> Result<bool> {
+        self.0.move_session_head(id, from, to).await
     }
     async fn beat_sessions(&self, b: &[Beat]) -> Result<u64> {
         self.0.beat_sessions(b).await
@@ -1482,6 +1488,57 @@ async fn a_stacked_mark_names_the_other_sessions_ref() {
         Some("review/lower"),
         "{upper:?}"
     );
+}
+
+/// A land onto a review ref keeps the lower session live (ADR 0095,
+/// amendment of 2026-12-28), so the upper one is told about it each round
+/// and marked while the stack holds. A new round on the lower ref leaves
+/// the upper head outside its history: unmarked, as the review-ref notice
+/// no longer leaves the ref out (ADR 0140), until the upper merges it.
+#[tokio::test]
+async fn a_kept_review_session_is_marked_only_while_the_stack_holds() {
+    let r = repo();
+    let file = "src/stack.rs";
+    let lower = DeclareSessionRequest {
+        session: "a-1".into(),
+        title: Some("lower".into()),
+        target_ref: Some("review/lower".into()),
+        ..Default::default()
+    };
+    r.declare_session("ada", lower).await.unwrap();
+    let onto = Some("review/lower");
+    let (c1, _) = commit(&r, "ada", "a-1", &[], &[file]).await;
+    r.note_landed_with(c1, c1, Some("ada"), None, onto)
+        .await
+        .unwrap();
+    let (c2, upper) = commit(&r, "ada", "a-2", &[c1], &[file]).await;
+    assert_eq!(levels(&upper), ["same_file"]);
+    assert_eq!(upper[0].stacked.as_deref(), Some("review/lower"));
+
+    let (c3, _) = commit(&r, "ada", "a-1", &[c1], &[file]).await;
+    r.note_landed_with(c3, c3, Some("ada"), None, onto)
+        .await
+        .unwrap();
+    // Said once: later rounds are read from the listing, marked the same.
+    let upper_id = r
+        .sessions(&crate::sessions::SessionQuery {
+            principal: Some("ada".into()),
+            session: Some("a-2".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .sessions[0]
+        .id;
+    let (c4, _) = commit(&r, "ada", "a-2", &[c2], &[file]).await;
+    let moved_on = r.session_overlaps(upper_id).await.unwrap().overlaps;
+    assert_eq!(levels(&moved_on), ["same_file"]);
+    assert!(moved_on.iter().all(|n| n.stacked.is_none()), "{moved_on:?}");
+
+    commit(&r, "ada", "a-2", &[c4, c3], &[file]).await;
+    let merged = r.session_overlaps(upper_id).await.unwrap().overlaps;
+    assert_eq!(levels(&merged), ["same_file"]);
+    assert_eq!(merged[0].stacked.as_deref(), Some("review/lower"));
 }
 
 /// Two sessions of one principal on sibling commits of one base: neither

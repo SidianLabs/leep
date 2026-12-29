@@ -603,7 +603,14 @@ stops 10 ms before the notice bound (150 ms in band) so the notices are
 never lost to it; past that they go unmarked, as before. The head it
 compares is the session's after the commit being answered, which the
 create hook has just written; for a land it is the session's newest
-commit. `leep` prints one line after the notices naming the refs, with no
-advice; `leep-mcp` adds the ref to the notice's line and `stacked` to its
+commit. Since a land onto a review ref keeps its session (ADR 0095,
+amendment of 2026-12-28), a lower ref's session stays live across its
+review rounds, its head on the copy its ref holds, so the upper refs are
+told about it and marked at every round, not only until its first land.
+A new round on the lower ref leaves the upper head outside its history:
+those notices go unmarked until the upper ref merges it, the same test
+by which a land's review-ref notices leave out a ref of its own stack
+(ADR 0140), so the two kinds agree on what is one stack. `leep` prints
+one line after the notices naming the refs, with no advice; `leep-mcp` adds the ref to the notice's line and `stacked` to its
 fenced row. No stored format changes.
 

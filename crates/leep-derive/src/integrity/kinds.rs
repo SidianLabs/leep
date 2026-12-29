@@ -31,8 +31,10 @@ use crate::search::{
 use crate::signatures::REBASED_ORIGIN_KIND;
 
 /// Name of the blame cache kind, keyed by a hash of (changeset, path). The
-/// `-v2` blames follow renames and merged branches (ADR 0065).
-pub const BLAME_KIND: &str = "blame-v2";
+/// `-v2` and later blames follow renames and merged branches (ADR 0065);
+/// `-v2` rows could credit a merged branch's changesets with lines they never
+/// had, so `-v3` starts afresh.
+pub const BLAME_KIND: &str = "blame-v3";
 
 /// Name of the kind holding history-index nodes.
 pub const HISTORY_NODE: &str = HISTORY_NODE_KIND;
@@ -267,7 +269,7 @@ static KINDS: &[KindInfo] = &[
         summary: "cached blame of one file at one changeset",
         rederive: Rederive::No(
             "rows are keyed by a hash of (changeset, path) and cannot be listed; \
-             use `repair drop --kind blame-v2`, and they are recomputed when asked for",
+             use `repair drop --kind blame-v3`, and they are recomputed when asked for",
         ),
         drop: DropPolicy::Allowed {
             first: &[],
@@ -622,7 +624,18 @@ static RETIRED: &[KindInfo] = &[
         class: KindClass::PerPath,
         summary: "cached blames over first parents only, replaced by blame-v2, which follows \
                   renames and merged branches (ADR 0065)",
-        rederive: Rederive::No("retired; this version caches blame-v2 instead"),
+        rederive: Rederive::No("retired; this version caches blame-v3 instead"),
+        drop: DropPolicy::Allowed {
+            first: &[],
+            also: &[],
+        },
+    },
+    KindInfo {
+        name: "blame-v2",
+        class: KindClass::PerPath,
+        summary: "cached blames that could credit lines to a merged branch's changesets \
+                  wrongly, replaced by blame-v3 (ADR 0065)",
+        rederive: Rederive::No("retired; this version caches blame-v3 instead"),
         drop: DropPolicy::Allowed {
             first: &[],
             also: &[],

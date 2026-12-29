@@ -1615,6 +1615,12 @@ pub trait CoordStore: Send + Sync {
     /// update. Answers whether it did.
     async fn end_session(&self, id: u64, end: &SessionEnd) -> Result<bool>;
 
+    /// Move an active session's head from `from` to `to`, only while it is
+    /// active and its head is still `from`, as one conditional update.
+    /// Leaves `last_seen` alone: someone else's land of the commit does not
+    /// prolong the session. Answers whether it moved.
+    async fn move_session_head(&self, id: u64, from: ChangesetId, to: ChangesetId) -> Result<bool>;
+
     /// Record beats of active sessions, raising `last_seen` (never lowering
     /// it). Beats of unknown or ended sessions are ignored. Answers how
     /// many sessions were updated.

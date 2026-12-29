@@ -50,7 +50,7 @@
 //! | POST | `/v1/merge` | [`MergeRequest`] | [`MergeResponse`] |
 //! | POST | `/v1/rebase` | [`RebaseRequest`] | [`RebaseResponse`] |
 //! | POST | `/v1/landed-copies` | [`LandedCopiesRequest`] | [`LandedCopiesResponse`] (for each changeset, the server's rebased copy of it that `onto`'s history already holds, found as a land finds one; needs a write token, like `/v1/rebase`; at most [`MAX_LANDED_COPIES`] changesets, else 400; 404 if `onto` or an asked changeset is unknown; 400 when a copy's chain of copies is too long to follow and 500 when a row on it is damaged, as for a land; advertised as [`FEATURE_LANDED_COPIES`]; ADR 0135) |
-//! | POST | `/v1/land` | [`LandRequest`] | [`LandResponse`], sent as [`LandAnswer`] with `notices` beside it (ADR 0096; on a `review/` ref also `review_ref` notices, with or without a session, ADR 0140), and `moved` and `skipped` from servers that report them (ADR 0135) (`create: false` refuses to create a missing `target_ref` with 404; absent creates it, as before; ADR 0036. `land_id` makes retries idempotent at any age; ADR 0057) |
+//! | POST | `/v1/land` | [`LandRequest`] | [`LandResponse`], sent as [`LandAnswer`] with `notices` beside it (ADR 0096; on a `review/` ref also `review_ref` notices, with or without a session, ADR 0140), and `moved` and `skipped` from servers that report them (ADR 0135), and `session_ended: false` after a land onto a review ref, which ends no session (ADR 0095, amendment of 2026-12-28; advertised as `review-land-keeps-session`) (`create: false` refuses to create a missing `target_ref` with 404; absent creates it, as before; ADR 0036. `land_id` makes retries idempotent at any age; ADR 0057) |
 //! | POST | `/v1/land/check` | [`LandCheckRequest`] | [`LandAnswer`]: what a land of the same request onto the ref's head now would answer, landing, storing and moving nothing (ADR 0060 section 3). `attempts` is 0; a move names the copy the land would make, which is not stored, and a conflict's `clean` names merged text no store holds. `moved` and `skipped` as for a land; never `notices`. The same refusals as a land (scopes, policy, tag, `green/`, missing ref, reused land id); needs a write token and is the `land_check` read class (503 when full). With `squash`, the changeset to check is the squash in the body, not stored (ADR 0129). Advertised as [`FEATURE_LAND_CHECK`]. With `conflicts_first`, on a server advertising [`FEATURE_LAND_CHECK_CONFLICTS_FIRST`]: a land refused for review whose first blocker is a path waiting for an approval, that would also conflict, answers 200 with the conflicts and `refused`, the plain check's code and words; any other answer is as without it (ADR 0060, amendment of 2026-12-27) |
 //! | POST | `/v1/submit` | a small change in one `application/octet-stream` body, framed as docs/FORMATS.md, "Submit", says: its changeset as `POST /v1/changesets` takes it, its [`SubmitLand`] (or none, to store the change and land nothing), and its files as `POST /v1/blobs/upload` takes them, each named by the changeset; at most [`MAX_SUBMIT_BYTES`] in all (and `--max-blob-bytes`, `--max-json-body-bytes`) | [`SubmitResponse`]: what the three requests would have answered, run one after the other: the files are durable before the changeset is stored, and the changeset before the ref moves. A refusal has the status, code and headers of the request it stands for, with a [`SubmitStored`] as `submitted` beside the error when the create or the land refused or failed, so a retry need not send that again; without `submitted` some of it may be stored all the same (the 408 of the one request timeout over all three, an upload that failed part of the way, a land whose answer the server could not read). A land should name a `land_id`: sent again without one, a land that went through is known only while it is near the ref's head (ADR 0021, 0057). The ref scope is checked before anything is stored. 413 if the body is over the cap; needs a write token and counts as three writes against its rate; advertised as [`FEATURE_SUBMIT`] (ADR 0150) |
 //! | POST | `/v1/refs/{name}/rebase-onto` | [`RebaseOntoRequest`] | [`RebaseOntoResponse`] (replays the ref's first-parent stack above `expected_base` onto `onto` and moves the ref once, ordered with lands; 409 if the merge base of the head and `onto` is not `expected_base`; 422 `not_forward` on a `--protect-ref` ref; needs a write token; ADR 0062) |
@@ -933,6 +933,11 @@ pub const FEATURE_REVIEW_OVERLAPS: &str = "review-overlaps";
 /// In [`crate::version::FEATURES`]: `GET /v1/review-refs` answers which
 /// open review refs change a path (ADR 0140, amendment of 2026-12-26).
 pub const FEATURE_REVIEW_REFS: &str = "review-refs";
+
+/// In [`crate::version::FEATURES`]: a land onto a review ref keeps the
+/// lander's session (ADR 0095, amendment of 2026-12-28), so a client
+/// looking for work that waits for review looks at live sessions too.
+pub const FEATURE_REVIEW_LAND_KEEPS_SESSION: &str = "review-land-keeps-session";
 
 /// In [`ReadyResponse::features`]: the server answers `POST
 /// /v1/land/check` (ADR 0060 section 3). A client checks a land only on a
@@ -2080,7 +2085,7 @@ pub struct AddNoteRequest {
     /// Revisions tried first, in order, when `at` is absent: a CLI sends its
     /// working copy's target ref, then its base, and the MCP server the ref
     /// it last landed on, then that changeset (ADR 0115), so a note
-    /// written after a land (which ends the session) still anchors where
+    /// written after a land that ended the session still anchors where
     /// its author is. One that names nothing is skipped. At most 4.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub at_candidates: Vec<String>,
@@ -2372,6 +2377,13 @@ pub struct LandAnswer {
     /// follow it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refused: Option<LandCheckRefused>,
+    /// `false` when the land ended no session because it went onto a
+    /// review ref, which keeps the lander's session (ADR 0095, amendment of
+    /// 2026-12-28). Absent otherwise: the session of a land elsewhere ends
+    /// just after the answer if the landed commit is still its newest, and
+    /// older servers never say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_ended: Option<bool>,
 }
 
 /// The refusal a land check's conflicts answer stands in front of.
@@ -3791,6 +3803,7 @@ mod tests {
                 evidence: Some(ev),
             }]),
             refused: None,
+            session_ended: None,
         };
         let v = serde_json::to_value(&answer).unwrap();
         assert_eq!(v["moved"], false);
@@ -3884,6 +3897,7 @@ mod tests {
             moved: None,
             skipped: None,
             refused: None,
+            session_ended: None,
         };
         let plain = serde_json::to_value(&answer).unwrap();
         assert!(plain.get("refused").is_none());
@@ -5486,6 +5500,7 @@ mod tests {
                 moved: None,
                 skipped: None,
                 refused: None,
+                session_ended: None,
             };
             let lv = serde_json::to_value(&land).unwrap();
             assert_eq!(lv["status"], "landed");
@@ -5504,6 +5519,7 @@ mod tests {
                     moved: None,
                     skipped: None,
                     refused: None,
+                    session_ended: None,
                 })
                 .unwrap(),
                 plain
@@ -5537,6 +5553,7 @@ mod tests {
                 moved: None,
                 skipped: None,
                 refused: None,
+                session_ended: None,
             };
             let cv = serde_json::to_value(&conflicts).unwrap();
             assert_eq!(cv["status"], "conflicts");

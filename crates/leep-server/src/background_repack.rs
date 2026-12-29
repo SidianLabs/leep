@@ -154,6 +154,12 @@ pub struct AutoRepackOptions {
     /// segment blobs apart (one short read each; a ranged GET on an object
     /// store). The rest count as waiting until a later check reads them.
     pub sniff_per_check: usize,
+    /// How long after a walk its derive caches are kept for the next one: a
+    /// walk that finds them empty takes longer. On a store that takes lands
+    /// all the time a walk follows the last after about two minutes (at
+    /// most 193 s in a three-hour soak); on a quiet one after `max_age` or
+    /// more, and meanwhile what the caches hold is idle.
+    pub keep_caches: Duration,
 }
 
 /// When the background task consolidates its delta packs (ADR 0107): it
@@ -207,6 +213,7 @@ impl Default for AutoRepackOptions {
             consolidate: Some(ConsolidateOptions::default()),
             leave_loose: LeaveLoose::new(leep_derive::segment_blob_prefixes()),
             sniff_per_check: 4096,
+            keep_caches: Duration::from_secs(5 * 60),
         }
     }
 }
@@ -550,6 +557,11 @@ struct AutoState {
     sniffed: HashMap<Hash, bool>,
     /// Loose bytes at the last check, for the pending cap.
     loose_bytes: u64,
+    /// A walk of history began in this tick.
+    walking: bool,
+    /// When the last tick with a walk ended, until the walk's caches are
+    /// dropped.
+    walked: Option<Instant>,
     /// What the last check's consolidation did, for the tick's report.
     consolidated: ConsolidateOutcome,
     /// For each largest delta pack a walk went through (all of history up
@@ -759,9 +771,10 @@ impl BackgroundRepack {
 
     /// [`walk_repo`](Self::walk_repo) in a process that serves `repo` from
     /// the same stores: it uses the segment indexes `repo` holds instead of
-    /// a second copy, and still has caches of its own.
+    /// a second copy, and has caches of its own of the same budget.
     pub fn walk_repo_beside(&self, repo: &Repo) -> Repo {
         self.walk_repo(repo.meta().clone())
+            .with_cache_budget(repo.cache_budget())
             .with_segment_indexes_of(repo)
     }
 
@@ -810,6 +823,7 @@ impl BackgroundRepack {
             swept,
             ..TickReport::default()
         };
+        self.drop_idle_caches();
         report.auto = match self.auto_repack().await {
             Ok(o) => o,
             Err(e) => {
@@ -819,6 +833,12 @@ impl BackgroundRepack {
                 AutoOutcome::Failed(e.to_string())
             }
         };
+        if std::mem::take(&mut self.auto.walking) {
+            self.auto.walked = Some(Instant::now());
+        }
+        if self.repo.is_some() {
+            metrics::gauge!("leep_repack_walk_cache_bytes").set(self.walk_cache_bytes() as f64);
+        }
         report.consolidate = std::mem::take(&mut self.auto.consolidated);
         report.auto_walk_truncated = std::mem::take(&mut self.auto.walk_truncated);
         loop {
@@ -836,6 +856,24 @@ impl BackgroundRepack {
             }
         }
         Ok(report)
+    }
+
+    /// Bytes in the derive caches walks read through, of this task's own.
+    pub fn walk_cache_bytes(&self) -> usize {
+        let usage = self.repo.iter().flat_map(|r| r.cache_usage());
+        usage.map(|u| u.bytes).sum()
+    }
+
+    /// Drop those caches once no walk has used them for
+    /// [`AutoRepackOptions::keep_caches`].
+    fn drop_idle_caches(&mut self) {
+        let Some(keep) = self.opts.auto.as_ref().map(|a| a.keep_caches) else {
+            return;
+        };
+        if self.auto.walked.is_some_and(|t| t.elapsed() >= keep) {
+            self.auto.walked = None;
+            self.repo = self.repo.as_ref().map(Repo::with_fresh_caches);
+        }
     }
 
     /// Finish every pending cleanup now, fence or not: for tests, and for a
@@ -1100,6 +1138,7 @@ impl BackgroundRepack {
         }
 
         let started = Instant::now();
+        self.auto.walking = true;
         let (order, opts, more) = match &self.store {
             PackStore::Fs(_) => {
                 // One batch: the oldest whole packs within the caps (at
@@ -1512,6 +1551,7 @@ impl BackgroundRepack {
             Some(g) => g,
             None => {
                 let deep = known_inside.is_none();
+                self.auto.walking = true;
                 let w = consolidation_walk(
                     &fs,
                     repo,
@@ -1626,6 +1666,7 @@ impl BackgroundRepack {
         let order = match walked {
             Some((w, deep)) if deep || inside == 0 => w.order,
             _ => {
+                self.auto.walking = true;
                 let w = consolidation_walk(
                     &fs,
                     repo,

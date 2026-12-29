@@ -602,6 +602,9 @@ pub(crate) struct Profile {
     values: Vec<Packed>,
     /// The keyframes its patches stand on, each once: column and key.
     bases: Vec<(u8, Hash)>,
+    /// Whether a value that may be a patch does not parse, so `bases` may
+    /// lack one. No version so far seals such a value.
+    unparsed: bool,
 }
 
 /// One value of a segment, as a [`Profile`] keeps it.
@@ -639,6 +642,7 @@ impl Profile {
             of: idx.hash,
             values: Vec::new(),
             bases: Vec::new(),
+            unparsed: false,
         };
         let mut place: HashMap<(u8, Hash), u32> = HashMap::new();
         let mut stored = idx.stored();
@@ -648,9 +652,14 @@ impl Profile {
                     "derived segment: values out of order".into(),
                 ));
             }
-            let base = fam
-                .and_then(|f| f.column(col))
-                .and_then(|c| Some((keyframe_column(col)?, c.equal.base(&v)?)));
+            let patch = keyframe_column(col).zip(fam.and_then(|f| f.column(col)));
+            let base = patch.and_then(|(kf, c)| match c.equal.read_base(&v) {
+                Ok(b) => Some((kf, b?)),
+                Err(_) => {
+                    p.unparsed = true;
+                    None
+                }
+            });
             let base = match base {
                 None => NONE,
                 Some(b) => *place.entry(b).or_insert_with(|| {
@@ -3244,7 +3253,8 @@ impl<'a> Pass<'a> {
     /// keyframe is dropped at least a delay after the last pass that saw a
     /// patch on it, which covers a derivation that read a patch on it and
     /// writes another (`Chain::On`). While some live segment's values are
-    /// not known, every keyframe counts as named.
+    /// not known, or one that may be a patch does not parse, every keyframe
+    /// counts as named.
     async fn keyframe_names(&mut self, state: &mut FamilyState) -> Result<()> {
         self.unnamed.clear();
         let mut named: HashSet<(u8, Hash)> = HashSet::new();
@@ -3258,6 +3268,12 @@ impl<'a> Pass<'a> {
                 state.unnamed_since.clear();
                 return Ok(());
             };
+            // Not a failed read, which would drop the segment: the rest of
+            // it is sound.
+            if p.profile.unparsed {
+                state.unnamed_since.clear();
+                return Ok(());
+            }
             // Without a cleared column every value counts, and so does every
             // keyframe one of them stands on.
             let cleared = p.idx.column_mask() & !s.columns != 0;

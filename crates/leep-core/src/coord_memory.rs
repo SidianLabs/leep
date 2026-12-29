@@ -172,6 +172,17 @@ impl CoordStore for MemoryCoordStore {
         Ok(true)
     }
 
+    async fn move_session_head(&self, id: u64, from: ChangesetId, to: ChangesetId) -> Result<bool> {
+        let mut rows = self.rows.lock().unwrap();
+        match rows.sessions.get_mut(&id) {
+            Some(s) if s.state == SessionState::Active && s.head == Some(from) => {
+                s.head = Some(to);
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
     async fn beat_sessions(&self, beats: &[Beat]) -> Result<u64> {
         let mut rows = self.rows.lock().unwrap();
         let mut n = 0;
@@ -600,6 +611,9 @@ impl CoordStore for CoordFaults {
     async fn end_session(&self, id: u64, end: &SessionEnd) -> Result<bool> {
         self.inner.end_session(id, end).await
     }
+    async fn move_session_head(&self, id: u64, from: ChangesetId, to: ChangesetId) -> Result<bool> {
+        self.inner.move_session_head(id, from, to).await
+    }
     async fn beat_sessions(&self, beats: &[Beat]) -> Result<u64> {
         self.inner.beat_sessions(beats).await
     }
@@ -849,6 +863,36 @@ pub async fn check_coord_contract(store: &dyn CoordStore) {
     );
     assert_eq!(store.beat_sessions(&[]).await.unwrap(), 0);
 
+    // A head moves only from the head it has, and leaves last_seen alone.
+    let before = store.get_session(b.id).await.unwrap().unwrap();
+    assert_eq!(before.head, Some(cs("bh")));
+    assert!(!store
+        .move_session_head(b.id, cs("other"), cs("bh2"))
+        .await
+        .unwrap());
+    assert_eq!(store.get_session(b.id).await.unwrap().unwrap(), before);
+    assert!(!store
+        .move_session_head(u64::MAX / 2, cs("bh"), cs("bh2"))
+        .await
+        .unwrap());
+    assert!(store
+        .move_session_head(b.id, cs("bh"), cs("bh2"))
+        .await
+        .unwrap());
+    let moved = store.get_session(b.id).await.unwrap().unwrap();
+    assert_eq!(moved.head, Some(cs("bh2")));
+    assert_eq!(
+        Session {
+            head: before.head,
+            ..moved
+        },
+        before
+    );
+    assert!(store
+        .move_session_head(b.id, cs("bh2"), cs("bh"))
+        .await
+        .unwrap());
+
     // Ending is conditional and once only.
     let end = |state, principal: Option<&str>, if_head| SessionEnd {
         state,
@@ -883,6 +927,12 @@ pub async fn check_coord_contract(store: &dyn CoordStore) {
         .unwrap());
     let ended = store.get_session(b.id).await.unwrap().unwrap();
     assert_eq!(ended.state, SessionState::Landed);
+    // An ended session's head never moves.
+    assert!(!store
+        .move_session_head(b.id, cs("bh"), cs("bh2"))
+        .await
+        .unwrap());
+    assert_eq!(store.get_session(b.id).await.unwrap().unwrap(), ended);
     assert_eq!(
         (ended.ended, ended.landed_as),
         (Some(t0 + 200), Some(cs("landed")))

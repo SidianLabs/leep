@@ -624,7 +624,7 @@ impl Server {
         let mut text = format!(
             "Session {} {} as {} (agent.session={key}). Your commits through \
              leep_commit_and_land record this key, and the session ends by itself when its \
-             last commit lands. Read the context below before you edit: other agents' live \
+             last commit lands on a ref other than a review/ one. Read the context below before you edit: other agents' live \
              work on these files, possible duplicates of your task, owners and recent \
              history.\n\n",
             s.id,

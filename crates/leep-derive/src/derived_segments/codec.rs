@@ -119,14 +119,21 @@ impl Equality {
 
     /// The keyframe `value` stands on, if it is a patch.
     pub fn base(&self, value: &[u8]) -> Option<Hash> {
-        match self {
+        self.read_base(value).ok()?
+    }
+
+    /// [`Equality::base`], and an error for a value that does not parse as
+    /// its kind, which may stand on one all the same: a segment gives its
+    /// content rows as they are.
+    pub fn read_base(&self, value: &[u8]) -> Result<Option<Hash>> {
+        Ok(match self {
             Equality::Bytes(_) => None,
-            Equality::BlobSet => StoredBlob::parse(value).ok()?.base(),
-            Equality::Filter => match TreeRow::parse(value) {
-                Ok(TreeRow::Patch(p)) => Some(p.base),
+            Equality::BlobSet => StoredBlob::parse(value)?.base(),
+            Equality::Filter => match TreeRow::parse(value)? {
+                TreeRow::Patch(p) => Some(p.base),
                 _ => None,
             },
-        }
+        })
     }
 
     /// Whether `row` and `value` stand for the same thing, each patch
@@ -968,11 +975,20 @@ fn encode_log_filter(_: Hash, value: &[u8], _: Refer) -> std::result::Result<Vec
     Ok(value.to_vec())
 }
 
+/// First byte of a row that only tests may seal, as a segment of a later
+/// version could hold it: this one cannot parse it.
+#[cfg(test)]
+pub(crate) const LATER_ROW: u8 = 0x7e;
+
 /// `blob-trigrams-v2`: the row as it is. Sealed only if it parses as its
 /// kind: a whole row (or "not indexed") that decodes, or a patch whose
 /// header and lists parse (its fit to its keyframe is checked where it is
 /// read, as for a row).
 fn encode_blob_row(_: Hash, value: &[u8], _: Refer) -> std::result::Result<Vec<u8>, String> {
+    #[cfg(test)]
+    if value.first() == Some(&LATER_ROW) {
+        return Ok(value.to_vec());
+    }
     match StoredBlob::parse(value).map_err(|e| e.to_string())? {
         StoredBlob::Whole(_) => {
             BlobRow::decode(value).map_err(|e| e.to_string())?;
@@ -993,6 +1009,10 @@ fn encode_blob_keyframe(_: Hash, value: &[u8], _: Refer) -> std::result::Result<
 /// `tree-trigrams-v2`: the row as it is, if it parses as its kind (a whole
 /// filter that decodes, saturated, or a patch whose lists parse).
 fn encode_tree_row(_: Hash, value: &[u8], _: Refer) -> std::result::Result<Vec<u8>, String> {
+    #[cfg(test)]
+    if value.first() == Some(&LATER_ROW) {
+        return Ok(value.to_vec());
+    }
     match TreeRow::parse(value).map_err(|e| e.to_string())? {
         TreeRow::Keyframe(k) => {
             Bloom::decode(k).map_err(|e| e.to_string())?;
