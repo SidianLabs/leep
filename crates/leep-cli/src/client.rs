@@ -162,6 +162,8 @@ pub struct Client {
     /// Whether something in front of the server refuses `/v1/submit`;
     /// shared by clones.
     submit_path: Arc<Mutex<PathRefused>>,
+    /// When every download of this client must be over ([`Client::until`]).
+    until: Option<std::time::Instant>,
 }
 
 /// A path that something in front of the server answered with 404 or 405.
@@ -790,6 +792,7 @@ impl Client {
             notices_asked: Arc::default(),
             refused_at: Arc::default(),
             submit_path: Arc::default(),
+            until: None,
             notice_stops: false,
             notice_level: std::env::var(NOTICE_LEVEL_ENV)
                 .ok()
@@ -992,6 +995,22 @@ impl Client {
     pub fn with_index_retries(mut self, within: Duration, retries: u32) -> Self {
         self.index_retry = Some((within, retries));
         self
+    }
+
+    /// This client for several downloads that share one time limit: one
+    /// still open at `end` is cut off, and a read refused for now (429, or
+    /// 503 with `Leep-Refused`) is not sent again after it.
+    pub fn until(&self, end: std::time::Instant) -> Client {
+        let mut own = self.clone();
+        own.until = Some(end);
+        own
+    }
+
+    /// `limit`, or what is left until [`Client::until`] if that is less.
+    fn left(&self, limit: Duration) -> Duration {
+        self.until.map_or(limit, |end| {
+            limit.min(end.saturating_duration_since(std::time::Instant::now()))
+        })
     }
 
     /// Ask index-backed queries for an answer at the newest indexed
@@ -1334,7 +1353,8 @@ impl Client {
                     spare,
                     retry_after(&resp)
                         .filter(|w| *w <= MAX_RETRY_WAIT)
-                        .map(|w| jittered(w).min(MAX_RETRY_WAIT)),
+                        .map(|w| jittered(w).min(MAX_RETRY_WAIT))
+                        .filter(|w| *w <= self.left(*w)),
                 ) {
                     self.note_busy_read(&resp, wait);
                     self.pause(wait);
@@ -1356,7 +1376,8 @@ impl Client {
                     spare,
                     retry_after(&resp)
                         .filter(|w| *w <= MAX_RETRY_WAIT)
-                        .map(|w| jittered(w).min(MAX_RETRY_WAIT)),
+                        .map(|w| jittered(w).min(MAX_RETRY_WAIT))
+                        .filter(|w| *w <= self.left(*w)),
                 ) {
                     self.note_busy_read(&resp, wait);
                     self.pause(wait);
@@ -1759,7 +1780,7 @@ impl Client {
         let state = Arc::new(std::sync::atomic::AtomicU8::new(RUNNING));
         let helper = Helper(state.clone(), &LEFT_BEHIND);
         let client = self.clone();
-        let req = req.timeout(DOWNLOAD_REQUEST_LIMIT);
+        let req = req.timeout(self.left(DOWNLOAD_REQUEST_LIMIT));
         let label = what.to_string();
         std::thread::Builder::new()
             .name("leep-download".into())
@@ -1802,7 +1823,7 @@ impl Client {
             })?;
         let mut started = false;
         loop {
-            let limit = if started { then } else { first };
+            let limit = self.left(if started { then } else { first });
             match rx.recv_timeout(limit) {
                 Ok(Piece::Started) => started = true,
                 Ok(Piece::Bytes(b)) => chunk(&b)?,

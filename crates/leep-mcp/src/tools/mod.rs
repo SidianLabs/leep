@@ -20,7 +20,7 @@ pub use read::REASONS_NOTE;
 pub(crate) use resolve::Conflicts;
 pub use session::UNTRUSTED_NOTE;
 
-use leep_cli::client::EventsRead;
+use leep_cli::client::{Client, EventsRead};
 use leep_cli::error::{CliError, ErrorKind};
 use leep_core::ChangesetId;
 use serde::de::DeserializeOwned;
@@ -348,10 +348,15 @@ impl Server {
     }
 
     pub(crate) fn blob(&self, hash: &leep_core::Hash) -> Result<Vec<u8>, ToolError> {
-        if let Some(c) = &self.cfg.cache {
-            return Ok(c.fetch(&self.client, hash)?);
+        Ok(self.read_blob(&self.client, hash)?)
+    }
+
+    /// [`Server::blob`] asking with `client`, with the client's own error.
+    fn read_blob(&self, client: &Client, hash: &leep_core::Hash) -> Result<Vec<u8>, CliError> {
+        match &self.cfg.cache {
+            Some(c) => c.fetch(client, hash),
+            None => client.get_blob(hash),
         }
-        Ok(self.client.get_blob(hash)?)
     }
 
     /// `None` when `name` is not one of our tools.

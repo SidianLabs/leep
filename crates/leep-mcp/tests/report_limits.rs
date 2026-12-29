@@ -66,6 +66,7 @@ fn text_past_the_budget_is_named_and_read_back_with_leep_read_file() {
         // merge (about 110 bytes) do not fit what is left.
         text: 150,
         named: 1_000,
+        ..ReportLimits::default()
     });
     // A hidden character in every file the agent sends.
     let r = conflicted(&s, 3, 205, |i| side(i, "the\u{202e}irs"));
@@ -133,6 +134,7 @@ fn text_is_counted_escaped_and_the_first_conflict_is_always_whole() {
     let s = Server::new(config(&start_server())).with_report_limits(ReportLimits {
         text: 1_600,
         named: 1_000,
+        ..ReportLimits::default()
     });
     // f0 large, f1 about 900 bytes of quotes, each sent as two.
     let quotes = "\"".repeat(400);
@@ -156,6 +158,7 @@ fn text_is_counted_escaped_and_the_first_conflict_is_always_whole() {
     let s = Server::new(config(&start_server())).with_report_limits(ReportLimits {
         text: 1_600,
         named: 1_000,
+        ..ReportLimits::default()
     });
     let r = conflicted(&s, 2, 0, |i| match i {
         0 => side(0, "theirs"),
@@ -176,6 +179,7 @@ fn a_moved_file_left_out_is_read_at_start_from_and_named_as_moved() {
     let s = Server::new(config(&start_server())).with_report_limits(ReportLimits {
         text: 10,
         named: 1_000,
+        ..ReportLimits::default()
     });
     let body = "one\ntwo\nthree\n";
     let to = "m/new\nname.txt";
@@ -254,6 +258,7 @@ fn a_report_cut_at_the_names_limit_is_finished_a_page_at_a_time() {
     let s = Server::new(config(&start_server())).with_report_limits(ReportLimits {
         text: 1 << 20,
         named: 2,
+        ..ReportLimits::default()
     });
     let r = conflicted(&s, 5, 0, |i| side(i, "theirs"));
     let v = &r["structuredContent"];
