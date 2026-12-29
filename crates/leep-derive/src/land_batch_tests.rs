@@ -579,6 +579,7 @@ async fn a_batch_answers_each_land_as_landing_them_in_turn_would() {
     ];
     let (r, gate) = gated_repo();
     let (base, ids) = build(&r, &script).await;
+    r.land_queues.contend("main");
     let lands: Vec<_> = order.iter().map(|&(i, a)| (ids[i], a)).collect();
     let (blocker, tasks) = queue_in_order(&r, &gate, base, &lands).await;
     release(&gate);
@@ -635,6 +636,7 @@ async fn a_conflicting_or_refused_land_mid_batch_is_answered_alone() {
         vec![(0, None), (1, None), (2, None), (4, None), (5, None)];
     let (r, gate) = gated_repo();
     let (base, ids) = build(&r, &script).await;
+    r.land_queues.contend("main");
     let lands: Vec<_> = order.iter().map(|&(i, a)| (ids[i], a)).collect();
     let (blocker, tasks) = queue_in_order(&r, &gate, base, &lands).await;
     release(&gate);
@@ -683,6 +685,7 @@ async fn a_swap_lost_to_another_server_redoes_the_batch_on_its_head() {
         vec![(0, Some("w0")), (2, Some("w2")), (3, Some("w3"))];
     let (r, gate) = gated_repo();
     let (base, ids) = build(&r, &script).await;
+    r.land_queues.contend("main");
     let lands: Vec<_> = order.iter().map(|&(i, a)| (ids[i], a)).collect();
     let (blocker, tasks) = queue_in_order(&r, &gate, base, &lands).await;
     *gate.intruder.lock().unwrap() = Some((Some(base), ids[4]));

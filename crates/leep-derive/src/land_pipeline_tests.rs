@@ -812,6 +812,7 @@ fn last_batch(r: &Repo) -> Vec<ChangesetId> {
 async fn a_batch_takes_lands_needing_no_merge_first() {
     let (r, meta, _) = held_repo();
     let (_, ids) = build(&r, &ordered()).await;
+    r.land_queues.contend("main");
     let [ta, ts, tf] = queue_behind_a(&r, &meta, &ids).await;
     meta.reads.send_replace(true);
     let a = ta.await.unwrap();
@@ -839,6 +840,7 @@ async fn a_batch_takes_lands_needing_no_merge_first() {
 async fn a_reordered_batch_whose_speculation_fails_is_redone() {
     let (r, meta, _) = held_repo();
     let (_, ids) = build(&r, &ordered()).await;
+    r.land_queues.contend("main");
     let [ta, ts, tf] = queue_behind_a(&r, &meta, &ids).await;
     meta.swaps.send_replace(false);
     meta.reads.send_replace(true);
@@ -896,6 +898,7 @@ async fn after_a_restart_the_order_starts_from_what_the_new_server_saw() {
     wait_for(|| r.land_queues.idle("main")).await;
     drop(r);
     let r = Repo::new(blobs.clone(), meta.clone());
+    r.land_queues.contend("main");
     let hint = crate::land_order::Hint::of(&r.get_changeset(ids[3]).await.unwrap()).unwrap();
     assert!(
         !r.land_queues.judged_clear("main", &hint),
@@ -917,4 +920,101 @@ async fn after_a_restart_the_order_starts_from_what_the_new_server_saw() {
     assert_eq!(vec![outcome(&a), outcome(&f), outcome(&s)], want[1..]);
     let log = r.meta().ref_log(Some("main"), None, 100).await.unwrap();
     assert_eq!(log_steps(&log), want_log);
+}
+
+/// Losses (ADR 0157): l loses to o; then, behind a's batch, a newcomer n
+/// and l's redo r queue, both needing no merge, n first. The batch replays
+/// r first, since its change lost before, and n then conflicts. After a
+/// restart the new server knows no loss, and takes them in arrival order.
+fn losses() -> Vec<Spec> {
+    use Parent::*;
+    vec![
+        spec(&[Base], &[("hot", Some("o\n"))], "o"),
+        spec(&[Script(0)], &[("a", Some("a\n"))], "a"),
+        spec(
+            &[Base],
+            &[("hot", Some("l\n")), ("own/1", Some("1\n"))],
+            "l",
+        ),
+        spec(
+            &[Script(0)],
+            &[("hot", Some("n\n")), ("own/2", Some("2\n"))],
+            "n",
+        ),
+        spec(
+            &[Script(0)],
+            &[("hot", Some("l\n")), ("own/1", Some("1\n"))],
+            "r",
+        ),
+    ]
+}
+
+/// Land o and l (which loses), then queue a, n and r: a's batch waits for
+/// its ref read, so n and r both wait for the next batch. Returns the
+/// server that queued them: a new one on the same stores after a restart.
+async fn queue_after_a_loss(
+    r: &Repo,
+    meta: &Hold,
+    ids: &[ChangesetId],
+    restart: bool,
+) -> (Repo, [Pending; 3]) {
+    r.land(ids[0], "main").await.unwrap();
+    let l = r.land(ids[2], "main").await.unwrap();
+    assert!(matches!(l, LandResponse::Conflicts { .. }), "{l:?}");
+    wait_for(|| r.land_queues.idle("main")).await;
+    let r = if restart {
+        let r = Repo::new(r.blobs().clone(), r.meta().clone());
+        // Reordering, as after a conflict, but knowing no loss.
+        r.land_queues.contend("main");
+        r
+    } else {
+        r.clone()
+    };
+    meta.reads.send_replace(false);
+    let ta = land(&r, ids[1]);
+    wait_for(|| meta.waiting_reads.load(Ordering::SeqCst) == 1).await;
+    let tn = land(&r, ids[3]);
+    wait_for(|| r.land_queues.pending("main") == 1).await;
+    let tr = land(&r, ids[4]);
+    wait_for(|| r.land_queues.pending("main") == 2).await;
+    meta.reads.send_replace(true);
+    (r, [ta, tn, tr])
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_change_that_lost_goes_before_a_newcomer() {
+    for restart in [false, true] {
+        let (r, meta, _) = held_repo();
+        let (_, ids) = build(&r, &losses()).await;
+        let (ran, [ta, tn, tr]) = queue_after_a_loss(&r, &meta, &ids, restart).await;
+        ta.await.unwrap().unwrap();
+        let n = tn.await.unwrap();
+        let redo = tr.await.unwrap();
+        let (first, second) = if restart { (3, 4) } else { (4, 3) };
+        assert_eq!(
+            last_batch(&ran),
+            vec![ids[first], ids[second]],
+            "restart {restart}"
+        );
+        let (want, want_log, _) = sequential(
+            &losses(),
+            &[
+                (0, None),
+                (2, None),
+                (1, None),
+                (first, None),
+                (second, None),
+            ],
+            false,
+        )
+        .await;
+        let got = if restart {
+            vec![outcome(&n), outcome(&redo)]
+        } else {
+            vec![outcome(&redo), outcome(&n)]
+        };
+        assert_eq!(got, want[3..], "restart {restart}");
+        let log = r.meta().ref_log(Some("main"), None, 100).await.unwrap();
+        assert_eq!(log_steps(&log), want_log, "restart {restart}");
+    }
 }

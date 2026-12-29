@@ -398,6 +398,14 @@ impl LandQueues {
         (q.left, q.batch_lands)
     }
 
+    /// Make `target_ref` reorder its batches as if it had just answered a
+    /// conflict, for the rest of the test.
+    #[cfg(test)]
+    pub(crate) fn contend(&self, target_ref: &str) {
+        // An answer an hour ahead keeps the window open.
+        lock(&self.queue(target_ref)).conflicted = Some(Instant::now() + Duration::from_secs(3600));
+    }
+
     /// Set `target_ref`'s moving batch time.
     #[cfg(test)]
     pub(crate) fn set_batch_secs(&self, target_ref: &str, secs: f64) {
@@ -466,6 +474,11 @@ struct RefQueue {
     /// Told of every land queued, so a leader waiting on a commit with
     /// nothing queued takes the next batch as soon as one arrives.
     arrived: Arc<tokio::sync::Notify>,
+    /// How often recent changes lost to conflicts here (ADR 0157).
+    losses: crate::land_order::Losses,
+    /// When this ref last answered a land with conflicts; the batch order
+    /// changes only within [`crate::land_order::CONFLICT_WINDOW`] of it.
+    conflicted: Option<Instant>,
 }
 
 impl RefQueue {
@@ -1052,12 +1065,23 @@ fn take_next(q: &mut RefQueue) -> Option<Next> {
         let id = l.ctx.land.as_ref().map(|k| &k.id);
         (l.cs, id, l.hint.as_ref().map(|h| h.parent()))
     }));
+    let now = Instant::now();
+    q.losses.forget_old(now);
+    let contended = q
+        .conflicted
+        .is_some_and(|t| now.duration_since(t) < crate::land_order::CONFLICT_WINDOW);
     let facts: Vec<Facts> = run
         .iter()
         .zip(pins)
         .map(|(l, pin)| Facts {
-            clear: !pin && l.hint.as_ref().is_some_and(|h| h.clear(&q.writes)),
+            // Not contended: every land counts as needing a merge, so the
+            // batch keeps arrival order and passes nobody over.
+            clear: contended && !pin && l.hint.as_ref().is_some_and(|h| h.clear(&q.writes)),
             passed: l.passed,
+            losses: l
+                .hint
+                .as_ref()
+                .map_or(0, |h| q.losses.count(&h.change(), now)),
         })
         .collect();
     let (taken, passed) = choose(&facts, q.batch_cap());
@@ -1466,6 +1490,7 @@ impl Repo {
             }
             Err(e) => return Err(e),
         };
+        let change = hint.as_ref().map(|h| h.change());
         let (reply, answer) = oneshot::channel();
         let start_leader = admitted.enqueue(Queued {
             repo: self.clone(),
@@ -1481,7 +1506,7 @@ impl Repo {
         if start_leader {
             // In the land lane (ADR 0067): request handlers holding every shared
             // metadata connection must not queue the batch they all wait on.
-            let leader = lead(self.clone(), target_ref.to_string(), queue);
+            let leader = lead(self.clone(), target_ref.to_string(), Arc::clone(&queue));
             let task = tokio::spawn(leep_core::lane::scope(leep_core::lane::Lane::Land, leader));
             self.land_queues.track(task.abort_handle());
         }
@@ -1492,6 +1517,17 @@ impl Repo {
         })?;
         if answer.rerouted {
             return Ok(None);
+        }
+        if matches!(answer.result, Ok(LandResponse::Conflicts { .. })) {
+            lock(&queue).conflicted = Some(Instant::now());
+        }
+        if let Some(change) = change {
+            let mut q = lock(&queue);
+            match &answer.result {
+                Ok(LandResponse::Conflicts { .. }) => q.losses.lost(change, Instant::now()),
+                Ok(LandResponse::Landed { .. }) => q.losses.landed(change),
+                _ => {}
+            }
         }
         stats.attempts = answer.attempts;
         stats.exhausted = answer.exhausted;

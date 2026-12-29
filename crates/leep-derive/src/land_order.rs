@@ -9,19 +9,30 @@
 //!
 //! The order is only a hint. Which lands are looked at first is all it
 //! decides; whether a land is clean, and every answer, is the replay's, as
-//! for any order of arrival. A land that needs a merge is passed over at
-//! most [`PASS_BOUND`] times, and then goes in before any land that needs
-//! none.
+//! for any order of arrival. A land is passed over at most [`PASS_BOUND`]
+//! times, and then goes in before every land that arrived after it.
+//!
+//! Among the lands needing no merge, those whose change already lost more
+//! often go first ([`Losses`]): a client that lost several times gets in
+//! before newcomers.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::time::{Duration, Instant};
 
-use leep_core::{Changeset, ChangesetId, LandId};
+use leep_core::changeset::EXTRA_AGENT_SESSION;
+use leep_core::{Changeset, ChangesetId, Hash, LandId};
 
 use crate::land_fast::WriteMap;
 
-/// Batches that may take lands needing no merge ahead of a land that needs
-/// one. In the next batch it goes in before them, whatever arrives.
+/// Batches that may take lands that arrived later ahead of a waiting land.
+/// In the next batch it goes in before them, whatever arrives, so no land
+/// waits without end.
 pub(crate) const PASS_BOUND: u32 = 2;
+
+/// How long after a conflict answer a ref keeps reordering. Without
+/// conflicts, holding back a land that needs a merge gains nothing: its
+/// merge is clean and it only waits a batch longer.
+pub(crate) const CONFLICT_WINDOW: Duration = Duration::from_secs(2);
 
 /// Waiting lands a batch looks at; those behind them wait in arrival order.
 /// Bounds the work done under the queue's lock.
@@ -31,6 +42,13 @@ pub(crate) const ORDER_SCAN: usize = 1024;
 /// in arrival order.
 pub(crate) const HINT_PATHS: usize = 256;
 
+/// Changes whose losses a ref remembers at most; the oldest go first.
+pub(crate) const LOSS_ENTRIES: usize = if cfg!(test) { 8 } else { 4096 };
+
+/// How long a ref remembers a change's losses after its last one. A redo
+/// made by a person comes seconds to minutes after the conflict.
+pub(crate) const LOSS_KEEP: Duration = Duration::from_secs(5 * 60);
+
 /// What the order needs of a queued land, read once when it is queued.
 #[derive(Debug)]
 pub(crate) struct Hint {
@@ -38,6 +56,8 @@ pub(crate) struct Hint {
     parent: ChangesetId,
     /// The paths it changes.
     paths: Box<[Box<str>]>,
+    /// What names its change across redos, for [`Losses`].
+    change: Hash,
 }
 
 impl Hint {
@@ -48,9 +68,15 @@ impl Hint {
             [parent] if cs.changes.len() <= HINT_PATHS => Some(Hint {
                 parent: *parent,
                 paths: cs.changes.keys().map(|p| p.as_str().into()).collect(),
+                change: change_key(cs),
             }),
             _ => None,
         }
+    }
+
+    /// What names this land's change across redos.
+    pub(crate) fn change(&self) -> Hash {
+        self.change
     }
 
     /// The parent this land builds on.
@@ -70,6 +96,91 @@ impl Hint {
     }
 }
 
+/// What names a change across its redos: its author, its agent session if
+/// it has one, and the paths it changes. Not its parent, message or
+/// contents, which a redo changes. Two clients of one fleet that share an
+/// author and change the same paths share a count; that only orders them.
+/// Not the token: one token is often a whole fleet.
+fn change_key(cs: &Changeset) -> Hash {
+    let mut key = Vec::new();
+    key.extend_from_slice(cs.author.as_bytes());
+    key.push(0);
+    if let Some(session) = cs.extra.get(EXTRA_AGENT_SESSION) {
+        key.extend_from_slice(session.as_bytes());
+    }
+    for p in cs.changes.keys() {
+        key.push(0);
+        key.extend_from_slice(p.as_str().as_bytes());
+    }
+    Hash::of_blob(&key)
+}
+
+/// How often each recent change lost to a conflict on a ref, by
+/// [`Hint::change`], so its redo can go before newcomers. In memory only: a
+/// restart forgets it, which costs only the order. At most
+/// [`LOSS_ENTRIES`] changes, each for [`LOSS_KEEP`] after its last loss,
+/// and none once a ref's lands have been quiet that long.
+#[derive(Debug, Default)]
+pub(crate) struct Losses {
+    by_change: HashMap<Hash, (u32, Instant)>,
+    /// The same entries by the time of their last loss, oldest first.
+    by_time: BTreeSet<(Instant, Hash)>,
+}
+
+impl Losses {
+    /// `change` lost once more.
+    pub(crate) fn lost(&mut self, change: Hash, now: Instant) {
+        self.forget_old(now);
+        let n = match self.by_change.remove(&change) {
+            Some((n, at)) => {
+                self.by_time.remove(&(at, change));
+                n
+            }
+            None => 0,
+        };
+        self.by_change.insert(change, (n.saturating_add(1), now));
+        self.by_time.insert((now, change));
+        while self.by_change.len() > LOSS_ENTRIES {
+            let Some((_, oldest)) = self.by_time.pop_first() else {
+                break;
+            };
+            self.by_change.remove(&oldest);
+        }
+    }
+
+    /// `change` landed: it needs no place any more.
+    pub(crate) fn landed(&mut self, change: Hash) {
+        if let Some((_, at)) = self.by_change.remove(&change) {
+            self.by_time.remove(&(at, change));
+        }
+    }
+
+    /// How often `change` lost, 0 if not within [`LOSS_KEEP`].
+    pub(crate) fn count(&self, change: &Hash, now: Instant) -> u32 {
+        match self.by_change.get(change) {
+            Some((n, at)) if now.saturating_duration_since(*at) < LOSS_KEEP => *n,
+            _ => 0,
+        }
+    }
+
+    /// Drop the changes whose last loss is older than [`LOSS_KEEP`].
+    pub(crate) fn forget_old(&mut self, now: Instant) {
+        while let Some(&(at, change)) = self.by_time.first() {
+            if now.saturating_duration_since(at) < LOSS_KEEP {
+                break;
+            }
+            self.by_time.pop_first();
+            self.by_change.remove(&change);
+        }
+    }
+
+    /// Changes remembered.
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.by_change.len()
+    }
+}
+
 /// What [`choose`] knows of one waiting land.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Facts {
@@ -77,6 +188,8 @@ pub(crate) struct Facts {
     pub clear: bool,
     /// Batches that took a land needing no merge that arrived after it.
     pub passed: u32,
+    /// Times its change lost to a conflict recently ([`Losses`]).
+    pub losses: u32,
 }
 
 /// Whether each of `lands` (in arrival order: changeset, land id, parent)
@@ -104,34 +217,34 @@ pub(crate) fn pinned<'a>(
 /// passed over by it.
 ///
 /// First the lands already passed over [`PASS_BOUND`] times, then the lands
-/// that need no merge, then the others; each group in arrival order. A land
-/// left out is passed over when the batch takes a land needing no merge
-/// that arrived after it, and only a land that needs a merge can be.
+/// that need no merge, then the others; each group in arrival order, except
+/// that among the lands needing no merge those that lost more often go
+/// first. A land left out is passed over when the batch takes a land that
+/// arrived after it: one needing a merge, behind lands that need none, or
+/// one needing none, behind lands that lost more often.
 pub(crate) fn choose(lands: &[Facts], cap: usize) -> (Vec<usize>, Vec<usize>) {
-    let due = |f: &Facts| !f.clear && f.passed >= PASS_BOUND;
+    let due = |f: &Facts| f.passed >= PASS_BOUND;
     let mut taken: Vec<usize> = Vec::with_capacity(cap.min(lands.len()));
-    let groups: [&dyn Fn(&Facts) -> bool; 3] =
-        [&|f| due(f), &|f| f.clear, &|f| !f.clear && !due(f)];
-    for group in groups {
-        for (i, f) in lands.iter().enumerate() {
-            if taken.len() == cap {
-                break;
-            }
-            if group(f) {
-                taken.push(i);
-            }
+    let mut clear: Vec<usize> = (0..lands.len())
+        .filter(|&i| lands[i].clear && !due(&lands[i]))
+        .collect();
+    // Stable: equal counts keep arrival order.
+    clear.sort_by_key(|&i| std::cmp::Reverse(lands[i].losses));
+    let due_ones = (0..lands.len()).filter(|&i| due(&lands[i]));
+    let rest = (0..lands.len()).filter(|&i| !lands[i].clear && !due(&lands[i]));
+    for i in due_ones.chain(clear).chain(rest) {
+        if taken.len() == cap {
+            break;
         }
+        taken.push(i);
     }
     let mut chosen = vec![false; lands.len()];
     for &i in &taken {
         chosen[i] = true;
     }
-    // The latest-arriving land needing no merge the batch took.
-    let last_clear = taken.iter().copied().filter(|&i| lands[i].clear).max();
-    let passed = match last_clear {
-        Some(last) => (0..last)
-            .filter(|&i| !chosen[i] && !lands[i].clear)
-            .collect(),
+    // Left out, with a later arrival taken.
+    let passed = match taken.iter().copied().max() {
+        Some(last) => (0..last).filter(|&i| !chosen[i]).collect(),
         None => Vec::new(),
     };
     (taken, passed)

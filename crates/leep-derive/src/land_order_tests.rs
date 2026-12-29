@@ -3,7 +3,11 @@
 use crate::land_order::{choose, pinned, Facts, PASS_BOUND};
 
 fn f(clear: bool, passed: u32) -> Facts {
-    Facts { clear, passed }
+    Facts {
+        clear,
+        passed,
+        losses: 0,
+    }
 }
 
 /// Lands needing no merge go first, each group in arrival order, and the
@@ -70,6 +74,42 @@ fn a_land_needing_a_merge_is_passed_over_at_most_the_bound() {
     assert_eq!(batches, PASS_BOUND as usize + 1);
 }
 
+/// A land needing no merge that lost less often than the others is passed
+/// over at most `PASS_BOUND` times too, however many that lost more keep
+/// arriving: nothing waits without end.
+#[test]
+fn a_land_needing_no_merge_is_passed_over_at_most_the_bound() {
+    let cap = 4;
+    let lost = |losses: u32| Facts {
+        clear: true,
+        passed: 0,
+        losses,
+    };
+    let mut waiting = vec![lost(0)];
+    let mut batches = 0;
+    loop {
+        waiting.extend((0..cap).map(|_| lost(5)));
+        let (taken, passed) = choose(&waiting, cap);
+        batches += 1;
+        if taken.contains(&0) {
+            assert_eq!(taken[0], 0, "it replays first");
+            break;
+        }
+        assert_eq!(passed, vec![0]);
+        waiting[0].passed += 1;
+        waiting = std::iter::once(waiting[0])
+            .chain(
+                waiting
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| *i != 0 && !taken.contains(i))
+                    .map(|(_, l)| *l),
+            )
+            .collect();
+    }
+    assert_eq!(batches, PASS_BOUND as usize + 1);
+}
+
 /// Lands passed over to the bound go in arrival order, before the rest.
 #[test]
 fn due_lands_go_first_in_arrival_order() {
@@ -102,4 +142,64 @@ fn repeats_and_parents_of_waiting_lands_are_pinned() {
         pinned(lands.into_iter()),
         vec![false, false, true, true, true, false, false]
     );
+}
+
+/// Among the lands needing no merge, those whose change lost more often go
+/// first; ties keep arrival order. Lands passed over to the bound still go
+/// before them.
+#[test]
+fn changes_that_lost_more_often_go_first_among_clear_lands() {
+    let l = |clear: bool, passed: u32, losses: u32| Facts {
+        clear,
+        passed,
+        losses,
+    };
+    let lands = [
+        l(true, 0, 0),
+        l(true, 0, 3),
+        l(false, PASS_BOUND, 0),
+        l(true, 0, 1),
+        l(true, 0, 3),
+        l(false, 0, 9),
+    ];
+    let (taken, _) = choose(&lands, 64);
+    assert_eq!(
+        taken,
+        vec![2, 1, 4, 3, 0, 5],
+        "losses order only clear lands"
+    );
+}
+
+/// The memory of losses counts per change, forgets a change once it lands
+/// or `LOSS_KEEP` after its last loss, and holds at most `LOSS_ENTRIES`
+/// changes, dropping the oldest.
+#[test]
+fn losses_are_counted_and_bounded_in_entries_and_time() {
+    use crate::land_order::{Losses, LOSS_ENTRIES, LOSS_KEEP};
+    use leep_core::Hash;
+    use std::time::{Duration, Instant};
+    let key = |i: usize| Hash::of_blob(&i.to_le_bytes());
+    let t0 = Instant::now();
+    let mut m = Losses::default();
+    m.lost(key(1), t0);
+    m.lost(key(1), t0 + Duration::from_secs(1));
+    m.lost(key(2), t0 + Duration::from_secs(2));
+    let now = t0 + Duration::from_secs(3);
+    assert_eq!((m.count(&key(1), now), m.count(&key(2), now)), (2, 1));
+    m.landed(key(1));
+    assert_eq!(m.count(&key(1), now), 0);
+    assert_eq!(m.len(), 1);
+    // Time: the count lapses at LOSS_KEEP, and the entry goes with it.
+    let late = t0 + Duration::from_secs(2) + LOSS_KEEP;
+    assert_eq!(m.count(&key(2), late), 0);
+    m.forget_old(late);
+    assert_eq!(m.len(), 0, "empty at rest");
+    // Entries: the oldest go first.
+    for i in 0..LOSS_ENTRIES + 3 {
+        m.lost(key(100 + i), t0 + Duration::from_millis(i as u64));
+    }
+    assert_eq!(m.len(), LOSS_ENTRIES);
+    let now = t0 + Duration::from_secs(1);
+    assert_eq!(m.count(&key(100), now), 0, "the oldest went");
+    assert_eq!(m.count(&key(100 + LOSS_ENTRIES + 2), now), 1);
 }
