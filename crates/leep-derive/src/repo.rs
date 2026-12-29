@@ -1304,6 +1304,20 @@ impl Repo {
         &self.rows
     }
 
+    /// This handle using the segment indexes `other` holds in memory, not a
+    /// second copy of them: for a handle of the same process on the same
+    /// stores with caches of its own, as the background repack's is. It
+    /// still reads segments through its own blob store.
+    pub fn with_segment_indexes_of(mut self, other: &Repo) -> Self {
+        self.segments = Arc::new(other.segments.sharing_indexes(self.blobs.clone()));
+        self.segments.scale(CacheScale::new(self.cache_budget));
+        self.meta = Arc::new(crate::derived_segments::view::SegmentedMeta::new(
+            self.rows.clone(),
+            self.segments.clone(),
+        ));
+        self
+    }
+
     /// The derived segments this handle reads.
     pub fn segments(&self) -> &Arc<crate::derived_segments::Segments> {
         &self.segments

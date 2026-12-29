@@ -533,6 +533,30 @@ impl CompactState {
         }
         kept
     }
+
+    /// Give every segment the profile of another, as a mistake in keeping
+    /// them would; how many changed.
+    pub(super) fn mix_up_profiles(&mut self) -> usize {
+        let mut n = 0;
+        for f in self.families.values_mut() {
+            let keys: Vec<Hash> = f.profiles.keys().copied().collect();
+            let mut held: Vec<_> = keys.iter().map(|k| f.profiles[k].clone()).collect();
+            if held.len() > 1 {
+                held.rotate_left(1);
+                n += held.len();
+            }
+            f.profiles = keys.into_iter().zip(held).collect();
+        }
+        n
+    }
+
+    /// Whether every profile it holds is of the segment it is held for,
+    /// and those segments are among `live`; how many it holds.
+    pub(super) fn profiles_match(&self, live: &[SegmentRef]) -> (bool, usize) {
+        let held = self.families.values().flat_map(|f| &f.profiles);
+        let ok = |(k, p): (&Hash, &Arc<Profile>)| p.of == *k && live.iter().any(|s| s.index == *k);
+        (held.clone().all(ok), held.count())
+    }
 }
 
 /// Bytes of a table with room for `room` entries of type `T`.
@@ -548,7 +572,7 @@ impl FamilyState {
         let profiles = self.profiles.values();
         let left = self.retire_left.iter().flatten();
         profiles
-            .map(|p| p.values.capacity() * std::mem::size_of::<Valued>())
+            .map(|p| p.memory())
             .chain(left.map(|(_, rows)| rows.capacity() * std::mem::size_of::<(Hash, u8)>()))
             .chain(self.backfill.iter().map(Backfill::memory))
             .chain(self.content.iter().map(|(live, _)| live.memory()))
@@ -563,13 +587,38 @@ impl FamilyState {
     }
 }
 
-/// A `content-v1` segment's values as an expiry judges them.
-#[derive(Debug, Default)]
+/// A `content-v1` segment's values as an expiry judges them, 8 bytes each.
+/// Which key and column each belongs to is not repeated here: the values are
+/// in the order of the segment's index ([`codec::SegmentIndex::stored`]),
+/// which a server holds anyway. So they say nothing without that index, and
+/// are read only through [`Profile::with`], which checks it.
+#[derive(Debug)]
 pub(crate) struct Profile {
-    pub(crate) values: Vec<Valued>,
+    /// The hash of the index it was measured with. A segment never changes
+    /// and its index is stored by this hash, so the same hash is the same
+    /// keys and columns in the same order; a merge or a rewrite makes a
+    /// segment of another hash.
+    of: Hash,
+    values: Vec<Packed>,
+    /// The keyframes its patches stand on, each once: column and key.
+    bases: Vec<(u8, Hash)>,
 }
 
-/// One value of a segment, as a [`Profile`] holds it.
+/// One value of a segment, as a [`Profile`] keeps it.
+#[derive(Clone, Copy, Debug)]
+struct Packed {
+    bytes: u32,
+    /// Its keyframe's place in [`Profile::bases`], or [`NONE`].
+    base: u32,
+}
+
+/// A profile beside the index it was measured with.
+pub(crate) struct Profiled {
+    idx: Arc<codec::SegmentIndex>,
+    profile: Arc<Profile>,
+}
+
+/// One value of a segment, as [`Profiled::values`] gives it.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Valued {
     pub(crate) key: Hash,
@@ -586,21 +635,52 @@ impl Profile {
     /// decoded (so a profile is also a whole read).
     pub(crate) fn of(idx: &codec::SegmentIndex, data: &SegmentData) -> Result<Profile> {
         let fam = codec::family(idx.family);
-        let values = codec::read_all_sized(idx, data)?
-            .into_iter()
-            .map(|(key, col, v, bytes)| {
-                let base = fam
-                    .and_then(|f| f.column(col))
-                    .and_then(|c| Some((keyframe_column(col)?, c.equal.base(&v)?)));
-                Valued {
-                    key,
-                    col,
-                    bytes,
-                    base,
-                }
-            })
-            .collect();
-        Ok(Profile { values })
+        let mut p = Profile {
+            of: idx.hash,
+            values: Vec::new(),
+            bases: Vec::new(),
+        };
+        let mut place: HashMap<(u8, Hash), u32> = HashMap::new();
+        let mut stored = idx.stored();
+        for (key, col, v, bytes) in codec::read_all_sized(idx, data)? {
+            if stored.next() != Some((key, col)) {
+                return Err(Error::Encoding(
+                    "derived segment: values out of order".into(),
+                ));
+            }
+            let base = fam
+                .and_then(|f| f.column(col))
+                .and_then(|c| Some((keyframe_column(col)?, c.equal.base(&v)?)));
+            let base = match base {
+                None => NONE,
+                Some(b) => *place.entry(b).or_insert_with(|| {
+                    p.bases.push(b);
+                    p.bases.len() as u32 - 1
+                }),
+            };
+            p.values.push(Packed { bytes, base });
+        }
+        if stored.next().is_some() {
+            return Err(Error::Encoding("derived segment: values missing".into()));
+        }
+        p.values.shrink_to_fit();
+        p.bases.shrink_to_fit();
+        Ok(p)
+    }
+
+    /// It with `idx`; `None` when that is not the index it was measured
+    /// with, and then nothing is known of the values.
+    pub(crate) fn with(self: &Arc<Self>, idx: &Arc<codec::SegmentIndex>) -> Option<Profiled> {
+        (self.of == idx.hash).then(|| Profiled {
+            idx: idx.clone(),
+            profile: self.clone(),
+        })
+    }
+
+    /// Bytes held in memory, about.
+    fn memory(&self) -> usize {
+        self.values.capacity() * std::mem::size_of::<Packed>()
+            + self.bases.capacity() * std::mem::size_of::<(u8, Hash)>()
     }
 
     /// The profile of a segment this process just encoded.
@@ -608,6 +688,31 @@ impl Profile {
         let idx = codec::decode_index(&enc.index.0, &enc.index.1)?;
         let data = codec::decode_data(&idx, &enc.data.0, enc.data.1.clone())?;
         Profile::of(&idx, &data)
+    }
+}
+
+impl Profiled {
+    /// The values of the columns in `mask`, in the index's order; the keys
+    /// of the others are not looked up.
+    pub(crate) fn values(&self, mask: u64) -> impl Iterator<Item = Valued> + '_ {
+        let p = &*self.profile;
+        debug_assert_eq!(self.idx.stored().count(), p.values.len());
+        let mut at = 0;
+        self.idx
+            .stored_columns()
+            .filter_map(move |(col, n, keys)| {
+                let values = &p.values[at..at + n];
+                at += n;
+                (mask & bit(col) != 0).then(|| {
+                    keys.zip(values).map(move |(key, v)| Valued {
+                        key,
+                        col,
+                        bytes: v.bytes,
+                        base: p.bases.get(v.base as usize).copied(),
+                    })
+                })
+            })
+            .flatten()
     }
 }
 
@@ -2553,9 +2658,8 @@ impl<'a> Pass<'a> {
             eligible &= profile.is_some();
             let mut dead: Vec<(Hash, u64)> = match &profile {
                 Some(p) => p
-                    .values
-                    .iter()
-                    .filter(|v| v.col == codec::COL_TREE_TRIGRAMS && !live.live(&v.key))
+                    .values(bit(codec::COL_TREE_TRIGRAMS))
+                    .filter(|v| !live.live(&v.key))
                     .map(|v| (v.key, u64::from(v.bytes)))
                     .collect(),
                 None => l
@@ -3042,9 +3146,14 @@ impl<'a> Pass<'a> {
     /// about: values of a column `repair drop` cleared from its mask, and
     /// with `by_liveness` the values a merge would leave out
     /// ([`Pass::merge_keep_mask`]).
-    fn dead_bytes(&self, s: &SegmentRef, p: &Profile, by_liveness: bool) -> u64 {
-        p.values
-            .iter()
+    fn dead_bytes(&self, s: &SegmentRef, p: &Profiled, by_liveness: bool) -> u64 {
+        // Columns a merge keeps whatever the key: their values need no look.
+        let mut kept = self.fam.merge_kept_mask();
+        if !self.unnamed.is_empty() {
+            kept &= !self.fam.keyframe_mask();
+        }
+        let look = if by_liveness { !kept } else { 0 };
+        p.values(look | !s.columns)
             .filter(|v| {
                 !s.has(v.col) || (by_liveness && self.merge_keep_mask(&v.key) & bit(v.col) == 0)
             })
@@ -3078,12 +3187,14 @@ impl<'a> Pass<'a> {
             total_dead += dead;
             // Keyframes whose delay runs (ADR 0109) count toward the age
             // rule's floor, so its clock runs beside theirs.
+            let keyframes = match state.unnamed_since.is_empty() {
+                true => 0,
+                false => self.fam.keyframe_mask() & s.columns,
+            };
             let pending: u64 = p
-                .values
-                .iter()
+                .values(keyframes)
                 .filter(|v| {
-                    s.has(v.col)
-                        && state.unnamed_since.contains_key(&(v.col, v.key))
+                    state.unnamed_since.contains_key(&(v.col, v.key))
                         && !self.unnamed.contains(&(v.col, v.key))
                 })
                 .map(|v| u64::from(v.bytes))
@@ -3147,17 +3258,16 @@ impl<'a> Pass<'a> {
                 state.unnamed_since.clear();
                 return Ok(());
             };
-            for v in &p.values {
-                if !s.has(v.col) {
-                    continue;
-                }
-                if let Some(b) = v.base {
-                    named.insert(b);
-                }
-                if self.fam.keyframe_mask() & bit(v.col) != 0 {
-                    held.insert((v.col, v.key));
-                }
+            // Without a cleared column every value counts, and so does every
+            // keyframe one of them stands on.
+            let cleared = p.idx.column_mask() & !s.columns != 0;
+            if cleared {
+                named.extend(p.values(s.columns).filter_map(|v| v.base));
+            } else {
+                named.extend(p.profile.bases.iter().copied());
             }
+            let keyframes = self.fam.keyframe_mask() & s.columns;
+            held.extend(p.values(keyframes).map(|v| (v.col, v.key)));
         }
         let now = self.begun;
         // `off`: no keyframe expires.
@@ -3255,18 +3365,20 @@ impl<'a> Pass<'a> {
     }
 
     /// `s`'s profile: measured when this process first read it whole (or
-    /// wrote it), else read now. `None`: its data cannot be read now.
+    /// wrote it), else read now. `None`: its index is not loaded, or its
+    /// data cannot be read now, and nothing may be judged dead by it.
     async fn profile_of(
         &mut self,
         s: &SegmentRef,
         state: &mut FamilyState,
-    ) -> Result<Option<Arc<Profile>>> {
-        if let Some(p) = state.profiles.get(&s.index) {
-            return Ok(Some(p.clone()));
-        }
+    ) -> Result<Option<Profiled>> {
         let Some(l) = self.segs.get(&s.index).cloned() else {
             return Ok(None);
         };
+        let kept = state.profiles.get(&s.index);
+        if let Some(p) = kept.and_then(|p| p.with(&l.idx)) {
+            return Ok(Some(p));
+        }
         let Some(data) = self.data_of(&l).await? else {
             self.mark_unreadable(s.index, state);
             return Ok(None);
@@ -3280,7 +3392,7 @@ impl<'a> Pass<'a> {
             }
         };
         state.profiles.insert(s.index, p.clone());
-        Ok(Some(p))
+        Ok(p.with(&l.idx))
     }
 
     /// Delete rows a live segment, seen live for at least

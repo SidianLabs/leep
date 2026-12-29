@@ -29,7 +29,7 @@ use leep_server::read_limits::{ClassLimit, ReadConcurrency};
 use leep_store::FsBlobStore;
 use tower::ServiceExt;
 
-const BLAME: &str = "blame-v2";
+const BLAME: &str = "blame-v3";
 
 fn env_usize(name: &str, default: usize) -> usize {
     std::env::var(name)

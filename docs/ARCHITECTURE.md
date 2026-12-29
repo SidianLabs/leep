@@ -237,7 +237,7 @@ way.
 | `blob-claim-v1` / `blob-condemned-v1` / `blob-rescue-v1` / `blob-doom-v1` / `blob-doom-seen-v1` | per blob hash, 8-byte big-endian unix seconds (doom adds a state byte; doom-seen is the condemnation time then when a collect first saw the doom say deleted); GC bookkeeping, not derived from changesets: claims by uploads and dedup checks, condemnation by `gc condemn`, rescue by uploads of a condemned blob, doom and doom-seen by `gc collect`, which also writes doom *deleted* where a dead run left *deleting*, for a blob that was rescued since and for one that is gone, with or without an upload of it, and prunes all four of these rows 30 days after it first saw that doom; `gc condemn` deletes claims older than its grace plus fence, which that run already ignores (ADR 0012) | blob garbage collection and the server's missing-blob checks |
 | `history-tree-v4` | the changeset's history pack (ADR 0045): the nodes of a tree parallel to `root_tree` recording for each path (including deleted ones) the newest changesets that changed it, as written by this changeset's derivation, and the address of its root. A pack is cut into parts of about 16 KB; this value is part 0 and `history-node-v4` rows hold the rest. Nodes are addressed by (writer, part, index) and name changesets through a table per part, so the hundreds of nodes a merge rewrites name its few dozen ids once; nodes of more than 64 entries are stored as content-defined chunks so an edit rewrites one chunk (ADR 0027), and a changed node, chunk or chunk list is stored as a patch on an earlier whole version that names the entries it replaces by position (ADR 0037). Built from the first parent's tree plus the spines of changed paths, and at merges the paths where the second parent's history differs from the merge base's (another parent's from the first's, for octopus or unrelated merges) (ADR 0013). A row, or a value in a derived segment (ADR 0104) | path log, `last-change` |
 | `log-filter-v1` | per changeset at first-parent depth `d`: for each level `j ≤ tz(d)`, the 64-bit fingerprints of the authors, `extra` keys and `agent.model`/`agent.session` values of everything reachable from it but not from its first-parent ancestor `2^j` up (side branches included); lower-cased author names by fingerprint in `log-filter-name-v1` (ADR 0047); a row, or a value in a derived segment (ADR 0105) | `log` with `author`/`extra` filters and no path |
-| `blame-v2` | per (changeset, path), keyed `Hash::of_object("blame", id‖path)`: the postcard `(path, lines)` of a complete blame, following renames and merged branches (ADR 0065; the retired `blame` followed first parents only) | blame |
+| `blame-v3` | per (changeset, path), keyed `Hash::of_object("blame", id‖path)`: the postcard `(path, lines)` of a complete blame, following renames and merged branches (ADR 0065; the retired `blame` followed first parents only, and the retired `blame-v2` could credit a merged branch's changesets wrongly) | blame |
 | `cs-condemned-v1` / `cs-rescue-v1` / `cs-doom-v1` / `gc-fence-active-v1` | per changeset id (the flag: one row), the encodings of their `blob-*-v1` counterparts; the fence of changeset GC (ADR 0059): rescues by every writer that names a condemned changeset; condemnation, doom and the flag by the sweep (ADR 0059 phase 2) | changeset garbage collection, and the rescue checks of creates, lands, ref moves, rebases, merges, attestations and mirror maps |
 | `cs-tombstone-v1` | per deleted changeset id: deletion time and root tree hash, written before the delete; dropped after `--tombstone-retention` (ADR 0059 section 11) | `gc --full --backup-fence`, and the sweep's tombstone pass |
 | `cs-reach-v1` | per changeset id, one byte: "a ref or ref log entry reaches it, and every parent has a row"; written parents first, plus a progress row at the zero key (ADR 0059 section 4) | the changeset sweep's incremental reachability mark |
@@ -522,7 +522,7 @@ that another parent's version holds unchanged to that one, parents in order,
 and keeps the rest. A version whose path is new relative to its first parent
 continues under the file it was renamed from there (detected as for
 `log --follow`, whole files only), unless a merge took it from another
-parent. The result is cached under `blame-v2` for the changeset and for the
+parent. The result is cached under `blame-v3` for the changeset and for the
 newest changer.
 
 The history is found by first-parent walks, described below. The walk
@@ -556,7 +556,7 @@ that fit what the estimate allowed, counted from the texts once read.
 **Long blames** ([ADR 0078](adr/0078-blame-checkpoints-and-detached-blames.md)).
 After every 256 versions replayed, the replay caches the next complete
 version on the blamed changeset's first-parent line as that changer's
-blame (a checkpoint, an ordinary `blame-v2` row), so a later walk stops
+blame (a checkpoint, an ordinary `blame-v3` row), so a later walk stops
 there and the replay starts from it. A blame runs on its own task
 (`blame_flight`), one per (changeset, path, bounded), which requests for
 the same blame join. It finishes and caches its answer after its request is
@@ -1811,7 +1811,7 @@ whole frame the walk's base (`write_order_redelta`) and copying every
 delta frame; the chain cap holds where chains join. Where the walk would
 stop at a root tree that is in no store (a lazy create's: a fast-forwarded
 stack's members, a head moved by a plain ref update), it goes through
-that changeset's derived nodes, kept by the walk (a hard cap of 256 MiB)
+that changeset's derived nodes, kept encoded by the walk (a hard cap of 86 MiB)
 and listed only if stored since; a node based on an unstored one takes
 its base, and a tree it cannot read or derive ends the walk there (or,
 a parent's, is lost as a base) with a warning. A walk cut short so is

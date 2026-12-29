@@ -174,6 +174,7 @@ measured until the response head is ready, not until the body is streamed.
 | `leep_repack_auto_input_bytes_total` / `leep_repack_auto_delta_bytes_total` | counter | none | Bytes that waited (loose files and whole packs) and pack bytes written for them. Their ratio is the compression the runs achieve. |
 | `leep_repack_auto_objects_total` | counter | none | Objects the automatic runs wrote. |
 | `leep_repack_auto_walks_truncated_total` / `leep_repack_consolidate_walks_truncated_total` | counter | none | Walks for delta bases cut short: by a tree they could not read or derive (a warning names the first), by the cap on derived nodes, or by `walk_limit` (logged apart). The run goes on and packs what the walk missed whole, so compression suffers, not correctness. An occasional count can be a lazy tree node that no longer derives (evicted from the caches that derive it), and clears on its own; steady growth is the signal: damaged history (`leep-server verify`) or history past the walk limit (2,000,000 changesets). |
+| `leep_repack_walk_node_bytes` | gauge | none | Encoded tree nodes of heads whose trees are not stored (ADR 0069) that a running repack walk holds, at most 86 MiB; 0 between walks, absent until the first walk ends or meets such a head. |
 | `leep_repack_auto_waiting_objects` / `leep_repack_auto_waiting_bytes` | gauge | none | Objects (and their bytes on disk) waiting to be compressed at the last check: loose, or in packs written whole. Falls to near zero after each run; climbing past the thresholds means runs are held or failing. |
 | `leep_repack_consolidate_runs_total` | counter | `outcome` = `ran`, `error`, `held` | Consolidations of the delta packs (ADR 0107). `held`: due, but other cleanups wait on too many bytes, or another repack holds the store. An error is logged and retried at the next check. |
 | `leep_repack_left_loose_objects`, `leep_repack_left_loose_bytes` | gauge | | Segment blobs (derived-data and GC mark segments) loose at the last check, left out of packing (ADR 0108). GC is what bounds them: they grow between GC runs and fall when GC deletes retired segments. |
@@ -196,7 +197,7 @@ measured until the response head is ready, not until the body is streamed.
 | `leep_derived_segment_unsealed_rows` | gauge | `family` | Rows of the family's kinds no live segment held when the last pass looked; seals start at 1,024 changesets (or 64 after 10 quiet minutes). |
 | `leep_derived_segment_index_bytes` | gauge | `family` | Bytes the family's live segment indexes hold in memory. |
 | `leep_derived_segment_merged_bytes` | gauge | `family` | Bytes the family's merged segment index holds in memory on top of the segment indexes, about 18 a key. |
-| `leep_derived_segment_state_bytes` | gauge | `family` | About the bytes this server's compactor holds of the family between passes: mostly 72 for each value of a live `content-v1` segment, 37 or more for each file and tree node that search retention keeps, and the rows it listed and has not sealed or retired yet. Set by each pass this server ran. |
+| `leep_derived_segment_state_bytes` | gauge | `family` | About the bytes this server's compactor holds of the family between passes: mostly 8 for each value of a live `content-v1` segment and 33 for each keyframe its patches stand on, about 37 for each file and tree node that search retention keeps, and the rows it listed and has not sealed or retired yet. Set by each pass this server ran. |
 | `leep_derived_segment_reads_total` | counter | `outcome` = `hit`; `family` | Values a read found in a segment because the row was missing. |
 | `leep_derived_segment_errors_total` | counter | `what` = `manifest`, `index`, `segment`, `missing`; `family` | A manifest row that does not decode; a segment index not stored or damaged; segment data that does not decode; a data blob not stored. Each reads as missing rows, which derive again. Anything but rare: run `leep-server verify --derived`. |
 | `leep_derived_segment_mismatch_total` | counter | `kind`, `family` | Rows a `retire` pass kept because they differ from their segment's value (rows win). Should stay 0: run `verify --full --derived <kind>`. |
@@ -2321,10 +2322,12 @@ new servers). The path-history index moved from
 `history-tree-v1` to `history-tree-v2` this way (ADR 0027), from
 `history-tree-v2` to `history-tree-v3` (ADR 0037), and from
 `history-tree-v3` to `history-tree-v4` (ADR 0045). The blame cache moved from
-`blame` to `blame-v2` (ADR 0065), which needs no warming: blames are cached
-when asked for, so the first blame of each file after the upgrade computes
-it again, and `repair drop --kind blame` (or `upgrade-index --drop-retired`)
-deletes the old rows once no old server runs. The warmer derives the new
+`blame` to `blame-v2` (ADR 0065) and then to `blame-v3`, as `blame-v2` rows
+could credit lines to a merged branch's changesets that never had them. It
+needs no warming: blames are cached when asked for, so the first blame of
+each file after the upgrade computes it again, and `repair drop --kind blame`
+and `--kind blame-v2` (or `upgrade-index --drop-retired`) delete the old rows
+once no old server runs. The warmer derives the new
 index in the background after the new servers start; on a long history,
 rederive first if path queries must not wait for it:
 
@@ -2647,13 +2650,13 @@ in brackets shows each part.
 | Decoded pack objects (`leep_pack_cache_bytes`) | fixed, bookkeeping included as for the blob cache | 64 MiB |
 | Land queues and the land fast path (ADR 0066), per ref with a land here | refs with a land in the 20 minutes before the server's last land; a server that stops landing keeps its last ones. Per ref 32,768 tips (a few MB), 2^20 paths and directories | about 4 KB a ref (100,000 refs measured 373 MiB), and about 60 to 90 B per path and directory the ref wrote |
 | Notices said to each session (ADR 0096) | sessions that heard one in the last 35 minutes, counted when notices were last looked for, never over 100,000 | about 0.6 KB a session with one or two notices |
-| Repack's walk, then its base objects | while a repack runs | the walk: tree nodes of heads whose trees are not stored (ADR 0069), up to 256 MiB as it counts them and about 1.25 times that in memory; then base objects, up to 256 MiB |
+| Repack's walk, then its base objects | while a repack runs | the walk: tree nodes of heads whose trees are not stored (ADR 0069), up to 86 MiB of their encoding (`leep_repack_walk_node_bytes`). That is not a bound on the memory: each node also takes a map entry, so it depends on their size. At the cap, about 125 MiB on a store of 68,000 lands, and 250 to 300 MiB if the nodes were only about 60 bytes each; then base objects, up to 256 MiB |
 | Request bodies (`leep_request_body_bytes_in_flight`) | `--max-inflight-bytes` | 1 GiB |
 | Pack and derived segment indexes | the repository's size | about 40 to 50 B per object or row |
-| Segment profiles (in `leep_derived_segment_state_bytes`) | the repository's size | 72 B per segmented search row (`content-v1`), about six a land of two files; the gauge also counts the live walk's table of files and tree nodes (its own row below) |
+| Segment profiles (in `leep_derived_segment_state_bytes`) | the repository's size | 8 B per segmented search row (`content-v1`), about six a land of two files, and 33 B per keyframe a segment's patches stand on, once a segment: about 30 B a row in all, and 9.7 rows a land, on the store a three-hour soak left. The gauge also counts the live walk's table of files and tree nodes (its own row below). With that table it was 39 MiB on that store of 68,000 lands, about 0.6 KB a land, and it grows with the store without a bound |
 | Rows a derived segment pass has listed | the rows not yet in a segment, or in one and not yet deleted | 85 to 165 B per key while a pass runs |
 | Merged derived segment indexes (`leep_derived_segment_merged_bytes`) | the repository's size | about 18 B per segmented row, on top of the segment indexes |
-| Live walk of a derived segment pass (ADR 0106) | the blobs and tree nodes the heads of the search retention window hold (`--search-retention`, 14 days); a land adds about one per directory above its files and one per file | 40 to 85 B each between passes (in `leep_derived_segment_state_bytes`, which counts at least 37 B each), up to about 300 B each while it walks (at most every 10 minutes): 93 MB at the peak after 60,000 lands of two files. While it walks also the decoded tree nodes of one batch, about 150 B an entry: up to 262,144 entries (40 MB) and one read of at most 64 nodes, which directories of tens of thousands of entries make hundreds of MB; for a head whose tree is not stored (a ref set straight at a changeset that never landed) also every node its changesets rewrote, for up to 64 such heads at once |
+| Live walk of a derived segment pass (ADR 0106) | the blobs and tree nodes the heads of the search retention window hold (`--search-retention`, 14 days); a land adds about one per directory above its files and one per file | about 37 B each between passes (in `leep_derived_segment_state_bytes`), up to about 300 B each while it walks (at most every 10 minutes): 93 MB at the peak after 60,000 lands of two files. While it walks also the decoded tree nodes of one batch, about 150 B an entry: up to 262,144 entries (40 MB) and one read of at most 64 nodes, which directories of tens of thousands of entries make hundreds of MB; for a head whose tree is not stored (a ref set straight at a changeset that never landed) also every node its changesets rewrote, for up to 64 such heads at once |
 | Directory filter expiry (ADR 0109; about once a day) | the directories no head of the search retention window holds whose filters are still stored, times the subdirectories of each that are such too | 32 to 64 B for each such pair and at least 128 B for each directory with such a subdirectory, and the decoded tree nodes of one read, at most 64: about 1 GB for 64 versions of a directory of 100,000 entries |
 | Freed memory malloc keeps | `--malloc-trim-bytes` paces the trim; not a bound | 64 MiB above what the last trim could not give back |
 
@@ -2674,7 +2677,8 @@ the caches at their defaults, landing about 30 a second:
 The indexes explain little of the last step: they grow by about 1.7 KB a
 land, some 50 MB there. In another run with heap profiles the repack's walk
 and base objects held 270 to 470 MiB most of the time from 76,000 lands on,
-at that rate of lands. The last step itself was not profiled, so the rest of
+at that rate of lands (measured while the walk still kept its nodes
+decoded). The last step itself was not profiled, so the rest of
 it is not explained.
 
 **So 2 GB is not enough for the defaults** once a store has tens of
@@ -3230,7 +3234,7 @@ head is a few reads instead of a walk and a diff per change since the last
 one. It reads the path-history index only where it is already derived,
 never derives, works at most 200 ms a pass, and takes a `blame` read
 permit for each pass with work (none free: it waits,
-`leep_warm_blame_shed_total`). It writes one `blame-v2` row per land per
+`leep_warm_blame_shed_total`). It writes one `blame-v3` row per land per
 tracked file the land wrote, about the size of the file. Set
 `--warm-blame-paths 0` to turn it off; blames then behave as before.
 
@@ -3634,7 +3638,7 @@ condemns, waits `--fence` and collects.
 
   Never deleted: ref log entries, signatures, reviews, mirror maps, and
   content-keyed index rows. `blame` rows of deleted changesets leak; each
-  collect prints an estimate, and `repair drop --kind blame-v2` clears them.
+  collect prints an estimate, and `repair drop --kind blame-v3` clears them.
 - **Tree nodes and contents** of deleted changesets are freed by blob GC.
   - `gc --full` frees all of them. It needs `--backups DIR` (it derives
     the fence from your sealed backups: three times the longest of the
@@ -4287,7 +4291,7 @@ leep-server repair rederive --kind skiplist               # also checks generati
 leep-server repair rederive --kind root_tree --ref main   # only the history of one ref
 leep-server repair rederive --kind all                    # every kind that can be recomputed
 leep-server repair rederive --kind history-tree-v4 --missing --jobs 16   # build an index after an import; resumable
-leep-server repair drop --kind blame-v2 blob-trigrams-v2  # delete rows; they derive again when asked for
+leep-server repair drop --kind blame-v3 blob-trigrams-v2  # delete rows; they derive again when asked for
 leep-server repair drop --kind history-tree-v4 --dry-run  # also removes history-node-v4; counts only
 leep-server repair rebased-origin --dry-run               # rebased-origin rows that do not decode; exit 1 if any
 ```
@@ -4355,7 +4359,7 @@ long history the first query derives the whole history. Warm them with
 drops `history-node-v4`, because only it refers to those rows. `drop` also
 accepts the retired `history-tree-v1`, `history-tree-v2` and `history-tree-v3`
 (with `history-node-v1`, `history-node-v2` and `history-node-v3`), the
-retired blame cache `blame`, the retired directory filters
+retired blame caches `blame` and `blame-v2`, the retired directory filters
 `tree-trigrams-v1`, which current servers no longer use, and the retired
 blob rows `blob-trigrams-v1`, which current servers read only for a blob
 without a `blob-trigrams-v2` row; see [Upgrading](#upgrading). Dropping
@@ -4369,7 +4373,7 @@ them), `review-by-changeset-complete-v1` (`index-reviews --undo` removes it), `r
 on it), `blob-claim-v1`, `blob-condemned-v1`, `blob-rescue-v1`, `blob-doom-v1`, `blob-doom-seen-v1`, `gc-mark-v1`,
 `gc-mark-segments-v1` (the GC fence and marks, ADR 0012, 0033, 0103), `derived-segments-v1` (ADR 0104; drop `skiplist` or `history-tree-v4` instead), `history-node-v4` (or `-v3`, `-v2`, `-v1`) and
 `tree-trigrams-keyframe-v2` on their own, and the ref log. The full table
-with reasons is in ADR 0025. `blame-v2` can be dropped but not rederived: its rows
+with reasons is in ADR 0025. `blame-v3` can be dropped but not rederived: its rows
 are keyed by a hash of (changeset, path) and cannot be listed.
 `review-by-changeset-v1` can be dropped too: its marker
 `review-by-changeset-complete-v1` goes first, lands then look every reviewer
