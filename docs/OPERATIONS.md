@@ -5005,7 +5005,14 @@ for a long time when hardening. CI runs it weekly for 30 minutes
 working. For load rather than endurance, `leep-swarm` drives thousands of
 simulated agents with think time, reads and hot files against servers you
 start yourself, and checks history for double lands at the end
-(PERFORMANCE.md, "Many-agent workload"). To see what agents are told about each
+(PERFORMANCE.md, "Many-agent workload"). For many clients changing the
+same line of one file, `leep-contend --clients 256 --hot 0.1` makes and
+lands changes in a loop against a server you start, redoes each change
+that conflicts on the head it lost to, and reports per kind of change the
+time to land, the clients with no land in the window and the server's
+batch figures, then checks that every landed change is on the ref once
+(ADR 0157; `--kind region` and `--kind mixed` for clean merges beside the
+line). To see what agents are told about each
 other's work before they land (sessions, notices, context packs), run the
 twenty-agent coordination demo, `scripts/demo-coordination.sh`
 ([DEMO-COORDINATION.md](DEMO-COORDINATION.md)).
