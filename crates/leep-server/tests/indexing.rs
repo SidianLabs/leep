@@ -23,6 +23,8 @@ use leep_derive::indexing::{
     Budgets, IndexGroup, IndexLeaseConfig, IndexLeases, IndexMode, IndexPolicy,
 };
 use leep_derive::Repo;
+use leep_server::read_limits::{ClassLimit, ReadConcurrency};
+use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
 use tower::ServiceExt;
 
 struct Fixture {
@@ -284,23 +286,13 @@ async fn search_rows(meta: &dyn MetaStore) -> usize {
     n
 }
 
-/// A search whose unindexed files exceed the budget is a 503 and stores
-/// nothing; within the budget it answers from rows computed in memory, and
-/// still stores nothing.
-#[tokio::test]
-async fn search_over_budget_is_503_and_no_search_stores_rows() {
-    let fx = fixture(3, 2).await;
-    let base = *fx.ids.last().unwrap();
+/// A child of `base` with 300 files that no search row covers.
+async fn wide_child(repo: &Repo, base: ChangesetId) -> ChangesetId {
     let mut changes = BTreeMap::new();
     for d in 0..30 {
         for f in 0..10 {
             let body = format!("needle {d} {f}\n");
-            let content = fx
-                .repo
-                .blobs()
-                .put(Bytes::from(body.clone()))
-                .await
-                .unwrap();
+            let content = repo.blobs().put(Bytes::from(body.clone())).await.unwrap();
             changes.insert(
                 RepoPath::new(format!("w/d{d}/f{f}")).unwrap(),
                 FileChange::Modify {
@@ -311,18 +303,25 @@ async fn search_over_budget_is_503_and_no_search_stores_rows() {
             );
         }
     }
-    let tip = fx
-        .repo
-        .create_changeset(Changeset {
-            parents: vec![base],
-            author: "dev0".into(),
-            timestamp: 9,
-            message: "wide".into(),
-            changes,
-            extra: BTreeMap::new(),
-        })
-        .await
-        .unwrap();
+    repo.create_changeset(Changeset {
+        parents: vec![base],
+        author: "dev0".into(),
+        timestamp: 9,
+        message: "wide".into(),
+        changes,
+        extra: BTreeMap::new(),
+    })
+    .await
+    .unwrap()
+}
+
+/// A search whose unindexed files exceed the budget is a 503 and stores
+/// nothing; within the budget it answers from rows computed in memory, and
+/// still stores nothing.
+#[tokio::test]
+async fn search_over_budget_is_503_and_no_search_stores_rows() {
+    let fx = fixture(3, 2).await;
+    let tip = wide_child(&fx.repo, *fx.ids.last().unwrap()).await;
     let meta = fx.repo.meta().clone();
     let before = search_rows(meta.as_ref()).await;
     let uri = format!("/v1/search/{tip}?q=needle%207%20");
@@ -345,4 +344,279 @@ async fn search_over_budget_is_503_and_no_search_stores_rows() {
     assert_eq!(v.matches.len(), 10);
     assert_eq!(scanned(&r), 300);
     assert_eq!(search_rows(meta.as_ref()).await, before);
+}
+
+/// One search at once, behind an index that lacks the rows of `tip` until
+/// [`Lagging::catch_up`], with a wait of `wait` for clients that send no
+/// header.
+struct Lagging {
+    app: Router,
+    repo: Repo,
+    metrics: PrometheusHandle,
+    /// Searched without a wait: its rows are stored.
+    ready: String,
+    /// Searched only after a wait.
+    behind: String,
+    tip: ChangesetId,
+}
+
+impl Lagging {
+    async fn new(metrics: PrometheusHandle, wait: Duration) -> Lagging {
+        Self::with(metrics, wait, 4, Duration::from_secs(120)).await
+    }
+
+    /// [`Lagging::new`] with `waiters` places to wait in and `timeout` for
+    /// each request.
+    async fn with(
+        metrics: PrometheusHandle,
+        wait: Duration,
+        waiters: usize,
+        timeout: Duration,
+    ) -> Lagging {
+        let fx = fixture(4, 2).await;
+        let base = *fx.ids.last().unwrap();
+        fx.repo.derive_search(base).await.unwrap();
+        let tip = wide_child(&fx.repo, base).await;
+        let leases = IndexLeases::new(fx.repo.meta().clone(), IndexLeaseConfig::new("query", ""));
+        let policy = IndexPolicy::new(IndexMode::Off, leases)
+            .with_budgets(Budgets {
+                search_files: 20,
+                // Less than the two changesets whose history is not indexed.
+                scan: 1,
+                ..Budgets::default()
+            })
+            .with_index_wait(wait, waiters)
+            .with_request_timeout(timeout);
+        let app = leep_server::router_with_read_limits(
+            fx.repo.clone().with_index_policy(Arc::new(policy)),
+            1 << 20,
+            leep_server::limits::BodyLimits::under(1 << 20),
+            timeout,
+            leep_server::reload::ConfigHandle::fixed(leep_server::reload::RuntimeConfig::fixed(
+                None, None, None, None, None,
+            )),
+            leep_server::ReadyOptions::default(),
+            ReadConcurrency {
+                search: ClassLimit::Permits(1),
+                ..ReadConcurrency::off()
+            },
+        );
+        Lagging {
+            app,
+            repo: fx.repo,
+            metrics,
+            ready: format!("/v1/search/{base}?q=needle"),
+            behind: format!("/v1/search/{tip}?q=needle%207%20"),
+            tip,
+        }
+    }
+
+    fn metric(&self, name: &str) -> f64 {
+        let text = self.metrics.render();
+        let line = |l: &&str| {
+            l.split(['{', ' ']).next() == Some(name)
+                && (!l.contains("class=") || l.contains("class=\"search\""))
+        };
+        text.lines()
+            .find(line)
+            .map_or(0.0, |l| l.rsplit(' ').next().unwrap().parse().unwrap())
+    }
+
+    /// Run `search` until it waits for the indexer.
+    async fn until_waiting<T>(&self, search: &mut (impl std::future::Future<Output = T> + Unpin)) {
+        let started = std::time::Instant::now();
+        while self.metric("leep_query_index_waiters") < 1.0 {
+            let r = tokio::time::timeout(Duration::from_millis(5), &mut *search).await;
+            assert!(r.is_err(), "answered without a wait");
+            assert!(started.elapsed() < Duration::from_secs(60), "never waited");
+        }
+    }
+
+    async fn catch_up(&self) {
+        self.repo.derive_search(self.tip).await.unwrap();
+    }
+
+    /// A search whose answer is not read yet, which holds the one permit.
+    async fn hold(&self) -> axum::response::Response {
+        let r = self.unread(&self.ready, Some("retry")).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        r
+    }
+
+    /// An answer with its body not read yet.
+    async fn unread(&self, uri: &str, freshness: Option<&str>) -> axum::response::Response {
+        let mut req = Request::builder().uri(uri);
+        if let Some(f) = freshness {
+            req = req.header(INDEXING_HEADER, f);
+        }
+        let req = req.body(Body::empty()).unwrap();
+        self.app.clone().oneshot(req).await.unwrap()
+    }
+}
+
+/// Run `test` on one thread with a recorder of its own.
+fn measured<F: std::future::Future<Output = ()>>(test: impl FnOnce(PrometheusHandle) -> F) {
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    metrics::with_local_recorder(&recorder, || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(test(handle))
+    });
+}
+
+fn assert_class_full(r: &Reply) {
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(r.headers[REFUSED_HEADER], REFUSED_READ_CLASS);
+    let secs: u64 = r.headers["retry-after"].to_str().unwrap().parse().unwrap();
+    assert!((1..=10).contains(&secs), "Retry-After {secs}");
+    let e: ErrorResponse = json(r);
+    assert_eq!(e.code.as_deref(), Some("unavailable"));
+}
+
+/// A search without the header waits for the indexer without its permit:
+/// others are answered meanwhile, and it is answered once the index is
+/// there.
+#[test]
+fn a_search_that_waits_for_the_index_leaves_its_place_to_others() {
+    measured(|m| async move {
+        let l = Lagging::new(m, Duration::from_secs(60)).await;
+        let mut old = Box::pin(get(&l.app, &l.behind, None));
+        l.until_waiting(&mut old).await;
+        assert_eq!(l.metric("leep_read_class_in_flight"), 0.0);
+        for freshness in [Some("retry"), Some("stale-ok"), None] {
+            let r = get(&l.app, &l.ready, freshness).await;
+            assert_eq!(r.status, StatusCode::OK, "{freshness:?}");
+        }
+        // The class still bounds the others.
+        let held = l.hold().await;
+        assert_eq!(l.metric("leep_read_class_in_flight"), 1.0);
+        assert_class_full(&get(&l.app, &l.ready, Some("retry")).await);
+        drop(held);
+
+        l.catch_up().await;
+        let r = old.await;
+        assert_eq!(r.status, StatusCode::OK);
+        assert_eq!(json::<SearchResponse>(&r).matches.len(), 10);
+        assert_eq!(l.metric("leep_read_class_in_flight"), 0.0);
+        assert_eq!(l.metric("leep_read_class_shed_total"), 1.0);
+        drop(l.hold().await);
+    });
+}
+
+/// After its wait a search has a permit again before it goes on: the next
+/// one that frees, ahead of a new search.
+#[test]
+fn a_search_takes_the_next_place_that_frees_after_its_wait() {
+    measured(|m| async move {
+        let l = Lagging::new(m, Duration::from_secs(60)).await;
+        let mut old = Box::pin(get(&l.app, &l.behind, None));
+        l.until_waiting(&mut old).await;
+        let held = l.hold().await;
+        l.catch_up().await;
+        // Its wait looks at the index once a second, then ends.
+        let more = tokio::time::timeout(Duration::from_secs(3), &mut old).await;
+        assert!(more.is_err(), "it went on without a permit");
+        drop(held);
+        assert_class_full(&get(&l.app, &l.ready, Some("retry")).await);
+        assert_eq!(old.await.status, StatusCode::OK);
+        assert_eq!(l.metric("leep_read_class_in_flight"), 0.0);
+        drop(l.hold().await);
+    });
+}
+
+/// The permit it took after its wait is held until its answer is sent, like
+/// any other search's.
+#[test]
+fn a_search_holds_its_place_after_its_wait() {
+    measured(|m| async move {
+        let l = Lagging::new(m, Duration::from_secs(60)).await;
+        let mut old = Box::pin(l.unread(&l.behind, None));
+        l.until_waiting(&mut old).await;
+        l.catch_up().await;
+        let answer = old.await;
+        assert_eq!(answer.status(), StatusCode::OK);
+        assert_eq!(l.metric("leep_read_class_in_flight"), 1.0);
+        assert_class_full(&get(&l.app, &l.ready, Some("retry")).await);
+        drop(answer);
+        assert_eq!(l.metric("leep_read_class_in_flight"), 0.0);
+        drop(l.hold().await);
+    });
+}
+
+/// A search that queues for its permit keeps its place among
+/// `--index-waiters`, so no more than that many queue: the class refuses
+/// the next search, and a log finds no place to wait in.
+#[test]
+fn searches_that_queue_for_a_place_count_as_index_waiters() {
+    measured(|m| async move {
+        let l = Lagging::with(m, Duration::from_secs(60), 1, Duration::from_secs(120)).await;
+        let mut old = Box::pin(get(&l.app, &l.behind, None));
+        l.until_waiting(&mut old).await;
+        let held = l.hold().await;
+        l.catch_up().await;
+        let more = tokio::time::timeout(Duration::from_secs(3), &mut old).await;
+        assert!(more.is_err(), "it went on without a permit");
+        assert_eq!(l.metric("leep_query_index_waiters"), 1.0);
+        assert_class_full(&get(&l.app, &l.behind, None).await);
+        assert_eq!(l.metric("leep_query_index_wait_refused_total"), 0.0);
+        let log = format!("/v1/log/{}?path=g", l.tip);
+        assert_eq!(get(&l.app, &log, None).await.status, StatusCode::OK);
+        assert_eq!(l.metric("leep_query_index_wait_refused_total"), 1.0);
+        drop(held);
+        assert_eq!(old.await.status, StatusCode::OK);
+        assert_eq!(l.metric("leep_query_index_waiters"), 0.0);
+    });
+}
+
+/// It queues no longer than its request may take: it is refused with a
+/// `Retry-After` before the request times out.
+#[test]
+fn a_search_stops_queueing_before_its_request_times_out() {
+    measured(|m| async move {
+        let l = Lagging::with(m, Duration::from_secs(60), 4, Duration::from_secs(5)).await;
+        let mut old = Box::pin(get(&l.app, &l.behind, None));
+        l.until_waiting(&mut old).await;
+        let held = l.hold().await;
+        l.catch_up().await;
+        assert_class_full(&old.await);
+        drop(held);
+    });
+}
+
+/// Without a permit within `--index-wait` again it is refused as by a full
+/// class, and holds nothing.
+#[test]
+fn a_search_without_a_place_after_its_wait_is_refused() {
+    measured(|m| async move {
+        let l = Lagging::new(m, Duration::from_secs(2)).await;
+        let mut old = Box::pin(get(&l.app, &l.behind, None));
+        l.until_waiting(&mut old).await;
+        let held = l.hold().await;
+        assert_class_full(&old.await);
+        assert_eq!(l.metric("leep_read_class_in_flight"), 1.0);
+        assert_eq!(l.metric("leep_query_index_waiters"), 0.0);
+        drop(held);
+        drop(l.hold().await);
+        assert_eq!(l.metric("leep_read_class_in_flight"), 0.0);
+    });
+}
+
+/// A client that goes away during the wait holds no permit, so none is
+/// given back for it: the class admits one search after it, not two.
+#[test]
+fn a_search_cancelled_in_its_wait_gives_back_no_place_twice() {
+    measured(|m| async move {
+        let l = Lagging::new(m, Duration::from_secs(60)).await;
+        let mut old = Box::pin(get(&l.app, &l.behind, None));
+        l.until_waiting(&mut old).await;
+        drop(old);
+        assert_eq!(l.metric("leep_query_index_waiters"), 0.0);
+        assert_eq!(l.metric("leep_read_class_in_flight"), 0.0);
+        let held = l.hold().await;
+        assert_class_full(&get(&l.app, &l.ready, Some("retry")).await);
+        drop(held);
+    });
 }

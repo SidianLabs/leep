@@ -61,6 +61,20 @@ impl Freshness {
     }
 }
 
+/// A search's place among those the server runs at once (its read-class
+/// permit, ADR 0060). A search without a `Leep-Indexing` header gives it to
+/// others while it waits for the indexer: the wait takes none of the cores
+/// the places share out, and searches that could answer at once would be
+/// refused meanwhile.
+#[async_trait::async_trait]
+pub trait SearchPlace: Send + Sync {
+    /// Give the place up until [`SearchPlace::take_back`].
+    fn lend(&self);
+    /// Have a place again before the search goes on, waiting for one to
+    /// free until `until`; without one by then, the refusal to answer with.
+    async fn take_back(&self, until: Instant) -> Result<()>;
+}
+
 /// The un-indexed part of one bounded query, carried by the handle it runs
 /// on ([`Repo::bounded`]).
 #[derive(Default)]
@@ -518,7 +532,9 @@ impl Repo {
 
     /// Decide how a query at `at` proceeds (see the module docs). `stale`
     /// is the changeset to fall back to under `stale-ok` (`None` when the
-    /// answer cannot move, as for a later page), found lazily.
+    /// answer cannot move, as for a later page), found lazily. `place` is
+    /// what the query gives up while it waits for the indexer.
+    #[allow(clippy::too_many_arguments)]
     async fn plan(
         &self,
         route: Route,
@@ -527,6 +543,7 @@ impl Repo {
         need: Need,
         stale_allowed: bool,
         started: Instant,
+        place: Option<&dyn SearchPlace>,
     ) -> Result<Plan> {
         let Some((policy, lease)) = self.bounding(route).await else {
             return Ok(Plan::Inline);
@@ -557,7 +574,10 @@ impl Repo {
             }
             Freshness::StaleOk => {}
             Freshness::Legacy => {
-                if let Some(b) = self.wait_for_index(&policy, group, &need, started).await? {
+                if let Some(b) = self
+                    .wait_for_index(&policy, group, &need, started, place)
+                    .await?
+                {
                     return Ok(Plan::At {
                         at,
                         bounded: Arc::new(b),
@@ -586,13 +606,16 @@ impl Repo {
 
     /// Wait for the indexer, re-checking once a second, for at most
     /// `--index-wait` and the request's remaining time less a second, if a
-    /// waiter's place is free.
+    /// waiter's place is free. `place` is lent out meanwhile and taken back
+    /// before this returns, for at most `--index-wait` again; the waiter's
+    /// place is kept until then, so `--index-waiters` bounds these too.
     async fn wait_for_index(
         &self,
         policy: &IndexPolicy,
         group: IndexGroup,
         need: &Need,
         started: Instant,
+        place: Option<&dyn SearchPlace>,
     ) -> Result<Option<Bounded>> {
         let mut limit = policy.index_wait;
         if !policy.request_timeout.is_zero() {
@@ -610,6 +633,9 @@ impl Repo {
             return Ok(None);
         };
         let _waiting = Waiting::new();
+        if let Some(p) = place {
+            p.lend();
+        }
         let waited = Instant::now();
         let deadline = waited + limit;
         let mut found = None;
@@ -653,6 +679,16 @@ impl Repo {
             }
         }
         metrics::histogram!("leep_query_index_wait_seconds").record(waited.elapsed().as_secs_f64());
+        if let Some(p) = place {
+            let mut until = Instant::now() + policy.index_wait;
+            if !policy.request_timeout.is_zero() {
+                let end = policy
+                    .request_timeout
+                    .saturating_sub(Duration::from_secs(1));
+                until = until.min(started + end);
+            }
+            p.take_back(until).await?;
+        }
         Ok(found)
     }
 
@@ -1066,6 +1102,7 @@ impl Repo {
                 Need::Reachable(starts),
                 after.is_none(),
                 started,
+                None,
             )
             .await?;
         let (answer_at, page, scanned) = match plan {
@@ -1125,6 +1162,7 @@ impl Repo {
                 Need::Reachable(vec![id]),
                 true,
                 started,
+                None,
             )
             .await?
         {
@@ -1173,7 +1211,7 @@ impl Repo {
         let started = Instant::now();
         let route = Route::Blame;
         match self
-            .plan(route, freshness, id, Need::Chain(id), true, started)
+            .plan(route, freshness, id, Need::Chain(id), true, started, None)
             .await?
         {
             Plan::Inline => Ok(Answered::fresh(self.blame_held(id, path, hold).await?)),
@@ -1208,7 +1246,7 @@ impl Repo {
         let started = Instant::now();
         let route = Route::Blame;
         match self
-            .plan(route, freshness, id, Need::Chain(id), false, started)
+            .plan(route, freshness, id, Need::Chain(id), false, started, None)
             .await?
         {
             Plan::Inline => Ok(Answered::fresh(self.line_log(id, q).await?)),
@@ -1237,6 +1275,20 @@ impl Repo {
         after: Option<&str>,
         freshness: Freshness,
     ) -> Result<Answered<SearchResponse>> {
+        self.search_page_indexed_placed(rev, q, after, freshness, None)
+            .await
+    }
+
+    /// [`Repo::search_page_indexed`] of a search that holds `place`, and
+    /// gives it to others while it waits for the indexer.
+    pub async fn search_page_indexed_placed(
+        &self,
+        rev: &str,
+        q: &SearchQuery,
+        after: Option<&str>,
+        freshness: Freshness,
+        place: Option<&dyn SearchPlace>,
+    ) -> Result<Answered<SearchResponse>> {
         let started = Instant::now();
         let route = Route::Search;
         let (id, pos) = self.search_resume(rev, q, after).await?;
@@ -1252,7 +1304,7 @@ impl Repo {
             path,
         };
         match self
-            .plan(route, freshness, id, need, after.is_none(), started)
+            .plan(route, freshness, id, need, after.is_none(), started, place)
             .await?
         {
             Plan::Inline => Ok(Answered::fresh(

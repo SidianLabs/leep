@@ -80,7 +80,9 @@ Nothing bounded either route but `--request-timeout`.
   or path log that waits for the indexer
   (`--index-wait`) holds its permit while it waits, so a lagging index
   shows as shedding in these classes; that is intended, since the waiting
-  request is also holding a task and soon a connection.
+  request is also holding a task and soon a connection. A search no longer
+  does (ADR 0060, amendment of 2026-12-29): its class has half as many
+  permits as cores, so one or two such searches refused every other one.
 - **Immediate shed, no wait queue.** A short bounded queue (say up to N
   waiters for 250 ms) was considered. In the run above the mean blame was
   10 s. Even if the limit brings admitted blames down to 1 s, two permits

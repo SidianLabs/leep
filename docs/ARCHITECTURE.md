@@ -2392,7 +2392,9 @@ also share a bound on their metadata reads (`Repo::with_search_pool_permits`,
 takes a permit inside the call, under the open-ahead permit it may hold, so
 the two semaphores never wait on each other, and searches hold at most half
 of the pool. A search gives its permit back while it waits for another
-derivation of the same tree, so waiters do not starve other searches. The `land_check` class (`POST /v1/land/check`) is on by default with
+derivation of the same tree, so waiters do not starve other searches, and a
+search without a `Leep-Indexing` header gives its class permit back while it
+waits for the indexer (`SearchPlace`). The `land_check` class (`POST /v1/land/check`) is on by default with
 half the cores. Still proposed: the `diff_large` class, which the flag
 parses and accepts only as `off`.
 
