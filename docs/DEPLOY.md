@@ -109,6 +109,10 @@ docker compose -f deploy/docker-compose.yml down       # keep data
 docker compose -f deploy/docker-compose.yml down -v    # delete data
 ```
 
+Both services have `restart: unless-stopped`: after a reboot of the host or
+a restart of Docker they come back, the server trying again until Postgres
+answers. One you stopped yourself stays stopped.
+
 The database password in that file is a dev-only placeholder. Change it, and
 move it out of the file (for example into an `.env` file or your secret
 manager), before any shared use.

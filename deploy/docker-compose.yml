@@ -24,6 +24,8 @@ services:
       interval: 5s
       timeout: 5s
       retries: 20
+    # As leep-server's: after a reboot the server alone cannot work.
+    restart: unless-stopped
 
   leep-server:
     build:
