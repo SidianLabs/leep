@@ -765,3 +765,156 @@ async fn pipelined_lands_match_landing_in_turn() {
 async fn extra(r: &Repo, parent: ChangesetId, path: &str) -> ChangesetId {
     make(r, &[parent], &[(path.into(), Some("x\n".into()))], path).await
 }
+
+/// The batch order of ADR 0157: o lands; then, while a's batch waits for
+/// its ref read, s (based before o, on o's path: it needs a merge) and f
+/// (based on o, elsewhere: it needs none) queue in that order. The next
+/// batch replays f first, and every answer, the ref log and the head are
+/// those of landing a, f and s one after another.
+fn ordered() -> Vec<Spec> {
+    use Parent::*;
+    vec![
+        spec(&[Base], &[("o", Some("o\n"))], "o"),
+        spec(&[Script(0)], &[("a", Some("a\n"))], "a"),
+        spec(&[Base], &[("o", Some("stale\n"))], "s"),
+        spec(&[Script(0)], &[("f", Some("f\n"))], "f"),
+        spec(&[Script(0)], &[("x", Some("x\n"))], "x"),
+    ]
+}
+
+/// Land o, then hold the ref's reads and queue a, s and f behind them: a's
+/// batch waits for its read, and the leader for that batch, so s and f are
+/// both waiting when the next batch is taken.
+async fn queue_behind_a(r: &Repo, meta: &Hold, ids: &[ChangesetId]) -> [Pending; 3] {
+    r.land(ids[0], "main").await.unwrap();
+    wait_for(|| r.land_queues.idle("main")).await;
+    meta.reads.send_replace(false);
+    let ta = land(r, ids[1]);
+    wait_for(|| meta.waiting_reads.load(Ordering::SeqCst) == 1).await;
+    let ts = land(r, ids[2]);
+    wait_for(|| r.land_queues.pending("main") == 1).await;
+    let tf = land(r, ids[3]);
+    wait_for(|| r.land_queues.pending("main") == 2).await;
+    [ta, ts, tf]
+}
+
+fn last_batch(r: &Repo) -> Vec<ChangesetId> {
+    r.land_queues
+        .batches
+        .lock()
+        .unwrap()
+        .last()
+        .unwrap()
+        .clone()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_batch_takes_lands_needing_no_merge_first() {
+    let (r, meta, _) = held_repo();
+    let (_, ids) = build(&r, &ordered()).await;
+    let [ta, ts, tf] = queue_behind_a(&r, &meta, &ids).await;
+    meta.reads.send_replace(true);
+    let a = ta.await.unwrap();
+    let s = ts.await.unwrap();
+    let f = tf.await.unwrap();
+    assert_eq!(last_batch(&r), vec![ids[3], ids[2]], "f replays before s");
+    let (want, want_log, want_head) = sequential(
+        &ordered(),
+        &[(0, None), (1, None), (3, None), (2, None)],
+        false,
+    )
+    .await;
+    assert_eq!(vec![outcome(&a), outcome(&f), outcome(&s)], want[1..]);
+    assert!(matches!(s, Ok(LandResponse::Conflicts { .. })), "{s:?}");
+    let log = r.meta().ref_log(Some("main"), None, 100).await.unwrap();
+    assert_eq!(log_steps(&log), want_log);
+    assert_eq!(r.meta().get_ref("main").await.unwrap(), want_head);
+    crate::land_batch_tests::assert_stored_pub(&r, want_head.unwrap()).await;
+}
+
+/// The reordered batch replays behind a's commit, which loses its swap to
+/// another server's x: its speculation is dropped and done again from the
+/// ref, in the same order, and each land lands once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reordered_batch_whose_speculation_fails_is_redone() {
+    let (r, meta, _) = held_repo();
+    let (_, ids) = build(&r, &ordered()).await;
+    let [ta, ts, tf] = queue_behind_a(&r, &meta, &ids).await;
+    meta.swaps.send_replace(false);
+    meta.reads.send_replace(true);
+    wait_for(|| meta.waiting_swaps.load(Ordering::SeqCst) == 1).await;
+    wait_for(|| batches(&r) == 3).await;
+    assert_eq!(last_batch(&r), vec![ids[3], ids[2]], "f replays before s");
+    *meta.intruder.lock().unwrap() = Some((Some(ids[0]), ids[4]));
+    meta.swaps.send_replace(true);
+    let a = ta.await.unwrap();
+    let s = ts.await.unwrap();
+    let f = tf.await.unwrap();
+    assert_eq!(speculated(&r), vec![(vec![ids[3], ids[2]], false)]);
+    // As if x landed after o, then a, f and s in turn.
+    let oracle = plain_repo();
+    let (_, oids) = build(&oracle, &ordered()).await;
+    oracle.land(oids[0], "main").await.unwrap();
+    oracle
+        .meta()
+        .cas_ref_logged(
+            "main",
+            Some(oids[0]),
+            Some(oids[4]),
+            &RefUpdateContext::new("cas").message("another server"),
+        )
+        .await
+        .unwrap();
+    let oa = oracle.land(oids[1], "main").await.unwrap();
+    let (a, f, s) = (a.unwrap(), f, s);
+    assert_eq!(landed(&a), landed(&oa));
+    assert_eq!(attempts(&a), 2, "a redone on x");
+    let mut want = Vec::new();
+    for i in [3, 2] {
+        want.push(outcome(&oracle.land(oids[i], "main").await));
+    }
+    assert_eq!(vec![outcome(&f), outcome(&s)], want, "f and s as in turn");
+    let log = r.meta().ref_log(Some("main"), None, 100).await.unwrap();
+    let want_log = oracle
+        .meta()
+        .ref_log(Some("main"), None, 100)
+        .await
+        .unwrap();
+    assert_eq!(log_steps(&log), log_steps(&want_log));
+    let head = r.meta().get_ref("main").await.unwrap().unwrap();
+    crate::land_batch_tests::assert_stored_pub(&r, head).await;
+}
+
+/// A restart forgets the write map: a new server on the same stores takes
+/// lands in arrival order until its own batches have shown it the ref's
+/// writes, and its answers are those of landing in the order it replayed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn after_a_restart_the_order_starts_from_what_the_new_server_saw() {
+    let (r, meta, blobs) = held_repo();
+    let (_, ids) = build(&r, &ordered()).await;
+    r.land(ids[0], "main").await.unwrap();
+    wait_for(|| r.land_queues.idle("main")).await;
+    drop(r);
+    let r = Repo::new(blobs.clone(), meta.clone());
+    let hint = crate::land_order::Hint::of(&r.get_changeset(ids[3]).await.unwrap()).unwrap();
+    assert!(
+        !r.land_queues.judged_clear("main", &hint),
+        "a cold map judges nothing"
+    );
+    let [ta, ts, tf] = queue_behind_a(&r, &meta, &ids).await;
+    meta.reads.send_replace(true);
+    let a = ta.await.unwrap();
+    let s = ts.await.unwrap();
+    let f = tf.await.unwrap();
+    // a's replay showed the new server o and a: f goes first.
+    assert_eq!(last_batch(&r), vec![ids[3], ids[2]]);
+    let (want, want_log, _) = sequential(
+        &ordered(),
+        &[(0, None), (1, None), (3, None), (2, None)],
+        false,
+    )
+    .await;
+    assert_eq!(vec![outcome(&a), outcome(&f), outcome(&s)], want[1..]);
+    let log = r.meta().ref_log(Some("main"), None, 100).await.unwrap();
+    assert_eq!(log_steps(&log), want_log);
+}

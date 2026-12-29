@@ -943,7 +943,8 @@ with the batch's writes staged in memory ([ADR 0043](adr/0043-staged-land-batche
 ```
 land(cs):  check name/tag/cs; enqueue on queue(target); start a leader if none; await answer
 
-leader(target):  while queue not empty: land_batch(take ≤64 queued (--land-max-batch), in arrival order)
+leader(target):  while queue not empty: land_batch(take ≤64 queued (--land-max-batch), those needing
+                 no merge first, a land needing one passed over at most twice, ADR 0157)
   pipelined (ADR 0072, --land-pipeline): when a batch starts storing, take the next;
     its first attempt replays onto the head that commit will leave, over its staging,
     answers and stores nothing, then: commit applied whole → go on from that head;
@@ -1009,6 +1010,16 @@ and a landed-copy scan as long as the number of agents ahead of it; a batch
 pays the read and commit once and its scans share the rows they read, and
 where the head's line has no merge the lands of a batch share one window on
 it instead of walking it each (`land_window.rs`, ADR 0152).
+A batch takes the waiting lands that need no merge first
+([ADR 0157](adr/0157-lands-needing-no-merge-go-first.md)). These are the
+lands whose base is a changeset the leader's write map holds and whose paths
+the ref has not written since. Under contention on one line, a redo made on
+the newest head then lands in the next batch, instead of waiting behind the
+stale lands of every other client and losing again. Changes elsewhere stop
+waiting behind those merges too. The order is only a hint; the replay decides
+each answer as before. A land that needs a merge is passed over at most twice,
+and lands that repeat a waiting land or that a waiting land builds on keep
+their place.
 Batches overlap ([ADR 0072](adr/0072-pipelined-land-batches.md)): while
 one batch stores its writes and swaps the ref (a pack fsync and a
 Postgres transaction, about half of a batch's time under load), the leader

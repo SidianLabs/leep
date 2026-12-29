@@ -362,6 +362,13 @@ impl LandQueues {
         }
     }
 
+    /// Whether the batch order would take a land of `hint` as needing no
+    /// merge now.
+    #[cfg(test)]
+    pub(crate) fn judged_clear(&self, target_ref: &str, hint: &crate::land_order::Hint) -> bool {
+        hint.clear(&lock(&self.queue(target_ref)).writes)
+    }
+
     /// Lands waiting for a batch on `target_ref`.
     #[cfg(test)]
     pub(crate) fn pending(&self, target_ref: &str) -> usize {
@@ -719,6 +726,10 @@ struct Queued {
     /// Queued because this server holds the ref's land lease (ADR 0056):
     /// handed back to be routed again if the lease is lost.
     led: bool,
+    /// What the batch order (ADR 0157) reads of its changeset.
+    hint: Option<crate::land_order::Hint>,
+    /// Batches that took a land needing no merge that arrived after it.
+    passed: u32,
 }
 
 struct Answer {
@@ -1015,27 +1026,64 @@ struct Ahead {
     done: oneshot::Receiver<()>,
 }
 
-/// Take the next job from `q`: a rebase, or up to a batch of lands.
+/// Take the next job from `q`: a rebase, or up to a batch of lands, in the
+/// order of ADR 0157 ([`crate::land_order::choose`]). Lands never move past
+/// a rebase.
 fn take_next(q: &mut RefQueue) -> Option<Next> {
-    match q.pending.pop_front()? {
-        Job::RebaseOnto(r) => Some(Next::RebaseOnto(Box::new(r))),
-        Job::Land(first) => {
-            let mut batch = vec![first];
-            let cap = q.batch_cap();
-            while batch.len() < cap {
-                match q.pending.pop_front() {
-                    Some(Job::Land(l)) => batch.push(l),
-                    Some(other) => {
-                        q.pending.push_front(other);
-                        break;
-                    }
-                    None => break,
-                }
+    use crate::land_order::{choose, pinned, Facts, ORDER_SCAN};
+    if matches!(q.pending.front()?, Job::RebaseOnto(_)) {
+        let Some(Job::RebaseOnto(r)) = q.pending.pop_front() else {
+            unreachable!("the front was a rebase")
+        };
+        return Some(Next::RebaseOnto(Box::new(r)));
+    }
+    let mut run: Vec<Queued> = Vec::new();
+    while run.len() < ORDER_SCAN {
+        match q.pending.pop_front() {
+            Some(Job::Land(l)) => run.push(l),
+            Some(other) => {
+                q.pending.push_front(other);
+                break;
             }
-            q.left += batch.len() as u64;
-            Some(Next::Lands(batch))
+            None => break,
         }
     }
+    let pins = pinned(run.iter().map(|l| {
+        let id = l.ctx.land.as_ref().map(|k| &k.id);
+        (l.cs, id, l.hint.as_ref().map(|h| h.parent()))
+    }));
+    let facts: Vec<Facts> = run
+        .iter()
+        .zip(pins)
+        .map(|(l, pin)| Facts {
+            clear: !pin && l.hint.as_ref().is_some_and(|h| h.clear(&q.writes)),
+            passed: l.passed,
+        })
+        .collect();
+    let (taken, passed) = choose(&facts, q.batch_cap());
+    // Lands taken while one that arrived before them waits on.
+    let mut chosen = vec![false; facts.len()];
+    for &i in &taken {
+        chosen[i] = true;
+    }
+    if let Some(first_left) = chosen.iter().position(|c| !c) {
+        let ahead = taken.iter().filter(|&&i| i > first_left).count() as u64;
+        if ahead > 0 {
+            metrics::counter!("leep_land_taken_ahead_total").increment(ahead);
+        }
+    }
+    let mut slots: Vec<Option<Queued>> = run.into_iter().map(Some).collect();
+    for i in passed {
+        if let Some(l) = slots[i].as_mut() {
+            l.passed += 1;
+        }
+    }
+    let batch: Vec<Queued> = taken.iter().filter_map(|&i| slots[i].take()).collect();
+    for l in slots.into_iter().rev().flatten() {
+        q.pending.push_front(Job::Land(l));
+    }
+    q.left += batch.len() as u64;
+    Some(Next::Lands(batch))
 }
 
 /// Note a job's end: it leaves the queue's count, and its time since it
@@ -1398,8 +1446,12 @@ impl Repo {
                 return Ok(Some(Ok(answer)));
             }
         };
-        match self.get_changeset(cs).await {
-            Ok(c) => stats.facts.session = Some(crate::sessions::session_named(c)),
+        let hint = match self.get_changeset(cs).await {
+            Ok(c) => {
+                let hint = crate::land_order::Hint::of(&c);
+                stats.facts.session = Some(crate::sessions::session_named(c));
+                hint
+            }
             // A keyed retry whose original was garbage collected (ADR 0059
             // section 5): its record answers it. Present changesets, the
             // usual case, read nothing more.
@@ -1413,7 +1465,7 @@ impl Repo {
                 }
             }
             Err(e) => return Err(e),
-        }
+        };
         let (reply, answer) = oneshot::channel();
         let start_leader = admitted.enqueue(Queued {
             repo: self.clone(),
@@ -1423,6 +1475,8 @@ impl Repo {
             queued: Instant::now(),
             reply,
             led,
+            hint,
+            passed: 0,
         });
         if start_leader {
             // In the land lane (ADR 0067): request handlers holding every shared

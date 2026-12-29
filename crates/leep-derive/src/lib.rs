@@ -47,6 +47,7 @@ mod land_check;
 pub mod land_coord;
 mod land_damaged_origin;
 mod land_fast;
+mod land_order;
 mod land_parent_scan;
 pub mod land_priority;
 mod land_split;
@@ -144,6 +145,8 @@ mod land_coord_tests;
 mod land_damaged_origin_tests;
 #[cfg(test)]
 mod land_fast_tests;
+#[cfg(test)]
+mod land_order_tests;
 #[cfg(test)]
 mod land_pipeline_tests;
 #[cfg(test)]
