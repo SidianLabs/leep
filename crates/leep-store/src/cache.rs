@@ -690,6 +690,9 @@ mod tests {
             let out = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([NAME, "--exact", "--nocapture", "--test-threads=1"])
                 .env("LEEP_CACHE_COST_CHILD", "1")
+                // mallinfo2 counts the freed chunks glibc's per-thread
+                // cache keeps as in use; without it, it counts what is held.
+                .env("GLIBC_TUNABLES", "glibc.malloc.tcache_count=0")
                 .output()
                 .unwrap();
             let text = String::from_utf8_lossy(&out.stdout).into_owned()

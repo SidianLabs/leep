@@ -18,6 +18,7 @@ pub mod cpu_step;
 pub mod error;
 pub mod fsync;
 pub mod hash;
+pub mod heap_size;
 #[cfg(feature = "clap")]
 pub mod help_env;
 pub mod intern;

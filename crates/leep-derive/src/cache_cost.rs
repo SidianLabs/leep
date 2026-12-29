@@ -18,46 +18,7 @@ use leep_core::{Changeset, FileChange, RepoPath, TreeEntry, TreeNode};
 
 use crate::derived::{HistoryEntry, HistoryNode, NodeRef, SplitChange, StoredHistoryNode};
 
-/// What malloc takes for `n` bytes: an 8-byte header, rounded up to 16,
-/// and never less than 32.
-pub(crate) const fn heap(n: usize) -> usize {
-    if n == 0 {
-        0
-    } else {
-        let c = (n + 8 + 15) & !15;
-        if c < 32 {
-            32
-        } else {
-            c
-        }
-    }
-}
-
-/// [`heap`] of a vector's buffer of `len` elements of `T`.
-pub(crate) const fn heap_of<T>(len: usize) -> usize {
-    heap(len * size_of::<T>())
-}
-
-/// The nodes of a `BTreeMap<K, V>` of `len` entries, without what keys and
-/// values own. A node has room for 11 entries; maps decoded in key order
-/// leave them about 8 full (measured on tree and history nodes), and the
-/// internal nodes above add 12 child pointers each.
-pub(crate) const fn btree_nodes<K, V>(len: usize) -> usize {
-    const FILL: usize = 8;
-    if len == 0 {
-        return 0;
-    }
-    let leaf = heap(16 + 11 * (size_of::<K>() + size_of::<V>()));
-    let internal = heap(16 + 11 * (size_of::<K>() + size_of::<V>()) + 12 * 8);
-    let leaves = if len <= 11 { 1 } else { len.div_ceil(FILL) };
-    let mut level = leaves;
-    let mut internals = 0;
-    while level > 1 {
-        level = level.div_ceil(FILL + 1);
-        internals += level;
-    }
-    leaves * leaf + internals * internal
-}
+pub(crate) use leep_core::heap_size::{btree_nodes, heap, heap_of};
 
 /// A `SizedCache` entry's share of its map: the 48-byte slot (key, `Arc`,
 /// charge) at the map's load, which runs from 7/16 to 7/8 as it grows, and

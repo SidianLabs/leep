@@ -225,7 +225,9 @@ no entry, so a later clone tries it again. Blobs under the 128-byte minimum get 
   wait for work in flight.
 - An entry is charged its frame plus 160 bytes for its key and slots, so
   many stays-raw entries are bounded too. A frame over an eighth of the
-  cache is not kept.
+  cache is not kept. (Since changed: that undercounted by about 15%, so
+  the cache now counts each frame as malloc allocates it, the map's whole
+  table, which removals do not shrink, and the order's nodes.)
 - Least recently used entries go first, but an entry used in the last 5
   minutes is never pushed out. A new entry that finds no room is not kept.
   With a plain LRU, a tree that packs to more than the cache is read in the

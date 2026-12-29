@@ -29,6 +29,7 @@ use leep_core::coord::{
     ancestors, parent_dir, paths_overlap, NearQuery, NoticeLevel, PathKind, Session, SessionFilter,
     SessionOrigin, SessionState,
 };
+use leep_core::heap_size::{btree_nodes, hash_table, heap, heap_of};
 use leep_core::store::unix_now;
 use leep_core::{Changeset, ChangesetId, Error, RepoPath, Result};
 
@@ -377,6 +378,63 @@ struct SeenSessions {
     by_id: HashMap<u64, Vec<Seen>>,
     /// When it was last purged of expired entries.
     purged: i64,
+    /// What it held after that purge.
+    bytes: usize,
+}
+
+fn string_heap(s: &String) -> usize {
+    heap(s.capacity())
+}
+
+fn option_heap(s: &Option<String>) -> usize {
+    s.as_ref().map_or(0, string_heap)
+}
+
+fn strings_heap(v: &Vec<String>) -> usize {
+    heap_of::<String>(v.capacity()) + v.iter().map(string_heap).sum::<usize>()
+}
+
+fn notice_heap(n: &Notice) -> usize {
+    let t = &n.untrusted;
+    string_heap(&n.level)
+        + [&n.principal, &n.by, &n.via, &n.landed_on, &n.stacked]
+            .into_iter()
+            .map(option_heap)
+            .sum::<usize>()
+        + string_heap(&t.title)
+        + [&t.path, &t.other_path, &t.task_key]
+            .into_iter()
+            .map(option_heap)
+            .sum::<usize>()
+        + strings_heap(&t.paths)
+}
+
+fn found_heap(f: &Found) -> usize {
+    string_heap(&f.key)
+        + notice_heap(&f.notice)
+        + f.mine.as_ref().map_or(0, |(p, _)| string_heap(p))
+        + f.landed_by
+            .as_ref()
+            .map_or(0, |(s, p)| string_heap(s) + option_heap(p))
+        + strings_heap(&f.landed_paths)
+        + strings_heap(&f.stops_on)
+}
+
+impl Seen {
+    fn heap(&self) -> usize {
+        string_heap(&self.key)
+            + strings_heap(&self.stopped_on)
+            + self.mine.as_ref().map_or(0, |(p, _)| string_heap(p))
+    }
+}
+
+impl LandedWalk {
+    fn heap(&self) -> usize {
+        btree_nodes::<ChangesetId, ()>(self.bases.len())
+            + btree_nodes::<ChangesetId, ()>(self.own.len())
+            + heap_of::<Found>(self.found.capacity())
+            + self.found.iter().map(found_heap).sum::<usize>()
+    }
 }
 
 impl SeenSessions {
@@ -392,6 +450,14 @@ impl SeenSessions {
             !v.is_empty()
         });
         self.by_id.shrink_to(2 * self.by_id.len());
+        // Its table's room as `capacity()` reports it, which deleted slots
+        // can lower; right after a shrink there are none.
+        self.bytes = hash_table::<(u64, Vec<Seen>)>(self.by_id.capacity())
+            + self
+                .by_id
+                .values()
+                .map(|v| heap_of::<Seen>(v.capacity()) + v.iter().map(Seen::heap).sum::<usize>())
+                .sum::<usize>();
     }
 
     /// Remember that those of `picked` that stop whatever the files were
@@ -516,6 +582,7 @@ impl NoticeState {
             .map(|(f, by_file)| (f.clone(), by_file))
             .collect();
         let mut all = self.seen.lock().unwrap();
+        let purged = all.purged;
         let made = all.said_for(session, ask.changeset);
         let again = stops
             .into_iter()
@@ -523,12 +590,35 @@ impl NoticeState {
             .map(|(f, _)| f);
         let mut picked = all.pick(session, found, MAX_NOTICES, now);
         all.say_for(session, ask.changeset, &picked);
+        let seen = (all.purged != purged).then_some(all.bytes);
+        drop(all);
+        if let Some(seen) = seen {
+            self.publish(seen);
+        }
         for f in again {
             if !picked.iter().any(|p| p.key == f.key && p.level == f.level) {
                 picked.push(f);
             }
         }
         picked
+    }
+
+    /// Set `leep_notices_remembered_bytes` from what the notices said held
+    /// at their last purge (`seen`) and the `landed` walks kept now. At
+    /// each purge, which walks every entry anyway, so at most every
+    /// [`PURGE_FULL_EVERY_SECS`].
+    fn publish(&self, seen: usize) {
+        let landed = {
+            let l = self.landed.lock().unwrap();
+            hash_table::<(u64, LandedWalk)>(l.capacity())
+                + l.values().map(LandedWalk::heap).sum::<usize>()
+        };
+        metrics::gauge!("leep_notices_remembered_bytes").set((seen + landed) as f64);
+    }
+
+    #[cfg(test)]
+    fn seen_bytes(&self) -> usize {
+        self.seen.lock().unwrap().bytes
     }
 
     /// Count the notices `session` followed: a declared path a notice was
@@ -1906,6 +1996,36 @@ mod tests {
         assert_eq!(keys(st.pick(2, all(), 3, 1002)).len(), 3, "per session");
         // Said again once the memory expires.
         assert_eq!(keys(st.pick(1, all(), 3, 1001 + SEEN_TTL_SECS)).len(), 3);
+    }
+
+    /// `leep_notices_remembered_bytes` counts what is remembered at each
+    /// purge: the table, each session's list and what each entry owns, and
+    /// nothing once everything expired.
+    #[test]
+    fn what_is_remembered_is_counted_at_each_purge() {
+        let st = NoticeState::default();
+        let ask = NoticeAsk::default();
+        let say = |session: u64, now: i64| {
+            st.say(session, vec![found(NoticeLevel::SameFile, "k")], &ask, now)
+        };
+        assert_eq!(say(1, 1000).len(), 1);
+        assert_eq!(st.seen_bytes(), 0, "purged before the first entry");
+        for session in 2..=100 {
+            say(session, 1001);
+        }
+        assert_eq!(st.seen_bytes(), 0, "not purged since");
+        say(200, 1000 + PURGE_EVERY_SECS);
+        // A session's list starts with room for 4.
+        let entry = heap_of::<Seen>(4) + heap(1) + heap("src/a.rs".len());
+        let b = st.seen_bytes();
+        assert!(
+            b >= 100 * entry + hash_table::<(u64, Vec<Seen>)>(100),
+            "{b}"
+        );
+        let most = 100 * entry + hash_table::<(u64, Vec<Seen>)>(200);
+        assert!(b <= most, "{b} {most}");
+        say(300, 1000 + PURGE_EVERY_SECS + SEEN_TTL_SECS + 1);
+        assert_eq!(st.seen_bytes(), 0, "all expired");
     }
 
     /// More overlaps than a session's memory holds: each is said once,
