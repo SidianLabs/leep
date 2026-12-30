@@ -2,7 +2,7 @@
 //! tests could not catch, and check that `verify` names it exactly and
 //! `repair` brings the store back (ADR 0025).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -71,9 +71,14 @@ async fn commit(r: &Repo, parents: &[ChangesetId], files: &[(&str, Option<&[u8]>
 }
 
 async fn world() -> World {
+    world_with(false).await
+}
+
+/// [`world`], its trees left out at create when `lazy` (ADR 0069).
+async fn world_with(lazy: bool) -> World {
     let blobs = Arc::new(MemoryBlobStore::new());
     let meta = Arc::new(MemoryMetaStore::new());
-    let r = Repo::new(blobs.clone(), meta.clone());
+    let r = Repo::new(blobs.clone(), meta.clone()).with_lazy_create_trees(lazy);
     let t = |s: &'static str| Some(s.as_bytes());
     let base = commit(
         &r,
@@ -225,6 +230,15 @@ fn only<'a>(r: &'a VerifyReport, code: &str) -> &'a Problem {
 /// Every derived row, ref, ref log entry and blob: what a read-only command
 /// must leave exactly as it found it.
 async fn snapshot(w: &World) -> String {
+    let mut out = meta_snapshot(w).await;
+    for m in w.blobs.list_page(None, usize::MAX).await.unwrap() {
+        out.push_str(&format!("blob {} {}\n", m.hash, m.size));
+    }
+    out
+}
+
+/// [`snapshot`] without the blobs.
+async fn meta_snapshot(w: &World) -> String {
     let mut out = String::new();
     let mut names: Vec<&str> = kinds::kinds().iter().map(|k| k.name).collect();
     names.push(BLAME_KIND);
@@ -238,9 +252,6 @@ async fn snapshot(w: &World) -> String {
     }
     for e in w.meta.ref_log(None, None, usize::MAX).await.unwrap() {
         out.push_str(&format!("log {e:?}\n"));
-    }
-    for m in w.blobs.list_page(None, usize::MAX).await.unwrap() {
-        out.push_str(&format!("blob {} {}\n", m.hash, m.size));
     }
     out
 }
@@ -2736,5 +2747,282 @@ async fn per_changeset_rows_are_found_across_visit_windows() {
         let s = &rep.derived[kind];
         assert_eq!(s.missing, 0, "{kind}: {s:?}");
         assert_eq!(s.checked, n as u64, "{kind}: {s:?}");
+    }
+}
+
+const PER_CHANGESET: [&str; 6] = [
+    "generation",
+    "skiplist",
+    "last_merge-v1",
+    "root_tree",
+    "history-tree-v4",
+    "log-filter-v1",
+];
+
+/// A rederive of `kinds` on a repo with nothing cached, as a new process
+/// runs it.
+async fn rederive_fresh(
+    blobs: &Arc<MemoryBlobStore>,
+    meta: &Arc<MemoryMetaStore>,
+    kinds: &[&'static str],
+    dry_run: bool,
+) -> RederiveReport {
+    rederive_fresh_jobs(blobs, meta, kinds, dry_run, 4).await
+}
+
+async fn rederive_fresh_jobs(
+    blobs: &Arc<MemoryBlobStore>,
+    meta: &Arc<MemoryMetaStore>,
+    kinds: &[&'static str],
+    dry_run: bool,
+    jobs: usize,
+) -> RederiveReport {
+    let repo = Repo::new(blobs.clone(), meta.clone());
+    let opts = RederiveOptions {
+        kinds: kinds.to_vec(),
+        scope: Scope::All,
+        dry_run,
+        max_problems: 1000,
+        jobs,
+        missing_only: false,
+    };
+    rederive(&repo, &opts, &Quiet).await.unwrap()
+}
+
+/// Every per-changeset row, by kind.
+async fn per_changeset_rows(meta: &MemoryMetaStore) -> Vec<Vec<(Hash, Bytes)>> {
+    let mut out = Vec::new();
+    for k in PER_CHANGESET {
+        out.push(meta.list_derived(k, None, usize::MAX).await.unwrap());
+    }
+    out
+}
+
+/// Every blob `blobs` holds.
+async fn blob_set(blobs: &MemoryBlobStore) -> BTreeSet<Hash> {
+    let all = blobs.list_page(None, usize::MAX).await.unwrap();
+    all.into_iter().map(|m| m.hash).collect()
+}
+
+/// The tree nodes of [`world`]'s changesets that its store does not hold:
+/// none unless trees are left out at create.
+async fn unstored_tree_nodes() -> BTreeSet<Hash> {
+    let w = world().await;
+    let before = blob_set(&w.blobs).await;
+    for id in w.ids.iter().copied().chain([w.copy]) {
+        w.repo.materialize_tree(id).await.unwrap();
+    }
+    let after = blob_set(&w.blobs).await;
+    after.difference(&before).copied().collect()
+}
+
+/// A real rederive put back the rows, refs and ref log of `meta`, kept every
+/// blob of `blobs`, and added only tree nodes left out at create, which
+/// recomputing a root tree stores.
+async fn assert_repaired(w: &World, meta: &str, blobs: &BTreeSet<Hash>, case: &str) {
+    assert!(meta_snapshot(w).await == meta, "{case}: the rows differ");
+    let now = blob_set(&w.blobs).await;
+    assert!(now.is_superset(blobs), "{case}: a blob went");
+    let trees = unstored_tree_nodes().await;
+    let added: Vec<_> = now.difference(blobs).collect();
+    assert!(
+        added.iter().all(|h| trees.contains(h)),
+        "{case}: added {added:?}, of which only tree nodes {trees:?} may be"
+    );
+}
+
+/// What a rederive changed or failed at, by kind.
+fn touched(r: &RederiveReport) -> Vec<(String, u64, u64)> {
+    (r.kind_reports.iter())
+        .filter(|(_, k)| k.filled + k.overwritten + k.failed > 0)
+        .map(|(n, k)| (n.clone(), k.filled + k.overwritten, k.failed))
+        .collect()
+}
+
+/// A rederive in a new process reads the stored rows of a window ahead of
+/// recomputing them, and later kinds and changesets read some through the
+/// repo's caches. With one row damaged, every rederive that includes its
+/// kind rewrites that row alone, dry or not. A dry run writes nothing; a
+/// real one leaves the rows as they were before the damage, storing at most
+/// trees left out at create, and a full verify finds the store clean.
+#[tokio::test]
+async fn a_damaged_row_read_ahead_is_not_built_on() {
+    for kind in PER_CHANGESET {
+        for victim in [1, 2, 4, 5] {
+            let sets: Vec<Vec<&'static str>> = vec![
+                vec![kind],
+                PER_CHANGESET.to_vec(),
+                vec!["last_merge-v1"],
+                vec!["history-tree-v4"],
+                vec!["log-filter-v1"],
+            ];
+            for set in sets {
+                if !kinds::with_dependencies(&set).contains(&kind) {
+                    continue;
+                }
+                let w = world().await;
+                let (meta, blobs) = (meta_snapshot(&w).await, blob_set(&w.blobs).await);
+                let id = w.ids[victim];
+                let good = row(&w, kind, &id.0).await;
+                put_row(&w, kind, &id.0, flip(&good)).await;
+                let damaged = snapshot(&w).await;
+                let want = vec![(kind.to_string(), 1, 0)];
+                let case = format!("{kind} of ids[{victim}], rederiving {set:?}");
+                let dry = rederive_fresh(&w.blobs, &w.meta, &set, true).await;
+                assert_eq!(touched(&dry), want, "{case}, dry: {:#?}", dry.problems);
+                assert!(snapshot(&w).await == damaged, "{case}: a dry run wrote");
+                let r = rederive_fresh(&w.blobs, &w.meta, &set, false).await;
+                assert_eq!(touched(&r), want, "{case}: {:#?}", r.problems);
+                assert_repaired(&w, &meta, &blobs, &case).await;
+                let fresh = Repo::new(w.blobs.clone(), w.meta.clone());
+                let v = verify(&fresh, &full(), &Quiet).await.unwrap();
+                assert!(v.ok(), "{case}: {:#?}", v.problems);
+            }
+        }
+    }
+}
+
+/// A root tree row naming another changeset's tree, which exists: the
+/// history derived on it would be wrong, not missing.
+#[tokio::test]
+async fn a_root_tree_row_naming_another_tree_is_not_built_on() {
+    let w = world().await;
+    let (meta, blobs) = (meta_snapshot(&w).await, blob_set(&w.blobs).await);
+    let other = row(&w, "root_tree", &w.ids[1].0).await;
+    put_row(&w, "root_tree", &w.ids[2].0, other).await;
+    let damaged = snapshot(&w).await;
+    let want = vec![("root_tree".to_string(), 1, 0)];
+    let dry = rederive_fresh(&w.blobs, &w.meta, &PER_CHANGESET, true).await;
+    assert_eq!(touched(&dry), want, "{:#?}", dry.problems);
+    assert!(snapshot(&w).await == damaged, "a dry run wrote");
+    let r = rederive_fresh(&w.blobs, &w.meta, &PER_CHANGESET, false).await;
+    assert_eq!(touched(&r), want, "{:#?}", r.problems);
+    assert_repaired(&w, &meta, &blobs, "ids[2] naming ids[1]").await;
+}
+
+/// The same over a history longer than the windows read ahead, the damage
+/// in the middle.
+#[tokio::test]
+async fn a_damaged_row_read_ahead_is_not_built_on_in_a_long_history() {
+    // The last: a root tree row naming its parent's tree, trees left out.
+    for (kind, lazy, other) in [
+        ("generation", false, false),
+        ("root_tree", false, false),
+        ("root_tree", true, false),
+        ("root_tree", true, true),
+    ] {
+        let blobs = Arc::new(MemoryBlobStore::new());
+        let meta = Arc::new(MemoryMetaStore::new());
+        let r = Repo::new(blobs.clone(), meta.clone()).with_lazy_create_trees(lazy);
+        let mut chain: Vec<ChangesetId> = Vec::new();
+        for i in 0..600u32 {
+            let path = format!("d{}/f{}.txt", i % 7, i % 13);
+            let body = format!("{i}\n");
+            let parents: Vec<ChangesetId> = chain.last().copied().into_iter().collect();
+            chain.push(commit(&r, &parents, &[(path.as_str(), Some(body.as_bytes()))]).await);
+        }
+        let tip = *chain.last().unwrap();
+        for k in PER_CHANGESET {
+            super::rows::derive_kind(k, &r, tip).await.unwrap();
+        }
+        r.meta().cas_ref("main", None, Some(tip)).await.unwrap();
+        let victim = chain[300].0;
+        let good = meta.get_derived(kind, &victim).await.unwrap().unwrap();
+        let mut rows_before = Vec::new();
+        for k in PER_CHANGESET {
+            rows_before.push(meta.list_derived(k, None, usize::MAX).await.unwrap());
+        }
+        let bad = match other {
+            false => flip(&good),
+            true => meta
+                .get_derived(kind, &chain[299].0)
+                .await
+                .unwrap()
+                .unwrap(),
+        };
+        meta.put_derived(kind, &victim, bad).await.unwrap();
+        let want = vec![(kind.to_string(), 1, 0)];
+        let dry = rederive_fresh(&blobs, &meta, &PER_CHANGESET, true).await;
+        assert_eq!(touched(&dry), want, "{kind}, dry: {:#?}", dry.problems);
+        let rep = rederive_fresh(&blobs, &meta, &PER_CHANGESET, false).await;
+        assert_eq!(touched(&rep), want, "{kind}: {:#?}", rep.problems);
+        for (k, before) in PER_CHANGESET.iter().zip(rows_before) {
+            let now = meta.list_derived(k, None, usize::MAX).await.unwrap();
+            assert!(now == before, "{kind}: the {k} rows differ");
+        }
+    }
+}
+
+/// A full verify in a new process reads no row ahead of checking it: one
+/// damaged row is reported as wrong once, at its changeset, and no row
+/// computed from it is reported as wrong.
+#[tokio::test]
+async fn a_full_verify_reports_a_damaged_row_alone() {
+    for kind in PER_CHANGESET {
+        for victim in [1, 2, 4, 5] {
+            let w = world().await;
+            let id = w.ids[victim];
+            let good = row(&w, kind, &id.0).await;
+            put_row(&w, kind, &id.0, flip(&good)).await;
+            let fresh = Repo::new(w.blobs.clone(), w.meta.clone());
+            let v = verify(&fresh, &full(), &Quiet).await.unwrap();
+            let p = only(&v, "derived_mismatch");
+            assert_eq!(p.kind.as_deref(), Some(kind), "{:#?}", v.problems);
+            assert_eq!(
+                p.changeset,
+                Some(id.to_string()),
+                "{kind}: {:#?}",
+                v.problems
+            );
+        }
+    }
+}
+
+/// Trees left out at create are derived when read, from the changeset a
+/// root tree row names them for. A damaged root tree row, flipped or naming
+/// another changeset's tree, read ahead by a rederive, must not make the
+/// history built on it, or a tree derived from it, wrong: one job or four.
+#[tokio::test]
+async fn a_damaged_root_tree_row_is_not_built_on_when_trees_are_left_out() {
+    let probe = world_with(true).await;
+    let root = row(&probe, "root_tree", &probe.ids[2].0).await;
+    let root = Hash(root[..].try_into().unwrap());
+    assert!(
+        !probe.blobs.contains(&root).await.unwrap(),
+        "the trees are left out"
+    );
+    for jobs in [1, 4] {
+        for (victim, other) in [
+            (1, None),
+            (2, None),
+            (4, None),
+            (5, None),
+            (2, Some(1)),
+            (5, Some(4)),
+            (4, Some(3)),
+        ] {
+            let w = world_with(true).await;
+            let before = per_changeset_rows(&w.meta).await;
+            let id = w.ids[victim];
+            let good = row(&w, "root_tree", &id.0).await;
+            let bad = match other {
+                None => flip(&good),
+                Some(o) => row(&w, "root_tree", &w.ids[o].0).await,
+            };
+            put_row(&w, "root_tree", &id.0, bad).await;
+            let want = vec![("root_tree".to_string(), 1, 0)];
+            let case = format!("ids[{victim}] naming {other:?}, {jobs} jobs");
+            let dry = rederive_fresh_jobs(&w.blobs, &w.meta, &PER_CHANGESET, true, jobs).await;
+            assert_eq!(touched(&dry), want, "{case}, dry: {:#?}", dry.problems);
+            let r = rederive_fresh_jobs(&w.blobs, &w.meta, &PER_CHANGESET, false, jobs).await;
+            assert_eq!(touched(&r), want, "{case}: {:#?}", r.problems);
+            assert!(
+                per_changeset_rows(&w.meta).await == before,
+                "{case}: the rows differ"
+            );
+            let fresh = Repo::new(w.blobs.clone(), w.meta.clone());
+            let v = verify(&fresh, &full(), &Quiet).await.unwrap();
+            assert!(v.ok(), "{case}: {:#?}", v.problems);
+        }
     }
 }
