@@ -2511,6 +2511,7 @@ static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 /// operator's `_RJEM_MALLOC_CONF` is read after this and wins.
 #[cfg(target_os = "linux")]
 #[unsafe(export_name = "_rjem_malloc_conf")]
+#[used]
 static JEMALLOC_CONF: JemallocConf = JemallocConf(c"narenas:4".as_ptr());
 
 /// A C string jemalloc reads as `const char *malloc_conf`.

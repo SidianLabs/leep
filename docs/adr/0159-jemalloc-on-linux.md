@@ -41,7 +41,10 @@ soak's bound.
    and muzzy pages (`stats.arenas.<all>.pdirty` and `pmuzzy`), plus glibc's
    `fordblks`. Reading them refreshes jemalloc's statistics (`epoch`).
    This needs jemalloc's statistics, built in with the crate's `stats`
-   feature.
+   feature. A statistic that cannot be read is logged once (WARN), and the
+   figures then show glibc's malloc alone. The figures, like the trim (4),
+   exist only with glibc: a musl build allocates with jemalloc without
+   them.
 4. **`--malloc-trim-bytes` keeps its meaning and its pacing.** Every 10 s
    the upkeep compares resident memory with `used`, and when more than the
    flag's bytes are free beyond what the last trim could not give back, it
@@ -70,18 +73,22 @@ soak's bound.
    which is under the BSD-2-Clause licence (its `COPYING`) and is compiled
    into the server. `cargo deny` judges a crate by its licence field, so
    `deny.toml` passes unchanged; BSD-2-Clause is not on its allow list.
-   Whether to list it is the owner's decision.
+   Whether to list it is the owner's decision. The licence requires a
+   server binary that is handed out to carry jemalloc's copyright notice
+   and licence text; the repository has no file of third-party notices
+   yet, so release archives do not carry it today.
 7. **Building.** `tikv-jemalloc-sys` runs jemalloc's `configure` and `make`
    in its build script, so building the server on Linux needs `make` and a
    C compiler; the crate ships `configure`, so autoconf is not needed.
    jemalloc's page size is fixed when it is built: `configure` detects the
    build machine's page size, and a cross build assumes 4 KiB. A server
    built that way refuses to start on a kernel with larger pages, as some
-   arm64 kernels use (16 or 64 KiB). Release builds for such machines set
-   `JEMALLOC_SYS_WITH_LG_PAGE=16` (64 KiB, which also runs on smaller
-   pages, at some memory cost), or the target's page size. Only x86_64
-   Linux with glibc has been built and measured with jemalloc; arm64 and
-   musl builds have not been tried.
+   arm64 kernels use (16 or 64 KiB). A release build for such machines
+   must set `JEMALLOC_SYS_WITH_LG_PAGE=16` (64 KiB, which also runs on
+   smaller pages, at some memory cost), or the target's page size; nothing
+   in the repository sets it today, `scripts/release.sh` included. Only
+   x86_64 Linux with glibc has been built and measured with jemalloc;
+   arm64 and musl builds have not been tried.
 
 ## Consequences
 - Many clients landing at once no longer wait for each other in the

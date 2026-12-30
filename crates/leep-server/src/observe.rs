@@ -357,6 +357,18 @@ mod malloc {
 
         pub(in super::super) static IN_USE: AtomicBool = AtomicBool::new(false);
 
+        /// Without a figure leep_malloc_bytes shows glibc's bytes alone, so
+        /// say so, once a process.
+        fn failed(name: &CStr) {
+            static WARNED: AtomicBool = AtomicBool::new(false);
+            if !WARNED.swap(true, Ordering::Relaxed) {
+                tracing::warn!(
+                    statistic = %name.to_string_lossy(),
+                    "could not read a jemalloc statistic: leep_malloc_bytes shows glibc's malloc alone"
+                );
+            }
+        }
+
         /// A `size_t` statistic.
         fn read(name: &CStr) -> Option<u64> {
             let mut v: usize = 0;
@@ -371,7 +383,11 @@ mod malloc {
                     0,
                 )
             };
-            (rc == 0).then_some(v as u64)
+            if rc != 0 {
+                failed(name);
+                return None;
+            }
+            Some(v as u64)
         }
 
         /// What jemalloc has handed out, and what it holds freed: the
@@ -395,6 +411,7 @@ mod malloc {
                 )
             };
             if rc != 0 {
+                failed(c"epoch");
                 return None;
             }
             let allocated = read(c"stats.allocated")?;

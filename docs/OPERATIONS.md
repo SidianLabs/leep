@@ -2840,7 +2840,9 @@ settings, set `_RJEM_MALLOC_CONF` in the server's environment (jemalloc's
 `MALLOC_CONF` syntax, for example `narenas:8`); it is read after the
 built-in setting and wins. Every 10 s the upkeep below purges jemalloc's
 unused pages as it trims glibc's malloc, and jemalloc also gives back pages
-unused for 10 s as it allocates. Four arenas were chosen on a machine with
+unused for 10 s as it allocates. The `leep_malloc_bytes` figures and that
+trim exist only with glibc: a server built for musl allocates with jemalloc
+without either, and gives back memory only by jemalloc's own decay. Four arenas were chosen on a machine with
 8 CPUs; on a much larger one, try `_RJEM_MALLOC_CONF=narenas:N` with more,
 and watch `leep_malloc_bytes` and resident memory.
 
