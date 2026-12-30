@@ -197,8 +197,8 @@ impl From<LogResume> for LogFrom {
 
 /// A log page from one walk: the entries, and the queue left behind (`None`
 /// when the walk is exhausted).
-pub(crate) struct LogPageRaw {
-    pub(crate) entries: Vec<leep_core::api::ChangesetInfo>,
+pub(crate) struct LogPageRaw<E = leep_core::api::ChangesetInfo> {
+    pub(crate) entries: Vec<E>,
     pub(crate) rest: Option<(Vec<FrontierEntry>, bool)>,
 }
 
