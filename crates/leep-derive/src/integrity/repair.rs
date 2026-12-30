@@ -18,7 +18,9 @@ use serde::Serialize;
 
 use super::kinds::{self, DropPolicy, KindClass};
 use super::problems::{damage_of, recoverable, Damage, Problem, ProblemLog, Progress, Ticker};
-use super::rows::{derive_kind, expected_blob_row, prepare, recompute, RowScan, PAGE};
+use super::rows::{
+    derive_kind, expected_blob_row, prepare, recompute, remember_recomputed, RowScan, PAGE,
+};
 use super::shadow::{ShadowBlobs, ShadowMeta};
 use super::tree_rows::{self, OrderedTreeRows};
 use super::walk::{plan, Unreadable};
@@ -614,7 +616,10 @@ async fn recompute_all(
     let mut out = Vec::with_capacity(kinds.len());
     for kind in kinds {
         let expected = match recompute(kind, &compute, id, &cs).await {
-            Ok(v) => v,
+            Ok(v) => {
+                remember_recomputed(&compute, kind, id, &v);
+                v
+            }
             Err(e) if recoverable(&e) => {
                 out.push(Outcome::Failed(
                     Problem::new(

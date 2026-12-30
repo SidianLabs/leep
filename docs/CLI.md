@@ -3716,7 +3716,10 @@ A full disk names the file and whether it was the cache or the working
 copy. When both are on one disk a checkout needs room for each file twice;
 `leep cache prune --all` or `LEEP_CACHE_DIR` on another disk makes room,
 and running the same command again keeps what it downloaded unless the
-cache was emptied. To see which path a server takes, look for
+cache was emptied. A command that only shows file contents (`leep diff`,
+the renames of `leep status`) goes on without a cache it cannot write,
+read-only or on a full disk: it reads the files from the server and says
+so once on stderr. To see which path a server takes, look for
 `blob-batch` in the `features` of
 `curl -s -H "Authorization: Bearer $LEEP_TOKEN" "$LEEP_SERVER/v1/ready"`.
 

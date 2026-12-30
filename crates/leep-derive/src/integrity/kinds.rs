@@ -692,7 +692,14 @@ pub fn dependencies(kind: &str) -> &'static [&'static str] {
     if kind == Skiplist::NAME || kind == LastMerge::NAME {
         &[Generation::NAME]
     } else if kind == HistoryTree::NAME {
-        &[Generation::NAME, Skiplist::NAME, RootTree::NAME]
+        // A merge's history starts from its merge base, which the walk
+        // finds through the last merges.
+        &[
+            Generation::NAME,
+            Skiplist::NAME,
+            LastMerge::NAME,
+            RootTree::NAME,
+        ]
     } else if kind == LogFilterIndex::NAME {
         &[Generation::NAME, Skiplist::NAME, LastMerge::NAME]
     } else if kind == TREE_TRIGRAMS {
@@ -776,6 +783,7 @@ mod tests {
             [
                 Generation::NAME,
                 Skiplist::NAME,
+                LastMerge::NAME,
                 RootTree::NAME,
                 HistoryTree::NAME
             ]

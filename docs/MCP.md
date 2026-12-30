@@ -28,7 +28,7 @@ over it. `LEEP_NO_VERSION_CHECK=1` in the server's environment silences it.
 | `LEEP_AUTHOR` | Author on commits (default `$USER`, else `agent`) |
 | `LEEP_AGENT_MODEL`, `LEEP_AGENT_SESSION` | Recorded as `agent.model` / `agent.session` on every commit |
 | `LEEP_AGENT_PROMPT`, `LEEP_AGENT_TESTS` | Optional defaults for `agent.prompt` / `agent.tests` |
-| `LEEP_CACHE_DIR` | Blob cache directory (shared with the `leep` CLI) |
+| `LEEP_CACHE_DIR` | Blob cache directory (shared with the `leep` CLI). One that cannot be written does not fail reads: files come from the server each time, and stderr says so once |
 
 Add it to any MCP client that takes a stdio server config:
 
@@ -750,7 +750,16 @@ revisions; `base` null when the merge base could not be read, which
 and the conflict's `path` reads each side. Where such a conflict has
 `start_from`, the side that is null moved the file, and the guidance says
 to read its new file at `start_from.path` and `start_from.rev`, and the
-other side's edit at `add_edit_of`. At most 1,000 conflicting paths
+other side's edit at `add_edit_of`. A side whose content cannot be read
+(the server does not answer for it, or its object is damaged) does not fail
+the report, since the conflict is remembered by then: that side has its
+`size` and `unreadable`, the reason, in place of `text`, the report has
+`read_sides`, and the guidance says to read the side with `leep_read_file`
+before resolving its path. Reading the sides takes at most 30 s in all,
+and at most 10 s of that goes to reads that fail, retries included; the
+sides not read by then, and those after one for which the server did not
+answer or kept answering 429, are not asked for, and their `unreadable`
+says so. At most 1,000 conflicting paths
 are named, the first in path order, and `conflicts_not_named` counts the
 rest. `leep_resolve_and_land` then refuses, landing nothing, and names in
 path order up to 1,000 paths that still have no resolution, with their

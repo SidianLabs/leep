@@ -27,6 +27,10 @@ path = "src/scale/main.rs"
 name = "leep-perf-compare"
 path = "src/perf_compare.rs"
 
+[[bin]]
+name = "leep-contend"
+path = "src/contend.rs"
+
 [dependencies]
 leep-core = { workspace = true, features = ["clap"] }
 anyhow.workspace = true

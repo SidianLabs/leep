@@ -53,6 +53,23 @@ pub(crate) async fn recompute(
     }
 }
 
+/// Make `value`, the `kind` row just recomputed for `id`, what later kinds
+/// and changesets read of it through `repo`'s ancestry cache. [`prepare`]'s
+/// batched reads fill that cache with the stored rows before the window's
+/// changesets are recomputed, so a damaged generation or root tree would
+/// otherwise reach the skiplists, last merges and history built on it.
+pub(crate) fn remember_recomputed(repo: &Repo, kind: &str, id: ChangesetId, value: &[u8]) {
+    if kind == Generation::NAME {
+        if let Ok(g) = derived::decode_u64(value) {
+            repo.remember_generation(id, g);
+        }
+    } else if kind == RootTree::NAME {
+        if let Ok(root) = derived::decode_hash(value) {
+            repo.replace_root(id, root);
+        }
+    }
+}
+
 /// Read ahead what recomputing `kinds` for `window` (oldest first) needs:
 /// the kinds' own [`DerivedKind::prepare`], unless one of them is
 /// `last_merge-v1`, which those would store ahead of its recomputation (and

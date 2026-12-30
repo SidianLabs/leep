@@ -277,7 +277,7 @@ type DeriveLock = Arc<tokio::sync::Mutex<()>>;
 /// fills, so recently used entries survive.
 pub(crate) struct AncestryCache {
     inner: Mutex<AncestryMaps>,
-    /// Entries per map.
+    /// Bytes per map, its table's room included.
     limit: usize,
 }
 
@@ -289,8 +289,48 @@ impl Default for AncestryCache {
 
 #[derive(Default)]
 struct AncestryMaps {
-    new: HashMap<ChangesetId, AncestryEntry, ByKey>,
-    old: HashMap<ChangesetId, AncestryEntry, ByKey>,
+    new: AncestryMap,
+    old: AncestryMap,
+}
+
+/// One generation of [`AncestryCache`], and what it holds: its table, as
+/// large as it has ever grown (entries moved to the newer generation leave
+/// their room behind), and the lists of parents its entries own.
+#[derive(Default)]
+struct AncestryMap {
+    map: HashMap<ChangesetId, AncestryEntry, ByKey>,
+    /// The largest `capacity()` the table has reported.
+    room: usize,
+    /// What the entries own on the heap.
+    owned: usize,
+}
+
+impl AncestryMap {
+    fn bytes(&self) -> usize {
+        leep_core::heap_size::hash_table::<(ChangesetId, AncestryEntry)>(self.room) + self.owned
+    }
+
+    /// [`AncestryMap::bytes`] once a new key owning `owned` is in.
+    fn bytes_with(&self, owned: usize) -> usize {
+        let room = leep_core::heap_size::hash_room_for_one_more(
+            self.map.len(),
+            self.map.capacity(),
+            self.room,
+        );
+        leep_core::heap_size::hash_table::<(ChangesetId, AncestryEntry)>(room) + self.owned + owned
+    }
+
+    fn remove(&mut self, id: &ChangesetId) -> Option<AncestryEntry> {
+        let e = self.map.remove(id)?;
+        self.owned -= e.owned();
+        Some(e)
+    }
+
+    fn insert(&mut self, id: ChangesetId, e: AncestryEntry) {
+        self.owned += e.owned();
+        self.map.insert(id, e);
+        self.room = self.room.max(self.map.capacity());
+    }
 }
 
 /// Hashing for maps keyed by content hashes (changeset ids, row and node
@@ -338,14 +378,23 @@ struct AncestryEntry {
     last_merge: Option<std::num::NonZeroU64>,
 }
 
+impl AncestryEntry {
+    /// What the entry owns on the heap: its list of parents.
+    fn owned(&self) -> usize {
+        self.parents.as_ref().map_or(0, |p| p.heap_bytes())
+    }
+}
+
 /// Entries per map; two maps at most, so about 2 * this many changesets.
 const ANCESTRY_CACHE_ENTRIES: usize = 1 << 18;
 
-/// About what one entry takes: key, entry and spare map slots, and the list
-/// of parents on the heap (64 bytes for one parent). A heap profile read
-/// 205 on average while the maps filled; a full map of a power of two
-/// entries is half empty, and both full measured 290
-/// (`cache_cost_tests::caches_bounded_by_entries_report_about_their_size`).
+/// The byte limit of a map is this many bytes for each of
+/// [`ANCESTRY_CACHE_ENTRIES`] (scaled): what an entry took (key, entry,
+/// spare slots and a list of one parent) when the maps were bounded by
+/// entries and both were full. The maps now count their tables' room and
+/// the lists they own, so that limit bounds what they hold even when
+/// entries moved to the newer map leave their room in the older
+/// (`cache_cost_tests::the_ancestry_cache_counts_the_room_its_maps_keep`).
 const ANCESTRY_ENTRY_BYTES: usize = 290;
 
 impl AncestryCache {
@@ -355,7 +404,7 @@ impl AncestryCache {
     pub(crate) fn filled_for_test(limit: usize, n: usize) -> (Self, CacheUsage) {
         let c = AncestryCache {
             inner: Mutex::default(),
-            limit,
+            limit: limit * ANCESTRY_ENTRY_BYTES,
         };
         for i in 0..n {
             let mut id = [0u8; 32];
@@ -371,21 +420,55 @@ impl AncestryCache {
         (c, u)
     }
 
+    /// An empty cache whose maps may each hold what `entries` entries were
+    /// allowed, for `cache_cost_tests`.
+    #[cfg(test)]
+    pub(crate) fn of_entries_for_test(entries: usize) -> Self {
+        AncestryCache {
+            inner: Mutex::default(),
+            limit: entries * ANCESTRY_ENTRY_BYTES,
+        }
+    }
+
+    /// Changeset `i` with one parent, as [`AncestryCache::filled_for_test`]
+    /// puts them, and a read of it (which moves it to the newer map).
+    #[cfg(test)]
+    pub(crate) fn put_for_test(&self, i: usize) {
+        let mut id = [0u8; 32];
+        id[..8].copy_from_slice(&(i as u64).to_le_bytes());
+        let parent: Arc<[ChangesetId]> = Arc::new([ChangesetId(Hash(id))]);
+        self.update(ChangesetId(Hash(id)), |e| {
+            e.parents = Some(parent);
+            e.generation = Some(i as u64);
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn read_for_test(&self, i: usize) -> Option<u64> {
+        let mut id = [0u8; 32];
+        id[..8].copy_from_slice(&(i as u64).to_le_bytes());
+        self.get(&ChangesetId(Hash(id)), |e| e.generation)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn usage_for_test(&self) -> CacheUsage {
+        self.usage()
+    }
+
     fn scaled(s: CacheScale) -> Self {
         AncestryCache {
             inner: Mutex::default(),
-            limit: s.of(ANCESTRY_CACHE_ENTRIES),
+            limit: s.of(ANCESTRY_CACHE_ENTRIES) * ANCESTRY_ENTRY_BYTES,
         }
     }
 
     fn usage(&self) -> CacheUsage {
         let m = self.inner.lock().unwrap();
-        let entries = m.new.len() + m.old.len();
         CacheUsage {
             cache: "ancestry",
-            bytes: entries * ANCESTRY_ENTRY_BYTES,
-            entries,
-            limit_bytes: 2 * self.limit * ANCESTRY_ENTRY_BYTES,
+            bytes: m.new.bytes() + m.old.bytes(),
+            entries: m.new.map.len() + m.old.map.len(),
+            limit_bytes: 2 * self.limit,
         }
     }
 
@@ -393,7 +476,7 @@ impl AncestryCache {
     /// field of each changeset they visit, so the entry is not cloned.
     fn get<T>(&self, id: &ChangesetId, f: impl FnOnce(&AncestryEntry) -> T) -> T {
         let mut m = self.inner.lock().unwrap();
-        if let Some(e) = m.new.get(id) {
+        if let Some(e) = m.new.map.get(id) {
             return f(e);
         }
         match m.old.remove(id) {
@@ -436,8 +519,10 @@ impl AncestryCache {
 }
 
 impl AncestryMaps {
+    /// Put `e` in the newer map, which becomes the older first if it would
+    /// then hold more than `limit` bytes; the older one is dropped.
     fn insert(&mut self, id: ChangesetId, e: AncestryEntry, limit: usize) {
-        if self.new.len() >= limit {
+        if !self.new.map.is_empty() && self.new.bytes_with(e.owned()) > limit {
             self.old = std::mem::take(&mut self.new);
         }
         self.new.insert(id, e);
@@ -1933,6 +2018,13 @@ impl Repo {
         }
     }
 
+    /// Make `root` the root tree of `id` that [`Repo::root_tree_prefetched`]
+    /// answers, on any handle: a repair's recomputed row, in place of a
+    /// stored one read ahead.
+    pub(crate) fn replace_root(&self, id: ChangesetId, root: Hash) {
+        self.ancestry.update(id, |e| e.root = Some(root));
+    }
+
     /// Keep `id`'s root tree for [`Repo::root_tree`], read or computed.
     pub(crate) fn remember_root(&self, id: ChangesetId, root: Hash) {
         if self.root_cache {
@@ -1981,8 +2073,12 @@ impl Repo {
             return;
         }
         for (key, v) in keys.iter().zip(values) {
+            // One cached meanwhile is kept: a repair may have put the
+            // recomputed value there, in place of a damaged row read ahead.
             if let Some(g) = v.and_then(|v| derived::decode_u64(&v).ok()) {
-                self.remember_generation(ChangesetId(*key), g);
+                (self.ancestry).update(ChangesetId(*key), |e| {
+                    e.generation.get_or_insert(g);
+                });
             }
         }
     }
@@ -2007,8 +2103,10 @@ impl Repo {
         for (key, v) in keys.iter().zip(values) {
             if let Some(r) = v.and_then(|v| derived::decode_hash(&v).ok()) {
                 self.note_root(ChangesetId(*key), r);
-                self.ancestry
-                    .update(ChangesetId(*key), |e| e.root = Some(r));
+                // As for generations: one cached meanwhile is kept.
+                self.ancestry.update(ChangesetId(*key), |e| {
+                    e.root.get_or_insert(r);
+                });
             }
         }
     }
@@ -2571,7 +2669,9 @@ mod tests {
     #[test]
     fn ancestry_cache_is_bounded_and_keeps_recent_entries() {
         let c = AncestryCache::default();
-        let total = 2 * ANCESTRY_CACHE_ENTRIES + 10;
+        // Entries without parents take less than the limit allows for one,
+        // so the maps swap later than every `ANCESTRY_CACHE_ENTRIES`.
+        let total = 4 * ANCESTRY_CACHE_ENTRIES;
         for n in 0..total {
             c.update(id(n), |e| e.generation = Some(n as u64));
             if n % 1000 == 0 {
@@ -2580,7 +2680,7 @@ mod tests {
             }
         }
         let m = c.inner.lock().unwrap();
-        assert!(m.new.len() + m.old.len() <= 2 * ANCESTRY_CACHE_ENTRIES);
+        assert!(m.new.bytes() + m.old.bytes() <= 2 * c.limit);
         drop(m);
         assert_eq!(
             c.get(&id(total - 1), |e| e.generation),
@@ -2620,12 +2720,13 @@ mod tests {
         let c = AncestryCache::scaled(CacheScale {
             total: DEFAULT_CACHE_BYTES >> 10,
         });
-        assert_eq!(c.limit, ANCESTRY_CACHE_ENTRIES >> 10);
-        for n in 0..10 * c.limit {
+        let entries = ANCESTRY_CACHE_ENTRIES >> 10;
+        assert_eq!(c.limit, entries * ANCESTRY_ENTRY_BYTES);
+        for n in 0..10 * entries {
             c.update(id(n), |e| e.generation = Some(n as u64));
         }
         let m = c.inner.lock().unwrap();
-        assert!(m.new.len() + m.old.len() <= 2 * c.limit);
+        assert!(m.new.bytes() + m.old.bytes() <= 2 * c.limit);
         let t: SizedCache<u8, TREE_CACHE_BYTES> = SizedCache::scaled(half);
         assert_eq!(t.budget, TREE_CACHE_BYTES / 2);
     }

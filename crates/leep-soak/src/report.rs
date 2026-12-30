@@ -952,10 +952,13 @@ pub fn write(i: Inputs) -> Result<bool> {
             .map_or("n/a".into(), |x| format!("{x:.1}")),
     ));
     s.push_str(&format!(
-        "server  RSS at the end {} MiB, bounds {} MiB, over by {} MiB (allowance {}; {})\n",
+        "server  RSS at the end {} MiB, bounds {} MiB ({} of it frame cache and pack indexes), over by {} MiB (allowance {}; {})\n",
         ceiling.rss_mib.map_or("n/a".into(), |x| format!("{x:.0}")),
         ceiling
             .bounds_mib
+            .map_or("n/a".into(), |x| format!("{x:.0}")),
+        ceiling
+            .counted_mib
             .map_or("n/a".into(), |x| format!("{x:.0}")),
         ceiling.over_mib.map_or("n/a".into(), |x| format!("{x:.0}")),
         args.max_rss_over_bounds_mib,

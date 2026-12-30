@@ -987,8 +987,8 @@ fn renames_within(ctx: &Ctx, asking: &Asking, st: &Status) -> Vec<RenameEntry> {
             return None;
         }
         let data = asking.ask(ANY, |t| ctx.client.get_blob_once(h, t))?;
-        // Stored only if it hashes to its name, as `Cache::fetch` does.
-        ctx.cache.put(h, &data).ok()?;
+        // Taken only if it hashes to its name, as `Cache::fetch` does.
+        ctx.cache.keep(h, &data).ok()?;
         Some(data)
     })
     .renames

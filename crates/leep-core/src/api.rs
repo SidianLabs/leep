@@ -38,7 +38,7 @@
 //! |---|---|---|---|
 //! | GET  | `/v1/refs` | – | [`RefsResponse`] |
 //! | GET  | `/v1/refs/{name}` | – | [`RefResponse`] |
-//! | POST | `/v1/refs/{name}` | [`CasRefRequest`] | [`CasRefResponse`] (409 if it lost; 404 `not_found`, naming the id, if `new` is a changeset the server does not hold, and nothing moves) |
+//! | POST | `/v1/refs/{name}` | [`CasRefRequest`] | [`CasRefResponse`] (409 if it lost; 404 `not_found`, naming the id, if `new` is a changeset the server does not hold, and nothing moves; 400 without `new`, which is `null` to delete the ref) |
 //! | GET  | `/v1/reflog?before=seq&limit=n&after=cursor` | – | [`RefLogResponse`] (every ref move, newest first; `limit` defaults to 50, capped at 1000; `before` returns entries with a smaller `seq`; `after` is a page cursor, and with `before` is 400) |
 //! | GET  | `/v1/reflog/{name}?before=seq&limit=n&after=cursor` | – | [`RefLogResponse`] (the moves of one ref; an unknown or never-moved ref is an empty list) |
 //! | POST | `/v1/changesets/{id}/checks` | [`PostCheckRequest`] | [`PostCheckResponse`] (records a check result; the poster is the token's name; 403 unless the token's `checks` names the check, or if the token created the changeset (or the original of a rebased copy); 400 without authentication or when no ref's first-parent chain holds the changeset; 404 if the changeset is unknown; a pass that completes a ref's required checks promotes `green/<ref>`; ADR 0091) |
@@ -132,7 +132,9 @@
 //! docs/FORMATS.md, "Ref names", and answers 400 if it breaks them. Refs
 //! under `tags/` are tags: they can be created (`expected: null`) or deleted
 //! (`new: null`) but a move from one changeset to another is 400, and `land`
-//! onto one is 400. Deleting a ref that a land policy protects is 400.
+//! onto one is 400. `new` must be in the body: one without it, or with it
+//! misspelled, is 400 and deletes nothing. Deleting a ref that a land policy
+//! protects is 400.
 //! `{rev}` tries a ref, then a full id, then `tags/{rev}`.
 //!
 //! A `POST` body is sent with `Content-Type: application/json` and a `PUT`
@@ -2727,6 +2729,9 @@ pub struct RefResponse {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CasRefRequest {
     pub expected: Option<ChangesetId>,
+    /// `null` deletes the ref. It must be there: a body without it, or with
+    /// its name misspelled, is refused instead of taken for a delete.
+    #[serde(deserialize_with = "Option::deserialize")]
     pub new: Option<ChangesetId>,
     /// Short label stored in the ref log entry: lowercase letters, digits and
     /// `-_.`, up to 32 bytes. Defaults to `cas`; `land`, `import` and
@@ -4261,6 +4266,24 @@ mod tests {
         }))
         .unwrap();
         assert_eq!((r.operation, r.message), (None, None));
+        // A delete, as every client has sent it: `new` is there, and null.
+        let delete = serde_json::to_value(CasRefRequest {
+            expected: Some(id),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(delete, serde_json::json!({ "expected": id, "new": null }));
+        let r: CasRefRequest = serde_json::from_value(delete).unwrap();
+        assert_eq!((r.expected, r.new), (Some(id), None));
+        // Without it, or misspelled, nobody asked for a delete.
+        for body in [
+            serde_json::json!({ "expected": id }),
+            serde_json::json!({ "expected": id, "new_id": id }),
+            serde_json::json!({}),
+        ] {
+            let e = serde_json::from_value::<CasRefRequest>(body).unwrap_err();
+            assert!(e.to_string().contains("missing field `new`"), "{e}");
+        }
         let v = serde_json::to_value(CasRefRequest {
             expected: None,
             new: Some(id),

@@ -18,7 +18,7 @@ use leep_core::ChangesetId;
 
 use crate::derived::{DerivedKind, HistoryTree, LogFilterIndex};
 
-pub use bounded::Freshness;
+pub use bounded::{Freshness, SearchPlace};
 pub use lease::{
     parse_holder_meta, HolderMeta, IndexLeaseConfig, IndexLeases, ToolLease, INDEX_LEASE_PROTOCOL,
 };

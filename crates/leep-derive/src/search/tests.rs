@@ -1172,6 +1172,12 @@ pub(crate) struct Probe {
     pub(crate) puts: AtomicU64,
     /// Keys asked of `get_derived_many`.
     pub(crate) keys_read: AtomicU64,
+    /// The most keys one read of directory filters (or their keyframes)
+    /// asked for.
+    pub(crate) most_filter_keys: AtomicUsize,
+    /// Bytes of directory filters and keyframes the probe returned that are
+    /// still held somewhere, and the most that were at once.
+    pub(crate) filters_held: Arc<Gauge>,
     /// The most rows, and bytes, one `put_derived_many` carried.
     pub(crate) most_rows: AtomicUsize,
     pub(crate) most_bytes: AtomicUsize,
@@ -1180,12 +1186,51 @@ pub(crate) struct Probe {
     /// Fail this `put_derived_many` call (1-based), after storing this many
     /// of its rows: after an error any prefix may be stored.
     pub(crate) fail: Mutex<Option<(u64, usize)>>,
+    /// When set, every call takes one of these slots when it starts and
+    /// holds it, for `slow` more, until it ends, as a pool's connection is
+    /// held: a call started and then not polled keeps its slot.
+    pub(crate) slots: Mutex<Option<(Arc<tokio::sync::Semaphore>, std::time::Duration)>>,
     /// While it names a kind (`*`: any), a `put_derived_many` that carries
     /// a row of it waits for a permit of `gate`.
     pub(crate) hold: Mutex<Option<String>>,
     pub(crate) gate: tokio::sync::Semaphore,
     /// Writes waiting at the gate.
     pub(crate) held: AtomicU64,
+}
+
+/// Bytes held now, and the most held at once.
+#[derive(Default)]
+pub(crate) struct Gauge {
+    now: AtomicUsize,
+    pub(crate) most: AtomicUsize,
+}
+
+impl Gauge {
+    /// A copy of `b` that counts as held until its last clone is dropped.
+    fn track(self: &Arc<Self>, b: &[u8]) -> Bytes {
+        let now = self.now.fetch_add(b.len(), SeqCst) + b.len();
+        self.most.fetch_max(now, SeqCst);
+        Bytes::from_owner(Held(b.to_vec(), self.clone()))
+    }
+
+    /// Count the most held at once from now on.
+    pub(crate) fn restart(&self) {
+        self.most.store(self.now.load(SeqCst), SeqCst);
+    }
+}
+
+struct Held(Vec<u8>, Arc<Gauge>);
+
+impl AsRef<[u8]> for Held {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.1.now.fetch_sub(self.0.len(), SeqCst);
+    }
 }
 
 impl Probe {
@@ -1204,6 +1249,8 @@ impl Probe {
             calls: AtomicU64::new(0),
             puts: AtomicU64::new(0),
             keys_read: AtomicU64::new(0),
+            most_filter_keys: AtomicUsize::new(0),
+            filters_held: Arc::default(),
             most_rows: AtomicUsize::new(0),
             most_bytes: AtomicUsize::new(0),
             written: Mutex::default(),
@@ -1211,6 +1258,7 @@ impl Probe {
             hold: Mutex::new(None),
             gate: tokio::sync::Semaphore::new(0),
             held: AtomicU64::new(0),
+            slots: Mutex::new(None),
         })
     }
 
@@ -1224,29 +1272,34 @@ impl Probe {
         w.get(&(kind.to_string(), key)).copied().unwrap_or(0)
     }
 
-    async fn call(&self) {
+    async fn call(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
         self.calls.fetch_add(1, SeqCst);
         if !self.delay.is_zero() {
             tokio::time::sleep(self.delay).await;
         }
+        let slots = self.slots.lock().unwrap().clone();
+        let (slots, slow) = slots?;
+        let slot = slots.acquire_owned().await.unwrap();
+        tokio::time::sleep(slow).await;
+        Some(slot)
     }
 }
 
 #[async_trait::async_trait]
 impl leep_core::MetaStore for Probe {
     async fn put_changeset(&self, cs: &Changeset) -> leep_core::Result<ChangesetId> {
-        self.call().await;
+        let _slot = self.call().await;
         self.inner.put_changeset(cs).await
     }
     async fn get_changeset(&self, id: &ChangesetId) -> leep_core::Result<Option<Changeset>> {
-        self.call().await;
+        let _slot = self.call().await;
         self.inner.get_changeset(id).await
     }
     async fn get_changesets(
         &self,
         ids: &[ChangesetId],
     ) -> leep_core::Result<Vec<Option<Changeset>>> {
-        self.call().await;
+        let _slot = self.call().await;
         self.inner.get_changesets(ids).await
     }
     async fn list_changesets(
@@ -1254,11 +1307,11 @@ impl leep_core::MetaStore for Probe {
         after: Option<ChangesetId>,
         limit: usize,
     ) -> leep_core::Result<Vec<ChangesetId>> {
-        self.call().await;
+        let _slot = self.call().await;
         self.inner.list_changesets(after, limit).await
     }
     async fn get_ref(&self, name: &str) -> leep_core::Result<Option<ChangesetId>> {
-        self.call().await;
+        let _slot = self.call().await;
         self.inner.get_ref(name).await
     }
     async fn cas_ref_logged(
@@ -1268,7 +1321,7 @@ impl leep_core::MetaStore for Probe {
         new: Option<ChangesetId>,
         ctx: &leep_core::RefUpdateContext,
     ) -> leep_core::Result<bool> {
-        self.call().await;
+        let _slot = self.call().await;
         self.inner.cas_ref_logged(name, expected, new, ctx).await
     }
     async fn find_lands(
@@ -1276,7 +1329,7 @@ impl leep_core::MetaStore for Probe {
         name: &str,
         ids: &[leep_core::LandId],
     ) -> leep_core::Result<Vec<Option<leep_core::LandRecord>>> {
-        self.call().await;
+        let _slot = self.call().await;
         self.inner.find_lands(name, ids).await
     }
     async fn ref_log(
@@ -1285,15 +1338,15 @@ impl leep_core::MetaStore for Probe {
         before_seq: Option<u64>,
         limit: usize,
     ) -> leep_core::Result<Vec<leep_core::RefLogEntry>> {
-        self.call().await;
+        let _slot = self.call().await;
         self.inner.ref_log(name, before_seq, limit).await
     }
     async fn list_refs(&self) -> leep_core::Result<BTreeMap<String, ChangesetId>> {
-        self.call().await;
+        let _slot = self.call().await;
         self.inner.list_refs().await
     }
     async fn get_derived(&self, kind: &str, key: &Hash) -> leep_core::Result<Option<Bytes>> {
-        self.call().await;
+        let _slot = self.call().await;
         self.inner.get_derived(kind, key).await
     }
     async fn get_derived_many(
@@ -1301,9 +1354,17 @@ impl leep_core::MetaStore for Probe {
         kind: &str,
         keys: &[Hash],
     ) -> leep_core::Result<Vec<Option<Bytes>>> {
-        self.call().await;
+        let _slot = self.call().await;
         self.keys_read.fetch_add(keys.len() as u64, SeqCst);
-        self.inner.get_derived_many(kind, keys).await
+        let rows = self.inner.get_derived_many(kind, keys).await?;
+        if kind != TREE_KIND && kind != KEYFRAME_KIND {
+            return Ok(rows);
+        }
+        self.most_filter_keys.fetch_max(keys.len(), SeqCst);
+        Ok(rows
+            .into_iter()
+            .map(|row| row.map(|b| self.filters_held.track(&b)))
+            .collect())
     }
     async fn list_derived(
         &self,
@@ -1330,12 +1391,16 @@ impl leep_core::MetaStore for Probe {
     ) -> leep_core::Result<leep_core::Lease> {
         self.inner.acquire_lease(claim, timing).await
     }
+    async fn delete_derived_keys(&self, kinds: &[&str], keys: &[Hash]) -> leep_core::Result<u64> {
+        let _slot = self.call().await;
+        self.inner.delete_derived_keys(kinds, keys).await
+    }
     async fn put_derived(&self, kind: &str, key: &Hash, value: Bytes) -> leep_core::Result<()> {
-        self.call().await;
+        let _slot = self.call().await;
         self.inner.put_derived(kind, key, value).await
     }
     async fn put_derived_many(&self, rows: &[leep_core::DerivedRow]) -> leep_core::Result<()> {
-        self.call().await;
+        let _slot = self.call().await;
         let n = self.puts.fetch_add(1, SeqCst) + 1;
         self.most_rows.fetch_max(rows.len(), SeqCst);
         let bytes = rows.iter().map(|r| r.value.len()).sum();
@@ -1660,6 +1725,163 @@ async fn level_batches_store_the_rows_recompute_gives() {
     }
 }
 
+/// Opening a wide directory reads its subdirectories' filters a chunk of
+/// bounded bytes at a time, dropping each before the next (within the aim
+/// for dense filters, past it but within its limit for small filters
+/// followed by dense ones), and the walk
+/// opens subdirectories ahead a few at a time, not on a task each (issue
+/// 168). Every subdirectory matches, so none is pruned. The answer is that
+/// of an unindexed search.
+#[tokio::test]
+async fn a_wide_directory_is_opened_in_bounded_chunks() {
+    let (r, probe) = probed();
+    // Random printable text: each directory's filter is dense (64 KiB).
+    let mut rng = Rng(168);
+    let mut dense = Files::new();
+    for d in 0..400 {
+        let mut body: Vec<u8> = (0..40_000).map(|_| b' ' + rng.below(95) as u8).collect();
+        body.extend_from_slice(b"\nneedle here\n");
+        dense.insert(format!("w/d{d:03}/f"), (body, FileKind::Regular));
+    }
+    let mut small = Files::new();
+    for d in 0..1_000 {
+        let body = format!("small {d}\n").into_bytes();
+        small.insert(format!("w/d{d:04}/f"), (body, FileKind::Regular));
+    }
+    // Small filters before dense ones: a later chunk is sized for the small
+    // ones and holds dense ones, past the aim but within `MOST_HELD`. The
+    // subdirectories are those above, so their filters are derived already.
+    let mut mixed = dense.clone();
+    for (path, file) in small.iter().take(200) {
+        mixed.insert(path.replace("w/d", "w/a"), file.clone());
+    }
+    let (aim, most) = (super::OPEN_BYTES, super::MOST_HELD);
+    for (files, query, bytes) in [
+        (dense, "needle", Some((aim / 4, aim))),
+        (small, "small", None),
+        (mixed, "needle", Some((aim, most))),
+    ] {
+        let c = commit_files(&r, &[], &files).await;
+        r.derive_search(c).await.unwrap();
+        let plain = SearchQuery {
+            use_index: false,
+            limit: MAX_LIMIT,
+            ..SearchQuery::new(query)
+        };
+        let want = r.search(c, &plain).await.unwrap();
+        assert!(!want.matches.is_empty());
+        // Read every filter from the store, not the cache.
+        r.search_trees.clear();
+        probe.filters_held.restart();
+        probe.most_filter_keys.store(0, SeqCst);
+        let q = SearchQuery {
+            limit: MAX_LIMIT,
+            ..SearchQuery::new(query)
+        };
+        // The test's runtime runs on this thread, so a task that yields
+        // sees every point at which the search yields.
+        let most_tasks = Arc::new(AtomicUsize::new(0));
+        let sampler = tokio::spawn({
+            let most = most_tasks.clone();
+            async move {
+                loop {
+                    let tasks = tokio::runtime::Handle::current()
+                        .metrics()
+                        .num_alive_tasks();
+                    most.fetch_max(tasks, SeqCst);
+                    tokio::task::yield_now().await;
+                }
+            }
+        });
+        let got = r.search(c, &q).await.unwrap();
+        sampler.abort();
+        assert_eq!(hits(&got), hits(&want), "{query}");
+        let keys = probe.most_filter_keys.load(SeqCst);
+        assert!(keys <= super::OPEN_KEYS, "{keys} filters in one read");
+        let held = probe.filters_held.most.load(SeqCst);
+        if let Some((least, most)) = bytes {
+            assert!(held <= most, "{query}: {held} bytes of filters held");
+            assert!(
+                held > least,
+                "{query}: {held} bytes: dense filters filled chunks"
+            );
+        }
+        let tasks = most_tasks.load(SeqCst);
+        assert!(tasks <= 4 * super::OPEN_AHEAD, "{tasks} tasks");
+    }
+}
+
+/// A chunk with a missing filter is judged only once the reads already in
+/// flight have finished: a read started and left waiting would hold its pool
+/// connection while the derivation of the missing filter waits for one. With
+/// a single slot, taken for the length of each read as a pool's connection
+/// is, two searches that meet the same missing filter, the second waiting for
+/// the first one's derivation, both finish.
+#[tokio::test]
+async fn a_missing_filter_waits_for_the_reads_in_flight() {
+    let (r, probe) = probed();
+    let mut files = Files::new();
+    for d in 0..500 {
+        let body = format!("small {d}\n").into_bytes();
+        files.insert(format!("w/d{d:03}/f"), (body, FileKind::Regular));
+    }
+    let c = commit_files(&r, &[], &files).await;
+    r.derive_search(c).await.unwrap();
+    // A subdirectory in the second chunk loses its filter.
+    let lost = Repo::reading_under(
+        &[c],
+        Box::pin(async {
+            let root = r.read_tree(r.root_tree(c).await?).await?;
+            let Some(TreeEntry::Dir { tree: w }) = root.entries.get("w").cloned() else {
+                panic!("w is a directory");
+            };
+            let w = r.read_tree(w).await?;
+            let Some(TreeEntry::Dir { tree }) = w.entries.get("d200").cloned() else {
+                panic!("d200 is a directory");
+            };
+            Ok::<Hash, Error>(tree)
+        }),
+    )
+    .await
+    .unwrap();
+    const { assert!(super::FIRST_CHUNK < 200 && 200 < super::FIRST_CHUNK + super::OPEN_KEYS) };
+    r.meta()
+        .delete_derived_keys(&[TREE_KIND], &[lost])
+        .await
+        .unwrap();
+    r.search_trees.clear();
+    let q = SearchQuery {
+        limit: MAX_LIMIT,
+        ..SearchQuery::new("small 20")
+    };
+    let want = r
+        .search(
+            c,
+            &SearchQuery {
+                use_index: false,
+                ..q.clone()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(want.matches.len(), 11);
+    let slot = Arc::new(tokio::sync::Semaphore::new(1));
+    *probe.slots.lock().unwrap() = Some((slot, std::time::Duration::from_millis(20)));
+    let both = futures_util::future::join(r.search(c, &q), r.search(c, &q));
+    let (a, b) = tokio::time::timeout(std::time::Duration::from_secs(30), both)
+        .await
+        .expect("both searches finish with one slot");
+    assert_eq!(hits(&a.unwrap()), hits(&want));
+    assert_eq!(hits(&b.unwrap()), hits(&want));
+    *probe.slots.lock().unwrap() = None;
+    assert!(r
+        .meta()
+        .get_derived(TREE_KIND, &lost)
+        .await
+        .unwrap()
+        .is_some());
+}
+
 /// A level wider than a batch is split, a directory of more files than a
 /// batch is a batch of its own, and every write stays within the rows and
 /// bytes a batch may carry, with the rows those of a single derivation.
@@ -1807,14 +2029,15 @@ async fn round_trips_at(gap: usize) -> (u64, u64) {
 /// metadata round trips per level of the tree, not a few per land. Deriving
 /// a directory at a time made 13, 199 and 769 round trips at gaps of 1, 32
 /// and 128 (searching: 17, 201, 769); in level batches it is 10 (14) at any
-/// gap.
+/// gap. A search reads the filters of `agents/`, 500 subdirectories, in
+/// three chunks rather than one (issue 168): two more.
 #[tokio::test]
 async fn a_gap_of_many_lands_costs_round_trips_per_level() {
     for gap in [1, 32, 128] {
         let (derive, search) = round_trips_at(gap).await;
         eprintln!("gap {gap}: derive_search {derive} round trips, search {search}");
         assert!(derive <= 12, "gap {gap}: derive_search made {derive}");
-        assert!(search <= 16, "gap {gap}: search made {search}");
+        assert!(search <= 18, "gap {gap}: search made {search}");
     }
 }
 
@@ -2302,6 +2525,243 @@ async fn a_patch_without_its_keyframe_is_derived_again() {
         }
         assert_closed(&r, root, "rederived").await;
         assert_rows_recomputed(&r, root, "rederived").await;
+    }
+}
+
+/// `dirs` directories below `wide/`, each with a dense filter (64 KiB): the
+/// same large file, and a small one of its own.
+fn dense_dirs(dirs: usize) -> Files {
+    let mut rng = Rng(77);
+    let body: Vec<u8> = (0..40_000).map(|_| b' ' + rng.below(95) as u8).collect();
+    let mut files = Files::new();
+    for d in 0..dirs {
+        let own = format!("own {d}\n").into_bytes();
+        files.insert(format!("wide/d{d}/a"), (body.clone(), FileKind::Regular));
+        files.insert(format!("wide/d{d}/b"), (own, FileKind::Regular));
+    }
+    files
+}
+
+/// `line` added to the small file of each of `dirs`.
+fn edited(dirs: impl IntoIterator<Item = usize>, line: &str) -> Files {
+    let edit = |d| (format!("own {d}\n{line}\n").into_bytes(), FileKind::Regular);
+    dirs.into_iter()
+        .map(|d| (format!("wide/d{d}/b"), edit(d)))
+        .collect()
+}
+
+/// One changed file below a directory with many subdirectories: all their
+/// filters are merged again, and other tasks of the worker get their turns
+/// meanwhile. 540 dense filters are more than `KNOWN_BYTES` holds (512),
+/// so the ones that do not fit are read again; with half of them stored as
+/// patches those are merged with their keyframes. Every filter stored is
+/// the one its files give.
+#[tokio::test]
+async fn deriving_a_wide_directory_lets_other_tasks_run() {
+    for (dirs, patched) in [(540, 0), (540, 270)] {
+        let what = format!("{dirs} subdirectories, {patched} patched");
+        let r = repo();
+        let mut head = commit_files(&r, &[], &dense_dirs(dirs)).await;
+        r.derive_search(head).await.unwrap();
+        if patched > 0 {
+            head = commit_files(&r, &[head], &edited(0..patched, "patched")).await;
+            r.derive_search(head).await.unwrap();
+            assert!(tags(&r).await[2] >= patched, "{what}: {:?}", tags(&r).await);
+        }
+        head = commit_files(&r, &[head], &edited([dirs - 1], "changed")).await;
+        // The tree's nodes are at hand: only the derivation is counted.
+        let root = r.root_tree(head).await.unwrap();
+        let turns = Arc::new(AtomicUsize::new(0));
+        let other = tokio::spawn({
+            let turns = turns.clone();
+            async move {
+                loop {
+                    turns.fetch_add(1, SeqCst);
+                    tokio::task::yield_now().await;
+                }
+            }
+        });
+        let report = r.derive_search(head).await.unwrap();
+        let turns = turns.load(SeqCst);
+        other.abort();
+        assert_eq!(report.tree_rows, 3, "{what}");
+        // A turn every four filters of 64 KiB, those read again included.
+        assert!(turns >= dirs / 4, "{what}: {turns} turns");
+        assert_rows_recomputed(&r, root, &what).await;
+    }
+}
+
+/// A subdirectory's patch that does not fit its keyframe is no filter to
+/// merge: the directory above is not derived from it, by the warmer or by a
+/// search, until the damage is repaired.
+#[tokio::test]
+async fn a_damaged_patch_below_is_not_merged() {
+    let r = repo();
+    let mut files = Files::new();
+    for d in 0..6 {
+        let body = format!("fn d{d}() {{ needle_{d} }}\n").into_bytes();
+        files.insert(format!("src/d{d}/f.rs"), (body, FileKind::Regular));
+    }
+    let edit = |d: usize, body: &str| {
+        let body = (body.as_bytes().to_vec(), FileKind::Regular);
+        Files::from([(format!("src/d{d}/f.rs"), body)])
+    };
+    let base = commit_files(&r, &[], &files).await;
+    r.derive_search(base).await.unwrap();
+    let one = commit_files(&r, &[base], &edit(2, "fn d2() { needle_2 more }\n")).await;
+    r.derive_search(one).await.unwrap();
+    let two = commit_files(&r, &[one], &edit(4, "fn d4() { needle_4 more }\n")).await;
+    let root = r.root_tree(two).await.unwrap();
+    // The keyframe `src/d2`'s patch stands on becomes another filter, one
+    // that has none of the positions.
+    let mut d2 = r.root_tree(one).await.unwrap();
+    for name in ["src", "d2"] {
+        d2 = match Repo::under(&[one], r.read_tree(d2)).await.unwrap().entries[name] {
+            TreeEntry::Dir { tree } => tree,
+            _ => panic!("{name} is a directory"),
+        };
+    }
+    let row = stored(r.meta().as_ref(), TREE_KIND, &d2).await.unwrap();
+    let TreeRow::Patch(p) = TreeRow::parse(&row).unwrap() else {
+        panic!("a patch")
+    };
+    let good = stored(r.meta().as_ref(), KEYFRAME_KIND, &p.base)
+        .await
+        .unwrap();
+    let bad = Bytes::from(Bloom::default().encode());
+    let put = |row: Bytes| r.meta().put_derived(KEYFRAME_KIND, &p.base, row);
+    put(bad).await.unwrap();
+    let cold = || Repo::new(r.blobs().clone(), r.meta().clone());
+    let e = cold().derive_search(two).await.unwrap_err();
+    assert!(e.to_string().contains("does not fit its keyframe"), "{e}");
+    let query = SearchQuery::new("needle_4 more");
+    assert!(cold().search(two, &query).await.is_err());
+    assert!(stored(r.meta().as_ref(), TREE_KIND, &root).await.is_none());
+    put(good).await.unwrap();
+    let got = cold().search(two, &query).await.unwrap();
+    assert_eq!(hits(&got), [("src/d4/f.rs".into(), 1)]);
+    cold().derive_search(two).await.unwrap();
+    assert_rows_recomputed(&r, root, "repaired").await;
+}
+
+/// The same below a directory that another child saturates, which needs no
+/// other filter: the damage is an error for the next commit, not an index in
+/// which a search silently misses the word.
+#[tokio::test]
+async fn a_damaged_patch_below_a_saturated_directory_is_an_error() {
+    let mut rng = Rng(5);
+    let r = repo();
+    let file = |path: &str, body: &[u8]| {
+        Files::from([(path.to_string(), (body.to_vec(), FileKind::Regular))])
+    };
+    let mut files = file("b/f", b"the needle_word is here\nzebra crossing gone\n");
+    files.extend(file("c/f", b"other\n"));
+    for i in 0..4 {
+        let noisy = noisy_text(&mut rng, 200_000, 36);
+        files.extend(file(&format!("a/big{i}"), &noisy));
+    }
+    let base = commit_files(&r, &[], &files).await;
+    r.derive_search(base).await.unwrap();
+    let edit = file("b/f", b"the needle_word is here\nmore\n");
+    let one = commit_files(&r, &[base], &edit).await;
+    r.derive_search(one).await.unwrap();
+    let top = r.root_tree(one).await.unwrap();
+    let top = Repo::under(&[one], r.read_tree(top)).await.unwrap();
+    let dir = |name: &str| match top.entries[name] {
+        TreeEntry::Dir { tree } => tree,
+        _ => panic!("{name} is a directory"),
+    };
+    let meta = r.meta().as_ref();
+    let a = stored(meta, TREE_KIND, &dir("a")).await.unwrap();
+    assert!(matches!(TreeRow::parse(&a).unwrap(), TreeRow::Saturated));
+    let b = stored(meta, TREE_KIND, &dir("b")).await.unwrap();
+    let TreeRow::Patch(p) = TreeRow::parse(&b).unwrap() else {
+        panic!("a patch")
+    };
+    let good = stored(meta, KEYFRAME_KIND, &p.base).await.unwrap();
+    let bad = Bytes::from(Bloom::default().encode());
+    let put = |row: Bytes| r.meta().put_derived(KEYFRAME_KIND, &p.base, row);
+    put(bad).await.unwrap();
+    let two = commit_files(&r, &[one], &file("c/f", b"other two\n")).await;
+    let cold = || Repo::new(r.blobs().clone(), r.meta().clone());
+    let before = all_rows(&r, TREE_KIND).await;
+    let query = SearchQuery::new("needle_word");
+    let misfit = "does not fit its keyframe";
+    let e = cold().derive_search(two).await.unwrap_err();
+    assert!(e.to_string().contains(misfit), "{e}");
+    let e = cold().search(two, &query).await.unwrap_err();
+    assert!(e.to_string().contains(misfit), "{e}");
+    let root = r.root_tree(two).await.unwrap();
+    let mut after = all_rows(&r, TREE_KIND).await;
+    assert!(!after.contains_key(&root), "no filter for the root");
+    after.retain(|tree, _| before.contains_key(tree));
+    assert_eq!(after, before, "what was stored stays");
+    put(good).await.unwrap();
+    let got = cold().search(two, &query).await.unwrap();
+    assert_eq!(hits(&got), [("b/f".into(), 1)]);
+    cold().derive_search(two).await.unwrap();
+    assert_rows_recomputed(&r, root, "repaired").await;
+}
+
+/// The same with more keyframes than a derivation keeps in memory, dense
+/// ones and sparse ones: the saturated directory merges none of them, and
+/// still finds the damage of one, whether its keyframe was kept or not.
+#[tokio::test]
+async fn a_damaged_patch_that_is_not_kept_is_an_error_too() {
+    let mut rng = Rng(5);
+    let file = |body: Vec<u8>| (body, FileKind::Regular);
+    let mut files: Files = (0..900)
+        .map(|d| (format!("wide/d{d}/f"), file(format!("own {d}\n").into())))
+        .collect();
+    for i in 0..4 {
+        let noisy = noisy_text(&mut rng, 200_000, 36);
+        files.insert(format!("wide/a/big{i}"), file(noisy));
+    }
+    for (trigrams, dense) in [(40_000, true), (18_000, false)] {
+        let r = repo();
+        let base = commit_files(&r, &[], &files).await;
+        r.derive_search(base).await.unwrap();
+        let next = Files::from([("wide/new/f".to_string(), file(b"new\n".to_vec()))]);
+        let head = commit_files(&r, &[base], &next).await;
+        let root = r.root_tree(head).await.unwrap();
+        let at_head = [head];
+        let read = |tree| Repo::under(&at_head, r.read_tree(tree));
+        let TreeEntry::Dir { tree } = read(root).await.unwrap().entries["wide"] else {
+            panic!("a directory")
+        };
+        let wide = read(tree).await.unwrap();
+        // A large filter stands for each of them: 40 MiB of keyframes and
+        // more, each with a patch. Nothing merges them, so that it is not
+        // the filter of the files does not matter.
+        let mut before = Bloom::default();
+        (0..trigrams).for_each(|_| before.insert(rng.below(1 << 24) as u32));
+        let mut after = before.clone();
+        (0..20).for_each(|_| after.insert(rng.below(1 << 24) as u32));
+        let good = Bytes::from(before.encode());
+        assert_eq!(good[0] == 1, dense);
+        assert!(good.len() * 900 > 40 << 20, "{} bytes", good.len());
+        let put = |kind: &'static str, key: Hash, row: Bytes| {
+            let meta = r.meta().clone();
+            async move { meta.put_derived(kind, &key, row).await.unwrap() }
+        };
+        let key = |d: usize| Hash::of_blob(format!("keyframe {d}").as_bytes());
+        for d in 0..900 {
+            let TreeEntry::Dir { tree } = wide.entries[format!("d{d}").as_str()] else {
+                panic!("d{d} is a directory")
+            };
+            put(KEYFRAME_KIND, key(d), good.clone()).await;
+            put(TREE_KIND, tree, after.patch_on(&key(d), &before).into()).await;
+        }
+        let cold = || Repo::new(r.blobs().clone(), r.meta().clone());
+        // About a quarter are not kept, and which ones is chance.
+        for d in (0..900).step_by(45) {
+            // The patch adds what this one has already.
+            put(KEYFRAME_KIND, key(d), after.encode().into()).await;
+            let e = cold().derive_search(head).await.unwrap_err();
+            assert!(e.to_string().contains("does not fit"), "d{d}: {e}");
+            put(KEYFRAME_KIND, key(d), good.clone()).await;
+        }
+        cold().derive_search(head).await.unwrap();
     }
 }
 

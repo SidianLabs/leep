@@ -55,7 +55,7 @@ use futures_util::StreamExt;
 use leep_core::api::*;
 use leep_core::rename::RenameOptions;
 use leep_core::{Changeset, ChangesetId, Error, FileKind, Hash, RefUpdateContext, RepoPath};
-use leep_derive::indexing::{Answered, Freshness};
+use leep_derive::indexing::{Answered, Freshness, SearchPlace};
 use leep_derive::read_stats;
 use leep_derive::{search, ExtraMatch, LogFilter, LogParams, PrefixMatch, Repo, SearchQuery};
 use serde::de::DeserializeOwned;
@@ -2068,6 +2068,7 @@ async fn search_rev(
     State(repo): S,
     Path(rev): Path<String>,
     headers: HeaderMap,
+    permit: Option<Extension<read_limits::ReadPermit>>,
     Query(p): Query<SearchParams>,
 ) -> ApiResult<Response> {
     let q = SearchQuery {
@@ -2081,8 +2082,10 @@ async fn search_rev(
             .clamp(1, search::MAX_LIMIT),
         ..SearchQuery::new(p.q)
     };
+    // A client without the header waits for the index without its permit.
+    let place = permit.as_ref().map(|Extension(p)| p as &dyn SearchPlace);
     let answered = repo
-        .search_page_indexed(&rev, &q, p.after.as_deref(), freshness(&headers))
+        .search_page_indexed_placed(&rev, &q, p.after.as_deref(), freshness(&headers), place)
         .await?;
     Ok(with_scanned(
         Json(answered.value).into_response(),

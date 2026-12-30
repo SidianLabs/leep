@@ -312,12 +312,16 @@ measured until the response head is ready, not until the body is streamed.
 | `leep_blob_cache_entries` | gauge | none | Blobs held in the cache. |
 | `leep_batch_frame_cache_hits_total` | counter | none | Blobs of `POST /v1/blobs/batch` answers whose zstd frame (or that they stay raw) the frame cache knew (ADR 0148): no compression, no permit. |
 | `leep_batch_frame_cache_misses_total` | counter | none | Blobs it did not know, compressed if a permit was free. Misses that stay high while the same tree is cloned again mean `--batch-frame-cache-bytes` is smaller than the trees cloned within 5 minutes of each other pack to. |
-| `leep_batch_frame_cache_bytes` | gauge | none | Bytes the frame cache holds, entries' keys and slots included, at most `--batch-frame-cache-bytes`. |
+| `leep_batch_frame_cache_bytes` | gauge | none | Bytes the frame cache holds, at most `--batch-frame-cache-bytes`: its frames as malloc allocates them, its map's whole table (removals do not shrink it) and its order's nodes, within 5% of malloc's count with glibc on Linux. |
 | `leep_batch_frame_cache_entries` | gauge | none | Blobs it holds a frame, or a stays-raw mark, for. |
-| `leep_derive_cache_bytes` | gauge | `cache` | Bytes each in-memory cache of derived data holds (`--derive-cache-bytes`): each entry is charged what it keeps on the heap, its map slot and `Arc` included, within about 20% of malloc's own count (glibc on Linux, where it was measured). Set every 10 s. `ancestry`, `new-skiplists` and `unstored-tree-origins` are bounded by entries and estimated at a measured size per entry. |
+| `leep_batch_frame_cache_rebuilds_total` | counter | none | Times the frame cache moved its entries into a new table of the same size, to clear the slots that pushing entries out leaves deleted, instead of doubling a table whose doubled size does not fit within `--batch-frame-cache-bytes` beside what the cache holds. Each rebuild first frees a sixteenth of the table, so they come at most once per that many new entries: at the default limit, once per 28,672 with entries of blobs that stay raw alone, and about once per 460,000 with frames of 200 bytes to 3 KiB. |
+| `leep_batch_frame_cache_rebuild_seconds` | histogram | none | How long each rebuild held the frame cache's lock, during which batch answers wait for it: at the default limit about 84 ms with entries of blobs that stay raw alone (458,752 entries of room), and about 11 ms with frames of 200 bytes to 3 KiB (114,688). |
+| `leep_derive_cache_bytes` | gauge | `cache` | Bytes each in-memory cache of derived data holds (`--derive-cache-bytes`): each entry is charged what it keeps on the heap, its map slot and `Arc` included, within about 20% of malloc's own count (glibc on Linux, where it was measured). Set every 10 s. `ancestry` counts its two maps' tables, their room included, and its entries' parents. `new-skiplists` and `unstored-tree-origins` are bounded by entries and estimated at a measured size per entry. |
 | `leep_derive_cache_entries` | gauge | `cache` | Entries each of those caches holds. |
 | `leep_derive_cache_limit_bytes` | gauge | `cache` | What each may hold. The byte-bounded ones add up to `--derive-cache-bytes`; `ancestry`, `new-skiplists` and `unstored-tree-origins` come on top. A cache at its limit is full, not leaking. |
 | `leep_pack_cache_bytes` | gauge | none | Bytes of decoded objects the packed blob store keeps (64 MiB at most per store, bookkeeping included as for the blob cache), apart from `--cache-bytes`. |
+| `leep_blob_pack_index_bytes` | gauge | none | Bytes the packed blob store's loaded pack indexes hold, with each pack's id and tombstones, as malloc allocates them. Set whenever the packs it reads change. No limit: it grows with the packed objects, about 40 to 50 bytes each. |
+| `leep_notices_remembered_bytes` | gauge | none | Bytes of what the server remembers about notices (ADR 0096): which notices each session was told, and the `landed` walks kept per session. Set when that memory is purged of what expired: every 5 minutes while notices are asked for, every minute while it is full. Bounded by 100,000 sessions told and 10,000 walks kept. |
 | `leep_malloc_bytes` | gauge | `state` = `used`, `free` | Linux with glibc: what malloc has handed out (`used`) and what it holds freed (`free`, including pages already given back). Resident memory well above `used` is freed memory malloc keeps; see [Malloc arenas](#malloc-arenas). |
 | `leep_malloc_trims_total` | counter | none | Times freed memory was given back to the kernel (`--malloc-trim-bytes`). |
 | `leep_malloc_trim_seconds` | histogram | none | Time one of those took. Allocation waits while it runs. |
@@ -332,9 +336,9 @@ measured until the response head is ready, not until the body is streamed.
 | `leep_request_body_budget_bytes` | gauge | none | The `--max-inflight-bytes` budget, for ratios. |
 | `leep_request_body_refused_total` | counter | `reason` = `budget`, `principal`, `size`; `class` = `blob`, `blob-batch`, `json`, `submit` | Requests refused by the server-wide body limits: `budget` is a 503 because the budget was spent, `principal` a 429 because the token already holds its share of it, `size` a 413 over `--max-blob-bytes` (`class="blob"`), over the smaller of 8 MiB and `--max-blob-bytes` for a batch of blobs (`class="blob-batch"`, `POST /v1/blobs/upload`, ADR 0134), over `--max-json-body-bytes` (`class="json"`), or over the smallest of 1 MiB and both for a small change sent whole (`class="submit"`, `POST /v1/submit`, ADR 0150). All twelve series exist from startup. |
 | `leep_read_class_permits` | gauge | `class` = `search`, `land_check`, `blame`, `log_filtered` | Permits of an expensive read class (`--read-concurrency`, ADR 0060): how many such requests this server runs at once. Absent for a class that is `off`. |
-| `leep_read_class_in_flight` | gauge | `class` | Requests of the class holding a permit, until their response body has been sent or dropped. |
-| `leep_read_class_shed_total` | counter | `class` | Requests of the class refused at once with `503` `unavailable`, `Retry-After` and `Leep-Refused: read-class` because every permit was in use; for `blame`, also blames and line-log pages the memory budget refused (ADR 0065). They also count in `leep_http_requests_total` as 503; `LeepServerErrors` subtracts them. The series exist from startup for each limited class. |
-| `leep_read_class_admitted_total` | counter | `class` | Requests of the class that got a permit. With `leep_read_class_shed_total`, the share shed. |
+| `leep_read_class_in_flight` | gauge | `class` | Requests of the class holding a permit, until their response body has been sent or dropped. A search that waits for the indexer holds none meanwhile. |
+| `leep_read_class_shed_total` | counter | `class` | Requests of the class refused at once with `503` `unavailable`, `Retry-After` and `Leep-Refused: read-class` because every permit was in use; for `blame`, also blames and line-log pages the memory budget refused (ADR 0065); for `search`, also searches that waited for the indexer and found no permit after it. They also count in `leep_http_requests_total` as 503; `LeepServerErrors` subtracts them. The series exist from startup for each limited class. |
+| `leep_read_class_admitted_total` | counter | `class` | Requests of the class that got a permit. With `leep_read_class_shed_total`, the share shed. A search refused after its wait for the indexer counts in both: it was admitted before the wait. |
 | `leep_read_class_completed_total` | counter | `class` | Admitted requests answered 2xx, counted when the permit is released. Per permit, the class's throughput (`LeepReadsShedding`). |
 | `leep_land_admission_refused_total` | counter | `route` = `direct`, `forwarded` | Lands refused at once with `503` `unavailable`, `Retry-After` and `Leep-Refused: admission` because their ref's queue was at `--land-queue-batches` ([Land admission](#land-admission), ADR 0060). `forwarded`: the land came from another server, which relays the 503. Counted by the server that batches the ref; both series exist from startup. Not in `leep_land_total`. They also count in `leep_http_requests_total` as 503, a forwarded one on both servers; `LeepServerErrors` and `LeepLandErrors` subtract them. |
 | `leep_land_queue_batches` | gauge | none | The largest land queue, in batches, over the refs this server batches: the waiting lands over 64, rounded up, plus one while a batch is in flight (or two pipelined ones, one committing and the next replaying onto it, ADR 0072). A land waits about one batch time per batch. No ref label: the hottest queue is what matters. |
@@ -355,6 +359,7 @@ measured until the response head is ready, not until the body is streamed.
 | `leep_land_skip_plan_seconds` | histogram | none | Time one plan took to read its levels, one land-lane metadata call at a time. |
 | `leep_land_skip_plan_wait_seconds` | histogram | none | Time a copy waited for its batch's plan before building its skiplist. Near zero means the plan finished behind the replays; close to `leep_land_skip_plan_seconds` means copies waited for it. |
 | `leep_land_pipeline_total` | counter | `outcome` = `kept`, `discarded`, `fenced` | Batches whose first attempt replayed behind a committing batch (ADR 0072): `kept` went on to commit from that batch's head; `discarded` was dropped and redone from the ref because the commit ahead did not apply whole (a lost swap, a failed store, a land of it left to retry) or this server lost the ref's lease meanwhile; `fenced` waited because a changeset sweep was under way. `discarded` is rare with one server per ref; a steady share means other writers race the ref's swaps. All series exist from startup. |
+| `leep_land_taken_ahead_total` | counter | none | Lands a batch took while a land that arrived before them waited for a later batch (ADR 0157): lands needing no merge, or whose change lost more often, taken first, or a land passed over twice taken before them. Rises when many clients change the same lines; stays flat on a ref with no conflict answer in the last 2 s, where batches keep arrival order. |
 | `leep_land_batch_closed_early_total` | counter | none | Batches whose first attempt reached `--land-batch-replay-ms` of replay and handed the lands it had not reached back to the front of the queue (ADR 0072). Common means replays are slow (large merges, cold caches): batches then close by time rather than size. |
 | `leep_text_merges_refused_total` | counter | none | Merges, rebases and lands refused because merging a file both sides changed would cost too much CPU (ADR 0122). Each answers 400 and names the file. |
 | `leep_tokens_expiring_soon` | gauge | none | Tokens in the tokens file whose `expires` is within 7 days and not yet past. Refreshed every minute and on every load. |
@@ -735,7 +740,14 @@ to 30 s searches were CPU queueing.
   rising `leep_read_class_shed_total` means that class's reads wait for
   cores or connections. A blame or path log also holds its permit while it
   waits for the indexer (`--index-wait`), so a lagging index shows as
-  blame and log shedding; fix the lag, not the class. On a
+  blame and log shedding; fix the lag, not the class. A search does not: it
+  gives its permit to other searches for the wait and takes the next one
+  that frees after it, ahead of new searches, whether or not the index has
+  caught up. If none frees within `--index-wait` again (or before the
+  request's time is up) it is refused as a full class refuses. Many clients
+  that send no `Leep-Indexing` header so queue behind each other after
+  their waits, and new searches are refused meanwhile: update the clients,
+  or lower `--index-waiters`. On a
   host whose lands are idle, raise the class; on a busy one, add query hosts
   (ADR 0058's split). A pool permit that waits shows as search latency, not
   as refusals; raise `--search-pool-permits` only with `--meta-pool-size`.
@@ -2644,7 +2656,7 @@ apply to the server and to its tools (`verify`, `repair`, `upgrade-index`,
 | `--meta-index-pool-size` / `LEEP_META_INDEX_POOL_SIZE` | a sixteenth of `--meta-pool-size`, at least 4 | Further Postgres connections reserved for the index warmer (ADR 0073), opened on first use (only by a server that warms). `0` reserves none. SQLite ignores it. |
 | `--meta-pool-min` / `LEEP_META_POOL_MIN` | 4 | The server's warm floor (ADR 0084): connections opened at startup and kept open, this many of `--meta-pool-size` and of the land reserve and one each of the index and lease pools (10 at the default). `0` opens every connection on first use. Server only: commands (`gc`, `repack`, `migrate`, `backup`, ...) always open lazily. SQLite ignores it. |
 | `--derive-cache-bytes` / `LEEP_DERIVE_CACHE_BYTES` | 541065216 (516 MiB) | The in-memory caches of derived indexes: path-history nodes, parts and roots (148 MiB), tree nodes (64 MiB), nodes of unstored trees derived on read (32 MiB, ADR 0069), search's directory filters (64 MiB), skiplists read by blame and filtered logs (32 MiB), the filtered-log caches (128 MiB), and derived segments' decompressed blocks (16 MiB) and data blobs (32 MiB, ADR 0104). Each entry is charged what it keeps on the heap: its value, the `Arc` and map slot that hold it, and malloc's rounding, so the caches hold about this, within about 20% (glibc on Linux, where it was measured). The ancestry and skiplist caches are bounded by entries, about 178 MB together by default, and the origins of unstored trees about 22 MB more; they scale by the same factor. |
-| `--batch-frame-cache-bytes` / `LEEP_BATCH_FRAME_CACHE_BYTES` | 134217728 (128 MiB) | The zstd frames of blobs that `POST /v1/blobs/batch` answers packed (ADR 0148), so clones after the first are not compressed again; clones that start at the same moment may each compress. Least recently used first; an entry used in the last 5 minutes is never pushed out, so a tree that packs to more than this keeps the part it holds useful instead of each clone evicting what the next reads first. The limit of that rule: while one tree that fills the cache is cloned at least every 5 minutes, another tree gets no room, and `leep_batch_frame_cache_misses_total` keeps rising; raise this. A frame over an eighth of it is not kept. `0` turns it off. |
+| `--batch-frame-cache-bytes` / `LEEP_BATCH_FRAME_CACHE_BYTES` | 134217728 (128 MiB) | The zstd frames of blobs that `POST /v1/blobs/batch` answers packed (ADR 0148), so clones after the first are not compressed again; clones that start at the same moment may each compress. Least recently used first; an entry used in the last 5 minutes is never pushed out, so a tree that packs to more than this keeps the part it holds useful instead of each clone evicting what the next reads first. The limit of that rule: while one tree that fills the cache is cloned at least every 5 minutes, another tree gets no room, and `leep_batch_frame_cache_misses_total` keeps rising; raise this. A frame over an eighth of it is not kept. When its table is full and a doubled one does not fit beside what it holds, it keeps that table and moves the entries into a new one of the same size, for that moment holding both: one table more than it counts, at most 42 MB at the default with entries of blobs that stay raw alone. `0` turns it off. |
 | `--malloc-trim-bytes` / `LEEP_MALLOC_TRIM_BYTES` | 67108864 (64 MiB) | Linux with glibc: give freed memory back to the kernel once more than this is resident and not in use, looked at every 10 s. `0` leaves it to malloc. See [Malloc arenas](#malloc-arenas). |
 
 `--cache-bytes` (256 MiB) is separate: it caches blobs.
@@ -2658,17 +2670,17 @@ in brackets shows each part.
 | Part | Bound | Default |
 |---|---|---|
 | Derived-data caches (`leep_derive_cache_bytes`) | `--derive-cache-bytes`, which charges each entry its value, `Arc`, map slot and malloc's rounding (within about 20% of malloc's count with glibc on Linux) | 516 MiB |
-| Ancestry and skiplist caches (`ancestry`, `new-skiplists`) | entries, scaled with `--derive-cache-bytes`; about 290 bytes an ancestry entry and 800 a skiplist of 17 | about 152 MB and 26 MB |
+| Ancestry and skiplist caches (`ancestry`, `new-skiplists`) | scaled with `--derive-cache-bytes`: the ancestry cache by bytes, 290 for each of its 2^18 entries a map once held, its tables' room and entries' parents included; skiplists by entries, about 800 bytes a skiplist of 17 | about 152 MB and 26 MB |
 | Origins of unstored trees (ADR 0069; `unstored-tree-origins`) | entries, scaled the same way; about 130 bytes an origin and 74 a depth | about 22 MB |
 | Blob cache (`leep_blob_cache_bytes`) | `--cache-bytes`, which bounds what it keeps alive, about 300 bytes of bookkeeping a blob included: it holds copies, never slices of a batch upload's body (ADR 0134) | 256 MiB |
-| Batch frame cache (`leep_batch_frame_cache_bytes`) | `--batch-frame-cache-bytes`, entries' keys and slots included (ADR 0148); resident, it measured up to 1.35 times what it holds | 128 MiB (about 170 MB resident when full, worked out from that) |
+| Batch frame cache (`leep_batch_frame_cache_bytes`) | `--batch-frame-cache-bytes`, frames as malloc allocates them, the map's table and the order's nodes included (ADR 0148), and a second table for the moment of a rebuild; resident, it measured up to 1.35 times what it held when it counted 160 bytes an entry, about 15% short | 128 MiB (about 160 MB resident when full, worked out from that) |
 | Decoded pack objects (`leep_pack_cache_bytes`) | fixed, bookkeeping included as for the blob cache | 64 MiB |
 | Land queues and the land fast path (ADR 0066), per ref with a land here | refs with a land in the 20 minutes before the server's last land; a server that stops landing keeps its last ones. Per ref 32,768 tips (a few MB), 2^20 paths and directories | about 4 KB a ref (100,000 refs measured 373 MiB), and about 60 to 90 B per path and directory the ref wrote |
-| Notices said to each session (ADR 0096) | sessions that heard one in the last 35 minutes, counted when notices were last looked for, never over 100,000 | about 0.6 KB a session with one or two notices |
+| Notices said to each session (ADR 0096; `leep_notices_remembered_bytes`) | sessions that heard one in the last 35 minutes, counted when notices were last looked for, never over 100,000 | about 0.6 KB a session with one or two notices |
 | Repack's walk, then its base objects | while a repack runs | the walk: tree nodes of heads whose trees are not stored (ADR 0069), up to 86 MiB of their encoding (`leep_repack_walk_node_bytes`). That is not a bound on the memory: each node also takes a map entry, so it depends on their size. At the cap, about 125 MiB on a store of 68,000 lands, and 250 to 300 MiB if the nodes were only about 60 bytes each; then base objects, up to 256 MiB |
 | Repack's own derived-data caches (`leep_repack_walk_cache_bytes`) | `--derive-cache-bytes`, for a second set beside the server's, not in its gauges | empty once no repack has walked the store for five minutes; before that 99 to 123 MiB by the gauge at the default, on two stores of about 65,000 lands; the ancestry cache in them grows with the store |
 | Request bodies (`leep_request_body_bytes_in_flight`) | `--max-inflight-bytes` | 1 GiB |
-| Pack and derived segment indexes | the repository's size | about 40 to 50 B per object or row |
+| Pack and derived segment indexes (`leep_blob_pack_index_bytes`, `leep_derived_segment_index_bytes`) | the repository's size | about 40 to 50 B per object or row |
 | Segment profiles (in `leep_derived_segment_state_bytes`) | the repository's size | 8 B per segmented search row (`content-v1`), about six a land of two files, and 33 B per keyframe a segment's patches stand on, once a segment: about 30 B a row in all, and 9.7 rows a land, on the store a three-hour soak left. The gauge also counts the live walk's table of files and tree nodes (its own row below). With that table it was 39 MiB on that store of 68,000 lands, about 0.6 KB a land, and it grows with the store without a bound |
 | Rows a derived segment pass has listed | the rows not yet in a segment, or in one and not yet deleted | 85 to 165 B per key while a pass runs |
 | Merged derived segment indexes (`leep_derived_segment_merged_bytes`) | the repository's size | about 18 B per segmented row, on top of the segment indexes |
@@ -3397,7 +3409,8 @@ Use index leases instead (ADR 0058):
   cold tree does not first read the whole tree. Further behind, clients sending `Leep-Indexing:
   retry` (the CLI) get 503 with `Retry-After`, `stale-ok` (MCP) an older
   answer, and requests without the header wait up to `--index-wait` (10 s,
-  at most `--index-waiters` of them at once, 64), then scan `--legacy-scan-factor`
+  at most `--index-waiters` of them at once, 64; a search gives its
+  read-class permit to others while it waits), then scan `--legacy-scan-factor`
   (8) times the budgets, then get the 503. With no live lease for a group,
   queries derive inline (`leep_query_inline_derive_total`).
 - **Rollout.** Run `leep-server upgrade-index --yes` (it backfills
@@ -4409,7 +4422,8 @@ would be.
 
 `rederive` walks the chosen changesets parents first, recomputes each
 selected kind and every kind it depends on (so a skiplist is never rebuilt
-from a damaged generation), and writes rows that are missing or wrong.
+from a damaged generation, nor a merge's history from a damaged last merge),
+and writes rows that are missing or wrong.
 Changesets whose parents are done are recomputed side by side, `--jobs` at a
 time (default the cores, up to 8; ADR 0050); `--missing` only fills absent
 rows (see [Indexing a large history](#indexing-a-large-history)). It reports per
@@ -4996,7 +5010,14 @@ for a long time when hardening. CI runs it weekly for 30 minutes
 working. For load rather than endurance, `leep-swarm` drives thousands of
 simulated agents with think time, reads and hot files against servers you
 start yourself, and checks history for double lands at the end
-(PERFORMANCE.md, "Many-agent workload"). To see what agents are told about each
+(PERFORMANCE.md, "Many-agent workload"). For many clients changing the
+same line of one file, `leep-contend --clients 256 --hot 0.1` makes and
+lands changes in a loop against a server you start, redoes each change
+that conflicts on the head it lost to, and reports per kind of change the
+time to land, the clients with no land in the window and the server's
+batch figures, then checks that every landed change is on the ref once
+(ADR 0157; `--kind region` and `--kind mixed` for clean merges beside the
+line). To see what agents are told about each
 other's work before they land (sessions, notices, context packs), run the
 twenty-agent coordination demo, `scripts/demo-coordination.sh`
 ([DEMO-COORDINATION.md](DEMO-COORDINATION.md)).
@@ -5070,7 +5091,7 @@ history's depth.
 | `--stall-timeout` | 120s | An agent with no progress for this long is a deadlock |
 | `--max-land-p99` | 5s | Client-side p99 of land requests |
 | `--max-rss-slope-mib-h`, `--rss-min-window-secs` | not judged, 300 | The RSS slope over the second half is reported; it fails the run only when this is set. The window is also the shortest the held-memory bound is judged over |
-| `--max-rss-over-bounds-mib` | 384 | Most the server's RSS at the end may exceed its bounded parts: every derive cache's limit and the derived segment indexes from its gauges (what they held at the start, and no more than `--max-index-kib-per-land` for each land since), plus `--cache-mib`, the 64 MiB pack cache and the 64 MiB the malloc trim waits for (a pace, not a bound: fragmentation can hold more). Judged on a sample from the last three sample intervals of the run; not judged against a server without the cache limit gauges, and the summary says so |
+| `--max-rss-over-bounds-mib` | 384 | Most the server's RSS at the end may exceed its bounded parts: every derive cache's limit and the derived segment indexes from its gauges (what they held at the start, and no more than `--max-index-kib-per-land` for each land since), what the batch frame cache and the pack indexes hold by their gauges (`leep_batch_frame_cache_bytes`, `leep_blob_pack_index_bytes`), plus `--cache-mib`, the 64 MiB pack cache and the 64 MiB the malloc trim waits for (a pace, not a bound: fragmentation can hold more). Judged on a sample from the last three sample intervals of the run; not judged against a server without the cache limit gauges, and the summary says so |
 | `--max-held-kib-per-land` | 24 | Leak bound on what the server holds outside its bounded caches (`leep_malloc_bytes{state="used"}` less the derive, blob and pack caches), per acknowledged land over the second half. Per land because indexes of history grow with it. Not judged without the malloc gauge (Linux with glibc only), and the summary says "NOT JUDGED" with the reason |
 | `--max-held-mib-h`, `--held-slope-min-window-secs` | 160, 1800 | The same memory's growth per hour over the second half, judged when that half is at least 30 minutes long, as an hour-long run's is. Hour-long runs at 50 agents read 110 to 130 MiB/h |
 | `--max-index-kib-per-land` | 3 | Most the part of that memory that is derived segments (`leep_derived_segment_index_bytes`, `_merged_bytes` and `_state_bytes`) may grow per acknowledged land over the second half. It grows with the repository by design: an hour-long run read 2.1. The figure swings with the table of files and tree nodes that search retention keeps, whose memory doubles at once when it is full: 1.4 to 2.2 over shorter stretches of that run |

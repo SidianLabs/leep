@@ -2,6 +2,7 @@
 //! each a zstd frame, stored whole or compressed against a base object in the
 //! same pack. The layout is in docs/FORMATS.md, "Packs".
 
+use leep_core::heap_size::{heap, heap_of};
 use leep_core::{Error, Hash, Result, TreeNode};
 use zstd::zstd_safe::{self, CParameter, DParameter};
 
@@ -156,13 +157,14 @@ impl PackIndex {
         }
     }
 
-    /// Bytes held in memory for this index.
+    /// What it holds on the heap, as malloc allocates it: the index file's
+    /// bytes, and a `LEEPIDX1` index's base ranks.
     pub fn heap_bytes(&self) -> usize {
         let bases = match &self.layout {
-            Layout::Wide(b) => b.capacity() * 4,
+            Layout::Wide(b) => heap_of::<u32>(b.capacity()),
             Layout::Columns(_) => 0,
         };
-        self.bytes.capacity() + bases
+        heap(self.bytes.capacity()) + bases
     }
 
     fn hash_bytes(&self, rank: usize) -> &[u8] {
@@ -880,6 +882,21 @@ mod tests {
         assert_eq!(back.iter().collect::<Vec<_>>(), entries);
         assert_eq!(back.find(&Hash([0x22; 32])), Some(entries[1]));
         assert_eq!(back.find(&Hash([0x33; 32])), None);
+    }
+
+    /// `leep_blob_pack_index_bytes` counts an index's file bytes, and a
+    /// `LEEPIDX1` index's base ranks too.
+    #[test]
+    fn an_index_counts_what_it_holds() {
+        let bytes = PackIndex::encode(313, [0xab; 32], &sample())
+            .unwrap()
+            .to_vec();
+        let len = bytes.len();
+        assert_eq!(PackIndex::decode(bytes).unwrap().heap_bytes(), heap(len));
+        let bytes = encode_idx1(313, [0xab; 32], &sample()).to_vec();
+        let len = bytes.len();
+        let back = PackIndex::decode(bytes).unwrap();
+        assert_eq!(back.heap_bytes(), heap(len) + heap_of::<u32>(2));
     }
 
     /// Where the record of rank `r` starts in an index of [`sample`].

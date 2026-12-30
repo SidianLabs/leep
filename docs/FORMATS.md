@@ -561,7 +561,9 @@ name is valid when it:
 Namespaces: a branch is any valid name outside `tags/`. A tag named `v1` is the
 ref `tags/v1`. Tags are write-once: the server accepts creating one
 (`expected: null`) or deleting one (`new: null`) and refuses to move it to
-another changeset or to `land` onto it, both with 400. The server also refuses
+another changeset or to `land` onto it, both with 400. A delete is asked for
+with `new: null` in the body, as every client has sent it: a body without
+`new` is 400. The server also refuses
 to delete a ref that a land policy (signatures, review) protects. A revision
 is looked up as a ref, then a full changeset id, then `tags/<rev>`, so a
 branch or id always wins over a tag of the same short name.

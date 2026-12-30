@@ -529,6 +529,25 @@ async fn sequential(
     (answers, log, r.meta().get_ref("main").await.unwrap())
 }
 
+/// The arrival indices of `lands` in the order a batch replayed them (ADR
+/// 0157). A land repeating an earlier one's changeset never passes it, so
+/// each replayed changeset is the earliest arrival of it not yet matched.
+pub(crate) fn replayed_order(lands: &[ChangesetId], replayed: &[ChangesetId]) -> Vec<usize> {
+    let mut used = vec![false; lands.len()];
+    let order: Vec<usize> = replayed
+        .iter()
+        .map(|cs| {
+            let i = (0..lands.len())
+                .find(|&i| !used[i] && lands[i] == *cs)
+                .expect("a replayed land that was queued");
+            used[i] = true;
+            i
+        })
+        .collect();
+    assert!(used.iter().all(|u| *u), "every land replayed once");
+    order
+}
+
 /// A batch mixing every kind of answer: stacked fast-forwards, replays, a
 /// stack replayed whole, the same changeset twice and one already landed.
 fn mixed_script() -> Vec<Spec> {
@@ -560,6 +579,7 @@ async fn a_batch_answers_each_land_as_landing_them_in_turn_would() {
     ];
     let (r, gate) = gated_repo();
     let (base, ids) = build(&r, &script).await;
+    r.land_queues.contend("main");
     let lands: Vec<_> = order.iter().map(|&(i, a)| (ids[i], a)).collect();
     let (blocker, tasks) = queue_in_order(&r, &gate, base, &lands).await;
     release(&gate);
@@ -571,7 +591,17 @@ async fn a_batch_answers_each_land_as_landing_them_in_turn_would() {
     for t in tasks {
         answers.push(outcome(&t.await.unwrap()));
     }
-    let (want, want_log, want_head) = sequential(&script, &order).await;
+    let batches = r.land_queues.batches.lock().unwrap().clone();
+    assert_eq!(batches.len(), 2, "the blocker's batch, then one");
+    assert_eq!(batches[0], vec![base]);
+    let ids_in: Vec<ChangesetId> = lands.iter().map(|l| l.0).collect();
+    let replayed = replayed_order(&ids_in, &batches[1]);
+    // ADR 0157: the lands needing no merge first (4 and 6); 0 and 2 keep
+    // their places in front of the stacks on them.
+    assert_eq!(replayed, vec![5, 8, 0, 1, 2, 3, 4, 6, 7]);
+    let in_turn: Vec<_> = replayed.iter().map(|&k| order[k]).collect();
+    let answers: Vec<String> = replayed.iter().map(|&k| answers[k].clone()).collect();
+    let (want, want_log, want_head) = sequential(&script, &in_turn).await;
     assert_eq!(answers, want);
     let log = r.meta().ref_log(Some("main"), None, 10_000).await.unwrap();
     assert_eq!(
@@ -580,12 +610,6 @@ async fn a_batch_answers_each_land_as_landing_them_in_turn_would() {
         "one entry per land that moved the ref"
     );
     assert_eq!(r.meta().get_ref("main").await.unwrap(), want_head);
-
-    let batches = r.land_queues.batches.lock().unwrap().clone();
-    assert_eq!(
-        batches,
-        vec![vec![base], lands.iter().map(|l| l.0).collect()]
-    );
     // The batch moved the ref with one atomic chained swap.
     assert_eq!(gate.chain_calls.load(Ordering::SeqCst), 1);
     assert_eq!(
@@ -593,8 +617,8 @@ async fn a_batch_answers_each_land_as_landing_them_in_turn_would() {
         1,
         "only the setup's"
     );
-    // Fast-forwards stacked: 0 and 1 landed as themselves.
-    assert!(answers[0].contains("rebased: false") && answers[1].contains("rebased: false"));
+    // The first land replayed fast-forwards.
+    assert!(answers[0].contains("rebased: false"), "{}", answers[0]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -612,6 +636,7 @@ async fn a_conflicting_or_refused_land_mid_batch_is_answered_alone() {
         vec![(0, None), (1, None), (2, None), (4, None), (5, None)];
     let (r, gate) = gated_repo();
     let (base, ids) = build(&r, &script).await;
+    r.land_queues.contend("main");
     let lands: Vec<_> = order.iter().map(|&(i, a)| (ids[i], a)).collect();
     let (blocker, tasks) = queue_in_order(&r, &gate, base, &lands).await;
     release(&gate);
@@ -632,8 +657,13 @@ async fn a_conflicting_or_refused_land_mid_batch_is_answered_alone() {
     assert!(matches!(results[3], Err(leep_core::Error::Invalid(_))));
     assert!(matches!(results[4], Ok(LandResponse::Landed { .. })));
 
-    let answers: Vec<_> = results.iter().map(outcome).collect();
-    let (want, want_log, want_head) = sequential(&script, &order).await;
+    let batches = r.land_queues.batches.lock().unwrap().clone();
+    let ids_in: Vec<ChangesetId> = lands.iter().map(|l| l.0).collect();
+    let replayed = replayed_order(&ids_in, batches.last().unwrap());
+    assert_eq!(replayed, vec![0, 1, 2, 4, 3], "the merge needs a merge");
+    let in_turn: Vec<_> = replayed.iter().map(|&k| order[k]).collect();
+    let answers: Vec<_> = replayed.iter().map(|&k| outcome(&results[k])).collect();
+    let (want, want_log, want_head) = sequential(&script, &in_turn).await;
     assert_eq!(answers, want);
     let log = r.meta().ref_log(Some("main"), None, 10_000).await.unwrap();
     assert_eq!(log_steps(&log), want_log);
@@ -655,6 +685,7 @@ async fn a_swap_lost_to_another_server_redoes_the_batch_on_its_head() {
         vec![(0, Some("w0")), (2, Some("w2")), (3, Some("w3"))];
     let (r, gate) = gated_repo();
     let (base, ids) = build(&r, &script).await;
+    r.land_queues.contend("main");
     let lands: Vec<_> = order.iter().map(|&(i, a)| (ids[i], a)).collect();
     let (blocker, tasks) = queue_in_order(&r, &gate, base, &lands).await;
     *gate.intruder.lock().unwrap() = Some((Some(base), ids[4]));
@@ -684,10 +715,20 @@ async fn a_swap_lost_to_another_server_redoes_the_batch_on_its_head() {
         )
         .await
         .unwrap();
+    let batches = r.land_queues.batches.lock().unwrap().clone();
+    let ids_in: Vec<ChangesetId> = lands.iter().map(|l| l.0).collect();
+    let replayed = replayed_order(&ids_in, batches.last().unwrap());
+    assert_eq!(
+        replayed,
+        vec![0, 2, 1],
+        "b2 stacks on b, which is not landed"
+    );
     let mut want = Vec::new();
-    for &(i, actor) in &order {
+    for &k in &replayed {
+        let (i, actor) = order[k];
         want.push(outcome(&oracle.land_as(oids[i], "main", actor).await));
     }
+    let answers: Vec<String> = replayed.iter().map(|&k| answers[k].clone()).collect();
     assert_eq!(answers, want);
     let head = r.meta().get_ref("main").await.unwrap();
     assert_eq!(head, oracle.meta().get_ref("main").await.unwrap());
@@ -2148,4 +2189,53 @@ async fn a_redone_land_reports_what_its_last_attempt_left_out() {
             evidence: Some(a),
         }])
     );
+}
+
+/// A keyed land held back by a failed land id lookup stays in its batch and
+/// replays in the next attempt, so it goes before the lands this attempt
+/// hands back: one that arrived before it was passed over (ADR 0157, item
+/// 4). k lost before, so under contention it goes first; a needs no merge;
+/// e builds on an unlanded changeset, so it needs one, and is handed back
+/// when the batch closes early after a.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_keyed_land_passes_over_a_land_handed_back() {
+    use leep_core::LandId;
+    use Parent::*;
+    let script = vec![
+        spec(&[Base], &[("a", Some("a\n"))], "a"),
+        spec(&[Base], &[("p", Some("p\n"))], "p"),
+        spec(&[Script(1)], &[("e", Some("e\n"))], "e"),
+        spec(&[Base], &[("k", Some("k\n"))], "k"),
+    ];
+    let (r, gate) = gated_repo();
+    let (base, ids) = build(&r, &script).await;
+    let (a, e, k) = (ids[0], ids[2], ids[3]);
+    r.land_queues
+        .no_pipeline
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    r.land_queues.contend("main");
+    let k_cs = r.meta().get_changeset(&k).await.unwrap().unwrap();
+    r.land_queues
+        .lose("main", &crate::land_order::Hint::of(&k_cs).unwrap());
+    gate.find_fails.store(1, Ordering::SeqCst);
+    let id = Some(LandId::from_bytes(&[5; 16]).unwrap());
+    let lands = vec![(a, None), (e, None), (k, id)];
+    let (blocker, tasks) = queue_keyed(&r, &gate, base, &lands).await;
+    r.land_queues
+        .replay_limit_us
+        .store(1, std::sync::atomic::Ordering::Relaxed);
+    gate.swaps.send_replace(false);
+    release(&gate);
+    blocker.await.unwrap().unwrap();
+    wait_for(|| gate.waiting_swaps.load(Ordering::SeqCst) == 1).await;
+    assert_eq!(
+        r.land_queues.passes("main"),
+        vec![(e, 1)],
+        "e was passed over by k"
+    );
+    gate.swaps.send_replace(true);
+    for t in tasks {
+        let got = t.await.unwrap();
+        assert!(matches!(got, Ok(LandResponse::Landed { .. })), "{got:?}");
+    }
 }

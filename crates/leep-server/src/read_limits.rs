@@ -26,6 +26,7 @@ use axum::extract::{Request, State};
 use axum::http::{header, HeaderValue, Method, StatusCode, Uri};
 use axum::middleware::Next;
 use axum::response::Response;
+use leep_derive::indexing::SearchPlace;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// A class of expensive read with a concurrency limit of its own.
@@ -307,6 +308,21 @@ impl Class {
         times.sort_unstable();
         times[times.len() / 2]
     }
+
+    /// Count a request refused because every permit is taken: when to send
+    /// it again, in seconds, and what to tell the client.
+    fn shed(&self) -> (u64, String) {
+        let name = self.class.name();
+        metrics::counter!("leep_read_class_shed_total", "class" => name).increment(1);
+        let secs = retry_after_secs(self.median(), self.permits);
+        tracing::debug!(class = name, retry_after = secs, "read refused: class full");
+        let message = format!(
+            "server busy: all {} of this server's {name} permits are in use \
+             (--read-concurrency); nothing was done, retry after {secs}s",
+            self.permits
+        );
+        (secs, message)
+    }
 }
 
 /// A request's permit of its class. Held until the response body ends or is
@@ -316,30 +332,108 @@ struct Held {
     since: Instant,
     /// The handler answered 2xx; set once the response head is known.
     ok: bool,
-    _permit: ReadPermit,
+    permit: ReadPermit,
 }
 
 /// A request's read-class permit, also in its extensions: work the request
 /// leaves running past its end (a detached blame, ADR 0078) keeps a clone,
 /// so the class still counts it until it ends.
 #[derive(Clone)]
-pub struct ReadPermit(Arc<std::sync::Mutex<Option<OwnedSemaphorePermit>>>);
+pub struct ReadPermit {
+    class: Arc<Class>,
+    state: Arc<Mutex<PermitState>>,
+}
+
+struct PermitState {
+    permit: Option<OwnedSemaphorePermit>,
+    /// Since when the permit is lent to the class ([`SearchPlace::lend`]).
+    lent: Option<Instant>,
+    /// How long it was lent before, in all.
+    away: Duration,
+}
 
 impl ReadPermit {
+    fn new(class: Arc<Class>, permit: OwnedSemaphorePermit) -> Self {
+        let state = PermitState {
+            permit: Some(permit),
+            lent: None,
+            away: Duration::ZERO,
+        };
+        ReadPermit {
+            class,
+            state: Arc::new(Mutex::new(state)),
+        }
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, PermitState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Give the permit back to the class now, for every clone, though the
     /// request is still open: a detached blame that waits for memory, and
     /// a request joining a blame already counted, no longer count (ADR
     /// 0065).
     pub fn give_back(&self) {
-        drop(self.0.lock().unwrap_or_else(|e| e.into_inner()).take());
+        drop(self.state().permit.take());
     }
+}
+
+/// A search without `Leep-Indexing` waits for the indexer without its
+/// permit (ADR 0060, amendment of 2026-12-29). The wait is not counted in
+/// flight, nor in the time that `Retry-After` is worked out from.
+#[async_trait::async_trait]
+impl SearchPlace for ReadPermit {
+    fn lend(&self) {
+        let mut s = self.state();
+        if let Some(permit) = s.permit.take() {
+            s.lent = Some(Instant::now());
+            in_flight(&self.class).decrement(1.0);
+            drop(permit);
+        }
+    }
+
+    async fn take_back(&self, until: tokio::time::Instant) -> leep_core::Result<()> {
+        if self.state().lent.is_none() {
+            return Ok(());
+        }
+        // The semaphore is fair, and `enforce` only tries it: a permit that
+        // frees goes to a search that waits here before a new one.
+        let free = self.class.semaphore.clone().acquire_owned();
+        let Ok(Ok(permit)) = tokio::time::timeout_at(until, free).await else {
+            let (secs, message) = self.class.shed();
+            return Err(leep_core::Error::Refused {
+                refused: leep_core::api::REFUSED_READ_CLASS,
+                retry_after_ms: secs * 1000,
+                message,
+            });
+        };
+        let mut s = self.state();
+        if let Some(since) = s.lent.take() {
+            s.away += since.elapsed();
+        }
+        s.permit = Some(permit);
+        in_flight(&self.class).increment(1.0);
+        Ok(())
+    }
+}
+
+fn in_flight(class: &Class) -> metrics::Gauge {
+    metrics::gauge!("leep_read_class_in_flight", "class" => class.class.name())
 }
 
 impl Drop for Held {
     fn drop(&mut self) {
-        self.class.record(self.since.elapsed());
+        let (lent, away) = {
+            let s = self.permit.state();
+            (s.lent.is_some(), s.away)
+        };
         let name = self.class.class.name();
-        metrics::gauge!("leep_read_class_in_flight", "class" => name).decrement(1.0);
+        // One that never had its permit again was refused or went away: its
+        // few milliseconds say nothing of how long a search holds one.
+        if !lent {
+            self.class.record(self.since.elapsed().saturating_sub(away));
+            in_flight(&self.class).decrement(1.0);
+        }
         if self.ok {
             metrics::counter!("leep_read_class_completed_total", "class" => name).increment(1);
         }
@@ -469,18 +563,11 @@ fn log_is_filtered(uri: &Uri) -> bool {
 
 /// The answer to a request whose class is full.
 fn refuse(class: &Class) -> Response {
-    let name = class.class.name();
-    metrics::counter!("leep_read_class_shed_total", "class" => name).increment(1);
-    let secs = retry_after_secs(class.median(), class.permits);
-    tracing::debug!(class = name, retry_after = secs, "read refused: class full");
+    let (secs, message) = class.shed();
     let mut resp = crate::auth::reject(
         StatusCode::SERVICE_UNAVAILABLE,
         leep_core::api::error_code::UNAVAILABLE,
-        &format!(
-            "server busy: all {} of this server's {name} permits are in use \
-             (--read-concurrency); nothing was done, retry after {secs}s",
-            class.permits
-        ),
+        &message,
     );
     let h = resp.headers_mut();
     h.insert(header::RETRY_AFTER, HeaderValue::from(secs));
@@ -509,15 +596,15 @@ pub async fn enforce(
         return refuse(&class);
     };
     let name = class.class.name();
-    metrics::gauge!("leep_read_class_in_flight", "class" => name).increment(1.0);
+    in_flight(&class).increment(1.0);
     metrics::counter!("leep_read_class_admitted_total", "class" => name).increment(1);
-    let permit = ReadPermit(Arc::new(std::sync::Mutex::new(Some(permit))));
+    let permit = ReadPermit::new(class.clone(), permit);
     req.extensions_mut().insert(permit.clone());
     let mut held = Held {
         class,
         since: Instant::now(),
         ok: false,
-        _permit: permit,
+        permit,
     };
     let resp = next.run(req).await;
     held.ok = resp.status().is_success();
@@ -556,6 +643,37 @@ impl HttpBody for HeldBody {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `Retry-After` is worked out from how long searches hold a permit:
+    /// a wait without it is left out, and so is a search that never had it
+    /// again.
+    #[tokio::test]
+    async fn a_wait_without_the_permit_is_not_recorded() {
+        let class = Arc::new(Class::new(ReadClass::Search, 1));
+        let search = || {
+            let permit = class.semaphore.clone().try_acquire_owned().unwrap();
+            Held {
+                class: class.clone(),
+                since: Instant::now(),
+                ok: true,
+                permit: ReadPermit::new(class.clone(), permit),
+            }
+        };
+        let waited = search();
+        waited.permit.lend();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let soon = tokio::time::Instant::now() + Duration::from_secs(30);
+        waited.permit.take_back(soon).await.unwrap();
+        drop(waited);
+        let recorded = || class.recent.lock().unwrap().clone();
+        assert_eq!(recorded().len(), 1);
+        assert!(recorded()[0] < Duration::from_secs(1), "{:?}", recorded());
+
+        let refused = search();
+        refused.permit.lend();
+        drop(refused);
+        assert_eq!(recorded().len(), 1);
+    }
 
     #[test]
     fn settings_parse_and_later_ones_win() {

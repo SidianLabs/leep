@@ -335,7 +335,7 @@ impl Server {
     ) -> ToolResult {
         let from = m.from.clone();
         let id = self.remember_merge_conflict(target, ours, theirs, conflicts, clean, request, m);
-        let report = self.conflict_items(conflicts, clean, ours, theirs)?;
+        let report = self.conflict_items(conflicts, clean, ours, theirs);
         let sides = format!(
             "`ours` (and `<<<<<<< ours`) is {target} as it is now, at {}; `theirs` (and \
              `>>>>>>> theirs`) is {from}, at {}; `base` (`||||||| original`) is the version \
