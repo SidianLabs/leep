@@ -1913,7 +1913,12 @@ published pack, and it is deleted only by a lock (or lease) holder at least
 a fence after it was retired: by the merge's own cleanup while the process
 lives, otherwise by `retire_sweep`, which runs at server start, at every
 background tick and at the start of `leep-server repack`, and which also
-deletes `.tmp-*` files and packs without an index. A repack's temp files
+deletes `.tmp-*` files and packs without an index. In a tick the cleanups
+that are due run first, and a cleanup is due as soon as the sweep would
+delete what it replaced: a sweep first would delete a delta run's pack that
+a consolidation had merged, and that run's cleanup, its pack gone, would
+keep the loose copies it packed for the next run to pack again. The sweep
+waits a tick while a due cleanup is put back for the lock. A repack's temp files
 are deleted on its error paths too. Before this, "replaced; delete after
 the fence" lived only in the merging process, so a restart inside the fence
 left the replaced packs published, searched and merged again, copying their
