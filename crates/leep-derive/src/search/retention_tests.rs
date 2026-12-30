@@ -2200,3 +2200,49 @@ async fn the_live_walk_numbers_keys_as_in_the_walks_order() {
         }
     }
 }
+
+/// Settling a level costs what the level found, not every file seen: a
+/// wide level past the threshold of a listed level (scanned once), then a
+/// deep chain with one new file a level (each looked up alone). The numbers
+/// are those of the reference walk on both sides of the threshold.
+#[tokio::test]
+async fn settling_a_level_visits_its_new_files_not_all_seen() {
+    let blobs = Arc::new(MemoryBlobStore::new());
+    let meta = Arc::new(MemoryMetaStore::new());
+    let w = Repo::new(blobs.clone(), meta.clone());
+    let wide = 2 * super::retention::SORT_INLINE_FOR_TESTS + 4;
+    let depth = 60;
+    let mut files = Files::new();
+    for f in 0..wide {
+        files.insert(format!("w/f{f}"), file(&format!("wide {f}\n")));
+    }
+    // A level under the threshold beside it, with a file the wide level
+    // also has.
+    for f in 0..10 {
+        files.insert(format!("v/f{f}"), file(&format!("v {f}\n")));
+    }
+    files.insert("v/again".into(), file("wide 3\n"));
+    let mut dir = String::from("z");
+    for l in 0..depth {
+        files.insert(format!("{dir}/f"), file(&format!("deep {l}\n")));
+        dir.push_str("/a");
+    }
+    let head = commit_files(&w, &[], &files).await;
+    meta.cas_ref("main", None, Some(head)).await.unwrap();
+    let r = Repo::new(blobs.clone(), meta.clone());
+    let reference = r.live_numbers(&[head], true).await.unwrap();
+    let (got, visited) = Repo::new(blobs, meta)
+        .live_numbers_visits(&[head])
+        .await
+        .unwrap();
+    assert_eq!(got, reference);
+    let seen = wide + 10 + depth;
+    // The wide level is scanned once (the files seen by then) and every
+    // other new file looked up once: far from a scan of every file seen
+    // at each of the chain's levels.
+    assert!(
+        visited <= 2 * seen,
+        "visited {visited} of {seen} files seen"
+    );
+    assert!(visited >= seen, "every file settled: {visited}");
+}

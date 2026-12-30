@@ -464,9 +464,16 @@ struct Live {
     added: usize,
 }
 
-/// Found keys of one level the live walk sorts on the calling worker; more
-/// go to a blocking task.
+/// New files of one level the live walk settles on the calling worker, by
+/// a list of them (at most 2 MiB); past it, the list is dropped and the
+/// map of files seen is scanned in a blocking task, a scan paid for by at
+/// least this many new files. Small under test, to cross it.
+#[cfg(not(test))]
 const SORT_INLINE: usize = 1 << 16;
+#[cfg(test)]
+const SORT_INLINE: usize = 48;
+#[cfg(test)]
+pub(crate) const SORT_INLINE_FOR_TESTS: usize = SORT_INLINE;
 
 /// A file the live walk has placed in a level already read.
 const SETTLED: u64 = u64::MAX;
@@ -488,20 +495,43 @@ fn is_permutation(order: &[usize], n: usize) -> bool {
         .all(|&i| i < n && !std::mem::replace(&mut seen[i], true))
 }
 
+/// The new files of a level: listed while few, else to be found by a scan
+/// of every file seen.
+enum NewFiles {
+    Listed(Vec<Hash>),
+    Many,
+}
+
 /// The lists of the `n` nodes of a level just read: each node's files and
 /// subdirectories first met in the level, in their places. Settles every
-/// file of `seen` placed in the level (`new` of them) and gives `seen` back.
+/// file of `seen` placed in the level and gives `seen` back, with how many
+/// entries of it were visited.
 fn settle(
     n: usize,
     mut seen: HashMap<Hash, u64>,
     dirs: HashMap<Hash, u64>,
-    new: usize,
-) -> (Vec<WalkedNode>, HashMap<Hash, u64>) {
+    new: NewFiles,
+) -> (Vec<WalkedNode>, HashMap<Hash, u64>, usize) {
     let mut files: Vec<Vec<(u32, Hash)>> = vec![Vec::new(); n];
-    if new > 0 {
-        for (h, at) in seen.iter_mut().filter(|(_, at)| **at != SETTLED) {
-            files[(*at >> 32) as usize].push((*at as u32, *h));
-            *at = SETTLED;
+    let mut visited = 0;
+    let mut take = |h: &Hash, at: &mut u64| {
+        files[(*at >> 32) as usize].push((*at as u32, *h));
+        *at = SETTLED;
+    };
+    match new {
+        NewFiles::Listed(list) => {
+            for h in &list {
+                visited += 1;
+                take(h, seen.get_mut(h).expect("a listed file is seen"));
+            }
+        }
+        NewFiles::Many => {
+            for (h, at) in seen.iter_mut() {
+                visited += 1;
+                if *at != SETTLED {
+                    take(h, at);
+                }
+            }
         }
     }
     let mut subdirs: Vec<Vec<(u32, Hash)>> = vec![Vec::new(); n];
@@ -520,7 +550,7 @@ fn settle(
             )
         })
         .collect();
-    (lists, seen)
+    (lists, seen, visited)
 }
 
 /// Number every key below `roots` from the nodes the walk found: depth
@@ -733,7 +763,18 @@ impl Repo {
         roots: &[Hash],
         owners: &[ChangesetId],
     ) -> Result<HashMap<Hash, WalkedNode>> {
+        Ok(self.walk_first_found_counting(roots, owners).await?.0)
+    }
+
+    /// [`walk_first_found`](Self::walk_first_found), and how many entries of
+    /// the map of files seen settling the levels visited.
+    async fn walk_first_found_counting(
+        &self,
+        roots: &[Hash],
+        owners: &[ChangesetId],
+    ) -> Result<(HashMap<Hash, WalkedNode>, usize)> {
         let mut nodes: HashMap<Hash, WalkedNode> = HashMap::new();
+        let mut visited = 0;
         let mut queued: HashMap<Hash, u32> = HashMap::new();
         // Every file found: [`SETTLED`] once its level is read, until then
         // the lowest place in this level holding it (see [`place`]). Kept
@@ -768,7 +809,7 @@ impl Repo {
             // Subdirectories first met in this level, with the lowest place
             // holding each: far fewer than files.
             let mut first_dirs: HashMap<Hash, u64> = HashMap::new();
-            let mut new_files = 0usize;
+            let mut new_files = NewFiles::Listed(Vec::new());
             let mut reads = TreeReads::new(&read_order);
             while let Some((chunk, read)) = self.read_batch(&mut reads, &queued, owners).await? {
                 for (tree, node) in chunk.iter().zip(read) {
@@ -784,7 +825,15 @@ impl Repo {
                         };
                         match slot {
                             Entry::Vacant(e) => {
-                                new_files += usize::from(matches!(entry, TreeEntry::File { .. }));
+                                if let (TreeEntry::File { content, .. }, NewFiles::Listed(l)) =
+                                    (entry, &mut new_files)
+                                {
+                                    if l.len() < SORT_INLINE {
+                                        l.push(*content);
+                                    } else {
+                                        new_files = NewFiles::Many;
+                                    }
+                                }
                                 e.insert(at);
                             }
                             // A file settled in an earlier level stays
@@ -801,15 +850,17 @@ impl Repo {
             }
             let n = level.len();
             // Up to every key of a level: off the async workers when many.
-            let (lists, seen) = if new_files > SORT_INLINE {
-                let seen = std::mem::take(&mut seen_files);
+            let many = matches!(new_files, NewFiles::Many) || first_dirs.len() > SORT_INLINE;
+            let seen = std::mem::take(&mut seen_files);
+            let (lists, seen, v) = if many {
                 tokio::task::spawn_blocking(move || settle(n, seen, first_dirs, new_files))
                     .await
                     .map_err(|e| Error::Other(format!("sorting a level of the live walk: {e}")))?
             } else {
-                settle(n, std::mem::take(&mut seen_files), first_dirs, new_files)
+                settle(n, seen, first_dirs, new_files)
             };
             seen_files = seen;
+            visited += v;
             let mut next = Vec::new();
             for (t, (files, dirs)) in level.iter().zip(lists) {
                 let owner = queued[t];
@@ -821,7 +872,7 @@ impl Repo {
             }
             level = next;
         }
-        Ok(nodes)
+        Ok((nodes, visited))
     }
 
     /// [`walk_first_found`](Self::walk_first_found) reading each level in
@@ -904,6 +955,19 @@ impl Repo {
             self.walk_first_found(&roots, &owners).await?
         };
         Ok(number_live(roots, nodes))
+    }
+
+    /// [`Repo::live_numbers`] of the walk, and how many entries of its map
+    /// of files seen settling the levels visited.
+    #[cfg(test)]
+    pub(crate) async fn live_numbers_visits(
+        &self,
+        heads: &[ChangesetId],
+    ) -> Result<(HashMap<Hash, u32>, usize)> {
+        let (owners, roots): (Vec<ChangesetId>, Vec<Hash>) =
+            self.heads_and_roots(heads).await?.into_iter().unzip();
+        let (nodes, visited) = self.walk_first_found_counting(&roots, &owners).await?;
+        Ok((number_live(roots, nodes), visited))
     }
 
     /// How many files and subdirectories the live walk of `heads` keeps
