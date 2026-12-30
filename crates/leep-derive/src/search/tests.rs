@@ -1172,6 +1172,12 @@ pub(crate) struct Probe {
     pub(crate) puts: AtomicU64,
     /// Keys asked of `get_derived_many`.
     pub(crate) keys_read: AtomicU64,
+    /// The most keys one read of directory filters (or their keyframes)
+    /// asked for.
+    pub(crate) most_filter_keys: AtomicUsize,
+    /// Bytes of directory filters and keyframes the probe returned that are
+    /// still held somewhere, and the most that were at once.
+    pub(crate) filters_held: Arc<Gauge>,
     /// The most rows, and bytes, one `put_derived_many` carried.
     pub(crate) most_rows: AtomicUsize,
     pub(crate) most_bytes: AtomicUsize,
@@ -1180,12 +1186,51 @@ pub(crate) struct Probe {
     /// Fail this `put_derived_many` call (1-based), after storing this many
     /// of its rows: after an error any prefix may be stored.
     pub(crate) fail: Mutex<Option<(u64, usize)>>,
+    /// When set, every call takes one of these slots when it starts and
+    /// holds it, for `slow` more, until it ends, as a pool's connection is
+    /// held: a call started and then not polled keeps its slot.
+    pub(crate) slots: Mutex<Option<(Arc<tokio::sync::Semaphore>, std::time::Duration)>>,
     /// While it names a kind (`*`: any), a `put_derived_many` that carries
     /// a row of it waits for a permit of `gate`.
     pub(crate) hold: Mutex<Option<String>>,
     pub(crate) gate: tokio::sync::Semaphore,
     /// Writes waiting at the gate.
     pub(crate) held: AtomicU64,
+}
+
+/// Bytes held now, and the most held at once.
+#[derive(Default)]
+pub(crate) struct Gauge {
+    now: AtomicUsize,
+    pub(crate) most: AtomicUsize,
+}
+
+impl Gauge {
+    /// A copy of `b` that counts as held until its last clone is dropped.
+    fn track(self: &Arc<Self>, b: &[u8]) -> Bytes {
+        let now = self.now.fetch_add(b.len(), SeqCst) + b.len();
+        self.most.fetch_max(now, SeqCst);
+        Bytes::from_owner(Held(b.to_vec(), self.clone()))
+    }
+
+    /// Count the most held at once from now on.
+    pub(crate) fn restart(&self) {
+        self.most.store(self.now.load(SeqCst), SeqCst);
+    }
+}
+
+struct Held(Vec<u8>, Arc<Gauge>);
+
+impl AsRef<[u8]> for Held {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.1.now.fetch_sub(self.0.len(), SeqCst);
+    }
 }
 
 impl Probe {
@@ -1204,6 +1249,8 @@ impl Probe {
             calls: AtomicU64::new(0),
             puts: AtomicU64::new(0),
             keys_read: AtomicU64::new(0),
+            most_filter_keys: AtomicUsize::new(0),
+            filters_held: Arc::default(),
             most_rows: AtomicUsize::new(0),
             most_bytes: AtomicUsize::new(0),
             written: Mutex::default(),
@@ -1211,6 +1258,7 @@ impl Probe {
             hold: Mutex::new(None),
             gate: tokio::sync::Semaphore::new(0),
             held: AtomicU64::new(0),
+            slots: Mutex::new(None),
         })
     }
 
@@ -1224,29 +1272,34 @@ impl Probe {
         w.get(&(kind.to_string(), key)).copied().unwrap_or(0)
     }
 
-    async fn call(&self) {
+    async fn call(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
         self.calls.fetch_add(1, SeqCst);
         if !self.delay.is_zero() {
             tokio::time::sleep(self.delay).await;
         }
+        let slots = self.slots.lock().unwrap().clone();
+        let (slots, slow) = slots?;
+        let slot = slots.acquire_owned().await.unwrap();
+        tokio::time::sleep(slow).await;
+        Some(slot)
     }
 }
 
 #[async_trait::async_trait]
 impl leep_core::MetaStore for Probe {
     async fn put_changeset(&self, cs: &Changeset) -> leep_core::Result<ChangesetId> {
-        self.call().await;
+        let _slot = self.call().await;
         self.inner.put_changeset(cs).await
     }
     async fn get_changeset(&self, id: &ChangesetId) -> leep_core::Result<Option<Changeset>> {
-        self.call().await;
+        let _slot = self.call().await;
         self.inner.get_changeset(id).await
     }
     async fn get_changesets(
         &self,
         ids: &[ChangesetId],
     ) -> leep_core::Result<Vec<Option<Changeset>>> {
-        self.call().await;
+        let _slot = self.call().await;
         self.inner.get_changesets(ids).await
     }
     async fn list_changesets(
@@ -1254,11 +1307,11 @@ impl leep_core::MetaStore for Probe {
         after: Option<ChangesetId>,
         limit: usize,
     ) -> leep_core::Result<Vec<ChangesetId>> {
-        self.call().await;
+        let _slot = self.call().await;
         self.inner.list_changesets(after, limit).await
     }
     async fn get_ref(&self, name: &str) -> leep_core::Result<Option<ChangesetId>> {
-        self.call().await;
+        let _slot = self.call().await;
         self.inner.get_ref(name).await
     }
     async fn cas_ref_logged(
@@ -1268,7 +1321,7 @@ impl leep_core::MetaStore for Probe {
         new: Option<ChangesetId>,
         ctx: &leep_core::RefUpdateContext,
     ) -> leep_core::Result<bool> {
-        self.call().await;
+        let _slot = self.call().await;
         self.inner.cas_ref_logged(name, expected, new, ctx).await
     }
     async fn find_lands(
@@ -1276,7 +1329,7 @@ impl leep_core::MetaStore for Probe {
         name: &str,
         ids: &[leep_core::LandId],
     ) -> leep_core::Result<Vec<Option<leep_core::LandRecord>>> {
-        self.call().await;
+        let _slot = self.call().await;
         self.inner.find_lands(name, ids).await
     }
     async fn ref_log(
@@ -1285,15 +1338,15 @@ impl leep_core::MetaStore for Probe {
         before_seq: Option<u64>,
         limit: usize,
     ) -> leep_core::Result<Vec<leep_core::RefLogEntry>> {
-        self.call().await;
+        let _slot = self.call().await;
         self.inner.ref_log(name, before_seq, limit).await
     }
     async fn list_refs(&self) -> leep_core::Result<BTreeMap<String, ChangesetId>> {
-        self.call().await;
+        let _slot = self.call().await;
         self.inner.list_refs().await
     }
     async fn get_derived(&self, kind: &str, key: &Hash) -> leep_core::Result<Option<Bytes>> {
-        self.call().await;
+        let _slot = self.call().await;
         self.inner.get_derived(kind, key).await
     }
     async fn get_derived_many(
@@ -1301,9 +1354,17 @@ impl leep_core::MetaStore for Probe {
         kind: &str,
         keys: &[Hash],
     ) -> leep_core::Result<Vec<Option<Bytes>>> {
-        self.call().await;
+        let _slot = self.call().await;
         self.keys_read.fetch_add(keys.len() as u64, SeqCst);
-        self.inner.get_derived_many(kind, keys).await
+        let rows = self.inner.get_derived_many(kind, keys).await?;
+        if kind != TREE_KIND && kind != KEYFRAME_KIND {
+            return Ok(rows);
+        }
+        self.most_filter_keys.fetch_max(keys.len(), SeqCst);
+        Ok(rows
+            .into_iter()
+            .map(|row| row.map(|b| self.filters_held.track(&b)))
+            .collect())
     }
     async fn list_derived(
         &self,
@@ -1330,12 +1391,16 @@ impl leep_core::MetaStore for Probe {
     ) -> leep_core::Result<leep_core::Lease> {
         self.inner.acquire_lease(claim, timing).await
     }
+    async fn delete_derived_keys(&self, kinds: &[&str], keys: &[Hash]) -> leep_core::Result<u64> {
+        let _slot = self.call().await;
+        self.inner.delete_derived_keys(kinds, keys).await
+    }
     async fn put_derived(&self, kind: &str, key: &Hash, value: Bytes) -> leep_core::Result<()> {
-        self.call().await;
+        let _slot = self.call().await;
         self.inner.put_derived(kind, key, value).await
     }
     async fn put_derived_many(&self, rows: &[leep_core::DerivedRow]) -> leep_core::Result<()> {
-        self.call().await;
+        let _slot = self.call().await;
         let n = self.puts.fetch_add(1, SeqCst) + 1;
         self.most_rows.fetch_max(rows.len(), SeqCst);
         let bytes = rows.iter().map(|r| r.value.len()).sum();
@@ -1660,6 +1725,163 @@ async fn level_batches_store_the_rows_recompute_gives() {
     }
 }
 
+/// Opening a wide directory reads its subdirectories' filters a chunk of
+/// bounded bytes at a time, dropping each before the next (within the aim
+/// for dense filters, past it but within its limit for small filters
+/// followed by dense ones), and the walk
+/// opens subdirectories ahead a few at a time, not on a task each (issue
+/// 168). Every subdirectory matches, so none is pruned. The answer is that
+/// of an unindexed search.
+#[tokio::test]
+async fn a_wide_directory_is_opened_in_bounded_chunks() {
+    let (r, probe) = probed();
+    // Random printable text: each directory's filter is dense (64 KiB).
+    let mut rng = Rng(168);
+    let mut dense = Files::new();
+    for d in 0..400 {
+        let mut body: Vec<u8> = (0..40_000).map(|_| b' ' + rng.below(95) as u8).collect();
+        body.extend_from_slice(b"\nneedle here\n");
+        dense.insert(format!("w/d{d:03}/f"), (body, FileKind::Regular));
+    }
+    let mut small = Files::new();
+    for d in 0..1_000 {
+        let body = format!("small {d}\n").into_bytes();
+        small.insert(format!("w/d{d:04}/f"), (body, FileKind::Regular));
+    }
+    // Small filters before dense ones: a later chunk is sized for the small
+    // ones and holds dense ones, past the aim but within `MOST_HELD`. The
+    // subdirectories are those above, so their filters are derived already.
+    let mut mixed = dense.clone();
+    for (path, file) in small.iter().take(200) {
+        mixed.insert(path.replace("w/d", "w/a"), file.clone());
+    }
+    let (aim, most) = (super::OPEN_BYTES, super::MOST_HELD);
+    for (files, query, bytes) in [
+        (dense, "needle", Some((aim / 4, aim))),
+        (small, "small", None),
+        (mixed, "needle", Some((aim, most))),
+    ] {
+        let c = commit_files(&r, &[], &files).await;
+        r.derive_search(c).await.unwrap();
+        let plain = SearchQuery {
+            use_index: false,
+            limit: MAX_LIMIT,
+            ..SearchQuery::new(query)
+        };
+        let want = r.search(c, &plain).await.unwrap();
+        assert!(!want.matches.is_empty());
+        // Read every filter from the store, not the cache.
+        r.search_trees.clear();
+        probe.filters_held.restart();
+        probe.most_filter_keys.store(0, SeqCst);
+        let q = SearchQuery {
+            limit: MAX_LIMIT,
+            ..SearchQuery::new(query)
+        };
+        // The test's runtime runs on this thread, so a task that yields
+        // sees every point at which the search yields.
+        let most_tasks = Arc::new(AtomicUsize::new(0));
+        let sampler = tokio::spawn({
+            let most = most_tasks.clone();
+            async move {
+                loop {
+                    let tasks = tokio::runtime::Handle::current()
+                        .metrics()
+                        .num_alive_tasks();
+                    most.fetch_max(tasks, SeqCst);
+                    tokio::task::yield_now().await;
+                }
+            }
+        });
+        let got = r.search(c, &q).await.unwrap();
+        sampler.abort();
+        assert_eq!(hits(&got), hits(&want), "{query}");
+        let keys = probe.most_filter_keys.load(SeqCst);
+        assert!(keys <= super::OPEN_KEYS, "{keys} filters in one read");
+        let held = probe.filters_held.most.load(SeqCst);
+        if let Some((least, most)) = bytes {
+            assert!(held <= most, "{query}: {held} bytes of filters held");
+            assert!(
+                held > least,
+                "{query}: {held} bytes: dense filters filled chunks"
+            );
+        }
+        let tasks = most_tasks.load(SeqCst);
+        assert!(tasks <= 4 * super::OPEN_AHEAD, "{tasks} tasks");
+    }
+}
+
+/// A chunk with a missing filter is judged only once the reads already in
+/// flight have finished: a read started and left waiting would hold its pool
+/// connection while the derivation of the missing filter waits for one. With
+/// a single slot, taken for the length of each read as a pool's connection
+/// is, two searches that meet the same missing filter, the second waiting for
+/// the first one's derivation, both finish.
+#[tokio::test]
+async fn a_missing_filter_waits_for_the_reads_in_flight() {
+    let (r, probe) = probed();
+    let mut files = Files::new();
+    for d in 0..500 {
+        let body = format!("small {d}\n").into_bytes();
+        files.insert(format!("w/d{d:03}/f"), (body, FileKind::Regular));
+    }
+    let c = commit_files(&r, &[], &files).await;
+    r.derive_search(c).await.unwrap();
+    // A subdirectory in the second chunk loses its filter.
+    let lost = Repo::reading_under(
+        &[c],
+        Box::pin(async {
+            let root = r.read_tree(r.root_tree(c).await?).await?;
+            let Some(TreeEntry::Dir { tree: w }) = root.entries.get("w").cloned() else {
+                panic!("w is a directory");
+            };
+            let w = r.read_tree(w).await?;
+            let Some(TreeEntry::Dir { tree }) = w.entries.get("d200").cloned() else {
+                panic!("d200 is a directory");
+            };
+            Ok::<Hash, Error>(tree)
+        }),
+    )
+    .await
+    .unwrap();
+    const { assert!(super::FIRST_CHUNK < 200 && 200 < super::FIRST_CHUNK + super::OPEN_KEYS) };
+    r.meta()
+        .delete_derived_keys(&[TREE_KIND], &[lost])
+        .await
+        .unwrap();
+    r.search_trees.clear();
+    let q = SearchQuery {
+        limit: MAX_LIMIT,
+        ..SearchQuery::new("small 20")
+    };
+    let want = r
+        .search(
+            c,
+            &SearchQuery {
+                use_index: false,
+                ..q.clone()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(want.matches.len(), 11);
+    let slot = Arc::new(tokio::sync::Semaphore::new(1));
+    *probe.slots.lock().unwrap() = Some((slot, std::time::Duration::from_millis(20)));
+    let both = futures_util::future::join(r.search(c, &q), r.search(c, &q));
+    let (a, b) = tokio::time::timeout(std::time::Duration::from_secs(30), both)
+        .await
+        .expect("both searches finish with one slot");
+    assert_eq!(hits(&a.unwrap()), hits(&want));
+    assert_eq!(hits(&b.unwrap()), hits(&want));
+    *probe.slots.lock().unwrap() = None;
+    assert!(r
+        .meta()
+        .get_derived(TREE_KIND, &lost)
+        .await
+        .unwrap()
+        .is_some());
+}
+
 /// A level wider than a batch is split, a directory of more files than a
 /// batch is a batch of its own, and every write stays within the rows and
 /// bytes a batch may carry, with the rows those of a single derivation.
@@ -1807,14 +2029,15 @@ async fn round_trips_at(gap: usize) -> (u64, u64) {
 /// metadata round trips per level of the tree, not a few per land. Deriving
 /// a directory at a time made 13, 199 and 769 round trips at gaps of 1, 32
 /// and 128 (searching: 17, 201, 769); in level batches it is 10 (14) at any
-/// gap.
+/// gap. A search reads the filters of `agents/`, 500 subdirectories, in
+/// three chunks rather than one (issue 168): two more.
 #[tokio::test]
 async fn a_gap_of_many_lands_costs_round_trips_per_level() {
     for gap in [1, 32, 128] {
         let (derive, search) = round_trips_at(gap).await;
         eprintln!("gap {gap}: derive_search {derive} round trips, search {search}");
         assert!(derive <= 12, "gap {gap}: derive_search made {derive}");
-        assert!(search <= 16, "gap {gap}: search made {search}");
+        assert!(search <= 18, "gap {gap}: search made {search}");
     }
 }
 
