@@ -2024,6 +2024,13 @@ impl Repo {
         }
     }
 
+    /// Make `root` the root tree of `id` that [`Repo::root_tree_prefetched`]
+    /// answers, on any handle: a repair's recomputed row, in place of a
+    /// stored one read ahead.
+    pub(crate) fn replace_root(&self, id: ChangesetId, root: Hash) {
+        self.ancestry.update(id, |e| e.root = Some(root));
+    }
+
     /// Keep `id`'s root tree for [`Repo::root_tree`], read or computed.
     pub(crate) fn remember_root(&self, id: ChangesetId, root: Hash) {
         if self.root_cache {
@@ -2072,8 +2079,12 @@ impl Repo {
             return;
         }
         for (key, v) in keys.iter().zip(values) {
+            // One cached meanwhile is kept: a repair may have put the
+            // recomputed value there, in place of a damaged row read ahead.
             if let Some(g) = v.and_then(|v| derived::decode_u64(&v).ok()) {
-                self.remember_generation(ChangesetId(*key), g);
+                (self.ancestry).update(ChangesetId(*key), |e| {
+                    e.generation.get_or_insert(g);
+                });
             }
         }
     }
@@ -2098,8 +2109,10 @@ impl Repo {
         for (key, v) in keys.iter().zip(values) {
             if let Some(r) = v.and_then(|v| derived::decode_hash(&v).ok()) {
                 self.note_root(ChangesetId(*key), r);
-                self.ancestry
-                    .update(ChangesetId(*key), |e| e.root = Some(r));
+                // As for generations: one cached meanwhile is kept.
+                self.ancestry.update(ChangesetId(*key), |e| {
+                    e.root.get_or_insert(r);
+                });
             }
         }
     }

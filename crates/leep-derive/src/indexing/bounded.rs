@@ -437,7 +437,7 @@ enum Plan {
 
 impl Repo {
     /// This handle, bounded to `b`.
-    fn with_bounded(&self, b: Arc<Bounded>) -> Repo {
+    pub(crate) fn with_bounded(&self, b: Arc<Bounded>) -> Repo {
         let mut r = self.clone();
         r.bounded = Some(b);
         r
