@@ -1513,6 +1513,7 @@ impl BackgroundRepack {
             .filter(|p| self.is_whole(&p.id))
             .map(|p| p.id.clone())
             .collect();
+        let listed: HashSet<String> = sizes.iter().map(|p| p.id.clone()).collect();
         let largest_id = largest.id.clone();
         // The last walk's figure stands while the whole bytes written since
         // (in packs it did not judge) stay under an eighth of the ratio
@@ -1562,6 +1563,7 @@ impl BackgroundRepack {
                     deep,
                     loose,
                     &whole_packs,
+                    &listed,
                 )
                 .await?;
                 self.note_limited(&largest_id, &w.order, auto.walk_limit);
@@ -1571,12 +1573,14 @@ impl BackgroundRepack {
                 // every check. One stopped only by `walk_limit` is exact
                 // for the history it covers, and a walk again from the same
                 // refs takes the same changesets: it is remembered.
-                let truncated = if w.order.truncated {
+                // So does one that stopped at a head it could not judge.
+                let truncated = if w.order.truncated || w.unjudged {
                     let wait = back_off(auto.check_interval, self.auto.truncated_walks);
                     self.auto.truncated_walks = self.auto.truncated_walks.saturating_add(1);
                     tracing::info!(
                         truncated_walks = self.auto.truncated_walks,
                         walk_again_in_s = wait.as_secs(),
+                        unjudged_head = w.unjudged,
                         "the consolidation's walk was cut short; its figure stands until then"
                     );
                     under_counted = true;
@@ -1679,6 +1683,7 @@ impl BackgroundRepack {
                     inside > 0 || known_inside.is_none(),
                     loose,
                     &whole_packs,
+                    &listed,
                 )
                 .await?;
                 self.note_limited(&largest_id, &w.order, auto.walk_limit);
@@ -1861,6 +1866,10 @@ impl BackgroundRepack {
 /// A consolidation's walk and what it found.
 struct ConsolidationWalk {
     order: leep_derive::pack_order::PackOrder,
+    /// The walk stopped at a ref's head whose root tree is in no pack of
+    /// the listing, nor stored since: it could not judge that history, so
+    /// its figures are not exact.
+    unjudged: bool,
     /// What compressing the frames stored whole in the largest pack, and
     /// in the other packs, against the walk's bases in the packs would
     /// save: measured on a sample.
@@ -1925,7 +1934,11 @@ async fn measured_gain(fs: &FsBlobStore, mut cands: Vec<Candidate>, level: i32) 
 /// `largest` too if `deep`), listing the objects they hold whole with the
 /// base each should be compressed against. The walk passes through loose
 /// objects and whole packs (history no delta run has taken yet) and stops
-/// at changesets whose root tree is elsewhere.
+/// at changesets whose root tree is elsewhere. `loose` and `listed` (every
+/// pack the check saw) are a listing taken before the walk, so a land since
+/// has its root tree in neither: where the walk would stop, a tree loose
+/// now or in a pack written since is gone through ([`late_trees`]), or the
+/// walk would stop at that head and judge nothing below it.
 #[allow(clippy::too_many_arguments)]
 async fn consolidation_walk(
     fs: &FsBlobStore,
@@ -1937,6 +1950,7 @@ async fn consolidation_walk(
     deep: bool,
     loose: &HashSet<Hash>,
     whole_packs: &HashSet<String>,
+    listed: &HashSet<String>,
 ) -> Result<ConsolidationWalk> {
     let walked: HashSet<String> = all
         .iter()
@@ -1950,8 +1964,15 @@ async fn consolidation_walk(
     let in_whole = fs.packed_in(whole_packs)?;
     let wanted = |h: &Hash| whole_walked(h).is_some();
     let through = |h: &Hash| loose.contains(h) || in_whole(h) || in_walked(h);
-    let order = leep_derive::pack_order::pack_order_where(repo, &wanted, &through, limit).await?;
-    if order.truncated || order.limited {
+    let late = late_trees(fs, listed)?;
+    let order =
+        leep_derive::pack_order::pack_order_where_late(repo, &wanted, &through, &late, limit)
+            .await?;
+    // A head it stopped at in a listed pack outside the walk is history
+    // rightly left out; one in no listed pack it could not judge.
+    let in_listed = fs.packed_in(listed)?;
+    let unjudged = order.stopped_heads.iter().any(|r| !in_listed(r));
+    if order.truncated || order.limited || unjudged {
         metrics::counter!("leep_repack_consolidate_walks_truncated_total").increment(1);
     }
     let (mut inside, mut outside) = (Vec::new(), Vec::new());
@@ -1970,12 +1991,39 @@ async fn consolidation_walk(
             outside.push(c);
         }
     }
-    drop((in_largest, depth, in_walked, whole_walked, in_whole));
+    drop((
+        in_largest,
+        depth,
+        in_walked,
+        whole_walked,
+        in_whole,
+        late,
+        in_listed,
+    ));
     Ok(ConsolidationWalk {
+        unjudged,
         inside: measured_gain(fs, inside, level).await?,
         outside: measured_gain(fs, outside, level).await?,
         order,
     })
+}
+
+/// Whether a tree is stored now though a listing taken before missed it:
+/// loose, or in a pack not among `listed`. For a walk over that listing, at
+/// the trees where it would stop (one `stat` each); the packs written since
+/// are found by one scan of `packs/` here.
+fn late_trees<'a>(
+    fs: &'a FsBlobStore,
+    listed: &HashSet<String>,
+) -> Result<impl Fn(&Hash) -> bool + Send + Sync + 'a> {
+    let since: HashSet<String> = fs
+        .pack_sizes()?
+        .into_iter()
+        .map(|p| p.id)
+        .filter(|id| !listed.contains(id))
+        .collect();
+    let in_since = fs.packed_in(&since)?;
+    Ok(move |h: &Hash| fs.is_loose(h) || in_since(h))
 }
 
 #[cfg(test)]
