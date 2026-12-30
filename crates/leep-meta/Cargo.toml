@@ -9,6 +9,7 @@ license.workspace = true
 [dependencies]
 async-trait.workspace = true
 bytes.workspace = true
+futures-util.workspace = true
 leep-core.workspace = true
 log.workspace = true
 metrics.workspace = true

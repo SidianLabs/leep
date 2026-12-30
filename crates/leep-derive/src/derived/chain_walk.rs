@@ -8,9 +8,9 @@
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
-use leep_core::{Changeset, ChangesetId, Result};
+use leep_core::{ChangesetId, Result};
 
-use super::{get_changesets, get_derived_many, Skiplist, BATCH};
+use super::{get_derived_many, get_parents, Skiplist, BATCH};
 use crate::Repo;
 
 /// A changeset found on the chain: its distance below the start, and the
@@ -126,13 +126,13 @@ pub(super) async fn follow_chain(
     // it is the first parent of the one above.
     let mut kept = 0;
     'read: for chunk in chain.chunks(BATCH) {
-        for (cid, cs) in chunk.iter().zip(read_changesets(repo, chunk).await?) {
-            let Some(cs) = cs else { break 'read };
+        for (cid, ps) in chunk.iter().zip(read_parents(repo, chunk).await?) {
+            let Some(ps) = ps else { break 'read };
             if kept > 0 && arena[parents[&chain[kept - 1]].clone()].first() != Some(cid) {
                 break 'read;
             }
             let at = arena.len();
-            arena.extend_from_slice(&cs.parents);
+            arena.extend_from_slice(&ps);
             parents.insert(*cid, at..arena.len());
             kept += 1;
         }
@@ -187,14 +187,14 @@ async fn skiplists(repo: &Repo, nodes: &[Node]) -> Result<Vec<Option<Vec<Changes
     Ok(out)
 }
 
-/// The changesets `ids`, `None` for any not stored.
-async fn read_changesets(repo: &Repo, ids: &[ChangesetId]) -> Result<Vec<Option<Changeset>>> {
-    if let Ok(v) = repo.meta().get_changesets(ids).await {
+/// The parents of `ids`, `None` for any not stored.
+async fn read_parents(repo: &Repo, ids: &[ChangesetId]) -> Result<Vec<Option<Vec<ChangesetId>>>> {
+    if let Ok(v) = repo.meta().get_parents(ids).await {
         if v.len() == ids.len() {
             return Ok(v);
         }
     }
-    Ok(get_changesets(repo, ids)
+    Ok(get_parents(repo, ids)
         .await?
         .into_iter()
         .map(Some)

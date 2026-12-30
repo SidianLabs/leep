@@ -4,7 +4,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 
 use leep_core::memory::{check_lease_contract, check_meta_store_contract};
-use leep_core::{Changeset, Hash, MetaStore, RefUpdateContext};
+use leep_core::{Changeset, ChangesetId, Hash, MetaStore, RefUpdateContext};
 
 use super::*;
 use crate::drop::{Cursor, KEY_BATCH};
@@ -155,6 +155,170 @@ async fn sqlite_detects_corruption() {
         s.get_changeset(&id).await,
         Err(leep_core::Error::Storage(_))
     ));
+}
+
+/// A damaged row fails `get_parents` with the same kind of error as
+/// `get_changesets`. The damage: another changeset's bytes, bytes that do
+/// not decode, both again large enough to decode off the worker, and a
+/// frame naming a dictionary the store lacks. A good row asked for in the
+/// same call does not hide the error, and still reads on its own after.
+/// `damage(id, bytes)` overwrites the row of `id`.
+async fn check_damaged_rows_fail_parents_reads(
+    s: &dyn MetaStore,
+    damage: &dyn Fn(ChangesetId, Vec<u8>) -> futures_util::future::BoxFuture<'static, ()>,
+) {
+    let wide = |n| Changeset {
+        message: "w".repeat(2 << 20),
+        ..cs(n)
+    };
+    let mut junk_frame = codec::ZSTD_MAGIC.to_vec();
+    junk_frame.resize(3 << 20, 0x5a);
+    // A frame of one raw block naming dictionary 127, which is never stored.
+    let plain = cs(18).encode();
+    let n = u8::try_from(plain.len()).unwrap();
+    let mut no_dict = codec::ZSTD_MAGIC.to_vec();
+    no_dict.extend([0x21, 127, n]);
+    no_dict.extend_from_slice(&(1u32 | u32::from(n) << 3).to_le_bytes()[..3]);
+    no_dict.extend_from_slice(&plain);
+    assert_eq!(codec::frame_dict_id(&no_dict), Some(127));
+    let good = s.put_changeset(&cs(10)).await.unwrap();
+    let rows = [
+        (cs(11), cs(12).encode()),
+        (cs(13), b"not a changeset".to_vec()),
+        (wide(14), wide(15).encode()),
+        (wide(16), junk_frame),
+        (cs(17), no_dict),
+    ];
+    for (n, (target, bytes)) in rows.into_iter().enumerate() {
+        let id = s.put_changeset(&target).await.unwrap();
+        damage(id, bytes).await;
+        let whole = s.get_changesets(&[good, id]).await;
+        let parents = s.get_parents(&[good, id]).await;
+        let (Err(whole), Err(parents)) = (whole, parents) else {
+            panic!("row {n} read");
+        };
+        assert_eq!(
+            std::mem::discriminant(&whole),
+            std::mem::discriminant(&parents),
+            "row {n}: {whole:?} against {parents:?}"
+        );
+        assert_eq!(s.get_parents(&[good]).await.unwrap(), vec![Some(vec![])]);
+    }
+}
+
+#[tokio::test]
+async fn sqlite_damaged_rows_fail_parents_reads() {
+    let s = SqliteMetaStore::connect("sqlite::memory:").await.unwrap();
+    let pool = s.pool.clone();
+    check_damaged_rows_fail_parents_reads(&s, &move |id, bytes| {
+        let pool = pool.clone();
+        Box::pin(async move {
+            sqlx::query("UPDATE changesets SET data = ? WHERE id = ?")
+                .bind(bytes)
+                .bind(id.0.as_bytes().to_vec())
+                .execute(&pool)
+                .await
+                .unwrap();
+        })
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn sqlite_damaged_row_frees_its_only_connection() {
+    // An in-memory database has one connection.
+    let s = SqliteMetaStore::connect("sqlite::memory:").await.unwrap();
+    let pool = s.pool.clone();
+    check_damaged_row_frees_the_connection(&s, &move |id, bytes| {
+        let pool = pool.clone();
+        Box::pin(async move {
+            sqlx::query("UPDATE changesets SET data = ? WHERE id = ?")
+                .bind(bytes)
+                .bind(id.0.as_bytes().to_vec())
+                .execute(&pool)
+                .await
+                .unwrap();
+        })
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn postgres_damaged_row_frees_its_only_connection() {
+    let Some(schema) = TestSchema::create("leep_test_onepool") else {
+        return;
+    };
+    let s = PostgresMetaStore::connect_with_schema_and_floor(&schema.url, &schema.name, 1, 0)
+        .await
+        .unwrap();
+    let pool = s.pool.clone();
+    check_damaged_row_frees_the_connection(&s, &move |id, bytes| {
+        let pool = pool.clone();
+        Box::pin(async move {
+            sqlx::query("UPDATE changesets SET data = $1 WHERE id = $2")
+                .bind(bytes)
+                .bind(id.0.as_bytes().to_vec())
+                .execute(&pool)
+                .await
+                .unwrap();
+        })
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn postgres_damaged_rows_fail_parents_reads() {
+    let Some((s, _schema)) = pg_store("damagedparents").await else {
+        return;
+    };
+    let pool = s.pool.clone();
+    check_damaged_rows_fail_parents_reads(&s, &move |id, bytes| {
+        let pool = pool.clone();
+        Box::pin(async move {
+            sqlx::query("UPDATE changesets SET data = $1 WHERE id = $2")
+                .bind(bytes)
+                .bind(id.0.as_bytes().to_vec())
+                .execute(&pool)
+                .await
+                .unwrap();
+        })
+    })
+    .await;
+}
+
+/// A damaged row early in a call for many ids fails it, and the store's
+/// only connection is free again at once for a good read: the dropped
+/// stream does not keep it. The first row stored and the lowest id are
+/// damaged, so one comes first in a scan and in an index.
+async fn check_damaged_row_frees_the_connection(
+    s: &dyn MetaStore,
+    damage: &dyn Fn(ChangesetId, Vec<u8>) -> futures_util::future::BoxFuture<'static, ()>,
+) {
+    let row = |n: i64| Changeset {
+        message: "r".repeat(40 << 10),
+        ..cs(n)
+    };
+    let bad = s.put_changeset(&row(100)).await.unwrap();
+    let mut ids = vec![bad];
+    for n in 101..400 {
+        ids.push(s.put_changeset(&row(n)).await.unwrap());
+    }
+    let lowest = *ids.iter().min().unwrap();
+    damage(bad, row(99).encode()).await;
+    damage(lowest, row(98).encode()).await;
+    let fine: Vec<ChangesetId> = ids
+        .iter()
+        .copied()
+        .filter(|id| *id != bad && *id != lowest)
+        .collect();
+    for _ in 0..3 {
+        assert!(s.get_parents(&ids).await.is_err());
+        let good = tokio::time::timeout(std::time::Duration::from_secs(20), s.get_parents(&fine))
+            .await
+            .expect("the connection is free")
+            .unwrap();
+        assert!(good.iter().all(|p| p.as_deref() == Some(&[][..])));
+    }
 }
 
 /// More rows than one delete batch, so dropping a kind takes several statements

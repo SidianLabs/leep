@@ -10,7 +10,7 @@ use leep_core::api::{ChangesetInfo, RenameEntry};
 use leep_core::rename::RenameOptions;
 use leep_core::{
     Changeset, ChangesetId, DerivedRow, Error, FileChange, Hash, MetaStore, RepoPath, Result,
-    TreeEntry,
+    TreeEntry, TreeNode,
 };
 
 use crate::cursor::{FrontierEntry, LogFrom, LogPageRaw};
@@ -19,7 +19,7 @@ use crate::derived::{
     self, ChunkRef, DerivedKind, HistoryEntry, HistoryNode, HistoryTree, NodeRef, ResolvedRow, Row,
     StoredHistoryNode, HISTORY_NODE_KIND as NODE_KIND,
 };
-use crate::history::LogFilter;
+use crate::history::{LogEntry, LogFilter};
 use crate::path_ahead::{Ahead, Steps, MIN_WAITS, SINGLE_STEPS};
 use crate::Repo;
 
@@ -1643,16 +1643,18 @@ impl Repo {
     }
 
     /// [`Repo::log_indexed`] from `from`, returning what is still queued.
-    pub(crate) async fn log_indexed_from(
+    pub(crate) async fn log_indexed_from<E: LogEntry>(
         &self,
         id: ChangesetId,
         path: &str,
         limit: usize,
         filter: &LogFilter,
         from: &LogFrom,
-    ) -> Result<LogPageRaw> {
+    ) -> Result<LogPageRaw<E>> {
         let _running = self.read_load.enter();
-        let mut found = Vec::new();
+        // Each match is kept as `E` as it is found; the root trees are read
+        // at the end, with the matches the walk did not read.
+        let mut found: Vec<(u64, ChangesetId, Option<E>)> = Vec::new();
         let mut walk = PathWalk::start(self, id, path, from).await?;
         while found.len() < limit {
             // As many changesets as the filter has let one through for so
@@ -1666,36 +1668,31 @@ impl Repo {
                 break;
             };
             if w.matches && from.admits(w.generation, w.id) {
-                found.push((w.generation, w.id, w.cs));
+                let kept = w.cs.map(|cs| path_entry(w.id, cs, w.generation));
+                found.push((w.generation, w.id, kept));
             }
         }
         walk.settle(self).await?;
         let ids: Vec<ChangesetId> = found.iter().map(|f| f.1).collect();
-        let unread: Vec<ChangesetId> = found
-            .iter()
-            .filter(|f| f.2.is_none())
-            .map(|f| f.1)
-            .collect();
-        let (roots, read) = futures_util::try_join!(
-            self.root_trees(&ids),
-            derived::get_changesets(self, &unread)
-        )?;
-        let mut read = read.into_iter();
+        let unread: Vec<usize> = (0..found.len()).filter(|&i| found[i].2.is_none()).collect();
+        let read_unread = async {
+            for chunk in unread.chunks(derived::BATCH) {
+                let cids: Vec<ChangesetId> = chunk.iter().map(|&i| found[i].1).collect();
+                for (&i, cs) in chunk
+                    .iter()
+                    .zip(derived::get_changesets(self, &cids).await?)
+                {
+                    found[i].2 = Some(path_entry(found[i].1, cs, found[i].0));
+                }
+            }
+            Ok::<_, Error>(())
+        };
+        let (roots, ()) = futures_util::try_join!(self.root_trees(&ids), read_unread)?;
         let mut out = Vec::with_capacity(found.len());
-        for ((generation, cid, cs), root_tree) in found.into_iter().zip(roots) {
-            let changeset = match cs {
-                Some(cs) => cs,
-                None => read.next().expect("one read per unread entry"),
-            };
-            out.push(ChangesetInfo {
-                id: cid,
-                changeset,
-                generation,
-                root_tree,
-                path_at: None,
-                renamed: None,
-                created_by: None,
-            });
+        for ((_, _, entry), root_tree) in found.into_iter().zip(roots) {
+            let mut entry = entry.expect("every unread entry was read");
+            entry.set_root_tree(root_tree);
+            out.push(entry);
         }
         Ok(LogPageRaw {
             entries: out,
@@ -1768,14 +1765,14 @@ impl Repo {
     }
 
     /// [`Repo::log_follow`] from `from`, returning what is still queued.
-    pub(crate) async fn log_follow_from(
+    pub(crate) async fn log_follow_from<E: LogEntry>(
         &self,
         id: ChangesetId,
         path: &str,
         limit: usize,
         filter: &LogFilter,
         from: &LogFrom,
-    ) -> Result<LogPageRaw> {
+    ) -> Result<LogPageRaw<E>> {
         let _running = self.read_load.enter();
         let path = path.trim_matches('/');
         RepoPath::new(path)?;
@@ -1864,7 +1861,7 @@ impl Repo {
                 continue;
             }
             let (name, renamed) = shown.expect("a group has at least one name");
-            out.push(ChangesetInfo {
+            out.push(E::keep(ChangesetInfo {
                 id: cid,
                 changeset: cs,
                 generation,
@@ -1872,7 +1869,7 @@ impl Repo {
                 path_at: Some(RepoPath::new(&*name)?),
                 renamed,
                 created_by: None,
-            });
+            }));
         }
         walk.settle(self).await?;
         Ok(LogPageRaw {
@@ -1902,6 +1899,19 @@ impl Repo {
         let first = ids.next().ok_or_else(missing)?;
         Ok((self.info(first).await?, ids.collect()))
     }
+}
+
+/// A path log's entry for `cs`, its root tree to be filled in.
+fn path_entry<E: LogEntry>(id: ChangesetId, changeset: Changeset, generation: u64) -> E {
+    E::keep(ChangesetInfo {
+        id,
+        changeset,
+        generation,
+        root_tree: TreeNode::empty_hash(),
+        path_at: None,
+        renamed: None,
+        created_by: None,
+    })
 }
 
 #[cfg(test)]

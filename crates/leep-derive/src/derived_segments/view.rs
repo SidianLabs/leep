@@ -1099,6 +1099,10 @@ impl MetaStore for SegmentedMeta {
         self.inner.get_changesets(ids).await
     }
 
+    async fn get_parents(&self, ids: &[ChangesetId]) -> Result<Vec<Option<Vec<ChangesetId>>>> {
+        self.inner.get_parents(ids).await
+    }
+
     async fn list_changesets(
         &self,
         after: Option<ChangesetId>,

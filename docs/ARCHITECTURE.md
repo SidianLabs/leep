@@ -448,6 +448,13 @@ the search row retention's lease, whose backfill derives them too. Add new kinds
 [`add-derived-data-kind`](../.claude/skills/add-derived-data-kind/SKILL.md)
 skill. A new kind never requires a client change.
 
+**Parents-only reads.** Walks that need only the graph read through
+`MetaStore::get_parents`: the repack order, the rederive plan, the walk
+that finds a derived kind's missing range, its first-parent chain walk and
+the bounded reachability walk. SQLite and Postgres stream the rows, decode
+and check each one whole, and keep only its parents, so a batch of wide
+changesets is not held at once. Other stores answer from `get_changesets`.
+
 **Log without a path.** `log` with no path and `provenance` walk all ancestors on a heap ordered by
 generation and id. The walk reads ahead in batches (ADR 0030): when it needs a
 changeset it has not read, it reads up to 256 that it expects to reach next,
@@ -1991,8 +1998,9 @@ store for each node's length before it reads: `BlobStore::read_lens`
 gives the length a packed store's index records for the packs it has
 already listed (never a scan or a request; the default and loose objects
 give none, and wrappers pass it on). A batch of reads takes nodes until it
-holds 1,024 of them, 262,144 entries, or 8 MiB of nodes as stored (an
-entry is stored in at least 35 bytes, so fewer entries than that), and a
+holds 1,024 of them, 262,144 entries, or 8 MiB of nodes as read,
+decompressed (an entry takes at least 35 bytes, so fewer entries than
+that), and a
 read that takes a node of unknown length takes at most 64, as before. As
 for the other walks, a read after wide nodes asks for only as many as
 `BATCH_ENTRIES` entries of that width. The versions of one directory (one

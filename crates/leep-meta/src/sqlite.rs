@@ -840,6 +840,35 @@ impl MetaStore for SqliteMetaStore {
         self.decode_rows(ids, found).await
     }
 
+    /// The same queries as [`get_changesets`](Self::get_changesets), read as
+    /// streams so each row is dropped once its parents are taken.
+    async fn get_parents(&self, ids: &[ChangesetId]) -> Result<Vec<Option<Vec<ChangesetId>>>> {
+        use futures_util::StreamExt;
+        let keys: Vec<&[u8]> = unique(ids.iter().map(|i| i.0.as_bytes().as_slice()));
+        let mut found = crate::Parents::with_capacity(keys.len());
+        let mut later = Vec::new();
+        for chunk in keys.chunks(BATCH_PARAMS) {
+            let sql = format!(
+                "SELECT id, data FROM changesets WHERE id IN ({})",
+                placeholders(chunk.len())
+            );
+            let mut q = sqlx::query(AssertSqlSafe(sql));
+            for k in chunk {
+                q = q.bind(*k);
+            }
+            let rows = q
+                .fetch(self.db_for("get_parents"))
+                .map(|r| r.map(|r| (r.get(0), r.get(1))).map_err(storage));
+            later.extend(crate::parents_from_rows(&self.codec, rows, true, &mut found).await?);
+        }
+        if !later.is_empty() {
+            self.load_dicts().await?;
+            let rows = futures_util::stream::iter(later.into_iter().map(Ok));
+            crate::parents_from_rows(&self.codec, rows, false, &mut found).await?;
+        }
+        Ok(crate::parents_in_request_order(ids, &found))
+    }
+
     /// An empty `after` sorts below every 32-byte id, so `None` needs no
     /// separate query.
     async fn list_changesets(

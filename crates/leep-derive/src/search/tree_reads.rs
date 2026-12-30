@@ -13,11 +13,11 @@ pub(crate) const BATCH: usize = 1024;
 /// nodes: decoded, an entry takes up to some 150 bytes, so 1,024 versions
 /// of a directory of thousands would be most of a gigabyte.
 pub(crate) const BATCH_ENTRIES: usize = 1 << 18;
-/// Bytes of nodes as stored, where the store knows them before the read
-/// ([`TreeReads::growing`]), past which a batch takes no more: an entry is
-/// stored in at least 35 bytes (its name's length and at least one byte of
-/// it, its kind, a 32-byte hash), so this is fewer entries than
-/// [`BATCH_ENTRIES`].
+/// Bytes of nodes as read, decompressed from their packs, where the store
+/// knows them before the read ([`TreeReads::growing`]), past which a batch
+/// takes no more: an entry takes at least 35 of them (its name's length
+/// and at least one byte of it, its kind, a 32-byte hash), so this is
+/// fewer entries than [`BATCH_ENTRIES`].
 pub(crate) const BATCH_BYTES: u64 = 8 << 20;
 /// Most tree nodes one read asks for, all of them of unknown width.
 pub(crate) const READ: usize = 64;
@@ -31,7 +31,7 @@ pub(crate) const READ_GROWN: usize = BATCH;
 /// asked for).
 pub(crate) struct TreeReads<'a> {
     rest: &'a [Hash],
-    /// The stored length of each of `rest` where the store knows it, or
+    /// The length as read of each of `rest` where the store knows it, or
     /// empty when it knows none.
     lens: &'a [Option<u64>],
     ask: usize,
@@ -58,7 +58,7 @@ impl<'a> TreeReads<'a> {
     /// a node is shows only once it is read, and a level read in pack order
     /// holds the versions of one directory side by side, so a read grown
     /// over narrow nodes could be 1,024 versions of a wide one: `lens`, the
-    /// stored length of each node where the store knows it before reading
+    /// length of each node as read where the store knows it before reading
     /// (`BlobStore::read_lens`), bounds a batch to [`BATCH_BYTES`], and a
     /// read that takes a node of unknown length takes at most [`READ`].
     pub fn growing(trees: &'a [Hash], lens: &'a [Option<u64>]) -> Self {
@@ -82,7 +82,7 @@ impl<'a> TreeReads<'a> {
     }
 
     /// [`Self::ask`] for a batch that holds `nodes` nodes, `entries`
-    /// entries and `bytes` stored bytes known so far: `None` also when it
+    /// entries and `bytes` bytes as read known so far: `None` also when it
     /// is full, and never more than fill it to [`BATCH`] nodes or past
     /// [`BATCH_BYTES`] (but one node).
     pub fn ask_in(&mut self, nodes: usize, entries: usize, bytes: u64) -> Option<&'a [Hash]> {
@@ -99,15 +99,15 @@ impl<'a> TreeReads<'a> {
             return None;
         }
         let want = want.min(self.rest.len());
-        let (mut n, mut held, mut unknown) = (0, 0, false);
+        let (mut n, mut held, mut unknown) = (0, 0u64, false);
         while n < want {
             let len = self.lens.get(n).copied().flatten();
             if (unknown || len.is_none()) && n >= READ {
                 break;
             }
             match len {
-                Some(l) if n > 0 && held + l > room => break,
-                Some(l) => held += l,
+                Some(l) if n > 0 && held.saturating_add(l) > room => break,
+                Some(l) => held = held.saturating_add(l),
                 None => unknown = true,
             }
             n += 1;
@@ -121,7 +121,7 @@ impl<'a> TreeReads<'a> {
         Some(now)
     }
 
-    /// Stored bytes known of the nodes the last ask gave.
+    /// Bytes as read known of the nodes the last ask gave.
     pub fn last_bytes(&self) -> u64 {
         self.last
     }
@@ -185,7 +185,7 @@ mod tests {
                     false => reads.ask_in(nodes, entries, bytes),
                 };
                 let Some(trees) = trees else { break };
-                bytes += reads.last_bytes();
+                bytes = u64::saturating_add(bytes, reads.last_bytes());
                 entries += reads.found_widths(widths[at..at + trees.len()].iter().copied());
                 at += trees.len();
                 nodes += trees.len();
@@ -241,7 +241,7 @@ mod tests {
     /// than [`BATCH_ENTRIES`] entries and one read of [`READ`] nodes, nor
     /// more than [`BATCH`] nodes, and the batches together are the whole
     /// level, in order; narrow nodes still come [`BATCH`] at a time. Growing
-    /// reads with the stored lengths hold no more entries in a batch than
+    /// reads with the lengths as read hold no more entries in a batch than
     /// plain ones, on a store, with 300 versions of a directory of 2,500.
     #[tokio::test]
     async fn a_batch_is_bounded_when_wide_nodes_follow_narrow_ones() {

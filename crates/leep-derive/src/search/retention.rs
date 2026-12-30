@@ -999,7 +999,7 @@ impl Repo {
         let from = reads.rest();
         let (mut nodes, mut entries, mut bytes) = (Vec::new(), 0, 0);
         while let Some(trees) = reads.ask_in(nodes.len(), entries, bytes) {
-            bytes += reads.last_bytes();
+            bytes = u64::saturating_add(bytes, reads.last_bytes());
             let read = self.read_owned(trees, owner, owners).await?;
             entries += reads.found(&read);
             nodes.extend(read);

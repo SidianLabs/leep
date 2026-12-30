@@ -1,7 +1,7 @@
 //! Paged log, search and ref log: concatenated pages equal one unpaged
 //! answer, over random histories, and cursors are checked as untrusted input.
 
-use leep_core::api::{ChangesetInfo, SearchMatch};
+use leep_core::api::{ChangesetInfo, LogSummaryEntry, SearchMatch};
 use leep_core::{ChangesetId, Error, Hash, RefUpdateContext};
 
 use crate::cursor::{self, CursorKind, Fingerprint, FrontierEntry, LogResume, MAX_FRONTIER};
@@ -9,7 +9,7 @@ use crate::filter_log::tests::{filters, random_dag, release_dag, Lcg};
 use crate::filter_log::SCAN_FIRST;
 use crate::history::log_fingerprint;
 use crate::tests::{commit, repo};
-use crate::{LogFilter, LogParams, Repo, SearchQuery, MAX_CURSOR_CHARS};
+use crate::{LogFilter, LogPage, LogParams, Repo, SearchQuery, MAX_CURSOR_CHARS};
 
 fn seeds(default: u64) -> u64 {
     std::env::var("LEEP_PAGE_SEEDS")
@@ -65,6 +65,36 @@ async fn paged(r: &Repo, id: ChangesetId, p: &LogParams, k: Knobs) -> Vec<Change
     panic!("paging did not end");
 }
 
+/// The pages of a log kept whole and kept as summaries, side by side: each
+/// summary page holds the summaries of the whole page's entries and carries
+/// the same cursor. Each page is asked for with the cursor the other shape
+/// gave last, so a cursor of either shape continues the other.
+async fn check_shapes(r: &Repo, id: ChangesetId, p: &LogParams, k: Knobs, what: &str) {
+    let mut after: Option<String> = None;
+    for n in 0..100_000 {
+        let at = after.as_deref();
+        let full: LogPage = r
+            .log_page_with(id, p, k.size, at, k.max_frontier, k.scan_first)
+            .await
+            .unwrap();
+        let summary: LogPage<LogSummaryEntry> = r
+            .log_page_with(id, p, k.size, at, k.max_frontier, k.scan_first)
+            .await
+            .unwrap();
+        let want: Vec<LogSummaryEntry> = full.entries.iter().map(Into::into).collect();
+        assert_eq!(summary.entries, want, "{what}, page {n}, {p:?}");
+        assert_eq!(summary.next, full.next, "{what}, page {n}, {p:?}");
+        after = match n % 2 {
+            0 => summary.next,
+            _ => full.next,
+        };
+        if after.is_none() {
+            return;
+        }
+    }
+    panic!("paging did not end");
+}
+
 /// The unpaged answer, which must also be the reference scan's.
 async fn whole(r: &Repo, id: ChangesetId, p: &LogParams) -> Vec<ChangesetInfo> {
     let all = r.log_page(id, p, usize::MAX, None).await.unwrap();
@@ -100,6 +130,7 @@ async fn check_paging(r: &Repo, tip: ChangesetId, p: &LogParams, knobs: &[Knobs]
             k.scan_first
         );
         assert_eq!(got, want, "{what}");
+        check_shapes(r, tip, p, k, what).await;
     }
 }
 
