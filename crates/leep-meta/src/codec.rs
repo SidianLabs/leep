@@ -29,11 +29,14 @@ pub const LEVEL: i32 = 9;
 
 /// Largest changeset a compressed row may decode to; larger changesets are
 /// stored plain. Part of the row format (FORMATS.md): a reader with a lower
-/// bound could not read rows a writer with a higher one compressed. It is
-/// below the largest changeset a default server accepts (a JSON body of at
-/// most `DEFAULT_MAX_BODY_BYTES`, 512 MiB, is always longer than the
-/// changeset's canonical bytes). A frame header's claimed size is never
-/// trusted for more than [`ONE_SHOT_MAX`] of memory up front.
+/// bound could not read rows a writer with a higher one compressed. A
+/// default server accepts no changeset near it: a changeset comes as a JSON
+/// body of at most 32 MiB (the server's `DEFAULT_MAX_JSON_BODY_BYTES`,
+/// `--max-json-body-bytes`), always longer than its canonical bytes. That
+/// cap can be raised as far as `--max-body-bytes` (512 MiB by default);
+/// changesets over this bound are then stored plain. A frame header's
+/// claimed size is never trusted for more than [`ONE_SHOT_MAX`] of memory
+/// up front.
 pub const MAX_DECODED: usize = 256 << 20;
 
 /// How often a writer looks for a dictionary added since it last looked.

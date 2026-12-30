@@ -1984,8 +1984,9 @@ store for each node's length before it reads: `BlobStore::read_lens`
 gives the length a packed store's index records for the packs it has
 already listed (never a scan or a request; the default and loose objects
 give none, and wrappers pass it on). A batch of reads takes nodes until it
-holds 1,024 of them, 262,144 entries, or 8 MiB of nodes as stored (an
-entry is stored in at least 35 bytes, so fewer entries than that), and a
+holds 1,024 of them, 262,144 entries, or 8 MiB of nodes as read,
+decompressed (an entry takes at least 35 bytes, so fewer entries than
+that), and a
 read that takes a node of unknown length takes at most 64, as before. As
 for the other walks, a read after wide nodes asks for only as many as
 `BATCH_ENTRIES` entries of that width. The versions of one directory (one
