@@ -24,6 +24,7 @@ pub(crate) mod retention_tests;
 #[cfg(test)]
 pub(crate) mod tests;
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -249,6 +250,51 @@ impl Drop for Opening {
 /// [`Repo::with_search_pool_permits`].
 const OPEN_AHEAD: usize = 4;
 
+/// The bytes of subdirectory filters, with the keyframes they need, that
+/// opening a directory aims to hold at once. A directory with more reads
+/// them in chunks, each judged and dropped as the next arrive, so a wide
+/// directory costs about as much memory as an ordinary one (issue 168).
+const OPEN_BYTES: usize = 8 << 20;
+
+/// The most subdirectory filters one chunk reads, however small they are.
+const OPEN_KEYS: usize = 256;
+
+/// Chunks of filters read at once. Read one after another, a wide directory
+/// opened more slowly from Postgres than with one read of them all; two at
+/// once do not.
+const OPEN_READS: usize = 2;
+
+/// The most one subdirectory's filter can take: a whole row (at most a dense
+/// filter), or a patch row and its keyframe. A patch of `p` bytes on a
+/// keyframe of `w` has `p * p <= PATCH_BUDGET * w`.
+const KEY_BYTES: usize = {
+    let whole = 1 + trigram::BLOOM_BITS / 8;
+    whole + (trigram::PATCH_BUDGET * whole).isqrt() + 1
+};
+
+/// Subdirectory filters in the first chunk, read alone before any size is
+/// known: sized for the largest filters there can be, so it stays within
+/// [`OPEN_BYTES`] whatever it holds.
+const FIRST_CHUNK: usize = OPEN_BYTES / KEY_BYTES;
+
+/// Subdirectory filters in a later chunk, of which [`OPEN_READS`] are read
+/// at once: sized for the largest filter the directory has shown so far, so
+/// they share [`OPEN_BYTES`], and at most [`OPEN_KEYS`]. Most filters are
+/// small, so a directory of many small subdirectories (one per agent, say)
+/// is read in a few chunks, not dozens. A chunk of larger filters than any
+/// before it can hold more than its share, never more than [`OPEN_KEYS`] of
+/// [`KEY_BYTES`].
+fn next_chunk(largest: usize) -> usize {
+    (OPEN_BYTES / OPEN_READS / largest.max(1)).clamp(1, OPEN_KEYS)
+}
+
+/// The next `n` of `keys` from `at`, if any are left.
+fn take_keys<'a>(keys: &'a [Hash], at: &mut usize, n: usize) -> Option<&'a [Hash]> {
+    let start = *at;
+    *at = (start + n).min(keys.len());
+    (start < *at).then(|| &keys[start..*at])
+}
+
 /// What opening a directory needs, shared by the walk and the tasks that
 /// open directories ahead of it.
 struct Opener {
@@ -275,10 +321,10 @@ impl Opener {
     }
 
     /// The children of the directory `dir` (node `node`) that the walk will
-    /// visit, in path order. Reads what they need in batches: one
-    /// `get_derived_many` for the filters of the subdirectories and one for
-    /// the rows of the files, then one `read_trees` for the subdirectories
-    /// that survive.
+    /// visit, in path order. Reads what they need in batches: the filters of
+    /// the subdirectories in chunks ([`next_chunk`]), [`OPEN_READS`] at a
+    /// time, the rows of the files in one, then one `read_trees` for the
+    /// subdirectories that survive.
     async fn open(&self, dir: &str, node: TreeNode) -> Result<Opened> {
         Repo::reading_under_scope(self.scope.clone(), Box::pin(self.open_in(dir, node))).await
     }
@@ -333,31 +379,54 @@ impl Opener {
                 .collect();
             let blob_keys: Vec<Hash> = wanted.iter().map(|&k| files[k].1.content).collect();
             let tree_keys: Vec<Hash> = dirs.iter().map(|d| d.2).collect();
-            let (tree_rows, blob_rows) = futures_util::try_join!(
-                self.repo.search_tree_rows(&tree_keys),
+            let mut at = 0;
+            let mut reads = futures_util::stream::FuturesOrdered::new();
+            if let Some(keys) = take_keys(&tree_keys, &mut at, FIRST_CHUNK) {
+                reads.push_back(self.repo.search_tree_rows(keys));
+            }
+            let (first, blob_rows) = futures_util::try_join!(
+                async { reads.next().await.transpose() },
                 self.repo.stored_blob_rows(&blob_keys, &self.counters),
             )?;
             for (k, row) in wanted.into_iter().zip(blob_rows) {
                 files[k].1.row = row;
             }
             let mut kept = Vec::with_capacity(dirs.len());
-            for (d, row) in dirs.into_iter().zip(tree_rows) {
-                let row = match row {
-                    Some(row) => row,
-                    // A cold filter is derived under the pool permit (the
-                    // class limit already bounds how many searches do
-                    // this), or waited for without it.
-                    None => {
-                        self.repo
-                            .search_tree_row_missing(d.2, None, &self.counters, &mut pool)
-                            .await?
+            let mut left = dirs.into_iter();
+            let mut next = first;
+            let mut largest = 0;
+            while let Some(rows) = next {
+                // Each row is dropped once judged, and the next chunks are
+                // read only after: at most `OPEN_READS` chunks are held.
+                // Rows first: `zip` takes from its first iterator before it
+                // finds the second empty.
+                for (row, d) in rows.into_iter().zip(left.by_ref()) {
+                    let row = match row {
+                        Some(row) => row,
+                        // A cold filter is derived under the pool permit
+                        // (the class limit already bounds how many
+                        // searches do this), or waited for without it.
+                        None => {
+                            self.repo
+                                .search_tree_row_missing(d.2, None, &self.counters, &mut pool)
+                                .await?
+                        }
+                    };
+                    let bytes = row.row.len() + row.keyframe.as_ref().map_or(0, |k| k.len());
+                    largest = largest.max(bytes);
+                    if self.admits(&row)? {
+                        kept.push(d);
+                    } else {
+                        pruned += 1;
                     }
-                };
-                if self.admits(&row)? {
-                    kept.push(d);
-                } else {
-                    pruned += 1;
                 }
+                while reads.len() < OPEN_READS {
+                    let Some(keys) = take_keys(&tree_keys, &mut at, next_chunk(largest)) else {
+                        break;
+                    };
+                    reads.push_back(self.repo.search_tree_rows(keys));
+                }
+                next = reads.next().await.transpose()?;
             }
             dirs = kept;
         }
@@ -377,33 +446,57 @@ impl Opener {
         })
     }
 
-    /// Start opening each subdirectory among `children` on its own task, at
-    /// most [`OPEN_AHEAD`] at a time across the walk, in path order.
-    fn open_ahead(self: &Arc<Self>, children: Vec<Child>) -> Vec<Child> {
-        children
-            .into_iter()
-            .map(|child| {
-                let Child::Dir { path, node } = child else {
-                    return child;
-                };
-                let opener = self.clone();
-                let dir = path.clone();
-                // The semaphore is fair, so directories start in walk order.
-                let task = tokio::spawn(async move {
-                    let _permit = opener
-                        .ahead
-                        .clone()
-                        .acquire_owned()
-                        .await
-                        .map_err(|e| Error::Other(format!("search walk: {e}")))?;
-                    opener.open(&dir, node).await
-                });
-                Child::Opening {
-                    path,
-                    task: Opening(task),
-                }
-            })
-            .collect()
+    /// Start opening the next subdirectories of `level` on tasks of their
+    /// own, until [`OPEN_AHEAD`] of its children are being opened: a task
+    /// per subdirectory of a wide directory would hold them all at once.
+    /// At most [`OPEN_AHEAD`] run at a time across the walk, in path order.
+    fn open_ahead(self: &Arc<Self>, level: &mut Level) {
+        while level.opening < OPEN_AHEAD && level.seen < level.children.len() {
+            let child = &mut level.children[level.seen];
+            level.seen += 1;
+            let Child::Dir { path, node } = child else {
+                continue;
+            };
+            let opener = self.clone();
+            let dir = path.clone();
+            let node = std::mem::take(node);
+            // The semaphore is fair, so directories start in walk order.
+            let task = tokio::spawn(async move {
+                let _permit = opener
+                    .ahead
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .map_err(|e| Error::Other(format!("search walk: {e}")))?;
+                opener.open(&dir, node).await
+            });
+            *child = Child::Opening {
+                path: std::mem::take(path),
+                task: Opening(task),
+            };
+            level.opening += 1;
+        }
+    }
+}
+
+/// The children of a directory the walk is in that it has yet to visit.
+struct Level {
+    children: VecDeque<Child>,
+    /// How many of the first `children` `open_ahead` has looked at.
+    seen: usize,
+    /// How many of `children` are being opened.
+    opening: usize,
+}
+
+impl Level {
+    /// The next child, for the walk to visit.
+    fn pop(&mut self) -> Option<Child> {
+        let child = self.children.pop_front()?;
+        self.seen = self.seen.saturating_sub(1);
+        if matches!(child, Child::Opening { .. }) {
+            self.opening -= 1;
+        }
+        Some(child)
     }
 }
 
@@ -428,7 +521,7 @@ struct Walk {
     stats: Arc<WalkStats>,
     start: Option<(String, Hash)>,
     first_file: Option<FileRef>,
-    stack: Vec<std::vec::IntoIter<Child>>,
+    stack: Vec<Level>,
 }
 
 impl Walk {
@@ -436,8 +529,13 @@ impl Walk {
     fn descend(&mut self, opened: Opened) {
         let Opened { children, pruned } = opened;
         self.stats.dirs_pruned.fetch_add(pruned, Ordering::Relaxed);
-        let children = self.opener.open_ahead(children);
-        self.stack.push(children.into_iter());
+        let mut level = Level {
+            children: children.into(),
+            seen: 0,
+            opening: 0,
+        };
+        self.opener.open_ahead(&mut level);
+        self.stack.push(level);
     }
 
     async fn next(&mut self) -> Result<Option<FileRef>> {
@@ -475,10 +573,13 @@ impl Walk {
             }
         }
         loop {
-            let Some(children) = self.stack.last_mut() else {
+            let Some(level) = self.stack.last_mut() else {
                 return Ok(None);
             };
-            match children.next() {
+            let child = level.pop();
+            // Start the next before this one is awaited or descended into.
+            self.opener.open_ahead(level);
+            match child {
                 None => {
                     self.stack.pop();
                 }
