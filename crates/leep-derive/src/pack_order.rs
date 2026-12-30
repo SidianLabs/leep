@@ -44,6 +44,8 @@ pub struct PackOrder {
     /// What it found is exact for the `limit` changesets it took, and a
     /// walk again from the same refs takes the same ones, depth first, and
     /// finds no more, so unlike `truncated` its figures may be remembered.
+    /// With `late` ([`pack_order_where_late`]) that holds only while the
+    /// same trees are late: what is loose or newly packed decides too.
     pub limited: bool,
     /// Root trees of ref heads the walk stopped at without taking them:
     /// trees it neither went through nor could tell were stored after the

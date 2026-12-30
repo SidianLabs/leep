@@ -1874,8 +1874,10 @@ impl BackgroundRepack {
 struct ConsolidationWalk {
     order: leep_derive::pack_order::PackOrder,
     /// The walk stopped at a ref's head whose root tree is in no pack of
-    /// the listing, nor stored since: it could not judge that history, so
-    /// its figures are not exact.
+    /// the listing: it could not judge that history, so its figures are
+    /// not exact. Only the listed packs are checked, so a root in a pack
+    /// published after the walk's scan of `packs/` counts too: the careful
+    /// side, a back-off rather than a remembered figure.
     unjudged: bool,
     /// What compressing the frames stored whole in the largest pack, and
     /// in the other packs, against the walk's bases in the packs would
