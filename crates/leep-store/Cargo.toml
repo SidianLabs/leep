@@ -6,6 +6,11 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+# Views of the caches for integration tests in other crates; never enabled
+# by a binary.
+test-hooks = []
+
 [dependencies]
 leep-core.workspace = true
 async-trait.workspace = true

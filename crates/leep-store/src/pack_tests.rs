@@ -399,6 +399,50 @@ async fn a_corrupt_pack_entry_is_a_storage_error_not_wrong_bytes() {
     ));
 }
 
+/// A walk's reads of packed objects (`get_many_passing`) leave the decoded
+/// cache as it was, and still start from what it holds: a delta whose base
+/// is cached decodes without reading the frames below it.
+#[tokio::test]
+async fn passing_reads_use_the_decoded_cache_and_leave_it_as_it_was() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = FsBlobStore::new(dir.path());
+    let vs = versions(6);
+    let mut hashes = Vec::new();
+    for v in &vs {
+        hashes.push(store.put(v.clone()).await.unwrap());
+    }
+    repack(&store, chain_hints(&hashes)).await;
+    let s = FsBlobStore::new(dir.path());
+    assert_eq!(s.get(&hashes[2]).await.unwrap(), Some(vs[2].clone()));
+    let held = s.packs.decoded_held();
+    assert!(held.0 >= 1, "{held:?}");
+    let got = s.get_many_passing(&hashes).await.unwrap();
+    assert_eq!(got, vs.iter().cloned().map(Some).collect::<Vec<_>>());
+    assert_eq!(s.packs.decoded_held(), held, "nothing new is kept");
+    // Damage the first version, the base of every other: what is cached
+    // still answers, and so does a delta on top of it, but a store with
+    // nothing cached cannot read it.
+    let idx = index_of(dir.path());
+    assert!(
+        idx.find(&hashes[3]).unwrap().base.is_some(),
+        "a delta chain"
+    );
+    let id = &pack_ids(dir.path())[0];
+    let path = dir.path().join("packs").join(format!("{id}.pack"));
+    let mut bytes = std::fs::read(&path).unwrap();
+    let e = idx.find(&hashes[0]).unwrap();
+    bytes[(e.offset + e.stored_len - 2) as usize] ^= 0x40;
+    std::fs::write(&path, &bytes).unwrap();
+    let got = s.get_many_passing(&[hashes[2], hashes[3]]).await.unwrap();
+    assert_eq!(got, vec![Some(vs[2].clone()), Some(vs[3].clone())]);
+    assert_eq!(s.packs.decoded_held(), held);
+    let fresh = FsBlobStore::with_decoded_cache(dir.path(), 0);
+    assert!(matches!(
+        fresh.get_many_passing(&[hashes[3], hashes[4]]).await,
+        Err(Error::Storage(_))
+    ));
+}
+
 /// A pack written by hand from the layout in docs/FORMATS.md: a raw-block
 /// zstd frame and a delta frame against it, with an index in each layout.
 /// Readers must keep reading both.
@@ -1841,4 +1885,111 @@ async fn segment_blobs_stay_loose_and_a_delete_removes_their_bytes() {
         );
         check_blob_store_contract(&FsBlobStore::new(dir.path())).await;
     }
+}
+
+/// `read_order` gives packed objects by offset in the packs scanned, then
+/// the rest as asked, every position once; before any scan it gives the
+/// order asked, scanning nothing. Only a hint: reading in any order, or
+/// after the packs it saw were repacked away, answers the same.
+#[tokio::test]
+async fn read_order_follows_the_packs_and_is_only_a_hint() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = FsBlobStore::new(dir.path());
+    let vs = versions(8);
+    let mut hashes = Vec::new();
+    for v in &vs {
+        hashes.push(store.put(v.clone()).await.unwrap());
+    }
+    repack(&store, chain_hints(&hashes)).await;
+    let loose = store.put(Bytes::from_static(b"loose")).await.unwrap();
+    let absent = Hash::of_blob(b"absent");
+    let asked = [
+        hashes[5], absent, hashes[1], loose, hashes[7], hashes[1], hashes[0],
+    ];
+    let s = FsBlobStore::new(dir.path());
+    assert_eq!(
+        s.read_order(&asked).await.unwrap(),
+        (0..asked.len()).collect::<Vec<_>>()
+    );
+    assert!(s.packs.current().is_none(), "the hint scanned nothing");
+    s.warm().await.unwrap();
+    let order = s.read_order(&asked).await.unwrap();
+    let idx = index_of(dir.path());
+    let offset = |i: usize| idx.find(&asked[i]).map(|e| e.offset);
+    let (packed, rest) = order.split_at(5);
+    assert!(
+        packed.windows(2).all(|w| offset(w[0]) <= offset(w[1])),
+        "{order:?}"
+    );
+    assert!(packed.iter().all(|&i| offset(i).is_some()));
+    assert_eq!(rest, &[1, 3], "the rest as asked");
+    let mut sorted = order.clone();
+    sorted.sort_unstable();
+    assert_eq!(sorted, (0..asked.len()).collect::<Vec<_>>());
+    let want: Vec<Option<Bytes>> = asked
+        .iter()
+        .map(|h| s.get(h))
+        .collect::<futures::future::JoinAll<_>>()
+        .await
+        .into_iter()
+        .map(|r| r.unwrap())
+        .collect();
+    // The packs it saw go: the objects move to a new pack, read as before.
+    repack(&store, hashes.iter().rev().map(|h| (*h, None)).collect()).await;
+    s.packs.refresh().unwrap();
+    let ordered: Vec<Hash> = order.iter().map(|&i| asked[i]).collect();
+    let got = s.get_many_passing(&ordered).await.unwrap();
+    for (k, &i) in order.iter().enumerate() {
+        assert_eq!(got[k], want[i]);
+    }
+    assert_eq!(s.get_many_passing(&asked).await.unwrap(), want);
+}
+
+/// A passing call keeps what it decodes in a cache of its own: a later
+/// object of the call above a base it decoded starts from there, so a
+/// chain is decoded about once per call. The cache holds at most its limit
+/// and goes with the call.
+#[tokio::test]
+async fn a_passing_call_decodes_a_chain_once() {
+    use crate::packset::{PassCache, Reads};
+    let dir = tempfile::tempdir().unwrap();
+    let store = FsBlobStore::new(dir.path());
+    let vs = versions(10);
+    let mut hashes = Vec::new();
+    for v in &vs {
+        hashes.push(store.put(v.clone()).await.unwrap());
+    }
+    repack(&store, chain_hints(&hashes)).await;
+    // No shared cache: only the call's own can help.
+    let s = FsBlobStore::with_decoded_cache(dir.path(), 0);
+    let own = PassCache::new(1 << 20);
+    assert_eq!(
+        s.packs.get_with(&hashes[9], Reads::Pass(&own)).unwrap(),
+        Some(vs[9].clone())
+    );
+    let (n, bytes) = own.held();
+    assert_eq!(n, 10, "every object of the chain decoded is kept");
+    assert!(bytes > 0 && bytes <= 1 << 20);
+    // Damage the base of every other version: the call still reads them
+    // from its own cache, a new call cannot.
+    let idx = index_of(dir.path());
+    let id = &pack_ids(dir.path())[0];
+    let path = dir.path().join("packs").join(format!("{id}.pack"));
+    let mut packed = std::fs::read(&path).unwrap();
+    let e = idx.find(&hashes[0]).unwrap();
+    packed[(e.offset + e.stored_len - 2) as usize] ^= 0x40;
+    std::fs::write(&path, &packed).unwrap();
+    for (h, v) in hashes.iter().zip(&vs) {
+        assert_eq!(
+            s.packs.get_with(h, Reads::Pass(&own)).unwrap(),
+            Some(v.clone())
+        );
+    }
+    let other = PassCache::new(1 << 20);
+    assert!(s.packs.get_with(&hashes[4], Reads::Pass(&other)).is_err());
+    // A limit smaller than the chain keeps only what fits.
+    let small = PassCache::new(vs[9].len() * 2);
+    let s = FsBlobStore::with_decoded_cache(dir.path(), 0);
+    let _ = s.packs.get_with(&hashes[9], Reads::Pass(&small));
+    assert!(small.held().1 <= vs[9].len() * 2);
 }

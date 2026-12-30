@@ -1940,3 +1940,317 @@ async fn walks_that_wait_for_nothing_give_way() {
     assert_eq!(kids.unwrap().len(), dirs);
     assert!(n > reads, "dead filters: {n} polls");
 }
+
+/// Counts which read the tree walks use.
+struct ReadKinds {
+    inner: MemoryBlobStore,
+    many: std::sync::atomic::AtomicUsize,
+    passing: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl BlobStore for ReadKinds {
+    async fn put_with_hash(&self, hash: Hash, data: Bytes) -> leep_core::Result<()> {
+        self.inner.put_with_hash(hash, data).await
+    }
+    async fn get(&self, hash: &Hash) -> leep_core::Result<Option<Bytes>> {
+        self.inner.get(hash).await
+    }
+    async fn get_many(&self, hashes: &[Hash]) -> leep_core::Result<Vec<Option<Bytes>>> {
+        self.many
+            .fetch_add(hashes.len(), std::sync::atomic::Ordering::Relaxed);
+        self.inner.get_many(hashes).await
+    }
+    async fn get_many_passing(&self, hashes: &[Hash]) -> leep_core::Result<Vec<Option<Bytes>>> {
+        self.passing
+            .fetch_add(hashes.len(), std::sync::atomic::Ordering::Relaxed);
+        self.inner.get_many(hashes).await
+    }
+    async fn list_page(
+        &self,
+        after: Option<Hash>,
+        limit: usize,
+    ) -> leep_core::Result<Vec<leep_core::BlobMeta>> {
+        self.inner.list_page(after, limit).await
+    }
+    async fn delete(&self, hash: &Hash) -> leep_core::Result<()> {
+        self.inner.delete(hash).await
+    }
+}
+
+/// The content liveness walk of the derived segments pass reads stored
+/// tree nodes with `get_many_passing`, so the blob store's caches keep none
+/// of them; other tree reads still use `get_many`.
+#[tokio::test]
+async fn the_live_walk_reads_past_the_blob_caches() {
+    let blobs = Arc::new(ReadKinds {
+        inner: MemoryBlobStore::new(),
+        many: Default::default(),
+        passing: Default::default(),
+    });
+    let meta = Arc::new(MemoryMetaStore::new());
+    let w = Repo::new(blobs.clone(), meta.clone());
+    let files: Files = (0..200)
+        .map(|d| (format!("d{d}/f"), file(&d.to_string())))
+        .collect();
+    let head = commit_files(&w, &[], &files).await;
+    w.meta().cas_ref("main", None, Some(head)).await.unwrap();
+    // A fresh handle: nothing held in memory, every node read from the store.
+    let r = Repo::new(blobs.clone(), meta);
+    let count = |c: &std::sync::atomic::AtomicUsize| c.load(std::sync::atomic::Ordering::Relaxed);
+    let (many, passing) = (count(&blobs.many), count(&blobs.passing));
+    let live = r
+        .content_live(None, std::time::Duration::ZERO, 0)
+        .await
+        .unwrap();
+    assert!(live.order(&Hash::of_blob(b"7")).is_some());
+    assert_eq!(count(&blobs.many), many, "no tree read the caches keep");
+    assert!(
+        count(&blobs.passing) > passing + 200,
+        "{} nodes read passing",
+        count(&blobs.passing) - passing
+    );
+    // An ordinary read of the same tree, by a fresh handle, still uses
+    // `get_many`.
+    let root = r.root_tree(head).await.unwrap();
+    let fresh = Repo::new(blobs.clone(), r.meta().clone());
+    let many = count(&blobs.many);
+    Repo::reading_under(&[head], fresh.read_trees_shared(&[root]))
+        .await
+        .unwrap();
+    assert!(count(&blobs.many) > many);
+}
+
+/// A store that asks for its objects in an order unlike the walk's.
+struct Reordered {
+    inner: MemoryBlobStore,
+    /// 0 reversed, [`SHORT`] one position short, [`REPEATED`] the first
+    /// position twice in place of the last, otherwise the seed of a shuffle.
+    seed: Mutex<u64>,
+    asked: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl BlobStore for Reordered {
+    async fn put_with_hash(&self, hash: Hash, data: Bytes) -> leep_core::Result<()> {
+        self.inner.put_with_hash(hash, data).await
+    }
+    async fn get(&self, hash: &Hash) -> leep_core::Result<Option<Bytes>> {
+        self.inner.get(hash).await
+    }
+    async fn read_order(&self, hashes: &[Hash]) -> leep_core::Result<Vec<usize>> {
+        self.asked
+            .fetch_add(hashes.len(), std::sync::atomic::Ordering::Relaxed);
+        let mut order: Vec<usize> = (0..hashes.len()).rev().collect();
+        let mut x = *self.seed.lock().unwrap();
+        if x == SHORT {
+            order.pop();
+            return Ok(order);
+        }
+        if x == REPEATED && order.len() > 1 {
+            let first = order[0];
+            *order.last_mut().unwrap() = first;
+            return Ok(order);
+        }
+        if x != 0 {
+            for i in (1..order.len()).rev() {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                order.swap(i, (x % (i as u64 + 1)) as usize);
+            }
+        }
+        Ok(order)
+    }
+    async fn list_page(
+        &self,
+        after: Option<Hash>,
+        limit: usize,
+    ) -> leep_core::Result<Vec<leep_core::BlobMeta>> {
+        self.inner.list_page(after, limit).await
+    }
+    async fn delete(&self, hash: &Hash) -> leep_core::Result<()> {
+        self.inner.delete(hash).await
+    }
+}
+
+const SHORT: u64 = u64::MAX;
+const REPEATED: u64 = u64::MAX - 1;
+
+/// The live walk reads each level in the store's order, yet numbers every
+/// key as the walk reading in the level's own order does: over many
+/// versions, subdirectories and files shared between directories and
+/// versions, a subdirectory and a file reachable at two levels, the same
+/// content twice in one directory, one hash both a file and a tree, and
+/// several refs. A store whose order is not one of every node (short, or a
+/// position repeated) is not followed, and changes nothing.
+#[tokio::test]
+async fn the_live_walk_numbers_keys_as_in_the_walks_order() {
+    let blobs = Arc::new(Reordered {
+        inner: MemoryBlobStore::new(),
+        seed: Mutex::new(0),
+        asked: Default::default(),
+    });
+    let meta = Arc::new(MemoryMetaStore::new());
+    let w = Repo::new(blobs.clone(), meta.clone());
+    let mut files = Files::new();
+    for d in 0..6 {
+        for s in 0..3 {
+            for f in 0..4 {
+                // Bodies repeat across directories: shared files.
+                let body = format!("body {}\n", (d * 7 + s * 3 + f) % 11);
+                files.insert(format!("d{d}/s{s}/f{f}"), file(&body));
+            }
+        }
+        // The same subdirectory under every directory: a shared node.
+        files.insert(format!("d{d}/lib/shared"), file("shared\n"));
+    }
+    // The same subdirectory one level deeper, and a file at the top whose
+    // body a deep file has too.
+    files.insert("x/deep/lib/shared".into(), file("shared\n"));
+    files.insert("top".into(), file("body 3\n"));
+    // A file found in a level whose body a deeper file in an earlier
+    // directory has too: it stays where its level found it.
+    files.insert("z/early".into(), file("met early\n"));
+    files.insert("a/b/late".into(), file("met early\n"));
+    // The same content twice in one directory.
+    files.insert("d0/s0/twin_a".into(), file("twins\n"));
+    files.insert("d0/s0/twin_b".into(), file("twins\n"));
+    let first = commit_files(&w, &[], &files).await;
+    async fn read(w: &Repo, under: ChangesetId, t: Hash) -> Arc<TreeNode> {
+        let mut got = Repo::reading_under(&[under], w.read_trees_shared(&[t]))
+            .await
+            .unwrap();
+        got.pop().unwrap()
+    }
+    // A file whose content is the hash of a tree the walk also reaches.
+    let lib = {
+        let root = w.root_tree(first).await.unwrap();
+        let top = read(&w, first, root).await;
+        let Some(TreeEntry::Dir { tree: d0 }) = top.entries.get("d0").cloned() else {
+            panic!("d0 is a directory")
+        };
+        let d0 = read(&w, first, d0).await;
+        let Some(TreeEntry::Dir { tree }) = d0.entries.get("lib").cloned() else {
+            panic!("lib is a directory")
+        };
+        tree
+    };
+    // The lib node's bytes as a blob, stored here: a store whose creates
+    // leave trees out (the lazy-read sweep) does not hold them.
+    let lib_bytes = read(&w, first, lib).await.encode();
+    assert_eq!(Hash::of_object(TreeNode::KIND, &lib_bytes), lib);
+    blobs
+        .put_with_hash(lib, Bytes::from(lib_bytes.clone()))
+        .await
+        .unwrap();
+    let base = w
+        .create_changeset(Changeset {
+            parents: vec![first],
+            author: "t".into(),
+            timestamp: 1,
+            message: "a tree as a file".into(),
+            changes: BTreeMap::from([(
+                leep_core::RepoPath::new("d5/tree_as_file").unwrap(),
+                leep_core::FileChange::Modify {
+                    content: lib,
+                    kind: FileKind::Regular,
+                    size: lib_bytes.len() as u64,
+                },
+            )]),
+            extra: BTreeMap::new(),
+        })
+        .await
+        .unwrap();
+    meta.cas_ref("main", None, Some(base)).await.unwrap();
+    let mut heads = vec![base];
+    let (mut main, mut side, mut other) = (base, base, base);
+    for i in 0..40u32 {
+        let d = i % 6;
+        let path = format!("d{d}/s{}/f{}", i % 3, i % 4);
+        // Some edits bring back a body another version or directory held.
+        let body = format!("body {}\n", (i * 5) % 13);
+        let one = Files::from([(path, file(&body))]);
+        main = commit_files(&w, &[main], &one).await;
+        heads.push(main);
+        if i % 3 == 0 {
+            let path = format!("d{}/lib/side{}", (d + 1) % 6, i % 2);
+            side = commit_files(&w, &[side], &Files::from([(path, file(&body))])).await;
+            heads.push(side);
+        }
+        if i % 7 == 0 {
+            other = commit_files(&w, &[main], &Files::from([("x/y/z".into(), file(&body))])).await;
+            heads.push(other);
+        }
+    }
+    meta.cas_ref("main", Some(base), Some(main)).await.unwrap();
+    meta.cas_ref("side", None, Some(side)).await.unwrap();
+    meta.cas_ref("other", None, Some(other)).await.unwrap();
+    // Newest first, as a pass gives them.
+    heads.reverse();
+    let reference = Repo::new(blobs.clone(), meta.clone())
+        .live_numbers(&heads, true)
+        .await
+        .unwrap();
+    assert!(reference.len() > 150, "{} keys", reference.len());
+    for seed in [0, 1, 7, 12345, SHORT, REPEATED] {
+        *blobs.seed.lock().unwrap() = seed;
+        let asked = blobs.asked.load(std::sync::atomic::Ordering::Relaxed);
+        // A fresh handle: nothing held in memory, every node read.
+        let got = Repo::new(blobs.clone(), meta.clone())
+            .live_numbers(&heads, false)
+            .await
+            .unwrap();
+        assert!(blobs.asked.load(std::sync::atomic::Ordering::Relaxed) > asked + 100);
+        assert_eq!(got.len(), reference.len(), "seed {seed}");
+        for (k, n) in &reference {
+            assert_eq!(got.get(k), Some(n), "seed {seed}: key {k}");
+        }
+    }
+}
+
+/// Settling a level costs what the level found, not every file seen: a
+/// wide level past the threshold of a listed level (scanned once), then a
+/// deep chain with one new file a level (each looked up alone). The numbers
+/// are those of the reference walk on both sides of the threshold.
+#[tokio::test]
+async fn settling_a_level_visits_its_new_files_not_all_seen() {
+    let blobs = Arc::new(MemoryBlobStore::new());
+    let meta = Arc::new(MemoryMetaStore::new());
+    let w = Repo::new(blobs.clone(), meta.clone());
+    let wide = 2 * super::retention::SORT_INLINE_FOR_TESTS + 4;
+    let depth = 60;
+    let mut files = Files::new();
+    for f in 0..wide {
+        files.insert(format!("w/f{f}"), file(&format!("wide {f}\n")));
+    }
+    // A level under the threshold beside it, with a file the wide level
+    // also has.
+    for f in 0..10 {
+        files.insert(format!("v/f{f}"), file(&format!("v {f}\n")));
+    }
+    files.insert("v/again".into(), file("wide 3\n"));
+    let mut dir = String::from("z");
+    for l in 0..depth {
+        files.insert(format!("{dir}/f"), file(&format!("deep {l}\n")));
+        dir.push_str("/a");
+    }
+    let head = commit_files(&w, &[], &files).await;
+    meta.cas_ref("main", None, Some(head)).await.unwrap();
+    let r = Repo::new(blobs.clone(), meta.clone());
+    let reference = r.live_numbers(&[head], true).await.unwrap();
+    let (got, visited) = Repo::new(blobs, meta)
+        .live_numbers_visits(&[head])
+        .await
+        .unwrap();
+    assert_eq!(got, reference);
+    let seen = wide + 10 + depth;
+    // The wide level is scanned once (the files seen by then) and every
+    // other new file looked up once: far from a scan of every file seen
+    // at each of the chain's levels.
+    assert!(
+        visited <= 2 * seen,
+        "visited {visited} of {seen} files seen"
+    );
+    assert!(visited >= seen, "every file settled: {visited}");
+}

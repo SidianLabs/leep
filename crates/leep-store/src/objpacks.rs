@@ -11,7 +11,7 @@
 //! included, still runs on a miss at most once per refresh interval (ADR
 //! 0040).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
@@ -25,10 +25,76 @@ use object_store::{ObjectStore, ObjectStoreExt, PutMode, PutPayload, UpdateVersi
 use crate::pack::{self, IdxEntry, PackIndex};
 use crate::packset::{
     hidden, merge_listing, order_packs, publish_view, record_miss, DecodedCache, PackLike,
-    ScanReason, Tombstones,
+    PassCache, Reads, ScanReason, Tombstones,
 };
 use crate::retire::{encode_retired, parse_retired, Retired};
 use crate::storage_err;
+
+/// Bytes of pack frames past which one round of a passing read
+/// ([`RemotePackSet::get_many_passing`]) takes no more objects: 64 chains
+/// of up to 64 frames of wide nodes would be far more, so the rest go in
+/// further rounds. A round can pass it by the frames of its last object's
+/// chain (a round takes at least one object).
+pub(crate) const PASS_FRAMES: usize = 8 << 20;
+
+/// Widest gap between two frames of a passing round read in one ranged GET
+/// rather than two. Measured on two stores, one where the frames a level
+/// needs lie about 100 KiB apart: a smaller gap made up to 11 times main's
+/// requests there, and this one stayed under main's requests and bytes on
+/// both.
+pub(crate) const PASS_GAP: u64 = 512 << 10;
+
+/// Ranged GETs of a passing round in flight at once, as many as
+/// `object_store`'s own `get_ranges` runs.
+const PASS_FETCHES: usize = 10;
+
+/// The ranged reads that fetch `frames` (offset to length, of one pack) and
+/// the groups they are fetched in, in order. Frames at most `gap` apart
+/// share a read; a read spans at most `limit` bytes, gaps included, or one
+/// frame if that is wider; a group's reads span at most `limit` together,
+/// or a group is one read.
+pub(crate) fn pass_reads(
+    frames: &BTreeMap<u64, u64>,
+    gap: u64,
+    limit: u64,
+) -> Vec<Vec<std::ops::Range<u64>>> {
+    let mut reads: Vec<std::ops::Range<u64>> = Vec::new();
+    for (&o, &l) in frames {
+        match reads.last_mut() {
+            Some(r) if o <= r.end.saturating_add(gap) && o + l - r.start <= limit => {
+                r.end = r.end.max(o + l)
+            }
+            _ => reads.push(o..o + l),
+        }
+    }
+    let mut groups: Vec<Vec<std::ops::Range<u64>>> = Vec::new();
+    let mut held = 0;
+    for r in reads {
+        let span = r.end - r.start;
+        match groups.last_mut() {
+            Some(g) if held + span <= limit => {
+                held += span;
+                g.push(r);
+            }
+            _ => {
+                held = span;
+                groups.push(vec![r]);
+            }
+        }
+    }
+    groups
+}
+
+#[cfg(test)]
+pub(crate) type AfterFetch = Box<dyn FnMut(&DecodedCache)>;
+
+#[cfg(test)]
+thread_local! {
+    /// Run between each round's fetch and its decoding in a passing read
+    /// (tests on one thread).
+    pub(crate) static AFTER_FETCH: std::cell::RefCell<Option<AfterFetch>> =
+        std::cell::RefCell::new(None);
+}
 
 pub(crate) const PACKS_PREFIX: &str = "packs";
 pub(crate) const TOMBSTONES_PREFIX: &str = "packs/tombstones";
@@ -225,6 +291,18 @@ impl View {
             let e = p.index.find(hash)?;
             (!dead.contains(hash)).then_some((p, e))
         })
+    }
+
+    /// Where [`locate`](Self::locate) finds `hash`: the pack's place in
+    /// this view and the object's offset in it.
+    pub fn place(&self, hash: &Hash) -> Option<(usize, u64)> {
+        self.packs[..self.searchable]
+            .iter()
+            .enumerate()
+            .find_map(|(i, (p, dead))| {
+                let e = p.index.find(hash)?;
+                (!dead.contains(hash)).then_some((i, e.offset))
+            })
     }
 
     /// The packs reads search: not superseded here, not retired.
@@ -558,7 +636,9 @@ impl RemotePackSet {
         }
     }
 
-    fn current(&self) -> Option<Arc<View>> {
+    /// The current view, `None` before the first listing: for hints
+    /// that must make no request.
+    pub(crate) fn current(&self) -> Option<Arc<View>> {
         self.view.read().unwrap().clone()
     }
 
@@ -684,6 +764,12 @@ impl RemotePackSet {
     /// Bytes of a packed object, `None` if no live packed copy exists in
     /// the view a miss gets ([`view_after_miss`](Self::view_after_miss)).
     pub async fn get(&self, hash: &Hash) -> Result<Option<Bytes>> {
+        self.get_with(hash, Reads::Keep).await
+    }
+
+    /// [`get`](Self::get); a passing read leaves the decoded cache as it
+    /// was (see [`Reads`]).
+    pub(crate) async fn get_with(&self, hash: &Hash, reads: Reads<'_>) -> Result<Option<Bytes>> {
         let mut view = self.view().await?;
         if view.locate(hash).is_none() {
             let started = Instant::now();
@@ -691,7 +777,149 @@ impl RemotePackSet {
             let found = view.locate(hash).is_some() as usize;
             record_miss(started, found, 1 - found, view.packs_started);
         }
-        self.read_located(view, hash).await
+        self.read_located(view, hash, reads).await
+    }
+
+    /// [`get_with`](Self::get_with) of each of `hashes`, passing, read
+    /// together: the frames of every chain a round of them needs are
+    /// fetched at once, one batched ranged read per pack, and the objects
+    /// then decoded one after another, so a base an earlier object decoded
+    /// (in `own`) is neither fetched nor decoded again. A round takes
+    /// objects until it holds [`PASS_FRAMES`] bytes of frames, so it can
+    /// pass that by its last object's chain. Its frames are fetched in
+    /// groups of ranged reads ([`pass_reads`]), each group's spans, gaps
+    /// included, dropped once its frames are copied out: a round holds its
+    /// frames and at most one group in flight, about twice [`PASS_FRAMES`].
+    /// What the batch cannot answer is read alone, as `get_with` reads it:
+    /// an object the view does not hold, a pack gone since the view
+    /// (refreshed), or a frame a plan needs that was not fetched.
+    pub(crate) async fn get_many_passing(
+        &self,
+        hashes: &[Hash],
+        own: &PassCache,
+    ) -> Result<Vec<Option<Bytes>>> {
+        self.get_many_passing_within(hashes, own, PASS_FRAMES, PASS_GAP)
+            .await
+    }
+
+    /// [`get_many_passing`](Self::get_many_passing), holding at most
+    /// `limit` bytes of frames a round, reading frames at most `gap` apart
+    /// together.
+    pub(crate) async fn get_many_passing_within(
+        &self,
+        hashes: &[Hash],
+        own: &PassCache,
+        limit: usize,
+        gap: u64,
+    ) -> Result<Vec<Option<Bytes>>> {
+        let mut out = vec![None; hashes.len()];
+        let view = self.view().await?;
+        // Not in this view: looked for alone, as `get` looks (rare: absent,
+        // or in a pack published since).
+        for (i, h) in hashes.iter().enumerate() {
+            if view.locate(h).is_none() {
+                out[i] = self.get_with(h, Reads::Pass(own)).await?;
+            }
+        }
+        let mut todo: Vec<(usize, usize, &Arc<RemotePack>, IdxEntry)> = hashes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, h)| {
+                let (at, _) = view.place(h)?;
+                let (p, e) = view.locate(h)?;
+                Some((at, i, p, e))
+            })
+            .collect();
+        todo.sort_by_key(|(at, _, _, e)| (*at, e.offset));
+        let mut rest = &todo[..];
+        // Packs that answered 404: deleted since the view (repacked away).
+        // Their objects are read alone, which refreshes the view; their
+        // frames are not asked for again.
+        let mut gone: HashSet<&str> = HashSet::new();
+        while !rest.is_empty() {
+            // Plan a round: the frames its chains need, each once.
+            let mut wanted: BTreeMap<&str, BTreeMap<u64, u64>> = BTreeMap::new();
+            let (mut bytes, mut n) = (0usize, 0);
+            for (_, _, p, e) in rest {
+                if n > 0 && bytes >= limit {
+                    break;
+                }
+                n += 1;
+                if gone.contains(p.id.as_str()) {
+                    continue;
+                }
+                let chain = self.decoded.plan(&p.id, &p.index, e, Reads::Pass(own))?;
+                let frames = wanted.entry(p.id.as_str()).or_default();
+                for c in &chain.entries {
+                    if frames.insert(c.offset, c.stored_len).is_none() {
+                        bytes += c.stored_len as usize;
+                    }
+                }
+            }
+            let (round, later) = rest.split_at(n);
+            rest = later;
+            let mut fetched: HashMap<(&str, u64), Bytes> = HashMap::new();
+            for (id, frames) in &wanted {
+                let key = pack_key(id);
+                'groups: for group in pass_reads(frames, gap, limit as u64) {
+                    let got: Vec<_> = futures::stream::iter(group.clone())
+                        .map(|r| {
+                            let (store, key) = (self.store.clone(), key.clone());
+                            async move { store.get_range(&key, r).await }
+                        })
+                        .buffered(PASS_FETCHES)
+                        .collect()
+                        .await;
+                    for (r, b) in group.iter().zip(got) {
+                        let b = match b {
+                            Ok(b) => b,
+                            Err(err) if not_found(&err) => {
+                                gone.insert(*id);
+                                break 'groups;
+                            }
+                            Err(err) => return Err(storage_err(err)),
+                        };
+                        for (&o, &l) in frames.range(r.start..r.end) {
+                            let (from, to) = ((o - r.start) as usize, (o + l - r.start) as usize);
+                            // A frame cut short is left out: its object is
+                            // read alone, which reports it.
+                            if to > b.len() {
+                                continue;
+                            }
+                            // Copied out unless the read is the frame: a
+                            // slice would hold the whole span.
+                            let f = match (from, to) == (0, b.len()) {
+                                true => b.clone(),
+                                false => Bytes::copy_from_slice(&b[from..to]),
+                            };
+                            fetched.insert((*id, o), f);
+                        }
+                    }
+                }
+            }
+            #[cfg(test)]
+            AFTER_FETCH.with(|h| h.borrow_mut().as_mut().map(|f| f(&self.decoded)));
+            for (_, i, p, e) in round {
+                let chain = self.decoded.plan(&p.id, &p.index, e, Reads::Pass(own))?;
+                let have = |c: &IdxEntry| fetched.contains_key(&(p.id.as_str(), c.offset));
+                if gone.contains(&p.id.as_str()) || !chain.entries.iter().all(have) {
+                    out[*i] = self.get_with(&hashes[*i], Reads::Pass(own)).await?;
+                    continue;
+                }
+                let frame = |c: &IdxEntry| match fetched.get(&(p.id.as_str(), c.offset)) {
+                    Some(f) if f.len() as u64 == c.stored_len => Ok(f.clone()),
+                    _ => Err(Error::Storage(format!(
+                        "short read of pack {} at {}",
+                        p.id, c.offset
+                    ))),
+                };
+                out[*i] = Some(
+                    self.decoded
+                        .finish(&p.id, e, chain, frame, Reads::Pass(own))?,
+                );
+            }
+        }
+        Ok(out)
     }
 
     /// [`get`](Self::get), with a `None` that is exact: after a miss of the
@@ -710,19 +938,24 @@ impl RemotePackSet {
             let found = view.locate(hash).is_some() as usize;
             record_miss(started, found, 1 - found, view.packs_started);
         }
-        self.read_located(view, hash).await
+        self.read_located(view, hash, Reads::Keep).await
     }
 
     /// Read `hash` from the pack `view` locates it in, listing again if
     /// that pack was deleted.
-    async fn read_located(&self, mut view: Arc<View>, hash: &Hash) -> Result<Option<Bytes>> {
+    async fn read_located(
+        &self,
+        mut view: Arc<View>,
+        hash: &Hash,
+        reads: Reads<'_>,
+    ) -> Result<Option<Bytes>> {
         // A pack deleted after its fence (this view predates the repack that
         // replaced it) answers 404; the refresh finds the replacement.
         for _ in 0..3 {
             let Some((p, e)) = view.locate(hash) else {
                 return Ok(None);
             };
-            if let Some(b) = self.decode(p, &e).await? {
+            if let Some(b) = self.decode_with(p, &e, reads).await? {
                 return Ok(Some(b));
             }
             view = self.refresh().await?;
@@ -766,7 +999,18 @@ impl RemotePackSet {
     /// Decode an entry with one batched ranged read of its chain's frames.
     /// `None` if the pack is gone.
     pub async fn decode(&self, p: &RemotePack, e: &IdxEntry) -> Result<Option<Bytes>> {
-        let chain = self.decoded.plan(&p.id, &p.index, e)?;
+        self.decode_with(p, e, Reads::Keep).await
+    }
+
+    /// [`decode`](Self::decode); a passing read goes through the decoded
+    /// cache without changing it.
+    pub(crate) async fn decode_with(
+        &self,
+        p: &RemotePack,
+        e: &IdxEntry,
+        reads: Reads<'_>,
+    ) -> Result<Option<Bytes>> {
+        let chain = self.decoded.plan(&p.id, &p.index, e, reads)?;
         let ranges: Vec<_> = chain
             .entries
             .iter()
@@ -786,15 +1030,19 @@ impl RemotePackSet {
         let mut by_offset: HashMap<u64, Bytes> =
             chain.entries.iter().map(|e| e.offset).zip(frames).collect();
         self.decoded
-            .finish(&p.id, e, chain, |entry| {
-                match by_offset.remove(&entry.offset) {
+            .finish(
+                &p.id,
+                e,
+                chain,
+                |entry| match by_offset.remove(&entry.offset) {
                     Some(f) if f.len() as u64 == entry.stored_len => Ok(f),
                     _ => Err(Error::Storage(format!(
                         "short read of pack {} at {}",
                         p.id, entry.offset
                     ))),
-                }
-            })
+                },
+                reads,
+            )
             .map(Some)
     }
 

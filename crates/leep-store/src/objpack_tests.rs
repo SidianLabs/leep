@@ -714,6 +714,12 @@ struct Counting {
     counts: Mutex<HashMap<&'static str, u64>>,
     /// Ranged reads of these keys fail.
     fail_range: Mutex<Vec<Path>>,
+    /// The length of each ranged read.
+    range_lens: Mutex<Vec<u64>>,
+    /// The bytes each `get_ranges` call asked for, gaps left out.
+    asked_bytes: Mutex<Vec<u64>>,
+    /// The key of each ranged read.
+    range_paths: Mutex<Vec<Path>>,
 }
 
 impl Counting {
@@ -765,6 +771,10 @@ impl ObjectStore for Counting {
         } else {
             "GET"
         });
+        if let Some(object_store::GetRange::Bounded(r)) = &options.range {
+            self.range_lens.lock().unwrap().push(r.end - r.start);
+            self.range_paths.lock().unwrap().push(location.clone());
+        }
         if options.range.is_some() && self.fail_range.lock().unwrap().contains(location) {
             return Err(object_store::Error::Generic {
                 store: "Counting",
@@ -778,6 +788,10 @@ impl ObjectStore for Counting {
         location: &Path,
         ranges: &[Range<u64>],
     ) -> object_store::Result<Vec<Bytes>> {
+        self.asked_bytes
+            .lock()
+            .unwrap()
+            .push(ranges.iter().map(|r| r.end - r.start).sum());
         // The default coalesces and calls `get_range` (counted) per run.
         object_store::coalesce_ranges(
             ranges,
@@ -819,6 +833,9 @@ async fn request_counts() {
         inner: InMemory::new(),
         counts: Mutex::default(),
         fail_range: Mutex::default(),
+        range_lens: Mutex::default(),
+        asked_bytes: Mutex::default(),
+        range_paths: Mutex::default(),
     });
     let objects: Arc<dyn ObjectStore> = counting.clone();
     let store = handle(&objects);
@@ -974,6 +991,9 @@ async fn a_failed_sniff_of_one_object_keeps_the_others() {
         inner: InMemory::new(),
         counts: Mutex::default(),
         fail_range: Mutex::default(),
+        range_lens: Mutex::default(),
+        asked_bytes: Mutex::default(),
+        range_paths: Mutex::default(),
     });
     let objects: Arc<dyn ObjectStore> = counting.clone();
     let store = handle(&objects);
@@ -1040,4 +1060,330 @@ async fn a_failed_sniff_of_one_object_keeps_the_others() {
         assert!(reader.contains(h).await.unwrap());
     }
     assert_eq!(reader.get(&plain_hash).await.unwrap().unwrap(), plain);
+}
+
+/// `read_order` on the object store gives packed objects by offset in the
+/// packs already listed, then the rest as asked, every position once, and
+/// makes no request: before the first listing it gives the order asked.
+#[tokio::test]
+async fn read_order_makes_no_request() {
+    let counting = Arc::new(Counting {
+        inner: InMemory::new(),
+        counts: Mutex::default(),
+        fail_range: Mutex::default(),
+        range_lens: Mutex::default(),
+        asked_bytes: Mutex::default(),
+        range_paths: Mutex::default(),
+    });
+    let objects: Arc<dyn ObjectStore> = counting.clone();
+    let store = handle(&objects);
+    let vs = versions(8);
+    let mut hashes = Vec::new();
+    for v in &vs {
+        hashes.push(store.put(v.clone()).await.unwrap());
+    }
+    repack(&store, chain_hints(&hashes)).await;
+    let absent = Hash::of_blob(b"absent");
+    let asked = [hashes[6], absent, hashes[2], hashes[6], hashes[0]];
+    let s = handle(&objects);
+    counting.take();
+    assert_eq!(
+        s.read_order(&asked).await.unwrap(),
+        (0..asked.len()).collect::<Vec<_>>()
+    );
+    assert!(counting.take().is_empty(), "no listing for a hint");
+    s.warm().await.unwrap();
+    counting.take();
+    let order = s.read_order(&asked).await.unwrap();
+    assert!(counting.take().is_empty(), "no request");
+    let (_, idx) = index_of(&*objects).await;
+    let offset = |i: usize| idx.find(&asked[i]).unwrap().offset;
+    let (packed, rest) = order.split_at(4);
+    assert!(
+        packed.windows(2).all(|w| offset(w[0]) <= offset(w[1])),
+        "{order:?}"
+    );
+    assert_eq!(rest, &[1]);
+    let ordered: Vec<Hash> = order.iter().map(|&i| asked[i]).collect();
+    let got = s.get_many_passing(&ordered).await.unwrap();
+    for (k, &i) in order.iter().enumerate() {
+        assert_eq!(got[k], s.get(&asked[i]).await.unwrap());
+    }
+}
+
+fn counting() -> (Arc<Counting>, Arc<dyn ObjectStore>) {
+    let counting = Arc::new(Counting {
+        inner: InMemory::new(),
+        counts: Mutex::default(),
+        fail_range: Mutex::default(),
+        range_lens: Mutex::default(),
+        asked_bytes: Mutex::default(),
+        range_paths: Mutex::default(),
+    });
+    let objects: Arc<dyn ObjectStore> = counting.clone();
+    (counting, objects)
+}
+
+/// `versions(n)` put and repacked as one delta chain.
+async fn packed_chain(objects: &Arc<dyn ObjectStore>, n: usize) -> (Vec<Bytes>, Vec<Hash>) {
+    let store = handle(objects);
+    let vs = versions(n);
+    let mut hashes = Vec::new();
+    for v in &vs {
+        hashes.push(store.put(v.clone()).await.unwrap());
+    }
+    repack(&store, chain_hints(&hashes)).await;
+    (vs, hashes)
+}
+
+/// A passing read of many packed objects answers as `get` does, loose and
+/// absent ones included, and fetches the frames of all their chains in one
+/// ranged read of the pack, not one per object.
+#[tokio::test]
+async fn passing_reads_fetch_a_calls_frames_together() {
+    let (counting, objects) = counting();
+    let (vs, hashes) = packed_chain(&objects, 40).await;
+    let store = handle(&objects);
+    let loose = store.put(Bytes::from_static(b"loose")).await.unwrap();
+    let absent = Hash::of_blob(b"absent");
+    let mut asked = vec![hashes[39], absent, hashes[0], loose, hashes[20], hashes[39]];
+    asked.extend(hashes.iter().rev().step_by(3));
+    let s = handle(&objects);
+    s.warm().await.unwrap();
+    counting.take();
+    let got = s.get_many_passing(&asked).await.unwrap();
+    let counts = counting.take();
+    for (h, b) in asked.iter().zip(&got) {
+        let want = hashes.iter().position(|x| x == h).map(|i| vs[i].clone());
+        let want = want.or((*h == loose).then(|| Bytes::from_static(b"loose")));
+        assert_eq!(b, &want, "{h}");
+    }
+    assert_eq!(counts.get("GET range"), Some(&1), "{counts:?}");
+    assert_eq!(
+        counts.get("GET").copied(),
+        Some(asked.len() as u64),
+        "a loose look each"
+    );
+}
+
+/// The ranged reads of each round of a passing read, from a hook run after
+/// each round's fetch.
+fn rounds_of(counting: &Arc<Counting>) -> Arc<Mutex<Vec<Vec<u64>>>> {
+    counting.range_lens.lock().unwrap().clear();
+    let rounds: Arc<Mutex<Vec<Vec<u64>>>> = Arc::default();
+    let (c, r) = (counting.clone(), rounds.clone());
+    crate::objpacks::AFTER_FETCH.with(|h| {
+        *h.borrow_mut() = Some(Box::new(move |_| {
+            r.lock()
+                .unwrap()
+                .push(std::mem::take(&mut *c.range_lens.lock().unwrap()))
+        }))
+    });
+    rounds
+}
+
+/// Past its limit of frame bytes, a passing read fetches the rest in
+/// further rounds. A round passes the limit by at most its last object's
+/// new frames: here one, since the frames below it are in the call's cache
+/// from earlier rounds. Every frame is fetched once.
+#[tokio::test]
+async fn passing_reads_go_in_rounds_within_their_frame_limit() {
+    let (counting, objects) = counting();
+    let (vs, hashes) = packed_chain(&objects, 60).await;
+    let s = handle(&objects);
+    s.warm().await.unwrap();
+    let (_, idx) = index_of(&*objects).await;
+    let frames: Vec<u64> = hashes
+        .iter()
+        .map(|h| idx.find(h).unwrap().stored_len)
+        .collect();
+    let limit = (frames.iter().sum::<u64>() / 5) as usize;
+    let rounds = rounds_of(&counting);
+    let own = crate::packset::PassCache::new(1 << 20);
+    let got = s
+        .packs
+        .get_many_passing_within(&hashes, &own, limit, crate::objpacks::PASS_GAP)
+        .await
+        .unwrap();
+    crate::objpacks::AFTER_FETCH.with(|h| *h.borrow_mut() = None);
+    assert_eq!(got, vs.iter().cloned().map(Some).collect::<Vec<_>>());
+    let rounds: Vec<u64> = rounds
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| r.iter().sum())
+        .collect();
+    assert!(rounds.len() >= 4, "rounds: {rounds:?}");
+    let widest = *frames.iter().max().unwrap();
+    assert!(
+        rounds.iter().all(|&r| r <= limit as u64 + widest),
+        "{rounds:?} within {limit}"
+    );
+    assert_eq!(rounds.iter().sum::<u64>(), frames.iter().sum::<u64>());
+}
+
+/// Small frames far apart in a pack, with other content between them, are
+/// fetched in reads that span at most the round's limit, gaps included. A
+/// gap wider than the one reads merge across is not merged: the reads are
+/// then the frames, each fetched once. With a gap that merges them, the
+/// reads still span at most the limit.
+#[tokio::test]
+async fn passing_reads_fetch_far_frames_without_what_lies_between() {
+    let (counting, objects) = counting();
+    let store = handle(&objects);
+    let mut small = Vec::new();
+    let mut hints = Vec::new();
+    let mut seed = 7u64;
+    for i in 0..48 {
+        let text = format!("node {i}: ").repeat(200);
+        let h = store.put(Bytes::from(text.clone())).await.unwrap();
+        small.push((h, Bytes::from(text)));
+        hints.push((h, None));
+        // About 100 KiB that does not compress, as file content between
+        // tree nodes.
+        let big: Vec<u8> = (0..100 << 10)
+            .map(|_| {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                (seed >> 56) as u8
+            })
+            .collect();
+        hints.push((store.put(Bytes::from(big)).await.unwrap(), None));
+    }
+    repack(&store, hints).await;
+    let (_, idx) = index_of(&*objects).await;
+    let mut at: Vec<(u64, u64)> = small
+        .iter()
+        .map(|(h, _)| {
+            let e = idx.find(h).unwrap();
+            (e.offset, e.stored_len)
+        })
+        .collect();
+    at.sort();
+    // The test's premise: the frames lie about 100 KiB apart, nearer than
+    // `object_store` coalesces.
+    let gaps: Vec<u64> = at.windows(2).map(|w| w[1].0 - (w[0].0 + w[0].1)).collect();
+    assert!(
+        gaps.iter().all(|&g| g > 64 << 10 && g < 1 << 20),
+        "{gaps:?}"
+    );
+    let frames: u64 = at.iter().map(|(_, l)| l).sum();
+    let widest = at.iter().map(|(_, l)| *l).max().unwrap();
+    let asked: Vec<Hash> = small.iter().map(|(h, _)| *h).collect();
+    let want: Vec<Option<Bytes>> = small.iter().map(|(_, b)| Some(b.clone())).collect();
+    // Rounds of a quarter of the frames, then one round whose reads may
+    // merge four or so frames each.
+    for (gap, limit) in [(64 << 10, (frames / 4) as usize), (1 << 20, 400 << 10)] {
+        let s = handle(&objects);
+        s.warm().await.unwrap();
+        let rounds = rounds_of(&counting);
+        let own = crate::packset::PassCache::new(1 << 20);
+        let got = s
+            .packs
+            .get_many_passing_within(&asked, &own, limit, gap)
+            .await
+            .unwrap();
+        crate::objpacks::AFTER_FETCH.with(|h| *h.borrow_mut() = None);
+        assert_eq!(got, want, "gap {gap}");
+        let rounds = rounds.lock().unwrap().clone();
+        for r in &rounds {
+            assert!(
+                r.iter().all(|&l| l <= limit as u64),
+                "gap {gap}: a read past {limit}: {r:?}"
+            );
+        }
+        let reads: Vec<u64> = rounds.iter().flatten().copied().collect();
+        if gap < gaps.iter().copied().min().unwrap() {
+            let mut lens: Vec<u64> = at.iter().map(|(_, l)| *l).collect();
+            let mut got_lens = reads.clone();
+            lens.sort();
+            got_lens.sort();
+            assert_eq!(got_lens, lens, "one read per frame, each once");
+            assert!(rounds.len() >= 4, "rounds: {rounds:?}");
+            for r in &rounds {
+                let held: u64 = r.iter().sum();
+                assert!(held <= limit as u64 + widest, "{held} in a round");
+            }
+        } else {
+            assert!(reads.len() < at.len(), "gap {gap} merges: {reads:?}");
+        }
+    }
+}
+
+/// A passing read answers as `get` does when the batch cannot: a pack
+/// repacked away after the view was listed is found again by the refresh
+/// a lone read makes, and a frame that fails its hash is an error.
+#[tokio::test]
+async fn passing_reads_refresh_a_gone_pack_and_refuse_damage() {
+    let (counting, objects) = counting();
+    let (vs, hashes) = packed_chain(&objects, 12).await;
+    let s = handle(&objects);
+    s.warm().await.unwrap();
+    let (before, _) = index_of(&*objects).await;
+    // Another process repacks: the pack this view lists goes.
+    repack(
+        &handle(&objects),
+        hashes.iter().rev().map(|h| (*h, None)).collect(),
+    )
+    .await;
+    let (after, _) = index_of(&*objects).await;
+    assert_ne!(before, after, "a new pack");
+    // In rounds of a frame or two: the gone pack is asked by the first
+    // round and by the first lone read, which refreshes the view, not once
+    // a round.
+    counting.range_paths.lock().unwrap().clear();
+    let own = crate::packset::PassCache::new(1 << 20);
+    let got = s
+        .packs
+        .get_many_passing_within(&hashes, &own, 1, crate::objpacks::PASS_GAP)
+        .await
+        .unwrap();
+    assert_eq!(got, vs.iter().cloned().map(Some).collect::<Vec<_>>());
+    let gone = crate::objpacks::pack_key(&before);
+    let asked_gone = counting
+        .range_paths
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|p| **p == gone)
+        .count();
+    assert_eq!(asked_gone, 2);
+    let (id, idx) = index_of(&*objects).await;
+    let key = crate::objpacks::pack_key(&id);
+    let mut bytes = objects
+        .get(&key)
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap()
+        .to_vec();
+    let e = idx.find(&hashes[3]).unwrap();
+    bytes[(e.offset + e.stored_len - 2) as usize] ^= 0x40;
+    objects.put(&key, bytes.into()).await.unwrap();
+    match fresh(&objects).get_many_passing(&hashes).await {
+        Err(Error::Storage(msg)) => assert!(msg.contains("corrupt"), "{msg}"),
+        other => panic!("expected a storage error, got {other:?}"),
+    }
+}
+
+/// A chain planned down to an object the shared cache held, which it no
+/// longer holds when the round decodes, needs frames the round did not
+/// fetch: they are fetched, never reported as damage.
+#[tokio::test]
+async fn a_frame_the_plan_needs_later_is_fetched() {
+    let (counting, objects) = counting();
+    let (vs, hashes) = packed_chain(&objects, 16).await;
+    let s = handle(&objects);
+    assert_eq!(s.get(&hashes[9]).await.unwrap(), Some(vs[9].clone()));
+    counting.take();
+    crate::objpacks::AFTER_FETCH.with(|h| *h.borrow_mut() = Some(Box::new(|d| d.clear())));
+    let asked = [hashes[12], hashes[11]];
+    let got = s.get_many_passing(&asked).await.unwrap();
+    crate::objpacks::AFTER_FETCH.with(|h| *h.borrow_mut() = None);
+    assert_eq!(got, vec![Some(vs[12].clone()), Some(vs[11].clone())]);
+    let counts = counting.take();
+    assert!(
+        counts.get("GET range").copied().unwrap_or(0) >= 2,
+        "{counts:?}"
+    );
 }

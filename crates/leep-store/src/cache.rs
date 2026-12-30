@@ -99,6 +99,17 @@ impl Lru {
         self.bytes
     }
 
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    /// What it holds, least recently used first.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) fn order(&self) -> Vec<Hash> {
+        self.order.values().copied().collect()
+    }
+
     pub(crate) fn get(&mut self, hash: &Hash) -> Option<Bytes> {
         let (data, old, _) = self.map.get_mut(hash)?;
         self.order.remove(old);
@@ -106,6 +117,12 @@ impl Lru {
         *old = self.tick;
         self.order.insert(self.tick, *hash);
         Some(data.clone())
+    }
+
+    /// [`get`](Self::get) without counting as a use: a walk that passes
+    /// through leaves the order as it was.
+    pub(crate) fn peek(&self, hash: &Hash) -> Option<Bytes> {
+        self.map.get(hash).map(|(data, _, _)| data.clone())
     }
 
     pub(crate) fn insert(&mut self, hash: Hash, data: Owned, capacity: usize) {
@@ -190,6 +207,12 @@ impl<S: BlobStore> CachedBlobStore<S> {
     fn publish(lru: &Lru) {
         metrics::gauge!("leep_blob_cache_entries").set(lru.map.len() as f64);
         metrics::gauge!("leep_blob_cache_bytes").set(lru.bytes as f64);
+    }
+
+    /// What the cache holds, least recently used first.
+    #[cfg(feature = "test-hooks")]
+    pub fn held(&self) -> Vec<Hash> {
+        self.lru.lock().unwrap().order()
     }
 
     pub fn stats(&self) -> CacheStats {
@@ -289,6 +312,49 @@ impl<S: BlobStore> BlobStore for CachedBlobStore<S> {
             lru.insert(hash, data, self.capacity);
         }
         Self::publish(&lru);
+        Ok(out)
+    }
+
+    async fn read_order(&self, hashes: &[Hash]) -> Result<Vec<usize>> {
+        self.inner.read_order(hashes).await
+    }
+
+    /// Hits from the cache, left where they were in its order; the misses
+    /// from the inner store's own passing read, and not kept.
+    async fn get_many_passing(&self, hashes: &[Hash]) -> Result<Vec<Option<Bytes>>> {
+        let mut out = Vec::with_capacity(hashes.len());
+        let mut misses = Vec::new();
+        {
+            let lru = self.lru.lock().unwrap();
+            for (i, h) in hashes.iter().enumerate() {
+                let hit = lru.peek(h);
+                if hit.is_none() {
+                    misses.push(i);
+                }
+                out.push(hit);
+            }
+        }
+        let hits = (hashes.len() - misses.len()) as u64;
+        self.hits.fetch_add(hits, Ordering::Relaxed);
+        self.misses
+            .fetch_add(misses.len() as u64, Ordering::Relaxed);
+        metrics::counter!("leep_blob_cache_hits_total").increment(hits);
+        metrics::counter!("leep_blob_cache_misses_total").increment(misses.len() as u64);
+        if misses.is_empty() {
+            return Ok(out);
+        }
+        let asked: Vec<Hash> = misses.iter().map(|&i| hashes[i]).collect();
+        let found = self.inner.get_many_passing(&asked).await?;
+        if found.len() != asked.len() {
+            return Err(leep_core::Error::Storage(format!(
+                "get_many_passing answered {} of {} blobs",
+                found.len(),
+                asked.len()
+            )));
+        }
+        for (i, d) in misses.into_iter().zip(found) {
+            out[i] = d;
+        }
         Ok(out)
     }
 
@@ -429,6 +495,51 @@ mod tests {
         cache.get(&big).await.unwrap();
         assert!(cache.stats().bytes <= 2 * charge(40) + 10);
         assert!(cache.get(&Hash::of_blob(b"nope")).await.unwrap().is_none());
+    }
+
+    /// A walk's reads (`get_many_passing`) are answered from what the cache
+    /// holds and from the store, but leave the cache's contents, size and
+    /// order as they were.
+    #[tokio::test]
+    async fn passing_reads_use_the_cache_and_leave_it_as_it_was() {
+        let inner = MemoryBlobStore::new();
+        let a = inner.put(Bytes::from_static(b"a")).await.unwrap();
+        let b = inner.put(Bytes::from_static(b"b")).await.unwrap();
+        let c = inner.put(Bytes::from_static(b"c")).await.unwrap();
+        let absent = Hash::of_blob(b"nope");
+        // Room for two of them.
+        let cap = 2 * charge(Owned::copy(b"a").kept);
+        let cache = CachedBlobStore::new(inner, cap);
+        cache.get(&a).await.unwrap();
+        cache.get(&b).await.unwrap();
+        let held = (cache.stats().entries, cache.stats().bytes);
+        assert_eq!(held.0, 2);
+        // `a` is answered from the cache: the store no longer has it.
+        cache.inner().delete(&a).await.unwrap();
+        let got = cache.get_many_passing(&[a, c, absent, a]).await.unwrap();
+        assert_eq!(
+            got,
+            vec![
+                Some(Bytes::from_static(b"a")),
+                Some(Bytes::from_static(b"c")),
+                None,
+                Some(Bytes::from_static(b"a"))
+            ]
+        );
+        assert_eq!((cache.stats().hits, cache.stats().misses), (2, 4));
+        assert_eq!(
+            (cache.stats().entries, cache.stats().bytes),
+            held,
+            "nothing new is kept"
+        );
+        assert_eq!(cache.get_many_passing(&[]).await.unwrap(), vec![]);
+        // `c` was not kept, and `a` is still the oldest: keeping `c` now
+        // evicts `a`, not `b`.
+        cache.get(&c).await.unwrap();
+        assert_eq!(cache.stats().misses, 5, "c was not kept");
+        assert_eq!(cache.get(&b).await.unwrap(), Some(Bytes::from_static(b"b")));
+        assert_eq!(cache.stats().hits, 3, "b stayed");
+        assert_eq!(cache.get(&a).await.unwrap(), None, "a went first");
     }
 
     #[tokio::test]

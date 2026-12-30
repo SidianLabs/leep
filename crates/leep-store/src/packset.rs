@@ -31,6 +31,12 @@ pub(crate) const TOMBSTONES_LOCK: &str = "tombstones.lock";
 /// Decoded objects kept for delta chains: a read of a recent version usually
 /// decodes the older versions it is based on, which the next read needs again.
 pub(crate) const DEFAULT_DECODED_CACHE: usize = 64 << 20;
+
+/// Bytes a [`PassCache`] holds for one call, however many tasks share it.
+/// A call's chains share their bases (versions of one directory, median
+/// chain about 26 deep in a repacked store): a few MiB holds those bases
+/// while the call reads them in pack order.
+pub(crate) const PASS_CACHE: usize = 4 << 20;
 /// A view whose `packs/` modification time was this close to the clock when
 /// it was scanned is unconfirmed: a change in the same timestamp tick as the
 /// last one before the scan leaves the time as it was (ADR 0070). Covers the
@@ -366,6 +372,18 @@ impl View {
         })
     }
 
+    /// Where [`locate`](Self::locate) finds `hash`: the pack's place in
+    /// this view and the object's offset in it.
+    pub fn place(&self, hash: &Hash) -> Option<(usize, u64)> {
+        self.packs[..self.searchable]
+            .iter()
+            .enumerate()
+            .find_map(|(i, (p, dead))| {
+                let e = p.index.find(hash)?;
+                (!dead.contains(hash)).then_some((i, e.offset))
+            })
+    }
+
     /// The packs reads search: every published pack but the superseded and
     /// the retired.
     pub fn searchable(&self) -> &[(Arc<Pack>, HashSet<Hash>)] {
@@ -494,6 +512,12 @@ impl PackSet {
     #[cfg(test)]
     pub fn scans(&self) -> u64 {
         self.scans.load(Ordering::Relaxed)
+    }
+
+    /// The current view, `None` before the first scan: for hints that
+    /// must not scan.
+    pub fn current(&self) -> Option<Arc<View>> {
+        self.view.read().unwrap().clone()
     }
 
     /// The current view, scanning on first use.
@@ -749,9 +773,15 @@ impl PackSet {
     /// Bytes of a packed object, `None` if no live packed copy exists in
     /// the view a miss gets ([`view_after_miss`](Self::view_after_miss)).
     pub fn get(&self, hash: &Hash) -> Result<Option<Bytes>> {
+        self.get_with(hash, Reads::Keep)
+    }
+
+    /// [`get`](Self::get); a passing read leaves the decoded cache as it
+    /// was (see [`Reads`]).
+    pub fn get_with(&self, hash: &Hash, reads: Reads<'_>) -> Result<Option<Bytes>> {
         let v = self.view()?;
         if let Some((p, e)) = v.locate(hash) {
-            return self.decode(p, &e).map(Some);
+            return self.decode_with(p, &e, reads).map(Some);
         }
         let started = Instant::now();
         let v = self.view_after_miss()?;
@@ -763,7 +793,7 @@ impl PackSet {
             v.scanned,
         );
         match found {
-            Some((p, e)) => self.decode(p, &e).map(Some),
+            Some((p, e)) => self.decode_with(p, &e, reads).map(Some),
             None => Ok(None),
         }
     }
@@ -813,7 +843,10 @@ impl PackSet {
     /// [`Pack::prefetch`]); a later [`get`](Self::get) of each finds its
     /// frames in the page cache or on their way. Hashes not packed are
     /// skipped.
-    pub fn prefetch(&self, hashes: &[Hash]) -> Result<()> {
+    ///
+    /// A passing read plans as a passing [`get_with`](Self::get_with) does,
+    /// leaving the decoded cache's order as it was.
+    pub fn prefetch(&self, hashes: &[Hash], reads: Reads<'_>) -> Result<()> {
         if hashes.is_empty() {
             return Ok(());
         }
@@ -821,7 +854,7 @@ impl PackSet {
         for h in hashes {
             if let Some((p, e)) = v.locate(h) {
                 // A chain that does not plan fails its own read instead.
-                if let Ok(chain) = self.decoded.plan(&p.id, &p.index, &e) {
+                if let Ok(chain) = self.decoded.plan(&p.id, &p.index, &e, reads) {
                     p.prefetch(&chain.entries);
                 }
             }
@@ -829,14 +862,28 @@ impl PackSet {
         Ok(())
     }
 
+    /// Objects and bytes the decoded cache holds, and the objects least
+    /// recently used first.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) fn decoded_held(&self) -> (usize, usize, Vec<Hash>) {
+        let lru = self.decoded.lru.lock().unwrap();
+        (lru.len(), lru.bytes(), lru.order())
+    }
+
     /// Decode an entry and check it against its hash.
     pub fn decode(&self, pack: &Pack, entry: &IdxEntry) -> Result<Bytes> {
-        let chain = self.decoded.plan(&pack.id, &pack.index, entry)?;
+        self.decode_with(pack, entry, Reads::Keep)
+    }
+
+    /// [`decode`](Self::decode); a passing read goes through the decoded
+    /// cache without changing it.
+    pub fn decode_with(&self, pack: &Pack, entry: &IdxEntry, reads: Reads<'_>) -> Result<Bytes> {
+        let chain = self.decoded.plan(&pack.id, &pack.index, entry, reads)?;
         if chain.entries.len() > 1 {
             pack.prefetch(&chain.entries);
         }
         self.decoded
-            .finish(&pack.id, entry, chain, |e| pack.frame(e))
+            .finish(&pack.id, entry, chain, |e| pack.frame(e), reads)
     }
 
     /// Hide packed copies of `hash` in every pack that has one now, and
@@ -861,6 +908,86 @@ impl PackSet {
 
     pub fn append_tombstones(&self, lines: &str) -> Result<()> {
         append_tombstones(&self.dir, lines)
+    }
+}
+
+/// Positions in `hashes` sorted by `place` (pack, then offset), the ones it
+/// does not place last, as asked; every position once. Read in this order,
+/// a delta chain's objects come together, while a [`PassCache`] still holds
+/// their bases.
+pub(crate) fn pack_order(
+    hashes: &[Hash],
+    place: impl Fn(&Hash) -> Option<(usize, u64)>,
+) -> Vec<usize> {
+    let mut keys: Vec<(usize, u64, usize)> = hashes
+        .iter()
+        .enumerate()
+        .map(|(i, h)| match place(h) {
+            Some((p, offset)) => (p, offset, i),
+            None => (usize::MAX, 0, i),
+        })
+        .collect();
+    keys.sort_unstable();
+    keys.into_iter().map(|(_, _, i)| i).collect()
+}
+
+/// Orders at most this many hashes on the calling worker; more go to a
+/// blocking task.
+const ORDER_INLINE: usize = 4096;
+
+/// [`pack_order`] for `BlobStore::read_order`, off the async workers when
+/// `hashes` are many.
+pub(crate) async fn read_order_by<F>(hashes: &[Hash], place: F) -> Result<Vec<usize>>
+where
+    F: Fn(&Hash) -> Option<(usize, u64)> + Send + 'static,
+{
+    if hashes.len() <= ORDER_INLINE {
+        return Ok(pack_order(hashes, place));
+    }
+    let hashes = hashes.to_vec();
+    tokio::task::spawn_blocking(move || pack_order(&hashes, place))
+        .await
+        .map_err(|e| Error::Storage(format!("ordering reads: {e}")))
+}
+
+/// How a read uses the decoded caches.
+#[derive(Clone, Copy)]
+pub(crate) enum Reads<'a> {
+    /// Through the shared [`DecodedCache`], keeping what it decodes there.
+    Keep,
+    /// A passing read
+    /// ([`BlobStore::get_many_passing`](leep_core::BlobStore::get_many_passing)):
+    /// the shared cache is read but not changed, and what is decoded goes
+    /// to the call's own [`PassCache`].
+    Pass(&'a PassCache),
+}
+
+/// The decoded objects of one passing call, which its chains share, so an
+/// object above a base the call already decoded does not decode the whole
+/// chain again. Owned by the call and dropped with it, on every way out;
+/// [`PASS_CACHE`] bounds it for the whole call, shared by its tasks.
+pub(crate) struct PassCache {
+    lru: Mutex<Lru>,
+    capacity: usize,
+}
+
+impl PassCache {
+    pub fn new(capacity: usize) -> Self {
+        PassCache {
+            lru: Mutex::default(),
+            capacity,
+        }
+    }
+
+    fn insert(&self, hash: Hash, data: Owned) {
+        self.lru.lock().unwrap().insert(hash, data, self.capacity);
+    }
+
+    /// Objects and bytes it holds.
+    #[cfg(test)]
+    pub fn held(&self) -> (usize, usize) {
+        let lru = self.lru.lock().unwrap();
+        (lru.len(), lru.bytes())
     }
 }
 
@@ -898,6 +1025,14 @@ impl Drop for DecodedCache {
 }
 
 impl DecodedCache {
+    /// Forget every object held.
+    #[cfg(test)]
+    pub(crate) fn clear(&self) {
+        let mut lru = self.lru.lock().unwrap();
+        metrics::gauge!("leep_pack_cache_bytes").decrement(lru.bytes() as f64);
+        *lru = Lru::default();
+    }
+
     pub fn new(capacity: usize) -> Self {
         DecodedCache {
             lru: Mutex::default(),
@@ -909,11 +1044,31 @@ impl DecodedCache {
     /// Follow `entry`'s chain iteratively down to a whole entry or a cached
     /// object. Separate from [`finish`](Self::finish) so a remote reader can
     /// fetch every frame of the chain in one batch.
-    pub fn plan(&self, pack_id: &str, index: &PackIndex, entry: &IdxEntry) -> Result<Chain> {
+    ///
+    /// A passing read does not count a shared object it stops at as a use,
+    /// and also stops at an object its own [`PassCache`] holds.
+    pub fn plan(
+        &self,
+        pack_id: &str,
+        index: &PackIndex,
+        entry: &IdxEntry,
+        reads: Reads<'_>,
+    ) -> Result<Chain> {
         let mut entries = vec![*entry];
+        // A passing read takes both locks once for the whole chain, not at
+        // every step: the tasks of one call share their cache. An ordinary
+        // read takes the shared lock at each step, as every `get` does.
+        let mut pass = match reads {
+            Reads::Keep => None,
+            Reads::Pass(c) => Some((self.lru.lock().unwrap(), c.lru.lock().unwrap())),
+        };
         loop {
             let cur = *entries.last().unwrap();
-            if let Some(b) = self.lru.lock().unwrap().get(&cur.hash) {
+            let held = match pass.as_mut() {
+                None => self.lru.lock().unwrap().get(&cur.hash),
+                Some((shared, own)) => shared.peek(&cur.hash).or_else(|| own.get(&cur.hash)),
+            };
+            if let Some(b) = held {
                 entries.pop();
                 return Ok(Chain {
                     entries,
@@ -937,12 +1092,14 @@ impl DecodedCache {
     /// Decode a planned chain back up, given each entry's frame. Every decoded
     /// object is checked against its hash, so damage is an error and never
     /// wrong bytes.
+    /// A passing read keeps what it decodes in its own [`PassCache`] only.
     pub fn finish<F, B>(
         &self,
         pack_id: &str,
         entry: &IdxEntry,
         chain: Chain,
         mut frame: F,
+        reads: Reads<'_>,
     ) -> Result<Bytes>
     where
         F: FnMut(&IdxEntry) -> Result<B>,
@@ -965,6 +1122,11 @@ impl DecodedCache {
             // Decoded into a vector of its own, so cached without a copy.
             let owned = Owned::from_vec(data);
             let data = owned.bytes();
+            if let Reads::Pass(own) = reads {
+                own.insert(e.hash, owned);
+                bytes = Some(data);
+                continue;
+            }
             let mut lru = self.lru.lock().unwrap();
             let before = lru.bytes();
             lru.insert(e.hash, owned, self.capacity);

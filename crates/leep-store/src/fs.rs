@@ -10,7 +10,10 @@ use std::io::Write;
 use crate::dirsync::DirSyncer;
 use crate::groupsync::{GroupSync, Job, Submitted};
 use crate::packput::{self, PackWriteStep, PackWrites};
-use crate::packset::{merge_listing, sync_dir, Pack, PackSet, DEFAULT_DECODED_CACHE};
+use crate::packset::{
+    merge_listing, pack_order, read_order_by, sync_dir, Pack, PackSet, PassCache, Reads,
+    DEFAULT_DECODED_CACHE, PASS_CACHE,
+};
 use crate::storage_err;
 use crate::tmpfile::create_exclusive;
 
@@ -85,6 +88,13 @@ impl FsBlobStore {
     /// Packs are found on first use, not here, so opening never fails.
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self::with_decoded_cache(root, DEFAULT_DECODED_CACHE)
+    }
+
+    /// Objects and bytes the pack reader's decoded cache holds, and the
+    /// objects least recently used first.
+    #[cfg(feature = "test-hooks")]
+    pub fn decoded_held(&self) -> (usize, usize, Vec<Hash>) {
+        self.packs.decoded_held()
     }
 
     /// Like [`new`](Self::new), with the byte budget for decoded packed
@@ -300,6 +310,74 @@ impl FsBlobStore {
         let file = std::fs::File::open(&pack_path).map_err(storage_err)?;
         self.packs
             .insert_published(Pack::from_parts(p.id, p.index, file))
+    }
+
+    /// `get_many`'s read: split over up to [`READ_TASKS`] blocking tasks,
+    /// each of which first asks the kernel for every pack frame its blobs
+    /// need (see [`PackSet::prefetch`]). With `keep` false the decoded cache
+    /// is read but not changed (`get_many_passing`): the call reads in pack
+    /// order, its tasks sharing one [`PassCache`] for the bases its chains
+    /// share, and answers in the order asked.
+    async fn read_many(&self, hashes: &[Hash], keep: bool) -> Result<Vec<Option<Bytes>>> {
+        let (order, own) = if keep {
+            (None, None)
+        } else {
+            let order = match self.packs.current() {
+                Some(v) => pack_order(hashes, |h| v.place(h)),
+                None => (0..hashes.len()).collect(),
+            };
+            (Some(order), Some(Arc::new(PassCache::new(PASS_CACHE))))
+        };
+        let asked: Vec<Hash> = match &order {
+            Some(o) => o.iter().map(|&i| hashes[i]).collect(),
+            None => hashes.to_vec(),
+        };
+        let per_task = asked.len().div_ceil(READ_TASKS).max(MIN_PER_READ_TASK);
+        let mut tasks = Vec::new();
+        for chunk in asked.chunks(per_task) {
+            let jobs: Vec<(Hash, PathBuf)> = chunk.iter().map(|h| (*h, self.path_for(h))).collect();
+            let packs = self.packs.clone();
+            let own = own.clone();
+            tasks.push(tokio::task::spawn_blocking(move || {
+                let reads = match &own {
+                    Some(c) => Reads::Pass(c),
+                    None => Reads::Keep,
+                };
+                let mut out: Vec<Option<Bytes>> = Vec::with_capacity(jobs.len());
+                let mut packed = Vec::new();
+                for (i, (hash, path)) in jobs.iter().enumerate() {
+                    match std::fs::read(path) {
+                        Ok(v) => out.push(Some(v.into())),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            out.push(None);
+                            packed.push((i, *hash));
+                        }
+                        Err(e) => return Err(storage_err(e)),
+                    }
+                }
+                let wanted: Vec<Hash> = packed.iter().map(|(_, h)| *h).collect();
+                packs.prefetch(&wanted, reads)?;
+                for (i, hash) in packed {
+                    out[i] = packs.get_with(&hash, reads)?;
+                }
+                Ok(out)
+            }));
+        }
+        let mut got = Vec::with_capacity(hashes.len());
+        for t in tasks {
+            got.extend(
+                t.await
+                    .map_err(|e| Error::Storage(format!("pack task failed: {e}")))??,
+            );
+        }
+        let Some(order) = order else {
+            return Ok(got);
+        };
+        let mut out = vec![None; hashes.len()];
+        for (b, i) in got.into_iter().zip(order) {
+            out[i] = b;
+        }
+        Ok(out)
     }
 }
 
@@ -566,40 +644,20 @@ impl BlobStore for FsBlobStore {
             }
             return Ok(out);
         }
-        let per_task = hashes.len().div_ceil(READ_TASKS).max(MIN_PER_READ_TASK);
-        let mut tasks = Vec::new();
-        for chunk in hashes.chunks(per_task) {
-            let jobs: Vec<(Hash, PathBuf)> = chunk.iter().map(|h| (*h, self.path_for(h))).collect();
-            let packs = self.packs.clone();
-            tasks.push(tokio::task::spawn_blocking(move || {
-                let mut out: Vec<Option<Bytes>> = Vec::with_capacity(jobs.len());
-                let mut packed = Vec::new();
-                for (i, (hash, path)) in jobs.iter().enumerate() {
-                    match std::fs::read(path) {
-                        Ok(v) => out.push(Some(v.into())),
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                            out.push(None);
-                            packed.push((i, *hash));
-                        }
-                        Err(e) => return Err(storage_err(e)),
-                    }
-                }
-                let wanted: Vec<Hash> = packed.iter().map(|(_, h)| *h).collect();
-                packs.prefetch(&wanted)?;
-                for (i, hash) in packed {
-                    out[i] = packs.get(&hash)?;
-                }
-                Ok(out)
-            }));
+        self.read_many(hashes, true).await
+    }
+
+    /// As `get_many`, through the decoded cache without changing it.
+    async fn get_many_passing(&self, hashes: &[Hash]) -> Result<Vec<Option<Bytes>>> {
+        self.read_many(hashes, false).await
+    }
+
+    /// By pack and offset in the packs already scanned; never scans.
+    async fn read_order(&self, hashes: &[Hash]) -> Result<Vec<usize>> {
+        match self.packs.current() {
+            Some(v) => read_order_by(hashes, move |h| v.place(h)).await,
+            None => Ok((0..hashes.len()).collect()),
         }
-        let mut out = Vec::with_capacity(hashes.len());
-        for t in tasks {
-            out.extend(
-                t.await
-                    .map_err(|e| Error::Storage(format!("pack task failed: {e}")))??,
-            );
-        }
-        Ok(out)
     }
 
     async fn warm(&self) -> Result<()> {

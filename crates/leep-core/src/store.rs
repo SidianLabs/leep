@@ -498,6 +498,27 @@ pub trait BlobStore: Send + Sync + 'static {
         Ok(out)
     }
 
+    /// [`get_many`](Self::get_many) for a walk over much of the store, such
+    /// as the content liveness walk of the derived segments pass (ADR 0106):
+    /// the same answers, but the store's caches answer from what they hold
+    /// and keep nothing new, so one walk does not push out what lands and
+    /// reads use. The default is `get_many`; a store or wrapper with a cache
+    /// of its own, or in front of one, overrides it.
+    async fn get_many_passing(&self, hashes: &[Hash]) -> Result<Vec<Option<Bytes>>> {
+        self.get_many(hashes).await
+    }
+
+    /// The positions of `hashes` in the order this store reads them best,
+    /// for a caller that reads many a few at a time and may choose which
+    /// come first: a packed store gives pack, then offset, so a delta
+    /// chain's objects are read together. Only a hint, from what the store
+    /// already knows, never a request of its own: answers never depend on
+    /// it. Every position once, duplicates and absent hashes included. The
+    /// default is the order asked; a wrapper passes it on.
+    async fn read_order(&self, hashes: &[Hash]) -> Result<Vec<usize>> {
+        Ok((0..hashes.len()).collect())
+    }
+
     async fn contains(&self, hash: &Hash) -> Result<bool> {
         Ok(self.get(hash).await?.is_some())
     }
