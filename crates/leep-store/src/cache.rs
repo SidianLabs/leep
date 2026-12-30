@@ -315,12 +315,12 @@ impl<S: BlobStore> BlobStore for CachedBlobStore<S> {
         Ok(out)
     }
 
-    /// Hits from the cache, left where they were in its order; the misses
-    /// from the inner store's own passing read, and not kept.
     async fn read_order(&self, hashes: &[Hash]) -> Result<Vec<usize>> {
         self.inner.read_order(hashes).await
     }
 
+    /// Hits from the cache, left where they were in its order; the misses
+    /// from the inner store's own passing read, and not kept.
     async fn get_many_passing(&self, hashes: &[Hash]) -> Result<Vec<Option<Bytes>>> {
         let mut out = Vec::with_capacity(hashes.len());
         let mut misses = Vec::new();

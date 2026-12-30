@@ -2024,7 +2024,8 @@ async fn the_live_walk_reads_past_the_blob_caches() {
 /// A store that asks for its objects in an order unlike the walk's.
 struct Reordered {
     inner: MemoryBlobStore,
-    /// 0 reversed, otherwise the seed of a shuffle.
+    /// 0 reversed, [`SHORT`] one position short, [`REPEATED`] the first
+    /// position twice in place of the last, otherwise the seed of a shuffle.
     seed: Mutex<u64>,
     asked: std::sync::atomic::AtomicUsize,
 }
@@ -2042,6 +2043,15 @@ impl BlobStore for Reordered {
             .fetch_add(hashes.len(), std::sync::atomic::Ordering::Relaxed);
         let mut order: Vec<usize> = (0..hashes.len()).rev().collect();
         let mut x = *self.seed.lock().unwrap();
+        if x == SHORT {
+            order.pop();
+            return Ok(order);
+        }
+        if x == REPEATED && order.len() > 1 {
+            let first = order[0];
+            *order.last_mut().unwrap() = first;
+            return Ok(order);
+        }
         if x != 0 {
             for i in (1..order.len()).rev() {
                 x ^= x << 13;
@@ -2064,10 +2074,16 @@ impl BlobStore for Reordered {
     }
 }
 
+const SHORT: u64 = u64::MAX;
+const REPEATED: u64 = u64::MAX - 1;
+
 /// The live walk reads each level in the store's order, yet numbers every
 /// key as the walk reading in the level's own order does: over many
 /// versions, subdirectories and files shared between directories and
-/// versions, and several refs.
+/// versions, a subdirectory and a file reachable at two levels, the same
+/// content twice in one directory, one hash both a file and a tree, and
+/// several refs. A store whose order is not one of every node (short, or a
+/// position repeated) is not followed, and changes nothing.
 #[tokio::test]
 async fn the_live_walk_numbers_keys_as_in_the_walks_order() {
     let blobs = Arc::new(Reordered {
@@ -2089,7 +2105,55 @@ async fn the_live_walk_numbers_keys_as_in_the_walks_order() {
         // The same subdirectory under every directory: a shared node.
         files.insert(format!("d{d}/lib/shared"), file("shared\n"));
     }
-    let base = commit_files(&w, &[], &files).await;
+    // The same subdirectory one level deeper, and a file at the top whose
+    // body a deep file has too.
+    files.insert("x/deep/lib/shared".into(), file("shared\n"));
+    files.insert("top".into(), file("body 3\n"));
+    // A file found in a level whose body a deeper file in an earlier
+    // directory has too: it stays where its level found it.
+    files.insert("z/early".into(), file("met early\n"));
+    files.insert("a/b/late".into(), file("met early\n"));
+    // The same content twice in one directory.
+    files.insert("d0/s0/twin_a".into(), file("twins\n"));
+    files.insert("d0/s0/twin_b".into(), file("twins\n"));
+    let first = commit_files(&w, &[], &files).await;
+    // A file whose content is the hash of a tree the walk also reaches.
+    let lib = {
+        let root = w.root_tree(first).await.unwrap();
+        async fn read(w: &Repo, under: ChangesetId, t: Hash) -> Arc<TreeNode> {
+            let mut got = Repo::reading_under(&[under], w.read_trees_shared(&[t]))
+                .await
+                .unwrap();
+            got.pop().unwrap()
+        }
+        let top = read(&w, first, root).await;
+        let Some(TreeEntry::Dir { tree: d0 }) = top.entries.get("d0").cloned() else {
+            panic!("d0 is a directory")
+        };
+        let d0 = read(&w, first, d0).await;
+        let Some(TreeEntry::Dir { tree }) = d0.entries.get("lib").cloned() else {
+            panic!("lib is a directory")
+        };
+        tree
+    };
+    let base = w
+        .create_changeset(Changeset {
+            parents: vec![first],
+            author: "t".into(),
+            timestamp: 1,
+            message: "a tree as a file".into(),
+            changes: BTreeMap::from([(
+                leep_core::RepoPath::new("d5/tree_as_file").unwrap(),
+                leep_core::FileChange::Modify {
+                    content: lib,
+                    kind: FileKind::Regular,
+                    size: blobs.get(&lib).await.unwrap().unwrap().len() as u64,
+                },
+            )]),
+            extra: BTreeMap::new(),
+        })
+        .await
+        .unwrap();
     meta.cas_ref("main", None, Some(base)).await.unwrap();
     let mut heads = vec![base];
     let (mut main, mut side, mut other) = (base, base, base);
@@ -2121,7 +2185,7 @@ async fn the_live_walk_numbers_keys_as_in_the_walks_order() {
         .await
         .unwrap();
     assert!(reference.len() > 150, "{} keys", reference.len());
-    for seed in [0, 1, 7, 12345] {
+    for seed in [0, 1, 7, 12345, SHORT, REPEATED] {
         *blobs.seed.lock().unwrap() = seed;
         let asked = blobs.asked.load(std::sync::atomic::Ordering::Relaxed);
         // A fresh handle: nothing held in memory, every node read.

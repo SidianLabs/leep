@@ -30,10 +30,11 @@ use crate::packset::{
 use crate::retire::{encode_retired, parse_retired, Retired};
 use crate::storage_err;
 
-/// Bytes of pack frames one passing read
-/// ([`RemotePackSet::get_many_passing`]) holds at once: 64 chains of up to
-/// 64 frames of wide nodes would be far more, so past it the rest go in
-/// further rounds.
+/// Bytes of pack frames past which one round of a passing read
+/// ([`RemotePackSet::get_many_passing`]) takes no more objects: 64 chains
+/// of up to 64 frames of wide nodes would be far more, so the rest go in
+/// further rounds. A round can pass it by the frames of its last object's
+/// chain (a round takes at least one object).
 pub(crate) const PASS_FRAMES: usize = 8 << 20;
 
 #[cfg(test)]
@@ -735,8 +736,9 @@ impl RemotePackSet {
     /// together: the frames of every chain a round of them needs are
     /// fetched at once, one batched ranged read per pack, and the objects
     /// then decoded one after another, so a base an earlier object decoded
-    /// (in `own`) is neither fetched nor decoded again. A round holds at
-    /// most [`PASS_FRAMES`] bytes of frames (and at least one object's).
+    /// (in `own`) is neither fetched nor decoded again. A round takes
+    /// objects until it holds [`PASS_FRAMES`] bytes of frames, so it can
+    /// pass that by its last object's chain.
     /// What the batch cannot answer is read alone, as `get_with` reads it:
     /// an object the view does not hold, a pack gone since the view
     /// (refreshed), or a frame a plan needs that was not fetched.

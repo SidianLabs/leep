@@ -468,6 +468,61 @@ struct Live {
 /// go to a blocking task.
 const SORT_INLINE: usize = 1 << 16;
 
+/// A file the live walk has placed in a level already read.
+const SETTLED: u64 = u64::MAX;
+
+/// Where a level holds a file or subdirectory: the rank of the node in the
+/// level's own order, then its place in the node. Lower is earlier.
+fn place(rank: u32, at: usize) -> u64 {
+    (u64::from(rank) << 32) | at as u64
+}
+
+/// Whether `order` names each of `0..n` once.
+fn is_permutation(order: &[usize], n: usize) -> bool {
+    if order.len() != n {
+        return false;
+    }
+    let mut seen = vec![false; n];
+    order
+        .iter()
+        .all(|&i| i < n && !std::mem::replace(&mut seen[i], true))
+}
+
+/// The lists of the `n` nodes of a level just read: each node's files and
+/// subdirectories first met in the level, in their places. Settles every
+/// file of `seen` placed in the level (`new` of them) and gives `seen` back.
+fn settle(
+    n: usize,
+    mut seen: HashMap<Hash, u64>,
+    dirs: HashMap<Hash, u64>,
+    new: usize,
+) -> (Vec<WalkedNode>, HashMap<Hash, u64>) {
+    let mut files: Vec<Vec<(u32, Hash)>> = vec![Vec::new(); n];
+    if new > 0 {
+        for (h, at) in seen.iter_mut().filter(|(_, at)| **at != SETTLED) {
+            files[(*at >> 32) as usize].push((*at as u32, *h));
+            *at = SETTLED;
+        }
+    }
+    let mut subdirs: Vec<Vec<(u32, Hash)>> = vec![Vec::new(); n];
+    for (h, at) in dirs {
+        subdirs[(at >> 32) as usize].push((at as u32, h));
+    }
+    let lists = files
+        .into_iter()
+        .zip(subdirs)
+        .map(|(mut f, mut d)| {
+            f.sort_unstable();
+            d.sort_unstable();
+            (
+                f.into_iter().map(|(_, h)| h).collect(),
+                d.into_iter().map(|(_, h)| h).collect(),
+            )
+        })
+        .collect();
+    (lists, seen)
+}
+
 /// Number every key below `roots` from the nodes the walk found: depth
 /// first, a directory, then its files, then its subdirectories, each key
 /// once.
@@ -668,10 +723,11 @@ impl Repo {
     /// repacked store the versions of a directory form one delta chain, and
     /// read together they decode it once, not once per version. What is
     /// found where is still decided by the level's own order, as a walk
-    /// reading the level in that order finds it, so the numbers the walk gives stay those a search at the newest
-    /// head was laid out for: a file or subdirectory first met in this level
-    /// goes to the node earliest in the level that holds it, at its first
-    /// place there, and only once the whole level is read.
+    /// reading the level in that order finds it, so the numbers the walk
+    /// gives stay those a search at the newest head was laid out for: a
+    /// file or subdirectory first met in this level goes to the node
+    /// earliest in the level that holds it, at its first place there, and
+    /// only once the whole level is read.
     async fn walk_first_found(
         &self,
         roots: &[Hash],
@@ -679,7 +735,11 @@ impl Repo {
     ) -> Result<HashMap<Hash, WalkedNode>> {
         let mut nodes: HashMap<Hash, WalkedNode> = HashMap::new();
         let mut queued: HashMap<Hash, u32> = HashMap::new();
-        let mut seen_files: HashSet<Hash> = HashSet::new();
+        // Every file found: [`SETTLED`] once its level is read, until then
+        // the lowest place in this level holding it (see [`place`]). Kept
+        // here, not beside it, so a level of a million new files holds
+        // each hash once.
+        let mut seen_files: HashMap<Hash, u64> = HashMap::new();
         let mut level: Vec<Hash> = Vec::new();
         for (i, r) in roots.iter().enumerate() {
             if let Entry::Vacant(e) = queued.entry(*r) {
@@ -694,66 +754,71 @@ impl Repo {
                 .map(|(i, t)| (*t, i as u32))
                 .collect();
             let order = self.blobs().read_order(&level).await?;
-            let read_order: Vec<Hash> = order.into_iter().map(|i| level[i]).collect();
-            // For each file (false) or subdirectory (true) first met in this
-            // level, the lowest (rank of the node, place in it) holding it.
-            let mut first: HashMap<(Hash, bool), (u32, u32)> = HashMap::new();
+            let read_order: Vec<Hash> = if is_permutation(&order, level.len()) {
+                order.into_iter().map(|i| level[i]).collect()
+            } else {
+                // A hint that would leave a node unread is not followed.
+                tracing::warn!(
+                    asked = level.len(),
+                    answered = order.len(),
+                    "the blob store's read order is not one of every node; reading in walk order"
+                );
+                level.clone()
+            };
+            // Subdirectories first met in this level, with the lowest place
+            // holding each: far fewer than files.
+            let mut first_dirs: HashMap<Hash, u64> = HashMap::new();
+            let mut new_files = 0usize;
             let mut reads = TreeReads::new(&read_order);
             while let Some((chunk, read)) = self.read_batch(&mut reads, &queued, owners).await? {
                 for (tree, node) in chunk.iter().zip(read) {
                     let r = rank[tree];
                     for (p, entry) in node.entries.values().enumerate() {
-                        let key = match *entry {
-                            TreeEntry::Dir { tree } if !queued.contains_key(&tree) => (tree, true),
-                            TreeEntry::File { content, .. } if !seen_files.contains(&content) => {
-                                (content, false)
+                        let at = place(r, p);
+                        let slot = match *entry {
+                            TreeEntry::Dir { tree } if !queued.contains_key(&tree) => {
+                                first_dirs.entry(tree)
                             }
-                            _ => continue,
+                            TreeEntry::Dir { .. } => continue,
+                            TreeEntry::File { content, .. } => seen_files.entry(content),
                         };
-                        let at = (r, p as u32);
-                        first
-                            .entry(key)
-                            .and_modify(|w| *w = (*w).min(at))
-                            .or_insert(at);
+                        match slot {
+                            Entry::Vacant(e) => {
+                                new_files += usize::from(matches!(entry, TreeEntry::File { .. }));
+                                e.insert(at);
+                            }
+                            // A file settled in an earlier level stays
+                            // where that level put it.
+                            Entry::Occupied(mut e) => {
+                                let w = e.get_mut();
+                                if *w != SETTLED {
+                                    *w = (*w).min(at);
+                                }
+                            }
+                        }
                     }
                 }
             }
-            let mut found: Vec<(u32, u32, Hash, bool)> = first
-                .into_iter()
-                .map(|((h, dir), (r, p))| (r, p, h, dir))
-                .collect();
+            let n = level.len();
             // Up to every key of a level: off the async workers when many.
-            if found.len() > SORT_INLINE {
-                found = tokio::task::spawn_blocking(move || {
-                    found.sort_unstable();
-                    found
-                })
-                .await
-                .map_err(|e| Error::Other(format!("sorting a level of the live walk: {e}")))?;
+            let (lists, seen) = if new_files > SORT_INLINE {
+                let seen = std::mem::take(&mut seen_files);
+                tokio::task::spawn_blocking(move || settle(n, seen, first_dirs, new_files))
+                    .await
+                    .map_err(|e| Error::Other(format!("sorting a level of the live walk: {e}")))?
             } else {
-                found.sort_unstable();
-            }
+                settle(n, std::mem::take(&mut seen_files), first_dirs, new_files)
+            };
+            seen_files = seen;
             let mut next = Vec::new();
-            let mut lists: Vec<WalkedNode> = vec![Default::default(); level.len()];
-            let mut at = 0;
-            while at < found.len() {
-                let r = found[at].0;
-                let (mut files, mut dirs) = (Vec::new(), Vec::new());
-                while at < found.len() && found[at].0 == r {
-                    let (_, _, h, dir) = found[at];
-                    if dir {
-                        queued.insert(h, queued[&level[r as usize]]);
-                        dirs.push(h);
-                    } else {
-                        seen_files.insert(h);
-                        files.push(h);
-                    }
-                    at += 1;
+            for (t, (files, dirs)) in level.iter().zip(lists) {
+                let owner = queued[t];
+                for d in dirs.iter() {
+                    queued.insert(*d, owner);
                 }
                 next.extend_from_slice(&dirs);
-                lists[r as usize] = (files.into_boxed_slice(), dirs.into_boxed_slice());
+                nodes.insert(*t, (files, dirs));
             }
-            nodes.extend(level.iter().copied().zip(lists));
             level = next;
         }
         Ok(nodes)
@@ -789,29 +854,33 @@ impl Repo {
         }
         while !level.is_empty() {
             let mut next = Vec::new();
-            let mut reads = TreeReads::new(&level);
-            while let Some((chunk, read)) = self.read_batch(&mut reads, &queued, owners).await? {
-                for (tree, node) in chunk.iter().zip(read) {
-                    let owner = queued[tree];
-                    let (mut files, mut dirs) = (Vec::new(), Vec::new());
-                    for entry in node.entries.values() {
-                        match *entry {
-                            TreeEntry::Dir { tree } => {
-                                if let Entry::Vacant(e) = queued.entry(tree) {
-                                    e.insert(owner);
-                                    dirs.push(tree);
-                                }
+            // One node at a time, under the head that reached it: the
+            // reference does not share the batching it checks.
+            for tree in &level {
+                let owner = queued[tree];
+                let read = self.read_trees_shared(std::slice::from_ref(tree));
+                let node = Repo::reading_under(&[owners[owner as usize]], read)
+                    .await?
+                    .pop()
+                    .expect("one node read");
+                let (mut files, mut dirs) = (Vec::new(), Vec::new());
+                for entry in node.entries.values() {
+                    match *entry {
+                        TreeEntry::Dir { tree } => {
+                            if let Entry::Vacant(e) = queued.entry(tree) {
+                                e.insert(owner);
+                                dirs.push(tree);
                             }
-                            TreeEntry::File { content, .. } => {
-                                if seen_files.insert(content) {
-                                    files.push(content);
-                                }
+                        }
+                        TreeEntry::File { content, .. } => {
+                            if seen_files.insert(content) {
+                                files.push(content);
                             }
                         }
                     }
-                    next.extend_from_slice(&dirs);
-                    nodes.insert(*tree, (files.into_boxed_slice(), dirs.into_boxed_slice()));
                 }
+                next.extend_from_slice(&dirs);
+                nodes.insert(*tree, (files.into_boxed_slice(), dirs.into_boxed_slice()));
             }
             level = next;
         }

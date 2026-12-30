@@ -514,13 +514,13 @@ impl PackSet {
         self.scans.load(Ordering::Relaxed)
     }
 
-    /// The current view, scanning on first use.
     /// The current view, `None` before the first scan: for hints that
     /// must not scan.
     pub fn current(&self) -> Option<Arc<View>> {
         self.view.read().unwrap().clone()
     }
 
+    /// The current view, scanning on first use.
     pub fn view(&self) -> Result<Arc<View>> {
         if let Some(v) = self.view.read().unwrap().as_ref() {
             return Ok(v.clone());
@@ -1055,18 +1055,18 @@ impl DecodedCache {
         reads: Reads<'_>,
     ) -> Result<Chain> {
         let mut entries = vec![*entry];
-        // Each lock taken once for the whole chain, not at every step: the
-        // tasks of one passing call share their cache.
-        let mut shared = self.lru.lock().unwrap();
-        let mut own = match reads {
+        // A passing read takes both locks once for the whole chain, not at
+        // every step: the tasks of one call share their cache. An ordinary
+        // read takes the shared lock at each step, as every `get` does.
+        let mut pass = match reads {
             Reads::Keep => None,
-            Reads::Pass(c) => Some(c.lru.lock().unwrap()),
+            Reads::Pass(c) => Some((self.lru.lock().unwrap(), c.lru.lock().unwrap())),
         };
         loop {
             let cur = *entries.last().unwrap();
-            let held = match own.as_mut() {
-                None => shared.get(&cur.hash),
-                Some(own) => shared.peek(&cur.hash).or_else(|| own.get(&cur.hash)),
+            let held = match pass.as_mut() {
+                None => self.lru.lock().unwrap().get(&cur.hash),
+                Some((shared, own)) => shared.peek(&cur.hash).or_else(|| own.get(&cur.hash)),
             };
             if let Some(b) = held {
                 entries.pop();

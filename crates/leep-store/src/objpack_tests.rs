@@ -716,6 +716,8 @@ struct Counting {
     fail_range: Mutex<Vec<Path>>,
     /// The length of each ranged read.
     range_lens: Mutex<Vec<u64>>,
+    /// The bytes each `get_ranges` call asked for, gaps left out.
+    asked_bytes: Mutex<Vec<u64>>,
 }
 
 impl Counting {
@@ -783,6 +785,10 @@ impl ObjectStore for Counting {
         location: &Path,
         ranges: &[Range<u64>],
     ) -> object_store::Result<Vec<Bytes>> {
+        self.asked_bytes
+            .lock()
+            .unwrap()
+            .push(ranges.iter().map(|r| r.end - r.start).sum());
         // The default coalesces and calls `get_range` (counted) per run.
         object_store::coalesce_ranges(
             ranges,
@@ -825,6 +831,7 @@ async fn request_counts() {
         counts: Mutex::default(),
         fail_range: Mutex::default(),
         range_lens: Mutex::default(),
+        asked_bytes: Mutex::default(),
     });
     let objects: Arc<dyn ObjectStore> = counting.clone();
     let store = handle(&objects);
@@ -981,6 +988,7 @@ async fn a_failed_sniff_of_one_object_keeps_the_others() {
         counts: Mutex::default(),
         fail_range: Mutex::default(),
         range_lens: Mutex::default(),
+        asked_bytes: Mutex::default(),
     });
     let objects: Arc<dyn ObjectStore> = counting.clone();
     let store = handle(&objects);
@@ -1059,6 +1067,7 @@ async fn read_order_makes_no_request() {
         counts: Mutex::default(),
         fail_range: Mutex::default(),
         range_lens: Mutex::default(),
+        asked_bytes: Mutex::default(),
     });
     let objects: Arc<dyn ObjectStore> = counting.clone();
     let store = handle(&objects);
@@ -1102,6 +1111,7 @@ fn counting() -> (Arc<Counting>, Arc<dyn ObjectStore>) {
         counts: Mutex::default(),
         fail_range: Mutex::default(),
         range_lens: Mutex::default(),
+        asked_bytes: Mutex::default(),
     });
     let objects: Arc<dyn ObjectStore> = counting.clone();
     (counting, objects)
@@ -1150,7 +1160,9 @@ async fn passing_reads_fetch_a_calls_frames_together() {
 }
 
 /// Past its limit of frame bytes, a passing read fetches the rest in
-/// further rounds, each holding about the limit (and at least one chain).
+/// further rounds. A round passes the limit by at most its last object's
+/// new frames: here one, since the frames below it are in the call's cache
+/// from earlier rounds. Every frame is fetched once.
 #[tokio::test]
 async fn passing_reads_go_in_rounds_within_their_frame_limit() {
     let (counting, objects) = counting();
@@ -1163,7 +1175,7 @@ async fn passing_reads_go_in_rounds_within_their_frame_limit() {
         .map(|h| idx.find(h).unwrap().stored_len)
         .collect();
     let limit = (frames.iter().sum::<u64>() / 5) as usize;
-    counting.range_lens.lock().unwrap().clear();
+    counting.asked_bytes.lock().unwrap().clear();
     let own = crate::packset::PassCache::new(1 << 20);
     let got = s
         .packs
@@ -1171,13 +1183,14 @@ async fn passing_reads_go_in_rounds_within_their_frame_limit() {
         .await
         .unwrap();
     assert_eq!(got, vs.iter().cloned().map(Some).collect::<Vec<_>>());
-    let lens = counting.range_lens.lock().unwrap().clone();
-    assert!(lens.len() >= 4, "rounds: {lens:?}");
+    let rounds = counting.asked_bytes.lock().unwrap().clone();
+    assert!(rounds.len() >= 4, "rounds: {rounds:?}");
     let widest = *frames.iter().max().unwrap();
     assert!(
-        lens.iter().all(|&l| l as usize <= limit + widest as usize),
-        "{lens:?} within {limit}"
+        rounds.iter().all(|&r| r <= limit as u64 + widest),
+        "{rounds:?} within {limit}"
     );
+    assert_eq!(rounds.iter().sum::<u64>(), frames.iter().sum::<u64>());
 }
 
 /// A passing read answers as `get` does when the batch cannot: a pack
