@@ -80,16 +80,15 @@ async fn oldest_first(repo: &Repo) -> Result<Changesets> {
             break;
         };
         after = Some(last);
-        let changesets = repo.meta().get_changesets(&page).await?;
-        for (id, cs) in page.iter().zip(changesets) {
-            let cs = match cs {
-                Some(cs) => cs,
-                None => repo.get_changeset(*id).await?,
+        let parents = repo.meta().get_parents(&page).await?;
+        for (id, ps) in page.iter().zip(parents) {
+            let ps = match ps {
+                Some(ps) => ps,
+                None => repo.get_changeset(*id).await?.parents,
             };
             let n = number(&mut ids, &mut stored, &mut first_parent, id);
             stored[n as usize] = true;
-            let mut ps: Vec<u32> = cs
-                .parents
+            let mut ps: Vec<u32> = ps
                 .iter()
                 .map(|p| number(&mut ids, &mut stored, &mut first_parent, p))
                 .collect();

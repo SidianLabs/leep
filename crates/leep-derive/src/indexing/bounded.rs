@@ -261,14 +261,11 @@ pub(crate) async fn find_missing(
         }
         frontier.clear();
         for chunk in missing.chunks(derived::BATCH) {
-            for (cid, cs) in chunk
-                .iter()
-                .zip(derived::get_changesets(repo, chunk).await?)
-            {
+            for (cid, ps) in chunk.iter().zip(derived::get_parents(repo, chunk).await?) {
                 m.set.insert(*cid);
-                repo.remember_parents(*cid, cs.parents.as_slice().into());
-                frontier.extend(cs.parents.iter().filter(|p| seen.insert(**p)));
-                m.parents.insert(*cid, cs.parents);
+                repo.remember_parents(*cid, ps.as_slice().into());
+                frontier.extend(ps.iter().filter(|p| seen.insert(**p)));
+                m.parents.insert(*cid, ps);
             }
         }
     }

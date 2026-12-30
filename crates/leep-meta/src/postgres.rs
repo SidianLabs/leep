@@ -1368,6 +1368,28 @@ impl MetaStore for PostgresMetaStore {
             .await
     }
 
+    /// The same query as [`get_changesets`](Self::get_changesets), read as a
+    /// stream so each row is dropped once its parents are taken.
+    async fn get_parents(&self, ids: &[ChangesetId]) -> Result<Vec<Option<Vec<ChangesetId>>>> {
+        use futures_util::StreamExt;
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let keys: Vec<&[u8]> = unique(ids.iter().map(|i| i.0.as_bytes().as_slice()));
+        let mut found = crate::Parents::with_capacity(keys.len());
+        let rows = sqlx::query("SELECT id, data FROM changesets WHERE id = ANY($1)")
+            .bind(keys)
+            .fetch(self.db_for("get_parents"))
+            .map(|r| r.map(|r| (r.get(0), r.get(1))).map_err(storage));
+        let later = crate::parents_from_rows(&self.codec, rows, true, &mut found).await?;
+        if !later.is_empty() {
+            self.load_dicts().await?;
+            let rows = futures_util::stream::iter(later.into_iter().map(Ok));
+            crate::parents_from_rows(&self.codec, rows, false, &mut found).await?;
+        }
+        Ok(crate::parents_in_request_order(ids, &found))
+    }
+
     /// An empty `after` sorts below every 32-byte id, so `None` needs no
     /// separate query.
     async fn list_changesets(

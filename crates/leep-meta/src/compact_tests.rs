@@ -77,6 +77,15 @@ async fn reads_back(store: &dyn MetaStore, all: &[Changeset]) {
     );
 }
 
+/// The parents of every one of `all`, read as `reads_back` reads them.
+async fn parents_back(store: &dyn MetaStore, all: &[Changeset]) {
+    let ids: Vec<ChangesetId> = all.iter().map(Changeset::id).collect();
+    for (chunk, want) in ids.chunks(300).zip(all.chunks(300)) {
+        let want: Vec<_> = want.iter().map(|c| Some(c.parents.clone())).collect();
+        assert_eq!(store.get_parents(chunk).await.unwrap(), want);
+    }
+}
+
 /// Every stored row's bytes, by id.
 async fn raw(rows: &dyn Rows) -> BTreeMap<Vec<u8>, Vec<u8>> {
     rows.page(&[], usize::MAX >> 1)
@@ -197,6 +206,10 @@ async fn check_compaction<S: Rows + MetaStore>(a: &S, b: &S, c: &S) {
     assert_eq!((r.dictionary, r.trained), (2, true));
     assert_eq!(r.rewritten, all.len() as u64 + 2);
     assert!(raw(a).await.values().all(|d| Codec::uses(d, 2)));
+    // A parents read learns the new dictionary too, after its rows.
+    assert!(!b.codec().knows(2));
+    parents_back(b, &all).await;
+    assert!(b.codec().knows(2));
     reads_back(b, &all).await;
     reads_back(a, &more[..2]).await;
     assert_eq!(a.max_dict().await.unwrap(), 2);
