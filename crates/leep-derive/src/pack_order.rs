@@ -325,13 +325,17 @@ async fn walk_where(
         let accepted = root == empty || wanted(&root) || walk_through(&root);
         if found.len() >= limit {
             // Limited only by a changeset the walk would have taken.
-            if accepted || late(&root) || walk.unstored_at_limit(repo, root).await {
+            let lazy = walk.unstored.contains_key(&root);
+            if accepted || lazy || late(&root) || walk.unstored_at_limit(repo, root).await {
                 walk.limited = true;
                 break;
             }
             continue;
         }
-        if !accepted {
+        // A stack member below a lazy head came with the head's chain: taken
+        // from the walk's own map, before `late` costs it a stat, and its
+        // nodes are entered from that map.
+        if !accepted && !walk.unstored.contains_key(&root) {
             if late(&root) {
                 late_ids.insert(id);
             } else if !walk.keep_unstored(repo, id, root).await {
@@ -937,6 +941,47 @@ mod tests {
                 assert!(packed.contains(&b) || pos[&b] < pos[&o]);
             }
         }
+
+        // With `late`: asked at the first member below the tip and at the
+        // packed base, not at the members the first one's chain derived, and
+        // the same order.
+        let objects: Vec<(Hash, Option<Hash>)> = order.objects.iter().collect();
+        let asked = std::sync::atomic::AtomicUsize::new(0);
+        let late = |_: &Hash| {
+            asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            false
+        };
+        let o = pack_order_where_late(&r, &is_loose, &is_loose, &late, usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(o.objects.iter().collect::<Vec<_>>(), objects);
+        assert_eq!(asked.load(std::sync::atomic::Ordering::Relaxed), 2);
+        // A member stored since the listing, late: still the whole stack,
+        // and the same objects with the files' bases as before. (Its stored
+        // tree ends the chain derived from above, so some nodes now take its
+        // nodes as bases.)
+        assert!(r.materialize_tree(members[2]).await.unwrap());
+        let since: HashSet<Hash> = stored(&r)
+            .await
+            .into_iter()
+            .filter(|h| !packed.contains(h) && !loose.contains(h))
+            .collect();
+        assert!(since.contains(&r.root_tree(members[2]).await.unwrap()));
+        let late = |h: &Hash| since.contains(h);
+        let o = pack_order_where_late(&r, &is_loose, &is_loose, &late, usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!((o.changesets, o.truncated), (5, false));
+        let after: HashMap<Hash, Option<Hash>> = o.objects.iter().collect();
+        assert_eq!(
+            after.keys().collect::<HashSet<_>>(),
+            base_of.keys().collect::<HashSet<_>>()
+        );
+        for i in 1..=5 {
+            let v = h(&format!("v{i}"));
+            assert_eq!(after[&v], base_of[&v]);
+        }
+        assert_eq!(after[&h("b4")], Some(h("b2")));
     }
 
     /// Thousands of lazy heads on a handle whose caches hold nothing: the

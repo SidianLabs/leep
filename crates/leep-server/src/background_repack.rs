@@ -1577,10 +1577,10 @@ impl BackgroundRepack {
                 // A walk that stopped early under-counts: its figure is
                 // not remembered for the pack, and stands only for a
                 // back-off, so the walk is neither trusted nor repeated at
-                // every check. One stopped only by `walk_limit` is exact
-                // for the history it covers, and a walk again from the same
+                // every check. So does one that stopped at a head it could
+                // not judge. One stopped only by `walk_limit` is exact for
+                // the history it covers, and a walk again from the same
                 // refs takes the same changesets: it is remembered.
-                // So does one that stopped at a head it could not judge.
                 let truncated = if w.order.truncated || w.unjudged {
                     let wait = back_off(auto.check_interval, self.auto.truncated_walks);
                     self.auto.truncated_walks = self.auto.truncated_walks.saturating_add(1);
