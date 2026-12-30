@@ -57,7 +57,9 @@ use leep_core::rename::RenameOptions;
 use leep_core::{Changeset, ChangesetId, Error, FileKind, Hash, RefUpdateContext, RepoPath};
 use leep_derive::indexing::{Answered, Freshness, SearchPlace};
 use leep_derive::read_stats;
-use leep_derive::{search, ExtraMatch, LogFilter, LogParams, PrefixMatch, Repo, SearchQuery};
+use leep_derive::{
+    search, ExtraMatch, LogEntry, LogFilter, LogParams, PrefixMatch, Repo, SearchQuery,
+};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tower_http::limit::RequestBodyLimitLayer;
@@ -1880,15 +1882,41 @@ async fn log(
         follow: q.follow,
         filter: q.filter,
     };
+    let after = q.after.as_deref();
+    let fresh = freshness(&headers);
+    // A summary page keeps summaries from the walk on, never whole changesets.
+    let (resp, scanned) = match q.fields {
+        LogFields::Full => {
+            log_page_json::<ChangesetInfo>(&repo, id, &params, limit, after, fresh, &mut timing)
+                .await?
+        }
+        LogFields::Summary => {
+            log_page_json::<LogSummaryEntry>(&repo, id, &params, limit, after, fresh, &mut timing)
+                .await?
+        }
+    };
+    let mut resp = with_resolved(with_scanned(resp, scanned), id, resolved);
+    timing.apply(&mut resp);
+    Ok(resp)
+}
+
+/// One log page walked keeping entries of type `E`, as JSON, and how many
+/// changesets the walk scanned without an index.
+async fn log_page_json<E>(
+    repo: &Repo,
+    id: ChangesetId,
+    params: &LogParams,
+    limit: usize,
+    after: Option<&str>,
+    fresh: Freshness,
+    timing: &mut timing::ServerTiming,
+) -> ApiResult<(Response, u64)>
+where
+    E: LogEntry + Serialize,
+{
     let started = Instant::now();
-    let (answer, reads) = read_stats::measure(repo.log_page_indexed(
-        id,
-        &params,
-        limit,
-        q.after.as_deref(),
-        freshness(&headers),
-    ))
-    .await;
+    let (answer, reads) =
+        read_stats::measure(repo.log_page_indexed_as::<E>(id, params, limit, after, fresh)).await;
     let Answered {
         value: page,
         answered_at,
@@ -1902,18 +1930,10 @@ async fn log(
         answered_at,
         behind,
     };
-    let resp = match q.fields {
-        LogFields::Full => log_json(page.entries, tail),
-        LogFields::Summary => {
-            let entries: Vec<LogSummaryEntry> = page.entries.into_iter().map(Into::into).collect();
-            log_json(entries, tail)
-        }
-    };
+    let resp = log_json(page.entries, tail);
     // A long log streams: this is only the first chunks' share.
     timing.phase("encode", started.elapsed());
-    let mut resp = with_resolved(with_scanned(resp, scanned), id, resolved);
-    timing.apply(&mut resp);
-    Ok(resp)
+    Ok((resp, scanned))
 }
 
 /// Entries one task encodes of a long log.

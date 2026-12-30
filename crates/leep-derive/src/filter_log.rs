@@ -27,7 +27,7 @@ use crate::derived::{
     author_fingerprint, key_fingerprint, value_fingerprint, DerivedKind, FilterRow, Level,
     LogFilterIndex, SkipEntry, Skiplist, CLASS_AUTHOR, CLASS_KEY, CLASS_VALUE, INDEXED_VALUES,
 };
-use crate::history::{LogFilter, Step, Walk};
+use crate::history::{LogEntry, LogFilter, Step, Walk};
 use crate::Repo;
 
 /// Changesets scanned plainly before the index is consulted.
@@ -89,16 +89,16 @@ impl Repo {
     /// [`Repo::log_by_filter_with`] from `from`, returning what is still
     /// queued. A queue left by the indexed phase resumes in it, bounds and
     /// all; one left by the scan resumes with the scan.
-    pub(crate) async fn log_by_filter_from(
+    pub(crate) async fn log_by_filter_from<E: LogEntry>(
         &self,
         id: ChangesetId,
         limit: usize,
         filter: &LogFilter,
         scan_first: usize,
         from: &LogFrom,
-    ) -> Result<LogPageRaw> {
+    ) -> Result<LogPageRaw<E>> {
         let _running = self.read_load.enter();
-        let mut out = Vec::new();
+        let mut out: Vec<E> = Vec::new();
         let rest = match &from.seeds {
             Some(seeds) if from.indexed => {
                 self.resume_indexed(id, seeds, limit, filter, from, &mut out)
@@ -109,22 +109,22 @@ impl Repo {
                     .await?
             }
         };
-        let ids: Vec<ChangesetId> = out.iter().map(|i| i.id).collect();
+        let ids: Vec<ChangesetId> = out.iter().map(|i| i.id()).collect();
         for (info, root) in out.iter_mut().zip(self.root_trees(&ids).await?) {
-            info.root_tree = root;
+            info.set_root_tree(root);
         }
         Ok(LogPageRaw { entries: out, rest })
     }
 
     /// The scan of [`SCAN_FIRST`] changesets, then the indexed walk.
-    async fn scan_then_index(
+    async fn scan_then_index<E: LogEntry>(
         &self,
         id: ChangesetId,
         limit: usize,
         filter: &LogFilter,
         scan_first: usize,
         from: &LogFrom,
-        out: &mut Vec<ChangesetInfo>,
+        out: &mut Vec<E>,
     ) -> Result<Option<(Vec<FrontierEntry>, bool)>> {
         let mut walk = match &from.seeds {
             Some(seeds) => {
@@ -174,14 +174,14 @@ impl Repo {
     }
 
     /// Continue the indexed walk from a page's queue.
-    async fn resume_indexed(
+    async fn resume_indexed<E: LogEntry>(
         &self,
         id: ChangesetId,
         seeds: &[FrontierEntry],
         limit: usize,
         filter: &LogFilter,
         from: &LogFrom,
-        out: &mut Vec<ChangesetInfo>,
+        out: &mut Vec<E>,
     ) -> Result<Option<(Vec<FrontierEntry>, bool)>> {
         let Some(probe) = self.filter_probe(id, filter).await? else {
             // The index no longer narrows this filter (it cannot tell the
@@ -224,14 +224,14 @@ impl Repo {
     /// the way down, since the branch's levels include what it merged. A
     /// changeset also queued with another bound becomes unbounded, and a
     /// dropped one is forgotten, so the walk responsible can still queue it.
-    async fn walk_indexed(
+    async fn walk_indexed<E: LogEntry>(
         &self,
         st: &mut Indexed,
         probe: &Probe,
         limit: usize,
         filter: &LogFilter,
         from: &LogFrom,
-        out: &mut Vec<ChangesetInfo>,
+        out: &mut Vec<E>,
     ) -> Result<usize> {
         let Indexed { seen, heap, bounds } = st;
         let mut ahead = Ahead::default();
@@ -325,7 +325,7 @@ impl Repo {
                 }
             }
             if matched {
-                out.push(ChangesetInfo {
+                out.push(E::keep(ChangesetInfo {
                     id: x,
                     changeset: cs,
                     generation,
@@ -333,7 +333,7 @@ impl Repo {
                     path_at: None,
                     renamed: None,
                     created_by: None,
-                });
+                }));
             }
         }
         Ok(pops)
@@ -645,8 +645,8 @@ fn queue(
 /// unexpanded parents and all, and `true` says the page ends: a page carries
 /// a `next` cursor exactly when another match exists, whichever way the
 /// walk got there (ADR 0058).
-fn push_match(
-    out: &mut Vec<ChangesetInfo>,
+fn push_match<E: LogEntry>(
+    out: &mut Vec<E>,
     walk: &mut Walk,
     step: Step,
     filter: &LogFilter,
@@ -658,7 +658,7 @@ fn push_match(
             walk.heap.push((step.generation, step.id));
             return true;
         }
-        out.push(ChangesetInfo {
+        out.push(E::keep(ChangesetInfo {
             id: step.id,
             changeset: step.cs,
             generation: step.generation,
@@ -666,7 +666,7 @@ fn push_match(
             path_at: None,
             renamed: None,
             created_by: None,
-        });
+        }));
     }
     false
 }
@@ -1370,7 +1370,7 @@ pub(crate) mod tests {
         rare.reverse();
         assert_eq!(ids, rare);
         let probe = r.filter_probe(tip, &filter).await.unwrap().unwrap();
-        let mut out = Vec::new();
+        let mut out: Vec<ChangesetInfo> = Vec::new();
         let pops = r
             .walk_indexed(
                 &mut Indexed {

@@ -31,7 +31,7 @@ use tokio::time::Instant;
 
 use super::{parse_holder_meta, Answered, Budgets, IndexGroup, IndexMode, IndexPolicy};
 use crate::derived::{self, DerivedKind, HistoryTree, LogFilterIndex, SkipEntry};
-use crate::history::{LogPage, LogParams};
+use crate::history::{LogEntry, LogPage, LogParams};
 use crate::search::SearchQuery;
 use crate::Repo;
 
@@ -1068,6 +1068,19 @@ impl Repo {
         after: Option<&str>,
         freshness: Freshness,
     ) -> Result<Answered<LogPage>> {
+        self.log_page_indexed_as(id, params, limit, after, freshness)
+            .await
+    }
+
+    /// [`Repo::log_page_indexed`] keeping entries of type `E`.
+    pub async fn log_page_indexed_as<E: LogEntry>(
+        &self,
+        id: ChangesetId,
+        params: &LogParams,
+        limit: usize,
+        after: Option<&str>,
+        freshness: Freshness,
+    ) -> Result<Answered<LogPage<E>>> {
         let started = Instant::now();
         let route = match (
             crate::history::norm(params.path.as_deref()),
@@ -1077,7 +1090,7 @@ impl Repo {
             (None, false) => Route::LogFilter,
             (None, true) => {
                 return Ok(Answered::fresh(
-                    self.log_page(id, params, limit, after).await?,
+                    self.log_page_as(id, params, limit, after).await?,
                 ))
             }
         };
