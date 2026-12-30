@@ -2982,3 +2982,75 @@ async fn a_damaged_root_tree_row_is_not_built_on_when_trees_are_left_out() {
         }
     }
 }
+
+/// Three merges in a line, each merge's child on the next merge's first
+/// parent line, every per-changeset kind derived: base, a1, a2, b1, m1, c1,
+/// b2, b3, m2, c2, x1, m3, tip.
+async fn three_merges() -> (Arc<MemoryBlobStore>, Arc<MemoryMetaStore>, Vec<ChangesetId>) {
+    let blobs = Arc::new(MemoryBlobStore::new());
+    let meta = Arc::new(MemoryMetaStore::new());
+    let r = Repo::new(blobs.clone(), meta.clone());
+    let t = |s: &'static str| Some(s.as_bytes());
+    let merge = |a: ChangesetId, b: ChangesetId, ts: i64| {
+        let r = r.clone();
+        async move {
+            let request = MergeRequest {
+                parents: [a, b],
+                message: "merge".into(),
+                authorship: Authorship {
+                    author: "m".into(),
+                    timestamp: Some(ts),
+                },
+                extra: BTreeMap::new(),
+            };
+            match r.merge(request).await.unwrap() {
+                MergeResponse::Merged { id } => id,
+                other => panic!("expected a clean merge: {other:?}"),
+            }
+        }
+    };
+    let base = commit(&r, &[], &[("a.txt", t("a\n")), ("d/b.txt", t("b\n"))]).await;
+    let a1 = commit(&r, &[base], &[("a1.txt", t("1\n"))]).await;
+    let a2 = commit(&r, &[a1], &[("a2.txt", t("2\n"))]).await;
+    let b1 = commit(&r, &[base], &[("d/b1.txt", t("b1\n"))]).await;
+    let m1 = merge(a2, b1, 5).await;
+    let c1 = commit(&r, &[m1], &[("c1.txt", t("c1\n"))]).await;
+    let b2 = commit(&r, &[b1], &[("d/b2.txt", t("b2\n"))]).await;
+    let b3 = commit(&r, &[b2], &[("d/b3.txt", t("b3\n"))]).await;
+    let m2 = merge(c1, b3, 9).await;
+    let c2 = commit(&r, &[m2], &[("c2.txt", t("c2\n"))]).await;
+    let x1 = commit(&r, &[c1], &[("x1.txt", t("x1\n"))]).await;
+    let m3 = merge(c2, x1, 12).await;
+    let tip = commit(&r, &[m3], &[("tip.txt", t("t\n"))]).await;
+    for k in PER_CHANGESET {
+        super::rows::derive_kind(k, &r, tip).await.unwrap();
+    }
+    meta.cas_ref("main", None, Some(tip)).await.unwrap();
+    let ids = vec![base, a1, a2, b1, m1, c1, b2, b3, m2, c2, x1, m3, tip];
+    (blobs, meta, ids)
+}
+
+/// A history repair finds a merge's base through the last merges, so it
+/// checks them first: with the last merge of the first merge's child wrong,
+/// `--kind history-tree-v4` rewrites that row alone, dry or not, and the
+/// history it computes takes the right base (the shortcut through the base
+/// agrees with the full computation, which tests assert).
+#[tokio::test]
+async fn a_history_repair_checks_the_last_merges_it_reads() {
+    let (blobs, meta, ids) = three_merges().await;
+    let before = per_changeset_rows(&meta).await;
+    let c1 = ids[5];
+    let zero = Bytes::copy_from_slice(&0u64.to_be_bytes());
+    meta.put_derived("last_merge-v1", &c1.0, zero)
+        .await
+        .unwrap();
+    let want = vec![("last_merge-v1".to_string(), 1, 0)];
+    let dry = rederive_fresh(&blobs, &meta, &["history-tree-v4"], true).await;
+    assert_eq!(touched(&dry), want, "dry: {:#?}", dry.problems);
+    let r = rederive_fresh(&blobs, &meta, &["history-tree-v4"], false).await;
+    assert_eq!(touched(&r), want, "{:#?}", r.problems);
+    assert!(per_changeset_rows(&meta).await == before, "the rows differ");
+    let fresh = Repo::new(blobs.clone(), meta.clone());
+    let v = verify(&fresh, &full(), &Quiet).await.unwrap();
+    assert!(v.ok(), "{:#?}", v.problems);
+}
