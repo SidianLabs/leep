@@ -244,7 +244,10 @@ impl Drop for Opening {
     }
 }
 
-/// Directories opened ahead of the walk at once, per search. Each is two
+/// Directories being opened ahead of the walk at once, per search: a task
+/// is started for at most this many of a directory's subdirectories, more as
+/// the walk visits them, so a walk has at most this many tasks per level it
+/// is in, and at most this many of them open at once. Each open is two
 /// batched metadata reads and one batched tree read. What all searches
 /// together read from the metadata store at once is bounded separately, by
 /// [`Repo::with_search_pool_permits`].
@@ -252,8 +255,8 @@ const OPEN_AHEAD: usize = 4;
 
 /// The bytes of subdirectory filters, with the keyframes they need, that
 /// opening a directory aims to hold at once. A directory with more reads
-/// them in chunks, each judged and dropped as the next arrive, so a wide
-/// directory costs about as much memory as an ordinary one (issue 168).
+/// them in chunks, each judged and dropped as the next arrive (issue 168).
+/// It holds at most [`MOST_HELD`], when small filters come before dense ones.
 const OPEN_BYTES: usize = 8 << 20;
 
 /// The most subdirectory filters one chunk reads, however small they are.
@@ -282,11 +285,19 @@ const FIRST_CHUNK: usize = OPEN_BYTES / KEY_BYTES;
 /// they share [`OPEN_BYTES`], and at most [`OPEN_KEYS`]. Most filters are
 /// small, so a directory of many small subdirectories (one per agent, say)
 /// is read in a few chunks, not dozens. A chunk of larger filters than any
-/// before it can hold more than its share, never more than [`OPEN_KEYS`] of
-/// [`KEY_BYTES`].
+/// before it holds more than its share: at most [`OPEN_KEYS`] of
+/// [`KEY_BYTES`], about 17 MiB, and [`MOST_HELD`] with the other chunk.
 fn next_chunk(largest: usize) -> usize {
     (OPEN_BYTES / OPEN_READS / largest.max(1)).clamp(1, OPEN_KEYS)
 }
+
+/// The most bytes of filters opening a directory can hold: [`OPEN_READS`]
+/// chunks of [`OPEN_KEYS`] of the largest filters, about 35 MiB.
+const MOST_HELD: usize = OPEN_READS * OPEN_KEYS * KEY_BYTES;
+
+// The first chunk, read alone, stays within the aim, which is within the
+// most a directory can hold.
+const _: () = assert!(FIRST_CHUNK * KEY_BYTES <= OPEN_BYTES && OPEN_BYTES <= MOST_HELD);
 
 /// The next `n` of `keys` from `at`, if any are left.
 fn take_keys<'a>(keys: &'a [Hash], at: &mut usize, n: usize) -> Option<&'a [Hash]> {
@@ -393,6 +404,8 @@ impl Opener {
             }
             let mut kept = Vec::with_capacity(dirs.len());
             let mut left = dirs.into_iter();
+            // Chunks whose reads finished early, in order, ahead of `reads`.
+            let mut done = VecDeque::new();
             let mut next = first;
             let mut largest = 0;
             while let Some(rows) = next {
@@ -406,7 +419,13 @@ impl Opener {
                         // A cold filter is derived under the pool permit
                         // (the class limit already bounds how many
                         // searches do this), or waited for without it.
+                        // A read in flight moves only while awaited, and
+                        // would hold its connection while the derivation
+                        // waits for one: it is finished first.
                         None => {
+                            while let Some(rows) = reads.next().await {
+                                done.push_back(rows?);
+                            }
                             self.repo
                                 .search_tree_row_missing(d.2, None, &self.counters, &mut pool)
                                 .await?
@@ -420,13 +439,16 @@ impl Opener {
                         pruned += 1;
                     }
                 }
-                while reads.len() < OPEN_READS {
+                while reads.len() + done.len() < OPEN_READS {
                     let Some(keys) = take_keys(&tree_keys, &mut at, next_chunk(largest)) else {
                         break;
                     };
                     reads.push_back(self.repo.search_tree_rows(keys));
                 }
-                next = reads.next().await.transpose()?;
+                next = match done.pop_front() {
+                    Some(rows) => Some(rows),
+                    None => reads.next().await.transpose()?,
+                };
             }
             dirs = kept;
         }
