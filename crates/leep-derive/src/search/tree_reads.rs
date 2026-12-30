@@ -15,6 +15,8 @@ pub(crate) const BATCH: usize = 1024;
 pub(crate) const BATCH_ENTRIES: usize = 1 << 18;
 /// Most tree nodes one read asks for, all of them of unknown width.
 pub(crate) const READ: usize = 64;
+/// Most tree nodes one read of [`TreeReads::growing`] asks for.
+pub(crate) const READ_GROWN: usize = BATCH;
 
 /// The reads of a list of tree nodes, in order. Each asks for at most
 /// [`READ`] nodes, and for fewer when the read before it found wide ones:
@@ -24,6 +26,7 @@ pub(crate) const READ: usize = 64;
 pub(crate) struct TreeReads<'a> {
     rest: &'a [Hash],
     ask: usize,
+    most: usize,
 }
 
 impl<'a> TreeReads<'a> {
@@ -31,6 +34,21 @@ impl<'a> TreeReads<'a> {
         TreeReads {
             rest: trees,
             ask: READ,
+            most: READ,
+        }
+    }
+
+    /// Reads that start at [`READ`] nodes and, over narrow ones, grow to
+    /// [`READ_GROWN`], for reads that pass the caches: on the object store
+    /// such a read is one plan of ranged fetches, and 64 nodes at a time
+    /// fetched the frames a level's chains share again and again. A read
+    /// that follows at least 960 narrow nodes of a level asks for 1,024
+    /// nodes of unknown width, so it can hold up to 1,024 times the widest
+    /// node's entries.
+    pub fn growing(trees: &'a [Hash]) -> Self {
+        TreeReads {
+            most: READ_GROWN,
+            ..Self::new(trees)
         }
     }
 
@@ -57,7 +75,9 @@ impl<'a> TreeReads<'a> {
             widest = widest.max(n.entries.len());
             entries += n.entries.len();
         }
-        self.ask = (BATCH_ENTRIES / widest).min(self.ask * 2).clamp(1, READ);
+        self.ask = (BATCH_ENTRIES / widest)
+            .min(self.ask * 2)
+            .clamp(1, self.most);
         entries
     }
 }
@@ -76,6 +96,8 @@ mod tests {
     /// What a batch of nodes no wider holds at most: 40 MB of entries, and
     /// 64 nodes.
     const MOST: usize = 262_144 + 64 * WIDE;
+    /// The same for growing reads: 1,024 nodes in the read past the limit.
+    const MOST_GROWING: usize = 262_144 + 1024 * WIDE;
 
     /// A node of `entries` entries, unlike those of another `n`.
     fn node(n: usize, entries: usize) -> TreeNode {
@@ -88,7 +110,8 @@ mod tests {
     }
 
     /// Whatever the order of narrow and wide nodes, a batch never holds more
-    /// than [`BATCH_ENTRIES`] entries and one read of [`READ`] nodes, and
+    /// than [`BATCH_ENTRIES`] entries and one read of [`READ`] nodes
+    /// ([`READ_GROWN`] for growing reads), and
     /// the batches together are the whole level, in order. Narrow nodes
     /// still come [`BATCH`] at a time.
     #[tokio::test]
@@ -112,8 +135,12 @@ mod tests {
             [&narrow[..960], &wide[..], &narrow[960..]].concat(),
             [&wide[..], &narrow[..]].concat(),
         ];
-        for level in orders {
-            let mut reads = TreeReads::new(&level);
+        for (level, growing) in orders.iter().flat_map(|l| [(l, false), (l, true)]) {
+            // Growing reads can take 1,024 wide nodes after 960 narrow ones.
+            let (mut reads, most) = match growing {
+                false => (TreeReads::new(level), MOST),
+                true => (TreeReads::growing(level), MOST_GROWING),
+            };
             let (mut got, mut most_nodes) = (Vec::new(), 0);
             while let Some((trees, nodes)) = r
                 .read_batch(&mut reads, &HashMap::new(), &[])
@@ -126,16 +153,37 @@ mod tests {
                 }
                 let entries: usize = nodes.iter().map(|n| n.entries.len()).sum();
                 assert!(
-                    entries < MOST,
+                    entries < most,
                     "{entries} entries in a batch of {}",
                     nodes.len()
                 );
                 most_nodes = most_nodes.max(nodes.len());
                 got.extend_from_slice(trees);
             }
-            assert!(got == level);
+            assert!(got == *level);
             assert!(most_nodes >= 960, "{most_nodes}");
         }
+    }
+
+    /// Growing reads double from [`READ`] to [`READ_GROWN`] over narrow
+    /// nodes, ask for fewer after wide ones, as plain reads do, and grow
+    /// again.
+    #[test]
+    fn growing_reads_double_to_their_most_and_shrink_after_wide_nodes() {
+        let level: Vec<Hash> = (0..20_000u32)
+            .map(|i| Hash::of_blob(&i.to_be_bytes()))
+            .collect();
+        let mut reads = TreeReads::growing(&level);
+        let mut sizes = Vec::new();
+        for _ in 0..7 {
+            sizes.push(reads.ask().unwrap().len());
+            reads.found(&[Arc::new(node(0, 1))]);
+        }
+        assert_eq!(sizes, [64, 128, 256, 512, 1024, 1024, 1024]);
+        reads.found(&[Arc::new(node(0, BATCH_ENTRIES / 10))]);
+        assert_eq!(reads.ask().unwrap().len(), 10);
+        reads.found(&[Arc::new(node(0, 1))]);
+        assert_eq!(reads.ask().unwrap().len(), 20);
     }
 
     /// The read after one of very wide nodes asks for fewer, never none, and

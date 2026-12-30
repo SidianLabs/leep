@@ -803,7 +803,7 @@ impl Repo {
             // holding each: far fewer than files.
             let mut first_dirs: HashMap<Hash, u64> = HashMap::new();
             let mut new_files = NewFiles::Listed(Vec::new());
-            let mut reads = TreeReads::new(&read_order);
+            let mut reads = TreeReads::growing(&read_order);
             while let Some((chunk, read)) = self.read_batch(&mut reads, &queued, owners).await? {
                 for (tree, node) in chunk.iter().zip(read) {
                     let r = rank[tree];
