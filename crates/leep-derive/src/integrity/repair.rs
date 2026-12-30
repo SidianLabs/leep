@@ -172,8 +172,14 @@ async fn rederive_leased(
     all: Vec<&'static str>,
 ) -> Result<RederiveReport> {
     let started = Instant::now();
+    #[cfg(test)]
+    super::verify::SHADOW_ROWS.with(|r| *r.borrow_mut() = Default::default());
     let (compute, shadow_meta, shadow_blobs) = if opts.dry_run {
-        let meta = ShadowMeta::new(repo.meta().clone());
+        let meta = if super::verify::no_sink() {
+            ShadowMeta::new(repo.meta().clone())
+        } else {
+            ShadowMeta::sinking(repo.meta().clone())
+        };
         let blobs = ShadowBlobs::new(repo.blobs().clone());
         (
             Repo::new(blobs.clone(), meta.clone()).without_root_cache(),
@@ -319,6 +325,22 @@ impl Rederive<'_> {
         }
     }
 
+    /// Keep of a dry run's derived writes only the rows the store does not
+    /// hold exactly ([`ShadowMeta::flush`]), so that what it holds grows
+    /// with what a real run would change, not with the history.
+    async fn flush_shadow(&self) -> Result<()> {
+        if let Some(meta) = &self.shadow_meta {
+            meta.flush().await?;
+            #[cfg(test)]
+            super::verify::SHADOW_ROWS.with(|r| {
+                let mut r = r.borrow_mut();
+                r.0 = r.0.max(meta.rows());
+                r.1 = meta.kept_by_kind();
+            });
+        }
+        Ok(())
+    }
+
     fn tick(&mut self) {
         if self.ticker.due() {
             self.progress.info(&format!(
@@ -388,6 +410,7 @@ impl Rederive<'_> {
                     self.write(kind, &key, expected).await?;
                 }
             }
+            self.flush_shadow().await?;
             self.tick();
         }
         Ok(())
@@ -434,8 +457,12 @@ impl Rederive<'_> {
                 Err(e) if recoverable(&e) => {}
                 Err(e) => return Err(e),
             }
+            if (i + 1) % PAGE == 0 {
+                self.flush_shadow().await?;
+            }
             self.tick();
         }
+        self.flush_shadow().await?;
         let roots = Arc::new(roots);
         self.tree_roots = Some(roots.clone());
         Ok(roots)
@@ -478,6 +505,7 @@ impl Rederive<'_> {
                     }
                     self.tick();
                 }
+                self.flush_shadow().await?;
             }
         }
         self.report(kind).roots_left_to_key_order += ordered.roots_left;
@@ -504,6 +532,7 @@ impl Rederive<'_> {
                     self.clear_shadow();
                     self.repair_tree_row(kind, key, value, expected).await?;
                 }
+                self.flush_shadow().await?;
                 self.tick();
             }
         }
@@ -706,6 +735,7 @@ impl Wave for RederiveWave<'_, '_> {
         // Only a dry run writes to the shadow, and it runs one job, so no
         // recomputation is under way.
         r.clear_shadow();
+        r.flush_shadow().await?;
         r.tick();
         Ok(())
     }

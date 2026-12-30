@@ -461,7 +461,7 @@ thread_local! {
         std::cell::RefCell::default();
 }
 
-fn no_sink() -> bool {
+pub(crate) fn no_sink() -> bool {
     #[cfg(test)]
     {
         NO_SINK.with(|n| n.get())

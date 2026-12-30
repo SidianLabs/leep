@@ -3014,3 +3014,94 @@ async fn the_shadow_of_a_full_verify_stays_bounded() {
         both.rows_kept_all
     );
 }
+
+/// What a dry run of `kinds` on `repo` reports, its writes sunk, after
+/// checking that keeping every write (as before) reports the same; with the
+/// most rows its shadow held after a changeset or a batch, without and with
+/// the sink, and the rows the sink kept, by kind.
+async fn dry_both(
+    repo: &Repo,
+    kinds: &[&'static str],
+) -> (RederiveReport, usize, usize, BTreeMap<String, u64>) {
+    let run = |no_sink: bool| async move {
+        super::verify::NO_SINK.with(|n| n.set(no_sink));
+        let opts = RederiveOptions {
+            kinds: kinds.to_vec(),
+            scope: Scope::All,
+            dry_run: true,
+            max_problems: 1000,
+            jobs: 4,
+            missing_only: false,
+        };
+        let report = rederive(repo, &opts, &Quiet).await;
+        super::verify::NO_SINK.with(|n| n.set(false));
+        let (rows, kept) = super::verify::SHADOW_ROWS.with(|r| r.borrow().clone());
+        (report.unwrap(), rows, kept)
+    };
+    let timeless = |r: &RederiveReport| {
+        let mut v = serde_json::to_value(r).unwrap();
+        v.as_object_mut().unwrap().remove("elapsed_secs");
+        v
+    };
+    let (all, rows_all, _) = run(true).await;
+    let (report, rows, kept) = run(false).await;
+    assert_eq!(timeless(&report), timeless(&all));
+    (report, rows_all, rows, kept)
+}
+
+const DRY_KINDS: [&str; 9] = [
+    "generation",
+    "skiplist",
+    "last_merge-v1",
+    "root_tree",
+    "history-tree-v4",
+    "blob-trigrams-keyframe-v2",
+    "blob-trigrams-v2",
+    "tree-trigrams-keyframe-v2",
+    "tree-trigrams-v2",
+];
+
+/// A dry run keeps of what its recomputations write only the rows the store
+/// does not hold, and reports what it did before: on a healthy store, where
+/// it keeps nothing, and with each per-changeset kind damaged.
+#[tokio::test]
+async fn a_dry_run_reports_the_same_keeping_only_what_the_store_lacks() {
+    let w = world().await;
+    let (report, rows_all, _, kept) = dry_both(&w.repo, &DRY_KINDS).await;
+    assert_eq!(report.changed(), 0, "{:#?}", report.kind_reports);
+    assert!(kept.values().all(|n| *n == 0), "{kept:?}");
+    assert!(rows_all > 0);
+    for (kind, victim) in [
+        ("generation", 2),
+        ("skiplist", 2),
+        ("last_merge-v1", 5),
+        ("root_tree", 2),
+        ("history-tree-v4", 2),
+    ] {
+        let w = world().await;
+        let id = w.ids[victim];
+        let good = row(&w, kind, &id.0).await;
+        put_row(&w, kind, &id.0, flip(&good)).await;
+        let (report, _, rows, _) = dry_both(&w.repo, &DRY_KINDS).await;
+        let k = &report.kind_reports[kind];
+        assert_eq!(k.overwritten, 1, "{kind}: {:#?}", report.kind_reports);
+        assert!(rows > 0, "{kind}: the recomputed row is held");
+    }
+}
+
+/// Over a long history a dry run's shadow holds a few changesets' writes at
+/// most, where it held every write before; with a kind missing from the
+/// store altogether it holds that kind's rows, which a real run would write.
+#[tokio::test]
+async fn the_shadow_of_a_dry_run_stays_bounded() {
+    let r = long_history(2000).await;
+    let (report, rows_all, rows, kept) = dry_both(&r, &DRY_KINDS).await;
+    assert_eq!(report.changed(), 0, "{:#?}", report.kind_reports);
+    assert!(rows_all > 1000, "{rows_all}");
+    assert!(rows <= 16, "{rows} rows held, kept {kept:?}");
+    r.meta().delete_derived_kind("root_tree").await.unwrap();
+    let (report, rows_all, rows, kept) = dry_both(&r, &DRY_KINDS).await;
+    assert_eq!(report.changed(), 2000, "{:#?}", report.kind_reports);
+    eprintln!("MEASURE dry root_tree missing: {rows_all} rows before, {rows} now, kept {kept:?}");
+    assert!(rows <= rows_all, "{rows} > {rows_all}");
+}
