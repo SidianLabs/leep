@@ -736,7 +736,7 @@ impl Repo {
     ) -> Result<ContentLive> {
         let (owners, roots): (Vec<ChangesetId>, Vec<Hash>) =
             self.heads_and_roots(heads).await?.into_iter().unzip();
-        let nodes = self.walk_first_found(&roots, &owners).await?;
+        let (nodes, _) = self.walk_first_found(&roots, &owners).await?;
         let order = number_live(roots, nodes);
         // A sort of up to millions of keys: off the async workers.
         let order = tokio::task::spawn_blocking(move || Places::of(order))
@@ -758,17 +758,10 @@ impl Repo {
     /// file or subdirectory first met in this level goes to the node
     /// earliest in the level that holds it, at its first place there, and
     /// only once the whole level is read.
+    ///
+    /// Beside the nodes, how many entries of the map of files seen settling
+    /// the levels visited.
     async fn walk_first_found(
-        &self,
-        roots: &[Hash],
-        owners: &[ChangesetId],
-    ) -> Result<HashMap<Hash, WalkedNode>> {
-        Ok(self.walk_first_found_counting(roots, owners).await?.0)
-    }
-
-    /// [`walk_first_found`](Self::walk_first_found), and how many entries of
-    /// the map of files seen settling the levels visited.
-    async fn walk_first_found_counting(
         &self,
         roots: &[Hash],
         owners: &[ChangesetId],
@@ -952,7 +945,7 @@ impl Repo {
         let nodes = if in_order {
             self.walk_first_found_in_order(&roots, &owners).await?
         } else {
-            self.walk_first_found(&roots, &owners).await?
+            self.walk_first_found(&roots, &owners).await?.0
         };
         Ok(number_live(roots, nodes))
     }
@@ -966,7 +959,7 @@ impl Repo {
     ) -> Result<(HashMap<Hash, u32>, usize)> {
         let (owners, roots): (Vec<ChangesetId>, Vec<Hash>) =
             self.heads_and_roots(heads).await?.into_iter().unzip();
-        let (nodes, visited) = self.walk_first_found_counting(&roots, &owners).await?;
+        let (nodes, visited) = self.walk_first_found(&roots, &owners).await?;
         Ok((number_live(roots, nodes), visited))
     }
 
@@ -976,7 +969,7 @@ impl Repo {
     pub(crate) async fn live_walk_listed(&self, heads: &[ChangesetId]) -> Result<usize> {
         let (owners, roots): (Vec<ChangesetId>, Vec<Hash>) =
             self.heads_and_roots(heads).await?.into_iter().unzip();
-        let nodes = self.walk_first_found(&roots, &owners).await?;
+        let (nodes, _) = self.walk_first_found(&roots, &owners).await?;
         Ok(nodes.values().map(|(f, d)| f.len() + d.len()).sum())
     }
 

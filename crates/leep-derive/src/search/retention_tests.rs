@@ -2117,15 +2117,15 @@ async fn the_live_walk_numbers_keys_as_in_the_walks_order() {
     files.insert("d0/s0/twin_a".into(), file("twins\n"));
     files.insert("d0/s0/twin_b".into(), file("twins\n"));
     let first = commit_files(&w, &[], &files).await;
+    async fn read(w: &Repo, under: ChangesetId, t: Hash) -> Arc<TreeNode> {
+        let mut got = Repo::reading_under(&[under], w.read_trees_shared(&[t]))
+            .await
+            .unwrap();
+        got.pop().unwrap()
+    }
     // A file whose content is the hash of a tree the walk also reaches.
     let lib = {
         let root = w.root_tree(first).await.unwrap();
-        async fn read(w: &Repo, under: ChangesetId, t: Hash) -> Arc<TreeNode> {
-            let mut got = Repo::reading_under(&[under], w.read_trees_shared(&[t]))
-                .await
-                .unwrap();
-            got.pop().unwrap()
-        }
         let top = read(&w, first, root).await;
         let Some(TreeEntry::Dir { tree: d0 }) = top.entries.get("d0").cloned() else {
             panic!("d0 is a directory")
@@ -2136,6 +2136,14 @@ async fn the_live_walk_numbers_keys_as_in_the_walks_order() {
         };
         tree
     };
+    // The lib node's bytes as a blob, stored here: a store whose creates
+    // leave trees out (the lazy-read sweep) does not hold them.
+    let lib_bytes = read(&w, first, lib).await.encode();
+    assert_eq!(Hash::of_object(TreeNode::KIND, &lib_bytes), lib);
+    blobs
+        .put_with_hash(lib, Bytes::from(lib_bytes.clone()))
+        .await
+        .unwrap();
     let base = w
         .create_changeset(Changeset {
             parents: vec![first],
@@ -2147,7 +2155,7 @@ async fn the_live_walk_numbers_keys_as_in_the_walks_order() {
                 leep_core::FileChange::Modify {
                     content: lib,
                     kind: FileKind::Regular,
-                    size: blobs.get(&lib).await.unwrap().unwrap().len() as u64,
+                    size: lib_bytes.len() as u64,
                 },
             )]),
             extra: BTreeMap::new(),
