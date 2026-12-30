@@ -3976,6 +3976,43 @@ mod path_history {
         }
     }
 
+    /// Every row of the kinds a history index derivation stores.
+    async fn all_rows(r: &Repo) -> Vec<(&'static str, Vec<(Hash, Bytes)>)> {
+        let mut out = Vec::new();
+        for kind in [
+            <HistoryTree as derived::DerivedKind>::NAME,
+            derived::HISTORY_NODE_KIND,
+            "root_tree",
+            "generation",
+            "skiplist",
+            "last_merge-v1",
+        ] {
+            out.push((
+                kind,
+                r.meta().list_derived(kind, None, usize::MAX).await.unwrap(),
+            ));
+        }
+        out
+    }
+
+    /// With the read-ahead held to one window by its byte bound, the rows
+    /// are the same, byte for byte, at any number of jobs.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn rows_are_the_same_when_the_read_ahead_is_bounded() {
+        let serial = repo().with_derive_jobs(1);
+        let tip = wide_deep_history(&serial).await;
+        derived::derive::<HistoryTree>(&serial, tip).await.unwrap();
+        let want = all_rows(&serial).await;
+        assert!(want.iter().all(|(_, rows)| !rows.is_empty()), "every kind");
+        derived::wavefront::TEST_WINDOW_BYTES.with(|b| b.set(0));
+        for jobs in [1, 4, 8] {
+            let r = repo().with_derive_jobs(jobs);
+            assert_eq!(wide_deep_history(&r).await, tip);
+            derived::derive::<HistoryTree>(&r, tip).await.unwrap();
+            assert_eq!(all_rows(&r).await, want, "{jobs} jobs");
+        }
+    }
+
     /// A derivation dropped midway (a request that timed out) leaves nothing
     /// staged and rows that a later derivation completes into the serial
     /// ones.
