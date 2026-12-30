@@ -8,7 +8,8 @@
 //! parent precedes its children, which is the order rows must be stored in.
 //! With one job it runs exactly the serial order. Changesets are read and
 //! prepared a window at a time, ahead of the work, and only a bounded
-//! stretch past the oldest unfinished changeset is held in memory.
+//! stretch past the oldest unfinished changeset is held in memory: a number
+//! of windows, and for wide changesets fewer, by what they take decoded.
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, VecDeque};
@@ -17,11 +18,13 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use futures_util::future::BoxFuture;
-use leep_core::{Changeset, ChangesetId, Error, Result};
+use leep_core::heap_size::{btree_nodes, heap};
+use leep_core::{Changeset, ChangesetId, Error, FileChange, RepoPath, Result};
 use tokio::task::JoinSet;
 
 use super::{get_changesets, BATCH, HELD};
 use crate::ancestry::SKIPLIST_READS;
+use crate::cache_cost::HeapSize;
 use crate::Repo;
 
 /// A parent outside the range (already derived, or unreadable).
@@ -33,6 +36,25 @@ pub(crate) const OUTSIDE: u32 = u32::MAX;
 /// takes long (a wide merge), and in a parents-first order the branches
 /// that can run beside each other lie hundreds of positions apart.
 const AHEAD: usize = 8;
+
+/// What the changesets read ahead may take decoded, per window ahead: a
+/// window of changesets of 100 files on 64-byte paths, with two parents, a
+/// 64-byte author and a 1 KiB message (about 5.5 MiB). Changesets up to
+/// that wide read ahead as many windows as [`AHEAD`] allows; wider ones
+/// read fewer, never less than one window past the oldest unfinished
+/// changeset.
+const WINDOW_BYTES: usize = BATCH
+    * (heap(16 + std::mem::size_of::<Changeset>())
+        + heap(2 * std::mem::size_of::<ChangesetId>())
+        + heap(64)
+        + heap(1024)
+        + btree_nodes::<RepoPath, FileChange>(100)
+        + 100 * heap(64));
+
+/// What `cs` keeps alive on the heap while it is held, behind its `Arc`.
+fn held_bytes(cs: &Changeset) -> usize {
+    heap(16 + std::mem::size_of::<Changeset>()) + cs.heap_bytes()
+}
 
 /// A range of changesets in a parents-first order, with the links between
 /// them as positions in that order. About 50 bytes a changeset, so a range
@@ -191,14 +213,46 @@ where
 /// first error stops new work; work already running is waited for (and
 /// discarded) before it is returned.
 pub(crate) async fn run<W: Wave>(repo: &Repo, dag: &Dag, jobs: usize, wave: &mut W) -> Result<()> {
+    run_within(repo, dag, jobs, wave, window_bytes()).await
+}
+
+#[cfg(not(test))]
+fn window_bytes() -> usize {
+    WINDOW_BYTES
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`WINDOW_BYTES`] for the runs a test starts on this thread.
+    pub(crate) static TEST_WINDOW_BYTES: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(WINDOW_BYTES) };
+}
+
+#[cfg(test)]
+fn window_bytes() -> usize {
+    TEST_WINDOW_BYTES.with(|b| b.get())
+}
+
+/// [`run`], holding at most `window_bytes` of changesets per window ahead
+/// once one window past the oldest unfinished changeset is read.
+async fn run_within<W: Wave>(
+    repo: &Repo,
+    dag: &Dag,
+    jobs: usize,
+    wave: &mut W,
+    window_bytes: usize,
+) -> Result<()> {
     let n = dag.len();
     let jobs = jobs.max(1);
     let mut waiting: Vec<u32> = (0..n)
         .map(|i| dag.parents(i).iter().filter(|&&p| p != OUTSIDE).count() as u32)
         .collect();
     let mut finished = vec![false; n];
-    // Changesets read, from position `base` to `loaded`.
+    // Changesets read, from position `base` to `loaded`, with what each
+    // holds and their sum.
     let mut slots: VecDeque<Arc<Changeset>> = VecDeque::new();
+    let mut sizes: VecDeque<usize> = VecDeque::new();
+    let mut held = 0usize;
     let mut base = 0usize;
     let mut loaded = 0usize;
     let mut loading = false;
@@ -208,10 +262,14 @@ pub(crate) async fn run<W: Wave>(repo: &Repo, dag: &Dag, jobs: usize, wave: &mut
     let mut tasks: JoinSet<Event<W::Out>> = JoinSet::new();
     let mut running = 0usize;
     let ahead = AHEAD.max(4 * jobs);
+    let budget = ahead.saturating_mul(window_bytes);
     let mut error: Option<Error> = None;
     loop {
         if error.is_none() {
-            if !loading && loaded < n && loaded < low + ahead * BATCH {
+            // The window in flight is not counted yet, so up to one window
+            // more than `budget` may be held.
+            let room = loaded < low + BATCH || held < budget;
+            if !loading && loaded < n && loaded < low + ahead * BATCH && room {
                 let end = (loaded + BATCH).min(n);
                 let ids = dag.order[loaded..end].to_vec();
                 let repo = repo.clone();
@@ -266,6 +324,9 @@ pub(crate) async fn run<W: Wave>(repo: &Repo, dag: &Dag, jobs: usize, wave: &mut
                         debug_assert_eq!(start, loaded);
                         for (k, cs) in window.into_iter().enumerate() {
                             let i = start + k;
+                            let size = held_bytes(&cs);
+                            held += size;
+                            sizes.push_back(size);
                             slots.push_back(cs);
                             if waiting[i] == 0 {
                                 ready.push(Reverse(i as u32));
@@ -306,6 +367,7 @@ pub(crate) async fn run<W: Wave>(repo: &Repo, dag: &Dag, jobs: usize, wave: &mut
                 }
                 while base < low && !slots.is_empty() {
                     slots.pop_front();
+                    held -= sizes.pop_front().unwrap_or(0);
                     base += 1;
                 }
             }
@@ -350,6 +412,129 @@ mod tests {
         assert_eq!(dag.children(0), &[1, 2]);
         assert_eq!(dag.children(1), &[3, 3]);
         assert!(dag.children(3).is_empty());
+    }
+
+    /// A changeset of `files` files on paths of `len` bytes, with a 1 KiB
+    /// message.
+    fn wide(files: usize, len: usize) -> Changeset {
+        let changes = (0..files)
+            .map(|f| {
+                let p = format!("{f:0len$}");
+                let change = FileChange::Modify {
+                    content: Hash([1; 32]),
+                    kind: leep_core::FileKind::Regular,
+                    size: 1,
+                };
+                (RepoPath::new(&p).unwrap(), change)
+            })
+            .collect();
+        Changeset {
+            parents: vec![id(1)],
+            author: "a".into(),
+            timestamp: 0,
+            message: "m".repeat(1024),
+            changes,
+            extra: Default::default(),
+        }
+    }
+
+    /// Changesets of up to 100 files on paths of up to 64 bytes read ahead
+    /// as far as before the bound; four times as wide, about a quarter.
+    #[test]
+    fn ordinary_widths_fit_a_window_and_wide_ones_do_not() {
+        let per = WINDOW_BYTES / BATCH;
+        assert!(held_bytes(&wide(100, 64)) <= per, "{per}");
+        assert!(held_bytes(&wide(100, 40)) <= per, "{per}");
+        let four = held_bytes(&wide(400, 64));
+        assert!(four > 3 * per && four < 5 * per, "{four} against {per}");
+    }
+
+    /// Records how far reading ran past the oldest unfinished changeset.
+    struct Gauge {
+        pos: Arc<HashMap<ChangesetId, usize>>,
+        state: Arc<std::sync::Mutex<(usize, usize)>>,
+        done: Vec<bool>,
+        low: usize,
+    }
+
+    #[async_trait]
+    impl Wave for Gauge {
+        type Out = ();
+
+        fn preparer(&self) -> Preparer {
+            let (pos, state) = (self.pos.clone(), self.state.clone());
+            Arc::new(move |_, window: Window| {
+                let (pos, state) = (pos.clone(), state.clone());
+                Box::pin(async move {
+                    let end = window.iter().map(|(id, _)| pos[id] + 1).max().unwrap();
+                    let mut s = state.lock().unwrap();
+                    s.1 = s.1.max(end - s.0);
+                })
+            })
+        }
+
+        fn start(
+            &mut self,
+            _: &Dag,
+            _: usize,
+            _: Arc<Changeset>,
+        ) -> Result<BoxFuture<'static, Result<()>>> {
+            Ok(Box::pin(async {
+                tokio::time::sleep(std::time::Duration::from_micros(300)).await;
+                Ok(())
+            }))
+        }
+
+        async fn finish(&mut self, _: &Dag, i: usize, _: ()) -> Result<()> {
+            self.done[i] = true;
+            while self.low < self.done.len() && self.done[self.low] {
+                self.low += 1;
+            }
+            self.state.lock().unwrap().0 = self.low;
+            Ok(())
+        }
+    }
+
+    /// The farthest a run reads past the oldest unfinished changeset of a
+    /// chain of `n`, at `window_bytes`.
+    async fn reach(r: &Repo, chain: &[ChangesetId], window_bytes: usize) -> usize {
+        let parents: HashMap<ChangesetId, Vec<ChangesetId>> = chain
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (*c, chain[..i].last().copied().into_iter().collect()))
+            .collect();
+        let dag = Dag::new(chain.to_vec(), |c| &parents[c]);
+        let mut wave = Gauge {
+            pos: Arc::new(chain.iter().enumerate().map(|(i, c)| (*c, i)).collect()),
+            state: Arc::default(),
+            done: vec![false; chain.len()],
+            low: 0,
+        };
+        run_within(r, &dag, 1, &mut wave, window_bytes)
+            .await
+            .unwrap();
+        let reached = wave.state.lock().unwrap().1;
+        reached
+    }
+
+    /// Past one window ahead, the bytes held decide how far reading runs:
+    /// with no room it stays within two windows of the oldest unfinished
+    /// changeset, and with room for these small changesets it runs as far
+    /// as [`AHEAD`] windows.
+    #[tokio::test]
+    async fn the_bytes_held_bound_how_far_reading_runs() {
+        let r = crate::tests::repo();
+        let mut chain = Vec::new();
+        for n in 0..(AHEAD + 2) * BATCH {
+            let ps: Vec<ChangesetId> = chain.last().copied().into_iter().collect();
+            let name = format!("f{}", n % 7);
+            let body = n.to_string();
+            chain.push(crate::tests::commit(&r, &ps, &[(name.as_str(), Some(&*body))], "c").await);
+        }
+        let tight = reach(&r, &chain, 0).await;
+        assert!(tight <= 2 * BATCH, "{tight}");
+        let roomy = reach(&r, &chain, WINDOW_BYTES).await;
+        assert!(roomy > 4 * BATCH, "{roomy}");
     }
 
     #[test]

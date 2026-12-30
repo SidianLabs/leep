@@ -11,8 +11,8 @@ use crate::dirsync::DirSyncer;
 use crate::groupsync::{GroupSync, Job, Submitted};
 use crate::packput::{self, PackWriteStep, PackWrites};
 use crate::packset::{
-    merge_listing, pack_order, read_order_by, sync_dir, Pack, PackSet, PassCache, Reads,
-    DEFAULT_DECODED_CACHE, PASS_CACHE,
+    merge_listing, pack_order, read_lens_by, read_order_by, sync_dir, Pack, PackSet, PassCache,
+    Reads, DEFAULT_DECODED_CACHE, PASS_CACHE,
 };
 use crate::storage_err;
 use crate::tmpfile::create_exclusive;
@@ -657,6 +657,15 @@ impl BlobStore for FsBlobStore {
         match self.packs.current() {
             Some(v) => read_order_by(hashes, move |h| v.place(h)).await,
             None => Ok((0..hashes.len()).collect()),
+        }
+    }
+
+    /// From the indexes of the packs already scanned; never scans. Loose
+    /// copies are not looked at.
+    async fn read_lens(&self, hashes: &[Hash]) -> Result<Vec<Option<u64>>> {
+        match self.packs.current() {
+            Some(v) => read_lens_by(hashes, move |h| v.locate(h).map(|(_, e)| e.len)).await,
+            None => Ok(vec![None; hashes.len()]),
         }
     }
 

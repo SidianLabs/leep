@@ -1980,9 +1980,24 @@ misses is asked for again with `get_exact` (ADR 0070), which keeps what it
 finds; that is rare (a pack another process published a moment ago). It
 does not touch GC.
 
-The walk reads 64 nodes a call, and the versions of one directory (one
+The walk's reads start at 64 nodes a call in each level and double, over
+narrow nodes, up to 1,024: on the object store a call is one plan of
+ranged fetches, and 64 nodes at a time fetched the frames a level's chains
+share again and again, in many times the requests and bytes. How wide a
+node is shows only once it is read, and a level read in pack order holds
+the versions of one directory side by side, so a read grown over narrow
+nodes could be 1,024 versions of a wide one. The walk therefore asks the
+store for each node's length before it reads: `BlobStore::read_lens`
+gives the length a packed store's index records for the packs it has
+already listed (never a scan or a request; the default and loose objects
+give none, and wrappers pass it on). A batch of reads takes nodes until it
+holds 1,024 of them, 262,144 entries, or 8 MiB of nodes as stored (an
+entry is stored in at least 35 bytes, so fewer entries than that), and a
+read that takes a node of unknown length takes at most 64, as before. As
+for the other walks, a read after wide nodes asks for only as many as
+`BATCH_ENTRIES` entries of that width. The versions of one directory (one
 delta chain in a repacked store) sit far apart in a level found head by
-head, so it asks the store how it reads best first: `BlobStore::read_order`
+head, so the walk asks the store how it reads best first: `BlobStore::read_order`
 gives the positions of a list by pack and offset in the packs a packed
 store already knows (never a scan or a request; the default is the order
 asked, and wrappers pass it on). Each level is read in that order, but what
@@ -2000,10 +2015,13 @@ own, not `object_store`'s `get_ranges`, which merges ranges up to 1 MiB
 apart and would hold the whole span: frames at most 512 KiB apart share a
 read, no read spans more than 8 MiB, gaps included, and the reads go in
 groups spanning at most 8 MiB together, each dropped once its frames are
-copied out. A round so holds its frames and one group, about 16 MiB. An
-object the view does not hold, a pack gone since the view (remembered for
-the rest of the call, so its frames are not asked for again), or a frame a
-later plan needs that was not fetched is read alone, as `get` reads it.
+copied out. A round so holds its frames and one group, about 16 MiB. A
+pack that answers 404 was repacked away since the view: `packs/` is listed
+again and what the call has left is planned on that view, which holds the
+pack that replaced it, up to twice a call. An object the view does not
+hold, a frame a later plan needs that was not fetched, or the objects of a
+pack still gone after the second listing are read alone, as `get` reads
+them, 32 at once.
 
 The object store backend (ADR 0040) reads the same packs from the bucket:
 

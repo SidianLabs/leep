@@ -13,6 +13,7 @@ use leep_core::{
 use super::index::{BLOB_KIND, KEYFRAME_KIND, RETIRED_BLOB_KIND, TREE_KIND};
 use super::retention::{RetentionOptions, RetentionState};
 use super::tests::{assert_closed, commit_files, Files};
+use super::tree_reads::{READ, READ_GROWN};
 use super::trigram::TreeRow;
 use super::SearchQuery;
 use crate::Repo;
@@ -1918,11 +1919,23 @@ async fn walks_that_wait_for_nothing_give_way() {
         .await;
         (out, polls)
     }
-    // At most 64 nodes a read.
-    let reads = dirs / 64;
+    // The live walk's reads grow from 64 nodes to 1,024 over narrow ones:
+    // one read of the root, then 64, 128, ... over the directories.
+    let mut live_reads = 1;
+    let (mut left, mut ask) = (dirs, READ);
+    while left > 0 {
+        left -= ask.min(left);
+        ask = (ask * 2).min(READ_GROWN);
+        live_reads += 1;
+    }
     let (live, n) = polls(r.content_live(None, std::time::Duration::ZERO, 0)).await;
     assert!(live.unwrap().order(&Hash::of_blob(b"7")).is_some());
-    assert!(n > reads, "live walk: {n} polls");
+    assert!(
+        n > live_reads,
+        "live walk: {n} polls for {live_reads} reads"
+    );
+    // Filter expiry's: at most 64 nodes a read.
+    let reads = dirs / READ;
     let mut dead = HashSet::new();
     for d in 0..dirs {
         let entry = TreeEntry::Dir {

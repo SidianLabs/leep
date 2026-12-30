@@ -519,6 +519,16 @@ pub trait BlobStore: Send + Sync + 'static {
         Ok((0..hashes.len()).collect())
     }
 
+    /// The length of each of `hashes` once read, where this store knows it
+    /// without reading: a packed store from the indexes of the packs it has
+    /// listed. `None` where it does not, and for absent hashes. Only a hint
+    /// for a caller that bounds what it holds before it reads, never a
+    /// request of its own; one answer per hash. The default knows none; a
+    /// wrapper passes it on.
+    async fn read_lens(&self, hashes: &[Hash]) -> Result<Vec<Option<u64>>> {
+        Ok(vec![None; hashes.len()])
+    }
+
     async fn contains(&self, hash: &Hash) -> Result<bool> {
         Ok(self.get(hash).await?.is_some())
     }

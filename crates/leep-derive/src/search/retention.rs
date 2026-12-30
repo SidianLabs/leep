@@ -68,7 +68,7 @@ use super::filter_expiry::{self, Held};
 use super::index::{
     keyframe_cache_key, Counters, BLOB_KIND, KEYFRAME_KIND, RETIRED_BLOB_KIND, TREE_KIND,
 };
-use super::tree_reads::{TreeReads, BATCH, BATCH_ENTRIES};
+use super::tree_reads::TreeReads;
 use super::trigram::{BlobRow, TreeRow};
 use crate::gc_lease::{self, GcLease};
 use crate::Repo;
@@ -803,7 +803,17 @@ impl Repo {
             // holding each: far fewer than files.
             let mut first_dirs: HashMap<Hash, u64> = HashMap::new();
             let mut new_files = NewFiles::Listed(Vec::new());
-            let mut reads = TreeReads::new(&read_order);
+            let mut lens = self.blobs().read_lens(&read_order).await?;
+            if lens.len() != read_order.len() {
+                // Only a hint: without it, reads stay at 64 nodes.
+                tracing::warn!(
+                    asked = read_order.len(),
+                    answered = lens.len(),
+                    "the blob store's lengths are not one for every node; reading as if unknown"
+                );
+                lens = vec![None; read_order.len()];
+            }
+            let mut reads = TreeReads::growing(&read_order, &lens);
             while let Some((chunk, read)) = self.read_batch(&mut reads, &queued, owners).await? {
                 for (tree, node) in chunk.iter().zip(read) {
                     let r = rank[tree];
@@ -974,8 +984,12 @@ impl Repo {
     }
 
     /// The next nodes of `reads` and which they are, in order, read until
-    /// they are [`BATCH`] or hold [`BATCH_ENTRIES`] entries: never more than
-    /// that and one read of [`TreeReads`]. `None` at the end.
+    /// they are [`BATCH`](super::tree_reads::BATCH) or hold
+    /// [`BATCH_ENTRIES`](super::tree_reads::BATCH_ENTRIES) entries or, where
+    /// the store knew their lengths,
+    /// [`BATCH_BYTES`](super::tree_reads::BATCH_BYTES): never more than
+    /// `BATCH` nodes, nor more than the entries or bytes and one read of
+    /// [`TreeReads`]. `None` at the end.
     pub(super) async fn read_batch<'a>(
         &self,
         reads: &mut TreeReads<'a>,
@@ -983,9 +997,9 @@ impl Repo {
         owners: &[ChangesetId],
     ) -> Result<Option<(&'a [Hash], Vec<Arc<TreeNode>>)>> {
         let from = reads.rest();
-        let (mut nodes, mut entries) = (Vec::new(), 0);
-        while nodes.len() < BATCH && entries < BATCH_ENTRIES {
-            let Some(trees) = reads.ask() else { break };
+        let (mut nodes, mut entries, mut bytes) = (Vec::new(), 0, 0);
+        while let Some(trees) = reads.ask_in(nodes.len(), entries, bytes) {
+            bytes += reads.last_bytes();
             let read = self.read_owned(trees, owner, owners).await?;
             entries += reads.found(&read);
             nodes.extend(read);
