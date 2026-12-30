@@ -301,6 +301,47 @@ impl FsBlobStore {
         self.packs
             .insert_published(Pack::from_parts(p.id, p.index, file))
     }
+
+    /// `get_many`'s read: split over up to [`READ_TASKS`] blocking tasks,
+    /// each of which first asks the kernel for every pack frame its blobs
+    /// need (see [`PackSet::prefetch`]). With `keep` false the decoded cache
+    /// is read but not changed (`get_many_passing`).
+    async fn read_many(&self, hashes: &[Hash], keep: bool) -> Result<Vec<Option<Bytes>>> {
+        let per_task = hashes.len().div_ceil(READ_TASKS).max(MIN_PER_READ_TASK);
+        let mut tasks = Vec::new();
+        for chunk in hashes.chunks(per_task) {
+            let jobs: Vec<(Hash, PathBuf)> = chunk.iter().map(|h| (*h, self.path_for(h))).collect();
+            let packs = self.packs.clone();
+            tasks.push(tokio::task::spawn_blocking(move || {
+                let mut out: Vec<Option<Bytes>> = Vec::with_capacity(jobs.len());
+                let mut packed = Vec::new();
+                for (i, (hash, path)) in jobs.iter().enumerate() {
+                    match std::fs::read(path) {
+                        Ok(v) => out.push(Some(v.into())),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            out.push(None);
+                            packed.push((i, *hash));
+                        }
+                        Err(e) => return Err(storage_err(e)),
+                    }
+                }
+                let wanted: Vec<Hash> = packed.iter().map(|(_, h)| *h).collect();
+                packs.prefetch(&wanted, keep)?;
+                for (i, hash) in packed {
+                    out[i] = packs.get_with(&hash, keep)?;
+                }
+                Ok(out)
+            }));
+        }
+        let mut out = Vec::with_capacity(hashes.len());
+        for t in tasks {
+            out.extend(
+                t.await
+                    .map_err(|e| Error::Storage(format!("pack task failed: {e}")))??,
+            );
+        }
+        Ok(out)
+    }
 }
 
 /// Refresh the mtime of an existing blob so garbage collection's grace window
@@ -566,40 +607,12 @@ impl BlobStore for FsBlobStore {
             }
             return Ok(out);
         }
-        let per_task = hashes.len().div_ceil(READ_TASKS).max(MIN_PER_READ_TASK);
-        let mut tasks = Vec::new();
-        for chunk in hashes.chunks(per_task) {
-            let jobs: Vec<(Hash, PathBuf)> = chunk.iter().map(|h| (*h, self.path_for(h))).collect();
-            let packs = self.packs.clone();
-            tasks.push(tokio::task::spawn_blocking(move || {
-                let mut out: Vec<Option<Bytes>> = Vec::with_capacity(jobs.len());
-                let mut packed = Vec::new();
-                for (i, (hash, path)) in jobs.iter().enumerate() {
-                    match std::fs::read(path) {
-                        Ok(v) => out.push(Some(v.into())),
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                            out.push(None);
-                            packed.push((i, *hash));
-                        }
-                        Err(e) => return Err(storage_err(e)),
-                    }
-                }
-                let wanted: Vec<Hash> = packed.iter().map(|(_, h)| *h).collect();
-                packs.prefetch(&wanted)?;
-                for (i, hash) in packed {
-                    out[i] = packs.get(&hash)?;
-                }
-                Ok(out)
-            }));
-        }
-        let mut out = Vec::with_capacity(hashes.len());
-        for t in tasks {
-            out.extend(
-                t.await
-                    .map_err(|e| Error::Storage(format!("pack task failed: {e}")))??,
-            );
-        }
-        Ok(out)
+        self.read_many(hashes, true).await
+    }
+
+    /// As `get_many`, through the decoded cache without changing it.
+    async fn get_many_passing(&self, hashes: &[Hash]) -> Result<Vec<Option<Bytes>>> {
+        self.read_many(hashes, false).await
     }
 
     async fn warm(&self) -> Result<()> {

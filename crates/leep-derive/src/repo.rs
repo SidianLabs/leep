@@ -209,6 +209,11 @@ pub struct Repo {
     /// off for walks over many revisions (search row retention, ADR 0102)
     /// that would evict what queries use.
     pub(crate) cache_nodes: bool,
+    /// Stored tree nodes are read with
+    /// [`BlobStore::get_many_passing`](leep_core::BlobStore::get_many_passing):
+    /// the blob store's caches answer but keep nothing new
+    /// ([`Repo::passing_caches`]).
+    pass_caches: bool,
     /// Blames running detached, by changeset and path, shared by clones
     /// (ADR 0078).
     pub(crate) blame_flights: Arc<crate::blame_flight::BlameFlights>,
@@ -988,6 +993,7 @@ impl Repo {
             retired_blob_rows: Arc::default(),
             filter_expiries: Arc::default(),
             cache_nodes: true,
+            pass_caches: false,
             blame_flights: Arc::default(),
             blame_checkpoint_every: crate::blame::CHECKPOINT_EVERY,
             blame_replay: Default::default(),
@@ -2316,6 +2322,17 @@ impl Repo {
         r
     }
 
+    /// [`Repo::without_node_caching`], whose stored node reads also leave
+    /// the blob store's caches (the blob cache, the pack reader's decoded
+    /// objects) as they were: for a walk over every tree of a window of
+    /// history, which would otherwise fill them with nodes nothing reads
+    /// again and push out what lands and reads use.
+    pub fn passing_caches(&self) -> Repo {
+        let mut r = self.without_node_caching();
+        r.pass_caches = true;
+        r
+    }
+
     /// [`Repo::read_tree`] of each of `trees`, in order, with one
     /// [`BlobStore::get_many`](leep_core::BlobStore::get_many) for the
     /// distinct ones: a walk that knows a whole level of a tree reads it with
@@ -2394,7 +2411,11 @@ impl Repo {
             Vec::new()
         } else {
             self.forget_before_tree_read();
-            self.blobs.get_many(&distinct).await?
+            if self.pass_caches {
+                self.blobs.get_many_passing(&distinct).await?
+            } else {
+                self.blobs.get_many(&distinct).await?
+            }
         };
         if found.len() != distinct.len() {
             return Err(Error::Storage(format!(

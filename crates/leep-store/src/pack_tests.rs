@@ -399,6 +399,50 @@ async fn a_corrupt_pack_entry_is_a_storage_error_not_wrong_bytes() {
     ));
 }
 
+/// A walk's reads of packed objects (`get_many_passing`) leave the decoded
+/// cache as it was, and still start from what it holds: a delta whose base
+/// is cached decodes without reading the frames below it.
+#[tokio::test]
+async fn passing_reads_use_the_decoded_cache_and_leave_it_as_it_was() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = FsBlobStore::new(dir.path());
+    let vs = versions(6);
+    let mut hashes = Vec::new();
+    for v in &vs {
+        hashes.push(store.put(v.clone()).await.unwrap());
+    }
+    repack(&store, chain_hints(&hashes)).await;
+    let s = FsBlobStore::new(dir.path());
+    assert_eq!(s.get(&hashes[2]).await.unwrap(), Some(vs[2].clone()));
+    let held = s.packs.decoded_held();
+    assert!(held.0 >= 1, "{held:?}");
+    let got = s.get_many_passing(&hashes).await.unwrap();
+    assert_eq!(got, vs.iter().cloned().map(Some).collect::<Vec<_>>());
+    assert_eq!(s.packs.decoded_held(), held, "nothing new is kept");
+    // Damage the first version, the base of every other: what is cached
+    // still answers, and so does a delta on top of it, but a store with
+    // nothing cached cannot read it.
+    let idx = index_of(dir.path());
+    assert!(
+        idx.find(&hashes[3]).unwrap().base.is_some(),
+        "a delta chain"
+    );
+    let id = &pack_ids(dir.path())[0];
+    let path = dir.path().join("packs").join(format!("{id}.pack"));
+    let mut bytes = std::fs::read(&path).unwrap();
+    let e = idx.find(&hashes[0]).unwrap();
+    bytes[(e.offset + e.stored_len - 2) as usize] ^= 0x40;
+    std::fs::write(&path, &bytes).unwrap();
+    let got = s.get_many_passing(&[hashes[2], hashes[3]]).await.unwrap();
+    assert_eq!(got, vec![Some(vs[2].clone()), Some(vs[3].clone())]);
+    assert_eq!(s.packs.decoded_held(), held);
+    let fresh = FsBlobStore::with_decoded_cache(dir.path(), 0);
+    assert!(matches!(
+        fresh.get_many_passing(&[hashes[3], hashes[4]]).await,
+        Err(Error::Storage(_))
+    ));
+}
+
 /// A pack written by hand from the layout in docs/FORMATS.md: a raw-block
 /// zstd frame and a delta frame against it, with an index in each layout.
 /// Readers must keep reading both.

@@ -1940,3 +1940,81 @@ async fn walks_that_wait_for_nothing_give_way() {
     assert_eq!(kids.unwrap().len(), dirs);
     assert!(n > reads, "dead filters: {n} polls");
 }
+
+/// Counts which read the tree walks use.
+struct ReadKinds {
+    inner: MemoryBlobStore,
+    many: std::sync::atomic::AtomicUsize,
+    passing: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl BlobStore for ReadKinds {
+    async fn put_with_hash(&self, hash: Hash, data: Bytes) -> leep_core::Result<()> {
+        self.inner.put_with_hash(hash, data).await
+    }
+    async fn get(&self, hash: &Hash) -> leep_core::Result<Option<Bytes>> {
+        self.inner.get(hash).await
+    }
+    async fn get_many(&self, hashes: &[Hash]) -> leep_core::Result<Vec<Option<Bytes>>> {
+        self.many
+            .fetch_add(hashes.len(), std::sync::atomic::Ordering::Relaxed);
+        self.inner.get_many(hashes).await
+    }
+    async fn get_many_passing(&self, hashes: &[Hash]) -> leep_core::Result<Vec<Option<Bytes>>> {
+        self.passing
+            .fetch_add(hashes.len(), std::sync::atomic::Ordering::Relaxed);
+        self.inner.get_many(hashes).await
+    }
+    async fn list_page(
+        &self,
+        after: Option<Hash>,
+        limit: usize,
+    ) -> leep_core::Result<Vec<leep_core::BlobMeta>> {
+        self.inner.list_page(after, limit).await
+    }
+    async fn delete(&self, hash: &Hash) -> leep_core::Result<()> {
+        self.inner.delete(hash).await
+    }
+}
+
+/// The content liveness walk of the derived segments pass reads stored
+/// tree nodes with `get_many_passing`, so the blob store's caches keep none
+/// of them; other tree reads still use `get_many`.
+#[tokio::test]
+async fn the_live_walk_reads_past_the_blob_caches() {
+    let blobs = Arc::new(ReadKinds {
+        inner: MemoryBlobStore::new(),
+        many: Default::default(),
+        passing: Default::default(),
+    });
+    let meta = Arc::new(MemoryMetaStore::new());
+    let w = Repo::new(blobs.clone(), meta.clone());
+    let files: Files = (0..200)
+        .map(|d| (format!("d{d}/f"), file(&d.to_string())))
+        .collect();
+    let head = commit_files(&w, &[], &files).await;
+    w.meta().cas_ref("main", None, Some(head)).await.unwrap();
+    // A fresh handle: nothing held in memory, every node read from the store.
+    let r = Repo::new(blobs.clone(), meta);
+    let count = |c: &std::sync::atomic::AtomicUsize| c.load(std::sync::atomic::Ordering::Relaxed);
+    let (many, passing) = (count(&blobs.many), count(&blobs.passing));
+    let live = r
+        .content_live(None, std::time::Duration::ZERO, 0)
+        .await
+        .unwrap();
+    assert!(live.order(&Hash::of_blob(b"7")).is_some());
+    assert_eq!(count(&blobs.many), many, "no tree read the caches keep");
+    assert!(
+        count(&blobs.passing) > passing + 200,
+        "{} nodes read passing",
+        count(&blobs.passing) - passing
+    );
+    // An ordinary read of the same tree, by a fresh handle, still uses
+    // `get_many`.
+    let root = r.root_tree(head).await.unwrap();
+    let fresh = Repo::new(blobs.clone(), r.meta().clone());
+    let many = count(&blobs.many);
+    fresh.read_trees_shared(&[root]).await.unwrap();
+    assert!(count(&blobs.many) > many);
+}

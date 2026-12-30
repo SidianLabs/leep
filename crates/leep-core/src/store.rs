@@ -498,6 +498,16 @@ pub trait BlobStore: Send + Sync + 'static {
         Ok(out)
     }
 
+    /// [`get_many`](Self::get_many) for a walk over much of the store, such
+    /// as the content liveness walk of the derived segments pass (ADR 0106):
+    /// the same answers, but the store's caches answer from what they hold
+    /// and keep nothing new, so one walk does not push out what lands and
+    /// reads use. The default is `get_many`; a store or wrapper with a cache
+    /// of its own, or in front of one, overrides it.
+    async fn get_many_passing(&self, hashes: &[Hash]) -> Result<Vec<Option<Bytes>>> {
+        self.get_many(hashes).await
+    }
+
     async fn contains(&self, hash: &Hash) -> Result<bool> {
         Ok(self.get(hash).await?.is_some())
     }

@@ -215,6 +215,25 @@ impl BlobStore for ObjectBlobStore {
         }
     }
 
+    /// [`get`](Self::get) a few at a time, as the default `get_many`, with
+    /// packed objects read through the decoded cache without changing it.
+    async fn get_many_passing(&self, hashes: &[Hash]) -> Result<Vec<Option<Bytes>>> {
+        let mut out = Vec::with_capacity(hashes.len());
+        for chunk in hashes.chunks(leep_core::store::GET_IN_FLIGHT) {
+            let asks = chunk.iter().map(|h| async move {
+                match self.store.get(&Self::key(h)).await {
+                    Ok(r) => Ok(Some(r.bytes().await.map_err(storage_err)?)),
+                    Err(object_store::Error::NotFound { .. }) => {
+                        self.packs.get_with(h, false).await
+                    }
+                    Err(e) => Err(storage_err(e)),
+                }
+            });
+            out.extend(futures::future::try_join_all(asks).await?);
+        }
+        Ok(out)
+    }
+
     /// [`get_stored`](Self::get_stored), whose packed lookup lists
     /// `packs/` once more after a miss the stamp confirmed (ADR 0070).
     async fn get_exact(&self, hash: &Hash) -> Result<Option<Bytes>> {

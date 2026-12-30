@@ -1955,6 +1955,14 @@ cache serves its hits and forwards the misses in one call, and other stores
 run 32 `get`s at a time. `list_files` and `diff` walk the tree breadth first
 and read each level (up to 1,024 nodes) with one `get_many`, so a cold walk
 waits on the store about once per level rather than once per directory.
+`BlobStore::get_many_passing` answers the same but keeps nothing new: the
+blob cache serves its hits without counting them as uses and does not keep
+its misses, and the pack readers decode through their cache of decoded
+objects without adding to it or reordering it. Only the derived segments
+pass's content liveness walk uses it (`Repo::passing_caches`): it reads
+every tree node of a 14-day window of heads, which would otherwise fill the
+blob cache with nodes nothing reads again and push out what lands and reads
+use. It does not touch GC.
 
 The object store backend (ADR 0040) reads the same packs from the bucket:
 

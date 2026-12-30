@@ -749,9 +749,15 @@ impl PackSet {
     /// Bytes of a packed object, `None` if no live packed copy exists in
     /// the view a miss gets ([`view_after_miss`](Self::view_after_miss)).
     pub fn get(&self, hash: &Hash) -> Result<Option<Bytes>> {
+        self.get_with(hash, true)
+    }
+
+    /// [`get`](Self::get); with `keep` false the decoded cache keeps
+    /// nothing new and its order stays as it was.
+    pub fn get_with(&self, hash: &Hash, keep: bool) -> Result<Option<Bytes>> {
         let v = self.view()?;
         if let Some((p, e)) = v.locate(hash) {
-            return self.decode(p, &e).map(Some);
+            return self.decode_with(p, &e, keep).map(Some);
         }
         let started = Instant::now();
         let v = self.view_after_miss()?;
@@ -763,7 +769,7 @@ impl PackSet {
             v.scanned,
         );
         match found {
-            Some((p, e)) => self.decode(p, &e).map(Some),
+            Some((p, e)) => self.decode_with(p, &e, keep).map(Some),
             None => Ok(None),
         }
     }
@@ -813,7 +819,10 @@ impl PackSet {
     /// [`Pack::prefetch`]); a later [`get`](Self::get) of each finds its
     /// frames in the page cache or on their way. Hashes not packed are
     /// skipped.
-    pub fn prefetch(&self, hashes: &[Hash]) -> Result<()> {
+    ///
+    /// With `keep` false it plans as a passing [`get_with`](Self::get_with)
+    /// does, leaving the decoded cache's order as it was.
+    pub fn prefetch(&self, hashes: &[Hash], keep: bool) -> Result<()> {
         if hashes.is_empty() {
             return Ok(());
         }
@@ -821,7 +830,7 @@ impl PackSet {
         for h in hashes {
             if let Some((p, e)) = v.locate(h) {
                 // A chain that does not plan fails its own read instead.
-                if let Ok(chain) = self.decoded.plan(&p.id, &p.index, &e) {
+                if let Ok(chain) = self.decoded.plan(&p.id, &p.index, &e, keep) {
                     p.prefetch(&chain.entries);
                 }
             }
@@ -829,14 +838,27 @@ impl PackSet {
         Ok(())
     }
 
+    /// Objects and bytes the decoded cache holds.
+    #[cfg(test)]
+    pub(crate) fn decoded_held(&self) -> (usize, usize) {
+        let lru = self.decoded.lru.lock().unwrap();
+        (lru.len(), lru.bytes())
+    }
+
     /// Decode an entry and check it against its hash.
     pub fn decode(&self, pack: &Pack, entry: &IdxEntry) -> Result<Bytes> {
-        let chain = self.decoded.plan(&pack.id, &pack.index, entry)?;
+        self.decode_with(pack, entry, true)
+    }
+
+    /// [`decode`](Self::decode); with `keep` false through the decoded
+    /// cache without changing it.
+    pub fn decode_with(&self, pack: &Pack, entry: &IdxEntry, keep: bool) -> Result<Bytes> {
+        let chain = self.decoded.plan(&pack.id, &pack.index, entry, keep)?;
         if chain.entries.len() > 1 {
             pack.prefetch(&chain.entries);
         }
         self.decoded
-            .finish(&pack.id, entry, chain, |e| pack.frame(e))
+            .finish(&pack.id, entry, chain, |e| pack.frame(e), keep)
     }
 
     /// Hide packed copies of `hash` in every pack that has one now, and
@@ -909,11 +931,29 @@ impl DecodedCache {
     /// Follow `entry`'s chain iteratively down to a whole entry or a cached
     /// object. Separate from [`finish`](Self::finish) so a remote reader can
     /// fetch every frame of the chain in one batch.
-    pub fn plan(&self, pack_id: &str, index: &PackIndex, entry: &IdxEntry) -> Result<Chain> {
+    ///
+    /// With `keep` false a cached object it stops at is not counted as a
+    /// use (a passing read, see
+    /// [`BlobStore::get_many_passing`](leep_core::BlobStore::get_many_passing)).
+    pub fn plan(
+        &self,
+        pack_id: &str,
+        index: &PackIndex,
+        entry: &IdxEntry,
+        keep: bool,
+    ) -> Result<Chain> {
         let mut entries = vec![*entry];
         loop {
             let cur = *entries.last().unwrap();
-            if let Some(b) = self.lru.lock().unwrap().get(&cur.hash) {
+            let held = {
+                let mut lru = self.lru.lock().unwrap();
+                if keep {
+                    lru.get(&cur.hash)
+                } else {
+                    lru.peek(&cur.hash)
+                }
+            };
+            if let Some(b) = held {
                 entries.pop();
                 return Ok(Chain {
                     entries,
@@ -937,12 +977,14 @@ impl DecodedCache {
     /// Decode a planned chain back up, given each entry's frame. Every decoded
     /// object is checked against its hash, so damage is an error and never
     /// wrong bytes.
+    /// With `keep` false nothing decoded is cached.
     pub fn finish<F, B>(
         &self,
         pack_id: &str,
         entry: &IdxEntry,
         chain: Chain,
         mut frame: F,
+        keep: bool,
     ) -> Result<Bytes>
     where
         F: FnMut(&IdxEntry) -> Result<B>,
@@ -961,6 +1003,10 @@ impl DecodedCache {
             match pack::object_kind(&e.hash, &data, tree_first) {
                 Some(tree) => tree_first = tree,
                 None => return Err(bad(format!("{} decodes to other bytes", e.hash))),
+            }
+            if !keep {
+                bytes = Some(Bytes::from(data));
+                continue;
             }
             // Decoded into a vector of its own, so cached without a copy.
             let owned = Owned::from_vec(data);

@@ -684,6 +684,12 @@ impl RemotePackSet {
     /// Bytes of a packed object, `None` if no live packed copy exists in
     /// the view a miss gets ([`view_after_miss`](Self::view_after_miss)).
     pub async fn get(&self, hash: &Hash) -> Result<Option<Bytes>> {
+        self.get_with(hash, true).await
+    }
+
+    /// [`get`](Self::get); with `keep` false the decoded cache keeps
+    /// nothing new and its order stays as it was.
+    pub async fn get_with(&self, hash: &Hash, keep: bool) -> Result<Option<Bytes>> {
         let mut view = self.view().await?;
         if view.locate(hash).is_none() {
             let started = Instant::now();
@@ -691,7 +697,7 @@ impl RemotePackSet {
             let found = view.locate(hash).is_some() as usize;
             record_miss(started, found, 1 - found, view.packs_started);
         }
-        self.read_located(view, hash).await
+        self.read_located(view, hash, keep).await
     }
 
     /// [`get`](Self::get), with a `None` that is exact: after a miss of the
@@ -710,19 +716,24 @@ impl RemotePackSet {
             let found = view.locate(hash).is_some() as usize;
             record_miss(started, found, 1 - found, view.packs_started);
         }
-        self.read_located(view, hash).await
+        self.read_located(view, hash, true).await
     }
 
     /// Read `hash` from the pack `view` locates it in, listing again if
     /// that pack was deleted.
-    async fn read_located(&self, mut view: Arc<View>, hash: &Hash) -> Result<Option<Bytes>> {
+    async fn read_located(
+        &self,
+        mut view: Arc<View>,
+        hash: &Hash,
+        keep: bool,
+    ) -> Result<Option<Bytes>> {
         // A pack deleted after its fence (this view predates the repack that
         // replaced it) answers 404; the refresh finds the replacement.
         for _ in 0..3 {
             let Some((p, e)) = view.locate(hash) else {
                 return Ok(None);
             };
-            if let Some(b) = self.decode(p, &e).await? {
+            if let Some(b) = self.decode_with(p, &e, keep).await? {
                 return Ok(Some(b));
             }
             view = self.refresh().await?;
@@ -766,7 +777,18 @@ impl RemotePackSet {
     /// Decode an entry with one batched ranged read of its chain's frames.
     /// `None` if the pack is gone.
     pub async fn decode(&self, p: &RemotePack, e: &IdxEntry) -> Result<Option<Bytes>> {
-        let chain = self.decoded.plan(&p.id, &p.index, e)?;
+        self.decode_with(p, e, true).await
+    }
+
+    /// [`decode`](Self::decode); with `keep` false through the decoded
+    /// cache without changing it.
+    pub async fn decode_with(
+        &self,
+        p: &RemotePack,
+        e: &IdxEntry,
+        keep: bool,
+    ) -> Result<Option<Bytes>> {
+        let chain = self.decoded.plan(&p.id, &p.index, e, keep)?;
         let ranges: Vec<_> = chain
             .entries
             .iter()
@@ -786,15 +808,19 @@ impl RemotePackSet {
         let mut by_offset: HashMap<u64, Bytes> =
             chain.entries.iter().map(|e| e.offset).zip(frames).collect();
         self.decoded
-            .finish(&p.id, e, chain, |entry| {
-                match by_offset.remove(&entry.offset) {
+            .finish(
+                &p.id,
+                e,
+                chain,
+                |entry| match by_offset.remove(&entry.offset) {
                     Some(f) if f.len() as u64 == entry.stored_len => Ok(f),
                     _ => Err(Error::Storage(format!(
                         "short read of pack {} at {}",
                         p.id, entry.offset
                     ))),
-                }
-            })
+                },
+                keep,
+            )
             .map(Some)
     }
 

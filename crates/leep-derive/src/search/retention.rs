@@ -576,14 +576,14 @@ impl Repo {
     /// with `keep` (retention on) every head the ref log names since `keep`
     /// (and `skew`) before `now`, newest first, as a retention pass finds
     /// them. Trees are read a level at a time, without filling the shared
-    /// node cache, each distinct node once.
+    /// node cache or the blob store's caches, each distinct node once.
     pub(crate) async fn content_live(
         &self,
         keep: Option<Duration>,
         skew: Duration,
         now: i64,
     ) -> Result<ContentLive> {
-        let walker = self.without_node_caching();
+        let walker = self.passing_caches();
         let seq = self.newest_seq().await?;
         let refs = self.meta().list_refs().await?;
         let mut heads: Vec<ChangesetId> = refs.values().copied().collect();

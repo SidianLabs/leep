@@ -3257,6 +3257,12 @@ pub async fn check_blob_store_contract(store: &dyn BlobStore) {
         "get_many answers in order"
     );
     assert!(store.get_many(&[]).await.unwrap().is_empty());
+    assert_eq!(
+        store.get_many_passing(&asked).await.unwrap(),
+        got,
+        "get_many_passing answers as get_many"
+    );
+    assert!(store.get_many_passing(&[]).await.unwrap().is_empty());
     store.flush(&[]).await.unwrap();
     store.flush(&[h, other]).await.unwrap();
     store.flush_blobs(&[]).await.unwrap();
