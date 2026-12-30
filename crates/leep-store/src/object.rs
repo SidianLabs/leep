@@ -15,7 +15,7 @@ use crate::objpacks::{
     bump_gen, idx_key, pack_key, RemotePack, RemotePackSet, DEFAULT_REFRESH_INTERVAL,
 };
 use crate::packput::{self, PackWriteStep, PackWrites};
-use crate::packset::{read_order_by, PassCache, Reads, DEFAULT_DECODED_CACHE, PASS_CACHE};
+use crate::packset::{read_order_by, PassCache, DEFAULT_DECODED_CACHE, PASS_CACHE};
 use crate::storage_err;
 
 /// Settings for an S3-compatible bucket. Credentials come from the standard
@@ -215,25 +215,32 @@ impl BlobStore for ObjectBlobStore {
         }
     }
 
-    /// [`get`](Self::get) a few at a time, as the default `get_many`, with
-    /// packed objects read through the decoded cache without changing it.
-    /// The call's own [`PassCache`] holds the bases its chains share, so
-    /// a base is fetched and decoded about once per call.
+    /// Loose copies a few at a time, as the default `get_many`; then the
+    /// rest from the packs together
+    /// ([`RemotePackSet::get_many_passing`](crate::objpacks::RemotePackSet::get_many_passing)),
+    /// through the decoded cache without changing it, with a cache of the
+    /// call's own for the bases its chains share.
     async fn get_many_passing(&self, hashes: &[Hash]) -> Result<Vec<Option<Bytes>>> {
-        let own = PassCache::new(PASS_CACHE);
-        let own = &own;
         let mut out = Vec::with_capacity(hashes.len());
         for chunk in hashes.chunks(leep_core::store::GET_IN_FLIGHT) {
             let asks = chunk.iter().map(|h| async move {
                 match self.store.get(&Self::key(h)).await {
                     Ok(r) => Ok(Some(r.bytes().await.map_err(storage_err)?)),
-                    Err(object_store::Error::NotFound { .. }) => {
-                        self.packs.get_with(h, Reads::Pass(own)).await
-                    }
+                    Err(object_store::Error::NotFound { .. }) => Ok(None),
                     Err(e) => Err(storage_err(e)),
                 }
             });
             out.extend(futures::future::try_join_all(asks).await?);
+        }
+        let missed: Vec<usize> = (0..hashes.len()).filter(|&i| out[i].is_none()).collect();
+        if missed.is_empty() {
+            return Ok(out);
+        }
+        let asked: Vec<Hash> = missed.iter().map(|&i| hashes[i]).collect();
+        let own = PassCache::new(PASS_CACHE);
+        let packed = self.packs.get_many_passing(&asked, &own).await?;
+        for (i, b) in missed.into_iter().zip(packed) {
+            out[i] = b;
         }
         Ok(out)
     }

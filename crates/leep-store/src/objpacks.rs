@@ -11,7 +11,7 @@
 //! included, still runs on a miss at most once per refresh interval (ADR
 //! 0040).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
@@ -24,11 +24,28 @@ use object_store::{ObjectStore, ObjectStoreExt, PutMode, PutPayload, UpdateVersi
 
 use crate::pack::{self, IdxEntry, PackIndex};
 use crate::packset::{
-    hidden, merge_listing, order_packs, publish_view, record_miss, DecodedCache, PackLike, Reads,
-    ScanReason, Tombstones,
+    hidden, merge_listing, order_packs, publish_view, record_miss, DecodedCache, PackLike,
+    PassCache, Reads, ScanReason, Tombstones,
 };
 use crate::retire::{encode_retired, parse_retired, Retired};
 use crate::storage_err;
+
+/// Bytes of pack frames one passing read
+/// ([`RemotePackSet::get_many_passing`]) holds at once: 64 chains of up to
+/// 64 frames of wide nodes would be far more, so past it the rest go in
+/// further rounds.
+pub(crate) const PASS_FRAMES: usize = 8 << 20;
+
+#[cfg(test)]
+pub(crate) type AfterFetch = Box<dyn FnOnce(&DecodedCache)>;
+
+#[cfg(test)]
+thread_local! {
+    /// Run once between a passing read's fetch and its decoding (tests on
+    /// one thread).
+    pub(crate) static AFTER_FETCH: std::cell::RefCell<Option<AfterFetch>> =
+        std::cell::RefCell::new(None);
+}
 
 pub(crate) const PACKS_PREFIX: &str = "packs";
 pub(crate) const TOMBSTONES_PREFIX: &str = "packs/tombstones";
@@ -712,6 +729,112 @@ impl RemotePackSet {
             record_miss(started, found, 1 - found, view.packs_started);
         }
         self.read_located(view, hash, reads).await
+    }
+
+    /// [`get_with`](Self::get_with) of each of `hashes`, passing, read
+    /// together: the frames of every chain a round of them needs are
+    /// fetched at once, one batched ranged read per pack, and the objects
+    /// then decoded one after another, so a base an earlier object decoded
+    /// (in `own`) is neither fetched nor decoded again. A round holds at
+    /// most [`PASS_FRAMES`] bytes of frames (and at least one object's).
+    /// What the batch cannot answer is read alone, as `get_with` reads it:
+    /// an object the view does not hold, a pack gone since the view
+    /// (refreshed), or a frame a plan needs that was not fetched.
+    pub(crate) async fn get_many_passing(
+        &self,
+        hashes: &[Hash],
+        own: &PassCache,
+    ) -> Result<Vec<Option<Bytes>>> {
+        self.get_many_passing_within(hashes, own, PASS_FRAMES).await
+    }
+
+    /// [`get_many_passing`](Self::get_many_passing), holding at most
+    /// `limit` bytes of frames a round.
+    pub(crate) async fn get_many_passing_within(
+        &self,
+        hashes: &[Hash],
+        own: &PassCache,
+        limit: usize,
+    ) -> Result<Vec<Option<Bytes>>> {
+        let mut out = vec![None; hashes.len()];
+        let view = self.view().await?;
+        // Not in this view: looked for alone, as `get` looks (rare: absent,
+        // or in a pack published since).
+        for (i, h) in hashes.iter().enumerate() {
+            if view.locate(h).is_none() {
+                out[i] = self.get_with(h, Reads::Pass(own)).await?;
+            }
+        }
+        let mut todo: Vec<(usize, usize, &Arc<RemotePack>, IdxEntry)> = hashes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, h)| {
+                let (at, _) = view.place(h)?;
+                let (p, e) = view.locate(h)?;
+                Some((at, i, p, e))
+            })
+            .collect();
+        todo.sort_by_key(|(at, _, _, e)| (*at, e.offset));
+        let mut rest = &todo[..];
+        while !rest.is_empty() {
+            // Plan a round: the frames its chains need, each once.
+            let mut wanted: HashMap<&str, BTreeMap<u64, u64>> = HashMap::new();
+            let (mut bytes, mut n) = (0usize, 0);
+            for (_, _, p, e) in rest {
+                if n > 0 && bytes >= limit {
+                    break;
+                }
+                let chain = self.decoded.plan(&p.id, &p.index, e, Reads::Pass(own))?;
+                let frames = wanted.entry(p.id.as_str()).or_default();
+                for c in &chain.entries {
+                    if frames.insert(c.offset, c.stored_len).is_none() {
+                        bytes += c.stored_len as usize;
+                    }
+                }
+                n += 1;
+            }
+            let (round, later) = rest.split_at(n);
+            rest = later;
+            let mut fetched: HashMap<(&str, u64), Bytes> = HashMap::new();
+            let mut gone: Vec<&str> = Vec::new();
+            for (id, frames) in &wanted {
+                let ranges: Vec<_> = frames.iter().map(|(o, l)| *o..*o + *l).collect();
+                match self.store.get_ranges(&pack_key(id), &ranges).await {
+                    // Copied out: coalesced reads return slices of buffers
+                    // that also hold the gaps between frames.
+                    Ok(got) => fetched.extend(
+                        frames
+                            .keys()
+                            .zip(got)
+                            .map(|(o, b)| ((*id, *o), Bytes::copy_from_slice(&b))),
+                    ),
+                    Err(err) if not_found(&err) => gone.push(id),
+                    Err(err) => return Err(storage_err(err)),
+                }
+            }
+            #[cfg(test)]
+            AFTER_FETCH.with(|h| h.borrow_mut().take().map(|f| f(&self.decoded)));
+            for (_, i, p, e) in round {
+                let chain = self.decoded.plan(&p.id, &p.index, e, Reads::Pass(own))?;
+                let have = |c: &IdxEntry| fetched.contains_key(&(p.id.as_str(), c.offset));
+                if gone.contains(&p.id.as_str()) || !chain.entries.iter().all(have) {
+                    out[*i] = self.get_with(&hashes[*i], Reads::Pass(own)).await?;
+                    continue;
+                }
+                let frame = |c: &IdxEntry| match fetched.get(&(p.id.as_str(), c.offset)) {
+                    Some(f) if f.len() as u64 == c.stored_len => Ok(f.clone()),
+                    _ => Err(Error::Storage(format!(
+                        "short read of pack {} at {}",
+                        p.id, c.offset
+                    ))),
+                };
+                out[*i] = Some(
+                    self.decoded
+                        .finish(&p.id, e, chain, frame, Reads::Pass(own))?,
+                );
+            }
+        }
+        Ok(out)
     }
 
     /// [`get`](Self::get), with a `None` that is exact: after a miss of the

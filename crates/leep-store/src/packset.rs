@@ -1025,6 +1025,14 @@ impl Drop for DecodedCache {
 }
 
 impl DecodedCache {
+    /// Forget every object held.
+    #[cfg(test)]
+    pub(crate) fn clear(&self) {
+        let mut lru = self.lru.lock().unwrap();
+        metrics::gauge!("leep_pack_cache_bytes").decrement(lru.bytes() as f64);
+        *lru = Lru::default();
+    }
+
     pub fn new(capacity: usize) -> Self {
         DecodedCache {
             lru: Mutex::default(),

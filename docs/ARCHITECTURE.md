@@ -1979,6 +1979,14 @@ is found where is decided by the level's own order, as before: a file or
 subdirectory first met in the level goes to the earliest node in it that
 holds it, once the whole level is read, so the numbers the walk gives (the
 places of a content segment's rows, newest head first) do not change.
+On the object store, `get_many_passing` looks for loose copies a few at a
+time as `get_many` does, then reads the packed rest together: it plans
+every chain, fetches the union of their frames with one batched ranged read
+per pack, and decodes the objects one after another, so a frame is fetched
+and a base decoded about once per call. A round holds at most 8 MiB of
+frames; past that the rest go in further rounds. An object the view does
+not hold, a pack gone since the view, or a frame a later plan needs that
+was not fetched is read alone, as `get` reads it.
 
 The object store backend (ADR 0040) reads the same packs from the bucket:
 

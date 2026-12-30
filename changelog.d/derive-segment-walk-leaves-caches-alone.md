@@ -11,6 +11,9 @@
   small cache of decoded objects that lives for one read, so on a repacked
   store it decodes each delta chain about once and costs no more processor
   time than before; the order of the keys it finds is unchanged.
+  On the object store, it fetches the frames of a read's delta chains
+  together, one batched ranged request per pack, instead of one per object,
+  so the walk sends far fewer requests and fetches fewer bytes.
 - **Added.** `BlobStore::get_many_passing`, a `get_many` that leaves the
   store's caches as they were. The default calls `get_many`; the blob cache,
   the filesystem and object stores, and the server's store wrapper
