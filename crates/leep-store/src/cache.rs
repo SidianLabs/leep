@@ -99,9 +99,15 @@ impl Lru {
         self.bytes
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) fn len(&self) -> usize {
         self.map.len()
+    }
+
+    /// What it holds, least recently used first.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) fn order(&self) -> Vec<Hash> {
+        self.order.values().copied().collect()
     }
 
     pub(crate) fn get(&mut self, hash: &Hash) -> Option<Bytes> {
@@ -201,6 +207,12 @@ impl<S: BlobStore> CachedBlobStore<S> {
     fn publish(lru: &Lru) {
         metrics::gauge!("leep_blob_cache_entries").set(lru.map.len() as f64);
         metrics::gauge!("leep_blob_cache_bytes").set(lru.bytes as f64);
+    }
+
+    /// What the cache holds, least recently used first.
+    #[cfg(feature = "test-hooks")]
+    pub fn held(&self) -> Vec<Hash> {
+        self.lru.lock().unwrap().order()
     }
 
     pub fn stats(&self) -> CacheStats {
@@ -305,6 +317,10 @@ impl<S: BlobStore> BlobStore for CachedBlobStore<S> {
 
     /// Hits from the cache, left where they were in its order; the misses
     /// from the inner store's own passing read, and not kept.
+    async fn read_order(&self, hashes: &[Hash]) -> Result<Vec<usize>> {
+        self.inner.read_order(hashes).await
+    }
+
     async fn get_many_passing(&self, hashes: &[Hash]) -> Result<Vec<Option<Bytes>>> {
         let mut out = Vec::with_capacity(hashes.len());
         let mut misses = Vec::new();

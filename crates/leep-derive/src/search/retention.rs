@@ -464,6 +464,38 @@ struct Live {
     added: usize,
 }
 
+/// Found keys of one level the live walk sorts on the calling worker; more
+/// go to a blocking task.
+const SORT_INLINE: usize = 1 << 16;
+
+/// Number every key below `roots` from the nodes the walk found: depth
+/// first, a directory, then its files, then its subdirectories, each key
+/// once.
+fn number_live(roots: Vec<Hash>, mut nodes: HashMap<Hash, WalkedNode>) -> HashMap<Hash, u32> {
+    let total = nodes.values().map(|(files, _)| 1 + files.len()).sum();
+    let mut order: HashMap<Hash, u32> = HashMap::with_capacity(total);
+    let mut stack: Vec<Hash> = Vec::new();
+    for root in roots {
+        stack.push(root);
+        while let Some(tree) = stack.pop() {
+            if order.contains_key(&tree) {
+                continue;
+            }
+            let at = order.len() as u32;
+            order.insert(tree, at);
+            let Some((files, dirs)) = nodes.remove(&tree) else {
+                continue;
+            };
+            for f in files.iter() {
+                let at = order.len() as u32;
+                order.entry(*f).or_insert(at);
+            }
+            stack.extend(dirs.iter().rev().filter(|d| !order.contains_key(d)));
+        }
+    }
+    order
+}
+
 /// A tree node as the live walk keeps it: the files and the subdirectories
 /// first found in it.
 type WalkedNode = (Box<[Hash]>, Box<[Hash]>);
@@ -598,6 +630,18 @@ impl Repo {
         walker.content_live_of(&heads, seq, keep.is_none()).await
     }
 
+    /// How many keys [`Repo::content_live`] finds live, retention off: for
+    /// tests in other crates of what the walk leaves in the caches.
+    #[cfg(feature = "test-hooks")]
+    pub async fn content_live_keys(&self) -> Result<usize> {
+        Ok(self
+            .content_live(None, Duration::ZERO, 0)
+            .await?
+            .order
+            .keys
+            .len())
+    }
+
     /// [`Repo::content_live`] over the trees of `heads`.
     async fn content_live_of(
         &self,
@@ -607,29 +651,8 @@ impl Repo {
     ) -> Result<ContentLive> {
         let (owners, roots): (Vec<ChangesetId>, Vec<Hash>) =
             self.heads_and_roots(heads).await?.into_iter().unzip();
-        let mut nodes = self.walk_first_found(&roots, &owners).await?;
-        let total = nodes.values().map(|(files, _)| 1 + files.len()).sum();
-        let mut order: HashMap<Hash, u32> = HashMap::with_capacity(total);
-        let mut stack: Vec<Hash> = Vec::new();
-        for root in roots {
-            stack.push(root);
-            while let Some(tree) = stack.pop() {
-                if order.contains_key(&tree) {
-                    continue;
-                }
-                let at = order.len() as u32;
-                order.insert(tree, at);
-                let Some((files, dirs)) = nodes.remove(&tree) else {
-                    continue;
-                };
-                for f in files.iter() {
-                    let at = order.len() as u32;
-                    order.entry(*f).or_insert(at);
-                }
-                stack.extend(dirs.iter().rev().filter(|d| !order.contains_key(d)));
-            }
-        }
-        drop(nodes);
+        let nodes = self.walk_first_found(&roots, &owners).await?;
+        let order = number_live(roots, nodes);
         // A sort of up to millions of keys: off the async workers.
         let order = tokio::task::spawn_blocking(move || Places::of(order))
             .await
@@ -639,7 +662,108 @@ impl Repo {
 
     /// Every tree node below `roots` (each the tree of the head at the same
     /// place in `owners`), a level at a time.
+    ///
+    /// Each level is read in the order the store reads best
+    /// ([`BlobStore::read_order`](leep_core::BlobStore::read_order)): in a
+    /// repacked store the versions of a directory form one delta chain, and
+    /// read together they decode it once, not once per version. What is
+    /// found where is still decided by the level's own order, as a walk
+    /// reading the level in that order finds it, so the numbers the walk gives stay those a search at the newest
+    /// head was laid out for: a file or subdirectory first met in this level
+    /// goes to the node earliest in the level that holds it, at its first
+    /// place there, and only once the whole level is read.
     async fn walk_first_found(
+        &self,
+        roots: &[Hash],
+        owners: &[ChangesetId],
+    ) -> Result<HashMap<Hash, WalkedNode>> {
+        let mut nodes: HashMap<Hash, WalkedNode> = HashMap::new();
+        let mut queued: HashMap<Hash, u32> = HashMap::new();
+        let mut seen_files: HashSet<Hash> = HashSet::new();
+        let mut level: Vec<Hash> = Vec::new();
+        for (i, r) in roots.iter().enumerate() {
+            if let Entry::Vacant(e) = queued.entry(*r) {
+                e.insert(i as u32);
+                level.push(*r);
+            }
+        }
+        while !level.is_empty() {
+            let rank: HashMap<Hash, u32> = level
+                .iter()
+                .enumerate()
+                .map(|(i, t)| (*t, i as u32))
+                .collect();
+            let order = self.blobs().read_order(&level).await?;
+            let read_order: Vec<Hash> = order.into_iter().map(|i| level[i]).collect();
+            // For each file (false) or subdirectory (true) first met in this
+            // level, the lowest (rank of the node, place in it) holding it.
+            let mut first: HashMap<(Hash, bool), (u32, u32)> = HashMap::new();
+            let mut reads = TreeReads::new(&read_order);
+            while let Some((chunk, read)) = self.read_batch(&mut reads, &queued, owners).await? {
+                for (tree, node) in chunk.iter().zip(read) {
+                    let r = rank[tree];
+                    for (p, entry) in node.entries.values().enumerate() {
+                        let key = match *entry {
+                            TreeEntry::Dir { tree } if !queued.contains_key(&tree) => (tree, true),
+                            TreeEntry::File { content, .. } if !seen_files.contains(&content) => {
+                                (content, false)
+                            }
+                            _ => continue,
+                        };
+                        let at = (r, p as u32);
+                        first
+                            .entry(key)
+                            .and_modify(|w| *w = (*w).min(at))
+                            .or_insert(at);
+                    }
+                }
+            }
+            let mut found: Vec<(u32, u32, Hash, bool)> = first
+                .into_iter()
+                .map(|((h, dir), (r, p))| (r, p, h, dir))
+                .collect();
+            // Up to every key of a level: off the async workers when many.
+            if found.len() > SORT_INLINE {
+                found = tokio::task::spawn_blocking(move || {
+                    found.sort_unstable();
+                    found
+                })
+                .await
+                .map_err(|e| Error::Other(format!("sorting a level of the live walk: {e}")))?;
+            } else {
+                found.sort_unstable();
+            }
+            let mut next = Vec::new();
+            let mut lists: Vec<WalkedNode> = vec![Default::default(); level.len()];
+            let mut at = 0;
+            while at < found.len() {
+                let r = found[at].0;
+                let (mut files, mut dirs) = (Vec::new(), Vec::new());
+                while at < found.len() && found[at].0 == r {
+                    let (_, _, h, dir) = found[at];
+                    if dir {
+                        queued.insert(h, queued[&level[r as usize]]);
+                        dirs.push(h);
+                    } else {
+                        seen_files.insert(h);
+                        files.push(h);
+                    }
+                    at += 1;
+                }
+                next.extend_from_slice(&dirs);
+                lists[r as usize] = (files.into_boxed_slice(), dirs.into_boxed_slice());
+            }
+            nodes.extend(level.iter().copied().zip(lists));
+            level = next;
+        }
+        Ok(nodes)
+    }
+
+    /// [`walk_first_found`](Self::walk_first_found) reading each level in
+    /// its own order, as the walk did before it read in the store's: the
+    /// reference its numbers are checked against.
+    #[cfg(test)]
+    pub(crate) async fn walk_first_found_in_order(
         &self,
         roots: &[Hash],
         owners: &[ChangesetId],
@@ -692,6 +816,25 @@ impl Repo {
             level = next;
         }
         Ok(nodes)
+    }
+
+    /// The numbers the live walk of `heads` gives every key, read in the
+    /// store's order, or with `in_order` in each level's own (the walk as it
+    /// was, for reference).
+    #[cfg(test)]
+    pub(crate) async fn live_numbers(
+        &self,
+        heads: &[ChangesetId],
+        in_order: bool,
+    ) -> Result<HashMap<Hash, u32>> {
+        let (owners, roots): (Vec<ChangesetId>, Vec<Hash>) =
+            self.heads_and_roots(heads).await?.into_iter().unzip();
+        let nodes = if in_order {
+            self.walk_first_found_in_order(&roots, &owners).await?
+        } else {
+            self.walk_first_found(&roots, &owners).await?
+        };
+        Ok(number_live(roots, nodes))
     }
 
     /// How many files and subdirectories the live walk of `heads` keeps

@@ -24,7 +24,7 @@ use object_store::{ObjectStore, ObjectStoreExt, PutMode, PutPayload, UpdateVersi
 
 use crate::pack::{self, IdxEntry, PackIndex};
 use crate::packset::{
-    hidden, merge_listing, order_packs, publish_view, record_miss, DecodedCache, PackLike,
+    hidden, merge_listing, order_packs, publish_view, record_miss, DecodedCache, PackLike, Reads,
     ScanReason, Tombstones,
 };
 use crate::retire::{encode_retired, parse_retired, Retired};
@@ -225,6 +225,18 @@ impl View {
             let e = p.index.find(hash)?;
             (!dead.contains(hash)).then_some((p, e))
         })
+    }
+
+    /// Where [`locate`](Self::locate) finds `hash`: the pack's place in
+    /// this view and the object's offset in it.
+    pub fn place(&self, hash: &Hash) -> Option<(usize, u64)> {
+        self.packs[..self.searchable]
+            .iter()
+            .enumerate()
+            .find_map(|(i, (p, dead))| {
+                let e = p.index.find(hash)?;
+                (!dead.contains(hash)).then_some((i, e.offset))
+            })
     }
 
     /// The packs reads search: not superseded here, not retired.
@@ -558,7 +570,9 @@ impl RemotePackSet {
         }
     }
 
-    fn current(&self) -> Option<Arc<View>> {
+    /// The current view, `None` before the first listing: for hints
+    /// that must make no request.
+    pub(crate) fn current(&self) -> Option<Arc<View>> {
         self.view.read().unwrap().clone()
     }
 
@@ -684,12 +698,12 @@ impl RemotePackSet {
     /// Bytes of a packed object, `None` if no live packed copy exists in
     /// the view a miss gets ([`view_after_miss`](Self::view_after_miss)).
     pub async fn get(&self, hash: &Hash) -> Result<Option<Bytes>> {
-        self.get_with(hash, true).await
+        self.get_with(hash, Reads::Keep).await
     }
 
-    /// [`get`](Self::get); with `keep` false the decoded cache keeps
-    /// nothing new and its order stays as it was.
-    pub async fn get_with(&self, hash: &Hash, keep: bool) -> Result<Option<Bytes>> {
+    /// [`get`](Self::get); a passing read leaves the decoded cache as it
+    /// was (see [`Reads`]).
+    pub(crate) async fn get_with(&self, hash: &Hash, reads: Reads<'_>) -> Result<Option<Bytes>> {
         let mut view = self.view().await?;
         if view.locate(hash).is_none() {
             let started = Instant::now();
@@ -697,7 +711,7 @@ impl RemotePackSet {
             let found = view.locate(hash).is_some() as usize;
             record_miss(started, found, 1 - found, view.packs_started);
         }
-        self.read_located(view, hash, keep).await
+        self.read_located(view, hash, reads).await
     }
 
     /// [`get`](Self::get), with a `None` that is exact: after a miss of the
@@ -716,7 +730,7 @@ impl RemotePackSet {
             let found = view.locate(hash).is_some() as usize;
             record_miss(started, found, 1 - found, view.packs_started);
         }
-        self.read_located(view, hash, true).await
+        self.read_located(view, hash, Reads::Keep).await
     }
 
     /// Read `hash` from the pack `view` locates it in, listing again if
@@ -725,7 +739,7 @@ impl RemotePackSet {
         &self,
         mut view: Arc<View>,
         hash: &Hash,
-        keep: bool,
+        reads: Reads<'_>,
     ) -> Result<Option<Bytes>> {
         // A pack deleted after its fence (this view predates the repack that
         // replaced it) answers 404; the refresh finds the replacement.
@@ -733,7 +747,7 @@ impl RemotePackSet {
             let Some((p, e)) = view.locate(hash) else {
                 return Ok(None);
             };
-            if let Some(b) = self.decode_with(p, &e, keep).await? {
+            if let Some(b) = self.decode_with(p, &e, reads).await? {
                 return Ok(Some(b));
             }
             view = self.refresh().await?;
@@ -777,18 +791,18 @@ impl RemotePackSet {
     /// Decode an entry with one batched ranged read of its chain's frames.
     /// `None` if the pack is gone.
     pub async fn decode(&self, p: &RemotePack, e: &IdxEntry) -> Result<Option<Bytes>> {
-        self.decode_with(p, e, true).await
+        self.decode_with(p, e, Reads::Keep).await
     }
 
-    /// [`decode`](Self::decode); with `keep` false through the decoded
+    /// [`decode`](Self::decode); a passing read goes through the decoded
     /// cache without changing it.
-    pub async fn decode_with(
+    pub(crate) async fn decode_with(
         &self,
         p: &RemotePack,
         e: &IdxEntry,
-        keep: bool,
+        reads: Reads<'_>,
     ) -> Result<Option<Bytes>> {
-        let chain = self.decoded.plan(&p.id, &p.index, e, keep)?;
+        let chain = self.decoded.plan(&p.id, &p.index, e, reads)?;
         let ranges: Vec<_> = chain
             .entries
             .iter()
@@ -819,7 +833,7 @@ impl RemotePackSet {
                         p.id, entry.offset
                     ))),
                 },
-                keep,
+                reads,
             )
             .map(Some)
     }

@@ -1041,3 +1041,49 @@ async fn a_failed_sniff_of_one_object_keeps_the_others() {
     }
     assert_eq!(reader.get(&plain_hash).await.unwrap().unwrap(), plain);
 }
+
+/// `read_order` on the object store gives packed objects by offset in the
+/// packs already listed, then the rest as asked, every position once, and
+/// makes no request: before the first listing it gives the order asked.
+#[tokio::test]
+async fn read_order_makes_no_request() {
+    let counting = Arc::new(Counting {
+        inner: InMemory::new(),
+        counts: Mutex::default(),
+        fail_range: Mutex::default(),
+    });
+    let objects: Arc<dyn ObjectStore> = counting.clone();
+    let store = handle(&objects);
+    let vs = versions(8);
+    let mut hashes = Vec::new();
+    for v in &vs {
+        hashes.push(store.put(v.clone()).await.unwrap());
+    }
+    repack(&store, chain_hints(&hashes)).await;
+    let absent = Hash::of_blob(b"absent");
+    let asked = [hashes[6], absent, hashes[2], hashes[6], hashes[0]];
+    let s = handle(&objects);
+    counting.take();
+    assert_eq!(
+        s.read_order(&asked).await.unwrap(),
+        (0..asked.len()).collect::<Vec<_>>()
+    );
+    assert!(counting.take().is_empty(), "no listing for a hint");
+    s.warm().await.unwrap();
+    counting.take();
+    let order = s.read_order(&asked).await.unwrap();
+    assert!(counting.take().is_empty(), "no request");
+    let (_, idx) = index_of(&*objects).await;
+    let offset = |i: usize| idx.find(&asked[i]).unwrap().offset;
+    let (packed, rest) = order.split_at(4);
+    assert!(
+        packed.windows(2).all(|w| offset(w[0]) <= offset(w[1])),
+        "{order:?}"
+    );
+    assert_eq!(rest, &[1]);
+    let ordered: Vec<Hash> = order.iter().map(|&i| asked[i]).collect();
+    let got = s.get_many_passing(&ordered).await.unwrap();
+    for (k, &i) in order.iter().enumerate() {
+        assert_eq!(got[k], s.get(&asked[i]).await.unwrap());
+    }
+}

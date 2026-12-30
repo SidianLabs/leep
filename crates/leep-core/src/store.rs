@@ -508,6 +508,17 @@ pub trait BlobStore: Send + Sync + 'static {
         self.get_many(hashes).await
     }
 
+    /// The positions of `hashes` in the order this store reads them best,
+    /// for a caller that reads many a few at a time and may choose which
+    /// come first: a packed store gives pack, then offset, so a delta
+    /// chain's objects are read together. Only a hint, from what the store
+    /// already knows, never a request of its own: answers never depend on
+    /// it. Every position once, duplicates and absent hashes included. The
+    /// default is the order asked; a wrapper passes it on.
+    async fn read_order(&self, hashes: &[Hash]) -> Result<Vec<usize>> {
+        Ok((0..hashes.len()).collect())
+    }
+
     async fn contains(&self, hash: &Hash) -> Result<bool> {
         Ok(self.get(hash).await?.is_some())
     }

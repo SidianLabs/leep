@@ -230,3 +230,68 @@ async fn seal_merge_retire_on_postgres() {
     let dir = tempfile::tempdir().unwrap();
     exercise(meta, &dir.path().join("blobs")).await;
 }
+
+/// The content liveness walk over a filesystem store whose tree nodes sit
+/// in delta packs, behind the blob cache, leaves both caches (the blob
+/// cache and the pack reader's decoded objects) holding the same objects,
+/// bytes and order as before it.
+#[tokio::test]
+async fn the_live_walk_leaves_the_blob_caches_as_they_were() {
+    let dir = tempfile::tempdir().unwrap();
+    let meta: Arc<dyn MetaStore> = Arc::new(leep_core::memory::MemoryMetaStore::new());
+    let w = Repo::new(Arc::new(FsBlobStore::new(dir.path())), meta.clone());
+    let mut parent: Vec<ChangesetId> = Vec::new();
+    let mut roots: Vec<Hash> = Vec::new();
+    let mut ids = Vec::new();
+    for i in 0..40u32 {
+        let path = format!("d{}/e{}/f{}", i % 4, i % 3, i % 5);
+        let id = commit(&w, &parent, &path, &body(i)).await;
+        roots.push(w.root_tree(id).await.unwrap());
+        ids.push(id);
+        parent = vec![id];
+    }
+    let head = parent[0];
+    meta.cas_ref("main", None, Some(head)).await.unwrap();
+    // An older head too, whose nodes no ordinary read below asks for: the
+    // walk must read them from the store.
+    meta.cas_ref("old", None, Some(ids[9])).await.unwrap();
+    // Each root based on the one before, as the history walk would hint.
+    let hints: Vec<(Hash, Option<Hash>)> = roots
+        .iter()
+        .enumerate()
+        .map(|(i, h)| (*h, i.checked_sub(1).map(|p| roots[p])))
+        .collect();
+    FsBlobStore::new(dir.path())
+        .repack_publish(hints, leep_store::RepackOptions::default())
+        .await
+        .unwrap()
+        .finish()
+        .await
+        .unwrap();
+
+    let cached = Arc::new(leep_store::CachedBlobStore::new(
+        FsBlobStore::new(dir.path()),
+        64 << 20,
+    ));
+    let r = Repo::new(cached.clone(), meta.clone());
+    // Ordinary reads of main fill both caches first.
+    assert!(!r.list_files(head, "").await.unwrap().is_empty());
+    let held = |c: &leep_store::CachedBlobStore<FsBlobStore>| {
+        let s = c.stats();
+        (s.entries, s.bytes, c.held(), c.inner().decoded_held())
+    };
+    let before = held(&cached);
+    assert!(before.0 > 0, "the blob cache holds nodes");
+    assert!(before.3 .0 > 0, "the decoded cache holds packed nodes");
+    // A fresh handle, so the walk reads the store, not the node cache.
+    let walker = Repo::new(cached.clone(), meta);
+    let reads = |c: &leep_store::CachedBlobStore<FsBlobStore>| c.stats().hits + c.stats().misses;
+    let read_before = reads(&cached);
+    assert!(walker.content_live_keys().await.unwrap() > 0);
+    let after = held(&cached);
+    assert!(
+        reads(&cached) > read_before,
+        "the walk read through the cache"
+    );
+    assert_eq!(after, before, "both caches are as they were");
+}

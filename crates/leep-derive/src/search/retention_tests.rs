@@ -2015,6 +2015,124 @@ async fn the_live_walk_reads_past_the_blob_caches() {
     let root = r.root_tree(head).await.unwrap();
     let fresh = Repo::new(blobs.clone(), r.meta().clone());
     let many = count(&blobs.many);
-    fresh.read_trees_shared(&[root]).await.unwrap();
+    Repo::reading_under(&[head], fresh.read_trees_shared(&[root]))
+        .await
+        .unwrap();
     assert!(count(&blobs.many) > many);
+}
+
+/// A store that asks for its objects in an order unlike the walk's.
+struct Reordered {
+    inner: MemoryBlobStore,
+    /// 0 reversed, otherwise the seed of a shuffle.
+    seed: Mutex<u64>,
+    asked: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl BlobStore for Reordered {
+    async fn put_with_hash(&self, hash: Hash, data: Bytes) -> leep_core::Result<()> {
+        self.inner.put_with_hash(hash, data).await
+    }
+    async fn get(&self, hash: &Hash) -> leep_core::Result<Option<Bytes>> {
+        self.inner.get(hash).await
+    }
+    async fn read_order(&self, hashes: &[Hash]) -> leep_core::Result<Vec<usize>> {
+        self.asked
+            .fetch_add(hashes.len(), std::sync::atomic::Ordering::Relaxed);
+        let mut order: Vec<usize> = (0..hashes.len()).rev().collect();
+        let mut x = *self.seed.lock().unwrap();
+        if x != 0 {
+            for i in (1..order.len()).rev() {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                order.swap(i, (x % (i as u64 + 1)) as usize);
+            }
+        }
+        Ok(order)
+    }
+    async fn list_page(
+        &self,
+        after: Option<Hash>,
+        limit: usize,
+    ) -> leep_core::Result<Vec<leep_core::BlobMeta>> {
+        self.inner.list_page(after, limit).await
+    }
+    async fn delete(&self, hash: &Hash) -> leep_core::Result<()> {
+        self.inner.delete(hash).await
+    }
+}
+
+/// The live walk reads each level in the store's order, yet numbers every
+/// key as the walk reading in the level's own order does: over many
+/// versions, subdirectories and files shared between directories and
+/// versions, and several refs.
+#[tokio::test]
+async fn the_live_walk_numbers_keys_as_in_the_walks_order() {
+    let blobs = Arc::new(Reordered {
+        inner: MemoryBlobStore::new(),
+        seed: Mutex::new(0),
+        asked: Default::default(),
+    });
+    let meta = Arc::new(MemoryMetaStore::new());
+    let w = Repo::new(blobs.clone(), meta.clone());
+    let mut files = Files::new();
+    for d in 0..6 {
+        for s in 0..3 {
+            for f in 0..4 {
+                // Bodies repeat across directories: shared files.
+                let body = format!("body {}\n", (d * 7 + s * 3 + f) % 11);
+                files.insert(format!("d{d}/s{s}/f{f}"), file(&body));
+            }
+        }
+        // The same subdirectory under every directory: a shared node.
+        files.insert(format!("d{d}/lib/shared"), file("shared\n"));
+    }
+    let base = commit_files(&w, &[], &files).await;
+    meta.cas_ref("main", None, Some(base)).await.unwrap();
+    let mut heads = vec![base];
+    let (mut main, mut side, mut other) = (base, base, base);
+    for i in 0..40u32 {
+        let d = i % 6;
+        let path = format!("d{d}/s{}/f{}", i % 3, i % 4);
+        // Some edits bring back a body another version or directory held.
+        let body = format!("body {}\n", (i * 5) % 13);
+        let one = Files::from([(path, file(&body))]);
+        main = commit_files(&w, &[main], &one).await;
+        heads.push(main);
+        if i % 3 == 0 {
+            let path = format!("d{}/lib/side{}", (d + 1) % 6, i % 2);
+            side = commit_files(&w, &[side], &Files::from([(path, file(&body))])).await;
+            heads.push(side);
+        }
+        if i % 7 == 0 {
+            other = commit_files(&w, &[main], &Files::from([("x/y/z".into(), file(&body))])).await;
+            heads.push(other);
+        }
+    }
+    meta.cas_ref("main", Some(base), Some(main)).await.unwrap();
+    meta.cas_ref("side", None, Some(side)).await.unwrap();
+    meta.cas_ref("other", None, Some(other)).await.unwrap();
+    // Newest first, as a pass gives them.
+    heads.reverse();
+    let reference = Repo::new(blobs.clone(), meta.clone())
+        .live_numbers(&heads, true)
+        .await
+        .unwrap();
+    assert!(reference.len() > 150, "{} keys", reference.len());
+    for seed in [0, 1, 7, 12345] {
+        *blobs.seed.lock().unwrap() = seed;
+        let asked = blobs.asked.load(std::sync::atomic::Ordering::Relaxed);
+        // A fresh handle: nothing held in memory, every node read.
+        let got = Repo::new(blobs.clone(), meta.clone())
+            .live_numbers(&heads, false)
+            .await
+            .unwrap();
+        assert!(blobs.asked.load(std::sync::atomic::Ordering::Relaxed) > asked + 100);
+        assert_eq!(got.len(), reference.len(), "seed {seed}");
+        for (k, n) in &reference {
+            assert_eq!(got.get(k), Some(n), "seed {seed}: key {k}");
+        }
+    }
 }

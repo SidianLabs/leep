@@ -1958,11 +1958,27 @@ waits on the store about once per level rather than once per directory.
 `BlobStore::get_many_passing` answers the same but keeps nothing new: the
 blob cache serves its hits without counting them as uses and does not keep
 its misses, and the pack readers decode through their cache of decoded
-objects without adding to it or reordering it. Only the derived segments
-pass's content liveness walk uses it (`Repo::passing_caches`): it reads
-every tree node of a 14-day window of heads, which would otherwise fill the
-blob cache with nodes nothing reads again and push out what lands and reads
-use. It does not touch GC.
+objects without adding to it or reordering it; what one call decodes goes
+to a cache of that call's own (4 MiB for the whole call, shared by its
+tasks, dropped with it), so the objects of a delta chain the call asks for
+decode the chain about once. Only the derived segments pass's content
+liveness walk uses it (`Repo::passing_caches`): it reads every tree node of
+a 14-day window of heads, which would otherwise fill the blob cache with
+nodes nothing reads again and push out what lands and reads use. A node it
+misses is asked for again with `get_exact` (ADR 0070), which keeps what it
+finds; that is rare (a pack another process published a moment ago). It
+does not touch GC.
+
+The walk reads 64 nodes a call, and the versions of one directory (one
+delta chain in a repacked store) sit far apart in a level found head by
+head, so it asks the store how it reads best first: `BlobStore::read_order`
+gives the positions of a list by pack and offset in the packs a packed
+store already knows (never a scan or a request; the default is the order
+asked, and wrappers pass it on). Each level is read in that order, but what
+is found where is decided by the level's own order, as before: a file or
+subdirectory first met in the level goes to the earliest node in it that
+holds it, once the whole level is read, so the numbers the walk gives (the
+places of a content segment's rows, newest head first) do not change.
 
 The object store backend (ADR 0040) reads the same packs from the bucket:
 

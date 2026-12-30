@@ -2326,7 +2326,10 @@ impl Repo {
     /// the blob store's caches (the blob cache, the pack reader's decoded
     /// objects) as they were: for a walk over every tree of a window of
     /// history, which would otherwise fill them with nodes nothing reads
-    /// again and push out what lands and reads use.
+    /// again and push out what lands and reads use. A node `get_many_passing`
+    /// misses is asked for again with `get_exact` (ADR 0070), which keeps
+    /// what it finds: rare (a pack another process published a moment
+    /// ago), so not worth a passing variant.
     pub fn passing_caches(&self) -> Repo {
         let mut r = self.without_node_caching();
         r.pass_caches = true;

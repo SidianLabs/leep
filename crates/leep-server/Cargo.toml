@@ -59,6 +59,7 @@ libc = "0.2"
 
 [dev-dependencies]
 leep-core = { workspace = true, features = ["test-support"] }
+leep-store = { workspace = true, features = ["test-hooks"] }
 # A bucket a test can act in the middle of; what leep-store uses.
 object_store = "0.14"
 leep-derive = { workspace = true, features = ["test-hooks"] }
