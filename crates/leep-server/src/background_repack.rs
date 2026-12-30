@@ -2017,8 +2017,9 @@ async fn consolidation_walk(
 
 /// Whether a tree is stored now though a listing taken before missed it:
 /// loose, or in a pack not among `listed`. For a walk over that listing, at
-/// the trees where it would stop (one `stat` each); the packs written since
-/// are found by one scan of `packs/` here.
+/// the trees where it would stop and the nodes of such a land's tree it
+/// would not enter otherwise (one `stat` each); the packs written since are
+/// found by one scan of `packs/` here.
 fn late_trees<'a>(
     fs: &'a FsBlobStore,
     listed: &HashSet<String>,

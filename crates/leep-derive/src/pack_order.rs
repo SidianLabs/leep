@@ -271,8 +271,11 @@ pub async fn pack_order_where(
 /// taken before the walk: where the walk would stop at a changeset's root
 /// tree, it goes through it if `late` says the tree was stored since (a
 /// land that arrived after the listing), so the history below it is still
-/// walked. `late` runs only there, once per such changeset, not per object;
-/// the late tree itself is not listed or descended into.
+/// walked. The late tree is not listed, but it is entered where `late`
+/// says its nodes were stored since too, so the land's objects the listing
+/// caught (stored before its root, a land in flight) get their bases.
+/// `late` runs only for those changesets: once at the root, and once per
+/// node of theirs the walk would not enter otherwise.
 pub async fn pack_order_where_late(
     repo: &Repo,
     wanted: &(dyn Fn(&Hash) -> bool + Sync),
@@ -305,6 +308,8 @@ async fn walk_where(
     let mut stack: Vec<ChangesetId> = repo.meta().list_refs().await?.into_values().collect();
     let heads: HashSet<ChangesetId> = stack.iter().copied().collect();
     let mut stopped_heads = Vec::new();
+    // Changesets taken only because `late` accepted their root.
+    let mut late_ids: HashSet<ChangesetId> = HashSet::new();
     let mut found: Vec<(u64, ChangesetId, Option<ChangesetId>)> = Vec::new();
     let mut roots: HashMap<ChangesetId, Hash> = HashMap::new();
     let mut walk = Walk {
@@ -325,11 +330,15 @@ async fn walk_where(
             }
             continue;
         }
-        if !accepted && !late(&root) && !walk.keep_unstored(repo, id, root).await {
-            if heads.contains(&id) {
-                stopped_heads.push(root);
+        if !accepted {
+            if late(&root) {
+                late_ids.insert(id);
+            } else if !walk.keep_unstored(repo, id, root).await {
+                if heads.contains(&id) {
+                    stopped_heads.push(root);
+                }
+                continue;
             }
-            continue;
         }
         roots.insert(id, root);
         let parents = repo.get_changeset(id).await?.parents;
@@ -337,6 +346,7 @@ async fn walk_where(
         stack.extend(parents);
     }
     found.sort();
+    let through_or_late = |h: &Hash| walk_through(h) || late(h);
     for &(_, id, first_parent) in &found {
         let parent_root = match first_parent {
             Some(p) => match roots.get(&p) {
@@ -346,7 +356,12 @@ async fn walk_where(
             None => None,
         };
         let under: Vec<ChangesetId> = std::iter::once(id).chain(first_parent).collect();
-        let read = walk.changeset(repo, roots[&id], parent_root, wanted, walk_through);
+        let descend: &(dyn Fn(&Hash) -> bool + Sync) = if late_ids.contains(&id) {
+            &through_or_late
+        } else {
+            walk_through
+        };
+        let read = walk.changeset(repo, roots[&id], parent_root, wanted, descend);
         Repo::under(&under, Box::pin(read)).await?;
     }
     walk.warn_stops();
@@ -1190,7 +1205,47 @@ mod tests {
         let base_of: HashMap<Hash, Option<Hash>> = o.objects.iter().collect();
         let h = |t: &str| Hash::of_blob(t.as_bytes());
         assert_eq!(base_of[&h("1")], Some(h("0")));
-        assert_eq!(asked.load(std::sync::atomic::Ordering::Relaxed), 2);
+        // At the check: base's root (refused) and the land's; then the
+        // land's root and `d`, entered as late nodes.
+        assert_eq!(asked.load(std::sync::atomic::Ordering::Relaxed), 4);
+    }
+
+    /// A land in flight at the listing: its file is listed, its root and
+    /// directory nodes (stored after) are not. The walk enters its tree
+    /// where `late` says, so the file gets its previous version as a base.
+    #[tokio::test]
+    async fn a_late_heads_listed_objects_get_their_bases() {
+        let r = Repo::new(
+            Arc::new(MemoryBlobStore::new()),
+            Arc::new(MemoryMetaStore::new()),
+        );
+        let base = commit(&r, &[], &[("a", "0"), ("d/b", "0")]).await;
+        let packed = stored(&r).await;
+        let m1 = commit(&r, &[base], &[("a", "1"), ("d/b", "1")]).await;
+        set_ref(&r, "main", m1).await;
+        let before_land = stored(&r).await;
+        let land = commit(&r, &[m1], &[("d/b", "2")]).await;
+        set_ref(&r, "main", land).await;
+        let h = |t: &str| Hash::of_blob(t.as_bytes());
+        let mut listed: HashSet<Hash> = before_land.difference(&packed).copied().collect();
+        listed.insert(h("2"));
+        let since: HashSet<Hash> = stored(&r)
+            .await
+            .into_iter()
+            .filter(|x| !packed.contains(x) && !listed.contains(x))
+            .collect();
+        assert_eq!(since.len(), 2, "the land's root and d");
+        let in_listing = |x: &Hash| listed.contains(x);
+        let late = |x: &Hash| since.contains(x);
+
+        let o = pack_order_where_late(&r, &in_listing, &in_listing, &late, usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(o.changesets, 2);
+        let base_of: HashMap<Hash, Option<Hash>> = o.objects.iter().collect();
+        assert_eq!(base_of.len(), listed.len(), "the listing, nothing of since");
+        assert_eq!(base_of[&h("2")], Some(h("1")), "a base, not whole");
+        assert_eq!(base_of[&h("1")], Some(h("0")));
     }
 
     /// A node whose parent's node cannot be read takes the last node the

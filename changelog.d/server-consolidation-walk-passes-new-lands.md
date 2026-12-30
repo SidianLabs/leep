@@ -13,4 +13,7 @@
   land between the check's listing and the walk stopped it at that head,
   so the run listed none of its loose objects and stored them all whole,
   and a run over its batch's room took its objects in hash order instead
-  of the oldest first. It now passes such a head the same way.
+  of the oldest first. It now passes such a head the same way, and
+  enters that land's tree, so the objects of it the check had listed
+  (stored before its root tree) are compressed against their previous
+  versions instead of stored whole.

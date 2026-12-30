@@ -1820,7 +1820,9 @@ within 1 GiB, 500,000 objects and 256 packs), walks its history with
 `pack_order_where_late` (wanted: the batch; passed through: any loose
 object or whole pack the check listed, and where the walk would stop, a
 root tree loose now or in a pack written since, so a land during the check
-does not end the walk at its head; the walk stops at changesets whose root
+does not end the walk at its head, and the land's tree is entered there so
+the objects the check listed under it, stored before its root, get their
+bases; the walk stops at changesets whose root
 tree is in a delta pack) and publishes a `RepackMode::Incremental` repack that merges the
 batch's packs besides the geometric plan (leaving other whole packs for
 the next batch, a tick later). Its write order

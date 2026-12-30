@@ -1104,6 +1104,7 @@ async fn a_land_during_the_walk_leaves_the_gain_outside_the_largest_pack_counted
 async fn two_lands_and_a_run(
     dir: &Path,
     during: bool,
+    in_flight: bool,
     room: u64,
 ) -> (
     FsBlobStore,
@@ -1139,10 +1140,17 @@ async fn two_lands_and_a_run(
     if during {
         walk_meta.arm(&repo, 32);
     }
+    if in_flight {
+        // The land's files are stored before the check lists the loose
+        // objects; its trees and the ref move come after.
+        for f in FILES {
+            store.put(Bytes::from(version(f, 32))).await.unwrap();
+        }
+    }
     let r = ran(bg.tick().await.unwrap().auto);
     assert_eq!(walk_meta.landed(), during);
     bg.finish_all().await.unwrap();
-    if during {
+    if during && !in_flight {
         let third: HashSet<Hash> = loose(&store)
             .difference(&first)
             .filter(|h| !second.contains(h))
@@ -1160,12 +1168,30 @@ async fn two_lands_and_a_run(
 #[tokio::test]
 async fn a_land_during_a_delta_runs_walk_leaves_the_bases() {
     let (calm, during) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-    let (_, _, _, want) = two_lands_and_a_run(calm.path(), false, u64::MAX).await;
-    let (store, _, _, got) = two_lands_and_a_run(during.path(), true, u64::MAX).await;
+    let (_, _, _, want) = two_lands_and_a_run(calm.path(), false, false, u64::MAX).await;
+    let (store, _, _, got) = two_lands_and_a_run(during.path(), true, false, u64::MAX).await;
     assert!(want.deltas > 0, "{want:?}");
     assert_eq!(
         (got.objects, got.deltas, got.whole),
         (want.objects, want.deltas, want.whole),
+        "{got:?} against {want:?}"
+    );
+    check_blob_store_contract(&store).await;
+}
+
+/// A land in flight at the check: its files are listed with the loose
+/// objects, its root tree and ref move come during the walk. The walk
+/// enters that land's tree, so its files are compressed against their
+/// previous versions, not stored whole as objects the walk never met.
+#[tokio::test]
+async fn a_land_in_flight_during_a_delta_runs_walk_gets_its_bases() {
+    let (calm, during) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (_, _, _, want) = two_lands_and_a_run(calm.path(), false, false, u64::MAX).await;
+    let (store, _, _, got) = two_lands_and_a_run(during.path(), true, true, u64::MAX).await;
+    let files = FILES.len() as u64;
+    assert_eq!(
+        (got.objects, got.deltas, got.whole),
+        (want.objects + files, want.deltas + files, want.whole),
         "{got:?} against {want:?}"
     );
     check_blob_store_contract(&store).await;
@@ -1179,9 +1205,9 @@ async fn a_land_during_a_delta_runs_walk_leaves_the_bases() {
 async fn a_land_during_a_delta_runs_walk_leaves_the_oldest_first() {
     let dir = tempfile::tempdir().unwrap();
     let probe = tempfile::tempdir().unwrap();
-    let (_, first, _, _) = two_lands_and_a_run(probe.path(), false, u64::MAX).await;
+    let (_, first, _, _) = two_lands_and_a_run(probe.path(), false, false, u64::MAX).await;
     let room = first.len() as u64;
-    let (store, first, second, r) = two_lands_and_a_run(dir.path(), true, room).await;
+    let (store, first, second, r) = two_lands_and_a_run(dir.path(), true, false, room).await;
     assert!(r.objects >= room, "{r:?}");
     for h in &first {
         assert!(!store.is_loose(h), "{h} of the first land left loose");
