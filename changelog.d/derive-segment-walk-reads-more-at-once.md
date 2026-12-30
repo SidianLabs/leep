@@ -5,7 +5,7 @@
   call is one plan of ranged fetches, so a cold walk sends far fewer
   requests, fetches fewer bytes and takes less processor time. A batch of
   reads holds at most 1,024 nodes, 262,144 entries and 8 MiB of nodes as
-  stored, with the lengths taken from the pack indexes before the read, so
+  read (decompressed), with the lengths taken from the pack indexes before the read, so
   1,024 versions of a wide directory are never read at once; a node whose
   length the store does not know (not packed yet) is read at most 64 at a
   time, as before.
