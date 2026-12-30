@@ -1901,6 +1901,19 @@ impl Repo {
     }
 }
 
+/// A path log's entry for `cs`, its root tree to be filled in.
+fn path_entry<E: LogEntry>(id: ChangesetId, changeset: Changeset, generation: u64) -> E {
+    E::keep(ChangesetInfo {
+        id,
+        changeset,
+        generation,
+        root_tree: TreeNode::empty_hash(),
+        path_at: None,
+        renamed: None,
+        created_by: None,
+    })
+}
+
 #[cfg(test)]
 pub(crate) mod read_ahead_tests {
     use std::collections::BTreeMap;
@@ -2058,17 +2071,4 @@ pub(crate) mod read_ahead_tests {
             assert!(got.await.unwrap() == want.unwrap(), "{filter:?}");
         }
     }
-}
-
-/// A path log's entry for `cs`, its root tree to be filled in.
-fn path_entry<E: LogEntry>(id: ChangesetId, changeset: Changeset, generation: u64) -> E {
-    E::keep(ChangesetInfo {
-        id,
-        changeset,
-        generation,
-        root_tree: TreeNode::empty_hash(),
-        path_at: None,
-        renamed: None,
-        created_by: None,
-    })
 }
