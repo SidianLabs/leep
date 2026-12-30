@@ -193,6 +193,16 @@ pub fn record_build_info() {
 /// How often the memory gauges are set and malloc is looked at.
 const MEMORY_INTERVAL: Duration = Duration::from_secs(10);
 
+/// Says that the process's Rust heap is jemalloc's: the server binary's
+/// global allocator (ADR 0159). Other binaries that link this library, its
+/// tests among them, keep the system's malloc, and the figures leave
+/// jemalloc out.
+#[cfg(target_os = "linux")]
+pub fn heap_is_jemalloc() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    malloc::jemalloc::IN_USE.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// For the life of the process: set the gauges of what each derive cache
 /// holds against its limit and of what malloc holds, and give freed memory
 /// back to the kernel once more than `trim_over` bytes of it are resident
@@ -337,6 +347,86 @@ mod malloc {
     pub(super) static LAST_TRIM: Stamp = Stamp::new();
     pub(super) static LAST_INFO: Stamp = Stamp::new();
 
+    /// The server's Rust heap: jemalloc, beside glibc's malloc, which the C
+    /// code it links still uses.
+    pub(super) mod jemalloc {
+        use std::ffi::{c_void, CStr};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use tikv_jemalloc_sys::mallctl;
+
+        pub(in super::super) static IN_USE: AtomicBool = AtomicBool::new(false);
+
+        /// A `size_t` statistic.
+        fn read(name: &CStr) -> Option<u64> {
+            let mut v: usize = 0;
+            let mut len = std::mem::size_of::<usize>();
+            // SAFETY: each name read here is a size_t, written into one.
+            let rc = unsafe {
+                mallctl(
+                    name.as_ptr(),
+                    (&raw mut v).cast::<c_void>(),
+                    &mut len,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            (rc == 0).then_some(v as u64)
+        }
+
+        /// What jemalloc has handed out, and what it holds freed: the
+        /// unused part of its pages in use, and its dirty and muzzy pages,
+        /// which it gives back as they age. None if the heap is not its.
+        pub(in super::super) fn figures() -> Option<(u64, u64)> {
+            IN_USE.load(Ordering::Relaxed).then(figures_now)?
+        }
+
+        pub(super) fn figures_now() -> Option<(u64, u64)> {
+            let mut epoch: u64 = 1;
+            let mut len = std::mem::size_of::<u64>();
+            // SAFETY: writing the epoch, a u64, refreshes the statistics.
+            let rc = unsafe {
+                mallctl(
+                    c"epoch".as_ptr(),
+                    (&raw mut epoch).cast::<c_void>(),
+                    &mut len,
+                    (&raw mut epoch).cast::<c_void>(),
+                    std::mem::size_of::<u64>(),
+                )
+            };
+            if rc != 0 {
+                return None;
+            }
+            let allocated = read(c"stats.allocated")?;
+            let active = read(c"stats.active")?;
+            let page = read(c"arenas.page")?;
+            let dirty = read(c"stats.arenas.4096.pdirty")?;
+            let muzzy = read(c"stats.arenas.4096.pmuzzy")?;
+            let free = active.saturating_sub(allocated) + (dirty + muzzy) * page;
+            Some((allocated, free))
+        }
+
+        /// Give every arena's dirty and muzzy pages back to the kernel.
+        pub(super) fn purge() {
+            if IN_USE.load(Ordering::Relaxed) {
+                purge_now();
+            }
+        }
+
+        pub(super) fn purge_now() {
+            // SAFETY: 4096 is every arena; the command takes no argument.
+            unsafe {
+                mallctl(
+                    c"arena.4096.purge".as_ptr(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    0,
+                );
+            }
+        }
+    }
+
     /// What the last trim could not give back: pages that hold a live object
     /// stay, and so do thread stacks and the allocator's own. The next trim
     /// waits until `trim_over` more is free, so a process whose remainder
@@ -353,9 +443,10 @@ mod malloc {
         if trim_over == 0 || spare <= kept + trim_over {
             return;
         }
-        // SAFETY: returns free pages to the kernel; no memory in use moves.
-        LAST_TRIM.time("leep_malloc_trim_seconds", || unsafe {
-            libc::malloc_trim(0)
+        LAST_TRIM.time("leep_malloc_trim_seconds", || {
+            jemalloc::purge();
+            // SAFETY: returns free pages to the kernel; no memory in use moves.
+            unsafe { libc::malloc_trim(0) }
         });
         metrics::counter!("leep_malloc_trims_total").increment(1);
         if let Some(after) = resident_anon() {
@@ -374,11 +465,16 @@ mod malloc {
     /// Bytes malloc has handed out and holds freed, timed: `mallinfo2`
     /// walks every arena under its lock, and allocation waits meanwhile.
     pub(super) fn info() -> (u64, u64) {
-        // SAFETY: takes no argument and returns a struct by value.
-        let m = LAST_INFO.time("leep_malloc_info_seconds", || unsafe { libc::mallinfo2() });
-        // Mapped chunks are counted apart from the arenas, and all are in use.
-        // Free counts trimmed pages too: they are free, though not resident.
-        ((m.uordblks + m.hblkhd) as u64, m.fordblks as u64)
+        LAST_INFO.time("leep_malloc_info_seconds", || {
+            // SAFETY: takes no argument and returns a struct by value.
+            let m = unsafe { libc::mallinfo2() };
+            // Mapped chunks are counted apart from the arenas, and all are
+            // in use. Free counts trimmed pages too: they are free, though
+            // not resident.
+            let (used, free) = ((m.uordblks + m.hblkhd) as u64, m.fordblks as u64);
+            let (je_used, je_free) = jemalloc::figures().unwrap_or_default();
+            (used + je_used, free + je_free)
+        })
     }
 
     /// Resident bytes of the process.
@@ -403,6 +499,33 @@ mod malloc {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        /// jemalloc's figures follow what is allocated with it here, though
+        /// this test binary's heap is glibc's, and a purge gives its freed
+        /// pages back.
+        #[test]
+        fn jemalloc_figures_follow_its_heap() {
+            use std::alloc::{GlobalAlloc, Layout};
+            let je = tikv_jemallocator::Jemalloc;
+            let layout = Layout::from_size_align(64 * 1024, 16).unwrap();
+            let (used0, _) = jemalloc::figures_now().unwrap();
+            // SAFETY: `layout` has a non-zero size.
+            let blocks: Vec<*mut u8> = (0..1024).map(|_| unsafe { je.alloc(layout) }).collect();
+            assert!(blocks.iter().all(|p| !p.is_null()));
+            let (used1, _) = jemalloc::figures_now().unwrap();
+            assert!(used1 >= used0 + (64 << 20), "{used0} then {used1}");
+            for p in blocks {
+                // SAFETY: allocated above with `layout`, freed once.
+                unsafe { je.dealloc(p, layout) };
+            }
+            let (used2, free2) = jemalloc::figures_now().unwrap();
+            assert!(used2 + (60 << 20) < used1, "{used1} then {used2}");
+            // Its decay may give some of the freed pages back meanwhile.
+            assert!(free2 >= 32 << 20, "{free2} free after freeing");
+            jemalloc::purge_now();
+            let (_, free3) = jemalloc::figures_now().unwrap();
+            assert!(free3 + (32 << 20) <= free2, "{free2} then {free3} free");
+        }
 
         #[test]
         fn freed_memory_between_live_objects_is_given_back() {

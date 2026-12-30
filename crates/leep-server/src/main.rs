@@ -2496,9 +2496,37 @@ fn limit_malloc_arenas() {
 #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
 fn limit_malloc_arenas() {}
 
+/// On Linux, jemalloc: each thread keeps a cache of small allocations and
+/// takes them without a lock, where glibc's two arenas made every worker
+/// wait for the others (ADR 0159). C code the server links (zstd, SQLite)
+/// still allocates with the system's malloc. macOS and Windows keep the
+/// system's allocator, where it was not measured.
+#[cfg(target_os = "linux")]
+#[global_allocator]
+static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
+/// jemalloc's settings, read before its first allocation. Four arenas: its
+/// default, four per CPU, kept more memory in partly used pages in soaks,
+/// and was no faster with many clients landing at once (ADR 0159). An
+/// operator's `_RJEM_MALLOC_CONF` is read after this and wins.
+#[cfg(target_os = "linux")]
+#[unsafe(export_name = "_rjem_malloc_conf")]
+static JEMALLOC_CONF: JemallocConf = JemallocConf(c"narenas:4".as_ptr());
+
+/// A C string jemalloc reads as `const char *malloc_conf`.
+#[cfg(target_os = "linux")]
+#[repr(transparent)]
+struct JemallocConf(*const std::ffi::c_char);
+
+// SAFETY: it points at a constant string that nothing writes.
+#[cfg(target_os = "linux")]
+unsafe impl Sync for JemallocConf {}
+
 static OPEN_FILE_LIMIT: std::sync::OnceLock<Option<(u64, u64)>> = std::sync::OnceLock::new();
 
 fn main() -> anyhow::Result<()> {
+    #[cfg(target_os = "linux")]
+    leep_server::observe::heap_is_jemalloc();
     limit_malloc_arenas();
     // The file store keeps every pack open (see leep_store::fdlimit).
     let _ = OPEN_FILE_LIMIT.set(leep_store::raise_open_file_limit());

@@ -57,6 +57,12 @@ socket2 = "0.6"
 [target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
 libc = "0.2"
 
+# The allocator on Linux, and its figures for the gauges (ADR 0159). macOS
+# and Windows keep the system's, where it was not measured.
+[target.'cfg(target_os = "linux")'.dependencies]
+tikv-jemalloc-sys.workspace = true
+tikv-jemallocator.workspace = true
+
 [dev-dependencies]
 leep-core = { workspace = true, features = ["test-support"] }
 # A bucket a test can act in the middle of; what leep-store uses.

@@ -1021,7 +1021,8 @@ every variable with its default (a test keeps it in step with the flags).
 | `LEEP_IDLE_TIMEOUT` | `2m` | Close a connection with no request in progress for this long; `0` turns it off. |
 | `LEEP_BODY_IDLE_TIMEOUT` | `60s` | A request body that delivers nothing, or a response the client reads nothing of, for this long fails and its connection closes, freeing the permits the request holds; `0` turns it off. |
 | `LEEP_MAX_CONNECTIONS` | `10000` | Most connections served at once, or `off`. A further one takes the slot of a connection idle for 5 s, or waits in the listen backlog. See [OPERATIONS.md](OPERATIONS.md#connections). |
-| `MALLOC_ARENA_MAX` | `2` (set by the server on Linux/glibc when unset) | Cap on glibc malloc arenas, which otherwise retain much freed memory. Set it to override ([Malloc arenas](OPERATIONS.md#malloc-arenas)). |
+| `MALLOC_ARENA_MAX` | `2` (set by the server on Linux/glibc when unset) | Cap on glibc malloc arenas, which the C libraries the server links still use and which otherwise retain much freed memory. Set it to override ([Malloc arenas](OPERATIONS.md#malloc-arenas)). |
+| `_RJEM_MALLOC_CONF` | `narenas:4` (built in) | Settings of jemalloc, which allocates the server's own memory on Linux (ADR 0159), in jemalloc's `MALLOC_CONF` syntax. Read after the built-in setting, so it wins ([Malloc arenas](OPERATIONS.md#malloc-arenas)). |
 | `LEEP_READY_TIMEOUT` | `2s` | Bound on each store check behind `GET /v1/ready` (`500ms`, `2s`; not zero). See [Probes](#probes). |
 | `LEEP_METRICS_LISTEN` | off | Address for a separate, unauthenticated listener for `GET /metrics` and the health checks ([Probes](#probes)); keep it private: its labels include token names, and the server warns at startup when the address is not loopback. See [OPERATIONS.md](OPERATIONS.md#metrics). |
 | `LEEP_LOG_FORMAT` | `text` | `text` or `json` (one object per line). |

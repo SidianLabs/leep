@@ -322,10 +322,10 @@ measured until the response head is ready, not until the body is streamed.
 | `leep_pack_cache_bytes` | gauge | none | Bytes of decoded objects the packed blob store keeps (64 MiB at most per store, bookkeeping included as for the blob cache), apart from `--cache-bytes`. |
 | `leep_blob_pack_index_bytes` | gauge | none | Bytes the packed blob store's loaded pack indexes hold, with each pack's id and tombstones, as malloc allocates them. Set whenever the packs it reads change. No limit: it grows with the packed objects, about 40 to 50 bytes each. |
 | `leep_notices_remembered_bytes` | gauge | none | Bytes of what the server remembers about notices (ADR 0096): which notices each session was told, and the `landed` walks kept per session. Set when that memory is purged of what expired: every 5 minutes while notices are asked for, every minute while it is full. Bounded by 100,000 sessions told and 10,000 walks kept. |
-| `leep_malloc_bytes` | gauge | `state` = `used`, `free` | Linux with glibc: what malloc has handed out (`used`) and what it holds freed (`free`, including pages already given back). Resident memory well above `used` is freed memory malloc keeps; see [Malloc arenas](#malloc-arenas). |
-| `leep_malloc_trims_total` | counter | none | Times freed memory was given back to the kernel (`--malloc-trim-bytes`). |
+| `leep_malloc_bytes` | gauge | `state` = `used`, `free` | Linux with glibc: what the allocators have handed out (`used`) and what they hold freed (`free`). The server's own memory is jemalloc's (ADR 0159): its allocated bytes, and as free the unused part of its pages in use and its dirty and muzzy pages. glibc's malloc, which the C libraries the server links still use, adds its `mallinfo2` figures (free including pages already given back). Resident memory well above `used` is freed memory the allocators keep; see [Malloc arenas](#malloc-arenas). |
+| `leep_malloc_trims_total` | counter | none | Times freed memory was given back to the kernel (`--malloc-trim-bytes`): jemalloc's arenas purged and glibc's malloc trimmed. |
 | `leep_malloc_trim_seconds` | histogram | none | Time one of those took. Allocation waits while it runs. |
-| `leep_malloc_info_seconds` | histogram | none | Linux with glibc: time one `mallinfo2` took, the reading of malloc's figures every 10 s (and once per stall). It walks every arena under its lock, so allocation waits while it runs, as for a trim. |
+| `leep_malloc_info_seconds` | histogram | none | Linux with glibc: time one reading of the allocators' figures took, every 10 s (and once per stall): jemalloc's statistics and glibc's `mallinfo2`, which walks glibc's arenas under their locks, so allocation there waits while it runs. |
 | `leep_tick_lateness_seconds` | histogram | `clock` = `runtime`, `thread` | How late a tick due every 100 ms came: `runtime` on a task of the async runtime, `thread` on a plain thread of the process that allocates nothing and takes no lock. Normally under a millisecond. See [Stalls](#stalls). |
 | `leep_worker_holds_total` | counter | none | Times a worker of the async runtime was held for 1 s or more: it did not park and its busy time did not move, so one task kept it. Each is also one WARN line once it ends. See [Stalls](#stalls). |
 | `leep_worker_held_seconds` | gauge | none | The longest hold of a worker in progress, 0 when none. Set by the runtime every 100 ms, so it shows only while some worker still runs the runtime's clock. |
@@ -2656,7 +2656,7 @@ apply to the server and to its tools (`verify`, `repair`, `upgrade-index`,
 | `--meta-pool-min` / `LEEP_META_POOL_MIN` | 4 | The server's warm floor (ADR 0084): connections opened at startup and kept open, this many of `--meta-pool-size` and of the land reserve and one each of the index and lease pools (10 at the default). `0` opens every connection on first use. Server only: commands (`gc`, `repack`, `migrate`, `backup`, ...) always open lazily. SQLite ignores it. |
 | `--derive-cache-bytes` / `LEEP_DERIVE_CACHE_BYTES` | 541065216 (516 MiB) | The in-memory caches of derived indexes: path-history nodes, parts and roots (148 MiB), tree nodes (64 MiB), nodes of unstored trees derived on read (32 MiB, ADR 0069), search's directory filters (64 MiB), skiplists read by blame and filtered logs (32 MiB), the filtered-log caches (128 MiB), and derived segments' decompressed blocks (16 MiB) and data blobs (32 MiB, ADR 0104). Each entry is charged what it keeps on the heap: its value, the `Arc` and map slot that hold it, and malloc's rounding, so the caches hold about this, within about 20% (glibc on Linux, where it was measured). The ancestry and skiplist caches are bounded by entries, about 178 MB together by default, and the origins of unstored trees about 22 MB more; they scale by the same factor. |
 | `--batch-frame-cache-bytes` / `LEEP_BATCH_FRAME_CACHE_BYTES` | 134217728 (128 MiB) | The zstd frames of blobs that `POST /v1/blobs/batch` answers packed (ADR 0148), so clones after the first are not compressed again; clones that start at the same moment may each compress. Least recently used first; an entry used in the last 5 minutes is never pushed out, so a tree that packs to more than this keeps the part it holds useful instead of each clone evicting what the next reads first. The limit of that rule: while one tree that fills the cache is cloned at least every 5 minutes, another tree gets no room, and `leep_batch_frame_cache_misses_total` keeps rising; raise this. A frame over an eighth of it is not kept. When its table is full and a doubled one does not fit beside what it holds, it keeps that table and moves the entries into a new one of the same size, for that moment holding both: one table more than it counts, at most 42 MB at the default with entries of blobs that stay raw alone. `0` turns it off. |
-| `--malloc-trim-bytes` / `LEEP_MALLOC_TRIM_BYTES` | 67108864 (64 MiB) | Linux with glibc: give freed memory back to the kernel once more than this is resident and not in use, looked at every 10 s. `0` leaves it to malloc. See [Malloc arenas](#malloc-arenas). |
+| `--malloc-trim-bytes` / `LEEP_MALLOC_TRIM_BYTES` | 67108864 (64 MiB) | Linux with glibc: give freed memory back to the kernel once more than this is resident and not in use, looked at every 10 s: jemalloc purges its arenas' unused pages and glibc's malloc is trimmed. `0` leaves it to the allocators (jemalloc still gives back pages unused for 10 s as it allocates). See [Malloc arenas](#malloc-arenas). |
 
 `--cache-bytes` (256 MiB) is separate: it caches blobs.
 
@@ -2828,6 +2828,34 @@ is only loading; restart on liveness only.
 
 ### Malloc arenas
 
+On Linux, `leep-server` allocates its own memory with jemalloc (ADR
+0159); on macOS and Windows it keeps the system's allocator. Each thread keeps a cache of small allocations and
+takes them without a lock, so the async workers no longer wait for each
+other whenever they allocate, as they did on glibc's two arenas, and many
+clients landing at once are served much faster. jemalloc runs with four
+arenas (`narenas:4`): its default, four per CPU, kept more memory in partly
+used pages and was no faster. To change its
+settings, set `_RJEM_MALLOC_CONF` in the server's environment (jemalloc's
+`MALLOC_CONF` syntax, for example `narenas:8`); it is read after the
+built-in setting and wins. Every 10 s the upkeep below purges jemalloc's
+unused pages as it trims glibc's malloc, and jemalloc also gives back pages
+unused for 10 s as it allocates. Four arenas were chosen on a machine with
+8 CPUs; on a much larger one, try `_RJEM_MALLOC_CONF=narenas:N` with more,
+and watch `leep_malloc_bytes` and resident memory.
+
+jemalloc's page size is fixed when it is built: the build detects the build
+machine's page size, and a cross build assumes 4 KiB. A server built that
+way refuses to start on a kernel with larger pages, as some arm64 kernels
+use (16 or 64 KiB). For such machines build with
+`JEMALLOC_SYS_WITH_LG_PAGE=16` (64 KiB, which also runs on smaller pages,
+at some memory cost) or with the target's page size. Only x86_64 Linux
+with glibc has been built and measured with jemalloc; arm64 and musl
+builds have not been tried.
+
+The rest of this section is about glibc's malloc, which the C libraries the
+server links (zstd, SQLite) still use, which other Leep programs use, and
+which the server used before ADR 0159.
+
 On Linux with glibc the server limits malloc to two arenas
 (`mallopt(M_ARENA_MAX, 2)` before it starts any thread), as the importer
 does. By default glibc makes up to eight per CPU and each keeps the memory
@@ -2973,8 +3001,8 @@ arenas in each): resident memory at the end was 884 MiB without the trim
 and 740 MiB with it (65 trims, 12 ms each on average, none over 100 ms);
 the mean land took 18.1 and 18.0 ms. jemalloc 5, loaded with `LD_PRELOAD`
 and no trim, ended at 772 MiB with a mean land of 15.4 ms (p90 under
-25 ms, against under 50 ms with glibc). It is not built in: it would be a
-new dependency, and one that does not build for Windows with MSVC.
+25 ms, against under 50 ms with glibc). It is built in since ADR 0159, with
+four arenas and the purge in the upkeep.
 
 ### Stalls
 
