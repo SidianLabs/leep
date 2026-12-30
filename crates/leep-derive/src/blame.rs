@@ -26,10 +26,23 @@ use crate::Repo;
 const DIFF_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Changers collected before their cached blames are looked up, in one
-/// batched read. A hit ends the walk, so at most this many steps past it
-/// are wasted; a miss, the usual case for a first blame, costs one read
-/// per batch instead of one per changer.
+/// batched read, once a walk is past its first few ([`cache_check_batch`]).
+/// A hit ends the walk, so at most this many steps past it are wasted; a
+/// miss, the usual case for a first blame, costs one read per batch instead
+/// of one per changer.
 const CACHE_CHECK_BATCH: usize = 32;
+
+/// Changers in a walk's first cache lookup.
+const FIRST_CACHE_CHECK: usize = 4;
+
+/// Changers to look up in the blame cache at once when `checked` of the
+/// walk's were already: 4, 8, 16, then [`CACHE_CHECK_BATCH`]. A blame
+/// cached a few versions back, the usual one after a land or two, then
+/// ends the walk within a few steps, not a whole batch; a first blame pays
+/// three lookups more.
+fn cache_check_batch(checked: usize) -> usize {
+    (checked + FIRST_CACHE_CHECK).min(CACHE_CHECK_BATCH)
+}
 
 /// File versions read at once (one `get_many`) when replaying them, at
 /// most. With [`CONTENT_BYTES`], bounds the memory held for a file with
@@ -430,6 +443,14 @@ impl Repo {
         // Steps that changed the file (or, the first, may have) whose cached
         // blames were not looked up yet.
         let mut unchecked: Vec<usize> = Vec::new();
+        // Changers whose cached blames were looked up ([`cache_check_batch`]).
+        // A stretch below the head walk starts where the head walk's lookups
+        // left off: in full batches.
+        let mut checked = if most == usize::MAX {
+            CACHE_CHECK_BATCH
+        } else {
+            0
+        };
         let mut entry = self.entry_and_list(&mut first_parents, top, path).await?;
         if matches!(entry, Lookup::Entry(None)) && most == usize::MAX {
             // The file never existed at `top`, so the walk ends above it.
@@ -499,7 +520,16 @@ impl Repo {
             }
             // No entry at the parent: the file never existed there, which
             // the step finds and stops at.
-            if pending.len() < LOOKUP_BATCH && !finished && !matches!(entry, Lookup::Entry(None)) {
+            // While cache lookups are small, the files are read as soon as
+            // the steps may make one, so the lookup can end the walk early.
+            let batch = cache_check_batch(checked);
+            let early =
+                cache && batch < CACHE_CHECK_BATCH && unchecked.len() + pending.len() >= batch;
+            if pending.len() < LOOKUP_BATCH
+                && !early
+                && !finished
+                && !matches!(entry, Lookup::Entry(None))
+            {
                 continue;
             }
             let parents: Vec<ChangesetId> = pending.iter().filter_map(|(_, p)| *p).collect();
@@ -545,7 +575,8 @@ impl Repo {
                 }
             }
             let done = ended || finished;
-            if cache && !unchecked.is_empty() && (done || unchecked.len() >= CACHE_CHECK_BATCH) {
+            if cache && !unchecked.is_empty() && (done || unchecked.len() >= batch) {
+                checked += unchecked.len();
                 let keys: Vec<Hash> = unchecked
                     .iter()
                     .map(|&i| cache_key(walk.steps[i].x, path))
@@ -1528,7 +1559,7 @@ impl Changers {
         }
         let more = has_parent && parent_info.is_some();
         if cache
-            && (self.chain.len() - self.checked >= CACHE_CHECK_BATCH || !more)
+            && (self.chain.len() - self.checked >= cache_check_batch(self.checked) || !more)
             && self.check_cache(repo, path).await?
         {
             return Ok(false);

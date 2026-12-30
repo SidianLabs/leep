@@ -3424,3 +3424,126 @@ async fn the_warmer_reads_no_text_without_room() {
     );
     assert_eq!(mem.reserved(), 256 << 20);
 }
+
+/// The changers of `f`, oldest first: `n` versions, each changeset one.
+/// With `turns`, it starts as `e`, renamed to `f` with an edit at version
+/// 10, and a side branch that changes it is merged at version 25.
+async fn changed_every_time(r: &Repo, n: usize, turns: bool) -> Vec<ChangesetId> {
+    let mut text = String::new();
+    let mut ids: Vec<ChangesetId> = Vec::new();
+    for v in 0..n {
+        text.push_str(&format!("version {v}\n"));
+        let parents: Vec<ChangesetId> = ids.last().copied().into_iter().collect();
+        let id = match v {
+            _ if turns && v < 10 => commit(r, &parents, &[("e", Some(&text))]).await,
+            10 if turns => commit(r, &parents, &[("e", None), ("f", Some(&text))]).await,
+            25 if turns => {
+                let side = commit(r, &parents, &[("f", Some(&format!("side\n{text}")))]).await;
+                text = format!("side\n{text}");
+                commit(r, &[parents[0], side], &[("f", Some(&text))]).await
+            }
+            _ => commit(r, &parents, &[("f", Some(&text))]).await,
+        };
+        ids.push(id);
+    }
+    ids
+}
+
+/// A blame finds the newest cached blame of the file below it as before
+/// the cache was looked up in small batches first: the same bytes cold,
+/// warm, and with a cached blame at any version back, across a rename and
+/// a merge, in stretches and in the reference walk.
+#[tokio::test]
+async fn a_cached_blame_at_any_version_back_gives_the_same_answer() {
+    let path = rp("f");
+    for back in [None, Some(0)].into_iter().chain((1..30).map(Some)) {
+        let r = Repo::new(
+            Arc::new(MemoryBlobStore::new()),
+            Arc::new(MemoryMetaStore::new()),
+        );
+        let ids = changed_every_time(&r, 40, true).await;
+        let tip = ids[ids.len() - 1];
+        let (want, _) = r.blame_walk_in(tip, &path, None, false).await.unwrap();
+        if let Some(k) = back {
+            r.blame_walk(ids[ids.len() - 1 - k], &path, true, true)
+                .await
+                .unwrap();
+        }
+        let want_bytes = postcard::to_stdvec(&want).unwrap();
+        for cuts in [true, false] {
+            let cold = Repo::new(r.blobs().clone(), r.meta().clone());
+            let got = match cuts {
+                true => cold.blame_walk(tip, &path, true, true).await.unwrap().0,
+                false => cold.blame_walk_in(tip, &path, None, true).await.unwrap().0,
+            };
+            assert_eq!(
+                postcard::to_stdvec(&got).unwrap(),
+                want_bytes,
+                "cached {back:?} versions back, stretches {cuts}"
+            );
+        }
+    }
+}
+
+/// A first blame of a file whose blame is cached a few versions back looks
+/// the cache up in batches of 4, 8, 16 and then 32 changers, so it ends a
+/// few steps past the cached blame instead of a batch of 32 past it. With
+/// nothing cached, the walk of 40 versions looks up the cache once per
+/// batch.
+#[tokio::test]
+async fn a_blame_looks_up_a_cached_blame_a_few_versions_back_early() {
+    let path = rp("f");
+    // Versions back the blame is cached at, and the cache reads a blame at
+    // the tip makes in stretches and in the reference walk: one at the tip,
+    // then one per batch down to the batch holding the cached blame.
+    let cases = [
+        (Some(1), 2, 2),
+        (Some(3), 2, 2),
+        (Some(4), 3, 3),
+        (Some(5), 3, 3),
+        (Some(31), 5, 5),
+        (None, 6, 5),
+    ];
+    let mut reads_by_back = Vec::new();
+    for (back, in_stretches, in_reference) in cases {
+        let mut reads_seen = Vec::new();
+        for (cuts, want_reads) in [(true, in_stretches), (false, in_reference)] {
+            let (r, meta) = slow_repo();
+            let ids = changed_every_time(&r, 40, false).await;
+            let tip = ids[ids.len() - 1];
+            if let Some(k) = back {
+                r.blame_walk(ids[ids.len() - 1 - k], &path, true, true)
+                    .await
+                    .unwrap();
+            }
+            let (want, _) = r.blame_walk_in(tip, &path, None, false).await.unwrap();
+            let cold = Repo::new(r.blobs().clone(), meta.clone());
+            let (reads, blame_reads) = (
+                meta.reads.load(Ordering::Relaxed),
+                meta.blame_reads.load(Ordering::Relaxed),
+            );
+            let got = match cuts {
+                true => cold.blame_walk(tip, &path, true, true).await.unwrap().0,
+                false => cold.blame_walk_in(tip, &path, None, true).await.unwrap().0,
+            };
+            assert_eq!(got, want, "cached {back:?} back, stretches {cuts}");
+            assert_eq!(
+                meta.blame_reads.load(Ordering::Relaxed) - blame_reads,
+                want_reads,
+                "cache reads, cached {back:?} back, stretches {cuts}"
+            );
+            reads_seen.push(meta.reads.load(Ordering::Relaxed) - reads);
+        }
+        // Ending in the first batch reads less than ending in the fourth.
+        if back == Some(1) || back == Some(31) {
+            reads_by_back.push(reads_seen);
+        }
+    }
+    let [early, late] = &reads_by_back[..] else {
+        unreachable!("two cases kept")
+    };
+    assert!(
+        early[0] < late[0] && early[1] < late[1],
+        "{early:?} vs {late:?}"
+    );
+}

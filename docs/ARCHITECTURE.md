@@ -636,7 +636,10 @@ the changeset it moves to together. The walk reads no files itself: the
 files at the examined changesets' parents, which decide whether each one
 changed the file and where its history starts, are read 64 steps at a time
 (root trees in one batched metadata read, each directory level of the path
-in one `get_many`), and cached blames are looked up 32 changers at a time.
+in one `get_many`), and cached blames are looked up 4, 8 and 16 changers at
+a time, then 32: a blame cached a version or two back, the usual one after
+a land, ends the walk within a few steps. While those first lookups are
+small, the files are read as soon as the steps fill one.
 
 Each step needs the one before it, so a file changed thousands of times
 costs thousands of round trips in a row. The first 32 steps are walked
