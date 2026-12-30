@@ -718,6 +718,8 @@ struct Counting {
     range_lens: Mutex<Vec<u64>>,
     /// The bytes each `get_ranges` call asked for, gaps left out.
     asked_bytes: Mutex<Vec<u64>>,
+    /// The key of each ranged read.
+    range_paths: Mutex<Vec<Path>>,
 }
 
 impl Counting {
@@ -771,6 +773,7 @@ impl ObjectStore for Counting {
         });
         if let Some(object_store::GetRange::Bounded(r)) = &options.range {
             self.range_lens.lock().unwrap().push(r.end - r.start);
+            self.range_paths.lock().unwrap().push(location.clone());
         }
         if options.range.is_some() && self.fail_range.lock().unwrap().contains(location) {
             return Err(object_store::Error::Generic {
@@ -832,6 +835,7 @@ async fn request_counts() {
         fail_range: Mutex::default(),
         range_lens: Mutex::default(),
         asked_bytes: Mutex::default(),
+        range_paths: Mutex::default(),
     });
     let objects: Arc<dyn ObjectStore> = counting.clone();
     let store = handle(&objects);
@@ -989,6 +993,7 @@ async fn a_failed_sniff_of_one_object_keeps_the_others() {
         fail_range: Mutex::default(),
         range_lens: Mutex::default(),
         asked_bytes: Mutex::default(),
+        range_paths: Mutex::default(),
     });
     let objects: Arc<dyn ObjectStore> = counting.clone();
     let store = handle(&objects);
@@ -1068,6 +1073,7 @@ async fn read_order_makes_no_request() {
         fail_range: Mutex::default(),
         range_lens: Mutex::default(),
         asked_bytes: Mutex::default(),
+        range_paths: Mutex::default(),
     });
     let objects: Arc<dyn ObjectStore> = counting.clone();
     let store = handle(&objects);
@@ -1112,6 +1118,7 @@ fn counting() -> (Arc<Counting>, Arc<dyn ObjectStore>) {
         fail_range: Mutex::default(),
         range_lens: Mutex::default(),
         asked_bytes: Mutex::default(),
+        range_paths: Mutex::default(),
     });
     let objects: Arc<dyn ObjectStore> = counting.clone();
     (counting, objects)
@@ -1159,6 +1166,22 @@ async fn passing_reads_fetch_a_calls_frames_together() {
     );
 }
 
+/// The ranged reads of each round of a passing read, from a hook run after
+/// each round's fetch.
+fn rounds_of(counting: &Arc<Counting>) -> Arc<Mutex<Vec<Vec<u64>>>> {
+    counting.range_lens.lock().unwrap().clear();
+    let rounds: Arc<Mutex<Vec<Vec<u64>>>> = Arc::default();
+    let (c, r) = (counting.clone(), rounds.clone());
+    crate::objpacks::AFTER_FETCH.with(|h| {
+        *h.borrow_mut() = Some(Box::new(move |_| {
+            r.lock()
+                .unwrap()
+                .push(std::mem::take(&mut *c.range_lens.lock().unwrap()))
+        }))
+    });
+    rounds
+}
+
 /// Past its limit of frame bytes, a passing read fetches the rest in
 /// further rounds. A round passes the limit by at most its last object's
 /// new frames: here one, since the frames below it are in the call's cache
@@ -1175,15 +1198,21 @@ async fn passing_reads_go_in_rounds_within_their_frame_limit() {
         .map(|h| idx.find(h).unwrap().stored_len)
         .collect();
     let limit = (frames.iter().sum::<u64>() / 5) as usize;
-    counting.asked_bytes.lock().unwrap().clear();
+    let rounds = rounds_of(&counting);
     let own = crate::packset::PassCache::new(1 << 20);
     let got = s
         .packs
-        .get_many_passing_within(&hashes, &own, limit)
+        .get_many_passing_within(&hashes, &own, limit, crate::objpacks::PASS_GAP)
         .await
         .unwrap();
+    crate::objpacks::AFTER_FETCH.with(|h| *h.borrow_mut() = None);
     assert_eq!(got, vs.iter().cloned().map(Some).collect::<Vec<_>>());
-    let rounds = counting.asked_bytes.lock().unwrap().clone();
+    let rounds: Vec<u64> = rounds
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| r.iter().sum())
+        .collect();
     assert!(rounds.len() >= 4, "rounds: {rounds:?}");
     let widest = *frames.iter().max().unwrap();
     assert!(
@@ -1193,12 +1222,99 @@ async fn passing_reads_go_in_rounds_within_their_frame_limit() {
     assert_eq!(rounds.iter().sum::<u64>(), frames.iter().sum::<u64>());
 }
 
+/// Small frames far apart in a pack, with other content between them, are
+/// fetched in reads that span at most the round's limit, gaps included. A
+/// gap wider than the one reads merge across is not merged: the reads are
+/// then the frames, each fetched once. With a gap that merges them, the
+/// reads still span at most the limit.
+#[tokio::test]
+async fn passing_reads_fetch_far_frames_without_what_lies_between() {
+    let (counting, objects) = counting();
+    let store = handle(&objects);
+    let mut small = Vec::new();
+    let mut hints = Vec::new();
+    let mut seed = 7u64;
+    for i in 0..48 {
+        let text = format!("node {i}: ").repeat(200);
+        let h = store.put(Bytes::from(text.clone())).await.unwrap();
+        small.push((h, Bytes::from(text)));
+        hints.push((h, None));
+        // About 100 KiB that does not compress, as file content between
+        // tree nodes.
+        let big: Vec<u8> = (0..100 << 10)
+            .map(|_| {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                (seed >> 56) as u8
+            })
+            .collect();
+        hints.push((store.put(Bytes::from(big)).await.unwrap(), None));
+    }
+    repack(&store, hints).await;
+    let (_, idx) = index_of(&*objects).await;
+    let mut at: Vec<(u64, u64)> = small
+        .iter()
+        .map(|(h, _)| {
+            let e = idx.find(h).unwrap();
+            (e.offset, e.stored_len)
+        })
+        .collect();
+    at.sort();
+    // The test's premise: the frames lie about 100 KiB apart, nearer than
+    // `object_store` coalesces.
+    let gaps: Vec<u64> = at.windows(2).map(|w| w[1].0 - (w[0].0 + w[0].1)).collect();
+    assert!(
+        gaps.iter().all(|&g| g > 64 << 10 && g < 1 << 20),
+        "{gaps:?}"
+    );
+    let frames: u64 = at.iter().map(|(_, l)| l).sum();
+    let widest = at.iter().map(|(_, l)| *l).max().unwrap();
+    let asked: Vec<Hash> = small.iter().map(|(h, _)| *h).collect();
+    let want: Vec<Option<Bytes>> = small.iter().map(|(_, b)| Some(b.clone())).collect();
+    // Rounds of a quarter of the frames, then one round whose reads may
+    // merge four or so frames each.
+    for (gap, limit) in [(64 << 10, (frames / 4) as usize), (1 << 20, 400 << 10)] {
+        let s = handle(&objects);
+        s.warm().await.unwrap();
+        let rounds = rounds_of(&counting);
+        let own = crate::packset::PassCache::new(1 << 20);
+        let got = s
+            .packs
+            .get_many_passing_within(&asked, &own, limit, gap)
+            .await
+            .unwrap();
+        crate::objpacks::AFTER_FETCH.with(|h| *h.borrow_mut() = None);
+        assert_eq!(got, want, "gap {gap}");
+        let rounds = rounds.lock().unwrap().clone();
+        for r in &rounds {
+            assert!(
+                r.iter().all(|&l| l <= limit as u64),
+                "gap {gap}: a read past {limit}: {r:?}"
+            );
+        }
+        let reads: Vec<u64> = rounds.iter().flatten().copied().collect();
+        if gap < gaps.iter().copied().min().unwrap() {
+            let mut lens: Vec<u64> = at.iter().map(|(_, l)| *l).collect();
+            let mut got_lens = reads.clone();
+            lens.sort();
+            got_lens.sort();
+            assert_eq!(got_lens, lens, "one read per frame, each once");
+            assert!(rounds.len() >= 4, "rounds: {rounds:?}");
+            for r in &rounds {
+                let held: u64 = r.iter().sum();
+                assert!(held <= limit as u64 + widest, "{held} in a round");
+            }
+        } else {
+            assert!(reads.len() < at.len(), "gap {gap} merges: {reads:?}");
+        }
+    }
+}
+
 /// A passing read answers as `get` does when the batch cannot: a pack
 /// repacked away after the view was listed is found again by the refresh
 /// a lone read makes, and a frame that fails its hash is an error.
 #[tokio::test]
 async fn passing_reads_refresh_a_gone_pack_and_refuse_damage() {
-    let (_, objects) = counting();
+    let (counting, objects) = counting();
     let (vs, hashes) = packed_chain(&objects, 12).await;
     let s = handle(&objects);
     s.warm().await.unwrap();
@@ -1211,8 +1327,26 @@ async fn passing_reads_refresh_a_gone_pack_and_refuse_damage() {
     .await;
     let (after, _) = index_of(&*objects).await;
     assert_ne!(before, after, "a new pack");
-    let got = s.get_many_passing(&hashes).await.unwrap();
+    // In rounds of a frame or two: the gone pack is asked by the first
+    // round and by the first lone read, which refreshes the view, not once
+    // a round.
+    counting.range_paths.lock().unwrap().clear();
+    let own = crate::packset::PassCache::new(1 << 20);
+    let got = s
+        .packs
+        .get_many_passing_within(&hashes, &own, 1, crate::objpacks::PASS_GAP)
+        .await
+        .unwrap();
     assert_eq!(got, vs.iter().cloned().map(Some).collect::<Vec<_>>());
+    let gone = crate::objpacks::pack_key(&before);
+    let asked_gone = counting
+        .range_paths
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|p| **p == gone)
+        .count();
+    assert_eq!(asked_gone, 2);
     let (id, idx) = index_of(&*objects).await;
     let key = crate::objpacks::pack_key(&id);
     let mut bytes = objects
@@ -1245,6 +1379,7 @@ async fn a_frame_the_plan_needs_later_is_fetched() {
     crate::objpacks::AFTER_FETCH.with(|h| *h.borrow_mut() = Some(Box::new(|d| d.clear())));
     let asked = [hashes[12], hashes[11]];
     let got = s.get_many_passing(&asked).await.unwrap();
+    crate::objpacks::AFTER_FETCH.with(|h| *h.borrow_mut() = None);
     assert_eq!(got, vec![Some(vs[12].clone()), Some(vs[11].clone())]);
     let counts = counting.take();
     assert!(

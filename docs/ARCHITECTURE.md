@@ -1981,12 +1981,18 @@ holds it, once the whole level is read, so the numbers the walk gives (the
 places of a content segment's rows, newest head first) do not change.
 On the object store, `get_many_passing` looks for loose copies a few at a
 time as `get_many` does, then reads the packed rest together: it plans
-every chain, fetches the union of their frames with one batched ranged read
-per pack, and decodes the objects one after another, so a frame is fetched
-and a base decoded about once per call. A round holds at most 8 MiB of
-frames; past that the rest go in further rounds. An object the view does
-not hold, a pack gone since the view, or a frame a later plan needs that
-was not fetched is read alone, as `get` reads it.
+every chain, fetches the union of their frames, and decodes the objects
+one after another, so a frame is fetched and a base decoded about once per
+call. A round takes objects until it holds 8 MiB of frames; past that the
+rest go in further rounds. Its frames are fetched in ranged reads of their
+own, not `object_store`'s `get_ranges`, which merges ranges up to 1 MiB
+apart and would hold the whole span: frames at most 512 KiB apart share a
+read, no read spans more than 8 MiB, gaps included, and the reads go in
+groups spanning at most 8 MiB together, each dropped once its frames are
+copied out. A round so holds its frames and one group, about 16 MiB. An
+object the view does not hold, a pack gone since the view (remembered for
+the rest of the call, so its frames are not asked for again), or a frame a
+later plan needs that was not fetched is read alone, as `get` reads it.
 
 The object store backend (ADR 0040) reads the same packs from the bucket:
 
