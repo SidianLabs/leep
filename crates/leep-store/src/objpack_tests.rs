@@ -1065,6 +1065,7 @@ async fn a_failed_sniff_of_one_object_keeps_the_others() {
 /// `read_order` on the object store gives packed objects by offset in the
 /// packs already listed, then the rest as asked, every position once, and
 /// makes no request: before the first listing it gives the order asked.
+/// `read_lens` gives the packed objects' lengths, also without a request.
 #[tokio::test]
 async fn read_order_makes_no_request() {
     let counting = Arc::new(Counting {
@@ -1104,6 +1105,16 @@ async fn read_order_makes_no_request() {
         "{order:?}"
     );
     assert_eq!(rest, &[1]);
+    counting.take();
+    let lens = s.read_lens(&asked).await.unwrap();
+    assert!(counting.take().is_empty(), "no request for lengths");
+    for (i, len) in lens.iter().enumerate() {
+        let packed = idx.find(&asked[i]).map(|e| e.len);
+        assert_eq!(*len, packed, "length of position {i}");
+        if let Some(len) = len {
+            assert_eq!(*len, s.get(&asked[i]).await.unwrap().unwrap().len() as u64);
+        }
+    }
     let ordered: Vec<Hash> = order.iter().map(|&i| asked[i]).collect();
     let got = s.get_many_passing(&ordered).await.unwrap();
     for (k, &i) in order.iter().enumerate() {
@@ -1309,48 +1320,127 @@ async fn passing_reads_fetch_far_frames_without_what_lies_between() {
     }
 }
 
-/// A passing read answers as `get` does when the batch cannot: a pack
-/// repacked away after the view was listed is found again by the refresh
-/// a lone read makes, and a frame that fails its hash is an error.
+/// `pass_reads` over many random sets of frames, some wider than the
+/// limit, some touching, some far apart: every frame lies in exactly one
+/// read; reads are in order and do not overlap; frames share a read only
+/// when at most `gap` apart; a read spans at most the limit or is one
+/// frame; a group's reads span at most the limit together, or the group is
+/// one read.
+#[test]
+fn pass_reads_keep_their_bounds_on_random_frames() {
+    let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut next = move |n: u64| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x % n
+    };
+    for case in 0..5_000 {
+        let limit = 1 + next(4 << 10);
+        let gap = [0, 1, 64, 1 << 10, 64 << 10][next(5) as usize];
+        let mut frames = BTreeMap::new();
+        let mut at = next(1 << 10);
+        for _ in 0..1 + next(60) {
+            let len = match next(8) {
+                0 => limit + 1 + next(2 * limit),
+                1 => limit,
+                _ => 1 + next(limit / 2 + 1),
+            };
+            frames.insert(at, len);
+            at += len + [0, next(64), next(2 << 10), next(256 << 10)][next(4) as usize];
+        }
+        let groups = crate::objpacks::pass_reads(&frames, gap, limit);
+        let what =
+            format!("case {case}: gap {gap} limit {limit} frames {frames:?} groups {groups:?}");
+        let reads: Vec<&Range<u64>> = groups.iter().flatten().collect();
+        for w in reads.windows(2) {
+            assert!(w[0].end <= w[1].start, "{what}");
+        }
+        for g in &groups {
+            assert!(!g.is_empty(), "{what}");
+            let span: u64 = g.iter().map(|r| r.end - r.start).sum();
+            assert!(span <= limit || g.len() == 1, "{what}");
+        }
+        for r in &reads {
+            let inside: Vec<(u64, u64)> = frames
+                .range(r.start..r.end)
+                .map(|(&o, &l)| (o, l))
+                .collect();
+            assert!(!inside.is_empty(), "{what}");
+            assert_eq!(inside[0].0, r.start, "{what}");
+            assert_eq!(inside.last().map(|(o, l)| o + l), Some(r.end), "{what}");
+            for w in inside.windows(2) {
+                assert!(w[1].0 <= w[0].0 + w[0].1 + gap, "{what}");
+            }
+            assert!(r.end - r.start <= limit || inside.len() == 1, "{what}");
+        }
+        for (&o, &l) in &frames {
+            let holding = reads
+                .iter()
+                .filter(|r| r.start <= o && o + l <= r.end)
+                .count();
+            assert_eq!(holding, 1, "{what}: frame at {o}");
+        }
+    }
+}
+
+/// A pack repacked away after the view was listed answers 404 once: the
+/// passing read lists `packs/` again and plans what is left on that view,
+/// so it fetches the rest as a read on a fresh view does, not one object
+/// at a time. A frame that fails its hash is an error.
 #[tokio::test]
-async fn passing_reads_refresh_a_gone_pack_and_refuse_damage() {
+async fn passing_reads_plan_again_after_a_gone_pack_and_refuse_damage() {
     let (counting, objects) = counting();
-    let (vs, hashes) = packed_chain(&objects, 12).await;
-    let s = handle(&objects);
-    s.warm().await.unwrap();
+    let (vs, hashes) = packed_chain(&objects, 40).await;
     let (before, _) = index_of(&*objects).await;
-    // Another process repacks: the pack this view lists goes.
+    let stale = [handle(&objects), handle(&objects)];
+    for s in &stale {
+        s.warm().await.unwrap();
+    }
+    // Another process repacks: the pack these views list goes.
     repack(
         &handle(&objects),
         hashes.iter().rev().map(|h| (*h, None)).collect(),
     )
     .await;
-    let (after, _) = index_of(&*objects).await;
+    let (after, idx) = index_of(&*objects).await;
     assert_ne!(before, after, "a new pack");
-    // In rounds of a frame or two: the gone pack is asked by the first
-    // round and by the first lone read, which refreshes the view, not once
-    // a round.
-    counting.range_paths.lock().unwrap().clear();
-    let own = crate::packset::PassCache::new(1 << 20);
-    let got = s
-        .packs
-        .get_many_passing_within(&hashes, &own, 1, crate::objpacks::PASS_GAP)
-        .await
-        .unwrap();
-    assert_eq!(got, vs.iter().cloned().map(Some).collect::<Vec<_>>());
-    let gone = crate::objpacks::pack_key(&before);
-    let asked_gone = counting
-        .range_paths
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|p| **p == gone)
-        .count();
-    assert_eq!(asked_gone, 2);
-    let (id, idx) = index_of(&*objects).await;
-    let key = crate::objpacks::pack_key(&id);
+    let keys = [
+        crate::objpacks::pack_key(&before),
+        crate::objpacks::pack_key(&after),
+    ];
+    // Ranged reads of the gone pack and of the new one since the last call.
+    let asked = || {
+        let paths = std::mem::take(&mut *counting.range_paths.lock().unwrap());
+        keys.clone()
+            .map(|k| paths.iter().filter(|p| **p == k).count())
+    };
+    let frames: u64 = hashes.iter().map(|h| idx.find(h).unwrap().stored_len).sum();
+    // Rounds of about a quarter of the frames, and rounds of one object.
+    for (s, limit) in stale.iter().zip([frames as usize / 4, 1]) {
+        let read = |s: &ObjectBlobStore| {
+            let own = crate::packset::PassCache::new(1 << 20);
+            let (packs, hashes) = (s.packs.clone(), hashes.clone());
+            async move {
+                packs
+                    .get_many_passing_within(&hashes, &own, limit, crate::objpacks::PASS_GAP)
+                    .await
+                    .unwrap()
+            }
+        };
+        let listed_now = handle(&objects);
+        listed_now.warm().await.unwrap();
+        asked();
+        assert_eq!(read(&listed_now).await.len(), hashes.len());
+        let [_, want] = asked();
+        assert!(want < hashes.len() || limit == 1, "{want} reads");
+        let got = read(s).await;
+        assert_eq!(got, vs.iter().cloned().map(Some).collect::<Vec<_>>());
+        assert_eq!(asked(), [1, want], "limit {limit}");
+    }
+    let key = &keys[1];
     let mut bytes = objects
-        .get(&key)
+        .get(key)
         .await
         .unwrap()
         .bytes()
@@ -1359,11 +1449,46 @@ async fn passing_reads_refresh_a_gone_pack_and_refuse_damage() {
         .to_vec();
     let e = idx.find(&hashes[3]).unwrap();
     bytes[(e.offset + e.stored_len - 2) as usize] ^= 0x40;
-    objects.put(&key, bytes.into()).await.unwrap();
+    objects.put(key, bytes.into()).await.unwrap();
     match fresh(&objects).get_many_passing(&hashes).await {
         Err(Error::Storage(msg)) => assert!(msg.contains("corrupt"), "{msg}"),
         other => panic!("expected a storage error, got {other:?}"),
     }
+}
+
+/// A pack this view loaded whose `.pack` is then deleted with nothing in
+/// its place stays listed, and answers 404 on every view: past
+/// [`PASS_REPLANS`](crate::objpacks::PASS_REPLANS) the passing read reads
+/// its objects alone, which report it as `get` does, and stops listing.
+#[tokio::test]
+async fn passing_reads_stop_planning_again_for_a_pack_that_stays_gone() {
+    let (counting, objects) = counting();
+    let (_, hashes) = packed_chain(&objects, 6).await;
+    let (id, _) = index_of(&*objects).await;
+    let s = handle(&objects);
+    s.warm().await.unwrap();
+    objects
+        .delete(&crate::objpacks::pack_key(&id))
+        .await
+        .unwrap();
+    counting.take();
+    let own = crate::packset::PassCache::new(1 << 20);
+    let read = s
+        .packs
+        .get_many_passing_within(&hashes, &own, 1, crate::objpacks::PASS_GAP)
+        .await;
+    let lists = counting.take().get("LIST").copied().unwrap_or(0);
+    let missing = |r: leep_core::Result<()>| match r {
+        Err(Error::Storage(msg)) => assert!(msg.contains("is missing"), "{msg}"),
+        Ok(_) => panic!("expected a storage error"),
+        Err(e) => panic!("expected a storage error, got {e:?}"),
+    };
+    missing(read.map(|_| ()));
+    missing(s.get(&hashes[0]).await.map(|_| ()));
+    // A listing of `packs/` is a few LISTs (tombstones, packs); each lone
+    // read lists up to three times more.
+    let most = (crate::objpacks::PASS_REPLANS + 3 * hashes.len()) as u64 * 4;
+    assert!(lists <= most, "{lists} LISTs");
 }
 
 /// A chain planned down to an object the shared cache held, which it no

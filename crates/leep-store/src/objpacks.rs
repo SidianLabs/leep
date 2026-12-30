@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt};
+use leep_core::store::GET_IN_FLIGHT;
 use leep_core::{BlobMeta, Error, Hash, Result};
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt, PutMode, PutPayload, UpdateVersion};
@@ -47,6 +48,11 @@ pub(crate) const PASS_GAP: u64 = 512 << 10;
 /// Ranged GETs of a passing round in flight at once, as many as
 /// `object_store`'s own `get_ranges` runs.
 const PASS_FETCHES: usize = 10;
+
+/// Times one passing read lists `packs/` again and plans what is left
+/// after a pack answers 404 (repacked away since the view). Past them the
+/// objects of a gone pack are read alone, as `get` reads them.
+pub(crate) const PASS_REPLANS: usize = 2;
 
 /// The ranged reads that fetch `frames` (offset to length, of one pack) and
 /// the groups they are fetched in, in order. Frames at most `gap` apart
@@ -790,9 +796,12 @@ impl RemotePackSet {
     /// groups of ranged reads ([`pass_reads`]), each group's spans, gaps
     /// included, dropped once its frames are copied out: a round holds its
     /// frames and at most one group in flight, about twice [`PASS_FRAMES`].
-    /// What the batch cannot answer is read alone, as `get_with` reads it:
-    /// an object the view does not hold, a pack gone since the view
-    /// (refreshed), or a frame a plan needs that was not fetched.
+    /// A pack that answers 404 was repacked away since the view: `packs/`
+    /// is listed again and what is left planned on that view, up to
+    /// [`PASS_REPLANS`] times. What the batch cannot answer is read alone,
+    /// as `get_with` reads it, [`GET_IN_FLIGHT`] at once: an object the
+    /// view does not hold, a frame a plan needs that was not fetched, or a
+    /// gone pack's objects once the replans are spent.
     pub(crate) async fn get_many_passing(
         &self,
         hashes: &[Hash],
@@ -813,113 +822,147 @@ impl RemotePackSet {
         gap: u64,
     ) -> Result<Vec<Option<Bytes>>> {
         let mut out = vec![None; hashes.len()];
-        let view = self.view().await?;
-        // Not in this view: looked for alone, as `get` looks (rare: absent,
-        // or in a pack published since).
-        for (i, h) in hashes.iter().enumerate() {
-            if view.locate(h).is_none() {
-                out[i] = self.get_with(h, Reads::Pass(own)).await?;
+        let mut ask: Vec<usize> = (0..hashes.len()).collect();
+        let mut view = self.view().await?;
+        let mut replans = 0;
+        loop {
+            // Read alone, side by side: not in this view (rare: absent, or
+            // in a pack published since), in a pack gone once the replans
+            // are spent, or a frame a plan needs that was not fetched.
+            let mut alone: Vec<usize> = Vec::new();
+            // Planned again on a view listed after a pack answered 404.
+            let mut again: Vec<usize> = Vec::new();
+            let mut todo: Vec<(usize, usize, &Arc<RemotePack>, IdxEntry)> = Vec::new();
+            for &i in &ask {
+                match (view.place(&hashes[i]), view.locate(&hashes[i])) {
+                    (Some((at, _)), Some((p, e))) => todo.push((at, i, p, e)),
+                    _ => alone.push(i),
+                }
             }
-        }
-        let mut todo: Vec<(usize, usize, &Arc<RemotePack>, IdxEntry)> = hashes
-            .iter()
-            .enumerate()
-            .filter_map(|(i, h)| {
-                let (at, _) = view.place(h)?;
-                let (p, e) = view.locate(h)?;
-                Some((at, i, p, e))
-            })
-            .collect();
-        todo.sort_by_key(|(at, _, _, e)| (*at, e.offset));
-        let mut rest = &todo[..];
-        // Packs that answered 404: deleted since the view (repacked away).
-        // Their objects are read alone, which refreshes the view; their
-        // frames are not asked for again.
-        let mut gone: HashSet<&str> = HashSet::new();
-        while !rest.is_empty() {
-            // Plan a round: the frames its chains need, each once.
-            let mut wanted: BTreeMap<&str, BTreeMap<u64, u64>> = BTreeMap::new();
-            let (mut bytes, mut n) = (0usize, 0);
-            for (_, _, p, e) in rest {
-                if n > 0 && bytes >= limit {
-                    break;
-                }
-                n += 1;
-                if gone.contains(p.id.as_str()) {
-                    continue;
-                }
-                let chain = self.decoded.plan(&p.id, &p.index, e, Reads::Pass(own))?;
-                let frames = wanted.entry(p.id.as_str()).or_default();
-                for c in &chain.entries {
-                    if frames.insert(c.offset, c.stored_len).is_none() {
-                        bytes += c.stored_len as usize;
+            todo.sort_by_key(|(at, _, _, e)| (*at, e.offset));
+            let mut rest = &todo[..];
+            // Packs that answered 404: deleted since the view (repacked
+            // away). Their frames are not asked for again.
+            let mut gone: HashSet<&str> = HashSet::new();
+            while !rest.is_empty() {
+                // Plan a round: the frames its chains need, each once.
+                let mut wanted: BTreeMap<&str, BTreeMap<u64, u64>> = BTreeMap::new();
+                let (mut bytes, mut n) = (0usize, 0);
+                for (_, _, p, e) in rest {
+                    if n > 0 && bytes >= limit {
+                        break;
                     }
-                }
-            }
-            let (round, later) = rest.split_at(n);
-            rest = later;
-            let mut fetched: HashMap<(&str, u64), Bytes> = HashMap::new();
-            for (id, frames) in &wanted {
-                let key = pack_key(id);
-                'groups: for group in pass_reads(frames, gap, limit as u64) {
-                    let got: Vec<_> = futures::stream::iter(group.clone())
-                        .map(|r| {
-                            let (store, key) = (self.store.clone(), key.clone());
-                            async move { store.get_range(&key, r).await }
-                        })
-                        .buffered(PASS_FETCHES)
-                        .collect()
-                        .await;
-                    for (r, b) in group.iter().zip(got) {
-                        let b = match b {
-                            Ok(b) => b,
-                            Err(err) if not_found(&err) => {
-                                gone.insert(*id);
-                                break 'groups;
-                            }
-                            Err(err) => return Err(storage_err(err)),
-                        };
-                        for (&o, &l) in frames.range(r.start..r.end) {
-                            let (from, to) = ((o - r.start) as usize, (o + l - r.start) as usize);
-                            // A frame cut short is left out: its object is
-                            // read alone, which reports it.
-                            if to > b.len() {
-                                continue;
-                            }
-                            // Copied out unless the read is the frame: a
-                            // slice would hold the whole span.
-                            let f = match (from, to) == (0, b.len()) {
-                                true => b.clone(),
-                                false => Bytes::copy_from_slice(&b[from..to]),
-                            };
-                            fetched.insert((*id, o), f);
+                    n += 1;
+                    if gone.contains(p.id.as_str()) {
+                        continue;
+                    }
+                    let chain = self.decoded.plan(&p.id, &p.index, e, Reads::Pass(own))?;
+                    let frames = wanted.entry(p.id.as_str()).or_default();
+                    for c in &chain.entries {
+                        if frames.insert(c.offset, c.stored_len).is_none() {
+                            bytes += c.stored_len as usize;
                         }
                     }
                 }
-            }
-            #[cfg(test)]
-            AFTER_FETCH.with(|h| h.borrow_mut().as_mut().map(|f| f(&self.decoded)));
-            for (_, i, p, e) in round {
-                let chain = self.decoded.plan(&p.id, &p.index, e, Reads::Pass(own))?;
-                let have = |c: &IdxEntry| fetched.contains_key(&(p.id.as_str(), c.offset));
-                if gone.contains(&p.id.as_str()) || !chain.entries.iter().all(have) {
-                    out[*i] = self.get_with(&hashes[*i], Reads::Pass(own)).await?;
-                    continue;
+                let (round, later) = rest.split_at(n);
+                rest = later;
+                let mut fetched: HashMap<(&str, u64), Bytes> = HashMap::new();
+                for (id, frames) in &wanted {
+                    let key = pack_key(id);
+                    'groups: for group in pass_reads(frames, gap, limit as u64) {
+                        let got: Vec<_> = futures::stream::iter(group.clone())
+                            .map(|r| {
+                                let (store, key) = (self.store.clone(), key.clone());
+                                async move { store.get_range(&key, r).await }
+                            })
+                            .buffered(PASS_FETCHES)
+                            .collect()
+                            .await;
+                        for (r, b) in group.iter().zip(got) {
+                            let b = match b {
+                                Ok(b) => b,
+                                Err(err) if not_found(&err) => {
+                                    gone.insert(*id);
+                                    break 'groups;
+                                }
+                                Err(err) => return Err(storage_err(err)),
+                            };
+                            for (&o, &l) in frames.range(r.start..r.end) {
+                                let (from, to) =
+                                    ((o - r.start) as usize, (o + l - r.start) as usize);
+                                // A frame cut short is left out: its object
+                                // is read alone, which reports it.
+                                if to > b.len() {
+                                    continue;
+                                }
+                                // Copied out unless the read is the frame: a
+                                // slice would hold the whole span.
+                                let f = match (from, to) == (0, b.len()) {
+                                    true => b.clone(),
+                                    false => Bytes::copy_from_slice(&b[from..to]),
+                                };
+                                fetched.insert((*id, o), f);
+                            }
+                        }
+                    }
                 }
-                let frame = |c: &IdxEntry| match fetched.get(&(p.id.as_str(), c.offset)) {
-                    Some(f) if f.len() as u64 == c.stored_len => Ok(f.clone()),
-                    _ => Err(Error::Storage(format!(
-                        "short read of pack {} at {}",
-                        p.id, c.offset
-                    ))),
-                };
-                out[*i] = Some(
-                    self.decoded
-                        .finish(&p.id, e, chain, frame, Reads::Pass(own))?,
-                );
+                #[cfg(test)]
+                AFTER_FETCH.with(|h| h.borrow_mut().as_mut().map(|f| f(&self.decoded)));
+                let replan = !gone.is_empty() && replans < PASS_REPLANS;
+                for (_, i, p, e) in round {
+                    if gone.contains(&p.id.as_str()) {
+                        if replan {
+                            again.push(*i)
+                        } else {
+                            alone.push(*i)
+                        }
+                        continue;
+                    }
+                    let chain = self.decoded.plan(&p.id, &p.index, e, Reads::Pass(own))?;
+                    let have = |c: &IdxEntry| fetched.contains_key(&(p.id.as_str(), c.offset));
+                    if !chain.entries.iter().all(have) {
+                        alone.push(*i);
+                        continue;
+                    }
+                    let frame = |c: &IdxEntry| match fetched.get(&(p.id.as_str(), c.offset)) {
+                        Some(f) if f.len() as u64 == c.stored_len => Ok(f.clone()),
+                        _ => Err(Error::Storage(format!(
+                            "short read of pack {} at {}",
+                            p.id, c.offset
+                        ))),
+                    };
+                    out[*i] =
+                        Some(
+                            self.decoded
+                                .finish(&p.id, e, chain, frame, Reads::Pass(own))?,
+                        );
+                }
+                if replan {
+                    again.extend(rest.iter().map(|(_, i, _, _)| *i));
+                    break;
+                }
             }
+            let lone: Vec<(usize, Option<Bytes>)> = futures::stream::iter(alone)
+                .map(|i| async move {
+                    self.get_with(&hashes[i], Reads::Pass(own))
+                        .await
+                        .map(|b| (i, b))
+                })
+                .buffer_unordered(GET_IN_FLIGHT)
+                .try_collect()
+                .await?;
+            for (i, b) in lone {
+                out[i] = b;
+            }
+            if again.is_empty() {
+                return Ok(out);
+            }
+            // The rest is planned again on a view listed after the 404,
+            // which holds what replaced the pack.
+            view = self.refresh().await?;
+            replans += 1;
+            ask = again;
         }
-        Ok(out)
     }
 
     /// [`get`](Self::get), with a `None` that is exact: after a miss of the
