@@ -1934,6 +1934,21 @@ async fn read_order_follows_the_packs_and_is_only_a_hint() {
         .into_iter()
         .map(|r| r.unwrap())
         .collect();
+    // Lengths for the packed objects, from the index; none for the loose
+    // or the absent one.
+    let lens = s.read_lens(&asked).await.unwrap();
+    for (i, len) in lens.iter().enumerate() {
+        let packed = offset(i).map(|_| want[i].as_ref().unwrap().len() as u64);
+        assert_eq!(*len, packed, "length of position {i}");
+    }
+    assert_eq!(
+        FsBlobStore::new(dir.path())
+            .read_lens(&asked)
+            .await
+            .unwrap(),
+        vec![None; asked.len()],
+        "before any scan, none"
+    );
     // The packs it saw go: the objects move to a new pack, read as before.
     repack(&store, hashes.iter().rev().map(|h| (*h, None)).collect()).await;
     s.packs.refresh().unwrap();

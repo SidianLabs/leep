@@ -3273,6 +3273,16 @@ pub async fn check_blob_store_contract(store: &dyn BlobStore) {
         "read_order is a permutation"
     );
     assert!(store.read_order(&[]).await.unwrap().is_empty());
+    // A hint too: one answer per hash, the length read where known.
+    let lens = store.read_lens(&asked).await.unwrap();
+    assert_eq!(lens.len(), asked.len(), "read_lens answers each hash");
+    for (i, len) in lens.iter().enumerate() {
+        if let Some(len) = len {
+            let read = got[i].as_ref().map(|b| b.len() as u64);
+            assert_eq!(Some(*len), read, "read_lens of position {i}");
+        }
+    }
+    assert!(store.read_lens(&[]).await.unwrap().is_empty());
     store.flush(&[]).await.unwrap();
     store.flush(&[h, other]).await.unwrap();
     store.flush_blobs(&[]).await.unwrap();

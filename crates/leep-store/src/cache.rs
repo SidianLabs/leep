@@ -319,6 +319,10 @@ impl<S: BlobStore> BlobStore for CachedBlobStore<S> {
         self.inner.read_order(hashes).await
     }
 
+    async fn read_lens(&self, hashes: &[Hash]) -> Result<Vec<Option<u64>>> {
+        self.inner.read_lens(hashes).await
+    }
+
     /// Hits from the cache, left where they were in its order; the misses
     /// from the inner store's own passing read, and not kept.
     async fn get_many_passing(&self, hashes: &[Hash]) -> Result<Vec<Option<Bytes>>> {

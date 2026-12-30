@@ -950,6 +950,21 @@ where
         .map_err(|e| Error::Storage(format!("ordering reads: {e}")))
 }
 
+/// `BlobStore::read_lens` from `len`, a lookup in a view already listed,
+/// off the async workers when `hashes` are many.
+pub(crate) async fn read_lens_by<F>(hashes: &[Hash], len: F) -> Result<Vec<Option<u64>>>
+where
+    F: Fn(&Hash) -> Option<u64> + Send + 'static,
+{
+    if hashes.len() <= ORDER_INLINE {
+        return Ok(hashes.iter().map(len).collect());
+    }
+    let hashes = hashes.to_vec();
+    tokio::task::spawn_blocking(move || hashes.iter().map(len).collect())
+        .await
+        .map_err(|e| Error::Storage(format!("looking up lengths: {e}")))
+}
+
 /// How a read uses the decoded caches.
 #[derive(Clone, Copy)]
 pub(crate) enum Reads<'a> {

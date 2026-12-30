@@ -1065,6 +1065,7 @@ async fn a_failed_sniff_of_one_object_keeps_the_others() {
 /// `read_order` on the object store gives packed objects by offset in the
 /// packs already listed, then the rest as asked, every position once, and
 /// makes no request: before the first listing it gives the order asked.
+/// `read_lens` gives the packed objects' lengths, also without a request.
 #[tokio::test]
 async fn read_order_makes_no_request() {
     let counting = Arc::new(Counting {
@@ -1104,6 +1105,16 @@ async fn read_order_makes_no_request() {
         "{order:?}"
     );
     assert_eq!(rest, &[1]);
+    counting.take();
+    let lens = s.read_lens(&asked).await.unwrap();
+    assert!(counting.take().is_empty(), "no request for lengths");
+    for (i, len) in lens.iter().enumerate() {
+        let packed = idx.find(&asked[i]).map(|e| e.len);
+        assert_eq!(*len, packed, "length of position {i}");
+        if let Some(len) = len {
+            assert_eq!(*len, s.get(&asked[i]).await.unwrap().unwrap().len() as u64);
+        }
+    }
     let ordered: Vec<Hash> = order.iter().map(|&i| asked[i]).collect();
     let got = s.get_many_passing(&ordered).await.unwrap();
     for (k, &i) in order.iter().enumerate() {

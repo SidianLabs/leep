@@ -1976,13 +1976,21 @@ does not touch GC.
 The walk's reads start at 64 nodes a call in each level and double, over
 narrow nodes, up to 1,024: on the object store a call is one plan of
 ranged fetches, and 64 nodes at a time fetched the frames a level's chains
-share again and again, in many times the requests and bytes. As for the other walks, a read after
-wide nodes asks for only as many as `BATCH_ENTRIES` (262,144) entries of
-that width, so a level of wide nodes holds about what it held at 64; a read
-that follows at least 960 narrow nodes of a level asks for 1,024 nodes of
-unknown width. The versions of one directory (one delta chain in a
-repacked store) sit far apart in a level found head by head, so the walk
-asks the store how it reads best first: `BlobStore::read_order`
+share again and again, in many times the requests and bytes. How wide a
+node is shows only once it is read, and a level read in pack order holds
+the versions of one directory side by side, so a read grown over narrow
+nodes could be 1,024 versions of a wide one. The walk therefore asks the
+store for each node's length before it reads: `BlobStore::read_lens`
+gives the length a packed store's index records for the packs it has
+already listed (never a scan or a request; the default and loose objects
+give none, and wrappers pass it on). A batch of reads takes nodes until it
+holds 1,024 of them, 262,144 entries, or 8 MiB of nodes as stored (an
+entry is stored in at least 35 bytes, so fewer entries than that), and a
+read that takes a node of unknown length takes at most 64, as before. As
+for the other walks, a read after wide nodes asks for only as many as
+`BATCH_ENTRIES` entries of that width. The versions of one directory (one
+delta chain in a repacked store) sit far apart in a level found head by
+head, so the walk asks the store how it reads best first: `BlobStore::read_order`
 gives the positions of a list by pack and offset in the packs a packed
 store already knows (never a scan or a request; the default is the order
 asked, and wrappers pass it on). Each level is read in that order, but what
