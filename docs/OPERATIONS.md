@@ -4410,6 +4410,14 @@ leep-server repair drop --kind history-tree-v4 --dry-run  # also removes history
 leep-server repair rebased-origin --dry-run               # rebased-origin rows that do not decode; exit 1 if any
 ```
 
+A `root_tree` rederive (also `--kind all`) without `--missing` stores the
+whole tree of every changeset in its range, including the trees that
+`--lazy-create-trees on` left out (ADR 0069): rebuilding each tree is how
+it restores lost nodes. Check the free disk first; a whole store's trees
+can take as much as the store's tree nodes would if every create had
+stored its own. `--missing` recomputes only changesets without a row, so it
+does not restore a lost tree whose `root_tree` row is still there.
+
 `rebased-origin` rewrites each `rebased-origin-v1` row that does not decode
 (a land whose chain it is on refuses until then) from its copy's
 `leep.rebased_from`, which the server's rebase set to the same original.
