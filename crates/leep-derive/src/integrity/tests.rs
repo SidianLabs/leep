@@ -2,7 +2,7 @@
 //! tests could not catch, and check that `verify` names it exactly and
 //! `repair` brings the store back (ADR 0025).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -230,6 +230,15 @@ fn only<'a>(r: &'a VerifyReport, code: &str) -> &'a Problem {
 /// Every derived row, ref, ref log entry and blob: what a read-only command
 /// must leave exactly as it found it.
 async fn snapshot(w: &World) -> String {
+    let mut out = meta_snapshot(w).await;
+    for m in w.blobs.list_page(None, usize::MAX).await.unwrap() {
+        out.push_str(&format!("blob {} {}\n", m.hash, m.size));
+    }
+    out
+}
+
+/// [`snapshot`] without the blobs.
+async fn meta_snapshot(w: &World) -> String {
     let mut out = String::new();
     let mut names: Vec<&str> = kinds::kinds().iter().map(|k| k.name).collect();
     names.push(BLAME_KIND);
@@ -243,9 +252,6 @@ async fn snapshot(w: &World) -> String {
     }
     for e in w.meta.ref_log(None, None, usize::MAX).await.unwrap() {
         out.push_str(&format!("log {e:?}\n"));
-    }
-    for m in w.blobs.list_page(None, usize::MAX).await.unwrap() {
-        out.push_str(&format!("blob {} {}\n", m.hash, m.size));
     }
     out
 }
@@ -2792,6 +2798,39 @@ async fn per_changeset_rows(meta: &MemoryMetaStore) -> Vec<Vec<(Hash, Bytes)>> {
     out
 }
 
+/// Every blob `blobs` holds.
+async fn blob_set(blobs: &MemoryBlobStore) -> BTreeSet<Hash> {
+    let all = blobs.list_page(None, usize::MAX).await.unwrap();
+    all.into_iter().map(|m| m.hash).collect()
+}
+
+/// The tree nodes of [`world`]'s changesets that its store does not hold:
+/// none unless trees are left out at create.
+async fn unstored_tree_nodes() -> BTreeSet<Hash> {
+    let w = world().await;
+    let before = blob_set(&w.blobs).await;
+    for id in w.ids.iter().copied().chain([w.copy]) {
+        w.repo.materialize_tree(id).await.unwrap();
+    }
+    let after = blob_set(&w.blobs).await;
+    after.difference(&before).copied().collect()
+}
+
+/// A real rederive put back the rows, refs and ref log of `meta`, kept every
+/// blob of `blobs`, and added only tree nodes left out at create, which
+/// recomputing a root tree stores.
+async fn assert_repaired(w: &World, meta: &str, blobs: &BTreeSet<Hash>, case: &str) {
+    assert!(meta_snapshot(w).await == meta, "{case}: the rows differ");
+    let now = blob_set(&w.blobs).await;
+    assert!(now.is_superset(blobs), "{case}: a blob went");
+    let trees = unstored_tree_nodes().await;
+    let added: Vec<_> = now.difference(blobs).collect();
+    assert!(
+        added.iter().all(|h| trees.contains(h)),
+        "{case}: added {added:?}, of which only tree nodes {trees:?} may be"
+    );
+}
+
 /// What a rederive changed or failed at, by kind.
 fn touched(r: &RederiveReport) -> Vec<(String, u64, u64)> {
     (r.kind_reports.iter())
@@ -2803,8 +2842,9 @@ fn touched(r: &RederiveReport) -> Vec<(String, u64, u64)> {
 /// A rederive in a new process reads the stored rows of a window ahead of
 /// recomputing them, and later kinds and changesets read some through the
 /// repo's caches. With one row damaged, every rederive that includes its
-/// kind rewrites that row alone, dry or not, leaves the store as it was
-/// before the damage, and a full verify finds it clean.
+/// kind rewrites that row alone, dry or not. A dry run writes nothing; a
+/// real one leaves the rows as they were before the damage, storing at most
+/// trees left out at create, and a full verify finds the store clean.
 #[tokio::test]
 async fn a_damaged_row_read_ahead_is_not_built_on() {
     for kind in PER_CHANGESET {
@@ -2821,17 +2861,19 @@ async fn a_damaged_row_read_ahead_is_not_built_on() {
                     continue;
                 }
                 let w = world().await;
-                let pristine = snapshot(&w).await;
+                let (meta, blobs) = (meta_snapshot(&w).await, blob_set(&w.blobs).await);
                 let id = w.ids[victim];
                 let good = row(&w, kind, &id.0).await;
                 put_row(&w, kind, &id.0, flip(&good)).await;
+                let damaged = snapshot(&w).await;
                 let want = vec![(kind.to_string(), 1, 0)];
                 let case = format!("{kind} of ids[{victim}], rederiving {set:?}");
                 let dry = rederive_fresh(&w.blobs, &w.meta, &set, true).await;
                 assert_eq!(touched(&dry), want, "{case}, dry: {:#?}", dry.problems);
+                assert!(snapshot(&w).await == damaged, "{case}: a dry run wrote");
                 let r = rederive_fresh(&w.blobs, &w.meta, &set, false).await;
                 assert_eq!(touched(&r), want, "{case}: {:#?}", r.problems);
-                assert!(snapshot(&w).await == pristine, "{case}: the store differs");
+                assert_repaired(&w, &meta, &blobs, &case).await;
                 let fresh = Repo::new(w.blobs.clone(), w.meta.clone());
                 let v = verify(&fresh, &full(), &Quiet).await.unwrap();
                 assert!(v.ok(), "{case}: {:#?}", v.problems);
@@ -2845,15 +2887,17 @@ async fn a_damaged_row_read_ahead_is_not_built_on() {
 #[tokio::test]
 async fn a_root_tree_row_naming_another_tree_is_not_built_on() {
     let w = world().await;
-    let pristine = snapshot(&w).await;
+    let (meta, blobs) = (meta_snapshot(&w).await, blob_set(&w.blobs).await);
     let other = row(&w, "root_tree", &w.ids[1].0).await;
     put_row(&w, "root_tree", &w.ids[2].0, other).await;
+    let damaged = snapshot(&w).await;
     let want = vec![("root_tree".to_string(), 1, 0)];
     let dry = rederive_fresh(&w.blobs, &w.meta, &PER_CHANGESET, true).await;
     assert_eq!(touched(&dry), want, "{:#?}", dry.problems);
+    assert!(snapshot(&w).await == damaged, "a dry run wrote");
     let r = rederive_fresh(&w.blobs, &w.meta, &PER_CHANGESET, false).await;
     assert_eq!(touched(&r), want, "{:#?}", r.problems);
-    assert!(snapshot(&w).await == pristine);
+    assert_repaired(&w, &meta, &blobs, "ids[2] naming ids[1]").await;
 }
 
 /// The same over a history longer than the windows read ahead, the damage
