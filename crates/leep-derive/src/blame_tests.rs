@@ -3547,3 +3547,135 @@ async fn a_blame_looks_up_a_cached_blame_a_few_versions_back_early() {
         "{early:?} vs {late:?}"
     );
 }
+
+/// A changeset of `files`: path, content and kind.
+async fn commit_kinds(
+    r: &Repo,
+    parent: Option<ChangesetId>,
+    files: &[(&str, &str, FileKind)],
+) -> ChangesetId {
+    let mut changes = BTreeMap::new();
+    for (p, t, kind) in files {
+        let content = r.blobs().put(Bytes::from(t.to_string())).await.unwrap();
+        changes.insert(
+            rp(p),
+            FileChange::Modify {
+                content,
+                kind: *kind,
+                size: t.len() as u64,
+            },
+        );
+    }
+    r.create_changeset(Changeset {
+        parents: parent.into_iter().collect(),
+        author: "t".into(),
+        timestamp: 1,
+        message: "m".into(),
+        changes,
+        extra: BTreeMap::new(),
+    })
+    .await
+    .unwrap()
+}
+
+/// A cold blame of `f` at `tip` in stretches: the answer and the reads of
+/// the files at the steps' parents (each one batched read of root trees).
+/// `floor` bounds the blame (ADR 0058): first-parent ancestors above that
+/// generation have no index row.
+async fn blame_file_reads(
+    r: &Repo,
+    tip: ChangesetId,
+    floor: Option<u64>,
+    cache: bool,
+) -> (crate::blame::CachedBlame, u64) {
+    let budget = leep_testkit::budget::Budget::new(r.blobs().clone(), r.meta().clone());
+    let mut cold = Repo::new(budget.clone(), budget.clone());
+    if let Some(floor) = floor {
+        cold = cold.with_bounded(Arc::new(crate::indexing::bounded::Bounded {
+            floor: Some(floor),
+            ..Default::default()
+        }));
+    }
+    budget.start();
+    let (b, _) = cold.blame_walk(tip, &rp("f"), true, cache).await.unwrap();
+    let usage = budget.stop();
+    (
+        b,
+        usage.kind_calls(<crate::derived::RootTree as crate::derived::DerivedKind>::NAME),
+    )
+}
+
+/// Steps the head walk examines that do not change the file cost no reads
+/// of files of their own: the head walk reads the files at 4, 12 and 28
+/// steps examined and then as it does without the cache, so a blame with
+/// the cache reads them at most three times more than one without. Above
+/// the floor of a bounded blame every changeset is a step; here three
+/// change `f` and the next 28 only `g`.
+#[tokio::test]
+async fn steps_above_a_bounded_blames_floor_cost_no_early_reads() {
+    use FileKind::Regular;
+    let r = Repo::new(
+        Arc::new(MemoryBlobStore::new()),
+        Arc::new(MemoryMetaStore::new()),
+    );
+    let mut text = "0\n".to_string();
+    let mut tip = commit_kinds(&r, None, &[("f", &text, Regular), ("g", "0\n", Regular)]).await;
+    for i in 1..10 {
+        text.push_str(&format!("{i}\n"));
+        tip = commit_kinds(&r, Some(tip), &[("f", &text, Regular)]).await;
+    }
+    crate::derived::derive::<crate::derived::HistoryTree>(&r, tip)
+        .await
+        .unwrap();
+    let floor = r.generation(tip).await.unwrap();
+    for i in 0..28 {
+        tip = commit_kinds(&r, Some(tip), &[("g", &format!("g {i}\n"), Regular)]).await;
+    }
+    for i in 0..3 {
+        text.push_str(&format!("top {i}\n"));
+        tip = commit_kinds(&r, Some(tip), &[("f", &text, Regular)]).await;
+    }
+    let (want, without) = blame_file_reads(&r, tip, Some(floor), false).await;
+    let (got, with) = blame_file_reads(&r, tip, Some(floor), true).await;
+    assert_eq!(got, want);
+    assert!(
+        with <= without + 3,
+        "{with} reads, {without} without the cache"
+    );
+}
+
+/// As [`steps_above_a_bounded_blames_floor_cost_no_early_reads`], for
+/// changes of the file's mode: the index names them changers, but the
+/// content, which the blame follows, stays.
+#[tokio::test]
+async fn mode_changes_cost_no_early_reads() {
+    use FileKind::{Executable, Regular};
+    let r = Repo::new(
+        Arc::new(MemoryBlobStore::new()),
+        Arc::new(MemoryMetaStore::new()),
+    );
+    let mut text = "0\n".to_string();
+    let mut tip = commit_kinds(&r, None, &[("f", &text, Regular)]).await;
+    for i in 1..5 {
+        text.push_str(&format!("{i}\n"));
+        tip = commit_kinds(&r, Some(tip), &[("f", &text, Regular)]).await;
+    }
+    for i in 0..28 {
+        let kind = if i % 2 == 0 { Executable } else { Regular };
+        tip = commit_kinds(&r, Some(tip), &[("f", &text, kind)]).await;
+    }
+    for i in 0..3 {
+        text.push_str(&format!("top {i}\n"));
+        tip = commit_kinds(&r, Some(tip), &[("f", &text, Regular)]).await;
+    }
+    crate::derived::derive::<crate::derived::HistoryTree>(&r, tip)
+        .await
+        .unwrap();
+    let (want, without) = blame_file_reads(&r, tip, None, false).await;
+    let (got, with) = blame_file_reads(&r, tip, None, true).await;
+    assert_eq!(got, want);
+    assert!(
+        with <= without + 3,
+        "{with} reads, {without} without the cache"
+    );
+}

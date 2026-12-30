@@ -113,9 +113,9 @@ const BUDGETS: &[Limit] = &[
     // history: about three reads per version, none for the depth (ADR
     // 0065, ADR 0077), plus the one lookup of the newest changer's cached
     // blame before the head walk goes on (ADR 0083), and up to three
-    // lookups of cached blames and three reads of files more for the
-    // walk's first, small cache lookups (4, 8 and 16 changers).
-    Limit::linear("blame", "meta calls", 16, 3),
+    // lookups of cached blames and three reads of files more for the head
+    // walk's early reads (at 4, 12 and 28 steps).
+    Limit::linear("blame", "meta calls", 14, 3),
     Limit::fixed("blame", "meta in flight", 1),
     // A literal search of a 256-file tree on a new process, deriving the
     // trigram index on the way (ADR 0014): every blob read once. Plus, the
