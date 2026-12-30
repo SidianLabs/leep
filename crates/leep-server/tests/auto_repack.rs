@@ -1097,6 +1097,100 @@ async fn a_land_during_the_walk_leaves_the_gain_outside_the_largest_pack_counted
     assert_main_readable(Arc::new(FsBlobStore::new(dir.path())), &meta, "landed").await;
 }
 
+/// Two lands loose after an import a delta run packed, then a delta run
+/// with room for `room` objects; with `during`, a third land arrives
+/// between the check's listing and the run's walk. The objects of each of
+/// the two lands, and the run's report.
+async fn two_lands_and_a_run(
+    dir: &Path,
+    during: bool,
+    room: u64,
+) -> (
+    FsBlobStore,
+    HashSet<Hash>,
+    HashSet<Hash>,
+    leep_store::RepackReport,
+) {
+    let store = fs_store(dir);
+    let meta = Arc::new(MemoryMetaStore::new());
+    let repo = Repo::new(Arc::new(store.clone()), meta.clone());
+    import(&repo, &meta, 30).await;
+    let mut bg = task(&store, &meta, opts(no_consolidation()));
+    ran(bg.tick().await.unwrap().auto);
+    bg.finish_all().await.unwrap();
+    let loose = |s: &FsBlobStore| -> HashSet<Hash> {
+        s.loose_listing()
+            .unwrap()
+            .into_iter()
+            .map(|(h, _)| h)
+            .collect()
+    };
+    land_one(&repo, &meta, 30).await;
+    let first = loose(&store);
+    land_one(&repo, &meta, 31).await;
+    let second: HashSet<Hash> = loose(&store).difference(&first).copied().collect();
+
+    let walk_meta = LandsDuringWalk::new(meta.clone());
+    let auto = AutoRepackOptions {
+        max_batch_objects: room,
+        ..no_consolidation()
+    };
+    let mut bg = task_over(&store, &walk_meta, opts(auto));
+    if during {
+        walk_meta.arm(&repo, 32);
+    }
+    let r = ran(bg.tick().await.unwrap().auto);
+    assert_eq!(walk_meta.landed(), during);
+    bg.finish_all().await.unwrap();
+    if during {
+        let third: HashSet<Hash> = loose(&store)
+            .difference(&first)
+            .filter(|h| !second.contains(h))
+            .copied()
+            .collect();
+        assert!(!third.is_empty(), "the land during the walk is left loose");
+    }
+    (store, first, second, r)
+}
+
+/// A land between the check's listing and a delta run's walk: the walk
+/// goes through its head, so the run compresses the listed objects against
+/// their bases as it does without the land. Before, the walk stopped at
+/// that head, listed nothing, and the run stored every object whole.
+#[tokio::test]
+async fn a_land_during_a_delta_runs_walk_leaves_the_bases() {
+    let (calm, during) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (_, _, _, want) = two_lands_and_a_run(calm.path(), false, u64::MAX).await;
+    let (store, _, _, got) = two_lands_and_a_run(during.path(), true, u64::MAX).await;
+    assert!(want.deltas > 0, "{want:?}");
+    assert_eq!(
+        (got.objects, got.deltas, got.whole),
+        (want.objects, want.deltas, want.whole),
+        "{got:?} against {want:?}"
+    );
+    check_blob_store_contract(&store).await;
+}
+
+/// A run over the batch's room packs the oldest loose objects the walk
+/// lists first, also when a land arrived after the listing: here exactly
+/// the first land's, leaving the second loose for the next run. Before,
+/// the walk listed nothing and the run took them in hash order.
+#[tokio::test]
+async fn a_land_during_a_delta_runs_walk_leaves_the_oldest_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let probe = tempfile::tempdir().unwrap();
+    let (_, first, _, _) = two_lands_and_a_run(probe.path(), false, u64::MAX).await;
+    let room = first.len() as u64;
+    let (store, first, second, r) = two_lands_and_a_run(dir.path(), true, room).await;
+    assert!(r.objects >= room, "{r:?}");
+    for h in &first {
+        assert!(!store.is_loose(h), "{h} of the first land left loose");
+    }
+    for h in &second {
+        assert!(store.is_loose(h), "{h} of the second land packed first");
+    }
+}
+
 /// The age rule holds across restarts: a gain below the ratio rule runs
 /// once the packs holding it have waited the age (the largest pack's file
 /// time), even in a process that has just started, as after an upgrade

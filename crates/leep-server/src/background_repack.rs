@@ -1140,7 +1140,7 @@ impl BackgroundRepack {
         let started = Instant::now();
         self.auto.walking = true;
         let (order, opts, more) = match &self.store {
-            PackStore::Fs(_) => {
+            PackStore::Fs(fs) => {
                 // One batch: the oldest whole packs within the caps (at
                 // least one), then loose objects within what is left.
                 whole.sort_by(|a, b| {
@@ -1171,13 +1171,20 @@ impl BackgroundRepack {
                 let wanted =
                     |h: &Hash| loose_set.contains(h) || segments.contains(h) || in_batch(h);
                 let through = |h: &Hash| loose_set.contains(h) || in_whole(h);
-                let order = leep_derive::pack_order::pack_order_where(
+                // A land since the listing has its root tree in neither:
+                // without this the walk stops at its head and lists none of
+                // the loose objects below, which then go in whole.
+                let listed: HashSet<String> = sizes.iter().map(|p| p.id.clone()).collect();
+                let late = late_trees(fs, &listed)?;
+                let order = leep_derive::pack_order::pack_order_where_late(
                     &repo,
                     &wanted,
                     &through,
+                    &late,
                     auto.walk_limit,
                 )
                 .await?;
+                drop(late);
                 let room_objects = auto.max_batch_objects.saturating_sub(b_objects);
                 let room_bytes = auto.max_batch_bytes.saturating_sub(b_bytes);
                 let mut subset: HashSet<Hash> =
