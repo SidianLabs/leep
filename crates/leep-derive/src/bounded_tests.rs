@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
+use leep_core::api::LogSummaryEntry;
 use leep_core::memory::{MemoryBlobStore, MemoryMetaStore};
 use leep_core::{
     Changeset, ChangesetId, Error, FileChange, FileKind, LeaseClaim, LeaseKey, LeaseTiming,
@@ -410,6 +411,22 @@ async fn bounded_history_queries_match_the_indexed_answers() {
                         Ok(page) => {
                             assert_eq!(page.answered_at, None);
                             hybrid += usize::from(page.scanned > 0);
+                            // The same page kept as summaries.
+                            let summary = q
+                                .log_page_indexed_as::<LogSummaryEntry>(
+                                    tip,
+                                    &params,
+                                    limit,
+                                    after.as_deref(),
+                                    Freshness::Retry,
+                                )
+                                .await
+                                .unwrap();
+                            let want: Vec<LogSummaryEntry> =
+                                page.value.entries.iter().map(Into::into).collect();
+                            assert_eq!(summary.value.entries, want, "seed {seed}");
+                            assert_eq!(summary.value.next, page.value.next, "seed {seed}");
+                            assert_eq!(summary.answered_at, None);
                             got.push((
                                 page.value.entries.iter().map(|e| e.id).collect(),
                                 page.value.next.is_some(),

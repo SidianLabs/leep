@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 
-use leep_core::api::{AgentStat, ChangesetInfo, HumanStat, ProvenanceResponse};
+use leep_core::api::{AgentStat, ChangesetInfo, HumanStat, LogSummaryEntry, ProvenanceResponse};
 use leep_core::changeset::{EXTRA_AGENT_MODEL, EXTRA_AGENT_SESSION};
 use leep_core::{Changeset, ChangesetId, Error, Hash, RepoPath, Result, TreeNode};
 
@@ -191,9 +191,52 @@ pub struct LogParams {
 
 /// One page of a log, and the cursor for the next if the walk did not end.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LogPage {
-    pub entries: Vec<ChangesetInfo>,
+pub struct LogPage<E = ChangesetInfo> {
+    pub entries: Vec<E>,
     pub next: Option<String>,
+}
+
+/// What a log page keeps of each changeset it takes: the whole of it
+/// ([`ChangesetInfo`]), or a [`LogSummaryEntry`] made as it is taken, so a
+/// page of summaries never holds the changes of the changesets on it. The
+/// walks, their order and their cursors are the same for both.
+pub trait LogEntry: Send + Sync + 'static {
+    /// The entry for `info`, as the page answers it.
+    fn keep(info: ChangesetInfo) -> Self;
+    fn id(&self) -> ChangesetId;
+    fn generation(&self) -> u64;
+    /// For walks that read the root trees of a page's entries at its end.
+    fn set_root_tree(&mut self, root: Hash);
+}
+
+impl LogEntry for ChangesetInfo {
+    fn keep(info: ChangesetInfo) -> Self {
+        info
+    }
+    fn id(&self) -> ChangesetId {
+        self.id
+    }
+    fn generation(&self) -> u64 {
+        self.generation
+    }
+    fn set_root_tree(&mut self, root: Hash) {
+        self.root_tree = root;
+    }
+}
+
+impl LogEntry for LogSummaryEntry {
+    fn keep(info: ChangesetInfo) -> Self {
+        info.into()
+    }
+    fn id(&self) -> ChangesetId {
+        self.id
+    }
+    fn generation(&self) -> u64 {
+        self.generation
+    }
+    fn set_root_tree(&mut self, root: Hash) {
+        self.root_tree = root;
+    }
 }
 
 /// Everything that decides which walk a log runs and what it yields; the
@@ -267,6 +310,17 @@ impl Repo {
         limit: usize,
         after: Option<&str>,
     ) -> Result<LogPage> {
+        self.log_page_as(id, params, limit, after).await
+    }
+
+    /// [`Repo::log_page`] keeping entries of type `E`.
+    pub async fn log_page_as<E: LogEntry>(
+        &self,
+        id: ChangesetId,
+        params: &LogParams,
+        limit: usize,
+        after: Option<&str>,
+    ) -> Result<LogPage<E>> {
         let scan_first = crate::filter_log::SCAN_FIRST;
         self.log_page_with(id, params, limit, after, MAX_FRONTIER, scan_first)
             .await
@@ -275,7 +329,7 @@ impl Repo {
     /// [`Repo::log_page`] carrying at most `max_frontier` queued changesets
     /// in a cursor (tests force the fallback with 0), and scanning
     /// `scan_first` changesets before a filter uses its index.
-    pub(crate) async fn log_page_with(
+    pub(crate) async fn log_page_with<E: LogEntry>(
         &self,
         id: ChangesetId,
         params: &LogParams,
@@ -283,7 +337,7 @@ impl Repo {
         after: Option<&str>,
         max_frontier: usize,
         scan_first: usize,
-    ) -> Result<LogPage> {
+    ) -> Result<LogPage<E>> {
         let (at, from) = self.log_resume(id, params, after).await?;
         self.log_page_at(id, at, params, limit, &from, max_frontier, scan_first)
             .await
@@ -328,7 +382,7 @@ impl Repo {
     /// One page of the log of `at`, from `from`, whose cursor is made for
     /// the query on `id` (pinning `at` when it differs).
     #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn log_page_at(
+    pub(crate) async fn log_page_at<E: LogEntry>(
         &self,
         id: ChangesetId,
         at: ChangesetId,
@@ -337,11 +391,11 @@ impl Repo {
         from: &LogFrom,
         max_frontier: usize,
         scan_first: usize,
-    ) -> Result<LogPage> {
+    ) -> Result<LogPage<E>> {
         let fp = log_fingerprint(id, params);
         let path = norm(params.path.as_deref());
         let filter = &params.filter;
-        let raw = if params.follow {
+        let raw: LogPageRaw<E> = if params.follow {
             let path = path.ok_or_else(|| Error::Invalid("follow needs a file path".into()))?;
             self.log_follow_from(at, path, limit, filter, from).await?
         } else {
@@ -371,8 +425,8 @@ impl Repo {
                 // Heap order is arbitrary; sorted, equal walks give equal text.
                 entries.sort_by(|a, b| (a.id, &a.name).cmp(&(b.id, &b.name)));
                 let below = LogResume::Below {
-                    generation: last.generation,
-                    id: last.id,
+                    generation: last.generation(),
+                    id: last.id(),
                 };
                 let frontier = (entries.len() <= max_frontier)
                     .then(|| {
@@ -461,14 +515,14 @@ impl Repo {
     }
 
     /// [`Repo::log_scan`] from `from`, returning what is still queued.
-    pub(crate) async fn log_scan_from(
+    pub(crate) async fn log_scan_from<E: LogEntry>(
         &self,
         id: ChangesetId,
         path: Option<&str>,
         limit: usize,
         filter: &LogFilter,
         from: &LogFrom,
-    ) -> Result<LogPageRaw> {
+    ) -> Result<LogPageRaw<E>> {
         let path = norm(path);
         let mut out = Vec::new();
         // Without a filter every changeset visited is returned, so the walk
@@ -535,7 +589,7 @@ impl Repo {
                     continue;
                 }
             }
-            out.push(ChangesetInfo {
+            out.push(E::keep(ChangesetInfo {
                 id: cid,
                 changeset: cs,
                 generation,
@@ -543,11 +597,11 @@ impl Repo {
                 path_at: None,
                 renamed: None,
                 created_by: None,
-            });
+            }));
         }
-        let ids: Vec<ChangesetId> = later.iter().map(|&i| out[i].id).collect();
+        let ids: Vec<ChangesetId> = later.iter().map(|&i| out[i].id()).collect();
         for (i, root) in later.into_iter().zip(self.root_trees(&ids).await?) {
-            out[i].root_tree = root;
+            out[i].set_root_tree(root);
         }
         Ok(LogPageRaw {
             entries: out,
