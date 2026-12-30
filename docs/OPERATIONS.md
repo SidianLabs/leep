@@ -4422,7 +4422,8 @@ would be.
 
 `rederive` walks the chosen changesets parents first, recomputes each
 selected kind and every kind it depends on (so a skiplist is never rebuilt
-from a damaged generation), and writes rows that are missing or wrong.
+from a damaged generation, nor a merge's history from a damaged last merge),
+and writes rows that are missing or wrong.
 Changesets whose parents are done are recomputed side by side, `--jobs` at a
 time (default the cores, up to 8; ADR 0050); `--missing` only fills absent
 rows (see [Indexing a large history](#indexing-a-large-history)). It reports per
