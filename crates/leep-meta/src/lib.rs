@@ -436,15 +436,22 @@ type Parents = std::collections::HashMap<leep_core::ChangesetId, Vec<leep_core::
 type Row = (Vec<u8>, Vec<u8>);
 
 /// Read `(id, data)` rows from a stream into `found`, keeping only each
-/// changeset's parents. Every row is decoded and checked whole, as
-/// [`decode_changesets`] does, and the rest of it is dropped before the next
-/// row is read, so one changeset is held at a time. A row that decodes to
-/// [`DECODE_BLOCKING_FROM`] or more is decoded on a blocking thread; smaller
-/// ones decode here, yielding after every [`DECODE_BLOCKING_FROM`] bytes.
+/// changeset's parents. Rows are gathered in parts of about
+/// [`DECODE_PART`] decoded bytes (a larger row is a part of its own). Each
+/// part is decoded and checked row by row, as [`decode_changesets`] does,
+/// and only the parents are kept. So what is held at once is one part's
+/// encoded rows, one decoded changeset, and what the driver reads ahead.
+/// On SQLite that is up to 50 encoded rows in its row channel.
 ///
-/// With `defer`, a row naming a dictionary the codec has not loaded is kept
-/// and returned undecoded: loading one takes a connection, and the stream
-/// may hold the last one in the pool.
+/// A part that decodes to [`DECODE_BLOCKING_FROM`] or more runs on a
+/// blocking thread. The stream holds a pool connection meanwhile, so only
+/// the first such part may wait for a CPU step permit, and for at most
+/// [`SOON`](leep_core::cpu_step::SOON). Later parts take a free permit or
+/// run without one; the permits only keep the load down.
+///
+/// With `defer`, a row naming a dictionary the codec has not loaded is not
+/// decoded but returned, still encoded: loading a dictionary takes a
+/// connection, and the stream may hold the last one in the pool.
 async fn parents_from_rows<S>(
     codec: &Arc<codec::Codec>,
     mut rows: S,
@@ -456,33 +463,71 @@ where
 {
     use futures_util::StreamExt;
     let mut later = Vec::new();
-    let mut inline = 0usize;
+    let mut part: Vec<Row> = Vec::new();
+    let mut size = 0usize;
+    let mut waited = false;
     while let Some(row) = rows.next().await {
-        let (id, data) = row?;
-        if defer && codec.missing([data.as_slice()]).is_some() {
-            later.push((id, data));
+        let row = row?;
+        if defer && codec.missing([row.1.as_slice()]).is_some() {
+            later.push(row);
             continue;
         }
-        let id = to_id(&id)?;
-        let size = codec::decoded_len(&data);
-        let parents = if size >= DECODE_BLOCKING_FROM {
-            let codec = codec.clone();
-            leep_core::cpu_step::run_soon("decoding changesets", move || {
-                codec.decode_checked(&id, &data).map(|c| c.parents)
-            })
-            .await??
-        } else {
-            let parents = codec.decode_checked(&id, &data)?.parents;
-            inline = inline.saturating_add(size);
-            if inline >= DECODE_BLOCKING_FROM {
-                inline = 0;
-                tokio::task::yield_now().await;
-            }
-            parents
-        };
-        found.insert(id, parents);
+        let n = codec::decoded_len(&row.1);
+        if size > 0 && size.saturating_add(n) > DECODE_PART {
+            let full = std::mem::take(&mut part);
+            parents_of_part(codec, full, size, &mut waited, found).await?;
+            size = 0;
+        }
+        size = size.saturating_add(n);
+        part.push(row);
+    }
+    if !part.is_empty() {
+        parents_of_part(codec, part, size, &mut waited, found).await?;
     }
     Ok(later)
+}
+
+/// The parents of a part of rows that decodes to `size` bytes, here or on
+/// a blocking thread; see [`parents_from_rows`] for the permit.
+async fn parents_of_part(
+    codec: &Arc<codec::Codec>,
+    part: Vec<Row>,
+    size: usize,
+    waited: &mut bool,
+    found: &mut Parents,
+) -> Result<()> {
+    if size < DECODE_BLOCKING_FROM {
+        return parents_of_rows(codec, part, found);
+    }
+    let permits = leep_core::cpu_step::permits();
+    let permit = if std::mem::replace(waited, true) {
+        permits.try_acquire_owned().ok()
+    } else {
+        let soon = leep_core::cpu_step::SOON;
+        tokio::time::timeout(soon, permits.acquire_owned())
+            .await
+            .ok()
+            .and_then(|p| p.ok())
+    };
+    let codec = codec.clone();
+    let got = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let mut got = Parents::with_capacity(part.len());
+        parents_of_rows(&codec, part, &mut got).map(|()| got)
+    })
+    .await
+    .map_err(|e| Error::Other(format!("decoding changesets: {e}")))??;
+    found.extend(got);
+    Ok(())
+}
+
+/// Decode and check each of `rows`, keeping only its parents.
+fn parents_of_rows(codec: &codec::Codec, rows: Vec<Row>, found: &mut Parents) -> Result<()> {
+    for (id, data) in rows {
+        let id = to_id(&id)?;
+        found.insert(id, codec.decode_checked(&id, &data)?.parents);
+    }
+    Ok(())
 }
 
 /// The parents for `ids`, in their order; see [`in_request_order`].
