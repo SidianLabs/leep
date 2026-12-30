@@ -452,6 +452,24 @@ thread_local! {
     /// Empty the shadow's tree caches before each node of an unstored tree
     /// is read, as other work on a busy server does in time.
     pub(crate) static FORGET_BEFORE_LAZY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Keep every write of a full run, as before the shadow sank them, to
+    /// compare the reports.
+    pub(crate) static NO_SINK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The most rows the shadow held after a changeset, and its rows kept
+    /// by kind at the end of the last run.
+    pub(crate) static SHADOW_ROWS: std::cell::RefCell<(usize, BTreeMap<String, u64>)> =
+        std::cell::RefCell::default();
+}
+
+fn no_sink() -> bool {
+    #[cfg(test)]
+    {
+        NO_SINK.with(|n| n.get())
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
 }
 
 /// Check a store. `Err` means the run could not be completed (a store was
@@ -463,7 +481,14 @@ pub async fn verify(
 ) -> Result<VerifyReport> {
     let started = Instant::now();
     let kinds = kinds::with_dependencies(&opts.derived);
-    let shadow_meta = ShadowMeta::new(repo.meta().clone());
+    // A full run recomputes the whole history through the shadow: it keeps
+    // of the writes only what the store does not hold, flushed after each
+    // changeset, so it holds about as much as the damage it finds.
+    let shadow_meta = if opts.full && !no_sink() {
+        ShadowMeta::sinking(repo.meta().clone())
+    } else {
+        ShadowMeta::new(repo.meta().clone())
+    };
     let shadow_blobs = ShadowBlobs::new(repo.blobs().clone());
     // The caller's cache budget: an operator who bounds a server's caches
     // bounds its verify too.
@@ -505,7 +530,11 @@ pub async fn verify(
         phase: "starting",
         phase_started: Instant::now(),
     };
+    #[cfg(test)]
+    SHADOW_ROWS.with(|r| *r.borrow_mut() = Default::default());
     let refs = v.run().await?;
+    #[cfg(test)]
+    SHADOW_ROWS.with(|r| r.borrow_mut().1 = v.shadow_meta.kept_by_kind());
     let relaxed = std::sync::atomic::Ordering::Relaxed;
     v.stats.lazy_derivations = v.shadow.lazy.derivations.load(relaxed);
     v.stats.lazy_climb_scanned = v.shadow.lazy.climb_scanned.load(relaxed);
@@ -733,6 +762,8 @@ impl Verifier<'_> {
             self.scan_git_oids().await?;
             self.kstats(GIT_OID_KIND).millis += t.elapsed().as_millis() as u64;
         }
+        // The scans' own writes, flushed past the sink's limits as they go.
+        self.shadow_meta.flush().await?;
         self.phase("attestations and bookkeeping rows");
         self.scan_attestations().await?;
         self.scan_rebased_origins().await?;
@@ -900,6 +931,12 @@ impl Verifier<'_> {
                 self.flush_blobs().await?;
             }
             self.shadow_blobs.clear();
+            self.shadow_meta.flush().await?;
+            #[cfg(test)]
+            SHADOW_ROWS.with(|r| {
+                let mut r = r.borrow_mut();
+                r.0 = r.0.max(self.shadow_meta.rows());
+            });
             self.tick();
         }
         Ok(())
@@ -1236,6 +1273,10 @@ impl Verifier<'_> {
             let read = (stored.as_ref()).and_then(|s| HistoryParts::read(s, id, part).ok());
             let sound = read.is_some();
             let same = sound && stored.as_ref().is_some_and(|s| same_part(s, &expected));
+            if same {
+                // Reads of it may go to the store's.
+                self.shadow_meta.settle(kind, &key);
+            }
             self.history_parts.put(key, read.filter(|_| same));
             let Some(stored) = stored.filter(|s| sound || checksum_holds(s, id, part)) else {
                 continue;

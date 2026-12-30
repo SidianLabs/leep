@@ -2801,3 +2801,216 @@ async fn per_changeset_rows_are_found_across_visit_windows() {
         assert_eq!(s.checked, n as u64, "{kind}: {s:?}");
     }
 }
+
+// --- what a full verify holds (issue 167) -----------------------------------
+
+/// A report without its times, to compare two runs.
+fn timeless(r: &VerifyReport) -> String {
+    let mut stats = serde_json::to_value(&r.stats).unwrap();
+    stats.as_object_mut().unwrap().remove("phase_millis");
+    let mut derived = serde_json::to_value(&r.derived).unwrap();
+    for kind in derived.as_object_mut().unwrap().values_mut() {
+        kind.as_object_mut().unwrap().remove("millis");
+    }
+    format!(
+        "{} {:?} {stats} {derived} {:#?} {} {:?}",
+        r.mode, r.refs, r.problems, r.problems_total, r.notes
+    )
+}
+
+/// What a full verify of `repo` found, with its writes sunk, after checking
+/// that keeping every write (as before) finds exactly the same; and the most
+/// rows the shadow held after a changeset without and with the sink, and the
+/// rows the sink kept, by kind.
+struct Both {
+    report: VerifyReport,
+    rows_kept_all: usize,
+    rows: usize,
+    kept: BTreeMap<String, u64>,
+}
+
+async fn verify_both(repo: &Repo) -> Both {
+    let run = |no_sink: bool| async move {
+        super::verify::NO_SINK.with(|n| n.set(no_sink));
+        let opts = VerifyOptions {
+            blame_offset: Some(0),
+            ..full()
+        };
+        let report = verify(repo, &opts, &Quiet).await;
+        super::verify::NO_SINK.with(|n| n.set(false));
+        let (rows, kept) = super::verify::SHADOW_ROWS.with(|r| r.borrow().clone());
+        (report.unwrap(), rows, kept)
+    };
+    let (all, rows_kept_all, _) = run(true).await;
+    let (report, rows, kept) = run(false).await;
+    assert_eq!(timeless(&report), timeless(&all));
+    Both {
+        report,
+        rows_kept_all,
+        rows,
+        kept,
+    }
+}
+
+/// `value`, part `part` of `cs`'s history pack, with one bit of its content
+/// changed under a checksum that holds, so that it still decodes: each such
+/// bit, from the last.
+fn sound_others(value: &Bytes, cs: ChangesetId, part: u32) -> impl Iterator<Item = Bytes> {
+    use derived::history_pack::{canonical, decode_part, sealed};
+    let rest = canonical(value).unwrap().into_owned();
+    (0..rest.len() * 8).rev().filter_map(move |bit| {
+        let mut rest = rest.clone();
+        rest[bit / 8] ^= 1 << (bit % 8);
+        let other = sealed(cs, part, &rest);
+        decode_part(&other, cs, part).is_ok().then_some(other)
+    })
+}
+
+/// A full verify keeps of what its recomputations write only the rows the
+/// store does not hold, and finds the same as when it kept them all: on a
+/// healthy store, where it keeps nothing, and with each per-changeset kind
+/// damaged at one changeset.
+#[tokio::test]
+async fn a_full_verify_finds_the_same_keeping_only_what_the_store_lacks() {
+    let w = world().await;
+    let both = verify_both(&w.repo).await;
+    assert!(both.report.ok(), "{:#?}", both.report.problems);
+    assert!(both.kept.values().all(|n| *n == 0), "{:?}", both.kept);
+    assert_eq!(both.rows, 0);
+    assert!(both.rows_kept_all > 0);
+    for (kind, victim) in [
+        ("generation", 2),
+        ("skiplist", 2),
+        ("last_merge-v1", 5),
+        ("root_tree", 2),
+        ("history-tree-v4", 2),
+        ("log-filter-v1", 5),
+    ] {
+        let w = world().await;
+        let id = w.ids[victim];
+        let good = row(&w, kind, &id.0).await;
+        put_row(&w, kind, &id.0, flip(&good)).await;
+        let both = verify_both(&w.repo).await;
+        let p = only(&both.report, "derived_mismatch");
+        assert_eq!(p.kind.as_deref(), Some(kind), "{:#?}", both.report.problems);
+        assert_eq!(p.changeset.as_deref(), Some(id.to_string().as_str()));
+    }
+}
+
+/// A damaged history part is reported once, at the changeset that wrote it,
+/// whether it is a later part of an earlier changeset's pack that a later
+/// pack shares, or the first part, and the changesets after it find nothing
+/// though their recomputations read it: the shadow keeps the recomputed one.
+#[tokio::test]
+async fn damaged_history_parts_are_reported_once_at_their_writer() {
+    let (w, chunk) = wide_world().await;
+    let wide = w.ids[7];
+    for (kind, key) in [("history-node-v4", chunk), ("history-tree-v4", wide.0)] {
+        let good = row(&w, kind, &key).await;
+        let part = match kind {
+            "history-tree-v4" => 0,
+            _ => derived::history_pack::part_identity(&good).unwrap().1,
+        };
+        // A bit that only changes what the part says, not which nodes it
+        // points to, which would also be reported, as missing.
+        let mut tried = 0;
+        let both = loop {
+            let other = sound_others(&good, wide, part).nth(tried).expect("a bit");
+            put_row(&w, kind, &key, other).await;
+            let both = verify_both(&w.repo).await;
+            if both.report.problems.len() == 1 || tried == 64 {
+                break both;
+            }
+            tried += 1;
+        };
+        let p = only(&both.report, "derived_mismatch");
+        assert_eq!(p.kind.as_deref(), Some(kind), "{:#?}", both.report.problems);
+        assert_eq!(p.key, Some(key.to_hex()));
+        assert_eq!(p.changeset.as_deref(), Some(wide.to_string().as_str()));
+        assert_eq!(both.report.problems.len(), 1, "{:#?}", both.report.problems);
+        assert!(both.rows > 0, "{kind}: the recomputed part is held");
+        put_row(&w, kind, &key, good).await;
+        assert_clean(&w).await;
+    }
+}
+
+/// A linear history of `n` changesets with every per-changeset kind
+/// derived, `main` at its tip.
+async fn long_history(n: u32) -> Repo {
+    let r = Repo::new(
+        Arc::new(MemoryBlobStore::new()),
+        Arc::new(MemoryMetaStore::new()),
+    );
+    let mut parent: Vec<ChangesetId> = Vec::new();
+    for i in 0..n {
+        let path = format!("d{}/f{}.txt", i % 7, i % 13);
+        let body = format!("{i}\n");
+        parent = vec![commit(&r, &parent, &[(path.as_str(), Some(body.as_bytes()))]).await];
+    }
+    let tip = parent[0];
+    derived::derive::<HistoryTree>(&r, tip).await.unwrap();
+    derived::derive::<LastMerge>(&r, tip).await.unwrap();
+    derived::derive::<derived::LogFilterIndex>(&r, tip)
+        .await
+        .unwrap();
+    r.meta().cas_ref("main", None, Some(tip)).await.unwrap();
+    r
+}
+
+/// Ancestors whose rows are missing are derived by the first recomputation
+/// that reads them and kept, once each, since the store lacks them: the
+/// changesets after them read them from the shadow, not deriving them again.
+#[tokio::test]
+async fn a_run_of_missing_ancestor_rows_is_kept_once() {
+    let r = long_history(40).await;
+    let mut chain = Vec::new();
+    let mut at = r.meta().get_ref("main").await.unwrap();
+    while let Some(id) = at {
+        chain.push(id);
+        at = r
+            .meta()
+            .get_changeset(&id)
+            .await
+            .unwrap()
+            .unwrap()
+            .parents
+            .first()
+            .copied();
+    }
+    chain.reverse();
+    let gone: Vec<Hash> = chain[10..=30].iter().map(|id| id.0).collect();
+    r.meta()
+        .delete_derived_keys(&["generation"], &gone)
+        .await
+        .unwrap();
+    let both = verify_both(&r).await;
+    assert!(both.report.ok(), "{:#?}", both.report.problems);
+    assert_eq!(both.report.derived["generation"].missing, 21);
+    assert_eq!(both.kept.get("generation"), Some(&21), "{:?}", both.kept);
+}
+
+/// Over a long history the shadow of a full verify holds a few changesets'
+/// writes at most, where it held every write before; with a kind missing
+/// from the store altogether it holds that kind's rows, as derived, and no
+/// more than it held before.
+#[tokio::test]
+async fn the_shadow_of_a_full_verify_stays_bounded() {
+    let r = long_history(2000).await;
+    let both = verify_both(&r).await;
+    assert!(both.report.ok(), "{:#?}", both.report.problems);
+    assert!(both.rows_kept_all > 1000, "{}", both.rows_kept_all);
+    assert!(both.rows <= 16, "{} rows held", both.rows);
+    r.meta().delete_derived_kind("root_tree").await.unwrap();
+    let both = verify_both(&r).await;
+    assert!(both.report.ok(), "{:#?}", both.report.problems);
+    eprintln!(
+        "MEASURE root_tree missing: {} rows before, {} now, kept {:?}",
+        both.rows_kept_all, both.rows, both.kept
+    );
+    assert!(
+        both.rows <= both.rows_kept_all,
+        "{} > {}",
+        both.rows,
+        both.rows_kept_all
+    );
+}
