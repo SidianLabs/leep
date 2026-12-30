@@ -4,7 +4,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 
 use leep_core::memory::{check_lease_contract, check_meta_store_contract};
-use leep_core::{Changeset, Hash, MetaStore, RefUpdateContext};
+use leep_core::{Changeset, ChangesetId, Hash, MetaStore, RefUpdateContext};
 
 use super::*;
 use crate::drop::{Cursor, KEY_BATCH};
@@ -155,6 +155,82 @@ async fn sqlite_detects_corruption() {
         s.get_changeset(&id).await,
         Err(leep_core::Error::Storage(_))
     ));
+}
+
+/// Rows that fail to decode fail a parents read with the error they fail a
+/// changeset read with, the batch's other rows aside: another changeset's bytes and bytes
+/// that do not decode, small ones and ones large enough to decode off the
+/// worker. `damage` overwrites the row of an id.
+async fn check_damaged_rows_fail_parents_reads(
+    s: &dyn MetaStore,
+    damage: &dyn Fn(ChangesetId, Vec<u8>) -> futures_util::future::BoxFuture<'static, ()>,
+) {
+    let wide = |n| Changeset {
+        message: "w".repeat(2 << 20),
+        ..cs(n)
+    };
+    let mut junk_frame = codec::ZSTD_MAGIC.to_vec();
+    junk_frame.resize(3 << 20, 0x5a);
+    let good = s.put_changeset(&cs(10)).await.unwrap();
+    let rows = [
+        (cs(11), cs(12).encode()),
+        (cs(13), b"not a changeset".to_vec()),
+        (wide(14), wide(15).encode()),
+        (wide(16), junk_frame),
+    ];
+    for (n, (target, bytes)) in rows.into_iter().enumerate() {
+        let id = s.put_changeset(&target).await.unwrap();
+        damage(id, bytes).await;
+        let whole = s.get_changesets(&[good, id]).await;
+        let parents = s.get_parents(&[good, id]).await;
+        let (Err(whole), Err(parents)) = (whole, parents) else {
+            panic!("row {n} read");
+        };
+        assert_eq!(
+            std::mem::discriminant(&whole),
+            std::mem::discriminant(&parents),
+            "row {n}: {whole:?} against {parents:?}"
+        );
+        assert_eq!(s.get_parents(&[good]).await.unwrap(), vec![Some(vec![])]);
+    }
+}
+
+#[tokio::test]
+async fn sqlite_damaged_rows_fail_parents_reads() {
+    let s = SqliteMetaStore::connect("sqlite::memory:").await.unwrap();
+    let pool = s.pool.clone();
+    check_damaged_rows_fail_parents_reads(&s, &move |id, bytes| {
+        let pool = pool.clone();
+        Box::pin(async move {
+            sqlx::query("UPDATE changesets SET data = ? WHERE id = ?")
+                .bind(bytes)
+                .bind(id.0.as_bytes().to_vec())
+                .execute(&pool)
+                .await
+                .unwrap();
+        })
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn postgres_damaged_rows_fail_parents_reads() {
+    let Some((s, _schema)) = pg_store("damagedparents").await else {
+        return;
+    };
+    let pool = s.pool.clone();
+    check_damaged_rows_fail_parents_reads(&s, &move |id, bytes| {
+        let pool = pool.clone();
+        Box::pin(async move {
+            sqlx::query("UPDATE changesets SET data = $1 WHERE id = $2")
+                .bind(bytes)
+                .bind(id.0.as_bytes().to_vec())
+                .execute(&pool)
+                .await
+                .unwrap();
+        })
+    })
+    .await;
 }
 
 /// More rows than one delete batch, so dropping a kind takes several statements

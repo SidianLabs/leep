@@ -538,6 +538,14 @@ impl MetaStore for MemoryMetaStore {
         Ok(ids.iter().map(|id| all.get(id).cloned()).collect())
     }
 
+    async fn get_parents(&self, ids: &[ChangesetId]) -> Result<Vec<Option<Vec<ChangesetId>>>> {
+        let all = self.changesets.lock().unwrap();
+        Ok(ids
+            .iter()
+            .map(|id| all.get(id).map(|c| c.parents.clone()))
+            .collect())
+    }
+
     async fn list_changesets(
         &self,
         after: Option<ChangesetId>,
@@ -2223,6 +2231,42 @@ async fn check_batched_reads(store: &dyn MetaStore) {
     assert_eq!(
         store.get_changesets(&[absent]).await.unwrap(),
         vec![None],
+        "only absent ids"
+    );
+
+    // Parents alone answer the same shape, from the same rows.
+    let merge = store
+        .put_changeset(&Changeset {
+            parents: vec![ids[4], ids[2]],
+            author: "t".into(),
+            timestamp: 3100,
+            message: "batch merge".into(),
+            changes: BTreeMap::new(),
+            extra: BTreeMap::new(),
+        })
+        .await
+        .unwrap();
+    assert!(store.get_parents(&[]).await.unwrap().is_empty());
+    let ask = [merge, ids[3], absent, ids[0], ids[3], absent, ids[1], merge];
+    let got = store.get_parents(&ask).await.unwrap();
+    assert_eq!(got.len(), ask.len(), "one slot per id");
+    for (id, parents) in ask.iter().zip(&got) {
+        let whole = store.get_changeset(id).await.unwrap();
+        assert_eq!(parents.as_ref(), whole.map(|c| c.parents).as_ref());
+    }
+    assert_eq!(
+        got[0],
+        Some(vec![ids[4], ids[2]]),
+        "a merge keeps its order"
+    );
+    assert_eq!(got[1], Some(vec![ids[2]]));
+    assert_eq!(got[2], None);
+    assert_eq!(got[3], Some(vec![]), "a root has no parents");
+    assert_eq!(got[4], got[1], "a repeat is answered again");
+    assert_eq!(got[7], got[0]);
+    assert_eq!(
+        store.get_parents(&[absent, absent]).await.unwrap(),
+        vec![None, None],
         "only absent ids"
     );
 

@@ -361,11 +361,11 @@ async fn derive_range<K: DerivedKind>(
         first = false;
         frontier.clear();
         for chunk in missing.chunks(BATCH) {
-            for (cid, cs) in chunk.iter().zip(get_changesets(repo, chunk).await?) {
+            for (cid, ps) in chunk.iter().zip(get_parents(repo, chunk).await?) {
                 let start = arena.len();
-                arena.extend_from_slice(&cs.parents);
+                arena.extend_from_slice(&ps);
                 parents.insert(*cid, start..arena.len());
-                frontier.extend(cs.parents.iter().filter(|p| seen.insert(**p)));
+                frontier.extend(ps.iter().filter(|p| seen.insert(**p)));
             }
         }
     }
@@ -762,6 +762,23 @@ pub(crate) async fn get_changesets(repo: &Repo, ids: &[ChangesetId]) -> Result<V
     let mut out = Vec::with_capacity(ids.len());
     for &id in ids {
         out.push(repo.get_changeset(id).await?);
+    }
+    Ok(out)
+}
+
+/// The parents of `ids`, as [`get_changesets`] reads them but without
+/// holding each changeset's changes; `NotFound` if any is absent.
+pub(crate) async fn get_parents(repo: &Repo, ids: &[ChangesetId]) -> Result<Vec<Vec<ChangesetId>>> {
+    if let Ok(v) = repo.meta().get_parents(ids).await {
+        if v.len() == ids.len() {
+            if let Some(found) = v.into_iter().collect::<Option<Vec<_>>>() {
+                return Ok(found);
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(ids.len());
+    for &id in ids {
+        out.push(repo.get_changeset(id).await?.parents);
     }
     Ok(out)
 }

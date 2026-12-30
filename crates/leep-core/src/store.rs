@@ -630,6 +630,22 @@ pub trait MetaStore: Send + Sync + 'static {
         Ok(out)
     }
 
+    /// The parents of each changeset in `ids`, shaped like
+    /// [`get_changesets`](Self::get_changesets): one slot per id, in order,
+    /// `None` for an absent id. Walks that need only the graph use it, so a
+    /// backend can drop each changeset's file changes as it reads instead of
+    /// holding the whole batch. A damaged row fails as it does there.
+    ///
+    /// The default reads whole changesets; database backends override it.
+    async fn get_parents(&self, ids: &[ChangesetId]) -> Result<Vec<Option<Vec<ChangesetId>>>> {
+        Ok(self
+            .get_changesets(ids)
+            .await?
+            .into_iter()
+            .map(|c| c.map(|c| c.parents))
+            .collect())
+    }
+
     /// Up to `limit` changeset ids strictly greater than `after`, in
     /// ascending byte order. Paged for garbage collection and other full
     /// scans.

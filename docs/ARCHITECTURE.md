@@ -448,6 +448,13 @@ the search row retention's lease, whose backfill derives them too. Add new kinds
 [`add-derived-data-kind`](../.claude/skills/add-derived-data-kind/SKILL.md)
 skill. A new kind never requires a client change.
 
+**Parents-only reads.** Walks that need only the graph read through
+`MetaStore::get_parents`: the repack order, the rederive plan, the walk
+that finds a derived kind's missing range, its first-parent chain walk and
+the bounded reachability walk. SQLite and Postgres stream the rows, decode
+and check each one whole, and keep only its parents, so a batch of wide
+changesets is not held at once. Other stores answer from `get_changesets`.
+
 **Log without a path.** `log` with no path and `provenance` walk all ancestors on a heap ordered by
 generation and id. The walk reads ahead in batches (ADR 0030): when it needs a
 changeset it has not read, it reads up to 256 that it expects to reach next,

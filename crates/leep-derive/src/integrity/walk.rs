@@ -167,20 +167,19 @@ pub(crate) async fn plan(
         let mut next = Vec::new();
         for chunk in frontier.chunks(PLAN_BATCH) {
             let ids: Vec<ChangesetId> = chunk.iter().map(|(id, _)| *id).collect();
-            for ((id, child), got) in chunk.iter().zip(read_many(meta, &ids).await?) {
+            for ((id, child), got) in chunk.iter().zip(read_parents(meta, &ids).await?) {
                 match got {
-                    Read::Ok(cs) => {
+                    Ok(ps) => {
                         let start = arena.len();
-                        arena.extend_from_slice(&cs.parents);
+                        arena.extend_from_slice(&ps);
                         parents.insert(*id, start..arena.len());
                         next.extend(
-                            cs.parents
-                                .iter()
+                            ps.iter()
                                 .filter(|p| seen.insert(**p))
                                 .map(|p| (*p, Some(*id))),
                         );
                     }
-                    Read::Damaged(damage, detail) => v.broken(*id, *child, damage, detail).await?,
+                    Err((damage, detail)) => v.broken(*id, *child, damage, detail).await?,
                 }
             }
         }
@@ -212,20 +211,25 @@ pub(crate) async fn plan(
     Ok(Dag::new(order, |id| &arena[parents[id].clone()]))
 }
 
-/// `ids`, in one read if the store can, else one by one, which tells damage
-/// apart from a missing changeset.
-async fn read_many(meta: &dyn MetaStore, ids: &[ChangesetId]) -> Result<Vec<Read>> {
-    if let Ok(v) = meta.get_changesets(ids).await {
-        if v.len() == ids.len() && v.iter().all(Option::is_some) {
-            return Ok(v
-                .into_iter()
-                .map(|cs| Read::Ok(cs.expect("checked")))
-                .collect());
+/// The parents of `ids`, in one read if the store can, else one changeset
+/// at a time, which tells damage apart from a missing changeset.
+async fn read_parents(
+    meta: &dyn MetaStore,
+    ids: &[ChangesetId],
+) -> Result<Vec<std::result::Result<Vec<ChangesetId>, (Damage, String)>>> {
+    if let Ok(v) = meta.get_parents(ids).await {
+        if v.len() == ids.len() {
+            if let Some(found) = v.into_iter().collect::<Option<Vec<_>>>() {
+                return Ok(found.into_iter().map(Ok).collect());
+            }
         }
     }
     let mut out = Vec::with_capacity(ids.len());
     for &id in ids {
-        out.push(read(meta, id).await?);
+        out.push(match read(meta, id).await? {
+            Read::Ok(cs) => Ok(cs.parents),
+            Read::Damaged(damage, detail) => Err((damage, detail)),
+        });
     }
     Ok(out)
 }

@@ -430,6 +430,69 @@ fn in_request_order(
         .collect()
 }
 
+type Parents = std::collections::HashMap<leep_core::ChangesetId, Vec<leep_core::ChangesetId>>;
+
+/// A row as fetched: `(id, data)`.
+type Row = (Vec<u8>, Vec<u8>);
+
+/// Read `(id, data)` rows from a stream into `found`, keeping only each
+/// changeset's parents. Every row is decoded and checked whole, as
+/// [`decode_changesets`] does, and the rest of it is dropped before the next
+/// row is read, so one changeset is held at a time. A row that decodes to
+/// [`DECODE_BLOCKING_FROM`] or more is decoded on a blocking thread; smaller
+/// ones decode here, yielding after every [`DECODE_BLOCKING_FROM`] bytes.
+///
+/// With `defer`, a row naming a dictionary the codec has not loaded is kept
+/// and returned undecoded: loading one takes a connection, and the stream
+/// may hold the last one in the pool.
+async fn parents_from_rows<S>(
+    codec: &Arc<codec::Codec>,
+    mut rows: S,
+    defer: bool,
+    found: &mut Parents,
+) -> Result<Vec<Row>>
+where
+    S: futures_util::Stream<Item = Result<Row>> + Unpin,
+{
+    use futures_util::StreamExt;
+    let mut later = Vec::new();
+    let mut inline = 0usize;
+    while let Some(row) = rows.next().await {
+        let (id, data) = row?;
+        if defer && codec.missing([data.as_slice()]).is_some() {
+            later.push((id, data));
+            continue;
+        }
+        let id = to_id(&id)?;
+        let size = codec::decoded_len(&data);
+        let parents = if size >= DECODE_BLOCKING_FROM {
+            let codec = codec.clone();
+            leep_core::cpu_step::run_soon("decoding changesets", move || {
+                codec.decode_checked(&id, &data).map(|c| c.parents)
+            })
+            .await??
+        } else {
+            let parents = codec.decode_checked(&id, &data)?.parents;
+            inline = inline.saturating_add(size);
+            if inline >= DECODE_BLOCKING_FROM {
+                inline = 0;
+                tokio::task::yield_now().await;
+            }
+            parents
+        };
+        found.insert(id, parents);
+    }
+    Ok(later)
+}
+
+/// The parents for `ids`, in their order; see [`in_request_order`].
+fn parents_in_request_order(
+    ids: &[leep_core::ChangesetId],
+    found: &Parents,
+) -> Vec<Option<Vec<leep_core::ChangesetId>>> {
+    ids.iter().map(|id| found.get(id).cloned()).collect()
+}
+
 /// Answer a batched derived read in request order from `(key, value)` rows.
 fn values_in_order(
     keys: &[leep_core::Hash],
