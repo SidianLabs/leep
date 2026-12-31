@@ -862,6 +862,45 @@ mod tests {
         }
     }
 
+    /// A note's path anchor and a list's path filter read empty and `.`
+    /// components as other path reads do; `.` is still refused.
+    #[tokio::test]
+    async fn note_paths_take_the_path_forms() {
+        let r = repo();
+        commit(&r, &[], &[("src/auth/token.rs", "v1\n")], "main").await;
+        let e = r
+            .add_note(
+                "ada",
+                NoteTrust::Agent,
+                None,
+                req("src//auth/./token.rs", "Refresh races the cache"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(e.untrusted.anchor, "src/auth/token.rs");
+        let at = |p: &str| NoteQuery {
+            paths: vec![p.into()],
+            ..Default::default()
+        };
+        for p in [
+            "/src/auth//token.rs",
+            "src/./auth/token.rs",
+            "./src/auth/token.rs/",
+        ] {
+            let found = r.notes(&at(p)).await.unwrap();
+            assert_eq!(
+                found.notes.iter().map(|n| n.id).collect::<Vec<_>>(),
+                [e.id],
+                "{p}"
+            );
+        }
+        assert!(r.notes(&at(".")).await.is_err());
+        let dot = r
+            .add_note("ada", NoteTrust::Agent, None, req(".", "x"))
+            .await;
+        assert!(dot.is_err());
+    }
+
     /// A path note is resolved at the default ref (or `at`, or the
     /// session's target ref) and records the file's content there; a path
     /// that does not exist is refused, as are lines on a directory.

@@ -429,7 +429,7 @@ mod tests {
             &[("wait", "-1")],
             &[("wait", "soon")],
             &[("kinds", "session.everything")],
-            &[("paths", "/abs")],
+            &[("paths", "a/../b")],
         ] {
             assert!(parse(&q(bad), &h).is_err(), "{bad:?}");
         }
@@ -446,5 +446,25 @@ mod tests {
                 .map(|c| c.seq),
             Some(40)
         );
+    }
+
+    /// A path filter reads empty and `.` components as the other path reads
+    /// do. The forms that name the root keep what they did: the empty ones
+    /// drop out of the list, as an empty path always has, and `.` is still
+    /// refused, so none of them turns a filtered watch into an unfiltered
+    /// one.
+    #[test]
+    fn path_filters_take_the_path_forms_and_the_root_forms_keep_their_answer() {
+        let h = HeaderMap::new();
+        let ask = |v: &str| parse(&[("paths".to_string(), v.to_string())], &h);
+        let a = ask("src//a,/b/./c/,./d").unwrap();
+        assert_eq!(a.filter.paths, ["src/a", "b/c", "d"]);
+        for dropped in ["", "/", "./", "//", " ./ "] {
+            let a = ask(&format!("src,{dropped}")).unwrap();
+            assert_eq!(a.filter.paths, ["src"], "{dropped:?}");
+        }
+        for refused in [".", "/.", "/./", "./.", "src,."] {
+            assert!(ask(refused).is_err(), "{refused:?}");
+        }
     }
 }

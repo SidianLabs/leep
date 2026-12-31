@@ -153,6 +153,15 @@ names the root is 400. `..` is not resolved: it names nothing, or is
 400 where the path is checked (a followed log, `last-change`,
 `review-refs`, `file`, `blame`, the line log).
 
+The coordination paths read the same way once surrounding spaces are
+dropped: a session's `scope` and `claims`, the `path` of `GET
+/v1/sessions` and `GET /v1/notes`, the `paths` of `GET /v1/events`, a
+note's path or planned anchor, and the `paths` of `POST /v1/context`. A
+value that names the root keeps the answer it had: a filter leaves out
+`""`, `/` and `./` as before, and `.` is 400. An agent's
+path-scope grant keeps its own rule, which drops only a leading `./` and
+trailing `/`, and refuses `src//a`, `src/./a` and `/src/a`.
+
 A `POST` body is sent with `Content-Type: application/json` and a `PUT`
 body with `application/octet-stream`; another type is 415 `invalid`. A
 request with no `Content-Type` is accepted only when it carries an

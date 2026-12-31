@@ -286,13 +286,10 @@ pub fn declare_session(
     Ok((key, resp))
 }
 
-/// `declared` without the paths in `drop`. A path that is not declared is
-/// an error naming what is, so a typo does not pass for a removal. Paths
-/// compare without a leading `./` or a trailing `/`.
-/// A declared path as compared: no leading `./`, no trailing `/`.
+/// A declared path as compared, read as the server reads it: `./src/a/`,
+/// `src//a` and `/src/./a` are `src/a`.
 fn norm_path(p: &str) -> String {
-    let p = p.strip_prefix("./").unwrap_or(p);
-    p.trim_end_matches('/').to_string()
+    leep_core::coord::normalize_path(p)
 }
 
 /// `declared` followed by the paths of `add` it does not hold yet, in
@@ -308,6 +305,9 @@ fn add_paths(declared: &[String], add: &[String]) -> Vec<String> {
     out
 }
 
+/// `declared` without the paths in `drop`. A path that is not declared is
+/// an error naming what is, so a typo does not pass for a removal. Paths
+/// compare as [`norm_path`] reads them.
 fn drop_paths(what: &str, declared: &[String], drop: &[String]) -> Result<Vec<String>> {
     let norm = |p: &str| norm_path(p);
     let gone: Vec<String> = drop.iter().map(|p| norm(p)).collect();
@@ -1869,6 +1869,11 @@ mod tests {
             ["src/a.rs", "docs/", "src/b.rs"]
         );
         assert_eq!(add_paths(&[], &["x".into()]), ["x"]);
+        // Empty and `.` components name the same path.
+        assert_eq!(
+            add_paths(&have, &["src//a.rs".into(), "/src/./b.rs".into()]),
+            ["src/a.rs", "docs/", "src/b.rs"]
+        );
     }
 
     /// `--scope` and `--claim` take several paths at once, and repeating
@@ -1904,6 +1909,8 @@ mod tests {
     fn dropping_paths_keeps_the_rest() {
         let have: Vec<String> = ["src/a.rs", "docs/", "src/b.rs"].map(String::from).into();
         let left = drop_paths("claims", &have, &["./src/a.rs".into(), "docs".into()]).unwrap();
+        assert_eq!(left, ["src/b.rs"]);
+        let left = drop_paths("claims", &have, &["src//a.rs".into(), "/docs/.".into()]).unwrap();
         assert_eq!(left, ["src/b.rs"]);
         assert!(drop_paths("claims", &have, &["src/b.rs".into()])
             .unwrap()

@@ -407,9 +407,28 @@ pub fn check_path(p: &str) -> Result<()> {
     Ok(())
 }
 
-/// A declared path as a client may type it: surrounding spaces, `./` and a
-/// trailing `/` dropped.
+/// A declared path as a client may type it: surrounding spaces dropped,
+/// then empty and `.` components ([`crate::path::normalize`]), so
+/// `./src/a/`, `src//a` and `/src/./a` all name `src/a`. A form that names
+/// the root comes back as [`legacy_normalize_path`] has it, so what each
+/// caller does with it does not change: `""`, `/` and `./` are empty
+/// (no path), `.` and `/./` are refused where the path is checked, and a
+/// filter is never widened by them. Every path accepted before this read
+/// comes back as it did, so stored paths and their matching stay as they
+/// were.
 pub fn normalize_path(p: &str) -> String {
+    let p = p.trim();
+    match crate::path::normalize(p) {
+        n if n.is_empty() => legacy_normalize_path(p),
+        n => n.into_owned(),
+    }
+}
+
+/// The declared-path rule before [`normalize_path`] dropped empty and `.`
+/// components: surrounding spaces, one leading `./` and trailing `/`
+/// dropped. Agent path-scope grants keep it (see
+/// [`crate::agent::check_path_scope`]).
+pub fn legacy_normalize_path(p: &str) -> String {
     let p = p.trim();
     let p = p.strip_prefix("./").unwrap_or(p);
     p.trim_end_matches('/').to_string()
@@ -2128,5 +2147,60 @@ mod tests {
             assert!(u.check().is_err(), "case {i}: {u:?}");
         }
         assert_eq!(normalize_path(" ./src/auth/ "), "src/auth");
+    }
+
+    #[test]
+    fn declared_paths_drop_empty_and_dot_components() {
+        for p in [
+            "src//auth",
+            "src/./auth",
+            "/src/auth",
+            "././src/auth/",
+            " src/auth/. ",
+        ] {
+            assert_eq!(normalize_path(p), "src/auth", "{p:?}");
+        }
+        // `..` is kept, and refused where a path is checked.
+        assert_eq!(normalize_path("src/../auth"), "src/../auth");
+    }
+
+    /// Every path the rule before this one accepted comes back as it did,
+    /// and a form naming the root keeps the answer it had, over every
+    /// string of up to five parts from a small alphabet.
+    #[test]
+    fn a_path_accepted_before_is_read_as_before() {
+        let parts = ["", ".", "..", "a", "b c", " "];
+        let mut forms = vec![String::new()];
+        let mut all = Vec::new();
+        for _ in 0..5 {
+            let mut next = Vec::new();
+            for f in &forms {
+                for p in parts {
+                    let s = if f.is_empty() && p.is_empty() {
+                        "/".to_string()
+                    } else {
+                        format!("{f}/{p}")
+                    };
+                    for v in [s.clone(), s[1..].to_string()] {
+                        all.push(v.clone());
+                        all.push(format!(" {v} "));
+                    }
+                    next.push(s);
+                }
+            }
+            forms = next;
+        }
+        let mut checked = 0;
+        for p in &all {
+            let old = legacy_normalize_path(p);
+            let new = normalize_path(p);
+            let accepted = old.is_empty() || check_path(&old).is_ok();
+            let root = crate::path::normalize(p.trim()).is_empty();
+            if accepted || root {
+                assert_eq!(new, old, "{p:?}");
+                checked += 1;
+            }
+        }
+        assert!(checked > 1000, "{checked}");
     }
 }
