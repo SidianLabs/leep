@@ -1552,7 +1552,7 @@ mod read_ahead_tests {
     #[tokio::test]
     async fn a_log_of_many_wide_branches_side_by_side_keeps_reading_in_batches() {
         let batch = 256 << 10;
-        crate::prefetch::TEST_BATCH_BYTES.with(|b| b.set(batch));
+        let _batch = crate::prefetch::TestBatchBytes::set(batch);
         let (r, p) = probe(false);
         let wide = "w".repeat(32 << 10);
         let base = crate::tests::commit(&r, &[], &[("f", Some("base"))], "base").await;
@@ -1582,7 +1582,6 @@ mod read_ahead_tests {
             most = most.max(walk.ahead.held());
             steps += 1;
         }
-        crate::prefetch::TEST_BATCH_BYTES.with(|b| b.set(crate::prefetch::BATCH_BYTES));
         assert_eq!(steps, 1 + 40 * 8 + 39);
         let batches = p.batches.load(Ordering::Relaxed) - batches;
         let singles = p.singles.load(Ordering::Relaxed) - singles;
@@ -1604,7 +1603,7 @@ mod read_ahead_tests {
     #[tokio::test]
     async fn wide_old_branches_below_small_changesets_are_read_at_most_twice() {
         let batch = 256 << 10;
-        crate::prefetch::TEST_BATCH_BYTES.with(|b| b.set(batch));
+        let _batch = crate::prefetch::TestBatchBytes::set(batch);
         let (r, p) = probe(false);
         let wide = "w".repeat(64 << 10);
         let mut line: Vec<ChangesetId> = Vec::new();
@@ -1635,7 +1634,6 @@ mod read_ahead_tests {
         while walk.next(&cold, usize::MAX).await.unwrap().is_some() {
             steps += 1;
         }
-        crate::prefetch::TEST_BATCH_BYTES.with(|b| b.set(crate::prefetch::BATCH_BYTES));
         assert_eq!(steps, 300 + 30 * 12);
         let reads = p.reads.lock().unwrap();
         let most = reads.values().copied().max().unwrap_or(0);
@@ -1648,6 +1646,101 @@ mod read_ahead_tests {
             "a changeset read {most} times; old tips {old_reads} reads"
         );
         assert!(old_reads <= 2 * old.len(), "{old_reads}");
+    }
+
+    /// Many wide old branch tips, each merged with ten small changesets
+    /// above it: read with its merge, let go, and read again once the walk
+    /// is halfway down to it, a tip is not let go again. The walk is then
+    /// still above every merge below, so by the last merges nearly every
+    /// tip is held a second time; at the limit the walk adds no guesses, so
+    /// it reads in smaller batches, more of them, until it gets down to the
+    /// tips. A known cost (ARCHITECTURE.md, "Log without a
+    /// path"); this counts it, so a change that makes it worse shows. Every
+    /// simple way found to defer the second reads made branches side by
+    /// side let go and read again several times as many changesets.
+    #[tokio::test]
+    async fn many_wide_old_branch_tips_read_again_are_counted() {
+        let batch = 256 << 10;
+        let _batch = crate::prefetch::TestBatchBytes::set(batch);
+        let (r, p) = probe(false);
+        let mut line: Vec<ChangesetId> = Vec::new();
+        for n in 0..300 {
+            let ps: Vec<ChangesetId> = line.last().copied().into_iter().collect();
+            let body = format!("line {n}");
+            line.push(crate::tests::commit(&r, &ps, &[("f", Some(&*body))], &body).await);
+        }
+        let mut tip = *line.last().unwrap();
+        for (k, &base) in line.iter().enumerate() {
+            let body = format!("old {k}");
+            // A twentieth of a batch to three twentieths.
+            let msg = format!("{body} {}", "w".repeat((batch / 20) * (1 + k % 3)));
+            let b = crate::tests::commit(&r, &[base], &[("o", Some(&*body))], &msg).await;
+            let merge = format!("merge {k}");
+            tip = crate::tests::commit(&r, &[tip, b], &[("m", Some(&*merge))], &merge).await;
+            for n in 0..10 {
+                let body = format!("top {k} {n}");
+                tip = crate::tests::commit(&r, &[tip], &[("t", Some(&*body))], &body).await;
+            }
+        }
+        let cold = Repo::new(r.blobs().clone(), r.meta().clone());
+        let batches = p.batches.load(Ordering::Relaxed);
+        let singles = p.singles.load(Ordering::Relaxed);
+        p.reads.lock().unwrap().clear();
+        let mut walk = Walk::start(&cold, tip, false, usize::MAX).await.unwrap();
+        let (mut steps, mut most) = (0, 0);
+        while walk.next(&cold, usize::MAX).await.unwrap().is_some() {
+            most = most.max(walk.ahead.held());
+            steps += 1;
+        }
+        assert_eq!(steps, 300 + 300 * 12);
+        let batches = p.batches.load(Ordering::Relaxed) - batches;
+        let singles = p.singles.load(Ordering::Relaxed) - singles;
+        let reads = p.reads.lock().unwrap();
+        let most_reads = reads.values().copied().max().unwrap_or(0);
+        assert!(most_reads <= 2, "a changeset read {most_reads} times");
+        assert!(singles < 10, "{singles} single reads, {batches} batched");
+        // Four batched calls a batch.
+        assert!(batches < 4 * 140, "{batches} batched reads");
+        assert!(most <= 5 * batch, "{most}");
+    }
+
+    /// A walk of parents down a chain whose lower half it walked before
+    /// reads none of that half again: what it needs of those is kept, so
+    /// the read-ahead does not guess them.
+    #[tokio::test]
+    async fn a_walk_of_parents_does_not_read_again_what_it_kept() {
+        let (r, p) = probe(false);
+        let mut chain: Vec<ChangesetId> = Vec::new();
+        for n in 0..600 {
+            let ps: Vec<ChangesetId> = chain.last().copied().into_iter().collect();
+            let body = format!("c {n}");
+            chain.push(crate::tests::commit(&r, &ps, &[("f", Some(&*body))], &body).await);
+        }
+        let cold = Repo::new(r.blobs().clone(), r.meta().clone());
+        let walk = |tip: ChangesetId| {
+            let cold = cold.clone();
+            async move {
+                let mut reader = crate::ancestry::Reader::default();
+                let mut g = reader.generations(&cold, &[tip], u64::MAX).await.unwrap()[0];
+                let mut x = tip;
+                let mut steps = 1;
+                loop {
+                    let ps = reader.parents(&cold, x, g).await.unwrap();
+                    let Some(&first) = ps.first() else {
+                        return steps;
+                    };
+                    g = reader.generations(&cold, &[first], g).await.unwrap()[0];
+                    x = first;
+                    steps += 1;
+                }
+            }
+        };
+        assert_eq!(walk(chain[299]).await, 300);
+        p.reads.lock().unwrap().clear();
+        assert_eq!(walk(chain[599]).await, 600);
+        let reads = p.reads.lock().unwrap();
+        let again: usize = chain[..300].iter().filter_map(|id| reads.get(id)).sum();
+        assert_eq!(again, 0, "kept changesets read again");
     }
 
     #[tokio::test]

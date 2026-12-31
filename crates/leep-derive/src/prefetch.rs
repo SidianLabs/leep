@@ -74,13 +74,32 @@ fn batch_bytes() -> usize {
 #[cfg(test)]
 thread_local! {
     /// [`BATCH_BYTES`] for the read-aheads a test makes on this thread.
-    pub(crate) static TEST_BATCH_BYTES: std::cell::Cell<usize> =
+    static TEST_BATCH_BYTES: std::cell::Cell<usize> =
         const { std::cell::Cell::new(BATCH_BYTES) };
 }
 
 #[cfg(test)]
 fn batch_bytes() -> usize {
     TEST_BATCH_BYTES.with(|b| b.get())
+}
+
+/// Sets [`TEST_BATCH_BYTES`] on this thread until dropped, so a test that
+/// fails leaves the next test on the thread the usual allowance.
+#[cfg(test)]
+pub(crate) struct TestBatchBytes(usize);
+
+#[cfg(test)]
+impl TestBatchBytes {
+    pub(crate) fn set(bytes: usize) -> Self {
+        TestBatchBytes(TEST_BATCH_BYTES.with(|b| b.replace(bytes)))
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestBatchBytes {
+    fn drop(&mut self) {
+        TEST_BATCH_BYTES.with(|b| b.set(self.0));
+    }
 }
 
 enum State {
@@ -128,6 +147,8 @@ pub(crate) struct ReadAhead {
     later: BinaryHeap<(u64, u64, ChangesetId)>,
     /// Changesets let go once, which are not let go again.
     once: HashSet<ChangesetId, crate::repo::ByKey>,
+    /// What `once` kept when last pruned.
+    once_kept: usize,
 }
 
 impl ReadAhead {
@@ -146,6 +167,7 @@ impl ReadAhead {
             high: BinaryHeap::new(),
             later: BinaryHeap::new(),
             once: HashSet::default(),
+            once_kept: 0,
         }
     }
 
@@ -255,6 +277,9 @@ impl ReadAhead {
                 }
                 let (estimate, id) = self.guesses.pop().expect("peeked");
                 if skip(id) {
+                    // Not read, but what lies below it still is.
+                    let g = self.known_generation(repo, id);
+                    self.guess_cached_parents(repo, id, g);
                     continue;
                 }
                 if let Some(g) = self.ask(repo, id) {
@@ -302,10 +327,10 @@ impl ReadAhead {
     }
 
     /// Let go of held changesets, lowest first, to be guessed again only
-    /// once the walk is within half the distance it was from them (and no
-    /// nearer than the reach), and never let go again; so each is read at
-    /// most twice, and a reach that grows again after wide changesets does
-    /// not bring it back early. While all but a batch's room of the limit is
+    /// once the walk is within half the distance it was from them and
+    /// within the reach then, and never let go again; so each is answered
+    /// at most twice, and a reach that grows again after wide changesets
+    /// does not bring it back early. While all but a batch's room of the limit is
     /// held, those below `floor` go: a second parent from an old branch is
     /// read with its merge, long before the walk gets down to it, and enough
     /// of them stopped the guessing, and the walk read one changeset per
@@ -358,17 +383,30 @@ impl ReadAhead {
         }
     }
 
-    /// Forget the order entries of changesets no longer held, once they
-    /// outnumber those waiting: a long walk would otherwise keep one for
-    /// every changeset it read.
+    /// Forget the order entries of changesets no longer held, and the
+    /// let-go marks of those the walk has taken, once they outnumber those
+    /// waiting: a long walk would otherwise keep one for every changeset it
+    /// read or let go.
     fn tidy(&mut self) {
-        if self.low.len() + self.high.len() <= 4 * self.waiting + 256 {
-            return;
-        }
+        let most = 4 * self.waiting + 256;
         let known = &self.known;
         let held = |id: &ChangesetId| matches!(known.get(id), Some(State::Asked(a)) if !a.taken && a.cs.is_some());
-        self.low.retain(|std::cmp::Reverse((_, id))| held(id));
-        self.high.retain(|(_, id)| held(id));
+        if self.low.len() + self.high.len() > most {
+            self.low.retain(|std::cmp::Reverse((_, id))| held(id));
+            self.high.retain(|(_, id)| held(id));
+        }
+        // Not again before it has doubled: many may still be open.
+        if self.once.len() > most.max(2 * self.once_kept) {
+            // Let go and not read again yet, or read again and held: either
+            // may still come up in `let_go`.
+            let open = |id: &ChangesetId| match known.get(id) {
+                Some(State::Guessed(_)) => true,
+                Some(State::Asked(a)) => !a.taken,
+                None => false,
+            };
+            self.once.retain(open);
+            self.once_kept = self.once.len();
+        }
     }
 
     /// Mark `id` asked for, and return the generation a skiplist or the
@@ -383,8 +421,13 @@ impl ReadAhead {
         *state = State::Asked(Ahead::default());
         self.waiting += 1;
         let generation = known.or_else(|| repo.cached_generation(id));
-        // Parents this process has already read need no skiplist to be
-        // guessed: on a warm server a whole window is asked in one batch.
+        self.guess_cached_parents(repo, id, generation);
+        Some(generation)
+    }
+
+    /// Parents this process has already read need no skiplist to be
+    /// guessed: on a warm server a whole window is asked in one batch.
+    fn guess_cached_parents(&mut self, repo: &Repo, id: ChangesetId, generation: Option<u64>) {
         if let Some(parents) = repo.cached_parents(id) {
             let below = generation.map_or(0, |g| g.saturating_sub(1));
             for &p in parents.iter() {
@@ -392,7 +435,6 @@ impl ReadAhead {
                 self.guess(exact.unwrap_or(below), exact, p);
             }
         }
-        Some(generation)
     }
 
     /// Record what [`read_batch`] got, and queue what it names: the parents
@@ -505,10 +547,30 @@ impl ReadAhead {
     }
 
     /// Generation of `id`, read ahead or else by [`Repo::generation`].
-    pub(crate) async fn generation(&self, repo: &Repo, id: ChangesetId) -> Result<u64> {
-        match self.known_generation(repo, id) {
-            Some(g) => Ok(g),
-            None => repo.generation(id).await,
+    pub(crate) async fn generation(&mut self, repo: &Repo, id: ChangesetId) -> Result<u64> {
+        let g = match self.known_generation(repo, id) {
+            Some(g) => g,
+            None => repo.generation(id).await?,
+        };
+        self.found_generation(id, g);
+        Ok(g)
+    }
+
+    /// `id`'s generation, found after its batch was read without one (it
+    /// had no row yet): held, it is ordered with the rest, to be let go
+    /// like them.
+    pub(crate) fn found_generation(&mut self, id: ChangesetId, g: u64) {
+        if let Some(State::Asked(a)) = self.known.get_mut(&id) {
+            if a.generation.is_some() {
+                return;
+            }
+            a.generation = Some(g);
+            if !a.taken && a.size > 0 {
+                self.low.push(std::cmp::Reverse((g, id)));
+                if self.down {
+                    self.high.push((g, id));
+                }
+            }
         }
     }
 
@@ -664,4 +726,35 @@ fn spread<T>(r: Result<Vec<Option<T>>>, at: &[usize], n: usize) -> Option<Vec<Op
 /// A batch answer, or `None` if it failed or has the wrong number of slots.
 fn slot<T>(r: Result<Vec<T>>, n: usize) -> Option<Vec<T>> {
     r.ok().filter(|v| v.len() == n)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::derived::{DerivedKind, Generation, Skiplist};
+
+    /// A changeset read before its generation has a row is held unordered;
+    /// once the walk finds its generation it is ordered with the rest, so
+    /// it can be let go like them.
+    #[tokio::test]
+    async fn a_generation_found_after_the_read_orders_what_is_held() {
+        let r = crate::tests::repo();
+        let a = crate::tests::commit(&r, &[], &[("f", Some("a"))], "a").await;
+        let b = crate::tests::commit(&r, &[a], &[("f", Some("b"))], "b").await;
+        for kind in [Generation::NAME, Skiplist::NAME] {
+            r.meta().delete_derived_kind(kind).await.unwrap();
+        }
+        let cold = Repo::new(r.blobs().clone(), r.meta().clone());
+        let mut ahead = ReadAhead::new(false).walking_down();
+        ahead.ensure(&cold, &[b], u64::MAX, 1).await;
+        assert!(ahead.held() > 0, "read ahead");
+        assert!(ahead.low.is_empty() && ahead.high.is_empty());
+        let g = ahead.generation(&cold, b).await.unwrap();
+        assert_eq!(ahead.low.peek(), Some(&std::cmp::Reverse((g, b))));
+        assert_eq!(ahead.high.peek(), Some(&(g, b)));
+        // Once taken it is no longer held, and finding it again adds nothing.
+        let _ = ahead.take(b);
+        ahead.found_generation(b, g);
+        assert_eq!(ahead.low.len(), 1);
+    }
 }
