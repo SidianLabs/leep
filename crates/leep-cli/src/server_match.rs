@@ -201,29 +201,32 @@ pub fn refusal(what: &str, recorded: &str, used: &str) -> CliError {
 /// cannot be read, cannot be shown to match, so such a command refuses
 /// there too, as a private checkout's writes do; outside a working copy
 /// nothing is checked.
+///
+/// `Ok(true)` when it warned that the working copy cannot be read, so the
+/// caller need not say so again.
 pub fn gate(
     flag: Option<&str>,
     wc: &crate::error::Result<crate::state::WorkCopy>,
     what: Option<&str>,
-) -> crate::error::Result<()> {
+) -> crate::error::Result<bool> {
     let (None, Some(used)) = (flag, env_server()) else {
-        return Ok(());
+        return Ok(false);
     };
     let why = match wc {
-        Ok(w) if same(&w.config.server, &used) => return Ok(()),
+        Ok(w) if same(&w.config.server, &used) => return Ok(false),
         Ok(w) => {
             return match what {
                 Some(what) => Err(refusal(what, &w.config.server, &used)),
                 None => {
                     warn(&w.config.server, &used);
-                    Ok(())
+                    Ok(false)
                 }
             }
         }
         Err(e) => match std::env::current_dir() {
             Err(d) => format!("the current directory cannot be read ({d})"),
             Ok(d) => match crate::wc_lock::root_of(&d) {
-                None => return Ok(()),
+                None => return Ok(false),
                 Some(root) => format!(
                     "the working copy at {} cannot be read ({e})",
                     root.display()
@@ -246,7 +249,7 @@ pub fn gate(
                  reading from LEEP_SERVER",
                 shown(&used)
             );
-            Ok(())
+            Ok(true)
         }
     }
 }
