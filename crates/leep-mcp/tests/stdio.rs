@@ -69,6 +69,58 @@ fn binary_speaks_mcp_over_stdio() {
     assert!(rest.is_empty(), "stdout carried extra output: {rest:?}");
 }
 
+/// One line and its answer.
+fn exchange(
+    stdin: &mut std::process::ChildStdin,
+    stdout: &mut BufReader<std::process::ChildStdout>,
+    line: &[u8],
+) -> Value {
+    stdin.write_all(line).unwrap();
+    stdin.write_all(b"\n").unwrap();
+    stdin.flush().unwrap();
+    let mut reply = String::new();
+    stdout.read_line(&mut reply).unwrap();
+    serde_json::from_str(&reply).unwrap_or_else(|e| panic!("{e}: {reply:?}"))
+}
+
+/// A line that is not UTF-8 is answered with a JSON-RPC parse error, as a
+/// line that is not JSON is, and the session goes on: one stray byte from
+/// a client used to end it.
+#[test]
+fn a_line_that_is_not_utf8_is_a_parse_error_and_the_session_goes_on() {
+    let cache = tempfile::tempdir().unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_leep-mcp"))
+        .env("LEEP_SERVER", "http://127.0.0.1:9")
+        .env("LEEP_CACHE_DIR", cache.path())
+        .env_remove("LEEP_TOKEN")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    for bad in [
+        &b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\x80\"}"[..],
+        b"\xff\xfe\r",
+    ] {
+        let r = exchange(&mut stdin, &mut stdout, bad);
+        assert_eq!(r["error"]["code"], -32700, "{r}");
+        assert_eq!(r["id"], Value::Null, "{r}");
+    }
+    let init = json!({ "jsonrpc": "2.0", "id": 2, "method": "initialize", "params": {
+        "protocolVersion": "2025-06-18", "capabilities": {},
+        "clientInfo": { "name": "t", "version": "0" } } });
+    let r = exchange(&mut stdin, &mut stdout, init.to_string().as_bytes());
+    assert_eq!(r["id"], 2, "{r}");
+    assert_eq!(r["result"]["protocolVersion"], "2025-06-18", "{r}");
+    drop(stdin);
+    let status = child.wait().unwrap();
+    let mut stderr = String::new();
+    std::io::Read::read_to_string(&mut child.stderr.take().unwrap(), &mut stderr).unwrap();
+    assert!(status.success(), "{stderr}");
+}
+
 /// A client that closes our stdout has gone: the reply that fails ends the
 /// process with an error status, without a panic and without waiting for
 /// stdin to close.
