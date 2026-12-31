@@ -405,8 +405,15 @@ groups:
       summary: "leep-server gc has not succeeded in 3 days: unreferenced blobs are piling up."
       runbook_url: https://git.example.com/leep/blob/main/docs/RUNBOOKS.md#leepgcstale
   - alert: LeepUnreachableGcStale
-    # Only once the changeset sweep has run: it is off by default.
-    expr: time() - leep_gc_unreachable_last_success_timestamp_seconds > 3 * 86400
+    # Only once the changeset sweep has run: it is off by default. The
+    # collect's wrapper name; the name both jobs shared before (gc_unreachable)
+    # only where the collect's series is missing, for a crontab not changed yet.
+    expr: |
+      time() - (
+        leep_gc_unreachable_collect_last_success_timestamp_seconds
+        or
+        leep_gc_unreachable_last_success_timestamp_seconds
+      ) > 3 * 86400
     for: 1h
     labels: {severity: ticket}
     annotations:

@@ -2365,9 +2365,13 @@ the job's flags and the servers' `--request-timeout`, and the store sizes.
 
 ## LeepUnreachableGcStale
 
-**Meaning.** `leep-server gc --unreachable` (the changeset sweep, ADR 0059)
-has not exited successfully in 3 days, by the [wrapper](#cron-wrappers)'s
-`leep_gc_unreachable_last_success_timestamp_seconds`. **Ticket.**
+**Meaning.** The collect of `leep-server gc --unreachable` (the changeset
+sweep, ADR 0059) has not exited successfully in 3 days, by the
+[wrapper](#cron-wrappers)'s
+`leep_gc_unreachable_collect_last_success_timestamp_seconds`; on a crontab
+not yet changed to [the two job names](OPERATIONS.md#changeset-garbage-collection),
+by `leep_gc_unreachable_last_success_timestamp_seconds`, which a condemn
+that succeeds keeps fresh, so change it. **Ticket.**
 
 **Impact.** Unreachable changesets accumulate as before the sweep existed.
 If a condemn ran and no collect finished since, the fence flag stays up
@@ -2376,7 +2380,8 @@ and every server reads fence rows for what it names
 
 **Diagnose.**
 
-1. The cron log and `leep_gc_unreachable_last_exit_code`. Common errors:
+1. The cron log, `leep_gc_unreachable_collect_last_exit_code` and
+   `leep_gc_unreachable_condemn_last_exit_code`. Common errors:
    - `another garbage collection is running (job, holder, Ns left)`: blob
      GC or the other sweep phase overlaps; or a killed run's lease, which
      lapses in 60 s.
