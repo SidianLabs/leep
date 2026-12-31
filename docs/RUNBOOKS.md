@@ -2374,7 +2374,9 @@ by `leep_gc_unreachable_last_success_timestamp_seconds`, which a condemn
 that succeeds keeps fresh, so change it. It also fires when the condemn
 has not succeeded in 3 days, by
 `leep_gc_unreachable_condemn_last_success_timestamp_seconds`: a collect
-with nothing condemned succeeds and deletes nothing. **Ticket.**
+with nothing condemned succeeds and deletes nothing. And it fires for a job
+that has run (`..._last_run_timestamp_seconds`) and never succeeded, which
+has no success line to be old. **Ticket.**
 
 **Impact.** Unreachable changesets accumulate as before the sweep existed.
 If a condemn ran and no collect finished since, the fence flag stays up

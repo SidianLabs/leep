@@ -408,6 +408,7 @@ groups:
     # Only once the changeset sweep has run: it is off by default. Either
     # job by its own wrapper name; the name both shared before (gc_unreachable)
     # only where the collect's series is missing, for a crontab not changed yet.
+    # A job that has run and never succeeded has no success line to compare.
     expr: |
       time() - (
         leep_gc_unreachable_collect_last_success_timestamp_seconds
@@ -416,6 +417,18 @@ groups:
       ) > 3 * 86400
       or
       time() - leep_gc_unreachable_condemn_last_success_timestamp_seconds > 3 * 86400
+      or
+      (
+        leep_gc_unreachable_collect_last_run_timestamp_seconds
+        unless
+        leep_gc_unreachable_collect_last_success_timestamp_seconds
+      )
+      or
+      (
+        leep_gc_unreachable_condemn_last_run_timestamp_seconds
+        unless
+        leep_gc_unreachable_condemn_last_success_timestamp_seconds
+      )
     for: 1h
     labels: {severity: ticket}
     annotations:

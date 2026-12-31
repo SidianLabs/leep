@@ -3760,7 +3760,13 @@ the last success that a collect failing every night left alone. The sweep's
 metrics file must not be one of the wrapper's files.
 
 **A crontab that runs both jobs as `gc_unreachable`**, as these lines did
-before: change it to the lines above, then, once the collect has run, delete the old file:
+before, is not protected from that masking until it is changed: a condemn
+that succeeds keeps the shared name fresh. Change it to the lines above,
+then, once the new collect has succeeded (its
+`leep_gc_unreachable_collect_last_success_timestamp_seconds` line is in
+`leep_gc_unreachable_collect.prom`), delete the old file from the wrapper's
+text-file directory (`LEEP_TEXTFILE_DIR`, by default
+`/var/lib/node_exporter/textfile`):
 `rm /var/lib/node_exporter/textfile/leep_gc_unreachable.prom`. The rule falls
 back to the old name only where the collect's series is missing, so the
 old file left on disk hides nothing while the collect writes its own, but

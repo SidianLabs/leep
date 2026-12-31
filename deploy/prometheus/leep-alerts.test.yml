@@ -91,7 +91,8 @@ tests:
               summary: "A job of the changeset sweep (gc --unreachable, condemn or collect) has not succeeded in 3 days: unreachable changesets pile up, and the fence flag may stay up."
               runbook_url: https://git.example.com/leep/blob/main/docs/RUNBOOKS.md#leepunreachablegcstale
   # A crontab not changed yet still alerts by the shared name, and stays quiet
-  # while it is fresh.
+  # while it is fresh. Such a server is not protected from the masking until
+  # its crontab is changed: a condemn that succeeds keeps the shared name fresh.
   - interval: 1m
     input_series:
       - series: 'leep_gc_unreachable_last_success_timestamp_seconds{instance="fresh"}'
@@ -106,3 +107,39 @@ tests:
             exp_annotations:
               summary: "A job of the changeset sweep (gc --unreachable, condemn or collect) has not succeeded in 3 days: unreachable changesets pile up, and the fence flag may stay up."
               runbook_url: https://git.example.com/leep/blob/main/docs/RUNBOOKS.md#leepunreachablegcstale
+  # A job that has run and never succeeded fires, though it has no success
+  # line; one failed night after a success (the wrapper keeps the old line)
+  # does not.
+  - interval: 1m
+    input_series:
+      - series: 'leep_gc_unreachable_condemn_last_run_timestamp_seconds{instance="leep"}'
+        values: "0+60x200"
+      - series: 'leep_gc_unreachable_condemn_last_success_timestamp_seconds{instance="leep"}'
+        values: "0+60x200"
+      - series: 'leep_gc_unreachable_collect_last_run_timestamp_seconds{instance="leep"}'
+        values: "0+60x200"
+      - series: 'leep_gc_unreachable_collect_last_run_timestamp_seconds{instance="night"}'
+        values: "0+60x200"
+      - series: 'leep_gc_unreachable_collect_last_success_timestamp_seconds{instance="night"}'
+        values: "-86400+0x200"
+      - series: 'leep_gc_unreachable_condemn_last_run_timestamp_seconds{instance="night"}'
+        values: "0+60x200"
+      - series: 'leep_gc_unreachable_condemn_last_success_timestamp_seconds{instance="night"}'
+        values: "0+60x200"
+    alert_rule_test:
+      - eval_time: 2h
+        alertname: LeepUnreachableGcStale
+        exp_alerts:
+          - exp_labels: {severity: ticket, instance: leep}
+            exp_annotations:
+              summary: "A job of the changeset sweep (gc --unreachable, condemn or collect) has not succeeded in 3 days: unreachable changesets pile up, and the fence flag may stay up."
+              runbook_url: https://git.example.com/leep/blob/main/docs/RUNBOOKS.md#leepunreachablegcstale
+  # A server that never ran the sweep has none of its series: quiet, past the
+  # rule's hour of `for`.
+  - interval: 1m
+    input_series:
+      - series: 'leep_gc_last_success_timestamp_seconds{instance="leep"}'
+        values: "0+60x200"
+    alert_rule_test:
+      - eval_time: 2h
+        alertname: LeepUnreachableGcStale
