@@ -592,6 +592,28 @@ checkout, so, without `--server`
   before it sends any request (`DIR is already a leep working copy`, with
   the same hint where it cannot be read). Outside any working copy nothing
   is checked.
+- `leep init --keep-files [--at REV] [DIR]`, never the default, makes a
+  working copy over the files already in `DIR` and writes none of them:
+  the base is recorded, and every file that differs from it shows as a
+  change. It is for a working copy whose `.leep` was lost or cannot be
+  read; one that can be read is refused. The base is `--at REV`, else the
+  one the old `.leep/state.json` names (only a whole id, readable from a
+  cut-off file), else the base of the session it names (or of
+  `LEEP_AGENT_SESSION`). Each is taken only if the server has it and it is
+  in the history of `--ref`; two that differ, or none, refuse and name
+  what each source said, and the ref's head is never taken in their
+  place. The old `.leep` is moved into the new one as
+  `.leep/replaced-SECONDS` and printed, and put back as it was if
+  anything fails. Without `--prefix` or `--profile`, the old copy's paths
+  are kept. The answer counts the changed and new files; files of the
+  base missing in `DIR` are kept as deleted and counted (`leep restore
+  PATH` brings one back); files with conflict markers are named and
+  recorded as conflicts, so `leep commit` refuses them until the markers
+  are gone; and what the old state had open (a merge, pick or land
+  resolution, conflicts, a restack, a land without an answer, stashes) is
+  named as not carried over, or, for a state.json that could not be read
+  whole, said to be unknown. `--json` gives `base`, `changed`, `added`,
+  `deleted`, `markers`, `moved_aside` and `not_carried_over`.
 - `--server URL` is always meant and is not checked, except by
   `workspace add`: a workspace records its origin's server, so
   `--server` naming another server is refused before anything is made.

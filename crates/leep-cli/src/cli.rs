@@ -73,7 +73,7 @@ pub struct LandCmd {
 pub enum Command {
     /// Create a working copy.
     #[command(after_help = help::INIT)]
-    Init(init::InitArgs),
+    Init(init::InitCommand),
     /// Make a working copy of a server's repository in a new folder.
     #[command(after_help = help::CLONE)]
     Clone(clone::CloneArgs),
@@ -788,12 +788,18 @@ fn run_locked(
     // Held from first use to exit, so `leep cache prune` never removes an
     // object between this command fetching it and reading it.
     let cache = cache.holding();
-    if let Command::Init(args) = &cli.command {
+    if let Command::Init(init::InitCommand { args, keep }) = &cli.command {
         let given = given_server(&cli).map(|(s, _)| s);
         let server = given.as_deref().unwrap_or(DEFAULT_SERVER);
         let creds = creds_for(&cli, None, server, crate::credentials::Place::NewFolder);
         // Only an explicit `--token` is persisted, never an ambient env var.
         let store = cli.token.as_deref().is_some_and(|t| !t.trim().is_empty());
+        if keep.keep_files {
+            return crate::commands::init_keep::run(
+                args, keep, server, &creds, store, cache, cli.json,
+            )
+            .map(|(_, code)| code);
+        }
         return init::run_with(args, server, &creds, store, cache, cli.json).map(|(_, code)| code);
     }
     if let Command::Clone(args) = &cli.command {
