@@ -106,8 +106,20 @@ pub fn branch(ctx: &mut Ctx, args: &BranchArgs) -> Result<i32> {
 /// other than `main` starts on that ref's work: it is stacked on it. Said,
 /// since `-c` at the base reads as "a new branch" and a second one made
 /// the same way stacks unnoticed. Nothing when a start was named.
-pub(crate) fn stacked_on(on: &str, new: &str, named: bool) -> Option<String> {
-    (!named && on != super::clone::DEFAULT_REF && on != new).then(|| on.to_string())
+/// A repository whose trunk has another name has no `main` to start
+/// from: then nothing is said, as when `main` cannot be read.
+pub(crate) fn stacked_on(
+    client: &crate::client::Client,
+    on: &str,
+    new: &str,
+    named: bool,
+) -> Option<String> {
+    let main = super::clone::DEFAULT_REF;
+    if named || on == main || on == new {
+        return None;
+    }
+    client.get_ref(main).ok()?.target?;
+    Some(on.to_string())
 }
 
 /// The note for [`stacked_on`]: `how` starts a branch from `main` instead.
@@ -200,7 +212,14 @@ fn switch_inner(
     let mut resumed = false;
     let stacked = args
         .create
-        .then(|| stacked_on(&ctx.wc.config.target_ref, name, args.rev.is_some()))
+        .then(|| {
+            stacked_on(
+                &ctx.client,
+                &ctx.wc.config.target_ref,
+                name,
+                args.rev.is_some(),
+            )
+        })
         .flatten();
     let head = if args.create {
         let at = target_rev(ctx, args.rev.as_deref())?;

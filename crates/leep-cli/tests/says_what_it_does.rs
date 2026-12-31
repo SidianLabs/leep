@@ -87,8 +87,29 @@ fn a_switch_c_off_another_ref_says_it_is_stacked() {
     assert!(!err.contains("stacked"), "{err}");
 }
 
+/// Where the trunk has another name than `main`, there is no `main` to
+/// start from: nothing is said, and `--json` has no `stacked_on`.
+#[test]
+fn without_main_a_switch_c_says_nothing_of_a_stack() {
+    let mock = Mock::start();
+    let base = mock.seed_on("trunk", None, &[("a.txt", "a\n", REG)], &[]);
+    mock.seed_on("review/a", Some(base), &[("a.txt", "a2\n", REG)], &[]);
+    let home = tempfile::tempdir().unwrap();
+    let wc = tempfile::tempdir().unwrap();
+    let r = Run {
+        home: home.path(),
+        url: &mock.url,
+    };
+    r.ok(wc.path(), &["init", "--ref", "review/a", "."]);
+    let (_, err) = r.ok(wc.path(), &["switch", "-c", "review/b"]);
+    assert!(!err.contains("stacked"), "{err}");
+    let (out, _) = r.ok(wc.path(), &["--json", "switch", "-c", "review/c"]);
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert!(v.get("stacked_on").is_none(), "{v}");
+}
+
 /// `init --ref NEW` while `main` has a head warns that the copy is empty
-/// and unrelated to `main`, and names the usual way; `land --create` of
+/// and unrelated to `main`, and names commands that work in it; `land --create` of
 /// what was committed there says it once more. An empty repository, or
 /// `init` of `main`, says nothing of it.
 #[test]
@@ -101,8 +122,8 @@ fn a_new_ref_with_no_history_in_common_is_warned_of_twice() {
         home: home.path(),
         url: &mock.url,
     };
-    let usual = "The usual way to start a branch is `leep init --ref main` followed by `leep \
-                 switch -c review/new`";
+    let usual = "To start the branch from main instead, run here `leep switch main`, then \
+                 `leep switch -c review/new`";
     let (out, err) = r.ok(wc.path(), &["init", "--ref", "review/new", "."]);
     assert!(out.contains("ref review/new does not exist yet"), "{out}");
     assert!(
@@ -117,16 +138,16 @@ fn a_new_ref_with_no_history_in_common_is_warned_of_twice() {
     r.ok(wc.path(), &["commit", "-m", "alone"]);
     let (_, err) = r.ok(wc.path(), &["land", "--create"]);
     assert!(
-        err.contains("has no history in common with main, so review/new will hold only the files committed in this working copy, none of main's."),
+        err.contains("has no history in common with main, so review/new will hold only the files committed in this working copy, none of main's. (Next time, a branch made with `leep switch -c NAME` in a working copy of main starts from main.)"),
         "{err}"
     );
-    assert!(err.contains(usual), "{err}");
     // Once the ref exists, a land says nothing of it.
     std::fs::write(wc.path().join("c.txt"), "c\n").unwrap();
     r.ok(wc.path(), &["commit", "-m", "more"]);
     let (_, err) = r.ok(wc.path(), &["land", "--create"]);
     assert!(!err.contains("in common"), "{err}");
-    // `--json` carries the init warning.
+    // `--json` carries the init warning, and the commands it names work
+    // in the copy it was printed for.
     let wc2 = tempfile::tempdir().unwrap();
     let (out, _) = r.ok(wc2.path(), &["--json", "init", "--ref", "review/two", "."]);
     let v: serde_json::Value = serde_json::from_str(&out).unwrap();
@@ -136,6 +157,14 @@ fn a_new_ref_with_no_history_in_common_is_warned_of_twice() {
             .unwrap()
             .contains("no history in common with main"),
         "{v}"
+    );
+    r.ok(wc2.path(), &["switch", "main"]);
+    r.ok(wc2.path(), &["switch", "-c", "review/two"]);
+    let refs = mock.data.lock().unwrap().refs.clone();
+    assert_eq!(refs.get("review/two"), refs.get("main"));
+    assert_eq!(
+        std::fs::read_to_string(wc2.path().join("a.txt")).unwrap(),
+        "a\n"
     );
 
     // An empty repository: nothing new.

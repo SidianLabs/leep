@@ -382,37 +382,70 @@ pub fn land_lead(g: &Range, status: &[(ChangesetId, ReviewStatusResponse)]) -> V
     {
         return Vec::new();
     }
-    let size = super::review_range::size_text(g);
     let waiting = status.iter().filter(|(_, st)| !st.approved).count();
-    let unread = g.len().saturating_sub(status.len());
-    let mut line = match waiting {
-        0 if unread == 0 && !g.truncated => {
-            format!(
-                "To land on {}: all {size} it adds are approved.",
-                g.target_ref
-            )
-        }
-        0 => format!(
-            "To land on {}: the land adds {size}; none of those read needs review.",
-            g.target_ref
-        ),
-        n if n == g.len() && unread == 0 && !g.truncated => format!(
-            "To land on {}: all {size} it adds still need review (listed below).",
-            g.target_ref
-        ),
-        n => format!(
-            "To land on {}: {n} of the {size} it adds still {} review (listed below).",
-            g.target_ref,
-            if n == 1 { "needs" } else { "need" }
-        ),
-    };
-    if unread > 0 {
-        line.push_str(&format!(
-            " The review state of {} could not be read.",
-            plural(unread, "changeset")
-        ));
-    }
+    let line = lead_text(
+        &g.target_ref,
+        &super::review_range::size_text(g),
+        g.len(),
+        g.truncated,
+        status.len(),
+        waiting,
+    );
     vec![line, String::new()]
+}
+
+/// [`land_lead`]'s line: a land of `len` changesets (`size` as said,
+/// `truncated` when older ones were not read), of which `read` had a review
+/// state and `waiting` of those are not approved.
+fn lead_text(
+    target: &str,
+    size: &str,
+    len: usize,
+    truncated: bool,
+    read: usize,
+    waiting: usize,
+) -> String {
+    let need = |n: usize| if n == 1 { "needs" } else { "need" };
+    let unread = len.saturating_sub(read);
+    let to = format!("To land on {target}:");
+    if read == 0 {
+        return format!("{to} the review state of the {size} it adds could not be read.");
+    }
+    if truncated {
+        let some = match waiting {
+            0 => format!(
+                "none of the {} read needs review",
+                plural(read, "changeset")
+            ),
+            n => format!(
+                "{n} of the {} read still {} review",
+                plural(read, "changeset"),
+                need(n)
+            ),
+        };
+        return format!(
+            "{to} {some}, and the land adds older ones that were not read (only {} are).",
+            super::review_range::RANGE_CAP
+        );
+    }
+    if unread > 0 {
+        let of_those = match waiting {
+            0 => "none of those needs review".to_string(),
+            n => format!("{n} of those still {} review", need(n)),
+        };
+        return format!(
+            "{to} of the {size} it adds, the review state of {read} could be read and {of_those}; \
+             that of the other {unread} could not be read."
+        );
+    }
+    match waiting {
+        0 => format!("{to} all {size} it adds are approved."),
+        n if n == len => format!("{to} all {size} it adds still need review (listed below)."),
+        n => format!(
+            "{to} {n} of the {size} it adds still {} review (listed below).",
+            need(n)
+        ),
+    }
 }
 
 /// In a stack, the shown changeset's own state line says it is that
@@ -569,6 +602,56 @@ mod tests {
         assert_eq!(stat_word(&s), "binary");
         let s = crate::fmt::file_stat("x", None, None, Some((b"a\nb\n", Regular)));
         assert_eq!(stat_word(&s), "+2 -0");
+    }
+
+    #[test]
+    fn the_land_lead_says_what_was_read() {
+        let t = |len, truncated, read, waiting| {
+            lead_text("main", "4 changesets", len, truncated, read, waiting)
+        };
+        assert_eq!(
+            t(4, false, 0, 0),
+            "To land on main: the review state of the 4 changesets it adds could not be read."
+        );
+        assert_eq!(
+            t(4, false, 3, 0),
+            "To land on main: of the 4 changesets it adds, the review state of 3 could be read \
+             and none of those needs review; that of the other 1 could not be read."
+        );
+        assert_eq!(
+            t(4, false, 3, 1),
+            "To land on main: of the 4 changesets it adds, the review state of 3 could be read \
+             and 1 of those still needs review; that of the other 1 could not be read."
+        );
+        assert_eq!(
+            t(4, false, 4, 0),
+            "To land on main: all 4 changesets it adds are approved."
+        );
+        assert_eq!(
+            t(4, false, 4, 4),
+            "To land on main: all 4 changesets it adds still need review (listed below)."
+        );
+        assert_eq!(
+            t(4, false, 4, 1),
+            "To land on main: 1 of the 4 changesets it adds still needs review (listed below)."
+        );
+        let cut =
+            |read, waiting| lead_text("main", "more than 64 changesets", 64, true, read, waiting);
+        assert_eq!(
+            cut(64, 0),
+            "To land on main: none of the 64 changesets read needs review, and the land adds \
+             older ones that were not read (only 64 are)."
+        );
+        assert_eq!(
+            cut(64, 2),
+            "To land on main: 2 of the 64 changesets read still need review, and the land adds \
+             older ones that were not read (only 64 are)."
+        );
+        assert_eq!(
+            cut(0, 0),
+            "To land on main: the review state of the more than 64 changesets it adds could not \
+             be read."
+        );
     }
 
     #[test]

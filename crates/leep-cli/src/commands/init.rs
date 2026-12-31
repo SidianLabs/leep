@@ -134,8 +134,8 @@ pub(crate) fn unrelated_to_main(client: &Client, target_ref: &str) -> Option<Str
     client.get_ref(main).ok()?.target?;
     Some(format!(
         "this working copy is empty: ref {} does not exist yet, and what is committed here \
-         will have no history in common with {main}. The usual way to start a branch is \
-         `leep init --ref {main}` followed by `leep switch -c {}`",
+         will have no history in common with {main}. To start the branch from {main} \
+         instead, run here `leep switch {main}`, then `leep switch -c {}`",
         crate::fmt::one_line(target_ref),
         super::log_lines::shell_word(target_ref)
     ))

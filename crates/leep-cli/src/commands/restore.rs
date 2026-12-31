@@ -281,11 +281,18 @@ pub fn discard(
     in_the_way(&ctx.wc, &writes, &going, again)?;
     // What this throws away, kept before the first write; a deleted file,
     // with nothing to keep, is looked at again before its write too.
+    // Paths holding only their committed content lose nothing: no copy.
+    let mut committed: HashSet<&str> = HashSet::new();
+    for e in entries {
+        if committed_only(&ctx.wc, e, ctx.wc.state.files.get(&e.path))? {
+            committed.insert(e.path.as_str());
+        }
+    }
     let throws: Vec<(&str, crate::saved::Did)> = entries
         .iter()
         .filter_map(|e| {
             let tracked = ctx.wc.state.files.get(&e.path);
-            if tracked.is_some() && committed_only(e, tracked) {
+            if committed.contains(e.path.as_str()) {
                 None
             } else if tracked.is_some() {
                 Some((e.path.as_str(), crate::saved::Did::Overwrote))
@@ -308,7 +315,7 @@ pub fn discard(
             match ctx.wc.state.files.get(&e.path).cloned() {
                 Some(f) => {
                     // No copy was kept of it, so it must still be as seen.
-                    if committed_only(e, Some(&f))
+                    if committed.contains(e.path.as_str())
                         && !still(on_disk(&ctx.wc, &e.path)?, Some(Seen::of(&f)))
                     {
                         return Err(CliError::user(format!(
@@ -327,7 +334,7 @@ pub fn discard(
                         s.mtime_ns = mtime;
                     }
                     settle(ctx, &e.path, &mut done);
-                    if e.change != Change::Deleted && !committed_only(e, Some(&f)) {
+                    if e.change != Change::Deleted && !committed.contains(e.path.as_str()) {
                         done.discarded.push(e.path.clone());
                     }
                     done.restored.push(e.path.clone());
@@ -587,7 +594,7 @@ fn from_source(
             }
             (Some(e), _, _) => (
                 e.now.as_ref().map(Seen::of),
-                !committed_only(e, tracked),
+                !committed_only(&ctx.wc, e, tracked)?,
                 tracked.is_none(),
                 false,
             ),
@@ -731,9 +738,21 @@ fn from_source(
 
 /// Whether `e` holds exactly its committed content, `tracked`: nothing
 /// uncommitted goes when it is written over. A conflict the merge could
-/// not mark (a link, a binary file) is left like that.
-fn committed_only(e: &StatusEntry, tracked: Option<&crate::state::FileState>) -> bool {
-    matches!((&e.now, tracked), (Some(n), Some(t)) if Seen::of(n) == Seen::of(t))
+/// not mark (a link, a binary file) is left like that, and status lists
+/// it with no `now`, so the file is read here.
+fn committed_only(
+    wc: &crate::state::WorkCopy,
+    e: &StatusEntry,
+    tracked: Option<&crate::state::FileState>,
+) -> Result<bool> {
+    let Some(t) = tracked else {
+        return Ok(false);
+    };
+    Ok(match &e.now {
+        Some(n) => Seen::of(n) == Seen::of(t),
+        None if e.change == Change::Conflicted => on_disk(wc, &e.path)? == Some(Seen::of(t)),
+        None => false,
+    })
 }
 
 /// Take `path` off the conflict lists, noting it when it was on one.

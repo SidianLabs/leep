@@ -978,11 +978,10 @@ fn unrelated_land(ctx: &Ctx, base: ChangesetId, target_ref: &str) -> Option<Stri
     }
     Some(format!(
         "{} has no history in common with {main}, so {} will hold only the files committed \
-         in this working copy, none of {main}'s. The usual way to start a branch is `leep init \
-         --ref {main}` followed by `leep switch -c {}`",
+         in this working copy, none of {main}'s. (Next time, a branch made with `leep switch \
+         -c NAME` in a working copy of {main} starts from {main}.)",
         short(base),
-        crate::fmt::one_line(target_ref),
-        super::log_lines::shell_word(target_ref)
+        crate::fmt::one_line(target_ref)
     ))
 }
 

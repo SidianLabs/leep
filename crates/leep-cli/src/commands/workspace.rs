@@ -672,7 +672,14 @@ fn add(ctx: &mut Ctx, args: &AddArgs) -> Result<i32> {
     }
     let base = new_base(&root, head);
     let stacked = created
-        .then(|| super::branch::stacked_on(&src.config.target_ref, &target_ref, args.at.is_some()))
+        .then(|| {
+            super::branch::stacked_on(
+                &ctx.client,
+                &src.config.target_ref,
+                &target_ref,
+                args.at.is_some(),
+            )
+        })
         .flatten();
     let sharing = if created {
         Vec::new()

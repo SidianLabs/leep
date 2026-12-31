@@ -673,6 +673,7 @@ Without `REV`, from a working copy on a ref other than `main`, the new
 branch starts on that ref's work, so stderr says it is stacked there:
 `note: NAME starts at this working copy's base, on REF, so it is stacked on
 REF; to start from main instead: ...`, and `--json` adds `stacked_on: REF`.
+Nothing is said where the repository has no `main`.
 `leep workspace add -c` says the same.
 Any other switch goes on when no uncommitted change is on a path it writes or
 removes, as git does: those changes stay as they are, and the switch line
@@ -1743,11 +1744,12 @@ ref, `leep` prints `created ref NAME` on stderr.
 A working copy made with `leep init --ref NEW`, where `NEW` does not exist
 while `main` has a head, is empty: what is committed there has no history
 in common with `main`. `init` warns of it on stderr (`--json`: `warning`)
-and names the usual way, `leep init --ref main` followed by `leep switch -c
-NEW`. `leep land --create` of such work says it once more before it
-creates the ref (`warning: ID has no history in common with main, so NEW
-will hold only the files committed in this working copy, none of main's.
-...`). Neither refuses, and an empty repository says nothing of it. A land prints `Landed ID
+and names the commands that start the branch from `main` instead, run in
+that copy: `leep switch main`, then `leep switch -c NEW`. `leep land
+--create` of such work says it once more before it creates the ref
+(`warning: ID has no history in common with main, so NEW will hold only
+the files committed in this working copy, none of main's. (Next time,
+...)`). Neither refuses, and an empty repository says nothing of it. A land prints `Landed ID
 on REF (N attempts)` with the full 64-hex id, ready to pass to `leep review
 request`, `leep checks post` or a note. A land with `--ref` onto a ref other
 than the working copy's own leaves the working copy's target as it was, and
