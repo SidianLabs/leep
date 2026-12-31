@@ -1378,6 +1378,69 @@ fn a_verdict_on_a_number_with_no_request_says_so() {
     }
 }
 
+/// `log --path`, `provenance --path` and `last-change` read a path from the
+/// repository's root. Typed from a subdirectory as a path from there, it
+/// finds nothing; the answer then names the path it is from the root.
+#[test]
+fn a_path_typed_from_a_subdirectory_is_named_from_the_root() {
+    let leep = Leep::new();
+    let mock = Mock::start();
+    mock.seed(
+        None,
+        &[
+            ("sub/a.txt", "1\n", FileKind::Regular),
+            ("top.txt", "1\n", FileKind::Regular),
+        ],
+        &[],
+    );
+    let wc = init(&leep, &mock);
+    let sub = wc.path().join("sub");
+    let out = leep.run(&sub, &["log", "--path", "a.txt"]);
+    assert!(out.status.success());
+    let err = text(&out.stderr);
+    assert!(
+        err.contains("no changeset in this history changes a.txt"),
+        "{err}"
+    );
+    assert!(
+        err.contains(
+            "from this directory, a.txt is sub/a.txt from the root: `leep log --path sub/a.txt`"
+        ),
+        "{err}"
+    );
+    let out = leep.run(&sub, &["provenance", "--path", "a.txt"]);
+    assert!(out.status.success());
+    assert!(text(&out.stdout).starts_with("no matching changesets\n"));
+    let err = text(&out.stderr);
+    assert!(err.contains("`leep provenance --path sub/a.txt`"), "{err}");
+    let out = leep.run(&sub, &["last-change", "a.txt"]);
+    assert_eq!(out.status.code(), Some(4));
+    let err = text(&out.stderr);
+    assert!(err.contains("`leep last-change sub/a.txt`"), "{err}");
+    // The path from the root answers, and says nothing more.
+    for args in [
+        &["log", "--path", "sub/a.txt"][..],
+        &["provenance", "--path", "sub/a.txt"],
+        &["last-change", "sub/a.txt"],
+    ] {
+        let out = leep.run(&sub, args);
+        assert!(out.status.success(), "{args:?}");
+        assert!(
+            !text(&out.stderr).contains("from this directory"),
+            "{args:?}"
+        );
+    }
+    // Nothing to name: at the root, or a path that is not here either.
+    for (cwd, path) in [(wc.path(), "a.txt"), (sub.as_path(), "nowhere.txt")] {
+        let out = leep.run(cwd, &["log", "--path", path]);
+        assert!(out.status.success());
+        assert!(!text(&out.stderr).contains("from this directory"), "{path}");
+        let out = leep.run(cwd, &["last-change", path]);
+        assert_eq!(out.status.code(), Some(4));
+        assert!(!text(&out.stderr).contains("from this directory"), "{path}");
+    }
+}
+
 /// `log --path` of a path no changeset changed says so on stderr, which a
 /// misspelled path would otherwise not show; not with `--json`.
 #[test]

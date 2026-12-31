@@ -422,6 +422,34 @@ fn say_no_path_history(
         if filtered { " with these filters" } else { "" },
         crate::fmt::one_line(rev)
     );
+    let flag = if args.follow.is_some() {
+        "--follow"
+    } else {
+        "--path"
+    };
+    if let Some(note) = from_here_note(path, &format!("leep log {flag}")) {
+        eprintln!("{note}");
+    }
+}
+
+/// `path`, which `--path` and `last-change` read from the repository's
+/// root, as read from the current directory: `None` unless that is another
+/// path and it exists there. An empty answer in a subdirectory most often
+/// means the path was typed from where the user is.
+fn path_from_here(path: &str) -> Option<String> {
+    repo_relative(path, true).filter(|here| here != path.trim_matches('/'))
+}
+
+/// What to say when `path` from the root found nothing but names a file
+/// or directory from here; `cmd` is the command to run instead.
+fn from_here_note(path: &str, cmd: &str) -> Option<String> {
+    let here = path_from_here(path)?;
+    Some(format!(
+        "from this directory, {} is {} from the root: `{cmd} {}`",
+        crate::fmt::one_line(path),
+        crate::fmt::one_line(&here),
+        crate::commands::log_lines::shell_word(&here)
+    ))
 }
 
 /// `arg`, a path from the current directory, as `--path` takes it: from
@@ -544,7 +572,14 @@ fn log_of(r: &Remote, args: &LogArgs) -> Result<i32> {
 pub fn last_change(r: &Remote, args: &LastChangeArgs) -> Result<i32> {
     let id = r.resolve_default(args.rev.as_deref())?;
     let client = r.client.clone().with_stale_ok(args.stale_ok);
-    let resp = client.last_change(&id, &args.path)?;
+    let resp = client.last_change(&id, &args.path).map_err(|e| {
+        match from_here_note(&args.path, "leep last-change") {
+            Some(note) if e.kind() == ErrorKind::NotFound && e.hint().is_none() => {
+                e.with_hint(format!("the path is from the repository's root; {note}"))
+            }
+            _ => e,
+        }
+    })?;
     note_stale(resp.answered_at, resp.behind);
     if r.json {
         print_json(&resp)?;
@@ -901,6 +936,15 @@ pub fn provenance(r: &Remote, args: &ProvenanceArgs) -> Result<i32> {
         return Ok(0);
     }
     out!("{}", provenance_table(&resp));
+    if resp.agents.is_empty() && resp.humans.is_empty() {
+        let note = args
+            .path
+            .as_deref()
+            .and_then(|p| from_here_note(p, "leep provenance --path"));
+        if let Some(note) = note {
+            eprintln!("--path is from the repository's root; {note}");
+        }
+    }
     Ok(0)
 }
 

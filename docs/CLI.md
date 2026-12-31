@@ -227,7 +227,12 @@ history changes PATH; paths are from the repository's root, as `leep files
 --rev REV` lists them`` (`with these filters` when others narrowed it). It
 still exits 0, and says nothing with `--json`, `-n 0` or `--after`, or when
 the answer is not the whole history of the head asked for (a server cut it
-short, or `--stale-ok` took it from an older changeset).
+short, or `--stale-ok` took it from an older changeset). When PATH, read
+from the current directory instead, is another file or folder that exists
+there, a second line names it from the root: ``from this directory, PATH is
+sub/PATH from the root: `leep log --path sub/PATH` ``. `leep provenance
+--path` that counts nothing says the same on stderr, and `leep last-change`
+that finds no such path gives it as the hint of its 404.
 
 A revision or ref name with a `.` or `..` part (`..`, `a/../main`) names
 nothing: it is not sent, since a URL would take the part as a move to
