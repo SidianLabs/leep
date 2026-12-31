@@ -161,8 +161,8 @@ pub struct PostgresMetaStore {
     /// Changeset dictionaries (ADR 0053).
     /// Shared with the blocking threads that decode large rows.
     pub(crate) codec: Arc<Codec>,
-    /// How much the changesets read within a budget hold per stored byte.
-    pub(crate) held_per_stored: Arc<crate::HeldPerStored>,
+    /// How much the changesets read within a budget hold per byte sent.
+    pub(crate) held_per_sent: Arc<crate::HeldPerSent>,
     /// Whether the schema has `changeset_dicts`: tests open stores with
     /// shorter migration lists.
     pub(crate) has_dicts: bool,
@@ -971,7 +971,7 @@ impl PostgresMetaStore {
             index_pool: None,
             lease_pool,
             codec: Arc::default(),
-            held_per_stored: Arc::default(),
+            held_per_sent: Arc::default(),
             has_dicts: migrations
                 .iter()
                 .any(|m| m.version >= crate::compact::DICTS_SCHEMA_VERSION),
@@ -1089,8 +1089,9 @@ impl PostgresMetaStore {
 }
 
 /// [`PostgresMetaStore::get_changesets_within`]: positions `n` of `$1`
-/// (from 1) while the stored bytes before them are under `$2`, and always
-/// the first. `octet_length` reads a TOAST pointer's size, not the value.
+/// (from 1) while the bytes sent before them are under `$2`, and always
+/// the first. `octet_length` gives a value's length as sent, with any
+/// compression of Postgres's own undone, without reading it.
 /// Each id is looked up by its own index probe: as a join, Postgres planned
 /// a scan of every changeset for a few hundred ids.
 const WITHIN: &str = "SELECT n, data FROM (\
@@ -1384,8 +1385,8 @@ impl MetaStore for PostgresMetaStore {
     }
 
     /// One query over the distinct ids, in the order they first appear. The
-    /// server sends every one up to where the stored bytes before it reach
-    /// the budget scaled by what rows have held per stored byte: absent ones
+    /// server sends every one up to where the bytes sent before it reach
+    /// the budget scaled by what rows have held per byte sent: absent ones
     /// too, so the answer's length is where it stopped.
     async fn get_changesets_within(
         &self,
@@ -1398,12 +1399,13 @@ impl MetaStore for PostgresMetaStore {
         let (keys, at) = crate::first_seen(ids);
         let rows = sqlx::query(WITHIN)
             .bind(keys)
-            .bind(self.held_per_stored.cut(budget))
+            .bind(self.held_per_sent.cut(budget))
             .fetch_all(self.db_for("get_changesets_within"))
             .await
             .map_err(storage)?;
+        // Each row is dropped once copied, so the data is not held twice.
         let got = rows
-            .iter()
+            .into_iter()
             .map(|r| {
                 let n: i64 = r.get(0);
                 (usize::try_from(n - 1).unwrap_or(usize::MAX), r.get(1))
@@ -1417,7 +1419,7 @@ impl MetaStore for PostgresMetaStore {
         {
             self.load_dicts().await?;
         }
-        crate::within_from_rows(&self.codec, &self.held_per_stored, ids, rows, budget).await
+        crate::within_from_rows(&self.codec, &self.held_per_sent, ids, rows, budget).await
     }
 
     /// The same query as [`get_changesets`](Self::get_changesets), read as a

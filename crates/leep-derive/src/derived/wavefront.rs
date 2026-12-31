@@ -255,6 +255,8 @@ async fn run_within<W: Wave>(
     let mut slots: VecDeque<Arc<Changeset>> = VecDeque::new();
     let mut sizes: VecDeque<usize> = VecDeque::new();
     let mut held = 0usize;
+    // What a changeset read so far held, on average; 0 before the first.
+    let mut per = 0usize;
     let mut base = 0usize;
     let mut loaded = 0usize;
     let mut loading = false;
@@ -274,12 +276,18 @@ async fn run_within<W: Wave>(
             // and the changeset that crossed it.
             let room = loaded <= low || held < budget;
             if !loading && loaded < n && loaded < low + ahead * BATCH && room {
-                let end = (loaded + BATCH).min(n);
-                let ids = dag.order[loaded..end].to_vec();
                 // What is left of the budget, but never under one window's
                 // allowance: a read asked for a sliver would bring one
                 // changeset per round trip once the windows are nearly full.
                 let within = budget.saturating_sub(held).max(window_bytes);
+                // As many ids as fit it at the widths read so far: SQLite
+                // reads every id asked for before it cuts.
+                let fit = match per {
+                    0 => BATCH,
+                    per => within / per + 1,
+                };
+                let end = (loaded + BATCH.min(fit)).min(n);
+                let ids = dag.order[loaded..end].to_vec();
                 let repo = repo.clone();
                 let start = loaded;
                 let prepare = wave.preparer();
@@ -334,6 +342,10 @@ async fn run_within<W: Wave>(
                             let i = start + k;
                             let size = held_bytes(&cs);
                             held += size;
+                            per = match per {
+                                0 => size,
+                                per => (3 * per + size) / 4,
+                            };
                             sizes.push_back(size);
                             slots.push_back(cs);
                             if waiting[i] == 0 {

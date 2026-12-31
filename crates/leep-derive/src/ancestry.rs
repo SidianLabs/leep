@@ -992,6 +992,9 @@ impl Reader {
         at: u64,
     ) -> Result<Arc<[ChangesetId]>> {
         if let Some(p) = repo.cached_parents(id) {
+            // Reading ahead filled the cache: let its copy go, or it stays
+            // held and soon stops the guessing.
+            self.ahead.release(id);
             return Ok(p);
         }
         self.ensure(repo, &[id], at).await;
@@ -1215,6 +1218,37 @@ mod tests {
 
     /// What a land asks of its head for a base far behind: nothing between
     /// the two is walked above the newest merge.
+    /// A walk through `Reader` on a cold cache reads in batches all the way
+    /// down, well past what a read-ahead may hold. Each changeset read ahead
+    /// puts its parents in the ancestry cache, where the walk then finds
+    /// them; before, the read-ahead's copies stayed held, and past
+    /// `HELD_BYTES` the walk read one changeset per round trip.
+    #[tokio::test]
+    async fn a_cold_walk_of_wide_changesets_keeps_reading_in_batches() {
+        let meta = Arc::new(Counter::default());
+        let r = Repo::new(Arc::new(MemoryBlobStore::new()), meta.clone());
+        let wide = "w".repeat(64 << 10);
+        let mut tips = Vec::new();
+        for side in 0..2 {
+            let mut tip: Option<ChangesetId> = None;
+            for n in 0..300 {
+                let ps: Vec<ChangesetId> = tip.into_iter().collect();
+                let body = format!("{side} {n}");
+                let msg = format!("{body} {wide}");
+                tip = Some(crate::tests::commit(&r, &ps, &[("f", Some(&*body))], &msg).await);
+            }
+            tips.push(tip.unwrap());
+        }
+        let cold = Repo::new(r.blobs().clone(), r.meta().clone());
+        meta.cs_singles.store(0, Ordering::Relaxed);
+        meta.cs_batches.store(0, Ordering::Relaxed);
+        assert_eq!(cold.merge_base(tips[0], tips[1]).await.unwrap(), None);
+        let singles = meta.cs_singles.load(Ordering::Relaxed);
+        let batches = meta.cs_batches.load(Ordering::Relaxed);
+        assert!(singles < 10, "{singles} single reads, {batches} batched");
+        assert!(batches < 60, "{batches} batched reads");
+    }
+
     #[tokio::test]
     async fn is_ancestor_walks_only_below_the_newest_merge() {
         use crate::tests::{commit, repo};

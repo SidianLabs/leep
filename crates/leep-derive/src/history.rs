@@ -1475,6 +1475,50 @@ mod read_ahead_tests {
         assert_eq!(p.damaged_reads.load(Ordering::Relaxed), 1, "the batch only");
     }
 
+    /// A history that merges many old branches: each second parent is
+    /// guessed just below its merge and read long before the walk gets down
+    /// to it. Held until then, enough of them used to stop the guessing,
+    /// and the log read one changeset per round trip; now they are let go
+    /// and read again when the walk is near, not at once (which read them
+    /// over and over).
+    #[tokio::test]
+    async fn a_log_of_many_old_merged_branches_keeps_reading_in_batches() {
+        use crate::prefetch::BATCH_BYTES;
+        let (r, p) = probe(false);
+        let wide = "w".repeat(64 << 10);
+        let mut line: Vec<ChangesetId> = Vec::new();
+        for n in 0..400 {
+            let ps: Vec<ChangesetId> = line.last().copied().into_iter().collect();
+            let body = format!("base {n}");
+            line.push(crate::tests::commit(&r, &ps, &[("f", Some(&*body))], &body).await);
+        }
+        let mut tip = *line.last().unwrap();
+        for n in 0..400 {
+            let body = format!("branch {n}");
+            let msg = format!("{body} {wide}");
+            let old = crate::tests::commit(&r, &[line[n]], &[("b", Some(&*body))], &msg).await;
+            let merge = format!("merge {n}");
+            let msg = format!("{merge} {wide}");
+            tip = crate::tests::commit(&r, &[tip, old], &[("m", Some(&*merge))], &msg).await;
+        }
+        let cold = Repo::new(r.blobs().clone(), r.meta().clone());
+        let batches = p.batches.load(Ordering::Relaxed);
+        let singles = p.singles.load(Ordering::Relaxed);
+        let mut walk = Walk::start(&cold, tip, false, usize::MAX).await.unwrap();
+        let (mut steps, mut most) = (0, 0);
+        while walk.next(&cold, usize::MAX).await.unwrap().is_some() {
+            most = most.max(walk.ahead.held());
+            steps += 1;
+        }
+        assert_eq!(steps, 1200);
+        let batches = p.batches.load(Ordering::Relaxed) - batches;
+        let singles = p.singles.load(Ordering::Relaxed) - singles;
+        assert!(singles < 10, "{singles} single reads");
+        // Four batched calls a batch.
+        assert!(batches < 4 * 60, "{batches} batched reads");
+        assert!(most <= 5 * BATCH_BYTES, "{most}");
+    }
+
     #[tokio::test]
     async fn a_long_log_reads_in_batches() {
         let (r, p) = probe(false);

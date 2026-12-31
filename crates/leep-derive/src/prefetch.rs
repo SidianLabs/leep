@@ -90,6 +90,12 @@ pub(crate) struct ReadAhead {
     held: usize,
     /// What a changeset read so far held, on average; 0 before the first.
     per: usize,
+    /// Changesets read and held with their generations, lowest first; some
+    /// may have been taken or let go since.
+    low: BinaryHeap<std::cmp::Reverse<(u64, ChangesetId)>>,
+    /// Changesets let go, guessed again only once the walk is near them,
+    /// highest first.
+    later: BinaryHeap<(u64, ChangesetId)>,
 }
 
 impl ReadAhead {
@@ -102,6 +108,8 @@ impl ReadAhead {
             waiting: 0,
             held: 0,
             per: 0,
+            low: BinaryHeap::new(),
+            later: BinaryHeap::new(),
         }
     }
 
@@ -113,7 +121,8 @@ impl ReadAhead {
     /// `at - want` or below cannot be among the next `want` visited: the
     /// longest chain below the walk's newest pending changeset has one
     /// unvisited ancestor at every generation in between. Guesses that low
-    /// wait for a later batch.
+    /// wait for a later batch, and so do those lower than what the
+    /// read-ahead can hold at the widths read so far would reach.
     pub(crate) async fn ensure(&mut self, repo: &Repo, ids: &[ChangesetId], at: u64, want: usize) {
         self.ensure_skipping(repo, ids, at, want, |_| false).await
     }
@@ -128,8 +137,24 @@ impl ReadAhead {
         want: usize,
         skip: impl Fn(ChangesetId) -> bool,
     ) {
+        // How far below the walk a read-ahead reaches: what the walk will
+        // visit, and no more than it can hold while there is still room for
+        // a batch, at the widths read so far.
+        let reach = match self.per {
+            0 => want,
+            per => ((HELD_BYTES - BATCH_BYTES) / per).min(want),
+        };
+        let reach = u64::try_from(reach.max(1)).unwrap_or(u64::MAX);
+        let floor = at.saturating_sub(reach);
         let (mut batch, mut gens, mut ests) = (Vec::new(), Vec::new(), Vec::new());
         for &id in ids {
+            // One whose generation is known to be beyond the reach (a parent
+            // from an old branch) is asked for when the walk gets to it.
+            if let Some(State::Guessed(Some(g))) = self.known.get(&id) {
+                if at != u64::MAX && *g < floor {
+                    continue;
+                }
+            }
             if let Some(g) = self.ask(repo, id) {
                 batch.push(id);
                 gens.push(g);
@@ -138,6 +163,18 @@ impl ReadAhead {
         }
         if batch.is_empty() {
             return;
+        }
+        if at != u64::MAX {
+            self.let_go_below(floor);
+            while let Some(&(g, id)) = self.later.peek() {
+                if g < floor {
+                    break;
+                }
+                self.later.pop();
+                if let Some(State::Guessed(_)) = self.known.get(&id) {
+                    self.guesses.push((g, id));
+                }
+            }
         }
         // As many as fit a batch's bytes at the widths read so far, so the
         // lanes ask for consecutive guesses rather than each leaving a
@@ -155,7 +192,6 @@ impl ReadAhead {
         // No guesses once that much is held: the walk takes what it has
         // first.
         let guessing = self.held < HELD_BYTES;
-        let floor = at.saturating_sub(u64::try_from(want).unwrap_or(u64::MAX));
         let mut batches = vec![(batch, gens, ests)];
         // Room for the extra batches: what the walk expects to visit, less
         // what it has been given and not reached. The generation floor alone
@@ -215,6 +251,41 @@ impl ReadAhead {
             if let Ok(read) = task.await {
                 self.apply(repo, read, window * lanes);
             }
+        }
+    }
+
+    /// While all but a batch's room of what stops the guessing is held, let
+    /// go of the held changesets of generation below `floor`, lowest first,
+    /// to be guessed again at their generation once the walk is near
+    /// (`later`). A second
+    /// parent from an old branch is guessed just below its child, read long
+    /// before the walk gets down to it, and held all that while; enough of
+    /// them stopped the guessing, and the walk read one changeset per round
+    /// trip until it reached them. Guessed again at once, they were read
+    /// again at once. Those near the walk are kept: a walk of wide
+    /// changesets holds that much as a matter of course.
+    fn let_go_below(&mut self, floor: u64) {
+        while self.held >= HELD_BYTES - BATCH_BYTES {
+            let Some(&std::cmp::Reverse((g, id))) = self.low.peek() else {
+                return;
+            };
+            if g >= floor {
+                return;
+            }
+            self.low.pop();
+            let Some(state) = self.known.get_mut(&id) else {
+                continue;
+            };
+            let State::Asked(a) = state else {
+                continue;
+            };
+            if a.taken || a.cs.is_none() {
+                continue;
+            }
+            self.held -= a.size;
+            self.waiting -= 1;
+            *state = State::Guessed(Some(g));
+            self.later.push((g, id));
         }
     }
 
@@ -312,6 +383,9 @@ impl ReadAhead {
                     };
                 }
                 self.held += size;
+                if let (true, Some(g)) = (size > 0, generation) {
+                    self.low.push(std::cmp::Reverse((g, *id)));
+                }
                 *a = Ahead {
                     cs,
                     generation,
@@ -367,6 +441,15 @@ impl ReadAhead {
         }
     }
 
+    /// Let go of what was read ahead for `id`, for a walk that has what it
+    /// needs of it from elsewhere, so it no longer counts as held. A guess
+    /// stays a guess.
+    pub(crate) fn release(&mut self, id: ChangesetId) {
+        if let Some(State::Asked(_)) = self.known.get(&id) {
+            let _ = self.take(id);
+        }
+    }
+
     /// The changeset `id` and its root tree if read ahead, consuming them;
     /// each changeset is visited once.
     pub(crate) fn take(&mut self, id: ChangesetId) -> (Option<Changeset>, Option<Hash>) {
@@ -383,7 +466,13 @@ impl ReadAhead {
             // Guessed but left past where a read stopped: the walk reads it
             // itself, so it is not asked for again.
             Some(state @ State::Guessed(_)) => {
+                // A generation a skiplist gave stays known.
+                let generation = match state {
+                    State::Guessed(g) => *g,
+                    State::Asked(_) => None,
+                };
                 *state = State::Asked(Ahead {
+                    generation,
                     taken: true,
                     ..Ahead::default()
                 });

@@ -218,7 +218,7 @@ async fn check_damaged_rows_fail_parents_reads(
 /// the contract check at each, then a request of 300 ids, longer than one
 /// SQLite query and large enough to decode in parts side by side, asked
 /// again from each stop.
-async fn check_reads_within_any_cut(s: &dyn MetaStore, ratio: &HeldPerStored) {
+async fn check_reads_within_any_cut(s: &dyn MetaStore, ratio: &HeldPerSent) {
     let mut ids = Vec::new();
     for n in 0..40 {
         let c = Changeset {
@@ -262,7 +262,7 @@ async fn check_reads_within_any_cut(s: &dyn MetaStore, ratio: &HeldPerStored) {
 #[tokio::test]
 async fn sqlite_reads_within_hold_with_any_cut() {
     let s = SqliteMetaStore::connect("sqlite::memory:").await.unwrap();
-    check_reads_within_any_cut(&s, &s.held_per_stored).await;
+    check_reads_within_any_cut(&s, &s.held_per_sent).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -270,7 +270,7 @@ async fn postgres_reads_within_hold_with_any_cut() {
     let Some((s, _schema)) = pg_store("withincut").await else {
         return;
     };
-    check_reads_within_any_cut(&s, &s.held_per_stored).await;
+    check_reads_within_any_cut(&s, &s.held_per_sent).await;
 }
 
 /// Answer `css` as a cut read would: the server sends rows while the stored
@@ -278,7 +278,7 @@ async fn postgres_reads_within_hold_with_any_cut() {
 /// answer, the held bytes decoded and the rows sent.
 async fn cut_read(
     codec: &Arc<codec::Codec>,
-    ratio: &HeldPerStored,
+    ratio: &HeldPerSent,
     css: &[Changeset],
     packed: bool,
     budget: usize,
@@ -314,7 +314,7 @@ async fn cut_read(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cut_read_decodes_only_up_to_its_budget() {
     let codec = Arc::new(codec::Codec::default());
-    let ratio = HeldPerStored::default();
+    let ratio = HeldPerSent::default();
     let budget = 1 << 20;
     let make = |n: i64, len: usize| Changeset {
         message: format!("{n:08}{}", "ab".repeat(len / 2)),

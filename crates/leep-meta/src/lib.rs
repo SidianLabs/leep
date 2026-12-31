@@ -538,12 +538,12 @@ fn parents_in_request_order(
     ids.iter().map(|id| found.get(id).cloned()).collect()
 }
 
-/// Held bytes ([`leep_core::heap_size::changeset_held`]) per stored byte
-/// of the changesets a store has read within a budget, in sixteenths. A
-/// cut read sends rows up to the budget divided by this, so on a store of
+/// Held bytes ([`leep_core::heap_size::changeset_held`]) per byte sent of
+/// the changesets a store has read within a budget, in sixteenths. A cut
+/// read sends rows up to the budget divided by this, so on a store of
 /// compressed rows it does not send many times what the caller keeps.
 #[derive(Debug)]
-pub(crate) struct HeldPerStored(std::sync::atomic::AtomicU64);
+pub(crate) struct HeldPerSent(std::sync::atomic::AtomicU64);
 
 /// Sixteenths in one.
 const RATIO_ONE: u64 = 16;
@@ -555,14 +555,14 @@ const RATIO_FIRST: u64 = 3 * RATIO_ONE;
 /// Largest ratio taken, so a cut never falls to nothing on a misread.
 const RATIO_MAX: u64 = 1024 * RATIO_ONE;
 
-impl Default for HeldPerStored {
+impl Default for HeldPerSent {
     fn default() -> Self {
-        HeldPerStored(std::sync::atomic::AtomicU64::new(RATIO_FIRST))
+        HeldPerSent(std::sync::atomic::AtomicU64::new(RATIO_FIRST))
     }
 }
 
-impl HeldPerStored {
-    /// Stored bytes the server may send for `budget` held bytes.
+impl HeldPerSent {
+    /// Bytes the server may send for `budget` held bytes.
     pub(crate) fn cut(&self, budget: usize) -> i64 {
         let r = self.0.load(std::sync::atomic::Ordering::Relaxed).max(1);
         let b = u64::try_from(budget).unwrap_or(u64::MAX);
@@ -572,11 +572,11 @@ impl HeldPerStored {
     /// Take a read's own ratio into the estimate, weighted as much as all
     /// earlier ones: a walk's rows are much alike, so the second read of a
     /// walk is already near.
-    fn observe(&self, held: usize, stored: usize) {
-        if stored == 0 {
+    fn observe(&self, held: usize, sent: usize) {
+        if sent == 0 {
             return;
         }
-        let seen = (held as u128 * RATIO_ONE as u128 / stored as u128)
+        let seen = (held as u128 * RATIO_ONE as u128 / sent as u128)
             .clamp(RATIO_ONE as u128, RATIO_MAX as u128) as u64;
         let _ = self.0.fetch_update(
             std::sync::atomic::Ordering::Relaxed,
@@ -647,7 +647,7 @@ const WITHIN_PART: usize = 256 << 10;
 /// that takes the held total to `budget`.
 async fn within_from_rows(
     codec: &Arc<codec::Codec>,
-    ratio: &HeldPerStored,
+    ratio: &HeldPerSent,
     ids: &[leep_core::ChangesetId],
     rows: Vec<CutRow>,
     budget: usize,
@@ -659,17 +659,18 @@ async fn within_from_rows(
 ///
 /// Decoding stops at the budget, so rows that hold far more than the ratio
 /// guessed cost at most twice the budget and one changeset per part, not
-/// the whole reply. A read that decodes to
-/// [`DECODE_BLOCKING_FROM`] or more is split into parts of at least
-/// [`WITHIN_PART`], one per CPU step permit free at the time, decoded side
-/// by side: a walk that holds little has one read out at a time, and
-/// decoding is most of what it waits for. A part stops when its own rows
+/// the whole reply. A read that decodes to [`DECODE_BLOCKING_FROM`] or more
+/// is split into parts of at least about [`WITHIN_PART`], at most half the
+/// CPU step permits free at the time and at least one, decoded side by
+/// side: a walk that holds little has one read out at a time, and decoding
+/// is most of what it waits for, while other work need not wait behind one
+/// log page. A part stops when its own rows
 /// hold the budget, or when all parts together hold twice it; after the
 /// second the answer ends at the first row not decoded, which a cut read
 /// may do.
 async fn within_decoding(
     codec: &Arc<codec::Codec>,
-    ratio: &HeldPerStored,
+    ratio: &HeldPerSent,
     ids: &[leep_core::ChangesetId],
     mut rows: Vec<CutRow>,
     budget: usize,
@@ -698,8 +699,8 @@ async fn within_decoding(
         decode_within(codec, sent, &count, budget, true)?
     } else {
         let free = leep_core::cpu_step::permits().available_permits();
-        let n = (total / WITHIN_PART).clamp(1, free.max(1));
-        let parts = split_by_decoded(sent, total.div_ceil(n));
+        let n = (total / WITHIN_PART).clamp(1, (free / 2).max(1));
+        let parts = split_by_decoded(sent, n, total);
         let steps = parts.into_iter().enumerate().map(|(i, part)| {
             let (codec, count) = (codec.clone(), count.clone());
             leep_core::cpu_step::run_soon("decoding changesets", move || {
@@ -712,15 +713,15 @@ async fn within_decoding(
         }
         all
     };
-    let (mut seen_held, mut seen_stored) = (0usize, 0usize);
+    let (mut seen_held, mut seen_sent) = (0usize, 0usize);
     let mut at: Vec<Option<(leep_core::Changeset, usize)>> =
         (0..rows.len()).map(|_| None).collect();
     for (pos, cs, size, len) in decoded {
         seen_held += size;
-        seen_stored += len;
+        seen_sent += len;
         at[pos] = Some((cs, size));
     }
-    ratio.observe(seen_held, seen_stored);
+    ratio.observe(seen_held, seen_sent);
     // A repeated id is sent at its first position only.
     let mut first: std::collections::HashMap<leep_core::ChangesetId, usize> =
         std::collections::HashMap::new();
@@ -751,27 +752,28 @@ async fn within_decoding(
     Ok((out, seen_held))
 }
 
-/// `rows` in order, in parts of about `size` decoded bytes.
+/// `rows` in order, in at most `n` parts of about equal decoded bytes
+/// (`total` in all), each row in the part where its first byte falls; the
+/// first part holds the first row.
 fn split_by_decoded<T>(
     rows: Vec<(usize, T, Vec<u8>)>,
-    size: usize,
+    n: usize,
+    total: usize,
 ) -> Vec<Vec<(usize, T, Vec<u8>)>> {
-    let mut parts: Vec<Vec<(usize, T, Vec<u8>)>> = vec![Vec::new()];
-    let mut n = 0usize;
+    let n = n.max(1);
+    let mut parts: Vec<Vec<(usize, T, Vec<u8>)>> = (0..n).map(|_| Vec::new()).collect();
+    let mut before = 0usize;
     for row in rows {
-        let len = codec::decoded_len(&row.2);
-        if n > 0 && n.saturating_add(len) > size {
-            parts.push(Vec::new());
-            n = 0;
-        }
-        n = n.saturating_add(len);
-        parts.last_mut().expect("one part").push(row);
+        let k = (before as u128 * n as u128 / total.max(1) as u128) as usize;
+        before = before.saturating_add(codec::decoded_len(&row.2));
+        parts[k.min(n - 1)].push(row);
     }
+    parts.retain(|p| !p.is_empty());
     parts
 }
 
 /// Decode and check rows in order, with each changeset's held size and
-/// stored length, until the part's own rows hold `budget` (any later row
+/// length as sent, until the part's own rows hold `budget` (any later row
 /// is past where the answer ends) or `count`, shared by the parts of one
 /// read, holds twice it. The first part always decodes its first row, so
 /// a read answers at least one changeset.

@@ -114,8 +114,8 @@ pub struct SqliteMetaStore {
     /// Changeset dictionaries (ADR 0053).
     /// Shared with the blocking threads that decode large rows.
     pub(crate) codec: Arc<Codec>,
-    /// How much the changesets read within a budget hold per stored byte.
-    pub(crate) held_per_stored: Arc<crate::HeldPerStored>,
+    /// How much the changesets read within a budget hold per byte read.
+    pub(crate) held_per_sent: Arc<crate::HeldPerSent>,
     /// Whether the schema has `changeset_dicts`: tests open stores with
     /// shorter migration lists.
     pub(crate) has_dicts: bool,
@@ -506,7 +506,7 @@ impl SqliteMetaStore {
             pool,
             writer,
             codec: Arc::default(),
-            held_per_stored: Arc::default(),
+            held_per_sent: Arc::default(),
             data_label: "data",
             has_dicts: migrations
                 .iter()
@@ -869,9 +869,10 @@ impl MetaStore for SqliteMetaStore {
                 .fetch_all(self.db_for("get_changesets_within"))
                 .await
                 .map_err(storage)?;
-            found.extend(rows.iter().map(|r| (r.get(0), r.get(1))));
+            // Each row is dropped once copied, so the data is not held twice.
+            found.extend(rows.into_iter().map(|r| (r.get(0), r.get(1))));
         }
-        let cut = usize::try_from(self.held_per_stored.cut(budget)).unwrap_or(0);
+        let cut = usize::try_from(self.held_per_sent.cut(budget)).unwrap_or(0);
         let mut before = 0usize;
         let mut got: Vec<(usize, Option<Vec<u8>>)> = Vec::new();
         for (i, k) in keys.iter().enumerate() {
@@ -882,6 +883,8 @@ impl MetaStore for SqliteMetaStore {
             before = before.saturating_add(data.as_ref().map_or(0, Vec::len));
             got.push((i, data));
         }
+        // The rows past the cut, before decoding.
+        drop(found);
         let rows = crate::rows_by_position(&at, got)?;
         if self
             .codec
@@ -890,7 +893,7 @@ impl MetaStore for SqliteMetaStore {
         {
             self.load_dicts().await?;
         }
-        crate::within_from_rows(&self.codec, &self.held_per_stored, ids, rows, budget).await
+        crate::within_from_rows(&self.codec, &self.held_per_sent, ids, rows, budget).await
     }
 
     /// The same queries as [`get_changesets`](Self::get_changesets), read as

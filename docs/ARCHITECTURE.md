@@ -463,8 +463,8 @@ changesets is not held at once. Other stores answer from `get_changesets`.
 answers a prefix of `ids` in the shape of `get_changesets`, ending after the
 changeset whose decoded size (`heap_size::changeset_held`) takes the total
 to `budget`, so a read-ahead is bounded by what it holds. Postgres cuts on
-the server by stored length, scaled by what rows have held per stored byte
-so far, and returns every position up to the cut, absent ids included: the
+the server by the bytes it sends, scaled by what rows have held per byte
+sent so far, and returns every position up to the cut, absent ids included: the
 answer's length says where the server stopped, so an id it did not reach is
 never answered `None`. It reads the distinct ids and looks each up with its
 own index probe (a `LATERAL` subquery; as a join it planned a scan of every
@@ -484,7 +484,11 @@ with their generations, root trees and skiplists, through
 A batch's changesets are read within a window's allowance of decoded bytes,
 sized by the widths read so far; those past where the store stopped are
 guessed again, and once three allowances are held unvisited the walk adds no
-guesses and opens no second lane. Its
+guesses and opens no second lane. It reaches no further below the walk than
+it can hold at those widths, less a batch's room: what it read beyond that (a
+second parent from an old branch, guessed just below its merge) is let go and
+guessed again once the walk is near, and a walk through the ancestry cache
+lets go of what it no longer needs read. Its
 guesses are the parents of what it has read and the skiplist entries within
 the batch size, so a long first-parent chain is read a window per round trip
 rather than one changeset. A walk that expects to visit more than one batch

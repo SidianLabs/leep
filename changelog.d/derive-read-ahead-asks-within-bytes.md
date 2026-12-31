@@ -10,4 +10,6 @@
   changesets ahead of the walk instead of up to 512 of them, and a range
   derivation's reads end where its byte allowance runs out instead of after
   256 changesets. The answers are the same. On stores of wide changesets
-  these walks make more, smaller reads.
+  these walks make more, smaller reads. Their changeset reads now count
+  under `op="get_changesets_within"` in `leep_meta_statements_total`,
+  where they counted under `get_changesets`.
