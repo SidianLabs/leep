@@ -329,6 +329,23 @@ fn a_cut_read_decodes_in_bounded_parts_on_all_permits_but_one() {
     }
 }
 
+/// The bytes sent for a budget are the budget over the ratio, scaled
+/// before dividing: at the largest ratio a small budget still sends
+/// something, and none is off by a sixteenth's rounding.
+#[test]
+fn a_cut_is_scaled_before_it_is_divided() {
+    let ratio = HeldPerSent::default();
+    for r in [RATIO_ONE, RATIO_FIRST, 3 * RATIO_ONE + 5, RATIO_MAX] {
+        ratio.set(r);
+        for budget in [1usize, 100, 4095, 1 << 20, (1 << 20) + 7] {
+            let want = (budget as u128 * RATIO_ONE as u128 / r as u128) as i64;
+            assert_eq!(ratio.cut(budget), want, "ratio {r}, budget {budget}");
+        }
+    }
+    ratio.set(RATIO_MAX);
+    assert!(ratio.cut(4096) > 0);
+}
+
 /// Rows that hold far more per stored byte than the store has seen make
 /// the cut send many budgets' worth; decoding stops at the budget, so one
 /// read holds what was sent, twice the budget and at most one changeset
