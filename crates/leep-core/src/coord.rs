@@ -407,12 +407,32 @@ pub fn check_path(p: &str) -> Result<()> {
     Ok(())
 }
 
-/// A declared path as a client may type it: surrounding spaces, `./` and a
-/// trailing `/` dropped.
+/// A path as a client may type it, under the rule agent path-scope grants
+/// keep ([`crate::agent::check_path_scope`]): surrounding spaces, one
+/// leading `./` and trailing `/` dropped. Other declared paths read
+/// [`declared_path`].
 pub fn normalize_path(p: &str) -> String {
     let p = p.trim();
     let p = p.strip_prefix("./").unwrap_or(p);
     p.trim_end_matches('/').to_string()
+}
+
+/// A declared path (a session's scope or claims, a note's path, an event
+/// or note filter, a context path) as a client may type it: surrounding
+/// spaces dropped, then empty and `.` components
+/// ([`crate::path::normalize`]), so `./src/a/`, `src//a` and `/src/./a`
+/// all name `src/a`. A form that names the root comes back as
+/// [`normalize_path`] has it, so what each caller does with it does not
+/// change: `""`, `/` and `./` are empty (no path), `.` and `/./` are
+/// refused where the path is checked, and a filter is never widened by
+/// them. Every path [`normalize_path`] accepts comes back as it does, so
+/// stored paths and their matching stay as they were.
+pub fn declared_path(p: &str) -> String {
+    let p = p.trim();
+    match crate::path::normalize(p) {
+        n if n.is_empty() => normalize_path(p),
+        n => n.into_owned(),
+    }
 }
 
 /// Whether two session paths overlap: equal, or one is a directory above
@@ -2128,5 +2148,75 @@ mod tests {
             assert!(u.check().is_err(), "case {i}: {u:?}");
         }
         assert_eq!(normalize_path(" ./src/auth/ "), "src/auth");
+    }
+
+    #[test]
+    fn declared_paths_drop_empty_and_dot_components() {
+        for p in [
+            "src//auth",
+            "src/./auth",
+            "/src/auth",
+            "././src/auth/",
+            " src/auth/. ",
+        ] {
+            assert_eq!(declared_path(p), "src/auth", "{p:?}");
+        }
+        // `..` is kept, and refused where a path is checked.
+        assert_eq!(declared_path("src/../auth"), "src/../auth");
+    }
+
+    /// Grants keep the path rule they were written under, though declared
+    /// paths elsewhere drop empty and `.` components.
+    #[test]
+    fn a_path_scope_takes_only_the_forms_it_took() {
+        use crate::agent::check_path_scope;
+        for bad in ["src//x", "src/./x", "/src/x", "././src"] {
+            assert!(check_path_scope(bad).is_err(), "{bad:?}");
+            assert!(check_path(&declared_path(bad)).is_ok(), "{bad:?}");
+        }
+        for (ok, n) in [("src/x", "src/x"), (" ./src/x/ ", "src/x"), ("./", "")] {
+            assert_eq!(check_path_scope(ok).unwrap(), n, "{ok:?}");
+        }
+    }
+
+    /// Every path [`normalize_path`] accepts comes back from
+    /// [`declared_path`] as it does, and a form naming the root keeps the
+    /// answer it had, over every string of up to five parts from a small
+    /// alphabet.
+    #[test]
+    fn a_path_accepted_before_is_read_as_before() {
+        let parts = ["", ".", "..", "a", "b c", " "];
+        let mut forms = vec![String::new()];
+        let mut all = Vec::new();
+        for _ in 0..5 {
+            let mut next = Vec::new();
+            for f in &forms {
+                for p in parts {
+                    let s = if f.is_empty() && p.is_empty() {
+                        "/".to_string()
+                    } else {
+                        format!("{f}/{p}")
+                    };
+                    for v in [s.clone(), s[1..].to_string()] {
+                        all.push(v.clone());
+                        all.push(format!(" {v} "));
+                    }
+                    next.push(s);
+                }
+            }
+            forms = next;
+        }
+        let mut checked = 0;
+        for p in &all {
+            let old = normalize_path(p);
+            let new = declared_path(p);
+            let accepted = old.is_empty() || check_path(&old).is_ok();
+            let root = crate::path::normalize(p.trim()).is_empty();
+            if accepted || root {
+                assert_eq!(new, old, "{p:?}");
+                checked += 1;
+            }
+        }
+        assert!(checked > 1000, "{checked}");
     }
 }
