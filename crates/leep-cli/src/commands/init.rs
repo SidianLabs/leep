@@ -61,12 +61,17 @@ pub fn run_with(
     cache: Cache,
     json: bool,
 ) -> Result<(Ctx, i32)> {
+    // Refused before any request: a folder that has a `.leep` in any form
+    // is not made a working copy, so no server is asked about it.
+    let dir = args.dir.clone().unwrap_or_else(|| PathBuf::from("."));
+    if let Ok(root) = crate::paths::canonical(&dir) {
+        crate::state::refuse_existing(&root)?;
+    }
     let token = creds.token.clone();
     let client = Client::with_credentials(server, token.as_deref(), creds.extra.as_deref())
         .with_busy_notes(!json);
     // Ask first so an unreachable server does not leave a half-made `.leep`.
     let head = head_of(&client, &args.target_ref)?;
-    let dir = args.dir.clone().unwrap_or_else(|| PathBuf::from("."));
     let (prefixes, follow) = profile_paths(
         &client,
         &args.target_ref,

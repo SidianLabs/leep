@@ -1126,6 +1126,133 @@ pub fn linked_parent(root: &Path, path: &str) -> bool {
     false
 }
 
+/// The one hint for a working copy at `root` whose records cannot be read
+/// (a bad or missing state.json or config.json, a `.leep` that is no
+/// folder), the same from every command: what is safe, and the steps that
+/// keep the edited files without taking back what others landed since.
+/// The fresh copy starts at the base the files were edited from when
+/// state.json still names a whole one; without it, files others changed
+/// would look like edits, so only the edited files are to be copied.
+pub fn damaged_hint(root: &Path) -> String {
+    let config = WorkCopy::recorded_config(root);
+    let word = |s: &str| shell_word(s);
+    let server = config
+        .as_ref()
+        .and_then(|c| word(&leep_core::redact::without_credentials(&c.server)));
+    let target = config.as_ref().and_then(|c| word(&c.target_ref));
+    let mut paths = String::new();
+    if let Some(c) = &config {
+        let (profile, prefixes) = match &c.profile {
+            Some(p) => (word(p), &c.extra),
+            None => (None, &c.prefixes),
+        };
+        if let Some(p) = profile {
+            paths.push_str(&format!(" --profile {p}"));
+        }
+        for p in prefixes.iter().filter_map(|p| word(p)) {
+            paths.push_str(&format!(" --prefix {p}"));
+        }
+    }
+    let name = root
+        .file_name()
+        .map_or("copy".into(), |n| n.to_string_lossy().into_owned());
+    let fresh = root.with_file_name(format!("{name}-fresh"));
+    let here = word(&root.display().to_string()).unwrap_or_else(|| "THIS-FOLDER".into());
+    let there = word(&fresh.display().to_string()).unwrap_or_else(|| "NEW-FOLDER".into());
+    let fill = match (&server, &target) {
+        (Some(_), Some(_)) => "",
+        _ => " (fill in URL and REF: the server and the ref this folder was a working copy of)",
+    };
+    let server = server.unwrap_or_else(|| "URL".into());
+    let target = target.unwrap_or_else(|| "REF".into());
+    let init = format!("`leep init --server {server} --ref {target}{paths} {there}`{fill}");
+    // A copied file replaces the server's whole; where someone changed it
+    // since, only the diff shows their lines going.
+    let diff = "before committing, look at `leep diff`: lines it takes out that you did not \
+                touch are someone else's change since; put your edits into their version by \
+                hand instead";
+    let tail = format!(
+        "Meanwhile, to ask the server alone, run the command from outside the working copy \
+         with --server {server}"
+    );
+    match WorkCopy::recorded_base(root) {
+        Some(base) => format!(
+            "leep changed none of the files here. To go on with your edits without taking back \
+             what others landed since:\n  \
+             1. make a working copy in a new folder: {init}\n  \
+             2. in it, before copying anything, move it to the base these files were edited \
+             from: `leep reset --hard {base}` (if the server does not have that id, the base is \
+             not known: copy only the files you edited in place of step 3 and, {diff})\n  \
+             3. copy this folder's files over it, all but .leep: `rsync -a --exclude=.leep \
+             {here}/ {there}/`\n  \
+             4. there, `leep status` shows your edits as changes (a file you deleted here comes \
+             back; delete it again): commit them, `leep sync` brings in what landed on {target} \
+             since, and `leep land` lands them\n\
+             An unfinished merge or pick is not carried over. {tail}"
+        ),
+        None => format!(
+            "leep changed none of the files here. The base these files were edited from is not \
+             known, so a file someone changed on the server since would look like your edit, \
+             and committing it would take their change back out. To go on with your edits:\n  \
+             1. make a working copy in a new folder: {init}\n  \
+             2. copy into it only the files you edited\n  \
+             3. there, {diff}\n  \
+             4. commit, and `leep land` lands them\n\
+             An unfinished merge or pick, and commits not landed yet, are not carried over. \
+             {tail}"
+        ),
+    }
+}
+
+/// `s` as one shell word to paste, quoted where it needs it; `None` for a
+/// value with a control character, which no pasted command should carry.
+pub fn shell_word(s: &str) -> Option<String> {
+    if s.is_empty() || s.chars().any(char::is_control) {
+        return None;
+    }
+    let safe = s.chars().all(|c| {
+        c.is_ascii_alphanumeric()
+            || matches!(c, '/' | '.' | '_' | '-' | ':' | '@' | '+' | '=' | ',')
+            || (cfg!(windows) && c == '\\')
+    });
+    Some(if safe {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', r"'\''"))
+    })
+}
+
+/// The `"base"` state.json starts with, from a file that may be cut off:
+/// only a whole id with its closing quote, nothing guessed.
+fn leading_base(text: &str) -> Option<ChangesetId> {
+    let rest = text.trim_start().strip_prefix('{')?.trim_start();
+    let rest = rest.strip_prefix("\"base\"")?.trim_start();
+    let rest = rest.strip_prefix(':')?.trim_start().strip_prefix('"')?;
+    let (id, after) = rest.split_at_checked(64)?;
+    if !after.starts_with('"') || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    id.parse().ok()
+}
+
+/// Refuse to make a working copy where `root/.leep` is there in any form:
+/// asked before any request, so no server is asked about a folder that
+/// cannot become one.
+pub fn refuse_existing(root: &Path) -> Result<()> {
+    if root.join(DIR).symlink_metadata().is_err() {
+        return Ok(());
+    }
+    let err = CliError::user(format!("{} is already a leep working copy", root.display()));
+    let hint = match WorkCopy::open(root) {
+        Ok(wc) => wc.unfinished_hint(),
+        Err(_) => Some(damaged_hint(root)),
+    };
+    Err(match hint {
+        Some(h) => err.with_hint(h),
+        None => err,
+    })
+}
+
 impl WorkCopy {
     /// The paths `leep status` marks conflicted: every unresolved one, and
     /// each with markers recorded that still has a marker line. A file
@@ -1150,15 +1277,8 @@ impl WorkCopy {
     }
 
     pub fn init(root: &Path, config: Config) -> Result<Self> {
+        refuse_existing(root)?;
         let dir = root.join(DIR);
-        if dir.exists() {
-            let err = CliError::user(format!("{} is already a leep working copy", root.display()));
-            let hint = Self::open(root).ok().and_then(|wc| wc.unfinished_hint());
-            return Err(match hint {
-                Some(h) => err.with_hint(h),
-                None => err,
-            });
-        }
         fs::create_dir_all(&dir)?;
         let mut wc = WorkCopy {
             root: root.to_path_buf(),
@@ -1190,13 +1310,51 @@ impl WorkCopy {
         })
     }
 
+    /// The config a working copy at `root` records, if it can still be
+    /// read when the rest of it cannot, under the checks [`Self::open`]
+    /// makes: none from a `.leep` that is a link, or that names a path
+    /// outside the folder.
+    pub fn recorded_config(root: &Path) -> Option<Config> {
+        crate::records::check_dir(root).ok()?;
+        let bytes = crate::records::read_plain(&root.join(DIR).join("config.json"), None).ok()?;
+        let config: Config = serde_json::from_slice(&bytes).ok()?;
+        config.check_paths().ok()?;
+        Some(config)
+    }
+
+    /// The base a working copy at `root` records, from a state.json that
+    /// may be cut off: only a whole id (it is the file's first field).
+    pub fn recorded_base(root: &Path) -> Option<ChangesetId> {
+        crate::records::check_dir(root).ok()?;
+        let bytes = crate::records::read_plain(&root.join(DIR).join("state.json"), None).ok()?;
+        match serde_json::from_slice::<State>(&bytes) {
+            Ok(state) => state.base,
+            Err(_) => leading_base(&String::from_utf8_lossy(&bytes)),
+        }
+    }
+
     /// Find the working copy containing `start` by walking up to a `.leep`.
+    /// One that is no folder (a stray file, a dangling link) is passed by,
+    /// so it cannot hide a working copy above it, and named only when
+    /// there is none.
     pub fn discover(start: &Path) -> Result<Self> {
         let start = crate::paths::canonical(start)?;
+        let mut stray = None;
         for dir in start.ancestors() {
-            if dir.join(DIR).is_dir() {
+            let leep = dir.join(DIR);
+            if leep.is_dir() {
                 return Self::open(dir);
             }
+            if stray.is_none() && leep.symlink_metadata().is_ok() {
+                stray = Some(dir);
+            }
+        }
+        if let Some(dir) = stray {
+            return Err(CliError::user(format!(
+                "{} is not a folder, so this is no working copy that can be read",
+                dir.join(DIR).display()
+            ))
+            .with_hint(damaged_hint(dir)));
         }
         Err(CliError::user(
             "not a leep working copy (no .leep found here or in any parent directory)",
@@ -1210,14 +1368,15 @@ impl WorkCopy {
     pub fn open(root: &Path) -> Result<Self> {
         crate::records::check_dir(root)?;
         let dir = root.join(DIR);
+        let damaged = |m: String| CliError::user(m).with_hint(damaged_hint(root));
         let read = |name: &str| -> Result<Vec<u8>> {
             crate::records::read_plain(&dir.join(name), None)
-                .map_err(|e| CliError::user(format!("cannot read .leep/{name}: {e}")))
+                .map_err(|e| damaged(format!("cannot read .leep/{name}: {e}")))
         };
         let config: Config = serde_json::from_slice(&read("config.json")?)
-            .map_err(|e| CliError::user(format!("bad .leep/config.json: {e}")))?;
+            .map_err(|e| damaged(format!("bad .leep/config.json: {e}")))?;
         let mut state: State = serde_json::from_slice(&read("state.json")?)
-            .map_err(|e| CliError::user(format!("bad .leep/state.json: {e}")))?;
+            .map_err(|e| damaged(format!("bad .leep/state.json: {e}")))?;
         config.check_paths()?;
         state.check_paths()?;
         if state
@@ -1426,6 +1585,39 @@ impl WorkCopy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pasted_word_is_quoted_and_a_control_character_left_out() {
+        assert_eq!(
+            shell_word("https://h:8080/r").as_deref(),
+            Some("https://h:8080/r")
+        );
+        assert_eq!(shell_word("a b").as_deref(), Some("'a b'"));
+        assert_eq!(shell_word("it's").as_deref(), Some(r"'it'\''s'"));
+        assert_eq!(shell_word("x;rm -rf ~").as_deref(), Some("'x;rm -rf ~'"));
+        assert_eq!(shell_word("a\nb"), None);
+        assert_eq!(shell_word(""), None);
+        let back = shell_word(r"C:\w").unwrap();
+        assert_eq!(back == r"C:\w", cfg!(windows), "{back}");
+    }
+
+    #[test]
+    fn only_a_whole_leading_base_is_read_from_a_cut_off_state() {
+        let id = "ab".repeat(32);
+        let whole = format!("{{\n  \"base\": \"{id}\",\n  \"files\": {{\"a\": {{\"con");
+        assert_eq!(
+            leading_base(&whole).map(|b| b.to_string()),
+            Some(id.clone())
+        );
+        assert_eq!(leading_base(&format!("{{\"base\":\"{}", &id[..63])), None);
+        assert_eq!(leading_base(&format!("{{\"base\":\"{id}")), None);
+        assert_eq!(leading_base(&format!("{{\"base\":\"{id}0\"")), None);
+        assert_eq!(leading_base("{\"base\":null,"), None);
+        assert_eq!(
+            leading_base(&format!("{{\"files\":{{}},\"base\":\"{id}\"")),
+            None
+        );
+    }
 
     /// The state and config are synced before the rename that puts them in
     /// place; a cache is renamed unsynced.

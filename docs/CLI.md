@@ -560,9 +560,38 @@ checkout, so, without `--server`
   warning on stderr that names the working copy's error (the `LEEP_SERVER`
   warning above, when that one is printed). A `.leep` that is not a folder
   (a file, or a link to nothing) counts as a working copy that cannot be
-  read. The error says to repair or remove it, or to run the command from
-  outside the working copy to ask the server alone. Outside any working
-  copy nothing is checked.
+  read when no working copy is found above it (one that is, is used); so
+  does a missing or unreadable state.json or config.json. Every command
+  there gives the same hint, unless its error has a more specific one (a
+  `.leep` that is a link says to make a new working copy with `leep
+  clone`): leep changed none of the files, and how to go on with the edits
+  without taking back what others landed since, one step per line. When
+  state.json still names a whole base (its first field, so often readable
+  from a cut-off file; after a commit not landed yet, that commit), the
+  steps are: make a working copy in a new folder with `leep init --server
+  URL --ref REF DIR-fresh` (with the `--prefix` paths and `--profile` the
+  copy held); before any file is copied, move it to that base with `leep
+  reset --hard BASE`; copy the folder's files over it, all but `.leep`
+  (`rsync -a --exclude=.leep DIR/ DIR-fresh/`); then `leep status`, a
+  commit, `leep sync` and `leep land`. If the server does not have that
+  base, it counts as not known. Without a base, the hint says that a file
+  someone changed on the server since would look like an edit, and its
+  steps are: the new working copy at the ref's head, only the edited files
+  copied into it, `leep diff` looked at before committing (lines it takes
+  out that were not touched here are someone else's change, so the edits
+  go into their version by hand), a commit and `leep land`; commits not
+  landed yet are then not carried over. An unfinished merge or pick never
+  is. Server, ref and paths come from `.leep/config.json` while it can be
+  read, under the checks a working copy is opened with, and are quoted to
+  paste; otherwise `URL` and `REF` stand in, and the hint says to fill
+  them in. The server named in a folder that cannot be read is only
+  offered, in the hint, and never asked by itself: the commands that go on
+  without the working copy refuse without `--server` or `LEEP_SERVER`
+  (`no server given`), naming config.json's server as the `--server` to
+  pass, and `leep init` refuses a folder that has a `.leep` in any form
+  before it sends any request (`DIR is already a leep working copy`, with
+  the same hint where it cannot be read). Outside any working copy nothing
+  is checked.
 - `--server URL` is always meant and is not checked, except by
   `workspace add`: a workspace records its origin's server, so
   `--server` naming another server is refused before anything is made.

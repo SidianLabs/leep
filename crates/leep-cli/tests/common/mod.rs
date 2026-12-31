@@ -403,6 +403,24 @@ pub struct Mock {
 }
 
 impl Data {
+    /// Whether `of`'s history (not `of` itself) holds `id`, walked
+    /// iteratively.
+    fn has_ancestor(&self, of: &Changeset, id: &ChangesetId) -> bool {
+        let mut todo: Vec<ChangesetId> = of.parents.clone();
+        let mut seen = HashSet::new();
+        while let Some(c) = todo.pop() {
+            if c == *id {
+                return true;
+            }
+            if seen.insert(c) {
+                if let Some(cs) = self.changesets.get(&c) {
+                    todo.extend(cs.parents.iter().copied());
+                }
+            }
+        }
+        false
+    }
+
     /// Who [`Data::principal`] and [`Data::no_tokens`] make the caller.
     pub fn caller(&self) -> Option<String> {
         if self.no_tokens {
@@ -2260,7 +2278,9 @@ fn land_in(d: &mut Data, r: LandRequest, check: Option<Option<Changeset>>) -> Re
         ));
     }
     let parent = cs.parents.first().copied();
-    let Some(head) = head.filter(|h| Some(*h) != parent) else {
+    // A head the changeset already has in its history (its parent, or
+    // further down a stack) is fast-forwarded, as the server does.
+    let Some(head) = head.filter(|h| Some(*h) != parent && !d.has_ancestor(&cs, h)) else {
         let msg = format!("landed {}", r.changeset);
         if !dry {
             d.set_ref(&r.target_ref, Some(r.changeset), "land", Some(msg));
