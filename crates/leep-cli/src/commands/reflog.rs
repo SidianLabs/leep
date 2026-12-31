@@ -13,8 +13,8 @@ use leep_core::refname::NOT_FORWARD_MARKER;
 use leep_core::{ChangesetId, RefLogEntry};
 
 use super::{print_json, Remote};
-use crate::error::{CliError, ErrorKind, Result};
 use crate::client::moved_on;
+use crate::error::{CliError, ErrorKind, Result};
 use crate::fmt::{one_line, plural, short, utc_time};
 
 /// Most entries one server request returns.

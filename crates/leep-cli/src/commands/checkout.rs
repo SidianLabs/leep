@@ -278,7 +278,15 @@ fn sync_to_head(ctx: &mut Ctx, args: &SyncArgs) -> Result<i32> {
             kept_msg(e)
         }
     })?;
-    finish(ctx, new_base, &stats, moved, Some(snapshot), Some(&plan), st.entries.len())
+    finish(
+        ctx,
+        new_base,
+        &stats,
+        moved,
+        Some(snapshot),
+        Some(&plan),
+        st.entries.len(),
+    )
 }
 
 /// Finish a `sync` or `land` that was cut off while it wrote files, before
