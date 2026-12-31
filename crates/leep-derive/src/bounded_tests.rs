@@ -815,6 +815,73 @@ async fn bounded_search_caches_only_stored_filters() {
     );
 }
 
+/// A search path with `.` or empty components is planned as the path it
+/// names: on a changeset whose search rows are not stored, `./src` waits or
+/// falls back to a stored ancestor exactly as `src` does, instead of being
+/// taken for a search with nothing to index.
+#[tokio::test]
+async fn a_dotted_search_path_is_planned_as_the_path_it_names() {
+    use crate::search::tests::commit_files;
+    let (r, meta) = memory_repo();
+    let files = |v: &str| -> crate::search::tests::Files {
+        (0..6)
+            .map(|i| {
+                let text = format!("needle {v} {i}\n").into_bytes();
+                (format!("src/f{i}.rs"), (text, FileKind::Regular))
+            })
+            .chain([(
+                "top.rs".to_string(),
+                (b"needle top\n".to_vec(), FileKind::Regular),
+            )])
+            .collect()
+    };
+    let old = commit_files(&r, &[], &files("old")).await;
+    r.derive_search(old).await.unwrap();
+    let tip = commit_files(&r, &[old], &files("new")).await;
+    hold_leases(meta.as_ref()).await;
+    let q = bounded(
+        &r,
+        Budgets {
+            search_files: 0,
+            ..Budgets::default()
+        },
+    );
+    let outcome = |got: leep_core::Result<
+        crate::indexing::Answered<leep_core::api::SearchResponse>,
+    >| match got {
+        Ok(a) => Ok((
+            a.answered_at,
+            a.behind,
+            a.value
+                .matches
+                .iter()
+                .map(|m| m.path.clone())
+                .collect::<Vec<_>>(),
+        )),
+        Err(Error::Indexing { kind, behind, .. }) => Err((kind, behind)),
+        Err(e) => panic!("{e}"),
+    };
+    for freshness in [Freshness::Retry, Freshness::StaleOk] {
+        let mut seen = Vec::new();
+        for path in ["src", "./src", "src/.", "/./src//"] {
+            let mut query = SearchQuery::new("needle");
+            query.path = path.into();
+            let got = q
+                .search_page_indexed(&tip.to_string(), &query, None, freshness)
+                .await;
+            seen.push((path, outcome(got)));
+        }
+        let (_, want) = &seen[0];
+        match freshness {
+            Freshness::Retry => assert!(want.is_err(), "{want:?}"),
+            _ => assert_eq!(want.as_ref().unwrap().0, Some(old), "{want:?}"),
+        }
+        for (path, got) in &seen {
+            assert_eq!(got, want, "{path:?} under {freshness:?}");
+        }
+    }
+}
+
 /// Pages concatenate to one walk while the index grows between pages, and
 /// after a `repair drop` of the kind between pages.
 #[tokio::test]

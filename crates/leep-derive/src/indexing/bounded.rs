@@ -1307,7 +1307,7 @@ impl Repo {
                 self.search_page_at(rev, id, q, pos.as_ref()).await?,
             ));
         }
-        let path = q.path.trim_matches('/').to_string();
+        let path = crate::search::normal_search_path(&q.path);
         let need = Need::Search {
             at: id,
             start: self.search_start(id, &path).await?,
