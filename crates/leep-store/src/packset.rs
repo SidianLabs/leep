@@ -220,6 +220,7 @@ pub(crate) struct FileSig {
     len: u64,
     modified: Option<std::time::SystemTime>,
     ino: u64,
+    dev: u64,
 }
 
 /// A directory's stamp: inode and modification time. Its length is left
@@ -254,16 +255,24 @@ fn stamp_confirmed(sig: Option<DirSig>, now: SystemTime) -> bool {
 
 pub(crate) fn file_sig(path: &Path) -> Result<Option<FileSig>> {
     match std::fs::metadata(path) {
-        Ok(m) => Ok(Some(FileSig {
-            len: m.len(),
-            modified: m.modified().ok(),
-            #[cfg(unix)]
-            ino: std::os::unix::fs::MetadataExt::ino(&m),
-            #[cfg(not(unix))]
-            ino: 0,
-        })),
+        Ok(m) => Ok(Some(sig_of(&m))),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         Err(e) => Err(storage_err(e)),
+    }
+}
+
+fn sig_of(m: &std::fs::Metadata) -> FileSig {
+    FileSig {
+        len: m.len(),
+        modified: m.modified().ok(),
+        #[cfg(unix)]
+        ino: std::os::unix::fs::MetadataExt::ino(m),
+        #[cfg(not(unix))]
+        ino: 0,
+        #[cfg(unix)]
+        dev: std::os::unix::fs::MetadataExt::dev(m),
+        #[cfg(not(unix))]
+        dev: 0,
     }
 }
 
@@ -301,14 +310,214 @@ pub(crate) fn tombstone_line(pack_id: &str, hash: &Hash) -> String {
     format!("{pack_id} {hash}\n")
 }
 
-/// The tombstones file's contents. Stat it first: a change after the stat
-/// is noticed next time.
-fn read_tombstones(path: &Path) -> Result<Tombstones> {
-    match std::fs::read(path) {
-        Ok(b) => Ok(parse_tombstones(&b)),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(Tombstones::new()),
-        Err(e) => Err(storage_err(e)),
+/// The hashes deleted from one pack, as a set of either kind of store's
+/// views holds them.
+pub(crate) trait DeadSet {
+    fn contains(&self, hash: &Hash) -> bool;
+    fn len(&self) -> usize;
+    /// What the set holds on the heap, for `leep_blob_pack_index_bytes`.
+    fn heap_bytes(&self) -> usize;
+}
+
+impl DeadSet for HashSet<Hash> {
+    fn contains(&self, hash: &Hash) -> bool {
+        HashSet::contains(self, hash)
     }
+    fn len(&self) -> usize {
+        HashSet::len(self)
+    }
+    fn heap_bytes(&self) -> usize {
+        hash_table::<Hash>(self.capacity())
+    }
+}
+
+/// The hashes deleted from one pack of a filesystem view, in disjoint
+/// layers that views share: a scan that read only the new lines of the
+/// tombstones file adds a layer instead of copying the set. A new layer at
+/// least half the size of the one before is merged into it, so a set of n
+/// hashes has at most about log2(n) layers, and each hash is copied about
+/// log2(n) times over all the scans that add to the set.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Dead {
+    layers: Vec<Arc<HashSet<Hash>>>,
+    len: usize,
+}
+
+impl Dead {
+    /// This set with `more` added.
+    pub(crate) fn with(&self, more: HashSet<Hash>) -> Dead {
+        let mut top: HashSet<Hash> = more.into_iter().filter(|h| !self.contains(h)).collect();
+        if top.is_empty() {
+            return self.clone();
+        }
+        let len = self.len + top.len();
+        let mut layers = self.layers.clone();
+        while layers.last().is_some_and(|l| top.len() * 2 >= l.len()) {
+            let below = layers.pop().unwrap();
+            let mut merged = Arc::try_unwrap(below).unwrap_or_else(|l| (*l).clone());
+            merged.extend(top);
+            top = merged;
+        }
+        layers.push(Arc::new(top));
+        Dead { layers, len }
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &Hash> {
+        self.layers.iter().flat_map(|l| l.iter())
+    }
+
+    /// Every hash, for tests that compare views.
+    #[cfg(test)]
+    pub(crate) fn to_set(&self) -> HashSet<Hash> {
+        self.layers.iter().flat_map(|l| l.iter().copied()).collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn layers(&self) -> usize {
+        self.layers.len()
+    }
+}
+
+impl From<HashSet<Hash>> for Dead {
+    fn from(set: HashSet<Hash>) -> Dead {
+        if set.is_empty() {
+            return Dead::default();
+        }
+        Dead {
+            len: set.len(),
+            layers: vec![Arc::new(set)],
+        }
+    }
+}
+
+impl DeadSet for Dead {
+    fn contains(&self, hash: &Hash) -> bool {
+        self.layers.iter().any(|l| l.contains(hash))
+    }
+    fn len(&self) -> usize {
+        self.len
+    }
+    fn heap_bytes(&self) -> usize {
+        heap(self.layers.capacity() * size_of::<Arc<HashSet<Hash>>>())
+            + self
+                .layers
+                .iter()
+                .map(|l| heap(2 * size_of::<usize>()) + hash_table::<Hash>(l.capacity()))
+                .sum::<usize>()
+    }
+}
+
+/// The tombstones file as a view read it, kept open so that no other
+/// file can take its inode while a view holds it: a file at the path with
+/// this device and inode is this file, which writers change in place only
+/// by appending whole lines and by cutting a torn last line off (after the
+/// last newline). Every other change renames a new file into place. Kept
+/// only on Unix: elsewhere the standard library gives no file identity, and
+/// on Windows an open file can block the rename that replaces it.
+#[derive(Clone, Debug)]
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) struct TombRead {
+    file: Arc<File>,
+    dev: u64,
+    ino: u64,
+    /// Where the last complete line read ends: the next read starts here.
+    parsed: u64,
+}
+
+/// Where the last complete line of `text`, read from `from` on, ends.
+fn parsed_to(from: u64, text: &[u8]) -> u64 {
+    from + text.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1) as u64
+}
+
+/// The whole tombstones file, its stamp, and the file as read where it can
+/// be read on from its end ([`TombRead`]). The stamp is the open file's,
+/// taken before the read, so a file renamed into place after the caller's
+/// `stat` is read and stamped as one; a change after the stamp is noticed
+/// next time.
+fn read_tombstones(
+    path: &Path,
+    bytes_read: &AtomicU64,
+) -> Result<(Tombstones, Option<FileSig>, Option<TombRead>)> {
+    let mut file = match File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok((Tombstones::new(), None, None)),
+        Err(e) => return Err(storage_err(e)),
+    };
+    let sig = sig_of(&file.metadata().map_err(storage_err)?);
+    let mut text = Vec::new();
+    file.read_to_end(&mut text).map_err(storage_err)?;
+    bytes_read.fetch_add(text.len() as u64, Ordering::Relaxed);
+    let read = cfg!(unix).then(|| TombRead {
+        file: Arc::new(file),
+        dev: sig.dev,
+        ino: sig.ino,
+        parsed: parsed_to(0, &text),
+    });
+    Ok((parse_tombstones(&text), Some(sig), read))
+}
+
+/// The lines added to the tombstones file since `prev` read it, and the
+/// file as read now; `None` when the file at the path stamped `sig` may be
+/// anything but `prev`'s file with lines added, so it must be read whole.
+#[cfg(unix)]
+fn read_tombstone_tail(
+    prev: &TombRead,
+    sig: Option<FileSig>,
+    bytes_read: &AtomicU64,
+) -> Result<Option<(Tombstones, TombRead)>> {
+    use std::os::unix::fs::FileExt;
+    let Some(sig) = sig else { return Ok(None) };
+    if (sig.dev, sig.ino) != (prev.dev, prev.ino) || sig.len < prev.parsed {
+        return Ok(None);
+    }
+    // From the newline that ends the last line read, which must still be
+    // there.
+    let from = prev.parsed.saturating_sub(1);
+    let mut text = Vec::new();
+    let mut buf = vec![0u8; 64 << 10];
+    loop {
+        let n = prev
+            .file
+            .read_at(&mut buf, from + text.len() as u64)
+            .map_err(storage_err)?;
+        if n == 0 {
+            break;
+        }
+        text.extend_from_slice(&buf[..n]);
+    }
+    bytes_read.fetch_add(text.len() as u64, Ordering::Relaxed);
+    let tail = if prev.parsed == 0 {
+        &text[..]
+    } else {
+        match text.split_first() {
+            Some((b'\n', rest)) => rest,
+            _ => return Ok(None),
+        }
+    };
+    let read = TombRead {
+        parsed: parsed_to(prev.parsed, tail),
+        ..prev.clone()
+    };
+    Ok(Some((parse_tombstones(tail), read)))
+}
+
+#[cfg(not(unix))]
+fn read_tombstone_tail(
+    _prev: &TombRead,
+    _sig: Option<FileSig>,
+    _bytes_read: &AtomicU64,
+) -> Result<Option<(Tombstones, TombRead)>> {
+    Ok(None)
+}
+
+/// How a scan read the tombstones file.
+enum TombScan {
+    /// Not at all: its stamp is the one the current view recorded.
+    Same,
+    /// Only the lines added since the current view read it.
+    Tail(Tombstones, TombRead),
+    /// Whole, with the stamp of the file read.
+    Whole(Tombstones, Option<FileSig>, Option<TombRead>),
 }
 
 /// Ids of the published packs (those with an index), sorted.
@@ -338,7 +547,7 @@ pub(crate) struct View {
     /// first, smallest first (recent writes are read most), then the packs
     /// a repack of this process merged into a published pack and has not
     /// deleted yet ([`PackSet::supersede`]), which reads skip.
-    pub packs: Vec<(Arc<Pack>, HashSet<Hash>)>,
+    pub packs: Vec<(Arc<Pack>, Dead)>,
     /// How many of `packs` reads search.
     searchable: usize,
     ids: Vec<String>,
@@ -351,6 +560,9 @@ pub(crate) struct View {
     /// their tombstones (ADR 0070).
     retired_sig: Option<FileSig>,
     tombstones: Option<FileSig>,
+    /// The tombstones file as the scan behind this view read it, if it can
+    /// be read on from there.
+    tomb_read: Option<TombRead>,
     dir: Option<DirSig>,
     /// When the scan behind this view began.
     scanned: Instant,
@@ -386,7 +598,7 @@ impl View {
 
     /// The packs reads search: every published pack but the superseded and
     /// the retired.
-    pub fn searchable(&self) -> &[(Arc<Pack>, HashSet<Hash>)] {
+    pub fn searchable(&self) -> &[(Arc<Pack>, Dead)] {
         &self.packs[..self.searchable]
     }
 
@@ -402,8 +614,8 @@ impl View {
 
 /// Order `packs` for [`View`]: searchable ones smallest first, superseded
 /// ones after them. Returns how many are searchable.
-pub(crate) fn order_packs<P: PackLike>(
-    packs: &mut [(Arc<P>, HashSet<Hash>)],
+pub(crate) fn order_packs<P: PackLike, D>(
+    packs: &mut [(Arc<P>, D)],
     superseded: &HashSet<String>,
 ) -> usize {
     packs.sort_by(|(a, _), (b, _)| {
@@ -424,14 +636,14 @@ pub(crate) fn order_packs<P: PackLike>(
 /// limit (`leep_blob_pack_index_bytes`): their indexes, the `Arc` and id of
 /// each, and its tombstones. Called under the view's write guard, so that
 /// the gauge follows the views in the order they are written.
-pub(crate) fn publish_view<P: PackLike>(packs: &[(Arc<P>, HashSet<Hash>)], searchable: usize) {
+pub(crate) fn publish_view<P: PackLike, D: DeadSet>(packs: &[(Arc<P>, D)], searchable: usize) {
     let bytes: usize = packs
         .iter()
         .map(|(p, dead)| {
             heap(2 * size_of::<usize>() + size_of::<P>())
                 + heap(p.id().len())
                 + p.index().heap_bytes()
-                + hash_table::<Hash>(dead.capacity())
+                + dead.heap_bytes()
         })
         .sum();
     metrics::gauge!("leep_blob_packs").set(searchable as f64);
@@ -470,6 +682,8 @@ pub(crate) struct PackSet {
     refreshing: Mutex<()>,
     /// Directory scans so far, for tests.
     scans: AtomicU64,
+    /// Bytes read from the tombstones file so far, for tests.
+    tomb_bytes: AtomicU64,
     decoded: DecodedCache,
     /// Packs a repack of this process merged into a published pack, until
     /// they are deleted: every live object of each is in that pack (packed
@@ -489,6 +703,7 @@ impl PackSet {
             view: RwLock::new(None),
             refreshing: Mutex::new(()),
             scans: AtomicU64::new(0),
+            tomb_bytes: AtomicU64::new(0),
             decoded: DecodedCache::new(decoded_capacity),
             superseded: Mutex::default(),
             #[cfg(test)]
@@ -512,6 +727,12 @@ impl PackSet {
     #[cfg(test)]
     pub fn scans(&self) -> u64 {
         self.scans.load(Ordering::Relaxed)
+    }
+
+    /// Bytes read from the tombstones file so far.
+    #[cfg(test)]
+    pub fn tombstone_bytes_read(&self) -> u64 {
+        self.tomb_bytes.load(Ordering::Relaxed)
     }
 
     /// The current view, `None` before the first scan: for hints that
@@ -602,12 +823,34 @@ impl PackSet {
         // only when its stamp changed: tombstones are only appended, or
         // rewritten into a new file, and one naming a pack this scan lists
         // for the first time was written after that pack was published, so
-        // after the stamp the current view recorded.
+        // after the stamp the current view recorded, and after the end of
+        // the file it read. So when the file is the one the current view
+        // read, with lines added, only those lines are read (issue 162).
         let tomb_path = self.dir.join(TOMBSTONES);
         let tomb_sig = file_sig(&tomb_path)?;
-        let mut tombstones = match &current {
-            Some(v) if v.complete && v.tombstones == tomb_sig => None,
-            _ => Some(read_tombstones(&tomb_path)?),
+        let mut tomb_scan = match &current {
+            Some(v) if v.complete && v.tombstones == tomb_sig => TombScan::Same,
+            Some(v) if v.complete => {
+                let tail = match &v.tomb_read {
+                    Some(prev) => read_tombstone_tail(prev, tomb_sig, &self.tomb_bytes)?,
+                    None => None,
+                };
+                match tail {
+                    Some((t, read)) => TombScan::Tail(t, read),
+                    None => {
+                        let (t, sig, read) = read_tombstones(&tomb_path, &self.tomb_bytes)?;
+                        TombScan::Whole(t, sig, read)
+                    }
+                }
+            }
+            _ => {
+                let (t, sig, read) = read_tombstones(&tomb_path, &self.tomb_bytes)?;
+                TombScan::Whole(t, sig, read)
+            }
+        };
+        let tomb_sig = match &tomb_scan {
+            TombScan::Whole(_, sig, _) => *sig,
+            _ => tomb_sig,
         };
         let now = SystemTime::now();
         let dir = dir_sig(&self.dir)?;
@@ -615,9 +858,10 @@ impl PackSet {
         self.scans.fetch_add(1, Ordering::Relaxed);
         reason.record();
         let confirmed = stamp_confirmed(dir, now);
+        let same_tombstones = matches!(tomb_scan, TombScan::Same);
         if let Some(v) = current
             .as_ref()
-            .filter(|v| v.ids == ids && tombstones.is_none() && retired.is_none())
+            .filter(|v| v.ids == ids && same_tombstones && retired.is_none())
         {
             let view = Arc::new(View {
                 packs: v.packs.clone(),
@@ -626,6 +870,7 @@ impl PackSet {
                 retired: v.retired.clone(),
                 retired_sig,
                 tombstones: tomb_sig,
+                tomb_read: v.tomb_read.clone(),
                 dir,
                 scanned: began,
                 confirmed,
@@ -647,7 +892,7 @@ impl PackSet {
             s.clone()
         };
         let hidden = hidden(&superseded, &retired);
-        let mut open: HashMap<&str, &(Arc<Pack>, HashSet<Hash>)> = HashMap::new();
+        let mut open: HashMap<&str, &(Arc<Pack>, Dead)> = HashMap::new();
         if let Some(v) = &current {
             for p in &v.packs {
                 open.insert(&p.0.id, p);
@@ -665,14 +910,21 @@ impl PackSet {
                 },
             };
             loaded.push(id.clone());
-            let dead = match &mut tombstones {
-                Some(t) => t.remove(id).unwrap_or_default(),
-                None => known.map(|(_, d)| d.clone()).unwrap_or_default(),
+            let known_dead = || known.map(|(_, d)| d.clone()).unwrap_or_default();
+            let dead = match &mut tomb_scan {
+                TombScan::Same => known_dead(),
+                TombScan::Tail(t, _) => known_dead().with(t.remove(id).unwrap_or_default()),
+                TombScan::Whole(t, _, _) => Dead::from(t.remove(id).unwrap_or_default()),
             };
             packs.push((pack, dead));
         }
         let searchable = order_packs(&mut packs, &hidden);
         let complete = loaded == ids;
+        let tomb_read = match tomb_scan {
+            TombScan::Same => current.as_ref().and_then(|v| v.tomb_read.clone()),
+            TombScan::Tail(_, read) => Some(read),
+            TombScan::Whole(_, _, read) => read,
+        };
         let view = Arc::new(View {
             packs,
             searchable,
@@ -682,6 +934,7 @@ impl PackSet {
             retired,
             retired_sig,
             tombstones: tomb_sig,
+            tomb_read,
             dir,
             scanned: began,
             confirmed: confirmed && complete,
@@ -710,7 +963,7 @@ impl PackSet {
         let at = ids.binary_search(&pack.id).unwrap_err();
         ids.insert(at, pack.id.clone());
         let mut packs = current.packs.clone();
-        packs.push((Arc::new(pack), HashSet::new()));
+        packs.push((Arc::new(pack), Dead::default()));
         let superseded = self.superseded.lock().unwrap().clone();
         let searchable = order_packs(&mut packs, &hidden(&superseded, &current.retired));
         let mut slot = self.view.write().unwrap();
@@ -720,6 +973,7 @@ impl PackSet {
             searchable,
             ids,
             retired: current.retired.clone(),
+            tomb_read: current.tomb_read.clone(),
             ..*current
         }));
         Ok(())
@@ -748,6 +1002,7 @@ impl PackSet {
             searchable,
             ids: current.ids.clone(),
             retired: current.retired.clone(),
+            tomb_read: current.tomb_read.clone(),
             ..*current
         }));
     }
@@ -1159,8 +1414,8 @@ impl DecodedCache {
 /// Packed objects above `after`, minus each pack's deleted ones, merged with
 /// `loose` (which wins) in hash order, at most `limit`. A copy in several
 /// packs is listed once, with its latest modification time.
-pub(crate) fn merge_listing<'a>(
-    packs: impl IntoIterator<Item = (&'a PackIndex, &'a HashSet<Hash>)>,
+pub(crate) fn merge_listing<'a, D: DeadSet + 'a>(
+    packs: impl IntoIterator<Item = (&'a PackIndex, &'a D)>,
     loose: Vec<BlobMeta>,
     after: Option<Hash>,
     limit: usize,
