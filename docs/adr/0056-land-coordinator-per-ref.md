@@ -119,6 +119,14 @@ repository, name or shard. All scopes share the store's lease connections.
 - **Lifetime.** A server takes a ref's lease lazily, on the first land it
   receives for a ref nobody leads. It releases the lease after 30 s
   without a land.
+  *Amended 2026-12-31:* "without a land" is measured from the last land
+  routed or batch attempt started, and while the ref's queue has a leader
+  running it is 120 s instead (the longest an attempt can still move the
+  ref after it starts: the batch lifetime and the move time, plus its
+  commit). One attempt
+  longer than 30 s with no land behind it used to lose the lease mid-way.
+  A leader that hangs still gives the lease up, 120 s after its attempt
+  started.
 - **No fencing in the swap.** Imports, raw `POST /v1/refs`, `leep undo` and
   servers with coordination off all move refs without a lease. A stale
   leader's swap either loses, because the ref moved, or wins legitimately,

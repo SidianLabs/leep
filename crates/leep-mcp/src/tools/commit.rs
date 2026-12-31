@@ -217,6 +217,10 @@ pub(crate) struct Unanswered {
     first_sent: i64,
 }
 
+/// How many of the principal's sessions are read to find this agent's
+/// base: one page.
+const SESSIONS_READ: usize = 200;
+
 /// What is known of a land sent under a land id before.
 pub(super) enum Earlier {
     /// None was, or it was answered.
@@ -472,7 +476,206 @@ impl Edit {
     }
 }
 
+/// What a repository holds, for whether a ref may start without history.
+enum Repository {
+    Empty,
+    Main(ChangesetId),
+    WithoutMain,
+}
+
+/// The base the server recorded for the agent's session.
+enum SessionBase {
+    Found(ChangesetId),
+    /// No session, or one without a base.
+    None,
+    /// The server could not be asked: an older server, a refusal, or no
+    /// principal.
+    Unreadable,
+}
+
 impl Server {
+    /// Whether the repository is empty, judged as the first land on `main`
+    /// judges it: no `main` and no other ref.
+    fn repository(&self) -> Result<Repository, CliError> {
+        if let Some(head) = self.client.get_ref(super::DEFAULT_REF)?.target {
+            return Ok(Repository::Main(head));
+        }
+        Ok(if self.client.refs()?.refs.is_empty() {
+            Repository::Empty
+        } else {
+            Repository::WithoutMain
+        })
+    }
+
+    /// Where to read the files before committing again: `(id, what it
+    /// is)`, or `None` when there is no `main` to name.
+    fn head_to_name(&self, repo: &Repository) -> Option<(ChangesetId, String)> {
+        let Repository::Main(head) = *repo else {
+            return None;
+        };
+        Some(match self.session_base() {
+            SessionBase::Found(b) => (b, "the base your session recorded".into()),
+            SessionBase::None => (head, "the head of `main`".into()),
+            SessionBase::Unreadable => (
+                head,
+                "the head of `main`; your session's base could not be read, so check that \
+                 this is the version you read the files at"
+                    .into(),
+            ),
+        })
+    }
+
+    /// Refuses a commit onto `target_ref`, which does not exist, without a
+    /// base, unless the repository is empty. The base is never chosen here:
+    /// the files may have been read at another version than any this could
+    /// pick. The first land onto `main` stays free.
+    fn new_ref_without_base(
+        &self,
+        target_ref: &str,
+        create: bool,
+    ) -> Result<Result<(), ToolError>, CliError> {
+        if target_ref == super::DEFAULT_REF {
+            return Ok(Ok(()));
+        }
+        let repo = self.repository()?;
+        if matches!(repo, Repository::Empty) {
+            return Ok(Ok(()));
+        }
+        let how = match self.head_to_name(&repo) {
+            Some((base, which)) => format!(
+                "Read the files at {base} ({which}) with leep_read_file and rev \"{base}\", then \
+                 call again with base \"{base}\" and create_ref: true."
+            ),
+            None => "The repository has refs but no `main`: leep_refs lists them. Read the \
+                     files at the one you started from, then call again with its head as base \
+                     and create_ref: true."
+                .to_string(),
+        };
+        let how = format!(
+            "{how} A ref with no history can be made through MCP only in an empty repository, \
+             or as the first `main` when other refs exist."
+        );
+        // Without create_ref the name may be a typo (ADR 0036): that comes first.
+        Ok(Err(ToolError(if create {
+            format!(
+                "nothing was stored or landed: ref `{target_ref}` does not exist yet and no \
+                 `base` was given, so this commit would start a history of its own holding only \
+                 the files listed, without the rest of the repository. {how}"
+            )
+        } else {
+            format!(
+                "nothing was stored or landed: ref `{target_ref}` does not exist. Check the name \
+                 with leep_refs. To create it: {how}"
+            )
+        })))
+    }
+
+    /// Refuses to create `target_ref` with `id`, a changeset without a
+    /// parent, outside an empty repository: the ref would hold only its
+    /// files. A root an earlier version stored can reach this through
+    /// `changeset`, or through a call repeated after a refusal for review.
+    /// `root` is whether `id` has no parent, when the caller has read it.
+    /// `unsure` is an earlier land of the same call that was not answered:
+    /// it may still come, so this call says only what it did itself.
+    fn root_onto_new_ref(
+        &self,
+        id: ChangesetId,
+        target_ref: &str,
+        root: Option<bool>,
+        unsure: Option<&Unsure>,
+    ) -> Result<Result<(), ToolError>, CliError> {
+        if self.client.get_ref(target_ref)?.target.is_some() {
+            return Ok(Ok(()));
+        }
+        let root = match root {
+            Some(r) => r,
+            None => self.client.get_changeset(&id)?.changeset.parents.is_empty(),
+        };
+        if !root {
+            return Ok(Ok(()));
+        }
+        let repo = self.repository()?;
+        let free = match repo {
+            Repository::Empty => true,
+            Repository::WithoutMain => target_ref == super::DEFAULT_REF,
+            Repository::Main(_) => false,
+        };
+        if free {
+            return Ok(Ok(()));
+        }
+        let how = match self.head_to_name(&repo) {
+            Some((base, which)) => format!(
+                "Commit the change again with a base: read the files at {base} ({which}) with \
+                 leep_read_file and rev \"{base}\", then call leep_commit_and_land with base \
+                 \"{base}\", the changes and create_ref: true."
+            ),
+            None => "Commit the change again with a base: the repository has refs but no \
+                     `main`, and leep_refs lists them; read the files at the one you started \
+                     from and call leep_commit_and_land with its head as base, the changes and \
+                     create_ref: true."
+                .to_string(),
+        };
+        let done = match unsure {
+            None => "this call landed nothing".to_string(),
+            Some(u) => {
+                let sent: Vec<String> = u.sent.iter().map(|id| id.to_string()).collect();
+                let sent = match sent.is_empty() {
+                    true => "an earlier land of this request".to_string(),
+                    false => format!("the land of changeset {}", sent.join(" or ")),
+                };
+                format!(
+                    "this call landed nothing, but {sent} was sent before and its answer was \
+                     lost: {}",
+                    if u.log_read {
+                        format!(
+                            "the log of {target_ref} does not show it yet, but it MAY STILL LAND"
+                        )
+                    } else {
+                        format!(
+                            "the log of {target_ref} could not be read to see whether it \
+                             landed; it MAY HAVE LANDED, or may still"
+                        )
+                    }
+                )
+            }
+        };
+        Ok(Err(ToolError(format!(
+            "{done}. Changeset {id} has no parent, so it has no history in common with this \
+             repository, and landing it would create `{target_ref}` holding only its own \
+             files. {how}"
+        ))))
+    }
+
+    /// The base the server recorded for this agent's session.
+    fn session_base(&self) -> SessionBase {
+        let Some(key) = self.agent_session() else {
+            return SessionBase::None;
+        };
+        let principal = self.principal();
+        if principal.is_empty() {
+            return SessionBase::Unreadable;
+        }
+        // Ended ones too: a land on a non-review ref ends the session, and
+        // the base is still the version the agent read. Newest first.
+        let q = [
+            ("principal", principal),
+            ("all", "true".to_string()),
+            ("limit", SESSIONS_READ.to_string()),
+        ];
+        match self.client.sessions(&q) {
+            Ok(resp) => {
+                // Not among a full page: it may be on the next.
+                let full = resp.next.is_some() || resp.sessions.len() >= SESSIONS_READ;
+                match resp.sessions.into_iter().find(|s| s.session == key) {
+                    Some(s) => s.base.map_or(SessionBase::None, SessionBase::Found),
+                    None if full => SessionBase::Unreadable,
+                    None => SessionBase::None,
+                }
+            }
+            Err(_) => SessionBase::Unreadable,
+        }
+    }
+
     pub(super) fn commit_and_land(&self, args: Value) -> ToolResult {
         let a: Args = parse_args(args)?;
         let named_ref = non_empty(a.target_ref.as_deref());
@@ -542,6 +745,7 @@ impl Server {
                             key.changes.len(),
                             None,
                             WayOn::Commit,
+                            None,
                         );
                     }
                     return self.land_existing(
@@ -589,8 +793,16 @@ impl Server {
         let told = |e| self.told_request(e, &target_ref, request_id.as_deref());
         let parent: Option<ChangesetId> = match a.base.as_deref().filter(|b| !b.trim().is_empty()) {
             Some(b) => Some(self.resolve_rev(Some(b))?),
-            // An absent target ref is an empty repository: this becomes a root.
-            None => self.client.get_ref(&target_ref).map_err(told)?.target,
+            None => match self.client.get_ref(&target_ref).map_err(told)?.target {
+                Some(head) => Some(head),
+                // A root only in an empty repository: anywhere else it would
+                // hold the listed files alone, without the rest of the tree.
+                None => {
+                    self.new_ref_without_base(&target_ref, a.create_ref)
+                        .map_err(told)??;
+                    None
+                }
+            },
         };
         for path in inherit_kind {
             if let Some(kind) = self.existing_kind(parent, &path).map_err(told)? {
@@ -691,6 +903,7 @@ impl Server {
             files,
             Some(&key),
             WayOn::Commit,
+            Some(cs.parents.is_empty()),
         )
     }
 
@@ -698,7 +911,10 @@ impl Server {
     /// answered was checked before it landed, so once the ref's log has it,
     /// no notice since then can stop it and it is reported as it is; while
     /// the log does not, it may still come. `key` is what
-    /// [`land_and_report`](Self::land_and_report) takes as `made`.
+    /// [`land_and_report`](Self::land_and_report) takes as `made`. A land
+    /// that would create the ref is first checked for a changeset without
+    /// a parent ([`root_onto_new_ref`](Self::root_onto_new_ref)); `root`
+    /// says whether `id` is one, when the caller has read it.
     #[allow(clippy::too_many_arguments)]
     fn check_and_land(
         &self,
@@ -711,6 +927,7 @@ impl Server {
         files: usize,
         key: Option<&Changeset>,
         way: WayOn,
+        root: Option<bool>,
     ) -> ToolResult {
         let mut first = None;
         match self.earlier_land(id, target_ref, request_id) {
@@ -725,7 +942,15 @@ impl Server {
                 // Else this request landed another changeset: the land
                 // below is told so, and answers with that one.
             }
-            Earlier::Answered | Earlier::Unknown(_) => {
+            earlier @ (Earlier::Answered | Earlier::Unknown(_)) => {
+                if create && root != Some(false) {
+                    let unsure = match &earlier {
+                        Earlier::Unknown(u) => Some(u),
+                        _ => None,
+                    };
+                    self.root_onto_new_ref(id, target_ref, root, unsure)
+                        .map_err(|e| self.told(e, id, target_ref, request_id))??;
+                }
                 if let Some(stop) = self.preflight(
                     id,
                     target_ref,
@@ -1067,6 +1292,7 @@ impl Server {
             files,
             None,
             WayOn::Named,
+            Some(stored.changeset.parents.is_empty()),
         )
     }
 

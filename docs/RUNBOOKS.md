@@ -5,7 +5,8 @@ One runbook for every alert in
 (see [OPERATIONS.md](OPERATIONS.md#suggested-alerts)).
 Each alert's `runbook_url` annotation points at its section here; the anchor is
 the alert name in lower case (`#leeplandexhausted`). `scripts/check-runbooks.sh`
-fails CI when an alert has no section or a section has no alert, so the two
+fails CI when an alert has no section or a section has no alert, or when the
+[alert index](#alert-index) misses an alert or disagrees with its rule, so they
 cannot drift apart.
 
 Every runbook has the same parts:
