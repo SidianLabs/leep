@@ -219,7 +219,11 @@ re-read.
     `--allow-rewind` the mirror pushed the old tip back over it. Such a
     commit is now a fast-forward: with `--import` the Leep ref moves to its
     changeset, and otherwise the ref is `remote-ahead`. A git-primary ref
-    takes back any commit the mirror exported, as before.
+    takes back any commit the mirror exported, as before. The same rule
+    decides what `--on-divergence merge` may merge: a diverged remote tip
+    exported for another ref is merged like any other commit, where it
+    was only reported before; a diverged tip this ref held is still
+    reported and not merged.
 
 ### Observability
 - **Status.** `status.json` in the work directory is written atomically

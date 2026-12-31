@@ -1336,6 +1336,99 @@ fn merge_mode_does_not_merge_back_what_leep_moved_back_from() {
     assert_eq!(*leep.merges.lock().unwrap(), 0);
 }
 
+/// With `--on-divergence merge`, a branch someone pushed another ref's
+/// export to, diverged from this ref, is merged: this ref never held that
+/// commit, so it is no undo. A diverged tip this ref did hold is still
+/// reported and not merged, also by a mirror that restarted and knows it
+/// only from the ref log.
+#[test]
+fn merge_mode_merges_another_refs_export_but_not_a_held_tip() {
+    let f = fixture();
+    let leep = Local::new();
+    let c1 = leep.native(
+        vec![],
+        "one",
+        vec![leep.file("a", "1\n", FileKind::Regular)],
+    );
+    leep.set_ref("main", c1);
+    leep.set_ref("release", c1);
+    let cfg = || Config {
+        refs: vec![
+            RefSpec::parse("main").unwrap(),
+            RefSpec::parse("release").unwrap(),
+        ],
+        ..merge_config(&f)
+    };
+    let mut m = mirror::Mirror::open(cfg(), &leep).unwrap();
+    assert!(m.run_once());
+    let a2 = leep.native(
+        vec![c1],
+        "main two",
+        vec![leep.file("b", "2\n", FileKind::Regular)],
+    );
+    let r2 = leep.native(
+        vec![c1],
+        "release two",
+        vec![leep.file("c", "2\n", FileKind::Regular)],
+    );
+    leep.set_ref("main", a2);
+    leep.set_ref("release", r2);
+    assert!(m.run_once());
+    let main_export = remote_head(&f, "refs/heads/main").unwrap();
+
+    // Someone points the remote release at main's export.
+    clone_human(&f);
+    git(
+        &f.human,
+        &[
+            "push",
+            "-q",
+            "-f",
+            "origin",
+            &format!("{main_export}:refs/heads/release"),
+        ],
+    );
+    m.run_once();
+    m.run_once();
+    let (st, detail) = state(&m, "release");
+    assert_eq!(st, RefState::InSync, "{detail}");
+    assert_eq!(*leep.merges.lock().unwrap(), 1);
+    let merged = leep.get_ref("release").unwrap();
+    let mut parents = changeset(&leep, merged).parents;
+    parents.sort();
+    let mut want = vec![a2, r2];
+    want.sort();
+    assert_eq!(parents, want);
+    let remote_release = remote_head(&f, "refs/heads/release").unwrap();
+    assert_eq!(
+        git(&f.remote, &["merge-base", &main_export, &remote_release]),
+        main_export,
+        "the person's push is in what the remote holds"
+    );
+
+    // Undo the merge in Leep and land something else: the remote's tip is
+    // one release held, so it is reported, not merged back.
+    drop(m);
+    leep.set_ref("release", r2);
+    let r3 = leep.native(
+        vec![r2],
+        "release three",
+        vec![leep.file("d", "3\n", FileKind::Regular)],
+    );
+    leep.set_ref("release", r3);
+    let mut m = mirror::Mirror::open(cfg(), &leep).unwrap();
+    assert!(!m.run_once());
+    let (st, detail) = state(&m, "release");
+    assert_eq!(st, RefState::Diverged, "{detail}");
+    assert!(detail.contains("came from Leep"), "{detail}");
+    assert_eq!(*leep.merges.lock().unwrap(), 1);
+    assert_eq!(leep.get_ref("release"), Some(r3));
+    assert_eq!(
+        remote_head(&f, "refs/heads/release").unwrap(),
+        remote_release
+    );
+}
+
 fn land_branch(m: &mirror::Mirror, branch: &str) -> Option<mirror::LandBranchStatus> {
     m.status
         .lock()

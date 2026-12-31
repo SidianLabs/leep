@@ -8,7 +8,10 @@
   it, or one whose changeset the ref log shows it held (ADR 0046 is
   amended). Another ref's export is a fast-forward: with `--import` the
   Leep ref moves to its changeset, and otherwise the ref is
-  `remote-ahead`. A git-primary ref takes it back as before.
+  `remote-ahead`. A git-primary ref takes it back as before. With
+  `--on-divergence merge`, a diverged branch someone pushed another ref's
+  commit to is now merged, where it was only reported; a diverged tip the
+  ref held is still reported and not merged.
 - **Fixed.** An annotated tag on the remote counted as the tag object,
   not the commit it names, so a tag someone made with `git tag -a` on the
   commit Leep exports the tag to showed as diverged. The mirror now reads
