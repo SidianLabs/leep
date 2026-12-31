@@ -947,7 +947,13 @@ impl Ancestors {
 pub(crate) struct Reader {
     ahead: ReadAhead,
     /// Changesets not worth reading ahead: the walk has all it needs of them.
-    skip: Option<fn(&Repo, ChangesetId) -> bool>,
+    skip: fn(&Repo, ChangesetId) -> bool,
+}
+
+/// What a walk of parents needs of a changeset, kept once read: one let go
+/// and guessed again is not read again for it.
+fn parents_known(repo: &Repo, id: ChangesetId) -> bool {
+    repo.cached_parents(id).is_some() && repo.cached_generation(id).is_some()
 }
 
 impl Default for Reader {
@@ -955,7 +961,7 @@ impl Default for Reader {
     fn default() -> Self {
         Reader {
             ahead: ReadAhead::new(false).walking_down(),
-            skip: None,
+            skip: parents_known,
         }
     }
 }
@@ -966,7 +972,7 @@ impl Reader {
     pub(crate) fn any_order() -> Self {
         Reader {
             ahead: ReadAhead::new(false),
-            skip: None,
+            skip: parents_known,
         }
     }
 
@@ -976,23 +982,20 @@ impl Reader {
         self.ahead.release(id);
     }
 
-    /// A reader that does not read ahead changesets for which `skip` holds.
+    /// A reader that does not read ahead changesets for which `skip` holds,
+    /// for a walk that needs more of them than their parents.
     pub(crate) fn skipping(skip: fn(&Repo, ChangesetId) -> bool) -> Self {
         Reader {
-            skip: Some(skip),
+            skip,
             ..Reader::default()
         }
     }
 
     async fn ensure(&mut self, repo: &Repo, ids: &[ChangesetId], at: u64) {
-        match self.skip {
-            Some(skip) => {
-                self.ahead
-                    .ensure_skipping(repo, ids, at, MAX_BATCH, |id| skip(repo, id))
-                    .await
-            }
-            None => self.ahead.ensure(repo, ids, at, MAX_BATCH).await,
-        }
+        let skip = self.skip;
+        self.ahead
+            .ensure_skipping(repo, ids, at, MAX_BATCH, |id| skip(repo, id))
+            .await
     }
 
     /// A changeset already read ahead, without reading it.
@@ -1054,7 +1057,11 @@ impl Reader {
             .map(|&id| self.ahead.known_generation(repo, id))
             .collect();
         if cached.iter().all(Option::is_some) {
-            return Ok(cached.into_iter().flatten().collect());
+            let out: Vec<u64> = cached.into_iter().flatten().collect();
+            for (&id, &g) in ids.iter().zip(&out) {
+                self.ahead.found_generation(id, g);
+            }
+            return Ok(out);
         }
         let missing: Vec<ChangesetId> = ids
             .iter()
@@ -1066,7 +1073,10 @@ impl Reader {
         let mut out = Vec::with_capacity(ids.len());
         for (&id, g) in ids.iter().zip(cached) {
             let g = match g.or_else(|| repo.cached_generation(id)) {
-                Some(g) => g,
+                Some(g) => {
+                    self.ahead.found_generation(id, g);
+                    g
+                }
                 None => {
                     let g = self.ahead.generation(repo, id).await?;
                     repo.remember_generation(id, g);
