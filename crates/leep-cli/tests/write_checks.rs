@@ -1518,3 +1518,70 @@ fn an_abort_finishes_when_its_record_cannot_be_written() {
     );
     assert!(!dir.path().join("y.txt").exists());
 }
+
+/// A conflicted file that holds its committed content is written over
+/// without a copy kept, so a restore looks at it again just before the
+/// write: changed in between, it is left as it is, with and without
+/// `--source`.
+#[test]
+fn restore_leaves_an_uncopied_conflict_changed_before_its_write() {
+    let mock = Mock::start();
+    let base = mock.seed(None, &[("a.txt", "a\n", FileKind::Regular)], &[]);
+    mock.seed_on(
+        "other",
+        Some(base),
+        &[("a.txt", "a-other\n", FileKind::Regular)],
+        &[],
+    );
+    let (dir, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut ctx = init_wc(&mock, dir.path(), cache.path());
+    let a = dir.path().join("a.txt");
+    for source in [None, Some("other")] {
+        fs::write(&a, "a\n").unwrap();
+        // A conflict with no text merge: the file was left as committed.
+        ctx.wc.state.unresolved = vec!["a.txt".into()];
+        ctx.wc.save_state().unwrap();
+        let edit = a.clone();
+        let _hook = test_hook::set(move |path| {
+            if path == "a.txt" {
+                fs::write(&edit, "edited\n").unwrap();
+            }
+        });
+        let e = restore::run(
+            &mut ctx,
+            &RestoreArgs {
+                paths: vec!["a.txt".into()],
+                source: source.map(str::to_string),
+                force: false,
+                discard_unkept: false,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            said(&e).contains("a.txt changed since it was looked at; it was not written over"),
+            "{source:?}: {}",
+            said(&e)
+        );
+        assert_eq!(fs::read_to_string(&a).unwrap(), "edited\n", "{source:?}");
+        assert!(
+            !dir.path().join(".leep/saved").exists(),
+            "{source:?}: no copy kept"
+        );
+    }
+    // Left alone in between, the plain restore keeps no copy, discards
+    // nothing and settles the conflict.
+    fs::write(&a, "a\n").unwrap();
+    let code = restore::run(
+        &mut ctx,
+        &RestoreArgs {
+            paths: vec!["a.txt".into()],
+            source: None,
+            force: false,
+            discard_unkept: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(code, 0);
+    assert!(ctx.wc.state.unresolved.is_empty());
+    assert!(!dir.path().join(".leep/saved").exists(), "no copy kept");
+}

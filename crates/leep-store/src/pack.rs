@@ -664,9 +664,27 @@ thread_local! {
         std::cell::RefCell::new(zstd_safe::DCtx::create());
 }
 
+/// Most a decode reserves from the index's length before it has decoded
+/// anything. A longer object grows its buffer as it decodes, so a damaged
+/// or hostile index that names a huge length fails on the frame, not on
+/// memory.
+const MAX_RESERVE: usize = 64 << 20;
+
 /// Decode one frame of logical length `len`, against `base` for a delta.
 pub fn decompress(frame: &[u8], base: Option<&[u8]>, len: u64) -> Result<Vec<u8>> {
+    decompress_reserving(frame, base, len, MAX_RESERVE)
+}
+
+fn decompress_reserving(
+    frame: &[u8],
+    base: Option<&[u8]>,
+    len: u64,
+    reserve: usize,
+) -> Result<Vec<u8>> {
     let len = usize::try_from(len).map_err(|_| Error::Storage("pack entry too large".into()))?;
+    if len > reserve {
+        return decompress_growing(frame, base, len, reserve);
+    }
     let mut out = Vec::with_capacity(len);
     let n = match base {
         // As a reference prefix, which is always raw content.
@@ -686,6 +704,68 @@ pub fn decompress(frame: &[u8], base: Option<&[u8]>, len: u64) -> Result<Vec<u8>
     if n != len {
         return Err(Error::Storage(format!(
             "corrupt pack entry: decoded {n} bytes, index says {len}"
+        )));
+    }
+    Ok(out)
+}
+
+/// [`decompress`] of an object longer than `reserve`: streamed into a
+/// buffer that starts at `reserve` and grows as output comes, doubling but
+/// never past `len`. zstd's one-shot decode writes only into what is
+/// reserved. The decoder also keeps its own window, up to 128 MiB
+/// ([`MAX_DELTA_WINDOW_LOG`]).
+fn decompress_growing(
+    frame: &[u8],
+    base: Option<&[u8]>,
+    len: usize,
+    reserve: usize,
+) -> Result<Vec<u8>> {
+    let corrupt = |c| zstd_err("corrupt pack entry", c);
+    let mut dctx = zstd_safe::DCtx::create();
+    // Every frame a writer makes fits this window: deltas are refused past
+    // it, and whole objects' levels do not go beyond it.
+    dctx.set_parameter(DParameter::WindowLogMax(MAX_DELTA_WINDOW_LOG))
+        .map_err(|c| zstd_err("zstd parameter", c))?;
+    if let Some(b) = base {
+        // Raw content either way, as in `decompress`.
+        dctx.ref_prefix(b).map_err(|c| zstd_err("zstd prefix", c))?;
+    }
+    let mut out: Vec<u8> = Vec::with_capacity(reserve.max(1));
+    let mut input = zstd_safe::InBuffer::around(frame);
+    loop {
+        if out.len() == out.capacity() && out.len() < len {
+            out.reserve_exact(out.len().min(len - out.len()));
+        }
+        // Called again with a full buffer too: what is left of the frame
+        // may be its end or its checksum, which need no room.
+        let (pos, read) = (out.len(), input.pos());
+        let (left, wrote) = {
+            let mut output = zstd_safe::OutBuffer::around_pos(&mut out, pos);
+            let left = dctx
+                .decompress_stream(&mut output, &mut input)
+                .map_err(corrupt)?;
+            (left, output.pos() > pos)
+        };
+        if left == 0 {
+            break;
+        }
+        if !wrote && input.pos() == read {
+            return Err(Error::Storage(if out.len() >= len {
+                format!("corrupt pack entry: decodes past {len} bytes, which the index says")
+            } else {
+                "corrupt pack entry: frame cut short".into()
+            }));
+        }
+    }
+    if input.pos() != frame.len() {
+        return Err(Error::Storage(
+            "corrupt pack entry: bytes after the frame".into(),
+        ));
+    }
+    if out.len() != len {
+        return Err(Error::Storage(format!(
+            "corrupt pack entry: decoded {} bytes, index says {len}",
+            out.len()
         )));
     }
     Ok(out)
@@ -1098,6 +1178,76 @@ mod tests {
             decompress(&delta, Some(&base), data.len() as u64).unwrap(),
             data
         );
+    }
+
+    /// An index that names a wrong length gives an error, never a panic or
+    /// an attempt to reserve what it names.
+    #[test]
+    fn a_wrong_length_is_an_error() {
+        let whole = compress_whole(b"hello hello hello", 3).unwrap();
+        assert_eq!(decompress(&whole, None, 17).unwrap(), b"hello hello hello");
+        for len in [u64::MAX, 1 << 63, MAX_RESERVE as u64 + 1, 18, 16, 0] {
+            assert!(decompress(&whole, None, len).is_err(), "{len}");
+        }
+    }
+
+    /// Past the reserve, a frame decodes to the same bytes as it grows, and
+    /// a wrong length, a cut frame or bytes after it are errors.
+    #[test]
+    fn an_object_longer_than_the_reserve_grows_as_it_decodes() {
+        let base = b"the quick brown fox jumps over the lazy dog".repeat(40);
+        let mut data = base.clone();
+        data.extend_from_slice(b" and again");
+        let mut magic = DICT_MAGIC.to_vec();
+        magic.extend_from_slice(&base);
+        let mut magic_data = magic.clone();
+        magic_data.extend_from_slice(b"plus an edit");
+        let frames = [
+            (compress_whole(&data, 3).unwrap(), None, &data),
+            (
+                compress_delta(&base, &data, 9).unwrap().unwrap(),
+                Some(&base),
+                &data,
+            ),
+            (
+                compress_delta(&magic, &magic_data, 9).unwrap().unwrap(),
+                Some(&magic),
+                &magic_data,
+            ),
+        ];
+        // Frames with a checksum after the content, and without the content
+        // size, as zstd may write them: the buffer is full before the frame
+        // ends.
+        let flagged = |data: &[u8]| {
+            let mut cctx = zstd_safe::CCtx::create();
+            cctx.set_parameter(CParameter::ChecksumFlag(true)).unwrap();
+            cctx.set_parameter(CParameter::ContentSizeFlag(false))
+                .unwrap();
+            let mut out = Vec::with_capacity(zstd_safe::compress_bound(data.len()));
+            cctx.compress2(&mut out, data).unwrap();
+            out
+        };
+        let checked = [
+            (flagged(&data), None, &data),
+            (flagged(&magic_data), None, &magic_data),
+        ];
+        for (frame, base, want) in frames.iter().chain(&checked) {
+            let base = base.map(Vec::as_slice);
+            let n = want.len() as u64;
+            for reserve in [1, 7, 100, MAX_RESERVE] {
+                let got = decompress_reserving(frame, base, n, reserve).unwrap();
+                assert_eq!(&got, *want, "reserve {reserve}");
+                for wrong in [n - 1, n + 1, u64::MAX] {
+                    let got = decompress_reserving(frame, base, wrong, reserve);
+                    assert!(got.is_err(), "length {wrong}, reserve {reserve}");
+                }
+                let cut = &frame[..frame.len() - 1];
+                assert!(decompress_reserving(cut, base, n, reserve).is_err());
+            }
+            let mut more = frame.clone();
+            more.push(0);
+            assert!(decompress_reserving(&more, base, n, 7).is_err());
+        }
     }
 
     /// A base that starts like a zstd dictionary is still raw content.

@@ -1536,7 +1536,31 @@ pub(crate) fn lock_tombstones(dir: &Path) -> Result<File> {
 
 /// Make renames and creations in `dir` durable.
 pub(crate) fn sync_dir(dir: &Path) -> Result<()> {
+    #[cfg(test)]
+    synced::record(dir);
     leep_core::fsync::sync_dir(dir).map_err(storage_err)
+}
+
+/// Every directory [`sync_dir`] synced, for tests to check what was made
+/// durable; tests share the process, so each looks only under its own root.
+#[cfg(test)]
+pub(crate) mod synced {
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    static DIRS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+    pub(crate) fn record(dir: &Path) {
+        DIRS.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(dir.to_path_buf());
+    }
+
+    /// How often `dir` itself was synced.
+    pub(crate) fn count(dir: &Path) -> usize {
+        let dirs = DIRS.lock().unwrap_or_else(|e| e.into_inner());
+        dirs.iter().filter(|d| d.as_path() == dir).count()
+    }
 }
 
 #[cfg(test)]

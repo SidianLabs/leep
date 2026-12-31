@@ -303,7 +303,7 @@ async fn declare_list_and_end_sessions() {
         ("?state=open", "state"),
         ("?limit=0", "limit"),
         ("?all=yes", "all"),
-        ("?path=/abs", "path"),
+        ("?path=a/../b", "path"),
     ] {
         let r = api
             .call(
@@ -392,6 +392,65 @@ async fn declare_list_and_end_sessions() {
     assert_eq!(ids(api.who("?path=src").await), [b.session.id]);
     assert_eq!(ids(api.who("?path=src&all=true").await), both);
     assert_eq!(ids(api.who("?state=abandoned").await), [a.id]);
+}
+
+/// Scope, claims and `?path=` read empty and `.` components as the other
+/// path reads do. The forms that name the root keep their answer: `./` is
+/// no path filter, as an empty one is, and `.` is refused.
+#[tokio::test]
+async fn session_paths_take_the_path_forms() {
+    let api = Api::new(true);
+    let a: DeclareSessionResponse = api
+        .declare(
+            "alice",
+            serde_json::json!({
+                "session": "a-1",
+                "scope": ["src//auth", "/docs/./"],
+                "claims": ["./src/auth//token.rs"],
+            }),
+        )
+        .await
+        .ok();
+    let a = a.session;
+    assert_eq!(a.scope, ["docs", "src/auth"]);
+    assert_eq!(a.claims, ["src/auth/token.rs"]);
+    let b: DeclareSessionResponse = api
+        .declare(
+            "bob",
+            serde_json::json!({ "session": "b-1", "scope": ["web"] }),
+        )
+        .await
+        .ok();
+    let ids = |r: SessionsResponse| r.sessions.iter().map(|s| s.id).collect::<Vec<_>>();
+    for q in ["src//auth/token.rs", "/src/./auth", "./docs/x.md"] {
+        assert_eq!(ids(api.who(&format!("?path={q}")).await), [a.id], "{q}");
+    }
+    for unfiltered in ["", "./", "/"] {
+        assert_eq!(
+            ids(api.who(&format!("?path={unfiltered}")).await),
+            [b.session.id, a.id],
+            "{unfiltered:?}"
+        );
+    }
+    for refused in [".", "/./"] {
+        let r = api
+            .call(
+                Method::GET,
+                &format!("/v1/sessions?path={refused}"),
+                Some(VIEWER),
+                None,
+                vec![],
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{refused:?}");
+    }
+    let bad = api
+        .declare(
+            "alice",
+            serde_json::json!({ "session": "a-2", "scope": ["."] }),
+        )
+        .await;
+    assert_eq!(bad.status, StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]

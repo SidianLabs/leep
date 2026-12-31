@@ -215,6 +215,9 @@ pub struct Data {
     /// The lines `GET /v1/blame` answers, each from the asked changeset;
     /// `None` is one line, `hello`.
     pub blame_lines: Option<Vec<String>>,
+    /// Answer a blame of a path the changeset has no file at with 404,
+    /// worded as the server words it.
+    pub blame_checks_paths: bool,
     /// Every `POST /v1/notes` body, in order; `GET /v1/notes` lists them.
     pub notes: Vec<AddNoteRequest>,
     /// The query of every `GET /v1/notes`, in order.
@@ -400,6 +403,24 @@ pub struct Mock {
 }
 
 impl Data {
+    /// Whether `of`'s history (not `of` itself) holds `id`, walked
+    /// iteratively.
+    fn has_ancestor(&self, of: &Changeset, id: &ChangesetId) -> bool {
+        let mut todo: Vec<ChangesetId> = of.parents.clone();
+        let mut seen = HashSet::new();
+        while let Some(c) = todo.pop() {
+            if c == *id {
+                return true;
+            }
+            if seen.insert(c) {
+                if let Some(cs) = self.changesets.get(&c) {
+                    todo.extend(cs.parents.iter().copied());
+                }
+            }
+        }
+        false
+    }
+
     /// Who [`Data::principal`] and [`Data::no_tokens`] make the caller.
     pub fn caller(&self) -> Option<String> {
         if self.no_tokens {
@@ -2257,7 +2278,9 @@ fn land_in(d: &mut Data, r: LandRequest, check: Option<Option<Changeset>>) -> Re
         ));
     }
     let parent = cs.parents.first().copied();
-    let Some(head) = head.filter(|h| Some(*h) != parent) else {
+    // A head the changeset already has in its history (its parent, or
+    // further down a stack) is fast-forwarded, as the server does.
+    let Some(head) = head.filter(|h| Some(*h) != parent && !d.has_ancestor(&cs, h)) else {
         let msg = format!("landed {}", r.changeset);
         if !dry {
             d.set_ref(&r.target_ref, Some(r.changeset), "land", Some(msg));
@@ -2646,12 +2669,26 @@ async fn blame(
     State(s): State<Shared>,
     Path(id): Path<String>,
     RawQuery(raw): RawQuery,
+    Query(q): Query<HashMap<String, String>>,
 ) -> Resp<BlameResponse> {
     let mut d = s.lock().unwrap();
     record(&mut d, "blame", &raw);
     let id: ChangesetId = id
         .parse()
         .map_err(|_| err(StatusCode::BAD_REQUEST, "bad id"))?;
+    if d.blame_checks_paths {
+        let path = q.get("path").map(String::as_str).unwrap_or("");
+        let has = d
+            .files
+            .get(&id)
+            .is_some_and(|all| all.values().any(|f| f.path.as_str() == path));
+        if !has {
+            return Err(err(
+                StatusCode::NOT_FOUND,
+                &format!("not found: file {path} at {id}"),
+            ));
+        }
+    }
     let cs = d
         .changesets
         .get(&id)

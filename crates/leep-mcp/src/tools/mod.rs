@@ -504,7 +504,7 @@ pub fn definitions() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "rev": { "type": "string", "description": REV_DOC },
-                    "path": { "type": "string", "description": "File path, e.g. `src/main.rs`." }
+                    "path": { "type": "string", "description": "File path from the repository root, e.g. `src/main.rs`; `./src/main.rs` and `src//main.rs` name the same file." }
                 },
                 "required": ["path"],
                 "additionalProperties": false
@@ -545,7 +545,7 @@ pub fn definitions() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "rev": { "type": "string", "description": REV_DOC },
-                    "path": { "type": "string", "description": "File path." },
+                    "path": { "type": "string", "description": "File path from the repository root, e.g. `src/main.rs`; `./src/main.rs` and `src//main.rs` name the same file." },
                     "fresh": { "type": "boolean", "description": FRESH_DOC }
                 },
                 "required": ["path"],

@@ -184,6 +184,65 @@ fn restore_names_what_it_discards() {
     assert_eq!(json(&out)["discarded"], serde_json::json!(["a.txt"]));
 }
 
+/// A conflicted file that holds only its committed content (as a link the
+/// merge cannot mark is left) loses nothing uncommitted when a restore
+/// takes the other side: it is not called discarded, nothing is kept, and
+/// the restore says it settled the conflict.
+#[test]
+fn restoring_a_conflict_left_as_committed_discards_nothing_and_settles_it() {
+    let leep = Leep::new();
+    let mock = Mock::start();
+    let wc = setup(&leep, &mock);
+    write(wc.path(), "a.txt", "mine\n");
+    leep.ok(wc.path(), &["commit", "-m", "mine"]);
+    let out = leep.run(wc.path(), &["merge", "other"]);
+    assert_eq!(out.status.code(), Some(5), "{}", text(&out.stderr));
+    write(wc.path(), "a.txt", "mine\n");
+    let out = leep.ok(wc.path(), &["restore", "--source", "other", "a.txt"]);
+    let o = text(&out.stdout);
+    assert!(
+        !o.contains("discarded") && !o.contains("kept a copy"),
+        "{o}"
+    );
+    assert!(o.contains("restored a.txt\n"), "{o}");
+    assert!(
+        o.contains(
+            "This settles the conflict in a.txt, with the version in other; `leep resolve` is \
+             not needed for it, and the next commit records the resolution."
+        ),
+        "{o}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(wc.path().join("a.txt")).unwrap(),
+        "a-other\n"
+    );
+    let out = leep.run(wc.path(), &["resolve", "a.txt"]);
+    assert!(!out.status.success());
+}
+
+/// A conflicted file with markers holds work of the merge's: restoring it
+/// discards that, and settles the conflict with the base version.
+#[test]
+fn restoring_a_marked_conflict_discards_the_markers_and_settles_it() {
+    let leep = Leep::new();
+    let mock = Mock::start();
+    let wc = setup(&leep, &mock);
+    write(wc.path(), "a.txt", "mine\n");
+    leep.ok(wc.path(), &["commit", "-m", "mine"]);
+    assert_eq!(
+        leep.run(wc.path(), &["merge", "other"]).status.code(),
+        Some(5)
+    );
+    let out = leep.ok(wc.path(), &["--json", "restore", "a.txt"]);
+    let v = json(&out);
+    assert_eq!(v["discarded"], serde_json::json!(["a.txt"]));
+    assert_eq!(v["settled"], serde_json::json!(["a.txt"]));
+    assert_eq!(
+        std::fs::read_to_string(wc.path().join("a.txt")).unwrap(),
+        "mine\n"
+    );
+}
+
 /// `resolve --theirs` names a conflicted file edited by hand, which it
 /// replaces; not one that already holds the side taken.
 #[test]

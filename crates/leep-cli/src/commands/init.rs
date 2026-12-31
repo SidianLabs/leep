@@ -61,12 +61,17 @@ pub fn run_with(
     cache: Cache,
     json: bool,
 ) -> Result<(Ctx, i32)> {
+    // Refused before any request: a folder that has a `.leep` in any form
+    // is not made a working copy, so no server is asked about it.
+    let dir = args.dir.clone().unwrap_or_else(|| PathBuf::from("."));
+    if let Ok(root) = crate::paths::canonical(&dir) {
+        crate::state::refuse_existing(&root)?;
+    }
     let token = creds.token.clone();
     let client = Client::with_credentials(server, token.as_deref(), creds.extra.as_deref())
         .with_busy_notes(!json);
     // Ask first so an unreachable server does not leave a half-made `.leep`.
     let head = head_of(&client, &args.target_ref)?;
-    let dir = args.dir.clone().unwrap_or_else(|| PathBuf::from("."));
     let (prefixes, follow) = profile_paths(
         &client,
         &args.target_ref,
@@ -99,14 +104,46 @@ pub fn run_with(
                 );
             }
         }
-        None if json => print_json(&serde_json::json!({ "base": null }))?,
-        None => outln!(
-            "Initialized {}; ref {} does not exist yet",
-            made.ctx.wc.root.display(),
-            args.target_ref
-        ),
+        None => {
+            let unrelated = unrelated_to_main(&made.ctx.client, &args.target_ref);
+            if json {
+                let mut v = serde_json::json!({ "base": null });
+                if let Some(w) = &unrelated {
+                    v["warning"] = serde_json::json!(w);
+                }
+                print_json(&v)?;
+            } else {
+                outln!(
+                    "Initialized {}; ref {} does not exist yet",
+                    made.ctx.wc.root.display(),
+                    args.target_ref
+                );
+                if let Some(w) = unrelated {
+                    eprintln!("warning: {w}");
+                }
+            }
+        }
     }
     Ok((made.ctx, 0))
+}
+
+/// When a working copy starts on a ref that does not exist while `main`
+/// has a head: it is empty, and what is committed there shares no history
+/// with `main`, which a new branch is rarely meant to. Nothing in an empty
+/// repository, for `main` itself, or when `main` cannot be read.
+pub(crate) fn unrelated_to_main(client: &Client, target_ref: &str) -> Option<String> {
+    let main = super::clone::DEFAULT_REF;
+    if target_ref == main {
+        return None;
+    }
+    client.get_ref(main).ok()?.target?;
+    Some(format!(
+        "this working copy is empty: ref {} does not exist yet, and what is committed here \
+         will have no history in common with {main}. To start the branch from {main} \
+         instead, run here `leep switch {main}`, then `leep switch -c {}`",
+        crate::fmt::one_line(target_ref),
+        super::log_lines::shell_word(target_ref)
+    ))
 }
 
 /// The paths a new working copy checks out, and what it follows: with
