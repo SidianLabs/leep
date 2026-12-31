@@ -5,6 +5,7 @@
 
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -57,14 +58,19 @@ pub(crate) async fn read_all(files: &dyn PackFiles, name: &str) -> Result<Option
 
 /// `packs/` of a filesystem blob store.
 pub struct FsPackFiles {
+    root: PathBuf,
     dir: PathBuf,
+    /// Whether `packs/`'s entry in the root was synced by this value.
+    root_synced: AtomicBool,
 }
 
 impl FsPackFiles {
     /// `root` is the blob store's directory, as given to `FsBlobStore::new`.
     pub fn new(root: impl AsRef<Path>) -> Self {
         FsPackFiles {
+            root: root.as_ref().to_path_buf(),
             dir: root.as_ref().join(PACKS_DIR),
+            root_synced: AtomicBool::new(false),
         }
     }
 }
@@ -111,7 +117,9 @@ impl PackFiles for FsPackFiles {
     }
 
     /// A temp file in `packs/`, fsynced and renamed into place. A leftover
-    /// temp file is garbage the next repack of this store deletes.
+    /// temp file is garbage the next repack of this store deletes. The
+    /// first write also syncs the root, since it may have made `packs/`:
+    /// nothing later in a backup or restore does.
     async fn write(&self, name: &str, mut data: ByteStream) -> Result<u64> {
         tokio::fs::create_dir_all(&self.dir)
             .await
@@ -141,7 +149,13 @@ impl PackFiles for FsPackFiles {
         }
         let n = res?;
         let dir = self.dir.clone();
-        blocking(move || sync_dir(&dir)).await?;
+        let root = (!self.root_synced.load(Ordering::Acquire)).then(|| self.root.clone());
+        blocking(move || {
+            sync_dir(&dir)?;
+            root.map_or(Ok(()), |root| sync_dir(&root))
+        })
+        .await?;
+        self.root_synced.store(true, Ordering::Release);
         Ok(n)
     }
 
@@ -261,6 +275,24 @@ impl PackFiles for ObjectPackFiles {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The first write into a store without `packs/` makes the directory's
+    /// entry in the root durable before it returns; later writes do not
+    /// sync the root again.
+    #[tokio::test]
+    async fn the_first_write_syncs_the_store_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("store");
+        std::fs::create_dir(&root).unwrap();
+        let files = FsPackFiles::new(&root);
+        let body = |b: &'static [u8]| stream::iter([Ok(Bytes::from_static(b))]).boxed();
+        assert_eq!(packset::synced::count(&root), 0);
+        files.write("a.pack", body(b"the pack")).await.unwrap();
+        assert!(root.join(PACKS_DIR).join("a.pack").exists());
+        assert_eq!(packset::synced::count(&root), 1);
+        files.write("a.idx", body(b"the index")).await.unwrap();
+        assert_eq!(packset::synced::count(&root), 1);
+    }
 
     /// A copy never writes through a temp file another writer already made.
     #[tokio::test]

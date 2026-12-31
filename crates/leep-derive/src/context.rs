@@ -29,7 +29,7 @@ use leep_core::api::{
 };
 use leep_core::changeset::{EXTRA_AGENT_MODEL, EXTRA_AGENT_SESSION};
 use leep_core::coord::{
-    check_path, normalize_path, paths_overlap, Session, SessionFilter, SessionOrigin, SessionState,
+    check_path, declared_path, paths_overlap, Session, SessionFilter, SessionOrigin, SessionState,
     MAX_APPROACH_BYTES, MAX_TITLE_BYTES,
 };
 use leep_core::store::unix_now;
@@ -253,7 +253,7 @@ fn check(req: &ContextRequest) -> Result<Checked> {
     }
     let mut paths: Vec<String> = Vec::new();
     for p in &req.paths {
-        let p = normalize_path(p);
+        let p = declared_path(p);
         if p.is_empty() {
             continue;
         }

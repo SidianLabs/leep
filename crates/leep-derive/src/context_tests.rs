@@ -396,6 +396,26 @@ async fn bad_requests_are_refused() {
     assert!(matches!(err(a).await, Error::Invalid(_)));
 }
 
+/// A pack's paths read empty and `.` components as other path reads do;
+/// `.` is still refused, and `./` is still no path.
+#[tokio::test]
+async fn context_paths_take_the_path_forms() {
+    let r = repo();
+    land(&r, "ada", "m", "seed", &[("src/a.rs", "a\n")]).await;
+    let plain = r.context_pack(&ask("d", "t", &["src/a.rs"])).await.unwrap();
+    assert_eq!(paths_of(&plain), ["src/a.rs"]);
+    for p in ["src//a.rs", "/src/./a.rs", "./src/a.rs/"] {
+        let pack = r.context_pack(&ask("d", "t", &[p])).await.unwrap();
+        assert_eq!(paths_of(&pack), paths_of(&plain), "{p}");
+    }
+    assert!(matches!(
+        r.context_pack(&ask("d", "t", &["."])).await.unwrap_err(),
+        Error::InvalidPath(..)
+    ));
+    let none = r.context_pack(&ask("d", "t", &["./"])).await.unwrap();
+    assert!(none.files.is_empty());
+}
+
 /// A session's title stands for the task when the request has none.
 #[tokio::test]
 async fn the_session_title_is_the_task_when_none_is_given() {

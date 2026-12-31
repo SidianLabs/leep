@@ -1245,6 +1245,8 @@ fn job_ended(queues: &LandQueues, queue: &Mutex<RefQueue>, started: Instant, las
 /// move, a rebase) is waited out before the next starts.
 async fn lead(repo: Repo, target_ref: String, queue: Arc<Mutex<RefQueue>>) {
     use futures_util::stream::{FuturesUnordered, StreamExt};
+    // An attempt may outlast the lease's idle release with no new land.
+    let _busy = repo.land_coordinator.as_ref().map(|c| c.busy(&target_ref));
     let queues = Arc::clone(&repo.land_queues);
     let mut leading = Leading {
         queues: Arc::clone(&queues),
