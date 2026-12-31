@@ -1097,11 +1097,8 @@ impl WorkCopy {
 
     /// Find the working copy containing `start` by walking up to a `.leep`.
     pub fn discover(start: &Path) -> Result<Self> {
-        let start = crate::paths::canonical(start)?;
-        for dir in start.ancestors() {
-            if dir.join(DIR).is_dir() {
-                return Self::open(dir);
-            }
+        if let Some(root) = Self::find_root(start)? {
+            return Self::open(&root);
         }
         Err(CliError::user(
             "not a leep working copy (no .leep found here or in any parent directory)",
@@ -1110,6 +1107,16 @@ impl WorkCopy {
             "cd into a working copy, or make one: `leep init --server URL --ref main DIR` \
              (docs/QUICKSTART.md)",
         ))
+    }
+
+    /// The nearest folder at or above `start` holding `.leep`, whether or
+    /// not that working copy can be opened.
+    pub fn find_root(start: &Path) -> Result<Option<PathBuf>> {
+        let start = crate::paths::canonical(start)?;
+        Ok(start
+            .ancestors()
+            .find(|d| d.join(DIR).is_dir())
+            .map(Path::to_path_buf))
     }
 
     pub fn open(root: &Path) -> Result<Self> {

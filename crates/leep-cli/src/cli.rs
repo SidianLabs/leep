@@ -803,7 +803,8 @@ fn run_locked(
         return clone::run(args, &creds, cache, cli.json);
     }
 
-    let wc = WorkCopy::discover(&std::env::current_dir()?);
+    let cwd = std::env::current_dir()?;
+    let wc = WorkCopy::discover(&cwd);
     // In a working copy, LEEP_SERVER must name its own server unless
     // --server says otherwise (ADR 0136): a command that would write
     // refuses before it sends anything; one that reads says so once.
@@ -904,6 +905,8 @@ fn run_locked(
 
     // Server-only commands work outside a working copy when a server is
     // given. Reviews and undo write to the server but touch no local state.
+    // Only outside one: in a working copy that cannot be opened they would
+    // answer for `main` in place of its ref, and `undo` would move `main`.
     let read_only = matches!(
         cli.command,
         Command::Log(_)
@@ -922,7 +925,7 @@ fn run_locked(
             | Command::Checks(_)
             | Command::Agent(_)
     );
-    if read_only && wc.is_err() {
+    if read_only && wc.is_err() && matches!(WorkCopy::find_root(&cwd), Ok(None)) {
         let server = server_for(None)?;
         let creds = creds_for(&cli, None, &server, crate::credentials::Place::Outside);
         let client = client_for(&server, &creds)
