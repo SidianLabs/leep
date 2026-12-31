@@ -966,3 +966,33 @@ fn a_listed_folder_of_another_clone_is_not_named() {
     let v = env.json(&env.repo(), &["switch", "side"]);
     assert!(v.get("others_on_ref").is_none(), "{v}");
 }
+
+/// `-c` from a working copy on a ref other than `main` starts the branch
+/// on that ref's work; the output says it is stacked there and how to
+/// start from `main` instead. From `main`, or with `--at`, nothing.
+#[test]
+fn a_branch_made_off_another_ref_says_it_is_stacked() {
+    let env = Env::new();
+    env.init(&["--ref", "side"]);
+    let out = env.run(&env.repo(), &["workspace", "add", "-c", "review/b"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let err = text(&out.stderr);
+    assert!(
+        err.contains(
+            "note: review/b starts at this working copy's base, on side, so it is stacked on \
+             side; to start from main instead: `leep workspace remove "
+        ),
+        "{err}"
+    );
+    assert!(
+        err.contains("`leep branch -d review/b`, then `leep workspace add -c review/b --at main`"),
+        "{err}"
+    );
+    let v = env.json(&env.repo(), &["workspace", "add", "-c", "review/c"]);
+    assert_eq!(v["stacked_on"], "side", "{v}");
+    let v = env.json(
+        &env.repo(),
+        &["workspace", "add", "-c", "review/d", "--at", "main"],
+    );
+    assert!(v.get("stacked_on").is_none(), "{v}");
+}
