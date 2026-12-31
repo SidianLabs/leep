@@ -210,3 +210,88 @@ fn no_index_fails() {
     edit(t.path(), RB, "## Alert index\n", "## Alerts\n");
     fails_with(t.path(), "docs/RUNBOOKS.md has no '## Alert index' section");
 }
+
+#[test]
+fn an_alert_in_another_shape_fails_naming_its_line() {
+    for shape in [
+        "- alert: \"LeepLandExhausted\"",
+        "- {alert: LeepLandExhausted, for: 0m}",
+    ] {
+        let t = scratch();
+        let rules = fs::read_to_string(t.path().join(RULES)).unwrap();
+        let line = rules
+            .lines()
+            .position(|l| l.trim() == "- alert: LeepLandExhausted")
+            .unwrap()
+            + 1;
+        edit(
+            t.path(),
+            RULES,
+            "- alert: LeepLandExhausted\n",
+            &format!("{shape}\n"),
+        );
+        fails_with(
+            t.path(),
+            &format!(
+                "deploy/prometheus/leep-alerts.yml line {line} has an alert the check cannot read \
+                 (write it '- alert: Name'): {shape}"
+            ),
+        );
+    }
+}
+
+#[test]
+fn a_quoted_severity_passes() {
+    for quoted in ["{severity: \"ticket\"}", "{severity: 'ticket'}"] {
+        let t = scratch();
+        let rules = fs::read_to_string(t.path().join(RULES)).unwrap();
+        let s = rules.replace("{severity: ticket}", quoted);
+        fs::write(t.path().join(RULES), s).unwrap();
+        let (code, err) = run(t.path());
+        assert_eq!(code, Some(0), "{quoted}: {err}");
+    }
+}
+
+#[test]
+fn a_severity_in_a_summary_is_not_the_rules() {
+    let t = scratch();
+    let rules = fs::read_to_string(t.path().join(RULES)).unwrap();
+    let at = rules.find("- alert: LeepLandExhausted").unwrap();
+    let end = at + 1 + rules[at + 1..].find("- alert:").unwrap();
+    let block = rules[at..end]
+        .replacen("    labels: {severity: ticket}\n", "", 1)
+        .replacen(
+            "summary: \"A land",
+            "summary: \"(not severity: page) A land",
+            1,
+        )
+        + "    labels: {severity: ticket}\n";
+    fs::write(
+        t.path().join(RULES),
+        format!("{}{block}{}", &rules[..at], &rules[end..]),
+    )
+    .unwrap();
+    let (code, err) = run(t.path());
+    assert_eq!(code, Some(0), "{err}");
+}
+
+/// A PyYAML only `python3 -I` cannot see (here on PYTHONPATH; on a Mac, often
+/// in the user's site directory) must not switch the parsed check on.
+#[test]
+fn a_yaml_the_isolated_check_cannot_import_is_not_used() {
+    let t = scratch();
+    let fake = t.path().join("fake-site");
+    fs::create_dir_all(&fake).unwrap();
+    fs::write(fake.join("yaml.py"), "").unwrap();
+    let o = Command::new("bash")
+        .arg(t.path().join("scripts/check-runbooks.sh"))
+        .env("PYTHONPATH", &fake)
+        .output()
+        .unwrap();
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+}
