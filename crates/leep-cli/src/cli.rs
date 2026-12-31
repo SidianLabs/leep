@@ -805,27 +805,27 @@ fn run_locked(
 
     let cwd = std::env::current_dir()?;
     let wc = WorkCopy::discover(&cwd);
-    // The commands that also work outside a working copy go to the server
-    // only outside one. In one whose `.leep` cannot be read they would
-    // answer for `main` in place of its ref, and `undo` would move `main`,
-    // so they fail with its error before anything is sent: a read before
-    // the gate below, which would warn that it reads on; a write after it,
-    // which says why it was not sent when LEEP_SERVER is set.
-    let on_server_alone = server_only(&cli.command);
-    let refuses = server_match::refuses(&cli.command);
-    let broken = on_server_alone
-        && wc.is_err()
-        && !(crate::paths::canonical(&cwd).is_ok() && crate::wc_lock::root_of(&cwd).is_none());
-    if broken && refuses.is_none() {
-        return Err(wc.expect_err("checked above"));
+    // A command whose answer or write depends on the working copy (its
+    // ref, base or session) goes on without one only where there is none.
+    // In one that cannot be read, `main` would stand in for its ref, and
+    // `undo` would move `main`, so it fails with the working copy's error
+    // before anything is sent, ahead of the gate below, whose hint to pass
+    // --server would not help here.
+    let damaged = match &wc {
+        Err(_) if depends_on_working_copy(&cli.command) => damaged_copy_at(&cwd),
+        _ => None,
+    };
+    if damaged.is_some() {
+        return Err(damaged_error(wc.expect_err("checked above"), &cwd));
     }
     // In a working copy, LEEP_SERVER must name its own server unless
     // --server says otherwise (ADR 0136): a command that would write
     // refuses before it sends anything; one that reads says so once.
-    server_match::gate(cli.server.as_deref(), &wc, refuses)?;
-    if broken {
-        return Err(wc.expect_err("checked above"));
-    }
+    server_match::gate(
+        cli.server.as_deref(),
+        &wc,
+        server_match::refuses(&cli.command),
+    )?;
     if let (
         Command::Workspace(crate::commands::workspace::WorkspaceCmd::Add(_)),
         Some(flag),
@@ -918,7 +918,16 @@ fn run_locked(
 
     // Server-only commands work outside a working copy when a server is
     // given; in one that cannot be read they failed above.
-    if on_server_alone && wc.is_err() {
+    if server_only(&cli.command) && wc.is_err() {
+        // With no working copy there is no ref to default to.
+        if let Command::Undo(a) = &cli.command {
+            if a.refname.is_none() {
+                return Err(CliError::user(
+                    "outside a working copy, `leep undo` needs the ref to move back: \
+                     `leep undo main`, for example",
+                ));
+            }
+        }
         let server = server_for(None)?;
         let creds = creds_for(&cli, None, &server, crate::credentials::Place::Outside);
         let client = client_for(&server, &creds)
@@ -1045,6 +1054,70 @@ fn run_locked(
         Command::Tag(a) => branch::tag(&ctx, a),
         other => read_only_cmd(other, &ctx.remote()),
     }
+}
+
+/// Whether `cmd`'s answer or write depends on the working copy it runs in:
+/// its ref, base or session key. Outside one these take `main`, the
+/// server's default or no session; in one that cannot be read that would
+/// stand in silently. The server-only commands all count (they were
+/// decided as a group); of the others, those that take the ref, base or
+/// session from the working copy when no flag or `LEEP_AGENT_SESSION`
+/// gives it. `whoami`, `watch`, `session list`, `who` without
+/// `--overlaps` and notes by id do not.
+fn depends_on_working_copy(cmd: &Command) -> bool {
+    use crate::commands::note::NoteCmd;
+    use crate::commands::session::SessionCmd;
+    // A session key given some other way than the working copy.
+    let keyed = |flag: Option<&str>| session::session_key(flag, None).is_some();
+    match cmd {
+        c if server_only(c) => true,
+        Command::Session(s) => match s {
+            SessionCmd::Start(_) => true,
+            SessionCmd::Update(a) => !keyed(a.session.as_deref()),
+            SessionCmd::End(a) => a.id.is_none() && !keyed(a.session.as_deref()),
+            SessionCmd::Show(a) => a.id.is_none() && !keyed(None),
+            SessionCmd::List(_) => false,
+        },
+        Command::Who(a) => a.overlaps && !keyed(None),
+        Command::Note(n) => match n {
+            NoteCmd::Add(a) => a.at.is_none(),
+            NoteCmd::List(a) => a.target_ref.is_none(),
+            _ => false,
+        },
+        Command::Context(a) => a.target_ref.is_none(),
+        Command::Work(_) => true,
+        _ => false,
+    }
+}
+
+/// Where a working copy that did not open is: the nearest `.leep` at or
+/// above `cwd` in any form (a folder, a file, a dangling link), or `cwd`
+/// itself when it cannot be read. `None` only when there is surely none.
+fn damaged_copy_at(cwd: &std::path::Path) -> Option<std::path::PathBuf> {
+    match crate::paths::canonical(cwd) {
+        Err(_) => Some(cwd.to_path_buf()),
+        Ok(c) => c
+            .ancestors()
+            .find(|d| d.join(state::DIR).symlink_metadata().is_ok())
+            .map(std::path::Path::to_path_buf),
+    }
+}
+
+/// The error for a command refused in a working copy that cannot be read:
+/// its own error, or for a `.leep` that is no folder one that says so.
+fn damaged_error(e: CliError, cwd: &std::path::Path) -> CliError {
+    let found = damaged_copy_at(cwd).map(|d| d.join(state::DIR));
+    let e = match found {
+        Some(leep) if leep.symlink_metadata().is_ok() && !leep.is_dir() => CliError::user(format!(
+            "{} is not a folder, so this is no working copy that can be read",
+            leep.display()
+        )),
+        _ => e,
+    };
+    e.with_hint(
+        "repair or remove it; to ask the server alone, run the command from outside the \
+         working copy, with --server URL or LEEP_SERVER",
+    )
 }
 
 /// Commands that also work outside a working copy, on the server alone.

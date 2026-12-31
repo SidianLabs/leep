@@ -538,9 +538,18 @@ checkout, so, without `--server`
   others warn. The commands that also work outside a working copy (`log`,
   `show`, `cat`, `search`, `refs`, `reflog`, `undo`, the review commands
   and the like) fail there with the working copy's own error before
-  anything is sent, with or without `LEEP_SERVER`: they would otherwise
-  answer for `main` in place of its ref. Outside any working copy nothing
-  is checked.
+  anything is sent, with or without `LEEP_SERVER` or `--server`: they
+  would otherwise answer for `main` in place of its ref. So do the
+  commands that take a default from the working copy when none is given:
+  `session start`, and `session update`, `end` and `show` without an id or
+  a session key; `who --overlaps` without a session key; `note add`
+  without `--at`; `note list` and `context` without `--ref`; and
+  `work start`. `whoami`, `watch`, `session list`, `who`, and the note
+  commands that take an id go on to the server. A `.leep` that is not a
+  folder (a file, or a link to nothing) counts as a working copy that
+  cannot be read. The error says to repair or remove it, or to run the
+  command from outside the working copy to ask the server alone.
+  Outside any working copy nothing is checked.
 - `--server URL` is always meant and is not checked, except by
   `workspace add`: a workspace records its origin's server, so
   `--server` naming another server is refused before anything is made.
@@ -3198,6 +3207,8 @@ command) counts as someone else's. An agent's token and its owner's are
 two principals; two sessions with one token are one. On a server without
 tokens no move has an actor and none can be told apart, so undo goes on
 and says so; a server too old to answer `whoami` is taken the same way.
+Outside a working copy there is no ref to default to, so REF must be
+given (`leep undo main`); without it undo fails and sends nothing.
 If the ref moved after undo read its log, it changes nothing. `--to`
 reads at most 10000 entries to see whose they are, and refuses past that.
 With `--force` it reads the same; past the bound, or when the ref moved

@@ -70,19 +70,39 @@ impl Env {
         self.mock.data.lock().unwrap().requests.clear();
     }
 
-    /// `log` and `undo` in the working copy fail naming `file`, and reach
-    /// no server.
+    /// Each command that depends on the working copy fails in it naming
+    /// `file` with the hint to run it from outside, and reaches no server:
+    /// the server-only ones (`--server` given too) and those that take the
+    /// working copy's ref, base or session.
     fn refused(&self, file: &str, what: &str) {
-        for args in [&["log"][..], &["undo"][..], &["undo", "main"][..]] {
+        let url = self.mock.url.clone();
+        let commands: [&[&str]; 8] = [
+            &["log"],
+            &["undo"],
+            &["undo", "main"],
+            &["--server", &url, "log"],
+            &["note", "add", "a.txt", "-t", "x"],
+            &["context"],
+            &["session", "start", "-t", "x"],
+            &["work", "start", "-t", "x"],
+        ];
+        for args in commands {
             self.forget_requests();
             let out = self.run(&self.repo(), args);
             let err = text(&out.stderr);
             assert_eq!(out.status.code(), Some(1), "{what}, {args:?}: {err}");
-            assert!(
-                err.contains(&format!(".leep/{file}")),
-                "{what}, {args:?}: {err}"
-            );
+            assert!(err.contains(file), "{what}, {args:?}: {err}");
+            assert!(err.contains("from outside the"), "{what}, {args:?}: {err}");
             assert_eq!(self.requests(), Vec::<String>::new(), "{what}, {args:?}");
+        }
+        // Those whose answer does not depend on it still ask the server.
+        let unaffected: [&[&str]; 3] = [&["whoami"], &["who"], &["note", "list", "--ref", "main"]];
+        for args in unaffected {
+            self.forget_requests();
+            let out = self.run(&self.repo(), args);
+            let err = text(&out.stderr);
+            assert!(!err.contains("from outside the"), "{what}, {args:?}: {err}");
+            assert!(!self.requests().is_empty(), "{what}, {args:?}: {err}");
         }
     }
 }
@@ -94,9 +114,9 @@ fn a_damaged_working_copy_is_named_not_replaced_by_main() {
         let path = env.repo().join(".leep").join(file);
         let good = std::fs::read(&path).unwrap();
         std::fs::write(&path, b"{ not json").unwrap();
-        env.refused(file, "damaged");
+        env.refused(&format!(".leep/{file}"), "damaged");
         std::fs::write(&path, b"").unwrap();
-        env.refused(file, "empty");
+        env.refused(&format!(".leep/{file}"), "empty");
         std::fs::write(&path, &good).unwrap();
     }
     // Put back, it works again.
@@ -117,7 +137,7 @@ fn an_unreadable_working_copy_is_named_not_replaced_by_main() {
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
             return;
         }
-        env.refused(file, "unreadable");
+        env.refused(&format!(".leep/{file}"), "unreadable");
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
     }
 }
@@ -131,4 +151,49 @@ fn outside_a_working_copy_a_read_still_goes_to_the_server() {
     let out = env.run(&outside, &["log"]);
     assert!(out.status.success(), "{}", text(&out.stderr));
     assert!(!env.requests().is_empty());
+}
+
+/// A `.leep` that is a file or a dangling link is no working copy that can
+/// be read, not a folder with none: refused as a damaged one.
+#[test]
+fn a_leep_that_is_no_folder_counts_as_damaged() {
+    let env = Env::new();
+    let stray = env.top.path().join("stray");
+    std::fs::create_dir(&stray).unwrap();
+    std::fs::write(stray.join(".leep"), b"").unwrap();
+    for args in [&["log"][..], &["undo", "main"][..]] {
+        env.forget_requests();
+        let out = env.run(&stray, args);
+        let err = text(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {err}");
+        assert!(err.contains("is not a folder"), "{args:?}: {err}");
+        assert!(err.contains("from outside the"), "{args:?}: {err}");
+        assert_eq!(env.requests(), Vec::<String>::new(), "{args:?}");
+    }
+    #[cfg(unix)]
+    {
+        std::fs::remove_file(stray.join(".leep")).unwrap();
+        std::os::unix::fs::symlink(stray.join("gone"), stray.join(".leep")).unwrap();
+        env.forget_requests();
+        let out = env.run(&stray, &["log"]);
+        let err = text(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{err}");
+        assert!(err.contains("is not a folder"), "{err}");
+        assert_eq!(env.requests(), Vec::<String>::new());
+    }
+}
+
+/// Outside a working copy `undo` has no ref to default to: it must be
+/// named, and nothing is sent until it is.
+#[test]
+fn outside_a_working_copy_undo_needs_a_ref() {
+    let env = Env::new();
+    let outside = env.top.path().join("elsewhere");
+    std::fs::create_dir(&outside).unwrap();
+    env.forget_requests();
+    let out = env.run(&outside, &["undo"]);
+    let err = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("leep undo main"), "{err}");
+    assert_eq!(env.requests(), Vec::<String>::new());
 }
