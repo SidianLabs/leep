@@ -73,7 +73,7 @@ fn soak_smoke() {
         cmd.arg("--sqlite");
     }
     let started = std::time::Instant::now();
-    let output = cmd.output().expect("spawn leep-soak");
+    let output = cmd.output_locked().expect("spawn leep-soak");
     let report = std::fs::read_to_string(out.path().join("report.json")).unwrap_or_default();
     assert!(
         output.status.success(),

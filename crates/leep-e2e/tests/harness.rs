@@ -252,14 +252,35 @@ fn only_the_named_places_pick_a_port_with_free_port() {
 fn uses_of(text: &str, name: &str) -> Vec<(usize, String)> {
     let ident = |c: char| c.is_alphanumeric() || c == '_';
     let mut out = Vec::new();
-    let mut func = String::new();
-    for (n, line) in text.lines().enumerate() {
+    for ((n, line), func) in text.lines().enumerate().zip(functions(text)) {
         let code = code_of(line);
-        let mut rest = code;
+        let mut from = 0;
+        while let Some(at) = code[from..].find(name) {
+            let start = from + at;
+            let end = start + name.len();
+            let before = code[..start].chars().next_back();
+            let after = code[end..].chars().next();
+            if before.is_none_or(|c| !ident(c)) && after.is_none_or(|c| !ident(c)) {
+                out.push((n + 1, func));
+                break;
+            }
+            from = end;
+        }
+    }
+    out
+}
+
+/// The function each line of `text` is in ("" at the top level), as
+/// [`uses_of`] counts them.
+fn functions(text: &str) -> Vec<String> {
+    let ident = |c: char| c.is_alphanumeric() || c == '_';
+    let mut func = String::new();
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let mut rest = code_of(line);
         while let Some(at) = rest.find("fn ") {
             let before = rest[..at].chars().next_back();
-            let after = &rest[at + 3..];
-            let id: String = after
+            let id: String = rest[at + 3..]
                 .trim_start()
                 .chars()
                 .take_while(|c| ident(*c))
@@ -269,18 +290,7 @@ fn uses_of(text: &str, name: &str) -> Vec<(usize, String)> {
             }
             rest = &rest[at + 3..];
         }
-        let mut from = 0;
-        while let Some(at) = code[from..].find(name) {
-            let start = from + at;
-            let end = start + name.len();
-            let before = code[..start].chars().next_back();
-            let after = code[end..].chars().next();
-            if before.is_none_or(|c| !ident(c)) && after.is_none_or(|c| !ident(c)) {
-                out.push((n + 1, func.clone()));
-                break;
-            }
-            from = end;
-        }
+        out.push(func.clone());
     }
     out
 }
@@ -366,6 +376,13 @@ fn k<'a>(x: &'a str) { let c = '\''; let e = '\u{e9}'; let u = "http://y"; pick_
 #[cfg(unix)]
 #[test]
 fn process_state_tells_running_exited_and_gone() {
+    if let Err(e) = std::process::Command::new("ps")
+        .args(["-o", "stat=", "-p", "1"])
+        .output_locked()
+    {
+        println!("skipped: ps does not run here: {e}");
+        return;
+    }
     let mut child = std::process::Command::new("sleep")
         .arg("30")
         .spawn_locked()
@@ -384,4 +401,96 @@ fn process_state_tells_running_exited_and_gone() {
     child.wait().unwrap();
     let gone = process_state(pid);
     assert!(gone.contains("gone"), "{gone}");
+}
+
+/// Every process start in these tests goes through `StartLocked`
+/// (`common::start_lock` says why); a start that bypasses it fails here.
+#[test]
+fn every_process_start_takes_the_start_lock() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    let mut todo = vec![dir.clone()];
+    let mut found = Vec::new();
+    while let Some(d) = todo.pop() {
+        for e in std::fs::read_dir(&d).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                todo.push(p);
+                continue;
+            }
+            if p.extension().is_none_or(|x| x != "rs") {
+                continue;
+            }
+            let rel = p
+                .strip_prefix(&dir)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            let text = std::fs::read_to_string(&p).unwrap();
+            for (n, func) in unlocked_starts(&text) {
+                // The lock's own start.
+                if !(rel == "common/mod.rs" && func == "spawn_locked") {
+                    found.push(format!("tests/{rel}:{n} (in fn {func})"));
+                }
+            }
+        }
+    }
+    assert!(
+        found.is_empty(),
+        "start processes with spawn_locked, output_locked or status_locked \
+         (common::StartLocked), not spawn, output or status:\n{}",
+        found.join("\n")
+    );
+}
+
+/// The lines (1-based) of `text` with a start that bypasses the lock, each
+/// with its function: any `.spawn()` or `.output()`, and a `.status()`
+/// called on an expression (the end of a builder chain). One called on a
+/// name is not counted, so the mirror helper's `m.status()` passes, and so
+/// would a `cmd.status()`.
+fn unlocked_starts(text: &str) -> Vec<(usize, String)> {
+    // Built, so that this file does not hold the patterns it looks for.
+    let any = [concat!(".", "spawn", "()"), concat!(".", "output", "()")];
+    let chained = concat!(".", "status", "()");
+    let ident = |c: char| c.is_alphanumeric() || c == '_';
+    let mut out = Vec::new();
+    for ((n, line), func) in text.lines().enumerate().zip(functions(text)) {
+        let code = code_of(line);
+        let mut hit = any.iter().any(|p| code.contains(p));
+        let mut from = 0;
+        while let Some(at) = code[from..].find(chained) {
+            let start = from + at;
+            if code[..start].chars().next_back().is_none_or(|c| !ident(c)) {
+                hit = true;
+            }
+            from = start + chained.len();
+        }
+        if hit {
+            out.push((n + 1, func));
+        }
+    }
+    out
+}
+
+/// What the start guard catches, on stand-in text.
+#[test]
+fn the_start_guard_finds_unlocked_starts() {
+    let text = [
+        "fn a() { Command::new(\"x\").arg(\"y\")",
+        concat!("    .", "output", "().unwrap(); }"),
+        concat!("fn b() { let c = cmd.", "spawn", "(); }"),
+        concat!("fn c() { let s = Command::new(\"k\").", "status", "(); }"),
+        concat!("fn d() { let (code, _) = m.", "status", "(); }"),
+        "fn e() { cmd.spawn_locked(); cmd.output_locked(); }",
+        concat!("fn f() { // a comment naming .", "spawn", "()"),
+        "}",
+    ]
+    .join("\n");
+    assert_eq!(
+        unlocked_starts(&text),
+        vec![
+            (2, "a".to_string()),
+            (3, "b".to_string()),
+            (4, "c".to_string())
+        ]
+    );
 }

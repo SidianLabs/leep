@@ -21,8 +21,10 @@ pub fn serial() -> MutexGuard<'static, ()> {
 /// it close-on-exec, and its `posix_spawn` closes no other descriptors: a
 /// process another thread starts in between inherits the pipe's write
 /// end, and the command reading that pipe waits until the other process
-/// ends, long after its own exit. So every start in a test that starts
-/// processes from several threads goes through [`StartLocked`].
+/// ends, long after its own exit. Tests start processes from several
+/// threads, and libtest runs the tests of one file in parallel threads, so
+/// every process start in these tests goes through [`StartLocked`]; the
+/// harness test `every_process_start_takes_the_start_lock` keeps it so.
 pub fn start_lock() -> MutexGuard<'static, ()> {
     static LOCK: Mutex<()> = Mutex::new(());
     LOCK.lock().unwrap_or_else(|e| e.into_inner())
@@ -69,11 +71,17 @@ pub fn process_state(pid: u32) -> String {
     }
     let mut c = Command::new("ps");
     c.args(["-o", "stat=", "-p", &pid.to_string()]);
-    let st = match c.output_locked() {
-        Ok(o) => String::from_utf8_lossy(&o.stdout).trim().to_string(),
+    let o = match c.output_locked() {
+        Ok(o) => o,
         Err(e) => return format!("process {pid}: ps failed: {e}"),
     };
+    let st = String::from_utf8_lossy(&o.stdout).trim().to_string();
+    let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
     match st.chars().next() {
+        // `ps -p` of a missing process exits 1 too, but says nothing.
+        None if !o.status.success() && !err.is_empty() => {
+            format!("process {pid}: ps failed ({}): {err}", o.status)
+        }
         None => format!("process {pid}: gone (exited and reaped)"),
         Some('Z') => format!(
             "process {pid}: exited, not reaped yet: its output is still open, \

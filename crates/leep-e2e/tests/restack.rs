@@ -925,7 +925,7 @@ fn kill_at(w: &World, wc: &Path, args: &[&str], point: &str) {
         .env("LEEP_DEBUG_RESTACK_PAUSE", point)
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
-        .spawn()
+        .spawn_locked()
         .unwrap();
     let err = std::io::BufReader::new(child.stderr.take().unwrap());
     let mut seen = Vec::new();
@@ -1433,7 +1433,7 @@ fn abort_with(w: &World, b: &Path, meanwhile: impl FnOnce()) -> (Option<i32>, St
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
+        .spawn_locked()
         .unwrap();
     let mut err = std::io::BufReader::new(child.stderr.take().unwrap());
     let mut seen = String::new();

@@ -109,7 +109,7 @@ fn session_state(client: &Client, cwd: &Path, key: &str) -> String {
         .cmd(cwd)
         .env("LEEP_AGENT_SESSION", key)
         .args(["--json", "session", "show"])
-        .output()
+        .output_locked()
         .unwrap();
     assert_ok(&out, "leep session show");
     let v: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
@@ -152,7 +152,7 @@ fn remove_ends_only_a_session_add_made() {
             .env("LEEP_CACHE_DIR", tmp.path().join("cache"))
             .env_remove("LEEP_AGENT_SESSION")
             .args(["-c", line]);
-        let out = sh.output().unwrap();
+        let out = sh.output_locked().unwrap();
         assert_ok(&out, line);
     };
 

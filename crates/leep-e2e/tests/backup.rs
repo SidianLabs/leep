@@ -68,7 +68,7 @@ fn start(stores: &Stores, log_dir: &Path, keys: &Keys) -> Server {
 fn commit_signed(client: &Client, wc: &Path, msg: &str, key: &Path) {
     let mut cmd = client.cmd(wc);
     cmd.args(["commit", "-m", msg]).env("LEEP_SIGNING_KEY", key);
-    assert_ok(&cmd.output().unwrap(), &format!("commit {msg}"));
+    assert_ok(&cmd.output_locked().unwrap(), &format!("commit {msg}"));
 }
 
 /// A history through the real server: signed lands, a stale working copy that
@@ -184,7 +184,7 @@ impl Load {
                         .args(["--meta", &meta, "--blobs", &blobs])
                         .args(["gc", "--grace", GRACE, "--fence", FENCE, "--unsafe-fence"])
                         .env("RUST_LOG", "warn")
-                        .output()
+                        .output_locked()
                         .expect("spawn gc");
                     if !out.status.success() {
                         errors.lock().unwrap().push(stderr(&out));
@@ -581,7 +581,7 @@ fn run_drill(src: Stores, dest: Stores, work: &Path) {
                 "--rehash",
                 "--json",
             ])
-            .output()
+            .output_locked()
             .unwrap(),
         0,
         "backup-verify",
@@ -605,7 +605,7 @@ fn run_drill(src: Stores, dest: Stores, work: &Path) {
             m["name"].as_str().unwrap(),
             "--json",
         ])
-        .output()
+        .output_locked()
         .unwrap();
     let v = json_out(&out, 1, "backup-verify with a lost blob");
     let problems = v["check"]["problems"].as_array().unwrap();
