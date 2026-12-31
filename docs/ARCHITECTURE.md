@@ -568,8 +568,9 @@ not cached. The complete blame at each walk's start is cached, and a walk
 whose start has one is not started, so a repeated request goes further. The graph is replayed oldest first by generation, a version kept
 only until the versions made from it are replayed. A version that is not
 UTF-8 fails the blame when it is the blamed version, and is otherwise not
-followed, by first parent, rename or merge: the first good version above it
-owns its lines. A blame
+followed, by first parent, rename or merge: the version made from it is
+credited as if it had no such parent, and nothing below it makes the blame
+incomplete. A blame
 compares versions of at most `--blame-max-bytes` and `--blame-max-lines`:
 a blamed file past them is refused unless its blame is cached, and a
 version past them further down is not compared, its lines left with the

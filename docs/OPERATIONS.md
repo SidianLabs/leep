@@ -2354,7 +2354,12 @@ could credit lines to a merged branch's changesets that never had them. It
 needs no warming: blames are cached when asked for, so the first blame of
 each file after the upgrade computes it again, and `repair drop --kind blame`
 and `--kind blame-v2` (or `upgrade-index --drop-retired`) delete the old rows
-once no old server runs. The warmer derives the new
+once no old server runs. A server that ran a build of main from 29 December
+2026 until blame went on past versions that are not UTF-8 (ADR 0065,
+amended 2026-12-31) may hold `blame-v3` rows with the old credits for a
+merge's side or a rename's source above such a version: run
+`leep-server repair drop --kind blame-v3` once, after no older server runs;
+blames are cached again when asked for. The warmer derives the new
 index in the background after the new servers start; on a long history,
 rederive first if path queries must not wait for it:
 

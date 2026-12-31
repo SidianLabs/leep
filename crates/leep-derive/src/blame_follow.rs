@@ -778,8 +778,10 @@ impl Repo {
     /// [`CONTENT_BATCH`] (and at most [`CONTENT_BYTES`]) at a time, each
     /// window while the one before is diffed on several threads. A version
     /// that is not UTF-8 is not followed into, by first parent, rename or
-    /// merge: the first good version above it owns its lines (a merge keeps
-    /// them). Only the top's own text failing fails the blame.
+    /// merge: the version made from it is credited as if it had no such
+    /// parent (its own lines, or a good side's where a merge's side keeps
+    /// them), and counts as complete whatever lies below it. Only the top's
+    /// own text failing fails the blame.
     ///
     /// Each other parent of a merge is folded into the merge when it is
     /// replayed (ADR 0065):
@@ -970,6 +972,9 @@ impl Repo {
                     continue;
                 }
                 let Some(own) = &texts[j] else {
+                    // Nothing it is made from is followed, so a cut or a
+                    // version past the limits below it costs no line.
+                    complete[i] = true;
                     bad.insert(i, node.info.path.clone());
                     continue;
                 };
@@ -978,8 +983,9 @@ impl Repo {
                     // A version past the limits is not followed: this one's
                     // lines are its own.
                     // Nor is one that is not UTF-8, by first parent as by
-                    // rename: this one's lines are its own, as they are
-                    // wherever a blame of it starts.
+                    // rename: this one's lines are credited as if it had no
+                    // base (to a side that keeps them, else its own), the
+                    // same wherever a blame of it starts.
                     if let Some(d) = node.base.filter(|d| !large.contains(d)) {
                         if good(&bad, &held, d) {
                             let t = text(d).expect("a good version has its text");
@@ -1000,7 +1006,7 @@ impl Repo {
                     }
                 }
                 // Versions of this window are held before the next is
-                // judged, so `source` finds them.
+                // judged, so `good` finds them.
                 held.insert(i, Held::placeholder(left[i]));
             }
             // The diffs run in groups that fit what this window's texts
