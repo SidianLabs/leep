@@ -54,6 +54,7 @@ every runbook.
 | [LeepMirrorDown](#leepmirrordown) | page | a git mirror's metrics endpoint has not been scrapable for 5 minutes |
 | [LeepMirrorLagging](#leepmirrorlagging) | page | a mirrored ref has differed between Leep and git for 10 minutes while the mirror retries |
 | [LeepMirrorStuck](#leepmirrorstuck) | ticket | a mirrored ref is diverged, rewound, refused, remote-ahead or deleted in Leep for 15 minutes |
+| [LeepMirrorLandBranchFailing](#leepmirrorlandbranchfailing) | ticket | a land branch has stayed on the remote for an hour because it conflicts or was refused |
 | [LeepBackupStale](#leepbackupstale) | ticket | no backup has passed its check for 2 days (or ever) |
 | [LeepBackupCheckFailed](#leepbackupcheckfailed) | ticket | the newest backup is sealed but did not pass its check |
 | [LeepBackupSlow](#leepbackupslow) | ticket | backup duration is growing week on week |
@@ -2378,7 +2379,8 @@ has not succeeded in 3 days, by
 `leep_gc_unreachable_condemn_last_success_timestamp_seconds`: a collect
 with nothing condemned succeeds and deletes nothing. And it fires for a job
 that has run (`..._last_run_timestamp_seconds`) and never succeeded, which
-has no success line to be old. **Ticket.**
+has no success line to be old. A sweep that has never run raises
+nothing, since it is off by default. **Ticket.**
 
 **Impact.** Unreachable changesets accumulate as before the sweep existed.
 If a condemn ran and no collect finished since, the fence flag stays up
