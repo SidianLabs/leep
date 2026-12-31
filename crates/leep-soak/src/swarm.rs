@@ -826,15 +826,17 @@ async fn history_rows(pool: &sqlx::PgPool) -> Result<i64> {
     Ok(n)
 }
 
-async fn scrape(client: &Client, metrics: &[String]) -> String {
+/// Every server's metrics page, or `None` if one could not be read: a
+/// missing page counted as zeros would make a window's deltas wrong.
+async fn scrape(client: &Client, metrics: &[String]) -> Option<String> {
     let mut all = String::new();
     for m in metrics {
-        if let Ok(r) = client.get(format!("{m}/metrics")).send().await {
-            all.push_str(&r.text().await.unwrap_or_default());
-            all.push('\n');
-        }
+        let r = client.get(format!("{m}/metrics")).send().await.ok()?;
+        let r = r.error_for_status().ok()?;
+        all.push_str(&r.text().await.ok()?);
+        all.push('\n');
     }
-    all
+    Some(all)
 }
 
 fn pct(sorted: &[u64], p: f64) -> f64 {
@@ -1107,9 +1109,12 @@ struct Report {
     /// Over the whole run, setup and drain included, unlike the window's
     /// counts: an error is worth seeing whenever it happened.
     errors: BTreeMap<String, u64>,
-    cas_losses: f64,
+    /// This and the other counts from the servers' metrics are deltas from
+    /// the window's start until every agent finished; `None` when a
+    /// server's metrics page could not be read, never a count of zero.
+    cas_losses: Option<f64>,
     batch_mean: Option<f64>,
-    land_recorded: f64,
+    land_recorded: Option<f64>,
     warmer_lag_history: Option<(u64, u64)>,
     warmer_lag_log_filter: Option<(u64, u64)>,
     /// `--indexing-header`, if any.
@@ -1125,16 +1130,16 @@ struct Report {
     shed_reads: BTreeMap<String, u64>,
     /// Queries that derived an index inline in `lease` or `off` mode
     /// (`leep_query_inline_derive_total`; 0 while a lease lives).
-    inline_derives: f64,
+    inline_derives: Option<f64>,
     /// Path-history values computed, over every server, and rows added: the
     /// excess is derivation done twice.
-    history_derived: f64,
+    history_derived: Option<f64>,
     history_rows_added: Option<i64>,
     /// Land batches whose pipelined attempt was thrown away (ADR 0072).
-    pipeline_discarded: f64,
+    pipeline_discarded: Option<f64>,
     /// Reads the servers shed (`leep_read_class_shed_total`), which counts
     /// every refusal; `shed_reads` counts those agents saw.
-    read_class_shed: f64,
+    read_class_shed: Option<f64>,
     /// The most metadata connections in use at once per pool (`data`,
     /// `land`, `index`), sampled once a second from
     /// `leep_meta_pool_connections` and summed over the servers.
@@ -1274,7 +1279,7 @@ async fn main() -> Result<()> {
             let mut max: BTreeMap<String, f64> = BTreeMap::new();
             while !s.stop.load(Ordering::Relaxed) {
                 let page = scrape(&client, &s.args.metrics).await;
-                for (pool, n) in pool_in_use(&page) {
+                for (pool, n) in pool_in_use(page.as_deref().unwrap_or("")) {
                     let m = max.entry(pool).or_default();
                     *m = m.max(n);
                 }
@@ -1286,7 +1291,6 @@ async fn main() -> Result<()> {
     tokio::time::sleep(Duration::from_secs(args.duration)).await;
     s.stop.store(true, Ordering::Relaxed);
     let elapsed = started.elapsed().as_secs_f64();
-    let after = scrape(&scraper, &args.metrics).await;
     let max_pool_in_use = match pool_task {
         Some(t) => t.await?,
         None => BTreeMap::new(),
@@ -1326,6 +1330,9 @@ async fn main() -> Result<()> {
     if let Some(t) = lag_task {
         t.await?;
     }
+    // Once every agent has finished, as `landed_total` and the byte counts
+    // are: lands answered after the window are in the deltas too.
+    let after = scrape(&scraper, &args.metrics).await;
     let bytes_after = match &pool {
         Some(p) => Some((db_bytes(p).await?, logical_bytes(p).await?)),
         None => None,
@@ -1346,8 +1353,13 @@ async fn main() -> Result<()> {
             .count();
         (Some(doubles), Some(lost))
     };
-    let d = |name: &str| metric(&after, name) - metric(&before, name);
-    let batches = d("leep_land_batch_size_count");
+    // Deltas of the servers' counters; `None` when a scrape failed.
+    let pages = before.as_deref().zip(after.as_deref());
+    let d = |name: &str| pages.map(|(b, a)| metric(a, name) - metric(b, name));
+    let d_labeled = |name: &str, label: &str| {
+        pages.map(|(b, a)| metric_labeled(a, name, label) - metric_labeled(b, name, label))
+    };
+    let batches = d("leep_land_batch_size_count").unwrap_or(0.0);
     let landed_total = tally.landed.len() as u64;
     let per_land = |before: Option<i64>, after: Option<i64>| match (before, after) {
         (Some(b), Some(a)) if landed_total > 0 => Some((a - b) as f64 / landed_total as f64),
@@ -1390,7 +1402,9 @@ async fn main() -> Result<()> {
             .collect(),
         errors: tally.errors.clone(),
         cas_losses: d("leep_land_cas_losses_total"),
-        batch_mean: (batches > 0.0).then(|| d("leep_land_batch_size_sum") / batches),
+        batch_mean: d("leep_land_batch_size_sum")
+            .filter(|_| batches > 0.0)
+            .map(|sum| sum / batches),
         land_recorded: d("leep_land_recorded_total"),
         warmer_lag_history: lag_summary(&mut lh),
         warmer_lag_log_filter: lag_summary(&mut ll),
@@ -1412,30 +1426,17 @@ async fn main() -> Result<()> {
             .map(|(k, v)| (k.to_string(), *v))
             .collect(),
         inline_derives: d("leep_query_inline_derive_total"),
-        history_derived: metric_labeled(&after, "leep_derive_total", "kind=\"history-tree-v4\"")
-            - metric_labeled(&before, "leep_derive_total", "kind=\"history-tree-v4\""),
+        history_derived: d_labeled("leep_derive_total", "kind=\"history-tree-v4\""),
         history_rows_added: match (history_before, history_after) {
             (Some(b), Some(a)) => Some(a - b),
             _ => None,
         },
-        pipeline_discarded: metric_labeled(
-            &after,
-            "leep_land_pipeline_total",
-            "outcome=\"discarded\"",
-        ) - metric_labeled(
-            &before,
-            "leep_land_pipeline_total",
-            "outcome=\"discarded\"",
-        ),
+        pipeline_discarded: d_labeled("leep_land_pipeline_total", "outcome=\"discarded\""),
         read_class_shed: d("leep_read_class_shed_total"),
         max_pool_in_use,
-        statements_per_land: statements_per_land(&before, &after, None, landed_total),
-        land_pool_statements_per_land: statements_per_land(
-            &before,
-            &after,
-            Some("pool=\"land\""),
-            landed_total,
-        ),
+        statements_per_land: pages.and_then(|(b, a)| statements_per_land(b, a, None, landed_total)),
+        land_pool_statements_per_land: pages
+            .and_then(|(b, a)| statements_per_land(b, a, Some("pool=\"land\""), landed_total)),
         db_bytes_per_land: per_land(bytes_before.map(|b| b.0), bytes_after.map(|a| a.0)),
         write_bytes_per_land: per_land(bytes_before.map(|b| b.1 .0), bytes_after.map(|a| a.1 .0)),
         index_bytes_per_land: per_land(bytes_before.map(|b| b.1 .1), bytes_after.map(|a| a.1 .1)),
@@ -1465,6 +1466,7 @@ async fn main() -> Result<()> {
 fn print_report(r: &Report) {
     let opt = |v: Option<usize>| v.map_or("-".to_string(), |v| v.to_string());
     let lag = |v: Option<(u64, u64)>| v.map_or("-".to_string(), |(m, x)| format!("{m} / {x}"));
+    let count = |v: Option<f64>| v.map_or("-".to_string(), |v| v.to_string());
     println!(
         "servers {} | agents {} | think {} ms | land ids {} | {:.0} s | load {}",
         r.servers,
@@ -1486,9 +1488,9 @@ fn print_report(r: &Report) {
         r.conflicts,
         r.status_409,
         r.resends,
-        r.cas_losses,
+        count(r.cas_losses),
         r.batch_mean.map_or("-".into(), |b| format!("{b:.1}")),
-        r.land_recorded,
+        count(r.land_recorded),
         r.stalled_agents,
         r.agents,
         r.incomplete_cycles,
@@ -1518,14 +1520,14 @@ fn print_report(r: &Report) {
         r.stale_answers,
         r.shed_reads,
         r.admission_refused,
-        r.inline_derives,
-        r.history_derived,
+        count(r.inline_derives),
+        count(r.history_derived),
         r.history_rows_added.map_or("-".into(), |n| n.to_string()),
     );
     println!(
         "pipeline discarded {} | reads shed by servers {} | max pool in use {:?} | statements per land {} (land pool {})",
-        r.pipeline_discarded,
-        r.read_class_shed,
+        count(r.pipeline_discarded),
+        count(r.read_class_shed),
         r.max_pool_in_use,
         r.statements_per_land.map_or("-".into(), |v| format!("{v:.1}")),
         r.land_pool_statements_per_land.map_or("-".into(), |v| format!("{v:.1}")),
@@ -1581,6 +1583,16 @@ mod tests {
             }
         });
         (format!("http://{addr}"), seen)
+    }
+
+    /// A metrics page that cannot be read makes the scrape `None`, so the
+    /// window's deltas are unknown rather than counted from zero.
+    #[tokio::test]
+    async fn a_failed_scrape_is_none_not_an_empty_page() {
+        let client = Client::new();
+        assert_eq!(scrape(&client, &[]).await.as_deref(), Some(""));
+        let dead = vec!["http://127.0.0.1:9".to_string()];
+        assert_eq!(scrape(&client, &dead).await, None);
     }
 
     /// `--token` goes to the servers on every request and never to the

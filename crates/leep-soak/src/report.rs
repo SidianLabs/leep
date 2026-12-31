@@ -217,6 +217,24 @@ fn p99_ms(v: &mut [u32]) -> Option<f64> {
     percentile(v, 99.0).map(ms)
 }
 
+/// The land p99s the gate judges: every land request the client waited
+/// for, whatever the answer (a slow 409 or 503 is a slow land too), and
+/// `leep land` runs apart, the lands of a CLI soak, whose time includes the
+/// command's own retries. `None` where there were none.
+fn land_gates(st: &crate::shared::StatsInner) -> [(&'static str, Option<f64>); 2] {
+    let p99 = |route: &str| {
+        let mut us = st
+            .routes
+            .get(route)
+            .map_or(Vec::new(), |r| r.micros.clone());
+        p99_ms(&mut us)
+    };
+    [
+        ("land p99 (client, ms)", p99("land")),
+        ("leep land p99 (ms)", p99("cli.land")),
+    ]
+}
+
 /// Record what the whole run is judged on. `run_secs` is when the swarm
 /// stopped, which is what was measured: the report is written after the final
 /// verify, which can end an hour later.
@@ -250,6 +268,7 @@ pub fn write(i: Inputs) -> Result<bool> {
     let mut land_us: Vec<u32> = st.land_samples.iter().map(|(_, us)| *us).collect();
     let land = dist(land_us.clone());
     let land_p99 = p99_ms(&mut land_us);
+    let land_gates = land_gates(&st);
     let mut windows: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
     for (t, us) in &st.land_samples {
         windows.entry(t / 60).or_default().push(*us);
@@ -322,17 +341,16 @@ pub fn write(i: Inputs) -> Result<bool> {
     // ---- thresholds ----
     let mut thresholds = Vec::new();
     let limit_ms = args.max_land_p99.as_secs_f64() * 1000.0;
-    if let Some(p) = land_p99 {
+    for (name, p99) in land_gates {
+        let Some(p) = p99 else { continue };
         let pass = p <= limit_ms;
-        thresholds.push(
-            json!({ "name": "land p99 (client, ms)", "limit": limit_ms, "value": p, "pass": pass }),
-        );
+        thresholds.push(json!({ "name": name, "limit": limit_ms, "value": p, "pass": pass }));
         if !pass {
             push_violation(
                 sh,
                 run_secs,
                 "threshold_land_p99",
-                format!("land p99 {p} ms exceeds {limit_ms} ms"),
+                format!("{name} {p} exceeds {limit_ms} ms"),
             );
         }
     }
@@ -351,7 +369,7 @@ pub fn write(i: Inputs) -> Result<bool> {
                 );
             }
         }
-        (_, _, limit) => thresholds.push(json!({ "name": "server RSS slope (MiB/h)", "limit": limit, "value": fit.slope_mib_per_hour.map(round2), "pass": true, "note": fit.why_not.clone().or_else(|| limit.is_none().then(|| "reported, not judged".to_string())) })),
+        (_, _, limit) => thresholds.push(json!({ "name": "server RSS slope (MiB/h)", "limit": limit, "value": fit.slope_mib_per_hour.map(round2), "pass": null, "note": fit.why_not.clone().or_else(|| limit.is_none().then(|| "reported, not judged".to_string())) })),
     }
     match (ceiling.evaluated, ceiling.over_mib) {
         (true, Some(over)) => {
@@ -369,7 +387,7 @@ pub fn write(i: Inputs) -> Result<bool> {
                 );
             }
         }
-        _ => thresholds.push(json!({ "name": "server RSS over its bounds at the end (MiB)", "limit": args.max_rss_over_bounds_mib, "value": null, "pass": true, "note": ceiling.why_not })),
+        _ => thresholds.push(json!({ "name": "server RSS over its bounds at the end (MiB)", "limit": args.max_rss_over_bounds_mib, "value": null, "pass": null, "note": ceiling.why_not })),
     }
     match (held.evaluated, held.kib_per_land) {
         (true, Some(k)) => {
@@ -386,7 +404,7 @@ pub fn write(i: Inputs) -> Result<bool> {
                 );
             }
         }
-        _ => thresholds.push(json!({ "name": "server memory outside caches (KiB per land)", "limit": args.max_held_kib_per_land, "value": held.kib_per_land, "pass": true, "note": held.why_not })),
+        _ => thresholds.push(json!({ "name": "server memory outside caches (KiB per land)", "limit": args.max_held_kib_per_land, "value": held.kib_per_land, "pass": null, "note": held.why_not })),
     }
     match (held.evaluated, held.index_kib_per_land) {
         (true, Some(k)) => {
@@ -403,7 +421,7 @@ pub fn write(i: Inputs) -> Result<bool> {
                 );
             }
         }
-        _ => thresholds.push(json!({ "name": "server segment indexes (KiB per land)", "limit": args.max_index_kib_per_land, "value": held.index_kib_per_land, "pass": true, "note": held.why_not })),
+        _ => thresholds.push(json!({ "name": "server segment indexes (KiB per land)", "limit": args.max_index_kib_per_land, "value": held.index_kib_per_land, "pass": null, "note": held.why_not })),
     }
     match &held_slope {
         Ok(m) => {
@@ -420,7 +438,7 @@ pub fn write(i: Inputs) -> Result<bool> {
                 );
             }
         }
-        Err(why) => thresholds.push(json!({ "name": "server memory outside caches (MiB/h)", "limit": args.max_held_mib_h, "value": held.mib_per_hour.map(round2), "pass": true, "note": why })),
+        Err(why) => thresholds.push(json!({ "name": "server memory outside caches (MiB/h)", "limit": args.max_held_mib_h, "value": held.mib_per_hour.map(round2), "pass": null, "note": why })),
     }
     let name = "server memory outside caches and segment indexes (MiB/h)";
     match (&held_slope, held.rest_mib_per_hour) {
@@ -438,7 +456,7 @@ pub fn write(i: Inputs) -> Result<bool> {
                 );
             }
         }
-        (why, m) => thresholds.push(json!({ "name": name, "limit": args.max_held_rest_mib_h, "value": m.map(round2), "pass": true, "note": why.as_ref().err() })),
+        (why, m) => thresholds.push(json!({ "name": name, "limit": args.max_held_rest_mib_h, "value": m.map(round2), "pass": null, "note": why.as_ref().err() })),
     }
     if let Some(p) = &tr.pg {
         let pass = p.deadlocks == 0;
@@ -478,7 +496,7 @@ pub fn write(i: Inputs) -> Result<bool> {
                 );
             }
         }
-        None => thresholds.push(json!({ "name": "blob store size ratio, second half (max)", "limit": args.max_blob_store_ratio, "value": null, "pass": true, "note": "no automatic delta repack ran in the second half" })),
+        None => thresholds.push(json!({ "name": "blob store size ratio, second half (max)", "limit": args.max_blob_store_ratio, "value": null, "pass": null, "note": "no automatic delta repack ran in the second half" })),
     }
     // Derived segments (ADR 0104, 0105): passes ran under the load, sealed,
     // and in mode retire deleted rows, in every family. Counted over every
@@ -680,6 +698,13 @@ pub fn write(i: Inputs) -> Result<bool> {
     }
     if c("land_conflicts") == 0 && args.duration.as_secs() >= 60 {
         warnings.push("no land ever conflicted; the conflict paths were not exercised".into());
+    }
+    let slope_judged = fit.evaluated && fit.slope_mib_per_hour.is_some();
+    if let (Some(limit), false) = (args.max_rss_slope_mib_h, slope_judged) {
+        warnings.push(format!(
+            "--max-rss-slope-mib-h {limit} was not judged: {}",
+            fit.why_not.as_deref().unwrap_or("no reason given")
+        ));
     }
 
     let violations: Vec<Violation> = sh.violations.lock().unwrap().clone();
@@ -986,10 +1011,10 @@ pub fn write(i: Inputs) -> Result<bool> {
             t["name"].as_str().unwrap_or(""),
             t["value"],
             t["limit"],
-            if t["pass"].as_bool().unwrap_or(true) {
-                "ok"
-            } else {
-                "EXCEEDED"
+            match t["pass"].as_bool() {
+                Some(true) => "ok",
+                Some(false) => "EXCEEDED",
+                None => "not judged",
             },
             t["note"]
                 .as_str()
@@ -1157,6 +1182,35 @@ mod tests {
             .note
             .unwrap()
             .contains("answered no scrape; that is over the 90 s"));
+    }
+
+    /// The land gate takes every answer, not only 200s, and `leep land`
+    /// runs on their own row; the throughput samples stay lands only.
+    #[test]
+    fn the_land_gate_judges_every_answer_and_leep_land_runs() {
+        let stats = crate::shared::Stats::default();
+        stats.record("land", 200, 1_000, 1);
+        stats.record("land", 409, 9_000_000, 2);
+        let st = stats.0.lock().unwrap();
+        assert_eq!(st.land_samples.len(), 1, "throughput counts lands only");
+        assert_eq!(
+            super::land_gates(&st),
+            [
+                ("land p99 (client, ms)", Some(9000.0)),
+                ("leep land p99 (ms)", None)
+            ]
+        );
+        drop(st);
+        let cli = crate::shared::Stats::default();
+        cli.record("cli.land", 599, 7_000_000, 0);
+        let st = cli.0.lock().unwrap();
+        assert_eq!(
+            super::land_gates(&st),
+            [
+                ("land p99 (client, ms)", None),
+                ("leep land p99 (ms)", Some(7000.0))
+            ]
+        );
     }
 
     /// A slot per incarnation, whatever the counters: a new process whose
