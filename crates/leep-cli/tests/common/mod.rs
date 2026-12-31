@@ -215,6 +215,9 @@ pub struct Data {
     /// The lines `GET /v1/blame` answers, each from the asked changeset;
     /// `None` is one line, `hello`.
     pub blame_lines: Option<Vec<String>>,
+    /// Answer a blame of a path the changeset has no file at with 404,
+    /// worded as the server words it.
+    pub blame_checks_paths: bool,
     /// Every `POST /v1/notes` body, in order; `GET /v1/notes` lists them.
     pub notes: Vec<AddNoteRequest>,
     /// The query of every `GET /v1/notes`, in order.
@@ -2646,12 +2649,26 @@ async fn blame(
     State(s): State<Shared>,
     Path(id): Path<String>,
     RawQuery(raw): RawQuery,
+    Query(q): Query<HashMap<String, String>>,
 ) -> Resp<BlameResponse> {
     let mut d = s.lock().unwrap();
     record(&mut d, "blame", &raw);
     let id: ChangesetId = id
         .parse()
         .map_err(|_| err(StatusCode::BAD_REQUEST, "bad id"))?;
+    if d.blame_checks_paths {
+        let path = q.get("path").map(String::as_str).unwrap_or("");
+        let has = d
+            .files
+            .get(&id)
+            .is_some_and(|all| all.values().any(|f| f.path.as_str() == path));
+        if !has {
+            return Err(err(
+                StatusCode::NOT_FOUND,
+                &format!("not found: file {path} at {id}"),
+            ));
+        }
+    }
     let cs = d
         .changesets
         .get(&id)
