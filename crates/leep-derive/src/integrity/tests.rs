@@ -1901,6 +1901,8 @@ fn upgrade_opts(drop_retired: bool) -> UpgradeOptions {
     UpgradeOptions {
         jobs: 4,
         drop_retired,
+        check_replacements: drop_retired,
+        ..UpgradeOptions::default()
     }
 }
 
@@ -2027,6 +2029,63 @@ async fn upgrade_fills_rows_deleted_behind_stored_ones() {
     assert_eq!(r.derived["history-tree-v4"], 2, "{r:#?}");
     assert_eq!(rows_of(&w, "history-tree-v4").await, want);
     assert!(r.after.nothing_to_do());
+}
+
+/// Rows of a changeset no ref reaches make the new kind's total look
+/// complete while a reachable changeset has no row: the drop of the
+/// retired kind waits until that row is derived.
+#[tokio::test]
+async fn a_retired_kind_is_dropped_only_once_its_replacement_has_every_reachable_row() {
+    let w = world().await;
+    let want = rows_of(&w, "history-tree-v4").await;
+    assert!(
+        want.iter().any(|(k, _)| *k == w.copy.0),
+        "a row no ref reaches"
+    );
+    w.meta
+        .delete_derived_keys(&["history-tree-v4"], &[w.ids[1].0])
+        .await
+        .unwrap();
+    for id in &w.ids {
+        put_row(&w, "history-tree-v3", &id.0, vec![3; 40]).await;
+    }
+    let plan = plan_upgrade(&w.repo, &Quiet).await.unwrap();
+    let tree = status(&plan, "history-tree-v4");
+    assert_eq!(tree.status, IndexStatus::Complete, "the totals: {tree:#?}");
+    assert_eq!(plan.to_check_before_drop(), ["history-tree-v4"]);
+    let gaps = replacement_gaps(&w.repo, &plan).await.unwrap();
+    assert_eq!(gaps, BTreeMap::from([("history-tree-v4", 1)]));
+
+    // Not allowed to derive it (another process holds its lease): the
+    // retired kind is kept and the gap reported.
+    let untouched = snapshot(&w).await;
+    let r = run_upgrade(&w.repo, &plan, &upgrade_opts(true), &Quiet)
+        .await
+        .unwrap();
+    assert!(r.dropped.is_none() && r.derived.is_empty(), "{r:#?}");
+    assert_eq!(r.held.len(), 1);
+    assert_eq!((r.held[0].kind, r.held[0].missing), ("history-tree-v3", 1));
+    assert_eq!(
+        r.short,
+        [ShortKind {
+            kind: "history-tree-v4",
+            missing: 1,
+            reachable: 7,
+            filled: false,
+        }]
+    );
+    assert_eq!(snapshot(&w).await, untouched);
+
+    // Allowed: the row is derived, then the retired kind goes.
+    let opts = UpgradeOptions {
+        may_fill: vec!["history-tree-v4"],
+        ..upgrade_opts(true)
+    };
+    let r = run_upgrade(&w.repo, &plan, &opts, &Quiet).await.unwrap();
+    assert_eq!(r.derived.get("history-tree-v4"), Some(&1), "{r:#?}");
+    assert!(r.held.is_empty() && r.short.is_empty(), "{r:#?}");
+    assert_eq!(r.dropped.expect("dropped").rows["history-tree-v3"], 7);
+    assert_eq!(rows_of(&w, "history-tree-v4").await, want);
 }
 
 /// A run stopped part way (here by a failing write, as a kill would) leaves

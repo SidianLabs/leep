@@ -87,6 +87,8 @@ fn opts(drop_retired: bool) -> UpgradeOptions {
     UpgradeOptions {
         jobs: 4,
         drop_retired,
+        check_replacements: drop_retired,
+        ..UpgradeOptions::default()
     }
 }
 

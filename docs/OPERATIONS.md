@@ -2364,10 +2364,27 @@ leep-server upgrade-index --yes --drop-retired --old-servers-stopped   # then dr
 - Retired kinds are dropped only with `--drop-retired`, which requires
   `--old-servers-stopped`: servers of the previous version read them, so
   drop only once none is left. The drop is `repair drop`'s walk (ADR 0052),
-  after the current kinds are complete. `--drop-first` drops before deriving,
-  for a disk that cannot hold both (path queries then wait for derivation
-  until the run has caught up), and with `--vacuum` runs `VACUUM (ANALYZE)
-  derived` so Postgres reuses the freed space for the new rows.
+  after the current kinds are complete. A retired path-history kind
+  (`history-tree-v1` to `-v3`) is dropped only once `history-tree-v4` has a
+  row for every changeset reachable when the run started, looked up one by
+  one, since rows of changesets no ref reaches make a total look complete.
+  The lookup reads keys only and takes no lease, so a complete store is
+  dropped beside a running server. Only a gap needs that kind's index lease:
+  the run then takes it and fills the gap, children first. If a server holds
+  the lease, the run derives nothing beside it, keeps the retired kind,
+  names the holder and what to do (stop it, or switch it to `--indexing
+  off`, and run again), and goes on with the rest. A kind still short is
+  reported as `history-tree-v4 has no row for N of the M reachable
+  changesets` with `kept <kind>: it waits for history-tree-v4` (`short`,
+  `held` and `not_derived` in `--json`), and the run exits 1. Lands made
+  while it runs are not waited for: the servers derive those, so a busy
+  store does not keep it from finishing. The other retired kinds are caches
+  rebuilt on demand and wait for nothing. `--drop-first` drops before
+  deriving, for a disk that cannot hold both (path queries then wait for
+  derivation until the run has caught up); it looks `history-tree-v4` up
+  afterwards in the same way, fills what is missing or reports it and exits
+  1, and with `--vacuum` runs `VACUUM (ANALYZE) derived` so Postgres reuses
+  the freed space for the new rows.
 - It never runs `VACUUM FULL`, which locks the table: it prints the command
   for the backend. `--vacuum` runs the plain, non-blocking `VACUUM (ANALYZE)
   derived` on Postgres after a drop.
