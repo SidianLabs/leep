@@ -835,7 +835,10 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
 /// The temp file's bytes are synced before the rename: otherwise a crash or
 /// power loss soon after can leave the new name on an empty or partly
 /// written file, and `.leep/state.json` or `config.json` unreadable. The
-/// folder is not synced, so such a crash may still leave the old file.
+/// folder is not synced, so such a crash may still leave the old file. A
+/// file system that cannot sync (some network drives refuse it) writes
+/// without, as before ([`sync_unsupported`]); any other failure of the sync
+/// fails the write and leaves the old file.
 pub fn atomic_write_mode(path: &Path, bytes: &[u8], private: bool) -> Result<()> {
     write_replacing(path, bytes, private, true)
 }
@@ -867,7 +870,10 @@ fn write_replacing(path: &Path, bytes: &[u8], private: bool, durable: bool) -> R
         .and_then(|mut f| {
             f.write_all(bytes)?;
             if durable {
-                f.sync_all()?;
+                match f.sync_all() {
+                    Err(e) if sync_unsupported(&e) => {}
+                    other => other?,
+                }
                 #[cfg(test)]
                 writes::record(writes::Step::Synced, &tmp);
             }
@@ -884,6 +890,44 @@ fn write_replacing(path: &Path, bytes: &[u8], private: bool, durable: bool) -> R
         named(e)
     })?;
     Ok(())
+}
+
+/// Whether `path` is readable and writable by its owner alone (always so
+/// where there are no such permissions).
+fn owner_only(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::symlink_metadata(path).is_ok_and(|m| m.permissions().mode() & 0o077 == 0)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        true
+    }
+}
+
+/// Whether a failed sync means the file system cannot sync at all, so the
+/// write goes on unsynced, as it did before writes were synced. On macOS std
+/// asks for `F_FULLFSYNC` alone, which some network file systems refuse. A
+/// full disk or an I/O error is no such answer.
+fn sync_unsupported(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    if matches!(e.kind(), ErrorKind::Unsupported | ErrorKind::InvalidInput) {
+        return true;
+    }
+    #[cfg(unix)]
+    if let Some(code) = e.raw_os_error() {
+        return [
+            libc::ENOTSUP,
+            libc::EOPNOTSUPP,
+            libc::ENOSYS,
+            libc::EINVAL,
+            libc::ENOTTY,
+        ]
+        .contains(&code);
+    }
+    false
 }
 
 /// What [`write_replacing`] did to each temp file, in order, for the tests.
@@ -1223,11 +1267,16 @@ impl WorkCopy {
         let b = serde_json::to_vec_pretty(&self.config)?;
         let path = self.root.join(DIR).join("config.json");
         // A switch saves it twice, the second time unchanged: no write, and
-        // no sync, for bytes already there.
-        if fs::read(&path).is_ok_and(|on_disk| on_disk == b) {
+        // no sync, for bytes already there. Not for a link, which the write
+        // replaces, nor for a token in a file others may read, which the
+        // write makes owner-only again.
+        let private = self.config.token.is_some();
+        if crate::records::read_plain(&path, None).is_ok_and(|on_disk| on_disk == b)
+            && (!private || owner_only(&path))
+        {
             return Ok(());
         }
-        atomic_write_mode(&path, &b, self.config.token.is_some())
+        atomic_write_mode(&path, &b, private)
     }
 
     /// Save the state, first marking "racily clean" entries so the next
@@ -1397,6 +1446,71 @@ mod tests {
         atomic_write_cache(&path, b"[]").unwrap();
         assert_eq!(writes::take(), [(Step::Renamed, tmp)]);
         assert_eq!(fs::read(&path).unwrap(), b"[]");
+    }
+
+    /// "Cannot sync here" lets an unsynced write go on; a full disk or an
+    /// I/O error does not.
+    #[test]
+    fn only_a_sync_the_file_system_cannot_do_is_skipped() {
+        use std::io::{Error, ErrorKind};
+        assert!(sync_unsupported(&Error::from(ErrorKind::Unsupported)));
+        assert!(sync_unsupported(&Error::from(ErrorKind::InvalidInput)));
+        assert!(!sync_unsupported(&Error::from(ErrorKind::StorageFull)));
+        assert!(!sync_unsupported(&Error::other("i/o")));
+        #[cfg(unix)]
+        {
+            for code in [
+                libc::ENOTSUP,
+                libc::EOPNOTSUPP,
+                libc::ENOSYS,
+                libc::EINVAL,
+                libc::ENOTTY,
+            ] {
+                assert!(sync_unsupported(&Error::from_raw_os_error(code)), "{code}");
+            }
+            for code in [libc::EIO, libc::ENOSPC, libc::EDQUOT, libc::EROFS] {
+                assert!(!sync_unsupported(&Error::from_raw_os_error(code)), "{code}");
+            }
+        }
+    }
+
+    /// A config with a token in a file others may read is written again,
+    /// owner-only, though its bytes are unchanged; so is one behind a link.
+    #[cfg(unix)]
+    #[test]
+    fn an_unchanged_config_is_still_made_private_and_not_followed() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let mut wc = WorkCopy::init(
+            d.path(),
+            serde_json::from_str(r#"{"server":"http://127.0.0.1:1"}"#).unwrap(),
+        )
+        .unwrap();
+        wc.config.token = Some("t".into());
+        wc.save_config().unwrap();
+        let path = d.path().join(DIR).join("config.json");
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&path), 0o600);
+        writes::take();
+        wc.save_config().unwrap();
+        assert_eq!(writes::take(), [], "owner-only and unchanged");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        wc.save_config().unwrap();
+        assert_eq!(writes::take().len(), 2);
+        assert_eq!(mode(&path), 0o600);
+
+        // A link to a file with the same bytes is replaced by the file
+        // (without a token, so only the link decides).
+        wc.config.token = None;
+        wc.save_config().unwrap();
+        let elsewhere = d.path().join("elsewhere.json");
+        fs::rename(&path, &elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &path).unwrap();
+        wc.save_config().unwrap();
+        assert!(!fs::symlink_metadata(&path)
+            .unwrap()
+            .file_type()
+            .is_symlink());
     }
 
     /// A config saved again unchanged is not written again; a changed one
