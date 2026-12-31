@@ -1964,8 +1964,9 @@ tick could hide; rescanned at most every 100 ms). Concurrent misses share
 a scan, and the tombstones file is read only when its stamp changed. On
 Unix a view keeps the file it read open, and while the file at the path is
 that one, no smaller than what was read, a scan reads only the lines added
-since (issue 162); views share the sets of deleted hashes, adding to them
-in layers rather than copying them.
+since (issue 162). A scan that lists a pack the view does not have reads
+it whole, since lines naming that pack id may come before. Views share the
+sets of deleted hashes, adding to them in layers rather than copying them.
 `BlobStore::get_exact`, which tree reads and a changeset's content checks
 use after a miss, scans once more before answering "absent"; existence
 checks before an upload trust the stamps. An index (ADR 0038) keeps

@@ -100,12 +100,21 @@ async fn reading_on_holds_what_a_whole_read_holds() {
         let readers = [PackSet::new(root, 1 << 20), PackSet::new(root, 1 << 20)];
         let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
         let mut packs_made = 3;
+        // Packs whose index is set aside: unlisted, as if deleted, until it
+        // is put back, as if the same pack were published again. Lines
+        // naming them meanwhile come before readers list them again.
+        let mut hidden: Vec<String> = Vec::new();
+        let idx = |id: &str| dir.join(format!("{id}.idx"));
+        let aside = |id: &str| dir.join(format!("{id}.idx-aside"));
         for step in 0..80 {
             let ids = published_ids(&dir).unwrap();
             let line = |rng: &mut Rng| {
-                // Now and then a pack that does not exist (deleted).
+                // Now and then a pack that does not exist (deleted), or one
+                // set aside.
                 let id = if rng.chance(10) {
                     "f".repeat(64)
+                } else if !hidden.is_empty() && rng.chance(30) {
+                    hidden[rng.below(hidden.len() as u64) as usize].clone()
                 } else {
                     ids[rng.below(ids.len() as u64) as usize].clone()
                 };
@@ -199,6 +208,17 @@ async fn reading_on_holds_what_a_whole_read_holds() {
                     store.put_many(items).await.unwrap();
                     packs_made += 1;
                     "new pack"
+                }
+                90..=94 if ids.len() > 1 => {
+                    let id = ids[rng.below(ids.len() as u64) as usize].clone();
+                    std::fs::rename(idx(&id), aside(&id)).unwrap();
+                    hidden.push(id);
+                    "pack set aside"
+                }
+                95..=99 if !hidden.is_empty() => {
+                    let id = hidden.swap_remove(rng.below(hidden.len() as u64) as usize);
+                    std::fs::rename(aside(&id), idx(&id)).unwrap();
+                    "pack published again"
                 }
                 _ => "nothing",
             };

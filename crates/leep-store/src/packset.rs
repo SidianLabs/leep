@@ -353,8 +353,10 @@ impl Dead {
         let len = self.len + top.len();
         let mut layers = self.layers.clone();
         while layers.last().is_some_and(|l| top.len() * 2 >= l.len()) {
+            // Shared with the views that hold `self`, so copied.
             let below = layers.pop().unwrap();
-            let mut merged = Arc::try_unwrap(below).unwrap_or_else(|l| (*l).clone());
+            let mut merged = HashSet::with_capacity(below.len() + top.len());
+            merged.extend(below.iter().copied());
             merged.extend(top);
             top = merged;
         }
@@ -411,7 +413,9 @@ impl DeadSet for Dead {
 /// file can take its inode while a view holds it: a file at the path with
 /// this device and inode is this file, which writers change in place only
 /// by appending whole lines and by cutting a torn last line off (after the
-/// last newline). Every other change renames a new file into place. Kept
+/// last newline). Every other change renames a new file into place, or
+/// removes the file when no line is left (`rewrite_tombstones`,
+/// `drop_tombstones`). Kept
 /// only on Unix: elsewhere the standard library gives no file identity, and
 /// on Windows an open file can block the rename that replaces it.
 #[derive(Clone, Debug)]
@@ -420,7 +424,8 @@ pub(crate) struct TombRead {
     file: Arc<File>,
     dev: u64,
     ino: u64,
-    /// Where the last complete line read ends: the next read starts here.
+    /// Where the last complete line read ends. The next read starts one
+    /// byte before, at that line's newline, to check it is still there.
     parsed: u64,
 }
 
@@ -820,41 +825,54 @@ impl PackSet {
         // Tombstones before the directory: a repack deletes replaced indexes
         // before it drops their tombstones, so this order never pairs an old
         // pack with a tombstone file that has forgotten it. The file is read
-        // only when its stamp changed: tombstones are only appended, or
-        // rewritten into a new file, and one naming a pack this scan lists
-        // for the first time was written after that pack was published, so
-        // after the stamp the current view recorded, and after the end of
-        // the file it read. So when the file is the one the current view
-        // read, with lines added, only those lines are read (issue 162).
+        // only when its stamp changed: tombstones are only appended (after a
+        // torn last line is cut off), rewritten into a new file, or removed
+        // with the file when none is left. When it is the file the current view
+        // read, with lines added, only those lines are read (issue 162):
+        // the packs the view has hold every line before them. A pack the
+        // current view does not have may be named by lines anywhere in the
+        // file (a pack id deleted and published again), so a scan that
+        // lists one and did not read the file whole reads it whole and
+        // lists the directory again: once per pack published, at most.
         let tomb_path = self.dir.join(TOMBSTONES);
-        let tomb_sig = file_sig(&tomb_path)?;
-        let mut tomb_scan = match &current {
-            Some(v) if v.complete && v.tombstones == tomb_sig => TombScan::Same,
-            Some(v) if v.complete => {
-                let tail = match &v.tomb_read {
-                    Some(prev) => read_tombstone_tail(prev, tomb_sig, &self.tomb_bytes)?,
-                    None => None,
-                };
-                match tail {
-                    Some((t, read)) => TombScan::Tail(t, read),
-                    None => {
-                        let (t, sig, read) = read_tombstones(&tomb_path, &self.tomb_bytes)?;
-                        TombScan::Whole(t, sig, read)
+        let mut whole = false;
+        let (mut tomb_scan, tomb_sig, now, dir, ids) = loop {
+            let tomb_sig = file_sig(&tomb_path)?;
+            let read_whole = || -> Result<TombScan> {
+                let (t, sig, read) = read_tombstones(&tomb_path, &self.tomb_bytes)?;
+                Ok(TombScan::Whole(t, sig, read))
+            };
+            let tomb_scan = match &current {
+                _ if whole => read_whole()?,
+                Some(v) if v.complete && v.tombstones == tomb_sig => TombScan::Same,
+                Some(v) if v.complete => {
+                    let tail = match &v.tomb_read {
+                        Some(prev) => read_tombstone_tail(prev, tomb_sig, &self.tomb_bytes)?,
+                        None => None,
+                    };
+                    match tail {
+                        Some((t, read)) => TombScan::Tail(t, read),
+                        None => read_whole()?,
                     }
                 }
+                _ => read_whole()?,
+            };
+            let tomb_sig = match &tomb_scan {
+                TombScan::Whole(_, sig, _) => *sig,
+                _ => tomb_sig,
+            };
+            let now = SystemTime::now();
+            let dir = dir_sig(&self.dir)?;
+            let ids = published_ids(&self.dir)?;
+            let new_pack = !matches!(tomb_scan, TombScan::Whole(..))
+                && current
+                    .as_ref()
+                    .is_some_and(|v| ids.iter().any(|id| v.ids.binary_search(id).is_err()));
+            if !new_pack {
+                break (tomb_scan, tomb_sig, now, dir, ids);
             }
-            _ => {
-                let (t, sig, read) = read_tombstones(&tomb_path, &self.tomb_bytes)?;
-                TombScan::Whole(t, sig, read)
-            }
+            whole = true;
         };
-        let tomb_sig = match &tomb_scan {
-            TombScan::Whole(_, sig, _) => *sig,
-            _ => tomb_sig,
-        };
-        let now = SystemTime::now();
-        let dir = dir_sig(&self.dir)?;
-        let ids = published_ids(&self.dir)?;
         self.scans.fetch_add(1, Ordering::Relaxed);
         reason.record();
         let confirmed = stamp_confirmed(dir, now);
@@ -948,8 +966,10 @@ impl PackSet {
     }
 
     /// Add a pack this process just published to the view, without
-    /// scanning `packs/`: its writer reads its objects next. Tombstones
-    /// cannot name a pack no view has listed, so it has none yet.
+    /// scanning `packs/`: its writer reads its objects next. It has no
+    /// tombstones here: lines naming it are written once a view lists it,
+    /// unless an earlier pack of the same id left some, which the next scan
+    /// whose stamp changed reads, since this view keeps no file to read on.
     pub fn insert_published(&self, pack: Pack) -> Result<()> {
         let _one = self.refreshing.lock().unwrap();
         let Some(current) = self.view.read().unwrap().clone() else {
@@ -973,7 +993,9 @@ impl PackSet {
             searchable,
             ids,
             retired: current.retired.clone(),
-            tomb_read: current.tomb_read.clone(),
+            // A pack id published before may still be named by lines the
+            // view read: the next changed stamp reads the file whole.
+            tomb_read: None,
             ..*current
         }));
         Ok(())
