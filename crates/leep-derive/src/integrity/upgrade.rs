@@ -10,13 +10,16 @@
 //! through `repair drop`'s walk. Rows are stored after their parents', so the
 //! rows of a kind are closed under ancestry and deriving from each ref's head
 //! finds everything missing; only a store whose rows were deleted part way
-//! (an interrupted `repair drop` of a current kind) needs the slower check of
-//! every reachable changeset, and the counts say when. Decisions that rest
-//! on a count use an exact one: whether a kind has rows at all (always
-//! exact), whether a kind whose heads all have rows is short (an estimate
-//! below the reachable changesets is counted before calling it partial),
-//! and, after deriving, whether the slow check is needed. Estimates only
-//! size the work and label the output. A kind whose rows were deleted part
+//! (an interrupted `repair drop` of a current kind) needs the slower fill
+//! of every reachable changeset. Decisions that rest on a count use an
+//! exact one: whether a kind has rows at all (always exact), whether a
+//! kind whose heads all have rows is short (an estimate below the
+//! reachable changesets is counted before calling it partial), and, after
+//! deriving, how many reachable changesets still lack a row, which decides
+//! the slower fill and whether a retired kind may be dropped. That last
+//! one looks up each reachable changeset: rows of changesets no ref
+//! reaches make a total look complete when it is not. Estimates only size
+//! the work and label the output. A kind whose rows were deleted part
 //! way while its statistics still show them looks complete until an
 //! `ANALYZE`; [`PlanOptions::exact_counts`] counts everything.
 
@@ -32,6 +35,7 @@ use super::problems::{Damage, Progress};
 use super::repair::{drop_kinds, human_secs, DropReport};
 use super::rows::{derive_kind, PAGE};
 use super::walk::{plan, Unreadable};
+use crate::derived::{DerivedKind, HistoryTree};
 use crate::Repo;
 
 /// Rows read per kind to estimate the size of its values.
@@ -122,6 +126,19 @@ impl UpgradePlan {
         self.retired.iter().map(|k| k.kind).collect()
     }
 
+    /// The current kinds a drop of the retired ones waits for: a run that
+    /// drops checks them, and fills them where reachable changesets lack a
+    /// row, so it derives them too.
+    pub fn to_check_before_drop(&self) -> Vec<&'static str> {
+        let mut kinds: Vec<&'static str> = self
+            .retired
+            .iter()
+            .filter_map(|k| replaced_by(k.kind))
+            .collect();
+        kinds.dedup();
+        kinds
+    }
+
     pub fn nothing_to_do(&self) -> bool {
         self.to_derive().is_empty() && self.retired.is_empty()
     }
@@ -143,11 +160,25 @@ pub struct UpgradeOptions {
     pub drop_retired: bool,
 }
 
+/// A retired kind kept because its replacement was not complete.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct HeldKind {
+    pub kind: &'static str,
+    pub replacement: &'static str,
+    /// Changesets reachable when the run started without a row of
+    /// `replacement`.
+    pub missing: u64,
+    pub reachable: u64,
+}
+
 #[derive(Debug, Serialize)]
 pub struct UpgradeReport {
     /// Rows derived per kind.
     pub derived: BTreeMap<String, u64>,
     pub dropped: Option<DropReport>,
+    /// Retired kinds not dropped because their replacement still lacks
+    /// rows; the run did not finish.
+    pub held: Vec<HeldKind>,
     /// The counts once it finished.
     pub after: UpgradePlan,
     pub elapsed_secs: f64,
@@ -175,6 +206,78 @@ fn current_kinds() -> impl Iterator<Item = &'static KindInfo> {
     kinds::kinds()
         .iter()
         .filter(|k| k.class == KindClass::PerChangeset && k.rederive == Rederive::Yes)
+}
+
+/// The current kind `upgrade-index` derives in a retired kind's place, if
+/// any: the retired rows go only once it has a row for every reachable
+/// changeset, or path queries would find neither. The other retired kinds
+/// (blame and trigram rows) are caches their replacements build on demand,
+/// so their drop waits for nothing.
+fn replaced_by(retired: &str) -> Option<&'static str> {
+    retired
+        .starts_with("history-tree-v")
+        .then_some(HistoryTree::NAME)
+}
+
+/// The retired kinds that may go, and those kept because `left` (reachable
+/// changesets without a row, per current kind checked) says their
+/// replacement is not complete.
+fn split_drop(
+    to_drop: &[&'static str],
+    left: &BTreeMap<&'static str, u64>,
+    reachable: u64,
+) -> (Vec<&'static str>, Vec<HeldKind>) {
+    let mut go = Vec::new();
+    let mut held = Vec::new();
+    for &kind in to_drop {
+        match replaced_by(kind).map(|new| (new, left.get(new).copied().unwrap_or(0))) {
+            Some((replacement, missing)) if missing > 0 => held.push(HeldKind {
+                kind,
+                replacement,
+                missing,
+                reachable,
+            }),
+            _ => go.push(kind),
+        }
+    }
+    (go, held)
+}
+
+/// How many of `ids` have no `kind` row: exact, and not thrown off by rows
+/// of changesets no ref reaches, as a comparison of totals would be.
+async fn rows_missing(meta: &dyn MetaStore, kind: &str, ids: &[ChangesetId]) -> Result<u64> {
+    let mut missing = 0u64;
+    for chunk in ids.chunks(PAGE) {
+        let keys: Vec<Hash> = chunk.iter().map(|id| id.0).collect();
+        let have = meta.get_derived_many(kind, &keys).await?;
+        missing += have.iter().filter(|v| v.is_none()).count() as u64;
+    }
+    Ok(missing)
+}
+
+/// Derive `kind` wherever a changeset reachable when the plan was made
+/// lacks it, children first so one derivation fills a whole gap. Returns
+/// the rows derived and how many such changesets still lack one. Lands
+/// made since the plan are not waited for: the servers derive those.
+async fn fill_gaps(
+    repo: &Repo,
+    kind: &'static str,
+    plan: &UpgradePlan,
+    progress: &dyn Progress,
+) -> Result<(u64, u64)> {
+    let meta = repo.meta().clone();
+    let missing = rows_missing(&*meta, kind, &plan.order).await?;
+    if missing == 0 {
+        return Ok((0, 0));
+    }
+    progress.info(&format!(
+        "upgrade-index: {kind} has no row for {missing} of the {} reachable changesets; \
+         checking each of them",
+        plan.reachable
+    ));
+    let children_first: Vec<ChangesetId> = plan.order.iter().rev().copied().collect();
+    let n = fill(repo, kind, &children_first, missing, progress).await?;
+    Ok((n, rows_missing(&*meta, kind, &plan.order).await?))
 }
 
 fn companions(info: &KindInfo) -> &'static [&'static str] {
@@ -360,6 +463,8 @@ pub async fn run_upgrade(
     let to_drop = plan.to_drop();
     let derive_repo = repo.clone().with_derive_jobs(opts.jobs);
     let mut derived = BTreeMap::new();
+    // Reachable changesets still without a row, per kind checked.
+    let mut left: BTreeMap<&'static str, u64> = BTreeMap::new();
     for k in plan
         .current
         .iter()
@@ -372,25 +477,39 @@ pub async fn run_upgrade(
             opts.jobs
         ));
         let mut n = fill(&derive_repo, k.kind, &plan.heads, k.missing, progress).await?;
-        let rows = meta.count_derived(k.kind).await?;
-        if rows < plan.reachable {
-            // Rows behind stored ones are gone: a delete stopped part way.
-            // Children first, so one derivation fills a whole gap.
-            let short = plan.reachable - rows;
-            progress.info(&format!(
-                "upgrade-index: {} has {short} fewer rows than reachable changesets; \
-                 checking each of the {} reachable changesets",
-                k.kind, plan.reachable
-            ));
-            let children_first: Vec<ChangesetId> = plan.order.iter().rev().copied().collect();
-            n += fill(&derive_repo, k.kind, &children_first, short, progress).await?;
-        }
+        // Rows behind stored ones can be gone (a delete stopped part way),
+        // which deriving from the heads does not reach.
+        let (more, still) = fill_gaps(&derive_repo, k.kind, plan, progress).await?;
+        n += more;
+        left.insert(k.kind, still);
         derived.insert(k.kind.to_string(), n);
     }
-    let dropped = if opts.drop_retired && !to_drop.is_empty() {
-        Some(drop_kinds(repo, &to_drop, false, progress).await?)
+    let (go, held) = if opts.drop_retired {
+        // A kind counted complete can still lack rows: rows of changesets
+        // no ref reaches make up the totals.
+        for new in plan.to_check_before_drop() {
+            if !left.contains_key(new) {
+                let (n, still) = fill_gaps(&derive_repo, new, plan, progress).await?;
+                if n > 0 {
+                    *derived.entry(new.to_string()).or_default() += n;
+                }
+                left.insert(new, still);
+            }
+        }
+        split_drop(&to_drop, &left, plan.reachable)
     } else {
+        (Vec::new(), Vec::new())
+    };
+    for h in &held {
+        progress.info(&format!(
+            "upgrade-index: keeping {}: {} has no row for {} of the {} reachable changesets",
+            h.kind, h.replacement, h.missing, h.reachable
+        ));
+    }
+    let dropped = if go.is_empty() {
         None
+    } else {
+        Some(drop_kinds(repo, &go, false, progress).await?)
     };
     let mut after = UpgradePlan {
         refs: plan.refs,
@@ -407,6 +526,7 @@ pub async fn run_upgrade(
     Ok(UpgradeReport {
         derived,
         dropped,
+        held,
         after,
         elapsed_secs: started.elapsed().as_secs_f64(),
     })
@@ -495,5 +615,39 @@ mod tests {
             progress_line("generation", 0, 5, Duration::from_secs(10)),
             "upgrade-index: generation: 0 of about 5 rows derived (0/s)"
         );
+    }
+
+    /// A retired path-history kind waits for history-tree-v4 to have a row
+    /// for every reachable changeset; the others wait for nothing.
+    #[test]
+    fn a_retired_kind_is_kept_while_its_replacement_lacks_rows() {
+        let kinds = ["blame-v2", "history-tree-v1", "history-tree-v3"];
+        let short = BTreeMap::from([("history-tree-v4", 3)]);
+        let (go, held) = split_drop(&kinds, &short, 10);
+        assert_eq!(go, ["blame-v2"]);
+        let kept = |kind| HeldKind {
+            kind,
+            replacement: "history-tree-v4",
+            missing: 3,
+            reachable: 10,
+        };
+        assert_eq!(held, [kept("history-tree-v1"), kept("history-tree-v3")]);
+        let done = BTreeMap::from([("history-tree-v4", 0)]);
+        assert_eq!(split_drop(&kinds, &done, 10), (kinds.to_vec(), vec![]));
+    }
+
+    /// Every retired kind a replacement is named for is one this version
+    /// derives, so a run can fill it.
+    #[test]
+    fn replacements_are_current_kinds() {
+        let current: Vec<_> = current_kinds().map(|k| k.name).collect();
+        let mut named = 0;
+        for k in kinds::retired() {
+            if let Some(new) = replaced_by(k.name) {
+                assert!(current.contains(&new), "{} -> {new}", k.name);
+                named += 1;
+            }
+        }
+        assert!(named >= 3, "the retired history-tree kinds");
     }
 }

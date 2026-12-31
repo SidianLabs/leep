@@ -24,7 +24,7 @@ pub use repair::{
     drop_kinds, drop_kinds_holding, rederive, DropReport, RederiveOptions, RederiveReport, Scope,
 };
 pub use upgrade::{
-    plan_upgrade, plan_upgrade_with, run_upgrade, CurrentKind, IndexStatus, PlanOptions,
+    plan_upgrade, plan_upgrade_with, run_upgrade, CurrentKind, HeldKind, IndexStatus, PlanOptions,
     RetiredKind, UpgradeOptions, UpgradePlan, UpgradeReport,
 };
 pub use verify::{

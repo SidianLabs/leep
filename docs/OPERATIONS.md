@@ -2364,7 +2364,17 @@ leep-server upgrade-index --yes --drop-retired --old-servers-stopped   # then dr
 - Retired kinds are dropped only with `--drop-retired`, which requires
   `--old-servers-stopped`: servers of the previous version read them, so
   drop only once none is left. The drop is `repair drop`'s walk (ADR 0052),
-  after the current kinds are complete. `--drop-first` drops before deriving,
+  after the current kinds are complete. A retired path-history kind
+  (`history-tree-v1` to `-v3`) is dropped only once `history-tree-v4` has a
+  row for every changeset reachable when the run started, looked up one by
+  one, since rows of changesets no ref reaches make a total look complete;
+  the run fills any gap it finds, children first, and holds that kind's
+  index lease to do so. If one is still short, the retired kind is kept,
+  the run prints `kept <kind>: history-tree-v4 has no row for N of the M
+  reachable changesets` (and `held` in `--json`), and it exits 1. Lands
+  made while it runs are not waited for: the servers derive those, so a
+  busy store does not keep it from finishing. The other retired kinds are
+  caches rebuilt on demand and wait for nothing. `--drop-first` drops before deriving,
   for a disk that cannot hold both (path queries then wait for derivation
   until the run has caught up), and with `--vacuum` runs `VACUUM (ANALYZE)
   derived` so Postgres reuses the freed space for the new rows.

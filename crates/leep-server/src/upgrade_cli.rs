@@ -485,6 +485,16 @@ fn print_report(
     if vacuumed {
         outln!("  ran VACUUM (ANALYZE) derived");
     }
+    for h in &r.held {
+        outln!(
+            "kept {}: {} has no row for {} of the {} reachable changesets; run again, \
+             and `leep-server verify` if it stays so",
+            h.kind,
+            h.replacement,
+            h.missing,
+            h.reachable
+        );
+    }
     let left = r.after.to_derive();
     if !left.is_empty() {
         outln!(
@@ -492,7 +502,7 @@ fn print_report(
             left.join(" ")
         );
     }
-    if !r.after.retired.is_empty() {
+    if !r.after.retired.is_empty() && r.held.is_empty() {
         outln!(
             "retired rows remain: {}; once no older server runs against this store, run \
              `leep-server upgrade-index --yes --drop-retired --old-servers-stopped`",
@@ -610,13 +620,17 @@ async fn inner(meta: &str, blobs: &str, args: UpgradeIndexArgs) -> anyhow::Resul
     }
     // The indexes it derives are what their lease holders derive (ADR
     // 0058): hold those leases while it runs.
-    let lease =
-        crate::repair::fence_indexes(&repo, &plan.to_derive(), &args.fence, "upgrade-index")
-            .await?;
+    // A drop after deriving first checks, and may fill, the kinds it waits
+    // for.
+    let mut fenced = plan.to_derive();
+    if args.drop_retired && !args.drop_first {
+        fenced.extend(plan.to_check_before_drop());
+    }
+    let lease = crate::repair::fence_indexes(&repo, &fenced, &args.fence, "upgrade-index").await?;
     let result = run_plan(meta, &repo, &plan, &args, jobs, lease.as_ref()).await;
     crate::repair::release_fence(lease, "upgrade-index").await;
     let (dropped_first, vacuumed, report) = result?;
-    let code = if report.after.to_derive().is_empty() {
+    let code = if report.after.to_derive().is_empty() && report.held.is_empty() {
         EXIT_DONE
     } else {
         EXIT_WORK

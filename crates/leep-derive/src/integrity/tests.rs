@@ -2029,6 +2029,37 @@ async fn upgrade_fills_rows_deleted_behind_stored_ones() {
     assert!(r.after.nothing_to_do());
 }
 
+/// Rows of a changeset no ref reaches make the new kind's total look
+/// complete while a reachable changeset has no row: the drop of the
+/// retired kind waits until that row is derived.
+#[tokio::test]
+async fn a_retired_kind_is_dropped_only_once_its_replacement_has_every_reachable_row() {
+    let w = world().await;
+    let want = rows_of(&w, "history-tree-v4").await;
+    assert!(
+        want.iter().any(|(k, _)| *k == w.copy.0),
+        "a row no ref reaches"
+    );
+    w.meta
+        .delete_derived_keys(&["history-tree-v4"], &[w.ids[1].0])
+        .await
+        .unwrap();
+    for id in &w.ids {
+        put_row(&w, "history-tree-v3", &id.0, vec![3; 40]).await;
+    }
+    let plan = plan_upgrade(&w.repo, &Quiet).await.unwrap();
+    let tree = status(&plan, "history-tree-v4");
+    assert_eq!(tree.status, IndexStatus::Complete, "the totals: {tree:#?}");
+    assert_eq!(plan.to_check_before_drop(), ["history-tree-v4"]);
+    let r = run_upgrade(&w.repo, &plan, &upgrade_opts(true), &Quiet)
+        .await
+        .unwrap();
+    assert_eq!(r.derived.get("history-tree-v4"), Some(&1), "{r:#?}");
+    assert!(r.held.is_empty(), "{r:#?}");
+    assert_eq!(r.dropped.expect("dropped").rows["history-tree-v3"], 7);
+    assert_eq!(rows_of(&w, "history-tree-v4").await, want);
+}
+
 /// A run stopped part way (here by a failing write, as a kill would) leaves
 /// rows the next run builds on, and that run ends with every row a
 /// derivation from scratch stores.
