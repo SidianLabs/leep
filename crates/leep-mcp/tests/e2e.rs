@@ -2051,10 +2051,11 @@ fn resolve_and_land_sends_only_the_conflicting_files() {
     assert_eq!(show["agent"]["request_id"], "req-20");
     assert_eq!(show["agent"]["prompt"], "rename");
 
-    // Resolved and landed: forgotten here. A retry of the request from any
-    // process is answered from the record.
-    let again = call(&s, "leep_resolve_and_land", new_args);
-    assert_eq!(again["isError"], true);
+    // Resolved and landed: a repeat here is told where it landed. A retry
+    // of the request from any process is answered from the record.
+    let again = data(&call(&s, "leep_resolve_and_land", new_args));
+    assert_eq!(again["status"], "already_landed", "{again}");
+    assert_eq!(again["landed"], show["id"], "{again}");
     // (Within the same second the rebuilt changeset is the same one, so
     // `from_record` is not asserted.)
     let retry = data(&commit(&Server::new(config(&url)), old_args));

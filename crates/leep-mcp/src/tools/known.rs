@@ -26,10 +26,17 @@ use crate::Server;
 /// here: a land of it is not refused, and its answer says it replaced a file
 /// this client had not read.
 pub(crate) const MAX_KNOWN: usize = 4096;
-/// Versions remembered per path of each kind: a look at an old revision
-/// for comparison does not push out the one read at the head, and a
-/// changeset stopped before landing and landed later is still matched.
-const KEPT: usize = 4;
+/// Versions read remembered per path: reads of the path at other
+/// revisions, on other refs say, do not soon push out the one read at the
+/// head, after which another client's change there would be replaced with
+/// only `replaced_unread` to say so.
+const READ_KEPT: usize = 16;
+/// Versions landed remembered per path: a changeset stopped before landing
+/// and landed later is still matched.
+const LANDED_KEPT: usize = 4;
+/// The most paths `made` holds over all its changesets: the oldest
+/// changeset is dropped first.
+pub(crate) const MADE_PATHS: usize = 65_536;
 
 /// One version of a file: where this process saw it, and its content
 /// (`None`: no file there).
@@ -59,10 +66,10 @@ pub(crate) struct Known {
 }
 
 impl Known {
-    fn add(list: &mut Vec<(Version, u64)>, v: Version) {
+    fn add(list: &mut Vec<(Version, u64)>, v: Version, kept: usize) {
         list.retain(|x| x.0 != v);
         list.push((v, SEEN.fetch_add(1, Ordering::Relaxed)));
-        if list.len() > KEPT {
+        if list.len() > kept {
             list.remove(0);
         }
     }
@@ -142,15 +149,28 @@ impl Server {
     pub(super) fn served_path(&self, path: &RepoPath, at: ChangesetId, content: Option<Hash>) {
         let mut known = self.known.lock().unwrap();
         let mut k = known.get(path.as_str()).cloned().unwrap_or_default();
-        Known::add(&mut k.read, Version { at, content });
+        Known::add(&mut k.read, Version { at, content }, READ_KEPT);
         known.insert(path.as_str().to_string(), k);
     }
 
     /// This process made changeset `id` giving its paths `changes`. They
     /// count once an answer says it landed ([`Server::after_land`]): one
     /// stopped, refused or lost before it did leaves the ref as it was.
+    ///
+    /// Bounded by changesets and by paths ([`MADE_PATHS`]). A changeset
+    /// dropped before its answer came, or one with more paths than the bound,
+    /// lands unrecorded: its files are then as ones this client never read,
+    /// so a later land of them without `base` is not refused, and its answer
+    /// lists them in `replaced_unread`.
     pub(super) fn made(&self, id: ChangesetId, changes: &BTreeMap<RepoPath, FileChange>) {
-        self.made.lock().unwrap().insert(id, Gives::of(changes));
+        if changes.len() > MADE_PATHS {
+            return;
+        }
+        let mut made = self.made.lock().unwrap();
+        made.insert(id, Gives::of(changes));
+        while made.values().map(|g| g.0.len()).sum::<usize>() > MADE_PATHS {
+            made.pop_oldest();
+        }
     }
 
     /// `out`, the answer of a land tool: when it says that a changeset this
@@ -180,7 +200,7 @@ impl Server {
             let mut known = self.known.lock().unwrap();
             for (path, &content) in &gives.0 {
                 let mut k = known.get(path.as_str()).cloned().unwrap_or_default();
-                Known::add(&mut k.landed, Version { at, content });
+                Known::add(&mut k.landed, Version { at, content }, LANDED_KEPT);
                 known.insert(path.as_str().to_string(), k);
             }
         }
@@ -466,32 +486,22 @@ mod tests {
 
     #[test]
     fn each_kind_keeps_its_newest_versions() {
+        let v = |n| Version {
+            at: id(n),
+            content: None,
+        };
         let mut k = Known::default();
-        for n in 0..6 {
-            Known::add(
-                &mut k.read,
-                Version {
-                    at: id(n),
-                    content: None,
-                },
-            );
+        for n in 0..20 {
+            Known::add(&mut k.read, v(n), READ_KEPT);
         }
-        Known::add(
-            &mut k.landed,
-            Version {
-                at: id(9),
-                content: None,
-            },
-        );
-        Known::add(
-            &mut k.read,
-            Version {
-                at: id(8),
-                content: None,
-            },
-        );
+        for n in 30..36 {
+            Known::add(&mut k.landed, v(n), LANDED_KEPT);
+        }
+        Known::add(&mut k.read, v(40), READ_KEPT);
         let ats: Vec<ChangesetId> = k.versions().iter().map(|v| v.0.at).collect();
-        assert_eq!(ats, [id(8), id(9), id(5), id(4), id(3)]);
+        let mut want = vec![id(40), id(35), id(34), id(33), id(32)];
+        want.extend((5..20).rev().map(id));
+        assert_eq!(ats, want);
     }
 
     #[test]

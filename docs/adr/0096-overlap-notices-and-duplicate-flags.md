@@ -614,3 +614,23 @@ by which a land's review-ref notices leave out a ref of its own stack
 one line after the notices naming the refs, with no advice; `leep-mcp` adds the ref to the notice's line and `stacked` to its
 fenced row. No stored format changes.
 
+### A notice forced past stops a session's land once (2026-12-31)
+
+A trial of scripted clients that worked only through `leep-mcp` found
+every land on a contested file stopped, round after round, for the notices
+already forced past. The clients learned to always send `force`, which
+defeats the check.
+
+- `leep-mcp` remembers, per agent session, the notices a land was forced
+  past (those that would have stopped it, and those of the stop it lands).
+  Such a notice no longer stops a land of that session: the land goes on,
+  and its answer lists the notices it passed over in one line and in
+  `passed_over`, with what the server vouches for only (level, session,
+  principal, changeset); the paths stay in the fenced rows.
+- A notice is the same one when all its fields but the title (and the
+  similarity the title gives) are the same. Another file, another session,
+  another changeset or another count is a new notice, and stops.
+- The memory is the MCP process's, 512 notices, the oldest forgotten
+  first; after a restart each stops once more. The server's notices and
+  `Leep-Notice-Stops: all` are unchanged, and a submit the server stopped
+  is landed by the tool when all its stopping notices were forced past.

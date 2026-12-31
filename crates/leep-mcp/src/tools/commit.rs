@@ -1416,10 +1416,28 @@ impl Server {
         lander: Lander,
         only: Option<&BTreeSet<RepoPath>>,
     ) -> Result<Option<ToolOutput>, ToolError> {
+        let earlier = self.stopped.lock().unwrap().find(id, target_ref).cloned();
+        let changed = |content: &Changeset| -> Vec<String> {
+            (content.changes.keys())
+                .filter(|p| only.is_none_or(|o| o.contains(*p)))
+                .map(|p| p.to_string())
+                .collect()
+        };
+        // Forced past: what would have stopped it stops no later land of
+        // this session.
         if force {
+            let (content, mut past) = match (made, earlier) {
+                (_, Some(s)) => (s.content, s.notices),
+                (Some(cs), None) => (timeless(cs), Vec::new()),
+                (None, None) => return Ok(None),
+            };
+            let changed = changed(&content);
+            past.extend(
+                (self.client.pending_notices().into_iter()).filter(|n| n.stops_land(&changed)),
+            );
+            self.forced_past(&past);
             return Ok(None);
         }
-        let earlier = self.stopped.lock().unwrap().find(id, target_ref).cloned();
         // A changeset stopped before is stopped again until `force`, also
         // when a call reuses it after a refusal for review (`made` given):
         // its notices were said then, and none of them is fresh now.
@@ -1431,19 +1449,29 @@ impl Server {
             (Some(cs), None) => (timeless(cs), Vec::new(), false),
             (None, None) => return Ok(None),
         };
-        let changed: Vec<String> = content
-            .changes
-            .keys()
-            .filter(|p| only.is_none_or(|o| o.contains(*p)))
-            .map(|p| p.to_string())
-            .collect();
+        let changed = changed(&content);
         let mut fresh: Vec<Notice> = Vec::new();
+        let mut was: Vec<Notice> = Vec::new();
         for n in self.client.pending_notices() {
-            if n.stops_land(&changed) && !fresh.contains(&n) {
+            if !n.stops_land(&changed) || fresh.contains(&n) || was.contains(&n) {
+                continue;
+            }
+            if self.was_forced_past(&n) {
+                was.push(n);
+            } else {
                 fresh.push(n);
             }
         }
+        // Stopped before for notices all forced past since (on another
+        // land): as if none stopped it.
+        let again = again && stops.iter().any(|n| !self.was_forced_past(n));
         if fresh.is_empty() && !again {
+            was.extend(stops);
+            if !was.is_empty() {
+                // Said in one line after the answer.
+                self.client.forget_notices(|n| was.contains(n));
+                self.passed_over(was);
+            }
             return Ok(None);
         }
         let unsure = match self.earlier_land_or_logged(id, target_ref, request_id) {

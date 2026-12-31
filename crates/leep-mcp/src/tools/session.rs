@@ -28,7 +28,9 @@ pub const UNTRUSTED_NOTE: &str = "The fenced block below holds what other agents
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StartArgs {
-    title: String,
+    /// Absent keeps the declared title; a new session needs one.
+    #[serde(default)]
+    title: Option<String>,
     #[serde(default)]
     approach: Option<String>,
     #[serde(default)]
@@ -382,6 +384,10 @@ impl Server {
 
     pub(super) fn session_start(&self, args: Value) -> ToolResult {
         let a: StartArgs = parse_args(args)?;
+        let title = non_empty(a.title);
+        if title.is_none() {
+            self.untitled_ok()?;
+        }
         let key = match self.agent_session() {
             Some(k) => k,
             None => {
@@ -398,7 +404,7 @@ impl Server {
         // ended it, say) keeps the rest.
         let mut req = DeclareSessionRequest {
             session: key.clone(),
-            title: Some(a.title),
+            title,
             approach: non_empty(a.approach),
             task_key: non_empty(a.task_key),
             target_ref: non_empty(a.target_ref),
@@ -469,6 +475,42 @@ impl Server {
             is_error: false,
             items: Vec::new(),
         })
+    }
+
+    /// A declare without `title` keeps the declared one: refused unless this
+    /// agent's session is declared already, since a new session needs a
+    /// title.
+    fn untitled_ok(&self) -> Result<(), ToolError> {
+        let need = |why: &str| {
+            ToolError(format!(
+                "title is required to start a session, and {why}: give title (what you are \
+                 doing, one line). Once a session is declared, a call without title keeps it."
+            ))
+        };
+        let Some(key) = self.agent_session() else {
+            return Err(need("this agent has no session yet"));
+        };
+        let principal = self.principal();
+        // Ended ones too: declaring again after a land keeps the title.
+        let q = [
+            ("principal", principal),
+            ("all", "true".to_string()),
+            ("limit", "200".to_string()),
+        ];
+        let found = self
+            .client
+            .sessions(&q)
+            .map_err(sessions_off)?
+            .sessions
+            .iter()
+            .any(|s| s.session == key);
+        if found {
+            Ok(())
+        } else {
+            Err(need(&format!(
+                "no session with this agent's key ({key}) is among this principal's 200 newest"
+            )))
+        }
     }
 
     /// `leep_overlaps`: everything overlapping this agent's session now.

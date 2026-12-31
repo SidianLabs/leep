@@ -82,7 +82,7 @@ pub(crate) struct PendingConflict {
 }
 
 #[derive(Default)]
-pub(crate) struct Conflicts(VecDeque<PendingConflict>);
+pub(crate) struct Conflicts(VecDeque<PendingConflict>, VecDeque<(String, Finished)>);
 
 impl Conflicts {
     /// Remember `c`, replacing an earlier conflict of the same request.
@@ -98,6 +98,43 @@ impl Conflicts {
     fn forget(&mut self, id: &str) {
         self.0.retain(|p| p.id != id);
     }
+
+    /// `p` landed (at `landed`, when the answer named it): forgotten, and
+    /// remembered as finished.
+    fn finish(&mut self, p: &PendingConflict, landed: Option<String>) {
+        self.forget(&p.id);
+        self.1.retain(|(id, _)| *id != p.id);
+        self.1.push_back((
+            p.id.clone(),
+            Finished {
+                target_ref: p.target_ref.clone(),
+                landed,
+                merge: p.merge.is_some(),
+            },
+        ));
+        while self.1.len() > MAX_FINISHED {
+            self.1.pop_front();
+        }
+    }
+
+    fn finished(&self, id: &str) -> Option<&Finished> {
+        self.1.iter().rev().find(|(i, _)| i == id).map(|e| &e.1)
+    }
+}
+
+/// How the `conflict_id` of a conflict `leep_merge` reported begins.
+pub(crate) const MERGE_ID: &str = "merge-";
+
+/// The most finished conflicts remembered, for a repeat's answer.
+const MAX_FINISHED: usize = 256;
+
+/// A conflict this process resolved and landed: a repeat of the call that
+/// did it is told where it landed instead of that the conflict is unknown.
+#[derive(Clone)]
+pub(crate) struct Finished {
+    target_ref: String,
+    landed: Option<String>,
+    merge: bool,
 }
 
 /// A stable name for one conflict: the same changeset conflicting at the
@@ -181,7 +218,12 @@ impl Server {
         request_id: &str,
         m: super::merge::MergeFrom,
     ) -> String {
-        let id = super::merge::merge_conflict_id(&ours, &theirs);
+        // Marked, so that a process that no longer knows it can still tell
+        // that leep_merge reported it. The request keeps the bare id.
+        let id = format!(
+            "{MERGE_ID}{}",
+            super::merge::merge_conflict_id(&ours, &theirs)
+        );
         self.conflicts.lock().unwrap().remember(PendingConflict {
             id: id.clone(),
             target_ref: target.to_string(),
@@ -247,6 +289,38 @@ impl Server {
         ToolError(out)
     }
 
+    /// The answer to a repeat of a resolution this process landed, by
+    /// `conflict_id`: where it landed, and that nothing landed now.
+    fn finished_answer(&self, a: &Args) -> Option<ToolOutput> {
+        let id = non_empty(a.conflict_id.as_deref())?;
+        let conflicts = self.conflicts.lock().unwrap();
+        if conflicts.0.iter().any(|p| p.id == id) {
+            return None;
+        }
+        let f = conflicts.finished(id)?;
+        let what = if f.merge { "merge" } else { "resolution" };
+        let at = f
+            .landed
+            .as_ref()
+            .map(|l| format!(" as {l}"))
+            .unwrap_or_default();
+        let note = format!(
+            "Conflict `{id}` is already resolved: an earlier call of this MCP server landed its \
+             {what} on {target}{at}. This call landed nothing, and nothing more is needed for \
+             this conflict. To change what landed, read the files on {target} and make the \
+             change with leep_commit_and_land, with base set to the revision you read.",
+            target = f.target_ref,
+        );
+        Some(ToolOutput::json(json!({
+            "status": "already_landed",
+            "conflict_id": id,
+            "target_ref": f.target_ref,
+            "landed": f.landed,
+            "merge": f.merge,
+            "note": note,
+        })))
+    }
+
     fn find_conflict(&self, a: &Args) -> Result<PendingConflict, ToolError> {
         let gone = |what: String| {
             ToolError(format!(
@@ -265,12 +339,21 @@ impl Server {
         };
         let remembered = self.conflicts.lock().unwrap();
         if let Some(id) = non_empty(a.conflict_id.as_deref()) {
-            return remembered
-                .0
-                .iter()
-                .find(|p| p.id == id)
-                .cloned()
-                .ok_or_else(|| gone(format!("conflict `{id}`")));
+            if let Some(p) = remembered.0.iter().find(|p| p.id == id) {
+                return Ok(p.clone());
+            }
+            // Its kind is in its name: a merge is made again by leep_merge.
+            if id.starts_with(MERGE_ID) {
+                return Err(ToolError(format!(
+                    "conflict `{id}` is not remembered by this MCP server: it may have \
+                     restarted, or the conflict was resolved or replaced by a newer one. This \
+                     call landed nothing. leep_merge reported it: call leep_merge again with the \
+                     same arguments. It reports the conflict again with a conflict_id to resolve, \
+                     or says that the merge is done (`merged` or `unchanged`), when an earlier \
+                     call landed it."
+                )));
+            }
+            return Err(gone(format!("conflict `{id}`")));
         }
         let Some(onto) = non_empty(a.onto.as_deref()) else {
             return Err(ToolError::new(
@@ -373,6 +456,9 @@ impl Server {
 
     pub(super) fn resolve_and_land(&self, args: Value) -> ToolResult {
         let a: Args = parse_args(args)?;
+        if let Some(out) = self.finished_answer(&a) {
+            return Ok(out);
+        }
         let pending = self.find_conflict(&a)?;
         // A land answered with no conflicting path (a changeset of the stack
         // clashes with the head alone, while the stack merges as a whole)
@@ -578,7 +664,8 @@ impl Server {
             // earlier call for the same request may have landed another
             // resolution, which the note must name.
             (Some("landed" | "already_landed"), landed) => {
-                self.conflicts.lock().unwrap().forget(&pending.id);
+                let at = field("landed");
+                self.conflicts.lock().unwrap().finish(&pending, at);
                 let note = match landed {
                     Some(l) if l != created.to_string() => earlier_note(&l, created, &pending),
                     _ => replaced,
@@ -603,7 +690,8 @@ impl Server {
         match self.earlier_land(p.changeset, target, Some(&p.request_id)) {
             Earlier::Answered => Ok(None),
             Earlier::Landed(e) => {
-                self.conflicts.lock().unwrap().forget(&p.id);
+                let at = e.new.map(|c| c.to_string());
+                self.conflicts.lock().unwrap().finish(p, at);
                 let id = |c: Option<ChangesetId>| c.map(|c| c.to_string());
                 let mut out = ToolOutput::json(json!({
                     "status": "already_landed",
@@ -717,7 +805,7 @@ impl Server {
         let theirs = pending.changeset;
         match self.land_merge(created, pending.onto, theirs, target, request, Some(&cs))? {
             Some(landed) => {
-                self.conflicts.lock().unwrap().forget(&pending.id);
+                (self.conflicts.lock().unwrap()).finish(pending, Some(landed.to_string()));
                 self.stopped.lock().unwrap().forget(created);
                 *self.position.lock().unwrap() = Some((landed, target.to_string()));
                 Ok(ToolOutput::json(json!({

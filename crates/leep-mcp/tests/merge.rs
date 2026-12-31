@@ -147,6 +147,21 @@ fn a_conflict_is_resolved_into_a_merge_of_both_heads() {
             { "path": "a.txt", "content": "x\n" } ] }),
     );
     assert_eq!(gone["isError"], true, "{}", text(&gone));
+    // Its id says leep_merge reported it: that is where to go again.
+    assert!(
+        v["conflict_id"].as_str().unwrap().starts_with("merge-"),
+        "{v}"
+    );
+    assert!(
+        text(&gone).contains("call leep_merge again"),
+        "{}",
+        text(&gone)
+    );
+    assert!(
+        !text(&gone).contains("leep_commit_and_land"),
+        "{}",
+        text(&gone)
+    );
     let again = call(&fresh, "leep_merge", json!({ "ref": REVIEW }));
     assert_eq!(again["structuredContent"]["conflict_id"], v["conflict_id"]);
     let done = data(&call(
@@ -156,6 +171,14 @@ fn a_conflict_is_resolved_into_a_merge_of_both_heads() {
             { "path": "a.txt", "content": "one\ntwo\nthree\nmine\nmain\n" } ] }),
     ));
     assert_eq!(done["status"], "merged", "{done}");
+    let repeat = data(&call(
+        &fresh,
+        "leep_resolve_and_land",
+        json!({ "conflict_id": v["conflict_id"], "resolutions": [
+            { "path": "a.txt", "content": "one\ntwo\nthree\nmine\nmain\n" } ] }),
+    ));
+    assert_eq!(repeat["status"], "already_landed", "{repeat}");
+    assert_eq!(repeat["landed"], done["landed"], "{repeat}");
     let landed = id(&done["landed"]);
     assert_eq!(head(&r, REVIEW), landed);
     assert_eq!(parents(&r, landed), [ours, theirs]);
@@ -474,9 +497,10 @@ fn a_resolution_whose_answer_was_lost_is_merged() {
     let landed = id(&out["landed"]);
     assert_eq!(head(&r, REVIEW), landed);
     assert_eq!(parents(&r, landed), [ours, theirs]);
-    let again = call(&s, "leep_resolve_and_land", args);
-    assert_eq!(again["isError"], true, "{}", text(&again));
-    assert!(text(&again).contains("not remembered"), "{}", text(&again));
+    // Repeated in the same process: told where it landed.
+    let again = data(&call(&s, "leep_resolve_and_land", args));
+    assert_eq!(again["status"], "already_landed", "{again}");
+    assert_eq!(again["landed"], out["landed"], "{again}");
 }
 
 /// A request_id that merged main once does not stand for a later merge of

@@ -74,9 +74,54 @@ struct Net {
     late: usize,
     /// The writes and queries that reached this layer, without their ids.
     seen: Vec<String>,
+    /// Submits let through to be done that the server refused.
+    faults: Vec<String>,
 }
 
-type Shared = Arc<Mutex<Net>>;
+type NetRef = Arc<Mutex<Net>>;
+
+/// A test's hold on its [`Net`]. Dropped at the end of a test that did not
+/// fail otherwise, it fails the test for any request the gateway let
+/// through and the server did not do ([`settled`]): a panic in the server's
+/// thread would only drop the connection, which the client takes for a
+/// lost answer.
+struct Shared(NetRef);
+
+impl std::ops::Deref for Shared {
+    type Target = NetRef;
+    fn deref(&self) -> &NetRef {
+        &self.0
+    }
+}
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            return;
+        }
+        let faults = std::mem::take(&mut self.0.lock().unwrap().faults);
+        assert!(faults.is_empty(), "not done by the server: {faults:#?}");
+    }
+}
+
+/// `done`, the server's answer to a submit the gateway lets through to
+/// have it done whatever it then answers: anything but 200 is noted as a
+/// fault of the test (see [`Shared`]).
+async fn settled(net: &NetRef, done: Response) -> Response {
+    if done.status() == StatusCode::OK {
+        return done;
+    }
+    let (parts, body) = done.into_parts();
+    let bytes = axum::body::to_bytes(body, 1 << 20)
+        .await
+        .unwrap_or_default();
+    net.lock().unwrap().faults.push(format!(
+        "{}: {}",
+        parts.status,
+        String::from_utf8_lossy(&bytes)
+    ));
+    Response::from_parts(parts, bytes.into())
+}
 
 fn gateway() -> Response {
     (StatusCode::BAD_GATEWAY, "<html>gateway</html>").into_response()
@@ -123,7 +168,7 @@ async fn changed(resp: Response, f: impl FnOnce(Value) -> Value) -> Response {
     Response::from_parts(parts, v.to_string().into())
 }
 
-async fn between(State(net): State<Shared>, req: Request, next: Next) -> Response {
+async fn between(State(net): State<NetRef>, req: Request, next: Next) -> Response {
     let path = req.uri().path().to_string();
     let submit = path == "/v1/submit";
     let (door, busy, no_log, no_upload, claimed, gate) = {
@@ -206,8 +251,7 @@ async fn between(State(net): State<Shared>, req: Request, next: Next) -> Respons
             gateway()
         }
         Way::LandFailed(status, code) if submit => {
-            let done = next.run(req).await;
-            assert_eq!(done.status(), StatusCode::OK);
+            let done = settled(&net, next.run(req).await).await;
             let mut r = changed(done, |mut v| {
                 v.as_object_mut().unwrap().remove("land");
                 json!({ "error": "the land failed", "code": code, "retry": true, "submitted": v })
@@ -217,8 +261,7 @@ async fn between(State(net): State<Shared>, req: Request, next: Next) -> Respons
             r
         }
         Way::LandDropped if submit => {
-            let done = next.run(req).await;
-            assert_eq!(done.status(), StatusCode::OK);
+            let done = settled(&net, next.run(req).await).await;
             changed(done, |mut v| {
                 v.as_object_mut().unwrap().remove("land");
                 v
@@ -228,18 +271,15 @@ async fn between(State(net): State<Shared>, req: Request, next: Next) -> Respons
         Way::Refused(s) if submit => (s, "not here").into_response(),
         Way::TooLarge if submit => refused_at_the_door(StatusCode::PAYLOAD_TOO_LARGE),
         Way::LostToOlder if submit => {
-            let done = next.run(req).await;
-            assert_eq!(done.status(), StatusCode::OK);
+            settled(&net, next.run(req).await).await;
             refused_at_the_door(StatusCode::NOT_FOUND)
         }
         Way::LostBehind(s) if submit => {
-            let done = next.run(req).await;
-            assert_eq!(done.status(), StatusCode::OK);
+            settled(&net, next.run(req).await).await;
             (s, "not here").into_response()
         }
         Way::AnswerLost | Way::LostWithAll if submit => {
-            let done = next.run(req).await;
-            assert_eq!(done.status(), StatusCode::OK);
+            settled(&net, next.run(req).await).await;
             gateway()
         }
         _ => next.run(req).await,
@@ -273,13 +313,14 @@ fn rig_on(repo: leep_derive::Repo) -> (Server, Shared, String) {
         gate: Arc::default(),
         late: 0,
         seen: vec![],
+        faults: vec![],
     }));
     let app = leep_server::router(repo).layer(from_fn_with_state(net.clone(), between));
     let url = serve(app);
     let s = Server::new(config(&url));
     landed(&s, &commit(&s, "first", "a.txt", "one\n", json!({})));
     net.lock().unwrap().seen.clear();
-    (s, net, url)
+    (s, Shared(net), url)
 }
 
 /// An answer that says nothing of a land sent before it, and does not
@@ -1018,19 +1059,19 @@ fn churn(repo: &leep_derive::Repo, n: usize) {
 fn the_search_for_a_sent_land_goes_back_to_when_it_was_sent() {
     let repo = common::repo();
     let (s, net, url) = rig_on(repo.clone());
-    let sent = |s: &Server| {
+    let sent = |s: &Server, content: &str, request: &str| {
         {
             let mut n = net.lock().unwrap();
             (n.way, n.no_log) = (Way::AnswerLost, true);
             n.door = Some(StatusCode::TOO_MANY_REQUESTS);
         }
         unsure(
-            &commit(s, "x", "c.txt", "c\n", json!({ "request_id": "r-1" })),
+            &commit(s, "x", "c.txt", content, json!({ "request_id": request })),
             "sent",
         );
         net.lock().unwrap().no_log = false;
     };
-    sent(&s);
+    sent(&s, "c\n", "r-1");
     churn(&repo, 10_500);
     net.lock().unwrap().log_pages = 0;
     // No land is let through: only the log can say that it landed.
@@ -1038,11 +1079,24 @@ fn the_search_for_a_sent_land_goes_back_to_when_it_was_sent() {
     landed(&s, &r);
     assert_eq!(net.lock().unwrap().log_pages, 11, "all of it was read");
 
-    // Sent now, by a clock past every move there is: one page tells.
+    // Sent now, by a clock past every move there is, and held on its way,
+    // so it has not landed: one page tells. A request of its own: r-1
+    // landed, and the server would refuse its land id for another changeset.
     let ahead = Server::new(config(&url)).with_clock(|| 1 << 40);
-    sent(&ahead);
-    net.lock().unwrap().log_pages = 0;
-    let r = commit(&ahead, "x", "c.txt", "c\n", json!({ "request_id": "r-1" }));
+    {
+        let mut n = net.lock().unwrap();
+        (n.way, n.no_log) = (Way::Late, true);
+    }
+    let held = json!({ "request_id": "r-2" });
+    unsure(
+        &commit(&ahead, "x", "c.txt", "c\nahead\n", held.clone()),
+        "held",
+    );
+    {
+        let mut n = net.lock().unwrap();
+        (n.no_log, n.log_pages) = (false, 0);
+    }
+    let r = commit(&ahead, "x", "c.txt", "c\nahead\n", held);
     unsure(&r, "not in the page");
     assert_eq!(net.lock().unwrap().log_pages, 1);
 }
@@ -1123,9 +1177,17 @@ fn a_resolution_that_changes_nothing_tells_of_an_earlier_one() {
             landed(&s, &resolve(keep));
         }
         assert_eq!(moves(&s), 3, "landed once");
-        let t = text(&resolve(drop)).to_string();
-        assert!(t.contains("not remembered"), "{t}");
+        // Finished here: a repeat is told where it landed.
+        let r = resolve(drop);
+        let t = text(&r);
+        assert_eq!(r["structuredContent"]["status"], "already_landed", "{t}");
+        assert!(t.contains("already resolved"), "{t}");
         assert!(!t.contains("Nothing was landed"), "{t}");
+        let refs = call(&s, "leep_refs", json!({}));
+        assert_eq!(
+            refs["structuredContent"]["refs"]["main"],
+            r["structuredContent"]["landed"]
+        );
     }
     // With nothing sent before, it is as it was.
     let (s, _) = rig();

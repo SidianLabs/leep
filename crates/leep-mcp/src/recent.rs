@@ -41,6 +41,11 @@ impl<K: Eq, V, const MAX: usize> Recent<K, V, MAX> {
     pub(crate) fn values(&self) -> impl Iterator<Item = &V> {
         self.0.iter().map(|e| &e.1)
     }
+
+    /// Forget the oldest entry.
+    pub(crate) fn pop_oldest(&mut self) -> Option<(K, V)> {
+        self.0.pop_front()
+    }
 }
 
 #[cfg(test)]

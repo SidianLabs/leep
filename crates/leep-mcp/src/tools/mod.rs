@@ -9,6 +9,7 @@ mod history;
 mod known;
 mod merge;
 mod notes;
+mod passed;
 mod read;
 mod resolve;
 mod session;
@@ -18,6 +19,7 @@ mod work;
 pub use commit::{request_land_id, ReportLimits};
 pub(crate) use commit::{AwaitingReview, StoppedLands, Unanswered};
 pub(crate) use known::{Gives, Known, MAX_KNOWN};
+pub(crate) use passed::MAX_PASSED;
 pub use read::REASONS_NOTE;
 pub(crate) use resolve::Conflicts;
 pub use session::UNTRUSTED_NOTE;
@@ -87,6 +89,24 @@ pub(crate) fn request_note(e: &CliError) -> String {
 /// The error's message with the ids an ambiguous short id matched, the
 /// server's error code (a stable name of the condition), and its request id,
 /// which an operator can find in the server's logs.
+/// `rev` could not be resolved: how to name a revision only when the server
+/// said that this one names none (or several), not when it did not answer.
+pub(crate) fn rev_error(what: &str, rev: &str, e: &CliError) -> ToolError {
+    let then = match e.kind() {
+        ErrorKind::User | ErrorKind::Ambiguous | ErrorKind::Usage | ErrorKind::NotFound => {
+            "Use a ref name from leep_refs, a changeset id, or a unique prefix of one (at least \
+             4 hex digits), optionally with git-style `~N` / `^N` suffixes."
+        }
+        _ if e.is_outage() => {
+            "The server did not answer, which says nothing of the rev: call again once it \
+             answers."
+        }
+        _ => "",
+    };
+    let text = format!("{what} `{rev}`: {}. {then}", describe(e));
+    ToolError(text.trim_end().to_string())
+}
+
 pub(crate) fn describe(e: &CliError) -> String {
     let mut s = e.to_string();
     if !e.candidates().is_empty() {
@@ -338,14 +358,7 @@ impl Server {
             .map(str::trim)
             .filter(|r| !r.is_empty())
             .unwrap_or(DEFAULT_REF);
-        let fail = |e: CliError| {
-            ToolError(format!(
-                "cannot resolve rev `{rev}`: {}. Use a ref name from leep_refs, a changeset id, \
-                 or a unique prefix of one (at least 4 hex digits), optionally with git-style \
-                 `~N` / `^N` suffixes.",
-                describe(&e)
-            ))
-        };
+        let fail = |e: CliError| rev_error("cannot resolve rev", rev, &e);
         self.client.resolve_rev(rev).map(|(id, _)| id).map_err(fail)
     }
 
@@ -379,10 +392,12 @@ impl Server {
             "leep_resolve" => self.resolve(args),
             "leep_merge_base" => self.merge_base(args),
             "leep_provenance" => self.provenance(args),
-            "leep_commit_and_land" => self.after_land(self.commit_and_land(args)),
-            "leep_resolve_and_land" => self.after_land(self.resolve_and_land(args)),
-            "leep_land_squash" => self.land_squash(args),
-            "leep_merge" => self.merge_ref(args),
+            "leep_commit_and_land" => self.landing(|| self.after_land(self.commit_and_land(args))),
+            "leep_resolve_and_land" => {
+                self.landing(|| self.after_land(self.resolve_and_land(args)))
+            }
+            "leep_land_squash" => self.landing(|| self.land_squash(args)),
+            "leep_merge" => self.landing(|| self.merge_ref(args)),
             "leep_session_start" => self.session_start(args),
             "leep_who" => self.who(args),
             "leep_overlaps" => self.overlaps(args),
@@ -739,8 +754,10 @@ pub fn definitions() -> Vec<Value> {
              force:true: call with `changeset` set to its id, the `target_ref` given, and \
              force:true (repeating the call with force:true also lands it, without making \
              another). Calling again without force stops again. A new changeset is stopped again \
-             by every notice about the files it changes; a possible duplicate of your task \
-             stops once. Notices about nearby files (`near`), a \
+             by every notice about the files it changes that this session has not forced a land \
+             past (a notice forced past once stops no later land of the session; the answer \
+             lists it in `passed_over`, and one about another file, session or change stops \
+             again); a possible duplicate of your task stops once. Notices about nearby files (`near`), a \
              directory someone scoped, or a file only related to your task never stop. On a ref \
              that requires review, a land refused for review names the changeset it made; once \
              it is approved, repeat the same call (or call with `changeset` set to its id): it \
@@ -906,8 +923,9 @@ pub fn definitions() -> Vec<Value> {
              one-line `title`, the `scope` (files or directories you will work in) and, \
              optionally, `claims` (paths you mean to own; others are warned more loudly, it is \
              never a lock) and a `task_key` (an issue id) so two agents given the same task \
-             find each other. Call it once at the start of a task, and again to change scope or \
-             to keep working after a land: fields you leave out keep their values. \
+             find each other. Call it once at the start of a task (title is required then), and \
+             again to change scope or to keep working after a land: fields you leave out, title \
+             too, keep their values. \
              The result lists other sessions already working on or near your scope. Your \
              commits through leep_commit_and_land then belong to the session, and it ends by \
              itself when its last commit lands on a ref other than a review/ one. Other agents' titles are returned as \
@@ -915,7 +933,7 @@ pub fn definitions() -> Vec<Value> {
             json!({
                 "type": "object",
                 "properties": {
-                    "title": { "type": "string", "description": "What you are doing, one line (at most 200 bytes)." },
+                    "title": { "type": "string", "description": "What you are doing, one line (at most 200 bytes). Required to start a session; leave out to keep the declared one." },
                     "approach": { "type": "string", "description": "How you mean to do it (at most 2 KiB)." },
                     "task_key": { "type": "string", "description": "An exact key of the task, such as an issue id (no spaces)." },
                     "scope": { "type": "array", "items": { "type": "string" }, "maxItems": 64, "description": "Files or directories you will work in, e.g. `src/auth`. Replaces an earlier scope; leave out to keep it." },
@@ -923,7 +941,6 @@ pub fn definitions() -> Vec<Value> {
                     "target_ref": { "type": "string", "description": "Ref you mean to land on (default: the one declared before, else `main`)." },
                     "base": { "type": "string", "description": "Revision you start from (default: none recorded)." }
                 },
-                "required": ["title"],
                 "additionalProperties": false
             }),
             false,
