@@ -706,7 +706,8 @@ stop it lands. They stop no later land of that session; the land goes on,
 and its answer says so after it in one line, `Not stopped for N notice(s)
 this session forced a land past before: ...`, and in `passed_over`, one
 `[level] session #N of principal` (or `changeset X`) each. A notice is the
-same one when all but its title is the same: another file, session,
+same one when all but its title and similarity is the same (an agent may
+reword the title, and the similarity follows it): another file, session,
 changeset or count is new, and stops. The memory holds 512 notices per
 process, the oldest forgotten first; after a restart each stops once more. A possible duplicate of the task (which stops
 whatever the files) is said once per session (30 minutes), so it stops

@@ -86,9 +86,6 @@ pub(crate) fn request_note(e: &CliError) -> String {
         .unwrap_or_default()
 }
 
-/// The error's message with the ids an ambiguous short id matched, the
-/// server's error code (a stable name of the condition), and its request id,
-/// which an operator can find in the server's logs.
 /// `rev` could not be resolved: how to name a revision only when the server
 /// said that this one names none (or several), not when it did not answer.
 pub(crate) fn rev_error(what: &str, rev: &str, e: &CliError) -> ToolError {
@@ -107,6 +104,9 @@ pub(crate) fn rev_error(what: &str, rev: &str, e: &CliError) -> ToolError {
     ToolError(text.trim_end().to_string())
 }
 
+/// The error's message with the ids an ambiguous short id matched, the
+/// server's error code (a stable name of the condition), and its request id,
+/// which an operator can find in the server's logs.
 pub(crate) fn describe(e: &CliError) -> String {
     let mut s = e.to_string();
     if !e.candidates().is_empty() {
