@@ -337,7 +337,7 @@ fn the_cli_reports_an_indexing_503_and_takes_stale_answers_postgres() {
         .cmd(root)
         .env("LEEP_INDEX_WAIT", "1")
         .args(["--json", "log", "main", "--path", "dir/f1"])
-        .output()
+        .output_locked()
         .unwrap();
     assert!(
         killed.elapsed() < Duration::from_secs(5),

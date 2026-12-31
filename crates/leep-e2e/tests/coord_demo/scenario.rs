@@ -19,7 +19,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use crate::common::{assert_ok, bin, stderr, stdout, write, Client, Server, Stores};
+use crate::common::{
+    assert_ok, bin, process_state, stderr, stdout, write, Client, Server, StartLocked, Stores,
+};
 
 /// How many times a check that waits on the server (a notice, an ended
 /// session) asks again, and how long it sleeps between asks. Generous, so
@@ -124,6 +126,9 @@ pub struct Agent {
     /// What the agent did last, or is doing: what the failure at [`LIMIT`]
     /// says of it.
     last: Arc<Mutex<String>>,
+    /// The `leep` process whose end the agent waits for, if any: the
+    /// failure at [`LIMIT`] says whether it is still alive.
+    running: Arc<Mutex<Option<u32>>>,
 }
 
 /// Everything an agent needs from the demo.
@@ -175,6 +180,10 @@ impl Turns {
     }
 }
 
+/// An agent as the watchdog sees it: its name, what it did last, and the
+/// process it waits for.
+type Watched = (&'static str, Arc<Mutex<String>>, Arc<Mutex<Option<u32>>>);
+
 /// Ends the run at [`LIMIT`] if it has not ended by then: prints what each
 /// agent did last and the end of the server's log on the process's own
 /// stderr (the test harness keeps a test's output until it ends, which a
@@ -187,7 +196,7 @@ struct Watchdog {
 
 impl Watchdog {
     fn start(
-        agents: Vec<(&'static str, Arc<Mutex<String>>)>,
+        agents: Vec<Watched>,
         server_log: PathBuf,
         server_pid: Option<u32>,
         children: Arc<Mutex<Vec<u32>>>,
@@ -201,9 +210,15 @@ impl Watchdog {
                 "coord_demo: the scenario did not end within {} s; what each agent did last:\n",
                 LIMIT.as_secs()
             );
-            for (name, last) in &agents {
-                let last = last.lock().unwrap_or_else(|e| e.into_inner());
+            for (name, last, running) in &agents {
+                let last = last.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 text.push_str(&format!("  {name}: {last}\n"));
+                // Whether the command that did not end is still running,
+                // or exited with its output held open by another process.
+                let pid = *running.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(pid) = pid {
+                    text.push_str(&format!("    {}\n", process_state(pid)));
+                }
             }
             let log = fs::read_to_string(&server_log).unwrap_or_default();
             let lines: Vec<&str> = log.lines().collect();
@@ -249,7 +264,10 @@ fn kill(pid: u32) {
     let mut c = Command::new("taskkill");
     #[cfg(not(unix))]
     c.args(["/F", "/PID", &pid.to_string()]);
-    let _ = c.stdout(Stdio::null()).stderr(Stdio::null()).status();
+    let _ = c
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status_locked();
 }
 
 fn quote_arg(a: &str) -> String {
@@ -327,6 +345,7 @@ impl Agent {
             said: Mutex::new(Vec::new()),
             mcp: Mutex::new(None),
             last: Arc::new(Mutex::new("nothing yet".to_string())),
+            running: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -376,9 +395,16 @@ impl Agent {
         }
         let cmdline = args.iter().map(|a| quote_arg(a)).collect::<Vec<_>>();
         self.step(w, &format!("running `leep {}`", cmdline.join(" ")));
-        let out = c
-            .output()
+        c.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let child = c
+            .spawn_locked()
             .unwrap_or_else(|e| panic!("spawn leep {args:?}: {e}"));
+        *self.running.lock().unwrap_or_else(|e| e.into_inner()) = Some(child.id());
+        let out = child.wait_with_output();
+        *self.running.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let out = out.unwrap_or_else(|e| panic!("wait for leep {args:?}: {e}"));
         let o = CmdOut {
             code: out.status.code(),
             stdout: stdout(&out),
@@ -456,7 +482,7 @@ impl Agent {
             c.env("LEEP_NOTICE_LEVEL", l);
         }
         self.step(w, "starting leep-mcp");
-        let mut child = c.spawn().expect("spawn leep-mcp");
+        let mut child = c.spawn_locked().expect("spawn leep-mcp");
         w.children
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -554,7 +580,7 @@ impl Mcp {
 fn gen_token(name: &str, role: &str) -> (String, Value) {
     let out = Command::new(bin("leep-server"))
         .args(["gen-token", "--name", name, "--role", role])
-        .output()
+        .output_locked()
         .unwrap();
     assert_ok(&out, "leep-server gen-token");
     let text = stdout(&out);
@@ -891,7 +917,7 @@ pub fn run(stores: &Stores, root: &Path, n: &Narrator) -> Report {
         agents
             .values()
             .chain([&maint, &ci_agent, &rhea])
-            .map(|a| (a.name, a.last.clone()))
+            .map(|a| (a.name, a.last.clone(), a.running.clone()))
             .collect(),
         server.log_path().to_path_buf(),
         server.pid(),

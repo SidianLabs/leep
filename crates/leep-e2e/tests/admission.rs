@@ -154,7 +154,7 @@ fn leep_commit_waits_while_its_tokens_share_is_spent() {
 fn gen_token(name: &str) -> (String, serde_json::Value) {
     let out = std::process::Command::new(bin("leep-server"))
         .args(["gen-token", "--name", name, "--role", "write"])
-        .output()
+        .output_locked()
         .unwrap();
     assert_ok(&out, "leep-server gen-token");
     let text = stdout(&out);
@@ -189,7 +189,7 @@ fn commit_waits_for_room(budget: &str, more: &[&str], tokens: Option<(&str, &str
         c
     };
     let wc = root.join("wc");
-    let out = leep(root, &["init", wc.to_str().unwrap()]).output();
+    let out = leep(root, &["init", wc.to_str().unwrap()]).output_locked();
     assert_ok(&out.unwrap(), "leep init");
     write(&wc, "a.txt", "one\n");
 
@@ -213,7 +213,7 @@ fn commit_waits_for_room(budget: &str, more: &[&str], tokens: Option<(&str, &str
     let mut commit = leep(&wc, &["commit", "-m", "one"])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
-        .spawn()
+        .spawn_locked()
         .unwrap();
     let mut lines = BufReader::new(commit.stderr.take().unwrap()).lines();
     let said = lines
@@ -228,7 +228,7 @@ fn commit_waits_for_room(budget: &str, more: &[&str], tokens: Option<(&str, &str
     drop(upload);
     let rest: Vec<String> = lines.map(|l| l.unwrap()).collect();
     assert!(commit.wait().unwrap().success(), "{rest:?}");
-    assert_ok(&leep(&wc, &["land"]).output().unwrap(), "leep land");
+    assert_ok(&leep(&wc, &["land"]).output_locked().unwrap(), "leep land");
 }
 
 /// The startup line of a `leep-server` run with `extra`, read at `info`.
@@ -247,7 +247,7 @@ fn admission_startup_line(root: &std::path::Path, extra: &[&str]) -> String {
         .stdin(std::process::Stdio::null())
         .stdout(out)
         .stderr(err)
-        .spawn()
+        .spawn_locked()
         .expect("spawn leep-server");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     let line = loop {
