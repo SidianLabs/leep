@@ -165,11 +165,11 @@ async fn the_same_file_added_on_both_sides_is_not_a_conflict() {
 
 /// One side added an empty file and the other added content at the same
 /// path: the result is the content, without a conflict, both ways round.
-/// Intended: the empty side is the base of the added file, so nothing of
-/// either side is lost, and git (merge-ort) gives the same result. A
-/// conflict here would stop agents that both add a file like `__init__.py`.
-/// The strict land policy still returns it, as it does any path both sides
-/// changed differently.
+/// Intended: the missing base counts as empty, so the empty side is
+/// unchanged against it and nothing of either side is lost; git
+/// (merge-ort) gives the same result. A conflict here would stop agents
+/// that both add a file like `__init__.py`. The strict land policy still
+/// returns it, as it does any path both sides changed differently.
 #[tokio::test]
 async fn an_empty_file_and_content_added_at_one_path_merge_to_the_content() {
     let base: Files = &[("f", Some(BODY))];

@@ -462,6 +462,16 @@ impl Repo {
         if entries.is_empty() || entries.len() > MAX_FRONTIER {
             return Err(bad("wrong number of queued changesets"));
         }
+        // One round trip for the generations a cold cache lacks, not one
+        // per id; an unknown id is only not cached, and fails below.
+        let ids: Vec<ChangesetId> = entries
+            .iter()
+            .flat_map(|e| {
+                let bound = e.bound.iter().flat_map(|&(_, stop, first)| [stop, first]);
+                std::iter::once(e.id).chain(bound)
+            })
+            .collect();
+        self.prefetch_generations(&ids).await;
         for e in entries {
             if e.name.is_some() != follow {
                 return Err(bad("it belongs to a different query"));
