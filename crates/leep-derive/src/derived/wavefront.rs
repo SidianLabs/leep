@@ -22,7 +22,7 @@ use leep_core::heap_size::{btree_nodes, heap};
 use leep_core::{Changeset, ChangesetId, Error, FileChange, RepoPath, Result};
 use tokio::task::JoinSet;
 
-use super::{get_changesets, BATCH, HELD};
+use super::{get_changesets_within, BATCH, HELD};
 use crate::ancestry::SKIPLIST_READS;
 use crate::cache_cost::HeapSize;
 use crate::Repo;
@@ -41,9 +41,10 @@ const AHEAD: usize = 8;
 /// window of changesets of 100 files on 64-byte paths, with two parents, a
 /// 64-byte author and a 1 KiB message (about 5.5 MiB). Changesets up to
 /// that wide read ahead as many windows as [`AHEAD`] allows; wider ones
-/// read fewer, never less than one window past the oldest unfinished
-/// changeset.
-const WINDOW_BYTES: usize = BATCH
+/// read fewer, each read ending where the bytes left run out (and never
+/// asking within less than this), with always one changeset read past the
+/// oldest unfinished one.
+pub(crate) const WINDOW_BYTES: usize = BATCH
     * (heap(16 + std::mem::size_of::<Changeset>())
         + heap(2 * std::mem::size_of::<ChangesetId>())
         + heap(64)
@@ -233,8 +234,9 @@ fn window_bytes() -> usize {
     TEST_WINDOW_BYTES.with(|b| b.get())
 }
 
-/// [`run`], holding at most `window_bytes` of changesets per window ahead
-/// once one window past the oldest unfinished changeset is read.
+/// [`run`], holding about `window_bytes` of changesets per window ahead:
+/// at most [`AHEAD`] of them (or four per job), one read's floor of
+/// `window_bytes` more, and the changeset that crossed it.
 async fn run_within<W: Wave>(
     repo: &Repo,
     dag: &Dag,
@@ -266,17 +268,23 @@ async fn run_within<W: Wave>(
     let mut error: Option<Error> = None;
     loop {
         if error.is_none() {
-            // The window in flight is not counted yet, so up to one window
-            // more than `budget` may be held.
-            let room = loaded < low + BATCH || held < budget;
+            // Something past the oldest unfinished changeset is always
+            // read. The read in flight is not counted yet, so up to one
+            // read more than `budget` may be held: at most the floor below
+            // and the changeset that crossed it.
+            let room = loaded <= low || held < budget;
             if !loading && loaded < n && loaded < low + ahead * BATCH && room {
                 let end = (loaded + BATCH).min(n);
                 let ids = dag.order[loaded..end].to_vec();
+                // What is left of the budget, but never under one window's
+                // allowance: a read asked for a sliver would bring one
+                // changeset per round trip once the windows are nearly full.
+                let within = budget.saturating_sub(held).max(window_bytes);
                 let repo = repo.clone();
                 let start = loaded;
                 let prepare = wave.preparer();
                 tasks.spawn(scoped(async move {
-                    let read = match get_changesets(&repo, &ids).await {
+                    let read = match get_changesets_within(&repo, &ids, within).await {
                         Ok(v) => v,
                         Err(e) => return Event::Loaded(start, Err(e)),
                     };
@@ -535,6 +543,27 @@ mod tests {
         assert!(tight <= 2 * BATCH, "{tight}");
         let roomy = reach(&r, &chain, WINDOW_BYTES).await;
         assert!(roomy > 4 * BATCH, "{roomy}");
+    }
+
+    /// Reads ask within the bytes left, so changesets wider than a window
+    /// allows end a read before [`BATCH`] of them: reading runs about as
+    /// far as the budget plus one read's floor, not a window of [`BATCH`].
+    #[tokio::test]
+    async fn reads_end_where_the_bytes_run_out() {
+        let r = crate::tests::repo();
+        let msg = "w".repeat(20 << 10);
+        let mut chain = Vec::new();
+        for n in 0..200 {
+            let ps: Vec<ChangesetId> = chain.last().copied().into_iter().collect();
+            let name = format!("f{}", n % 7);
+            let body = n.to_string();
+            chain.push(crate::tests::commit(&r, &ps, &[(name.as_str(), Some(&*body))], &msg).await);
+        }
+        let one = held_bytes(&r.get_changeset(chain[1]).await.unwrap());
+        // `AHEAD` windows of four changesets, and a floor of four more.
+        let reached = reach(&r, &chain, 4 * one).await;
+        assert!(reached <= (AHEAD + 2) * 4 + 1, "{reached}");
+        assert!(reached >= AHEAD * 4, "{reached}");
     }
 
     #[test]

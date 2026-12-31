@@ -19,6 +19,10 @@
 //! long chain is read a window at a time rather than one level per round
 //! trip.
 //!
+//! What a read-ahead holds is bounded by bytes as well as by count: each
+//! batch's changesets are read within [`BATCH_BYTES`], and the rest of a
+//! batch of wide ones is guessed again rather than read.
+//!
 //! The path walk (`path_history`) does not use this: each changeset it
 //! yields is found in the index at the previous one's parents, so there is
 //! nothing to read ahead of, and batches of one were slower than plain reads.
@@ -41,6 +45,21 @@ pub(crate) const MAX_BATCH: usize = 256;
 /// queries; two leave half of a 16-connection pool to other requests.
 const MAX_LANES: usize = 2;
 
+/// What one batch's changesets may hold decoded: a window's allowance of
+/// the derivation's read-ahead, which 256 ordinary changesets fit. A batch
+/// of wider ones is answered up to where this runs out, and the rest wait,
+/// guessed again, for a later batch. It is also each read's floor, so a
+/// batch is never asked for a sliver that would bring one changeset per
+/// round trip.
+pub(crate) const BATCH_BYTES: usize = crate::derived::wavefront::WINDOW_BYTES;
+
+/// Changesets held, read and not yet taken, past which a read-ahead adds no
+/// guesses and opens no second lane: three batches' allowance. What the walk
+/// asks for itself is still read. Under two, a walk of wide changesets
+/// (which holds about a batch it has not reached yet whenever it asks again)
+/// was down to one lane and waited for each round trip alone.
+const HELD_BYTES: usize = 3 * BATCH_BYTES;
+
 enum State {
     /// Named by a fetched changeset, not yet asked for; with its generation
     /// if a skiplist gave it.
@@ -56,6 +75,8 @@ struct Ahead {
     root: Option<Hash>,
     /// The walk has taken this changeset.
     taken: bool,
+    /// What `cs` holds, counted in [`ReadAhead::held`] until taken.
+    size: usize,
 }
 
 pub(crate) struct ReadAhead {
@@ -65,6 +86,10 @@ pub(crate) struct ReadAhead {
     guesses: BinaryHeap<(u64, ChangesetId)>,
     /// Changesets asked for and not yet taken by the walk.
     waiting: usize,
+    /// What the changesets read and not yet taken hold.
+    held: usize,
+    /// What a changeset read so far held, on average; 0 before the first.
+    per: usize,
 }
 
 impl ReadAhead {
@@ -75,6 +100,8 @@ impl ReadAhead {
             known: HashMap::default(),
             guesses: BinaryHeap::new(),
             waiting: 0,
+            held: 0,
+            per: 0,
         }
     }
 
@@ -101,20 +128,35 @@ impl ReadAhead {
         want: usize,
         skip: impl Fn(ChangesetId) -> bool,
     ) {
-        let (mut batch, mut gens) = (Vec::new(), Vec::new());
+        let (mut batch, mut gens, mut ests) = (Vec::new(), Vec::new(), Vec::new());
         for &id in ids {
             if let Some(g) = self.ask(repo, id) {
                 batch.push(id);
                 gens.push(g);
+                ests.push(g.unwrap_or(at));
             }
         }
         if batch.is_empty() {
             return;
         }
-        let window = want.clamp(1, MAX_BATCH);
-        let lanes = want.div_ceil(MAX_BATCH).clamp(1, MAX_LANES);
+        // As many as fit a batch's bytes at the widths read so far, so the
+        // lanes ask for consecutive guesses rather than each leaving a
+        // tail behind the next one's.
+        let fit = match self.per {
+            0 => MAX_BATCH,
+            per => BATCH_BYTES / per + 1,
+        };
+        let window = want.clamp(1, MAX_BATCH).min(fit);
+        // A second lane only while there is room for guesses.
+        let lanes = match self.held < HELD_BYTES {
+            true => want.div_ceil(MAX_BATCH).clamp(1, MAX_LANES),
+            false => 1,
+        };
+        // No guesses once that much is held: the walk takes what it has
+        // first.
+        let guessing = self.held < HELD_BYTES;
         let floor = at.saturating_sub(u64::try_from(want).unwrap_or(u64::MAX));
-        let mut batches = vec![(batch, gens)];
+        let mut batches = vec![(batch, gens, ests)];
         // Room for the extra batches: what the walk expects to visit, less
         // what it has been given and not reached. The generation floor alone
         // admits several times `want` changesets where branches run side by
@@ -122,19 +164,20 @@ impl ReadAhead {
         let mut room = 0usize;
         'fill: loop {
             let first = batches.len() == 1;
-            let (batch, gens) = batches.last_mut().expect("one batch at least");
-            while batch.len() < window && (first || room > 0) {
+            let (batch, gens, ests) = batches.last_mut().expect("one batch at least");
+            while guessing && batch.len() < window && (first || room > 0) {
                 match self.guesses.peek() {
                     Some(&(g, _)) if g > floor => {}
                     _ => break 'fill,
                 }
-                let (_, id) = self.guesses.pop().expect("peeked");
+                let (estimate, id) = self.guesses.pop().expect("peeked");
                 if skip(id) {
                     continue;
                 }
                 if let Some(g) = self.ask(repo, id) {
                     batch.push(id);
                     gens.push(g);
+                    ests.push(estimate);
                     room = room.saturating_sub(usize::from(!first));
                 }
             }
@@ -144,13 +187,13 @@ impl ReadAhead {
             if batches.len() == lanes || room == 0 {
                 break;
             }
-            batches.push((Vec::new(), Vec::new()));
+            batches.push((Vec::new(), Vec::new(), Vec::new()));
         }
-        batches.retain(|(batch, _)| !batch.is_empty());
+        batches.retain(|(batch, _, _)| !batch.is_empty());
         let roots = self.roots;
         if let [_] = batches[..] {
-            let (batch, gens) = batches.pop().expect("one batch");
-            let read = read_batch(repo.clone(), batch, gens, roots).await;
+            let (batch, gens, ests) = batches.pop().expect("one batch");
+            let read = read_batch(repo.clone(), batch, gens, ests, roots).await;
             self.apply(repo, read, window);
             return;
         }
@@ -158,11 +201,11 @@ impl ReadAhead {
         // costs about as much as waiting for them, runs on several threads.
         let tasks: Vec<_> = batches
             .into_iter()
-            .map(|(batch, gens)| {
+            .map(|(batch, gens, ests)| {
                 // In the reader's metadata lane: a land leader's prefetch
                 // stays on its reserved pool (ADR 0067).
                 tokio::spawn(leep_core::lane::inherit(crate::read_stats::inherit(
-                    read_batch(repo.clone(), batch, gens, roots),
+                    read_batch(repo.clone(), batch, gens, ests, roots),
                 )))
             })
             .collect();
@@ -205,15 +248,23 @@ impl ReadAhead {
         let Read {
             batch,
             gens,
+            ests,
             css,
             roots,
             skips,
         } = read;
+        // Changesets past where the read stopped wait for a later batch.
+        let answered = css.as_ref().map_or(batch.len(), Vec::len);
         let mut css = css.map(|v| v.into_iter());
         let mut remember = Vec::with_capacity(batch.len());
         for (i, id) in batch.iter().enumerate() {
             let cs = css.as_mut().and_then(|it| it.next()).flatten();
             let generation = gens[i];
+            if i >= answered {
+                self.waiting -= 1;
+                self.known.insert(*id, State::Guessed(generation));
+                self.guesses.push((ests[i], *id));
+            }
             let root = roots
                 .as_ref()
                 .and_then(|v| v[i].as_deref())
@@ -253,11 +304,20 @@ impl ReadAhead {
                 }
             }
             if let Some(State::Asked(a)) = self.known.get_mut(id) {
+                let size = cs.as_ref().map_or(0, leep_core::heap_size::changeset_held);
+                if size > 0 {
+                    self.per = match self.per {
+                        0 => size,
+                        per => (3 * per + size) / 4,
+                    };
+                }
+                self.held += size;
                 *a = Ahead {
                     cs,
                     generation,
                     root,
                     taken: false,
+                    size,
                 };
             }
         }
@@ -277,6 +337,12 @@ impl ReadAhead {
                 }
             }
         }
+    }
+
+    /// What the changesets read and not yet taken hold.
+    #[cfg(test)]
+    pub(crate) fn held(&self) -> usize {
+        self.held
     }
 
     /// Generation of `id`, read ahead or else by [`Repo::generation`].
@@ -310,10 +376,20 @@ impl ReadAhead {
                 if !was.taken {
                     self.waiting -= 1;
                 }
+                self.held -= was.size;
                 a.taken = true;
                 (was.cs, was.root)
             }
-            _ => (None, None),
+            // Guessed but left past where a read stopped: the walk reads it
+            // itself, so it is not asked for again.
+            Some(state @ State::Guessed(_)) => {
+                *state = State::Asked(Ahead {
+                    taken: true,
+                    ..Ahead::default()
+                });
+                (None, None)
+            }
+            None => (None, None),
         }
     }
 }
@@ -323,17 +399,21 @@ impl ReadAhead {
 struct Read {
     batch: Vec<ChangesetId>,
     gens: Vec<Option<u64>>,
+    /// Where each was queued, to queue those the read did not reach again.
+    ests: Vec<u64>,
     css: Option<Vec<Option<Changeset>>>,
     roots: Option<Vec<Option<bytes::Bytes>>>,
     skips: Option<Vec<Option<bytes::Bytes>>>,
 }
 
-/// Read `batch`'s changesets, the generations `gens` lacks, root trees (with
-/// `want_roots`) and skiplists, one batched call of each kind, together.
+/// Read `batch`'s changesets up to [`BATCH_BYTES`], the generations `gens`
+/// lacks, root trees (with `want_roots`) and skiplists, one batched call of
+/// each kind, together.
 async fn read_batch(
     repo: Repo,
     batch: Vec<ChangesetId>,
     mut gens: Vec<Option<u64>>,
+    ests: Vec<u64>,
     want_roots: bool,
 ) -> Read {
     let meta = repo.meta();
@@ -371,7 +451,7 @@ async fn read_batch(
     };
     let (css, read, roots, skips) = crate::read_stats::round(calls, async {
         tokio::join!(
-            meta.get_changesets(&batch),
+            meta.get_changesets_within(&batch, BATCH_BYTES),
             many(Generation::NAME, &gen_keys),
             many(RootTree::NAME, &root_keys),
             many(Skiplist::NAME, &skip_keys),
@@ -385,11 +465,12 @@ async fn read_batch(
         gens[i] = v.as_deref().and_then(|b| decode_u64(b).ok());
     }
     Read {
-        css: slot(css, n),
+        css: css.ok().filter(|v| !v.is_empty() && v.len() <= n),
         roots: want_roots.then(|| spread(roots, &no_root, n)).flatten(),
         skips: spread(skips, &no_parents, n),
         batch,
         gens,
+        ests,
     }
 }
 

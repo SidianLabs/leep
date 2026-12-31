@@ -107,6 +107,28 @@ pub const fn hash_table<T>(capacity: usize) -> usize {
     }
 }
 
+/// What a decoded changeset owns on the heap beyond its own struct.
+pub fn changeset_owned(cs: &crate::Changeset) -> usize {
+    let string = |s: &str| heap(s.len());
+    heap_of::<crate::ChangesetId>(cs.parents.len())
+        + string(&cs.author)
+        + string(&cs.message)
+        + btree_nodes::<crate::RepoPath, crate::FileChange>(cs.changes.len())
+        + cs.changes.keys().map(|p| string(p.as_str())).sum::<usize>()
+        + btree_nodes::<String, String>(cs.extra.len())
+        + cs.extra
+            .iter()
+            .map(|(k, v)| string(k) + string(v))
+            .sum::<usize>()
+}
+
+/// What a changeset keeps alive while a walk holds it behind an `Arc`: the
+/// size [`MetaStore::get_changesets_within`](crate::store::MetaStore::get_changesets_within)
+/// counts against its budget.
+pub fn changeset_held(cs: &crate::Changeset) -> usize {
+    heap(16 + size_of::<crate::Changeset>()) + changeset_owned(cs)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
