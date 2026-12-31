@@ -1292,3 +1292,104 @@ async fn a_read_only_older_snapshot_is_migrated_and_restored() {
     perms.set_readonly(false);
     std::fs::set_permissions(&snap, perms).unwrap();
 }
+
+/// The schema version and the tables of the store at `url`, read without
+/// opening it as a store.
+async fn schema_of(url: &str) -> (i64, Vec<String>) {
+    if url.starts_with("sqlite:") {
+        let mut c = sqlx::SqliteConnection::connect(url).await.unwrap();
+        let v: i64 = sqlx::query_scalar("SELECT MAX(version) FROM schema_migrations")
+            .fetch_one(&mut c)
+            .await
+            .unwrap();
+        let t: Vec<String> =
+            sqlx::query_scalar("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+                .fetch_all(&mut c)
+                .await
+                .unwrap();
+        (v, t)
+    } else {
+        let mut c = sqlx::PgConnection::connect(url).await.unwrap();
+        let v: i64 = sqlx::query_scalar("SELECT MAX(version)::BIGINT FROM schema_migrations")
+            .fetch_one(&mut c)
+            .await
+            .unwrap();
+        let t: Vec<String> = sqlx::query_scalar(
+            "SELECT table_name::TEXT FROM information_schema.tables \
+             WHERE table_schema = current_schema() ORDER BY 1",
+        )
+        .fetch_all(&mut c)
+        .await
+        .unwrap();
+        (v, t)
+    }
+}
+
+/// An import into a store of an older schema, without `force`: an empty
+/// one is found empty and a non-empty one refused, both without migrating
+/// it first. A refused destination may be a live database of an older
+/// server, which a migration would leave unable to open it.
+async fn older_destination_is_probed_without_migrating(url: &str, migrate_to: usize) {
+    let dir = tempfile::tempdir().unwrap();
+    let src_url = sqlite_url(dir.path(), "src.db");
+    populate(&*open_meta_store(&src_url).await.unwrap()).await;
+    let snap = dir.path().join("snap.db");
+    export_snapshot(&src_url, &snap).await.unwrap();
+
+    if url.starts_with("sqlite:") {
+        SqliteMetaStore::migrate_with(url, &SQLITE_MIGRATIONS[..migrate_to], false)
+            .await
+            .unwrap();
+    } else {
+        PostgresMetaStore::migrate_with(url, None, &POSTGRES_MIGRATIONS[..migrate_to], false)
+            .await
+            .unwrap();
+    }
+    let before = schema_of(url).await;
+    assert_eq!(before.0, migrate_to as i64);
+    assert!(destination_is_empty(url).await.unwrap());
+    assert_eq!(schema_of(url).await, before, "an empty probe migrated");
+
+    let insert = "INSERT INTO refs (name, target) VALUES ('main', $1)";
+    let target = vec![7u8; 32];
+    if url.starts_with("sqlite:") {
+        let mut c = sqlx::SqliteConnection::connect(url).await.unwrap();
+        sqlx::query(insert)
+            .bind(&target)
+            .execute(&mut c)
+            .await
+            .unwrap();
+    } else {
+        let mut c = sqlx::PgConnection::connect(url).await.unwrap();
+        sqlx::query(insert)
+            .bind(&target)
+            .execute(&mut c)
+            .await
+            .unwrap();
+    }
+    assert!(!destination_is_empty(url).await.unwrap());
+    let err = import_snapshot(&snap, url, false, SchemaMode::Migrate)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("not empty"), "{err}");
+    assert_eq!(
+        schema_of(url).await,
+        before,
+        "a refused destination was migrated"
+    );
+}
+
+#[tokio::test]
+async fn an_older_sqlite_destination_is_probed_without_migrating() {
+    let dir = tempfile::tempdir().unwrap();
+    older_destination_is_probed_without_migrating(&sqlite_url(dir.path(), "old.db"), 2).await;
+}
+
+#[tokio::test]
+async fn an_older_postgres_destination_is_probed_without_migrating() {
+    let Some(db) = TestDb::create("leep_test_snap_old") else {
+        return;
+    };
+    older_destination_is_probed_without_migrating(&db.url, 2).await;
+}

@@ -584,17 +584,44 @@ async fn a_recorded_pass_does_not_hide_a_blob_lost_since() {
             .to_string();
         assert!(err.contains("without --no-check"), "{name}: {err}");
         assert!(dest.repo.meta().list_refs().await.unwrap().is_empty());
-        // Said out loud, it is the operator's.
-        let mut o = restore_opts(from, &dest);
-        o.check = false;
-        o.accept_failed_check = true;
-        assert!(backup::restore(o, quiet()).await.unwrap().report.is_none());
-
-        let dest = Site::new(root.path(), &format!("{name}-checked")).await;
-        let r = backup::restore(restore_opts(from, &dest), quiet())
+        // The pool short of what the snapshot found in it is refused before
+        // the metadata is loaded, with the check run or not; an empty one
+        // even when accepted, as nothing in it can be what was backed up.
+        let checked = Site::new(root.path(), &format!("{name}-checked")).await;
+        let mut accepted = restore_opts(from, &dest);
+        accepted.check = false;
+        accepted.accept_failed_check = true;
+        let (why, outcome) = if name == "empty" {
+            (
+                "holds no blobs",
+                backup::restore(accepted, quiet()).await.err(),
+            )
+        } else {
+            // Said out loud, it is the operator's.
+            assert!(backup::restore(accepted, quiet())
+                .await
+                .unwrap()
+                .report
+                .is_none());
+            ("fewer than the", None)
+        };
+        if let Some(e) = outcome {
+            assert!(e.to_string().contains(why), "{name}: {e}");
+        }
+        let err = backup::restore(restore_opts(from, &checked), quiet())
             .await
-            .unwrap();
-        assert!(!r.report.unwrap().ok(), "{name}: the check finds it");
+            .err()
+            .expect("restore must refuse")
+            .to_string();
+        assert!(err.contains(why), "{name}: {err}");
+        assert!(checked.repo.meta().list_refs().await.unwrap().is_empty());
+        if name == "lost" {
+            let mut o = restore_opts(from, &checked);
+            o.accept_failed_check = true;
+            o.resume = true;
+            let r = backup::restore(o, quiet()).await.unwrap();
+            assert!(!r.report.unwrap().ok(), "{name}: the check finds it");
+        }
     }
 }
 
@@ -881,6 +908,99 @@ async fn restore_refuses_what_it_should() {
     backup::restore(restore_opts(&out, &d3), quiet())
         .await
         .unwrap();
+}
+
+/// No metadata of `site` yet: what a refused restore must leave.
+async fn no_metadata(site: &Site) -> bool {
+    site.repo.meta().list_refs().await.unwrap().is_empty()
+        && site
+            .repo
+            .meta()
+            .list_changesets(None, 1)
+            .await
+            .unwrap()
+            .is_empty()
+}
+
+/// A blob source that lost the backup's blobs is refused before the
+/// metadata is loaded, with the check skipped too: missing, empty, or (the
+/// pool, whose set of objects only grows) holding fewer than the snapshot
+/// found in it.
+#[tokio::test]
+async fn restore_refuses_a_blob_source_that_lost_the_blobs() {
+    let root = tempfile::tempdir().unwrap();
+    let site = Site::new(root.path(), "src").await;
+    site.populate().await;
+    let out = root.path().join("backup");
+    let b = backup::backup(opts(&site, &out), &NoHooks, quiet())
+        .await
+        .unwrap();
+    assert!(b.ok());
+    assert!(b.manifest.blobs.listed > 0);
+    let unchecked = |dest: &Site| {
+        let mut o = restore_opts(&out, dest);
+        o.check = false;
+        o
+    };
+
+    // --blobs-from naming a directory that does not exist.
+    let dest = Site::new(root.path(), "d1").await;
+    let nowhere = format!("file://{}", root.path().join("nowhere").display());
+    let mut o = unchecked(&dest);
+    o.source_blobs = Some(leep_store::open_blob_store(&nowhere).unwrap());
+    o.source_packs = leep_store::open_pack_files(&nowhere).unwrap();
+    o.source_location = nowhere.clone();
+    let err = backup::restore(o, quiet()).await.err().unwrap().to_string();
+    assert!(err.contains("holds no blobs"), "{err}");
+    assert!(err.contains("nowhere"), "{err}");
+    assert!(no_metadata(&dest).await);
+
+    // The pool moved away: the default source is missing.
+    let pool = out.join("blobs");
+    let aside = out.join("blobs-aside");
+    std::fs::rename(&pool, &aside).unwrap();
+    let err = backup::restore(unchecked(&dest), quiet())
+        .await
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(err.contains("holds no blobs"), "{err}");
+    assert!(no_metadata(&dest).await);
+    // ...or there and empty.
+    std::fs::create_dir_all(&pool).unwrap();
+    let err = backup::restore(unchecked(&dest), quiet())
+        .await
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(err.contains("holds no blobs"), "{err}");
+    assert!(no_metadata(&dest).await);
+    std::fs::remove_dir_all(&pool).unwrap();
+    std::fs::rename(&aside, &pool).unwrap();
+
+    // The pool lost one object: refused with the check run too, unless the
+    // operator accepts it.
+    let pool_store = leep_store::open_blob_store(&format!("file://{}", pool.display())).unwrap();
+    let lost = Bytes::from_static(b"fn b() {}\n");
+    pool_store.delete(&Hash::of_blob(&lost)).await.unwrap();
+    for check in [false, true] {
+        let mut o = restore_opts(&out, &dest);
+        o.check = check;
+        o.resume = true;
+        let err = backup::restore(o, quiet()).await.err().unwrap().to_string();
+        assert!(err.contains("fewer than the"), "{err}");
+        assert!(err.contains("--accept-failed-check"), "{err}");
+        assert!(no_metadata(&dest).await);
+    }
+
+    // Whole again, the same destination restores (the blobs copied by the
+    // refused tries are taken as there).
+    pool_store.put(lost).await.unwrap();
+    let mut o = restore_opts(&out, &dest);
+    o.resume = true;
+    let r = backup::restore(o, quiet()).await.unwrap();
+    assert!(r.report.unwrap().ok());
+    assert!(dest.repo.meta().get_ref("main").await.unwrap().is_some());
 }
 
 async fn site_commit_stray(s: &Site) {

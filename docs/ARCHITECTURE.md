@@ -898,9 +898,13 @@ a tree node it copied, which a listing running meanwhile can miss. The pool is s
 since the changeset sweep (ADR 0059) can delete changesets, the source may
 later delete objects an older snapshot names, so nothing deleted at the
 source is deleted or hidden in the pool (packed objects included; issue
-#155). `restore` loads blobs, then metadata in one transaction,
-into empty stores only, refusing a newer schema and a damaged file, and the
-restored stores pass `verify`. Compressed changeset rows and their
+#155). `restore` takes the snapshot whose manifest records the latest
+snapshot time (names are the operator's and need not sort by time), loads
+blobs, then metadata in one transaction, into empty stores only, refusing a
+newer schema, a damaged file, and a blob source that is empty, missing or (the
+pool) short of what the snapshot found in it. It finds out whether the
+destination is empty without migrating it, so a refused one is left as it was.
+The restored stores pass `verify`. Compressed changeset rows and their
 dictionaries are copied byte for byte. `backup-verify` checks a backup without
 restoring it. The format is in FORMATS.md; the drill and the runbook are in
 OPERATIONS.md.

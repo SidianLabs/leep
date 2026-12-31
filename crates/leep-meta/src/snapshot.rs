@@ -609,16 +609,78 @@ impl SnapshotStore {
     }
 }
 
-/// Whether the store at `url` holds no changesets, refs, derived rows or ref
-/// log entries, so a restore can tell before it copies anything. The schema
-/// is created or migrated as usual (`mode`).
-pub async fn destination_is_empty(url: &str, mode: SchemaMode) -> Result<bool> {
+/// Tables whose rows make a destination not empty: what the sinks'
+/// `is_empty` counts.
+const RESTORED_TABLES: &[&str] = &[
+    "changesets",
+    "refs",
+    "derived",
+    "ref_log",
+    "changeset_dicts",
+    "store_features",
+    "review_requests",
+    "notes",
+];
+
+/// Whether the metadata store at `url` holds none of what a restore loads,
+/// found without migrating it or creating its schema, so a destination that
+/// is refused is left exactly as it was. A table an older schema lacks holds
+/// nothing.
+pub async fn destination_is_empty(url: &str) -> Result<bool> {
+    use sqlx::{ConnectOptions, Connection};
     if is_sqlite(url) {
-        let store = SqliteMetaStore::connect_with(url, mode).await?;
-        SqliteSink::begin(&store.pool).await?.is_empty().await
+        let mut conn = crate::sqlite::connect_options(url)?
+            .connect()
+            .await
+            .map_err(storage)?;
+        let mut empty = true;
+        for t in RESTORED_TABLES {
+            let exists: i64 = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?)",
+            )
+            .bind(t)
+            .fetch_one(&mut conn)
+            .await
+            .map_err(storage)?;
+            if exists != 0 {
+                let rows: i64 =
+                    sqlx::query_scalar(AssertSqlSafe(format!("SELECT EXISTS (SELECT 1 FROM {t})")))
+                        .fetch_one(&mut conn)
+                        .await
+                        .map_err(storage)?;
+                if rows != 0 {
+                    empty = false;
+                    break;
+                }
+            }
+        }
+        conn.close().await.map_err(storage)?;
+        Ok(empty)
     } else if is_postgres(url) {
-        let store = PostgresMetaStore::connect_with(url, mode).await?;
-        PgSink::begin(&store.pool).await?.is_empty().await
+        let opts = <sqlx::postgres::PgConnectOptions as std::str::FromStr>::from_str(url)
+            .map_err(storage)?;
+        let mut conn = opts.connect().await.map_err(storage)?;
+        let mut empty = true;
+        for t in RESTORED_TABLES {
+            let exists: bool = sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
+                .bind(t)
+                .fetch_one(&mut conn)
+                .await
+                .map_err(storage)?;
+            if exists {
+                let rows: bool =
+                    sqlx::query_scalar(AssertSqlSafe(format!("SELECT EXISTS (SELECT 1 FROM {t})")))
+                        .fetch_one(&mut conn)
+                        .await
+                        .map_err(storage)?;
+                if rows {
+                    empty = false;
+                    break;
+                }
+            }
+        }
+        conn.close().await.map_err(storage)?;
+        Ok(empty)
     } else {
         Err(Error::Invalid(format!(
             "cannot restore into a metadata store at {:?}: only sqlite: and postgres:// are supported",
@@ -663,6 +725,14 @@ pub async fn import_snapshot_expecting(
     done
 }
 
+fn not_empty() -> Error {
+    Error::Invalid(
+        "the destination metadata store is not empty (it has changesets, refs, derived data or \
+         ref log entries); restore into a fresh database, or pass --force to delete what is there"
+            .into(),
+    )
+}
+
 async fn import_from(
     source_store: &SqliteMetaStore,
     dest_url: &str,
@@ -670,6 +740,11 @@ async fn import_from(
     mode: SchemaMode,
     expect: Option<&ImportInfo>,
 ) -> Result<ImportInfo> {
+    // Before the destination is opened, which migrates it: one refused
+    // stays as it was.
+    if !force && !destination_is_empty(dest_url).await? {
+        return Err(not_empty());
+    }
     let mut source = SqliteSource::begin(&source_store.pool).await?;
     let mut pg = None;
     let mut sink: Box<dyn Sink> = if is_sqlite(dest_url) {
@@ -685,12 +760,7 @@ async fn import_from(
     };
     if !sink.is_empty().await? {
         if !force {
-            return Err(Error::Invalid(
-                "the destination metadata store is not empty (it has changesets, refs, derived \
-                 data or ref log entries); restore into a fresh database, or pass --force to \
-                 delete what is there"
-                    .into(),
-            ));
+            return Err(not_empty());
         }
         sink.clear().await?;
     }

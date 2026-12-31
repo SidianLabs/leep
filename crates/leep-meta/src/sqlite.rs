@@ -134,7 +134,7 @@ pub struct SqliteMetaStore {
 
 /// How every connection that may write is opened: with the collations the
 /// write guards name (ADR 0128), which is how this process passes them.
-fn connect_options(url: &str) -> Result<SqliteConnectOptions> {
+pub(crate) fn connect_options(url: &str) -> Result<SqliteConnectOptions> {
     let mut opts = SqliteConnectOptions::from_str(&sqlite_url(url)).map_err(storage)?;
     for (_, name) in GUARDED_KINDS {
         opts = opts.collation(format!("leep_{name}"), |a, b| a.cmp(b));
