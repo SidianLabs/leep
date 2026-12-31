@@ -199,7 +199,7 @@ impl Repo {
     pub(crate) async fn scan_window(&self, head: ChangesetId) -> Result<Vec<ChangesetId>> {
         let band = crate::land::LANDED_COPY_SCAN - 1;
         let top = self.generation(head).await.ok();
-        let mut reader = crate::ancestry::Reader::default();
+        let mut reader = crate::ancestry::Reader::any_order();
         let mut window = Vec::new();
         let mut seen = HashSet::from([head]);
         let mut level = vec![(head, top)];

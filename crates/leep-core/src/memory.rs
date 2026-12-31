@@ -538,6 +538,17 @@ impl MetaStore for MemoryMetaStore {
         Ok(ids.iter().map(|id| all.get(id).cloned()).collect())
     }
 
+    /// Clones only the prefix it answers.
+    async fn get_changesets_within(
+        &self,
+        ids: &[ChangesetId],
+        budget: usize,
+    ) -> Result<Vec<Option<Changeset>>> {
+        let all = self.changesets.lock().unwrap();
+        let k = crate::store::within_prefix(ids.iter().map(|id| all.get(id)), budget);
+        Ok(ids[..k].iter().map(|id| all.get(id).cloned()).collect())
+    }
+
     async fn get_parents(&self, ids: &[ChangesetId]) -> Result<Vec<Option<Vec<ChangesetId>>>> {
         let all = self.changesets.lock().unwrap();
         Ok(ids
@@ -2020,6 +2031,7 @@ pub async fn check_meta_store_contract(store: &dyn MetaStore) {
     check_list_derived(store).await;
     check_delete_derived_steps(store).await;
     check_batched_reads(store).await;
+    check_reads_within(store).await;
     check_batched_writes(store).await;
     check_rewrites(store).await;
     if store.supports_review_requests() {
@@ -2197,6 +2209,106 @@ async fn check_batched_writes(store: &dyn MetaStore) {
     for kind in ["bw-a", "bw-b", "bw-many", "bw-cs", "bw-css"] {
         store.delete_derived_kind(kind).await.unwrap();
     }
+}
+
+/// [`MetaStore::get_changesets_within`] answers a prefix of what
+/// [`MetaStore::get_changesets`] does, and asking again from where it
+/// stopped answers the rest: for every budget, whichever id the cut falls
+/// on, absent and repeated ids before, at and after it. A `None` past the
+/// cut would end a walk early without an error. Public so a backend can
+/// run it again with its cut tuned tighter or looser than the budget.
+pub async fn check_reads_within(store: &dyn MetaStore) {
+    let mut ids: Vec<ChangesetId> = Vec::new();
+    for n in 0..8i64 {
+        let cs = Changeset {
+            parents: ids.last().copied().into_iter().collect(),
+            author: "t".into(),
+            timestamp: 3200 + n,
+            // Sizes that differ, so the cut falls on every position.
+            message: format!("within {n} {}", "m".repeat((n as usize * 977) % 3000)),
+            changes: BTreeMap::new(),
+            extra: BTreeMap::new(),
+        };
+        ids.push(store.put_changeset(&cs).await.unwrap());
+    }
+    let absent = |n: u8| ChangesetId(Hash::of_blob(&[b'w', n]));
+    let ask = [
+        absent(0),
+        ids[0],
+        ids[1],
+        absent(1),
+        ids[2],
+        ids[1],
+        ids[3],
+        absent(1),
+        absent(2),
+        ids[4],
+        ids[0],
+        ids[5],
+        absent(3),
+        ids[6],
+        ids[7],
+        ids[6],
+        absent(4),
+    ];
+    assert!(store
+        .get_changesets_within(&[], 0)
+        .await
+        .unwrap()
+        .is_empty());
+    let whole = store.get_changesets(&ask).await.unwrap();
+    let sizes: Vec<usize> = whole
+        .iter()
+        .map(|c| c.as_ref().map_or(0, crate::heap_size::changeset_held))
+        .collect();
+    let total: usize = sizes.iter().sum();
+    let mut budgets = vec![0, 1, total, total + 1, usize::MAX];
+    let mut sum = 0;
+    for s in &sizes {
+        sum += s;
+        budgets.extend([sum.saturating_sub(1), sum, sum + 1, sum / 2]);
+    }
+    for budget in budgets {
+        let mut at = 0;
+        while at < ask.len() {
+            let got = store
+                .get_changesets_within(&ask[at..], budget)
+                .await
+                .unwrap();
+            let k = got.len();
+            assert!(
+                (1..=ask.len() - at).contains(&k),
+                "{k} answered from {at} within {budget}"
+            );
+            assert_eq!(
+                got[..],
+                whole[at..at + k],
+                "from {at} within {budget}: a prefix of get_changesets"
+            );
+            let before: usize = sizes[at..at + k - 1].iter().sum();
+            assert!(
+                k == 1 || before < budget,
+                "from {at} within {budget}: read on past the budget ({before})"
+            );
+            if budget == usize::MAX {
+                assert_eq!(k, ask.len(), "no budget answers every id");
+            }
+            at += k;
+        }
+    }
+    let only_absent = [absent(5), absent(6), absent(5)];
+    assert_eq!(
+        store
+            .get_changesets_within(&only_absent, usize::MAX)
+            .await
+            .unwrap(),
+        vec![None, None, None]
+    );
+    assert_eq!(
+        store.get_changesets_within(&only_absent, 0).await.unwrap()[..],
+        [None],
+        "an absent id is answered even within nothing"
+    );
 }
 
 /// The batched reads answer exactly what the single reads do: one slot per

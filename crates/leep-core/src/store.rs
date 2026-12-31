@@ -444,6 +444,25 @@ pub const PUT_IN_FLIGHT: usize = 256;
 /// before the first is used.
 pub const GET_IN_FLIGHT: usize = 32;
 
+/// How many of `answers` [`MetaStore::get_changesets_within`] answers
+/// within `budget`: through the one whose held size takes the sum to
+/// `budget`, at least one unless there are none.
+pub fn within_prefix<'a>(
+    answers: impl Iterator<Item = Option<&'a Changeset>>,
+    budget: usize,
+) -> usize {
+    let mut held = 0usize;
+    let mut k = 0;
+    for cs in answers {
+        k += 1;
+        held = held.saturating_add(cs.map_or(0, crate::heap_size::changeset_held));
+        if held >= budget {
+            break;
+        }
+    }
+    k
+}
+
 /// Immutable content-addressed bytes: file contents and tree nodes.
 #[async_trait]
 pub trait BlobStore: Send + Sync + 'static {
@@ -654,6 +673,46 @@ pub trait MetaStore: Send + Sync + 'static {
             .into_iter()
             .map(|c| c.map(|c| c.parents))
             .collect())
+    }
+
+    /// [`get_changesets`](Self::get_changesets) for a prefix of `ids` that
+    /// holds about `budget` bytes once decoded, so a walk's read-ahead is
+    /// bounded by what it holds rather than by a number of changesets.
+    ///
+    /// The answer has one slot per id of the prefix, in order, as there.
+    /// Its length is how many ids were answered: at least one unless `ids`
+    /// is empty, and all of them when the budget is not reached. A caller
+    /// asks again from where it stopped. Sizes are
+    /// [`changeset_held`](crate::heap_size::changeset_held); the answer
+    /// stops after the changeset that takes their sum to `budget`, and may
+    /// stop sooner (a backend cuts by what it stores, which is only an
+    /// estimate of that). An absent id costs nothing, so a `None` is only
+    /// ever an absent id, never one past the cut.
+    ///
+    /// Postgres stops sending at the cut. SQLite reads the whole request,
+    /// so it may read more than the budget's worth of stored rows, and
+    /// drops those past the cut undecoded. Both stop decoding at the
+    /// budget: what one call holds decoded is at most twice the budget and
+    /// one changeset per part it decodes side by side.
+    ///
+    /// A damaged row past where the answer ends can still fail the whole
+    /// call: always with the default, and on SQLite and Postgres when a
+    /// part decoded side by side reaches it. Callers then read one by one
+    /// (the log's read-ahead and range derivation both do), so their
+    /// answers stay right.
+    ///
+    /// The default reads them all with one
+    /// [`get_changesets`](Self::get_changesets) and answers the prefix, so
+    /// a wrapper that counts or fails those calls sees one; it bounds
+    /// nothing. Backends that can stop early override it.
+    async fn get_changesets_within(
+        &self,
+        ids: &[ChangesetId],
+        budget: usize,
+    ) -> Result<Vec<Option<Changeset>>> {
+        let mut all = self.get_changesets(ids).await?;
+        all.truncate(within_prefix(all.iter().map(Option::as_ref), budget));
+        Ok(all)
     }
 
     /// Up to `limit` changeset ids strictly greater than `after`, in

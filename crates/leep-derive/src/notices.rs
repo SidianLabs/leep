@@ -339,7 +339,7 @@ struct ChainReader {
 impl ChainReader {
     fn new() -> Self {
         ChainReader {
-            ahead: crate::prefetch::ReadAhead::new(false),
+            ahead: crate::prefetch::ReadAhead::new(false).walking_down(),
         }
     }
 
