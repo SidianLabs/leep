@@ -714,6 +714,16 @@ unless `create_ref: true` is given, so a mistyped `target_ref` cannot create a
 new ref (ADR 0036). The first land onto `main` of an empty repository creates
 it without the flag, as `leep land` does.
 
+A commit that creates a ref needs `base`, the id the files were read at,
+unless the repository is empty (`main` has no head). Without it the commit
+would start a history of its own, holding only the files it lists and none
+of the rest, so it is refused before anything is stored. The refusal names
+the head to read and pass: the base the agent's session recorded
+(`leep_task_start` records the head it described), else `main`'s head. It
+never picks one itself, since the files may have been read at another
+version. MCP does not make a ref with no history in a repository that has
+`main`.
+
 On overlapping edits nothing lands, `main` is unchanged, and the result
 (`isError: true`, `status: "conflict"`) contains:
 

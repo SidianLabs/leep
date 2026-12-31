@@ -473,6 +473,67 @@ impl Edit {
 }
 
 impl Server {
+    /// Refuses a commit onto `target_ref`, which does not exist, without a
+    /// base, unless the repository is empty (the default ref has no head
+    /// either). The base is never chosen here: the files may have been read
+    /// at another version than any this could pick.
+    fn new_ref_without_base(
+        &self,
+        target_ref: &str,
+        create: bool,
+    ) -> Result<Result<(), ToolError>, CliError> {
+        if target_ref == super::DEFAULT_REF {
+            return Ok(Ok(()));
+        }
+        let Some(head) = self.client.get_ref(super::DEFAULT_REF)?.target else {
+            return Ok(Ok(()));
+        };
+        let (base, which) = match self.session_base() {
+            Some(b) => (b, "the base your session recorded"),
+            None => (head, "the head of `main`"),
+        };
+        let how = format!(
+            "Read the files at {base} ({which}) with leep_read_file and rev \"{base}\", then \
+             call again with base \"{base}\" and create_ref: true. A ref with no history can be \
+             made through MCP only in an empty repository."
+        );
+        // Without create_ref the name may be a typo (ADR 0036): that comes first.
+        Ok(Err(ToolError(if create {
+            format!(
+                "nothing was stored or landed: ref `{target_ref}` does not exist yet and no \
+                 `base` was given, so this commit would start a history of its own holding only \
+                 the files listed, without the rest of the repository. {how}"
+            )
+        } else {
+            format!(
+                "nothing was stored or landed: ref `{target_ref}` does not exist. Check the name \
+                 with leep_refs. To create it: {how}"
+            )
+        })))
+    }
+
+    /// The base the server recorded for this agent's session, if it has one
+    /// and it can be read now.
+    fn session_base(&self) -> Option<ChangesetId> {
+        let key = self.agent_session()?;
+        let principal = self.principal();
+        if principal.is_empty() {
+            return None;
+        }
+        // Ended ones too: a land on a non-review ref ends the session, and
+        // the base is still the version the agent read. Newest first.
+        let q = [
+            ("principal", principal),
+            ("all", "true".to_string()),
+            ("limit", "200".to_string()),
+        ];
+        let resp = self.client.sessions(&q).ok()?;
+        resp.sessions
+            .into_iter()
+            .find(|s| s.session == key)
+            .and_then(|s| s.base)
+    }
+
     pub(super) fn commit_and_land(&self, args: Value) -> ToolResult {
         let a: Args = parse_args(args)?;
         let named_ref = non_empty(a.target_ref.as_deref());
@@ -589,8 +650,16 @@ impl Server {
         let told = |e| self.told_request(e, &target_ref, request_id.as_deref());
         let parent: Option<ChangesetId> = match a.base.as_deref().filter(|b| !b.trim().is_empty()) {
             Some(b) => Some(self.resolve_rev(Some(b))?),
-            // An absent target ref is an empty repository: this becomes a root.
-            None => self.client.get_ref(&target_ref).map_err(told)?.target,
+            None => match self.client.get_ref(&target_ref).map_err(told)?.target {
+                Some(head) => Some(head),
+                // A root only in an empty repository: anywhere else it would
+                // hold the listed files alone, without the rest of the tree.
+                None => {
+                    self.new_ref_without_base(&target_ref, a.create_ref)
+                        .map_err(told)??;
+                    None
+                }
+            },
         };
         for path in inherit_kind {
             if let Some(kind) = self.existing_kind(parent, &path).map_err(told)? {

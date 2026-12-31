@@ -378,10 +378,25 @@ fn a_conflict_reports_as_ever_and_a_missing_ref_lands_nothing() {
     assert_eq!(r["structuredContent"]["status"], "conflict", "{r}");
     let r = commit(&s, "m", "b.txt", "b\n", json!({ "target_ref": "nope" }));
     assert_eq!(r["isError"], true);
+    assert!(
+        text(&r).contains("nothing was stored or landed: ref `nope` does not exist"),
+        "{}",
+        text(&r)
+    );
+    assert!(!net.lock().unwrap().seen.contains(&"/v1/changesets".into()));
+    // Given a base, a missing ref still lands nothing, and stores nothing apart.
+    let r = commit(
+        &s,
+        "m",
+        "b.txt",
+        "b\n",
+        json!({ "target_ref": "nope", "base": "main" }),
+    );
+    assert_eq!(r["isError"], true);
     assert!(text(&r).contains("does not exist and nothing was landed"));
     assert!(!net.lock().unwrap().seen.contains(&"/v1/changesets".into()));
     // Asked to, it creates the ref.
-    let more = json!({ "target_ref": "nope", "create_ref": true });
+    let more = json!({ "target_ref": "nope", "create_ref": true, "base": "main" });
     let r = commit(&s, "m", "b.txt", "b\n", more);
     assert_eq!(r["structuredContent"]["status"], "landed", "{r}");
 }
@@ -666,7 +681,8 @@ fn a_repeat_after_a_lost_submit_and_a_failed_upload_does_not_say_nothing_landed(
 #[test]
 fn finishing_by_changeset_keeps_the_requests_land() {
     let (s, net) = rig();
-    let more = json!({ "request_id": "r-3", "target_ref": "work", "create_ref": true });
+    let more =
+        json!({ "request_id": "r-3", "target_ref": "work", "create_ref": true, "base": "main" });
     {
         let mut n = net.lock().unwrap();
         (n.way, n.no_log) = (Way::AnswerLost, true);
@@ -749,7 +765,7 @@ fn a_repeat_with_other_changes_is_not_told_to_finish_the_earlier_ones() {
 fn the_way_on_names_the_ref_and_outlives_a_restart() {
     for no_upload in [false, true] {
         let (s, net, url) = rig_at();
-        let on_work = json!({ "target_ref": "work", "create_ref": true });
+        let on_work = json!({ "target_ref": "work", "create_ref": true, "base": "main" });
         let r = commit(&s, "new ref", "w.txt", "w\n", on_work.clone());
         assert_eq!(r["structuredContent"]["status"], "landed", "{r}");
         {
@@ -1163,7 +1179,7 @@ fn a_bad_resolution_after_one_that_landed_does_not_say_nothing_has() {
 #[test]
 fn a_change_made_again_after_a_lost_resolution_lands_once() {
     let (s, net) = rig();
-    let there = json!({ "target_ref": "work", "create_ref": true });
+    let there = json!({ "target_ref": "work", "create_ref": true, "base": "main" });
     let first = commit(&s, "first", "a.txt", "two\n", there.clone());
     let base = first["structuredContent"]["landed"].clone();
     commit(
@@ -1259,7 +1275,7 @@ fn a_forgotten_conflict_says_where_its_landed_resolution_is_found() {
 #[test]
 fn a_repeated_merge_refused_early_says_the_first_may_have_applied() {
     let (s, net) = rig();
-    let there = json!({ "target_ref": "review/w", "create_ref": true });
+    let there = json!({ "target_ref": "review/w", "create_ref": true, "base": "main" });
     let r = commit(&s, "ours", "w.txt", "w\n", there);
     assert_eq!(r["structuredContent"]["status"], "landed", "{r}");
     landed(&s, &commit(&s, "theirs", "m.txt", "m\n", json!({})));
