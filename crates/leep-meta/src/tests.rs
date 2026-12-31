@@ -306,6 +306,29 @@ async fn cut_read(
     (got, held, sent)
 }
 
+/// A cut read decodes on the free CPU step permits but one, in parts of no
+/// more than about `DECODE_PART`, so a read of the read-ahead's allowance
+/// on a server with few permits runs as several parts in turn, not one long
+/// step; a small read stays in parts of at least `WITHIN_PART`.
+#[test]
+fn a_cut_read_decodes_in_bounded_parts_on_all_permits_but_one() {
+    let mib = 1usize << 20;
+    assert_eq!(within_parts(22 * mib, 8), (7, 7));
+    assert_eq!(within_parts(22 * mib, 1), (6, 1));
+    assert_eq!(within_parts(22 * mib, 0), (6, 1));
+    assert_eq!(within_parts(40 * mib, 4), (10, 3));
+    assert_eq!(within_parts(mib, 8), (4, 7));
+    assert_eq!(within_parts(mib, 2), (1, 1));
+    for total in [mib, 5 * mib, 22 * mib, 90 * mib] {
+        for free in 0..=16 {
+            let (n, side) = within_parts(total, free);
+            assert!(total.div_ceil(n) <= DECODE_PART, "{total} {free}");
+            assert!((1..=free.max(1)).contains(&side));
+            assert!(n == 1 || total / n >= WITHIN_PART.min(DECODE_PART / 2));
+        }
+    }
+}
+
 /// Rows that hold far more per stored byte than the store has seen make
 /// the cut send many budgets' worth; decoding stops at the budget, so one
 /// read holds what was sent, twice the budget and at most one changeset

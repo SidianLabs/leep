@@ -45,13 +45,14 @@ pub(crate) const MAX_BATCH: usize = 256;
 /// queries; two leave half of a 16-connection pool to other requests.
 const MAX_LANES: usize = 2;
 
-/// What one batch's changesets may hold decoded: a window's allowance of
-/// the derivation's read-ahead, which 256 ordinary changesets fit. A batch
-/// of wider ones is answered up to where this runs out, and the rest wait,
-/// guessed again, for a later batch. It is also each read's floor, so a
-/// batch is never asked for a sliver that would bring one changeset per
-/// round trip.
-pub(crate) const BATCH_BYTES: usize = crate::derived::wavefront::WINDOW_BYTES;
+/// What one batch's changesets may hold decoded: four of the derivation's
+/// windows (about 22 MiB), which 256 changesets of up to about 400 files
+/// fit. A batch of wider ones is answered up to where this runs out, and
+/// the rest wait, guessed again, for a later batch. It is also each read's
+/// floor, so a batch is never asked for a sliver that would bring one
+/// changeset per round trip. At one window a log of 400-file changesets
+/// made several times the round trips that reads by count did.
+pub(crate) const BATCH_BYTES: usize = 4 * crate::derived::wavefront::WINDOW_BYTES;
 
 /// Changesets held, read and not yet taken, past which a read-ahead adds no
 /// guesses and opens no second lane: three batches' allowance. What the walk

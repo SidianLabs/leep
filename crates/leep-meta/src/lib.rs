@@ -661,11 +661,12 @@ async fn within_from_rows(
 /// Decoding stops at the budget, so rows that hold far more than the ratio
 /// guessed cost at most twice the budget and one changeset per part, not
 /// the whole reply. A read that decodes to [`DECODE_BLOCKING_FROM`] or more
-/// is split into parts of at least about [`WITHIN_PART`], at most half the
-/// CPU step permits free at the time and at least one, decoded side by
-/// side: a walk that holds little has one read out at a time, and decoding
-/// is most of what it waits for, while other work need not wait behind one
-/// log page. A part stops when its own rows
+/// is split into parts of at least about [`WITHIN_PART`] and at most about
+/// [`DECODE_PART`], decoded side by side on the CPU step permits free at
+/// the time but one, and at least one; more parts than that run in turn. A
+/// walk that holds little has one read out at a time, and decoding is most
+/// of what it waits for, while the permit left over and the bounded part
+/// keep other work from waiting long behind one log page. A part stops when its own rows
 /// hold the budget, or when all parts together hold twice it; after the
 /// second the answer ends at the first row not decoded, which a cut read
 /// may do.
@@ -699,8 +700,9 @@ async fn within_decoding(
     let decoded = if total < DECODE_BLOCKING_FROM {
         decode_within(codec, sent, &count, budget, true)?
     } else {
+        use futures_util::{StreamExt, TryStreamExt};
         let free = leep_core::cpu_step::permits().available_permits();
-        let n = (total / WITHIN_PART).clamp(1, (free / 2).max(1));
+        let (n, side) = within_parts(total, free);
         let parts = split_by_decoded(sent, n, total);
         let steps = parts.into_iter().enumerate().map(|(i, part)| {
             let (codec, count) = (codec.clone(), count.clone());
@@ -708,8 +710,9 @@ async fn within_decoding(
                 decode_within(&codec, part, &count, budget, i == 0)
             })
         });
+        let mut done = futures_util::stream::iter(steps).buffered(side);
         let mut all = Vec::new();
-        for got in futures_util::future::try_join_all(steps).await? {
+        while let Some(got) = done.try_next().await? {
             all.extend(got?);
         }
         all
@@ -751,6 +754,16 @@ async fn within_decoding(
         }
     }
     Ok((out, seen_held))
+}
+
+/// How many parts a read that decodes to `total` bytes is split into, and
+/// how many of them run at once, with `free` CPU step permits free.
+fn within_parts(total: usize, free: usize) -> (usize, usize) {
+    let side = free.saturating_sub(1).max(1);
+    let n = (total / WITHIN_PART)
+        .clamp(1, side)
+        .max(total.div_ceil(DECODE_PART));
+    (n, side)
 }
 
 /// `rows` in order, in at most `n` parts of about equal decoded bytes

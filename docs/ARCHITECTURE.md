@@ -484,7 +484,8 @@ generation and id. The walk reads ahead in batches (ADR 0030): when it needs a
 changeset it has not read, it reads up to 256 that it expects to reach next,
 with their generations, root trees and skiplists, through
 `MetaStore::get_changesets_within` and `get_derived_many`, issued together.
-A batch's changesets are read within a window's allowance of decoded bytes,
+A batch's changesets are read within an allowance of decoded bytes, four
+derivation windows (about 22 MiB, which 256 changesets of 400 files fit),
 sized by the widths read so far; those past where the store stopped are
 guessed again, and once three allowances are held unvisited the walk adds no
 guesses and opens no second lane. It reaches no further below the walk than

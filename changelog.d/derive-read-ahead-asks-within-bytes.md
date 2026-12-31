@@ -9,7 +9,10 @@
   through it. A log of wide changesets holds a few batches' worth of
   changesets ahead of the walk instead of up to 512 of them, and a range
   derivation's reads end where its byte allowance runs out instead of after
-  256 changesets. The answers are the same. On stores of wide changesets
-  these walks make more, smaller reads. Their changeset reads now count
+  256 changesets. The answers are the same. A log of wide changesets
+  holds a fraction of the memory it did and takes about the same time; a
+  log over many old merged branches of wide changesets is slower, since
+  it reads some changesets twice rather than hold them. Range
+  derivation makes more, smaller reads. Their changeset reads now count
   under `op="get_changesets_within"` in `leep_meta_statements_total`,
   where they counted under `get_changesets`.
