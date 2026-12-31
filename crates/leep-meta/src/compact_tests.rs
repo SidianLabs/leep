@@ -86,6 +86,25 @@ async fn parents_back(store: &dyn MetaStore, all: &[Changeset]) {
     }
 }
 
+/// Every one of `all`, read within a budget of a few of them at a time
+/// and asked again from each stop.
+async fn within_back(store: &dyn MetaStore, all: &[Changeset]) {
+    let ids: Vec<ChangesetId> = all.iter().map(Changeset::id).collect();
+    let mut at = 0;
+    while at < ids.len() {
+        let got = store
+            .get_changesets_within(&ids[at..], 20_000)
+            .await
+            .unwrap();
+        assert!(!got.is_empty());
+        let k = got.len();
+        for (i, c) in got.into_iter().enumerate() {
+            assert_eq!(c.as_ref(), Some(&all[at + i]));
+        }
+        at += k;
+    }
+}
+
 /// Every stored row's bytes, by id.
 async fn raw(rows: &dyn Rows) -> BTreeMap<Vec<u8>, Vec<u8>> {
     rows.page(&[], usize::MAX >> 1)
@@ -210,6 +229,10 @@ async fn check_compaction<S: Rows + MetaStore>(a: &S, b: &S, c: &S) {
     assert!(!b.codec().knows(2));
     parents_back(b, &all).await;
     assert!(b.codec().knows(2));
+    // So does a read within a budget.
+    assert!(!c.codec().knows(2));
+    within_back(c, &all).await;
+    assert!(c.codec().knows(2));
     reads_back(b, &all).await;
     reads_back(a, &more[..2]).await;
     assert_eq!(a.max_dict().await.unwrap(), 2);

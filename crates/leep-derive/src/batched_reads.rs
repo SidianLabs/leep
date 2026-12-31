@@ -393,6 +393,14 @@ impl MetaStore for BatchedMeta {
         self.inner.get_parents(ids).await
     }
 
+    async fn get_changesets_within(
+        &self,
+        ids: &[ChangesetId],
+        budget: usize,
+    ) -> Result<Vec<Option<Changeset>>> {
+        self.inner.get_changesets_within(ids, budget).await
+    }
+
     async fn list_changesets(
         &self,
         after: Option<ChangesetId>,
