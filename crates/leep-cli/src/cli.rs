@@ -255,7 +255,15 @@ pub fn main(checkout: Option<&str>) -> ExitCode {
     let parsed = command()
         .version(&*version.leak())
         .try_get_matches_from(join_wait_values(std::env::args_os().collect()))
-        .and_then(|m| Cli::from_arg_matches(&m));
+        .and_then(|m| {
+            // `init --keep-files` keeps the old copy's ref unless --ref is given.
+            if let Some(init) = m.subcommand_matches("init") {
+                let given =
+                    init.value_source("target_ref") == Some(clap::parser::ValueSource::CommandLine);
+                let _ = crate::commands::init_keep::REF_GIVEN.set(given);
+            }
+            Cli::from_arg_matches(&m)
+        });
     let cli = match parsed {
         Ok(cli) => cli,
         Err(e) => return usage_error(e),
@@ -796,7 +804,14 @@ fn run_locked(
         let store = cli.token.as_deref().is_some_and(|t| !t.trim().is_empty());
         if keep.keep_files {
             return crate::commands::init_keep::run(
-                args, keep, server, &creds, store, cache, cli.json,
+                args,
+                keep,
+                server,
+                given.is_some(),
+                &creds,
+                store,
+                cache,
+                cli.json,
             )
             .map(|(_, code)| code);
         }

@@ -1188,6 +1188,10 @@ pub fn damaged_hint(root: &Path) -> String {
              4. there, `leep status` shows your edits as changes (a file you deleted here comes \
              back; delete it again): commit them, `leep sync` brings in what landed on {target} \
              since, and `leep land` lands them\n\
+             Shorter, when the server has that base and {target}'s history holds it (a commit \
+             not landed yet is not): here, `leep init --keep-files --server {server} --ref \
+             {target} {here}` makes this folder a working copy at that base without writing any \
+             file, keeping the old records in .leep; it refuses, saying why, otherwise.\n\
              An unfinished merge or pick is not carried over. {tail}"
         ),
         None => format!(
@@ -1233,6 +1237,15 @@ fn leading_base(text: &str) -> Option<ChangesetId> {
         return None;
     }
     id.parse().ok()
+}
+
+/// The base state.json bytes name: from the whole file, or from a cut-off
+/// one only as the whole id it starts with.
+pub fn base_of_state(bytes: &[u8]) -> Option<ChangesetId> {
+    match serde_json::from_slice::<State>(bytes) {
+        Ok(state) => state.base,
+        Err(_) => leading_base(&String::from_utf8_lossy(bytes)),
+    }
 }
 
 /// Refuse to make a working copy where `root/.leep` is there in any form:
@@ -1316,7 +1329,14 @@ impl WorkCopy {
     /// outside the folder.
     pub fn recorded_config(root: &Path) -> Option<Config> {
         crate::records::check_dir(root).ok()?;
-        let bytes = crate::records::read_plain(&root.join(DIR).join("config.json"), None).ok()?;
+        Self::config_in(&root.join(DIR))
+    }
+
+    /// The config the records in folder `dir` hold (a `.leep`, or the old
+    /// records `leep init --keep-files` moved aside), checked as
+    /// [`Self::recorded_config`] checks it.
+    pub fn config_in(dir: &Path) -> Option<Config> {
+        let bytes = crate::records::read_plain(&dir.join("config.json"), None).ok()?;
         let config: Config = serde_json::from_slice(&bytes).ok()?;
         config.check_paths().ok()?;
         Some(config)
@@ -1327,10 +1347,7 @@ impl WorkCopy {
     pub fn recorded_base(root: &Path) -> Option<ChangesetId> {
         crate::records::check_dir(root).ok()?;
         let bytes = crate::records::read_plain(&root.join(DIR).join("state.json"), None).ok()?;
-        match serde_json::from_slice::<State>(&bytes) {
-            Ok(state) => state.base,
-            Err(_) => leading_base(&String::from_utf8_lossy(&bytes)),
-        }
+        base_of_state(&bytes)
     }
 
     /// Find the working copy containing `start` by walking up to a `.leep`.

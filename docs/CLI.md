@@ -573,7 +573,9 @@ checkout, so, without `--server`
   copy held); before any file is copied, move it to that base with `leep
   reset --hard BASE`; copy the folder's files over it, all but `.leep`
   (`rsync -a --exclude=.leep DIR/ DIR-fresh/`); then `leep status`, a
-  commit, `leep sync` and `leep land`. If the server does not have that
+  commit, `leep sync` and `leep land`; it also names `leep init
+  --keep-files` as the shorter way, for when the server has that base and
+  the ref's history holds it. If the server does not have that
   base, it counts as not known. Without a base, the hint says that a file
   someone changed on the server since would look like an edit, and its
   steps are: the new working copy at the ref's head, only the edited files
@@ -592,28 +594,54 @@ checkout, so, without `--server`
   before it sends any request (`DIR is already a leep working copy`, with
   the same hint where it cannot be read). Outside any working copy nothing
   is checked.
-- `leep init --keep-files [--at REV] [DIR]`, never the default, makes a
+- `leep init --keep-files [--at ID] [DIR]`, never the default, makes a
   working copy over the files already in `DIR` and writes none of them:
   the base is recorded, and every file that differs from it shows as a
   change. It is for a working copy whose `.leep` was lost or cannot be
-  read; one that can be read is refused. The base is `--at REV`, else the
-  one the old `.leep/state.json` names (only a whole id, readable from a
-  cut-off file), else the base of the session it names (or of
-  `LEEP_AGENT_SESSION`). Each is taken only if the server has it and it is
-  in the history of `--ref`; two that differ, or none, refuse and name
-  what each source said, and the ref's head is never taken in their
-  place. The old `.leep` is moved into the new one as
-  `.leep/replaced-SECONDS` and printed, and put back as it was if
-  anything fails. Without `--prefix` or `--profile`, the old copy's paths
-  are kept. The answer counts the changed and new files; files of the
-  base missing in `DIR` are kept as deleted and counted (`leep restore
-  PATH` brings one back); files with conflict markers are named and
-  recorded as conflicts, so `leep commit` refuses them until the markers
-  are gone; and what the old state had open (a merge, pick or land
-  resolution, conflicts, a restack, a land without an answer, stashes) is
-  named as not carried over, or, for a state.json that could not be read
-  whole, said to be unknown. `--json` gives `base`, `changed`, `added`,
-  `deleted`, `markers`, `moved_aside` and `not_carried_over`.
+  read; one that can be read is refused. Every request is made, and every
+  file compared, before anything on disk changes; the working-copy lock is
+  held throughout.
+  - **The base** is `--at ID`, else the whole base the old
+    `.leep/state.json` names (readable from a cut-off file), else the base
+    of the session it names (or of `LEEP_AGENT_SESSION`). Each is taken
+    only if the server has it and it is in the history of the ref; the
+    answer, and `base_from` in `--json`, say which (`at`, `state`,
+    `session`). `--at` takes an id or a unique prefix, never a ref name,
+    which names its newest state. A base from the session, or `--at` the
+    ref's head, comes with the word to look at `leep diff` before
+    committing: a base newer than the files makes others' work look like
+    changes to take out. Two usable bases that differ, or none, refuse and
+    say what each source held. A whole base in state.json that cannot be
+    one (often a commit not landed yet) refuses, and the session does not
+    stand in for it: the hint names the two ways that work, the steps
+    `leep status` gives there (which keep the commit), or `--at` the newest
+    changeset of the ref the commit is built on, after which its changes
+    show as edits.
+  - **The ref and server.** Without `--ref`, the ref the old config.json
+    names is kept, and said on stderr. Without `--server` or
+    `LEEP_SERVER`, a server the old config.json names is not asked: the
+    command refuses before any request and offers it as `--server URL`.
+  - **The old records** never leave `.leep`: they move into
+    `.leep/replaced-N` (a `.leep` that was a file or a link, which holds
+    none, goes there too), then config.json is written, and state.json
+    last, with its base and files. `.leep/private.json` and the lock stay
+    where they are, so a private copy stays private. While this runs,
+    `.leep/keep-files.json` names the folder and the step: a run cut off
+    part-way is finished by the next `leep init --keep-files`. On a
+    failure, only what the run wrote is removed and the old records are
+    moved back; if that fails too, the error says where they are.
+  - **The answer** counts the changed and new files. Files of the base
+    missing in `DIR` are kept as deleted and counted (`leep restore PATH`
+    brings one back); files with conflict markers are named and recorded
+    as conflicts, so `leep commit` refuses them until the markers are
+    gone. Named as not carried over: what the old state had open (a merge,
+    pick or land resolution, conflicts, a restack, a land without an
+    answer, stashes), or, for a state.json that could not be read whole,
+    that this is not known; and a token stored in the old config.json
+    (never shown), its author, and its commit and land settings. Without
+    `--prefix` or `--profile`, the old copy's paths are kept. `--json`
+    gives `base`, `base_from`, `changed`, `added`, `deleted`, `markers`,
+    `moved_aside`, `not_carried_over` and `check_diff`.
 - `--server URL` is always meant and is not checked, except by
   `workspace add`: a workspace records its origin's server, so
   `--server` naming another server is refused before anything is made.

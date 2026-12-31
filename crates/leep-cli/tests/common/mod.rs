@@ -391,6 +391,8 @@ pub struct Data {
     pub fail_merge_base: bool,
     /// Answer `GET /v1/changesets/{id}/review-status` 500.
     pub fail_review_status: bool,
+    /// `GET /v1/sessions?session=KEY`: the base of each session key.
+    pub session_bases: HashMap<String, ChangesetId>,
     /// Answer `GET /v1/file/{id}` 500.
     pub fail_file_reads: bool,
 }
@@ -819,6 +821,7 @@ impl Mock {
             .route("/v1/resolve/{*rev}", get(resolve))
             .route("/v1/resolve-prefix/{prefix}", get(resolve_prefix))
             .route("/v1/merge-base", get(merge_base))
+            .route("/v1/sessions", get(sessions))
             .route("/v1/notices", get(notices_now))
             .route("/v1/files/{id}", get(files))
             .route("/v1/file/{id}", get(file))
@@ -1627,6 +1630,47 @@ async fn notices_now(State(s): State<Shared>) -> Json<NoticesResponse> {
 }
 
 /// The first of `a`'s ancestors (nearest first) that `b` also has.
+/// `GET /v1/sessions`: the session of the `session` key, if it has a base.
+async fn sessions(
+    State(s): State<Shared>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Resp<leep_core::api::SessionsResponse> {
+    let d = s.lock().unwrap();
+    let key = q.get("session").cloned().unwrap_or_default();
+    let sessions = d
+        .session_bases
+        .get(&key)
+        .map(|base| leep_core::api::SessionEntry {
+            id: 1,
+            principal: "tester".into(),
+            session: key.clone(),
+            agent_model: None,
+            untrusted: Default::default(),
+            task_key: None,
+            target_ref: Some("main".into()),
+            base: Some(*base),
+            head: None,
+            origin: "cli".into(),
+            state: "active".into(),
+            stale: false,
+            created: 0,
+            last_seen: 0,
+            expires: None,
+            ended: None,
+            landed_as: None,
+            scope: vec![],
+            claims: vec![],
+            touched: vec![],
+        })
+        .into_iter()
+        .collect();
+    Ok(Json(leep_core::api::SessionsResponse {
+        sessions,
+        next: None,
+        notices: vec![],
+    }))
+}
+
 async fn merge_base(
     State(s): State<Shared>,
     Query(q): Query<BaseQuery>,
