@@ -275,6 +275,9 @@ since the last fold, then levelled runs of 16-byte entries, the newest
 copy chosen by each segment's place in the manifest, so a lookup costs
 about the same at 10,000 segments as at 10 and a publish about the new
 segment's size, amortized (PERFORMANCE.md, "Merged segment index").
+An exact count of a kind's keys in segments (`count_derived`, which
+`upgrade-index` uses) is one pass over the same merged index in prefix
+order, holding the keys of one prefix at a time.
 A background compactor in the server (`--derived-segments off|build|retire`,
 default `build`) seals rows no live segment holds once 1,024 changesets are
 unsealed (or 64 after 10 quiet minutes), merges segments by tiers of four
