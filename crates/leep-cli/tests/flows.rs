@@ -827,14 +827,14 @@ fn provenance_queries_reach_the_server_and_decode() {
     assert!(p.humans.iter().any(|h| h.author == "robot"));
     let lc = LastChangeArgs {
         stale_ok: false,
-        path: "src".into(),
+        path: "a.txt".into(),
         rev: None,
     };
     assert_eq!(history::last_change(&r, &lc).unwrap(), 0);
     let q = last_query("last-change");
-    assert!(q.contains("path=src"), "{q}");
-    let resp = ctx.client.last_change(&tip, "src/a.rs").unwrap();
-    assert_eq!((resp.path.as_str(), resp.changeset.id), ("src/a.rs", tip));
+    assert!(q.contains("path=a.txt"), "{q}");
+    let resp = ctx.client.last_change(&tip, "a.txt").unwrap();
+    assert_eq!((resp.path.as_str(), resp.changeset.id), ("a.txt", tip));
     assert!(resp.concurrent.is_empty());
     let blame = BlameArgs {
         stale_ok: false,
