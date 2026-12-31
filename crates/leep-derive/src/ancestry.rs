@@ -951,15 +951,31 @@ pub(crate) struct Reader {
 }
 
 impl Default for Reader {
+    /// For a walk in generation order, newest first.
     fn default() -> Self {
         Reader {
-            ahead: ReadAhead::new(false),
+            ahead: ReadAhead::new(false).walking_down(),
             skip: None,
         }
     }
 }
 
 impl Reader {
+    /// For a walk whose `at` may rise again, such as one level of parents
+    /// at a time: nothing is let go for being above it.
+    pub(crate) fn any_order() -> Self {
+        Reader {
+            ahead: ReadAhead::new(false),
+            skip: None,
+        }
+    }
+
+    /// Let go of what was read ahead for `id`, for a walk that has what it
+    /// needs of it from elsewhere.
+    pub(crate) fn release(&mut self, id: ChangesetId) {
+        self.ahead.release(id);
+    }
+
     /// A reader that does not read ahead changesets for which `skip` holds.
     pub(crate) fn skipping(skip: fn(&Repo, ChangesetId) -> bool) -> Self {
         Reader {
@@ -1031,7 +1047,12 @@ impl Reader {
         ids: &[ChangesetId],
         at: u64,
     ) -> Result<Vec<u64>> {
-        let cached: Vec<Option<u64>> = ids.iter().map(|&id| repo.cached_generation(id)).collect();
+        // Known without a read, also to the read-ahead: one it let go is not
+        // asked for again before the walk is near it.
+        let cached: Vec<Option<u64>> = ids
+            .iter()
+            .map(|&id| self.ahead.known_generation(repo, id))
+            .collect();
         if cached.iter().all(Option::is_some) {
             return Ok(cached.into_iter().flatten().collect());
         }
@@ -1216,13 +1237,11 @@ mod tests {
 
     use super::*;
 
-    /// What a land asks of its head for a base far behind: nothing between
-    /// the two is walked above the newest merge.
     /// A walk through `Reader` on a cold cache reads in batches all the way
     /// down, well past what a read-ahead may hold. Each changeset read ahead
     /// puts its parents in the ancestry cache, where the walk then finds
-    /// them; before, the read-ahead's copies stayed held, and past
-    /// `HELD_BYTES` the walk read one changeset per round trip.
+    /// them; before, the read-ahead's copies stayed held, and past its limit
+    /// the walk read one changeset per round trip.
     #[tokio::test]
     async fn a_cold_walk_of_wide_changesets_keeps_reading_in_batches() {
         let meta = Arc::new(Counter::default());
@@ -1249,6 +1268,8 @@ mod tests {
         assert!(batches < 60, "{batches} batched reads");
     }
 
+    /// What a land asks of its head for a base far behind: nothing between
+    /// the two is walked above the newest merge.
     #[tokio::test]
     async fn is_ancestor_walks_only_below_the_newest_merge() {
         use crate::tests::{commit, repo};

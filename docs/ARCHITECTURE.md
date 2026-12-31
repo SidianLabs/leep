@@ -488,11 +488,25 @@ A batch's changesets are read within an allowance of decoded bytes, four
 derivation windows (about 22 MiB, which 256 changesets of 400 files fit),
 sized by the widths read so far; those past where the store stopped are
 guessed again, and once three allowances are held unvisited the walk adds no
-guesses and opens no second lane. It reaches no further below the walk than
-it can hold at those widths, less a batch's room: what it read beyond that (a
-second parent from an old branch, guessed just below its merge) is let go and
-guessed again once the walk is near, and a walk through the ancestry cache
-lets go of what it no longer needs read. Its
+guesses and opens no second lane. A parent whose generation is known is not
+read when its child is visited, only with the guesses near the walk or when
+it pops; one whose generation is not known is read then, whatever is held.
+The read-ahead reaches no further below the walk than it can hold at those
+widths, less a batch's room: what it read beyond that (a second parent from
+an old branch, read with its merge) is let go, and once three allowances are
+held so is what lies furthest within reach, until a batch fits. A changeset
+let go is guessed again only within half the distance it was let go at, and
+is not let go again, so it is read at most twice. A walk that only goes down
+lets go of what it holds above where it is, and a walk through the ancestry
+cache of what it no longer needs read. So one log holds read ahead about
+three allowances, plus the answers of the two reads out (each at most an
+allowance and one changeset), plus the parents it asked for itself that
+were already let go once. While a read decodes it may hold up to twice its
+allowance and one changeset per part decoded side by side, and its raw
+rows: on Postgres those the server sent before its cut, about the allowance
+over the store's ratio of held to sent bytes, and on SQLite every row the
+batch asked for, at most 256 and as many as fit the allowance at the widths
+read so far. Its
 guesses are the parents of what it has read and the skiplist entries within
 the batch size, so a long first-parent chain is read a window per round trip
 rather than one changeset. A walk that expects to visit more than one batch

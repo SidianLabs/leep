@@ -659,17 +659,19 @@ async fn within_from_rows(
 /// [`within_from_rows`], with the held bytes it decoded in all.
 ///
 /// Decoding stops at the budget, so rows that hold far more than the ratio
-/// guessed cost at most twice the budget and one changeset per part, not
-/// the whole reply. A read that decodes to [`DECODE_BLOCKING_FROM`] or more
-/// is split into parts of at least about [`WITHIN_PART`] and at most about
-/// [`DECODE_PART`], decoded side by side on the CPU step permits free at
-/// the time but one, and at least one; more parts than that run in turn. A
-/// walk that holds little has one read out at a time, and decoding is most
-/// of what it waits for, while the permit left over and the bounded part
-/// keep other work from waiting long behind one log page. A part stops when its own rows
-/// hold the budget, or when all parts together hold twice it; after the
-/// second the answer ends at the first row not decoded, which a cut read
-/// may do.
+/// guessed cost at most twice the budget and one changeset per part running
+/// at once, not the whole reply. A read that decodes to
+/// [`DECODE_BLOCKING_FROM`] or more is split into parts of at least about
+/// [`WITHIN_PART`] and at most about [`DECODE_PART`], decoded side by side
+/// on the CPU step permits free at the time but one, and at least one; more
+/// parts than that run in turn. A walk that holds little has one read out
+/// at a time, and decoding is most of what it waits for, while the permit
+/// left over and the bounded part keep other work from waiting long behind
+/// one log page. A part stops when its own rows hold the budget, or when
+/// all parts together hold twice it; after the second the answer ends at
+/// the first row not decoded, which a cut read may do. Once the parts
+/// returned, in order, hold the budget or one stopped short, the rest are
+/// not run.
 async fn within_decoding(
     codec: &Arc<codec::Codec>,
     ratio: &HeldPerSent,
@@ -704,6 +706,7 @@ async fn within_decoding(
         let free = leep_core::cpu_step::permits().available_permits();
         let (n, side) = within_parts(total, free);
         let parts = split_by_decoded(sent, n, total);
+        let lens: Vec<usize> = parts.iter().map(Vec::len).collect();
         let steps = parts.into_iter().enumerate().map(|(i, part)| {
             let (codec, count) = (codec.clone(), count.clone());
             leep_core::cpu_step::run_soon("decoding changesets", move || {
@@ -711,9 +714,21 @@ async fn within_decoding(
             })
         });
         let mut done = futures_util::stream::iter(steps).buffered(side);
-        let mut all = Vec::new();
-        while let Some(got) = done.try_next().await? {
-            all.extend(got?);
+        let (mut all, mut held) = (Vec::new(), 0usize);
+        for len in lens {
+            let Some(got) = done.try_next().await? else {
+                break;
+            };
+            let got = got?;
+            let whole = got.len() == len;
+            held = got.iter().fold(held, |n, r| n.saturating_add(r.2));
+            all.extend(got);
+            // The parts come in order: once those here hold the budget, or
+            // one stopped short, the answer ends in them, and the rest do
+            // not wait for a permit to decode what it leaves out.
+            if held >= budget || !whole {
+                break;
+            }
         }
         all
     };

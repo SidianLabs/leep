@@ -21,14 +21,19 @@
 //!
 //! What a read-ahead holds is bounded by bytes as well as by count: each
 //! batch's changesets are read within [`BATCH_BYTES`], and the rest of a
-//! batch of wide ones is guessed again rather than read.
+//! batch of wide ones is guessed again rather than read. Past three batches
+//! held it guesses no more, and what it holds furthest from the walk is let
+//! go to be read again when the walk is near, at most once each. The bound
+//! covers what is guessed; a parent the walk asks for itself, because it
+//! needs its generation, is read whatever is held, and is let go like the
+//! rest.
 //!
 //! The path walk (`path_history`) does not use this: each changeset it
 //! yields is found in the index at the previous one's parents, so there is
 //! nothing to read ahead of, and batches of one were slower than plain reads.
 
 use std::collections::hash_map::Entry;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 
 use leep_core::{Changeset, ChangesetId, Hash, Result};
 
@@ -55,11 +60,28 @@ const MAX_LANES: usize = 2;
 pub(crate) const BATCH_BYTES: usize = 4 * crate::derived::wavefront::WINDOW_BYTES;
 
 /// Changesets held, read and not yet taken, past which a read-ahead adds no
-/// guesses and opens no second lane: three batches' allowance. What the walk
+/// guesses and opens no second lane, in batches' allowances. What the walk
 /// asks for itself is still read. Under two, a walk of wide changesets
 /// (which holds about a batch it has not reached yet whenever it asks again)
 /// was down to one lane and waited for each round trip alone.
-const HELD_BYTES: usize = 3 * BATCH_BYTES;
+const HELD_BATCHES: usize = 3;
+
+#[cfg(not(test))]
+fn batch_bytes() -> usize {
+    BATCH_BYTES
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`BATCH_BYTES`] for the read-aheads a test makes on this thread.
+    pub(crate) static TEST_BATCH_BYTES: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(BATCH_BYTES) };
+}
+
+#[cfg(test)]
+fn batch_bytes() -> usize {
+    TEST_BATCH_BYTES.with(|b| b.get())
+}
 
 enum State {
     /// Named by a fetched changeset, not yet asked for; with its generation
@@ -82,6 +104,11 @@ struct Ahead {
 
 pub(crate) struct ReadAhead {
     roots: bool,
+    /// What one batch's changesets may hold ([`BATCH_BYTES`]).
+    batch: usize,
+    /// The walk only goes down: a changeset held above where it is now
+    /// will not be taken.
+    down: bool,
     known: HashMap<ChangesetId, State, crate::repo::ByKey>,
     /// Guesses not yet asked for, newest (best estimate) first.
     guesses: BinaryHeap<(u64, ChangesetId)>,
@@ -94,9 +121,13 @@ pub(crate) struct ReadAhead {
     /// Changesets read and held with their generations, lowest first; some
     /// may have been taken or let go since.
     low: BinaryHeap<std::cmp::Reverse<(u64, ChangesetId)>>,
-    /// Changesets let go, guessed again only once the walk is near them,
-    /// highest first.
-    later: BinaryHeap<(u64, ChangesetId)>,
+    /// The same, highest first, for a walk that only goes down.
+    high: BinaryHeap<(u64, ChangesetId)>,
+    /// Changesets let go, by the generation the walk must be down to before
+    /// they are guessed again, then their own; highest first.
+    later: BinaryHeap<(u64, u64, ChangesetId)>,
+    /// Changesets let go once, which are not let go again.
+    once: HashSet<ChangesetId, crate::repo::ByKey>,
 }
 
 impl ReadAhead {
@@ -104,26 +135,44 @@ impl ReadAhead {
     pub(crate) fn new(roots: bool) -> Self {
         ReadAhead {
             roots,
+            batch: batch_bytes(),
+            down: false,
             known: HashMap::default(),
             guesses: BinaryHeap::new(),
             waiting: 0,
             held: 0,
             per: 0,
             low: BinaryHeap::new(),
+            high: BinaryHeap::new(),
             later: BinaryHeap::new(),
+            once: HashSet::default(),
         }
+    }
+
+    /// For a walk whose `at` never rises: what is held above it is let go.
+    pub(crate) fn walking_down(mut self) -> Self {
+        self.down = true;
+        self
+    }
+
+    /// What held stops the guessing.
+    fn limit(&self) -> usize {
+        HELD_BATCHES * self.batch
     }
 
     /// Make sure `ids` have been asked for. If any has not, read a batch of
     /// them plus the best guesses, up to `want` changesets (the number the
     /// walk still expects to visit) or [`MAX_BATCH`].
     ///
-    /// `at` is the generation the walk has reached. A changeset of generation
+    /// `at` is the generation the walk has reached, or `u64::MAX` if that is
+    /// not known (then nothing is let go). A changeset of generation
     /// `at - want` or below cannot be among the next `want` visited: the
     /// longest chain below the walk's newest pending changeset has one
     /// unvisited ancestor at every generation in between. Guesses that low
     /// wait for a later batch, and so do those lower than what the
-    /// read-ahead can hold at the widths read so far would reach.
+    /// read-ahead can hold at the widths read so far would reach. `ids`
+    /// are read whatever their generation: a walk that needs only the
+    /// generation of one it knows does not ask for it.
     pub(crate) async fn ensure(&mut self, repo: &Repo, ids: &[ChangesetId], at: u64, want: usize) {
         self.ensure_skipping(repo, ids, at, want, |_| false).await
     }
@@ -138,24 +187,20 @@ impl ReadAhead {
         want: usize,
         skip: impl Fn(ChangesetId) -> bool,
     ) {
+        if self.down && at != u64::MAX {
+            self.drop_above(at);
+        }
         // How far below the walk a read-ahead reaches: what the walk will
         // visit, and no more than it can hold while there is still room for
         // a batch, at the widths read so far.
         let reach = match self.per {
             0 => want,
-            per => ((HELD_BYTES - BATCH_BYTES) / per).min(want),
+            per => ((self.limit() - self.batch) / per).min(want),
         };
         let reach = u64::try_from(reach.max(1)).unwrap_or(u64::MAX);
         let floor = at.saturating_sub(reach);
         let (mut batch, mut gens, mut ests) = (Vec::new(), Vec::new(), Vec::new());
         for &id in ids {
-            // One whose generation is known to be beyond the reach (a parent
-            // from an old branch) is asked for when the walk gets to it.
-            if let Some(State::Guessed(Some(g))) = self.known.get(&id) {
-                if at != u64::MAX && *g < floor {
-                    continue;
-                }
-            }
             if let Some(g) = self.ask(repo, id) {
                 batch.push(id);
                 gens.push(g);
@@ -166,9 +211,9 @@ impl ReadAhead {
             return;
         }
         if at != u64::MAX {
-            self.let_go_below(floor);
-            while let Some(&(g, id)) = self.later.peek() {
-                if g < floor {
+            self.let_go(at, floor, reach);
+            while let Some(&(due, g, id)) = self.later.peek() {
+                if due < at {
                     break;
                 }
                 self.later.pop();
@@ -177,22 +222,23 @@ impl ReadAhead {
                 }
             }
         }
+        self.tidy();
         // As many as fit a batch's bytes at the widths read so far, so the
         // lanes ask for consecutive guesses rather than each leaving a
         // tail behind the next one's.
         let fit = match self.per {
             0 => MAX_BATCH,
-            per => BATCH_BYTES / per + 1,
+            per => self.batch / per + 1,
         };
         let window = want.clamp(1, MAX_BATCH).min(fit);
         // A second lane only while there is room for guesses.
-        let lanes = match self.held < HELD_BYTES {
+        let lanes = match self.held < self.limit() {
             true => want.div_ceil(MAX_BATCH).clamp(1, MAX_LANES),
             false => 1,
         };
         // No guesses once that much is held: the walk takes what it has
         // first.
-        let guessing = self.held < HELD_BYTES;
+        let guessing = self.held < self.limit();
         let mut batches = vec![(batch, gens, ests)];
         // Room for the extra batches: what the walk expects to visit, less
         // what it has been given and not reached. The generation floor alone
@@ -227,10 +273,10 @@ impl ReadAhead {
             batches.push((Vec::new(), Vec::new(), Vec::new()));
         }
         batches.retain(|(batch, _, _)| !batch.is_empty());
-        let roots = self.roots;
+        let (roots, budget) = (self.roots, self.batch);
         if let [_] = batches[..] {
             let (batch, gens, ests) = batches.pop().expect("one batch");
-            let read = read_batch(repo.clone(), batch, gens, ests, roots).await;
+            let read = read_batch(repo.clone(), batch, gens, ests, roots, budget).await;
             self.apply(repo, read, window);
             return;
         }
@@ -242,7 +288,7 @@ impl ReadAhead {
                 // In the reader's metadata lane: a land leader's prefetch
                 // stays on its reserved pool (ADR 0067).
                 tokio::spawn(leep_core::lane::inherit(crate::read_stats::inherit(
-                    read_batch(repo.clone(), batch, gens, ests, roots),
+                    read_batch(repo.clone(), batch, gens, ests, roots, budget),
                 )))
             })
             .collect();
@@ -255,25 +301,32 @@ impl ReadAhead {
         }
     }
 
-    /// While all but a batch's room of what stops the guessing is held, let
-    /// go of the held changesets of generation below `floor`, lowest first,
-    /// to be guessed again at their generation once the walk is near
-    /// (`later`). A second
-    /// parent from an old branch is guessed just below its child, read long
-    /// before the walk gets down to it, and held all that while; enough of
-    /// them stopped the guessing, and the walk read one changeset per round
-    /// trip until it reached them. Guessed again at once, they were read
-    /// again at once. Those near the walk are kept: a walk of wide
-    /// changesets holds that much as a matter of course.
-    fn let_go_below(&mut self, floor: u64) {
-        while self.held >= HELD_BYTES - BATCH_BYTES {
+    /// Let go of held changesets, lowest first, to be guessed again only
+    /// once the walk is within half the distance it was from them (and no
+    /// nearer than the reach), and never let go again; so each is read at
+    /// most twice, and a reach that grows again after wide changesets does
+    /// not bring it back early. While all but a batch's room of the limit is
+    /// held, those below `floor` go: a second parent from an old branch is
+    /// read with its merge, long before the walk gets down to it, and enough
+    /// of them stopped the guessing, and the walk read one changeset per
+    /// round trip until it reached them. Once the limit is held, those
+    /// within reach go too, until a batch fits: the walk asks for the parent
+    /// of each open branch whose generation it does not know, whatever is
+    /// held, and branches side by side otherwise held the read-ahead at the
+    /// limit with one read per step.
+    fn let_go(&mut self, at: u64, floor: u64, reach: u64) {
+        let full = self.held >= self.limit();
+        while self.held >= self.limit() - self.batch {
             let Some(&std::cmp::Reverse((g, id))) = self.low.peek() else {
                 return;
             };
-            if g >= floor {
+            if g >= floor && !full {
                 return;
             }
             self.low.pop();
+            if self.once.contains(&id) {
+                continue;
+            }
             let Some(state) = self.known.get_mut(&id) else {
                 continue;
             };
@@ -286,8 +339,36 @@ impl ReadAhead {
             self.held -= a.size;
             self.waiting -= 1;
             *state = State::Guessed(Some(g));
-            self.later.push((g, id));
+            self.once.insert(id);
+            let near = reach.min(at.saturating_sub(g) / 2);
+            self.later.push((g.saturating_add(near), g, id));
         }
+    }
+
+    /// Let go of what is held above `at`, which a walk that only goes down
+    /// has passed: a second parent it reached by another way, or one it
+    /// had from another cache.
+    fn drop_above(&mut self, at: u64) {
+        while let Some(&(g, id)) = self.high.peek() {
+            if g <= at {
+                return;
+            }
+            self.high.pop();
+            self.release(id);
+        }
+    }
+
+    /// Forget the order entries of changesets no longer held, once they
+    /// outnumber those waiting: a long walk would otherwise keep one for
+    /// every changeset it read.
+    fn tidy(&mut self) {
+        if self.low.len() + self.high.len() <= 4 * self.waiting + 256 {
+            return;
+        }
+        let known = &self.known;
+        let held = |id: &ChangesetId| matches!(known.get(id), Some(State::Asked(a)) if !a.taken && a.cs.is_some());
+        self.low.retain(|std::cmp::Reverse((_, id))| held(id));
+        self.high.retain(|(_, id)| held(id));
     }
 
     /// Mark `id` asked for, and return the generation a skiplist or the
@@ -386,6 +467,9 @@ impl ReadAhead {
                 self.held += size;
                 if let (true, Some(g)) = (size > 0, generation) {
                     self.low.push(std::cmp::Reverse((g, *id)));
+                    if self.down {
+                        self.high.push((g, *id));
+                    }
                 }
                 *a = Ahead {
                     cs,
@@ -496,7 +580,7 @@ struct Read {
     skips: Option<Vec<Option<bytes::Bytes>>>,
 }
 
-/// Read `batch`'s changesets up to [`BATCH_BYTES`], the generations `gens`
+/// Read `batch`'s changesets up to `budget` bytes, the generations `gens`
 /// lacks, root trees (with `want_roots`) and skiplists, one batched call of
 /// each kind, together.
 async fn read_batch(
@@ -505,6 +589,7 @@ async fn read_batch(
     mut gens: Vec<Option<u64>>,
     ests: Vec<u64>,
     want_roots: bool,
+    budget: usize,
 ) -> Read {
     let meta = repo.meta();
     let n = batch.len();
@@ -541,7 +626,7 @@ async fn read_batch(
     };
     let (css, read, roots, skips) = crate::read_stats::round(calls, async {
         tokio::join!(
-            meta.get_changesets_within(&batch, BATCH_BYTES),
+            meta.get_changesets_within(&batch, budget),
             many(Generation::NAME, &gen_keys),
             many(RootTree::NAME, &root_keys),
             many(Skiplist::NAME, &skip_keys),
